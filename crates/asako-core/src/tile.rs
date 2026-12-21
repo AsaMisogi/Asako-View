@@ -1,0 +1,348 @@
+//! 缩放只改变贴图在屏幕上的大小，缓存键只在跨过半个倍频程时变化。
+//! 网格坐标是物理像素；切勿将按 DPI 放大的整页尺寸当作待分配的位图尺寸。
+use crate::{DocumentId, PageMetrics, TextRect, viewport::Rotation};
+use lru::LruCache;
+use std::{
+    collections::VecDeque,
+    hash::Hash,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+pub const TILE: u32 = 512;
+pub const BASE_LONG_EDGE: u32 = 1440;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Level(i16);
+impl Level {
+    /// 向上取整保证采样不低于屏幕密度；64 倍、DPI=1 对应第 12 级。
+    pub fn for_scale(scale: f64) -> Self {
+        assert!(scale.is_finite() && scale > 0.);
+        Self((scale.log2() * 2.).ceil() as i16)
+    }
+    pub fn scale(self) -> f64 {
+        2f64.powf(f64::from(self.0) * 0.5)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tile {
+    pub level: Level,
+    pub col: u32,
+    pub row: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Layer {
+    /// 缩略图复用 Base 管线，实际长边不超过 BASE_LONG_EDGE。
+    Base {
+        long_edge: u32,
+    },
+    Detail(Tile),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RasterKey {
+    pub document: DocumentId,
+    pub page: usize,
+    pub rotation: Rotation,
+    pub layer: Layer,
+}
+
+/// 光栅指令。仅分配 width × height；x/y 是完整页面中的整数偏移。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Region {
+    pub scale: f64,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+impl Layer {
+    pub fn region(self, size: PageMetrics) -> Option<Region> {
+        let long = size.width.max(size.height);
+        let (scale, x, y, limit) = match self {
+            Self::Base { long_edge } => (
+                long_edge.min(BASE_LONG_EDGE) as f64 / long,
+                0,
+                0,
+                BASE_LONG_EDGE,
+            ),
+            Self::Detail(t) => (
+                t.level.scale(),
+                t.col.checked_mul(TILE)?,
+                t.row.checked_mul(TILE)?,
+                TILE,
+            ),
+        };
+        let edge = |n: f64, offset: u32| {
+            ((n * scale).ceil() as u32)
+                .saturating_sub(offset)
+                .min(limit)
+        };
+        let (width, height) = (edge(size.width, x), edge(size.height, y));
+        (width > 0 && height > 0 && scale.is_finite()).then_some(Region {
+            scale,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
+/// visible 为旋转后、相对页左上角的逻辑矩形（1 倍），scale = zoom × 设备像素比。
+/// 先在连续坐标中求交，再只枚举相交行列；右下边界开区间，整除时不多申请一块。
+pub fn visible_tiles(size: PageMetrics, visible: TextRect, scale: f64) -> Vec<Tile> {
+    if size.width.max(size.height) * scale <= BASE_LONG_EDGE as f64
+        || visible.width <= 0.
+        || visible.height <= 0.
+    {
+        return vec![];
+    }
+    let level = Level::for_scale(scale);
+    let span = |start: f64, length: f64, limit: f64| {
+        let k = level.scale() / TILE as f64;
+        (start.max(0.) * k).floor() as u32..((start + length).min(limit) * k).ceil() as u32
+    };
+    let cols = span(visible.x, visible.width, size.width);
+    let rows = span(visible.y, visible.height, size.height);
+    if cols.is_empty() || rows.is_empty() {
+        return vec![];
+    }
+    rows.flat_map(|row| cols.clone().map(move |col| Tile { level, col, row }))
+        .collect()
+}
+
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    VisibleTile,
+    VisibleBase,
+    Prefetch,
+    Thumbnail,
+}
+
+/// 四个独立 FIFO，避免同一优先级任务在快速连续输入时倒序或饥饿。
+pub struct PriorityQueue<T>([VecDeque<T>; 4]);
+impl<T> Default for PriorityQueue<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<T> PriorityQueue<T> {
+    pub fn push(&mut self, p: Priority, item: T) {
+        self.0[p as usize].push_back(item);
+    }
+    pub fn pop(&mut self) -> Option<T> {
+        self.0.iter_mut().find_map(VecDeque::pop_front)
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        for q in &mut self.0 {
+            q.retain(&mut keep);
+        }
+    }
+}
+
+/// 每个视口独立一条时间线。克隆快照交给工作线程；更新代次只需一次原子写，
+/// 不依赖工作线程处理“取消”消息，另一个窗口或标签不受影响。
+#[derive(Debug, Default)]
+pub struct ViewportClock(Arc<AtomicU64>);
+#[derive(Clone, Debug)]
+pub struct ViewportGen {
+    clock: Arc<AtomicU64>,
+    pub value: u64,
+}
+impl ViewportClock {
+    pub fn current(&self) -> ViewportGen {
+        ViewportGen {
+            clock: self.0.clone(),
+            value: self.0.load(Ordering::Acquire),
+        }
+    }
+    pub fn advance(&self) -> ViewportGen {
+        let value = self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        ViewportGen {
+            clock: self.0.clone(),
+            value,
+        }
+    }
+}
+impl ViewportGen {
+    pub fn is_current(&self) -> bool {
+        self.clock.load(Ordering::Acquire) == self.value
+    }
+}
+
+/// 缓存只负责所有权和计费；GPU 资源的实际释放需要窗口上下文，故把淘汰项交还调用者。
+pub struct LruByteBudget<K, V> {
+    budget: usize,
+    used: usize,
+    entries: LruCache<K, (usize, V)>,
+}
+impl<K: Hash + Eq, V> LruByteBudget<K, V> {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            used: 0,
+            entries: LruCache::unbounded(),
+        }
+    }
+    pub fn used(&self) -> usize {
+        self.used
+    }
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+    fn trim(&mut self, target: usize) -> Vec<V> {
+        let mut removed = Vec::new();
+        while self.used > target {
+            let (_, (bytes, v)) = self.entries.pop_lru().expect("非零计费必有缓存项");
+            self.used -= bytes;
+            removed.push(v);
+        }
+        removed
+    }
+    #[must_use = "请释放返回的图集纹理"]
+    pub fn set_budget(&mut self, budget: usize) -> Vec<V> {
+        self.budget = budget;
+        self.trim(budget)
+    }
+    #[must_use = "请释放返回的图集纹理"]
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let (bytes, v) = self.entries.pop(key)?;
+        self.used -= bytes;
+        Some(v)
+    }
+    /// 超大单项直接退回，不驱逐仍可用的整个工作集；同键替换也要退回旧纹理。
+    #[must_use = "请释放返回的图集纹理"]
+    pub fn insert(&mut self, key: K, value: V, bytes: usize) -> Vec<V> {
+        if bytes > self.budget {
+            return vec![value];
+        }
+        let old = self.remove(&key);
+        let mut evicted = self.trim(self.budget - bytes);
+        evicted.extend(old);
+        self.entries.put(key, (bytes, value));
+        self.used += bytes;
+        evicted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn viewport_not_sheet_bounds_memory() {
+        let size = PageMetrics {
+            width: 612.,
+            height: 792.,
+        };
+        for scale in [0.1, 1., 4., 9.1, 32., 64., 128.] {
+            let visible = TextRect {
+                x: 100.17,
+                y: 230.9,
+                width: 1920. / scale,
+                height: 1080. / scale,
+            };
+            let tiles = visible_tiles(size, visible, scale);
+            if scale <= 1. {
+                assert!(tiles.is_empty());
+                continue;
+            }
+            // 上取整最多增加 sqrt(2) 倍，外加起点恰好跨格的一块。
+            assert!(!tiles.is_empty() && tiles.len() <= 7 * 4);
+            if scale == 64. {
+                assert!(tiles.len() <= 5 * 4);
+            }
+            for tile in tiles {
+                let region = Layer::Detail(tile).region(size).unwrap();
+                assert!(region.width * region.height * 4 <= 1_048_576);
+                assert!(region.scale >= scale);
+            }
+        }
+    }
+    #[test]
+    fn clipping_edges() {
+        let size = PageMetrics {
+            width: 600.,
+            height: 800.,
+        };
+        let t = visible_tiles(
+            size,
+            TextRect {
+                x: 8.,
+                y: 8.,
+                width: 8.,
+                height: 8.,
+            },
+            64.,
+        );
+        assert_eq!(
+            t,
+            vec![Tile {
+                level: Level(12),
+                col: 1,
+                row: 1
+            }]
+        );
+        let t = visible_tiles(
+            size,
+            TextRect {
+                x: 599.,
+                y: 799.,
+                width: 5.,
+                height: 6.,
+            },
+            4.,
+        );
+        let r = Layer::Detail(t[0]).region(size).unwrap();
+        assert_eq!((r.x + r.width, r.y + r.height), (2400, 3200));
+        assert_eq!(
+            Layer::Base { long_edge: 100000 }
+                .region(size)
+                .unwrap()
+                .height,
+            1440
+        );
+    }
+    #[test]
+    fn lru_refresh_replace_reject_resize() {
+        let mut l = LruByteBudget::new(10);
+        assert!(l.insert(0, "A", 5).is_empty());
+        assert!(l.insert(1, "B", 4).is_empty());
+        assert_eq!(l.get(&0), Some(&"A"));
+        assert_eq!(l.insert(2, "C", 5), ["B"]);
+        assert_eq!(l.insert(0, "D", 3), ["A"]);
+        assert_eq!(l.used(), 8);
+        assert_eq!(l.insert(3, "XL", 11), ["XL"]);
+        assert_eq!(l.set_budget(4), ["C"]);
+        assert_eq!(l.remove(&0), Some("D"));
+        assert_eq!(l.used(), 0);
+    }
+    #[test]
+    fn priority_fifo_and_view_isolation() {
+        let (a, b) = (ViewportClock::default(), ViewportClock::default());
+        let mut q = PriorityQueue::default();
+        for (p, id) in [
+            (Priority::Thumbnail, 4),
+            (Priority::VisibleTile, 0),
+            (Priority::VisibleBase, 2),
+            (Priority::Prefetch, 3),
+            (Priority::VisibleTile, 1),
+        ] {
+            q.push(p, (id, b.current()));
+        }
+        q.push(Priority::VisibleTile, (99, a.current()));
+        a.advance();
+        q.retain(|(_, g)| g.is_current());
+        assert_eq!(
+            std::iter::from_fn(|| q.pop())
+                .map(|v| v.0)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+}

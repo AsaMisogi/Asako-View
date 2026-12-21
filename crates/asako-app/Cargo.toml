@@ -1,0 +1,13 @@
+[package]
+name = "asako-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+asako-core.workspace = true
+asako-pdf.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+anyhow.workspace = true

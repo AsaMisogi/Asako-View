@@ -1,0 +1,354 @@
+use crate::{renderer, text};
+use anyhow::{Context, Result, bail, ensure};
+use asako_core::{
+    tile::{Priority, PriorityQueue, RasterKey, ViewportGen},
+    *,
+};
+use async_channel::Sender;
+use pdfium_render::prelude::*;
+use std::{
+    collections::HashMap,
+    env, fmt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+/// 环境变量既可以指定目录也可以指定动态库。显式指定而路径错误时不要静默换成另一版本。
+pub fn locate_pdfium() -> Result<PathBuf> {
+    let name = Pdfium::pdfium_platform_library_name();
+    if let Some(path) = env::var_os("ASAKO_PDFIUM_PATH") {
+        let path = PathBuf::from(path);
+        let file = if path.is_dir() {
+            path.join(&name)
+        } else {
+            path
+        };
+        ensure!(
+            file.is_file(),
+            "ASAKO_PDFIUM_PATH 找不到 {}",
+            file.display()
+        );
+        return Ok(file.canonicalize()?);
+    }
+    let exe = env::current_exe()?;
+    let bin = exe.parent().context("程序没有所在目录")?;
+    let cwd = env::current_dir()?;
+    let mut folders = vec![bin.to_owned(), bin.join("runtime")];
+    // 从资源管理器启动开发版本时，工作目录未必是仓库根目录。
+    // 仅识别 Cargo 的 target 结构，不把未知上级目录加入动态库搜索范围。
+    if let Some(target) = bin.ancestors().find(|p| p.ends_with("target"))
+        && let Some(root) = target.parent()
+    {
+        folders.push(if root.ends_with("runtime") {
+            root.to_owned()
+        } else {
+            root.join("runtime")
+        });
+    }
+    folders.extend([cwd.join("runtime"), cwd]);
+    for folder in folders {
+        let file = folder.join(&name);
+        if file.is_file() {
+            return Ok(file.canonicalize()?);
+        }
+    }
+    bail!(
+        "找不到 {:?}，请运行 scripts/fetch-pdfium.ps1 或设置 ASAKO_PDFIUM_PATH",
+        name
+    )
+}
+
+#[derive(Debug)]
+pub struct Cancelled;
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("视口已更新")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+type Tx<T> = Sender<Result<T>>;
+enum Job {
+    Open(PathBuf, Tx<DocumentMetadata>),
+    Close(DocumentId, Tx<()>),
+    Paint(RasterKey, ViewportGen, Tx<Raster>),
+    Text(DocumentId, usize, Tx<PageText>),
+    Search {
+        doc: DocumentId,
+        query: String,
+        page: usize,
+        hits: Vec<SearchMatch>,
+        reply: Tx<Vec<SearchMatch>>,
+    },
+}
+
+type Inbox = mpsc::Sender<(Priority, Job)>;
+static SHARED: Mutex<Weak<Inbox>> = Mutex::new(Weak::new());
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 按需创建，在 GPUI 中可放进 Global。clone 只复制投递端，最后一个投递端释放后线程退出。
+#[derive(Clone)]
+pub struct PdfEngine(Arc<Inbox>);
+impl PdfEngine {
+    /// 首次加载 DLL 可能涉及磁盘访问，应用应在后台调用。只有首次启动需要等待握手。
+    pub fn new() -> Result<Self> {
+        let mut shared = SHARED.lock().expect("PDF 线程注册表被破坏");
+        if let Some(existing) = shared.upgrade() {
+            return Ok(Self(existing));
+        }
+        let path = locate_pdfium()?;
+        let (ready, init) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("asako-pdf".into())
+            .spawn(move || {
+                let pdfium = match Pdfium::bind_to_library(&path) {
+                    Ok(bindings) => Pdfium::new(bindings),
+                    // 0.9.8 的动态绑定存于全局 OnceCell；只有已绑定时才允许 default 重用。
+                    Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Pdfium::default(),
+                    Err(error) => {
+                        let _ = ready.send(Err(anyhow::anyhow!(
+                            "加载 {} 失败: {error:?}",
+                            path.display()
+                        )));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_ok() {
+                    worker(&pdfium, rx);
+                }
+            })?;
+        init.recv().context("PDF 工作线程初始化中断")??;
+        let inbox = Arc::new(tx);
+        *shared = Arc::downgrade(&inbox);
+        Ok(Self(inbox))
+    }
+    fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
+        let (tx, rx) = async_channel::bounded(1);
+        if self.0.send((p, build(tx.clone()))).is_err() {
+            let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
+        }
+        rx
+    }
+}
+
+impl DocumentBackend for PdfEngine {
+    fn open(&self, path: PathBuf) -> Reply<DocumentMetadata> {
+        self.submit(Priority::VisibleTile, |tx| Job::Open(path, tx))
+    }
+    fn close(&self, id: DocumentId) -> Reply<()> {
+        self.submit(Priority::VisibleTile, |tx| Job::Close(id, tx))
+    }
+    fn render(
+        &self,
+        key: RasterKey,
+        priority: Priority,
+        viewport_gen: ViewportGen,
+    ) -> Reply<Raster> {
+        self.submit(priority, |tx| Job::Paint(key, viewport_gen, tx))
+    }
+    fn page_text(&self, id: DocumentId, page: usize) -> Reply<PageText> {
+        self.submit(Priority::VisibleBase, |tx| Job::Text(id, page, tx))
+    }
+    fn search(&self, id: DocumentId, query: String) -> Reply<Vec<SearchMatch>> {
+        self.submit(Priority::Thumbnail, |reply| Job::Search {
+            doc: id,
+            query,
+            page: 0,
+            hits: vec![],
+            reply,
+        })
+    }
+}
+
+/// 字段按声明顺序析构：先释放页再关文档。连续瓦片复用当前页的解析、图像解码缓存；
+/// 搜索借用临时页，避免把正在看的热页挤掉。
+struct Book<'a> {
+    hot: Option<(usize, PdfPage<'a>)>,
+    doc: PdfDocument<'a>,
+}
+impl<'a> Book<'a> {
+    fn open(pdfium: &'a Pdfium, path: PathBuf) -> Result<(Self, DocumentMetadata)> {
+        let doc = pdfium
+            .load_pdf_from_file(&path, None)
+            .with_context(|| format!("打开 {} 失败", path.display()))?;
+        let source = doc.pages();
+        ensure!(!source.is_empty(), "文档没有页面");
+        // page_size 走 FPDF_GetPageSizeByIndexF，不调用 FPDF_LoadPage，也不解码整本书。
+        let mut pages = Vec::with_capacity(source.len() as usize);
+        for i in source.as_range() {
+            let rect = source.page_size(i)?;
+            let (width, height) = (rect.width().value, rect.height().value);
+            ensure!(
+                width.is_finite() && height.is_finite() && width > 0. && height > 0.,
+                "第 {} 页尺寸无效",
+                i + 1
+            );
+            pages.push(PageMetrics {
+                width: width.into(),
+                height: height.into(),
+            });
+        }
+        // PdfBookmarks::iter 已按深度优先遍历且能检测环；parent 只保留直接父节点。
+        let mut depths = HashMap::new();
+        let mut outline = vec![];
+        for item in doc.bookmarks().iter() {
+            let depth = item
+                .parent()
+                .and_then(|p| depths.get(&p).copied())
+                .map_or(0, |n: usize| n + 1);
+            let page = item
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .map(|n| n as usize)
+                .filter(|&n| n < pages.len());
+            outline.push(OutlineItem {
+                title: item.title().unwrap_or_default(),
+                page,
+                depth,
+            });
+            depths.insert(item, depth);
+        }
+        let tag = |kind| doc.metadata().get(kind).map(|t| t.value().to_owned());
+        let info = DocumentMetadata {
+            id: DocumentId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+            path,
+            kind: DocumentKind::Pdf,
+            title: tag(PdfDocumentMetadataTagType::Title),
+            author: tag(PdfDocumentMetadataTagType::Author),
+            pages,
+            outline,
+        };
+        Ok((Self { hot: None, doc }, info))
+    }
+    fn page(&mut self, i: usize) -> Result<&PdfPage<'a>> {
+        if self.hot.as_ref().map(|v| v.0) != Some(i) {
+            self.hot = Some((i, self.doc.pages().get(i.try_into()?)?));
+        }
+        Ok(&self.hot.as_ref().unwrap().1)
+    }
+    fn search_step(&self, index: usize, query: &str, hits: &mut Vec<SearchMatch>) -> Result<bool> {
+        if let Some((n, page)) = &self.hot
+            && *n == index
+        {
+            text::search_page(page, index, query, hits)?;
+        } else {
+            let page = self.doc.pages().get(index.try_into()?)?;
+            text::search_page(&page, index, query, hits)?;
+        }
+        Ok(index + 1 < self.doc.pages().len() as usize)
+    }
+}
+
+fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
+    let mut books = HashMap::new();
+    let mut queue = PriorityQueue::default();
+    loop {
+        // 每个原生调用之间接收新请求。没有任务时阻塞休眠，不轮询占用 CPU。
+        for (p, job) in rx.try_iter() {
+            queue.push(p, job);
+        }
+        let job = match queue.pop() {
+            Some(job) => job,
+            None => match rx.recv() {
+                Ok((p, j)) => {
+                    queue.push(p, j);
+                    continue;
+                }
+                Err(_) => break,
+            },
+        };
+        match job {
+            Job::Open(path, reply) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                match Book::open(pdfium, path) {
+                    Ok((book, info)) => {
+                        let id = info.id;
+                        if reply.try_send(Ok(info)).is_ok() {
+                            books.insert(id, book);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                    }
+                }
+            }
+            Job::Close(id, reply) => {
+                books.remove(&id);
+                let _ = reply.try_send(Ok(()));
+            }
+            Job::Paint(key, generation, reply) => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = (|| {
+                    if !generation.is_current() {
+                        return Err(Cancelled.into());
+                    }
+                    let page = books
+                        .get_mut(&key.document)
+                        .context("文档已关闭")?
+                        .page(key.page)?;
+                    if !generation.is_current() {
+                        return Err(Cancelled.into());
+                    }
+                    renderer::render(page, key.rotation, key.layer)
+                })();
+                // 同步 PDFium 调用不能从外部杀掉；渲染期间失效的像素不回传、不进入图集。
+                let _ = reply.try_send(if generation.is_current() {
+                    result
+                } else {
+                    Err(Cancelled.into())
+                });
+            }
+            Job::Text(id, i, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.try_send(
+                        books
+                            .get_mut(&id)
+                            .context("文档已关闭")
+                            .and_then(|b| text::extract(b.page(i)?)),
+                    );
+                }
+            }
+            Job::Search {
+                doc,
+                query,
+                page,
+                mut hits,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let step = books
+                    .get(&doc)
+                    .context("文档已关闭")
+                    .and_then(|b| b.search_step(page, &query, &mut hits));
+                match step {
+                    // 每页结束主动让出执行权，滚轮和划词无需等待全文搜索结束。
+                    Ok(true) => queue.push(
+                        Priority::Thumbnail,
+                        Job::Search {
+                            doc,
+                            query,
+                            page: page + 1,
+                            hits,
+                            reply,
+                        },
+                    ),
+                    done => {
+                        let _ = reply.try_send(done.map(|_| hits));
+                    }
+                }
+            }
+        }
+    }
+}

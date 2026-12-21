@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+# Local downloaded runtime dlls & caches
+/runtime/pdfium.dll
+/runtime/*.tgz
+/runtime/*.log
+/runtime/target/
+/.asako-cache/
+/screenshots/
