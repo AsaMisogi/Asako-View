@@ -1,7 +1,9 @@
 //! 阅读标注的几何和编辑历史。存原页坐标，不存屏幕像素，缩放或换窗口都无需重算。
 use crate::TextRect;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Color {
     Amber,
     Sage,
@@ -19,7 +21,7 @@ impl Color {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Mark {
     Highlight(Vec<TextRect>),
     Underline(Vec<TextRect>),
@@ -33,12 +35,35 @@ pub enum Mark {
         text: String,
     },
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u64,
     pub page: usize,
     pub color: Color,
     pub mark: Mark,
+}
+
+/// 标注与原文件解耦。摘录仅为侧栏预览；标注坐标永远以 PDF 原始页为准。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocalMark {
+    pub annotation: Annotation,
+    pub excerpt: String,
+}
+#[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notebook {
+    pub books: std::collections::BTreeMap<PathBuf, Vec<LocalMark>>,
+}
+impl Notebook {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(toml::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        crate::config::atomic_toml(self, path)
+    }
 }
 
 /// 只记录本次操作改变的标注。新增时 before=None，删除时 after=None。
@@ -81,6 +106,46 @@ impl UndoRedoStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_marks_round_trip() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notebook::default();
+        let b = TextRect {
+            x: 2.,
+            y: 3.,
+            width: 4.,
+            height: 5.,
+        };
+        for (id, mark) in [
+            Mark::Highlight(vec![b]),
+            Mark::Underline(vec![b]),
+            Mark::Note {
+                position: (3., 5.),
+                text: "备注".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            notes
+                .books
+                .entry(PathBuf::from(r"E:\学习\书.pdf"))
+                .or_default()
+                .push(LocalMark {
+                    annotation: Annotation {
+                        id: id as u64,
+                        page: 2,
+                        color: Color::Amber,
+                        mark,
+                    },
+                    excerpt: "戏剧".into(),
+                });
+        }
+        notes.save(&path)?;
+        assert_eq!(notes, Notebook::load(&path)?);
+        Ok(())
+    }
     #[test]
     fn new_branch_invalidates_redo() {
         let a = Annotation {

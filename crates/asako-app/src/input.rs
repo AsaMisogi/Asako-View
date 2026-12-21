@@ -1,0 +1,385 @@
+//! 单行输入共用系统 IME 桥。GPUI / Windows 报 UTF-16 偏移，Rust 切片用 UTF-8 字节。
+//! 组合串只替换带标记的区间，回车在候选词确认期间不能同时触发命令。
+use super::*;
+use gpui::{ClipboardItem, ElementInputHandler, EntityInputHandler, TextRun, UTF16Selection, fill};
+use std::ops::Range;
+
+#[derive(Default)]
+pub struct Field {
+    pub value: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    line: Option<(gpui::ShapedLine, Point<Pixels>)>,
+}
+fn byte(text: &str, n: usize) -> usize {
+    let mut pos = 0;
+    for (i, ch) in text.char_indices() {
+        if pos >= n {
+            return i;
+        }
+        pos += ch.len_utf16();
+    }
+    text.len()
+}
+impl Field {
+    fn index(&self, r: Range<usize>) -> Range<usize> {
+        byte(&self.value, r.start)..byte(&self.value, r.end)
+    }
+    fn units(&self, r: Range<usize>) -> Range<usize> {
+        self.value[..r.start].encode_utf16().count()..self.value[..r.end].encode_utf16().count()
+    }
+    pub fn set(&mut self, text: &str) {
+        self.value = text.to_owned();
+        self.selected = 0..text.len();
+    }
+    fn insert(&mut self, r: Option<Range<usize>>, text: &str) -> usize {
+        let range = r
+            .map(|r| self.index(r))
+            .or_else(|| self.marked.take())
+            .unwrap_or(self.selected.clone());
+        let start = range.start;
+        self.value.replace_range(range, text);
+        let end = start + text.len();
+        self.selected = end..end;
+        self.marked = None;
+        start
+    }
+}
+impl WorkspaceWindow {
+    pub fn typing(&self) -> bool {
+        matches!(
+            self.modal,
+            Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_)
+        )
+    }
+    pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        let selected = self.field.selected.clone();
+        let text = self.field.value.clone();
+        let t = theme(cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(25.))
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    if let Some((line, origin)) = &this.field.line {
+                        let pos = line
+                            .closest_index_for_x(e.position.x - origin.x)
+                            .min(this.field.value.len());
+                        this.field.selected = pos..pos;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |b, _, w, cx| {
+                        w.handle_input(&focus, ElementInputHandler::new(b, entity.clone()), cx);
+                        let empty = text.is_empty();
+                        let display = if empty { placeholder.to_string() } else { text };
+                        let run = TextRun {
+                            len: display.len(),
+                            font: w.text_style().font(),
+                            color: if empty { t.muted } else { t.ink }.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line =
+                            w.text_system()
+                                .shape_line(display.into(), px(13.), &[run], None);
+                        let end = line.x_for_index(selected.end);
+                        let start = line.x_for_index(selected.start);
+                        let origin =
+                            b.origin - point((end - b.size.width + px(2.)).max(px(0.)), px(0.));
+                        if !selected.is_empty() {
+                            w.paint_quad(fill(
+                                Bounds::new(
+                                    origin + point(start, px(2.)),
+                                    size(end - start, px(21.)),
+                                ),
+                                t.soft,
+                            ));
+                        }
+                        let _ = line.paint(origin, px(25.), gpui::TextAlign::Left, None, w, cx);
+                        w.paint_quad(fill(
+                            Bounds::new(origin + point(end, px(4.)), size(px(1.5), px(17.))),
+                            t.accent,
+                        ));
+                        entity.update(cx, |this, _| this.field.line = Some((line, origin)));
+                    },
+                )
+                .size_full(),
+            )
+    }
+    pub fn edit_key(&mut self, key: &str, ctrl: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.field.marked.is_some() {
+            return;
+        }
+        let sel = self.field.selected.clone();
+        let text = &self.field.value;
+        let prev = text[..sel.start]
+            .char_indices()
+            .next_back()
+            .map_or(0, |p| p.0);
+        let next = text[sel.end..]
+            .chars()
+            .next()
+            .map_or(sel.end, |c| sel.end + c.len_utf8());
+        match key {
+            "a" if ctrl => self.field.selected = 0..text.len(),
+            "c" | "x" if ctrl => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text[sel].to_string()));
+                if key == "x" {
+                    self.field.insert(None, "");
+                }
+            }
+            "v" if ctrl => {
+                if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.field.insert(None, &s.replace(['\n', '\r'], ""));
+                }
+            }
+            "left" | "right" | "home" | "end" => {
+                let n = match key {
+                    "left" => prev,
+                    "right" => next,
+                    "home" => 0,
+                    _ => text.len(),
+                };
+                self.field.selected = n..n;
+            }
+            "backspace" | "delete" => {
+                if sel.is_empty() {
+                    self.field.selected = if key == "backspace" {
+                        prev..sel.start
+                    } else {
+                        sel.end..next
+                    };
+                }
+                self.field.insert(None, "");
+                self.choice = 0;
+            }
+            "enter" if matches!(self.modal, Modal::Note(_)) => {
+                self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
+            }
+            "enter" if self.modal == Modal::Page => {
+                if let Ok(page) = text.trim().parse::<usize>()
+                    && let Some(id) = self.active
+                    && (1..=doc(cx, id).meta.pages.len()).contains(&page)
+                {
+                    self.act(Cmd::Jump(page - 1), w, cx);
+                } else {
+                    self.message = Some("页码超出范围".into());
+                }
+            }
+            "enter" if self.modal == Modal::Search => {
+                self.act(Cmd::NextHit(w.modifiers().shift), w, cx)
+            }
+            "enter" | "up" | "down" if self.modal == Modal::Palette => {
+                let commands = self.commands();
+                let n = commands.len();
+                if n != 0 {
+                    if key == "enter" {
+                        self.act(commands[self.choice.min(n - 1)].0, w, cx);
+                    } else {
+                        self.choice = (self.choice + if key == "up" { n - 1 } else { 1 }) % n;
+                    }
+                }
+            }
+            _ => return,
+        }
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+        cx.stop_propagation();
+    }
+    pub fn search(&mut self, back: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.active else { return };
+        let query = self.field.value.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        let s = edit(cx, id);
+        if s.search.query == query {
+            let n = s.search.hits.len();
+            if n != 0 {
+                s.search.index = (s.search.index + if back { n - 1 } else { 1 }) % n;
+                s.show_hit();
+                state(cx).remember(id);
+            }
+            return;
+        }
+        // 释放旧 Task 即关闭旧接收端。后端每搜索一页都会检查并让位给阅读请求。
+        s.search = Search {
+            query: query.clone(),
+            pending: true,
+            ..Default::default()
+        };
+        let book = s.meta.id;
+        let rx = app(cx).engine.as_ref().unwrap().search(book, query);
+        let task = cx.spawn(async move |_, cx| {
+            let result = rx.recv().await;
+            cx.update(|cx| {
+                let Some(s) = state(cx).sessions.get_mut(&id) else {
+                    return;
+                };
+                s.search.pending = false;
+                match result {
+                    Ok(Ok(hits)) => {
+                        s.search.hits = hits;
+                        if back {
+                            s.search.index = s.search.hits.len().saturating_sub(1);
+                        }
+                        s.show_hit();
+                    }
+                    _ => s.error = Some("搜索失败，请重新打开文档".into()),
+                }
+                let owner = s.owner;
+                state(cx).remember(id);
+                cx.notify(owner);
+            });
+        });
+        edit(cx, id).search.task = Some(task);
+    }
+}
+impl DocumentSession {
+    fn show_hit(&mut self) {
+        let Some(hit) = self.search.hits.get(self.search.index) else {
+            return;
+        };
+        self.destination = Some(hit.page);
+        if let Some(r) = hit.rects.first() {
+            let z = self.view.zoom();
+            let p = self.layout.page_rect(hit.page, z);
+            let r = self
+                .layout
+                .rotation(hit.page)
+                .rect(*r, self.meta.pages[hit.page]);
+            self.view.scroll_y = p.y + r.y * z - self.dimensions.1 * 0.28;
+            self.view.scroll_x = p.x + (r.x + r.width / 2.) * z - self.dimensions.0 / 2.;
+            self.constrain();
+        } else {
+            self.jump(hit.page);
+        }
+        self.motion = None;
+        self.advance();
+    }
+}
+
+impl EntityInputHandler for WorkspaceWindow {
+    fn text_for_range(
+        &mut self,
+        r: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.field.index(r);
+        *actual = Some(self.field.units(range.clone()));
+        Some(self.field.value[range].into())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.field.units(self.field.selected.clone()),
+            reversed: false,
+        })
+    }
+    fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        self.field.selected = self.field.index(r);
+        w.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.field.value.encode_utf16().count())
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.field.marked.clone().map(|r| self.field.units(r))
+    }
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.field.marked = None;
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn replace_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.typing() {
+            return;
+        }
+        self.field.insert(r, text);
+        self.choice = 0;
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = self.field.insert(r, text);
+        self.field.marked = (!text.is_empty()).then_some(start..start + text.len());
+        if let Some(r) = selection {
+            self.field.selected = start + byte(text, r.start)..start + byte(text, r.end);
+        }
+        self.choice = 0;
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn bounds_for_range(
+        &mut self,
+        r: Range<usize>,
+        b: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (line, origin) = self.field.line.as_ref()?;
+        let r = self.field.index(r);
+        Some(Bounds::new(
+            *origin + point(line.x_for_index(r.start), px(0.)),
+            size(px(1.), b.size.height),
+        ))
+    }
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let (line, origin) = self.field.line.as_ref()?;
+        let n = line
+            .closest_index_for_x(p.x - origin.x)
+            .min(self.field.value.len());
+        Some(self.field.units(0..n).end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ime_replaces_only_the_marked_span() {
+        let mut f = Field::default();
+        f.insert(None, "书📚页ma");
+        assert_eq!(f.units(0..f.value.len()), 0..6);
+        f.marked = Some(f.index(4..6));
+        f.insert(None, "码");
+        assert_eq!(f.value, "书📚页码");
+    }
+}

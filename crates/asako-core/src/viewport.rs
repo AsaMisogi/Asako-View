@@ -85,6 +85,11 @@ impl ContinuousLayout {
     pub fn rotation(&self, page: usize) -> Rotation {
         self.rotations[page]
     }
+    /// 整本旋转只重建一次前缀和，不能逐页调用 set_rotation 退化为平方复杂度。
+    pub fn rotate_all(&mut self, rotation: Rotation) {
+        self.rotations.fill(rotation);
+        self.rebuild();
+    }
     pub fn set_gap(&mut self, gap: f64) {
         self.gap = gap.max(0.);
     }

@@ -1,0 +1,728 @@
+//! 阅读控件只覆盖画布，不参与连续布局。工具切换、菜单与键盘最终都调用同一条命令。
+use super::*;
+use gpui::Stateful;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+type Action = (Cmd, &'static str, &'static str, &'static str);
+/// 默认底栏有三个唤醒源：短暂的页码反馈、鼠标靠近、正在操作的输入框/菜单。
+/// 只在淡入淡出期间申请帧；静止阅读不轮询，也不留透明热区抢走滚轮与选词事件。
+#[derive(Default)]
+pub struct HudState {
+    near: bool,
+    pulse: Option<gpui::Task<()>>,
+    alpha: f32,
+    transition: Option<(Instant, f32, bool)>,
+}
+impl HudState {
+    pub fn opacity(&self) -> f32 {
+        self.alpha
+    }
+}
+impl WorkspaceWindow {
+    pub fn pulse_hud(&mut self, cx: &Context<Self>) {
+        if app(cx).config.hud != BarPolicy::Default || self.clean {
+            return;
+        }
+        self.hud_state.pulse = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1850))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.hud_state.pulse = None;
+                cx.notify();
+            });
+        }));
+    }
+    pub fn set_near(&mut self, near: bool, cx: &mut Context<Self>) {
+        if self.hud_state.near != near {
+            self.hud_state.near = near;
+            if !near {
+                self.pulse_hud(cx);
+            }
+            cx.notify();
+        }
+    }
+    pub fn hud_pointer(&mut self, pos: Point<Pixels>, w: &Window, cx: &mut Context<Self>) {
+        if self.active.is_none() {
+            return;
+        }
+        let viewport = w.viewport_size();
+        let center = (viewport.width + px(self.sidebar_width())) / 2.;
+        // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
+        let margin = if self.hud_state.near { 32. } else { 0. };
+        let near = pos.x >= px(self.sidebar_width())
+            && (pos.x - center).abs() < px(272. + margin)
+            && pos.y >= viewport.height - px(86. + margin);
+        self.set_near(near, cx);
+    }
+    pub fn hud_opacity(&mut self, w: &Window, cx: &App) -> f32 {
+        let h = &mut self.hud_state;
+        let mode = app(cx).config.hud;
+        if mode != BarPolicy::Default || self.clean {
+            h.transition = None;
+            h.alpha = if mode.visible(self.clean) { 1. } else { 0. };
+            return h.alpha;
+        }
+        let show =
+            h.near || h.pulse.is_some() || matches!(self.modal, Modal::Page | Modal::Presets);
+        let end = if show { 1. } else { 0. };
+        if h.alpha == end {
+            h.transition = None;
+            return end;
+        }
+        if h.transition.is_none_or(|(_, _, target)| target != show) {
+            h.transition = Some((Instant::now(), h.alpha, show));
+        }
+        let (start, from, _) = h.transition.unwrap();
+        let t = (start.elapsed().as_secs_f32() / 0.15).min(1.);
+        h.alpha = end + (from - end) * (1. - t).powi(3);
+        if t < 1. {
+            w.request_animation_frame();
+        } else {
+            h.transition = None;
+        }
+        h.alpha
+    }
+}
+fn action(label: impl Into<String>, cmd: Cmd, selected: bool, cx: &Cx) -> Stateful<Div> {
+    let t = theme(cx);
+    let label = label.into();
+    row()
+        .id(gpui::SharedString::from(format!("action-{label}")))
+        .justify_center()
+        .rounded(px(6.))
+        .px_2()
+        .h(px(28.))
+        .cursor_pointer()
+        .when(selected, |s| s.bg(t.soft).text_color(t.accent))
+        .hover(move |s| s.bg(t.canvas))
+        .active(move |s| s.bg(t.line))
+        .child(label)
+        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+}
+fn switch(cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
+    let t = theme(cx);
+    row()
+        .id(gpui::SharedString::from(format!("switch-{cmd:?}")))
+        .w(px(35.))
+        .h(px(20.))
+        .rounded_full()
+        .px(px(3.))
+        .bg(if on { t.accent } else { t.muted })
+        .cursor_pointer()
+        .when(on, |s| s.justify_end())
+        .hover(|s| s.opacity(0.83))
+        .active(|s| s.opacity(0.7))
+        .child(div().size(px(14.)).rounded_full().bg(t.elevated))
+        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+}
+fn setting(name: &'static str) -> Div {
+    row().h(px(49.)).justify_between().child(name)
+}
+impl WorkspaceWindow {
+    pub fn hud(&self, id: TabId, w: &Window, cx: &Cx) -> Div {
+        use Cmd::*;
+        let t = theme(cx);
+        let s = doc(cx, id);
+        let page = s.current() + 1;
+        let gap = app(cx).config.page_gap;
+        let available = f32::from(w.viewport_size().width) - self.sidebar_width();
+        let mut pill = row()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.line)
+            .rounded_full()
+            .shadow_md()
+            .h(px(43.))
+            .px(px(9.))
+            .occlude()
+            .child(button("prev", "上一页|PageUp", Prev, false, cx));
+        if self.modal == Modal::Page {
+            pill = pill.child(
+                row()
+                    .w(px(58.))
+                    .px_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.accent)
+                    .child(self.editor("页码", cx)),
+            );
+        } else {
+            pill = pill.child(
+                action(page.to_string(), Go, false, cx)
+                    .min_w(px(38.))
+                    .font_family("Consolas")
+                    .text_size(px(14.))
+                    .text_color(t.accent)
+                    .tooltip(|_, cx| cx.new(|_| Tip("跳转页码|Ctrl+G".into())).into()),
+            );
+        }
+        pill = pill
+            .child(
+                mono()
+                    .text_color(t.muted)
+                    .pr(px(5.))
+                    .child(format!("/ {}", s.meta.pages.len())),
+            )
+            .child(button("next", "下一页|PageDown", Next, false, cx))
+            .child(line(t))
+            .child(button("minus", "缩小", Scale(0.8), false, cx))
+            .child(
+                action(
+                    format!("{:.0}%", s.view.zoom() * 100.),
+                    Presets,
+                    self.modal == Modal::Presets,
+                    cx,
+                )
+                .w(px(60.))
+                .font_family("Consolas")
+                .text_size(px(14.)),
+            )
+            .child(button("plus", "放大", Scale(1.25), false, cx))
+            .child(line(t))
+            .child(button("width", "适配宽度|Ctrl+1", Fit(true), false, cx))
+            .child(button("fit", "适配整页|Ctrl+2", Fit(false), false, cx));
+        if available > 465. {
+            pill = pill.child(button("actual", "实际大小|Ctrl+0", Zoom(1.), false, cx));
+        }
+        pill = pill
+            .child(button("seam", "无缝拼接", Seam, gap == 0., cx))
+            .child(button("rotate", "顺时针旋转", Rotate, false, cx));
+        row()
+            .absolute()
+            .left(px(self.sidebar_width()))
+            .right_0()
+            .bottom(px(20.))
+            .justify_center()
+            .child(pill)
+    }
+    fn settings(&self, height: Pixels, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let mut cards = row().gap(px(9.)).mb(px(14.));
+        for (i, swatch) in themes().into_iter().enumerate() {
+            let selected = c.theme_id == swatch.id;
+            cards = cards.child(
+                col()
+                    .id(("theme", i))
+                    .flex_1()
+                    .p(px(4.))
+                    .border_1()
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .border_color(if selected { t.accent } else { t.line })
+                    .when(selected, |s| s.bg(t.soft))
+                    .hover(move |s| s.border_color(t.accent))
+                    .active(move |s| s.bg(t.canvas))
+                    .child(
+                        col()
+                            .h(px(49.))
+                            .bg(swatch.canvas)
+                            .rounded(px(5.))
+                            .child(div().h(px(9.)).bg(swatch.chrome))
+                            .child(
+                                row()
+                                    .justify_center()
+                                    .gap(px(7.))
+                                    .flex_1()
+                                    .bg(swatch.surface)
+                                    .child(
+                                        div()
+                                            .font_family("Georgia")
+                                            .text_size(px(20.))
+                                            .text_color(swatch.ink)
+                                            .child("Aa"),
+                                    )
+                                    .child(div().size(px(8.)).rounded_full().bg(swatch.accent)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .justify_center()
+                            .h(px(24.))
+                            .text_size(px(12.))
+                            .child(swatch.name),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx))),
+            );
+        }
+        let gap = c.page_gap;
+        let mut budget = row().gap_1();
+        for mb in [128, 256, 512, 768, 1024] {
+            budget = budget.child(
+                action(mb.to_string(), Cmd::Budget(mb), mb == c.cache_limit_mb, cx)
+                    .font_family("Consolas"),
+            );
+        }
+        let policies = |label, mode, cmd: fn(BarPolicy) -> Cmd| {
+            let mut choices = row().bg(t.chrome).rounded(px(8.)).p(px(2.));
+            for (name, policy) in [
+                ("默认", BarPolicy::Default),
+                ("始终隐藏", BarPolicy::Hidden),
+                ("始终显示", BarPolicy::Shown),
+            ] {
+                choices = choices.child(
+                    action(name, cmd(policy), mode == policy, cx)
+                        .id(gpui::SharedString::from(format!("{label}-{name}")))
+                        .w(px(81.))
+                        .text_size(px(12.))
+                        .when(mode == policy, |r| r.bg(t.elevated).shadow_sm()),
+                );
+            }
+            setting(label).child(choices)
+        };
+        let body =
+            col()
+                .flex_none()
+                .p(px(20.))
+                .child(
+                    row()
+                        .justify_between()
+                        .mb(px(17.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(18.))
+                                .child("阅读设置"),
+                        )
+                        .child(button("close", "关闭设置|Esc", Cmd::Cancel, false, cx)),
+                )
+                .child(
+                    div()
+                        .text_color(t.muted)
+                        .text_size(px(12.))
+                        .mb_2()
+                        .child(format!("界面主题   /   Asako {}", t.name)),
+                )
+                .child(cards)
+                .child(div().h(px(1.)).bg(t.line))
+                .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
+                .child(policies("底部阅读栏", c.hud, Cmd::Hud))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.muted)
+                        .mb_3()
+                        .child("默认随 F11 收起。底栏闲置时自动隐藏，移近下沿即可唤出。"),
+                )
+                .child(div().h(px(1.)).bg(t.line))
+                .child(setting("夜间纸面").child(switch(Cmd::Invert, c.dark_invert, cx)))
+                .child(
+                    row()
+                        .h(px(51.))
+                        .justify_between()
+                        .child(col().gap_1().child("反转滚轮行为").child(
+                            div().text_size(px(12.)).text_color(t.muted).child(
+                                if c.swap_wheel_zoom {
+                                    "滚轮缩放，Ctrl + 滚轮滚动"
+                                } else {
+                                    "滚轮滚动，Ctrl + 滚轮缩放"
+                                },
+                            ),
+                        ))
+                        .child(switch(Cmd::Swap, c.swap_wheel_zoom, cx)),
+                )
+                .child(
+                    setting("页间距").child(
+                        row()
+                            .gap_1()
+                            .child(action("无缝", Cmd::Gap(0.), gap == 0., cx))
+                            .child(button(
+                                "minus",
+                                "减小间距",
+                                Cmd::Gap((gap - 1.).max(0.)),
+                                false,
+                                cx,
+                            ))
+                            .child(
+                                mono()
+                                    .w(px(46.))
+                                    .text_center()
+                                    .child(format!("{gap:.0} px")),
+                            )
+                            .child(button(
+                                "plus",
+                                "增大间距",
+                                Cmd::Gap((gap + 1.).min(24.)),
+                                false,
+                                cx,
+                            )),
+                    ),
+                )
+                .child(setting("纹理缓存上限  ·  MB").child(budget));
+        panel(t).w(px(494.)).child(
+            col()
+                .id("settings-scroll")
+                .max_h(height - px(28.))
+                .overflow_y_scroll()
+                .child(body),
+        )
+    }
+    pub fn commands(&self) -> Vec<Action> {
+        use Cmd::*;
+        let mut items = vec![
+            (Open, "打开 PDF", "open file", "Ctrl+O"),
+            (Cycle, "切换主题", "theme cycle", ""),
+            (Swap, "反转滚轮行为", "swap wheel zoom", ""),
+            (Settings, "阅读设置", "settings preferences", "Ctrl+,"),
+            (Invert, "切换夜间纸面", "night invert", ""),
+            (Seam, "切换无缝拼接", "gap seamless", ""),
+        ];
+        if self.active.is_some() {
+            items.extend([
+                (Fit(true), "适配宽度", "fit width", "Ctrl+1"),
+                (Fit(false), "适配整页", "fit page", "Ctrl+2"),
+                (Zoom(1.), "实际大小", "actual size", "Ctrl+0"),
+                (Tear, "移到独立窗口", "tear off detach window", ""),
+                (Rotate, "顺时针旋转", "rotate", ""),
+                (Go, "跳转页码", "go to page", "Ctrl+G"),
+                (Search, "全文搜索", "search find", "Ctrl+F"),
+                (Side, "切换侧边栏", "sidebar", ""),
+                (Clean, "纯净阅读", "focus", "F11"),
+                (Hand(true), "抓手平移", "hand", "H"),
+                (Hand(false), "划词选择", "select", "V"),
+            ]);
+        }
+        for (i, t) in themes().into_iter().enumerate() {
+            items.push((Theme(i), t.name, "主题 theme asako", ""));
+        }
+        let q = self.field.value.to_lowercase();
+        items.retain(|(_, name, en, key)| {
+            format!("{name} {en} {key}")
+                .to_lowercase()
+                .contains(q.trim())
+        });
+        items
+    }
+    fn palette(&self, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let mut list = panel(t)
+            .w(px(508.))
+            .p(px(7.))
+            .child(
+                row()
+                    .gap_3()
+                    .px(px(10.))
+                    .h(px(42.))
+                    .child(icon("search", 17.).text_color(t.muted))
+                    .child(self.editor("输入命令名称或关键词…", cx))
+                    .child(mono().text_size(px(12.)).text_color(t.muted).child("Esc")),
+            )
+            .child(div().h(px(1.)).mb_1().bg(t.line));
+        let entries = self.commands();
+        let n = entries.len();
+        let first = self.choice.saturating_sub(6);
+        for (i, (cmd, name, _, key)) in entries.into_iter().enumerate().skip(first).take(7) {
+            list = list.child(
+                row()
+                    .id(("cmd", i))
+                    .rounded(px(6.))
+                    .px_3()
+                    .h(px(36.))
+                    .justify_between()
+                    .cursor_pointer()
+                    .when(self.choice == i, |r| r.bg(t.soft).text_color(t.accent))
+                    .hover(move |s| s.bg(t.canvas))
+                    .active(move |s| s.bg(t.line))
+                    .child(name)
+                    .child(mono().text_size(px(12.)).text_color(t.muted).child(key))
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
+            );
+        }
+        if n == 0 {
+            list = list.child(
+                div()
+                    .p_4()
+                    .text_center()
+                    .text_color(t.muted)
+                    .child("没有匹配的命令"),
+            );
+        }
+        list.child(
+            row()
+                .justify_between()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_color(t.muted)
+                .text_size(px(12.))
+                .child("↑ ↓  选择      Enter  执行")
+                .child(
+                    mono()
+                        .text_size(px(12.))
+                        .child(format!("{} / {n}", (self.choice + 1).min(n))),
+                ),
+        )
+    }
+    pub fn decorate(&self, mut root: Div, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let dims = w.viewport_size();
+        if matches!(
+            self.modal,
+            Modal::Settings | Modal::Palette | Modal::Tab(..) | Modal::Bars(_) | Modal::Presets
+        ) {
+            let blocker = div().absolute().inset_0().occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| this.act(Cmd::Cancel, w, cx)),
+            );
+            root = root.child(blocker.when(
+                matches!(self.modal, Modal::Settings | Modal::Palette),
+                |d| d.bg(rgba(0x10141a59)),
+            ));
+        }
+        match self.modal {
+            Modal::Settings | Modal::Palette => {
+                root = root.child(row().absolute().inset_0().justify_center().child(
+                    if self.modal == Modal::Settings {
+                        self.settings(dims.height, cx)
+                    } else {
+                        self.palette(cx)
+                    },
+                ));
+            }
+            Modal::Bars(p) => {
+                let c = &app(cx).config;
+                let top = c.toolbar.visible(self.clean);
+                let bottom = c.hud.visible(self.clean);
+                let mut menu = panel(t)
+                    .absolute()
+                    .left(p.x.min(dims.width - px(207.)))
+                    .top(p.y.min(dims.height - px(166.)))
+                    .w(px(198.))
+                    .p(px(6.));
+                for (i, (name, glyph, cmd, shortcut)) in [
+                    (
+                        if top {
+                            "隐藏顶部工具栏"
+                        } else {
+                            "显示顶部工具栏"
+                        },
+                        "keys",
+                        Cmd::Toolbar(c.toolbar.toggle(self.clean)),
+                        "",
+                    ),
+                    (
+                        if bottom {
+                            "隐藏底部阅读栏"
+                        } else {
+                            "显示底部阅读栏"
+                        },
+                        "seam",
+                        Cmd::Hud(c.hud.toggle(self.clean)),
+                        "",
+                    ),
+                    (
+                        if self.clean {
+                            "退出纯净模式"
+                        } else {
+                            "纯净阅读"
+                        },
+                        "focus",
+                        Cmd::Clean,
+                        "F11",
+                    ),
+                    ("阅读设置", "settings", Cmd::Settings, "Ctrl+,"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i == 2 {
+                        menu = menu.child(div().h(px(1.)).my_1().bg(t.line));
+                    }
+                    menu = menu.child(
+                        row()
+                            .id(("bar-option", i))
+                            .h(px(34.))
+                            .px_2()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.soft))
+                            .active(move |s| s.bg(t.line))
+                            .child(icon(glyph, 16.).text_color(t.muted))
+                            .child(div().flex_1().child(name))
+                            .child(
+                                mono()
+                                    .text_color(t.muted)
+                                    .text_size(px(12.))
+                                    .child(shortcut),
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
+                    );
+                }
+                root = root.child(menu);
+            }
+            Modal::Tab(id, x, y) => {
+                let mut menu = panel(t)
+                    .absolute()
+                    .left(px(x).min(dims.width - px(193.)))
+                    .top(px(y))
+                    .w(px(185.))
+                    .p(px(5.));
+                for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    menu = menu.child(
+                        row()
+                            .id(("context", i))
+                            .h(px(33.))
+                            .rounded_md()
+                            .px_3()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.soft))
+                            .active(move |s| s.bg(t.line))
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.modal = Modal::None;
+                                match i {
+                                    0 => this.tear(id, point(px(x), px(y + 55.)), w, cx),
+                                    1 => this.remove(id, false, w, cx),
+                                    _ => {
+                                        let tabs = this.tabs.clone();
+                                        let mut right = false;
+                                        for other in tabs {
+                                            if other == id {
+                                                right = true;
+                                            } else if i == 2 || right {
+                                                this.remove(other, false, w, cx);
+                                            }
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                root = root.child(menu);
+            }
+            Modal::Presets => {
+                let mut menu = panel(t).w(px(118.)).p(px(6.));
+                for z in [50, 75, 100, 125, 150, 200, 400, 800, 1600] {
+                    menu = menu.child(
+                        action(format!("{z}%"), Cmd::Zoom(z as f64 / 100.), false, cx)
+                            .font_family("Consolas"),
+                    );
+                }
+                root = root.child(
+                    row()
+                        .absolute()
+                        .left(px(self.sidebar_width()))
+                        .right_0()
+                        .bottom(px(70.))
+                        .justify_center()
+                        .child(menu),
+                );
+            }
+            Modal::Search => {
+                if let Some(id) = self.active {
+                    let s = &doc(cx, id).search;
+                    let count = if s.pending {
+                        "搜索中".into()
+                    } else if s.query.is_empty() {
+                        String::new()
+                    } else if s.hits.is_empty() {
+                        "0 / 0".into()
+                    } else {
+                        format!("{} / {}", s.index + 1, s.hits.len())
+                    };
+                    root = root.child(
+                        panel(t)
+                            .absolute()
+                            .top(px(self.header(cx) + 10.))
+                            .right(px(15.))
+                            .w(px(387.))
+                            .p(px(7.))
+                            .child(
+                                row()
+                                    .pl_2()
+                                    .gap_1()
+                                    .child(self.editor("查找文档内容…", cx))
+                                    .child(
+                                        mono().text_size(px(12.)).text_color(t.muted).child(count),
+                                    )
+                                    .child(button(
+                                        "up",
+                                        "上一个|Shift+Enter",
+                                        Cmd::NextHit(true),
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(button(
+                                        "down",
+                                        "下一个|Enter",
+                                        Cmd::NextHit(false),
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(button("close", "关闭搜索|Esc", Cmd::Cancel, false, cx)),
+                            ),
+                    );
+                }
+            }
+            Modal::Page if !app(cx).config.hud.visible(self.clean) => {
+                if let Some(id) = self.active {
+                    // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
+                    root =
+                        root.child(
+                            row()
+                                .absolute()
+                                .left(px(self.sidebar_width()))
+                                .right_0()
+                                .bottom(px(20.))
+                                .justify_center()
+                                .child(
+                                    panel(t).w(px(200.)).px_3().py_2().child(
+                                        row()
+                                            .gap_2()
+                                            .child("跳至")
+                                            .child(self.editor("页码", cx))
+                                            .child(mono().text_color(t.muted).child(format!(
+                                                "/ {}",
+                                                doc(cx, id).meta.pages.len()
+                                            ))),
+                                    ),
+                                ),
+                        );
+                }
+            }
+            _ => {}
+        }
+        if let Some(Drag::Tab(id, p, true)) = self.drag {
+            root = root.child(
+                panel(t)
+                    .absolute()
+                    .left(p.x.min(dims.width - px(230.)).max(px(8.)))
+                    .top(p.y.min(dims.height - px(87.)).max(px(40.)))
+                    .p_3()
+                    .w(px(220.))
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_color(t.accent)
+                            .child(icon("tear", 16.).text_color(t.accent))
+                            .child("松开以移到独立窗口"),
+                    )
+                    .child(div().truncate().child(filename(&doc(cx, id).meta.path))),
+            );
+        }
+        let message = self
+            .message
+            .clone()
+            .or_else(|| self.active.and_then(|id| doc(cx, id).error.clone()))
+            .or_else(|| (self.loading > 0).then(|| "正在打开…".to_string()));
+        if let Some(msg) = message {
+            root = root.child(
+                row()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(85.))
+                    .justify_center()
+                    .child(panel(t).max_w(px(500.)).px_3().py_2().child(msg)),
+            );
+        }
+        root
+    }
+}

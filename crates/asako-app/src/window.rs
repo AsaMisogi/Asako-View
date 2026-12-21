@@ -1,0 +1,643 @@
+//! 原生窗口协调器。按钮、快捷键和命令面板都走 act，避免出现仅按钮看似可用的设置。
+use super::*;
+use gpui::{
+    ExternalPaths, FocusHandle, KeyDownEvent, TitlebarOptions, UniformListScrollHandle,
+    WindowBounds, WindowHandle, WindowOptions,
+};
+use input::Field;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    Open,
+    Close,
+    NextTab(bool),
+    Tear,
+    Side,
+    Drawer(usize),
+    Hand(bool),
+    Clean,
+    Settings,
+    Palette,
+    Search,
+    Go,
+    NextHit(bool),
+    Jump(usize),
+    Prev,
+    Next,
+    Home,
+    End,
+    Zoom(f64),
+    Scale(f64),
+    Fit(bool),
+    Rotate,
+    Seam,
+    Gap(f64),
+    Budget(usize),
+    Toolbar(BarPolicy),
+    Hud(BarPolicy),
+    Invert,
+    Swap,
+    Theme(usize),
+    Cycle,
+    Presets,
+    Cancel,
+    Copy,
+    Mark(annotations::Annotate),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Modal {
+    None,
+    Settings,
+    Palette,
+    Page,
+    Search,
+    Presets,
+    Tab(TabId, f32, f32),
+    Bars(Point<Pixels>),
+    Note(Option<u64>),
+}
+#[derive(Clone, Copy)]
+pub enum Drag {
+    Pan(Point<Pixels>),
+    Select,
+    Tab(TabId, Point<Pixels>, bool),
+}
+pub struct WorkspaceWindow {
+    pub tabs: Vec<TabId>,
+    pub active: Option<TabId>,
+    pub focus: FocusHandle,
+    pub side: bool,
+    pub drawer: usize,
+    pub clean: bool,
+    pub hand: bool,
+    pub space: bool,
+    pub modal: Modal,
+    pub field: Field,
+    pub choice: usize,
+    pub drag: Option<Drag>,
+    pub list: UniformListScrollHandle,
+    pub list_page: Option<(TabId, usize, usize)>,
+    pub loading: usize,
+    pub message: Option<String>,
+    pub tab_scroll: gpui::ScrollHandle,
+    pub reveal: bool,
+    pub transferring: Option<TabId>,
+    pub hud_state: overlays::HudState,
+}
+
+pub fn open_window(
+    bounds: Option<Bounds<Pixels>>,
+    incoming: Option<TabId>,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<WindowHandle<WorkspaceWindow>>> {
+    let bounds = bounds.unwrap_or_else(|| {
+        let mut screen = size(px(1160.), px(850.));
+        if let Some(d) = cx.primary_display() {
+            let s = d.visible_bounds().size;
+            screen.width = screen.width.min(s.width * 0.92);
+            screen.height = screen.height.min(s.height * 0.92);
+        }
+        Bounds::centered(None, screen, cx)
+    });
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(660.), px(470.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("AsakoView".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, move |w, cx| {
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            w.focus(&focus, cx);
+            let entity = cx.entity_id();
+            cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+                for id in this.tabs.drain(..) {
+                    if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
+                        AppState::retire(id, true, None, cx);
+                    }
+                }
+            })
+            .detach();
+            let active = incoming.filter(|id| app(cx).sessions.contains_key(id));
+            if let Some(id) = active {
+                let owner = cx.entity_id();
+                let s = edit(cx, id);
+                s.owner = owner;
+                s.visible = true;
+                w.set_window_title(&format!("{}  —  AsakoView", filename(&s.meta.path)));
+            }
+            let mut workspace = WorkspaceWindow {
+                tabs: active.into_iter().collect(),
+                active,
+                focus,
+                side: false,
+                drawer: 0,
+                clean: false,
+                hand: false,
+                space: false,
+                modal: Modal::None,
+                field: Default::default(),
+                choice: 0,
+                drag: None,
+                list: UniformListScrollHandle::new(),
+                list_page: None,
+                loading: 0,
+                message: state(cx).warning.take(),
+                tab_scroll: gpui::ScrollHandle::new(),
+                reveal: true,
+                transferring: None,
+                hud_state: Default::default(),
+            };
+            if active.is_some() {
+                workspace.pulse_hud(cx);
+            }
+            workspace
+        })
+    })
+}
+pub fn filename(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl WorkspaceWindow {
+    pub fn header(&self, cx: &App) -> f32 {
+        if app(cx).config.toolbar.visible(self.clean) {
+            74.
+        } else {
+            36.
+        }
+    }
+    pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Modal::Bars(e.position);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    pub fn sidebar_width(&self) -> f32 {
+        if self.side && !self.clean && self.active.is_some() {
+            260.
+        } else {
+            0.
+        }
+    }
+    fn choose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("打开 PDF".into()),
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update_in(cx, |this, w, cx| match result {
+                Ok(Some(files)) => this.load(files, w, cx),
+                Ok(None) => {}
+                Err(e) => {
+                    this.message = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub fn load(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.message = None;
+        self.modal = Modal::None;
+        self.loading += paths.len();
+        cx.notify();
+        // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
+        cx.spawn_in(w, async move |this, cx| {
+            for path in paths {
+                let existing = cx.update(|_, cx| {
+                    app(cx)
+                        .sessions
+                        .values()
+                        .find(|s| s.meta.path == path)
+                        .map(|s| s.meta.clone())
+                });
+                let Ok(existing) = existing else {
+                    break;
+                };
+                let result = if let Some(meta) = existing {
+                    Ok((None, meta))
+                } else {
+                    cx.background_spawn(async move {
+                        let engine = PdfEngine::new()?;
+                        let meta = engine.open(path).recv().await??;
+                        Ok::<_, anyhow::Error>((Some(engine), Arc::new(meta)))
+                    })
+                    .await
+                };
+                let mut orphan = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
+                let _ = this.update_in(cx, |this, w, cx| {
+                    this.loading -= 1;
+                    match result {
+                        Err(e) => this.message = Some(format!("{e:#}")),
+                        Ok((engine, meta)) => {
+                            let owner = cx.entity_id();
+                            let a = state(cx);
+                            let meta = if let Some(known) =
+                                a.sessions.values().find(|s| s.meta.path == meta.path)
+                            {
+                                known.meta.clone()
+                            } else {
+                                if let Some(engine) = engine {
+                                    a.engine = Some(engine);
+                                    a.opens += 1;
+                                }
+                                orphan = None;
+                                meta
+                            };
+                            a.config.recent_files.retain(|p| p != &meta.path);
+                            a.config.recent_files.insert(0, meta.path.clone());
+                            a.save();
+                            a.next_id += 1;
+                            let id = a.next_id;
+                            a.sessions
+                                .insert(id, DocumentSession::new(meta, owner, &a.config));
+                            this.tabs.push(id);
+                            this.activate(id, w, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                // 打开期间窗口可能被关闭，或两个窗口同时读了同一路径，只保留一个后端句柄。
+                if let Some((engine, id)) = orphan {
+                    drop(engine.close(id));
+                }
+            }
+        })
+        .detach();
+    }
+    pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.active
+            && old != id
+        {
+            AppState::retire(old, false, Some(w), cx);
+        }
+        self.active = Some(id);
+        self.pulse_hud(cx);
+        // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
+        // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
+        let dims = (
+            f32::from(w.viewport_size().width) - self.sidebar_width(),
+            f32::from(w.viewport_size().height) - self.header(cx),
+        );
+        let a = state(cx);
+        let s = a.sessions.get_mut(&id).unwrap();
+        s.visible = true;
+        if s.dimensions.0 == 0. {
+            s.dimensions = (dims.0.into(), dims.1.into(), w.scale_factor().into());
+            if let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path) {
+                s.zoom(b.zoom);
+                s.jump(b.page);
+            } else {
+                s.fit(false);
+            }
+        }
+        self.modal = Modal::None;
+        self.reveal = true;
+        self.list_page = None;
+        w.set_window_title(&format!(
+            "{}  —  AsakoView",
+            filename(&doc(cx, id).meta.path)
+        ));
+        cx.notify();
+    }
+    pub fn remove(&mut self, id: TabId, moving: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.tabs.iter().position(|&t| t == id) else {
+            return;
+        };
+        if !moving && self.transferring == Some(id) {
+            return;
+        }
+        self.tabs.remove(i);
+        if !moving {
+            AppState::retire(id, true, Some(w), cx);
+        }
+        self.modal = Modal::None;
+        self.drag = None;
+        if self.active == Some(id) {
+            self.active = None;
+            if let Some(&next) = self.tabs.get(i).or(self.tabs.last()) {
+                self.activate(next, w, cx);
+            } else if cx.windows().len() > 1 || moving {
+                w.remove_window();
+            } else {
+                self.clean = false;
+                w.set_window_title("AsakoView");
+            }
+        }
+        cx.notify();
+    }
+    pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
+        use Cmd::*;
+        let old = self.modal;
+        self.modal = Modal::None;
+        self.message = None;
+        match cmd {
+            Mark(action) => self.annotate(action, old, w, cx),
+            Cancel => {
+                self.drag = None;
+                if old == Modal::None {
+                    if self.clean {
+                        self.clean = false;
+                    }
+                    if let Some(id) = self.active {
+                        edit(cx, id).selection.clear();
+                        edit(cx, id).error = None;
+                    }
+                }
+                if old == Modal::Search
+                    && let Some(id) = self.active
+                {
+                    edit(cx, id).search = Default::default();
+                }
+            }
+            Open => self.choose(w, cx),
+            Close => {
+                if let Some(id) = self.active {
+                    self.remove(id, false, w, cx);
+                }
+            }
+            NextTab(back) => {
+                if let Some(i) = self.tabs.iter().position(|id| Some(*id) == self.active) {
+                    let n = self.tabs.len();
+                    self.activate(self.tabs[(i + if back { n - 1 } else { 1 }) % n], w, cx);
+                }
+            }
+            Tear => {
+                if let Some(id) = self.active {
+                    self.tear(id, point(px(84.), px(76.)), w, cx);
+                }
+            }
+            Hand(hand) => self.hand = hand,
+            Side => {
+                self.side = !self.side;
+                self.list_page = None;
+            }
+            Drawer(i) => {
+                self.drawer = i;
+                self.list_page = None;
+            }
+            Clean => self.clean = !self.clean,
+            Settings => {
+                if old != Modal::Settings {
+                    self.modal = Modal::Settings;
+                }
+            }
+            Palette | Search | Go => {
+                if cmd != Palette && self.active.is_none() {
+                    return;
+                }
+                self.modal = match cmd {
+                    Palette => Modal::Palette,
+                    Go => Modal::Page,
+                    _ => Modal::Search,
+                };
+                self.field = Field::default();
+                if cmd == Search
+                    && let Some(id) = self.active
+                {
+                    self.field.set(&doc(cx, id).search.query);
+                }
+                self.choice = 0;
+                w.focus(&self.focus, cx);
+            }
+            Presets => {
+                if old != Modal::Presets {
+                    self.modal = Modal::Presets;
+                }
+            }
+            NextHit(back) => {
+                self.modal = Modal::Search;
+                self.search(back, cx);
+            }
+            Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Cycle | Invert | Toolbar(_) | Hud(_) => {
+                let a = state(cx);
+                let c = &mut a.config;
+                match cmd {
+                    Toolbar(mode) => c.toolbar = mode,
+                    Hud(mode) => c.hud = mode,
+                    Gap(_) | Seam => {
+                        c.page_gap = if let Gap(g) = cmd {
+                            g
+                        } else if c.page_gap > 0. {
+                            0.
+                        } else {
+                            12.
+                        };
+                        for s in a.sessions.values_mut() {
+                            s.gap(c.page_gap);
+                        }
+                    }
+                    Swap => c.swap_wheel_zoom = !c.swap_wheel_zoom,
+                    Budget(mb) => {
+                        c.cache_limit_mb = mb;
+                        TextureCache::resize(mb, w, cx);
+                    }
+                    Invert => {
+                        c.dark_invert = !c.dark_invert;
+                        for s in a.sessions.values_mut() {
+                            s.advance();
+                            s.invalidate_thumbs();
+                        }
+                    }
+                    Cycle | Theme(_) => {
+                        let i = if let Theme(i) = cmd {
+                            i
+                        } else {
+                            (themes()
+                                .iter()
+                                .position(|t| t.id == c.theme_id)
+                                .unwrap_or(0)
+                                + 1)
+                                % 4
+                        };
+                        c.theme_id = themes()[i].id.into();
+                    }
+                    _ => unreachable!(),
+                }
+                if old == Modal::Settings {
+                    self.modal = old;
+                }
+                app(cx).save();
+                cx.refresh_windows();
+            }
+            _ => {
+                let Some(id) = self.active else {
+                    cx.notify();
+                    return;
+                };
+                let s = edit(cx, id);
+                let page = s.current();
+                let start = s.view.clone();
+                match cmd {
+                    Copy => {
+                        let sel = &s.selection;
+                        if let Some((_, text)) = &sel.text
+                            && let Some(str) = text.selection(sel.range.clone())
+                            && !str.is_empty()
+                        {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(str));
+                            edit(cx, id).selection.clear();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    Prev => s.jump(page.saturating_sub(1)),
+                    Next => s.jump(page + 1),
+                    Home => s.jump(0),
+                    End => s.jump(s.meta.pages.len() - 1),
+                    Jump(i) => s.jump(i),
+                    Rotate => s.rotate(),
+                    Fit(width) => s.fit(width),
+                    Zoom(z) => s.zoom(z),
+                    Scale(k) => s.zoom(s.view.zoom() * k),
+                    _ => unreachable!(),
+                }
+                s.motion = (!matches!(cmd, Rotate)
+                    && (start.scroll_y - s.view.scroll_y).abs() < s.dimensions.1 * 2.)
+                    .then(|| (start, Instant::now()));
+                s.advance();
+                state(cx).remember(id);
+            }
+        }
+        if matches!(
+            cmd,
+            Next | Prev
+                | Home
+                | End
+                | Jump(_)
+                | Fit(_)
+                | Scale(_)
+                | Zoom(_)
+                | Hud(_)
+                | Clean
+                | Go
+                | NextHit(_)
+        ) {
+            self.pulse_hud(cx);
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        use Cmd::*;
+        let k = &e.keystroke;
+        let key = k.key.as_str();
+        let shift = k.modifiers.shift;
+        let cmd = if key == "escape" {
+            Cancel
+        } else if k.modifiers.control {
+            match key {
+                "o" => Open,
+                "w" => Close,
+                "tab" => NextTab(shift),
+                "k" => Palette,
+                "g" => Go,
+                "," | "，" | "comma" => Settings,
+                "f" if shift => Clean,
+                "f" => Search,
+                "0" => Zoom(1.),
+                "1" => Fit(true),
+                "2" => Fit(false),
+                "v" | "a" | "c" | "x" if self.typing() => {
+                    self.edit_key(key, true, w, cx);
+                    return;
+                }
+                "c" => Copy,
+                "z" if !self.typing() => Mark(annotations::Annotate::Undo),
+                "y" if !self.typing() => Mark(annotations::Annotate::Redo),
+                _ => return,
+            }
+        } else if self.typing() {
+            self.edit_key(key, false, w, cx);
+            return;
+        } else if self.modal == Modal::Settings {
+            return;
+        } else {
+            match key {
+                "v" => Hand(false),
+                "h" => Hand(true),
+                "f11" => Clean,
+                "pageup" => Prev,
+                "pagedown" => Next,
+                "home" => Home,
+                "end" => End,
+                "space" => {
+                    self.space = true;
+                    cx.notify();
+                    return;
+                }
+                _ => return,
+            }
+        };
+        self.act(cmd, w, cx);
+        cx.stop_propagation();
+    }
+}
+
+impl Render for WorkspaceWindow {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx);
+        let mut root = col()
+            .relative()
+            .size_full()
+            .font_family("Microsoft YaHei UI")
+            .text_size(px(13.))
+            .text_color(t.ink)
+            .bg(t.canvas)
+            .track_focus(&self.focus)
+            .on_mouse_exit(cx.listener(|this, _, _, cx| this.set_near(false, cx)))
+            .on_key_down(cx.listener(Self::key))
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
+                if e.keystroke.key == "space" {
+                    this.space = false;
+                    cx.notify();
+                }
+            }))
+            .on_drop(
+                cx.listener(|this, p: &ExternalPaths, w, cx| this.load(p.paths().to_vec(), w, cx)),
+            )
+            .child(self.tabbar(w, cx));
+        if app(cx).config.toolbar.visible(self.clean) {
+            root = root.child(self.toolbar(cx));
+        }
+        if let Some(id) = self.active {
+            let mut body = row().flex_1().min_h_0().w_full();
+            if self.sidebar_width() > 0. {
+                body = body.child(self.sidebar(id, cx));
+            }
+            root = root.child(body.child(self.reader(id, cx)));
+            if let Some(tools) = self.selection_tools(id, w, cx) {
+                root = root.child(tools);
+            }
+            let opacity = self.hud_opacity(w, cx);
+            if opacity > 0. {
+                root = root.child(
+                    self.hud(id, w, cx)
+                        .opacity(opacity)
+                        .bottom(px(12. + 8. * opacity)),
+                );
+            }
+        } else {
+            root = root.child(
+                self.welcome(cx)
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
+            );
+        }
+        self.decorate(root, w, cx).child(self.capture(cx))
+    }
+}

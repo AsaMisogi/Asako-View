@@ -193,6 +193,20 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
     pub fn used(&self) -> usize {
         self.used
     }
+    /// 切换文档时仅清理该文档的图集项，不改变其余窗口的 LRU 顺序。
+    #[must_use = "请释放返回的图集纹理"]
+    pub fn remove_where(&mut self, matches: impl Fn(&K) -> bool) -> Vec<V>
+    where
+        K: Clone,
+    {
+        let keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| matches(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.iter().filter_map(|k| self.remove(k)).collect()
+    }
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(_, v)| v)
     }
