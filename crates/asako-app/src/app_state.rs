@@ -84,6 +84,7 @@ pub struct Selection {
     pub range: std::ops::Range<usize>,
     pub start: Option<(usize, f64, f64)>,
     pub end: Option<(f64, f64)>,
+    pub clicks: usize,
 }
 
 impl Selection {
@@ -104,6 +105,7 @@ pub struct DocumentSession {
     pub clock: ViewportClock,
     pub thumbs: ViewportClock,
     pub thumb_range: std::ops::Range<usize>,
+    pub rail_range: std::ops::Range<usize>,
     pub issued: HashSet<Key>,
     pub owner: gpui::EntityId,
     pub visible: bool,
@@ -112,6 +114,8 @@ pub struct DocumentSession {
     pub draft: Option<Annotation>,
     pub error: Option<String>,
     pub motion: Option<motion::Motion>,
+    pub input: motion::Kinetics,
+    pub free_anchor: bool,
     pub last_frame: Vec<(Key, TextRect)>,
 }
 impl DocumentSession {
@@ -134,6 +138,7 @@ impl DocumentSession {
             clock: Default::default(),
             thumbs: Default::default(),
             thumb_range: 0..0,
+            rail_range: 0..0,
             issued: Default::default(),
             owner,
             visible: true,
@@ -142,9 +147,35 @@ impl DocumentSession {
             draft: None,
             error: None,
             motion: None,
+            input: Default::default(),
+            free_anchor: config.free_zoom_anchor,
             last_frame: vec![],
         }
     }
+}
+
+#[cfg(test)]
+pub fn test_session() -> DocumentSession {
+    let meta = DocumentMetadata {
+        id: DocumentId(1),
+        path: "test.pdf".into(),
+        kind: DocumentKind::Pdf,
+        title: None,
+        author: None,
+        outline: vec![],
+        pages: vec![
+            PageMetrics {
+                width: 600.,
+                height: 800.
+            };
+            521
+        ],
+    };
+    let mut s = DocumentSession::new(Arc::new(meta), 1u64.into(), &AppConfig::default());
+    s.dimensions = (900., 720., 1.);
+    s.gap(11.);
+    s.jump(40);
+    s
 }
 
 pub struct AppState {
@@ -329,7 +360,7 @@ impl AppState {
         s.advance();
         s.invalidate_thumbs();
         s.last_frame.clear();
-        s.motion = None;
+        s.stop_input();
         let document = s.meta.id;
         if close {
             a.sessions.remove(&id);

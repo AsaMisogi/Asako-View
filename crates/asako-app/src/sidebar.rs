@@ -97,10 +97,6 @@ impl WorkspaceWindow {
                             s.invalidate_thumbs();
                             s.thumb_range = nearby.clone();
                         }
-                        for i in nearby {
-                            let key = canvas::thumbnail(doc(cx, id), i, night);
-                            request(id, key, Priority::Thumbnail, cx);
-                        }
                     }
                     range
                         .map(|i| {

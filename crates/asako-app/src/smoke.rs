@@ -48,12 +48,43 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
     })
     .detach();
 }
+fn press(
+    w: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    button: MouseButton,
+    click_count: usize,
+) {
+    w.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            position,
+            button,
+            click_count,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: usize) {
+    w.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
 fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     let p = w.viewport_size();
     w.dispatch_event(
         PlatformInput::Scroll(ScrollEvent {
-            position: point(p.width / 2. + px(43.), px(74.) + (p.height - px(74.)) / 2.),
-            delta: ScrollDelta::Lines(point(0., lines)),
+            position: point(
+                (p.width - px(rail::width(cx))) / 2. + px(43.),
+                px(74.) + (p.height - px(74.)) / 2.,
+            ),
+            delta: ScrollDelta::Lines(point(0., lines / (motion::notches(1., false) as f32))),
             modifiers: Modifiers {
                 control,
                 ..Default::default()
@@ -121,6 +152,43 @@ impl Check {
                     s.meta.pages.len(),
                     self.start.elapsed().as_secs_f64() * 1000.
                 );
+                // 在 GPUI 内派发带小数的触控板输入，验证没有复用鼠标步进或延迟插值。
+                let position = point(px(300.), px(265.));
+                let y = s.view.scroll_y;
+                for (dy, phase) in [
+                    (-12.5, gpui::TouchPhase::Started),
+                    (-13.25, gpui::TouchPhase::Moved),
+                    (0., gpui::TouchPhase::Ended),
+                ] {
+                    w.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                            touch_phase: phase,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    let s = doc(cx, id);
+                    if phase != gpui::TouchPhase::Ended {
+                        let expected = if phase == gpui::TouchPhase::Started {
+                            12.5
+                        } else {
+                            25.75
+                        };
+                        ensure!(
+                            s.view.scroll_y == y + expected && s.motion.is_none(),
+                            "触控板非 1:1"
+                        );
+                    }
+                }
+                press(w, cx, position, MouseButton::Left, 1);
+                release(w, cx, position, 1);
+                ensure!(
+                    doc(cx, id).motion.is_none() && doc(cx, id).selection.start.is_none(),
+                    "点击未刹停或残留选区"
+                );
+                println!("像素流 1:1、点击刹停 OK");
                 self.since = Instant::now();
                 self.stage = 1;
             }
@@ -150,7 +218,7 @@ impl Check {
                     let s = edit(cx, id);
                     let target = s.view.clone();
                     ensure!(
-                        s.frame(Instant::now() + Duration::from_millis(110)) == target
+                        s.frame(Instant::now() + Duration::from_millis(281)) == target
                             && s.motion.is_none()
                     );
                     let (x, y, _) = s.dimensions;
@@ -348,7 +416,7 @@ impl Check {
                         && !app(cx).config.hud.visible(false),
                     "隐藏后跳页失败"
                 );
-                let position = point(px(210.), px(240.));
+                let position = point(px(210.), px(48.));
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         position,
@@ -367,7 +435,7 @@ impl Check {
             }
             8 => {
                 // 实际点击上下文菜单第二项，不能只直接改策略来替代命中测试。
-                let position = point(px(280.), px(298.));
+                let position = point(px(280.), px(98.));
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         button: MouseButton::Left,
@@ -614,12 +682,199 @@ impl Check {
                 if filename(&s.meta.path).contains("世界戏剧史") {
                     ensure!(!s.search.hits.is_empty(), "文本版未找到“戏剧”");
                 }
+                if s.motion.is_some() {
+                    return Ok(false);
+                }
                 println!("Ctrl+F 检索完成，命中 {} 处", s.search.hits.len());
+                // 用真实命中框生成点击坐标，覆盖旋转和异步取文字；无文本层的自选样书跳过。
+                if let Some(hit) = s.search.hits.first()
+                    && let Some(&r) = hit.rects.first()
+                {
+                    let p = canvas::relative(&s.layout, hit.page, &s.view);
+                    let r = s.layout.rotation(hit.page).rect(r, s.meta.pages[hit.page]);
+                    let pos = point(
+                        px((p.x + (r.x + r.width * 0.5) * s.view.zoom()) as f32),
+                        px(root.header(cx) + (p.y + (r.y + r.height * 0.5) * s.view.zoom()) as f32),
+                    );
+                    self.root.update(cx, |this, cx| {
+                        this.act(Cmd::Hand(false), w, cx);
+                        this.act(Cmd::SelectionBar, w, cx);
+                    });
+                    press(w, cx, pos, MouseButton::Left, 1);
+                    release(w, cx, pos + point(px(4.), px(0.)), 1);
+                    ensure!(doc(cx, id).selection.end.is_none(), "4px 微移越过死区");
+                    press(w, cx, pos, MouseButton::Left, 2);
+                    release(w, cx, pos, 2);
+                    self.stage = 21;
+                } else {
+                    self.stage = 23;
+                }
+            }
+            21 => {
+                if s.selection.text.is_none() {
+                    return Ok(false);
+                }
+                ensure!(
+                    !s.selection.lines.is_empty()
+                        && self
+                            .root
+                            .update(cx, |this, cx| this.selection_tools(id, w, cx).is_none()),
+                    "关闭浮条影响划词"
+                );
+                press(w, cx, point(px(160.), px(130.)), MouseButton::Right, 1);
+                ensure!(matches!(self.root.read(cx).modal, Modal::Bars(_)));
+                self.stage = 22;
+            }
+            22 => {
+                let sel = &s.selection;
+                let term = sel
+                    .text
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .selection(sel.range.clone())
+                    .unwrap();
+                let p = point(px(223.), px(182.));
+                press(w, cx, p, MouseButton::Left, 1);
+                release(w, cx, p, 1);
+                let root = self.root.read(cx);
+                ensure!(
+                    root.modal == Modal::Search
+                        && root.field.value == term.trim()
+                        && doc(cx, id).search.query == term.trim(),
+                    "右键搜词未填入并提交：{term}"
+                );
+                println!("4px 微移、旋转页双击、禁用浮条与右键搜词 OK");
+                self.stage = 27;
+            }
+            27 => {
+                if s.search.pending {
+                    return Ok(false);
+                }
+                press(w, cx, point(px(160.), px(130.)), MouseButton::Right, 1);
+                self.stage = 28;
+            }
+            28 => {
+                // 点高亮行第二个圆点。标注笔记和书籍均在本次临时目录内。
+                let n = app(cx).notes.list(&s.meta).len();
+                let p = point(px(348.), px(218.));
+                press(w, cx, p, MouseButton::Left, 1);
+                release(w, cx, p, 1);
+                let s = doc(cx, id);
+                let notes = app(cx).notes.list(&s.meta);
+                ensure!(
+                    notes.len() == n + 1
+                        && s.selection.lines.is_empty()
+                        && notes
+                            .iter()
+                            .any(|note| note.annotation.color == annotation::Color::Sage
+                                && matches!(note.annotation.mark, annotation::Mark::Highlight(_))),
+                    "划词右键标注失败"
+                );
+                println!("右键色样点击及青苔高亮落盘 OK");
+                self.stage = 23;
+            }
+            23 => {
+                if s.search.pending {
+                    return Ok(false);
+                }
                 self.root.update(cx, |this, cx| {
-                    this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Deselect, w, cx);
+                    this.act(Cmd::Hand(false), w, cx);
+                    this.act(Cmd::Toolbar(BarPolicy::Default), w, cx);
+                    this.act(Cmd::Invert, w, cx);
+                    for _ in 0..3 {
+                        this.act(Cmd::Rotate, w, cx);
+                    }
+                    this.act(Cmd::Fit(false), w, cx);
+                });
+                self.stage = 24;
+            }
+            24 => {
+                if s.motion.is_some() {
+                    return Ok(false);
+                }
+                ensure!(
+                    (s.dimensions.0 + 12. - f32::from(w.viewport_size().width) as f64).abs() < 1.,
+                    "常规轨未预留宽度"
+                );
+                let p = point(
+                    w.viewport_size().width - px(6.),
+                    px(root.header(cx) + s.dimensions.1 as f32 * 0.5),
+                );
+                press(w, cx, p, MouseButton::Left, 1);
+                release(w, cx, p, 1);
+                let s = doc(cx, id);
+                ensure!(
+                    (s.view.scroll_y
+                        - (s.layout.bounds(s.view.zoom()).height - s.dimensions.1) * 0.5)
+                        .abs()
+                        < 1.,
+                    "普通轨中点跳转错误"
+                );
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::Minimap, w, cx));
+                self.stage = 25;
+            }
+            25 => {
+                ensure!(
+                    (s.dimensions.0 + 86. - f32::from(w.viewport_size().width) as f64).abs() < 1.,
+                    "缩略轨未预留宽度"
+                );
+                ensure!(
+                    !s.rail_range.is_empty()
+                        && s.rail_range.len() <= (s.dimensions.1 / 72.).ceil() as usize + 2
+                );
+                let p = point(
+                    w.viewport_size().width - px(30.),
+                    px(root.header(cx) + s.dimensions.1 as f32 * 0.5),
+                );
+                press(w, cx, p, MouseButton::Left, 1);
+                ensure!(
+                    matches!(self.root.read(cx).drag, Some(Drag::Rail(_))),
+                    "未抓住滑框"
+                );
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: p - point(px(0.), px(145.)),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                self.stage = 26;
+            }
+            26 => {
+                let p = point(
+                    w.viewport_size().width - px(30.),
+                    px(root.header(cx) + s.dimensions.1 as f32 * 0.5 - 145.),
+                );
+                let mid = (s.layout.bounds(s.view.zoom()).height - s.dimensions.1) * 0.5;
+                ensure!(s.motion.is_none() && s.view.scroll_y < mid, "拖动未直达");
+                let keys = s
+                    .rail_range
+                    .clone()
+                    .map(|i| canvas::thumbnail(s, i, false))
+                    .collect::<Vec<_>>();
+                if keys
+                    .iter()
+                    .any(|key| state(cx).cache.lru.get(key).is_none())
+                {
+                    return Ok(false);
+                }
+                release(w, cx, p, 1);
+                println!(
+                    "常规轨直达、Minimap 拖动及视口扣宽 OK，可见微缩页 {} 张",
+                    keys.len()
+                );
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Minimap, w, cx);
+                    // 后续原有精确续读回归继续验证 90°，不能用零旋转代替。
+                    this.act(Cmd::Rotate, w, cx);
                     this.field.set("");
                     this.act(Cmd::System, w, cx);
                 });
+                self.stage = 17;
             }
             17 => {
                 ensure!(

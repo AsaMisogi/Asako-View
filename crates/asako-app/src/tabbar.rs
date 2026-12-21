@@ -56,19 +56,23 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
+                            Drag::Rail(grab) => this.drag_rail(grab, p, cx),
                             Drag::Pan(start) => {
                                 if let Some(id) = this.active {
                                     let s = edit(cx, id);
-                                    s.destination = None;
-                                    s.view.scroll_x -= f32::from(p.x - start.x) as f64;
-                                    s.view.scroll_y -= f32::from(p.y - start.y) as f64;
-                                    s.constrain();
+                                    s.direct(
+                                        (
+                                            f32::from(start.x - p.x) as f64,
+                                            f32::from(start.y - p.y) as f64,
+                                        ),
+                                        Instant::now(),
+                                    );
                                     s.advance();
-                                    state(cx).remember(id);
+                                    // 拖动中只改视口；抬手（含甩动尾程）再提交一次书签。
                                     this.drag = Some(Drag::Pan(p));
                                 }
                             }
-                            Drag::Select => this.selecting(p, cx),
+                            Drag::Select(origin) => this.selecting(origin, p, cx),
                             Drag::Ink(id) => this.extend_ink(id, p, cx),
                             Drag::Tab(id, _, _) => {
                                 let detach = outside(p, w);
@@ -98,6 +102,39 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::Rail(grab) = drag {
+                            this.drag_rail(grab, e.position, cx);
+                            if let Some(id) = this.active {
+                                state(cx).remember(id);
+                            }
+                        }
+                        if let Drag::Select(origin) = drag {
+                            this.selecting(origin, e.position, cx);
+                            if let Some(id) = this.active
+                                && doc(cx, id).selection.end.is_none()
+                            {
+                                // 单击没有形成选区，也不能把临时按下页传给下一次插件命令。
+                                edit(cx, id).selection.clear();
+                            }
+                        }
+                        if let Drag::Pan(last) = drag
+                            && let Some(id) = this.active
+                        {
+                            let now = Instant::now();
+                            let s = edit(cx, id);
+                            if last != e.position {
+                                s.direct(
+                                    (
+                                        f32::from(last.x - e.position.x) as f64,
+                                        f32::from(last.y - e.position.y) as f64,
+                                    ),
+                                    now,
+                                );
+                            }
+                            s.release(now, false);
+                            s.advance();
+                            state(cx).remember(id);
+                        }
                         if let Drag::Ink(id) = drag
                             && this.active == Some(id)
                         {
@@ -282,8 +319,9 @@ impl WorkspaceWindow {
         bar
     }
 
-    pub fn toolbar(&self, cx: &Context<Self>) -> Div {
+    pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         use Cmd::*;
+        let compact = w.viewport_size().width < px(785.);
         let t = theme(cx);
         let mut bar = row()
             .flex_none()
@@ -339,6 +377,10 @@ impl WorkspaceWindow {
                     bar = bar.child(button("ink", "手绘墨迹|P", Pen, self.pen, cx));
                     continue;
                 }
+                // 小窗优先保留输入模式和两个快速开关；选区标注仍可从浮条/右键使用。
+                if compact {
+                    continue;
+                }
                 if selected {
                     use annotations::Annotate::*;
                     let op = match name {
@@ -365,13 +407,34 @@ impl WorkspaceWindow {
                         }),
                 );
             }
-            bar = bar.child(div().flex_1()).child(button(
-                "search",
-                "全文搜索|Ctrl+F",
-                Search,
-                self.modal == Modal::Search,
-                cx,
-            ));
+            let c = &app(cx).config;
+            bar = bar
+                .child(button(
+                    "float",
+                    "划词悬浮工具条",
+                    SelectionBar,
+                    c.show_selection_bar,
+                    cx,
+                ))
+                .child(div().flex_1())
+                .child(button(
+                    "rail",
+                    if c.minimap_rail {
+                        "切回常规滚动条"
+                    } else {
+                        "显示右侧缩略图条"
+                    },
+                    Minimap,
+                    c.minimap_rail,
+                    cx,
+                ))
+                .child(button(
+                    "search",
+                    "全文搜索|Ctrl+F",
+                    Search,
+                    self.modal == Modal::Search,
+                    cx,
+                ));
         } else {
             bar = bar.child(div().flex_1());
         }

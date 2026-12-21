@@ -128,6 +128,11 @@ pub enum Cmd {
     Presets,
     Cancel,
     Copy,
+    FindSelection,
+    Deselect,
+    FreeAnchor,
+    Minimap,
+    SelectionBar,
     Mark(annotations::Annotate),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,7 +150,8 @@ pub enum Modal {
 #[derive(Clone, Copy)]
 pub enum Drag {
     Pan(Point<Pixels>),
-    Select,
+    Rail(rail::Grab),
+    Select(Point<Pixels>),
     Ink(TabId),
     Tab(TabId, Point<Pixels>, bool),
 }
@@ -305,6 +311,10 @@ impl WorkspaceWindow {
         }
     }
     pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active {
+            edit(cx, id).brake(Instant::now());
+            state(cx).remember(id);
+        }
         self.modal = Modal::Bars(e.position);
         cx.stop_propagation();
         cx.notify();
@@ -479,7 +489,7 @@ impl WorkspaceWindow {
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (
-            f32::from(w.viewport_size().width) - self.sidebar_width(),
+            f32::from(w.viewport_size().width) - self.sidebar_width() - rail::width(cx),
             f32::from(w.viewport_size().height) - self.header(cx),
         );
         let a = state(cx);
@@ -492,7 +502,7 @@ impl WorkspaceWindow {
             {
                 if b.restore(&mut s.layout, &mut s.view) {
                     s.destination = Some(b.page);
-                    // 缩放锚定后窄页不一定居中；只有原位置已经完全不可见才重新约束。
+                    // 老版本书签可能含自由偏移；默认模式应立即按当前可用宽度回正。
                     let bounds = s.layout.bounds(s.view.zoom());
                     if s.view.scroll_x >= bounds.width
                         || s.view.scroll_y >= bounds.height
@@ -500,6 +510,9 @@ impl WorkspaceWindow {
                         || s.view.scroll_y <= -s.dimensions.1
                     {
                         s.jump(b.page);
+                    } else if !s.free_anchor {
+                        s.view.scroll_x =
+                            motion::horizontal(s.view.scroll_x, bounds.width, s.dimensions.0);
                     }
                 } else {
                     s.jump(b.page);
@@ -549,6 +562,25 @@ impl WorkspaceWindow {
         self.modal = Modal::None;
         self.message = None;
         match cmd {
+            Deselect => {
+                if let Some(id) = self.active {
+                    edit(cx, id).selection.clear();
+                }
+            }
+            FindSelection => {
+                if let Some(id) = self.active {
+                    let sel = &doc(cx, id).selection;
+                    if let Some((_, text)) = &sel.text
+                        && let Some(query) = text.selection(sel.range.clone())
+                    {
+                        self.modal = Modal::Search;
+                        self.field = Default::default();
+                        self.field.set(query.trim());
+                        w.focus(&self.focus, cx);
+                        self.search(false, cx);
+                    }
+                }
+            }
             Mark(action) => self.annotate(action, old, w, cx),
             Cancel => {
                 self.cancel_ink(cx);
@@ -676,7 +708,8 @@ impl WorkspaceWindow {
                 self.modal = Modal::Search;
                 self.search(back, cx);
             }
-            Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Cycle | Invert | Toolbar(_) | Hud(_) => {
+            Minimap | SelectionBar | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_)
+            | Cycle | Invert | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
                 let c = &mut a.config;
                 match cmd {
@@ -694,6 +727,22 @@ impl WorkspaceWindow {
                             s.gap(c.page_gap);
                         }
                     }
+                    FreeAnchor => {
+                        c.free_zoom_anchor = !c.free_zoom_anchor;
+                        for s in a.sessions.values_mut() {
+                            s.free_anchor = c.free_zoom_anchor;
+                            if !s.free_anchor && s.dimensions.0 > 0. {
+                                s.view.scroll_x = motion::horizontal(
+                                    s.view.scroll_x,
+                                    s.layout.bounds(s.view.zoom()).width,
+                                    s.dimensions.0,
+                                );
+                                s.advance();
+                            }
+                        }
+                    }
+                    Minimap => c.minimap_rail = !c.minimap_rail,
+                    SelectionBar => c.show_selection_bar = !c.show_selection_bar,
                     Swap => c.swap_wheel_zoom = !c.swap_wheel_zoom,
                     Budget(mb) => {
                         c.cache_limit_mb = mb;
@@ -763,7 +812,7 @@ impl WorkspaceWindow {
                     _ => unreachable!(),
                 }
                 if cmd == Rotate {
-                    s.motion = None;
+                    s.stop_input();
                 } else {
                     s.animate_to(start);
                 }
@@ -883,14 +932,17 @@ impl Render for WorkspaceWindow {
             }))
             .child(self.tabbar(w, cx));
         if app(cx).config.toolbar.visible(self.clean) {
-            root = root.child(self.toolbar(cx));
+            root = root.child(self.toolbar(w, cx));
         }
         if let Some(id) = self.active {
             let mut body = row().flex_1().min_h_0().w_full();
             if self.sidebar_width() > 0. {
                 body = body.child(self.sidebar(id, cx));
             }
-            root = root.child(body.child(self.reader(id, cx)));
+            let now = Instant::now();
+            let side_thumbs = self.sidebar_width() > 0. && self.drawer == 1;
+            let rail = self.rail(id, now, side_thumbs, cx);
+            root = root.child(body.child(self.reader(id, now, cx)).child(rail));
             if let Some(tools) = self.selection_tools(id, w, cx) {
                 root = root.child(tools);
             }

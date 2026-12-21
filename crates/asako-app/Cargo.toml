@@ -11,6 +11,8 @@ asako-core.workspace = true
 asako-pdf.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+# 与 GPUI 共用 ICU4X 数据，双击按中英文真实词边界选择。
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 image.workspace = true
 anyhow.workspace = true
 

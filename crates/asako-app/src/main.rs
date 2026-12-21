@@ -10,6 +10,7 @@ mod input;
 mod mods;
 mod motion;
 mod overlays;
+mod rail;
 #[cfg(windows)]
 mod shortcut;
 mod sidebar;

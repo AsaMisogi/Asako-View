@@ -193,6 +193,40 @@ impl Notes {
     }
 }
 
+/// 浮条和右键菜单共享同一组色样及标注命令。
+pub fn swatches(cx: &Context<WorkspaceWindow>) -> Div {
+    let t = theme(cx);
+    let mut tools = row();
+    for (i, (color, name)) in [
+        (Color::Amber, "琥珀金"),
+        (Color::Sage, "青苔绿"),
+        (Color::Sky, "晴空蓝"),
+        (Color::Rose, "珊瑚粉"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fill: Rgba = rgba(tint(color, 255));
+        tools = tools.child(
+            row()
+                .id(("swatch", i))
+                .justify_center()
+                .size(px(23.))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.canvas))
+                .active(move |s| s.bg(t.line))
+                .child(div().size(px(14.)).bg(fill).rounded_full())
+                .tooltip(move |_, cx| cx.new(|_| Tip(format!("高亮 · {name}"))).into())
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.act(Cmd::Mark(Annotate::Highlight(color)), w, cx)
+                })),
+        );
+    }
+
+    tools
+}
+
 pub fn tint(color: Color, alpha: u8) -> u32 {
     let ([r, g, b], _) = color.rgba();
     u32::from_be_bytes([r, g, b, alpha])
@@ -406,7 +440,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let note = matches!(self.modal, Modal::Note(_));
         let editing = matches!(self.modal, Modal::Note(Some(_)));
-        if (!note && (self.modal != Modal::None || s.selection.lines.is_empty()))
+        if (!note
+            && (!app(cx).config.show_selection_bar
+                || self.modal != Modal::None
+                || s.selection.lines.is_empty()))
             || self.drag.is_some()
         {
             return None;
@@ -445,17 +482,21 @@ impl WorkspaceWindow {
                     (y + b.height * z) as f32 + self.header(cx),
                 ))
             });
-            let (x, y, bottom) = visible.next()?;
+            // 右键可以从已滚出屏幕的选区写备注，编辑框仍须可见。
+            let (x, y, bottom) = visible
+                .next()
+                .or_else(|| note.then_some((left + width / 2., top, top)))?;
             let end = visible.fold(bottom, |b, r| b.max(r.2));
             (
                 x - width / 2.,
                 if y - 54. >= top { y - 54. } else { end + 8. },
             )
         };
+        let right = (f32::from(screen.width) - rail::width(cx) - width - 8.).max(8.);
         let mut tools = row()
             .absolute()
             .occlude()
-            .left(px(x.clamp(left, f32::from(screen.width) - width - 8.)))
+            .left(px(x.clamp(left.min(right), right)))
             .top(px(y.clamp(top, f32::from(screen.height) - 53.)))
             .h(px(43.))
             .w(px(width))
@@ -477,32 +518,7 @@ impl WorkspaceWindow {
             tools = tools
                 .child(button("copy", "复制|Ctrl+C", Cmd::Copy, false, cx))
                 .child(line(t));
-            for (i, (color, name)) in [
-                (Color::Amber, "琥珀金"),
-                (Color::Sage, "青苔绿"),
-                (Color::Sky, "晴空蓝"),
-                (Color::Rose, "珊瑚粉"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let fill: Rgba = rgba(tint(color, 255));
-                tools = tools.child(
-                    row()
-                        .id(("swatch", i))
-                        .justify_center()
-                        .size(px(23.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(t.canvas))
-                        .active(move |s| s.bg(t.line))
-                        .child(div().size(px(14.)).bg(fill).rounded_full())
-                        .tooltip(move |_, cx| cx.new(|_| Tip(format!("高亮 · {name}"))).into())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.act(Cmd::Mark(Highlight(color)), w, cx)
-                        })),
-                );
-            }
+            tools = tools.child(swatches(cx));
             tools = tools
                 .child(line(t))
                 .child(button(

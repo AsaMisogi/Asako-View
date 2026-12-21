@@ -114,6 +114,12 @@ pub fn logo(t: Theme, n: f32) -> Svg {
 /// 同一 24 单位网格手绘单色图标，避免字符字体回退成彩色 emoji 或缺字方块。
 pub fn icon(name: &str, n: f32) -> Svg {
     let d = match name {
+        "rail" => {
+            "M5 3H19Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3ZM14 3V21M17 7H18M17 11H18M17 15H18"
+        }
+        "float" => {
+            "M4 3H20Q22 3 22 5V10Q22 12 20 12H4Q2 12 2 10V5Q2 3 4 3ZM6 7.5H7M11.5 7.5H12.5M17 7.5H18M5 16V21M19 16V21M5 18.5H19"
+        }
         "side" => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20",
         "open" => "M3 18V6Q3 4 5 4H10L13 7H19Q21 7 21 9M3 19L6 11H22L19 19Z",
         "select" => "M8 4Q12 4 12 7Q12 4 16 4M12 7V17Q12 20 8 20M12 17Q12 20 16 20M9 12H15",

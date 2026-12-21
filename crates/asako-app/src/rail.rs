@@ -1,0 +1,447 @@
+//! 右侧导航轨与正文并排。短轨按整书像素投影，Minimap 显示当前阅读位置附近的
+//! 虚拟页带；点击对应局部页，拖拽则映射到整书行程。
+use super::*;
+use asako_core::annotation::Mark;
+use gpui::{MouseDownEvent, canvas, fill, img};
+use motion::limits;
+use std::ops::Range;
+
+const SLIM: f32 = 12.;
+const MINI: f32 = 86.;
+const STEP: f64 = 72.;
+pub fn width(cx: &App) -> f32 {
+    if app(cx).config.minimap_rail {
+        MINI
+    } else {
+        SLIM
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Grab {
+    pointer: f64,
+    progress: f64,
+    travel: f64,
+    local: bool,
+}
+impl Grab {
+    fn progress(self, y: f64, h: f64) -> f64 {
+        // 拖动滑框保留抓取偏移。若按下的是缩略页，则从跳转后的位置出发，
+        // 指针上、下剩余行程分别映射到书首、书尾，首个 move 不会突然跳几十页。
+        let delta = y - self.pointer;
+        let change = if !self.local {
+            delta / self.travel.max(1.)
+        } else if delta < 0. {
+            delta * self.progress / self.pointer.max(1.)
+        } else {
+            delta * (1. - self.progress) / (h - self.pointer).max(1.)
+        };
+        (self.progress + change).clamp(0., 1.)
+    }
+}
+struct Map {
+    height: f64,
+    progress: f64,
+    top: f64,
+    extent: f64,
+    offset: f64,
+    step: f64,
+    pages: Range<usize>,
+    travel: f64,
+}
+/// 不同尺寸、旋转、固定缝隙的书页映到等距页带。来回都保留小数页，
+/// 只需二分首尾两处，不为每次滚动遍历整本书。
+fn page_coord(layout: &ContinuousLayout, z: f64, n: usize, y: f64) -> f64 {
+    let i = layout.visible(y, 1., z).start;
+    if i == n {
+        return n as f64;
+    }
+    let r = layout.page_rect(i, z);
+    i as f64 + ((y - r.y) / r.height).clamp(0., 1.)
+}
+impl Map {
+    fn new(s: &DocumentSession, v: &ViewportState, mini: bool) -> Self {
+        let height = s.dimensions.1.max(1.);
+        let z = v.zoom();
+        let n = s.meta.pages.len();
+        let (min, span) = limits(s.layout.bounds(z).height, height);
+        let progress = if span > 0. {
+            ((v.scroll_y - min) / span).clamp(0., 1.)
+        } else {
+            0.
+        };
+        if !mini {
+            let extent = (height * height / (span + height)).max(36.).min(height);
+            let travel = height - extent;
+            return Self {
+                height,
+                progress,
+                top: progress * travel,
+                extent,
+                offset: 0.,
+                step: 0.,
+                pages: 0..0,
+                travel,
+            };
+        }
+        let first = page_coord(&s.layout, z, n, v.scroll_y);
+        let last = page_coord(&s.layout, z, n, v.scroll_y + height);
+        // 极小倍率下一屏可能跨许多页；仍为拖动留出行程。短文档不强行拉伸缩略图。
+        let step = STEP.min(height * 0.76 / (last - first).max(1.));
+        let strip = n as f64 * step;
+        let extent = (last - first) * step;
+        let travel = height.min(strip) - extent;
+        let offset = (first * step - progress * travel).clamp(0., (strip - height).max(0.));
+        let top = first * step - offset;
+        let pages =
+            (offset / step).floor() as usize..(((offset + height) / step).ceil() as usize).min(n);
+        Self {
+            height,
+            progress,
+            top,
+            extent,
+            offset,
+            step,
+            pages,
+            travel,
+        }
+    }
+    fn grab(&self, s: &DocumentSession, y: f64) -> Grab {
+        let center = self.top + self.extent / 2.;
+        let hit = (y - center).abs() <= (self.extent / 2.).max(7.);
+        let local = !hit && self.step > 0.;
+        let progress = if hit {
+            self.progress
+        } else if local {
+            let page = (y + self.offset) / self.step;
+            let i = (page as usize).min(s.meta.pages.len() - 1);
+            let z = s.view.zoom();
+            let rect = s.layout.page_rect(i, z);
+            let (min, span) = limits(s.layout.bounds(z).height, self.height);
+            ((rect.y + rect.height * (page - i as f64) - self.height / 2. - min) / span.max(1.))
+                .clamp(0., 1.)
+        } else {
+            ((y - self.extent / 2.) / self.travel.max(1.)).clamp(0., 1.)
+        };
+        Grab {
+            pointer: y,
+            progress,
+            travel: self.travel,
+            local,
+        }
+    }
+}
+impl WorkspaceWindow {
+    fn grab_rail(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active else { return };
+        let mini = app(cx).config.minimap_rail;
+        let y = self.local(e.position, cx).1;
+        let s = edit(cx, id);
+        s.brake(Instant::now());
+        let grab = Map::new(s, &s.view, mini).grab(s, y);
+        self.modal = Modal::None;
+        self.drag = Some(Drag::Rail(grab));
+        self.drag_rail(grab, e.position, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    pub fn drag_rail(&self, grab: Grab, p: Point<Pixels>, cx: &mut App) {
+        let Some(id) = self.active else { return };
+        let y = self.local(p, cx).1;
+        let s = edit(cx, id);
+        let h = s.dimensions.1;
+        let (min, span) = limits(s.layout.bounds(s.view.zoom()).height, h);
+        let next = min + grab.progress(y, h) * span;
+        if next != s.view.scroll_y {
+            s.destination = None;
+            s.view.scroll_y = next;
+            s.advance();
+        }
+    }
+    pub fn rail(&self, id: TabId, now: Instant, side_thumbs: bool, cx: &mut Context<Self>) -> Div {
+        let t = theme(cx);
+        let mini = app(cx).config.minimap_rail;
+        let dragging = matches!(self.drag, Some(Drag::Rail(_)));
+        let s = edit(cx, id);
+        let v = s.displayed_at(now);
+        let map = Map::new(s, &v, mini);
+        if s.rail_range != map.pages || (!side_thumbs && !s.thumb_range.is_empty()) {
+            s.rail_range = map.pages.clone();
+            if !side_thumbs {
+                s.thumb_range = 0..0
+            }
+            s.invalidate_thumbs();
+        }
+        let mut track = div()
+            .id("reader-rail")
+            .group("rail")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(if mini { t.surface } else { t.chrome })
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::PointingHand
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::grab_rail))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .on_scroll(cx.listener(Self::wheel))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(t.line),
+            );
+        if mini {
+            for page in map.pages.clone() {
+                track = track.child(micro_page(id, page, &map, t, cx));
+            }
+            // 6400% 时只给极细的滑框保留可见宽度，抓取区单独扩展。
+            track = track.child(
+                div()
+                    .absolute()
+                    .left(px(2.))
+                    .right(px(2.))
+                    .top(px(map.top.min(map.height - 2.).max(0.) as f32))
+                    .h(px(map.extent.max(2.) as f32))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.accent)
+                    .bg(gpui::Rgba {
+                        a: if dragging { 0.24 } else { 0.14 },
+                        ..t.accent
+                    })
+                    .group_hover("rail", move |d| {
+                        d.bg(gpui::Rgba {
+                            a: 0.23,
+                            ..t.accent
+                        })
+                    }),
+            );
+        } else {
+            track = track
+                .child(
+                    canvas(|_, _, _| (), move |area, _, w, cx| ruler(id, area, w, cx)).size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(map.top as f32))
+                        .h(px(map.extent as f32))
+                        .left(px(if dragging { 1.5 } else { 3. }))
+                        .right(px(if dragging { 1.5 } else { 3. }))
+                        .rounded_full()
+                        .bg(if dragging {
+                            t.accent
+                        } else {
+                            gpui::Rgba { a: 0.55, ..t.muted }
+                        })
+                        .group_hover("rail", move |d| d.left(px(1.5)).right(px(1.5)).bg(t.accent)),
+                );
+        }
+        let mut rail = div()
+            .relative()
+            .flex_none()
+            .w(px(width(cx)))
+            .h_full()
+            .child(track);
+        if dragging {
+            let s = doc(cx, id);
+            let hint = format!(
+                "第 {} / {} 页 · {:.0}%",
+                s.current() + 1,
+                s.meta.pages.len(),
+                map.progress * 100.
+            );
+            let y = (map.top + map.extent / 2. - 15.).clamp(4., (map.height - 34.).max(4.));
+            rail = rail.child(
+                row()
+                    .absolute()
+                    .right(px(width(cx) + 10.))
+                    .top(px(y as f32))
+                    .h(px(30.))
+                    .px(px(13.))
+                    .rounded_full()
+                    .bg(t.ink)
+                    .text_color(t.surface)
+                    .shadow_md()
+                    .child(mono().text_size(px(13.)).whitespace_nowrap().child(hint)),
+            );
+        }
+        rail
+    }
+}
+
+fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div {
+    let y = (page as f64 * map.step - map.offset) as f32;
+    let s = doc(cx, id);
+    let dim = s.layout.size(page);
+    let scale = (50. / dim.width).min((map.step - 6.).max(1.) / dim.height);
+    let (w, h) = ((dim.width * scale) as f32, (dim.height * scale) as f32);
+    let hits = &s.search.hits;
+    let marked = hits
+        .get(hits.partition_point(|m| m.page < page))
+        .is_some_and(|m| m.page == page);
+    let notes = app(cx).notes.list(&s.meta);
+    let color = notes
+        .get(notes.partition_point(|m| m.annotation.page < page))
+        .filter(|m| m.annotation.page == page)
+        .map(|m| rgba(annotations::tint(m.annotation.color, 255)));
+    let key = canvas::thumbnail(s, page, app(cx).config.dark_invert);
+    let cached = state(cx).cache.lru.get(&key).cloned();
+    let active = y < (map.top + map.extent) as f32 && y + map.step as f32 > map.top as f32;
+    let label = col()
+        .w(px(27.))
+        .items_center()
+        .gap(px(4.))
+        .child(
+            mono()
+                .text_size(px(11.))
+                .text_color(if active { t.accent } else { t.muted })
+                .child((page + 1).to_string()),
+        )
+        .child(
+            row()
+                .gap(px(3.))
+                .h(px(5.))
+                .when(marked, |d| {
+                    d.child(div().w(px(9.)).h(px(3.)).rounded_full().bg(rgb(0xee9d32)))
+                })
+                .when_some(color, |d, c| {
+                    d.child(div().size(px(5.)).rounded_full().bg(c))
+                }),
+        );
+    row()
+        .absolute()
+        .left(px(2.))
+        .top(px(y))
+        .h(px(map.step as f32))
+        .w(px(82.))
+        .rounded(px(4.))
+        .hover(move |d| d.bg(t.soft))
+        .child(label)
+        .child(
+            row().w(px(53.)).justify_center().child(
+                div()
+                    .w(px(w))
+                    .h(px(h))
+                    .bg(t.canvas)
+                    .shadow_sm()
+                    .when_some(cached, |d, image| d.child(img(image).size_full())),
+            ),
+        )
+}
+
+/// 命中可能有数千条；相邻的同色刻度按屏幕像素合并，避免构造几千个交互元素。
+fn ruler(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
+    let Some(s) = app(cx).sessions.get(&id) else {
+        return;
+    };
+    let z = s.view.zoom();
+    let height = s.layout.bounds(z).height;
+    let h = f32::from(area.size.height);
+    let project = |page: usize, b: Option<TextRect>| {
+        let page_rect = s.layout.page_rect(page, z);
+        let y = b.map_or(page_rect.height / 2., |r| {
+            let r = s.layout.rotation(page).rect(r, s.meta.pages[page]);
+            (r.y + r.height / 2.) * z
+        });
+        (((page_rect.y + y) / height) as f32 * h).floor()
+    };
+    let mut last = -3.;
+    for hit in &s.search.hits {
+        let y = project(hit.page, hit.rects.first().copied());
+        if (y - last).abs() < 3. {
+            continue;
+        }
+        last = y;
+        let b = Bounds::new(area.origin + point(px(1.), px(y)), size(px(7.), px(1.)));
+        w.paint_quad(fill(b, rgba(0xe59a32dc)));
+    }
+    for item in app(cx).notes.list(&s.meta) {
+        let a = &item.annotation;
+        if a.page >= s.meta.pages.len() {
+            continue;
+        }
+        let size_pt = s.meta.pages[a.page];
+        let point_rect = |x, y| TextRect {
+            x,
+            y,
+            width: 0.,
+            height: 0.,
+        };
+        let b = match &a.mark {
+            Mark::Highlight(r) | Mark::Underline(r) | Mark::Strikeout(r) => r.first().copied(),
+            Mark::Note {
+                position: (x, y), ..
+            } => Some(point_rect(*x, *y)),
+            Mark::Ink { strokes, .. } => strokes
+                .first()
+                .and_then(|v| v.first())
+                .map(|&(x, y)| point_rect(x * size_pt.width, y * size_pt.height)),
+        };
+        let y = project(a.page, b);
+        let rect = Bounds::new(
+            area.origin + point(px(7.), px(y - 2.)),
+            size(px(5.), px(5.)),
+        );
+        w.paint_quad(fill(rect, rgba(annotations::tint(a.color, 255))).corner_radii(px(2.5)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_travel_without_grab_jump() {
+        let mut s = test_session();
+        let h = s.dimensions.1;
+        let (origin, span) = limits(s.layout.bounds(1.).height, h);
+        for mini in [false, true] {
+            for p in [0., 0.01, 0.5, 0.82, 1.] {
+                s.view.scroll_y = origin + p * span;
+                let map = Map::new(&s, &s.view, mini);
+                let y = map.top + map.extent * 0.7;
+                let gr = map.grab(&s, y);
+                assert!((gr.progress(y, h) - p).abs() < 1e-9);
+                assert!(map.top >= -1e-8 && map.top + map.extent <= h + 1e-8);
+                if mini {
+                    assert!(map.pages.len() <= 11);
+                    assert!(
+                        (map.top + map.offset
+                            - page_coord(&s.layout, 1., 521, s.view.scroll_y) * STEP)
+                            .abs()
+                            < 1e-8
+                    );
+                    assert!(
+                        map.pages
+                            .contains(&s.layout.visible(s.view.scroll_y, h, 1.).start)
+                    );
+                } else {
+                    assert_eq!(map.extent, 36.);
+                    assert!((map.top - p * (h - 36.)).abs() < 1e-8);
+                }
+                assert_eq!(gr.progress(-h, h), 0.);
+                assert_eq!(gr.progress(2. * h, h), 1.);
+            }
+        }
+    }
+    #[test]
+    fn click_targets_visible_thumbnail_then_scrubs_globally() {
+        let mut s = test_session();
+        s.view.scroll_y = s.layout.page_rect(250, 1.).y + 100.;
+        let map = Map::new(&s, &s.view, true);
+        let h = s.dimensions.1;
+        let y = 108.;
+        let gr = map.grab(&s, y);
+        let (min, span) = limits(s.layout.bounds(1.).height, h);
+        let center = min + span * gr.progress(y, h) + h / 2.;
+        assert!((page_coord(&s.layout, 1., 521, center) - (map.offset + y) / STEP).abs() < 1e-9);
+        assert!(gr.progress(0., h) < 1e-9 && gr.progress(h, h) > 1. - 1e-9);
+        assert!((map.extent - STEP * (700. / 800. + 9. / 800.)).abs() < 1e-9);
+    }
+}

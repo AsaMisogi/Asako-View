@@ -113,6 +113,9 @@ pub struct AppConfig {
     pub restore_reading_position: bool,
     pub last_session: LastSession,
     pub swap_wheel_zoom: bool,
+    pub free_zoom_anchor: bool,
+    pub minimap_rail: bool,
+    pub show_selection_bar: bool,
     pub page_gap: f64,
     pub theme_id: String,
     pub dark_invert: bool,
@@ -137,6 +140,9 @@ impl Default for AppConfig {
             restore_reading_position: true,
             last_session: LastSession::default(),
             swap_wheel_zoom: false,
+            free_zoom_anchor: false,
+            minimap_rail: false,
+            show_selection_bar: true,
             page_gap: 0.,
             theme_id: "paper".into(),
             dark_invert: false,
@@ -299,6 +305,10 @@ mod tests {
         assert_eq!(AppConfig::load(&path)?, AppConfig::default());
         let mut c: AppConfig = toml::from_str("swap_wheel_zoom = true")?;
         assert_eq!(c.cache_limit_mb, 256);
+        assert!(!c.free_zoom_anchor && !c.minimap_rail && c.show_selection_bar);
+        c.free_zoom_anchor = true;
+        c.minimap_rail = true;
+        c.show_selection_bar = false;
         assert_eq!(c.toolbar, BarPolicy::Default);
         c.toolbar = BarPolicy::Hidden;
         c.hud = BarPolicy::Shown;

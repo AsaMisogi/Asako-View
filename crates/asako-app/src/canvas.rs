@@ -1,7 +1,7 @@
 //! 连续阅读绘制。所有布局计算保持 f64，到减去滚动偏移之后才转为 GPUI 逻辑像素。
 //! 物理 DPI 只影响瓦片层级；每一对相邻瓦片共享同一条边，而不是分别四舍五入宽度。
 use super::*;
-use gpui::{BoxShadow, MouseDownEvent, ScrollEvent, canvas, fill};
+use gpui::{BoxShadow, MouseDownEvent, ScrollDelta, ScrollEvent, TouchPhase, canvas, fill};
 use std::ops::Range;
 
 pub fn bounds(r: TextRect, origin: Point<Pixels>) -> Bounds<Pixels> {
@@ -64,13 +64,14 @@ impl DocumentSession {
         let (w, h, _) = self.dimensions;
         let b = self.layout.bounds(self.view.zoom());
         let limit = |p: f64, length: f64, screen: f64| {
-            if length <= screen {
-                (length - screen) * 0.5
-            } else {
-                p.clamp(-12., length - screen + 12.)
-            }
+            let (min, span) = motion::limits(length, screen);
+            p.clamp(min, min + span)
         };
-        self.view.scroll_x = limit(self.view.scroll_x, b.width, w);
+        self.view.scroll_x = if self.free_anchor {
+            limit(self.view.scroll_x, b.width, w)
+        } else {
+            motion::horizontal(self.view.scroll_x, b.width, w)
+        };
         self.view.scroll_y = limit(self.view.scroll_y, b.height, h);
     }
     pub fn jump(&mut self, page: usize) {
@@ -131,7 +132,7 @@ impl DocumentSession {
         self.layout.set_gap(gap);
         self.view.scroll_y += self.layout.page_rect(i, self.view.zoom()).y - top;
         self.advance();
-        self.motion = None;
+        self.stop_input();
         self.constrain();
     }
     fn pages(&self, v: &ViewportState) -> Range<usize> {
@@ -277,6 +278,13 @@ fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut
     for key in prefetch {
         request(id, key, Priority::Prefetch, cx);
     }
+    // 两个虚拟列表在布局阶段只公布窗口，统一在高清目标之后派发；
+    // 共享代次与键，避免一边滚动取消另一边的请求，也不会重复渲染交集。
+    let s = doc(cx, id);
+    for i in s.thumb_range.clone().chain(s.rail_range.clone()) {
+        let key = thumbnail(doc(cx, id), i, night);
+        request(id, key, Priority::Thumbnail, cx);
+    }
     let s = doc(cx, id);
     if s.motion.is_some() {
         layers = s.layers(&v, night);
@@ -341,9 +349,8 @@ fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut
 }
 
 impl WorkspaceWindow {
-    pub fn reader(&self, id: TabId, cx: &Context<Self>) -> Div {
+    pub fn reader(&self, id: TabId, now: Instant, cx: &Context<Self>) -> Div {
         // 布局阶段的便签与稍后 paint 中的纸面、墨迹共用同一帧采样时刻。
-        let now = Instant::now();
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
         } else if self.hand || self.space {
@@ -373,119 +380,222 @@ impl WorkspaceWindow {
             (f32::from(p.y) - self.header(cx)) as f64,
         )
     }
-    fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
-        let swapped = app(cx).config.swap_wheel_zoom;
+        if self.drag.is_some() {
+            return;
+        }
+        let zooming = !e.modifiers.shift && (e.modifiers.control ^ app(cx).config.swap_wheel_zoom);
         let cursor = self.local(e.position, cx);
         let s = edit(cx, id);
         let now = Instant::now();
-        let start = s.frame(now);
-        let d = e.delta.pixel_delta(px(24.));
-        let zooming = !e.modifiers.shift && (e.modifiers.control ^ swapped);
-        s.destination = None;
-        s.view.wheel(
-            &s.layout,
-            cursor,
-            (f32::from(d.x) as f64, f32::from(d.y) as f64),
-            e.modifiers.control,
-            e.modifiers.shift,
-            swapped,
-        );
+        let before = s.view.clone();
+        let axes = |x: f64, y: f64| {
+            if e.modifiers.shift && x == 0. {
+                (-y, 0.)
+            } else {
+                (-x, -y)
+            }
+        };
         if zooming {
-            // 倍率按全部滚轮刻度累积。若指针已移动，用此刻实际可见的字做新锚，
-            // 不能用尚未滚到的目标视口。只对落在书外的轴应用边界约束。
-            let target = s.view.zoom();
-            let book = s.layout.bounds(start.zoom());
-            s.view = start.clone();
-            s.view.zoom_at(&s.layout, cursor, target);
-            let anchored = s.view.clone();
-            s.constrain();
-            if (0.0..=book.width).contains(&(cursor.0 + start.scroll_x)) {
-                s.view.scroll_x = anchored.scroll_x;
-            }
-            if (0.0..=book.height).contains(&(cursor.1 + start.scroll_y)) {
-                s.view.scroll_y = anchored.scroll_y;
-            }
+            let dy = match e.delta {
+                ScrollDelta::Lines(d) => motion::notches(d.y, false) * 72.,
+                ScrollDelta::Pixels(d) => f32::from(d.y) as f64,
+            };
+            s.zoom_wheel(cursor, dy, now);
         } else {
-            let anchored = s.view.clone();
-            s.constrain();
-            if e.modifiers.shift || d.y == px(0.) {
-                s.view.scroll_y = anchored.scroll_y;
-            } else if d.x == px(0.) {
-                s.view.scroll_x = anchored.scroll_x;
+            match e.delta {
+                ScrollDelta::Lines(d) => {
+                    let (x, y) = axes(d.x.into(), d.y.into());
+                    let scale = motion::notches(1., x != 0.);
+                    s.roll((x * scale, y * scale), now);
+                }
+                ScrollDelta::Pixels(d) => {
+                    // 精确像素流不经过加速器、不叠加上帧尾速，手指移动多少纸面就跟多少。
+                    if e.touch_phase == TouchPhase::Started || s.motion.is_some() {
+                        s.brake(now);
+                        s.track(now);
+                    }
+                    if e.touch_phase == TouchPhase::Cancelled {
+                        s.stop_input();
+                    } else {
+                        let delta = axes(f32::from(d.x).into(), f32::from(d.y).into());
+                        if delta != (0., 0.) {
+                            s.direct(delta, now);
+                        }
+                        if e.touch_phase == TouchPhase::Ended {
+                            s.release(now, true);
+                        }
+                    }
+                }
             }
         }
-        s.transition(start, now);
-        s.advance();
-        state(cx).remember(id);
-        cx.notify();
+        if s.view != before {
+            s.advance();
+            state(cx).remember(id);
+            cx.notify();
+        }
     }
     fn begin_drag(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active else { return };
         self.modal = Modal::None;
+        self.drag = None;
         let (x, y) = self.local(e.position, cx);
-        let s = edit(cx, id);
-        s.view = s.displayed();
-        s.motion = None;
-        s.advance();
-        if self.hand || self.space || e.button == MouseButton::Middle {
-            self.drag = Some(Drag::Pan(e.position));
-        } else {
-            let page = s
-                .layout
-                .visible(y + s.view.scroll_y, 1., s.view.zoom())
-                .start;
-            s.selection.clear();
-            if page >= s.meta.pages.len() {
-                return;
-            }
-            let p = relative(&s.layout, page, &s.view);
-            let (x, y) = ((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom());
-            if self.pen {
-                if (0.0..=p.width / s.view.zoom()).contains(&x)
-                    && (0.0..=p.height / s.view.zoom()).contains(&y)
-                {
-                    self.start_ink(id, page, e.position, cx);
-                }
-                return;
-            }
-            self.drag = Some(Drag::Select);
-            s.selection.start = Some((page, x, y));
-            s.selection.end = None;
-            if s.selection.text.as_ref().map(|a| a.0) != Some(page) {
-                let book = s.meta.id;
-                let rx = app(cx).engine.as_ref().unwrap().page_text(book, page);
-                cx.spawn(async move |_, cx| {
-                    if let Ok(Ok(text)) = rx.recv().await {
-                        cx.update(|cx| {
-                            if let Some(s) = state(cx).sessions.get_mut(&id)
-                                && s.selection.start.is_some_and(|p| p.0 == page)
-                            {
-                                s.selection.text = Some((page, text));
-                                s.select();
-                                let owner = s.owner;
-                                cx.notify(owner);
-                            }
-                        });
-                    }
-                })
-                .detach();
-            }
-        }
+        let now = Instant::now();
+        edit(cx, id).brake(now);
+        state(cx).remember(id);
         cx.notify();
+        let s = edit(cx, id);
+        if self.hand || self.space || e.button == MouseButton::Middle {
+            s.track(now);
+            self.drag = Some(Drag::Pan(e.position));
+            return;
+        }
+        s.selection.clear();
+        let page = s
+            .layout
+            .visible(y + s.view.scroll_y, 1., s.view.zoom())
+            .start;
+        if page >= s.meta.pages.len() {
+            return;
+        }
+        let p = relative(&s.layout, page, &s.view);
+        // 页外空白和装订缝均不参与命中，防止贴边点按吸到另一页。
+        if !(p.x..=p.x + p.width).contains(&x) || !(p.y..=p.y + p.height).contains(&y) {
+            return;
+        }
+        if self.pen {
+            self.start_ink(id, page, e.position, cx);
+            return;
+        }
+        let (x, y) = ((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom());
+        s.selection.start = Some((page, x, y));
+        s.selection.clicks = e.click_count;
+        if e.click_count >= 2 {
+            s.selection.end = Some((x, y));
+            resolve_text(id, page, cx);
+        } else {
+            self.drag = Some(Drag::Select(e.position));
+        }
     }
-    pub fn selecting(&self, pos: Point<Pixels>, cx: &mut App) {
+    pub fn selecting(&self, origin: Point<Pixels>, pos: Point<Pixels>, cx: &mut App) {
         let Some(id) = self.active else { return };
         let (x, y) = self.local(pos, cx);
         let s = edit(cx, id);
         let Some((page, ..)) = s.selection.start else {
             return;
         };
+        let first = s.selection.end.is_none();
+        // 阈值只拦第一次；已经跨过死区再往回拖到起点，也能精确选中一个字。
+        if first && !drag_started(origin, pos) {
+            return;
+        }
         let p = relative(&s.layout, page, &s.view);
         s.selection.end = Some(((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom()));
-        s.select();
+        if first {
+            resolve_text(id, page, cx)
+        } else {
+            s.select()
+        }
     }
 }
+fn drag_started(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+    f32::from(b.x - a.x).hypot(f32::from(b.y - a.y)) >= 5.
+}
+/// 单击不发起文字层提取。异步回包只解析仍然有效的手势，松手后也可完成慢页划词。
+fn resolve_text(id: TabId, page: usize, cx: &mut App) {
+    let s = edit(cx, id);
+    if s.selection.text.as_ref().is_some_and(|a| a.0 == page) {
+        s.select();
+        return;
+    }
+    let book = s.meta.id;
+    let rx = app(cx).engine.as_ref().unwrap().page_text(book, page);
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(text)) = rx.recv().await {
+            cx.update(|cx| {
+                if let Some(s) = state(cx).sessions.get_mut(&id)
+                    && s.selection.start.is_some_and(|p| p.0 == page)
+                    && s.selection.end.is_some()
+                {
+                    s.selection.text = Some((page, text));
+                    s.select();
+                    let owner = s.owner;
+                    cx.notify(owner);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+fn nearest(
+    text: &PageText,
+    rotation: Rotation,
+    size: PageMetrics,
+    x: f64,
+    y: f64,
+) -> Option<(usize, f64)> {
+    text.chars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let b = c.bounds?;
+            if c.ch.is_whitespace() || b.width <= 0. || b.height <= 0. {
+                return None;
+            }
+            let r = rotation.rect(b, size);
+            // 量到矩形边沿，而非到字心；大字号标题也能在笔画边缘命中。
+            let dx = x - x.clamp(r.x, r.x + r.width);
+            let dy = y - y.clamp(r.y, r.y + r.height);
+            Some((i, dx * dx + dy * dy))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// PDF 字流有时缺少显式换行。按原页相邻字框判定折行/跨栏，旋转不改变阅读顺序。
+fn text_unit(text: &PageText, index: usize, line: bool) -> Range<usize> {
+    let chars = &text.chars;
+    let span = |direction: isize| {
+        let mut i = index;
+        let mut prev = chars[i].bounds.unwrap();
+        while let Some(j) = i.checked_add_signed(direction).filter(|&j| j < chars.len()) {
+            let c = &chars[j];
+            if matches!(c.ch, '\r' | '\n') {
+                break;
+            }
+            if let Some(b) = c.bounds {
+                let em = b.height.max(prev.height);
+                let gap = (b.x - prev.x - prev.width).max(prev.x - b.x - b.width);
+                let overlap = (b.y + b.height).min(prev.y + prev.height) - b.y.max(prev.y);
+                if overlap < -0.12 * em || gap > 1.6 * em {
+                    break;
+                }
+                prev = b;
+            }
+            i = j;
+        }
+        i
+    };
+    let range = span(-1)..span(1) + 1;
+    if !line {
+        // ICU 的词边界是 UTF-8 字节偏移，PDF 的序号是 Unicode 字符，不能直接当下标。
+        let row = text.selection(range.clone()).unwrap();
+        let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+        let mut prev = 0;
+        let mut start = range.start;
+        for end in segmenter.segment_str(&row) {
+            let stop = start + row[prev..end].chars().count();
+            if index < stop {
+                return start..stop;
+            }
+            prev = end;
+            start = stop;
+        }
+    }
+    range
+}
+
 impl DocumentSession {
     fn select(&mut self) {
         let sel = &self.selection;
@@ -496,27 +606,92 @@ impl DocumentSession {
         if page != *n {
             return;
         }
-        let nearest = |x: f64, y: f64| {
-            text.chars
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let r = self
-                        .layout
-                        .rotation(page)
-                        .rect(c.bounds?, self.meta.pages[page]);
-                    let dist = (x - r.x - r.width / 2.).powi(2) + (y - r.y - r.height / 2.).powi(2);
-                    Some((i, dist))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|v| v.0)
+        let hit = |x, y| {
+            nearest(
+                text,
+                self.layout.rotation(page),
+                self.meta.pages[page],
+                x,
+                y,
+            )
         };
-        if let (Some(a), Some(b)) = (nearest(x, y), nearest(ex, ey)) {
-            let range = a.min(b)..a.max(b) + 1;
-            if sel.range != range {
-                self.selection.lines = text.ribbons(range.clone());
-                self.selection.range = range;
-            }
+        let Some((a, distance)) = hit(x, y) else {
+            return;
+        };
+        // 同时受页点和屏幕距离约束，高倍率下不会隔着半屏吸附。
+        let tolerance = 18f64.min(18. / self.view.zoom());
+        if distance > tolerance * tolerance {
+            self.selection.clear();
+            return;
         }
+        let range = if sel.clicks >= 2 {
+            text_unit(text, a, sel.clicks >= 3)
+        } else if let Some((b, _)) = hit(ex, ey) {
+            a.min(b)..a.max(b) + 1
+        } else {
+            return;
+        };
+        if sel.range != range {
+            self.selection.lines = text.ribbons(range.clone());
+            self.selection.range = range;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dead_zone_is_in_screen_pixels() {
+        let origin = point(px(140.), px(210.));
+        for (dx, dy, expected) in [
+            (0., 0., false),
+            (4.99, 0., false),
+            (3., -3., false),
+            (-3., 4., true),
+            (0., 5., true),
+        ] {
+            assert_eq!(
+                drag_started(origin, origin + point(px(dx), px(dy))),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn whitespace_word_line_and_rotation() {
+        let mut s = test_session();
+        let text = PageText {
+            chars: "中文，AsakoView!\n下一行"
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| CharBox {
+                    ch,
+                    bounds: Some(TextRect {
+                        x: 40. + i as f64 * 10.,
+                        y: 60.,
+                        width: 9.,
+                        height: 12.,
+                    }),
+                })
+                .collect(),
+        };
+        s.selection.text = Some((0, text));
+        s.selection.start = Some((0, 10., 60.));
+        s.selection.end = Some((90., 60.));
+        s.select();
+        assert!(s.selection.lines.is_empty());
+        s.selection.clicks = 2;
+        s.selection.end = Some((42., 60.));
+        s.selection.start = Some((0, 42., 60.));
+        s.select();
+        assert_eq!(s.selection.range, 0..2);
+        s.selection.start = Some((0, 90., 60.));
+        s.select();
+        assert_eq!(s.selection.range, 3..12);
+        s.layout.rotate_all(Rotation::R90);
+        s.selection.start = Some((0, 734., 90.));
+        s.selection.clicks = 3;
+        s.select();
+        assert_eq!(s.selection.range, 0..13);
     }
 }
