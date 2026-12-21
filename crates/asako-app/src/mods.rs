@@ -100,7 +100,8 @@ pub fn toggle(index: usize, cx: &mut App) {
 }
 pub struct Toast {
     pub message: String,
-    fade: Instant,
+    leaving: bool,
+    alpha: anim::Tween,
     _timer: gpui::Task<()>,
 }
 impl WorkspaceWindow {
@@ -108,34 +109,40 @@ impl WorkspaceWindow {
         let delay = Duration::from_millis(2450);
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |this, cx| {
+                // 定时器只唤醒一次，直接切换目标；不依赖回调与系统时钟恰好同刻。
+                if let Some(toast) = &mut this.toast {
+                    toast.leaving = true;
+                    cx.notify();
+                }
+            });
         });
         self.toast = Some(Toast {
             message: msg.into(),
-            fade: Instant::now() + delay,
+            leaving: false,
+            alpha: Default::default(),
             _timer: timer,
         });
         cx.notify();
     }
-    pub fn paint_toast(&mut self, root: Div, w: &mut Window, cx: &App) -> Div {
-        let Some(toast) = &self.toast else {
+    pub fn paint_toast(&mut self, root: Div, frame: &mut anim::Frame, cx: &App) -> Div {
+        let Some(toast) = &mut self.toast else {
             return root;
         };
-        let alpha = 1. - toast.fade.elapsed().as_secs_f32() / 0.22;
-        if alpha <= 0. {
+        let leaving = toast.leaving;
+        let alpha = toast.alpha.to(f32::from(!leaving), 150, frame);
+        if leaving && alpha == 0. {
             self.toast = None;
             return root;
         }
-        if alpha < 1. {
-            w.request_animation_frame();
-        }
+        let message = toast.message.clone();
         let t = theme(cx);
         root.child(
             row()
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(self.header(cx) + 16.))
+                .top(px(self.header(cx) + 16. + 6. * (1. - alpha)))
                 .justify_center()
                 .child(
                     row()
@@ -149,7 +156,7 @@ impl WorkspaceWindow {
                         .text_color(t.elevated)
                         .gap_2()
                         .child(div().size(px(6.)).rounded_full().bg(t.soft))
-                        .child(div().min_w_0().truncate().child(toast.message.clone())),
+                        .child(div().min_w_0().truncate().child(message)),
                 ),
         )
     }
@@ -164,7 +171,7 @@ impl WorkspaceWindow {
         let Some((script, entry)) = app(cx).mods.catalog.script(i, j) else {
             return;
         };
-        let Some(id) = self.active else {
+        let Some(id) = self.nav.reading() else {
             return self.notify("请先打开文档", cx);
         };
         let generation = app(cx).mods.generation;
@@ -192,7 +199,7 @@ impl WorkspaceWindow {
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, w, cx| {
-                if this.active != Some(id) || app(cx).mods.generation != generation {
+                if this.nav.reading() != Some(id) || app(cx).mods.generation != generation {
                     return;
                 }
                 let sel = &doc(cx, id).selection;

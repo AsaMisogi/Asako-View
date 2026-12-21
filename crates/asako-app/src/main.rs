@@ -1,5 +1,6 @@
 //! AsakoView 原生入口。窗口只存标签 id 与交互态；工作线程和纹理都不绑定 HWND。
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod anim;
 mod annotations;
 mod app_state;
 #[cfg(windows)]

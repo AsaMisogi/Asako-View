@@ -170,7 +170,7 @@ impl WorkspaceWindow {
             }
             "enter" if self.modal == Modal::Page => {
                 if let Ok(page) = text.trim().parse::<usize>()
-                    && let Some(id) = self.active
+                    && let Some(id) = self.nav.reading()
                     && (1..=doc(cx, id).meta.pages.len()).contains(&page)
                 {
                     self.act(Cmd::Jump(page - 1), w, cx);
@@ -199,7 +199,7 @@ impl WorkspaceWindow {
         cx.stop_propagation();
     }
     pub fn search(&mut self, back: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         let query = self.field.value.trim().to_owned();
         if query.is_empty() {
             return;

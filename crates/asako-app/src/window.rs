@@ -61,6 +61,32 @@ fn separate(c: &AppConfig, explicit: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn desk_retains_tabs_and_returns_to_same_session() {
+        let mut nav = Navigation::new(None);
+        nav.toggle_home();
+        assert!(nav.home);
+        nav.tabs.extend([2, 9]);
+        nav.select(9);
+        nav.toggle_home();
+        assert_eq!(nav.reading(), None);
+        assert_eq!(nav.tabs, [2, 9]);
+        nav.toggle_home();
+        assert_eq!(nav.reading(), Some(9));
+        nav.toggle_home();
+        nav.select(2);
+        assert_eq!(nav.reading(), Some(2));
+        assert_eq!(nav.tabs, [2, 9]);
+    }
+    #[test]
+    fn alt_home_routes_only_exact_chord() {
+        for key in ["alt-home", "home", "ctrl-home", "alt-shift-home", "alt-end"] {
+            assert_eq!(
+                desk_shortcut(&gpui::Keystroke::parse(key).unwrap()),
+                key == "alt-home"
+            );
+        }
+    }
+    #[test]
     fn open_routes_and_clear_session_immediately() -> anyhow::Result<()> {
         let mut a = AppState::new(true);
         for mode in [false, true] {
@@ -82,6 +108,7 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    Desk,
     Open,
     OpenSeparate,
     System,
@@ -155,9 +182,44 @@ pub enum Drag {
     Ink(TabId),
     Tab(TabId, Point<Pixels>, bool),
 }
-pub struct WorkspaceWindow {
+/// active 是会话快照和返回操作需要的“上次阅读”；只有 reading() 能接收文档命令。
+/// 主页不是一个虚构的 PDF 标签，切入时不要 retire，更不能清理它的纹理。
+pub struct Navigation {
     pub tabs: Vec<TabId>,
     pub active: Option<TabId>,
+    pub home: bool,
+}
+impl Navigation {
+    fn new(active: Option<TabId>) -> Self {
+        Self {
+            tabs: active.into_iter().collect(),
+            active,
+            home: active.is_none(),
+        }
+    }
+    pub fn reading(&self) -> Option<TabId> {
+        self.active.filter(|_| !self.home)
+    }
+    fn toggle_home(&mut self) {
+        self.home = !self.home || self.active.is_none();
+    }
+    fn select(&mut self, id: TabId) {
+        self.active = Some(id);
+        self.home = false;
+    }
+}
+
+/// Home 本身仍跳到首页。持键重复只吞掉，不在两种视图间反复切换。
+fn desk_shortcut(k: &gpui::Keystroke) -> bool {
+    k.key == "home"
+        && k.modifiers.alt
+        && !k.modifiers.control
+        && !k.modifiers.shift
+        && !k.modifiers.platform
+}
+pub struct WorkspaceWindow {
+    pub nav: Navigation,
+    pub ui: anim::Ui,
     pub focus: FocusHandle,
     pub side: bool,
     pub drawer: usize,
@@ -244,9 +306,9 @@ pub fn open_window(
             let entity = cx.entity_id();
             cx.on_release(move |this: &mut WorkspaceWindow, cx| {
                 if !app(cx).shutting_down && cx.windows().is_empty() {
-                    state(cx).snapshot(&this.tabs, this.active);
+                    state(cx).snapshot(&this.nav.tabs, this.nav.active);
                 }
-                for id in this.tabs.drain(..) {
+                for id in this.nav.tabs.drain(..) {
                     if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
                         AppState::retire(id, true, None, cx);
                     }
@@ -262,8 +324,8 @@ pub fn open_window(
                 w.set_window_title(&format!("{}  —  AsakoView", filename(&s.meta.path)));
             }
             let mut workspace = WorkspaceWindow {
-                tabs: active.into_iter().collect(),
-                active,
+                nav: Navigation::new(active),
+                ui: anim::Ui::new(app(cx).config.minimap_rail),
                 focus,
                 side: false,
                 drawer: 0,
@@ -304,27 +366,20 @@ pub fn filename(path: &Path) -> String {
 
 impl WorkspaceWindow {
     pub fn header(&self, cx: &App) -> f32 {
-        if app(cx).config.toolbar.visible(self.clean) {
-            74.
+        if app(cx).config.toolbar.visible(self.clean && !self.nav.home) {
+            78.
         } else {
             36.
         }
     }
     pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active {
+        if let Some(id) = self.nav.reading() {
             edit(cx, id).brake(Instant::now());
             state(cx).remember(id);
         }
         self.modal = Modal::Bars(e.position);
         cx.stop_propagation();
         cx.notify();
-    }
-    pub fn sidebar_width(&self) -> f32 {
-        if self.side && !self.clean && self.active.is_some() {
-            260.
-        } else {
-            0.
-        }
     }
     fn choose(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).test {
@@ -457,11 +512,11 @@ impl WorkspaceWindow {
                             // 用原始下标选择活动项，丢失文件不会把后面的标签错位。
                             // 恢复其余书只建会话，不反复切换/重建 GPU 图集。
                             let activate =
-                                restore.is_none_or(|i| i == index) || this.active.is_none();
+                                restore.is_none_or(|i| i == index) || this.nav.active.is_none();
                             let mut session = DocumentSession::new(meta, owner, &a.config);
                             session.visible = activate;
                             a.sessions.insert(id, session);
-                            this.tabs.push(id);
+                            this.nav.tabs.push(id);
                             if activate {
                                 this.activate(id, w, cx);
                             }
@@ -478,18 +533,18 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(old) = self.active
+        if let Some(old) = self.nav.active
             && old != id
         {
             AppState::retire(old, false, Some(w), cx);
         }
         self.cancel_ink(cx);
-        self.active = Some(id);
+        self.nav.select(id);
         self.pulse_hud(cx);
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (
-            f32::from(w.viewport_size().width) - self.sidebar_width() - rail::width(cx),
+            f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width(),
             f32::from(w.viewport_size().height) - self.header(cx),
         );
         let a = state(cx);
@@ -531,44 +586,105 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn remove(&mut self, id: TabId, moving: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.tabs.iter().position(|&t| t == id) else {
+        let Some(i) = self.nav.tabs.iter().position(|&t| t == id) else {
             return;
         };
         if !moving && self.transferring == Some(id) {
             return;
         }
-        self.tabs.remove(i);
+        self.nav.tabs.remove(i);
         if !moving {
             AppState::retire(id, true, Some(w), cx);
         }
         self.modal = Modal::None;
         self.drag = None;
-        if self.active == Some(id) {
-            self.active = None;
-            if let Some(&next) = self.tabs.get(i).or(self.tabs.last()) {
+        if self.nav.active == Some(id) {
+            self.nav.active = None;
+            if let Some(&next) = self.nav.tabs.get(i).or(self.nav.tabs.last()) {
+                let home = self.nav.home;
                 self.activate(next, w, cx);
+                if home {
+                    self.toggle_home(w, cx);
+                }
             } else if cx.windows().len() > 1 || moving {
                 w.remove_window();
             } else {
                 self.clean = false;
+                self.nav.home = true;
                 w.set_window_title("AsakoView");
             }
         }
         cx.notify();
     }
+    fn toggle_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.nav.toggle_home();
+        if self.nav.home {
+            self.cancel_ink(cx);
+            self.drag = None;
+            self.space = false;
+            self.hud_state = Default::default();
+            if let Some(id) = self.nav.active {
+                let book = edit(cx, id);
+                book.brake(Instant::now());
+                // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
+                if book.search.pending {
+                    book.search = Default::default();
+                }
+                state(cx).remember(id);
+            }
+            w.set_window_title("AsakoView");
+        } else if let Some(id) = self.nav.active {
+            self.activate(id, w, cx);
+        }
+    }
     pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
+        // 保留当前会话并不意味着可在主页用 Ctrl+W、Ctrl+S 等修改它。
+        if self.nav.home
+            && matches!(
+                cmd,
+                Close
+                    | Tear
+                    | Hand(_)
+                    | Pen
+                    | SavePdf(_)
+                    | Mark(_)
+                    | Search
+                    | Go
+                    | Side
+                    | Clean
+                    | Copy
+                    | Run(..)
+                    | Extensions(_)
+                    | NextHit(_)
+                    | Presets
+                    | FindSelection
+                    | Prev
+                    | Next
+                    | Home
+                    | End
+                    | Zoom(_)
+                    | Fit(_)
+                    | Scale(_)
+                    | Rotate
+                    | Jump(_)
+            )
+        {
+            return;
+        }
         let old = self.modal;
         self.modal = Modal::None;
         self.message = None;
         match cmd {
+            Desk => self.toggle_home(w, cx),
+            Cancel if self.nav.home && old == Modal::None => self.toggle_home(w, cx),
             Deselect => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.reading() {
                     edit(cx, id).selection.clear();
                 }
             }
             FindSelection => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.active {
                     let sel = &doc(cx, id).selection;
                     if let Some((_, text)) = &sel.text
                         && let Some(query) = text.selection(sel.range.clone())
@@ -589,31 +705,36 @@ impl WorkspaceWindow {
                     if self.clean {
                         self.clean = false;
                     }
-                    if let Some(id) = self.active {
+                    if let Some(id) = self.nav.active {
                         edit(cx, id).selection.clear();
                         edit(cx, id).error = None;
                     }
                 }
                 if old == Modal::Search
-                    && let Some(id) = self.active
+                    && let Some(id) = self.nav.active
                 {
                     edit(cx, id).search = Default::default();
                 }
             }
             Open | OpenSeparate => self.choose(cmd == OpenSeparate, w, cx),
             Close => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.active {
                     self.remove(id, false, w, cx);
                 }
             }
             NextTab(back) => {
-                if let Some(i) = self.tabs.iter().position(|id| Some(*id) == self.active) {
-                    let n = self.tabs.len();
-                    self.activate(self.tabs[(i + if back { n - 1 } else { 1 }) % n], w, cx);
+                if let Some(i) = self
+                    .nav
+                    .tabs
+                    .iter()
+                    .position(|id| Some(*id) == self.nav.active)
+                {
+                    let n = self.nav.tabs.len();
+                    self.activate(self.nav.tabs[(i + if back { n - 1 } else { 1 }) % n], w, cx);
                 }
             }
             Tear => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.active {
                     self.tear(id, point(px(84.), px(76.)), w, cx);
                 }
             }
@@ -624,7 +745,7 @@ impl WorkspaceWindow {
             Pen => {
                 self.hand = false;
                 self.pen = !self.pen;
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.reading() {
                     edit(cx, id).selection.clear();
                 }
             }
@@ -682,7 +803,7 @@ impl WorkspaceWindow {
                 } else {
                     None
                 };
-                if cmd != Palette && self.active.is_none() {
+                if cmd != Palette && self.nav.active.is_none() {
                     return;
                 }
                 self.modal = match cmd {
@@ -692,7 +813,7 @@ impl WorkspaceWindow {
                 };
                 self.field = Field::default();
                 if cmd == Search
-                    && let Some(id) = self.active
+                    && let Some(id) = self.nav.active
                 {
                     self.field.set(&doc(cx, id).search.query);
                 }
@@ -780,7 +901,7 @@ impl WorkspaceWindow {
                 cx.refresh_windows();
             }
             _ => {
-                let Some(id) = self.active else {
+                let Some(id) = self.nav.active else {
                     cx.notify();
                     return;
                 };
@@ -844,7 +965,13 @@ impl WorkspaceWindow {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let shift = k.modifiers.shift;
-        let cmd = if key == "escape" {
+        let cmd = if desk_shortcut(k) {
+            if e.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            Desk
+        } else if key == "escape" {
             Cancel
         } else if k.modifiers.control {
             match key {
@@ -911,6 +1038,9 @@ impl WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
+        let now = Instant::now();
+        let mut frame = anim::Frame::new(now, cx.reduce_motion());
+        self.animate_ui(&mut frame, cx);
         let mut root = col()
             .relative()
             .size_full()
@@ -919,7 +1049,11 @@ impl Render for WorkspaceWindow {
             .text_color(t.ink)
             .bg(t.canvas)
             .track_focus(&self.focus)
-            .on_mouse_exit(cx.listener(|this, _, _, cx| this.set_near(false, cx)))
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                this.ui.leave();
+                this.set_near(false, cx);
+                cx.notify();
+            }))
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
                 if e.keystroke.key == "space" {
@@ -931,39 +1065,77 @@ impl Render for WorkspaceWindow {
                 this.open_files(p.paths().to_vec(), false, w, cx)
             }))
             .child(self.tabbar(w, cx));
-        if app(cx).config.toolbar.visible(self.clean) {
+        if app(cx).config.toolbar.visible(self.clean && !self.nav.home) {
             root = root.child(self.toolbar(w, cx));
         }
-        if let Some(id) = self.active {
+        if let Some(id) = self.nav.reading() {
             let mut body = row().flex_1().min_h_0().w_full();
-            if self.sidebar_width() > 0. {
-                body = body.child(self.sidebar(id, cx));
+            let width = self.sidebar_width();
+            if width > 0. {
+                // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
+                body = body.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .w(px(width))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            self.sidebar(id, cx)
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .opacity(self.ui.drawer.value()),
+                        ),
+                );
             }
-            let now = Instant::now();
-            let side_thumbs = self.sidebar_width() > 0. && self.drawer == 1;
-            let rail = self.rail(id, now, side_thumbs, cx);
+            let rail = self.rail(id, now, width > 0. && self.drawer == 1, cx);
             root = root.child(body.child(self.reader(id, now, cx)).child(rail));
-            if let Some(tools) = self.selection_tools(id, w, cx) {
-                root = root.child(tools);
+            let tools = self.selection_tools(id, w, cx);
+            let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
+            if let Some(tools) = tools {
+                let progress = if matches!(self.modal, Modal::Note(_)) {
+                    self.ui.overlay.value()
+                } else {
+                    alpha
+                };
+                root = root.child(tools.opacity(progress).mt(px(5. * (1. - progress))));
             }
-            let opacity = self.hud_opacity(w, cx);
+            let opacity = self.hud_opacity(&mut frame, cx);
             if opacity > 0. {
                 root = root.child(
                     self.hud(id, w, cx)
                         .opacity(opacity)
-                        .bottom(px(12. + 8. * opacity)),
+                        .bottom(px(10. + 10. * opacity)),
+                );
+            }
+            if self.pen && self.modal == Modal::None && !self.inline_ink(w, cx) {
+                let alpha = self.ui.tool_pop.value();
+                root = root.child(
+                    self.ink_tools(cx)
+                        .absolute()
+                        .top(px(self.header(cx) + 12. + 5. * (1. - alpha)))
+                        .left(px(self.sidebar_width() + 12.))
+                        .opacity(alpha)
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.elevated)
+                        .shadow_md(),
                 );
             }
         } else {
+            self.ui.selection = Default::default();
             root = root.child(
-                self.welcome(cx)
+                self.welcome(w, cx)
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
             );
         }
-        if self.pen && self.active.is_some() && self.modal == Modal::None {
-            root = root.child(self.ink_tools(cx));
-        }
-        let root = self.decorate(root, w, cx);
-        self.paint_toast(root, w, cx).child(self.capture(cx))
+        let root = self.decorate(root, w, cx, &mut frame);
+        let root = self
+            .paint_toast(root, &mut frame, cx)
+            .child(self.capture(cx));
+        frame.finish(w);
+        root
     }
 }

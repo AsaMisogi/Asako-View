@@ -3,6 +3,15 @@ use super::*;
 use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, WindowControlArea};
 const TAB: f32 = 226.;
 const LEFT: f32 = 45.;
+const MODE: f32 = 34.;
+fn group(t: Theme) -> Div {
+    row()
+        .flex_none()
+        .p(px(2.))
+        .gap(px(1.))
+        .bg(t.chrome)
+        .rounded(px(11.))
+}
 fn outside(p: Point<Pixels>, w: &Window) -> bool {
     p.y > px(36. + 36.) || p.y < px(0.) || p.x < px(0.) || p.x > w.viewport_size().width
 }
@@ -58,7 +67,7 @@ impl WorkspaceWindow {
                         match drag {
                             Drag::Rail(grab) => this.drag_rail(grab, p, cx),
                             Drag::Pan(start) => {
-                                if let Some(id) = this.active {
+                                if let Some(id) = this.nav.reading() {
                                     let s = edit(cx, id);
                                     s.direct(
                                         (
@@ -77,15 +86,16 @@ impl WorkspaceWindow {
                             Drag::Tab(id, _, _) => {
                                 let detach = outside(p, w);
                                 if !detach
-                                    && let Some(from) = this.tabs.iter().position(|t| *t == id)
+                                    && let Some(from) = this.nav.tabs.iter().position(|t| *t == id)
                                 {
-                                    let to = ((f32::from(p.x - this.tab_scroll.offset().x) - LEFT)
+                                    let to = ((f32::from(p.x - this.tab_scroll.offset().x)
+                                        - this.tabs_left(cx))
                                         / TAB)
                                         as usize;
-                                    let to = to.min(this.tabs.len() - 1);
+                                    let to = to.min(this.nav.tabs.len() - 1);
                                     if from != to {
-                                        this.tabs.remove(from);
-                                        this.tabs.insert(to, id);
+                                        this.nav.tabs.remove(from);
+                                        this.nav.tabs.insert(to, id);
                                     }
                                 }
                                 this.drag = Some(Drag::Tab(id, p, detach));
@@ -104,13 +114,13 @@ impl WorkspaceWindow {
                         };
                         if let Drag::Rail(grab) = drag {
                             this.drag_rail(grab, e.position, cx);
-                            if let Some(id) = this.active {
+                            if let Some(id) = this.nav.reading() {
                                 state(cx).remember(id);
                             }
                         }
                         if let Drag::Select(origin) = drag {
                             this.selecting(origin, e.position, cx);
-                            if let Some(id) = this.active
+                            if let Some(id) = this.nav.reading()
                                 && doc(cx, id).selection.end.is_none()
                             {
                                 // 单击没有形成选区，也不能把临时按下页传给下一次插件命令。
@@ -118,7 +128,7 @@ impl WorkspaceWindow {
                             }
                         }
                         if let Drag::Pan(last) = drag
-                            && let Some(id) = this.active
+                            && let Some(id) = this.nav.reading()
                         {
                             let now = Instant::now();
                             let s = edit(cx, id);
@@ -136,7 +146,7 @@ impl WorkspaceWindow {
                             state(cx).remember(id);
                         }
                         if let Drag::Ink(id) = drag
-                            && this.active == Some(id)
+                            && this.nav.reading() == Some(id)
                         {
                             this.extend_ink(id, e.position, cx);
                             this.finish_ink(id, cx);
@@ -154,13 +164,34 @@ impl WorkspaceWindow {
         .absolute()
         .size_0()
     }
+    // 工具栏被 F11 或偏好隐藏时，把唯一的主页入口移到标题栏；拖拽索引共用同一原点。
+    fn tabs_left(&self, cx: &App) -> f32 {
+        if self.header(cx) == 36. {
+            LEFT + 36.
+        } else {
+            LEFT
+        }
+    }
+    fn home_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let hint = if self.nav.home && self.nav.active.is_some() {
+            "返回阅读|Alt+Home"
+        } else {
+            "回到主页|Alt+Home"
+        };
+        self.button("home", hint, Cmd::Desk, self.nav.home, cx)
+    }
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width =
-            (f32::from(w.viewport_size().width) - LEFT - 230.).min(TAB * self.tabs.len() as f32);
+        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 230.)
+            .min(TAB * self.nav.tabs.len() as f32);
         if self.reveal {
             self.reveal = false;
-            if let Some(i) = self.tabs.iter().position(|&id| Some(id) == self.active) {
+            if let Some(i) = self
+                .nav
+                .tabs
+                .iter()
+                .position(|&id| Some(id) == self.nav.reading())
+            {
                 let x = f32::from(self.tab_scroll.offset().x);
                 let offset = x.min(width - (i + 1) as f32 * TAB).max(-(i as f32) * TAB);
                 self.tab_scroll.set_offset(point(px(offset), px(0.)));
@@ -180,9 +211,9 @@ impl WorkspaceWindow {
                     cx.notify();
                 }
             }));
-        for &id in &self.tabs {
+        for &id in &self.nav.tabs {
             let s = doc(cx, id);
-            let active = self.active == Some(id);
+            let active = self.nav.reading() == Some(id);
             let name = filename(&s.meta.path);
             let path = s.meta.path.display().to_string();
             let tab = row()
@@ -216,7 +247,8 @@ impl WorkspaceWindow {
                                 .bg(t.accent),
                         )
                 })
-                .when(!active, |r| r.hover(move |s| s.bg(t.canvas)))
+                .when(!active, |r| r.hover(move |s| s.bg(t.elevated)))
+                .active(move |s| s.bg(t.line).pt(px(2.)))
                 .child(icon("file", 14.).text_color(if active { t.accent } else { t.muted }))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .when(app(cx).notes.dirty(&s.meta.path), |r| {
@@ -232,6 +264,18 @@ impl WorkspaceWindow {
                             x.opacity(0.).group_hover("tab", |s| s.opacity(1.))
                         })
                         .hover(move |s| s.bg(t.line))
+                        .active(move |s| s.bg(t.canvas).pt(px(2.)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                Tip(if active {
+                                    "关闭标签页|Ctrl+W"
+                                } else {
+                                    "关闭标签页"
+                                }
+                                .into())
+                            })
+                            .into()
+                        })
                         .child(icon("close", 13.).text_color(t.muted))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, w, cx| this.remove(id, false, w, cx))),
@@ -269,14 +313,19 @@ impl WorkspaceWindow {
                     .h_full()
                     .justify_center()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(logo(t, 21.)),
+                    .child(logo(21.)),
             )
+            .when(self.header(cx) == 36., |b| {
+                b.child(row().w(px(36.)).child(self.home_button(cx)))
+            })
             .child(tabs)
-            .child(
-                div()
-                    .mx(px(5.))
-                    .child(button("plus", "打开 PDF|Ctrl+O", Cmd::Open, false, cx)),
-            )
+            .child(div().id("add-tab").mx(px(5.)).child(self.button(
+                "plus",
+                "打开 PDF|Ctrl+O",
+                Cmd::Open,
+                false,
+                cx,
+            )))
             .child(
                 div()
                     .flex_1()
@@ -301,7 +350,19 @@ impl WorkspaceWindow {
                             s.bg(t.line)
                         }
                     })
-                    .active(move |s| s.bg(t.canvas))
+                    .active(move |s| s.bg(t.canvas).pt(px(2.)))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Tip(match name {
+                                "minus" => "最小化",
+                                "close" => "关闭窗口|Alt+F4",
+                                "restore" => "还原",
+                                _ => "最大化",
+                            }
+                            .into())
+                        })
+                        .into()
+                    })
                     .child(icon(name, 15.).text_color(t.ink))
                     .on_click(move |_, w, cx| {
                         #[cfg(windows)]
@@ -319,170 +380,180 @@ impl WorkspaceWindow {
         bar
     }
 
+    pub fn inline_ink(&self, w: &Window, cx: &App) -> bool {
+        self.header(cx) > 36. && w.viewport_size().width >= px(900.)
+    }
+
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         use Cmd::*;
-        let compact = w.viewport_size().width < px(785.);
         let t = theme(cx);
-        let mut bar = row()
-            .flex_none()
-            .w_full()
-            .h(px(38.))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
-            .px(px(9.))
-            .gap(px(2.))
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.line);
-        if let Some(id) = self.active {
-            let selected = !doc(cx, id).selection.lines.is_empty();
-            bar = bar
-                .child(button("side", "侧边栏", Side, self.side, cx))
-                .child(button("open", "打开 PDF|Ctrl+O", Open, false, cx))
-                .child(button(
-                    "tear",
-                    "在新独立窗口打开…|Ctrl+Shift+O",
-                    OpenSeparate,
-                    false,
-                    cx,
-                ))
-                .child(button(
-                    "save",
-                    "保存到 PDF|Ctrl+S",
-                    SavePdf(false),
-                    false,
-                    cx,
-                ))
-                .child(line(t))
+        let c = &app(cx).config;
+        let mut left = row().flex_none().gap(px(3.)).child(self.home_button(cx));
+        let mut middle = row().gap(px(8.)).flex_none();
+        let mut right = row().gap(px(2.)).flex_none();
+        let reading = self.nav.reading();
+        if reading.is_some() {
+            left = left
+                .child(self.button("side", "侧边栏", Side, self.side && !self.clean, cx))
+                .child(line(t));
+        }
+        left = left
+            .child(self.button("open", "打开 PDF|Ctrl+O", Open, false, cx))
+            .child(self.button("tear", "在新窗口打开|Ctrl+Shift+O", OpenSeparate, false, cx));
+        if let Some(id) = reading {
+            left =
+                left.child(self.button("save", "写回保存到 PDF|Ctrl+S", SavePdf(false), false, cx));
+            // 背板在最底层独立移动，三个热区在过渡中始终不变。
+            let mut modes = row()
+                .relative()
+                .flex_none()
+                .p(px(2.))
+                .bg(t.chrome)
+                .rounded(px(11.))
                 .child(
-                    row()
-                        .rounded(px(7.))
-                        .bg(t.chrome)
-                        .child(button(
-                            "select",
-                            "划词选择|V",
-                            Hand(false),
-                            !self.hand && !self.pen,
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(2. + self.ui.mode.value() * MODE))
+                        .h(px(28.))
+                        .w(px(MODE))
+                        .bg(t.elevated)
+                        .border_1()
+                        .border_color(t.line)
+                        .rounded(px(9.))
+                        .shadow_sm(),
+                );
+            for (name, hint, cmd, active) in [
+                ("select", "划词选择|V", Hand(false), !self.hand && !self.pen),
+                ("hand", "抓手平移|H", Hand(true), self.hand),
+                ("ink", "手绘墨迹|P", Pen, self.pen),
+            ] {
+                modes = modes.child(self.button(name, hint, cmd, active, cx).w(px(MODE)));
+            }
+            middle = middle.child(modes);
+            // 窄窗用画布上的独立笔盒，保证色宽与主要工具都能直接点到。
+            if self.pen && self.inline_ink(w, cx) {
+                middle = middle.child(self.ink_tools(cx).opacity(self.ui.tool_pop.value()));
+            } else if !self.pen && w.viewport_size().width >= px(790.) {
+                use annotations::Annotate::*;
+                let selected = !doc(cx, id).selection.lines.is_empty();
+                let mut marks = row();
+                for (name, hint, op) in [
+                    ("highlight", "高亮", Highlight(annotation::Color::Amber)),
+                    ("underline", "下划线", Underline),
+                    ("note", "添加批注", Note(None)),
+                ] {
+                    if selected {
+                        marks = marks.child(self.button(name, hint, Mark(op), false, cx));
+                    } else {
+                        marks = marks.child(
+                            row()
+                                .id(name)
+                                .w(px(30.))
+                                .h(px(28.))
+                                .justify_center()
+                                .opacity(0.70)
+                                .hover(|s| s.opacity(1.))
+                                .child(icon(name, 16.).text_color(t.muted))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| Tip(format!("{hint} · 请先选中文字"))).into()
+                                }),
+                        );
+                    }
+                }
+                middle = middle.child(marks);
+            }
+            right = right
+                .child(
+                    group(t)
+                        .child(self.button(
+                            "selbar",
+                            if c.show_selection_bar {
+                                "关闭划词悬浮条"
+                            } else {
+                                "开启划词悬浮条"
+                            },
+                            SelectionBar,
+                            c.show_selection_bar,
                             cx,
                         ))
-                        .child(button("hand", "抓手平移|H", Hand(true), self.hand, cx)),
+                        .child(self.button(
+                            "minimap",
+                            if c.minimap_rail {
+                                "切回常规滚动条"
+                            } else {
+                                "显示右侧缩略图条"
+                            },
+                            Minimap,
+                            c.minimap_rail,
+                            cx,
+                        )),
                 )
-                .child(line(t));
-            for (name, hint) in [
-                ("highlight", "高亮"),
-                ("underline", "下划线"),
-                ("ink", "手绘墨迹"),
-                ("note", "批注"),
-            ] {
-                if name == "ink" {
-                    bar = bar.child(button("ink", "手绘墨迹|P", Pen, self.pen, cx));
-                    continue;
-                }
-                // 小窗优先保留输入模式和两个快速开关；选区标注仍可从浮条/右键使用。
-                if compact {
-                    continue;
-                }
-                if selected {
-                    use annotations::Annotate::*;
-                    let op = match name {
-                        "highlight" => Highlight(asako_core::annotation::Color::Amber),
-                        "underline" => Underline,
-                        _ => Note(None),
-                    };
-                    bar = bar.child(button(name, hint, Cmd::Mark(op), false, cx));
-                    continue;
-                }
-                bar = bar.child(
-                    row()
-                        .id(name)
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded_md()
-                        .justify_center()
-                        .text_color(t.muted)
-                        .opacity(0.55)
-                        .hover(move |s| s.bg(t.chrome).opacity(1.))
-                        .child(icon(name, 16.).text_color(t.muted))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| Tip(format!("{hint} · 请先选中文字"))).into()
-                        }),
-                );
-            }
-            let c = &app(cx).config;
-            bar = bar
-                .child(button(
-                    "float",
-                    "划词悬浮工具条",
-                    SelectionBar,
-                    c.show_selection_bar,
-                    cx,
-                ))
-                .child(div().flex_1())
-                .child(button(
-                    "rail",
-                    if c.minimap_rail {
-                        "切回常规滚动条"
-                    } else {
-                        "显示右侧缩略图条"
-                    },
-                    Minimap,
-                    c.minimap_rail,
-                    cx,
-                ))
-                .child(button(
+                .child(self.button(
                     "search",
                     "全文搜索|Ctrl+F",
                     Search,
                     self.modal == Modal::Search,
                     cx,
                 ));
-        } else {
-            bar = bar.child(div().flex_1());
+            if app(cx)
+                .mods
+                .catalog
+                .commands(asako_plugin::Placement::Toolbar)
+                .next()
+                .is_some()
+            {
+                right = right.child(self.button(
+                    "down",
+                    "工具栏 Mod 命令",
+                    Extensions(asako_plugin::Placement::Toolbar),
+                    false,
+                    cx,
+                ));
+            }
         }
-        if app(cx)
-            .mods
-            .catalog
-            .commands(asako_plugin::Placement::Toolbar)
-            .next()
-            .is_some()
-        {
-            bar = bar.child(button(
-                "down",
-                "工具栏 Mod 命令",
-                Extensions(asako_plugin::Placement::Toolbar),
-                false,
+        right = right
+            .child(self.button(
+                "keys",
+                "命令面板|Ctrl+K",
+                Palette,
+                self.modal == Modal::Palette,
+                cx,
+            ))
+            .child(line(t))
+            .child(self.button("theme", "切换主题", Cycle, false, cx))
+            .child(self.button("night", "夜间纸面", Invert, c.dark_invert, cx))
+            .child(self.button(
+                "puzzle",
+                "插件与 Mod",
+                Mods,
+                self.settings_page == SettingsPage::Mods && self.modal == Modal::Settings,
+                cx,
+            ))
+            .child(self.button(
+                "settings",
+                "阅读设置|Ctrl+,",
+                Settings,
+                self.modal == Modal::Settings && self.settings_page != SettingsPage::Mods,
                 cx,
             ));
+        if reading.is_some() {
+            right = right.child(self.button("focus", "纯净阅读|F11", Clean, self.clean, cx));
         }
-        bar.child(button(
-            "keys",
-            "命令面板|Ctrl+K",
-            Palette,
-            self.modal == Modal::Palette,
-            cx,
-        ))
-        .child(line(t))
-        .child(button("theme", "切换主题", Cycle, false, cx))
-        .child(button(
-            "night",
-            "夜间纸面",
-            Invert,
-            app(cx).config.dark_invert,
-            cx,
-        ))
-        .child(button(
-            "puzzle",
-            "管理插件 / Mod",
-            Mods,
-            self.settings_page == SettingsPage::Mods && self.modal == Modal::Settings,
-            cx,
-        ))
-        .child(button(
-            "settings",
-            "阅读设置|Ctrl+,",
-            Settings,
-            self.modal == Modal::Settings,
-            cx,
-        ))
-        .child(button("focus", "纯净阅读|F11", Clean, false, cx))
+        row()
+            .flex_none()
+            .w_full()
+            .h(px(42.))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .px(px(10.))
+            .gap(px(8.))
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.line)
+            .child(left)
+            .child(div().flex_1())
+            .child(middle)
+            .child(div().flex_1())
+            .child(right)
     }
 }

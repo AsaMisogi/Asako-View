@@ -108,16 +108,62 @@ pub fn panel(t: Theme) -> Div {
         .shadow_lg()
         .occlude()
 }
-pub fn logo(t: Theme, n: f32) -> Svg {
-    svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path opacity=".38" d="M2 6h5v20h17v4H4Q2 30 2 28Z"/><path fill-rule="evenodd" d="M9 2H20V12H30V22Q30 24 28 24H9ZM12 15v1.7h14V15Zm0 4v1.6h9V19Z"/><path opacity=".68" d="M22 2L30 10H22Z"/></svg>"#).size(px(n)).text_color(t.accent)
+/// GPUI 的 Svg 是单色蒙版。把品牌图形拆为四层等比矢量，不靠系统字体，
+/// 不读外部文件，也不必为每种 DPI 准备一份图标位图。
+pub fn logo(n: f32) -> Div {
+    let layer = |d: &str, color| {
+        let data = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path d="{d}"/></svg>"#
+        );
+        svg()
+            .data(data.as_bytes())
+            .absolute()
+            .inset_0()
+            .size(px(n))
+            .text_color(rgb(color))
+    };
+    div()
+        .relative()
+        .flex_none()
+        .size(px(n))
+        .rounded(px(n * 0.23))
+        .bg(rgb(0x24536a))
+        .child(layer("M42 60H164V217H60Q42 217 42 199Z", 0x628697))
+        .child(layer(
+            "M74 36H160L213 89V190Q213 207 196 207H74Q59 207 59 192V51Q59 36 74 36Z",
+            0xfaf9f4,
+        ))
+        .child(layer("M160 36L213 89H171Q160 89 160 78Z", 0xb8d4e0))
+        .child(layer("M87 36H115V96L101 84L87 96Z", 0xeeac40))
+        .child(layer("M88 123H181V136H88ZM88 152H153V165H88Z", 0x48758a))
+}
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let blend = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: blend(a.r, b.r),
+        g: blend(a.g, b.g),
+        b: blend(a.b, b.b),
+        a: blend(a.a, b.a),
+    }
 }
 /// 同一 24 单位网格手绘单色图标，避免字符字体回退成彩色 emoji 或缺字方块。
 pub fn icon(name: &str, n: f32) -> Svg {
+    state_icon(name, n, false)
+}
+fn state_icon(name: &str, n: f32, on: bool) -> Svg {
     let d = match name {
-        "rail" => {
+        "home" => "M2 11L12 3L22 11M5 9V20H10V14H14V20H19V9",
+        "delete" => "M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17",
+        "seam" if on => "M5 3H19V21H5ZM5 12H19",
+        "selbar" if !on => {
+            "M3 3L21 21M8 4H20Q22 4 22 6V10L21 12M15 13H4Q2 13 2 11V6L4 4M5 17V21M5 19H14"
+        }
+        "minimap" if !on => "M5 3H19Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3ZM17 3V21",
+        "night" if on => "M20.5 14A9 9 0 0 1 10 3.5A9 9 0 1 0 20.5 14Z",
+        "minimap" => {
             "M5 3H19Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3ZM14 3V21M17 7H18M17 11H18M17 15H18"
         }
-        "float" => {
+        "selbar" => {
             "M4 3H20Q22 3 22 5V10Q22 12 20 12H4Q2 12 2 10V5Q2 3 4 3ZM6 7.5H7M11.5 7.5H12.5M17 7.5H18M5 16V21M19 16V21M5 18.5H19"
         }
         "side" => "M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20",
@@ -169,8 +215,29 @@ pub fn icon(name: &str, n: f32) -> Svg {
         "copy" => "M9 9H20V21H9ZM5 16H4V3H15V5",
         _ => unreachable!("未注册的图标 {name}"),
     };
+    // 局部填充只改变固定路径的 alpha，图集仅缓存两种形态；不逐帧生成新 SVG。
+    let (fill, alpha) = match (name, on) {
+        ("home", true) => ("M2 11L12 3L22 11Z", 1.),
+        ("side", true) => ("M3 4H9V20H3Z", 0.88),
+        ("minimap", true) => ("M14 3H21V21H14Z", 0.48),
+        ("selbar", true) => ("M3 4H21V12H3ZM10 12H14L12 15Z", 0.46),
+        ("night", true) => (
+            "M20.5 14A9 9 0 0 1 10 3.5A9 9 0 1 0 20.5 14ZM17 1L18.4 5L22 6L18.4 7L17 11L15.6 7L12 6L15.6 5Z",
+            0.9,
+        ),
+        ("seam", true) => ("M5 10H19V14H5Z", 0.4),
+        ("select", true) => ("M6 6H18V18H6Z", 0.24),
+        ("hand", true) => (d, 0.28),
+        ("ink", true) => ("M4 17L17 4L21 6L7 20L3 21Z", 0.38),
+        _ => ("", 0.),
+    };
+    let stroke = if on && matches!(name, "select" | "hand" | "ink") {
+        2.15
+    } else {
+        1.75
+    };
     let data = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{d}" fill="none" stroke="black" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/></svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{fill}" opacity="{alpha}"/><path d="{d}" fill="none" stroke="black" stroke-width="{stroke}" stroke-linejoin="round" stroke-linecap="round"/></svg>"#
     );
     svg().data(data.as_bytes()).size(px(n)).flex_none()
 }
@@ -202,31 +269,62 @@ impl Render for Tip {
             })
     }
 }
-pub fn button(
-    name: &'static str,
-    hint: &'static str,
-    cmd: Cmd,
-    selected: bool,
-    cx: &Context<WorkspaceWindow>,
-) -> Stateful<Div> {
-    let t = theme(cx);
-    row()
-        .id(hint)
-        .flex_none()
-        .justify_center()
-        .w(px(30.))
-        .h(px(28.))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .text_color(t.ink)
-        .when(selected, |r| r.bg(t.soft).text_color(t.accent))
-        .hover(move |s| {
-            s.bg(if selected { t.line } else { t.canvas })
-                .text_color(t.accent)
-        })
-        .active(move |s| s.bg(t.line))
-        // GPUI 的内联 SVG 只检查自身颜色，不能依赖父元素继承。
-        .child(icon(name, 17.).text_color(if selected { t.accent } else { t.ink }))
-        .tooltip(move |_, cx| cx.new(|_| Tip(hint.into())).into())
-        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+impl WorkspaceWindow {
+    pub fn button(
+        &self,
+        name: &'static str,
+        hint: &'static str,
+        cmd: Cmd,
+        selected: bool,
+        cx: &Context<WorkspaceWindow>,
+    ) -> Stateful<Div> {
+        let t = theme(cx);
+        let tool = matches!(cmd, Cmd::Hand(_) | Cmd::Pen) && name != "check";
+        let hover = if self.ui.hot == Some((name, cmd)) {
+            self.ui.hover.value()
+        } else {
+            0.
+        };
+        let pop = if selected && tool {
+            anim::ease_out_back(self.ui.tool_pop.value())
+        } else {
+            1.
+        };
+        // 只变换已光栅化的图标，不改变按钮布局或热区。
+        let scale = 1. + 0.055 * hover + 0.14 * (pop - 1.);
+        let pose = gpui::Transformation::scale(size(scale, scale))
+            .with_translation(point(px(0.), px((1. - pop) * 2. - hover * 0.7)));
+        let color = if selected {
+            t.accent
+        } else {
+            mix(t.ink, t.accent, hover)
+        };
+        row()
+            .id(name)
+            .flex_none()
+            .justify_center()
+            .w(px(30.))
+            .h(px(28.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .cursor_pointer()
+            .when(selected && !tool, |r| r.bg(t.soft))
+            .hover(move |s| {
+                s.bg(mix(t.chrome, t.soft, 0.55))
+                    .border_color(mix(t.line, t.accent, 0.22))
+            })
+            .active(move |s| s.bg(t.line).pt(px(3.)))
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.ui.hover(name, cmd, *inside);
+                cx.notify();
+            }))
+            .child(
+                state_icon(name, 17., selected)
+                    .text_color(color)
+                    .with_transformation(pose),
+            )
+            .tooltip(move |_, cx| cx.new(|_| Tip(hint.into())).into())
+            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+    }
 }

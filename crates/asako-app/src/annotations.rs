@@ -344,7 +344,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         use Annotate::*;
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         let s = doc(cx, id);
         let marks = app(cx).notes.list(&s.meta);
         match action {
@@ -492,7 +492,7 @@ impl WorkspaceWindow {
                 if y - 54. >= top { y - 54. } else { end + 8. },
             )
         };
-        let right = (f32::from(screen.width) - rail::width(cx) - width - 8.).max(8.);
+        let right = (f32::from(screen.width) - self.rail_width() - width - 8.).max(8.);
         let mut tools = row()
             .absolute()
             .occlude()
@@ -512,28 +512,22 @@ impl WorkspaceWindow {
                 .gap_2()
                 .child(icon("note", 16.).text_color(t.accent))
                 .child(self.editor("添加本地备注…", cx))
-                .child(button("check", "保存备注|Enter", Cmd::Mark(Save), true, cx))
-                .child(button("close", "取消备注|Esc", Cmd::Cancel, false, cx));
+                .child(self.button("check", "保存备注|Enter", Cmd::Mark(Save), true, cx))
+                .child(self.button("close", "取消备注|Esc", Cmd::Cancel, false, cx));
         } else {
             tools = tools
-                .child(button("copy", "复制|Ctrl+C", Cmd::Copy, false, cx))
+                .child(self.button("copy", "复制|Ctrl+C", Cmd::Copy, false, cx))
                 .child(line(t));
             tools = tools.child(swatches(cx));
             tools = tools
                 .child(line(t))
-                .child(button(
-                    "underline",
-                    "下划线",
-                    Cmd::Mark(Underline),
-                    false,
-                    cx,
-                ))
-                .child(button("strike", "删除线", Cmd::Mark(Strike), false, cx))
-                .child(button("note", "添加备注", Cmd::Mark(Note(None)), false, cx));
+                .child(self.button("underline", "下划线", Cmd::Mark(Underline), false, cx))
+                .child(self.button("strike", "删除线", Cmd::Mark(Strike), false, cx))
+                .child(self.button("note", "添加备注", Cmd::Mark(Note(None)), false, cx));
             if !extensions.is_empty() {
                 tools = tools.child(line(t));
                 if extensions.len() > 2 {
-                    tools = tools.child(button(
+                    tools = tools.child(self.button(
                         "puzzle",
                         "划词 Mod",
                         Cmd::Extensions(asako_plugin::Placement::Selection),
@@ -583,68 +577,107 @@ impl WorkspaceWindow {
         for item in app(cx).notes.list(&doc(cx, id).meta) {
             let a = &item.annotation;
             let key = a.id;
-            let (label, text) = match &a.mark {
-                Mark::Highlight(_) => ("高亮", &item.excerpt),
-                Mark::Underline(_) => ("下划线", &item.excerpt),
-                Mark::Strikeout(_) => ("删除线", &item.excerpt),
-                Mark::Note { text, .. } => ("备注", text),
-                Mark::Ink { .. } => ("墨迹", &item.excerpt),
+            let (label, note) = match &a.mark {
+                Mark::Highlight(_) => ("高亮", None),
+                Mark::Underline(_) => ("下划线", None),
+                Mark::Strikeout(_) => ("删除线", None),
+                Mark::Note { text, .. } => ("备注", Some(text.clone())),
+                Mark::Ink { .. } => ("墨迹", None),
             };
-            let mut head = row()
-                .gap_2()
-                .child(
-                    div()
-                        .size(px(8.))
-                        .rounded_full()
-                        .bg(rgba(tint(a.color, 255))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(t.muted)
-                        .text_size(px(12.))
-                        .child(format!("{label}   ·   第 {} 页", a.page + 1)),
-                );
-            if matches!(a.mark, Mark::Note { .. }) {
-                head = head.child(button(
-                    "ink",
-                    "编辑备注",
-                    Cmd::Mark(Annotate::Note(Some(key))),
+            let tint = rgba(tint(a.color, 255));
+            let actions = row()
+                .opacity(0.)
+                .group_hover("mark", |r| r.opacity(1.))
+                .when(note.is_some(), |r| {
+                    r.child(self.button(
+                        "ink",
+                        "编辑备注",
+                        Cmd::Mark(Annotate::Note(Some(key))),
+                        false,
+                        cx,
+                    ))
+                })
+                .child(self.button(
+                    "delete",
+                    "删除标注",
+                    Cmd::Mark(Annotate::Delete(key)),
                     false,
                     cx,
                 ));
-            }
-            head = head.child(button(
-                "close",
-                "删除标注",
-                Cmd::Mark(Annotate::Delete(key)),
-                false,
-                cx,
-            ));
-            let text = text.clone();
+            let head = row()
+                .gap(px(8.))
+                .text_color(t.muted)
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .bg(t.chrome)
+                        .rounded_full()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .child(format!("第 {} 页", a.page + 1)),
+                )
+                .child(label)
+                .child(div().flex_1())
+                .child(actions);
+            // 备注正文和原文分别排版。点击摘录定位；编辑、删除在独立命中区，不会同时跳页。
+            let text = item.excerpt.clone();
+            let excerpt = col()
+                .id(("excerpt", key as usize))
+                .w_full()
+                .gap(px(7.))
+                .py(px(5.))
+                .line_height(px(20.))
+                .cursor_pointer()
+                .when(!text.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .w_full()
+                            .line_clamp(3)
+                            .overflow_hidden()
+                            .child(text.clone()),
+                    )
+                })
+                .when_some(note, |r, n| {
+                    r.child(
+                        div()
+                            .w_full()
+                            .bg(t.chrome)
+                            .rounded(px(7.))
+                            .p(px(7.))
+                            .child(n),
+                    )
+                })
+                .tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.act(Cmd::Mark(Annotate::Locate(key)), w, cx)
+                }));
             list = list.child(
                 col()
                     .id(("mark", key as usize))
+                    .group("mark")
+                    .relative()
                     .flex_none()
-                    .px_2()
-                    .py_1()
-                    .mb_1()
-                    .rounded_md()
-                    .hover(move |s| s.bg(t.chrome))
-                    .child(head)
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .py(px(7.))
+                    .mb(px(9.))
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(12.))
+                    .bg(t.elevated)
+                    .hover(move |r| r.border_color(mix(t.line, tint, 0.65)).shadow_sm())
                     .child(
                         div()
-                            .id(("excerpt", key as usize))
-                            .cursor_pointer()
-                            .w_full()
-                            .pb_2()
-                            .truncate()
-                            .child(text.clone())
-                            .tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.act(Cmd::Mark(Annotate::Locate(key)), w, cx)
-                            })),
-                    ),
+                            .absolute()
+                            .left_0()
+                            .top(px(12.))
+                            .bottom(px(12.))
+                            .w(px(3.))
+                            .bg(tint)
+                            .rounded_full(),
+                    )
+                    .child(head)
+                    .child(excerpt),
             );
         }
         list
@@ -683,7 +716,7 @@ impl Notes {
 }
 impl WorkspaceWindow {
     pub fn save_pdf(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         if !copy {
             return self.write_pdf(id, None, cx);
         }

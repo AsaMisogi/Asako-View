@@ -43,6 +43,9 @@ pub struct Bookmark {
     pub path: PathBuf,
     /// 与后端一致，从零计数；只在 HUD 和欢迎页显示时加一。
     pub page: usize,
+    /// 捕获时的总页数。旧记录为 0；主页不为补齐进度去后台打开整座书架。
+    #[serde(default)]
+    pub page_count: usize,
     pub zoom: f64,
     #[serde(default)]
     pub rotation: Rotation,
@@ -65,6 +68,7 @@ impl Bookmark {
         Self {
             path: path.to_owned(),
             page,
+            page_count: layout.len(),
             zoom,
             rotation: layout.rotation(page),
             page_offset_x: Some(view.scroll_x - rect.x),
@@ -220,6 +224,7 @@ mod tests {
                 && !c.close_to_tray
         );
         let b = &c.bookmarks[0];
+        assert_eq!(b.page_count, 0);
         assert_eq!(
             (b.rotation, b.page_offset_x, b.page_offset_y),
             (Rotation::R0, None, None)
@@ -316,6 +321,7 @@ mod tests {
         c.bookmarks.push(Bookmark {
             path: c.recent_files[0].clone(),
             page: 379,
+            page_count: 521,
             zoom: 64.,
             rotation: Rotation::R270,
             page_offset_x: Some(-13.75),

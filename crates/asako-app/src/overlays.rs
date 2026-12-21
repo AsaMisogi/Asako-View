@@ -9,12 +9,11 @@ type Action = (Cmd, String, &'static str, &'static str);
 pub struct HudState {
     near: bool,
     pulse: Option<gpui::Task<()>>,
-    alpha: f32,
-    transition: Option<(Instant, f32, bool)>,
+    alpha: anim::Tween,
 }
 impl HudState {
     pub fn opacity(&self) -> f32 {
-        self.alpha
+        self.alpha.value()
     }
 }
 /// 菜单项数由当前选区和启用的插件决定。先排出真实行高，再贴边翻转；
@@ -98,7 +97,8 @@ impl WorkspaceWindow {
         let c = &app(cx).config;
         let mut m = Menu::new(theme(cx));
         if self
-            .active
+            .nav
+            .reading()
             .is_some_and(|id| !doc(cx, id).selection.lines.is_empty())
             && f32::from(p.y) >= self.header(cx)
         {
@@ -126,13 +126,13 @@ impl WorkspaceWindow {
             m.item("取消选择", "close", Deselect, "", cx);
         } else {
             m.item(
-                if c.toolbar.visible(self.clean) {
+                if c.toolbar.visible(self.clean && !self.nav.home) {
                     "隐藏顶部工具栏"
                 } else {
                     "显示顶部工具栏"
                 },
                 "keys",
-                Toolbar(c.toolbar.toggle(self.clean)),
+                Toolbar(c.toolbar.toggle(self.clean && !self.nav.home)),
                 "",
                 cx,
             );
@@ -147,14 +147,14 @@ impl WorkspaceWindow {
                 "",
                 cx,
             );
-            if self.active.is_some() {
+            if self.nav.reading().is_some() {
                 m.item(
                     if c.minimap_rail {
                         "切回常规滚动条"
                     } else {
                         "显示右侧缩略图条"
                     },
-                    "rail",
+                    "minimap",
                     Minimap,
                     "",
                     cx,
@@ -165,7 +165,7 @@ impl WorkspaceWindow {
                     } else {
                         "开启划词悬浮工具条"
                     },
-                    "float",
+                    "selbar",
                     SelectionBar,
                     "",
                     cx,
@@ -224,11 +224,11 @@ impl WorkspaceWindow {
         }
     }
     pub fn hud_pointer(&mut self, pos: Point<Pixels>, w: &Window, cx: &mut Context<Self>) {
-        if self.active.is_none() {
+        if self.nav.reading().is_none() {
             return;
         }
         let viewport = w.viewport_size();
-        let center = (viewport.width + px(self.sidebar_width() - rail::width(cx))) / 2.;
+        let center = (viewport.width + px(self.sidebar_width() - self.rail_width())) / 2.;
         // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
         let margin = if self.hud_state.near { 32. } else { 0. };
         let near = pos.x >= px(self.sidebar_width())
@@ -236,33 +236,25 @@ impl WorkspaceWindow {
             && pos.y >= viewport.height - px(86. + margin);
         self.set_near(near, cx);
     }
-    pub fn hud_opacity(&mut self, w: &Window, cx: &App) -> f32 {
+    pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
         let h = &mut self.hud_state;
+        // 居中大弹窗打开时暂时收起底部悬浮条，避免浮条边缘从弹窗下方探出。
+        if matches!(
+            self.modal,
+            Modal::Settings | Modal::Palette | Modal::Note(_)
+        ) {
+            h.alpha = anim::Tween::at(0.);
+            return 0.;
+        }
         let mode = app(cx).config.hud;
         if mode != BarPolicy::Default || self.clean {
-            h.transition = None;
-            h.alpha = if mode.visible(self.clean) { 1. } else { 0. };
-            return h.alpha;
+            // 强制隐藏时立即释放命中区，Ctrl+G 不会和旧输入框重复。
+            h.alpha = anim::Tween::at(f32::from(mode.visible(self.clean)));
+            return h.alpha.value();
         }
         let show =
             h.near || h.pulse.is_some() || matches!(self.modal, Modal::Page | Modal::Presets);
-        let end = if show { 1. } else { 0. };
-        if h.alpha == end {
-            h.transition = None;
-            return end;
-        }
-        if h.transition.is_none_or(|(_, _, target)| target != show) {
-            h.transition = Some((Instant::now(), h.alpha, show));
-        }
-        let (start, from, _) = h.transition.unwrap();
-        let t = (start.elapsed().as_secs_f32() / 0.15).min(1.);
-        h.alpha = end + (from - end) * (1. - t).powi(3);
-        if t < 1. {
-            w.request_animation_frame();
-        } else {
-            h.transition = None;
-        }
-        h.alpha
+        h.alpha.to(f32::from(show), 180, frame)
     }
 }
 fn action(label: impl Into<String>, cmd: Cmd, selected: bool, cx: &Cx) -> Stateful<Div> {
@@ -277,48 +269,77 @@ fn action(label: impl Into<String>, cmd: Cmd, selected: bool, cx: &Cx) -> Statef
         .cursor_pointer()
         .when(selected, |s| s.bg(t.soft).text_color(t.accent))
         .hover(move |s| s.bg(t.canvas))
-        .active(move |s| s.bg(t.line))
+        .active(move |s| s.bg(t.line).pt(px(2.)))
         .child(label)
         .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
 }
-fn switch(cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
-    let t = theme(cx);
-    row()
-        .id(gpui::SharedString::from(format!("switch-{cmd:?}")))
-        .w(px(35.))
-        .h(px(20.))
-        .rounded_full()
-        .px(px(3.))
-        .bg(if on { t.accent } else { t.muted })
-        .cursor_pointer()
-        .when(on, |s| s.justify_end())
-        .hover(|s| s.opacity(0.83))
-        .active(|s| s.opacity(0.7))
-        .child(div().size(px(14.)).rounded_full().bg(t.elevated))
-        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
-}
 fn setting(name: &'static str) -> Div {
-    row().h(px(49.)).justify_between().child(name)
+    row().h(px(48.)).justify_between().child(name)
+}
+fn section(t: Theme) -> Div {
+    col()
+        .flex_none()
+        .px(px(15.))
+        .py(px(8.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(t.line)
+        .bg(t.elevated)
+}
+fn divider(t: Theme) -> Div {
+    div().h(px(1.)).flex_none().bg(t.line)
+}
+fn caption(t: Theme, label: &'static str) -> Div {
+    div().text_size(px(12.)).text_color(t.muted).child(label)
 }
 impl WorkspaceWindow {
+    fn switch(&self, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
+        let t = theme(cx);
+        let v = self.ui.switch(cmd, on);
+        row()
+            .relative()
+            .flex_none()
+            .id(gpui::SharedString::from(format!("switch-{cmd:?}")))
+            .w(px(36.))
+            .h(px(21.))
+            .rounded_full()
+            .bg(mix(mix(t.line, t.muted, 0.46), t.accent, v))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .active(|s| s.opacity(0.76))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3. + 15. * v))
+                    .size(px(15.))
+                    .rounded_full()
+                    .bg(rgb(0xffffff))
+                    .shadow_sm(),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+    }
+    fn compact_hud(&self, w: &Window) -> bool {
+        f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width() < 490.
+    }
     pub fn hud(&self, id: TabId, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let s = doc(cx, id);
         let page = s.current() + 1;
         let gap = app(cx).config.page_gap;
-        let available = f32::from(w.viewport_size().width) - self.sidebar_width() - rail::width(cx);
+        let compact = self.compact_hud(w);
         let mut pill = row()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .bg(t.elevated)
             .border_1()
             .border_color(t.line)
             .rounded_full()
-            .shadow_md()
-            .h(px(43.))
-            .px(px(9.))
+            .shadow_lg()
+            .h(px(46.))
+            .px(px(if compact { 5. } else { 11. }))
             .occlude()
-            .child(button("prev", "上一页|PageUp", Prev, false, cx));
+            .child(self.button("prev", "上一页|PageUp", Prev, false, cx));
         if self.modal == Modal::Page {
             pill = pill.child(
                 row()
@@ -327,28 +348,34 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .border_1()
                     .border_color(t.accent)
+                    .opacity(self.ui.overlay.value())
+                    .mt(px(6. * (1. - self.ui.overlay.value())))
                     .child(self.editor("页码", cx)),
             );
         } else {
             pill = pill.child(
                 action(page.to_string(), Go, false, cx)
                     .min_w(px(38.))
+                    .px(px(if compact { 4. } else { 8. }))
                     .font_family("Consolas")
                     .text_size(px(14.))
                     .text_color(t.accent)
                     .tooltip(|_, cx| cx.new(|_| Tip("跳转页码|Ctrl+G".into())).into()),
             );
         }
-        pill = pill
-            .child(
+        // 双栏全开时最小画布只有 306 px，优先确保页码和倍率永远能点到。
+        if !compact || (self.modal != Modal::Page && s.meta.pages.len() < 10000) {
+            pill = pill.child(
                 mono()
                     .text_color(t.muted)
                     .pr(px(5.))
                     .child(format!("/ {}", s.meta.pages.len())),
-            )
-            .child(button("next", "下一页|PageDown", Next, false, cx))
+            );
+        }
+        pill = pill
+            .child(self.button("next", "下一页|PageDown", Next, false, cx))
             .child(line(t))
-            .child(button("minus", "缩小", Scale(0.8), false, cx))
+            .child(self.button("minus", "缩小", Scale(0.8), false, cx))
             .child(
                 action(
                     format!("{:.0}%", s.view.zoom() * 100.),
@@ -356,27 +383,46 @@ impl WorkspaceWindow {
                     self.modal == Modal::Presets,
                     cx,
                 )
-                .w(px(60.))
+                .w(px(65.))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| {
+                        Tip(if compact {
+                            "缩放与页面工具"
+                        } else {
+                            "选择缩放比例"
+                        }
+                        .into())
+                    })
+                    .into()
+                })
                 .font_family("Consolas")
                 .text_size(px(14.)),
             )
-            .child(button("plus", "放大", Scale(1.25), false, cx))
-            .child(line(t))
-            .child(button("width", "适配宽度|Ctrl+1", Fit(true), false, cx))
-            .child(button("fit", "适配整页|Ctrl+2", Fit(false), false, cx));
-        if available > 465. {
-            pill = pill.child(button("actual", "实际大小|Ctrl+0", Zoom(1.), false, cx));
+            .child(self.button("plus", "放大", Scale(1.25), false, cx));
+        if !compact {
+            pill = pill
+                .child(line(t))
+                .child(self.button("width", "适配宽度|Ctrl+1", Fit(true), false, cx))
+                .child(self.button("fit", "适配整页|Ctrl+2", Fit(false), false, cx));
+            pill = pill.child(self.button("actual", "实际大小|Ctrl+0", Zoom(1.), false, cx));
+            pill = pill
+                .child(self.button(
+                    "seam",
+                    if gap == 0. {
+                        "切换为卡片间距"
+                    } else {
+                        "无缝拼接"
+                    },
+                    Seam,
+                    gap == 0.,
+                    cx,
+                ))
+                .child(self.button("rotate", "顺时针旋转", Rotate, false, cx));
         }
-        pill = pill
-            .child(button("seam", "无缝拼接", Seam, gap == 0., cx))
-            .child(button("rotate", "顺时针旋转", Rotate, false, cx));
         row()
             .absolute()
-            // 极窄窗口同时展开两侧栏时，胶囊借用左栏下缘，不遮住右侧滑框。
-            .left(px(
-                (self.sidebar_width() - (455. - available).max(0.)).max(0.)
-            ))
-            .right(px(rail::width(cx)))
+            .left(px(self.sidebar_width()))
+            .right(px(self.rail_width()))
             .bottom(px(20.))
             .justify_center()
             .child(pill)
@@ -410,15 +456,19 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(div().flex_1())
-            .child(button("close", "关闭设置|Esc", Cmd::Cancel, false, cx));
+            .child(self.button("close", "关闭设置|Esc", Cmd::Cancel, false, cx));
         let shared = |body: Div| {
-            panel(t).w(px(566.)).child(tabs).child(
-                col()
-                    .id(("settings-scroll", self.settings_page as usize))
-                    .max_h(height - px(90.))
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            panel(t)
+                .w(px(606.))
+                .bg(t.surface)
+                .child(tabs.bg(t.elevated).rounded_t(px(13.)))
+                .child(
+                    col()
+                        .id(("settings-scroll", self.settings_page as usize))
+                        .max_h(height - px(90.))
+                        .overflow_y_scroll()
+                        .child(body),
+                )
         };
         if self.settings_page == SettingsPage::Mods {
             return shared(self.mod_manager(cx));
@@ -427,56 +477,94 @@ impl WorkspaceWindow {
             return shared(self.system_settings(cx));
         }
         let all = &app(cx).mods.themes;
-        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(14.));
+        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
         for (i, entry) in all.iter().enumerate() {
             let swatch = entry.colors;
             let selected = c.theme_id == entry.id;
+            let title = entry.name.clone();
+            // 双语主题在卡面优先使用完整中文名；上方标题和悬停仍给出原名。
+            let short = title
+                .split_once(' ')
+                .filter(|(name, _)| !name.is_ascii())
+                .map_or(title.as_str(), |(name, _)| name)
+                .to_owned();
+            // 预览完全取自同一组 Theme token，插件不需要额外缩略图或特殊分支。
+            let preview = col()
+                .rounded(px(6.))
+                .overflow_hidden()
+                .h(px(62.))
+                .bg(swatch.canvas)
+                .child(
+                    row()
+                        .h(px(13.))
+                        .bg(swatch.chrome)
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .child(div().size(px(5.)).rounded_full().bg(swatch.accent))
+                        .child(div().h(px(3.)).w(px(24.)).rounded_full().bg(swatch.muted)),
+                )
+                .child(
+                    row().flex_1().justify_center().child(
+                        row()
+                            .w(px(61.))
+                            .h(px(36.))
+                            .rounded(px(4.))
+                            .bg(swatch.surface)
+                            .justify_center()
+                            .gap(px(5.))
+                            .shadow_sm()
+                            .child(
+                                div()
+                                    .font_family("Georgia")
+                                    .text_size(px(18.))
+                                    .text_color(swatch.ink)
+                                    .child("Aa"),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(4.))
+                                    .child(div().w(px(17.)).h(px(2.)).bg(swatch.muted))
+                                    .child(div().w(px(12.)).h(px(2.)).bg(swatch.accent)),
+                            ),
+                    ),
+                );
             cards = cards.child(
                 col()
                     .id(("theme", i))
-                    .w(px(98.))
+                    .relative()
+                    .flex_none()
+                    .w(px(101.))
                     .p(px(4.))
                     .border_1()
-                    .rounded(px(9.))
+                    .rounded(px(10.))
                     .cursor_pointer()
                     .border_color(if selected { t.accent } else { t.line })
-                    .when(selected, |s| s.bg(t.soft))
-                    .hover(move |s| s.border_color(t.accent))
+                    .when(selected, |r| r.bg(t.soft).text_color(t.accent))
+                    .hover(move |s| s.border_color(t.accent).shadow_sm())
                     .active(move |s| s.bg(t.canvas))
+                    .child(preview)
                     .child(
-                        col()
-                            .h(px(49.))
-                            .bg(swatch.canvas)
-                            .rounded(px(5.))
-                            .child(div().h(px(9.)).bg(swatch.chrome))
-                            .child(
-                                row()
-                                    .justify_center()
-                                    .gap(px(7.))
-                                    .flex_1()
-                                    .bg(swatch.surface)
-                                    .child(
-                                        div()
-                                            .font_family("Georgia")
-                                            .text_size(px(20.))
-                                            .text_color(swatch.ink)
-                                            .child("Aa"),
-                                    )
-                                    .child(div().size(px(8.)).rounded_full().bg(swatch.accent)),
-                            ),
+                        row()
+                            .justify_center()
+                            .h(px(26.))
+                            .text_size(px(12.))
+                            .child(div().min_w_0().truncate().child(short)),
                     )
-                    .child(
-                        row().justify_center().h(px(24.)).text_size(px(12.)).child(
-                            div().truncate().child(
-                                entry
-                                    .name
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                            ),
-                        ),
-                    )
+                    .when(selected, |r| {
+                        r.child(
+                            row()
+                                .absolute()
+                                .top(px(7.))
+                                .right(px(7.))
+                                .justify_center()
+                                .size(px(17.))
+                                .rounded_full()
+                                .bg(t.accent)
+                                .shadow_sm()
+                                .child(icon("check", 12.).text_color(t.elevated)),
+                        )
+                    })
+                    .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
                     .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx))),
             );
         }
@@ -505,102 +593,111 @@ impl WorkspaceWindow {
             }
             setting(label).child(choices)
         };
-        let body =
-            col()
-                .flex_none()
-                .p(px(20.))
-                .child(
-                    div()
-                        .text_color(t.muted)
-                        .text_size(px(12.))
-                        .mb_2()
-                        .child(format!(
-                            "界面主题   /   {}",
-                            all.iter()
-                                .find(|s| s.id == c.theme_id)
-                                .unwrap_or(&all[0])
-                                .name
-                        )),
-                )
-                .child(cards)
-                .child(div().h(px(1.)).bg(t.line))
-                .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
-                .child(policies("底部阅读栏", c.hud, Cmd::Hud))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.muted)
-                        .mb_3()
-                        .child("默认随 F11 收起。底栏闲置时自动隐藏，移近下沿即可唤出。"),
-                )
-                .child(div().h(px(1.)).bg(t.line))
-                .child(setting("夜间纸面").child(switch(Cmd::Invert, c.dark_invert, cx)))
-                .child(
-                    row()
-                        .h(px(51.))
-                        .justify_between()
-                        .child(col().gap_1().child("反转滚轮行为").child(
-                            div().text_size(px(12.)).text_color(t.muted).child(
+        let current = all
+            .iter()
+            .find(|entry| entry.id == c.theme_id)
+            .unwrap_or(&all[0]);
+        let body = col()
+            .flex_none()
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                section(t)
+                    .child(
+                        row()
+                            .h(px(33.))
+                            .mb(px(6.))
+                            .gap(px(10.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("界面主题"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.muted)
+                                    .truncate()
+                                    .child(current.name.clone()),
+                            ),
+                    )
+                    .child(cards),
+            )
+            .child(
+                section(t)
+                    .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
+                    .child(divider(t))
+                    .child(policies("底部阅读栏", c.hud, Cmd::Hud))
+                    .child(
+                        caption(t, "默认随 F11 收起。底栏闲置时自动隐藏，移近下沿即可唤出。")
+                            .mb(px(8.)),
+                    ),
+            )
+            .child(
+                section(t)
+                    .child(setting("夜间纸面").child(self.switch(Cmd::Invert, c.dark_invert, cx)))
+                    .child(divider(t))
+                    .child(
+                        row()
+                            .h(px(59.))
+                            .justify_between()
+                            .child(col().gap(px(3.)).child("反转滚轮行为").child(caption(
+                                t,
                                 if c.swap_wheel_zoom {
                                     "滚轮缩放，Ctrl + 滚轮滚动"
                                 } else {
                                     "滚轮滚动，Ctrl + 滚轮缩放"
                                 },
-                            ),
-                        ))
-                        .child(switch(Cmd::Swap, c.swap_wheel_zoom, cx)),
-                )
-                .child(
-                    row()
-                        .h(px(53.))
-                        .justify_between()
-                        .child(
-                            col()
-                                .gap_1()
-                                .child("自由锚点缩放（允许页面偏离中心）")
-                                .child(div().text_size(px(12.)).text_color(t.muted).child(
-                                "默认窄页居中，放大后跟随指针。开启后，窄页也会随指针左右移动。",
-                            )),
-                        )
-                        .child(switch(Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
-                )
-                .child(
-                    setting("页间距").child(
+                            )))
+                            .child(self.switch(Cmd::Swap, c.swap_wheel_zoom, cx)),
+                    )
+                    .child(divider(t))
+                    .child(
                         row()
-                            .gap_1()
-                            .child(action("无缝", Cmd::Gap(0.), gap == 0., cx))
-                            .child(button(
-                                "minus",
-                                "减小间距",
-                                Cmd::Gap((gap - 1.).max(0.)),
-                                false,
-                                cx,
-                            ))
-                            .child(
-                                mono()
-                                    .w(px(46.))
-                                    .text_center()
-                                    .child(format!("{gap:.0} px")),
-                            )
-                            .child(button(
-                                "plus",
-                                "增大间距",
-                                Cmd::Gap((gap + 1.).min(24.)),
-                                false,
-                                cx,
-                            )),
-                    ),
-                )
-                .child(setting("纹理缓存上限  ·  MB").child(budget));
+                            .h(px(59.))
+                            .justify_between()
+                            .child(col().gap(px(3.)).child("自由锚点缩放").child(caption(
+                                t,
+                                "默认窄页居中。开启后，窄页也会跟随指针左右移动。",
+                            )))
+                            .child(self.switch(Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
+                    )
+                    .child(divider(t))
+                    .child(
+                        setting("页间距").child(
+                            row()
+                                .gap_1()
+                                .child(action("无缝", Cmd::Gap(0.), gap == 0., cx))
+                                .child(self.button(
+                                    "minus",
+                                    "减小间距",
+                                    Cmd::Gap((gap - 1.).max(0.)),
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    mono()
+                                        .w(px(46.))
+                                        .text_center()
+                                        .child(format!("{gap:.0} px")),
+                                )
+                                .child(self.button(
+                                    "plus",
+                                    "增大间距",
+                                    Cmd::Gap((gap + 1.).min(24.)),
+                                    false,
+                                    cx,
+                                )),
+                        ),
+                    )
+                    .child(divider(t))
+                    .child(setting("纹理缓存上限  ·  MB").child(budget)),
+            );
         shared(body)
     }
     fn system_settings(&self, cx: &Cx) -> Div {
         use Preference::*;
         let t = theme(cx);
         let c = &app(cx).config;
-        let section = |label: &'static str| {
+        let heading = |label: &'static str| {
             row()
-                .mt(px(14.))
+                .mt(px(5.))
                 .mb(px(5.))
                 .gap_3()
                 .text_color(t.muted)
@@ -653,74 +750,82 @@ impl WorkspaceWindow {
                 .justify_between()
                 .px_2()
                 .child(label)
-                .child(switch(Cmd::Prefer(pref), on, cx))
+                .child(self.switch(Cmd::Prefer(pref), on, cx))
         };
         col()
             .flex_none()
-            .px(px(20.))
-            .pt(px(14.))
-            .pb(px(19.))
-            .child(setting("新打开文档的默认方式").px_2().child(choices))
-            .child(section("启动时页面"))
-            .child(check(
-                Recent,
-                "主页显示最近打开的文件列表",
-                c.show_recent_on_home,
-                false,
-                true,
-            ))
-            .child(check(
-                KeepFiles,
-                "保留之前打开的文件",
-                c.keep_open_files,
-                false,
-                true,
-            ))
-            .child(check(
-                Restore,
-                "启动时加载之前关闭时正在浏览的文件",
-                c.restore_last_session,
-                false,
-                c.keep_open_files,
-            ))
+            .p(px(16.))
+            .gap(px(12.))
+            .child(section(t).child(setting("新打开文档的默认方式").px_2().child(choices)))
             .child(
-                check(
-                    Position,
-                    "定位到之前阅读的位置",
-                    c.restore_reading_position,
-                    true,
-                    true,
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(t.muted)
-                        .child("手动打开时也生效"),
-                ),
+                section(t)
+                    .child(heading("启动时页面"))
+                    .child(check(
+                        Recent,
+                        "主页显示最近打开的文件列表",
+                        c.show_recent_on_home,
+                        false,
+                        true,
+                    ))
+                    .child(check(
+                        KeepFiles,
+                        "保留之前打开的文件",
+                        c.keep_open_files,
+                        false,
+                        true,
+                    ))
+                    .child(check(
+                        Restore,
+                        "启动时加载之前关闭时正在浏览的文件",
+                        c.restore_last_session,
+                        false,
+                        c.keep_open_files,
+                    ))
+                    .child(
+                        check(
+                            Position,
+                            "定位到之前阅读的位置",
+                            c.restore_reading_position,
+                            true,
+                            true,
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.muted)
+                                .child("手动打开时也生效"),
+                        ),
+                    ),
             )
-            .child(section("系统托盘"))
-            .child(toggle(
-                "最小化时隐藏到右下角系统托盘",
-                Minimize,
-                c.minimize_to_tray,
-            ))
-            .child(toggle("点击关闭按钮时最小化到托盘", Close, c.close_to_tray))
             .child(
-                row()
-                    .px_2()
-                    .text_color(t.muted)
-                    .text_size(px(12.))
-                    .child("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。"),
+                section(t)
+                    .child(heading("系统托盘"))
+                    .child(toggle(
+                        "最小化时隐藏到右下角系统托盘",
+                        Minimize,
+                        c.minimize_to_tray,
+                    ))
+                    .child(toggle("点击关闭按钮时最小化到托盘", Close, c.close_to_tray))
+                    .child(
+                        row()
+                            .px_2()
+                            .text_color(t.muted)
+                            .text_size(px(12.))
+                            .child("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。"),
+                    ),
             )
-            .child(section("随 Windows 启动"))
-            .child(toggle("开机自动启动 AsakoView", Autostart, c.autostart))
-            .child(check(
-                StartHidden,
-                "开机自启时最小化到托盘",
-                c.autostart_minimized,
-                true,
-                c.autostart,
-            ))
+            .child(
+                section(t)
+                    .child(heading("随 Windows 启动"))
+                    .child(toggle("开机自动启动 AsakoView", Autostart, c.autostart))
+                    .child(check(
+                        StartHidden,
+                        "开机自启时最小化到托盘",
+                        c.autostart_minimized,
+                        true,
+                        c.autostart,
+                    )),
+            )
     }
     fn mod_manager(&self, cx: &Cx) -> Div {
         use asako_plugin::Kind;
@@ -747,13 +852,20 @@ impl WorkspaceWindow {
                         catalog.installed.len()
                     ))),
         );
+        list = list.child(
+            caption(
+                t,
+                "主题启用后可在「外观与阅读」中预览，脚本命令可在命令面板中查找。",
+            )
+            .mb_3(),
+        );
         let card = || {
             col()
                 .flex_none()
                 .rounded(px(11.))
                 .border_1()
                 .border_color(t.line)
-                .bg(t.surface)
+                .bg(t.elevated)
                 .p(px(15.))
                 .mb_3()
                 .gap_2()
@@ -819,7 +931,7 @@ impl WorkspaceWindow {
             let path = p.directory.display().to_string();
             list = list.child(
                 card()
-                    .child(head.child(switch(Cmd::Toggle(i), p.enabled, cx)))
+                    .child(head.child(self.switch(Cmd::Toggle(i), p.enabled, cx)))
                     .child(m.description.clone())
                     .child(
                         caption()
@@ -882,6 +994,16 @@ impl WorkspaceWindow {
                 "new window open",
                 "Ctrl+Shift+O",
             ),
+            (
+                Desk,
+                if self.nav.home && self.nav.active.is_some() {
+                    "返回阅读 · 主页"
+                } else {
+                    "回到主页"
+                },
+                "home desk",
+                "Alt+Home",
+            ),
             (System, "启动与系统", "startup tray system", ""),
             (Cycle, "切换主题", "theme cycle", ""),
             (Swap, "反转滚轮行为", "swap wheel zoom", ""),
@@ -890,7 +1012,7 @@ impl WorkspaceWindow {
             (Invert, "切换夜间纸面", "night invert", ""),
             (Seam, "切换无缝拼接", "gap seamless", ""),
         ];
-        if self.active.is_some() {
+        if self.nav.reading().is_some() {
             items.extend([
                 (SavePdf(false), "保存到 PDF", "save", "Ctrl+S"),
                 (
@@ -936,8 +1058,10 @@ impl WorkspaceWindow {
             items.clear();
         }
         let placement = self.placement.unwrap_or(asako_plugin::Placement::Palette);
-        for (i, j, c) in app(cx).mods.catalog.commands(placement) {
-            items.push((Run(i, j), c.title.clone(), "插件 mod", "Mod"));
+        if self.nav.reading().is_some() {
+            for (i, j, c) in app(cx).mods.catalog.commands(placement) {
+                items.push((Run(i, j), c.title.clone(), "插件 mod", "Mod"));
+            }
         }
         let q = self.field.value.to_lowercase();
         items.retain(|(_, name, en, key)| {
@@ -1015,24 +1139,31 @@ impl WorkspaceWindow {
                 ),
         )
     }
-    pub fn decorate(&self, mut root: Div, w: &Window, cx: &Cx) -> Div {
+    pub fn decorate(&mut self, mut root: Div, w: &Window, cx: &Cx, frame: &mut anim::Frame) -> Div {
+        let alpha = self.ui.overlay.value();
+        let rise = px(6. * (1. - alpha));
         let t = theme(cx);
         let dims = w.viewport_size();
         if matches!(
             self.modal,
             Modal::Settings | Modal::Palette | Modal::Tab(..) | Modal::Bars(_) | Modal::Presets
         ) {
-            let blocker = div().absolute().inset_0().occlude().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, w, cx| {
-                    let dismiss = if matches!(this.modal, Modal::Bars(_)) {
-                        Cmd::Deselect
-                    } else {
-                        Cmd::Cancel
-                    };
-                    this.act(dismiss, w, cx);
-                }),
-            );
+            let blocker = div()
+                .absolute()
+                .inset_0()
+                .opacity(alpha)
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, w, cx| {
+                        let dismiss = if matches!(this.modal, Modal::Bars(_)) {
+                            Cmd::Deselect
+                        } else {
+                            Cmd::Cancel
+                        };
+                        this.act(dismiss, w, cx);
+                    }),
+                );
             root = root.child(blocker.when(
                 matches!(self.modal, Modal::Settings | Modal::Palette),
                 |d| d.bg(rgba(0x10141a59)),
@@ -1040,20 +1171,29 @@ impl WorkspaceWindow {
         }
         match self.modal {
             Modal::Settings | Modal::Palette => {
-                root = root.child(row().absolute().inset_0().justify_center().child(
-                    if self.modal == Modal::Settings {
-                        self.settings(dims.height, cx)
-                    } else {
-                        self.palette(cx)
-                    },
-                ));
+                root = root.child(
+                    row()
+                        .absolute()
+                        .inset_0()
+                        .opacity(alpha)
+                        .pt(rise * 2.)
+                        .justify_center()
+                        .child(if self.modal == Modal::Settings {
+                            self.settings(dims.height, cx)
+                        } else {
+                            self.palette(cx)
+                        }),
+                );
             }
-            Modal::Bars(p) => root = root.child(self.context_menu(p, w, cx)),
+            Modal::Bars(p) => {
+                root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
+            }
             Modal::Tab(id, x, y) => {
                 let mut menu = panel(t)
                     .absolute()
                     .left(px(x).min(dims.width - px(193.)))
-                    .top(px(y))
+                    .top(px(y) + rise)
+                    .opacity(alpha)
                     .w(px(185.))
                     .p(px(5.));
                 for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
@@ -1076,7 +1216,7 @@ impl WorkspaceWindow {
                                     0 => this.tear(id, point(px(x), px(y + 55.)), w, cx),
                                     1 => this.remove(id, false, w, cx),
                                     _ => {
-                                        let tabs = this.tabs.clone();
+                                        let tabs = this.nav.tabs.clone();
                                         let mut right = false;
                                         for other in tabs {
                                             if other == id {
@@ -1094,7 +1234,45 @@ impl WorkspaceWindow {
                 root = root.child(menu);
             }
             Modal::Presets => {
-                let mut menu = panel(t).w(px(118.)).p(px(6.));
+                let compact = self.compact_hud(w);
+                let mut menu = panel(t).w(px(if compact { 172. } else { 118. })).p(px(6.));
+                if compact {
+                    menu = menu
+                        .child(
+                            row()
+                                .justify_center()
+                                .child(self.button(
+                                    "width",
+                                    "适配宽度|Ctrl+1",
+                                    Cmd::Fit(true),
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.button(
+                                    "fit",
+                                    "适配整页|Ctrl+2",
+                                    Cmd::Fit(false),
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.button(
+                                    "actual",
+                                    "实际大小|Ctrl+0",
+                                    Cmd::Zoom(1.),
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.button(
+                                    "seam",
+                                    "切换无缝拼接",
+                                    Cmd::Seam,
+                                    app(cx).config.page_gap == 0.,
+                                    cx,
+                                ))
+                                .child(self.button("rotate", "顺时针旋转", Cmd::Rotate, false, cx)),
+                        )
+                        .child(divider(t).my(px(5.)));
+                }
                 for z in [50, 75, 100, 125, 150, 200, 400, 800, 1600] {
                     menu = menu.child(
                         action(format!("{z}%"), Cmd::Zoom(z as f64 / 100.), false, cx)
@@ -1105,14 +1283,15 @@ impl WorkspaceWindow {
                     row()
                         .absolute()
                         .left(px(self.sidebar_width()))
-                        .right(px(rail::width(cx)))
-                        .bottom(px(70.))
+                        .right(px(self.rail_width()))
+                        .bottom(px(74.) - rise)
+                        .opacity(alpha)
                         .justify_center()
                         .child(menu),
                 );
             }
             Modal::Search => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.reading() {
                     let s = &doc(cx, id).search;
                     let count = if s.pending {
                         "搜索中".into()
@@ -1126,8 +1305,9 @@ impl WorkspaceWindow {
                     root = root.child(
                         panel(t)
                             .absolute()
-                            .top(px(self.header(cx) + 10.))
-                            .right(px(15. + rail::width(cx)))
+                            .top(px(self.header(cx) + 10.) + rise)
+                            .opacity(alpha)
+                            .right(px(15. + self.rail_width()))
                             .w(px(387.))
                             .p(px(7.))
                             .child(
@@ -1138,35 +1318,42 @@ impl WorkspaceWindow {
                                     .child(
                                         mono().text_size(px(12.)).text_color(t.muted).child(count),
                                     )
-                                    .child(button(
+                                    .child(self.button(
                                         "up",
                                         "上一个|Shift+Enter",
                                         Cmd::NextHit(true),
                                         false,
                                         cx,
                                     ))
-                                    .child(button(
+                                    .child(self.button(
                                         "down",
                                         "下一个|Enter",
                                         Cmd::NextHit(false),
                                         false,
                                         cx,
                                     ))
-                                    .child(button("close", "关闭搜索|Esc", Cmd::Cancel, false, cx)),
+                                    .child(self.button(
+                                        "close",
+                                        "关闭搜索|Esc",
+                                        Cmd::Cancel,
+                                        false,
+                                        cx,
+                                    )),
                             ),
                     );
                 }
             }
             Modal::Page if !app(cx).config.hud.visible(self.clean) => {
-                if let Some(id) = self.active {
+                if let Some(id) = self.nav.reading() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
                     root =
                         root.child(
                             row()
                                 .absolute()
                                 .left(px(self.sidebar_width()))
-                                .right(px(rail::width(cx)))
-                                .bottom(px(20.))
+                                .right(px(self.rail_width()))
+                                .bottom(px(20.) - rise)
+                                .opacity(alpha)
                                 .justify_center()
                                 .child(
                                     panel(t).w(px(200.)).px_3().py_2().child(
@@ -1207,15 +1394,17 @@ impl WorkspaceWindow {
         let message = self
             .message
             .clone()
-            .or_else(|| self.active.and_then(|id| doc(cx, id).error.clone()))
+            .or_else(|| self.nav.reading().and_then(|id| doc(cx, id).error.clone()))
             .or_else(|| (self.loading > 0).then(|| "正在打开…".to_string()));
+        let show = self.ui.notice.enter(message.is_some(), 150, frame);
         if let Some(msg) = message {
             root = root.child(
                 row()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(85.))
+                    .bottom(px(85. - 6. * (1. - show)))
+                    .opacity(show)
                     .justify_center()
                     .child(panel(t).max_w(px(500.)).px_3().py_2().child(msg)),
             );

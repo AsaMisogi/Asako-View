@@ -221,7 +221,15 @@ impl DocumentSession {
     }
 }
 /// 在事件与光栅结果驱动下绘制，无动画时不跑空循环。
-fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
+fn paint(
+    id: TabId,
+    now: Instant,
+    progress: bool,
+    sliding: bool,
+    area: Bounds<Pixels>,
+    w: &mut Window,
+    cx: &mut App,
+) {
     if !app(cx).sessions.contains_key(&id) {
         return;
     }
@@ -234,10 +242,16 @@ fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut
     );
     let s = edit(cx, id);
     if s.dimensions != dims {
+        // 两侧栏滑动时只改变可见宽度，不改变瓦片坐标或采样倍率。
+        // 沿用在途请求，避免每一帧作废、重发同一批高清图；动画已负责调度下一帧。
+        let width_only = sliding && dims.1 == s.dimensions.1 && dims.2 == s.dimensions.2;
         s.dimensions = dims;
         s.constrain();
-        edit(cx, id).advance();
-        cx.notify(doc(cx, id).owner);
+        if !width_only {
+            s.advance();
+            let owner = s.owner;
+            cx.notify(owner);
+        }
     }
     let s = edit(cx, id);
     let v = s.frame(now);
@@ -346,11 +360,31 @@ fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut
         w.paint_quad(fill(bounds(r, area.origin), rgba(color)));
     }
     ink::paint(doc(cx, id), &v, area, w, cx);
+    // 以实际显示帧而非输入目标计算，和滚动条共享整书像素行程；不另开动画或命中层。
+    if progress {
+        let s = doc(cx, id);
+        let (min, span) = motion::limits(s.layout.bounds(v.zoom()).height, s.dimensions.1);
+        let fraction = if span > 0. {
+            ((v.scroll_y - min) / span).clamp(0., 1.) as f32
+        } else {
+            1.
+        };
+        let band = Bounds::new(area.origin, size(area.size.width * fraction, px(2.)));
+        w.paint_quad(fill(
+            band,
+            gpui::Rgba {
+                a: 0.8,
+                ..theme(cx).accent
+            },
+        ));
+    }
 }
 
 impl WorkspaceWindow {
     pub fn reader(&self, id: TabId, now: Instant, cx: &Context<Self>) -> Div {
         // 布局阶段的便签与稍后 paint 中的纸面、墨迹共用同一帧采样时刻。
+        let sliding = self.ui.drawer.running() || self.ui.rail.running();
+        let progress = !self.clean && app(cx).config.toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
         } else if self.hand || self.space {
@@ -371,7 +405,13 @@ impl WorkspaceWindow {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::begin_drag))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_drag))
-            .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(id, now, b, w, cx)).size_full())
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, w, cx| paint(id, now, progress, sliding, b, w, cx),
+                )
+                .size_full(),
+            )
             .children(self.note_pins(id, now, cx))
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
@@ -381,7 +421,7 @@ impl WorkspaceWindow {
         )
     }
     pub fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         if self.drag.is_some() {
             return;
         }
@@ -437,7 +477,7 @@ impl WorkspaceWindow {
         }
     }
     fn begin_drag(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         self.modal = Modal::None;
         self.drag = None;
         let (x, y) = self.local(e.position, cx);
@@ -479,7 +519,7 @@ impl WorkspaceWindow {
         }
     }
     pub fn selecting(&self, origin: Point<Pixels>, pos: Point<Pixels>, cx: &mut App) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         let (x, y) = self.local(pos, cx);
         let s = edit(cx, id);
         let Some((page, ..)) = s.selection.start else {

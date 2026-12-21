@@ -127,17 +127,12 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let mut strip = row()
             .occlude()
-            .absolute()
-            .top(px(self.header(cx) + 12.))
-            .left(px(self.sidebar_width() + 16.))
-            .h(px(39.))
-            .px_2()
-            .gap_1()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(t.line)
-            .bg(t.elevated)
-            .shadow_md();
+            .flex_none()
+            .h(px(32.))
+            .px(px(5.))
+            .gap(px(2.))
+            .rounded(px(10.))
+            .bg(t.chrome);
         for (i, color) in [Color::Amber, Color::Sage, Color::Sky, Color::Rose]
             .into_iter()
             .enumerate()
@@ -153,8 +148,13 @@ impl WorkspaceWindow {
                     .when(self.pen_style.color == color, |r| {
                         r.border_2().border_color(ink)
                     })
-                    .hover(move |s| s.bg(t.chrome))
+                    .hover(move |s| s.bg(t.elevated))
+                    .active(move |s| s.bg(t.line).pt(px(2.)))
                     .child(div().size(px(15.)).rounded_full().bg(ink))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip(["琥珀", "青苔", "晴空", "珊瑚"][i].into()))
+                            .into()
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pen_style.color = color;
                         cx.notify();
@@ -175,7 +175,8 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .cursor_pointer()
                     .when(self.pen_style.width == width, |r| r.bg(t.soft))
-                    .hover(move |s| s.bg(t.chrome))
+                    .hover(move |s| s.bg(t.elevated))
+                    .active(move |s| s.bg(t.line).pt(px(2.)))
                     .child(
                         div()
                             .w(px(17.))
@@ -194,7 +195,7 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        strip.child(button("check", "结束手绘|P", Cmd::Pen, false, cx))
+        strip.child(self.button("check", "结束手绘|P", Cmd::Pen, false, cx))
     }
 }
 pub fn paint(

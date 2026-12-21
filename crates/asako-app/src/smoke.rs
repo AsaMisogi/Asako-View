@@ -48,6 +48,16 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
     })
     .detach();
 }
+fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
+    w.dispatch_event(
+        PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+}
 fn press(
     w: &mut Window,
     cx: &mut App,
@@ -81,8 +91,8 @@ fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     w.dispatch_event(
         PlatformInput::Scroll(ScrollEvent {
             position: point(
-                (p.width - px(rail::width(cx))) / 2. + px(43.),
-                px(74.) + (p.height - px(74.)) / 2.,
+                (p.width - px(rail::width(f32::from(app(cx).config.minimap_rail)))) / 2. + px(43.),
+                px(78.) + (p.height - px(78.)) / 2.,
             ),
             delta: ScrollDelta::Lines(point(0., lines / (motion::notches(1., false) as f32))),
             modifiers: Modifiers {
@@ -138,12 +148,15 @@ impl Check {
             return Ok(false);
         }
         ensure!(root.message.is_none(), "打开失败：{:?}", root.message);
-        let id = root.active.ok_or_else(|| anyhow::anyhow!("无活动标签"))?;
+        let id = root
+            .nav
+            .active
+            .ok_or_else(|| anyhow::anyhow!("无活动标签"))?;
         let s = doc(cx, id);
         ensure!(s.error.is_none(), "{:?}", s.error);
         match self.stage {
             0 => {
-                ensure!(root.tabs.len() == 2, "请提供两本 PDF");
+                ensure!(root.nav.tabs.len() == 2, "请提供两本 PDF");
                 if s.last_frame.is_empty() {
                     return Ok(false);
                 }
@@ -271,6 +284,45 @@ impl Check {
                     self.since.elapsed().as_secs_f64() * 1000.
                 );
                 self.transfer = Some((id, meta, view, key, image));
+                shortcut(w, cx, "alt-home");
+                self.stage = 29;
+            }
+            29 => {
+                ensure!(root.nav.home && root.nav.reading().is_none() && root.nav.tabs.len() == 2);
+                if root.ui.desk.value() != 1. {
+                    return Ok(false);
+                }
+                shortcut(w, cx, "ctrl-w");
+                shortcut(w, cx, "escape");
+                let nav = &self.root.read(cx).nav;
+                ensure!(
+                    nav.reading() == Some(id)
+                        && nav.tabs.len() == 2
+                        && doc(cx, id).view == self.transfer.as_ref().unwrap().2,
+                    "主页返回改变了标签或视口"
+                );
+                shortcut(w, cx, "ctrl-k");
+                ensure!(
+                    self.root
+                        .read(cx)
+                        .commands(cx)
+                        .iter()
+                        .any(|item| item.0 == Cmd::Desk && item.3 == "Alt+Home")
+                );
+                shortcut(w, cx, "escape");
+                self.stage = 30;
+            }
+            30 => {
+                // 点击真实入口，再用同一标签启动拆窗，验证高倍纹理跨书桌和拆窗都复用。
+                let p = point(px(25.), px(56.));
+                press(w, cx, p, MouseButton::Left, 1);
+                release(w, cx, p, 1);
+                ensure!(self.root.read(cx).nav.home, "主页按钮未命中");
+                self.stage = 31;
+            }
+            31 => {
+                ensure!(root.nav.home);
+                println!("Alt+Home、Esc、主页按钮、命令面板与 6400% 视口保持 OK");
                 let button = MouseButton::Left;
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
@@ -309,7 +361,7 @@ impl Check {
                 self.stage = 4;
             }
             4 => {
-                if root.tabs.len() != 1 || cx.windows().len() != 2 {
+                if root.nav.tabs.len() != 1 || cx.windows().len() != 2 {
                     return Ok(false);
                 }
                 let (id, meta, v, k, img) = self.transfer.as_ref().unwrap();
@@ -817,6 +869,10 @@ impl Check {
                 self.stage = 25;
             }
             25 => {
+                // 动画期间还不是最终轨宽，等插值终止再测实际画布和拖拽命中。
+                if root.rail_width() != 86. {
+                    return Ok(false);
+                }
                 ensure!(
                     (s.dimensions.0 + 86. - f32::from(w.viewport_size().width) as f64).abs() < 1.,
                     "缩略轨未预留宽度"
@@ -868,7 +924,46 @@ impl Check {
                     keys.len()
                 );
                 self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Side, w, cx);
+                    this.act(Cmd::Drawer(2), w, cx);
+                    this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
+                });
+                self.stage = 32;
+            }
+            32 => {
+                if root.sidebar_width() != 268. {
+                    return Ok(false);
+                }
+                ensure!(
+                    (s.dimensions.0 + 268. + 86. - f32::from(w.viewport_size().width) as f64).abs()
+                        < 1.,
+                    "侧栏和 Minimap 的实际占宽不正确"
+                );
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::Settings, w, cx));
+                self.stage = 33;
+            }
+            33 => {
+                if root.ui.overlay.value() != 1. {
+                    return Ok(false);
+                }
+                ensure!(
+                    root.modal == Modal::Settings && root.settings_page == SettingsPage::Reading
+                );
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Side, w, cx);
                     this.act(Cmd::Minimap, w, cx);
+                    this.act(Cmd::Hud(BarPolicy::Hidden), w, cx);
+                });
+                self.stage = 34;
+            }
+            34 => {
+                if root.sidebar_width() != 0. || root.rail_width() != 12. {
+                    return Ok(false);
+                }
+                println!("侧栏与 Minimap 双向伸缩、设置入场终态 OK");
+                self.root.update(cx, |this, cx| {
                     // 后续原有精确续读回归继续验证 90°，不能用零旋转代替。
                     this.act(Cmd::Rotate, w, cx);
                     this.field.set("");
@@ -910,7 +1005,7 @@ impl Check {
             18 => {
                 let actual = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
                 ensure!(
-                    root.tabs.len() == 2
+                    root.nav.tabs.len() == 2
                         && !app(cx).config.show_recent_on_home
                         && Some(&actual) == self.bookmark.as_ref(),
                     "重开未恢复精确位置：{actual:?}"
@@ -931,13 +1026,13 @@ impl Check {
             }
             19 => {
                 ensure!(
-                    root.tabs.len() == 4
-                        && root.tabs[2] == id
+                    root.nav.tabs.len() == 4
+                        && root.nav.tabs[2] == id
                         && s.current() == 0
                         && s.layout.rotation(0) == Rotation::R0,
                     "关闭位置恢复、失效路径跳过或活动项定位失败"
                 );
-                let tabs = root.tabs.clone();
+                let tabs = root.nav.tabs.clone();
                 let path = s.meta.path.clone();
                 state(cx).snapshot(&tabs, Some(id));
                 let session = &app(cx).config.last_session;
@@ -957,7 +1052,7 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    root.tabs.len() == 4
+                    root.nav.tabs.len() == 4
                         && app(cx).config.last_session.files.is_empty()
                         && app(cx).opens == 2
                 );

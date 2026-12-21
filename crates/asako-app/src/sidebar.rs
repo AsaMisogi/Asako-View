@@ -8,32 +8,55 @@ impl WorkspaceWindow {
         let s = doc(cx, id);
         let mut tabs = row()
             .p(px(3.))
-            .bg(t.canvas)
-            .rounded(px(8.))
-            .m(px(12.))
+            .bg(t.chrome)
+            .border_1()
+            .border_color(t.line)
+            .rounded(px(12.))
+            .m(px(10.))
             .flex_none();
+        let counts = [
+            s.meta.outline.len(),
+            s.meta.pages.len(),
+            app(cx).notes.list(&s.meta).len(),
+        ];
         for (i, name) in ["目录", "缩略图", "标注"].into_iter().enumerate() {
+            let active = self.drawer == i;
+            let total = counts[i];
             tabs = tabs.child(
                 row()
                     .id(("side", i))
                     .flex_1()
+                    .gap(px(4.))
                     .justify_center()
-                    .rounded(px(6.))
-                    .h(px(27.))
+                    .rounded(px(9.))
+                    .h(px(30.))
                     .cursor_pointer()
                     .text_color(t.muted)
                     .text_size(px(12.))
-                    .when(self.drawer == i, |r| {
+                    .when(active, |r| {
                         r.bg(t.elevated).shadow_sm().text_color(t.accent)
                     })
-                    .hover(move |r| r.text_color(t.accent))
-                    .active(move |r| r.bg(t.line))
+                    .hover(move |r| r.text_color(t.accent).bg(t.elevated))
+                    .active(move |r| r.bg(t.line).pt(px(2.)))
                     .child(name)
+                    .child(
+                        mono()
+                            .rounded_full()
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .bg(if active { t.soft } else { t.canvas })
+                            .child(if total > 9999 {
+                                "9k+".into()
+                            } else {
+                                total.to_string()
+                            }),
+                    )
+                    .tooltip(move |_, cx| cx.new(|_| Tip(format!("{name} · {total}"))).into())
                     .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Drawer(i), w, cx))),
             );
         }
         let mut panel = col()
-            .w(px(260.))
+            .w(px(anim::SIDE))
             .h_full()
             .min_h_0()
             .flex_none()
@@ -108,7 +131,7 @@ impl WorkspaceWindow {
                                 let image = state(cx).cache.lru.get(&key).cloned();
                                 let frame = div()
                                     .p(px(2.))
-                                    .rounded(px(4.))
+                                    .rounded(px(7.))
                                     .border_2()
                                     .border_color(if i == current { t.accent } else { t.surface })
                                     .child(
@@ -129,11 +152,19 @@ impl WorkspaceWindow {
                                     .items_center()
                                     .gap(px(5.))
                                     .cursor_pointer()
+                                    .rounded(px(12.))
                                     .hover(move |d| d.bg(t.chrome))
-                                    .active(move |d| d.bg(t.soft))
+                                    .active(move |d| d.bg(t.soft).pt(px(2.)))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| Tip(format!("跳到第 {} 页", i + 1))).into()
+                                    })
                                     .child(frame)
                                     .child(
                                         mono()
+                                            .rounded_full()
+                                            .px(px(9.))
+                                            .text_size(px(12.))
+                                            .when(i == current, |d| d.bg(t.soft))
                                             .text_color(if i == current {
                                                 t.accent
                                             } else {
@@ -153,20 +184,31 @@ impl WorkspaceWindow {
                                 div()
                                     .w_full()
                                     .px(px(9.))
-                                    .h(px(33.))
+                                    .h(px(35.))
                                     .child(
                                         row()
                                             .id(("toc", i))
-                                            .rounded(px(6.))
-                                            .h(px(31.))
+                                            .relative()
+                                            .rounded(px(8.))
+                                            .h(px(32.))
                                             .gap_2()
-                                            .pl(px(9. + item.depth.min(9) as f32 * 13.))
+                                            .pl(px(12. + item.depth.min(9) as f32 * 12.))
                                             .pr(px(9.))
                                             .text_size(px(12.))
                                             .when(selected, |r| {
                                                 r.bg(t.soft)
                                                     .text_color(t.accent)
                                                     .font_weight(FontWeight::MEDIUM)
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .left_0()
+                                                            .top(px(6.))
+                                                            .w(px(3.))
+                                                            .h(px(20.))
+                                                            .rounded_full()
+                                                            .bg(t.accent),
+                                                    )
                                             })
                                             .child(
                                                 div()
@@ -180,8 +222,14 @@ impl WorkspaceWindow {
                                             })
                                             .when_some(target, |r, p| {
                                                 r.cursor_pointer()
-                                                    .hover(move |d| d.bg(t.canvas))
-                                                    .active(move |d| d.bg(t.line))
+                                                    .hover(move |d| {
+                                                        d.bg(if selected {
+                                                            t.soft
+                                                        } else {
+                                                            t.chrome
+                                                        })
+                                                    })
+                                                    .active(move |d| d.bg(t.line).pt(px(2.)))
                                                     .child(
                                                         mono()
                                                             .text_size(px(12.))

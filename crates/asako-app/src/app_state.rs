@@ -297,12 +297,12 @@ impl AppState {
             {
                 any = true;
                 if active.is_none()
-                    || Some(h.window_id()) == app(cx).focused && window.active.is_some()
+                    || Some(h.window_id()) == app(cx).focused && window.nav.active.is_some()
                 {
-                    active = window.active;
+                    active = window.nav.active;
                 }
                 // 拆窗交接的一瞬间新旧视图都可能持有同一个标签引用。
-                for &id in &window.tabs {
+                for &id in &window.nav.tabs {
                     if !tabs.contains(&id) {
                         tabs.push(id);
                     }

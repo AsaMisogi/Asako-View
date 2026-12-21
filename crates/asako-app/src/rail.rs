@@ -9,12 +9,8 @@ use std::ops::Range;
 const SLIM: f32 = 12.;
 const MINI: f32 = 86.;
 const STEP: f64 = 72.;
-pub fn width(cx: &App) -> f32 {
-    if app(cx).config.minimap_rail {
-        MINI
-    } else {
-        SLIM
-    }
+pub fn width(progress: f32) -> f32 {
+    SLIM + (MINI - SLIM) * progress
 }
 
 #[derive(Clone, Copy)]
@@ -133,8 +129,8 @@ impl Map {
 }
 impl WorkspaceWindow {
     fn grab_rail(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
-        let mini = app(cx).config.minimap_rail;
+        let Some(id) = self.nav.reading() else { return };
+        let mini = app(cx).config.minimap_rail || self.ui.rail.value() > 0.;
         let y = self.local(e.position, cx).1;
         let s = edit(cx, id);
         s.brake(Instant::now());
@@ -146,7 +142,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn drag_rail(&self, grab: Grab, p: Point<Pixels>, cx: &mut App) {
-        let Some(id) = self.active else { return };
+        let Some(id) = self.nav.reading() else { return };
         let y = self.local(p, cx).1;
         let s = edit(cx, id);
         let h = s.dimensions.1;
@@ -160,7 +156,7 @@ impl WorkspaceWindow {
     }
     pub fn rail(&self, id: TabId, now: Instant, side_thumbs: bool, cx: &mut Context<Self>) -> Div {
         let t = theme(cx);
-        let mini = app(cx).config.minimap_rail;
+        let mini = app(cx).config.minimap_rail || self.ui.rail.value() > 0.;
         let dragging = matches!(self.drag, Some(Drag::Rail(_)));
         let s = edit(cx, id);
         let v = s.displayed_at(now);
@@ -178,7 +174,7 @@ impl WorkspaceWindow {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(if mini { t.surface } else { t.chrome })
+            .bg(mix(t.chrome, t.surface, self.ui.rail.value()))
             .cursor(if dragging {
                 CursorStyle::ClosedHand
             } else {
@@ -198,7 +194,8 @@ impl WorkspaceWindow {
             );
         if mini {
             for page in map.pages.clone() {
-                track = track.child(micro_page(id, page, &map, t, cx));
+                track =
+                    track.child(micro_page(id, page, &map, t, cx).opacity(self.ui.rail.value()));
             }
             // 6400% 时只给极细的滑框保留可见宽度，抓取区单独扩展。
             track = track.child(
@@ -246,7 +243,7 @@ impl WorkspaceWindow {
         let mut rail = div()
             .relative()
             .flex_none()
-            .w(px(width(cx)))
+            .w(px(self.rail_width()))
             .h_full()
             .child(track);
         if dragging {
@@ -261,7 +258,7 @@ impl WorkspaceWindow {
             rail = rail.child(
                 row()
                     .absolute()
-                    .right(px(width(cx) + 10.))
+                    .right(px(self.rail_width() + 10.))
                     .top(px(y as f32))
                     .h(px(30.))
                     .px(px(13.))
