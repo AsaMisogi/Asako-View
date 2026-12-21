@@ -134,24 +134,6 @@ impl DocumentSession {
         self.motion = None;
         self.constrain();
     }
-    /// 目标视口即时生效，动画只改变采样位置，不给每个中间倍率发一批光栅请求。
-    /// 两次输入之间以当前显示值重新起步，避免快速反向滚动产生台阶。
-    pub fn displayed(&self) -> ViewportState {
-        let Some((start, time)) = &self.motion else {
-            return self.view.clone();
-        };
-        let u = (time.elapsed().as_secs_f64() / 0.105).min(1.);
-        let t = 1. - (1. - u).powi(3);
-        let mut v = start.clone();
-        v.zoom_at(
-            &self.layout,
-            (0., 0.),
-            start.zoom() + (self.view.zoom() - start.zoom()) * t,
-        );
-        v.scroll_x = start.scroll_x + (self.view.scroll_x - start.scroll_x) * t;
-        v.scroll_y = start.scroll_y + (self.view.scroll_y - start.scroll_y) * t;
-        v
-    }
     fn pages(&self, v: &ViewportState) -> Range<usize> {
         self.layout.visible(v.scroll_y, self.dimensions.1, v.zoom())
     }
@@ -238,7 +220,7 @@ impl DocumentSession {
     }
 }
 /// 在事件与光栅结果驱动下绘制，无动画时不跑空循环。
-fn paint(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
+fn paint(id: TabId, now: Instant, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
     if !app(cx).sessions.contains_key(&id) {
         return;
     }
@@ -257,16 +239,10 @@ fn paint(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
         cx.notify(doc(cx, id).owner);
     }
     let s = edit(cx, id);
-    if s.motion
-        .as_ref()
-        .is_some_and(|(_, time)| time.elapsed() >= Duration::from_millis(105))
-    {
-        s.motion = None;
-    }
+    let v = s.frame(now);
     if s.motion.is_some() {
         w.request_animation_frame();
     }
-    let v = s.displayed();
     let mut layers = s.layers(&s.view, night);
     let pages = s.pages(&s.view);
     let mut prefetch = vec![];
@@ -366,6 +342,8 @@ fn paint(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
 
 impl WorkspaceWindow {
     pub fn reader(&self, id: TabId, cx: &Context<Self>) -> Div {
+        // 布局阶段的便签与稍后 paint 中的纸面、墨迹共用同一帧采样时刻。
+        let now = Instant::now();
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
         } else if self.hand || self.space {
@@ -386,8 +364,8 @@ impl WorkspaceWindow {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::begin_drag))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_drag))
-            .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(id, b, w, cx)).size_full())
-            .children(self.note_pins(id, cx))
+            .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(id, now, b, w, cx)).size_full())
+            .children(self.note_pins(id, now, cx))
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
@@ -400,11 +378,10 @@ impl WorkspaceWindow {
         let swapped = app(cx).config.swap_wheel_zoom;
         let cursor = self.local(e.position, cx);
         let s = edit(cx, id);
-        let start = s.displayed();
+        let now = Instant::now();
+        let start = s.frame(now);
         let d = e.delta.pixel_delta(px(24.));
         let zooming = !e.modifiers.shift && (e.modifiers.control ^ swapped);
-        let x = cursor.0 + s.view.scroll_x;
-        let in_book = (0.0..=s.layout.bounds(s.view.zoom()).width).contains(&x);
         s.destination = None;
         s.view.wheel(
             &s.layout,
@@ -414,13 +391,31 @@ impl WorkspaceWindow {
             e.modifiers.shift,
             swapped,
         );
-        // 窄页也以字为锚，而非每一小步都重新居中。纵向滚动不应把刚锚定的字弹回去。
-        let anchored_x = s.view.scroll_x;
-        s.constrain();
-        if (zooming && in_book) || (!zooming && !e.modifiers.shift && d.x == px(0.)) {
-            s.view.scroll_x = anchored_x;
+        if zooming {
+            // 倍率按全部滚轮刻度累积。若指针已移动，用此刻实际可见的字做新锚，
+            // 不能用尚未滚到的目标视口。只对落在书外的轴应用边界约束。
+            let target = s.view.zoom();
+            let book = s.layout.bounds(start.zoom());
+            s.view = start.clone();
+            s.view.zoom_at(&s.layout, cursor, target);
+            let anchored = s.view.clone();
+            s.constrain();
+            if (0.0..=book.width).contains(&(cursor.0 + start.scroll_x)) {
+                s.view.scroll_x = anchored.scroll_x;
+            }
+            if (0.0..=book.height).contains(&(cursor.1 + start.scroll_y)) {
+                s.view.scroll_y = anchored.scroll_y;
+            }
+        } else {
+            let anchored = s.view.clone();
+            s.constrain();
+            if e.modifiers.shift || d.y == px(0.) {
+                s.view.scroll_y = anchored.scroll_y;
+            } else if d.x == px(0.) {
+                s.view.scroll_x = anchored.scroll_x;
+            }
         }
-        s.motion = matches!(e.delta, gpui::ScrollDelta::Lines(_)).then(|| (start, Instant::now()));
+        s.transition(start, now);
         s.advance();
         state(cx).remember(id);
         cx.notify();

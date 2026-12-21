@@ -111,7 +111,7 @@ pub struct DocumentSession {
     pub selection: Selection,
     pub draft: Option<Annotation>,
     pub error: Option<String>,
-    pub motion: Option<(ViewportState, Instant)>,
+    pub motion: Option<motion::Motion>,
     pub last_frame: Vec<(Key, TextRect)>,
 }
 impl DocumentSession {
@@ -149,6 +149,10 @@ impl DocumentSession {
 
 pub struct AppState {
     pub test: bool,
+    pub focused: Option<gpui::WindowId>,
+    pub shutting_down: bool,
+    #[cfg(windows)]
+    pub tray: Option<tray::Tray>,
     pub mods: mods::Mods,
     pub notes: annotations::Notes,
     pub config: AppConfig,
@@ -199,10 +203,17 @@ impl AppState {
         };
         config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
         config.page_gap = config.page_gap.clamp(0., 24.);
+        if !config.keep_open_files {
+            config.last_session = Default::default();
+        }
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
             test,
+            focused: None,
+            shutting_down: false,
+            #[cfg(windows)]
+            tray: None,
             mods: Default::default(),
             notes,
             writer,
@@ -219,28 +230,89 @@ impl AppState {
             let _ = tx.send(self.config.clone());
         }
     }
-    pub fn remember(&mut self, id: TabId) {
-        let s = &self.sessions[&id];
-        if s.dimensions.0 == 0. {
-            return;
-        }
-        let page = s.current();
-        let zoom = s.view.zoom();
-        let path = &s.meta.path;
-        if let Some(b) = self.config.bookmarks.iter_mut().find(|b| b.path == *path) {
-            if b.page == page && b.zoom == zoom {
-                return;
-            }
-            b.page = page;
-            b.zoom = zoom;
-        } else {
-            self.config.bookmarks.push(Bookmark {
-                path: path.clone(),
-                page,
-                zoom,
-            });
+    pub fn smoke_writer(&mut self, path: PathBuf) {
+        assert!(self.test);
+        self.writer = Some(Writer::start(path));
+    }
+    /// 同一文件可能在多窗出现。先记普通标签，最后让活动标签决定该书的续读位置。
+    pub fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
+        let index = tabs
+            .iter()
+            .position(|&id| Some(id) == active)
+            .unwrap_or_default();
+        let files = tabs
+            .iter()
+            .map(|id| self.sessions[id].meta.path.clone())
+            .collect();
+        self.config.store_session(files, index);
+        for &id in tabs
+            .iter()
+            .filter(|&&id| Some(id) != active)
+            .chain(active.iter())
+        {
+            self.update_bookmark(id);
         }
         self.save();
+    }
+    /// Ctrl+Q、托盘退出及系统退出时 GPUI 还没有释放窗口；普通最后关窗则在
+    /// on_release 内取快照。两条路径不能相互覆盖，尤其不能用空列表覆盖已取的快照。
+    pub fn shutdown(cx: &mut App) {
+        let mut tabs = vec![];
+        let mut active = None;
+        let mut any = false;
+        for h in cx.windows() {
+            if let Some(handle) = h.downcast::<WorkspaceWindow>()
+                && let Ok(window) = handle.read(cx)
+            {
+                any = true;
+                if active.is_none()
+                    || Some(h.window_id()) == app(cx).focused && window.active.is_some()
+                {
+                    active = window.active;
+                }
+                // 拆窗交接的一瞬间新旧视图都可能持有同一个标签引用。
+                for &id in &window.tabs {
+                    if !tabs.contains(&id) {
+                        tabs.push(id);
+                    }
+                }
+            }
+        }
+        let a = state(cx);
+        a.shutting_down = true;
+        #[cfg(windows)]
+        drop(a.tray.take());
+        if any {
+            a.snapshot(&tabs, active);
+        }
+        // 关闭通道立即解除 350ms 写入合并等待，等原子替换完成再结束进程。
+        drop(a.writer.take());
+    }
+    pub fn remember(&mut self, id: TabId) {
+        if self.update_bookmark(id) {
+            self.save();
+        }
+    }
+    fn update_bookmark(&mut self, id: TabId) -> bool {
+        let s = &self.sessions[&id];
+        if s.dimensions.0 == 0. {
+            return false;
+        }
+        let current = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
+        if let Some(b) = self
+            .config
+            .bookmarks
+            .iter_mut()
+            .find(|b| b.path == current.path)
+        {
+            if *b == current {
+                return false;
+            }
+            *b = current;
+        } else {
+            self.config.bookmarks.push(current);
+        }
+        true
     }
     /// 离开文档就释放专属贴图；若另一扇窗口还在看它，共享纹理必须继续存活。
     /// 拆窗不经过此处，保留在途请求及其代次。
@@ -249,7 +321,7 @@ impl AppState {
         if !a.sessions.contains_key(&id) {
             return;
         }
-        if a.sessions[&id].visible {
+        if a.sessions[&id].visible && !a.shutting_down {
             a.remember(id);
         }
         let s = a.sessions.get_mut(&id).unwrap();

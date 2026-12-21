@@ -22,7 +22,7 @@ impl WorkspaceWindow {
             b.origin.y = b.origin.y.clamp(work.top(), work.bottom() - px(100.));
         }
         self.transferring = Some(id);
-        let opened = open_window(Some(b), Some(id), cx);
+        let opened = open_window(Some(b), Some(id), false, cx);
         cx.spawn_in(w, async move |this, cx| {
             let result = opened.await;
             let _ = this.update_in(cx, |this, w, cx| {
@@ -235,13 +235,11 @@ impl WorkspaceWindow {
                     .child(logo(t, 21.)),
             )
             .child(tabs)
-            .child(div().mx(px(5.)).child(button(
-                "plus",
-                "打开新标签|Ctrl+O",
-                Cmd::Open,
-                false,
-                cx,
-            )))
+            .child(
+                div()
+                    .mx(px(5.))
+                    .child(button("plus", "打开 PDF|Ctrl+O", Cmd::Open, false, cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -268,10 +266,16 @@ impl WorkspaceWindow {
                     })
                     .active(move |s| s.bg(t.canvas))
                     .child(icon(name, 15.).text_color(t.ink))
-                    .on_click(move |_, w, _| match name {
-                        "minus" => w.minimize_window(),
-                        "close" => w.remove_window(),
-                        _ => w.zoom_window(),
+                    .on_click(move |_, w, cx| {
+                        #[cfg(windows)]
+                        if matches!(name, "minus" | "close") && tray::hide(w, cx, name == "close") {
+                            return;
+                        }
+                        match name {
+                            "minus" => w.minimize_window(),
+                            "close" => w.remove_window(),
+                            _ => w.zoom_window(),
+                        }
                     }),
             );
         }
@@ -296,6 +300,13 @@ impl WorkspaceWindow {
             bar = bar
                 .child(button("side", "侧边栏", Side, self.side, cx))
                 .child(button("open", "打开 PDF|Ctrl+O", Open, false, cx))
+                .child(button(
+                    "tear",
+                    "在新独立窗口打开…|Ctrl+Shift+O",
+                    OpenSeparate,
+                    false,
+                    cx,
+                ))
                 .child(button(
                     "save",
                     "保存到 PDF|Ctrl+S",
@@ -399,7 +410,7 @@ impl WorkspaceWindow {
             "puzzle",
             "管理插件 / Mod",
             Mods,
-            self.mod_page && self.modal == Modal::Settings,
+            self.settings_page == SettingsPage::Mods && self.modal == Modal::Settings,
             cx,
         ))
         .child(button(

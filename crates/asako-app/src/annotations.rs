@@ -241,9 +241,9 @@ pub fn paint_marks(
 }
 
 impl WorkspaceWindow {
-    pub fn note_pins(&self, id: TabId, cx: &Context<Self>) -> Vec<impl IntoElement> {
+    pub fn note_pins(&self, id: TabId, now: Instant, cx: &Context<Self>) -> Vec<impl IntoElement> {
         let s = doc(cx, id);
-        let view = s.displayed();
+        let view = s.displayed_at(now);
         let z = view.zoom();
         let (width, height, _) = s.dimensions;
         let pages = s.layout.visible(view.scroll_y, height, z);
@@ -358,6 +358,7 @@ impl WorkspaceWindow {
                     }
                 };
                 let s = edit(cx, id);
+                let start = s.displayed();
                 s.jump(page);
                 if let Some(r) = anchor {
                     let z = s.view.zoom();
@@ -367,7 +368,7 @@ impl WorkspaceWindow {
                     s.view.scroll_x = p.x + b.x * z - s.dimensions.0 * 0.2;
                     s.constrain();
                 }
-                s.motion = None;
+                s.animate_to(start);
                 s.advance();
                 s.selection.clear();
                 state(cx).remember(id);

@@ -249,6 +249,7 @@ impl WorkspaceWindow {
 }
 impl DocumentSession {
     fn show_hit(&mut self) {
+        let start = self.displayed();
         let Some(hit) = self.search.hits.get(self.search.index) else {
             return;
         };
@@ -266,7 +267,7 @@ impl DocumentSession {
         } else {
             self.jump(hit.page);
         }
-        self.motion = None;
+        self.animate_to(start);
         self.advance();
     }
 }

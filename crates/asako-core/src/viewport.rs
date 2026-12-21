@@ -5,7 +5,9 @@ use std::ops::Range;
 pub const MIN_ZOOM: f64 = 0.1;
 pub const MAX_ZOOM: f64 = 64.0;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Rotation {
     #[default]
     R0,
@@ -55,6 +57,9 @@ pub struct ContinuousLayout {
     gap: f64,
 }
 impl ContinuousLayout {
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
+    }
     pub fn new(pages: &[PageMetrics], gap: f64) -> Self {
         let mut layout = Self {
             pages: pages.to_vec(),
@@ -151,7 +156,7 @@ impl ContinuousLayout {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewportState {
     zoom: f64,
     /// 文档中与视口左上角重合的位置。允许负值，便于居中和光标锚定，边缘弹性由 UI 决定。

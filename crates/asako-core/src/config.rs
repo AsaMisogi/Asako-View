@@ -1,4 +1,5 @@
 //! 部分配置从旧版本升级时按字段补默认值；格式错误要反馈给用户，而不是覆盖原文件。
+use crate::viewport::{ContinuousLayout, Rotation, ViewportState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,11 +44,74 @@ pub struct Bookmark {
     /// 与后端一致，从零计数；只在 HUD 和欢迎页显示时加一。
     pub page: usize,
     pub zoom: f64,
+    #[serde(default)]
+    pub rotation: Rotation,
+    /// 已旋转、已缩放的逻辑像素；允许负数（页边留白、同屏多页）。
+    /// 旧书签缺少两项时，沿用原来的居中跳页。
+    #[serde(default)]
+    pub page_offset_x: Option<f64>,
+    #[serde(default)]
+    pub page_offset_y: Option<f64>,
+}
+impl Bookmark {
+    pub fn capture(
+        path: &Path,
+        page: usize,
+        layout: &ContinuousLayout,
+        view: &ViewportState,
+    ) -> Self {
+        let zoom = view.zoom();
+        let rect = layout.page_rect(page, zoom);
+        Self {
+            path: path.to_owned(),
+            page,
+            zoom,
+            rotation: layout.rotation(page),
+            page_offset_x: Some(view.scroll_x - rect.x),
+            page_offset_y: Some(view.scroll_y - rect.y),
+        }
+    }
+    /// 先恢复版面，再定位。页间距或前面各页的尺寸可能变化，不能直接存全书绝对坐标。
+    pub fn restore(&self, layout: &mut ContinuousLayout, view: &mut ViewportState) -> bool {
+        if layout.len() > 0 && self.rotation != layout.rotation(0) {
+            layout.rotate_all(self.rotation);
+        }
+        view.zoom_at(layout, (0., 0.), self.zoom);
+        if let (Some(x), Some(y)) = (self.page_offset_x, self.page_offset_y)
+            && x.is_finite()
+            && y.is_finite()
+            && self.page < layout.len()
+        {
+            let rect = layout.page_rect(self.page, view.zoom());
+            view.scroll_x = rect.x + x;
+            view.scroll_y = rect.y + y;
+            return true;
+        }
+        false
+    }
+}
+
+/// 按标签顺序保存，活动项用下标而非路径，同一本书可在多窗重复打开。
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastSession {
+    pub files: Vec<PathBuf>,
+    pub active: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+    pub autostart_minimized: bool,
+    pub open_in_new_window: bool,
+    pub show_recent_on_home: bool,
+    pub keep_open_files: bool,
+    pub restore_last_session: bool,
+    pub restore_reading_position: bool,
+    pub last_session: LastSession,
     pub swap_wheel_zoom: bool,
     pub page_gap: f64,
     pub theme_id: String,
@@ -62,6 +126,16 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            minimize_to_tray: false,
+            close_to_tray: false,
+            autostart: false,
+            autostart_minimized: false,
+            open_in_new_window: false,
+            show_recent_on_home: true,
+            keep_open_files: true,
+            restore_last_session: true,
+            restore_reading_position: true,
+            last_session: LastSession::default(),
             swap_wheel_zoom: false,
             page_gap: 0.,
             theme_id: "paper".into(),
@@ -76,6 +150,26 @@ impl Default for AppConfig {
     }
 }
 impl AppConfig {
+    pub fn store_session(&mut self, files: Vec<PathBuf>, active: usize) {
+        self.last_session = if self.keep_open_files {
+            LastSession {
+                active: active.min(files.len().saturating_sub(1)),
+                files,
+            }
+        } else {
+            LastSession::default()
+        };
+    }
+    /// 显式传入的文档优先。路径有效性在后台逐份检查，不阻塞首帧。
+    pub fn startup(&self, files: Vec<PathBuf>) -> LastSession {
+        if files.is_empty() && self.keep_open_files && self.restore_last_session {
+            return self.last_session.clone();
+        }
+        LastSession {
+            active: files.len().saturating_sub(1),
+            files,
+        }
+    }
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(s) => toml::from_str(&s).with_context(|| format!("无法解析 {}", path.display())),
@@ -103,6 +197,82 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_settings_and_restore_policy() -> Result<()> {
+        let mut c: AppConfig = toml::from_str("[[bookmarks]]\npath='旧书.pdf'\npage=3\nzoom=2.25")?;
+        assert!(
+            c.show_recent_on_home
+                && c.keep_open_files
+                && c.restore_last_session
+                && c.restore_reading_position
+        );
+        assert!(
+            !c.open_in_new_window
+                && !c.autostart
+                && !c.autostart_minimized
+                && !c.minimize_to_tray
+                && !c.close_to_tray
+        );
+        let b = &c.bookmarks[0];
+        assert_eq!(
+            (b.rotation, b.page_offset_x, b.page_offset_y),
+            (Rotation::R0, None, None)
+        );
+        let files = vec!["乙".into(), "甲".into(), "乙".into()];
+        c.store_session(files.clone(), 1);
+        assert_eq!(
+            c.startup(vec![]),
+            LastSession {
+                files: files.clone(),
+                active: 1
+            }
+        );
+        assert_eq!(
+            c.startup(vec!["新".into()]).files,
+            vec![PathBuf::from("新")]
+        );
+        c.restore_last_session = false;
+        assert!(c.startup(vec![]).files.is_empty());
+        assert_eq!(c.last_session.files, files);
+        c.restore_last_session = true;
+        c.keep_open_files = false;
+        assert!(c.startup(vec![]).files.is_empty());
+        c.store_session(files, 2);
+        assert_eq!(c.last_session, LastSession::default());
+        Ok(())
+    }
+    #[test]
+    fn exact_logical_offsets_survive_rotation_and_gap_change() {
+        use crate::PageMetrics;
+        let pages = [
+            PageMetrics {
+                width: 612.,
+                height: 800.,
+            },
+            PageMetrics {
+                width: 590.,
+                height: 680.,
+            },
+        ];
+        for rotation in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
+            let mut l = ContinuousLayout::new(&pages, 14.);
+            l.rotate_all(rotation);
+            let mut v = ViewportState::default();
+            v.zoom_at(&l, (0., 0.), 5.375);
+            v.scroll_x = -4.625;
+            v.scroll_y = l.page_rect(1, v.zoom()).y + 811.125;
+            let b = Bookmark::capture(Path::new("书"), 1, &l, &v);
+            v.scroll_y += 0.125;
+            assert_ne!(b, Bookmark::capture(Path::new("书"), 1, &l, &v));
+            let mut layout = ContinuousLayout::new(&pages, 0.);
+            let mut view = ViewportState::default();
+            assert!(b.restore(&mut layout, &mut view));
+            assert_eq!(layout.rotation(1), rotation);
+            assert_eq!(view.scroll_y, v.scroll_y - 14.125);
+            assert_eq!(b, Bookmark::capture(Path::new("书"), 1, &layout, &view));
+            assert!(!b.restore(&mut ContinuousLayout::new(&pages[..1], 0.), &mut view));
+        }
+    }
     #[test]
     fn bar_policies_and_context_menu() {
         use BarPolicy::*;
@@ -137,7 +307,18 @@ mod tests {
             path: c.recent_files[0].clone(),
             page: 379,
             zoom: 64.,
+            rotation: Rotation::R270,
+            page_offset_x: Some(-13.75),
+            page_offset_y: Some(512.125),
         });
+        c.minimize_to_tray = true;
+        c.close_to_tray = true;
+        c.autostart = true;
+        c.autostart_minimized = true;
+        c.open_in_new_window = true;
+        c.show_recent_on_home = false;
+        c.restore_reading_position = false;
+        c.store_session(c.recent_files.clone(), 0);
         c.disabled_plugins.push("quote".into());
         c.save(&path)?;
         c.page_gap = 9.5;

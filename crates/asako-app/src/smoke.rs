@@ -12,6 +12,7 @@ struct Check {
     stage: usize,
     events: usize,
     since: Instant,
+    bookmark: Option<Bookmark>,
     transfer: Option<(TabId, Arc<DocumentMetadata>, ViewportState, Key, Image)>,
 }
 
@@ -24,6 +25,7 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
         stage: 0,
         events: 0,
         since: now,
+        bookmark: None,
         transfer: None,
     };
     // 隐藏窗口不依赖 WM_PAINT 或显示器 VSync。只生成 GPUI 场景，绝不 present / activate。
@@ -69,7 +71,14 @@ impl Check {
             }
             Ok(true) => {
                 self.ok.set(true);
-                cx.quit();
+                w.dispatch_event(
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("ctrl-q").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
             }
             result => {
                 eprintln!(
@@ -85,6 +94,15 @@ impl Check {
     fn check(&mut self, w: &mut Window, cx: &mut App) -> anyhow::Result<bool> {
         use anyhow::ensure;
         let root = self.root.read(cx);
+        #[cfg(windows)]
+        {
+            ensure!(app(cx).tray.is_none() && app(cx).test, "测试隔离失效");
+            let hwnd = tray::native(w).ok_or_else(|| anyhow::anyhow!("没有 HWND"))?;
+            ensure!(
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) } == 0,
+                "冒烟窗口必须隐藏"
+            );
+        }
         if root.loading > 0 {
             return Ok(false);
         }
@@ -127,6 +145,14 @@ impl Check {
                         s.view.zoom() == v.zoom() && s.view.scroll_y > v.scroll_y,
                         "反转滚动失败"
                     );
+                    // 隐藏窗口可没有 VSync。用与绘制一致的采样器指定时刻，验证中途
+                    // 到达的输入会从可见位置起步，且超时后精确停在目标。
+                    let s = edit(cx, id);
+                    let target = s.view.clone();
+                    ensure!(
+                        s.frame(Instant::now() + Duration::from_millis(110)) == target
+                            && s.motion.is_none()
+                    );
                     let (x, y, _) = s.dimensions;
                     let anchor = |v: &ViewportState| {
                         (
@@ -136,6 +162,13 @@ impl Check {
                     };
                     let old = anchor(&s.view);
                     scroll(w, cx, false, 150.);
+                    let s = doc(cx, id);
+                    let middle =
+                        anchor(&s.displayed_at(Instant::now() + Duration::from_millis(35)));
+                    ensure!(
+                        (middle.0 - old.0).abs() < 0.01 && (middle.1 - old.1).abs() < 0.01,
+                        "中间帧锚点漂移"
+                    );
                     let v = &doc(cx, id).view;
                     let new = anchor(v);
                     ensure!(
@@ -540,7 +573,7 @@ impl Check {
                 });
                 self.stage = 16;
             }
-            _ => {
+            16 => {
                 let Some(toast) = &root.toast else {
                     return Ok(false);
                 };
@@ -550,9 +583,164 @@ impl Check {
                     toast.message
                 );
                 println!("Rhai 命令与无选区反馈 OK");
+                w.dispatch_event(
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("ctrl-f").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                ensure!(
+                    self.root.read(cx).modal == Modal::Search,
+                    "Ctrl+F 搜索入口失效"
+                );
+                self.root.update(cx, |this, cx| {
+                    this.toast = None;
+                    this.field.set("戏剧");
+                    this.edit_key("enter", false, w, cx);
+                });
+                self.stage = 17;
+            }
+            17 if root.modal == Modal::Search => {
+                if s.search.pending {
+                    return Ok(false);
+                }
+                ensure!(s.search.query == "戏剧", "未提交检索词");
+                if let Some(hit) = s.search.hits.first() {
+                    ensure!(s.current() == hit.page, "搜索首项未跳转");
+                }
+                // 自定义的纯扫描样本允许没有文本层；默认真书必须实际命中。
+                if filename(&s.meta.path).contains("世界戏剧史") {
+                    ensure!(!s.search.hits.is_empty(), "文本版未找到“戏剧”");
+                }
+                println!("Ctrl+F 检索完成，命中 {} 处", s.search.hits.len());
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Cancel, w, cx);
+                    this.field.set("");
+                    this.act(Cmd::System, w, cx);
+                });
+            }
+            17 => {
+                ensure!(
+                    root.modal == Modal::Settings && root.settings_page == SettingsPage::System
+                );
+                ensure!(
+                    root.commands(cx)
+                        .iter()
+                        .any(|item| item.0 == Cmd::OpenSeparate)
+                );
+                let path = s.meta.path.clone();
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::Recent), w, cx);
+                    this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Zoom(3.125), w, cx);
+                    this.act(Cmd::Jump(3), w, cx);
+                    let s = edit(cx, id);
+                    s.view.scroll_x += 41.125;
+                    s.view.scroll_y += 201.875;
+                    s.constrain();
+                    state(cx).remember(id);
+                    this.open_files(vec![path], false, w, cx);
+                });
+                let s = doc(cx, id);
+                self.bookmark = Some(Bookmark::capture(
+                    &s.meta.path,
+                    s.current(),
+                    &s.layout,
+                    &s.view,
+                ));
+                self.stage = 18;
+            }
+            18 => {
+                let actual = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
+                ensure!(
+                    root.tabs.len() == 2
+                        && !app(cx).config.show_recent_on_home
+                        && Some(&actual) == self.bookmark.as_ref(),
+                    "重开未恢复精确位置：{actual:?}"
+                );
+                let path = s.meta.path.clone();
+                let other = self.transfer.as_ref().unwrap().1.path.clone();
+                let missing = path.with_file_name("missing.pdf");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::Position), w, cx);
+                    this.act(Cmd::Prefer(Preference::OpenWindow(true)), w, cx);
+                    state(cx)
+                        .config
+                        .store_session(vec![missing, path, other], 1);
+                    let session = app(cx).config.startup(vec![]);
+                    this.load_tabs(session.files, Some(session.active), w, cx);
+                });
+                self.stage = 19;
+            }
+            19 => {
+                ensure!(
+                    root.tabs.len() == 4
+                        && root.tabs[2] == id
+                        && s.current() == 0
+                        && s.layout.rotation(0) == Rotation::R0,
+                    "关闭位置恢复、失效路径跳过或活动项定位失败"
+                );
+                let tabs = root.tabs.clone();
+                let path = s.meta.path.clone();
+                state(cx).snapshot(&tabs, Some(id));
+                let session = &app(cx).config.last_session;
+                ensure!(
+                    session.active == 2
+                        && session.files.len() == 4
+                        && session.files[3] == self.transfer.as_ref().unwrap().1.path
+                );
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::KeepFiles), w, cx);
+                    this.open_files(vec![path], false, w, cx);
+                });
+                self.stage = 20;
+            }
+            _ => {
+                if cx.windows().len() != 3 || app(cx).sessions.len() != 6 {
+                    return Ok(false);
+                }
+                ensure!(
+                    root.tabs.len() == 4
+                        && app(cx).config.last_session.files.is_empty()
+                        && app(cx).opens == 2
+                );
+                // 开启关窗驻留后，Ctrl+Q 仍应走真实退出路径。此时第三扇窗口活动，
+                // 退出快照应合并 4 + 1 + 1 个标签，不能被各窗口依次释放覆盖。
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::KeepFiles), w, cx);
+                    this.act(Cmd::Prefer(Preference::Close), w, cx);
+                    this.act(Cmd::Cancel, w, cx);
+                });
+                println!(
+                    "Ctrl+F、启动与系统、标签/独立窗分流、旋转与行内偏移续读、会话顺序与无效路径跳过 OK"
+                );
                 return Ok(true);
             }
         }
         Ok(false)
     }
+}
+
+/// run 返回后读取临时目录内的真实 settings.toml，覆盖后台写线程的最终刷盘。
+pub fn verify_exit(path: &Path) -> anyhow::Result<()> {
+    let config = AppConfig::load(path)?;
+    let session = config.startup(vec![]);
+    anyhow::ensure!(
+        config.close_to_tray && session.files.len() == 6 && session.active == 5,
+        "退出快照错误：{session:?}"
+    );
+    let first = &session.files[0];
+    let second = &session.files[3];
+    anyhow::ensure!(
+        first != second
+            && session
+                .files
+                .iter()
+                .eq([first, first, first, second, second, first]),
+        "退出标签顺序不符"
+    );
+    println!("Ctrl+Q 三窗退出，6 个标签、顺序与活动项已从隔离 settings.toml 回读");
+    Ok(())
 }

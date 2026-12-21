@@ -55,8 +55,25 @@ impl WorkspaceWindow {
                             .child(mono().text_size(px(12.)).child("Ctrl+O")),
                     )
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Open, w, cx))),
+            )
+            .child(
+                row().justify_center().mt_2().child(
+                    row()
+                        .id("open-separate")
+                        .gap_2()
+                        .rounded_md()
+                        .px_3()
+                        .h(px(32.))
+                        .text_color(t.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.surface).text_color(t.accent))
+                        .child(icon("tear", 15.).text_color(t.accent))
+                        .child("在新独立窗口打开…")
+                        .child(mono().text_size(px(12.)).child("Ctrl+Shift+O"))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::OpenSeparate, w, cx))),
+                ),
             );
-        if !c.recent_files.is_empty() {
+        if c.show_recent_on_home && !c.recent_files.is_empty() {
             let mut recent = col().id("recent").max_h(px(200.)).overflow_y_scroll();
             for (i, path) in c.recent_files.iter().enumerate() {
                 let b = c.bookmarks.iter().find(|b| b.path == *path);
@@ -81,9 +98,9 @@ impl WorkspaceWindow {
                                 b.zoom * 100.
                             )))
                         })
-                        .on_click(
-                            cx.listener(move |this, _, w, cx| this.load(vec![path.clone()], w, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.open_files(vec![path.clone()], false, w, cx)
+                        })),
                 );
             }
             card = card

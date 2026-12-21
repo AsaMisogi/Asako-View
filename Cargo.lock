@@ -187,6 +187,7 @@ dependencies = [
  "asako-pdf",
  "asako-plugin",
  "async-channel",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",

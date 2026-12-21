@@ -200,23 +200,46 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let c = &app(cx).config;
         let tabs = row()
+            .flex_none()
             .gap_2()
-            .mb(px(17.))
-            .child(action("阅读与外观", Cmd::Reading, !self.mod_page, cx))
-            .child(action("插件与 Mod", Cmd::Mods, self.mod_page, cx))
+            .px(px(18.))
+            .h(px(60.))
+            .border_b_1()
+            .border_color(t.line)
+            .child(action(
+                "外观与阅读",
+                Cmd::Reading,
+                self.settings_page == SettingsPage::Reading,
+                cx,
+            ))
+            .child(action(
+                "启动与系统",
+                Cmd::System,
+                self.settings_page == SettingsPage::System,
+                cx,
+            ))
+            .child(action(
+                "插件与 Mod",
+                Cmd::Mods,
+                self.settings_page == SettingsPage::Mods,
+                cx,
+            ))
             .child(div().flex_1())
             .child(button("close", "关闭设置|Esc", Cmd::Cancel, false, cx));
         let shared = |body: Div| {
-            panel(t).w(px(566.)).child(
+            panel(t).w(px(566.)).child(tabs).child(
                 col()
-                    .id("settings-scroll")
-                    .max_h(height - px(28.))
+                    .id(("settings-scroll", self.settings_page as usize))
+                    .max_h(height - px(90.))
                     .overflow_y_scroll()
                     .child(body),
             )
         };
-        if self.mod_page {
-            return shared(self.mod_manager(tabs, cx));
+        if self.settings_page == SettingsPage::Mods {
+            return shared(self.mod_manager(cx));
+        }
+        if self.settings_page == SettingsPage::System {
+            return shared(self.system_settings(cx));
         }
         let all = &app(cx).mods.themes;
         let mut cards = row().flex_wrap().gap(px(8.)).mb(px(14.));
@@ -301,7 +324,6 @@ impl WorkspaceWindow {
             col()
                 .flex_none()
                 .p(px(20.))
-                .child(tabs)
                 .child(
                     div()
                         .text_color(t.muted)
@@ -373,12 +395,140 @@ impl WorkspaceWindow {
                 .child(setting("纹理缓存上限  ·  MB").child(budget));
         shared(body)
     }
-    fn mod_manager(&self, tabs: Div, cx: &Cx) -> Div {
+    fn system_settings(&self, cx: &Cx) -> Div {
+        use Preference::*;
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let section = |label: &'static str| {
+            row()
+                .mt(px(14.))
+                .mb(px(5.))
+                .gap_3()
+                .text_color(t.muted)
+                .text_size(px(12.))
+                .child(label)
+                .child(div().flex_1().h(px(1.)).bg(t.line))
+        };
+        let check = |pref, label: &'static str, on: bool, nested: bool, enabled: bool| {
+            let cmd = Cmd::Prefer(pref);
+            row()
+                .id(label)
+                .h(px(37.))
+                .gap(px(10.))
+                .px_2()
+                .rounded_md()
+                .when(nested, |r| r.ml(px(26.)))
+                .when(!enabled, |r| r.text_color(t.muted).opacity(0.65))
+                .when(enabled, |r| {
+                    r.cursor_pointer()
+                        .hover(move |s| s.bg(t.chrome))
+                        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                })
+                .child(
+                    row()
+                        .size(px(16.))
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if on { t.accent } else { t.muted })
+                        .when(on, |d| {
+                            d.bg(t.accent)
+                                .child(icon("check", 13.).text_color(t.elevated))
+                        }),
+                )
+                .child(label)
+        };
+        let mut choices = row().p(px(3.)).rounded(px(9.)).bg(t.chrome);
+        for (new, label) in [(false, "标签页内打开"), (true, "新窗口独立打开")] {
+            let selected = new == c.open_in_new_window;
+            choices = choices.child(
+                action(label, Cmd::Prefer(OpenWindow(new)), selected, cx)
+                    .w(px(119.))
+                    .h(px(30.))
+                    .when(selected, |s| s.bg(t.elevated).shadow_sm()),
+            );
+        }
+        let toggle = |label: &'static str, pref, on| {
+            row()
+                .h(px(42.))
+                .justify_between()
+                .px_2()
+                .child(label)
+                .child(switch(Cmd::Prefer(pref), on, cx))
+        };
+        col()
+            .flex_none()
+            .px(px(20.))
+            .pt(px(14.))
+            .pb(px(19.))
+            .child(setting("新打开文档的默认方式").px_2().child(choices))
+            .child(section("启动时页面"))
+            .child(check(
+                Recent,
+                "主页显示最近打开的文件列表",
+                c.show_recent_on_home,
+                false,
+                true,
+            ))
+            .child(check(
+                KeepFiles,
+                "保留之前打开的文件",
+                c.keep_open_files,
+                false,
+                true,
+            ))
+            .child(check(
+                Restore,
+                "启动时加载之前关闭时正在浏览的文件",
+                c.restore_last_session,
+                false,
+                c.keep_open_files,
+            ))
+            .child(
+                check(
+                    Position,
+                    "定位到之前阅读的位置",
+                    c.restore_reading_position,
+                    true,
+                    true,
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.muted)
+                        .child("手动打开时也生效"),
+                ),
+            )
+            .child(section("系统托盘"))
+            .child(toggle(
+                "最小化时隐藏到右下角系统托盘",
+                Minimize,
+                c.minimize_to_tray,
+            ))
+            .child(toggle("点击关闭按钮时最小化到托盘", Close, c.close_to_tray))
+            .child(
+                row()
+                    .px_2()
+                    .text_color(t.muted)
+                    .text_size(px(12.))
+                    .child("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。"),
+            )
+            .child(section("随 Windows 启动"))
+            .child(toggle("开机自动启动 AsakoView", Autostart, c.autostart))
+            .child(check(
+                StartHidden,
+                "开机自启时最小化到托盘",
+                c.autostart_minimized,
+                true,
+                c.autostart,
+            ))
+    }
+    fn mod_manager(&self, cx: &Cx) -> Div {
         use asako_plugin::Kind;
         let t = theme(cx);
         let mods = &app(cx).mods;
         let catalog = &mods.catalog;
-        let mut list = col().flex_none().p(px(20.)).child(tabs).child(
+        let mut list = col().flex_none().p(px(20.)).child(
             row()
                 .justify_between()
                 .mb_3()
@@ -527,6 +677,13 @@ impl WorkspaceWindow {
         use Cmd::*;
         let mut items = vec![
             (Open, "打开 PDF", "open file", "Ctrl+O"),
+            (
+                OpenSeparate,
+                "在新独立窗口打开…",
+                "new window open",
+                "Ctrl+Shift+O",
+            ),
+            (System, "启动与系统", "startup tray system", ""),
             (Cycle, "切换主题", "theme cycle", ""),
             (Swap, "反转滚轮行为", "swap wheel zoom", ""),
             (Mods, "管理插件 / Mod", "plugin manager", ""),

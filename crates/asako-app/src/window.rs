@@ -6,8 +6,86 @@ use gpui::{
 };
 use input::Field;
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettingsPage {
+    Reading,
+    System,
+    Mods,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Preference {
+    OpenWindow(bool),
+    Recent,
+    KeepFiles,
+    Restore,
+    Position,
+    Minimize,
+    Close,
+    Autostart,
+    StartHidden,
+}
+impl Preference {
+    fn apply(self, a: &mut AppState) -> anyhow::Result<()> {
+        let c = &mut a.config;
+        match self {
+            Self::OpenWindow(value) => c.open_in_new_window = value,
+            Self::Recent => c.show_recent_on_home = !c.show_recent_on_home,
+            Self::KeepFiles => {
+                c.keep_open_files = !c.keep_open_files;
+                if !c.keep_open_files {
+                    c.last_session = Default::default();
+                }
+            }
+            Self::Restore => c.restore_last_session = !c.restore_last_session,
+            Self::Position => c.restore_reading_position = !c.restore_reading_position,
+            Self::Minimize => c.minimize_to_tray = !c.minimize_to_tray,
+            Self::Close => c.close_to_tray = !c.close_to_tray,
+            Self::Autostart | Self::StartHidden => {
+                #[cfg(windows)]
+                {
+                    let enabled = c.autostart ^ (self == Self::Autostart);
+                    let hidden = c.autostart_minimized ^ (self == Self::StartHidden);
+                    autostart::change(a, enabled, hidden)?;
+                }
+                #[cfg(not(windows))]
+                anyhow::bail!("仅在 Windows 上支持开机启动");
+            }
+        }
+        a.save();
+        Ok(())
+    }
+}
+fn separate(c: &AppConfig, explicit: bool) -> bool {
+    explicit || c.open_in_new_window
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn open_routes_and_clear_session_immediately() -> anyhow::Result<()> {
+        let mut a = AppState::new(true);
+        for mode in [false, true] {
+            Preference::OpenWindow(mode).apply(&mut a)?;
+            assert_eq!(separate(&a.config, false), mode);
+            assert!(separate(&a.config, true));
+        }
+        a.config.store_session(vec!["文档.pdf".into()], 0);
+        Preference::Recent.apply(&mut a)?;
+        Preference::Position.apply(&mut a)?;
+        assert!(!a.config.show_recent_on_home && !a.config.restore_reading_position);
+        assert_eq!(a.config.startup(vec![]).files.len(), 1);
+        Preference::KeepFiles.apply(&mut a)?;
+        assert!(a.config.last_session.files.is_empty());
+        Preference::KeepFiles.apply(&mut a)?;
+        assert!(a.config.startup(vec![]).files.is_empty());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     Open,
+    OpenSeparate,
+    System,
+    Prefer(Preference),
     Close,
     NextTab(bool),
     Tear,
@@ -81,7 +159,7 @@ pub struct WorkspaceWindow {
     pub hand: bool,
     pub pen: bool,
     pub pen_style: ink::Pen,
-    pub mod_page: bool,
+    pub settings_page: SettingsPage,
     pub placement: Option<asako_plugin::Placement>,
     pub toast: Option<mods::Toast>,
     pub space: bool,
@@ -102,6 +180,7 @@ pub struct WorkspaceWindow {
 pub fn open_window(
     bounds: Option<Bounds<Pixels>>,
     incoming: Option<TabId>,
+    minimized: bool,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<WindowHandle<WorkspaceWindow>>> {
     let bounds = bounds.unwrap_or_else(|| {
@@ -114,9 +193,14 @@ pub fn open_window(
         Bounds::centered(None, screen, cx)
     });
     let options = WindowOptions {
+        // GPUI 默认在失焦、节能、过热时分别加帧间隔。本应用仅在有动效时请求
+        // 下一帧，全部交给系统合成节拍，不另设软件帧率上限。
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
         // 冒烟的主窗和拆窗都不能展示或激活；测试只走内部事件派发。
-        show: !app(cx).test,
-        focus: !app(cx).test,
+        show: !app(cx).test && !minimized,
+        focus: !app(cx).test && !minimized,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(660.), px(470.))),
         titlebar: Some(TitlebarOptions {
@@ -131,11 +215,31 @@ pub fn open_window(
             #[cfg(windows)]
             if !app(cx).test {
                 shortcut::install(w, cx);
+                tray::apply_window_icon(w);
+                // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
+                w.on_window_should_close(cx, |w, cx| !tray::hide(w, cx, true));
+                cx.observe_window_visibility(w, |_, _, w, cx| {
+                    if tray::minimized(w) {
+                        tray::hide(w, cx, false);
+                    }
+                })
+                .detach();
             }
+            let window_id = w.window_handle().window_id();
+            state(cx).focused = Some(window_id);
+            cx.observe_window_activation(w, move |_, w, cx| {
+                if w.is_window_active() {
+                    state(cx).focused = Some(window_id);
+                }
+            })
+            .detach();
             let focus = cx.focus_handle();
             w.focus(&focus, cx);
             let entity = cx.entity_id();
             cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+                if !app(cx).shutting_down && cx.windows().is_empty() {
+                    state(cx).snapshot(&this.tabs, this.active);
+                }
                 for id in this.tabs.drain(..) {
                     if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
                         AppState::retire(id, true, None, cx);
@@ -161,7 +265,7 @@ pub fn open_window(
                 hand: false,
                 pen: false,
                 pen_style: Default::default(),
-                mod_page: false,
+                settings_page: SettingsPage::Reading,
                 placement: None,
                 toast: None,
                 space: false,
@@ -212,7 +316,10 @@ impl WorkspaceWindow {
             0.
         }
     }
-    fn choose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if app(cx).test {
+            return;
+        }
         let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -222,7 +329,7 @@ impl WorkspaceWindow {
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, w, cx| match result {
-                Ok(Some(files)) => this.load(files, w, cx),
+                Ok(Some(files)) => this.open_files(files, explicit, w, cx),
                 Ok(None) => {}
                 Err(e) => {
                     this.message = Some(e.to_string());
@@ -232,17 +339,55 @@ impl WorkspaceWindow {
         })
         .detach();
     }
-    pub fn load(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+    /// 选择器、欢迎页、最近文件、外部拖放共用分流入口。新窗口直接接收标签，
+    /// 不再次经过分流；启动恢复和拆窗也不受“新打开文档”偏好影响。
+    pub fn open_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        explicit: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !separate(&app(cx).config, explicit) {
+            self.load_tabs(paths, None, w, cx);
+            return;
+        }
+        self.modal = Modal::None;
+        for path in paths {
+            let task = open_window(None, None, false, cx);
+            cx.spawn(async move |this, cx| match task.await {
+                Ok(h) => {
+                    let _ = h.update(cx, |this, w, cx| this.load_tabs(vec![path], None, w, cx));
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notify(format!("无法新建独立窗口：{e}"), cx)
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+    pub fn load_tabs(
+        &mut self,
+        paths: Vec<PathBuf>,
+        restore: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
-        self.message = None;
+        if restore.is_none() {
+            self.message = None;
+        }
         self.modal = Modal::None;
         self.loading += paths.len();
         cx.notify();
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
-            for path in paths {
+            for (index, path) in paths.into_iter().enumerate() {
                 let existing = cx.update(|_, cx| {
                     app(cx)
                         .sessions
@@ -254,25 +399,30 @@ impl WorkspaceWindow {
                     break;
                 };
                 let result = if let Some(meta) = existing {
-                    Ok((None, meta))
+                    Ok(Some((None, meta)))
                 } else {
                     let layer = cx.update(|_, cx| app(cx).notes.layer(&path)).ok().flatten();
                     cx.background_spawn(async move {
+                        if restore.is_some() && !path.is_file() {
+                            return Ok(None);
+                        }
                         let engine = PdfEngine::new()?;
                         let meta = engine.open_layer(path, layer).recv().await??;
-                        Ok::<_, anyhow::Error>((Some(engine), Arc::new(meta)))
+                        Ok::<_, anyhow::Error>(Some((Some(engine), Arc::new(meta))))
                     })
                     .await
                 };
                 let mut orphan = result
                     .as_ref()
                     .ok()
+                    .and_then(Option::as_ref)
                     .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
                     this.loading -= 1;
                     match result {
                         Err(e) => this.message = Some(format!("{e:#}")),
-                        Ok((engine, meta)) => {
+                        Ok(None) => {}
+                        Ok(Some((engine, meta))) => {
                             let owner = cx.entity_id();
                             let a = state(cx);
                             let meta = if let Some(known) =
@@ -287,15 +437,24 @@ impl WorkspaceWindow {
                                 orphan = None;
                                 meta
                             };
-                            a.config.recent_files.retain(|p| p != &meta.path);
-                            a.config.recent_files.insert(0, meta.path.clone());
-                            a.save();
+                            if restore.is_none() {
+                                a.config.recent_files.retain(|p| p != &meta.path);
+                                a.config.recent_files.insert(0, meta.path.clone());
+                                a.save();
+                            }
                             a.next_id += 1;
                             let id = a.next_id;
-                            a.sessions
-                                .insert(id, DocumentSession::new(meta, owner, &a.config));
+                            // 用原始下标选择活动项，丢失文件不会把后面的标签错位。
+                            // 恢复其余书只建会话，不反复切换/重建 GPU 图集。
+                            let activate =
+                                restore.is_none_or(|i| i == index) || this.active.is_none();
+                            let mut session = DocumentSession::new(meta, owner, &a.config);
+                            session.visible = activate;
+                            a.sessions.insert(id, session);
                             this.tabs.push(id);
-                            this.activate(id, w, cx);
+                            if activate {
+                                this.activate(id, w, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -328,9 +487,23 @@ impl WorkspaceWindow {
         s.visible = true;
         if s.dimensions.0 == 0. {
             s.dimensions = (dims.0.into(), dims.1.into(), w.scale_factor().into());
-            if let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path) {
-                s.zoom(b.zoom);
-                s.jump(b.page);
+            if a.config.restore_reading_position
+                && let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path)
+            {
+                if b.restore(&mut s.layout, &mut s.view) {
+                    s.destination = Some(b.page);
+                    // 缩放锚定后窄页不一定居中；只有原位置已经完全不可见才重新约束。
+                    let bounds = s.layout.bounds(s.view.zoom());
+                    if s.view.scroll_x >= bounds.width
+                        || s.view.scroll_y >= bounds.height
+                        || s.view.scroll_x <= -s.dimensions.0
+                        || s.view.scroll_y <= -s.dimensions.1
+                    {
+                        s.jump(b.page);
+                    }
+                } else {
+                    s.jump(b.page);
+                }
             } else {
                 s.fit(false);
             }
@@ -395,7 +568,7 @@ impl WorkspaceWindow {
                     edit(cx, id).search = Default::default();
                 }
             }
-            Open => self.choose(w, cx),
+            Open | OpenSeparate => self.choose(cmd == OpenSeparate, w, cx),
             Close => {
                 if let Some(id) = self.active {
                     self.remove(id, false, w, cx);
@@ -424,9 +597,21 @@ impl WorkspaceWindow {
                 }
             }
             SavePdf(copy) => self.save_pdf(copy, w, cx),
-            Mods => {
+            Mods | System => {
                 self.modal = Modal::Settings;
-                self.mod_page = true;
+                self.settings_page = if cmd == Mods {
+                    SettingsPage::Mods
+                } else {
+                    SettingsPage::System
+                };
+            }
+            Prefer(pref) => {
+                self.modal = Modal::Settings;
+                if let Err(e) = pref.apply(state(cx)) {
+                    self.notify(format!("无法更新开机启动项：{e}"), cx);
+                } else {
+                    cx.refresh_windows();
+                }
             }
             Toggle(i) => {
                 self.modal = Modal::Settings;
@@ -451,8 +636,11 @@ impl WorkspaceWindow {
             }
             Clean => self.clean = !self.clean,
             Settings | Reading => {
-                if old != Modal::Settings || self.mod_page || cmd == Reading {
-                    self.mod_page = false;
+                if old != Modal::Settings
+                    || self.settings_page != SettingsPage::Reading
+                    || cmd == Reading
+                {
+                    self.settings_page = SettingsPage::Reading;
                     self.modal = Modal::Settings;
                 }
             }
@@ -549,7 +737,7 @@ impl WorkspaceWindow {
                 };
                 let s = edit(cx, id);
                 let page = s.current();
-                let start = s.view.clone();
+                let start = s.displayed();
                 match cmd {
                     Copy => {
                         let sel = &s.selection;
@@ -574,9 +762,11 @@ impl WorkspaceWindow {
                     Scale(k) => s.zoom(s.view.zoom() * k),
                     _ => unreachable!(),
                 }
-                s.motion = (!matches!(cmd, Rotate)
-                    && (start.scroll_y - s.view.scroll_y).abs() < s.dimensions.1 * 2.)
-                    .then(|| (start, Instant::now()));
+                if cmd == Rotate {
+                    s.motion = None;
+                } else {
+                    s.animate_to(start);
+                }
                 s.advance();
                 state(cx).remember(id);
             }
@@ -609,7 +799,13 @@ impl WorkspaceWindow {
             Cancel
         } else if k.modifiers.control {
             match key {
+                "o" if shift => OpenSeparate,
                 "o" => Open,
+                "q" => {
+                    cx.stop_propagation();
+                    cx.quit();
+                    return;
+                }
                 "s" => SavePdf(shift),
                 "w" => Close,
                 "tab" => NextTab(shift),
@@ -682,9 +878,9 @@ impl Render for WorkspaceWindow {
                     cx.notify();
                 }
             }))
-            .on_drop(
-                cx.listener(|this, p: &ExternalPaths, w, cx| this.load(p.paths().to_vec(), w, cx)),
-            )
+            .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
+                this.open_files(p.paths().to_vec(), false, w, cx)
+            }))
             .child(self.tabbar(w, cx));
         if app(cx).config.toolbar.visible(self.clean) {
             root = root.child(self.toolbar(cx));
