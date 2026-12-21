@@ -26,6 +26,7 @@ pub enum Mark {
     Highlight(Vec<TextRect>),
     Underline(Vec<TextRect>),
     Strikeout(Vec<TextRect>),
+    /// 采样点为未应用用户旋转的显示页比例 [0,1]²；笔宽使用原页点值。
     Ink {
         strokes: Vec<Vec<(f64, f64)>>,
         width: f64,
@@ -51,7 +52,35 @@ pub struct LocalMark {
 }
 #[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notebook {
+    /// 旧版只有 books：没有同步记录的非空标注均视为待写回。
+    #[serde(default)]
+    pub layers: std::collections::BTreeMap<PathBuf, NativeLayer>,
     pub books: std::collections::BTreeMap<PathBuf, Vec<LocalMark>>,
+}
+/// 归属按本地笔记本区分。另存的 PDF 在没有本地笔记的设备上仍显示原生对象，
+/// 在副本上继续批注也不会误删上一个笔记本写入的标注。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeLayer {
+    pub key: String,
+    pub pages: std::collections::BTreeSet<usize>,
+    pub dirty: bool,
+}
+impl Default for NativeLayer {
+    fn default() -> Self {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            key: format!("{:x}-{:x}", time.as_nanos(), std::process::id()),
+            pages: Default::default(),
+            dirty: true,
+        }
+    }
+}
+impl NativeLayer {
+    pub fn prefix(&self) -> String {
+        format!("AsakoView:{}:", self.key)
+    }
 }
 impl Notebook {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -120,6 +149,10 @@ mod tests {
         for (id, mark) in [
             Mark::Highlight(vec![b]),
             Mark::Underline(vec![b]),
+            Mark::Ink {
+                strokes: vec![vec![(0.2, 0.3), (0.5, 0.65)]],
+                width: 2.,
+            },
             Mark::Note {
                 position: (3., 5.),
                 text: "备注".into(),

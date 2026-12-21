@@ -14,6 +14,15 @@ pub enum Cmd {
     Side,
     Drawer(usize),
     Hand(bool),
+    Pen,
+    SavePdf(bool),
+    Mods,
+    Reading,
+    Reload,
+    Folder,
+    Toggle(usize),
+    Extensions(asako_plugin::Placement),
+    Run(usize, usize),
     Clean,
     Settings,
     Palette,
@@ -59,6 +68,7 @@ pub enum Modal {
 pub enum Drag {
     Pan(Point<Pixels>),
     Select,
+    Ink(TabId),
     Tab(TabId, Point<Pixels>, bool),
 }
 pub struct WorkspaceWindow {
@@ -69,6 +79,11 @@ pub struct WorkspaceWindow {
     pub drawer: usize,
     pub clean: bool,
     pub hand: bool,
+    pub pen: bool,
+    pub pen_style: ink::Pen,
+    pub mod_page: bool,
+    pub placement: Option<asako_plugin::Placement>,
+    pub toast: Option<mods::Toast>,
     pub space: bool,
     pub modal: Modal,
     pub field: Field,
@@ -99,6 +114,9 @@ pub fn open_window(
         Bounds::centered(None, screen, cx)
     });
     let options = WindowOptions {
+        // 冒烟的主窗和拆窗都不能展示或激活；测试只走内部事件派发。
+        show: !app(cx).test,
+        focus: !app(cx).test,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(660.), px(470.))),
         titlebar: Some(TitlebarOptions {
@@ -110,6 +128,10 @@ pub fn open_window(
     };
     cx.open_window(options, move |w, cx| {
         cx.new(|cx| {
+            #[cfg(windows)]
+            if !app(cx).test {
+                shortcut::install(w, cx);
+            }
             let focus = cx.focus_handle();
             w.focus(&focus, cx);
             let entity = cx.entity_id();
@@ -137,6 +159,11 @@ pub fn open_window(
                 drawer: 0,
                 clean: false,
                 hand: false,
+                pen: false,
+                pen_style: Default::default(),
+                mod_page: false,
+                placement: None,
+                toast: None,
                 space: false,
                 modal: Modal::None,
                 field: Default::default(),
@@ -229,9 +256,10 @@ impl WorkspaceWindow {
                 let result = if let Some(meta) = existing {
                     Ok((None, meta))
                 } else {
+                    let layer = cx.update(|_, cx| app(cx).notes.layer(&path)).ok().flatten();
                     cx.background_spawn(async move {
                         let engine = PdfEngine::new()?;
-                        let meta = engine.open(path).recv().await??;
+                        let meta = engine.open_layer(path, layer).recv().await??;
                         Ok::<_, anyhow::Error>((Some(engine), Arc::new(meta)))
                     })
                     .await
@@ -286,6 +314,7 @@ impl WorkspaceWindow {
         {
             AppState::retire(old, false, Some(w), cx);
         }
+        self.cancel_ink(cx);
         self.active = Some(id);
         self.pulse_hud(cx);
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
@@ -349,6 +378,7 @@ impl WorkspaceWindow {
         match cmd {
             Mark(action) => self.annotate(action, old, w, cx),
             Cancel => {
+                self.cancel_ink(cx);
                 self.drag = None;
                 if old == Modal::None {
                     if self.clean {
@@ -382,7 +412,35 @@ impl WorkspaceWindow {
                     self.tear(id, point(px(84.), px(76.)), w, cx);
                 }
             }
-            Hand(hand) => self.hand = hand,
+            Hand(hand) => {
+                self.hand = hand;
+                self.pen = false;
+            }
+            Pen => {
+                self.hand = false;
+                self.pen = !self.pen;
+                if let Some(id) = self.active {
+                    edit(cx, id).selection.clear();
+                }
+            }
+            SavePdf(copy) => self.save_pdf(copy, w, cx),
+            Mods => {
+                self.modal = Modal::Settings;
+                self.mod_page = true;
+            }
+            Toggle(i) => {
+                self.modal = Modal::Settings;
+                mods::toggle(i, cx);
+            }
+            Reload => {
+                self.modal = Modal::Settings;
+                mods::reload(cx);
+            }
+            Folder => {
+                self.modal = Modal::Settings;
+                self.open_folder(cx);
+            }
+            Run(i, j) => self.run_plugin(i, j, w, cx),
             Side => {
                 self.side = !self.side;
                 self.list_page = None;
@@ -392,17 +450,23 @@ impl WorkspaceWindow {
                 self.list_page = None;
             }
             Clean => self.clean = !self.clean,
-            Settings => {
-                if old != Modal::Settings {
+            Settings | Reading => {
+                if old != Modal::Settings || self.mod_page || cmd == Reading {
+                    self.mod_page = false;
                     self.modal = Modal::Settings;
                 }
             }
-            Palette | Search | Go => {
+            Palette | Extensions(_) | Search | Go => {
+                self.placement = if let Extensions(place) = cmd {
+                    Some(place)
+                } else {
+                    None
+                };
                 if cmd != Palette && self.active.is_none() {
                     return;
                 }
                 self.modal = match cmd {
-                    Palette => Modal::Palette,
+                    Palette | Extensions(_) => Modal::Palette,
                     Go => Modal::Page,
                     _ => Modal::Search,
                 };
@@ -458,14 +522,17 @@ impl WorkspaceWindow {
                         let i = if let Theme(i) = cmd {
                             i
                         } else {
-                            (themes()
+                            (a.mods
+                                .themes
                                 .iter()
                                 .position(|t| t.id == c.theme_id)
                                 .unwrap_or(0)
                                 + 1)
-                                % 4
+                                % a.mods.themes.len()
                         };
-                        c.theme_id = themes()[i].id.into();
+                        if let Some(t) = a.mods.themes.get(i) {
+                            c.theme_id = t.id.clone();
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -492,7 +559,7 @@ impl WorkspaceWindow {
                         {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(str));
                             edit(cx, id).selection.clear();
-                            cx.notify();
+                            self.notify("已复制选中文字", cx);
                         }
                         return;
                     }
@@ -543,11 +610,17 @@ impl WorkspaceWindow {
         } else if k.modifiers.control {
             match key {
                 "o" => Open,
+                "s" => SavePdf(shift),
                 "w" => Close,
                 "tab" => NextTab(shift),
                 "k" => Palette,
                 "g" => Go,
-                "," | "，" | "comma" => Settings,
+                "," | "，" | "comma"
+                    if !e.is_held && !shift && !k.modifiers.alt && !k.modifiers.platform =>
+                {
+                    self.modal = Modal::None;
+                    Settings
+                }
                 "f" if shift => Clean,
                 "f" => Search,
                 "0" => Zoom(1.),
@@ -570,6 +643,7 @@ impl WorkspaceWindow {
         } else {
             match key {
                 "v" => Hand(false),
+                "p" => Pen,
                 "h" => Hand(true),
                 "f11" => Clean,
                 "pageup" => Prev,
@@ -638,6 +712,10 @@ impl Render for WorkspaceWindow {
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
             );
         }
-        self.decorate(root, w, cx).child(self.capture(cx))
+        if self.pen && self.active.is_some() && self.modal == Modal::None {
+            root = root.child(self.ink_tools(cx));
+        }
+        let root = self.decorate(root, w, cx);
+        self.paint_toast(root, w, cx).child(self.capture(cx))
     }
 }

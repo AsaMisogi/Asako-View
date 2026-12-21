@@ -2,7 +2,7 @@
 use super::*;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
-type Action = (Cmd, &'static str, &'static str, &'static str);
+type Action = (Cmd, String, &'static str, &'static str);
 /// 默认底栏有三个唤醒源：短暂的页码反馈、鼠标靠近、正在操作的输入框/菜单。
 /// 只在淡入淡出期间申请帧；静止阅读不轮询，也不留透明热区抢走滚轮与选词事件。
 #[derive(Default)]
@@ -199,13 +199,34 @@ impl WorkspaceWindow {
     fn settings(&self, height: Pixels, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = &app(cx).config;
-        let mut cards = row().gap(px(9.)).mb(px(14.));
-        for (i, swatch) in themes().into_iter().enumerate() {
-            let selected = c.theme_id == swatch.id;
+        let tabs = row()
+            .gap_2()
+            .mb(px(17.))
+            .child(action("阅读与外观", Cmd::Reading, !self.mod_page, cx))
+            .child(action("插件与 Mod", Cmd::Mods, self.mod_page, cx))
+            .child(div().flex_1())
+            .child(button("close", "关闭设置|Esc", Cmd::Cancel, false, cx));
+        let shared = |body: Div| {
+            panel(t).w(px(566.)).child(
+                col()
+                    .id("settings-scroll")
+                    .max_h(height - px(28.))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+        };
+        if self.mod_page {
+            return shared(self.mod_manager(tabs, cx));
+        }
+        let all = &app(cx).mods.themes;
+        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(14.));
+        for (i, entry) in all.iter().enumerate() {
+            let swatch = entry.colors;
+            let selected = c.theme_id == entry.id;
             cards = cards.child(
                 col()
                     .id(("theme", i))
-                    .flex_1()
+                    .w(px(98.))
                     .p(px(4.))
                     .border_1()
                     .rounded(px(9.))
@@ -237,11 +258,16 @@ impl WorkspaceWindow {
                             ),
                     )
                     .child(
-                        row()
-                            .justify_center()
-                            .h(px(24.))
-                            .text_size(px(12.))
-                            .child(swatch.name),
+                        row().justify_center().h(px(24.)).text_size(px(12.)).child(
+                            div().truncate().child(
+                                entry
+                                    .name
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            ),
+                        ),
                     )
                     .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx))),
             );
@@ -275,24 +301,19 @@ impl WorkspaceWindow {
             col()
                 .flex_none()
                 .p(px(20.))
-                .child(
-                    row()
-                        .justify_between()
-                        .mb(px(17.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(18.))
-                                .child("阅读设置"),
-                        )
-                        .child(button("close", "关闭设置|Esc", Cmd::Cancel, false, cx)),
-                )
+                .child(tabs)
                 .child(
                     div()
                         .text_color(t.muted)
                         .text_size(px(12.))
                         .mb_2()
-                        .child(format!("界面主题   /   Asako {}", t.name)),
+                        .child(format!(
+                            "界面主题   /   {}",
+                            all.iter()
+                                .find(|s| s.id == c.theme_id)
+                                .unwrap_or(&all[0])
+                                .name
+                        )),
                 )
                 .child(cards)
                 .child(div().h(px(1.)).bg(t.line))
@@ -350,26 +371,179 @@ impl WorkspaceWindow {
                     ),
                 )
                 .child(setting("纹理缓存上限  ·  MB").child(budget));
-        panel(t).w(px(494.)).child(
+        shared(body)
+    }
+    fn mod_manager(&self, tabs: Div, cx: &Cx) -> Div {
+        use asako_plugin::Kind;
+        let t = theme(cx);
+        let mods = &app(cx).mods;
+        let catalog = &mods.catalog;
+        let mut list = col().flex_none().p(px(20.)).child(tabs).child(
+            row()
+                .justify_between()
+                .mb_3()
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("本地插件"),
+                )
+                .child(div().text_size(px(12.)).text_color(t.muted).child(format!(
+                        "已启用 {} / {}",
+                        catalog
+                            .installed
+                            .iter()
+                            .filter(|p| p.plugin.enabled)
+                            .count(),
+                        catalog.installed.len()
+                    ))),
+        );
+        let card = || {
             col()
-                .id("settings-scroll")
-                .max_h(height - px(28.))
-                .overflow_y_scroll()
-                .child(body),
+                .flex_none()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.surface)
+                .p(px(15.))
+                .mb_3()
+                .gap_2()
+        };
+        let caption = || div().text_size(px(12.)).text_color(t.muted);
+        for (i, item) in catalog.installed.iter().enumerate() {
+            let p = &item.plugin;
+            let m = &p.manifest;
+            let (kind, glyph) = match &item.kind {
+                Kind::Theme(_) => ("主题", "theme"),
+                Kind::Script(_) => ("脚本", "puzzle"),
+            };
+            let mut head = row()
+                .gap_3()
+                .child(
+                    row()
+                        .size(px(36.))
+                        .bg(t.soft)
+                        .rounded(px(10.))
+                        .justify_center()
+                        .child(icon(glyph, 19.).text_color(t.accent)),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(m.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .rounded_md()
+                                        .bg(t.soft)
+                                        .text_color(t.accent)
+                                        .text_size(px(11.))
+                                        .px_2()
+                                        .child(kind),
+                                ),
+                        )
+                        .child(
+                            caption()
+                                .truncate()
+                                .child(format!("v{}   ·   {}", m.version, m.author)),
+                        ),
+                );
+            if let Kind::Theme(theme) = &item.kind {
+                for index in [0, 6, 7] {
+                    head = head.child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(rgb(theme.colors[index])),
+                    );
+                }
+            }
+            let path = p.directory.display().to_string();
+            list = list.child(
+                card()
+                    .child(head.child(switch(Cmd::Toggle(i), p.enabled, cx)))
+                    .child(m.description.clone())
+                    .child(
+                        caption()
+                            .id(("source", i))
+                            .truncate()
+                            .child(path.clone())
+                            .tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into()),
+                    ),
+            );
+        }
+        for err in &catalog.errors {
+            list = list.child(
+                card()
+                    .child(
+                        div()
+                            .text_color(rgb(0xc56651))
+                            .child(format!("异常  ·  {}", err.path.display())),
+                    )
+                    .child(caption().child(err.message.clone())),
+            );
+        }
+        if catalog.installed.is_empty() && catalog.errors.is_empty() {
+            list =
+                list.child(card().child("把包含 plugin.toml 的文件夹放进插件目录，再点热重载。"));
+        }
+        list.child(
+            row()
+                .mt_1()
+                .justify_between()
+                .child(
+                    row()
+                        .gap_1()
+                        .child(icon("open", 16.).text_color(t.muted))
+                        .child(action("打开插件目录", Cmd::Folder, false, cx)),
+                )
+                .child(
+                    row()
+                        .gap_1()
+                        .child(icon("refresh", 16.).text_color(t.accent))
+                        .child(action(
+                            if mods.loading {
+                                "正在重载…"
+                            } else {
+                                "热重载插件"
+                            },
+                            Cmd::Reload,
+                            true,
+                            cx,
+                        )),
+                ),
         )
     }
-    pub fn commands(&self) -> Vec<Action> {
+    pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
             (Open, "打开 PDF", "open file", "Ctrl+O"),
             (Cycle, "切换主题", "theme cycle", ""),
             (Swap, "反转滚轮行为", "swap wheel zoom", ""),
+            (Mods, "管理插件 / Mod", "plugin manager", ""),
             (Settings, "阅读设置", "settings preferences", "Ctrl+,"),
             (Invert, "切换夜间纸面", "night invert", ""),
             (Seam, "切换无缝拼接", "gap seamless", ""),
         ];
         if self.active.is_some() {
             items.extend([
+                (SavePdf(false), "保存到 PDF", "save", "Ctrl+S"),
+                (
+                    SavePdf(true),
+                    "另存带标注副本",
+                    "save as export",
+                    "Ctrl+Shift+S",
+                ),
+                (Pen, "手绘墨迹", "ink pen", "P"),
                 (Fit(true), "适配宽度", "fit width", "Ctrl+1"),
                 (Fit(false), "适配整页", "fit page", "Ctrl+2"),
                 (Zoom(1.), "实际大小", "actual size", "Ctrl+0"),
@@ -383,8 +557,24 @@ impl WorkspaceWindow {
                 (Hand(false), "划词选择", "select", "V"),
             ]);
         }
-        for (i, t) in themes().into_iter().enumerate() {
-            items.push((Theme(i), t.name, "主题 theme asako", ""));
+        let mut items: Vec<Action> = items
+            .into_iter()
+            .map(|(cmd, label, tag, key)| (cmd, label.to_string(), tag, key))
+            .collect();
+        for (i, t) in app(cx).mods.themes.iter().enumerate() {
+            items.push((
+                Theme(i),
+                t.name.clone(),
+                "主题 theme asako",
+                if i >= 4 { "Mod" } else { "" },
+            ));
+        }
+        if self.placement.is_some() {
+            items.clear();
+        }
+        let placement = self.placement.unwrap_or(asako_plugin::Placement::Palette);
+        for (i, j, c) in app(cx).mods.catalog.commands(placement) {
+            items.push((Run(i, j), c.title.clone(), "插件 mod", "Mod"));
         }
         let q = self.field.value.to_lowercase();
         items.retain(|(_, name, en, key)| {
@@ -409,7 +599,7 @@ impl WorkspaceWindow {
                     .child(mono().text_size(px(12.)).text_color(t.muted).child("Esc")),
             )
             .child(div().h(px(1.)).mb_1().bg(t.line));
-        let entries = self.commands();
+        let entries = self.commands(cx);
         let n = entries.len();
         let first = self.choice.saturating_sub(6);
         for (i, (cmd, name, _, key)) in entries.into_iter().enumerate().skip(first).take(7) {
@@ -424,8 +614,16 @@ impl WorkspaceWindow {
                     .when(self.choice == i, |r| r.bg(t.soft).text_color(t.accent))
                     .hover(move |s| s.bg(t.canvas))
                     .active(move |s| s.bg(t.line))
-                    .child(name)
-                    .child(mono().text_size(px(12.)).text_color(t.muted).child(key))
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        mono()
+                            .text_size(px(12.))
+                            .text_color(t.muted)
+                            .when(key == "Mod", |d| {
+                                d.bg(t.soft).text_color(t.accent).px_2().py_1().rounded_md()
+                            })
+                            .child(key),
+                    )
                     .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
             );
         }

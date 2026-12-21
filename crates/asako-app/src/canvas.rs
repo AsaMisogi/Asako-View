@@ -4,13 +4,13 @@ use super::*;
 use gpui::{BoxShadow, MouseDownEvent, ScrollEvent, canvas, fill};
 use std::ops::Range;
 
-fn bounds(r: TextRect, origin: Point<Pixels>) -> Bounds<Pixels> {
+pub fn bounds(r: TextRect, origin: Point<Pixels>) -> Bounds<Pixels> {
     Bounds::from_corners(
         origin + point(px(r.x as f32), px(r.y as f32)),
         origin + point(px((r.x + r.width) as f32), px((r.y + r.height) as f32)),
     )
 }
-fn relative(layout: &ContinuousLayout, page: usize, v: &ViewportState) -> TextRect {
+pub fn relative(layout: &ContinuousLayout, page: usize, v: &ViewportState) -> TextRect {
     let mut r = layout.page_rect(page, v.zoom());
     r.x -= v.scroll_x;
     r.y -= v.scroll_y;
@@ -361,6 +361,7 @@ fn paint(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
     for (r, color) in highlights {
         w.paint_quad(fill(bounds(r, area.origin), rgba(color)));
     }
+    ink::paint(doc(cx, id), &v, area, w, cx);
 }
 
 impl WorkspaceWindow {
@@ -369,6 +370,8 @@ impl WorkspaceWindow {
             CursorStyle::ClosedHand
         } else if self.hand || self.space {
             CursorStyle::OpenHand
+        } else if self.pen {
+            CursorStyle::Crosshair
         } else {
             CursorStyle::IBeam
         };
@@ -386,7 +389,7 @@ impl WorkspaceWindow {
             .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(id, b, w, cx)).size_full())
             .children(self.note_pins(id, cx))
     }
-    fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
+    pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
             (f32::from(p.x) - self.sidebar_width()) as f64,
             (f32::from(p.y) - self.header(cx)) as f64,
@@ -443,6 +446,14 @@ impl WorkspaceWindow {
             }
             let p = relative(&s.layout, page, &s.view);
             let (x, y) = ((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom());
+            if self.pen {
+                if (0.0..=p.width / s.view.zoom()).contains(&x)
+                    && (0.0..=p.height / s.view.zoom()).contains(&y)
+                {
+                    self.start_ink(id, page, e.position, cx);
+                }
+                return;
+            }
             self.drag = Some(Drag::Select);
             s.selection.start = Some((page, x, y));
             s.selection.end = None;

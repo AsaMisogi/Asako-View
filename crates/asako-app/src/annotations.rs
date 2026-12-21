@@ -1,7 +1,9 @@
 //! 划词、标注与撤销以文档为单位共享；会话只持有自己的选择区，拆窗时浮条跟着选区走。
-//! 只写应用数据目录里的 annotations.toml，不打开原 PDF 的写句柄。
+//! 本地编辑与 PDF 写回分开：后者只有明确的保存命令才能触发，并交由 PDFium 工作线程执行。
 use super::*;
-use asako_core::annotation::{Annotation, Color, Edit, LocalMark, Mark, Notebook, UndoRedoStack};
+use asako_core::annotation::{
+    Annotation, Color, Edit, LocalMark, Mark, NativeLayer, Notebook, UndoRedoStack,
+};
 use gpui::Rgba;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +24,7 @@ struct History {
     // 删除后仍可撤销恢复摘录，但删除的数据不再随标注文件落盘。
     removed: HashMap<u64, String>,
     next: u64,
+    baseline: Option<Vec<LocalMark>>,
 }
 #[derive(Default)]
 pub struct Notes {
@@ -29,6 +32,7 @@ pub struct Notes {
     notebook: Notebook,
     histories: HashMap<DocumentId, History>,
     error: Option<String>,
+    saving: HashSet<PathBuf>,
 }
 impl Notes {
     pub fn load(path: PathBuf) -> Self {
@@ -54,11 +58,12 @@ impl Notes {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-    fn commit(
+    pub fn commit(
         &mut self,
         s: &DocumentSession,
         action: Annotate,
         note: Option<(Option<u64>, String)>,
+        insert: Option<Annotation>,
     ) -> anyhow::Result<()> {
         use Annotate::*;
         if let Some(e) = &self.error {
@@ -73,68 +78,91 @@ impl Notes {
                 .map(|m| m.annotation.clone())
                 .ok_or_else(|| anyhow::anyhow!("标注已被删除"))
         };
-        let edit = match action {
-            Undo => h.stack.undo(),
-            Redo => h.stack.redo(),
-            Delete(id) => Some(Edit {
-                before: Some(get(id)?),
-                after: None,
-            }),
-            Save if matches!(note, Some((Some(_), _))) => {
-                let Some((Some(id), text)) = note else {
-                    unreachable!()
-                };
-                let old = get(id)?;
-                let mut new = old.clone();
-                if let Mark::Note { text: body, .. } = &mut new.mark {
-                    *body = text;
-                }
-                Some(Edit {
-                    before: Some(old),
-                    after: Some(new),
-                })
+        // 基线只在首次改动和成功写回时更新；撤销回原样时未写回圆点也会消失。
+        let clean = self
+            .notebook
+            .layers
+            .get(&s.meta.path)
+            .map_or_else(|| items.is_empty(), |l| !l.dirty);
+        if h.baseline.is_none() && clean {
+            h.baseline = Some(items.clone());
+        }
+        let edit = if let Some(mut a) = insert {
+            h.next = 1 + h
+                .next
+                .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
+            a.id = h.next;
+            if let Mark::Ink { width, .. } = a.mark {
+                h.removed.insert(a.id, format!("手绘笔迹  ·  {width} pt"));
             }
-            _ => {
-                let sel = &s.selection;
-                let Some((page, text)) = &sel.text else {
-                    return Ok(());
-                };
-                let lines = &sel.lines;
-                let Some(b) = lines.first() else {
-                    return Ok(());
-                };
-                let (color, mark) = match action {
-                    Highlight(c) => (c, Mark::Highlight(lines.clone())),
-                    Underline => (Color::Sky, Mark::Underline(lines.clone())),
-                    Strike => (Color::Rose, Mark::Strikeout(lines.clone())),
-                    Save => (
-                        Color::Amber,
-                        Mark::Note {
-                            position: (b.x, b.y),
-                            text: note.unwrap().1,
-                        },
-                    ),
-                    _ => return Ok(()),
-                };
-                h.next = 1 + h
-                    .next
-                    .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
-                let excerpt = text.chars[sel.range.clone()]
-                    .iter()
-                    .map(|c| c.ch)
-                    .filter(|c| !c.is_control())
-                    .take(100)
-                    .collect();
-                h.removed.insert(h.next, excerpt);
-                Some(Edit {
-                    before: None,
-                    after: Some(Annotation {
-                        id: h.next,
-                        page: *page,
-                        color,
-                        mark,
-                    }),
-                })
+            Some(Edit {
+                before: None,
+                after: Some(a),
+            })
+        } else {
+            match action {
+                Undo => h.stack.undo(),
+                Redo => h.stack.redo(),
+                Delete(id) => Some(Edit {
+                    before: Some(get(id)?),
+                    after: None,
+                }),
+                Save if matches!(note, Some((Some(_), _))) => {
+                    let Some((Some(id), text)) = note else {
+                        unreachable!()
+                    };
+                    let old = get(id)?;
+                    let mut new = old.clone();
+                    if let Mark::Note { text: body, .. } = &mut new.mark {
+                        *body = text;
+                    }
+                    Some(Edit {
+                        before: Some(old),
+                        after: Some(new),
+                    })
+                }
+                _ => {
+                    let sel = &s.selection;
+                    let Some((page, text)) = &sel.text else {
+                        return Ok(());
+                    };
+                    let lines = &sel.lines;
+                    let Some(b) = lines.first() else {
+                        return Ok(());
+                    };
+                    let (color, mark) = match action {
+                        Highlight(c) => (c, Mark::Highlight(lines.clone())),
+                        Underline => (Color::Sky, Mark::Underline(lines.clone())),
+                        Strike => (Color::Rose, Mark::Strikeout(lines.clone())),
+                        Save => (
+                            Color::Amber,
+                            Mark::Note {
+                                position: (b.x, b.y),
+                                text: note.ok_or_else(|| anyhow::anyhow!("没有待保存的备注"))?.1,
+                            },
+                        ),
+                        _ => return Ok(()),
+                    };
+                    h.next = 1 + h
+                        .next
+                        .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
+                    let excerpt = text.chars[sel.range.clone()]
+                        .iter()
+                        .map(|c| c.ch)
+                        .filter(|c| !c.is_control())
+                        .take(100)
+                        .collect();
+                    h.removed.insert(h.next, excerpt);
+                    Some(Edit {
+                        before: None,
+                        after: Some(Annotation {
+                            id: h.next,
+                            page: *page,
+                            color,
+                            mark,
+                        }),
+                    })
+                }
             }
         };
         let Some(edit) = edit else { return Ok(()) };
@@ -154,6 +182,9 @@ impl Notes {
             });
             items.sort_by_key(|m| (m.annotation.page, m.annotation.id));
         }
+        let layer = self.notebook.layers.entry(s.meta.path.clone()).or_default();
+        layer.dirty = h.baseline.as_ref() != Some(items);
+        layer.pages.extend(items.iter().map(|m| m.annotation.page));
         // 仅在一次编辑完成后原子替换；拖选、缩放和键入备注期间绝不写盘。
         if let Some(path) = &self.path {
             self.notebook.save(path)?;
@@ -162,7 +193,7 @@ impl Notes {
     }
 }
 
-fn tint(color: Color, alpha: u8) -> u32 {
+pub fn tint(color: Color, alpha: u8) -> u32 {
     let ([r, g, b], _) = color.rgba();
     u32::from_be_bytes([r, g, b, alpha])
 }
@@ -314,7 +345,17 @@ impl WorkspaceWindow {
                     Mark::Highlight(r) | Mark::Underline(r) | Mark::Strikeout(r) => {
                         r.first().copied()
                     }
-                    _ => None,
+                    Mark::Ink { strokes, .. } => {
+                        strokes
+                            .first()
+                            .and_then(|v| v.first())
+                            .map(|&(x, y)| TextRect {
+                                x: x * s.meta.pages[page].width,
+                                y: y * s.meta.pages[page].height,
+                                width: 0.,
+                                height: 0.,
+                            })
+                    }
                 };
                 let s = edit(cx, id);
                 s.jump(page);
@@ -346,11 +387,7 @@ impl WorkspaceWindow {
                 };
                 let a = state(cx);
                 let s = &a.sessions[&id];
-                let result = a.notes.commit(s, action, note);
-                let document = s.meta.id;
-                for s in a.sessions.values_mut().filter(|s| s.meta.id == document) {
-                    s.dirty = result.is_err();
-                }
+                let result = a.notes.commit(s, action, note, None);
                 if let Err(e) = result {
                     self.message = Some(format!("标注未保存：{e:#}"));
                 } else {
@@ -368,12 +405,24 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let note = matches!(self.modal, Modal::Note(_));
         let editing = matches!(self.modal, Modal::Note(Some(_)));
-        if (!note && self.modal != Modal::None) || self.drag.is_some() {
+        if (!note && (self.modal != Modal::None || s.selection.lines.is_empty()))
+            || self.drag.is_some()
+        {
             return None;
         }
         let left = self.sidebar_width() + 8.;
         let top = self.header(cx) + 6.;
-        let width = if note { 336. } else { 248. };
+        let extensions: Vec<_> = app(cx)
+            .mods
+            .catalog
+            .commands(asako_plugin::Placement::Selection)
+            .collect();
+        let extra = match extensions.len() {
+            0 => 0.,
+            1 | 2 => extensions.len() as f32 * 36. + 14.,
+            _ => 46.,
+        };
+        let width = if note { 336. } else { 248. + extra };
         let screen = w.viewport_size();
         let (x, y) = if editing {
             (left + 8., top + 8.)
@@ -464,6 +513,44 @@ impl WorkspaceWindow {
                 ))
                 .child(button("strike", "删除线", Cmd::Mark(Strike), false, cx))
                 .child(button("note", "添加备注", Cmd::Mark(Note(None)), false, cx));
+            if !extensions.is_empty() {
+                tools = tools.child(line(t));
+                if extensions.len() > 2 {
+                    tools = tools.child(button(
+                        "puzzle",
+                        "划词 Mod",
+                        Cmd::Extensions(asako_plugin::Placement::Selection),
+                        false,
+                        cx,
+                    ));
+                } else {
+                    for (i, j, c) in extensions {
+                        let title = c.title.clone();
+                        let label = match c.id.as_str() {
+                            "quote" => "MD".into(),
+                            "count" => "字数".into(),
+                            _ => title.chars().take(2).collect::<String>(),
+                        };
+                        tools = tools.child(
+                            row()
+                                .id(gpui::SharedString::from(format!("ext-{i}-{j}")))
+                                .w(px(35.))
+                                .h(px(27.))
+                                .justify_center()
+                                .text_color(t.accent)
+                                .text_size(px(12.))
+                                .rounded_md()
+                                .hover(move |s| s.bg(t.soft))
+                                .cursor_pointer()
+                                .child(label)
+                                .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.act(Cmd::Run(i, j), w, cx)
+                                })),
+                        );
+                    }
+                }
+            }
         }
         Some(tools)
     }
@@ -544,5 +631,115 @@ impl WorkspaceWindow {
             );
         }
         list
+    }
+}
+
+impl Notes {
+    pub fn layer(&self, path: &Path) -> Option<NativeLayer> {
+        self.notebook.layers.get(path).cloned()
+    }
+    pub fn dirty(&self, path: &Path) -> bool {
+        self.notebook.layers.get(path).map_or_else(
+            || self.notebook.books.get(path).is_some_and(|m| !m.is_empty()),
+            |l| l.dirty,
+        )
+    }
+    fn saved(
+        &mut self,
+        meta: &DocumentMetadata,
+        snapshot: Vec<LocalMark>,
+        mut layer: NativeLayer,
+    ) -> anyhow::Result<()> {
+        layer.dirty = self.list(meta) != snapshot;
+        if let Some(old) = self.notebook.layers.get(&meta.path) {
+            layer.pages.extend(&old.pages);
+        }
+        self.notebook.layers.insert(meta.path.clone(), layer);
+        if let Some(h) = self.histories.get_mut(&meta.id) {
+            h.baseline = Some(snapshot);
+        }
+        if let Some(path) = &self.path {
+            self.notebook.save(path)?;
+        }
+        Ok(())
+    }
+}
+impl WorkspaceWindow {
+    pub fn save_pdf(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active else { return };
+        if !copy {
+            return self.write_pdf(id, None, cx);
+        }
+        let path = &doc(cx, id).meta.path;
+        let picker = cx.prompt_for_new_path(
+            path.parent().unwrap_or(Path::new(".")),
+            Some(&format!("{} - 标注.pdf", filename(path))),
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Some(mut path)) => {
+                    if path.extension().is_none() {
+                        path.set_extension("pdf");
+                        // 系统对话框仅确认了用户输入的名字，补扩展名后不能悄悄覆盖另一份文件。
+                        if path.exists() {
+                            return this.notify("副本已存在，请在对话框中指定完整 PDF 文件名", cx);
+                        }
+                    }
+                    if !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    {
+                        return this.notify("副本扩展名应为 .pdf", cx);
+                    }
+                    this.write_pdf(id, Some(path), cx);
+                }
+                Ok(None) => {}
+                Err(e) => this.notify(format!("保存对话框：{e}"), cx),
+            });
+        })
+        .detach();
+    }
+    pub fn write_pdf(&mut self, id: TabId, copy: Option<PathBuf>, cx: &mut Context<Self>) {
+        let a = state(cx);
+        let Some(s) = a.sessions.get(&id) else { return };
+        let meta = s.meta.clone();
+        if let Some(e) = a.notes.error.clone() {
+            return self.notify(e, cx);
+        }
+        if !a.notes.saving.insert(meta.path.clone()) {
+            return self.notify("正在保存这本书", cx);
+        }
+        let marks = a.notes.list(&meta).to_vec();
+        let mut layer = a.notes.layer(&meta.path).unwrap_or_default();
+        layer.pages.extend(marks.iter().map(|m| m.annotation.page));
+        let export = copy.is_some();
+        let rx = a.engine.as_ref().unwrap().save_annotations(
+            meta.id,
+            copy,
+            layer.clone(),
+            marks.clone(),
+        );
+        self.notify("正在写入并校验 PDF…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv().await.map_err(anyhow::Error::from).and_then(|r| r);
+            // 即使切换标签或关闭发起窗口，也只提交原文档的那份快照。
+            let msg = cx.update(|cx| {
+                let a = state(cx);
+                a.notes.saving.remove(&meta.path);
+                let msg = match result {
+                    Err(e) => format!("保存失败：{e:#}"),
+                    Ok(()) if export => "已另存带标注副本 · 原书未改动".into(),
+                    Ok(()) => match a.notes.saved(&meta, marks, layer) {
+                        Ok(()) => "已保存到 PDF".into(),
+                        Err(e) => format!("PDF 已写入，本地状态保存失败：{e}"),
+                    },
+                };
+                cx.refresh_windows();
+                msg
+            });
+            let _ = this.update(cx, |this, cx| this.notify(msg, cx));
+        })
+        .detach();
     }
 }

@@ -3,8 +3,6 @@ use super::*;
 use gpui::{Rgba, Stateful, Svg, svg};
 #[derive(Clone, Copy)]
 pub struct Theme {
-    pub id: &'static str,
-    pub name: &'static str,
     pub canvas: Rgba,
     pub chrome: Rgba,
     pub surface: Rgba,
@@ -15,7 +13,12 @@ pub struct Theme {
     pub accent: Rgba,
     pub soft: Rgba,
 }
-fn tokens(id: &'static str, name: &'static str, colors: [u32; 9]) -> Theme {
+pub struct Swatch {
+    pub id: String,
+    pub name: String,
+    pub colors: Theme,
+}
+pub fn tokens(id: &str, name: &str, colors: [u32; 9]) -> Swatch {
     let [
         canvas,
         chrome,
@@ -27,21 +30,23 @@ fn tokens(id: &'static str, name: &'static str, colors: [u32; 9]) -> Theme {
         accent,
         soft,
     ] = colors.map(rgb);
-    Theme {
-        id,
-        name,
-        canvas,
-        chrome,
-        surface,
-        elevated,
-        line,
-        ink,
-        muted,
-        accent,
-        soft,
+    Swatch {
+        id: id.into(),
+        name: name.into(),
+        colors: Theme {
+            canvas,
+            chrome,
+            surface,
+            elevated,
+            line,
+            ink,
+            muted,
+            accent,
+            soft,
+        },
     }
 }
-pub fn themes() -> [Theme; 4] {
+pub fn themes() -> [Swatch; 4] {
     [
         tokens(
             "paper",
@@ -79,10 +84,8 @@ pub fn themes() -> [Theme; 4] {
 }
 pub fn theme(cx: &App) -> Theme {
     let id = &app(cx).config.theme_id;
-    themes()
-        .into_iter()
-        .find(|t| t.id == id)
-        .unwrap_or(themes()[0])
+    let list = &app(cx).mods.themes;
+    list.iter().find(|t| &t.id == id).unwrap_or(&list[0]).colors
 }
 pub fn row() -> Div {
     div().flex().items_center()
@@ -150,6 +153,13 @@ pub fn icon(name: &str, n: f32) -> Svg {
         "file" => "M5 3H14L19 8V21H5ZM14 3V8H19M9 12H15M9 16H13",
         "keys" => "M3 5H21V19H3ZM7 10H7.2M12 10H12.2M17 10H17.2M8 14H16",
         "check" => "M4 12L10 18L20 6",
+        "save" => "M4 4H16L21 9V19Q21 21 19 21H5Q3 21 3 19V5Q3 4 4 4ZM8 4V10H16V4M8 21V14H16V21",
+        "puzzle" => {
+            "M4 5H9V4a3 3 0 0 1 6 0V5H20V10H19a3 3 0 0 0 0 6H20V21H14V20a2.5 2.5 0 0 0-5 0V21H4V15H5a2.5 2.5 0 0 0 0-5H4Z"
+        }
+        "refresh" => {
+            "M4 10A8.5 8.5 0 0 1 19 7L21 10M21 5V10H16M20 14A8.5 8.5 0 0 1 5 17L3 14M3 19V14H8"
+        }
         "copy" => "M9 9H20V21H9ZM5 16H4V3H15V5",
         _ => unreachable!("未注册的图标 {name}"),
     };

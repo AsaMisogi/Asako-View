@@ -1,5 +1,6 @@
-use crate::{renderer, text};
+use crate::{renderer, save, text};
 use anyhow::{Context, Result, bail, ensure};
+use asako_core::annotation::{LocalMark, NativeLayer};
 use asako_core::{
     tile::{Priority, PriorityQueue, RasterKey, ViewportGen},
     *,
@@ -74,7 +75,14 @@ impl std::error::Error for Cancelled {}
 
 type Tx<T> = Sender<Result<T>>;
 enum Job {
-    Open(PathBuf, Tx<DocumentMetadata>),
+    Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
+    Save(
+        DocumentId,
+        Option<PathBuf>,
+        NativeLayer,
+        Vec<LocalMark>,
+        Tx<()>,
+    ),
     Close(DocumentId, Tx<()>),
     Paint(RasterKey, ViewportGen, Tx<Raster>),
     Text(DocumentId, usize, Tx<PageText>),
@@ -128,6 +136,22 @@ impl PdfEngine {
         *shared = Arc::downgrade(&inbox);
         Ok(Self(inbox))
     }
+    /// 只有应用掌握某一本地标注层时才隐藏相应的 PDF 对象；普通 open 始终显示完整 PDF。
+    pub fn open_layer(&self, path: PathBuf, layer: Option<NativeLayer>) -> Reply<DocumentMetadata> {
+        self.submit(Priority::VisibleTile, |tx| Job::Open(path, layer, tx))
+    }
+    /// None 表示明确写回原书。Some 表示副本，不允许以不同的拼写指向源文件。
+    pub fn save_annotations(
+        &self,
+        id: DocumentId,
+        copy: Option<PathBuf>,
+        layer: NativeLayer,
+        marks: Vec<LocalMark>,
+    ) -> Reply<()> {
+        self.submit(Priority::VisibleTile, |tx| {
+            Job::Save(id, copy, layer, marks, tx)
+        })
+    }
     fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
         let (tx, rx) = async_channel::bounded(1);
         if self.0.send((p, build(tx.clone()))).is_err() {
@@ -139,7 +163,7 @@ impl PdfEngine {
 
 impl DocumentBackend for PdfEngine {
     fn open(&self, path: PathBuf) -> Reply<DocumentMetadata> {
-        self.submit(Priority::VisibleTile, |tx| Job::Open(path, tx))
+        self.open_layer(path, None)
     }
     fn close(&self, id: DocumentId) -> Reply<()> {
         self.submit(Priority::VisibleTile, |tx| Job::Close(id, tx))
@@ -171,9 +195,17 @@ impl DocumentBackend for PdfEngine {
 struct Book<'a> {
     hot: Option<(usize, PdfPage<'a>)>,
     doc: PdfDocument<'a>,
+    path: PathBuf,
+    layer: Option<NativeLayer>,
+    stamp: save::Stamp,
 }
 impl<'a> Book<'a> {
-    fn open(pdfium: &'a Pdfium, path: PathBuf) -> Result<(Self, DocumentMetadata)> {
+    fn open(
+        pdfium: &'a Pdfium,
+        path: PathBuf,
+        layer: Option<NativeLayer>,
+    ) -> Result<(Self, DocumentMetadata)> {
+        let stamp = save::stamp(&path)?;
         let doc = pdfium
             .load_pdf_from_file(&path, None)
             .with_context(|| format!("打开 {} 失败", path.display()))?;
@@ -217,18 +249,41 @@ impl<'a> Book<'a> {
         let tag = |kind| doc.metadata().get(kind).map(|t| t.value().to_owned());
         let info = DocumentMetadata {
             id: DocumentId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-            path,
+            path: path.clone(),
             kind: DocumentKind::Pdf,
             title: tag(PdfDocumentMetadataTagType::Title),
             author: tag(PdfDocumentMetadataTagType::Author),
             pages,
             outline,
         };
-        Ok((Self { hot: None, doc }, info))
+        Ok((
+            Self {
+                hot: None,
+                doc,
+                path,
+                layer,
+                stamp,
+            },
+            info,
+        ))
     }
     fn page(&mut self, i: usize) -> Result<&PdfPage<'a>> {
         if self.hot.as_ref().map(|v| v.0) != Some(i) {
-            self.hot = Some((i, self.doc.pages().get(i.try_into()?)?));
+            let mut page = self.doc.pages().get(i.try_into()?)?;
+            if let Some(layer) = &self.layer
+                && layer.pages.contains(&i)
+            {
+                // 仅删除阅读句柄中的镜像，避免本地矢量层与瓦片各画一次。绝不保存该句柄。
+                let prefix = layer.prefix();
+                let list = page.annotations_mut();
+                for j in list.as_range().rev() {
+                    let a = list.get(j)?;
+                    if a.name().is_some_and(|name| name.starts_with(&prefix)) {
+                        list.delete_annotation(a)?;
+                    }
+                }
+            }
+            self.hot = Some((i, page));
         }
         Ok(&self.hot.as_ref().unwrap().1)
     }
@@ -246,7 +301,7 @@ impl<'a> Book<'a> {
 }
 
 fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
-    let mut books = HashMap::new();
+    let mut books: HashMap<DocumentId, Book> = HashMap::new();
     let mut queue = PriorityQueue::default();
     loop {
         // 每个原生调用之间接收新请求。没有任务时阻塞休眠，不轮询占用 CPU。
@@ -264,11 +319,30 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
             },
         };
         match job {
-            Job::Open(path, reply) => {
+            Job::Save(id, copy, layer, marks, tx) => {
+                let result = (|| {
+                    let b = books.get_mut(&id).context("文档已关闭")?;
+                    let saved = save::atomic(
+                        pdfium,
+                        &b.path,
+                        copy.as_deref(),
+                        b.stamp,
+                        b.doc.pages().len() as usize,
+                        &layer,
+                        &marks,
+                    )?;
+                    if copy.is_none() {
+                        b.stamp = saved;
+                    }
+                    Ok(())
+                })();
+                let _ = tx.try_send(result);
+            }
+            Job::Open(path, layer, reply) => {
                 if reply.is_closed() {
                     continue;
                 }
-                match Book::open(pdfium, path) {
+                match Book::open(pdfium, path, layer) {
                     Ok((book, info)) => {
                         let id = info.id;
                         if reply.try_send(Ok(info)).is_ok() {

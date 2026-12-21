@@ -1,4 +1,4 @@
-//! 用真实 HWND、PDF、GPUI 命中测试和鼠标捕获验证主链路。只读样书，不读写用户设置。
+//! 隐藏 HWND，内部派发 GPUI 事件。只操作入口准备的临时书籍，不修改用户配置或系统剪贴板。
 use super::*;
 use gpui::{
     Entity, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
@@ -26,7 +26,25 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
         since: now,
         transfer: None,
     };
-    w.on_next_frame(move |w, cx| check.step(w, cx));
+    // 隐藏窗口不依赖 WM_PAINT 或显示器 VSync。只生成 GPUI 场景，绝不 present / activate。
+    let handle = w.window_handle();
+    cx.spawn(async move |_, cx| {
+        let mut check = check;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(4))
+                .await;
+            let result = handle.update(cx, |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear(cx);
+                check.step(w, cx)
+            });
+            if !matches!(result, Ok(false)) {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     let p = w.viewport_size();
@@ -44,11 +62,10 @@ fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     );
 }
 impl Check {
-    fn step(mut self, w: &mut Window, cx: &mut App) {
+    fn step(&mut self, w: &mut Window, cx: &mut App) -> bool {
         match self.check(w, cx) {
             Ok(false) if self.start.elapsed() < Duration::from_secs(25) => {
-                w.on_next_frame(move |w, cx| self.step(w, cx));
-                w.refresh();
+                return false;
             }
             Ok(true) => {
                 self.ok.set(true);
@@ -63,6 +80,7 @@ impl Check {
                 cx.quit();
             }
         }
+        true
     }
     fn check(&mut self, w: &mut Window, cx: &mut App) -> anyhow::Result<bool> {
         use anyhow::ensure;
@@ -81,7 +99,7 @@ impl Check {
                     return Ok(false);
                 }
                 println!(
-                    "{} 页，启动至可见 Base 帧 {:.1} ms",
+                    "{} 页，隐藏窗口至 Base 场景 {:.1} ms",
                     s.meta.pages.len(),
                     self.start.elapsed().as_secs_f64() * 1000.
                 );
@@ -375,7 +393,7 @@ impl Check {
                     .update(cx, |this, cx| this.act(Cmd::Hud(BarPolicy::Hidden), w, cx));
                 self.stage = 11;
             }
-            _ => {
+            11 => {
                 if root.hud_state.opacity() != 0. {
                     return Ok(false);
                 }
@@ -400,6 +418,138 @@ impl Check {
                     );
                 }
                 println!("GPUI Ctrl+, / Ctrl+K / Esc 快捷键派发 OK");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Pen, w, cx);
+                    this.act(Cmd::Mods, w, cx);
+                    this.act(Cmd::Reload, w, cx);
+                });
+                self.stage = 12;
+            }
+            12 => {
+                if app(cx).mods.loading {
+                    return Ok(false);
+                }
+                let index = app(cx)
+                    .mods
+                    .themes
+                    .iter()
+                    .position(|t| t.id == "matcha-paper")
+                    .ok_or_else(|| anyhow::anyhow!("找不到抹茶主题"))?;
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Theme(index), w, cx);
+                });
+                ensure!(app(cx).config.theme_id == "matcha-paper", "Mod 主题未切换");
+                self.stage = 13;
+            }
+            13 => {
+                if s.motion.is_some() {
+                    return Ok(false);
+                }
+                // 此路径来自 main 的 TempDir，不指向用户配置。覆盖真实 TOML 持久化而非内存替身。
+                let notebook = s.meta.path.with_file_name("annotations.toml");
+                state(cx).notes = annotations::Notes::load(notebook);
+                let p = point(
+                    w.viewport_size().width * 0.5,
+                    w.viewport_size().height * 0.5,
+                );
+                let button = MouseButton::Left;
+                w.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button,
+                        position: p,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                for j in 1..=20 {
+                    let position = p + point(px(j as f32 * 3.), px((j as f32 * 0.3).sin() * 20.));
+                    w.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: Some(button),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                ensure!(doc(cx, id).draft.is_some(), "未进入笔迹预览");
+                self.stage = 14;
+            }
+            14 => {
+                let position = point(
+                    w.viewport_size().width * 0.5 + px(64.),
+                    w.viewport_size().height * 0.5,
+                );
+                w.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let path = doc(cx, id).meta.path.clone();
+                ensure!(app(cx).notes.dirty(&path), "墨迹未提交");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Mark(annotations::Annotate::Undo), w, cx);
+                });
+                ensure!(!app(cx).notes.dirty(&path), "撤销至空白后仍显示未保存");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Mark(annotations::Annotate::Redo), w, cx)
+                });
+                ensure!(app(cx).notes.dirty(&path), "重做后未显示未保存");
+                w.dispatch_event(
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("ctrl-s").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                self.since = Instant::now();
+                self.stage = 15;
+            }
+            15 => {
+                if app(cx).notes.dirty(&s.meta.path) {
+                    return Ok(false);
+                }
+                ensure!(app(cx).notes.list(&s.meta).len() == 1, "墨迹撤销/重做失败");
+                let saved =
+                    annotation::Notebook::load(&s.meta.path.with_file_name("annotations.toml"))?;
+                ensure!(
+                    saved.books[&s.meta.path] == app(cx).notes.list(&s.meta)
+                        && !saved.layers[&s.meta.path].dirty,
+                    "本地笔迹回读不一致"
+                );
+                println!(
+                    "墨迹预览、撤销重做、本地回读、热重载与抹茶主题 OK；Ctrl+S 临时副本原子写回 {:.1} ms",
+                    self.since.elapsed().as_secs_f64() * 1000.
+                );
+                let (i, j, _) = app(cx)
+                    .mods
+                    .catalog
+                    .commands(asako_plugin::Placement::Palette)
+                    .find(|(_, _, c)| c.id == "count")
+                    .ok_or_else(|| anyhow::anyhow!("统计命令未注册"))?;
+                self.root.update(cx, |this, cx| {
+                    this.toast = None;
+                    this.act(Cmd::Run(i, j), w, cx);
+                });
+                self.stage = 16;
+            }
+            _ => {
+                let Some(toast) = &root.toast else {
+                    return Ok(false);
+                };
+                ensure!(
+                    toast.message == "请先选中文字",
+                    "Mod 返回异常：{}",
+                    toast.message
+                );
+                println!("Rhai 命令与无选区反馈 OK");
                 return Ok(true);
             }
         }

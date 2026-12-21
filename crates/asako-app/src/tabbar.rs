@@ -69,6 +69,7 @@ impl WorkspaceWindow {
                                 }
                             }
                             Drag::Select => this.selecting(p, cx),
+                            Drag::Ink(id) => this.extend_ink(id, p, cx),
                             Drag::Tab(id, _, _) => {
                                 let detach = outside(p, w);
                                 if !detach
@@ -97,6 +98,12 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::Ink(id) = drag
+                            && this.active == Some(id)
+                        {
+                            this.extend_ink(id, e.position, cx);
+                            this.finish_ink(id, cx);
+                        }
                         if let Drag::Tab(id, ..) = drag
                             && outside(e.position, w)
                         {
@@ -175,7 +182,7 @@ impl WorkspaceWindow {
                 .when(!active, |r| r.hover(move |s| s.bg(t.canvas)))
                 .child(icon("file", 14.).text_color(if active { t.accent } else { t.muted }))
                 .child(div().min_w_0().flex_1().truncate().child(name))
-                .when(s.dirty, |r| {
+                .when(app(cx).notes.dirty(&s.meta.path), |r| {
                     r.child(div().rounded_full().size(px(6.)).bg(t.accent))
                 })
                 .child(
@@ -289,12 +296,25 @@ impl WorkspaceWindow {
             bar = bar
                 .child(button("side", "侧边栏", Side, self.side, cx))
                 .child(button("open", "打开 PDF|Ctrl+O", Open, false, cx))
+                .child(button(
+                    "save",
+                    "保存到 PDF|Ctrl+S",
+                    SavePdf(false),
+                    false,
+                    cx,
+                ))
                 .child(line(t))
                 .child(
                     row()
                         .rounded(px(7.))
                         .bg(t.chrome)
-                        .child(button("select", "划词选择|V", Hand(false), !self.hand, cx))
+                        .child(button(
+                            "select",
+                            "划词选择|V",
+                            Hand(false),
+                            !self.hand && !self.pen,
+                            cx,
+                        ))
                         .child(button("hand", "抓手平移|H", Hand(true), self.hand, cx)),
                 )
                 .child(line(t));
@@ -304,7 +324,11 @@ impl WorkspaceWindow {
                 ("ink", "手绘墨迹"),
                 ("note", "批注"),
             ] {
-                if selected && name != "ink" {
+                if name == "ink" {
+                    bar = bar.child(button("ink", "手绘墨迹|P", Pen, self.pen, cx));
+                    continue;
+                }
+                if selected {
                     use annotations::Annotate::*;
                     let op = match name {
                         "highlight" => Highlight(asako_core::annotation::Color::Amber),
@@ -326,14 +350,7 @@ impl WorkspaceWindow {
                         .hover(move |s| s.bg(t.chrome).opacity(1.))
                         .child(icon(name, 16.).text_color(t.muted))
                         .tooltip(move |_, cx| {
-                            cx.new(|_| {
-                                Tip(if name == "ink" {
-                                    "手绘墨迹 · 下一阶段开放".into()
-                                } else {
-                                    format!("{hint} · 请先选中文字")
-                                })
-                            })
-                            .into()
+                            cx.new(|_| Tip(format!("{hint} · 请先选中文字"))).into()
                         }),
                 );
             }
@@ -346,6 +363,21 @@ impl WorkspaceWindow {
             ));
         } else {
             bar = bar.child(div().flex_1());
+        }
+        if app(cx)
+            .mods
+            .catalog
+            .commands(asako_plugin::Placement::Toolbar)
+            .next()
+            .is_some()
+        {
+            bar = bar.child(button(
+                "down",
+                "工具栏 Mod 命令",
+                Extensions(asako_plugin::Placement::Toolbar),
+                false,
+                cx,
+            ));
         }
         bar.child(button(
             "keys",
@@ -361,6 +393,13 @@ impl WorkspaceWindow {
             "夜间纸面",
             Invert,
             app(cx).config.dark_invert,
+            cx,
+        ))
+        .child(button(
+            "puzzle",
+            "管理插件 / Mod",
+            Mods,
+            self.mod_page && self.modal == Modal::Settings,
             cx,
         ))
         .child(button(

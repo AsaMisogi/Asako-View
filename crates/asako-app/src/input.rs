@@ -182,7 +182,7 @@ impl WorkspaceWindow {
                 self.act(Cmd::NextHit(w.modifiers().shift), w, cx)
             }
             "enter" | "up" | "down" if self.modal == Modal::Palette => {
-                let commands = self.commands();
+                let commands = self.commands(cx);
                 let n = commands.len();
                 if n != 0 {
                     if key == "enter" {

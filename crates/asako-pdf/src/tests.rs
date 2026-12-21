@@ -5,6 +5,9 @@ use anyhow::Result;
 use asako_core::{tile::*, viewport::Rotation, *};
 
 fn fixture(scale: f64) -> String {
+    page_fixture(scale, "")
+}
+fn page_fixture(scale: f64, extra: &str) -> String {
     let stream = "1 0 0 rg 0 0 720 768 re f\n0 0 1 rg 720 0 270 768 re f\n0 0 0 rg BT /F 36 Tf 476 440 Td (Asako) Tj ET\n";
     // 同一参考内容缩成 1/64 物理页，令 6400% 的真实栅格结果也能与独立整图逐字节比较。
     let stream = format!("{} 0 0 {} 0 0 cm\n{stream}", 1. / scale, 1. / scale);
@@ -12,7 +15,7 @@ fn fixture(scale: f64) -> String {
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>",
+            "<< /Type /Page /Parent 2 0 R {extra} /MediaBox [0 0 {} {}] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>",
             990. / scale,
             768. / scale
         ),
@@ -114,6 +117,216 @@ fn native_bgra_stitch_rotation_text_and_cancellation() -> Result<()> {
         assert!(cancelled.is::<Cancelled>());
         engine.close(doc.id).recv_blocking()??;
         assert!(paint(key).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn native_roundtrip_and_atomic_rollback() -> Result<()> {
+    use annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
+    let dir = tempfile::tempdir()?;
+    let original = dir.path().join("原件.pdf");
+    let path = dir.path().join("草稿.pdf");
+    let white = fixture(1.).replace("1 0 0 rg", "1 1 1 rg");
+    std::fs::write(&original, &white)?;
+    std::fs::copy(&original, &path)?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    let mut layer = NativeLayer::default();
+    layer.pages.insert(0);
+    let row = |y| TextRect {
+        x: 100.,
+        y,
+        width: 150.,
+        height: 30.,
+    };
+    let marks: Vec<_> = [
+        Mark::Highlight(vec![row(50.), row(95.)]),
+        Mark::Underline(vec![row(150.)]),
+        Mark::Strikeout(vec![row(250.)]),
+        Mark::Ink {
+            strokes: vec![vec![(0.1, 0.5), (0.25, 0.5)]],
+            width: 4.,
+        },
+        Mark::Note {
+            position: (120., 450.),
+            text: "春日随笔".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, mark)| LocalMark {
+        annotation: Annotation {
+            id: i as u64,
+            page: 0,
+            color: Color::Rose,
+            mark,
+        },
+        excerpt: "摘录".into(),
+    })
+    .collect();
+    for _ in 0..2 {
+        engine
+            .save_annotations(doc.id, None, layer.clone(), marks.clone())
+            .recv_blocking()??;
+    }
+    let bytes = std::fs::read(&path)?;
+    let raw = String::from_utf8_lossy(&bytes);
+    for name in [
+        "Highlight",
+        "Underline",
+        "StrikeOut",
+        "InkList",
+        "QuadPoints",
+        "Contents",
+        "/Text",
+    ] {
+        assert!(raw.contains(name), "缺少 {name}");
+    }
+    let paint = |document| {
+        engine
+            .render(
+                RasterKey {
+                    document,
+                    page: 0,
+                    rotation: Rotation::R0,
+                    layer: Layer::Base { long_edge: 990 },
+                },
+                Priority::VisibleBase,
+                ViewportClock::default().current(),
+            )
+            .recv_blocking()
+            .unwrap()
+    };
+    let saved = engine.open(path.clone()).recv_blocking()??;
+    let image = paint(saved.id)?;
+    let changed = |img: &Raster, y: usize, h: usize| {
+        img.bgra[y * 990 * 4..(y + h) * 990 * 4]
+            .as_chunks::<{ 990 * 4 }>()
+            .0
+            .iter()
+            .flat_map(|line| line[85 * 4..270 * 4].as_chunks::<4>().0.iter())
+            .filter(|bgra| bgra[..3] != [255, 255, 255])
+            .count()
+    };
+    for y in [45, 90, 145, 245, 365, 445] {
+        let n = changed(&image, y, 45);
+        println!("y={y} 有色像素={n}");
+        assert!(n > 0, "{y} 缺少标注像素");
+    }
+    let local = engine
+        .open_layer(path.clone(), Some(layer.clone()))
+        .recv_blocking()??;
+    assert_eq!(
+        changed(&paint(local.id)?, 45, 450),
+        0,
+        "本地叠层不应重复着色"
+    );
+    let mut invalid = marks.clone();
+    invalid[0].annotation.page = 1;
+    assert!(
+        engine
+            .save_annotations(doc.id, None, layer.clone(), invalid)
+            .recv_blocking()?
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path)?, bytes);
+    assert_eq!(std::fs::read_to_string(&original)?, white);
+    assert!(
+        !std::fs::read_dir(dir.path())?.any(|f| f.unwrap().path().extension().unwrap() == "tmp")
+    );
+    // 第二个笔记本写入后删除自己的标注，前一份 PDF 原有的对象及其像素必须保留。
+    let mut other = NativeLayer::default();
+    other.pages.insert(0);
+    engine
+        .save_annotations(doc.id, None, other.clone(), marks[1..2].to_vec())
+        .recv_blocking()??;
+    engine
+        .save_annotations(doc.id, None, other, vec![])
+        .recv_blocking()??;
+    let reopened = engine.open(path.clone()).recv_blocking()??;
+    assert_eq!(paint(reopened.id)?.bgra, image.bgra);
+    for id in [doc.id, saved.id, local.id, reopened.id] {
+        engine.close(id).recv_blocking()??;
+    }
+    Ok(())
+}
+
+#[test]
+fn export_rotated_crop_and_keep_original() -> Result<()> {
+    use annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
+    let dir = tempfile::tempdir()?;
+    let engine = PdfEngine::new()?;
+    for angle in [0, 90, 180, 270] {
+        let path = dir.path().join(format!("旋转{angle}.pdf"));
+        let copy = dir.path().join(format!("输出{angle}.pdf"));
+        let original = page_fixture(1., &format!("/CropBox [10 20 610 420] /Rotate {angle}"))
+            .replace("1 0 0 rg", "1 1 1 rg");
+        std::fs::write(&path, &original)?;
+        let doc = engine.open(path.clone()).recv_blocking()??;
+        let rect = TextRect {
+            x: 60.,
+            y: 80.,
+            width: 90.,
+            height: 20.,
+        };
+        let marks: Vec<_> = [
+            Mark::Highlight(vec![rect]),
+            Mark::Ink {
+                width: 4.,
+                strokes: vec![vec![(0.2, 0.5), (0.6, 0.5)]],
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mark)| LocalMark {
+            annotation: Annotation {
+                id: i as u64,
+                page: 0,
+                color: Color::Sky,
+                mark,
+            },
+            excerpt: "".into(),
+        })
+        .collect();
+        assert!(
+            engine
+                .save_annotations(
+                    doc.id,
+                    Some(path.clone()),
+                    NativeLayer::default(),
+                    marks.clone()
+                )
+                .recv_blocking()?
+                .is_err()
+        );
+        engine
+            .save_annotations(doc.id, Some(copy.clone()), NativeLayer::default(), marks)
+            .recv_blocking()??;
+        assert_eq!(std::fs::read_to_string(path)?, original);
+        let output = engine.open(copy).recv_blocking()??;
+        assert_eq!(doc.pages, output.pages);
+        let image = engine
+            .render(
+                RasterKey {
+                    document: output.id,
+                    page: 0,
+                    rotation: Rotation::R0,
+                    layer: Layer::Base { long_edge: 600 },
+                },
+                Priority::VisibleTile,
+                ViewportClock::default().current(),
+            )
+            .recv_blocking()??;
+        let changed = |x: u32, y: u32| image.bgra[((y * image.width + x) * 4 + 2) as usize] < 250;
+        assert!(
+            changed(image.width / 3, image.height / 2),
+            "旋转 {angle}° 墨迹错位"
+        );
+        assert!(changed(105, 90), "旋转 {angle}° 高亮错位");
+        assert!(!changed(105, 60), "旋转 {angle}° 高亮越界");
+        engine.close(doc.id).recv_blocking()??;
+        engine.close(output.id).recv_blocking()??;
     }
     Ok(())
 }

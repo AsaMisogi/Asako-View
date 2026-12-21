@@ -1,5 +1,6 @@
 //! 会话与 GPU 图集生命周期。后台只产出像素，所有权交接与图集释放必须回主线程。
 use super::*;
+use asako_core::annotation::Annotation;
 use std::sync::mpsc;
 use std::thread;
 pub type TabId = usize;
@@ -108,7 +109,7 @@ pub struct DocumentSession {
     pub visible: bool,
     pub search: Search,
     pub selection: Selection,
-    pub dirty: bool,
+    pub draft: Option<Annotation>,
     pub error: Option<String>,
     pub motion: Option<(ViewportState, Instant)>,
     pub last_frame: Vec<(Key, TextRect)>,
@@ -138,7 +139,7 @@ impl DocumentSession {
             visible: true,
             search: Default::default(),
             selection: Default::default(),
-            dirty: false,
+            draft: None,
             error: None,
             motion: None,
             last_frame: vec![],
@@ -147,6 +148,8 @@ impl DocumentSession {
 }
 
 pub struct AppState {
+    pub test: bool,
+    pub mods: mods::Mods,
     pub notes: annotations::Notes,
     pub config: AppConfig,
     writer: Option<Writer>,
@@ -199,6 +202,8 @@ impl AppState {
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
+            test,
+            mods: Default::default(),
             notes,
             writer,
             warning,

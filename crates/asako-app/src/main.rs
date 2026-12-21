@@ -2,8 +2,12 @@
 mod annotations;
 mod app_state;
 mod canvas;
+mod ink;
 mod input;
+mod mods;
 mod overlays;
+#[cfg(windows)]
+mod shortcut;
 mod sidebar;
 mod smoke;
 mod tabbar;
@@ -45,12 +49,25 @@ fn main() -> anyhow::Result<()> {
             r"E:\学习\小书柜\马工程管理学（课本）.pdf".into(),
         ];
     }
+    // 隔离在入口完成：所有冒烟会话（包括拆窗）从一开始就只知道临时路径。
+    let _sandbox = if test {
+        let dir = tempfile::tempdir()?;
+        for (i, path) in paths.iter_mut().enumerate() {
+            let file = dir.path().join(format!("{i}-{}.pdf", filename(path)));
+            std::fs::copy(&*path, &file)?;
+            *path = file;
+        }
+        Some(dir)
+    } else {
+        None
+    };
     let ok = std::rc::Rc::new(std::cell::Cell::new(false));
     let done = ok.clone();
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
+            mods::reload(cx);
             let open = open_window(None, None, cx);
             cx.spawn(async move |cx| match open.await {
                 Ok(handle) => {

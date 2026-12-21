@@ -7,6 +7,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Placement {
+    Palette,
+    Selection,
+    Toolbar,
+}
+#[derive(Debug, Deserialize)]
+pub struct Command {
+    pub id: String,
+    pub title: String,
+    pub entry: String,
+    pub placement: Vec<Placement>,
+}
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub id: String,
@@ -16,6 +30,12 @@ pub struct Manifest {
     pub theme: Option<PathBuf>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub commands: Vec<Command>,
 }
 #[derive(Debug)]
 pub struct Plugin {
@@ -31,11 +51,15 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
-    let mut dirs = entries
-        .map(|e| e.map(|e| e.path()))
-        .collect::<io::Result<Vec<_>>>()?;
-    dirs.sort();
     let mut result = vec![];
+    let mut dirs = vec![];
+    for entry in entries {
+        match entry {
+            Ok(e) => dirs.push(e.path()),
+            Err(e) => result.push(Err(e.into())),
+        }
+    }
+    dirs.sort();
     for directory in dirs {
         if !directory.is_dir() {
             continue;

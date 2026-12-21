@@ -9,6 +9,4 @@ asako-core.workspace = true
 pdfium-render.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
