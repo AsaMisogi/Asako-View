@@ -26,12 +26,14 @@ pub enum Preference {
     Autostart,
     StartHidden,
     ReduceMotion,
+    WindowShadow,
 }
 impl Preference {
     fn apply(self, a: &mut AppState) -> anyhow::Result<()> {
         let c = &mut a.config;
         match self {
             Self::OpenWindow(value) => c.open_in_new_window = value,
+            Self::WindowShadow => c.window_shadow = !c.window_shadow,
             Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
             Self::Recent => c.show_recent_on_home = !c.show_recent_on_home,
             Self::KeepFiles => {
@@ -165,6 +167,13 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    Split(Option<TabId>),
+    Favorites,
+    Borderless,
+    LockWindow,
+    Topmost,
+    WebSearch,
+    SvgPreview,
     PictureEdit,
     PictureBatch,
     Tree,
@@ -278,7 +287,7 @@ impl Cmd {
             ExportText => c.paginated && !c.editable && c.dual_mode,
             SavePdf(_) => c.save_back && c.paginated,
             Search | NextHit(_) | FindList => c.text_search,
-            FindSelection => c.text_search && c.text_selection,
+            WebSearch | FindSelection => c.text_search && c.text_selection,
             Hand(false) | SelectionBar | Copy | Deselect => c.text_selection,
             Mark(Highlight(_) | Underline | Strike | Note(None)) => {
                 c.text_selection && c.canvas_annotations
@@ -306,6 +315,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    Favorites,
     PictureText,
     EncodingMenu(EncodingMode),
     FileMenu,
@@ -323,6 +333,7 @@ pub enum Modal {
 }
 #[derive(Clone, Copy)]
 pub enum Drag {
+    Split,
     Field(usize),
     FindScroll(TabId, f32),
     Picture(picture::Grab),
@@ -390,6 +401,7 @@ fn repeatable(cmd: Cmd) -> bool {
 pub struct WorkspaceWindow {
     /// 展开结果列表时为正文预留的右侧空间；窄窗浮层不挤压正文。
     pub find_width: f32,
+    pub copying: bool,
     pub picture_binding: Option<usize>,
     pub closing: Option<ClosePlan>,
     pub text_input: gpui::Entity<text_editor::EditorInput>,
@@ -399,6 +411,9 @@ pub struct WorkspaceWindow {
     pub focus: FocusHandle,
     pub side: bool,
     pub drawer: usize,
+    pub shelf: favorites::Shelf,
+    pub split: Option<split::Split>,
+    pub frame: frame::Frame,
     pub clean: bool,
     pub hand: bool,
     pub pen: bool,
@@ -567,6 +582,9 @@ pub fn open_window(
                 focus,
                 side: false,
                 drawer: 0,
+                shelf: Default::default(),
+                split: None,
+                frame: Default::default(),
                 clean: false,
                 hand: false,
                 pen: false,
@@ -582,6 +600,7 @@ pub fn open_window(
                 pdf_drag: 0,
                 palette_exit: None,
                 find_width: 0.,
+                copying: false,
                 picture_binding: None,
                 placement: None,
                 toast: None,
@@ -619,9 +638,12 @@ pub fn filename(path: &Path) -> String {
 impl WorkspaceWindow {
     pub fn hud_visible(&self, cx: &App) -> bool {
         let c = &app(cx).config;
-        !c.bars_collapsed && c.hud.visible(self.clean)
+        !self.frame.bare && self.split.is_none() && !c.bars_collapsed && c.hud.visible(self.clean)
     }
     pub fn header(&self, cx: &App) -> f32 {
+        if self.frame.bare {
+            return 0.;
+        }
         if !app(cx).config.bars_collapsed
             && app(cx).config.toolbar.visible(self.clean && !self.nav.home)
         {
@@ -937,6 +959,9 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        if self.split.as_ref().is_some_and(|s| !s.ids.contains(&id)) {
+            self.leave_split(w, cx);
+        }
         self.opening.activate(id, w, cx);
         self.cancel_tab_drag(cx);
         if self.nav.active != Some(id) {
@@ -946,6 +971,7 @@ impl WorkspaceWindow {
         }
         if let Some(old) = self.nav.active
             && old != id
+            && self.split.is_none()
         {
             AppState::retire(old, false, Some(w), cx);
         }
@@ -959,6 +985,9 @@ impl WorkspaceWindow {
         self.font_picker = None;
         self.nav.select(id);
         self.nav.home = matches!(tab(cx, id).content, TabContent::Home);
+        if self.nav.home || tab(cx, id).picture().is_some_and(|p| p.editor.active()) {
+            self.frame.bare = false;
+        }
         let caps = tab(cx, id).capabilities();
         if !caps.canvas_annotations {
             self.pen = false;
@@ -977,7 +1006,7 @@ impl WorkspaceWindow {
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (
-            f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width(),
+            self.pane_width(id, w) - self.sidebar_width() - self.rail_width(),
             f32::from(w.viewport_size().height) - self.header(cx),
         );
         let a = state(cx);
@@ -1043,6 +1072,14 @@ impl WorkspaceWindow {
                 .nav
                 .active
                 .is_some_and(|t| !matches!(tab(cx, t).content, TabContent::Home));
+        let peer = self
+            .split
+            .as_ref()
+            .filter(|s| s.ids.contains(&id))
+            .and_then(|s| s.ids.iter().copied().find(|&i| i != id));
+        if peer.is_some() {
+            self.split = None;
+        }
         self.nav.tabs.remove(i);
         if self.nav.active == Some(id) {
             self.opening.dismiss(w, cx);
@@ -1054,7 +1091,9 @@ impl WorkspaceWindow {
         self.drag = None;
         if self.nav.active == Some(id) {
             self.nav.active = None;
-            if let Some(&next) = self.nav.tabs.get(i).or(self.nav.tabs.last()) {
+            if let Some(next) =
+                peer.or_else(|| self.nav.tabs.get(i).or(self.nav.tabs.last()).copied())
+            {
                 let home = desk;
                 self.activate(next, w, cx);
                 if home && !self.nav.home {
@@ -1064,6 +1103,7 @@ impl WorkspaceWindow {
                 w.remove_window();
             } else {
                 self.clean = false;
+                self.frame.bare = false;
                 self.nav.home = true;
                 w.set_window_title("AsakoView");
             }
@@ -1071,6 +1111,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn toggle_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.leave_split(w, cx);
         self.finish_block(cx);
         if self
             .nav
@@ -1088,6 +1129,7 @@ impl WorkspaceWindow {
             }
             return;
         }
+        self.frame.bare = false;
         self.nav.toggle_home();
         if self.nav.home {
             self.cancel_ink(cx);
@@ -1124,6 +1166,26 @@ impl WorkspaceWindow {
             Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureReload
         ) {
             return picture.is_some_and(|p| !p.editor.active());
+        }
+        if cmd == Cmd::SvgPreview {
+            return self.nav.reading().is_some_and(|id| {
+                tab(cx, id).text().is_some()
+                    && tab(cx, id).path().is_some_and(|p| {
+                        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                    })
+            });
+        }
+        if matches!(cmd, Cmd::Split(_)) {
+            return self.nav.reading().is_some_and(|i| self.can_pair(i, cx));
+        }
+        if cmd == Cmd::Borderless {
+            return self.frame.bare
+                || self.nav.reading().is_some() && picture.is_none_or(|p| !p.editor.active());
+        }
+        if cmd == Cmd::Copy
+            && let Some(p) = picture
+        {
+            return !p.editor.active();
         }
         if cmd == Cmd::Tree {
             return self
@@ -1176,7 +1238,6 @@ impl WorkspaceWindow {
                 && matches!(
                     cmd,
                     Cmd::Hand(_)
-                        | Cmd::SelectionBar
                         | Cmd::ViewMenu
                         | Cmd::Scroll(_)
                         | Cmd::Gap(_)
@@ -1269,6 +1330,7 @@ impl WorkspaceWindow {
         if matches!(
             cmd,
             FileMenu
+                | Favorites
                 | ThemeMenu
                 | About
                 | Associations
@@ -1288,7 +1350,40 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         self.message = None;
+        if matches!(cmd, Tree | Side | Drawer(_) | PictureEdit | PictureBatch) {
+            self.leave_split(w, cx);
+            self.frame.bare = false;
+        }
         match cmd {
+            Favorites => {
+                if old != Modal::Favorites {
+                    self.show_shelf(w, cx);
+                }
+            }
+            Split(id) => self.pair(id, w, cx),
+            Borderless | LockWindow | Topmost => self.toggle_window(cmd, w, cx),
+            SvgPreview => {
+                if let Some(id) = self.nav.reading() {
+                    if tab(cx, id).dirty(&app(cx).notes) {
+                        self.notify("请先保存 SVG，再预览最新画面", cx);
+                    } else if let Some(path) = tab(cx, id).path() {
+                        self.add_picture(path, true, false, None, w, cx);
+                    }
+                }
+            }
+            WebSearch => {
+                if let Some(id) = self.nav.reading() {
+                    let selection = tab(cx, id).selection();
+                    if let Some(url) = search_url(&selection) {
+                        cx.open_url(&url);
+                    } else {
+                        self.notify("请先选中文字", cx);
+                    }
+                }
+            }
+            Cancel if old == Modal::None && self.frame.bare => {
+                self.toggle_window(Borderless, w, cx)
+            }
             Quit => self.close_plan(save::Target::Quit, w, cx),
             ThemeMenu => {
                 if old != Modal::ThemeMenu {
@@ -1886,6 +1981,8 @@ impl WorkspaceWindow {
             Cancel
         } else if k.modifiers.control {
             match key {
+                "\\" | "backslash" => Split(None),
+                "d" => Favorites,
                 "b" if shift => BarsToggle,
                 "o" if shift => OpenSeparate,
                 "o" => Open,
@@ -1939,6 +2036,7 @@ impl WorkspaceWindow {
                 "v" => Hand(false),
                 "p" => Pen,
                 "h" => Hand(true),
+                "f10" => Borderless,
                 "f11" => Clean,
                 "up" | "down" | "left" | "right" => Arrow {
                     horizontal: matches!(key, "left" | "right"),
@@ -1970,6 +2068,24 @@ impl WorkspaceWindow {
     }
 }
 
+/// 搜索只由用户明确触发。选区作为单个 UTF-8 参数传给系统浏览器，不拼 shell 命令。
+fn search_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| {
+        format!(
+            "https://www.bing.com/search?q={}",
+            percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC)
+        )
+    })
+}
+#[test]
+fn search_terms_stay_one_parameter() {
+    assert_eq!(
+        search_url(" 中 &+#\n").unwrap(),
+        "https://www.bing.com/search?q=%E4%B8%AD%20%26%2B%23"
+    );
+    assert!(search_url(" ").is_none());
+}
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         w.set_rem_size(px(16. * app(cx).config.ui_font_scale));
@@ -1977,6 +2093,7 @@ impl Render for WorkspaceWindow {
         let now = Instant::now();
         let mut frame = anim::Frame::new(now, cx.reduce_motion() || app(cx).config.reduce_motion);
         self.scroll_frame(now, cx.reduce_motion() || app(cx).config.reduce_motion, w);
+        self.sync_frame(w, cx);
         self.animate_ui(&mut frame, cx);
         self.sync_tree(cx);
         self.prepare_find(w, cx);
@@ -2050,13 +2167,15 @@ impl Render for WorkspaceWindow {
                     .detach();
                 }
             }))
-            .child(self.tabbar(w, cx));
+            .when(!self.frame.bare, |r| r.child(self.tabbar(w, cx)));
         // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
         if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
             root = root.child(self.toolbar(w, cx));
         }
         if let Some(preview) = self.book_preview(cx) {
             root = root.child(preview);
+        } else if self.split.is_some() {
+            root = root.child(self.split_body(w, cx, &mut frame));
         } else if let Some(id) = self.nav.reading() {
             if let Some(p) = tab(cx, id).picture() {
                 if p.editor.active() {
@@ -2118,7 +2237,7 @@ impl Render for WorkspaceWindow {
                 let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
                 root = root.child(
                     body.child(self.reader(id, &v, cx))
-                        .child(rail)
+                        .when(!self.frame.bare, |d| d.child(rail))
                         .child(self.find_space()),
                 );
                 let tools = self.selection_tools(id, &v, w, cx);
@@ -2143,6 +2262,7 @@ impl Render for WorkspaceWindow {
                     root = root.child(badge);
                 }
                 if self.pen
+                    && !self.frame.bare
                     && self.supports(Cmd::Pen, cx)
                     && self.modal == Modal::None
                     && !self.inline_ink(w, cx)

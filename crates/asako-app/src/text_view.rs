@@ -1295,6 +1295,10 @@ impl WorkspaceWindow {
     pub fn flow_toolbar(&self, id: TabId, mut left: Div, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let wide = w.viewport_size().width > px(840.);
+        if self.supports(Cmd::SvgPreview, cx) {
+            left =
+                left.child(self.button("picture", "在新标签预览 SVG", Cmd::SvgPreview, false, cx));
+        }
         if tab(cx, id).pdf().is_some() {
             left = left.child(self.text_chip("导出纯文本…", Cmd::ExportText, false, cx));
         } else {
@@ -1357,6 +1361,7 @@ impl WorkspaceWindow {
                 d.child(self.button("puzzle", "插件与 Mod", Cmd::Mods, false, cx))
             })
             .child(self.button("settings", "阅读设置|Ctrl+,", Cmd::Settings, false, cx))
+            .child(self.bare_button(cx))
             .child(self.button("focus", "纯净阅读|F11", Cmd::Clean, self.clean, cx))
     }
     fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
@@ -1475,7 +1480,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
-        let width = (f32::from(w.viewport_size().width)
+        let width = (self.pane_width(id, w)
             - self.sidebar_width()
             - self.flow_rail_width(id, cx)
             - self.find_width)
@@ -1520,11 +1525,16 @@ impl WorkspaceWindow {
             t,
             view: cx.weak_entity(),
         };
-        let input_ready = !pdf && self.modal == Modal::None && self.closing.is_none();
+        let progress = !self.frame.bare;
+        let input_ready = self.nav.reading() == Some(id)
+            && !pdf
+            && self.modal == Modal::None
+            && self.closing.is_none();
         if grid {
             office::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
         }
-        let editing = self.modal == Modal::None
+        let editing = self.nav.reading() == Some(id)
+            && self.modal == Modal::None
             && self.closing.is_none()
             && tab(cx, id).text().is_some_and(TextSession::editable);
         let focused = editing && w.is_window_active() && self.focus.is_focused(w);
@@ -1556,6 +1566,59 @@ impl WorkspaceWindow {
                 }
             }
         }
+        // 利用上次排版的光标矩形定位选区操作；只读几何信息，直到用户点击
+        // 才提取选区文本。滚动、拖选和输入法组合期间不遮挡正文。
+        let selection = tab(cx, id).flow().and_then(|flow| {
+            if self.nav.reading() != Some(id)
+                || self.modal != Modal::None
+                || self.drag.is_some()
+                || flow.range().is_empty()
+                || flow.marked.is_some()
+                || flow.motion.running()
+                || !app(cx).config.show_selection_bar
+            {
+                return None;
+            }
+            let b = flow.list.viewport_bounds();
+            let caret = flow.caret(flow.head)?;
+            if !b.contains(&caret.origin) {
+                return None;
+            }
+            let top = if caret.top() - b.top() > px(48.) {
+                caret.top() - b.top() - px(46.)
+            } else {
+                caret.bottom() - b.top() + px(6.)
+            };
+            let left = (caret.left() - b.left() - px(39.))
+                .clamp(px(0.), (b.size.width - px(82.)).max(px(0.)));
+            Some(
+                row()
+                    .absolute()
+                    .top(top)
+                    .left(left)
+                    .bg(t.elevated)
+                    .occlude()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.line)
+                    .shadow_md()
+                    .p_1()
+                    .child(self.button_in(
+                        anim::IconId("selection", "copy", 0),
+                        "复制|Ctrl+C",
+                        Cmd::Copy,
+                        false,
+                        cx,
+                    ))
+                    .child(self.button_in(
+                        anim::IconId("selection", "web", 0),
+                        "用默认浏览器搜索选词",
+                        Cmd::WebSearch,
+                        false,
+                        cx,
+                    )),
+            )
+        });
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         // GPUI 每帧自动布局可见项，宽度变化也会自动清空测量缓存。
         // 只在字号动画落定后更新离屏高度，避免每帧遍历整本书的 SumTree。
@@ -1658,7 +1721,9 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
                     move |b, hit, w, cx| {
-                        flow_rail::progress(id, b, t, w, cx);
+                        if progress {
+                            flow_rail::progress(id, b, t, w, cx);
+                        }
                         if numbers {
                             paint_numbers(id, b, column, t, w, cx);
                         }
@@ -1745,7 +1810,10 @@ impl WorkspaceWindow {
                 .min_h_0()
                 .w_full()
                 .child(viewport)
-                .child(self.flow_rail(id, cx)),
+                .children(selection)
+                .when(!self.frame.bare && self.split.is_none(), |r| {
+                    r.child(self.flow_rail(id, cx))
+                }),
         );
         if self.hud_visible(cx) {
             page = page.child(self.flow_hud(id, width, cx));

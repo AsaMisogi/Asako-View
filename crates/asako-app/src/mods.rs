@@ -166,7 +166,9 @@ impl WorkspaceWindow {
     }
     pub fn paint_toast(&mut self, root: Div, frame: &mut anim::Frame, cx: &App) -> Div {
         // 窄窗或居中的标签上，上一条临时提示会遮住菜单和拖拽卡片。
-        if matches!(self.modal, Modal::Tab(..)) || matches!(self.drag, Some(Drag::Tab(_))) {
+        if matches!(self.modal, Modal::Tab(..) | Modal::Bars(_))
+            || matches!(self.drag, Some(Drag::Tab(_)))
+        {
             return root;
         }
         let Some(toast) = &mut self.toast else {
@@ -185,7 +187,12 @@ impl WorkspaceWindow {
                 .absolute()
                 .left_0()
                 .right_0()
-                .top(px(self.header(cx) + 16. + 6. * (1. - alpha)))
+                // 查找浮层在当前栏的右上角；双栏时正好与居中提示交叠。
+                .when_else(
+                    self.find_open(cx),
+                    |d| d.bottom(px(72. + 6. * (1. - alpha))),
+                    |d| d.top(px(self.header(cx) + 16. + 6. * (1. - alpha))),
+                )
                 .justify_center()
                 .px(px(14.))
                 .child(

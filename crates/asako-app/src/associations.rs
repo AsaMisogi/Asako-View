@@ -106,6 +106,99 @@ mod windows {
         put(r"Software\RegisteredApplications", "AsakoView", caps);
         entries
     }
+    /// 可重复撤销，白名单来自实际注册表；不写 .ext 默认值、不接触 UserChoice，
+    /// 也不尝试猜测用户安装前用的程序。root 参数让回归测试能使用隔离的临时注册表。
+    fn remove(root: HKEY) -> anyhow::Result<()> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        };
+        let check = |code: u32| match code {
+            ERROR_SUCCESS | ERROR_PATH_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(()),
+            _ => Err(std::io::Error::from_raw_os_error(code as i32)),
+        };
+        unsafe {
+            check(RegDeleteKeyValueW(
+                root,
+                wide(r"Software\RegisteredApplications").as_ptr(),
+                wide("AsakoView").as_ptr(),
+            ))?;
+            for ext in all() {
+                check(RegDeleteTreeW(
+                    root,
+                    wide(format!(r"Software\Classes\AsakoView.{ext}")).as_ptr(),
+                ))?;
+            }
+            check(RegDeleteTreeW(
+                root,
+                wide(r"Software\AsakoView\Capabilities").as_ptr(),
+            ))?;
+        }
+        Ok(())
+    }
+    pub(super) fn unregister() -> anyhow::Result<()> {
+        let result = remove(HKEY_CURRENT_USER);
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+        }
+        result
+    }
+    #[test]
+    fn unregister_preserves_user_defaults_and_other_apps() -> anyhow::Result<()> {
+        use std::ptr::null_mut;
+        let temp = wide(format!(r"Software\AsakoView-Test-{}", std::process::id()));
+        let mut root = null_mut();
+        unsafe {
+            assert_eq!(
+                RegCreateKeyW(HKEY_CURRENT_USER, temp.as_ptr(), &mut root),
+                0
+            );
+            let shared = r"Software\RegisteredApplications";
+            let protected = [
+                (shared, "Other"),
+                (r"Software\Classes\.jpg", ""),
+                (r"Software\Classes\Other.jpg", ""),
+                (r"Software\AsakoView", "Keep"),
+            ];
+            let set = |k: &str, n: &str| {
+                assert_eq!(
+                    RegSetKeyValueW(
+                        root,
+                        wide(k).as_ptr(),
+                        wide(n).as_ptr(),
+                        REG_SZ,
+                        wide("x").as_ptr().cast(),
+                        4
+                    ),
+                    0
+                )
+            };
+            let exists = |k: &str, n: &str| {
+                RegGetValueW(
+                    root,
+                    wide(k).as_ptr(),
+                    wide(n).as_ptr(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                ) == 0
+            };
+            for (k, n) in protected {
+                set(k, n);
+            }
+            let entries = plan(Path::new("app.exe"), &["jpg", "pdf"]);
+            for (k, n, _) in &entries {
+                set(k, n);
+            }
+            remove(root)?;
+            remove(root)?;
+            assert!(protected.iter().all(|(k, n)| exists(k, n)));
+            assert!(entries.iter().all(|(k, n, _)| !exists(k, n)));
+            RegCloseKey(root);
+            RegDeleteTreeW(HKEY_CURRENT_USER, temp.as_ptr());
+        }
+        Ok(())
+    }
     pub(super) fn register(selected: &[Ext]) -> anyhow::Result<()> {
         let exe = std::env::current_exe()?;
         anyhow::ensure!(
@@ -169,6 +262,7 @@ pub struct Page {
     selected: Option<HashSet<Ext>>,
     group: usize,
     loading: bool,
+    confirm_remove: bool,
     message: String,
 }
 impl Page {
@@ -260,6 +354,30 @@ impl WorkspaceWindow {
         }
         cx.notify();
     }
+    #[cfg(windows)]
+    fn unregister_types(&mut self, cx: &mut Cx) {
+        if app(cx).test || self.associations.loading {
+            return;
+        }
+        self.associations.confirm_remove = false;
+        self.associations.loading = true;
+        self.associations.message = "正在撤销注册…".into();
+        let job = cx.background_spawn(async { windows::unregister() });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.associations.loading = false;
+                this.associations.message = match result {
+                    Ok(()) => "已撤销 AsakoView 注册。请在系统默认应用中确认打开方式。".into(),
+                    Err(e) => format!("未能完全撤销：{e}"),
+                };
+                this.refresh_associations(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn association_page(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
         let a = &self.associations;
@@ -273,8 +391,18 @@ impl WorkspaceWindow {
             format!("默认使用 AsakoView   {assigned} / {n}")
         };
         let mut options = row().gap_1().flex_wrap().flex_none();
-        let groups = std::iter::once(("常用", COMMON))
-            .chain(DocumentKind::EXTENSIONS.iter().map(|&(k, e)| (group(k), e)));
+        let groups = std::iter::once(("常用", COMMON)).chain(DocumentKind::EXTENSIONS.iter().map(
+            |&(k, e)| {
+                (
+                    if e == DocumentKind::SYSTEM_IMAGES {
+                        "系统图像"
+                    } else {
+                        group(k)
+                    },
+                    e,
+                )
+            },
+        ));
         let mut extensions = COMMON;
         for (i, (title, list)) in groups.enumerate() {
             if i == a.group {
@@ -399,6 +527,36 @@ impl WorkspaceWindow {
                     }),
             );
         }
+        // 分组来自统一格式表，提示不依赖分组排序。
+        let hint = if extensions == DocumentKind::SYSTEM_IMAGES {
+            Some("需要 Windows 安装对应解码器。建议先试开样片，再关联这些格式。")
+        } else if extensions.contains(&"epub") {
+            Some("完整排版通常需要 Calibre。扫描版和图片漫画可能没有文字层。")
+        } else {
+            None
+        };
+        let label = if a.confirm_remove {
+            "取消撤销"
+        } else {
+            "撤销注册"
+        };
+        let revoke = button(enabled, label, false, cx).when(enabled, |b| {
+            b.on_click(cx.listener(|this, _, _, cx| {
+                this.associations.confirm_remove = !this.associations.confirm_remove;
+                cx.notify();
+            }))
+        });
+        let confirm = a.confirm_remove.then(|| {
+            let action = button(enabled, "确认全部撤销", true, cx).when(enabled, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| {
+                    #[cfg(windows)]
+                    this.unregister_types(cx);
+                }))
+            });
+            row().p_2().rounded_md().bg(t.soft).gap_2()
+                .child(div().flex_1().child("删除便携版前，请先在系统里为常用格式选好其他应用。撤销仅清理本程序的注册，不能恢复历史默认值。"))
+                .child(action)
+        });
         col()
             .p_4()
             .gap_3()
@@ -409,6 +567,7 @@ impl WorkspaceWindow {
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(current))
                     .child(div().flex_1())
+                    .child(revoke)
                     .child(button(enabled, "刷新", false, cx).when(enabled, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| this.refresh_associations(cx)))
                     }))
@@ -421,11 +580,18 @@ impl WorkspaceWindow {
                     "勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。",
                 ),
             )
+            .children(confirm)
             .child(shortcuts)
             .when(!a.message.is_empty(), |d| {
                 d.child(div().text_color(t.accent).child(a.message.clone()))
             })
             .child(options)
+            .children(hint.map(|text| {
+                div()
+                    .text_size(ui_size(12.))
+                    .text_color(t.muted)
+                    .child(text)
+            }))
             .child(list)
     }
 }

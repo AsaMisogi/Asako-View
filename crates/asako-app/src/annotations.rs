@@ -394,7 +394,7 @@ impl Notes {
 }
 
 /// 浮条和右键菜单共享同一组色样及标注命令。
-pub fn swatches(cx: &Context<WorkspaceWindow>) -> Div {
+pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
     let mut tools = row();
     for (i, (color, name)) in [
@@ -410,6 +410,9 @@ pub fn swatches(cx: &Context<WorkspaceWindow>) -> Div {
         tools = tools.child(
             row()
                 .id(("swatch", i))
+                .when(i == 1 && app(cx).test, |r| {
+                    r.relative().child(view.probe_exact(smoke::MENU_SAGE))
+                })
                 .justify_center()
                 .size(px(23.))
                 .rounded_full()
@@ -672,7 +675,7 @@ impl WorkspaceWindow {
         {
             return None;
         }
-        let left = self.sidebar_width() + 8.;
+        let left = self.active_left() + self.sidebar_width() + 8.;
         let top = self.header(cx) + 6.;
         let extensions: Vec<_> = app(cx)
             .mods
@@ -687,9 +690,9 @@ impl WorkspaceWindow {
         let width = if note {
             336.
         } else if caps.canvas_annotations {
-            248. + extra
+            284. + extra
         } else {
-            48. + extra
+            84. + extra
         };
         let screen = w.viewport_size();
         let (x, y) = if editing {
@@ -710,7 +713,9 @@ impl WorkspaceWindow {
                     return None;
                 }
                 Some((
-                    ((x.max(0.) + (x + b.width * z).min(vw)) / 2.) as f32 + self.sidebar_width(),
+                    ((x.max(0.) + (x + b.width * z).min(vw)) / 2.) as f32
+                        + self.active_left()
+                        + self.sidebar_width(),
                     y as f32 + self.header(cx),
                     (y + b.height * z) as f32 + self.header(cx),
                 ))
@@ -768,8 +773,15 @@ impl WorkspaceWindow {
                 false,
                 cx,
             ));
+            tools = tools.child(self.button_in(
+                anim::IconId("selection", "web", 0),
+                "用默认浏览器搜索选词",
+                Cmd::WebSearch,
+                false,
+                cx,
+            ));
             if caps.canvas_annotations {
-                tools = tools.child(line(t)).child(swatches(cx));
+                tools = tools.child(line(t)).child(swatches(self, cx));
                 tools = tools
                     .child(line(t))
                     .child(self.button_in(

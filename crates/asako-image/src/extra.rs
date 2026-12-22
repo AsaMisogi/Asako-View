@@ -1,0 +1,117 @@
+//! 低频格式走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
+use super::*;
+
+pub(super) fn vector(input: impl Read, gzip: bool) -> Result<RgbaImage> {
+    use resvg::{tiny_skia, usvg};
+    let input: Box<dyn Read + '_> = if gzip {
+        Box::new(flate2::read::GzDecoder::new(input))
+    } else {
+        Box::new(input)
+    };
+    let mut xml = String::new();
+    const LIMIT: u64 = 32 << 20;
+    input.take(LIMIT + 1).read_to_string(&mut xml)?;
+    ensure!(xml.len() <= LIMIT as usize, "SVG 解压后超过 32 MiB");
+    let mut options = usvg::Options::default();
+    // 预览不应根据文档提供的 href 读取本机路径或网络共享。仅允许内嵌数据。
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    if xml.contains("<text") {
+        options.fontdb_mut().load_system_fonts();
+    }
+    let tree = usvg::Tree::from_str(&xml, &options).context("无法解析 SVG")?;
+    let size = tree.size().to_int_size();
+    let (w, h) = (size.width(), size.height());
+    check_size(w, h)?;
+    let mut canvas = tiny_skia::Pixmap::new(w, h).context("无法分配 SVG 画布")?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::identity(),
+        &mut canvas.as_mut(),
+    );
+    let mut data = canvas.take();
+    // tiny-skia 返回预乘像素，交给图片引擎前还原半透明边缘。
+    for p in data.as_chunks_mut::<4>().0 {
+        let a = p[3] as u16;
+        if a != 0 && a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u16 * 255 + a / 2) / a) as u8;
+            }
+        }
+    }
+    RgbaImage::from_raw(w, h, data).context("SVG 像素长度不符")
+}
+
+#[cfg(windows)]
+pub(super) fn system(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{
+            Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE},
+            Graphics::Imaging::*,
+            System::Com::*,
+        },
+        core::PCWSTR,
+    };
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+    let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // COM 初始化按线程计数。已有 STA 时沿用；新初始化或 S_FALSE 都需对称释放。
+    // 不跨线程交付 WIC 对象，像素拷贝前复用内置解码器相同的尺寸检查。
+    unsafe {
+        let result = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if result != RPC_E_CHANGED_MODE {
+            result.ok()?;
+        }
+        let _com = Apartment(result.is_ok());
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(name.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .context("Windows 无法解码此图片，请检查文件或安装相应图像扩展")?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        check_size(w, h)?;
+        ensure!(active(), "已切换图片");
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
+        let mut image = RgbaImage::new(w, h);
+        source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
+        Ok(image)
+    }
+}
+
+#[test]
+fn svg_and_compressed_svg_match() -> Result<()> {
+    use std::io::Write;
+    let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="8" height="8" fill="red" opacity=".5"/></svg>"#;
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    z.write_all(svg)?;
+    let plain = vector(&svg[..], false)?;
+    assert_eq!(plain.dimensions(), (16, 8));
+    assert_eq!(plain[(0, 0)].0, [255, 0, 0, 128]);
+    assert_eq!(plain, vector(&z.finish()?[..], true)?);
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn system_decoder_returns_rgba_on_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("中文 样本.png");
+    let original = RgbaImage::from_pixel(3, 8, image::Rgba([1, 2, 3, 123]));
+    original.save(&file)?;
+    assert_eq!(original, system(&file, &|| true)?);
+    Ok(())
+}

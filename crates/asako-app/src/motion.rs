@@ -287,9 +287,8 @@ impl DocumentSession {
         }
         // 对开或切页时，侧栏伸缩也会改变可用纸宽。两端同时重投影，不重启滚动时钟；
         // 手动缩放已经清空 fitted，仍按原来的自由锚点语义处理。
-        let refit = self
-            .fitted
-            .filter(|_| self.paged.is_some() || self.layout.row_count() < self.meta.pages.len());
+        // 连续单页同样需要重算：双栏切入/退出后仍应保持用户选择的适宽或适页。
+        let refit = self.fitted;
         let resize = |v: &mut ViewportState| {
             if let Some(width) = refit {
                 let page = self.paged.or(self.destination).unwrap_or_else(|| {

@@ -184,6 +184,11 @@ pub struct FontConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FavoriteGroup {
+    pub name: String,
+    pub paths: Vec<PathBuf>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub check_updates: bool,
@@ -227,6 +232,8 @@ pub struct AppConfig {
     pub dark_invert: bool,
     /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
     pub reduce_motion: bool,
+    pub window_shadow: bool,
+    pub favorites: Vec<FavoriteGroup>,
     pub toolbar: BarPolicy,
     pub hud: BarPolicy,
     pub cache_limit_mb: usize,
@@ -274,6 +281,11 @@ impl Default for AppConfig {
             theme_id: "paper".into(),
             dark_invert: false,
             reduce_motion: false,
+            window_shadow: true,
+            favorites: vec![FavoriteGroup {
+                name: "我的收藏".into(),
+                paths: vec![],
+            }],
             toolbar: BarPolicy::Default,
             hud: BarPolicy::Default,
             cache_limit_mb: 256,

@@ -206,6 +206,13 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
+                            Drag::Split => {
+                                if let Some(split) = &mut this.split {
+                                    split.ratio = (f32::from(p.x)
+                                        / f32::from(w.viewport_size().width))
+                                    .clamp(0., 1.);
+                                }
+                            }
                             Drag::Field(anchor) => this.drag_field(anchor, p, w),
                             Drag::FindScroll(id, offset) => find::drag_list(id, p, offset, cx),
                             Drag::Picture(grab) => this.picture_drag(grab, p, w, cx),
@@ -377,7 +384,7 @@ impl WorkspaceWindow {
     }
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 264.)
+        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330.)
             .min(TAB * self.nav.tabs.len() as f32);
         // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
         if self.reveal || px(width) < self.tab_scroll.bounds().size.width {
@@ -623,6 +630,26 @@ impl WorkspaceWindow {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             );
+        bar = bar.child(self.button_in(
+            anim::IconId("tab", "star", 0),
+            "收藏夹|Ctrl+D",
+            Cmd::Favorites,
+            self.modal == Modal::Favorites,
+            cx,
+        ));
+        if self.supports(Cmd::Split(None), cx) {
+            bar = bar.child(self.button_in(
+                anim::IconId("tab", "pair", 0),
+                if self.split.is_some() {
+                    "退出左右双栏|Ctrl+\\"
+                } else {
+                    "左右双栏对照|Ctrl+\\"
+                },
+                Cmd::Split(None),
+                self.split.is_some(),
+                cx,
+            ));
+        }
         let collapsed = app(cx).config.bars_collapsed;
         bar = bar.child(
             self.button_in(
@@ -682,7 +709,8 @@ impl WorkspaceWindow {
                         match name {
                             "minus" => w.minimize_window(),
                             "close" => this.close_plan(save::Target::Window, w, cx),
-                            _ => w.zoom_window(),
+                            _ if !this.frame.locked => w.zoom_window(),
+                            _ => {}
                         }
                     })),
             );
@@ -998,7 +1026,13 @@ impl WorkspaceWindow {
                 cx,
             ));
         if reading.is_some() {
-            right = right.child(tool("focus", "纯净阅读|F11", Clean, self.clean, cx));
+            right = right.child(self.bare_button(cx)).child(tool(
+                "focus",
+                "纯净阅读|F11",
+                Clean,
+                self.clean,
+                cx,
+            ));
         }
         row()
             .flex_none()

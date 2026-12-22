@@ -36,19 +36,22 @@ impl SyntaxLang {
             .to_ascii_lowercase()
             .as_str()
         {
-            "json" | "jsonc" | "json5" | "jsonl" | "ndjson" => Self::Json,
+            "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "jsonld" | "har"
+            | "ipynb" | "webmanifest" => Self::Json,
             "rs" | "rhai" => Self::Rust,
             "py" | "pyi" | "pyw" => Self::Python,
             "js" | "jsx" | "mjs" | "cjs" => Self::Js,
             "ts" | "tsx" | "mts" | "cts" => Self::Ts,
-            "html" | "htm" | "xml" | "svg" | "xhtml" | "vue" | "svelte" => Self::Html,
+            "html" | "htm" | "xml" | "svg" | "xhtml" | "vue" | "svelte" | "shtml" | "shtm"
+            | "xsl" | "xslt" | "xsd" | "rss" | "atom" | "gpx" | "kml" | "xaml" | "csproj"
+            | "vcxproj" | "resx" | "ui" => Self::Html,
             "css" | "scss" | "sass" | "less" => Self::Css,
             "toml" | "ini" | "cfg" => Self::Toml,
             "yaml" | "yml" => Self::Yaml,
             "c" | "h" | "cc" | "hh" | "cpp" | "cxx" | "hxx" | "hpp" | "cs" | "m" | "mm" => Self::C,
             "java" | "kt" | "kts" | "scala" => Self::Java,
             "go" => Self::Go,
-            "sql" => Self::Sql,
+            "sql" | "psql" | "pgsql" | "hql" => Self::Sql,
             "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "env" | "bashrc" | "zshrc"
             | "dockerfile" | "makefile" => Self::Shell,
             _ if name.eq_ignore_ascii_case("Cargo.lock") => Self::Toml,

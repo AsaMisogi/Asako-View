@@ -223,7 +223,10 @@ impl WorkspaceWindow {
         c.constrain();
         cx.notify();
     }
-    fn picture_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn picture_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_window(e, w) {
+            return;
+        }
         let Some(id) = self.nav.reading() else {
             return;
         };
@@ -381,20 +384,26 @@ impl WorkspaceWindow {
 
     pub fn picture_body(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = theme(cx);
-        let prefs = app(cx).config.pictures.clone();
-        let p = pic_mut(cx, id);
-        let rescan = p.prefs.sort != prefs.sort || p.prefs.descending != prefs.descending;
-        if p.prefs.layout != prefs.layout || p.prefs.order != prefs.order {
-            p.camera.reset();
+        let prefs = &app(cx).config.pictures;
+        let previous = &pic(cx, id).prefs;
+        if previous != prefs {
+            let rescan = previous.sort != prefs.sort || previous.descending != prefs.descending;
+            let reset = previous.layout != prefs.layout || previous.order != prefs.order;
+            let prefs = prefs.clone();
+            let p = pic_mut(cx, id);
+            if reset {
+                p.camera.reset();
+            }
+            p.prefs = prefs;
+            if rescan {
+                self.refresh_folder(id, w, cx);
+            }
         }
-        p.prefs = prefs;
-        if rescan {
-            self.refresh_folder(id, w, cx);
-        }
-        raster::sync(id, cx);
+        raster::sync(id, self.split.is_none(), cx);
         let header = self.header(cx);
         let hud = self.hud_visible(cx);
-        let full = f32::from(w.viewport_size().width);
+        let full = self.pane_width(id, w);
+        let origin = self.pane_left(id);
         let sidebar = self.sidebar_width();
         let sw = (full - sidebar).max(1.);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
@@ -420,7 +429,7 @@ impl WorkspaceWindow {
         let c = &mut p.camera;
         // 手势用全窗口坐标，而相机和图块使用画布局部坐标。记录同一帧的原点，
         // 文件树展开、动图播放条入场和 DPI 变化时仍能保持光标对应的图像像素。
-        c.origin = (sidebar as f64, top as f64);
+        c.origin = ((origin + sidebar) as f64, top as f64);
         c.secondary = None;
         let mut layout = vec![];
         if height > 0. {
@@ -444,14 +453,16 @@ impl WorkspaceWindow {
                 r.x += b.w;
                 if path != p.path {
                     c.secondary = Some(Bounds::new(
-                        point(px(sidebar + b.x as f32), px(top + b.y as f32)),
+                        point(px(origin + sidebar + b.x as f32), px(top + b.y as f32)),
                         size(px(b.w as f32), px(b.h as f32)),
                     ));
                 }
                 layout.push((path, b));
             }
         }
-        let show_map = !layout.is_empty()
+        let show_map = self.split.is_none()
+            && !self.frame.bare
+            && !layout.is_empty()
             && p.prefs.minimap
             && (c.rect().w > sw as f64 + 1. || c.rect().h > sh as f64 + 1.)
             && sw > 400.
@@ -459,7 +470,7 @@ impl WorkspaceWindow {
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
         let busy = layout.is_empty() && errors.is_empty();
         let mut body = col().flex_1().w_full().min_h_0();
-        if header > 36. {
+        if header > 36. && self.split.is_none() {
             body = body.child(self.picture_toolbar(id, full, cx));
         }
         let mut surface = div()

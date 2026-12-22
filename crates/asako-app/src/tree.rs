@@ -55,7 +55,7 @@ struct Entry {
     expanded: Option<u64>,
 }
 pub struct Tree {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     serial: u64,
     request: u64,
     rows: Vec<Entry>,

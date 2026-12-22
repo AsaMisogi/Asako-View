@@ -136,7 +136,7 @@ impl Sheets {
     fn update(&mut self, modal: Modal, page: SettingsPage, f: &mut Frame) {
         let settings = modal == Modal::Settings;
         let palette = modal == Modal::Palette;
-        let dark = settings || palette;
+        let dark = settings || palette || modal == Modal::Favorites;
         self.shade
             .to(f32::from(dark), if dark { 160 } else { 140 }, f);
         self.settings.update(settings, f);
@@ -316,6 +316,7 @@ impl Ui {
         };
         match page {
             Some(SettingsPage::Appearance) => {
+                update(Cmd::Prefer(Preference::WindowShadow), c.window_shadow);
                 update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion)
             }
             Some(SettingsPage::Reading) => {
@@ -391,9 +392,15 @@ impl WorkspaceWindow {
         );
     }
     pub fn sidebar_width(&self) -> f32 {
+        if self.frame.bare || self.split.is_some() {
+            return 0.;
+        }
         SIDE * self.ui.drawer.value()
     }
     pub fn rail_width(&self) -> f32 {
+        if self.frame.bare {
+            return 0.;
+        }
         rail::width(self.ui.rail.value())
     }
 }

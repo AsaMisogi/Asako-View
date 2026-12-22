@@ -648,6 +648,7 @@ impl WorkspaceWindow {
         let display = v.clone();
         let progress = doc(cx, id).capabilities().paginated
             && !self.clean
+            && !self.frame.bare
             && app(cx).config.toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
@@ -684,7 +685,7 @@ impl WorkspaceWindow {
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
-            (f32::from(p.x) - self.sidebar_width()) as f64,
+            (f32::from(p.x) - self.active_left() - self.sidebar_width()) as f64,
             (f32::from(p.y) - self.header(cx)) as f64,
         )
     }
@@ -774,7 +775,10 @@ impl WorkspaceWindow {
         // 即使目标已在边界，显示态可能还没追上，或刚好在本次输入中收尾。
         cx.notify();
     }
-    fn begin_drag(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn begin_drag(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_window(e, w) {
+            return;
+        }
         let Some(id) = self.nav.reading() else { return };
         self.modal = Modal::None;
         self.drag = None;

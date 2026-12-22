@@ -1,37 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
+  <title>AsakoView · 星笺</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1C465A"/>
-      <stop offset="52%" stop-color="#2B627A"/>
-      <stop offset="100%" stop-color="#3C7F9C"/>
+    <!-- 墨紫底衬。外缘留透明区，不绘制依赖系统主题的投影。 -->
+    <linearGradient id="ink" x1=".2" y1="0" x2=".72" y2="1">
+      <stop stop-color="#504e6a"/><stop offset=".57" stop-color="#302d48"/><stop offset="1" stop-color="#201e35"/>
     </linearGradient>
-    <linearGradient id="page" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#F2EFE7"/>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#77738e"/><stop offset=".45" stop-color="#383550"/><stop offset="1" stop-color="#1b192f"/>
     </linearGradient>
-    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#DAE9F0"/>
-      <stop offset="100%" stop-color="#B5D0DC"/>
+    <linearGradient id="mint" x1="0" y1="0" x2=".91" y2=".78">
+      <stop stop-color="#d7fff4"/><stop offset=".4" stop-color="#9df9df"/><stop offset=".79" stop-color="#61dbbd"/><stop offset="1" stop-color="#39bba8"/>
     </linearGradient>
-    <linearGradient id="ribbon" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#F0BA52"/>
-      <stop offset="100%" stop-color="#D9912E"/>
+    <linearGradient id="lilac" x1="1" y1="0" x2=".1" y2=".84">
+      <stop stop-color="#f9ebff"/><stop offset=".45" stop-color="#e2c4ff"/><stop offset="1" stop-color="#a082ec"/>
+    </linearGradient>
+    <linearGradient id="a" x2="1" y2=".12">
+      <stop stop-color="#56d7bc"/><stop offset="1" stop-color="#22787d"/>
+    </linearGradient>
+    <linearGradient id="b" x1="1" y1=".1" x2="0" y2="1">
+      <stop stop-color="#b69afc"/><stop offset="1" stop-color="#6648aa"/>
+    </linearGradient>
+    <linearGradient id="dawn" x1=".4" x2=".6" y2="1">
+      <stop stop-color="#fff"/><stop offset=".55" stop-color="#ffeafa"/><stop offset="1" stop-color="#ffabd9"/>
     </linearGradient>
   </defs>
-  <!-- Squircle background -->
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
-  <rect x="14" y="14" width="228" height="228" rx="52" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2.5"/>
-  <!-- Back layered sheet -->
-  <rect x="52" y="64" width="128" height="148" rx="16" fill="#FAF9F5" fill-opacity="0.24"/>
-  <!-- Main folded editorial page -->
-  <path d="M 80 42 H 158 L 204 88 V 192 Q 204 206 190 206 H 80 Q 66 206 66 192 V 56 Q 66 42 80 42 Z" fill="url(#page)"/>
-  <!-- Subtle crease under folded corner -->
-  <path d="M 158 88 L 204 88 L 204 102 L 154 92 Z" fill="#1B4357" fill-opacity="0.13"/>
-  <!-- Folded corner triangle -->
-  <path d="M 158 42 L 204 88 H 170 Q 158 88 158 76 Z" fill="url(#fold)"/>
-  <!-- Warm amber editorial bookmark ribbon -->
-  <path d="M 92 42 H 116 V 92 L 104 82 L 92 92 Z" fill="url(#ribbon)"/>
-  <!-- Crisp editorial typography bars -->
-  <rect x="92" y="124" width="84" height="13" rx="6.5" fill="#2B627A" fill-opacity="0.82"/>
-  <rect x="92" y="150" width="60" height="13" rx="6.5" fill="#2B627A" fill-opacity="0.48"/>
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#rim)"/>
+  <rect x="7.5" y="8" width="241" height="238" rx="56.5" fill="url(#ink)"/>
+  <!-- 两片向内回折的缎带。下层既是书封，也承担 V 的轮廓。 -->
+  <path fill="url(#a)" d="M34 103 Q34 96 41 98 L94 118 L124 201 Q124 206 119 203 C93 187 72 181 42 178 Q34 177 34 169Z"/>
+  <path fill="url(#b)" d="M222 103 Q222 96 215 98 L162 118 L132 201 Q132 206 137 203 C163 187 184 181 214 178 Q222 177 222 169Z"/>
+  <path fill="url(#mint)" d="M124 202 C111 176 89 159 59 149 Q52 147 52 139 V70 Q52 62 60 65 C99 79 124 106 124 141Z"/>
+  <path fill="url(#lilac)" d="M132 202 C145 176 167 159 197 149 Q204 147 204 139 V70 Q204 62 196 65 C157 79 132 106 132 141Z"/>
+  <path fill="#fff" opacity=".5" d="M52 90 V70 Q52 62 60 65 C99 79 124 106 124 141 C121 108 99 83 60 68 Q54 66 54 73Z M204 90 V70 Q204 62 196 65 C157 79 132 106 132 141 C135 108 157 83 196 68 Q202 66 202 73Z"/>
+  <!-- 领结的四角星置于页间留白，纵轴与书脊重合。 -->
+  <path fill="url(#dawn)" d="M126 36 Q128 30 130 36 C135 55 140 61 157 66 Q163 68 157 70 C140 75 135 81 130 100 Q128 106 126 100 C121 81 116 75 99 70 Q93 68 99 66 C116 61 121 55 126 36Z"/>
 </svg>

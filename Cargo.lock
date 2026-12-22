@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asako-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "asako-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -243,20 +243,24 @@ dependencies = [
 
 [[package]]
 name = "asako-image"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "asako-core",
+ "flate2",
  "image",
  "rayon",
+ "resvg",
  "tempfile",
  "tiny-skia",
  "webp",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "asako-office"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -267,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "asako-pdf"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -278,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "asako-plugin"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -291,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "asako-text"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -303,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "asako-update"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "hex",

@@ -346,6 +346,9 @@ fn draw_rail(
 
 impl WorkspaceWindow {
     pub fn flow_rail_width(&self, id: TabId, cx: &App) -> f32 {
+        if self.frame.bare || self.split.is_some() {
+            return 0.;
+        }
         if tab(cx, id).text().is_some() {
             self.rail_width() + 22. * self.ui.rail.value()
         } else {

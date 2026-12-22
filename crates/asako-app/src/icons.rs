@@ -9,7 +9,6 @@ pub struct Assets;
 macro_rules! mask {
     (line,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d=""#,$d,r#""/></svg>"#).as_bytes()};
     (fill,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d=""#,$d,r#""/></svg>"#).as_bytes()};
-    (brand,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path d=""#,$d,r#""/></svg>"#).as_bytes()};
 }
 macro_rules! parts {
     ($($name:ident $kind:ident $d:literal;)*)=>{
@@ -19,6 +18,16 @@ macro_rules! parts {
 }
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "icon.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/icon.png"
+            ))));
+        }
+        if path == "icon-small.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/icon-small.png"
+            ))));
+        }
         if path == "wechat-appreciation.png" {
             // 保持用户提供的可扫码原件，不依赖网络，也不以主题色重绘码点。
             return Ok(Some(Cow::Borrowed(include_bytes!(
@@ -39,6 +48,18 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    BARE line "M3 5H21V19H3Z";
+    BARE_R line "M8 15L16 9M11 9H16V13M13 15H8V11";
+    PIN line "M8 3H16M9 3L8 11L5 15H19L16 11L15 3";
+    PIN_STEM line "M12 15V22";
+    TOP line "M4 4H20";
+    TOP_ARROW line "M12 21V8M6 14L12 8L18 14";
+    WEB line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z";
+    MERIDIAN line "M3 12h18M12 3C6 8 6 16 12 21C18 16 18 8 12 3Z";
+    PAIR line "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z";
+    PAIR_DIVIDER line "M12 4V20";
+    FAVORITE_BG fill "M12 4l2.5 5 5.5 1-4 4 1 5-5-2.7L7 19l1-5-4-4 5.5-1Z";
+    FAVORITE line "M12 2.5l3 6 6.6 1-4.8 4.7 1.1 6.6-5.9-3.1-5.9 3.1 1.1-6.6-4.8-4.7 6.6-1Z";
     TREE line "M5 8v10q0 1 1 1h3M5 12h4M3 3h6v5H3Z";
     TREE_LEAVES line "M12 9h9v5h-9ZM12 17h9v5h-9Z";
     PICTURE line "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 16l5-5 4 4 3-3 6 6";
@@ -52,11 +73,6 @@ parts! {
     CAT fill "M12 1a11 11 0 0 0-3.5 21.4c.6.1.8-.2.8-.6v-2c-3.2.7-3.8-1.4-3.8-1.4-.6-1.4-1.5-1.8-1.5-1.8-1-.7.1-.7.1-.7 1.2.1 1.9 1.2 1.9 1.2 1 1.8 2.8 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.2-1.3-5.2-5.6 0-1.2.4-2.2 1.2-3-.1-.3-.5-1.6.1-3.2 0 0 1-.3 3.3 1.2a11 11 0 0 1 5.9 0C17.7 4.4 18.7 4.7 18.7 4.7c.7 1.6.3 2.9.2 3.2.7.8 1.1 1.8 1.1 3 0 4.3-2.6 5.3-5.1 5.6.4.4.8 1.1.8 2.1v3.2c0 .4.2.7.8.6A11 11 0 0 0 12 1Z";
     BARS line "M3 8h18M3 16h18";
     EXPAND line "M9 10l3-3 3 3M9 14l3 3 3-3";
-    LOGO_BACK brand "M42 60H164V217H60Q42 217 42 199Z";
-    LOGO_PAGE brand "M74 36H160L213 89V190Q213 207 196 207H74Q59 207 59 192V51Q59 36 74 36Z";
-    LOGO_FOLD brand "M160 36L213 89H171Q160 89 160 78Z";
-    LOGO_TAB brand "M87 36H115V96L101 84L87 96Z";
-    LOGO_INK brand "M88 123H181V136H88ZM88 152H153V165H88Z";
     GEAR line "M10.8 2.1h2.4q.8 0 1 1l.35 1.47 2.05 1.18 1.52-.45q.9-.29 1.37.53l1.28 2.21q.45.8-.21 1.46l-1.12 1.14v2.72l1.12 1.14q.66.66.21 1.46l-1.28 2.21q-.47.82-1.37.53l-1.52-.45-2.05 1.18-.35 1.47q-.2 1-1 1h-2.4q-.8 0-1-1l-.35-1.47-2.05-1.18-1.52.45q-.9.29-1.37-.53l-1.28-2.21q-.45-.8.21-1.46l1.12-1.14v-2.72L3.44 9.5q-.66-.66-.21-1.46l1.28-2.21q.47-.82 1.37-.53l1.52.45 2.05-1.18.35-1.47q.2-1 1-1Z";
     HUB line "M15.25 12a3.25 3.25 0 1 1-6.5 0 3.25 3.25 0 1 1 6.5 0Z";
     RING fill "M17.6 12a5.6 5.6 0 1 1-11.2 0 5.6 5.6 0 1 1 11.2 0 M14.9 12a2.9 2.9 0 1 0-5.8 0 2.9 2.9 0 1 0 5.8 0";
@@ -140,29 +156,16 @@ parts! {
     OVER line "M8 5.2q0-1.7 2-1.7h8.5q2 0 2 2V14q0 2-1.7 2";
 }
 pub fn logo(n: f32) -> Div {
-    let mut logo = div()
-        .relative()
+    // 托盘与标题栏使用简化稿，主页使用完整稿；两份都来自 assets 下的朝子矢量图。
+    let path = if n <= 32. {
+        "icon-small.png"
+    } else {
+        "icon.png"
+    };
+    div()
         .flex_none()
         .size(px(n))
-        .rounded(px(n * 0.23))
-        .bg(rgb(0x24536a));
-    for (path, color) in [
-        (LOGO_BACK, 0x628697),
-        (LOGO_PAGE, 0xfaf9f4),
-        (LOGO_FOLD, 0xb8d4e0),
-        (LOGO_TAB, 0xeeac40),
-        (LOGO_INK, 0x48758a),
-    ] {
-        logo = logo.child(
-            gpui::svg()
-                .path(path)
-                .absolute()
-                .inset_0()
-                .size(px(n))
-                .text_color(rgb(color)),
-        );
-    }
-    logo
+        .child(gpui::img(path).size_full())
 }
 
 /// 局部姿态均以 24 格计量。GPUI 的中心为整个 SVG 的中心，不是路径重心。
@@ -287,6 +290,7 @@ catalog! {
         Book => "book",
         File => "file",
         Picture => "picture",
+        Bare => "bare", Pin => "pin", Top => "top", Web => "web", Pair => "pair",Star => "star",
         Tree => "tree",
     Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
@@ -310,6 +314,30 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::Bare => {
+            draw(part(BARE));
+            draw(part(BARE_R).stretch(1. + 0.2 * v, 1. + 0.2 * v));
+        }
+        Glyph::Top => {
+            draw(part(TOP));
+            draw(part(TOP_ARROW).shift(0., -v));
+        }
+        Glyph::Pin => {
+            draw(part(PIN).turn(20. * v));
+            draw(part(PIN_STEM).turn(20. * v));
+        }
+        Glyph::Web => {
+            draw(part(WEB));
+            draw(part(MERIDIAN).turn(25. * v));
+        }
+        Glyph::Pair => {
+            draw(part(PAIR));
+            draw(part(PAIR_DIVIDER).shift(2. * h, 0.));
+        }
+        Glyph::Star => {
+            draw(glow(FAVORITE_BG).turn(10. * v));
+            draw(part(FAVORITE).turn(10. * v));
+        }
         Glyph::Tree => {
             draw(part(TREE));
             draw(part(TREE_LEAVES).shift(1.1 * v, 0.));
@@ -727,6 +755,12 @@ mod tests {
     #[test]
     fn complete_catalog_only_addresses_static_masks() {
         let names = [
+            "bare",
+            "pair",
+            "star",
+            "pin",
+            "top",
+            "web",
             "home",
             "delete",
             "minimap",
@@ -814,6 +848,6 @@ mod tests {
                 "缺少分件：{name}"
             );
         }
-        assert_eq!(seen.len() + 5, MASKS.len()); // 其余五层是应用标志。
+        assert_eq!(seen.len(), MASKS.len());
     }
 }

@@ -748,6 +748,9 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_window(e, w) {
+            return;
+        }
         if self.modal == Modal::Search {
             // 交还输入焦点但保留搜索与结果；同一次单击仍可放置光标或选字。
             self.modal = Modal::None;
@@ -891,7 +894,7 @@ impl WorkspaceWindow {
         let shift = k.modifiers.shift;
         let ctrl = k.modifiers.control;
         let key = k.key.as_str();
-        if k.modifiers.alt || key == "escape" || key == "f11" {
+        if k.modifiers.alt || key == "escape" || key == "f10" || key == "f11" {
             return false;
         }
         if ctrl {

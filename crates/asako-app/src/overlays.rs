@@ -115,6 +115,17 @@ impl<'a> Menu<'a> {
         let t = self.theme;
         let item = self
             .entry(label, glyph, cx)
+            .when(
+                app(cx).test && matches!(cmd, Cmd::Hud(_) | Cmd::FindSelection),
+                |r| {
+                    r.relative()
+                        .child(self.owner.probe_exact(if cmd == Cmd::FindSelection {
+                            smoke::MENU_FIND
+                        } else {
+                            smoke::MENU_HUD
+                        }))
+                },
+            )
             .cursor_pointer()
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .active(move |d| d.bg(t.line))
@@ -151,6 +162,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let mut m = Menu::new(self, t);
         m.item("打开文件…", "open", Open, "Ctrl+O", cx);
+        m.item("收藏夹", "star", Favorites, "Ctrl+D", cx);
         m.item("打开文件夹…", "tree", OpenDirectory, "", cx);
         m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
         m.item("新建 Markdown", "markdown", NewDraft("md"), "Ctrl+N", cx);
@@ -346,6 +358,60 @@ impl WorkspaceWindow {
         use annotations::Annotate::*;
         let c = &app(cx).config;
         let mut m = Menu::new(self, theme(cx));
+        if self.frame.bare {
+            m.item("退出无边框", "bare", Borderless, "Esc", cx);
+        }
+        if self.nav.reading().is_some_and(|id| {
+            let e = tab(cx, id);
+            e.flow().map_or_else(
+                || e.pdf().is_some_and(|s| !s.selection.lines.is_empty()),
+                |f| !f.range().is_empty(),
+            )
+        }) {
+            m.item("用默认浏览器搜索选词", "web", WebSearch, "", cx);
+            m.divider();
+        }
+        if self.supports(PictureEdit, cx) && p.y >= px(self.header(cx)) {
+            m.item("复制图片", "copy", Copy, "Ctrl+C", cx);
+        }
+        if !self.frame.bare {
+            m.item("无边框", "bare", Borderless, "F10", cx);
+        }
+        m.item(
+            if self.split.is_some() {
+                "退出双栏"
+            } else {
+                "左右双栏对照"
+            },
+            "pair",
+            Split(None),
+            "Ctrl+\\",
+            cx,
+        );
+        m.item("收藏夹", "star", Favorites, "Ctrl+D", cx);
+        m.item(
+            if self.frame.locked {
+                "解除固定"
+            } else {
+                "固定窗口位置"
+            },
+            "pin",
+            LockWindow,
+            "",
+            cx,
+        );
+        m.item(
+            if self.frame.top {
+                "取消置顶"
+            } else {
+                "窗口置顶"
+            },
+            "top",
+            Topmost,
+            "",
+            cx,
+        );
+        m.divider();
         if self
             .nav
             .reading()
@@ -356,6 +422,18 @@ impl WorkspaceWindow {
             m.item("剪切", "select", Cut, "Ctrl+X", cx);
             m.item("粘贴", "note", Paste, "Ctrl+V", cx);
             m.item("全选", "select", All, "Ctrl+A", cx);
+            m.item(
+                if c.show_selection_bar {
+                    "关闭划词悬浮工具条"
+                } else {
+                    "开启划词悬浮工具条"
+                },
+                "selbar",
+                SelectionBar,
+                "",
+                cx,
+            );
+            m.item("预览 SVG 图片", "picture", SvgPreview, "", cx);
             m.item("查找选中文字", "search", FindSelection, "Ctrl+F", cx);
             m.divider();
             m.item("切换阅览 / 源码", "book", Mode, "Ctrl+E", cx);
@@ -382,7 +460,7 @@ impl WorkspaceWindow {
                 m.divider();
                 let colors = m
                     .entry("荧光高亮", "highlight", cx)
-                    .child(annotations::swatches(cx));
+                    .child(annotations::swatches(self, cx));
                 m.items.push(colors.into_any_element());
                 m.item("添加下划线", "underline", Mark(Underline), "", cx);
                 m.item("添加删除线", "strike", Mark(Strike), "", cx);
@@ -647,7 +725,7 @@ impl WorkspaceWindow {
         let h = &mut self.hud_state;
         // 显式隐藏时立即释放输入框，避免和独立 Ctrl+G 同时响应；
         // 临时遮挡则从当前透明度继续退场，常显策略也可被单次收起。
-        if app(cx).config.bars_collapsed || !mode.visible(self.clean) {
+        if self.frame.bare || app(cx).config.bars_collapsed || !mode.visible(self.clean) {
             h.alpha = Default::default();
             return 0.;
         }
@@ -1147,6 +1225,13 @@ impl WorkspaceWindow {
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
+            (Favorites, "收藏夹", "favorites", "Ctrl+D"),
+            (Borderless, "切换无边框", "borderless", "F10"),
+            (Split(None), "切换左右双栏", "split", "Ctrl+\\"),
+            (LockWindow, "切换固定窗口位置", "lock", ""),
+            (Topmost, "切换窗口置顶", "topmost", ""),
+            (SvgPreview, "预览 SVG 图片", "svg preview", ""),
+            (WebSearch, "用默认浏览器搜索选词", "web search", ""),
             (
                 NewDraft("md"),
                 "新建 Markdown 草稿",
@@ -1417,7 +1502,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let dims = w.viewport_size();
         let sheets = &self.ui.sheets;
-        let dark = matches!(self.modal, Modal::Settings | Modal::Palette);
+        let dark = matches!(
+            self.modal,
+            Modal::Settings | Modal::Palette | Modal::Favorites
+        );
         let settings_live = self.modal == Modal::Settings;
         let palette_live = self.modal == Modal::Palette;
         if dark || sheets.shade.value() > 0. {
@@ -1504,6 +1592,7 @@ impl WorkspaceWindow {
             }
             Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
             Modal::Bars(p) => {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
@@ -1516,6 +1605,30 @@ impl WorkspaceWindow {
                     .opacity(alpha)
                     .w(width)
                     .p(px(5.));
+                if self.supports(Cmd::Split(None), cx) && self.can_pair(id, cx) {
+                    let label = if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
+                        "退出双栏"
+                    } else if self.nav.reading() == Some(id) {
+                        "与相邻标签并排"
+                    } else {
+                        "与当前标签并排"
+                    };
+                    menu = menu.child(
+                        row()
+                            .id("split-tab")
+                            .h(px(33.))
+                            .rounded_md()
+                            .px_3()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.soft))
+                            .child(icon("pair", 16.))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.act(Cmd::Split(Some(id)), w, cx)
+                            })),
+                    );
+                }
                 let destination = self.merge_destination(id, w, cx);
                 for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
                     .into_iter()

@@ -34,8 +34,8 @@ type Tile = (u32, u32, u32);
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
     pub error: Option<String>,
-    preview: Option<(u32, Image)>,
-    levels: Vec<(u32, Arc<RgbaImage>)>,
+    pub(super) preview: Option<(u32, Image)>,
+    pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
     tiles: HashMap<Tile, Image>,
     cutting: bool,
     ready: bool,
@@ -54,6 +54,16 @@ pub(super) fn texture(mut pixels: RgbaImage) -> Image {
 }
 use asako_image::rotate as rotated;
 impl Asset {
+    fn needs_player(&self, path: &Path) -> bool {
+        self.ready
+            && self.playing.is_none()
+            && self.size.is_some_and(asako_image::can_animate)
+            && path.extension().is_some_and(|e| {
+                ["gif", "webp", "png", "apng"]
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            })
+    }
     pub(super) fn native_tiles(&self) -> bool {
         self.tiles.keys().any(|k| k.0 == 1)
     }
@@ -193,15 +203,25 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
 }
 
 /// 只保留当前跨页和两侧各一张。对快速拖条加极短合并窗，已命中的快览不等待。
-pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
+pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
-    let paths = p.visible().to_vec();
+    let paths = p.visible();
     let settled = paths.iter().all(|k| {
         p.assets
             .get(k)
             .is_some_and(|a| a.ready || a.error.is_some())
     });
-    let mut desired = paths.clone();
+    // 双栏的两个工作集共用解码槽。当前原图已吃掉大半预算时，也不要再为
+    // 尚未翻到的两张大图各解码一次再扔掉原图。普通相册仍提前准备前后邻图。
+    let keep = (app(cx).config.cache_limit_mb << 20) / 3;
+    let prefetch = prefetch
+        && paths.iter().all(|path| {
+            p.assets
+                .get(path)
+                .and_then(|a| a.size)
+                .is_none_or(|(w, h)| w as usize * h as usize * 4 <= keep)
+        });
+    let mut desired = paths.to_vec();
     let mut edges = [
         p.files.get(p.index + paths.len()),
         p.index.checked_sub(1).map(|i| &p.files[i]),
@@ -209,15 +229,30 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
     if !p.forward {
         edges.reverse();
     }
-    desired.extend(edges.into_iter().flatten().cloned());
+    if prefetch {
+        desired.extend(edges.into_iter().flatten().cloned());
+    }
+    let count = paths.len();
+    // 缩放与播放时绝大多数帧的工作集没变，不要每帧搬动整个 HashMap。
+    if settled
+        && desired.len() == p.assets.len()
+        && desired.iter().enumerate().all(|(i, path)| {
+            p.assets.get(path).is_some_and(|a| {
+                a.visible.load(Ordering::Relaxed) == (i < count)
+                    && (a.error.is_some() || a.loading.is_some() || a.preview.is_some())
+                    && (i >= count || !a.needs_player(path))
+            })
+        })
+    {
+        return;
+    }
     let rapid = p
         .last_jump
         .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
-    let keep = (app(cx).config.cache_limit_mb << 20) / 3;
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
     for (i, path) in desired.into_iter().enumerate() {
         let mut a = old.remove(&path).unwrap_or_default();
-        let show = i < paths.len();
+        let show = i < count;
         let was = a.visible.swap(show, Ordering::Relaxed);
         if !show && was {
             a.playing = None;
@@ -240,16 +275,7 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
             && !a.ready
             && (show || (settled && a.preview.is_none()))
             && (a.loading.is_none() || restart);
-        let play = show
-            && a.ready
-            && a.playing.is_none()
-            && a.size.is_some_and(asako_image::can_animate)
-            && path.extension().is_some_and(|e| {
-                matches!(
-                    e.to_string_lossy().to_ascii_lowercase().as_str(),
-                    "gif" | "webp" | "png" | "apng"
-                )
-            });
+        let play = show && a.needs_player(&path);
         pic_mut(cx, id).assets.insert(path.clone(), a);
         if load {
             request(

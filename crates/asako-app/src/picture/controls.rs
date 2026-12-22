@@ -93,7 +93,11 @@ impl WorkspaceWindow {
                             | "ctrl+shift+tab"
                             | "ctrl+o"
                             | "ctrl+s"
+                            | "ctrl+c"
                             | "ctrl+e"
+                            | "ctrl+d"
+                            | "f10"
+                            | "ctrl+\\"
                             | "ctrl+shift+s"
                     )
                 {
@@ -278,7 +282,7 @@ impl WorkspaceWindow {
         }
         card
     }
-    pub(super) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+    pub(crate) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
         let p = pic(cx, id);
         let t = theme(cx);
         let width = width / app(cx).config.ui_font_scale.max(1.);
@@ -383,7 +387,7 @@ impl WorkspaceWindow {
         if width > 530. {
             tools = tools.child(line(t)).child(self.theme_button(cx));
         }
-        tools.child(self.button(
+        tools.child(self.bare_button(cx)).child(self.button(
             "settings",
             "阅读与编辑设置|Ctrl+,",
             Cmd::Settings,

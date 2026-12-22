@@ -726,6 +726,7 @@ impl WorkspaceWindow {
             self.finish_block(cx);
             let tree = tab_mut(cx, home).tree.take();
             tab_mut(cx, id).tree = tree;
+            self.leave_split(w, cx);
             self.nav.tabs[i] = id;
             if self.nav.active == Some(home) {
                 self.nav.active = None;

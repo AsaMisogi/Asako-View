@@ -317,6 +317,26 @@ mod tests {
 
     #[test]
     #[ignore = "需要本机 Calibre 与 PDFium"]
+    fn rtf_is_searchable_without_changing_source() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let book = tmp.path().join("排版测试.rtf");
+        let source = br"{\rtf1\ansi AsakoView reader\par}";
+        fs::write(&book, source)?;
+        let copy = paginate(&book, &tmp.path().join("books"))?;
+        let engine = asako_pdf::PdfEngine::new()?;
+        let meta = engine.open(copy).recv_blocking()??;
+        assert!(
+            !engine
+                .search(meta.id, "reader".into())
+                .recv_blocking()??
+                .is_empty()
+        );
+        assert_eq!(fs::read(book)?, source);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要本机 Calibre 与 PDFium"]
     fn searchable_book_and_reusable_copy() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let book = tmp.path().join("春日笔记.fb2");

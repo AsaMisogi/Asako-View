@@ -114,7 +114,7 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else { return };
         let e = tab(cx, id);
         let Some(p) = e.find() else { return };
-        if p.expanded {
+        if p.expanded && self.split.is_none() && !self.frame.bare {
             let room = f32::from(w.viewport_size().width)
                 - self.sidebar_width()
                 - self.flow_rail_width(id, cx);
@@ -406,7 +406,7 @@ impl WorkspaceWindow {
         )
     }
     pub fn find_panel(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
-        if self.opening.visible() {
+        if self.opening.visible() || (self.frame.bare && self.modal != Modal::Search) {
             return None;
         }
         let id = self.nav.reading()?;
@@ -425,12 +425,15 @@ impl WorkspaceWindow {
         };
         let focused = self.modal == Modal::Search;
         let window = w.viewport_size();
+        // 双栏不占用正文宽度；查找框对齐当前栏右侧，避免盖住另一份文档。
         let rail = self.flow_rail_width(id, cx);
+        let pane = self.pane_width(id, w);
+        let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
         let dock = self.find_width > 0.;
         let width = if dock {
             self.find_width
         } else {
-            (f32::from(window.width) - rail - 20.).clamp(220., if p.expanded { 310. } else { 445. })
+            (pane - rail - 20.).clamp(220., if p.expanded { 310. } else { 445. })
         };
         let stacked = p.expanded || width < 375.;
         let mut panel = if dock {
@@ -446,7 +449,7 @@ impl WorkspaceWindow {
         } else {
             panel(t)
                 .absolute()
-                .right(px(rail + 10.))
+                .right(px(inset + rail + 10.))
                 .top(px(self.header(cx) + 10.))
                 .when(p.expanded, |d| d.bottom(px(14.)))
         }

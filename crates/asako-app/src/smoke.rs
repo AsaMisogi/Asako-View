@@ -25,7 +25,10 @@ pub const INACTIVE_DOT: usize = 16;
 pub const GHOST_DOT: usize = 17;
 pub const DOCK_LINE: usize = 18;
 pub const MERGE_TAB: usize = 19;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 20]>;
+pub const MENU_HUD: usize = 20;
+pub const MENU_FIND: usize = 21;
+pub const MENU_SAGE: usize = 22;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 23]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -129,7 +132,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                 let at = Instant::now();
                 draw(w, cx);
                 // 从主页选择器返回后的入口开始，使用独立子目录，避免依赖真实文件排列。
-                if stage >= 11 {
+                if (11..=16).contains(&stage) {
                     let view = root.read(cx);
                     let id = view.nav.active.expect("文件夹或文档标签");
                     let entry = tab(cx, id);
@@ -184,6 +187,67 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         15 if entry.path().as_ref() == Some(&one) => {
                             ensure!(view.nav.tabs.len() == 4, "新标签模式不应替换来源标签");
                             println!("打开文件夹、展开子级、原位换文档、新标签与未保存保护通过");
+                            // 同窗混排：不重建会话，右栏首次点击即激活，F10 和 Esc 不丢焦点。
+                            root.update(cx, |v, cx| v.act(Cmd::Split(Some(first)), w, cx));
+                            draw(w, cx);
+                            ensure!(
+                                root.read(cx)
+                                    .split
+                                    .as_ref()
+                                    .is_some_and(|s| s.ids == [id, first])
+                            );
+                            shortcut(w, cx, "ctrl-f");
+                            draw(w, cx);
+                            ensure!(root.read(cx).modal == Modal::Search);
+                            stage += 1;
+                        }
+                        16 if tab(cx, first).picture().unwrap().smoke_state().0 => {
+                            let dims = w.viewport_size();
+                            let center = point(dims.width * 0.75, dims.height * 0.5);
+                            hover(w, cx, center);
+                            click(w, cx, center);
+                            draw(w, cx);
+                            ensure!(root.read(cx).nav.reading() == Some(first), "双栏右侧未激活");
+                            // 在隐藏窗口验证原生样式，避免仅检查菜单布尔值。
+                            #[cfg(windows)]
+                            {
+                                use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                                let hwnd = frame::hwnd(w).unwrap();
+                                for on in [true, false] {
+                                    root.update(cx, |v, cx| v.act(Cmd::Topmost, w, cx));
+                                    ensure!(
+                                        (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
+                                            & WS_EX_TOPMOST
+                                            != 0)
+                                            == on
+                                    );
+                                    root.update(cx, |v, cx| v.act(Cmd::LockWindow, w, cx));
+                                    ensure!(root.read(cx).frame.locked == on);
+                                }
+                            }
+                            shortcut(w, cx, "f10");
+                            draw(w, cx);
+                            ensure!(
+                                root.read(cx).header(cx) == 0. && !root.read(cx).hud_visible(cx)
+                            );
+                            shortcut(w, cx, "escape");
+                            draw(w, cx);
+                            ensure!(!root.read(cx).frame.bare);
+                            shortcut(w, cx, "ctrl-d");
+                            draw(w, cx);
+                            ensure!(root.read(cx).modal == Modal::Favorites);
+                            root.update(cx, |v, _| v.field.set("测试收藏"));
+                            shortcut(w, cx, "enter");
+                            draw(w, cx);
+                            ensure!(app(cx).config.favorites.last().unwrap().name == "测试收藏");
+                            shortcut(w, cx, "escape");
+                            root.update(cx, |v, cx| v.act(Cmd::Split(None), w, cx));
+                            draw(w, cx);
+                            ensure!(
+                                root.read(cx).split.is_none()
+                                    && tab(cx, unsaved).dirty(&app(cx).notes)
+                            );
+                            println!("混合双栏、首次点击、无边框、收藏分组与脏标签保留通过");
                             return Ok(true);
                         }
                         _ => {}
@@ -236,9 +300,21 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 "原图拖动 60 帧场景 · P50 {:.2} ms / P95 {:.2} ms",
                                 times[29], times[56]
                             );
-                            shortcut(w, cx, "right");
-                            stage = 4;
+                            shortcut(w, cx, "ctrl-c");
+                            ensure!(root.read(cx).copying, "图片复制快捷键没有启动");
+                            stage = 40;
                         }
+                    }
+                    40 if !root.read(cx).copying => {
+                        let toast = root.read(cx).toast.as_ref().expect("复制结果");
+                        ensure!(
+                            toast.message.starts_with("已复制图片"),
+                            "图片复制失败：{}",
+                            toast.message
+                        );
+                        println!("{}", toast.message);
+                        shortcut(w, cx, "right");
+                        stage = 4;
                     }
                     4 if available => {
                         ensure!(p.index == 1, "方向键应切到下一张");
@@ -247,6 +323,12 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     5 if available => {
                         ensure!(p.index == 0, "Ctrl+滚轮应切回第一张");
+                        ensure!(
+                            root.read(cx)
+                                .toast
+                                .as_ref()
+                                .is_some_and(|t| t.message == "已到第一张")
+                        );
                         root.update(cx, |v, cx| {
                             v.act(Cmd::Layout(PageLayoutMode::Double), w, cx)
                         });
@@ -262,6 +344,12 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     7 if available => {
                         ensure!(p.index + 1 == p.files.len(), "拖条应抵达末张");
+                        ensure!(
+                            root.read(cx)
+                                .toast
+                                .as_ref()
+                                .is_some_and(|t| t.message == "已到最后一张")
+                        );
                         shortcut(w, cx, "ctrl-e");
                         stage = 8;
                     }
@@ -1231,8 +1319,8 @@ impl Check {
                 self.stage = 8;
             }
             8 => {
-                // 实际点击上下文菜单第二项，不能只直接改策略来替代命中测试。
-                let position = point(px(280.), px(98.));
+                // 菜单会按文档能力与可用高度重新排列，命中真实按钮而不是猜测行号。
+                let position = self.root.read(cx).probes[MENU_HUD].get().center();
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         button: MouseButton::Left,
@@ -1614,7 +1702,7 @@ impl Check {
                     .1
                     .selection(sel.range.clone())
                     .unwrap();
-                let p = point(px(223.), px(182.));
+                let p = self.root.read(cx).probes[MENU_FIND].get().center();
                 press(w, cx, p, MouseButton::Left, 1);
                 release(w, cx, p, 1);
                 let root = self.root.read(cx);
@@ -1637,7 +1725,7 @@ impl Check {
             28 => {
                 // 点高亮行第二个圆点。标注笔记和书籍均在本次临时目录内。
                 let n = app(cx).notes.list(&s.meta).len();
-                let p = point(px(348.), px(218.));
+                let p = self.root.read(cx).probes[MENU_SAGE].get().center();
                 press(w, cx, p, MouseButton::Left, 1);
                 release(w, cx, p, 1);
                 let s = doc(cx, id);
@@ -2359,6 +2447,35 @@ impl Check {
                 let path = s.meta.path.clone();
                 let other = self.transfer.as_ref().unwrap().1.path.clone();
                 let missing = path.with_file_name("missing.pdf");
+                // 两份独立 PDF 使用各自的布局，调整分隔线只改变可用宽度。
+                let peer = *root.nav.tabs.iter().find(|&&i| i != id).unwrap();
+                shortcut(w, cx, "ctrl-\\");
+                draw(w, cx);
+                ensure!(
+                    self.root
+                        .read(cx)
+                        .split
+                        .as_ref()
+                        .is_some_and(|s| s.ids == [id, peer])
+                );
+                let size = w.viewport_size();
+                let mid = point(size.width * 0.5, size.height * 0.5);
+                let dest = point(size.width * 0.62, mid.y);
+                hover(w, cx, mid);
+                press(w, cx, mid, MouseButton::Left, 1);
+                drag_tab(w, cx, dest);
+                release(w, cx, dest, 1);
+                draw(w, cx);
+                ensure!(
+                    doc(cx, id).dimensions.0 > doc(cx, peer).dimensions.0,
+                    "两份 PDF 没有各自调整宽度"
+                );
+                shortcut(w, cx, "ctrl-\\");
+                draw(w, cx);
+                ensure!(
+                    self.root.read(cx).split.is_none() && self.root.read(cx).nav.active == Some(id)
+                );
+                println!("双 PDF 并排、分隔线调宽、返回原标签通过");
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Prefer(Preference::Position), w, cx);
                     this.act(Cmd::Prefer(Preference::OpenWindow(true)), w, cx);

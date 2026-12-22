@@ -200,11 +200,14 @@ pub(super) fn read(path: &Path) -> Result<Vec<String>> {
     let mut out = Article::default();
     let file = File::open(path)?;
     let kind = path.extension().unwrap_or_default().to_ascii_lowercase();
-    if kind == "epub" {
+    if kind == "epub" || kind == "kepub" {
         epub(file, &mut out)?;
     } else if kind == "fb2" {
         out.append(&prefix(file, 256 << 10)?);
-    } else {
+    } else if matches!(
+        kind.to_str(),
+        Some("mobi" | "azw" | "azw3" | "pobi" | "prc")
+    ) {
         out.append(&kindle::read(file)?);
     }
     ensure!(!out.lines.is_empty(), "未找到可预览的正文");

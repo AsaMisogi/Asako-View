@@ -87,7 +87,12 @@ impl WorkspaceWindow {
         self.font_picker.is_some()
             || matches!(
                 self.modal,
-                Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_) | Modal::PictureText
+                Modal::Favorites
+                    | Modal::Page
+                    | Modal::Palette
+                    | Modal::Search
+                    | Modal::Note(_)
+                    | Modal::PictureText
             )
     }
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
@@ -261,6 +266,7 @@ impl WorkspaceWindow {
                 self.field.insert(None, "");
                 self.choice = 0;
             }
+            "enter" if self.modal == Modal::Favorites => self.save_group(cx),
             "enter" if matches!(self.modal, Modal::Note(_)) => {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
             }

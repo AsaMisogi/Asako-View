@@ -405,6 +405,13 @@ impl WorkspaceWindow {
                         cx,
                     )))
                     .child(divider(t))
+                    .child(setting("无边框窗口阴影").child(self.switch(
+                        live,
+                        Cmd::Prefer(Preference::WindowShadow),
+                        c.window_shadow,
+                        cx,
+                    )))
+                    .child(divider(t))
                     .child(setting("减弱界面动效").child(self.switch(
                         live,
                         Cmd::Prefer(Preference::ReduceMotion),

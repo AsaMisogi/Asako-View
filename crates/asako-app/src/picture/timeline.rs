@@ -36,7 +36,7 @@ impl WorkspaceWindow {
         cx: &Context<Self>,
     ) -> (Option<Div>, f32) {
         let p = pic(cx, id);
-        if self.header(cx) <= 36. || p.first_animation().is_none() {
+        if self.split.is_some() || self.header(cx) <= 36. || p.first_animation().is_none() {
             return (None, 0.);
         }
         let t = theme(cx);

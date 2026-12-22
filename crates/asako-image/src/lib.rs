@@ -1,6 +1,7 @@
 //! 图片浏览和编辑共用的离线解码入口。这里不依赖窗口、GPU 或用户配置，
 //! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
 pub mod edit;
+mod extra;
 mod mip;
 mod orient;
 mod psd;
@@ -102,6 +103,16 @@ fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
         input.get_ref().file.metadata()?.len() <= MAX_BYTES,
         "图片文件超过 512 MiB"
     );
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext = ext.to_ascii_lowercase();
+        if matches!(ext.as_str(), "svg" | "svgz") {
+            return extra::vector(input, ext == "svgz");
+        }
+        #[cfg(windows)]
+        if asako_core::DocumentKind::SYSTEM_IMAGES.contains(&ext.as_str()) {
+            return extra::system(path, active);
+        }
+    }
     let mut reader = ImageReader::new(input).with_guessed_format()?;
     if reader.format().is_none()
         && let Ok(format) = ImageFormat::from_path(path)

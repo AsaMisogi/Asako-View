@@ -3,6 +3,7 @@
 use super::*;
 use asako_core::config::{PicturePrefs, PictureSort};
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
+mod clipboard;
 mod editor;
 mod folder;
 pub(crate) use folder::natural_cmp;
@@ -146,10 +147,27 @@ impl WorkspaceWindow {
 
     fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic_mut(cx, id);
-        if p.index == index || index >= p.files.len() {
+        if index >= p.files.len() {
             return;
         }
+        let changed = p.index != index;
         p.jump(index);
+        // 按实际可见的整组判断末张；重复顶到边界也要反馈，不能悄悄吞掉操作。
+        if index == 0 || index + p.visible().len() == p.files.len() {
+            let label = if p.files.len() == 1 {
+                "文件夹里只有这一张"
+            } else if index == 0 && p.visible().len() == p.files.len() {
+                "已显示全部图片"
+            } else if index == 0 {
+                "已到第一张"
+            } else {
+                "已到最后一张"
+            };
+            self.notify(label, cx);
+        }
+        if !changed {
+            return;
+        }
         w.set_window_title(&format!("{}  —  AsakoView", tab(cx, id).title()));
         self.reveal = true;
         cx.notify();
@@ -191,7 +209,12 @@ impl WorkspaceWindow {
             );
         }
         match cmd {
+            Copy => {
+                let second = matches!(old, Modal::Bars(point) if p.camera.secondary.is_some_and(|b| b.contains(&point)));
+                self.copy_picture(id, usize::from(second), w, cx);
+            }
             PictureEdit | PictureBatch => {
+                self.frame.bare = false;
                 // 双页右键按实际命中的图片编辑，不能总是把第一张拿去裁剪。
                 if let Modal::Bars(point) = old
                     && p.camera

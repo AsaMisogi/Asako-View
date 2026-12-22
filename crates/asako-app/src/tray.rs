@@ -6,7 +6,6 @@ use std::ptr::{null, null_mut};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, POINT},
-        Graphics::Gdi::{CreateBitmap, DeleteObject},
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
@@ -38,37 +37,6 @@ fn should_hide(c: &AppConfig, closing: bool, windows: usize, ready: bool) -> boo
         } else {
             c.minimize_to_tray
         }
-}
-
-/// 与标题栏同一枚折角双页。4×4 子采样输出预乘 BGRA，深浅任务栏均保留轮廓。
-fn pixel(x: usize, y: usize) -> u32 {
-    let mut sum = [0u32; 4];
-    for i in 0..16 {
-        let x = x as f32 + (i % 4) as f32 * 0.25 + 0.125;
-        let y = y as f32 + (i / 4) as f32 * 0.25 + 0.125;
-        let corner = (x - x.clamp(12., 27.)).powi(2) + (y - y.clamp(5., 21.)).powi(2);
-        let bgra = if corner <= 9. && (x <= 20. || y >= 12.) {
-            if (12.0..26.).contains(&x) && (14.0..16.).contains(&y)
-                || (12.0..22.).contains(&x) && (18.0..20.).contains(&y)
-            {
-                [242, 255, 252, 255]
-            } else {
-                [147, 143, 28, 255]
-            }
-        } else if x >= 22. && y <= 10. && x - y <= 20. {
-            [164, 193, 88, 255]
-        } else if (x - x.clamp(5., 22.)).powi(2) + (y - y.clamp(9., 27.)).powi(2) <= 9.
-            && (x < 6.5 || y > 26.)
-        {
-            [209, 224, 156, 255]
-        } else {
-            [0; 4]
-        };
-        for j in 0..4 {
-            sum[j] += bgra[j];
-        }
-    }
-    u32::from_le_bytes(sum.map(|c| (c / 16) as u8))
 }
 
 /// 从可执行文件内嵌资源（ID=1）按目标像素加载高清多分辨率图标。
@@ -119,37 +87,10 @@ pub fn apply_window_icon(w: &Window) {
 }
 
 fn icon() -> HICON {
-    // 优先使用 build.rs 嵌入的多分辨率 assets/icon.ico（按当前系统小图标 DPI 取最锐利帧），
-    // 单元测试或无资源壳环境下自动回退到内存生成的 32×32 折页图标。
+    // 同一份朝子图标供桌面、窗口和托盘使用；加载失败时 install 会拒绝驻留，
+    // 避免窗口隐藏后没有可用的恢复入口。
     let size = unsafe { GetSystemMetrics(SM_CXSMICON).max(16) };
-    let loaded = embedded_icon(size, size, false);
-    if !loaded.is_null() {
-        return loaded;
-    }
-    let pixels: [u32; 1024] = std::array::from_fn(|i| pixel(i % 32, i / 32));
-    let mask = [0u8; 128];
-    // SAFETY: CreateBitmap 复制输入；CreateIconIndirect 也复制位图，成功失败都归还两张 GDI 对象。
-    unsafe {
-        let color = CreateBitmap(32, 32, 1, 32, pixels.as_ptr().cast());
-        let mono = CreateBitmap(32, 32, 1, 1, mask.as_ptr().cast());
-        let result = if color.is_null() || mono.is_null() {
-            null_mut()
-        } else {
-            CreateIconIndirect(&ICONINFO {
-                fIcon: 1,
-                hbmMask: mono,
-                hbmColor: color,
-                ..Default::default()
-            })
-        };
-        if !color.is_null() {
-            DeleteObject(color);
-        }
-        if !mono.is_null() {
-            DeleteObject(mono);
-        }
-        result
-    }
+    embedded_icon(size, size, false)
 }
 
 fn menu(hwnd: HWND) -> i32 {
@@ -385,7 +326,13 @@ mod tests {
             assert_eq!(action(WM_RBUTTONUP, id as i32 + 1), Some(cmd));
         }
         assert_eq!(action(WM_RBUTTONUP, 0), None);
-        assert_eq!(pixel(0, 0), 0);
-        assert_eq!(pixel(13, 10) >> 24, 255);
+    }
+    #[test]
+    fn embedded_tray_icon_is_loadable() {
+        let handle = icon();
+        assert!(!handle.is_null());
+        unsafe {
+            DestroyIcon(handle);
+        }
     }
 }

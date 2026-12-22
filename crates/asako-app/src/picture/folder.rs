@@ -39,7 +39,9 @@ fn scan(path: &Path, prefs: &PicturePrefs) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))?.flatten() {
         let f = entry.path();
-        if DocumentKind::from_path(&f) != Some(DocumentKind::Image) {
+        if DocumentKind::from_path(&f) != Some(DocumentKind::Image)
+            && !f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        {
             continue;
         }
         let Ok(m) = entry.metadata() else {

@@ -23,14 +23,14 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义（v0.9.0）
+├── Cargo.toml                  # Rust Workspace 定义及共享版本
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
 │   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark
 │   │   ├── viewport.rs         # 单页与双页对开虚拟布局（L1R2/L2R1、0px 无缝/装订缝、Prefix-Sum O(log N) 定位与无漂移缩放）
 │   │   ├── tile.rs             # 双层 LOD 瓦片金字塔调度、PaintTicket 在途保活队列、LRU 缓存预算策略
 │   │   ├── annotation.rs       # 通用标注数据模型（Highlight/Underline/Strikeout/Ink/Note）与 Undo/Redo 栈
-│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（含四角色字体、字号缩放、源码折行、双栏收展与文本书签）
+│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（含四角色字体、字号缩放、源码折行、工具栏策略、收藏分组、阴影与书签）
 │   │   └── storage.rs          # 系统独立数据目录（%APPDATA%\AsakoView\）与 .asakobak ZIP 备份导出/校验/导入回滚
 │   ├── asako-pdf/              # PDF 格式后端实现（基于 pdfium-render）
 │   │   ├── engine.rs           # 独占后台 PDF 工作线程 + 7 级优先级调度 + 代次（Generation）瞬时取消
@@ -68,8 +68,14 @@ Asako-View/
 │       ├── anim.rs             # 零空转微动画调度、双向弹窗状态机（Sheets）与多实例动态图标状态池
 │       ├── icons.rs            # 全量多部件动态图标库（含多格式图标与 B站/GitHub 品牌矢量）
 │       ├── theme.rs            # AsakoView 设计令牌、4 套精选内置主题、动态字体角色与插件主题叠加
-│       ├── window.rs           # 无边框主窗口、统一命令分发、双模式与字号缩放路由
-│       ├── tabbar.rs           # 无边框融合标签栏（左上角文件菜单、+ 新建主页、幽灵拖拽反馈、一键双栏收展）
+│       ├── window.rs           # 窗口、统一命令分发、双模式与字号缩放路由
+│       ├── frame.rs            # 当前 HWND 的 DWM 外观、拖动、位置锁和置顶
+│       ├── split.rs            # 两个 TabId 的视口分配、焦点和分隔线
+│       ├── favorites.rs        # 路径分组、异步检查和打开
+│       ├── associations.rs     # Windows 当前用户的注册与撤销
+│       ├── tree.rs / find.rs   # 文件树和文档内查找
+│       ├── picture/            # 视口与纹理、动画、编辑、原文件与合成图复制
+│       ├── tabbar.rs           # 无边框融合标签栏（左上角文件菜单、+ 新建主页、幽灵拖拽反馈、并排对照、收藏、工具栏收展）
 │       ├── canvas.rs           # 144Hz+ 高刷 PDF 阅读画布（相邻倍率瓦片接力、on_pinch 捏合、drop_image 回收）
 │       ├── rail.rs             # 右侧双模快速导航轨（12px 现代滚动条 ↔ 86px 虚拟化缩略图 Minimap）
 │       ├── sidebar.rs          # 左侧可折叠面板（PDF/Markdown/代码目录大纲 / 缩略图 / 标注列表）
@@ -81,6 +87,7 @@ Asako-View/
 │   ├── markdown-quote/         # 示例脚本插件：将选中文本格式化为 Markdown 引用（含书名与页码）
 │   └── matcha-paper-theme/     # 示例主题插件：抹茶纸感自定义主题包
 ├── scripts/
+│   ├── generate-icon.py        # 调用 asako-image 的 app_icon 示例从双份 SVG 生成桌面与小尺寸图标
 │   ├── fetch-calibre.ps1       # 可选：验证发行者签名，安装便携版电子书排版器
 │   └── fetch-pdfium.ps1        # 一键拉取匹配平台的官方预编译 pdfium.dll
 └── docs/                       # 愿景、架构、设计规范与插件文档
@@ -120,10 +127,11 @@ Asako-View/
 
 ## 四、多标签页与拖出独立窗口架构
 
-- 所有打开的文档以 `DocumentSession`（含文档句柄、独立渲染任务通道、视口状态、标注与撤销栈、搜索状态）托管在全局 `AppState` 中，通过 `TabId` 引用。
-- 每个原生 GPUI `WorkspaceWindow` 仅持有 `Vec<TabId>` 与 `active_tab: Option<TabId>`。
+- `AppState.sessions` 按 `TabId` 托管 `TabEntry`，由 `TabContent` 区分主页、图片、文本与 PDF。标签拥有各自的阅读状态。窗口管理标签顺序、活动项和输入焦点。
+- **两份文档对照**：[split.rs](../crates/asako-app/src/split.rs) 只额外保存两个 ID、比例和本帧栏宽。双栏复用原来的正文组件，单独分配画布宽度与横向原点，不复制文档。分隔线宽 6 逻辑像素，空间允许时每边至少 240；窄窗不丢原比例。指针事件捕获阶段选择目标栏；拖选跨过中线不换焦点。只有活动栏使用顶栏、查找框和键盘。切到第三个标签时释放离屏视图缓存；关闭或移出其中一个时保留另一个。
+- **窗口状态**：[frame.rs](../crates/asako-app/src/frame.rs) 在现有 HWND 上切换 DWM 非客户区样式。F10 让标题栏、工具栏、侧栏和阅读栏让出空间，不改 F11 和用户的显示策略。位置锁拦截手动移动及缩放；置顶通过系统窗口层级设置。仅无边框阴影偏好随配置保存，不让新窗口继承锁定或置顶。
 - **同窗重排**：水平拖动标签直接交换索引。
-- **拖出成独立窗口（Tear-off）**：当标签拖动垂直偏移超过阈值（如 36 px）或拖出窗口边界后释放，或通过标签右键菜单「移到独立窗口」触发时，从原窗口移除 `TabId` 并通过 `cx.open_window(...)` 在鼠标当前屏幕坐标附近打开新 `WorkspaceWindow` 接管同一个 `TabId`——**阅读位置、缩放倍率、已加载纹理与未保存标注 100% 原样继承，零重新加载**。
+- **拖出成独立窗口（Tear-off）**：当标签拖动垂直偏移超过阈值（如 36 px）或拖出窗口边界后释放，或通过标签右键菜单「移到独立窗口」触发时，从原窗口移除 `TabId` 并通过 `cx.open_window(...)` 在鼠标当前屏幕坐标附近打开新 `WorkspaceWindow` 接管同一个 `TabId`——复用原会话及仍驻留的纹理，按新窗口尺寸调整适应模式。
 - 当某窗口关闭最后一个标签页时（若还有其他窗口），优雅关闭该副窗口；最后一个窗口回到欢迎页。
 
 ## 五、安全标注与非破坏性持久化
@@ -161,6 +169,8 @@ Asako-View/
 
 ### 文件树、关联、搜索与更新
 
+- 收藏夹只把分组名和路径存入 `AppConfig.favorites`，随配置备份。点击时异步查路径；同窗已有文件直接激活，目录交给文件树，失效路径留待用户处理。
+- 关联页只在用户确认后写当前用户的 AsakoView ProgID、Capabilities 和 RegisteredApplications 项。撤销按相同扩展表清理并通知 Shell，不修改 `UserChoice`。手动删除 EXE 不会触发卸载逻辑。
 - 文件树按标签持有，后台只枚举当前展开的目录，展开编号可使收起、刷新之前的结果失效。替换文档经过既有加载入口，在成功交付前复查请求编号、标签归属与未保存状态。文件类型和 Windows 注册共用 `DocumentKind::EXTENSIONS`。
 - [查找](SEARCH.md)的内容与高亮属于文档，输入焦点属于窗口。PDF 每页可让位于可见区域的渲染，匹配分批交付。结果采用虚拟行与独立滚动轨。
 - [更新](UPDATE.md)任务由进程共用。正式便携版通过内置公钥校验清单。用户选择重启安装后，先通过统一的退出检查，再交接给更新助手。源码工作区只下载。
@@ -169,4 +179,5 @@ Asako-View/
 
 - `TabContent::Picture` 保存当前路径、目录快照、相机与编辑会话。先打开指定文件，再异步枚举同目录图片。重排后按路径找回当前项，切图无需新建标签。双页仅改变可见文件和步长，不改原图。
 - `picture::raster` 限制跨窗重型解码并发，合并快速跳图，撤销过期请求。先显示整图快览，再就近选择分辨率层，按视口切出 768 像素图块。放大至原尺寸时取原图像素；缩略图与主画布共用相机变换。后台标签释放浏览图像资源。详见[图片引擎](IMAGE_ENGINE.md)。
+- `picture::clipboard` 在后台准备文件路径或合成位图，在 UI 线程短暂打开剪贴板。大图共用现有 RGBA 层或 BGRA 快览的原尺寸像素，不读取隐藏图层。
 - `picture::editor` 按需开启。历史记录保存操作而非整图快照；预览使用小图，导出由 `asako_image::edit` 按原始分辨率重放。批量逐张处理，在输出目录生成临时文件并以不覆盖方式发布。详见[编辑与批量导出](IMAGE_EDIT.md)。
