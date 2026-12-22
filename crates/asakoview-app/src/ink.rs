@@ -152,7 +152,7 @@ impl WorkspaceWindow {
                     .active(move |s| s.bg(t.line))
                     .child(div().size(px(15.)).rounded_full().bg(ink))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| Tip(["琥珀", "青苔", "晴空", "珊瑚"][i].into()))
+                        cx.new(|_| Tip::text(["琥珀", "青苔", "晴空", "珊瑚"][i].into()))
                             .into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -188,7 +188,10 @@ impl WorkspaceWindow {
                             })
                             .rounded_full(),
                     )
-                    .tooltip(move |_, cx| cx.new(|_| Tip(format!("{label}  ·  {width} pt"))).into())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip::text(format!("{label}  ·  {width} pt")))
+                            .into()
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pen_style.width = width;
                         cx.notify();

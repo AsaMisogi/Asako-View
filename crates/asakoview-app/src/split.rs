@@ -300,6 +300,10 @@ impl WorkspaceWindow {
             } else if tab(cx, id).flow().is_some() {
                 self.flow_body(id, w, cx, frame)
             } else {
+                // 分栏没有独立侧栏或缩略轨，不沿用单栏残留的预取范围。
+                let s = edit(cx, id);
+                s.thumb_range = 0..0;
+                s.rail_range = 0..0;
                 let v = self.paper_frame(
                     id,
                     (

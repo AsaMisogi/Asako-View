@@ -1,6 +1,7 @@
 //! 标签是生命周期边界，文件才是撤销栈与存盘点的边界。拆窗只转移 owner，
 //! 不重建输入位置、后台任务或 GPU 资源。Rc 只在 GPUI 主线程使用。
 use super::*;
+use asakoview_text::encoding::SourceStamp;
 use asakoview_text::{
     FileFormat, HighlightState, MarkdownDoc, SyntaxLang, TextBuffer, TextOutlineItem,
 };
@@ -27,7 +28,31 @@ pub fn tab_mut(cx: &mut App, id: TabId) -> &mut TabEntry {
     state(cx).sessions.get_mut(&id).expect("标签已关闭")
 }
 
+/// 界面文案按内容区分，书签和插件仍使用原有的 Reading / Source。
+pub fn mode_labels(kind: DocumentKind) -> [&'static str; 2] {
+    match kind {
+        DocumentKind::Pdf => ["页面", "提取文字"],
+        DocumentKind::Epub => ["阅览", "提取文字"],
+        DocumentKind::Word => ["阅览", "正文"],
+        DocumentKind::Workbook => ["表格", "数据"],
+        _ => ["阅览", "源码"],
+    }
+}
+
 impl TabEntry {
+    pub fn mode_labels(&self) -> [&'static str; 2] {
+        mode_labels(match &self.content {
+            TabContent::Pdf(s) => s.meta.kind,
+            TabContent::Text(s) => s.file.borrow().kind,
+            _ => DocumentKind::PlainText,
+        })
+    }
+
+    pub fn mode_command(&self) -> String {
+        let [reading, source] = self.mode_labels();
+        format!("切换{reading} / {source}")
+    }
+
     pub fn transfer_to(&mut self, owner: gpui::EntityId) {
         self.owner = owner;
         if let Some(s) = self.pdf_mut() {
@@ -176,6 +201,7 @@ pub struct TextFile {
     draft_name: String,
     /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
     pub office: Option<Arc<asakoview_office::OfficeFile>>,
+    pub stamp: Option<SourceStamp>,
     pub path: Option<PathBuf>,
     pub kind: DocumentKind,
     pub lang: SyntaxLang,
@@ -422,6 +448,7 @@ impl TextFile {
         let lang = SyntaxLang::from_path(p);
         let kind = DocumentKind::from_path(p).unwrap_or(DocumentKind::PlainText);
         let mut office = None;
+        let mut stamp = None;
         let decoded = if matches!(kind, DocumentKind::Word | DocumentKind::Workbook) {
             let (layout, text) = if path.is_none() {
                 asakoview_office::OfficeFile::blank(kind == DocumentKind::Workbook)?
@@ -433,10 +460,19 @@ impl TextFile {
                 text,
                 format: FileFormat::default(),
             }
-        } else if let Some(enc) = encoding {
-            asakoview_text::decode_with(&std::fs::read(p)?, enc)?
         } else if path.is_some() {
-            asakoview_text::load(p)?
+            let before = SourceStamp::read(p)?;
+            let bytes = std::fs::read(p)?;
+            anyhow::ensure!(
+                SourceStamp::read(p)? == before,
+                "读取时文件发生变化，请重新打开"
+            );
+            stamp = Some(before);
+            if let Some(enc) = encoding {
+                asakoview_text::decode_with(&bytes, enc)?
+            } else {
+                asakoview_text::decode(&bytes)?
+            }
         } else {
             asakoview_text::decode(b"")?
         };
@@ -444,18 +480,24 @@ impl TextFile {
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("json"));
         let mut preview = Preview::build(&decoded.text, lang, json, 0);
-        let buf = TextBuffer::new(&decoded.text);
+        // Office 的提取结果仍需规范化；纯文本解码器已经处理过换行。
+        let (buf, format) = if office.is_some() {
+            (TextBuffer::new(&decoded.text), decoded.format)
+        } else {
+            decoded.into_buffer()
+        };
         if let Some(o) = &office {
             preview.office_outline(o, &buf);
         }
         Ok(Self {
             office,
+            stamp,
             key: file_key(p),
             draft_name,
             kind,
             lang,
-            saved_format: decoded.format.clone(),
-            format: decoded.format,
+            saved_format: format.clone(),
+            format,
             buf,
             path,
             preview,
@@ -764,6 +806,17 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn view_labels_match_the_document() {
+        use DocumentKind::*;
+        assert_eq!(mode_labels(Pdf), ["页面", "提取文字"]);
+        assert_eq!(mode_labels(Epub), ["阅览", "提取文字"]);
+        assert_eq!(mode_labels(Word), ["阅览", "正文"]);
+        assert_eq!(mode_labels(Workbook), ["表格", "数据"]);
+        for kind in [Code, PlainText, Markdown] {
+            assert_eq!(mode_labels(kind), ["阅览", "源码"]);
+        }
+    }
     #[test]
     fn json_projection_has_independent_anchors_and_invalid_fallback() {
         let source = r#"{"文":[1,2],"标题":"草稿"}"#;

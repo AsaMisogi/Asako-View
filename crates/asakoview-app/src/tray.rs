@@ -182,7 +182,7 @@ pub fn request_exit(
     cx: &mut Context<WorkspaceWindow>,
 ) -> bool {
     this.close_plan(save::Target::Quit, w, cx);
-    this.closing.is_some() || app(cx).backup_busy
+    this.closing.is_some() || app(cx).backup_busy || app(cx).notes.busy()
 }
 
 pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
@@ -310,12 +310,41 @@ pub fn native(w: &Window) -> Option<HWND> {
     }
 }
 
-pub fn hide(w: &Window, cx: &App, closing: bool) -> bool {
+/// 最小化到托盘的窗口不可见，单独激活不会重新显示。
+pub fn reveal(w: &Window) {
+    if let Some(hwnd) = native(w) {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                ShowWindowAsync(
+                    hwnd,
+                    if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub fn will_hide(cx: &App, closing: bool) -> bool {
     let a = app(cx);
-    if !should_hide(&a.config, closing, cx.windows().len(), a.tray.is_some()) {
+    should_hide(&a.config, closing, cx.windows().len(), a.tray.is_some())
+}
+
+pub fn hide(w: &Window, cx: &App, closing: bool) -> bool {
+    if !will_hide(cx, closing) {
         return false;
     }
     native(w).is_some_and(|h| unsafe { ShowWindowAsync(h, SW_HIDE) != 0 })
+}
+/// 并排窗口失焦不是隐藏；只看原生最小化和托盘隐藏状态。
+pub fn hidden(w: &Window) -> bool {
+    native(w).map_or_else(
+        || !w.is_visible(),
+        |h| unsafe { IsIconic(h) != 0 || IsWindowVisible(h) == 0 },
+    )
 }
 pub fn minimized(w: &Window) -> bool {
     native(w).is_some_and(|h| unsafe { IsIconic(h) != 0 && IsWindowVisible(h) != 0 })

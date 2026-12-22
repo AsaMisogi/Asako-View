@@ -7,29 +7,62 @@ use std::thread;
 pub type TabId = usize;
 pub type Image = Arc<RenderImage>;
 
+/// 设置步进与阅读快捷键共用上下限；0 表示恢复默认。
+pub fn reading_size(current: f32, delta: i8) -> f32 {
+    if delta == 0 || !current.is_finite() {
+        16.
+    } else {
+        (current + f32::from(delta)).clamp(9., 48.)
+    }
+}
+
+fn settings_wait(elapsed: Duration) -> Duration {
+    Duration::from_millis(1500)
+        .saturating_sub(elapsed)
+        .min(Duration::from_millis(350))
+}
+
 /// 写入串行化。滚动中连续更新的进度合并成最后一份快照，避免 fsync 阻塞 UI。
 struct Writer {
     tx: Option<mpsc::Sender<AppConfig>>,
+    status: async_channel::Receiver<Option<String>>,
     thread: Option<thread::JoinHandle<anyhow::Result<()>>>,
 }
 impl Writer {
     fn start(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<AppConfig>();
+        let (report, status) = async_channel::unbounded();
         let thread = thread::spawn(move || {
+            let mut previous = None;
             let mut last = Ok(());
             while let Ok(mut config) = rx.recv() {
-                while let Ok(next) = rx.recv_timeout(Duration::from_millis(350)) {
+                // 静默 350ms 即提交；连续滚动不能把首条变更推迟超过 1.5s。
+                let start = Instant::now();
+                loop {
+                    let wait = settings_wait(start.elapsed());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    let Ok(next) = rx.recv_timeout(wait) else {
+                        break;
+                    };
                     config = next;
                 }
                 last = config.save(&path);
-                if let Err(e) = &last {
-                    eprintln!("无法保存阅读设置：{e:#}");
+                let error = last
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("阅读设置未保存，下次更改时重试：{e:#}"));
+                if error != previous {
+                    let _ = report.try_send(error.clone());
+                    previous = error;
                 }
             }
             last
         });
         Self {
             tx: Some(tx),
+            status,
             thread: Some(thread),
         }
     }
@@ -51,6 +84,7 @@ pub struct TextureCache {
     pub drops: usize,
     pub tiles: usize,
     pub stale: usize,
+    pub dirty: bool,
 }
 impl TextureCache {
     fn new(mb: usize) -> Self {
@@ -59,6 +93,7 @@ impl TextureCache {
             drops: 0,
             tiles: 0,
             stale: 0,
+            dirty: false,
         }
     }
     pub fn resize(mb: usize, w: &mut Window, cx: &mut App) {
@@ -116,6 +151,8 @@ pub struct DocumentSession {
     pub thumb_range: std::ops::Range<usize>,
     pub rail_range: std::ops::Range<usize>,
     // wanted 是本帧需求并集；issued 只含排队、光栅化、转换中尚未交还的键。
+    pub plan: Vec<(Key, Priority)>,
+    pub base_edges: HashMap<usize, u32>,
     wanted: HashMap<Key, Priority>,
     issued: HashMap<Key, PaintTicket>,
     failures: HashMap<Key, Retry>,
@@ -125,6 +162,8 @@ pub struct DocumentSession {
     pub search: Search,
     // 与查询结构分开：Esc 清空结果后，再搜同一个词也不能复用代次。
     pub search_generation: u64,
+    pub layout_revision: u64,
+    pub ruler: std::cell::RefCell<rail::Ruler>,
     pub selection: Selection,
     pub draft: Option<Annotation>,
     pub error: Option<String>,
@@ -156,6 +195,7 @@ impl DocumentSession {
         self.content_gen.advance();
         self.issued.clear();
         self.failures.clear();
+        self.plan.clear();
         self.wanted.clear();
         self.painted.clear();
     }
@@ -184,6 +224,8 @@ impl DocumentSession {
             fitted: None,
             dimensions: (0., 0., 0.),
             content_gen: Default::default(),
+            plan: Vec::new(),
+            base_edges: Default::default(),
             wanted: Default::default(),
             failures: Default::default(),
             thumb_range: 0..0,
@@ -194,6 +236,8 @@ impl DocumentSession {
             find: None,
             search: Default::default(),
             search_generation: 0,
+            layout_revision: 0,
+            ruler: Default::default(),
             selection: Default::default(),
             draft: None,
             error: None,
@@ -238,6 +282,8 @@ pub struct AppState {
     pub focused: Option<gpui::WindowId>,
     pub tab_dock: Option<tabbar::TabDockTarget>,
     pub shutting_down: bool,
+    // 恢复过程只呈现已成功打开的项；尚未加载完不可覆盖完整的磁盘会话。
+    pub restoring: Option<gpui::EntityId>,
     #[cfg(windows)]
     pub tray: Option<tray::Tray>,
     pub mods: mods::Mods,
@@ -245,6 +291,7 @@ pub struct AppState {
     pub config: AppConfig,
     writer: Option<Writer>,
     pub warning: Option<String>,
+    pub settings_error: Option<String>,
     pub engine: Option<PdfEngine>,
     pub sessions: HashMap<TabId, TabEntry>,
     pub safe_mode: bool,
@@ -312,18 +359,37 @@ impl AppState {
             focused: None,
             tab_dock: None,
             shutting_down: false,
+            restoring: None,
             #[cfg(windows)]
             tray: None,
             mods: Default::default(),
             notes,
             writer,
             warning,
+            settings_error: None,
             cache,
             engine: None,
             sessions: HashMap::new(),
             next_id: 0,
             opens: 0,
         }
+    }
+    /// 只在失败或恢复时唤醒界面，不依赖发起保存的窗口还开着。
+    pub fn observe_writers(cx: &mut App) {
+        annotations::observe_writes(cx);
+        let Some(writer) = &app(cx).writer else {
+            return;
+        };
+        let status = writer.status.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(error) = status.recv().await {
+                cx.update(|cx| {
+                    state(cx).settings_error = error;
+                    cx.refresh_windows();
+                });
+            }
+        })
+        .detach();
     }
     pub fn normalize(config: &mut AppConfig) {
         config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
@@ -365,6 +431,7 @@ impl AppState {
     pub fn resume_writers(&mut self) {
         let root = self.data_dir.as_ref().unwrap();
         self.writer = Some(Writer::start(root.join("settings.toml")));
+        self.settings_error = None;
         self.notes.resume(root.join("annotations.toml"));
         self.backup_busy = false;
     }
@@ -394,7 +461,9 @@ impl AppState {
                 files.push(path);
             }
         }
-        self.config.store_session(files, index);
+        if self.restoring.is_none() {
+            self.config.store_session(files, index);
+        }
         for &id in tabs
             .iter()
             .filter(|&&id| Some(id) != active)
@@ -547,6 +616,7 @@ impl AppState {
         if close {
             s.invalidate_content();
         } else {
+            s.plan.clear();
             s.reconcile(HashMap::new());
             s.painted.clear();
         }
@@ -594,46 +664,153 @@ fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
-/// 一帧只提交一次并集。按优先级预留真实 BGRA 字节，低优先级的预取不能
-/// 挤走同帧可见块再触发无休止的补图。缓存命中也要计入这份工作集。
-pub fn dispatch(id: TabId, ordered: Vec<(Key, Priority)>, cx: &mut App) {
-    let a = state(cx);
-    let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
-    let mut room = a.cache.lru.budget();
-    // 本轮差分只读 issued；复用上一帧的需求表，不在每次滚动重分配。
-    let mut wanted = std::mem::take(&mut s.wanted);
-    wanted.clear();
-    wanted.reserve(ordered.len());
-    let mut missing = Vec::new();
-    let now = Instant::now();
-    for (index, (key, priority)) in ordered.into_iter().enumerate() {
-        let std::collections::hash_map::Entry::Vacant(entry) = wanted.entry(key) else {
+/// 同页不同档共用纸面；用与画布相同的顺序保护切档期间的旧底图。
+pub fn other_bases(key: Key) -> impl Iterator<Item = Key> {
+    BASE_TIERS
+        .into_iter()
+        .rev()
+        .map(move |long_edge| {
+            Key(
+                RasterKey {
+                    layer: Layer::Base { long_edge },
+                    ..key.0
+                },
+                key.1,
+            )
+        })
+        .filter(move |k| *k != key)
+}
+
+/// 各窗保留最后一次实际显示的计划。同级按各栏的中心距离名次轮流取，
+/// 最后用标签号打破平局，不能让 HashMap 或本帧最后绘制的栏决定谁被驱逐。
+fn allocate<'a>(
+    plans: impl Iterator<Item = (TabId, &'a DocumentSession)>,
+    mut room: usize,
+) -> Vec<(TabId, Key, Priority)> {
+    let mut candidates = Vec::new();
+    for (id, s) in plans {
+        if !s.visible || s.source.active {
             continue;
-        };
+        }
+        for (rank, &(key, p)) in s.plan.iter().enumerate() {
+            candidates.push((p, rank, id, key, s));
+        }
+    }
+    // 先为实际显示的侧栏留空间，压力下牺牲的是邻页预热；后端仍按原优先级派工。
+    candidates.sort_unstable_by_key(|&(p, rank, id, _, _)| {
+        (p == Priority::Prefetch, p as usize, rank, id)
+    });
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut accepted = Vec::new();
+    let mut tight = false;
+    for (priority, _, id, key, s) in candidates {
+        if !seen.insert(key) || tight && priority == Priority::Prefetch {
+            continue;
+        }
         let Some(region) = key.0.layer.region(s.layout.size(key.0.page)) else {
             continue;
         };
-        let bytes = region.width as usize * region.height as usize * 4;
-        if bytes > room {
+        let cost = region.width as usize * region.height as usize * 4;
+        if cost > room {
+            tight = true;
             continue;
         }
-        room -= bytes;
-        entry.insert(priority);
+        room -= cost;
+        accepted.push((id, key, priority));
+    }
+    accepted
+}
+
+/// 全局只付一份 BGRA 字节和一张工单，工单仍由原会话持有并受其内容代次约束。
+pub fn dispatch(cx: &mut App) {
+    let a = state(cx);
+    if !std::mem::take(&mut a.cache.dirty) {
+        return;
+    }
+    let accepted = allocate(
+        a.sessions
+            .iter()
+            .filter_map(|(&id, e)| Some((id, e.pdf()?))),
+        a.cache.lru.budget(),
+    );
+    let admitted: HashSet<_> = accepted.iter().map(|&(_, k, _)| k).collect();
+    let mut issued = HashMap::new();
+    for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+        if s.plan.is_empty() && s.issued.is_empty() && s.wanted.is_empty() {
+            continue;
+        }
+        let mut wanted = std::mem::take(&mut s.wanted);
+        wanted.clear();
+        if s.visible && !s.source.active {
+            for &(key, p) in &s.plan {
+                if admitted.contains(&key) {
+                    wanted.entry(key).or_insert(p);
+                }
+            }
+        }
+        // 原发起栏滚走时，另一栏仍在等同一键，不撤回在途任务。
+        s.issued
+            .retain(|key, ticket| admitted.contains(key) || !ticket.withdraw());
+        issued.extend(s.issued.iter().map(|(&k, t)| (k, t.clone())));
+        s.failures.retain(|k, _| wanted.contains_key(k));
+        s.wanted = wanted;
+    }
+    let mut missing = vec![];
+    let now = Instant::now();
+    for (index, (id, key, p)) in accepted.into_iter().enumerate() {
+        if let Some(ticket) = issued.get(&key) {
+            ticket.reprioritize(p, index);
+            continue;
+        }
+        let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         if a.cache.lru.get(&key).is_some() {
             s.failures.remove(&key);
-        } else if let Some(ticket) = s.pending(&key) {
-            ticket.reprioritize(priority, index);
         } else if s
             .failures
             .get(&key)
             .is_none_or(|f| f.next.is_some_and(|t| t <= now))
         {
-            missing.push((key, priority, index));
+            missing.push((id, key, p, index));
         }
     }
-    s.reconcile(wanted);
-    for (key, priority, index) in missing {
-        request(id, key, priority, index, cx);
+    for (id, key, p, index) in missing {
+        request(id, key, p, index, cx);
+    }
+}
+
+/// 仅在确实要淘汰时刷新工作集热度。未交接的旧底图排在普通预取之前。
+fn protect_visible(a: &mut AppState, incoming: Key, bytes: usize) {
+    let cache = &mut a.cache.lru;
+    if cache.used() + bytes <= cache.budget() {
+        return;
+    }
+    for s in a
+        .sessions
+        .values()
+        .filter_map(TabEntry::pdf)
+        .filter(|s| s.visible && !s.source.active)
+    {
+        for (&key, &p) in &s.wanted {
+            if key != incoming && p == Priority::VisibleBase && cache.get(&key).is_none() {
+                for old in other_bases(key) {
+                    if cache.get(&old).is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for s in a
+        .sessions
+        .values()
+        .filter_map(TabEntry::pdf)
+        .filter(|s| s.visible && !s.source.active)
+    {
+        for (key, p) in &s.wanted {
+            if matches!(p, Priority::VisibleTile | Priority::VisibleBase) {
+                cache.get(key);
+            }
+        }
     }
 }
 
@@ -676,18 +853,34 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
         let result = task.await;
         let retry = cx.update(|cx| {
             let a = state(cx);
+            // 按交付时的实际订阅者通知；原发起标签被关闭或旋转时，其余栏需重新派工。
+            let mut needed = false;
+            let mut owners = HashSet::new();
+            for s in a
+                .sessions
+                .values()
+                .filter_map(TabEntry::pdf)
+                .filter(|s| s.visible && !s.source.active)
+            {
+                if let Some(&p) = s.wanted.get(&key) {
+                    needed = true;
+                    if p != Priority::Prefetch {
+                        owners.insert(s.owner);
+                    }
+                }
+            }
             if !generation.is_current() || ticket.withdrawn() {
                 a.cache.stale += 1;
+                for owner in owners {
+                    cx.notify(owner);
+                }
                 return None;
             }
             let s = a.sessions.get_mut(&id)?.pdf_mut()?;
             s.issued.remove(&key);
-            if !s.visible {
+            if !needed {
                 return None;
             }
-            let owner = s.owner;
-            let current = s.wanted.get(&key).copied();
-            let notify = current.is_some_and(|p| p != Priority::Prefetch);
             match result {
                 Ok((image, bytes)) => {
                     s.failures.remove(&key);
@@ -696,12 +889,18 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                         if matches!(key.0.layer, Layer::Detail(_)) {
                             a.cache.tiles += 1;
                         }
+                        protect_visible(a, key, bytes);
                         let removed = a.cache.lru.insert(key, image, bytes);
                         release(removed, None, cx);
                     }
                 }
                 Err(e) => {
-                    current?;
+                    if !s.wanted.contains_key(&key) {
+                        for owner in owners {
+                            cx.notify(owner);
+                        }
+                        return None;
+                    }
                     if let Some(deadline) = s.failures.entry(key).or_default().fail(Instant::now())
                     {
                         return Some(deadline);
@@ -709,7 +908,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                     s.error = Some(format!("第 {} 页：{e:#}", key.0.page + 1));
                 }
             }
-            if notify {
+            for owner in owners {
                 cx.notify(owner);
             }
             None
@@ -739,6 +938,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_cannot_debounce_forever() {
+        for (elapsed, wait) in [(0, 350), (1100, 350), (1400, 100), (1500, 0), (1700, 0)] {
+            assert_eq!(
+                settings_wait(Duration::from_millis(elapsed)),
+                Duration::from_millis(wait)
+            );
+        }
+    }
+
+    #[test]
+    fn settings_writer_reports_failure_and_recovery() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        std::fs::create_dir(&path)?;
+        let writer = Writer::start(path.clone());
+        let tx = writer.tx.as_ref().unwrap();
+        tx.send(AppConfig::default())?;
+        assert!(writer.status.recv_blocking()?.unwrap().contains("未保存"));
+        std::fs::remove_dir(&path)?;
+        tx.send(AppConfig {
+            content_font_size: 42.,
+            ..Default::default()
+        })?;
+        assert_eq!(writer.status.recv_blocking()?, None);
+        assert_eq!(AppConfig::load(&path)?.content_font_size, 42.);
+        Ok(())
+    }
+
+    #[test]
+    fn reading_steps_match_loaded_bounds() {
+        for (size, delta, expected) in [
+            (9., -1, 9.),
+            (12., -1, 11.),
+            (32., 1, 33.),
+            (48., 1, 48.),
+            (9., 0, 16.),
+        ] {
+            assert_eq!(reading_size(size, delta), expected);
+            let mut config = AppConfig {
+                content_font_size: expected,
+                ..Default::default()
+            };
+            AppState::normalize(&mut config);
+            assert_eq!(config.content_font_size, expected);
+        }
+    }
+
+    #[test]
     fn preserve_intersection_and_inflight_across_view_changes() {
         let mut s = test_session();
         let token = s.content_gen.current();
@@ -760,6 +1007,56 @@ mod tests {
         assert!(!token.is_current() && s.issued.is_empty());
     }
 
+    #[test]
+    fn combined_budget_admits_shared_pixels_once_before_prefetch() {
+        let mut left = test_session();
+        let mut right = test_session();
+        let [shared, near, extra] = [2, 3, 4].map(|p| canvas::thumbnail(&left, p, false));
+        left.plan = vec![(shared, Priority::VisibleBase), (extra, Priority::Prefetch)];
+        right.plan = vec![
+            (shared, Priority::VisibleBase),
+            (near, Priority::VisibleTile),
+        ];
+        let r = shared.0.layer.region(left.layout.size(2)).unwrap();
+        let budget = (r.width * r.height * 4 * 2) as usize;
+        let expected = vec![
+            (1, shared, Priority::VisibleBase),
+            (2, near, Priority::VisibleTile),
+        ];
+        for plans in [[(1, &left), (2, &right)], [(2, &right), (1, &left)]] {
+            assert_eq!(allocate(plans.into_iter(), budget), expected);
+        }
+    }
+
+    #[test]
+    fn pressure_suppresses_neighbors_before_visible_thumbnails() {
+        let mut s = test_session();
+        let [a, b, c] = [1, 2, 3].map(|p| canvas::thumbnail(&s, p, false));
+        s.plan = vec![
+            (a, Priority::VisibleBase),
+            (b, Priority::Prefetch),
+            (c, Priority::Thumbnail),
+        ];
+        let r = a.0.layer.region(s.layout.size(1)).unwrap();
+        let budget = (r.width * r.height * 4 * 2) as usize;
+        assert_eq!(
+            allocate([(1, &s)].into_iter(), budget),
+            [(1, a, Priority::VisibleBase), (1, c, Priority::Thumbnail)]
+        );
+    }
+    #[test]
+    fn restoring_cannot_replace_pending_slots_with_an_empty_snapshot() {
+        let mut app = AppState::new(true);
+        app.config
+            .store_session(vec!["a.epub".into(), "b.pdf".into()], 1);
+        let before = app.config.last_session.clone();
+        app.restoring = Some(1u64.into());
+        app.snapshot(&[], None);
+        assert_eq!(app.config.last_session, before);
+        app.restoring = None;
+        app.snapshot(&[], None);
+        assert!(app.config.last_session.files.is_empty());
+    }
     #[test]
     fn failed_work_has_a_bounded_retry_budget() {
         let now = Instant::now();

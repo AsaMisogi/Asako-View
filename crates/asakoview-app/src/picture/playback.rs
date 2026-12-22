@@ -27,6 +27,9 @@ pub(super) struct Player {
     pub timeline: Arc<Timeline>,
     pub current: usize,
     pub paused: bool,
+    // 窗口遮蔽是独立的时钟闸门，绝不改写用户的暂停/拖动意图。
+    hidden: bool,
+    started: bool,
     position: Duration,
     since: Instant,
     requested: Option<usize>,
@@ -41,6 +44,8 @@ impl Player {
             commands,
             current: 0,
             paused: false,
+            hidden: false,
+            started: false,
             position: Duration::ZERO,
             since: Instant::now(),
             requested: None,
@@ -48,9 +53,10 @@ impl Player {
         }
     }
     pub(super) fn receive(&mut self, frame: &Frame) -> bool {
-        if frame.rev != self.revision {
+        if self.hidden || frame.rev != self.revision {
             return false;
         }
+        self.started = true;
         self.current = frame.index;
         self.requested = None;
         if !self.paused {
@@ -60,7 +66,7 @@ impl Player {
         true
     }
     pub fn position(&self) -> Duration {
-        if self.paused || self.requested.is_some() {
+        if self.hidden || self.paused || self.requested.is_some() {
             self.position
         } else {
             (self.position + self.since.elapsed()).min(self.timeline.start(self.current + 1))
@@ -75,26 +81,46 @@ impl Player {
         self.paused = pause;
         let _ = self.commands.send(Request {
             rev: self.revision,
-            target,
+            target: if self.hidden { None } else { target },
             pause,
             due: Instant::now() + wait,
         });
     }
+    pub(super) fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden == hidden {
+            return;
+        }
+        self.position = self.position();
+        self.hidden = hidden;
+        self.since = Instant::now();
+        if hidden || self.paused || self.requested.is_some() || !self.started {
+            let target = self
+                .requested
+                .or_else(|| (!self.paused && !self.started).then_some(0));
+            // 新修订号拒收已在通道中的帧；空目标让工作线程阻塞在 recv。
+            self.send(target, self.paused, Duration::ZERO);
+        } else {
+            self.resume();
+        }
+    }
+    fn resume(&mut self) {
+        // 极快地「拖动→播放」时，目标帧可能尚未就绪，应先显示它再正常向后播放。
+        let (next, wait) = if let Some(target) = self.requested {
+            (target, Duration::ZERO)
+        } else {
+            // 长停帧中途暂停时，继续只等剩余时长，不重新计时也不立即跳走。
+            let rest = self
+                .timeline
+                .start(self.current + 1)
+                .saturating_sub(self.position);
+            ((self.current + 1) % self.timeline.count(), rest)
+        };
+        self.since = Instant::now();
+        self.send(Some(next), false, wait);
+    }
     pub fn toggle(&mut self) {
         if self.paused {
-            // 极快地「拖动→播放」时，目标帧可能尚未就绪，应先显示它再正常向后播放。
-            let (next, wait) = if let Some(target) = self.requested {
-                (target, Duration::ZERO)
-            } else {
-                // 长停帧中途暂停时，继续只等剩余时长，不重新计时也不立即跳走。
-                let rest = self
-                    .timeline
-                    .start(self.current + 1)
-                    .saturating_sub(self.position);
-                ((self.current + 1) % self.timeline.count(), rest)
-            };
-            self.since = Instant::now();
-            self.send(Some(next), false, wait);
+            self.resume();
         } else {
             self.position = self.position();
             self.send(None, true, Duration::ZERO);
@@ -120,7 +146,8 @@ fn run(
     commands: mpsc::Receiver<Request>,
     tx: &async_channel::Sender<Result<Frame>>,
 ) -> Result<()> {
-    let mut stream = asakoview_image::animation_frames(file)?.context("文件已不是可播放动图")?;
+    // 初次启动就隐藏时先等唤醒，不打开解码游标。
+    let mut stream = None;
     let mut next = 0;
     let mut cache: VecDeque<(usize, Image, usize)> = VecDeque::new();
     const CACHE_BYTES: usize = 24 << 20;
@@ -145,12 +172,16 @@ fn run(
             if let Some((_, frame, _)) = cache.iter().find(|(index, _, _)| *index == target) {
                 frame.clone()
             } else {
-                if target < next {
+                if stream.is_none() || target < next {
                     // GIF 和 APNG 的透明合成可能依赖此前每一帧，不能直接跳到压缩块。
-                    stream = asakoview_image::animation_frames(file)?.context("动图已被修改")?;
+                    stream = asakoview_image::animation_frames(file)?;
                     next = 0;
                 }
-                let (pixels, _) = stream.next().context("动图帧数与索引不符")??;
+                let (pixels, _) = stream
+                    .as_mut()
+                    .context("文件已不是可播放动图")?
+                    .next()
+                    .context("动图帧数与索引不符")??;
                 next += 1;
                 if next <= target {
                     continue;
@@ -259,7 +290,17 @@ mod tests {
         player.seek(0.5);
         assert!(player.receive(&rx.recv_blocking()??));
         assert!(player.paused && player.current == 1);
+        player.set_hidden(true);
+        let frozen = player.position();
+        player.set_hidden(false);
+        assert!(player.paused && player.position() == frozen);
         player.toggle();
+        player.set_hidden(true);
+        let frozen = player.position();
+        std::thread::sleep(Duration::from_millis(110));
+        assert_eq!(player.position(), frozen);
+        assert!(rx.is_empty() && !player.paused);
+        player.set_hidden(false);
         // 继续从选中的帧向后播放，只有抵达末帧才回到片头。
         for next in [2, 0] {
             assert!(player.receive(&rx.recv_blocking()??));

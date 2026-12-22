@@ -1,4 +1,4 @@
-//! 图片编辑单独占用内容区。浏览状态只带一个空 Editor，进入时才解码受限预览；
+//! 图片编辑单独占用内容区。优先交接已有快览，不可复用时才重新解码；
 //! 操作栈和导出任务归属标签而不是窗口，拆窗、切页都不会把结果投到另一张图。
 use super::*;
 use anyhow::{Context as _, Result, ensure};
@@ -42,6 +42,27 @@ struct Preview {
     original: Arc<RgbaImage>,
     current: Arc<RgbaImage>,
     texture: Image,
+}
+
+/// 图集保留的是直通 BGRA，只转换受限快览，既不重采样也不改动原纹理。
+fn reuse(source: SourceStamp, original_size: Dimensions, texture: Image) -> Option<Preview> {
+    let size = texture.size(0);
+    let mut bytes = texture.as_bytes(0)?.to_vec();
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let current = Arc::new(RgbaImage::from_raw(
+        size.width.into(),
+        size.height.into(),
+        bytes,
+    )?);
+    Some(Preview {
+        source,
+        original_size,
+        original: current.clone(),
+        current,
+        texture,
+    })
 }
 
 fn preview(path: PathBuf) -> Result<Preview> {
@@ -185,7 +206,10 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         self.drag = None;
-        // 不同时持有浏览用全尺寸原图和编辑时的解码副本。
+        let candidate = raster::take_preview(pic_mut(cx, id));
+        let started = app(cx).test.then(Instant::now);
+        let transfer = candidate.is_some();
+        // 纹理已交接，让浏览原图和瓦片先释放，再在后台核对原件。
         raster::clear(id, cx);
         let p = pic_mut(cx, id);
         let path = p.path.clone();
@@ -200,13 +224,41 @@ impl WorkspaceWindow {
         };
         cx.notify();
         let work = cx.background_spawn(async move {
+            let mut stale = None;
+            if let Some((stamp, size, image)) = candidate {
+                if asakoview_image::unchanged_still(&path, stamp).unwrap_or(false)
+                    && let Some(preview) = reuse(stamp, size, image.clone())
+                {
+                    return (Ok(preview), None);
+                }
+                stale = Some(image);
+            }
             let _slot = raster::permit().await;
-            preview(path)
+            (preview(path), stale)
         });
         cx.spawn(async move |_, cx| {
-            let result = work.await;
+            let (result, stale) = work.await;
             cx.update(|cx| {
+                if let Some(started) = started
+                    && result.is_ok()
+                {
+                    println!(
+                        "进入图片编辑 · {} · {:.2} ms",
+                        if transfer && stale.is_none() {
+                            "复用快览纹理"
+                        } else {
+                            "原件解码"
+                        },
+                        started.elapsed().as_secs_f64() * 1000.
+                    );
+                }
+                if let Some(image) = stale {
+                    cx.drop_image(image, None);
+                }
                 let Some(e) = pending(cx, id, revision) else {
+                    if let Ok(p) = result {
+                        cx.drop_image(p.texture, None);
+                    }
                     return;
                 };
                 e.rendering = false;
@@ -376,6 +428,19 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handoff_preserves_texture_size_and_straight_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("透明.png");
+        let pixels = RgbaImage::from_fn(13, 7, |x, y| image::Rgba([x as u8, 31, 234, y as u8]));
+        pixels.save(&path).unwrap();
+        let image = raster::texture(pixels.clone());
+        let preview = reuse(SourceStamp::read(&path).unwrap(), (25, 13), image.clone()).unwrap();
+        assert!(Arc::ptr_eq(&image, &preview.texture));
+        assert_eq!(preview.original_size, (25, 13));
+        assert_eq!(preview.original.as_ref(), &pixels);
+        assert!(Arc::ptr_eq(&preview.current, &preview.original));
+    }
     #[test]
     fn saved_revision_not_confused_with_a_different_branch() {
         let mut h = History::default();

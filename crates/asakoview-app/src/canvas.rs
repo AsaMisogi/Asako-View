@@ -177,6 +177,7 @@ impl DocumentSession {
     }
     /// 重排只做一次坐标迁移。以当前页内阅读线为锚，不把已经读到半页的用户送回页首。
     fn reflow(&mut self, change: impl FnOnce(&mut Self, usize)) {
+        self.layout_revision = self.layout_revision.wrapping_add(1);
         self.freeze();
         let i = self.current();
         let z = self.view.zoom();
@@ -229,6 +230,7 @@ impl DocumentSession {
         self.constrain();
     }
     pub fn rotate(&mut self) {
+        self.layout_revision = self.layout_revision.wrapping_add(1);
         use Rotation::*;
         self.fitted = None;
         let i = self.current();
@@ -275,6 +277,13 @@ impl DocumentSession {
             (p.x..p.x + p.width).contains(&x) && (p.y..p.y + p.height).contains(&y)
         })
     }
+    fn base(&self, page: usize, zoom: f64) -> Layer {
+        let size = self.layout.size(page);
+        let physical = size.width.max(size.height) * zoom * self.dimensions.2;
+        Layer::Base {
+            long_edge: base_edge(zoom, physical, self.base_edges.get(&page).copied()),
+        }
+    }
     fn layers(&self, v: &ViewportState, night: bool) -> Vec<(Key, TextRect)> {
         let (w, h, dpi) = self.dimensions;
         let z = v.zoom();
@@ -286,9 +295,7 @@ impl DocumentSession {
                 document: self.meta.id,
                 page,
                 rotation: self.layout.rotation(page),
-                layer: Layer::Base {
-                    long_edge: BASE_LONG_EDGE,
-                },
+                layer: self.base(page, z),
             };
             layers.push((Key(key, night), r));
             let visible = TextRect {
@@ -361,9 +368,7 @@ impl DocumentSession {
                         document: self.meta.id,
                         page,
                         rotation: self.layout.rotation(page),
-                        layer: Layer::Base {
-                            long_edge: BASE_LONG_EDGE,
-                        },
+                        layer: self.base(page, self.view.zoom()),
                     };
                     keys.push((Key(key, night), Priority::Prefetch));
                 }
@@ -453,7 +458,7 @@ impl Relay {
         self.pieces.clear();
         let target = match missing.0.layer {
             Layer::Detail(t) => t.level.scale(),
-            Layer::Base { .. } => BASE_LONG_EDGE as f64 / size.width.max(size.height),
+            Layer::Base { long_edge } => long_edge as f64 / size.width.max(size.height),
         };
         for key in cached {
             let Layer::Detail(tile) = key.0.layer else {
@@ -498,6 +503,7 @@ impl Relay {
 /// 当前页的准确纸面，不得把上一页文字或相反滤镜临时拼在新标注下面。
 fn paint(
     id: TabId,
+    layers: Vec<(Key, TextRect)>,
     v: &ViewportState,
     progress: bool,
     area: Bounds<Pixels>,
@@ -509,10 +515,8 @@ fn paint(
     };
     let night = s.capabilities().paper_invert && app(cx).config.dark_invert;
     let gap = app(cx).config.page_gap;
-    let layers = s.layers(v, night);
-    let demand = s.demand(v, &layers, night);
     let highlights = s.highlights(v, &app(cx).notes);
-    dispatch(id, demand, cx);
+    dispatch(cx);
     let test = app(cx).test;
     let paper = if night {
         rgb(0x1d2025)
@@ -571,9 +575,13 @@ fn paint(
                 continue;
             }
             w.paint_quad(fill(b, paper));
+            // 只替换长边，严守文档、页、旋转和滤镜；旧底图优先于侧栏小图。
             let thumb = thumbnail_for(&s.layout, key.0.document, page, night);
-            if let Some(img) = cache.get(&thumb) {
-                draw(thumb, r, r, img.clone(), w);
+            for old in other_bases(key).chain([thumb]) {
+                if let Some(img) = cache.get(&old) {
+                    draw(old, r, r, img.clone(), w);
+                    break;
+                }
             }
             // 高清层有自己的缺口，避免重复画一整页旧级。
             if layers
@@ -676,8 +684,26 @@ impl WorkspaceWindow {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_drag))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |b, _, w, cx| paint(id, &display, progress, b, w, cx),
+                    // GPUI 先完成全窗 prepaint；第一栏 paint 时其余栏需求已经齐全。
+                    {
+                        let eye = display.clone();
+                        move |_, _, cx| {
+                            let night = doc(cx, id).capabilities().paper_invert
+                                && app(cx).config.dark_invert;
+                            let s = edit(cx, id);
+                            let layers = s.layers(&eye, night);
+                            s.plan = s.demand(&eye, &layers, night);
+                            s.base_edges.clear();
+                            for (key, _) in &layers {
+                                if let Layer::Base { long_edge } = key.0.layer {
+                                    s.base_edges.insert(key.0.page, long_edge);
+                                }
+                            }
+                            state(cx).cache.dirty = true;
+                            layers
+                        }
+                    },
+                    move |b, layers, w, cx| paint(id, layers, &display, progress, b, w, cx),
                 )
                 .size_full(),
             )

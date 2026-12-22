@@ -117,11 +117,11 @@ impl WorkspaceWindow {
             .child(line(t))
             .child(
                 button("撤销", Action::Undo)
-                    .tooltip(|_, cx| cx.new(|_| Tip("撤销|Ctrl+Z".into())).into()),
+                    .tooltip(|_, cx| cx.new(|_| Tip::action("撤销|Ctrl+Z")).into()),
             )
             .child(
                 button("重做", Action::Redo)
-                    .tooltip(|_, cx| cx.new(|_| Tip("重做|Ctrl+Y".into())).into()),
+                    .tooltip(|_, cx| cx.new(|_| Tip::action("重做|Ctrl+Y")).into()),
             )
             .when(!typing, |b| b.child(div().flex_1()));
         // 输入框不能放在滚动工具栏底部：小窗点文字时可能根本看不到输入焦点。
@@ -176,11 +176,11 @@ impl WorkspaceWindow {
             }
             toolbar = toolbar
                 .child(button("批量导出…", Action::Export(true)).tooltip(|_, cx| {
-                    cx.new(|_| Tip("按相同比例对所选图片应用当前编辑".into()))
+                    cx.new(|_| Tip::text("按相同比例对所选图片应用当前编辑".into()))
                         .into()
                 }))
                 .child(button("导出副本…", Action::Export(false)).tooltip(|_, cx| {
-                    cx.new(|_| Tip("按原图分辨率导出，不覆盖原件|Ctrl+S".into()))
+                    cx.new(|_| Tip::action("按原图分辨率导出，不覆盖原件|Ctrl+S"))
                         .into()
                 }));
         }

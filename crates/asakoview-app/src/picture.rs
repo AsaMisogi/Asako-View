@@ -22,6 +22,7 @@ pub struct Picture {
     pub editor: editor::Editor,
     camera: Camera,
     rotation: u8,
+    window_hidden: bool,
     prefs: PicturePrefs,
     scan: Option<gpui::Task<()>>,
     assets: HashMap<PathBuf, raster::Asset>,
@@ -39,6 +40,16 @@ fn pic_mut(cx: &mut App, id: TabId) -> &mut Picture {
     tab_mut(cx, id).picture_mut().expect("图片会话")
 }
 impl Picture {
+    /// 也记住播放器尚未创建时的可见性，避免后台完成索引后在隐藏窗口启动。
+    pub fn set_window_hidden(&mut self, hidden: bool) {
+        if self.window_hidden == hidden {
+            return;
+        }
+        self.window_hidden = hidden;
+        for player in self.assets.values_mut().filter_map(|a| a.player.as_mut()) {
+            player.set_hidden(hidden);
+        }
+    }
     pub(crate) fn smoke_state(&self) -> (bool, bool, bool) {
         let available = self
             .visible()
@@ -131,6 +142,7 @@ impl WorkspaceWindow {
             editor: Default::default(),
             camera: Default::default(),
             rotation: 0,
+            window_hidden: !w.is_visible() && !a.test,
             prefs: a.config.pictures.clone(),
             scan: None,
             assets: Default::default(),

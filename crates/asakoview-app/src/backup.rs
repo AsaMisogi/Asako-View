@@ -202,7 +202,7 @@ impl WorkspaceWindow {
                     }
                 };
                 state(cx).resume_writers();
-                annotations::observe_writes(cx);
+                AppState::observe_writers(cx);
                 if reload {
                     let a = state(cx);
                     let removed = a.cache.lru.set_budget(a.config.cache_limit_mb << 20);

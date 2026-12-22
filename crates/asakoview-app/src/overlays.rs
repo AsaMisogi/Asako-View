@@ -192,7 +192,7 @@ impl WorkspaceWindow {
                     )
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                    .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone())).into())
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.modal = Modal::None;
                         this.open_files(vec![target.clone()], false, w, cx);
@@ -358,20 +358,35 @@ impl WorkspaceWindow {
         use annotations::Annotate::*;
         let c = &app(cx).config;
         let mut m = Menu::new(self, theme(cx));
-        if self.frame.bare {
-            m.item("退出无边框", "bare", Borderless, "Esc", cx);
-        }
-        if self.nav.reading().is_some_and(|id| {
+        let body = p.y >= px(self.header(cx));
+        let selected = self.nav.reading().is_some_and(|id| {
             let e = tab(cx, id);
             e.flow().map_or_else(
                 || e.pdf().is_some_and(|s| !s.selection.lines.is_empty()),
                 |f| !f.range().is_empty(),
             )
-        }) {
-            m.item("用默认浏览器搜索选词", "web", WebSearch, "", cx);
+        });
+        if selected {
+            m.item("复制", "copy", Copy, "Ctrl+C", cx);
+            m.item("在文档中查找所选文字", "search", FindSelection, "", cx);
+            if self.supports(Mark(Underline), cx) {
+                m.divider();
+                let colors = m
+                    .entry("荧光高亮", "highlight", cx)
+                    .child(annotations::swatches(self, cx));
+                m.items.push(colors.into_any_element());
+                m.item("添加下划线", "underline", Mark(Underline), "", cx);
+                m.item("添加删除线", "strike", Mark(Strike), "", cx);
+                m.item("添加便签批注…", "note", Mark(Note(None)), "", cx);
+            }
+            m.divider();
+            m.item("用 Bing 搜索所选文字 ↗", "web", WebSearch, "", cx);
             m.divider();
         }
-        if self.supports(PictureEdit, cx) && p.y >= px(self.header(cx)) {
+        if self.frame.bare {
+            m.item("退出无边框", "bare", Borderless, "Esc", cx);
+        }
+        if self.supports(PictureEdit, cx) && body {
             m.item("复制图片", "copy", Copy, "Ctrl+C", cx);
         }
         if !self.frame.bare {
@@ -388,6 +403,9 @@ impl WorkspaceWindow {
             "Ctrl+\\",
             cx,
         );
+        if let Some(id) = self.nav.reading() {
+            m.item(tab(cx, id).mode_command(), "book", Mode, "Ctrl+E", cx);
+        }
         m.item("收藏夹", "star", Favorites, "Ctrl+D", cx);
         m.item(
             if self.frame.locked {
@@ -416,9 +434,12 @@ impl WorkspaceWindow {
             .nav
             .reading()
             .is_some_and(|id| tab(cx, id).flow().is_some())
-            && p.y >= px(self.header(cx))
+            && body
         {
-            m.item("复制", "copy", Copy, "Ctrl+C", cx);
+            if !selected {
+                m.item("复制", "copy", Copy, "Ctrl+C", cx);
+                m.item("查找…", "search", Search, "Ctrl+F", cx);
+            }
             m.item("剪切", "select", Cut, "Ctrl+X", cx);
             m.item("粘贴", "note", Paste, "Ctrl+V", cx);
             m.item("全选", "select", All, "Ctrl+A", cx);
@@ -434,9 +455,7 @@ impl WorkspaceWindow {
                 cx,
             );
             m.item("预览 SVG 图片", "picture", SvgPreview, "", cx);
-            m.item("查找选中文字", "search", FindSelection, "Ctrl+F", cx);
             m.divider();
-            m.item("切换阅览 / 源码", "book", Mode, "Ctrl+E", cx);
             m.item("自动换行", "keys", Wrap, "Alt+Z", cx);
             m.item("保存", "save", SaveText(false), "Ctrl+S", cx);
             m.item("另存为…", "save", SaveText(true), "Ctrl+Shift+S", cx);
@@ -448,38 +467,17 @@ impl WorkspaceWindow {
             {
                 m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
             }
-        } else if self.nav.reading().is_some_and(|id| {
-            tab(cx, id)
-                .pdf()
-                .is_some_and(|s| !s.selection.lines.is_empty())
-        }) && f32::from(p.y) >= self.header(cx)
-        {
-            m.item("复制选中文字", "copy", Copy, "Ctrl+C", cx);
-            m.item("在文档中搜索所选词", "search", FindSelection, "", cx);
-            if self.supports(Mark(Underline), cx) {
-                m.divider();
-                let colors = m
-                    .entry("荧光高亮", "highlight", cx)
-                    .child(annotations::swatches(self, cx));
-                m.items.push(colors.into_any_element());
-                m.item("添加下划线", "underline", Mark(Underline), "", cx);
-                m.item("添加删除线", "strike", Mark(Strike), "", cx);
-                m.item("添加便签批注…", "note", Mark(Note(None)), "", cx);
-            }
-            let extensions = app(cx)
+        } else if selected && body {
+            m.item("取消选择", "close", Deselect, "", cx);
+            for (i, j, command) in app(cx)
                 .mods
                 .catalog
-                .commands(asakoview_plugin::Placement::Selection);
-            for (index, (i, j, command)) in extensions.enumerate() {
-                if index == 0 {
-                    m.divider();
-                }
+                .commands(asakoview_plugin::Placement::Selection)
+            {
                 m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
             }
-            m.divider();
-            m.item("取消选择", "close", Deselect, "", cx);
         } else {
-            if self.supports(PictureEdit, cx) && p.y >= px(self.header(cx)) {
+            if self.supports(PictureEdit, cx) && body {
                 m.item("图片编辑", "ink", PictureEdit, "Ctrl+E", cx);
                 m.item("批量处理…", "save", PictureBatch, "", cx);
                 m.divider();
@@ -570,7 +568,7 @@ impl WorkspaceWindow {
                 m.item("实际大小 · 100%", "actual", Zoom(1.), "Ctrl+0", cx);
                 m.item("顺时针旋转", "rotate", Rotate, "", cx);
                 m.divider();
-                m.item("全文搜索", "search", Search, "Ctrl+F", cx);
+                m.item("查找…", "search", Search, "Ctrl+F", cx);
                 m.item("快速跳页", "book", Go, "Ctrl+G", cx);
             }
             m.divider();
@@ -885,7 +883,7 @@ impl WorkspaceWindow {
                         .font_family(mono_family(cx))
                         .text_size(ui_size(if narrow { 12. } else { 14. }))
                         .text_color(t.accent)
-                        .tooltip(|_, cx| cx.new(|_| Tip("跳转页码|Ctrl+G".into())).into()),
+                        .tooltip(|_, cx| cx.new(|_| Tip::action("跳转页码|Ctrl+G")).into()),
                 );
             }
             pill = pill.child(
@@ -935,12 +933,14 @@ impl WorkspaceWindow {
                 .px(px(3.))
                 .tooltip(move |_, cx| {
                     cx.new(|_| {
-                        Tip(if compact {
-                            "缩放与页面工具"
-                        } else {
-                            "选择缩放比例"
-                        }
-                        .into())
+                        Tip::text(
+                            if compact {
+                                "缩放与页面工具"
+                            } else {
+                                "选择缩放比例"
+                            }
+                            .into(),
+                        )
                     })
                     .into()
                 })
@@ -1232,7 +1232,7 @@ impl WorkspaceWindow {
             (LockWindow, "切换固定窗口位置", "lock", ""),
             (Topmost, "切换窗口置顶", "topmost", ""),
             (SvgPreview, "预览 SVG 图片", "svg preview", ""),
-            (WebSearch, "用默认浏览器搜索选词", "web search", ""),
+            (WebSearch, "用 Bing 搜索所选文字 ↗", "web search", ""),
             (
                 NewDraft("md"),
                 "新建 Markdown 草稿",
@@ -1287,7 +1287,9 @@ impl WorkspaceWindow {
             (Invert, "切换夜间纸面", "night invert", ""),
             (Seam, "切换无缝拼接", "gap seamless", ""),
         ];
-        if self.nav.reading().is_some() {
+        let mode;
+        if let Some(id) = self.nav.reading() {
+            mode = tab(cx, id).mode_command();
             items.extend([
                 (
                     PictureEdit,
@@ -1322,7 +1324,7 @@ impl WorkspaceWindow {
                 ),
                 (Scroll(ScrollMode::Continuous), "连续滚动", "continuous", ""),
                 (Scroll(ScrollMode::Paged), "传统切页", "paged", ""),
-                (Mode, "切换阅览 / 源码", "toggle_mode", "Ctrl+E"),
+                (Mode, mode.as_str(), "toggle_mode", "Ctrl+E"),
                 (SaveText(false), "保存文档", "save", "Ctrl+S"),
                 (SaveText(true), "另存为…", "save_as", "Ctrl+Shift+S"),
                 (ExportText, "导出纯文本…", "export_text", ""),
@@ -1525,6 +1527,7 @@ impl WorkspaceWindow {
                 self.modal,
                 Modal::Tab(..)
                     | Modal::Bars(_)
+                    | Modal::Recent(_)
                     | Modal::Presets
                     | Modal::ViewMenu
                     | Modal::EncodingMenu(_)
@@ -1540,7 +1543,10 @@ impl WorkspaceWindow {
                     button,
                     cx.listener(|this, _, w, cx| {
                         cx.stop_propagation();
-                        if matches!(this.modal, Modal::Bars(_) | Modal::Tab(..)) {
+                        if matches!(
+                            this.modal,
+                            Modal::Bars(_) | Modal::Recent(_) | Modal::Tab(..)
+                        ) {
                             this.modal = Modal::None;
                             cx.notify();
                         } else {
@@ -1596,6 +1602,9 @@ impl WorkspaceWindow {
             Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
+            Modal::Recent(p) => {
+                root = root.child(self.recent_menu(p, w, cx).opacity(alpha).mt(rise))
+            }
             Modal::Bars(p) => {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
@@ -1608,6 +1617,34 @@ impl WorkspaceWindow {
                     .opacity(alpha)
                     .w(width)
                     .p(px(5.));
+                // 仅同窗重名时按需显示位置；平时不为标签悬停构造路径。
+                let path = app(cx).sessions.get(&id).and_then(TabEntry::path);
+                if let Some(path) = &path
+                    && let Some(dir) = path.parent()
+                    && self.nav.tabs.iter().any(|&other| {
+                        id != other
+                            && tab(cx, other)
+                                .path()
+                                .is_some_and(|p| p.file_name() == path.file_name() && p != *path)
+                    })
+                {
+                    menu = menu
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_size(ui_size(12.))
+                                .text_color(t.muted)
+                                .truncate()
+                                .child(
+                                    dir.file_name()
+                                        .unwrap_or(dir.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                ),
+                        )
+                        .child(divider(t));
+                }
                 if self.supports(Cmd::Split(None), cx) && self.can_pair(id, cx) {
                     let label = if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
                         "退出分栏"
@@ -1638,6 +1675,11 @@ impl WorkspaceWindow {
                     .chain(destination.map(|_| "合并到其他窗口"))
                     .enumerate()
                 {
+                    if i == 2 && self.nav.tabs.len() <= 1
+                        || i == 3 && self.nav.tabs.last() == Some(&id)
+                    {
+                        continue;
+                    }
                     menu = menu.child(
                         row()
                             .id(("context", i))
@@ -1677,7 +1719,7 @@ impl WorkspaceWindow {
                             })),
                     );
                 }
-                if app(cx).sessions.get(&id).and_then(TabEntry::path).is_some() {
+                if path.is_some() {
                     menu = menu.child(divider(t));
                     for (i, (name, cmd)) in [
                         ("打开文件所在目录", Cmd::Reveal(id)),
@@ -1787,19 +1829,17 @@ impl WorkspaceWindow {
         {
             root = root.child(self.tab_ghost(d, dims, cx, frame));
         }
-        let message = app(cx)
-            .notes
-            .write_error
-            .clone()
-            .or_else(|| self.message.clone())
-            .or_else(|| {
-                self.nav
-                    .reading()
-                    .and_then(|id| tab(cx, id).pdf().and_then(|s| s.error.clone()))
-            })
-            .or_else(|| {
-                (self.loading > 0 && !self.opening.visible()).then(|| "正在打开…".to_string())
-            });
+        let message = match (&app(cx).notes.write_error, &app(cx).settings_error) {
+            (Some(notes), Some(settings)) => Some(format!("{notes}\n{settings}")),
+            (notes, settings) => notes.as_ref().or(settings.as_ref()).cloned(),
+        }
+        .or_else(|| self.message.clone())
+        .or_else(|| {
+            self.nav
+                .reading()
+                .and_then(|id| tab(cx, id).pdf().and_then(|s| s.error.clone()))
+        })
+        .or_else(|| (self.loading > 0 && !self.opening.visible()).then(|| "正在打开…".to_string()));
         let show = self.ui.notice.enter(message.is_some(), 150, frame);
         if let Some(msg) = message {
             root = root.child(

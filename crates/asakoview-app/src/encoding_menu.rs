@@ -139,12 +139,13 @@ impl WorkspaceWindow {
     }
 
     pub fn set_ending(&mut self, id: TabId, ending: LineEnding, cx: &mut Context<Self>) {
-        if let Some(s) = tab(cx, id).text() {
-            let mut f = s.file.borrow_mut();
+        if let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) {
+            let mut f = file.borrow_mut();
             f.format.line_ending = ending;
             f.format.mixed_endings.clear();
+            drop(f);
+            text_editor::notify_file(&file, cx);
         }
-        cx.refresh_windows();
     }
     pub fn choose_encoding(
         &mut self,
@@ -162,7 +163,7 @@ impl WorkspaceWindow {
         match mode {
             EncodingMode::Convert => {
                 file.borrow_mut().format.encoding = encoding;
-                cx.refresh_windows();
+                text_editor::notify_file(&file, cx);
             }
             EncodingMode::Copy => self.save_as(id, true, Some(encoding), w, cx),
             EncodingMode::Reopen => {
@@ -218,6 +219,8 @@ impl WorkspaceWindow {
                                 let top = s.flow.list.logical_scroll_top().item_ix;
                                 s.inline = None;
                                 s.flow.clear_search();
+                                // 重解码后版本号可同为 0，旧目录刻度不能跨文件内容复用。
+                                s.flow.rail = Default::default();
                                 s.flow.move_to(0, false);
                                 s.flow.x = 0.;
                                 s.flow.reveal = false;
@@ -226,7 +229,7 @@ impl WorkspaceWindow {
                             }
                         }
                         this.notify(format!("已按 {} 重新打开", encoding.short_label()), cx);
-                        cx.refresh_windows();
+                        text_editor::notify_file(&file, cx);
                     });
                 })
                 .detach();

@@ -13,6 +13,39 @@ use std::{
 
 pub const TILE: u32 = 512;
 pub const BASE_LONG_EDGE: u32 = 1440;
+pub const BASE_TIERS: [u32; 3] = [512, 960, BASE_LONG_EDGE];
+
+/// 只在缩略阅读时分档。升档严格守住两倍物理采样，降档另留 10% 回差，
+/// 防止缩放动画或跨 DPI 时反复换图；正常倍率不改变原底图与高清瓦片阈值。
+pub fn base_edge(zoom: f64, physical_long: f64, previous: Option<u32>) -> u32 {
+    if zoom >= 0.5 || previous == Some(BASE_LONG_EDGE) && zoom > 0.45 {
+        return BASE_LONG_EDGE;
+    }
+    for edge in [512, 960] {
+        let margin = if previous.is_some_and(|old| old > edge) {
+            0.9
+        } else {
+            1.
+        };
+        if physical_long * 2. <= edge as f64 * margin {
+            return edge;
+        }
+    }
+    BASE_LONG_EDGE
+}
+
+#[test]
+fn tiny_base_has_sampling_margin_and_hysteresis() {
+    assert_eq!(base_edge(0.1, 90., None), 512);
+    assert_eq!(base_edge(0.3, 256., Some(512)), 512);
+    assert_eq!(base_edge(0.3, 257., Some(512)), 960);
+    assert_eq!(base_edge(0.3, 250., Some(960)), 960);
+    assert_eq!(base_edge(0.3, 226., Some(960)), 512);
+    assert_eq!(base_edge(0.35, 481., Some(960)), 1440);
+    assert_eq!(base_edge(0.35, 450., Some(1440)), 1440);
+    assert_eq!(base_edge(0.35, 410., Some(1440)), 960);
+    assert_eq!(base_edge(1., 200., Some(512)), 1440);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Level(i16);

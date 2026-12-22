@@ -1,9 +1,12 @@
-//! 运行：cargo run --release -p asakoview-pdf --example real_books
-//! 时间包含跨线程往返，不含 DLL 首次绑定。保留样本路径，缺书时明确报错，绝不跳过。
+//! 运行：cargo run --release -p asakoview-pdf --example real_books -- 书一.pdf 书二.pdf
+//! 时间包含跨线程往返，不含 DLL 首次绑定。指定的样本缺失时明确报错。
 use anyhow::{Context, Result, ensure};
 use asakoview_core::{tile::*, viewport::Rotation, *};
 use asakoview_pdf::{Cancelled, PdfEngine};
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 fn wait<T>(r: Reply<T>) -> Result<T> {
     r.recv_blocking()?
@@ -172,15 +175,29 @@ fn inspect(engine: &PdfEngine, path: &Path, query: &str) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    let mut paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if paths.is_empty() {
+        paths = std::env::var_os("ASAKOVIEW_REAL_BOOKS").map_or_else(
+            || {
+                ["samples/first.pdf", "samples/second.pdf"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .collect()
+            },
+            |list| std::env::split_paths(&list).collect(),
+        );
+    }
+    ensure!(
+        !paths.is_empty() && paths.iter().all(|p| p.is_file()),
+        "样本不存在。用法：cargo run --release -p asakoview-pdf --example real_books -- <书一.pdf> [书二.pdf …]；也可设置 ASAKOVIEW_REAL_BOOKS 路径列表或放置 samples/first.pdf"
+    );
+    let query = std::env::var("ASAKOVIEW_SEARCH").unwrap_or_else(|_| "的".into());
     let t = Instant::now();
     let engine = PdfEngine::new()?;
     println!("DLL + worker={:.3} ms", ms(t));
-    for (path, word) in [
-        (r"E:\学习\小书柜\马工程管理学（课本）.pdf", "管理"),
-        (r"E:\学习\世界戏剧史-上-第10版-文本化.pdf", "戏剧"),
-        (r"E:\学习\小书柜\剧本结构论.pdf", "剧本"),
-    ] {
-        inspect(&engine, Path::new(path), word)?;
+    for path in paths {
+        inspect(&engine, &path, &query)?;
     }
     Ok(())
 }

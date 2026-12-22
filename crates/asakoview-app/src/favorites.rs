@@ -35,6 +35,12 @@ fn add(group: &mut FavoriteGroup, paths: Vec<PathBuf>) -> usize {
     }
     group.paths.len() - before
 }
+impl Shelf {
+    fn unchanged_name(&self, name: &str) -> bool {
+        self.rename && self.group == name
+    }
+}
+
 impl WorkspaceWindow {
     pub fn show_shelf(&mut self, w: &mut Window, cx: &mut Cx) {
         self.toast = None;
@@ -56,6 +62,12 @@ impl WorkspaceWindow {
     }
     pub fn save_group(&mut self, cx: &mut Cx) {
         let name = self.field.value.trim().to_owned();
+        if self.shelf.unchanged_name(&name) {
+            self.shelf.rename = false;
+            self.field = Default::default();
+            cx.notify();
+            return;
+        }
         let a = state(cx);
         if name.is_empty() || name.chars().count() > 40 {
             self.notify("分组名称需为 1–40 个字符", cx);
@@ -286,9 +298,8 @@ impl WorkspaceWindow {
                                             .truncate()
                                             .text_color(t.muted)
                                             .text_size(ui_size(12.))
-                                            .child(full.clone()),
+                                            .child(full),
                                     )
-                                    .tooltip(move |_, cx| cx.new(|_| Tip(full.clone())).into())
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.open_favorite(open.clone(), w, cx)
                                     })),
@@ -412,4 +423,17 @@ fn favorites_are_paths_not_copies() -> anyhow::Result<()> {
     config.save(&path)?;
     assert_eq!(AppConfig::load(&path)?.favorites, config.favorites);
     Ok(())
+}
+
+#[test]
+fn unchanged_rename_is_not_a_duplicate_group() {
+    let mut shelf = Shelf {
+        group: "书架".into(),
+        rename: true,
+        ..Shelf::default()
+    };
+    assert!(shelf.unchanged_name("书架"));
+    assert!(!shelf.unchanged_name("另一组"));
+    shelf.rename = false;
+    assert!(!shelf.unchanged_name("书架"));
 }

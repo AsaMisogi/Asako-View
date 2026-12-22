@@ -158,6 +158,41 @@ pub fn load_while(
     Ok(())
 }
 
+/// 浏览快览仅在原件读前、读后版本一致时可交给编辑器。元数据失败不阻塞浏览。
+pub fn load_stamped_while(
+    path: &Path,
+    active: impl Fn() -> bool,
+    mut publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
+) -> Result<()> {
+    let before = edit::SourceStamp::read(path).ok();
+    let mut stamp = None;
+    let mut first = true;
+    load_while(path, &active, |level| {
+        if first {
+            first = false;
+            stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
+        }
+        publish(level, stamp)
+    })
+}
+
+/// 以文件头为准，超出播放尺寸限制或改过扩展名的动图也不能复用正在看的帧。
+pub fn unchanged_still(path: &Path, stamp: edit::SourceStamp) -> Result<bool> {
+    if edit::SourceStamp::read(path)? != stamp {
+        return Ok(false);
+    }
+    let mut header = [0; 16];
+    let n = open(path)?.read(&mut header)?;
+    if matches!(
+        image::guess_format(&header[..n]),
+        Ok(ImageFormat::Gif | ImageFormat::Png | ImageFormat::WebP)
+    ) && timeline(path, || true)?.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(edit::SourceStamp::read(path)? == stamp)
+}
+
 /// 动画解码还会同时保留画布、上一帧和合成结果。大于此阈值时只显示
 /// decode 的静态结果，避免超大动图在切换文件时瞬间占用数 GB。
 /// 与静态分块绘制不同，动画整帧上传，需符合 DirectX 图集的单纹理边长上限。

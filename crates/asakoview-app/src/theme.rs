@@ -68,7 +68,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "obsidian",
-            "曜石暗色 Obsidian",
+            "曜石暗色",
             [
                 0x131417, 0x191b20, 0x1f2229, 0x262a33, 0x2b2f3a, 0xecebe6, 0x9298a6, 0x5b9ec2,
                 0x213340,
@@ -132,12 +132,48 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
         a: blend(a.a, b.a),
     }
 }
-pub struct Tip(pub String);
+pub struct Tip {
+    label: String,
+    key: Option<&'static str>,
+}
+
+impl Tip {
+    /// 目录、备注、插件标题和路径都是原文，竖线不表示快捷键。
+    pub fn text(label: String) -> Self {
+        Self { label, key: None }
+    }
+
+    pub fn shortcut(label: impl Into<String>, key: &'static str) -> Self {
+        Self {
+            label: label.into(),
+            key: Some(key),
+        }
+    }
+
+    /// 仅静态按钮文案沿用「动作|快捷键」简写。
+    pub fn action(hint: &'static str) -> Self {
+        match hint.split_once('|') {
+            Some((label, key)) => Self::shortcut(label, key),
+            None => Self::text(hint.into()),
+        }
+    }
+}
+
+#[test]
+fn only_actions_split_shortcuts() {
+    let title = Tip::text("第一卷 | 第二章 | Ctrl+S".into());
+    assert_eq!(title.label, "第一卷 | 第二章 | Ctrl+S");
+    assert_eq!(title.key, None);
+    let action = Tip::action("关闭标签页|Ctrl+W");
+    assert_eq!(action.label, "关闭标签页");
+    assert_eq!(action.key, Some("Ctrl+W"));
+}
+
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
-        let (name, key) = self.0.split_once('|').unwrap_or((&self.0, ""));
         row()
+            .max_w(px(360.))
             .gap_2()
             .bg(t.ink)
             .text_color(t.surface)
@@ -146,16 +182,17 @@ impl Render for Tip {
             .py_1()
             .text_size(ui_size(12.))
             .font_family(ui_family(cx))
-            .child(name.to_owned())
-            .when(!key.is_empty(), |r| {
+            .child(div().min_w_0().child(self.label.clone()))
+            .when_some(self.key, |r, key| {
                 r.child(
                     mono(cx)
+                        .flex_none()
                         .text_size(ui_size(12.))
                         .border_1()
                         .border_color(t.muted)
                         .px_1()
                         .rounded_sm()
-                        .child(key.to_owned()),
+                        .child(key),
                 )
             })
     }
@@ -258,7 +295,7 @@ impl WorkspaceWindow {
             .active(move |s| s.bg(t.line));
         self.icon_events(button, id, cx)
             .child(self.paint_glyph(id, 17., pose, color, t.accent))
-            .tooltip(move |_, cx| cx.new(|_| Tip(hint.into())).into())
+            .tooltip(move |_, cx| cx.new(|_| Tip::action(hint)).into())
             .on_click(cx.listener(move |this, _, w, cx| {
                 if matches!(name, "rotate" | "theme") {
                     this.ui.icons.get_mut().kick(id);

@@ -34,6 +34,24 @@ impl Default for Mods {
         }
     }
 }
+/// 脚本状态只影响正在显示的插件面板。等当前窗口更新退出再读，避免重入；
+/// 正文由 text_editor::replace 按 SharedFile 单独通知，主题和配置仍全局刷新。
+fn notify_consoles(cx: &mut App) {
+    cx.defer(|cx| {
+        for h in cx
+            .windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<WorkspaceWindow>())
+        {
+            if let Ok(view) = h.entity(cx) {
+                let window = view.read(cx);
+                if window.modal == Modal::Settings && window.settings_page == SettingsPage::Mods {
+                    cx.notify(view.entity_id());
+                }
+            }
+        }
+    });
+}
 fn roots(user: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = vec![];
     if let Ok(exe) = std::env::current_exe()
@@ -346,7 +364,7 @@ impl WorkspaceWindow {
                 cancel: cancel.clone(),
             },
         );
-        cx.refresh_windows();
+        notify_consoles(cx);
         let task = cx.background_spawn(async move {
             if let Some(rx) = page_text
                 && let Ok(Ok(text)) = rx.recv().await
@@ -360,7 +378,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |_, cx| {
             let result = task.await;
             let apply = cx.update(|cx| {
-                cx.refresh_windows();
+                notify_consoles(cx);
                 let mods = &mut state(cx).mods;
                 let run = mods.running.remove(&serial);
                 mods.generation == generation

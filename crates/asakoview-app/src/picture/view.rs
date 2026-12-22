@@ -399,6 +399,9 @@ impl WorkspaceWindow {
                 self.refresh_folder(id, w, cx);
             }
         }
+        // 标签可拆到另一扇窗口；用新宿主的可见性接力。
+        let hidden = !app(cx).test && !w.is_visible();
+        pic_mut(cx, id).set_window_hidden(hidden);
         raster::sync(id, self.split.is_none(), cx);
         let header = self.header(cx);
         let hud = self.hud_visible(cx);

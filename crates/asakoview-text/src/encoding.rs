@@ -105,6 +105,18 @@ pub struct DecodedText {
     pub format: FileFormat,
 }
 
+impl DecodedText {
+    /// 解码结果直接移入缓冲，保留混合行尾等保存信息；手工构造时仍接受 CR。
+    pub fn into_buffer(self) -> (crate::TextBuffer, FileFormat) {
+        let buf = if self.text.contains('\r') {
+            crate::TextBuffer::new(&self.text)
+        } else {
+            crate::TextBuffer::from_normalized(self.text)
+        };
+        (buf, self.format)
+    }
+}
+
 pub fn load(path: &Path) -> Result<DecodedText> {
     decode(&fs::read(path)?)
 }
@@ -231,8 +243,40 @@ pub fn encode(text: &str, format: &FileFormat) -> Result<Vec<u8>> {
     })
 }
 
+/// 与打开时或上次写入的版本比较；文件消失也不能当作新建。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceStamp(u64, std::time::SystemTime);
+
+impl SourceStamp {
+    pub fn read(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self(meta.len(), meta.modified()?))
+    }
+
+    fn check(self, path: &Path) -> Result<()> {
+        ensure!(
+            Self::read(path).is_ok_and(|current| current == self),
+            "磁盘文件已被外部修改、删除或无法读取，未覆盖。请按 Ctrl+Shift+S 另存为副本以保留当前内容"
+        );
+        Ok(())
+    }
+}
+
 /// 编码及刷盘成功后才替换目标。保存失败时调用方不要更新 saved_revision。
 pub fn save_atomic(path: &Path, text: &str, format: &FileFormat) -> Result<()> {
+    save_checked(path, text, format, None).map(|_| ())
+}
+
+/// 首次保存和另存到新路径没有旧版本。原地写回在编码前和原子替换前各校验一次。
+pub fn save_checked(
+    path: &Path,
+    text: &str,
+    format: &FileFormat,
+    expected: Option<SourceStamp>,
+) -> Result<SourceStamp> {
+    if let Some(stamp) = expected {
+        stamp.check(path)?;
+    }
     let bytes = encode(text, format)?;
     let dir = path
         .parent()
@@ -245,13 +289,52 @@ pub fn save_atomic(path: &Path, text: &str, format: &FileFormat) -> Result<()> {
         f.as_file().set_permissions(metadata.permissions())?;
     }
     f.as_file().sync_all()?;
-    f.persist(path)?;
-    Ok(())
+    // Windows 关闭写句柄后修改时间才稳定。取临时文件的版本，避免把替换后的外部编辑误记为自己的。
+    let temp = f.into_temp_path();
+    let saved = SourceStamp::read(&temp)?;
+    if let Some(stamp) = expected {
+        stamp.check(path)?;
+    }
+    temp.persist(path)?;
+    Ok(saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_save_tracks_new_version_and_preserves_external_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("稿件.md");
+        let fmt = FileFormat::default();
+        let first = save_checked(&path, "初稿", &fmt, None)?;
+        let saved = save_checked(&path, "修改后的正文", &fmt, Some(first))?;
+        assert_eq!(SourceStamp::read(&path)?, saved);
+        fs::write(&path, "外部修改")?;
+        let err = save_checked(&path, "编辑中", &fmt, Some(saved)).unwrap_err();
+        assert!(err.to_string().contains("Ctrl+Shift+S"));
+        assert_eq!(fs::read_to_string(&path)?, "外部修改");
+        fs::remove_file(&path)?;
+        assert!(save_checked(&path, "编辑中", &fmt, Some(saved)).is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn checked_save_rejects_same_length_with_different_mtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("script.rs");
+        fs::write(&path, "foo")?;
+        let original = SourceStamp::read(&path)?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(original.1 - std::time::Duration::from_secs(10))?;
+        assert!(save_checked(&path, "bar", &FileFormat::default(), Some(original)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "foo");
+        Ok(())
+    }
+
     #[test]
     fn encodings_and_final_newline_roundtrip() -> Result<()> {
         use TextEncoding::*;

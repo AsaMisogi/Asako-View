@@ -174,6 +174,15 @@ pub fn progress(id: TabId, b: Bounds<Pixels>, t: Theme, w: &mut Window, cx: &mut
     }
 }
 
+/// 只缓存相对 y，不缓存主题色、热区或绝对位置。PDF 批次从上次末尾继续合并。
+#[derive(Default)]
+pub struct Ticks {
+    layout: Option<(usize, f32, u64, ViewMode, bool)>,
+    marks: Vec<f32>,
+    hits: rail::Sparse,
+    generation: u64,
+}
+
 fn draw_rail(
     e: &TabEntry,
     map: Map,
@@ -282,50 +291,69 @@ fn draw_rail(
         }
     }
     // 刻度始终按全书绘制，相邻命中合并到同一物理行。
-    let mut prev = [-2.; 2];
-    let mut tick = |i: usize, search: bool| {
-        let y = (i as f32 / n * map.height).floor();
-        let last = &mut prev[search as usize];
-        if (y - *last).abs() > 1. {
-            *last = y;
-            let len = if mini {
-                4.
-            } else if search {
-                width
-            } else {
-                5.
-            };
-            bar(
-                width - len,
-                y,
-                len,
-                if search { 2. } else { 1. },
-                if search { orange } else { t.accent },
-                0.,
-            );
-        }
-    };
-    if let Some(s) = e.text() {
+    let flow = e.flow().unwrap();
+    let mut cache = flow.rail.borrow_mut();
+    let (revision, mode, md, generation) = if let Some(s) = e.text() {
         let f = s.file.borrow();
-        if s.markdown(&f).is_some() {
-            for &i in &f.preview.heading_items {
-                tick(i, false);
+        (
+            f.preview.revision,
+            s.mode,
+            s.markdown(&f).is_some(),
+            flow.search_generation,
+        )
+    } else {
+        (
+            0,
+            ViewMode::Source,
+            false,
+            e.pdf().unwrap().search_generation,
+        )
+    };
+    let key = (map.count, map.height, revision, mode, md);
+    let project = |i| (i as f32 / n * map.height).floor();
+    if cache.layout != Some(key) {
+        cache.layout = Some(key);
+        cache.marks.clear();
+        cache.hits.reset();
+        let mut prev = -2.;
+        let mut mark = |i| {
+            let y = project(i);
+            if (y - prev).abs() > 1. {
+                cache.marks.push(y);
+                prev = y;
             }
-        } else {
-            for mark in f.outline(s.mode) {
-                tick(mark.line, false);
+        };
+        if let Some(s) = e.text() {
+            let f = s.file.borrow();
+            if md {
+                f.preview.heading_items.iter().copied().for_each(mark);
+            } else {
+                for item in f.outline(mode) {
+                    mark(item.line);
+                }
             }
+        } else if let Some(s) = e.pdf() {
+            s.meta.outline.iter().filter_map(|m| m.page).for_each(mark);
         }
-        for &i in &s.flow.hit_items {
-            tick(i, true);
-        }
-    } else if let Some(s) = e.pdf() {
-        for i in s.meta.outline.iter().filter_map(|m| m.page) {
-            tick(i, false);
-        }
-        for hit in &s.search.hits {
-            tick(hit.page, true);
-        }
+    }
+    if cache.generation != generation {
+        cache.generation = generation;
+        cache.hits.reset();
+    }
+    if let Some(s) = e.pdf() {
+        cache
+            .hits
+            .extend(&s.search.hits, 2., |hit| project(hit.page));
+    } else {
+        cache.hits.extend(&flow.hit_items, 2., |&i| project(i));
+    }
+    let len = if mini { 4. } else { 5. };
+    for &y in &cache.marks {
+        bar(width - len, y, len, 1., t.accent, 0.);
+    }
+    let len = if mini { 4. } else { width };
+    for &y in &cache.hits.rows {
+        bar(width - len, y, len, 2., orange, 0.);
     }
     let inset = if mini || hot { 1.5 } else { 3. };
     let ink = if mini {

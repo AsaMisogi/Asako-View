@@ -69,6 +69,8 @@ pub struct Flow {
     pub motion: flow_scroll::Motion,
     pub fraction: Option<(usize, f32)>,
     pub hit_items: Vec<usize>,
+    pub rail: RefCell<flow_rail::Ticks>,
+    pub search_generation: u64,
     pub zoom: f64,
     pub x: f32,
     pub head: usize,
@@ -94,6 +96,8 @@ impl Default for Flow {
             motion: Default::default(),
             fraction: None,
             hit_items: vec![],
+            rail: Default::default(),
+            search_generation: 0,
             zoom: 1.,
             x: 0.,
             head: 0,
@@ -154,7 +158,14 @@ impl Flow {
         self.list.reset(n);
         self.scroll(i);
     }
+    /// 仅关闭面板时退还峰值容量，逐键检索只清长度。
+    pub fn close_search(&mut self) {
+        self.clear_search();
+        self.hits = Vec::new();
+        self.hit_items = Vec::new();
+    }
     pub fn clear_search(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
         self.hits.clear();
         self.hit_items.clear();
         self.pending = None;
@@ -218,6 +229,18 @@ impl Flow {
     }
     pub fn caret(&self, n: usize) -> Option<Bounds<Pixels>> {
         self.geometry.borrow().iter().find_map(|h| h.caret(n))
+    }
+}
+/// 文件身份随拆窗保留；同窗多标签只通知一次，绝不按相似路径广播。
+pub(crate) fn notify_file(file: &SharedFile, cx: &mut App) {
+    let owners: HashSet<_> = app(cx)
+        .sessions
+        .values()
+        .filter(|e| e.text().is_some_and(|s| Rc::ptr_eq(&s.file, file)))
+        .map(|e| e.owner)
+        .collect();
+    for owner in owners {
+        cx.notify(owner);
     }
 }
 pub fn rebuild(file: &SharedFile, cx: &mut App) {
@@ -306,7 +329,8 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                     });
                 }
             }
-            cx.refresh_windows();
+            drop(f);
+            notify_file(&file, cx);
         });
     });
     file.borrow_mut().parse = Some(task);
@@ -384,7 +408,7 @@ fn changed(
     }
     drop(f);
     rebuild(file, cx);
-    cx.refresh_windows();
+    notify_file(file, cx);
 }
 pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
     let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
@@ -586,7 +610,8 @@ impl EntityInputHandler for EditorInput {
             s.flow.anchor = r.start;
             s.flow.head = r.end;
             w.notify_text_selection_changed(&self.focus);
-            cx.refresh_windows();
+            let owner = tab(cx, id).owner;
+            App::notify(cx, owner);
         }
     }
     fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
@@ -608,7 +633,8 @@ impl EntityInputHandler for EditorInput {
             s.flow.marked = None;
             s.file.borrow_mut().buf.end_edit_group();
             w.notify_text_input_changed(&self.focus);
-            cx.refresh_windows();
+            let owner = tab(cx, id).owner;
+            App::notify(cx, owner);
         }
     }
     fn replace_text_in_range(

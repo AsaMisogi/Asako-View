@@ -55,7 +55,7 @@ impl WorkspaceWindow {
                                 total.to_string()
                             }),
                     )
-                    .tooltip(move |_, cx| cx.new(|_| Tip(format!("{name} · {total}"))).into())
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(format!("{name} · {total}"))).into())
                     .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Drawer(i), w, cx))),
             );
         }
@@ -162,7 +162,7 @@ impl WorkspaceWindow {
                                     .hover(move |d| d.bg(t.chrome))
                                     .active(move |d| d.bg(t.soft))
                                     .tooltip(move |_, cx| {
-                                        cx.new(|_| Tip(format!("跳到第 {} 页", i + 1))).into()
+                                        cx.new(|_| Tip::text(format!("跳到第 {} 页", i + 1))).into()
                                     })
                                     .child(frame)
                                     .child(
@@ -224,7 +224,7 @@ impl WorkspaceWindow {
                                                     .child(title.clone()),
                                             )
                                             .tooltip(move |_, cx| {
-                                                cx.new(|_| Tip(title.clone())).into()
+                                                cx.new(|_| Tip::text(title.clone())).into()
                                             })
                                             .when_some(target, |r, p| {
                                                 r.cursor_pointer()

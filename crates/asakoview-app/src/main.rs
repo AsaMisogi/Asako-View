@@ -69,6 +69,44 @@ use std::{
 use theme::*;
 use window::*;
 
+/// 命令行优先；环境变量使用系统路径列表分隔符（Windows 为分号）。
+fn smoke_samples(mut paths: Vec<PathBuf>, text: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let (var, defaults, usage) = if text {
+        (
+            "ASAKOVIEW_SMOKE_TEXT",
+            ["samples/reading.md", "samples/first.pdf"],
+            "--smoke-text <含“文学”的 Markdown 长文> <至少 14 页的 PDF>",
+        )
+    } else {
+        (
+            "ASAKOVIEW_SMOKE_PDFS",
+            ["samples/first.pdf", "samples/second.pdf"],
+            "--smoke <第一本长篇 PDF> <第二本长篇 PDF>",
+        )
+    };
+    if paths.is_empty() {
+        paths = std::env::var_os(var).map_or_else(
+            || defaults.map(PathBuf::from).to_vec(),
+            |list| std::env::split_paths(&list).collect(),
+        );
+    }
+    let first = if text {
+        DocumentKind::Markdown
+    } else {
+        DocumentKind::Pdf
+    };
+    anyhow::ensure!(
+        paths.len() == 2
+            && paths.iter().all(|p| p.is_file())
+            && DocumentKind::from_path(&paths[0]) == Some(first)
+            && DocumentKind::from_path(&paths[1]) == Some(DocumentKind::Pdf),
+        "测试样本缺失或格式不符。用法：asako-view {usage}。也可设置 {var} 或放置 {}、{}",
+        defaults[0],
+        defaults[1]
+    );
+    Ok(paths)
+}
+
 fn main() -> anyhow::Result<()> {
     if asakoview_update::run_helper()? {
         return Ok(());
@@ -105,18 +143,8 @@ fn main() -> anyhow::Result<()> {
                     .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
             "--smoke-image 后至少传两张图片，第一张长边应超过 2300 像素"
         );
-    }
-    if text_test && paths.is_empty() {
-        paths = vec![
-            r"E:\学习\markdown切割工具\草稿\文学创作论-孙绍振著.md".into(),
-            r"E:\学习\世界戏剧史-上-第10版-文本化.pdf".into(),
-        ];
-    }
-    if test && paths.is_empty() {
-        paths = vec![
-            r"E:\学习\世界戏剧史-上-第10版-文本化.pdf".into(),
-            r"E:\学习\小书柜\马工程管理学（课本）.pdf".into(),
-        ];
+    } else if test {
+        paths = smoke_samples(paths, text_test)?;
     }
     // 隔离在入口完成：所有冒烟会话（包括拆窗）从一开始就只知道临时路径。
     let sandbox = if test {
@@ -191,7 +219,7 @@ placement=["palette"]
             if let Some(path) = writer_path {
                 state(cx).smoke_writer(path);
             }
-            annotations::observe_writes(cx);
+            AppState::observe_writers(cx);
             cx.on_app_quit(|cx| {
                 AppState::shutdown(cx);
                 std::future::ready(())
@@ -218,8 +246,10 @@ placement=["palette"]
                 }
             }
             mods::reload(cx);
-            let restoring = paths.is_empty();
+            let from_session = paths.is_empty();
             let startup = app(cx).config.startup(paths);
+            // 命令行打开不改变批处理顺序，空主页不占用恢复保护。
+            let restoring = from_session && !startup.files.is_empty();
             let open = open_window(None, None, minimized && cfg!(windows), cx);
             cx.spawn(async move |cx| match open.await {
                 Ok(handle) => {

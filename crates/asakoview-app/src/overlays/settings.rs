@@ -195,7 +195,12 @@ impl WorkspaceWindow {
     fn stepper(&self, live: bool, cmd: fn(i8) -> Cmd, text: String, cx: &Cx) -> Div {
         let t = theme(cx);
         let control = |delta, label: &'static str| {
-            action(live, label, cmd(delta), false, cx)
+            let size = app(cx).config.content_font_size;
+            let disabled = matches!(cmd(delta), Cmd::DefaultSize(_))
+                && delta != 0
+                && reading_size(size, delta) == size;
+            action(live && !disabled, label, cmd(delta), false, cx)
+                .when(disabled, |b| b.opacity(0.4))
                 .id(gpui::SharedString::from(format!("step-{:?}", cmd(delta))))
                 .px(px(8.))
                 .text_color(t.accent)
@@ -291,7 +296,7 @@ impl WorkspaceWindow {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(t.accent).shadow_sm())
                             .active(move |s| s.bg(t.canvas))
-                            .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
+                            .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
                             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                     })
                     .child(preview)
@@ -540,7 +545,7 @@ impl WorkspaceWindow {
             .child(presets)
             .child(caption(
                 t,
-                "适用于文本阅览和 PDF 源码　 Ctrl+Alt+[ / ] 微调",
+                "适用于文本阅览和 PDF 提取文字　 Ctrl+Alt+[ / ] 微调",
             ))
     }
     fn reading_settings(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
@@ -873,7 +878,9 @@ impl WorkspaceWindow {
                             .child(data_path.clone())
                             .id("data-path")
                             .when(live, |r| {
-                                r.tooltip(move |_, cx| cx.new(|_| Tip(data_path.clone())).into())
+                                r.tooltip(move |_, cx| {
+                                    cx.new(|_| Tip::text(data_path.clone())).into()
+                                })
                             }),
                     )
                     .child(caption(
@@ -1106,7 +1113,7 @@ impl WorkspaceWindow {
                             .truncate()
                             .child(path.clone())
                             .when(live, |r| {
-                                r.tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into())
+                                r.tooltip(move |_, cx| cx.new(|_| Tip::text(path.clone())).into())
                             }),
                     ),
             );

@@ -18,10 +18,10 @@ pub fn pigment(t: Theme, kind: TokenKind) -> Rgba {
     };
     mix(rgb(if dark { b } else { a }), t.ink, 0.14)
 }
-pub fn run(family: &str, len: usize, color: Rgba) -> TextRun {
+pub fn run(family: &gpui::SharedString, len: usize, color: Rgba) -> TextRun {
     TextRun {
         len,
-        font: gpui::font(family.to_owned()),
+        font: gpui::font(family.clone()),
         color: color.into(),
         background_color: None,
         underline: None,
@@ -32,7 +32,7 @@ pub fn syntax(
     text: &str,
     lang: SyntaxLang,
     state: &mut HighlightState,
-    font: &str,
+    font: &gpui::SharedString,
     t: Theme,
 ) -> Vec<TextRun> {
     let mut runs = vec![];

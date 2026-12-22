@@ -459,15 +459,7 @@ impl WorkspaceWindow {
                 continue;
             }
             let name = s.title();
-            let path = s
-                .path()
-                .map_or_else(|| name.clone(), |p| p.display().to_string());
             let dirty = s.dirty(&app(cx).notes);
-            let path = if dirty {
-                format!("{path} · 有未保存的修改")
-            } else {
-                path
-            };
             let tab = row()
                 .id(("tab", id))
                 .group("tab")
@@ -532,12 +524,11 @@ impl WorkspaceWindow {
                         .active(move |s| s.bg(t.canvas))
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
-                                Tip(if active {
+                                Tip::action(if active {
                                     "关闭标签页|Ctrl+W"
                                 } else {
                                     "关闭标签页"
-                                }
-                                .into())
+                                })
                             })
                             .into()
                         })
@@ -552,7 +543,6 @@ impl WorkspaceWindow {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, w, cx| this.remove(id, false, w, cx))),
                 )
-                .tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, w, cx| {
@@ -617,7 +607,7 @@ impl WorkspaceWindow {
                         .hover(move |r| r.bg(t.elevated).shadow_sm())
                         .active(move |r| r.bg(t.line))
                         .child(logo(25.))
-                        .tooltip(|_, cx| cx.new(|_| Tip("文件".into())).into())
+                        .tooltip(|_, cx| cx.new(|_| Tip::text("文件".into())).into())
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
                 ),
             )
@@ -704,16 +694,15 @@ impl WorkspaceWindow {
                     })
                     .active(move |s| s.bg(t.canvas))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            Tip(match name {
-                                "minus" => "最小化",
-                                "close" => "关闭窗口|Alt+F4",
-                                "restore" => "还原",
-                                _ => "最大化",
-                            }
-                            .into())
-                        })
-                        .into()
+                        let hint = match name {
+                            "minus" => "最小化",
+                            #[cfg(windows)]
+                            "close" if tray::will_hide(cx, true) => "隐藏到托盘|Ctrl+Q 完全退出",
+                            "close" => "关闭窗口|Alt+F4",
+                            "restore" => "还原",
+                            _ => "最大化",
+                        };
+                        cx.new(|_| Tip::action(hint)).into()
                     })
                     .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
                     .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
@@ -898,7 +887,8 @@ impl WorkspaceWindow {
                                 .hover(|s| s.opacity(1.))
                                 .child(icon(name, 16.).text_color(t.muted))
                                 .tooltip(move |_, cx| {
-                                    cx.new(|_| Tip(format!("{hint} · 请先选中文字"))).into()
+                                    cx.new(|_| Tip::text(format!("{hint} · 请先选中文字")))
+                                        .into()
                                 }),
                         );
                     }
@@ -909,12 +899,16 @@ impl WorkspaceWindow {
                 right = right.child(
                     group(t)
                         .child(self.text_chip("A−", Font(-1), false, cx).tooltip(|_, cx| {
-                            cx.new(|_| Tip("纸面等比缩小 · 文字版可单调字号|Ctrl+Alt+-".into()))
-                                .into()
+                            cx.new(|_| {
+                                Tip::action("纸面等比缩小 · 提取文字后可单独调字号|Ctrl+Alt+-")
+                            })
+                            .into()
                         }))
                         .child(self.text_chip("A+", Font(1), false, cx).tooltip(|_, cx| {
-                            cx.new(|_| Tip("纸面等比放大 · 文字版可单调字号|Ctrl+Alt+=".into()))
-                                .into()
+                            cx.new(|_| {
+                                Tip::action("纸面等比放大 · 提取文字后可单独调字号|Ctrl+Alt+=")
+                            })
+                            .into()
                         })),
                 );
             }
@@ -986,7 +980,10 @@ impl WorkspaceWindow {
                             .absolute()
                             .inset_0(),
                     )
-                    .tooltip(|_, cx| cx.new(|_| Tip("页面布局、双页顺序与缩放".into())).into())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| Tip::text("页面布局、双页顺序与缩放".into()))
+                            .into()
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.act(ViewMenu, w, cx)));
                 right = right.child(self.icon_events(button, glyph, cx));
             }

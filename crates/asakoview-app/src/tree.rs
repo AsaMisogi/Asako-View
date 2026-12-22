@@ -360,7 +360,6 @@ impl WorkspaceWindow {
             return panel;
         };
         let root = tree.root.clone();
-        let tip = root.display().to_string();
         let mut heading = row()
             .px_3()
             .h(px(46.))
@@ -369,13 +368,11 @@ impl WorkspaceWindow {
             .child(icon("tree", 16.).text_color(t.accent))
             .child(
                 div()
-                    .id("tree-root")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tree.title())
-                    .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into()),
+                    .child(tree.title()),
             )
             .child(
                 row()
@@ -386,7 +383,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.chrome))
                     .child(icon("refresh", 15.))
-                    .tooltip(|_, cx| cx.new(|_| Tip("刷新文件树".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip::text("刷新文件树".into())).into())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         reset(id, root.clone(), cx);
                         cx.notify();
@@ -427,7 +424,6 @@ impl WorkspaceWindow {
                         let item = tree.rows.get(i)?;
                         let active = tree.located.as_ref() == Some(&item.path);
                         let label = item.label.clone();
-                        let hint = item.path.display().to_string();
                         let symbol = if item.dir {
                             "open"
                         } else {
@@ -450,7 +446,6 @@ impl WorkspaceWindow {
                                     })
                                     .when(!supported, |r| r.text_color(t.muted).opacity(0.65))
                                     .hover(move |s| s.bg(if active { t.soft } else { t.chrome }))
-                                    .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone())).into())
                                     .child(if item.dir {
                                         div().child(
                                             icon(
@@ -498,7 +493,7 @@ impl WorkspaceWindow {
                                                     })
                                                     .tooltip(|_, cx| {
                                                         cx.new(|_| {
-                                                            Tip("在新标签页打开|Ctrl+单击".into())
+                                                            Tip::action("在新标签页打开|Ctrl+单击")
                                                         })
                                                         .into()
                                                     })

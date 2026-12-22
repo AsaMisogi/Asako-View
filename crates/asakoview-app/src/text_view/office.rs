@@ -366,7 +366,7 @@ pub(super) fn controls(
         .border_color(t.line)
         .text_size(ui_size(12.))
         .text_color(t.muted);
-    for (back, label) in [(true, "上列"), (false, "下列")] {
+    for (back, label) in [(true, "前几列"), (false, "后几列")] {
         if n >= active.cols.len() {
             break;
         }
@@ -379,7 +379,8 @@ pub(super) fn controls(
             row()
                 .id(label)
                 .child(label)
-                .w(px(40.))
+                .flex_none()
+                .px_2()
                 .h(px(24.))
                 .rounded_md()
                 .justify_center()

@@ -42,9 +42,9 @@ pub struct Format {
     pub id: TabId,
     pub width: f32,
     pub size: f32,
-    pub mono: String,
-    pub reading: String,
-    pub heading: String,
+    pub mono: gpui::SharedString,
+    pub reading: gpui::SharedString,
+    pub heading: gpui::SharedString,
     pub wrap: bool,
     pub hanging: f32,
     pub t: Theme,
@@ -66,6 +66,62 @@ struct LineStyle {
     wrap: bool,
     align: TextAlign,
 }
+/// 两个指针只前进：跨折行的命中保留到下一行，首行直接二分跳过裁剪区上方。
+fn intersect_hits<T>(
+    hits: &[T],
+    range: impl Fn(&T) -> &Range<usize>,
+    cursor: &mut Option<usize>,
+    row: Range<usize>,
+    mut paint: impl FnMut(usize, Range<usize>),
+) {
+    let i = cursor.get_or_insert_with(|| hits.partition_point(|m| range(m).end <= row.start));
+    while hits.get(*i).is_some_and(|m| range(m).end <= row.start) {
+        *i += 1;
+    }
+    for (n, m) in hits
+        .iter()
+        .enumerate()
+        .skip(*i)
+        .take_while(|(_, m)| range(m).start < row.end)
+    {
+        let r = range(m);
+        let part = row.start.max(r.start)..row.end.min(r.end);
+        if !part.is_empty() {
+            paint(n, part);
+        }
+    }
+}
+
+/// GPUI 取绘制顺序中第一个 index >= n 的字形。跨 run 也验证单调性，
+/// 重复索引取第一个；双向/乱序排版完全交还 GPUI。只借用 run，不复制字形。
+fn glyph_lookup(layout: &gpui::LineLayout) -> (bool, impl Fn(usize) -> Pixels + '_) {
+    let runs: Vec<_> = layout
+        .runs
+        .iter()
+        .filter(|r| !r.glyphs.is_empty())
+        .collect();
+    let sorted = runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.index))
+        .is_sorted();
+    (sorted, move |n| {
+        if !sorted {
+            return layout.x_for_index(n);
+        }
+        let k = runs.partition_point(|r| r.glyphs.last().unwrap().index < n);
+        runs.get(k).map_or(layout.width, |r| {
+            let i = r.glyphs.partition_point(|g| g.index < n);
+            r.glyphs[i].position.x
+        })
+    })
+}
+
+type Band = (Range<usize>, gpui::Rgba, bool);
+
+fn hit_color(active: bool) -> gpui::Rgba {
+    rgba(if active { 0xe58a28a0 } else { 0xe4a83c65 })
+}
+
 impl Painter<'_> {
     /// run 的字节长度与传给 shape_text 的字符串完全一致。软换行后的每条
     /// 视觉行独立绘制交集，行号只在第一个基线上绘制。
@@ -118,7 +174,9 @@ impl Painter<'_> {
             && head <= spans.last().map_or(start + text.len(), |s| s.1.end);
         let x = if wrap { 0. } else { self.flow.x };
         let mut bands = vec![];
-        let mut band = |r: Range<usize>, color: gpui::Rgba, underline: bool| {
+        let mut mapped = Vec::new();
+        let monotone = spans.windows(2).all(|w| w[0].1.end <= w[1].1.start);
+        let band = |bands: &mut Vec<Band>, r: Range<usize>, color: gpui::Rgba, underline: bool| {
             if r.is_empty() {
                 return;
             }
@@ -131,7 +189,16 @@ impl Painter<'_> {
                     ));
                 }
             } else {
-                for (a, b, _) in &spans {
+                // 普通 Markdown 片段按原文排列，跳过与当前命中无关的片段。
+                let first = if monotone {
+                    spans.partition_point(|(_, b, _)| b.end <= r.start)
+                } else {
+                    0
+                };
+                for (a, b, _) in &spans[first..] {
+                    if monotone && b.start >= r.end {
+                        break;
+                    }
                     if b.start >= r.end || b.end <= r.start {
                         continue;
                     }
@@ -145,25 +212,34 @@ impl Painter<'_> {
                 }
             }
         };
-        let hits = &self.flow.hits;
-        let first = hits.partition_point(|m| m.range.end <= start);
-        let end = spans.last().map_or(start + text.len(), |(_, b, _)| b.end);
-        for (n, m) in hits[first..]
-            .iter()
-            .take_while(|m| m.range.start < end)
-            .enumerate()
-        {
-            let color = if first + n == self.flow.index {
-                0xe58a28a0
-            } else {
-                0xe4a83c65
-            };
-            band(m.range.clone(), rgba(color), false);
+        let id = self.fmt.id;
+        let plain = spans.is_empty()
+            || (spans.len() == 1
+                && spans[0].0 == (0..text.len())
+                && spans[0].1 == (start..start + text.len()));
+        // 富文本先按源区间映射；普通行等到 paint 拿到真正的裁剪区再借用命中。
+        if !plain && let Some((_, last, _)) = spans.last() {
+            let hits = &self.flow.hits;
+            let first = hits.partition_point(|m| m.range.end <= start);
+            for (n, m) in hits
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take_while(|(_, m)| m.range.start < last.end)
+            {
+                band(
+                    &mut mapped,
+                    m.range.clone(),
+                    hit_color(n == self.flow.index),
+                    false,
+                );
+            }
         }
         if let Some(r) = &self.flow.marked {
-            band(r.clone(), t.accent, true);
+            band(&mut bands, r.clone(), t.accent, true);
         }
         band(
+            &mut bands,
             self.flow.range(),
             gpui::Rgba {
                 a: 0.25,
@@ -171,6 +247,9 @@ impl Painter<'_> {
             },
             false,
         );
+        let ordered = mapped
+            .windows(2)
+            .all(|w| w[0].0.start <= w[1].0.start && w[0].0.end <= w[1].0.end);
         let adjustment = if line.wrap_boundaries.is_empty() {
             let room = (px(width) - line.unwrapped_layout.width).max(px(0.));
             match align {
@@ -192,52 +271,130 @@ impl Painter<'_> {
                     move |b, _, w, cx| {
                         let origin = b.origin + point(adjustment - px(x), px(0.));
                         let _ = line.paint_background(origin, h, TextAlign::Left, None, w, cx);
-                        if !bands.is_empty() || !capsules.is_empty() {
-                            let mut left = 0;
-                            for (i, right) in line
-                                .wrap_boundaries
-                                .iter()
-                                .map(|p| {
-                                    line.unwrapped_layout.runs[p.run_ix].glyphs[p.glyph_ix].index
+                        let flow = app(cx)
+                            .sessions
+                            .get(&id)
+                            .and_then(TabEntry::flow)
+                            .filter(|f| {
+                                plain
+                                    && f.hits
+                                        .get(f.hits.partition_point(|m| m.range.end <= start))
+                                        .is_some_and(|m| m.range.start < start + line.len())
+                            });
+                        if flow.is_some()
+                            || !mapped.is_empty()
+                            || !bands.is_empty()
+                            || !capsules.is_empty()
+                        {
+                            let clip = w.content_mask().bounds;
+                            let first = ((clip.top() - origin.y) / h).floor() as usize;
+                            let end = (((clip.bottom() - origin.y) / h).ceil() as usize)
+                                .min(line.wrap_boundaries.len() + 1);
+                            let layout = &line.unwrapped_layout;
+                            let boundary = |i: usize| {
+                                line.wrap_boundaries.get(i).map_or(line.len(), |p| {
+                                    layout.runs[p.run_ix].glyphs[p.glyph_ix].index
                                 })
-                                .chain([line.len()])
-                                .enumerate()
-                            {
+                            };
+                            let (sorted, locate) = glyph_lookup(layout);
+                            let mut cursor = None;
+                            let mut left = first.checked_sub(1).map_or(0, boundary);
+                            let mut x0 = locate(left);
+                            for i in first..end {
+                                let right = boundary(i);
+                                let x1 = locate(right);
                                 let pos = |n| {
-                                    line.unwrapped_layout.x_for_index(n)
-                                        - line.unwrapped_layout.x_for_index(left)
+                                    if n == left {
+                                        px(0.)
+                                    } else if n == right {
+                                        x1 - x0
+                                    } else {
+                                        locate(n) - x0
+                                    }
                                 };
-                                for r in &capsules {
+                                let top = h * i as f32;
+                                let start_cap = capsules.partition_point(|r| r.end <= left);
+                                for r in &capsules[start_cap..] {
+                                    if r.start >= right {
+                                        break;
+                                    }
                                     let lo = r.start.max(left);
                                     let hi = r.end.min(right);
                                     if lo < hi {
                                         let cap = Bounds::new(
-                                            origin + point(pos(lo) - px(2.), h * i as f32 + px(3.)),
+                                            origin + point(pos(lo) - px(2.), top + px(3.)),
                                             size(pos(hi) - pos(lo) + px(4.), h - px(6.)),
                                         );
                                         w.paint_quad(gpui::fill(cap, t.soft).corner_radii(px(5.)));
                                     }
                                 }
-                                for (range, color, underline) in &bands {
-                                    let l = left.max(range.start);
-                                    let r = right.min(range.end);
+                                let mut paint = |l, r, color: gpui::Rgba, underline| {
                                     if l >= r {
-                                        continue;
+                                        return;
                                     }
-                                    let (y, thick) = if *underline {
+                                    let (y, thick) = if underline {
                                         (h - px(4.), px(1.5))
                                     } else {
                                         (px(0.), h)
                                     };
+                                    let x = pos(l);
                                     w.paint_quad(gpui::fill(
                                         Bounds::new(
-                                            origin + point(pos(l), h * i as f32 + y),
-                                            size(pos(r) - pos(l), thick),
+                                            origin + point(x, top + y),
+                                            size(pos(r) - x, thick),
                                         ),
-                                        *color,
+                                        color,
                                     ));
+                                };
+                                if !sorted {
+                                    cursor = None;
+                                }
+                                if let Some(f) = flow {
+                                    intersect_hits(
+                                        &f.hits,
+                                        |m| &m.range,
+                                        &mut cursor,
+                                        start + left..start + right,
+                                        |n, part| {
+                                            paint(
+                                                part.start - start,
+                                                part.end - start,
+                                                hit_color(n == f.index),
+                                                false,
+                                            );
+                                        },
+                                    );
+                                } else if ordered {
+                                    intersect_hits(
+                                        &mapped,
+                                        |m| &m.0,
+                                        &mut cursor,
+                                        left..right,
+                                        |n, part| {
+                                            paint(part.start, part.end, mapped[n].1, false);
+                                        },
+                                    );
+                                } else {
+                                    for (range, color, _) in &mapped {
+                                        paint(
+                                            left.max(range.start),
+                                            right.min(range.end),
+                                            *color,
+                                            false,
+                                        );
+                                    }
+                                }
+                                // 富文本搜索层、IME 下划线、选区保持原覆盖顺序。
+                                for (range, color, underline) in &bands {
+                                    paint(
+                                        left.max(range.start),
+                                        right.min(range.end),
+                                        *color,
+                                        *underline,
+                                    );
                                 }
                                 left = right;
+                                x0 = x1;
                             }
                         }
                         let _ = line.paint(origin, h, TextAlign::Left, None, w, cx);
@@ -323,12 +480,13 @@ impl Painter<'_> {
             for s in group {
                 let a = &s.style;
                 let from = value.len();
-                let label = if a.image.is_some() {
-                    format!("〔图片 · {}〕", s.text)
+                if a.image.is_some() {
+                    value.push_str(&format!("〔图片 · {}〕", s.text));
+                } else if s.text.contains('\n') {
+                    value.push_str(&s.text.replace('\n', " "));
                 } else {
-                    s.text.replace('\n', " ")
-                };
-                value.push_str(&label);
+                    value.push_str(&s.text);
+                }
                 map.push((from..value.len(), s.source_range.clone(), a.link.clone()));
                 let font = if a.code {
                     &fmt.mono
@@ -339,7 +497,7 @@ impl Painter<'_> {
                 };
                 let mut r = run(
                     font,
-                    label.len(),
+                    value.len() - from,
                     if a.marker {
                         t.muted
                     } else if a.link.is_some() || a.code || a.footnote.is_some() {
@@ -880,7 +1038,7 @@ impl Painter<'_> {
                         .split_once("<summary>")
                         .and_then(|(_, s)| s.split_once("</summary>"))
                         .map(|(title, _)| title)
-                        .filter(|s| !s.is_empty() && *s != "text_image");
+                        .filter(|s| !s.is_empty());
                     div()
                         .text_color(t.muted)
                         .when_some(summary, |d, s| d.child(s.to_owned()))
@@ -932,16 +1090,24 @@ impl Painter<'_> {
                     .outline
                     .binary_search_by_key(&i, |o| o.line)
                     .is_ok();
-                let span = Inline {
-                    text: line.into(),
-                    style: Default::default(),
-                    source_range: start..start + line.len(),
-                };
-                body = body.child(self.prose(
-                    &[span],
-                    width,
-                    if heading { 2 } else { 0 },
-                    TextAlign::Left,
+                // 纯文本逻辑行没有内嵌换行或富文本映射，省去 Inline、replace 和拼接副本。
+                let font = if heading { &fmt.heading } else { &fmt.reading };
+                let mut r = run(font, line.len(), fmt.t.ink);
+                if heading {
+                    r.font.weight = FontWeight::BOLD;
+                }
+                body = body.child(self.line(
+                    line,
+                    start,
+                    vec![r],
+                    vec![],
+                    LineStyle {
+                        width,
+                        em: fmt.size * if heading { HEADING_SCALE[2] } else { 1. },
+                        leading: if heading { 1.5 } else { 1.88 },
+                        wrap: true,
+                        align: TextAlign::Left,
+                    },
                 ));
             } else {
                 let state = f.preview.states.get(i).copied().unwrap_or_default();
@@ -991,7 +1157,7 @@ fn paint_numbers(
     let buf = file.display(s.mode);
     let geometry = s.flow.geometry.clone();
     let mut prev = None;
-    let mono = mono_family(cx);
+    let mono = mono_family(cx).into();
     for h in geometry.borrow().iter() {
         let row = buf.line_of(h.start);
         if prev == Some(row) {
@@ -1082,11 +1248,7 @@ impl WorkspaceWindow {
             return;
         }
         let a = state(cx);
-        a.config.content_font_size = if delta == 0 {
-            16.
-        } else {
-            (a.config.content_font_size + delta as f32).clamp(9., 48.)
-        };
+        a.config.content_font_size = reading_size(a.config.content_font_size, delta);
         a.save();
         self.zoom_feedback(id, cx);
         cx.refresh_windows();
@@ -1259,15 +1421,13 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let reading = tab(cx, id).mode() == ViewMode::Reading;
         let mut pill = row().flex_none().bg(t.chrome).p(px(3.)).rounded(px(11.));
-        let labels = match tab(cx, id).text().map(|s| s.file.borrow().kind) {
-            Some(DocumentKind::Word) => ["阅览", "正文"],
-            Some(DocumentKind::Workbook) => ["表格", "数据"],
-            _ => ["阅览", "源码"],
-        };
+        let labels = tab(cx, id).mode_labels();
         for (label, on) in [(labels[0], reading), (labels[1], !reading)] {
             let button = row()
                 .id(label)
-                .w(px(46.))
+                .min_w(px(46.))
+                .px_2()
+                .whitespace_nowrap()
                 .h(px(26.))
                 .rounded(px(8.))
                 .text_size(ui_size(12.))
@@ -1284,8 +1444,10 @@ impl WorkspaceWindow {
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
                 })
                 .tooltip(move |_, cx| {
-                    cx.new(|_| Tip(format!("切换{} / {}|Ctrl+E", labels[0], labels[1])))
-                        .into()
+                    cx.new(|_| {
+                        Tip::shortcut(format!("切换{} / {}", labels[0], labels[1]), "Ctrl+E")
+                    })
+                    .into()
                 })
                 .child(label);
             pill = pill.child(button);
@@ -1412,11 +1574,7 @@ impl WorkspaceWindow {
                     .text_size(ui_size(12.))
                     .when(width > 630., |d| {
                         d.child(self.text_chip(
-                            if e.mode() == ViewMode::Reading {
-                                "阅览"
-                            } else {
-                                "源码"
-                            },
+                            e.mode_labels()[usize::from(e.mode() == ViewMode::Source)],
                             Cmd::Mode,
                             false,
                             cx,
@@ -1523,9 +1681,9 @@ impl WorkspaceWindow {
             hanging: ((width - column) / 2. - if numbers { 40. } else { 0. }).clamp(16., 80.),
             size,
             wrap: c.source_word_wrap,
-            mono: family(&c.fonts.mono_font, "Consolas"),
-            reading: family(&c.fonts.reading_font, "Microsoft YaHei"),
-            heading: family(&c.fonts.heading_font, "Microsoft YaHei UI"),
+            mono: family(&c.fonts.mono_font, "Consolas").into(),
+            reading: family(&c.fonts.reading_font, "Microsoft YaHei").into(),
+            heading: family(&c.fonts.heading_font, "Microsoft YaHei UI").into(),
             t,
             view: cx.weak_entity(),
         };
@@ -1616,7 +1774,7 @@ impl WorkspaceWindow {
                     ))
                     .child(self.button_in(
                         anim::IconId("selection", "web", 0),
-                        "用默认浏览器搜索选词",
+                        "用 Bing 搜索所选文字 ↗",
                         Cmd::WebSearch,
                         false,
                         cx,
@@ -1873,6 +2031,63 @@ mod tests {
             (300., 14, 300.),
         ] {
             assert_eq!(reading_width(width, pct), expected);
+        }
+    }
+}
+
+#[test]
+fn clipped_long_line_keeps_crossing_and_active_hits() {
+    let hits = asakoview_text::TextBuffer::search_text(&"12345".repeat(100_000), "234");
+    let mut cursor = None;
+    for left in (488_888..489_120).step_by(29) {
+        let mut got = vec![];
+        intersect_hits(
+            &hits,
+            |m| &m.range,
+            &mut cursor,
+            left..left + 29,
+            |n, r| got.push((n, r)),
+        );
+        let expected: Vec<_> = hits
+            .iter()
+            .enumerate()
+            .filter_map(|(n, m)| {
+                let r = left.max(m.range.start)..(left + 29).min(m.range.end);
+                (!r.is_empty()).then_some((n, r))
+            })
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn glyph_positions_match_gpui_for_clusters_and_rtl() {
+    use gpui::{FontId, GlyphId, ShapedGlyph, ShapedGlyphs, ShapedRun};
+    let run = |indices: &[usize], x: usize| ShapedRun {
+        font_id: FontId(0),
+        glyphs: ShapedGlyphs::from_vec(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(i, &index)| ShapedGlyph {
+                    id: GlyphId(0),
+                    position: point(px((x + i) as f32), px(0.)),
+                    index,
+                    is_emoji: false,
+                })
+                .collect(),
+        ),
+    };
+    for (indices, expected) in [([5, 5, 8], true), ([8, 6, 5], false), ([2, 5, 8], false)] {
+        let layout = gpui::LineLayout {
+            width: px(50.),
+            runs: vec![run(&[0, 3, 5], 0), run(&[], 9), run(&indices, 12)],
+            ..Default::default()
+        };
+        let (sorted, lookup) = glyph_lookup(&layout);
+        assert_eq!(sorted, expected);
+        for i in 0..12 {
+            assert_eq!(lookup(i), layout.x_for_index(i));
         }
     }
 }

@@ -54,7 +54,7 @@ pub fn signature(live: bool, about: bool, cx: &Cx) -> Div {
                     r.cursor_pointer()
                         .hover(move |s| s.bg(t.soft).text_color(t.ink))
                         .active(move |s| s.bg(t.line))
-                        .tooltip(move |_, cx| cx.new(|_| Tip(url.into())).into())
+                        .tooltip(move |_, cx| cx.new(|_| Tip::text(url.into())).into())
                         .on_click(move |_, _, cx| cx.open_url(url))
                 }),
         );
@@ -108,7 +108,7 @@ impl WorkspaceWindow {
                     Cmd::Open => "Ctrl+O",
                     _ => "Ctrl+Shift+O",
                 };
-                r.tooltip(move |_, cx| cx.new(|_| Tip(format!("{label}|{keys}"))).into())
+                r.tooltip(move |_, cx| cx.new(|_| Tip::shortcut(label, keys)).into())
             })
             .when(!key.is_empty(), |r| {
                 r.child(
@@ -125,16 +125,71 @@ impl WorkspaceWindow {
             }))
     }
 
-    fn recent(&self, i: usize, path: &Path, bookmark: Option<&Bookmark>, cx: &Cx) -> Stateful<Div> {
+    fn forget_recent(&mut self, all: bool, cx: &mut Cx) {
+        self.modal = Modal::None;
+        if app(cx).backup_busy {
+            return;
+        }
+        let a = state(cx);
+        if all {
+            a.config.recent_files.clear();
+        } else {
+            // 菜单打开后另一窗口可能重排最近记录，始终按右击时的路径移除。
+            a.config.recent_files.retain(|p| p != &self.recent_target);
+        }
+        a.save();
+        cx.refresh_windows();
+    }
+
+    pub fn recent_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let dims = w.viewport_size();
+        let width = px(208. * app(cx).config.ui_font_scale.max(1.));
+        panel(t)
+            .absolute()
+            .left(p.x.min(dims.width - width - px(8.)).max(px(8.)))
+            .top(p.y.min(dims.height - px(94.)).max(px(8.)))
+            .w(width)
+            .p(px(6.))
+            .child(
+                row()
+                    .id("remove-recent")
+                    .when(app(cx).test, |r| {
+                        r.relative().child(self.probe_exact(smoke::REMOVE_RECENT))
+                    })
+                    .h(px(34.))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.soft))
+                    .child("从最近列表移除")
+                    .on_click(cx.listener(|this, _, _, cx| this.forget_recent(false, cx))),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(t.muted)
+                    .text_size(ui_size(12.))
+                    .child("仅移除记录，不删除原文件"),
+            )
+    }
+
+    fn recent(
+        &self,
+        i: usize,
+        path: &Path,
+        bookmark: Option<&Bookmark>,
+        text: Option<&TextBookmark>,
+        cx: &Cx,
+    ) -> Stateful<Div> {
         let t = theme(cx);
         let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
         let title = filename(path);
-        let full = path.display().to_string();
         let open = path.to_owned();
         let separate = open.clone();
+        let remove = open.clone();
         let glyph = icons::path_icon(path);
-        let c = &app(cx).config;
-        let text = c.text_bookmarks.iter().find(|b| b.path == path);
         let kind = match glyph {
             "pdf" => "PDF",
             "book" => "电子书",
@@ -153,6 +208,9 @@ impl WorkspaceWindow {
         };
         row()
             .id(("book", i))
+            .when(app(cx).test && i == 0, |r| {
+                r.relative().child(self.probe_exact(smoke::FIRST_RECENT))
+            })
             .map(|r| self.icon_events(r, anim::IconId("recent", glyph, i), cx))
             .flex_none()
             .gap(px(14.))
@@ -211,11 +269,9 @@ impl WorkspaceWindow {
             )
             .when_some(text.filter(|_| glyph != "pdf"), |r, b| {
                 let progress = b.scroll_ratio.clamp(0., 1.) as f32;
-                let mode = if b.view_mode == ViewMode::Reading {
-                    "阅览"
-                } else {
-                    "源码"
-                };
+                let labels =
+                    mode_labels(DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText));
+                let mode = labels[usize::from(b.view_mode == ViewMode::Source)];
                 r.child(
                     col()
                         .w(px(134.))
@@ -305,13 +361,21 @@ impl WorkspaceWindow {
                     .hover(move |s| s.bg(t.soft))
                     .active(move |s| s.bg(t.line))
                     .child(self.glyph(anim::IconId("recent", "tear", i), 16., false, t.accent, cx))
-                    .tooltip(|_, cx| cx.new(|_| Tip("在独立窗口打开".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip::text("在新窗口打开".into())).into())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
                         this.open_files(vec![separate.clone()], true, w, cx)
                     })),
             )
-            .tooltip(move |_, cx| cx.new(|_| Tip(full.clone())).into())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.recent_target = remove.clone();
+                    this.modal = Modal::Recent(e.position);
+                    cx.notify();
+                }),
+            )
             .on_click(
                 cx.listener(move |this, _, w, cx| {
                     this.open_files(vec![open.clone()], false, w, cx)
@@ -567,13 +631,53 @@ impl WorkspaceWindow {
                             .text_color(t.muted)
                             .child(c.recent_files.len().to_string()),
                     )
-                    .child(div().h(px(1.)).bg(t.line).flex_1()),
+                    .child(div().h(px(1.)).bg(t.line).flex_1())
+                    .child(
+                        row()
+                            .id("clear-recent")
+                            .h(px(30.))
+                            .px_2()
+                            .rounded_md()
+                            .text_size(ui_size(12.))
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.soft).text_color(t.accent))
+                            .child("清空最近列表")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let answer = w.prompt(
+                                    gpui::PromptLevel::Warning,
+                                    "清空最近列表？",
+                                    Some("仅清除列表记录，不删除原文件，也不影响阅读进度和收藏。"),
+                                    &["取消", "清空最近列表"],
+                                    cx,
+                                );
+                                cx.spawn(async move |view, cx| {
+                                    if answer.await.ok() == Some(1) {
+                                        let _ = view
+                                            .update(cx, |this, cx| this.forget_recent(true, cx));
+                                    }
+                                })
+                                .detach();
+                                this.modal = Modal::None;
+                            })),
+                    ),
             );
             let bookmarks: HashMap<_, _> = c.bookmarks.iter().map(|b| (&b.path, b)).collect();
+            // 旧配置可能重复，保留原 iter().find 的首次命中，不复制路径。
+            let mut text = HashMap::new();
+            for b in &c.text_bookmarks {
+                text.entry(&b.path).or_insert(b);
+            }
             for (i, path) in c.recent_files.iter().enumerate() {
                 desk = desk.child(
-                    self.recent(i, path, bookmarks.get(path).copied(), cx)
-                        .mb(px(9.)),
+                    self.recent(
+                        i,
+                        path,
+                        bookmarks.get(path).copied(),
+                        text.get(path).copied(),
+                        cx,
+                    )
+                    .mb(px(9.)),
                 );
             }
         }

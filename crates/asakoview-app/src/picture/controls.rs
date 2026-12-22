@@ -60,6 +60,40 @@ fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
     a.save();
     cx.refresh_windows();
 }
+/// 录制和派发共用冲突表；旧配置即使已有冲突，也不抢走窗口命令。
+fn reserved(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "f10" => "切换无边框",
+        "f11" | "ctrl+shift+f" => "纯净阅读",
+        "f5" => "重新加载图片与文件夹",
+        "space" => "播放或暂停动图",
+        "ctrl+k" => "命令面板",
+        "ctrl+n" => "新建 Markdown 草稿",
+        "ctrl+t" => "新建主页",
+        "ctrl+o" => "打开文件",
+        "ctrl+shift+o" => "在新窗口打开",
+        "ctrl+w" => "关闭标签页",
+        "ctrl+q" => "退出应用",
+        "ctrl+," | "ctrl+，" | "ctrl+comma" => "阅读设置",
+        "alt+home" => "切换主页",
+        "ctrl+tab" | "ctrl+shift+tab" => "切换标签页",
+        "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => "编辑图片与导出",
+        "ctrl+c" => "复制图片",
+        "ctrl+d" => "收藏夹",
+        "ctrl+\\" | "ctrl+backslash" => "切换分栏",
+        "ctrl+shift+b" => "收起或展开工具栏与底栏",
+        "ctrl+shift+e" => "文件树",
+        "ctrl+g" => "跳转页码",
+        "ctrl+f" => "查找",
+        "ctrl++" | "ctrl+=" | "ctrl+shift++" | "ctrl+shift+=" | "ctrl+plus" | "ctrl+add" => "放大",
+        "ctrl+-" | "ctrl+minus" | "ctrl+subtract" => "缩小",
+        "ctrl+0" => "实际大小",
+        "ctrl+1" => "适应宽度",
+        "ctrl+2" => "适应窗口",
+        _ => return None,
+    })
+}
+
 fn bind(prefs: &mut PicturePrefs, slot: usize, key: String) {
     for k in &mut prefs.keys {
         if *k == key {
@@ -83,25 +117,13 @@ impl WorkspaceWindow {
             self.picture_binding = None;
             if name != "escape" {
                 let key = chord(&k.modifiers, name);
-                if k.modifiers.platform
-                    || matches!(
-                        key.as_str(),
-                        "ctrl+q"
-                            | "ctrl+w"
-                            | "ctrl+,"
-                            | "ctrl+tab"
-                            | "ctrl+shift+tab"
-                            | "ctrl+o"
-                            | "ctrl+s"
-                            | "ctrl+c"
-                            | "ctrl+e"
-                            | "ctrl+d"
-                            | "f10"
-                            | "ctrl+\\"
-                            | "ctrl+shift+s"
-                    )
-                {
-                    self.notify("这个组合键是窗口或编辑命令，请换一个", cx);
+                if k.modifiers.platform {
+                    self.notify("系统快捷键不能用来翻页，请换一个", cx);
+                } else if let Some(usage) = reserved(&key) {
+                    self.notify(
+                        format!("{} 已用于「{usage}」，请换一个键", display(&key)),
+                        cx,
+                    );
                 } else {
                     set_pref(cx, |p| {
                         bind(
@@ -132,7 +154,9 @@ impl WorkspaceWindow {
             return self.picture_editor_key(id, e, w, cx);
         }
         let key = chord(&k.modifiers, name);
-        if let Some(i) = p.prefs.keys.iter().position(|binding| binding == &key) {
+        if reserved(&key).is_none()
+            && let Some(i) = p.prefs.keys.iter().position(|binding| binding == &key)
+        {
             self.act(if i % 2 == 0 { Cmd::Prev } else { Cmd::Next }, w, cx);
             return true;
         }
@@ -548,4 +572,39 @@ fn binding_is_exclusive() {
     let mut p = PicturePrefs::default();
     bind(&mut p, 0, "right".into());
     assert_eq!(p.keys, ["right", "", "up", "down"]);
+}
+
+#[test]
+fn core_shortcuts_keep_their_actions() {
+    for key in [
+        "f10",
+        "f11",
+        "f5",
+        "space",
+        "ctrl+k",
+        "ctrl+n",
+        "ctrl+t",
+        "ctrl+o",
+        "ctrl+shift+o",
+        "ctrl+w",
+        "ctrl+q",
+        "ctrl+,",
+        "ctrl+，",
+        "ctrl+comma",
+        "alt+home",
+        "ctrl+tab",
+        "ctrl+shift+tab",
+        "ctrl+shift+s",
+        "ctrl+d",
+        "ctrl+backslash",
+    ] {
+        assert!(
+            reserved(key).is_some_and(|usage| !usage.is_empty()),
+            "{key}"
+        );
+    }
+    assert_eq!(reserved("f5"), Some("重新加载图片与文件夹"));
+    for key in ["left", "right", "up", "down", "j", "shift+k"] {
+        assert_eq!(reserved(key), None);
+    }
 }

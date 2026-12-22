@@ -63,7 +63,11 @@ impl Default for TextBuffer {
 }
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
-        let text = normalize(text);
+        Self::from_normalized(normalize(text))
+    }
+    /// 解码器已统一换行，直接接收正文所有权；其它调用仍从 new 进入。
+    pub(crate) fn from_normalized(text: String) -> Self {
+        debug_assert!(!text.contains('\r'));
         let mut lines = vec![Line::default()];
         lines.extend(Self::starts(&text, Line::default()));
         Self {
@@ -316,6 +320,20 @@ impl TextBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalized_keeps_storage_and_utf16_offsets() {
+        let raw = "一😀\r\n二\r末\n";
+        let text = crate::decode(raw.as_bytes()).unwrap().text;
+        let ptr = text.as_ptr();
+        let buf = TextBuffer::from_normalized(text);
+        let old = TextBuffer::new(raw);
+        assert_eq!(ptr, buf.text().as_ptr());
+        assert_eq!(buf.text(), old.text());
+        for i in 0..=old.text().len() {
+            assert_eq!(buf.byte_to_utf16(i), old.byte_to_utf16(i));
+            assert_eq!(buf.byte_to_line_col(i), old.byte_to_line_col(i));
+        }
+    }
     #[test]
     fn light_search_tracks_lines_and_unicode_ranges() {
         let text = "一页📚\nİ\n一页 一页\nA\n";

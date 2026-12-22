@@ -171,6 +171,9 @@ impl WorkspaceWindow {
     }
     pub fn apply_update(&mut self, cx: &mut Cx) {
         let a = state(cx);
+        if a.notes.busy() {
+            return self.notify(annotations::WRITING, cx);
+        }
         if !a.writing.is_empty() || a.backup_busy {
             self.notify("请等文件保存完成后再重启更新", cx);
             return;

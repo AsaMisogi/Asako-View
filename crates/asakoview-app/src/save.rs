@@ -9,6 +9,19 @@ pub enum Target {
     Quit,
     Update,
 }
+impl Target {
+    fn exits_app(&self, windows: usize) -> bool {
+        matches!(self, Self::Quit | Self::Update) || matches!(self, Self::Window) && windows == 1
+    }
+}
+
+fn owner_window(owner: gpui::EntityId, cx: &App) -> Option<gpui::WindowHandle<WorkspaceWindow>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|h| h.downcast::<WorkspaceWindow>())
+        .find(|h| h.entity(cx).is_ok_and(|v| v.entity_id() == owner))
+}
+
 pub struct ClosePlan {
     target: Target,
     pictures: Vec<(TabId, u64)>,
@@ -69,6 +82,10 @@ impl WorkspaceWindow {
         let Some(mut plan) = self.closing.take() else {
             return;
         };
+        // 另一窗可能在确认期间开始写回；每次推进都重新判断，侧车脏点不参与。
+        if app(cx).notes.busy() && plan.target.exits_app(cx.windows().len()) {
+            return self.notify(annotations::WRITING, cx);
+        }
         if let Some(id) = plan.next(&self.nav, app(cx)) {
             // 小幅无边框图片的窗口可能窄于保存确认框，先恢复普通窗口。
             self.frame.bare = false;
@@ -91,6 +108,56 @@ impl WorkspaceWindow {
                 }
             }
         }
+    }
+    /// 鼠标和键盘共用校验；只有明确点击丢弃才传入 false。
+    pub fn confirm_close(&mut self, keep: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = &mut self.closing else {
+            return;
+        };
+        if plan.busy {
+            return;
+        }
+        let id = plan.ask;
+        if let Some(entry) = app(cx).sessions.get(&id) {
+            if let Some(s) = entry.picture() {
+                if s.editor.busy() {
+                    return;
+                }
+                if keep {
+                    let owner = entry.owner;
+                    self.closing = None;
+                    cx.notify();
+                    if self.nav.tabs.contains(&id) {
+                        self.activate(id, w, cx);
+                    } else if let Some(handle) = owner_window(owner, cx) {
+                        let _ = handle.update(cx, |target, other, cx| {
+                            target.activate(id, other, cx);
+                            other.focus(&target.focus, cx);
+                            if !app(cx).test {
+                                #[cfg(windows)]
+                                tray::reveal(other);
+                                other.activate_window();
+                            }
+                        });
+                    }
+                    return;
+                }
+                plan.pictures.push((id, s.editor.revision()));
+            } else if let Some(s) = entry.text() {
+                if s.file.borrow().saving {
+                    return;
+                }
+                if keep {
+                    plan.busy = true;
+                    cx.notify();
+                    return self.save_text(id, false, w, cx);
+                }
+                let file = s.file.borrow();
+                plan.discarded
+                    .push((s.file.clone(), file.buf.revision(), file.format.clone()));
+            }
+        }
+        self.advance_close(w, cx);
     }
     pub fn confirm_layer(&self, root: Div, cx: &Context<Self>) -> Div {
         let Some(plan) = &self.closing else {
@@ -139,36 +206,9 @@ impl WorkspaceWindow {
                                     cx.notify();
                                     return;
                                 }
-                                let Some(p) = &mut this.closing else { return };
-                                if let Some(s) =
-                                    app(cx).sessions.get(&id).and_then(TabEntry::picture)
-                                {
-                                    if n == 2 {
-                                        this.closing = None;
-                                        if this.nav.tabs.contains(&id) {
-                                            this.activate(id, w, cx);
-                                        }
-                                        cx.notify();
-                                        return;
-                                    }
-                                    if s.editor.busy() {
-                                        return;
-                                    }
-                                    p.pictures.push((id, s.editor.revision()));
+                                if this.closing.as_ref().is_some_and(|p| p.ask == id) {
+                                    this.confirm_close(n == 2, w, cx);
                                 }
-                                if let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::text)
-                                {
-                                    if n == 2 {
-                                        p.busy = true;
-                                        return this.save_text(id, false, w, cx);
-                                    }
-                                    p.discarded.push((
-                                        s.file.clone(),
-                                        s.file.borrow().buf.revision(),
-                                        s.file.borrow().format.clone(),
-                                    ));
-                                }
-                                this.advance_close(w, cx);
                             }))
                     })
                     .child(label),
@@ -192,14 +232,22 @@ impl WorkspaceWindow {
                                 .gap_2()
                                 .text_color(t.accent)
                                 .child(icon("save", 17.))
-                                .child("未保存的更改"),
+                                .child(if image.is_some() {
+                                    "还有未导出的图片编辑"
+                                } else {
+                                    "未保存的更改"
+                                }),
                         )
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(ui_size(17.))
                                 .truncate()
-                                .child(format!("保存对「{name}」的修改？")),
+                                .child(if image.is_some() {
+                                    name
+                                } else {
+                                    format!("保存对「{name}」的修改？")
+                                }),
                         )
                         .child(div().text_color(t.muted).child(if busy {
                             "正在保存…"
@@ -359,17 +407,21 @@ impl WorkspaceWindow {
         let revision = f.buf.revision();
         let text = f.buf.text().to_owned();
         let office = f.office.clone();
+        let expected = f.stamp.filter(|_| f.key == key);
         drop(f);
         state(cx).writing.insert(key.clone());
         let task = cx.background_spawn(async move {
             let result = if let Some(office) = office {
-                office.save(&path, &text).map(|book| Some(Arc::new(book)))
+                office
+                    .save(&path, &text)
+                    .map(|book| (Some(Arc::new(book)), None))
             } else {
-                asakoview_text::save_atomic(&path, &text, &format).map(|_| None)
+                asakoview_text::encoding::save_checked(&path, &text, &format, expected)
+                    .map(|stamp| (None, Some(stamp)))
             };
             (path, format, result)
         });
-        let handle = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
+        let initiator = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
         cx.spawn(async move |_, cx| {
             let (path, format, result) = task.await;
             // 共享视图可能已拆窗，写入结果必须独立于发起窗口回收。
@@ -377,10 +429,11 @@ impl WorkspaceWindow {
                 state(cx).writing.remove(&key);
                 let mut f = file.borrow_mut();
                 f.saving = false;
-                if let Ok(office) = &result
+                if let Ok((office, stamp)) = &result
                     && export.is_none()
                 {
                     f.office = office.clone();
+                    f.stamp = *stamp;
                     f.buf.saved_snapshot(revision);
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
@@ -401,44 +454,55 @@ impl WorkspaceWindow {
                     }
                 }
                 cx.refresh_windows();
-                // 保存中的发起视图可以先于另一份共享视图关闭，交给仍存活的文件所有者。
-                if handle.read(cx).is_ok_and(|v| v.nav.tabs.contains(&id)) {
-                    return Some((handle, id));
-                }
-                // 发起窗口仍在、标签却已合并到别处时，先跟随原标签的新 owner。
+                // 文档跟随标签移动；关闭计划始终留在发起窗口。
                 let sessions = &app(cx).sessions;
                 let (&remaining, e) = sessions.get_key_value(&id).or_else(|| {
                     sessions
                         .iter()
                         .find(|(_, e)| e.text().is_some_and(|s| Rc::ptr_eq(&s.file, &file)))
                 })?;
-                cx.windows()
-                    .into_iter()
-                    .filter_map(|h| h.downcast::<WorkspaceWindow>())
-                    .find(|h| h.entity(cx).is_ok_and(|v| v.entity_id() == e.owner))
-                    .map(|h| (h, remaining))
+                owner_window(e.owner, cx).map(|h| (h, remaining))
             });
-            let Some((handle, id)) = target else { return };
-            let _ = handle.update(cx, |this, w, cx| {
-                let queued = std::mem::take(&mut file.borrow_mut().queued);
+            let queued = std::mem::take(&mut file.borrow_mut().queued);
+            let Some((owner, remaining)) = target else {
+                let _ = initiator.update(cx, |this, _, cx| {
+                    if this.closing.as_ref().is_some_and(|p| p.ask == id) {
+                        this.save_error("原标签已关闭，已取消退出", cx);
+                    }
+                });
+                return;
+            };
+            let retry = queued && file.borrow().is_dirty();
+            if result.is_ok() && !retry && export.is_none() {
+                let _ = owner.update(cx, |this, w, cx| {
+                    if this.nav.reading() == Some(remaining) {
+                        w.set_window_title(&format!("{}  —  AsakoView", file.borrow().title()));
+                    }
+                    this.hook(remaining, asakoview_plugin::Hook::SaveDocument, w, cx);
+                });
+            }
+            // 即使原标签已关闭，共享视图仍可接续排队的保存。进度和错误交还正在等待的窗口。
+            let waiting = cx.update(|cx| {
+                initiator
+                    .read(cx)
+                    .is_ok_and(|v| v.closing.as_ref().is_some_and(|p| p.ask == id && p.busy))
+            });
+            let receiver = if waiting { initiator } else { owner };
+            let _ = receiver.update(cx, |this, w, cx| {
                 if let Err(e) = result {
                     return this.save_error(format!("保存失败：{e:#}"), cx);
                 }
-                if queued && file.borrow().is_dirty() {
-                    return this.save_text(id, false, w, cx);
+                if retry {
+                    if waiting && let Some(plan) = &mut this.closing {
+                        plan.ask = remaining;
+                    }
+                    return this.save_text(remaining, false, w, cx);
                 }
                 if let Some(encoding) = export {
                     this.notify(format!("已另存 {} 副本", encoding.short_label()), cx);
-                    if this.closing.as_ref().is_some_and(|p| p.ask == id) {
-                        this.advance_close(w, cx);
-                    }
-                    return;
+                } else {
+                    this.notify("已保存", cx);
                 }
-                if this.nav.reading() == Some(id) {
-                    w.set_window_title(&format!("{}  —  AsakoView", file.borrow().title()));
-                }
-                this.hook(id, asakoview_plugin::Hook::SaveDocument, w, cx);
-                this.notify("已保存", cx);
                 if this.closing.as_ref().is_some_and(|p| p.ask == id) {
                     this.advance_close(w, cx);
                 }
@@ -489,6 +553,14 @@ mod tests {
         assert!(!f.is_dirty());
         f.format.line_ending = asakoview_text::LineEnding::CrLf;
         assert!(f.is_dirty());
+    }
+    #[test]
+    fn only_process_exit_waits_for_document_writes() {
+        assert!(Target::Window.exits_app(1));
+        assert!(!Target::Window.exits_app(2));
+        assert!(Target::Quit.exits_app(2));
+        assert!(Target::Update.exits_app(2));
+        assert!(!Target::Tabs(vec![1]).exits_app(1));
     }
     #[test]
     fn quit_rechecks_discarded_revision_and_last_window() {

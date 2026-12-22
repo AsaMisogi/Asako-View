@@ -1,6 +1,7 @@
 //! 只把快览和可见细节交给图集。高分辨率原图用 Arc 在后台按需切片，
 //! 从不在滚轮帧复制整图，也不让一张大图在转成图块的瞬间吃两份原图内存。
 use super::*;
+use asakoview_image::edit::SourceStamp;
 use image::RgbaImage;
 use std::sync::{
     LazyLock,
@@ -33,6 +34,7 @@ type Tile = (u32, u32, u32);
 #[derive(Default)]
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
+    stamp: Option<SourceStamp>,
     pub error: Option<String>,
     pub(super) preview: Option<(u32, Image)>,
     pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
@@ -81,6 +83,18 @@ impl Asset {
         self.ready = self.preview.as_ref().is_some_and(|(s, _)| *s == 1);
     }
 }
+/// 先移出纹理，再清理浏览层；图集中的这一项从此由编辑器负责释放。
+pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), Image)> {
+    if p.rotation != 0 {
+        return None;
+    }
+    let asset = p.assets.get_mut(&p.path)?;
+    if asset.player.is_some() || asset.error.is_some() {
+        return None;
+    }
+    Some((asset.stamp?, asset.size?, asset.preview.take()?.1))
+}
+
 pub(super) fn clear(id: TabId, cx: &mut App) {
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
@@ -88,7 +102,7 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
 }
 
 enum Output {
-    Preview((u32, u32), u32, Image),
+    Preview((u32, u32), u32, Image, Option<SourceStamp>),
     Detail(u32, Arc<RgbaImage>),
     Finish(Result<bool, String>),
 }
@@ -124,10 +138,10 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
             let _slot = slot;
             let mut full = false;
             let mut first = true;
-            let result = asakoview_image::load_while(
+            let result = asakoview_image::load_stamped_while(
                 &file,
                 || !tx.is_closed(),
-                |l| {
+                |l, stamp| {
                     if tx.is_closed() {
                         return false;
                     }
@@ -144,7 +158,7 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                     };
                     full = l.scale == 1;
                     let out = if first {
-                        Output::Preview(dims, l.scale, texture(pixels))
+                        Output::Preview(dims, l.scale, texture(pixels), stamp)
                     } else {
                         Output::Detail(l.scale, Arc::new(pixels))
                     };
@@ -168,10 +182,20 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                     return;
                 };
                 let show = a.visible.load(Ordering::Relaxed);
+                let mut stale = None;
                 match message {
-                    Output::Preview(size, scale, image) => {
+                    Output::Preview(size, scale, image, stamp) => {
+                        // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
+                        if a.preview.is_some()
+                            && a.stamp != stamp
+                            && let Some((_, old)) = a.preview.take()
+                        {
+                            a.levels.clear();
+                            stale = Some(old);
+                        }
                         a.size = Some(size);
                         if a.preview.is_none() {
+                            a.stamp = stamp;
                             a.preview = Some((scale, image));
                         }
                     }
@@ -187,6 +211,9 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                             Err(error) => a.error = Some(error),
                         }
                     }
+                }
+                if let Some(old) = stale {
+                    cx.drop_image(old, None);
                 }
                 if show {
                     cx.notify(owner);
@@ -305,18 +332,23 @@ pub(super) fn attach_player(
     cx: &mut App,
     id: TabId,
     path: &Path,
-    player: playback::Player,
+    mut player: playback::Player,
 ) -> bool {
     let Some(e) = state(cx).sessions.get_mut(&id) else {
         return false;
     };
     let owner = e.owner;
-    let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(path)) else {
+    let Some(p) = e.picture_mut() else {
+        return false;
+    };
+    player.set_hidden(p.window_hidden);
+    let Some(a) = p.assets.get_mut(path) else {
         return false;
     };
     if !a.visible.load(Ordering::Relaxed) {
         return false;
     }
+    a.stamp = None;
     a.player = Some(player);
     // 确认存在时间轴后马上释放静态封面的高分辨率层；动图使用整帧纹理。
     a.levels.clear();

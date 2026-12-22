@@ -399,6 +399,44 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
         )
 }
 
+/// 保存上次消耗的命中数（不是绘出的刻度数），保证跨批次边界去重与一次扫描一致。
+#[derive(Default)]
+pub struct Sparse {
+    pub rows: Vec<f32>,
+    consumed: usize,
+}
+impl Sparse {
+    pub fn reset(&mut self) {
+        self.rows.clear();
+        self.consumed = 0;
+    }
+    pub fn extend<T>(&mut self, items: &[T], spacing: f32, project: impl Fn(&T) -> f32) {
+        if items.len() < self.consumed {
+            self.reset();
+        }
+        let mut last = self.rows.last().copied().unwrap_or(-spacing);
+        for item in &items[self.consumed..] {
+            let y = project(item);
+            if (y - last).abs() < spacing {
+                continue;
+            }
+            self.rows.push(y);
+            last = y;
+        }
+        self.consumed = items.len();
+    }
+}
+
+#[derive(Default)]
+pub struct Ruler {
+    geometry: Option<(usize, f32, f64, bool, u64)>,
+    generation: u64,
+    hits: Sparse,
+    revision: Option<u64>,
+    // 不合并标注：原顺序及重叠颜色也是用户信息。
+    marks: Vec<(f32, u32)>,
+}
+
 /// 命中可能有数千条；相邻的同色刻度按屏幕像素合并，避免构造几千个交互元素。
 fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
     let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
@@ -418,50 +456,91 @@ fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
         });
         (((page_rect.y + y) / height) as f32 * h).floor()
     };
-    let mut last = -3.;
-    for hit in &s.search.hits {
-        let y = project(hit.page, hit.rects.first().copied());
-        if (y - last).abs() < 3. {
-            continue;
-        }
-        last = y;
+    let mut cache = s.ruler.borrow_mut();
+    let key = (
+        s.meta.pages.len(),
+        h,
+        z,
+        s.paged.is_some(),
+        s.layout_revision,
+    );
+    if cache.geometry != Some(key) {
+        cache.geometry = Some(key);
+        cache.hits.reset();
+        cache.revision = None;
+    }
+    if cache.generation != s.search_generation {
+        cache.generation = s.search_generation;
+        cache.hits.reset();
+    }
+    cache.hits.extend(&s.search.hits, 3., |hit| {
+        project(hit.page, hit.rects.first().copied())
+    });
+    for &y in &cache.hits.rows {
         let b = Bounds::new(area.origin + point(px(1.), px(y)), size(px(7.), px(1.)));
         w.paint_quad(fill(b, rgba(0xe59a32dc)));
     }
-    for item in app(cx).notes.list(&s.meta) {
-        let a = &item.annotation;
-        if a.page >= s.meta.pages.len() {
-            continue;
+    let notes = &app(cx).notes;
+    if cache.revision != Some(notes.revision) {
+        cache.revision = Some(notes.revision);
+        cache.marks.clear();
+        for item in notes.list(&s.meta) {
+            let a = &item.annotation;
+            if a.page >= s.meta.pages.len() {
+                continue;
+            }
+            let size_pt = s.meta.pages[a.page];
+            let point_rect = |x, y| TextRect {
+                x,
+                y,
+                width: 0.,
+                height: 0.,
+            };
+            let b = match &a.mark {
+                Mark::Highlight(r) | Mark::Underline(r) | Mark::Strikeout(r) => r.first().copied(),
+                Mark::Note {
+                    position: (x, y), ..
+                } => Some(point_rect(*x, *y)),
+                Mark::Ink { strokes, .. } => strokes
+                    .first()
+                    .and_then(|v| v.first())
+                    .map(|&(x, y)| point_rect(x * size_pt.width, y * size_pt.height)),
+            };
+            cache
+                .marks
+                .push((project(a.page, b), annotations::tint(a.color, 255)));
         }
-        let size_pt = s.meta.pages[a.page];
-        let point_rect = |x, y| TextRect {
-            x,
-            y,
-            width: 0.,
-            height: 0.,
-        };
-        let b = match &a.mark {
-            Mark::Highlight(r) | Mark::Underline(r) | Mark::Strikeout(r) => r.first().copied(),
-            Mark::Note {
-                position: (x, y), ..
-            } => Some(point_rect(*x, *y)),
-            Mark::Ink { strokes, .. } => strokes
-                .first()
-                .and_then(|v| v.first())
-                .map(|&(x, y)| point_rect(x * size_pt.width, y * size_pt.height)),
-        };
-        let y = project(a.page, b);
+    }
+    for &(y, color) in &cache.marks {
         let rect = Bounds::new(
             area.origin + point(px(7.), px(y - 2.)),
             size(px(5.), px(5.)),
         );
-        w.paint_quad(fill(rect, rgba(annotations::tint(a.color, 255))).corner_radii(px(2.5)));
+        w.paint_quad(fill(rect, rgba(color)).corner_radii(px(2.5)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_ticks_reuse_append_and_reset() {
+        let mut ticks = Sparse::default();
+        let hits: Vec<_> = (0..100_000).collect();
+        let y = |&i: &i32| (i as f32 / 100_000. * 800.).floor();
+        ticks.extend(&hits[..1001], 3., y);
+        ticks.extend(&hits, 3., y);
+        assert_eq!(
+            ticks.rows,
+            (0..800).step_by(3).map(|i| i as f32).collect::<Vec<_>>()
+        );
+        ticks.extend(&hits, 3., |_| panic!("未变化时不应重新投影"));
+        ticks.reset();
+        ticks.extend(&[8., 7., 6., 7., 9.], 2., |&y| y);
+        assert_eq!(ticks.rows, [8., 6., 9.]);
+        ticks.extend::<f32>(&[], 2., |&y| y);
+        assert!(ticks.rows.is_empty());
+    }
     #[test]
     fn minimap_preserves_both_targets_in_a_spread() {
         let mut s = test_session();

@@ -329,6 +329,7 @@ pub enum Modal {
     ViewMenu,
     Tab(TabId, f32, f32),
     Bars(Point<Pixels>),
+    Recent(Point<Pixels>),
     Note(Option<u64>),
 }
 #[derive(Clone, Copy)]
@@ -348,6 +349,60 @@ pub enum Drag {
     Ink(TabId),
     Tab(tabbar::TabDrag),
 }
+/// 调整的是加载次序，票据和插入位置始终用原下标。丢失、被用户关闭的项不占位。
+fn load_queue(paths: Vec<PathBuf>, active: Option<usize>) -> Vec<(usize, PathBuf)> {
+    let mut queue: Vec<_> = paths.into_iter().enumerate().collect();
+    if let Some(index) = active.filter(|&i| i < queue.len()) {
+        queue[..=index].rotate_right(1);
+    }
+    queue
+}
+
+/// 活动项先到，随后较早的项顺次插在它之前；不重排用户同时打开或拖动的其它标签。
+fn restore_slot(
+    tabs: &mut Vec<TabId>,
+    anchor: &mut Option<TabId>,
+    active: Option<usize>,
+    index: usize,
+    id: TabId,
+) {
+    let Some(active) = active else {
+        return;
+    };
+    if index == active {
+        *anchor = Some(id);
+    }
+    if index < active
+        && tabs.last() == Some(&id)
+        && let Some(pos) = tabs.iter().position(|t| Some(*t) == *anchor)
+    {
+        tabs.pop();
+        tabs.insert(pos, id);
+    }
+}
+
+#[test]
+fn active_first_preserves_slots_and_skips_missing() {
+    let paths = ["slow.epub", "missing", "read.pdf", "last.txt"]
+        .map(PathBuf::from)
+        .to_vec();
+    let queue = load_queue(paths.clone(), Some(2));
+    assert_eq!(queue.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 0, 1, 3]);
+    let mut tabs = vec![8];
+    let mut anchor = None;
+    for (i, _) in queue {
+        if i == 1 {
+            continue;
+        }
+        tabs.push(i);
+        restore_slot(&mut tabs, &mut anchor, Some(2), i, i);
+    }
+    assert_eq!(tabs, [8, 0, 2, 3]);
+    for active in [None, Some(99)] {
+        assert_eq!(load_queue(paths.clone(), active)[0].0, 0);
+    }
+}
+
 /// active 是会话快照和返回操作需要的“上次阅读”；只有 reading() 能接收文档命令。
 /// 主页不是一个虚构的 PDF 标签，切入时不要 retire，更不能清理它的纹理。
 pub struct Navigation {
@@ -412,6 +467,7 @@ pub struct WorkspaceWindow {
     pub side: bool,
     pub drawer: usize,
     pub shelf: favorites::Shelf,
+    pub recent_target: PathBuf,
     pub split: Option<split::Split>,
     pub frame: frame::Frame,
     pub clean: bool,
@@ -503,9 +559,30 @@ pub fn open_window(
                     });
                     false
                 });
-                cx.observe_window_visibility(w, |_, _, w, cx| {
+            }
+            if !app(cx).test {
+                cx.observe_window_visibility(w, |this: &mut WorkspaceWindow, _, w, cx| {
+                    #[cfg(windows)]
+                    let hidden = tray::hidden(w);
+                    #[cfg(not(windows))]
+                    let hidden = !w.is_visible();
+                    let owner = cx.entity_id();
+                    for id in &this.nav.tabs {
+                        if let Some(e) = state(cx).sessions.get_mut(id).filter(|e| e.owner == owner)
+                        {
+                            if let Some(p) = e.picture_mut() {
+                                p.set_window_hidden(hidden);
+                            } else if hidden && let Some(s) = e.pdf_mut() {
+                                s.plan.clear();
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
                     if tray::minimized(w) {
                         tray::hide(w, cx, false);
+                    }
+                    if !hidden {
+                        cx.notify();
                     }
                 })
                 .detach();
@@ -551,6 +628,10 @@ pub fn open_window(
             cx.on_release(move |this: &mut WorkspaceWindow, cx| {
                 if !app(cx).shutting_down && cx.windows().is_empty() {
                     state(cx).snapshot(&this.nav.tabs, this.nav.active);
+                }
+                // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
+                if app(cx).restoring == Some(entity) {
+                    state(cx).restoring = None;
                 }
                 for id in this.nav.tabs.drain(..) {
                     if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
@@ -602,6 +683,7 @@ pub fn open_window(
                 find_width: 0.,
                 copying: false,
                 picture_binding: None,
+                recent_target: PathBuf::new(),
                 placement: None,
                 toast: None,
                 space: false,
@@ -738,6 +820,8 @@ impl WorkspaceWindow {
         }
         if restore.is_none() {
             self.message = None;
+        } else {
+            state(cx).restoring = Some(cx.entity_id());
         }
         self.modal = Modal::None;
         self.font_picker = None;
@@ -748,7 +832,8 @@ impl WorkspaceWindow {
         cx.notify();
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
-            let mut paths = paths.into_iter().enumerate().peekable();
+            let mut paths = load_queue(paths, restore).into_iter().peekable();
+            let mut anchor = None;
             let mut ahead = None;
             while let Some((index, path)) = paths.next() {
                 let prepared = ahead.take();
@@ -768,7 +853,9 @@ impl WorkspaceWindow {
                         if let Some(path) = path {
                             let activate =
                                 restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            let id = app(cx).next_id + 1;
                             this.add_picture(path, activate, restore.is_none(), home.take(), w, cx);
+                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         } else if restore.is_none() {
                             this.message = Some("图片不存在或无法读取".into());
                         }
@@ -812,7 +899,9 @@ impl WorkspaceWindow {
                         if let Some(file) = file {
                             let activate =
                                 restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            let id = app(cx).next_id + 1;
                             this.add_text(file, activate, restore.is_none(), home.take(), w, cx);
+                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         }
                         cx.notify();
                     });
@@ -849,7 +938,9 @@ impl WorkspaceWindow {
                     }
                     // 连开书籍最多预排下一本，不为整个目录同时启动几十个转换器。
                     // 这里只准备磁盘副本；标签顺序、原书校验和 PDFium 句柄仍在当轮决定。
-                    if kind == Some(DocumentKind::Epub)
+                    // 恢复时一次只排一本，活动项不与后台 Calibre 争资源。
+                    if restore.is_none()
+                        && kind == Some(DocumentKind::Epub)
                         && let Some((_, next)) = paths.peek()
                         && next != &path
                         && DocumentKind::from_path(next) == Some(DocumentKind::Epub)
@@ -946,6 +1037,7 @@ impl WorkspaceWindow {
                             );
                             // 主动转入后台，或者已在另一标签阅读：只加入标签栏，不占用主页。
                             this.attach(id, activate, home.take().filter(|_| focus), w, cx);
+                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         }
                     }
                     cx.notify();
@@ -954,6 +1046,9 @@ impl WorkspaceWindow {
                 if let Some((engine, id)) = orphan {
                     drop(engine.close(id));
                 }
+            }
+            if restore.is_some() {
+                let _ = cx.update(|_, cx| state(cx).restoring = None);
             }
         })
         .detach();
@@ -1143,6 +1238,7 @@ impl WorkspaceWindow {
             {
                 let book = edit(cx, id);
                 book.freeze();
+                book.plan.clear();
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
                     book.search = Default::default();
@@ -1539,11 +1635,7 @@ impl WorkspaceWindow {
             DefaultSize(delta) => {
                 self.modal = Modal::Settings;
                 let a = state(cx);
-                a.config.content_font_size = if delta == 0 {
-                    16.
-                } else {
-                    (a.config.content_font_size + delta as f32).clamp(12., 32.)
-                };
+                a.config.content_font_size = reading_size(a.config.content_font_size, delta);
                 a.save();
                 cx.refresh_windows();
             }
@@ -1923,6 +2015,8 @@ impl WorkspaceWindow {
             if key == "escape" {
                 self.closing = None;
                 cx.notify();
+            } else if key == "enter" && !e.is_held {
+                self.confirm_close(true, w, cx);
             }
             cx.stop_propagation();
             return;
@@ -2101,6 +2195,12 @@ fn search_terms_stay_one_parameter() {
 }
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(warning) = app(cx).notes.memory_warning
+            && w.is_window_active()
+        {
+            state(cx).notes.memory_warning = None;
+            self.notify(warning, cx);
+        }
         w.set_rem_size(px(16. * app(cx).config.ui_font_scale));
         let t = theme(cx);
         let now = Instant::now();

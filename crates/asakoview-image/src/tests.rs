@@ -15,6 +15,20 @@ fn file_signature_wins_and_static_png_does_not_animate() -> Result<()> {
     assert_eq!(decode(&path)?, image);
     play(&path, |_, _| panic!("静态 PNG 不应重复解码"))?;
     assert!(timeline(&path, || true)?.is_none());
+    let mut version = None;
+    load_stamped_while(
+        &path,
+        || true,
+        |level, stamp| {
+            assert_eq!(level.pixels, image);
+            version = stamp;
+            false
+        },
+    )?;
+    let stamp = version.unwrap();
+    assert!(unchanged_still(&path, stamp)?);
+    fs::write(&path, b"new")?;
+    assert!(!unchanged_still(&path, stamp)?);
     Ok(())
 }
 
@@ -57,6 +71,7 @@ fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
         ))?;
     }
     drop(gif);
+    assert!(!unchanged_still(&path, edit::SourceStamp::read(&path)?)?);
     let mut frames = vec![];
     play(&path, |image, delay| {
         frames.push((image[(0, 0)][0], delay.as_millis()));

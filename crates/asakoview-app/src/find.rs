@@ -78,7 +78,7 @@ impl WorkspaceWindow {
         e.pane().take();
         if let Some(s) = e.pdf_mut() {
             s.search = Default::default();
-            s.source.flow.clear_search();
+            s.source.flow.close_search();
             s.source.target = None;
         } else if let Some(s) = e.text_mut() {
             // 关闭搜索只折叠由搜索产生的选区，不清掉后来手动选择的正文。
@@ -89,7 +89,7 @@ impl WorkspaceWindow {
             {
                 s.flow.anchor = s.flow.head;
             }
-            s.flow.clear_search();
+            s.flow.close_search();
         }
         self.modal = Modal::None;
         self.field = Default::default();

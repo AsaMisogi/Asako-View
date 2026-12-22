@@ -163,14 +163,19 @@ struct History {
 }
 #[derive(Default)]
 pub struct Notes {
+    // 同一页原位修改也要刷新进度轨，不能只比较标注总数。
+    pub revision: u64,
     writer: Option<Sidecar>,
     paused: bool,
     pub write_error: Option<String>,
+    pub memory_warning: Option<&'static str>,
     notebook: Notebook,
     histories: HashMap<DocumentId, History>,
     error: Option<String>,
     saving: HashSet<PathBuf>,
 }
+pub const WRITING: &str = "正在将标注写入文档，请稍候…";
+
 impl Notes {
     pub fn load(path: PathBuf) -> Self {
         match Notebook::load(&path) {
@@ -369,6 +374,7 @@ impl Notes {
             }
         };
         let Some(edit) = edit else { return Ok(()) };
+        self.revision = self.revision.wrapping_add(1);
         let changed = edit.after.as_ref().or(edit.before.as_ref()).map(|a| a.id);
         if !matches!(action, Undo | Redo) {
             h.stack.record(edit.clone());
@@ -385,6 +391,11 @@ impl Notes {
                 excerpt,
             });
             items.sort_by_key(|m| (m.annotation.page, m.annotation.id));
+        }
+        // 没有数据目录时，首笔标注才提示一次。后续仍可编辑和显式写回。
+        if self.writer.is_none() && self.notebook.layers.is_empty() {
+            self.memory_warning =
+                Some("数据目录不可用，标注仅保存在内存中，退出前请按 Ctrl+S 写入文档");
         }
         let layer = self.notebook.layers.entry(s.meta.path.clone()).or_default();
         layer.dirty = h.baseline.as_ref() != Some(items);
@@ -420,7 +431,7 @@ pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
                 .hover(move |s| s.bg(t.canvas))
                 .active(move |s| s.bg(t.line))
                 .child(div().size(px(14.)).bg(fill).rounded_full())
-                .tooltip(move |_, cx| cx.new(|_| Tip(format!("高亮 · {name}"))).into())
+                .tooltip(move |_, cx| cx.new(|_| Tip::text(format!("高亮 · {name}"))).into())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.act(Cmd::Mark(Annotate::Highlight(color)), w, cx)
                 })),
@@ -544,7 +555,7 @@ impl WorkspaceWindow {
                         rgb(0x49331d),
                         cx,
                     ))
-                    .tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(text.clone())).into())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.act(Cmd::Mark(Annotate::Note(Some(key))), w, cx)
@@ -775,7 +786,7 @@ impl WorkspaceWindow {
             ));
             tools = tools.child(self.button_in(
                 anim::IconId("selection", "web", 0),
-                "用默认浏览器搜索选词",
+                "用 Bing 搜索所选文字 ↗",
                 Cmd::WebSearch,
                 false,
                 cx,
@@ -836,7 +847,7 @@ impl WorkspaceWindow {
                                 .hover(move |s| s.bg(t.soft))
                                 .cursor_pointer()
                                 .child(label)
-                                .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
+                                .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.act(Cmd::Run(i, j), w, cx)
                                 })),
@@ -929,7 +940,7 @@ impl WorkspaceWindow {
                             .child(n),
                     )
                 })
-                .tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
+                .tooltip(move |_, cx| cx.new(|_| Tip::text(text.clone())).into())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.act(Cmd::Mark(Annotate::Locate(key)), w, cx)
                 }));
@@ -1120,6 +1131,21 @@ mod persistence {
                 },
             }),
         )
+    }
+
+    #[test]
+    fn first_memory_only_edit_warns_but_does_not_block_exit() -> anyhow::Result<()> {
+        let mut notes = Notes::default();
+        let s = test_session();
+        assert!(notes.memory_warning.is_none());
+        add(&mut notes, &s)?;
+        assert!(notes.memory_warning.take().unwrap().contains("内存"));
+        add(&mut notes, &s)?;
+        assert!(notes.memory_warning.is_none());
+        assert!(notes.dirty(&s.meta.path) && !notes.busy());
+        notes.saving.insert(s.meta.path.clone());
+        assert!(notes.busy());
+        Ok(())
     }
 
     #[test]

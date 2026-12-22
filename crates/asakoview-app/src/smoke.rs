@@ -28,7 +28,9 @@ pub const MERGE_TAB: usize = 19;
 pub const MENU_HUD: usize = 20;
 pub const MENU_FIND: usize = 21;
 pub const MENU_SAGE: usize = 22;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 23]>;
+pub const FIRST_RECENT: usize = 23;
+pub const REMOVE_RECENT: usize = 24;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 25]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -129,11 +131,9 @@ impl NativeDrag {
         let mut p = POINT::default();
         let mut b = RECT::default();
         unsafe {
-            anyhow::ensure!(
-                GetClientRect(h, &mut b) != 0
-                    && ClientToScreen(h, &mut p) != 0
-                    && IsWindowVisible(h) == 0
-            );
+            anyhow::ensure!(GetClientRect(h, &mut b) != 0, "无法取得客户区");
+            anyhow::ensure!(ClientToScreen(h, &mut p) != 0, "无法转换客户区坐标");
+            anyhow::ensure!(IsWindowVisible(h) == 0, "冒烟窗口不应变为可见");
         }
         Ok((p.x, p.y, b.right, b.bottom))
     }
@@ -511,6 +511,13 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         shortcut(w, cx, "ctrl-w");
                         ensure!(root.read(cx).closing.is_some(), "未导出时应先提醒");
                         draw(w, cx);
+                        shortcut(w, cx, "enter");
+                        ensure!(
+                            root.read(cx).closing.is_none()
+                                && tab(cx, id).picture().unwrap().editor.dirty(),
+                            "回车应继续编辑，不应丢弃"
+                        );
+                        shortcut(w, cx, "ctrl-w");
                         shortcut(w, cx, "escape");
                         shortcut(w, cx, "ctrl-z");
                         stage = 10;
@@ -543,7 +550,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
             match result {
                 Ok(Ok(false)) => continue,
                 Ok(Ok(true)) => ok.set(true),
-                Err(err) | Ok(Err(err)) => eprintln!("图片冒烟失败：{err:#}"),
+                Err(err) | Ok(Err(err)) => eprintln!("图片冒烟失败，阶段 {stage}：{err:#}"),
             }
             cx.update(|cx| cx.quit());
             break;
@@ -1442,7 +1449,52 @@ impl Check {
                 if state(cx).cache.lru.get(&key).is_none() {
                     return Ok(false);
                 }
-                println!("10% 定位末页，缩略图请求范围 {:?}", doc(cx, id).thumb_range);
+                let s = doc(cx, id);
+                // 等所有实际底图进入场景，再核对换档前后的采样和兜底。
+                if s.plan
+                    .iter()
+                    .any(|(k, p)| *p == Priority::VisibleBase && !s.painted.contains(k))
+                {
+                    return Ok(false);
+                }
+                // 用同一帧实际可见页和 DPI 计算旧、新底图 BGRA 需求，不混入高清瓦片和驻留旧页。
+                let bytes = |fixed: bool| {
+                    s.base_edges
+                        .iter()
+                        .map(|(&page, &edge)| {
+                            let base = Layer::Base {
+                                long_edge: if fixed { BASE_LONG_EDGE } else { edge },
+                            };
+                            let region = base.region(s.layout.size(page)).unwrap();
+                            u64::from(region.width) * u64::from(region.height) * 4
+                        })
+                        .sum::<u64>()
+                };
+                println!(
+                    "10% 定位末页，缩略图请求范围 {:?} · 同屏 {} 页底图需求 {} → {} B",
+                    s.thumb_range,
+                    s.base_edges.len(),
+                    bytes(true),
+                    bytes(false)
+                );
+                let page = s.current();
+                let eye = s.view.clone();
+                let s = edit(cx, id);
+                s.zoom(1.);
+                s.jump(page);
+                // 同一主线程回合内不可能交还新图，必须仍能画出同页底图。
+                draw(w, cx);
+                let s = doc(cx, id);
+                ensure!(
+                    s.base_edges.get(&page) == Some(&BASE_LONG_EDGE)
+                        && s.painted
+                            .iter()
+                            .any(|k| k.0.page == page && matches!(k.0.layer, Layer::Base { .. })),
+                    "低倍率回到 100% 时底图断档"
+                );
+                let s = edit(cx, id);
+                s.view = eye;
+                s.destination = Some(page);
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Side, w, cx);
                     this.act(Cmd::Fit(false), w, cx);
@@ -1735,6 +1787,16 @@ impl Check {
                         prefer_character_input: false,
                     }),
                     cx,
+                );
+                ensure!(app(cx).notes.busy(), "标注没有进入写回状态");
+                shortcut(w, cx, "ctrl-q");
+                ensure!(
+                    self.root
+                        .read(cx)
+                        .toast
+                        .as_ref()
+                        .is_some_and(|t| t.message == annotations::WRITING),
+                    "标注写回中应阻止提前退出"
                 );
                 self.since = Instant::now();
                 self.stage = 15;
@@ -2625,11 +2687,9 @@ impl Check {
                         && Some(&actual) == self.bookmark.as_ref(),
                     "重开未恢复精确位置：{actual:?}"
                 );
-                let path = s.meta.path.clone();
-                let other = self.transfer.as_ref().unwrap().1.path.clone();
-                let missing = path.with_file_name("missing.pdf");
                 // 两份独立 PDF 使用各自的布局，调整分隔线只改变可用宽度。
                 let peer = *root.nav.tabs.iter().find(|&&i| i != id).unwrap();
+                TextureCache::resize(128, w, cx);
                 shortcut(w, cx, "ctrl-\\");
                 draw(w, cx);
                 ensure!(
@@ -2651,6 +2711,58 @@ impl Check {
                     doc(cx, id).dimensions.0 > doc(cx, peer).dimensions.0,
                     "两份 PDF 没有各自调整宽度"
                 );
+                self.stage = 123;
+            }
+            123 => {
+                // 两栏同书，两套视口。真实等候所有可见瓦片，并核对共享键只有一张工单。
+                let peer = *root.nav.tabs.iter().find(|&&i| i != id).unwrap();
+                let panes = [s, doc(cx, peer)];
+                let mut visible = HashSet::new();
+                let mut total = 0;
+                let mut ready = true;
+                for pane in panes {
+                    for &(key, p) in &pane.plan {
+                        if !matches!(p, Priority::VisibleBase | Priority::VisibleTile) {
+                            continue;
+                        }
+                        total += 1;
+                        visible.insert(key);
+                        ensure!(
+                            panes.iter().filter(|s| s.pending(&key).is_some()).count() <= 1,
+                            "同页重复派工"
+                        );
+                        ready &= pane.painted.contains(&key);
+                    }
+                }
+                if total == 0 || !ready || panes.iter().any(|s| s.motion.is_some()) {
+                    return Ok(false);
+                }
+                let path = s.meta.path.clone();
+                let other = self.transfer.as_ref().unwrap().1.path.clone();
+                let missing = path.with_file_name("missing.pdf");
+                let bytes = app(cx).cache.lru.used();
+                ensure!(bytes <= 128 << 20);
+                for _ in 0..12 {
+                    draw(w, cx);
+                    for i in [id, peer] {
+                        let s = doc(cx, i);
+                        ensure!(
+                            s.plan
+                                .iter()
+                                .filter(|(_, p)| matches!(
+                                    p,
+                                    Priority::VisibleBase | Priority::VisibleTile
+                                ))
+                                .all(|(k, _)| s.painted.contains(k) && s.pending(k).is_none()),
+                            "静止分栏反复补图"
+                        );
+                    }
+                }
+                println!(
+                    "128 MiB 双栏可见需求 {total} 项 → {} 个独立键，缓存 {bytes} B，连续 12 帧无可见补图",
+                    visible.len()
+                );
+                TextureCache::resize(256, w, cx);
                 shortcut(w, cx, "ctrl-\\");
                 draw(w, cx);
                 ensure!(
@@ -3566,7 +3678,9 @@ impl TextCheck {
                 shortcut(w, cx, "escape");
                 ensure!(
                     !root.read(cx).find_open(cx)
-                        && tab(cx, id).text().unwrap().flow.hits.is_empty(),
+                        && tab(cx, id).text().unwrap().flow.hits.is_empty()
+                        && tab(cx, id).text().unwrap().flow.hits.capacity() == 0
+                        && tab(cx, id).text().unwrap().flow.hit_items.capacity() == 0,
                     "手动关闭后残留搜索"
                 );
                 println!("输入自动检索、输入框反向划词、正文焦点、结果列表跳转与滚动、显式关闭 OK");
@@ -3581,6 +3695,26 @@ impl TextCheck {
                 ensure!(
                     v.nav.home && v.nav.tabs.len() == prior + 1 && tab(cx, home).icon() == "home",
                     "加号未创建主页"
+                );
+                // 模拟另一窗口在菜单打开后重排历史，仍只移除原本右击的记录。
+                let target = app(cx).config.recent_files[0].clone();
+                let count = app(cx).config.recent_files.len();
+                v.books_scroll.set_offset(point(px(0.), px(-400.)));
+                draw(w, cx);
+                let pos = root.read(cx).probes[FIRST_RECENT].get().center();
+                press(w, cx, pos, MouseButton::Right, 1);
+                ensure!(
+                    matches!(root.read(cx).modal, Modal::Recent(_)),
+                    "最近阅读右键菜单未打开：{pos:?}"
+                );
+                state(cx).config.recent_files.swap(0, 1);
+                draw(w, cx);
+                let remove = root.read(cx).probes[REMOVE_RECENT].get().center();
+                click(w, cx, remove);
+                let recent = &app(cx).config.recent_files;
+                ensure!(
+                    recent.len() == count - 1 && !recent.contains(&target) && target.is_file(),
+                    "移除历史记录影响了其他项目或原文件"
                 );
                 // 从真实主页开始走每种草稿的生产输入路径，包括空的 A1 和中文。
                 // 撤销应能回到干净状态；关闭后不应残留“未保存”弹窗。
@@ -3653,8 +3787,64 @@ impl TextCheck {
                 let mut b = w.bounds();
                 b.origin += point(px(75.), px(130.));
                 open_window(Some(b), None, false, cx).detach();
-                self.stage = 26;
+                self.stage = 29;
                 return Ok(false);
+            }
+            // 在空窗发起退出，另一窗同时保留已命名长文和未命名草稿。
+            29..=31 => {
+                let Some(other) = cx.windows().into_iter().find(|h| *h != w.window_handle()) else {
+                    return Ok(false);
+                };
+                let initiator = other.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
+                let long = v.nav.tabs[0];
+                let file = tab(cx, long).text().unwrap().file.clone();
+                if file.borrow().saving {
+                    return Ok(false);
+                }
+                let path = file.borrow().path.clone().unwrap();
+                match self.stage {
+                    29 => {
+                        text_editor::replace(long, 0..0, "跨窗保存", false, cx);
+                        other.update(cx, |_, w, cx| {
+                            draw(w, cx);
+                            shortcut(w, cx, "ctrl-q");
+                            draw(w, cx);
+                            shortcut(w, cx, "enter");
+                        })?;
+                        ensure!(file.borrow().saving, "退出确认未开始保存另一窗口的长文");
+                        // 保存期间再编辑，不能让旧回调越过新修订。
+                        text_editor::replace(long, 0..0, "新修订", false, cx);
+                    }
+                    30 => {
+                        ensure!(asakoview_text::load(&path)?.text.starts_with("跨窗保存"));
+                        ensure!(initiator.read(cx).closing.is_some() && file.borrow().is_dirty());
+                        std::fs::write(&path, "外部改动")?;
+                        other.update(cx, |_, w, cx| {
+                            draw(w, cx);
+                            shortcut(w, cx, "enter");
+                        })?;
+                        ensure!(file.borrow().saving, "跨窗保存后确认框仍在忙");
+                    }
+                    _ => {
+                        let view = initiator.read(cx);
+                        ensure!(
+                            view.closing.is_none()
+                                && view
+                                    .toast
+                                    .as_ref()
+                                    .is_some_and(|t| t.message.contains("Ctrl+Shift+S")),
+                            "冲突未回到发起窗"
+                        );
+                        ensure!(
+                            std::fs::read_to_string(path)? == "外部改动"
+                                && file.borrow().buf.text().starts_with("新修订")
+                        );
+                        text_editor::history(long, false, cx);
+                        println!("跨窗退出、回车保存、新修订复查与外部冲突保留两份内容 OK");
+                        self.stage = 26;
+                        return Ok(false);
+                    }
+                }
             }
             26 => {
                 let Some(other) = cx.windows().into_iter().find(|h| *h != w.window_handle()) else {
