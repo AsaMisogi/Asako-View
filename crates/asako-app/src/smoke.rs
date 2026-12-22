@@ -114,6 +114,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
     let start = Instant::now();
     cx.spawn(async move |_, cx| {
         let mut stage = 0;
+        let mut fixture = PathBuf::new();
+        let mut unsaved = 0;
         let mut first = 0;
         let mut zoom = 0.;
         let mut times = vec![];
@@ -126,6 +128,68 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                 ensure!(start.elapsed().as_secs() < 30, "看图检查超时，阶段 {stage}");
                 let at = Instant::now();
                 draw(w, cx);
+                // 从主页选择器返回后的入口开始，使用独立子目录，避免依赖真实文件排列。
+                if stage >= 11 {
+                    let view = root.read(cx);
+                    let id = view.nav.active.expect("文件夹或文档标签");
+                    let entry = tab(cx, id);
+                    let Some(tree) = entry.tree.as_ref() else {
+                        return Ok(false);
+                    };
+                    let folder = fixture.join("子目录");
+                    let one = folder.join("一.txt");
+                    let two = folder.join("二.txt");
+                    match stage {
+                        11 | 12 => {
+                            ensure!(view.folder_home(cx) == Some(id) && view.nav.tabs.len() == 2);
+                            let Some(i) = tree.index_of(if stage == 11 { &folder } else { &one })
+                            else {
+                                return Ok(false);
+                            };
+                            root.update(cx, |v, cx| v.pick_entry(id, i, false, w, cx));
+                            stage += 1;
+                        }
+                        13 if entry.path().as_ref() == Some(&one) => {
+                            ensure!(
+                                view.nav.tabs.len() == 2 && view.side,
+                                "文件夹应原位进入文档"
+                            );
+                            let Some(i) = tree.index_of(&two) else {
+                                return Ok(false);
+                            };
+                            ensure!(tree.index_of(&folder).is_none(), "切换后仍在旧根目录");
+                            unsaved = id;
+                            entry
+                                .text()
+                                .unwrap()
+                                .file
+                                .borrow_mut()
+                                .buf
+                                .replace(0..0, "未保存");
+                            root.update(cx, |v, cx| v.pick_entry(id, i, false, w, cx));
+                            stage += 1;
+                        }
+                        14 if entry.path().as_ref() == Some(&two) => {
+                            ensure!(view.nav.tabs == [first, unsaved, id], "切换不能丢失修改");
+                            ensure!(
+                                tab(cx, unsaved).text().unwrap().file.borrow().buf.text()
+                                    == "未保存内容"
+                            );
+                            let Some(i) = tree.index_of(&one) else {
+                                return Ok(false);
+                            };
+                            root.update(cx, |v, cx| v.pick_entry(id, i, true, w, cx));
+                            stage += 1;
+                        }
+                        15 if entry.path().as_ref() == Some(&one) => {
+                            ensure!(view.nav.tabs.len() == 4, "新标签模式不应替换来源标签");
+                            println!("打开文件夹、展开子级、原位换文档、新标签与未保存保护通过");
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                    return Ok(false);
+                }
                 let Some(id) = root.read(cx).nav.reading() else {
                     return Ok(false);
                 };
@@ -219,8 +283,24 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     10 if !p.editor.busy() => {
                         ensure!(!p.editor.dirty(), "撤销后应回到原图");
+                        fixture = p.path.parent().unwrap().join("树测试");
+                        let dir = fixture.join("子目录");
+                        std::fs::create_dir_all(&dir)?;
+                        std::fs::write(dir.join("一.txt"), "内容")?;
+                        std::fs::write(dir.join("二.txt"), "第二份")?;
                         println!("同标签切图、双页、拖条、编辑、关闭保护与撤销通过");
-                        return Ok(true);
+                        shortcut(w, cx, "escape");
+                        draw(w, cx);
+                        press(w, cx, point(px(400.), px(250.)), MouseButton::Right, 1);
+                        draw(w, cx);
+                        ensure!(
+                            matches!(root.read(cx).modal, Modal::Bars(_)),
+                            "图片缺少右键菜单"
+                        );
+                        click(w, cx, point(px(45.), px(230.)));
+                        ensure!(root.read(cx).modal == Modal::None, "空白点击应关闭菜单");
+                        root.update(cx, |v, cx| v.show_directory(fixture.clone(), false, w, cx));
+                        stage = 11;
                     }
                     _ => {}
                 }
@@ -1454,8 +1534,11 @@ impl Check {
                     this.edit_key("enter", false, w, cx);
                     this.edit_key("backspace", false, w, cx);
                     assert!(!doc(cx, id).search.pending && doc(cx, id).search.query.is_empty());
-                    this.field.set("戏剧");
-                    this.edit_key("enter", false, w, cx);
+                    gpui::EntityInputHandler::replace_text_in_range(this, None, "戏剧", w, cx);
+                    assert!(
+                        doc(cx, id).search.pending,
+                        "输入确认后应自动查找，不需要 Enter"
+                    );
                 });
                 self.stage = 17;
             }
@@ -1475,6 +1558,10 @@ impl Check {
                     return Ok(false);
                 }
                 println!("Ctrl+F 检索完成，命中 {} 处", s.search.hits.len());
+                ensure!(
+                    s.search.excerpts.len() == s.search.hits.len(),
+                    "PDF 上下文与定位框错位"
+                );
                 // 用真实命中框生成点击坐标，覆盖旋转和异步取文字；无文本层的自选样书跳过。
                 if let Some(hit) = s.search.hits.first()
                     && let Some(&r) = hit.rects.first()
@@ -1503,6 +1590,10 @@ impl Check {
                 if s.selection.text.is_none() {
                     return Ok(false);
                 }
+                ensure!(
+                    root.find_open(cx) && s.search.query == "戏剧" && !s.search.hits.is_empty(),
+                    "PDF 划词不应关闭搜索或清除匹配"
+                );
                 ensure!(
                     !s.selection.lines.is_empty()
                         && self.root.update(cx, |this, cx| this
@@ -1691,8 +1782,8 @@ impl Check {
                 self.stage = 100;
             }
             // 两轮实际 prepaint；分别比较外框与关闭热区，不用公式推算位置。
-            100..=109 => {
-                let small = self.stage <= 104;
+            100..=113 => {
+                let small = self.stage <= 106;
                 let target = if small {
                     size(px(660.), px(470.))
                 } else {
@@ -1708,7 +1799,7 @@ impl Check {
                     "顶栏视图按钮越界：{trigger:?}"
                 );
 
-                let slot = (self.stage - 100) % 5;
+                let slot = (self.stage - 100) % 7;
                 ensure!(
                     actual[0].size == overlays::settings_size(target)
                         && actual[1].size.width > px(0.),
@@ -1776,14 +1867,14 @@ impl Check {
                     );
                 }
                 let root = self.root.read(cx);
-                if slot == 4 {
+                if slot == 6 {
                     if small {
                         ensure!(
                             root.settings_scroll[1].offset().y == px(-45.),
                             "页签滚动位置丢失"
                         );
                     }
-                    println!("视口 {target:?} 设置/关闭热区 {actual:?}，四页签偏差 0px");
+                    println!("视口 {target:?} 设置/关闭热区 {actual:?}，六页签偏差 0px");
                     root.settings_scroll[1].set_offset(point(px(0.), px(0.)));
                     if small {
                         w.resize(size(px(1160.), px(850.)));
@@ -1798,23 +1889,30 @@ impl Check {
                         ensure!(self.root.read(cx).field.value == "open");
                     }
                 } else {
-                    if slot == 3 && !small {
+                    if slot == 5 && !small {
                         self.root.update(cx, |v, cx| {
                             v.act(Cmd::PickFont(font_index::Role::Mono), w, cx)
                         });
-                        self.stage = 110;
+                        self.stage = 114;
                         return Ok(false);
                     }
-                    let cmd = [Cmd::System, Cmd::Mods, Cmd::Appearance, Cmd::Reading][slot];
+                    let cmd = [
+                        Cmd::System,
+                        Cmd::Mods,
+                        Cmd::Associations,
+                        Cmd::About,
+                        Cmd::Appearance,
+                        Cmd::Reading,
+                    ][slot];
                     self.root.update(cx, |this, cx| this.act(cmd, w, cx));
                 }
-                self.stage = if self.stage == 109 {
+                self.stage = if self.stage == 113 {
                     63
                 } else {
                     self.stage + 1
                 };
             }
-            110 => {
+            114 => {
                 if !matches!(app(cx).font_index, font_index::Index::Ready(_)) {
                     return Ok(false);
                 }
@@ -1825,9 +1923,9 @@ impl Check {
                 self.root.update(cx, |v, cx| {
                     gpui::EntityInputHandler::replace_text_in_range(v, None, "consolas", w, cx)
                 });
-                self.stage = 111;
+                self.stage = 115;
             }
-            111 => {
+            115 => {
                 ensure!(
                     root.fonts_scroll.max_offset().y == px(0.),
                     "字体筛选后滚动条未消失"
@@ -1849,7 +1947,7 @@ impl Check {
                 });
                 ensure!(app(cx).config.fonts.mono_font.is_empty());
                 println!("后台字体枚举、筛选、点击与恢复默认 OK");
-                self.stage = 109;
+                self.stage = 113;
             }
             63..=66 => {
                 if root.ui.sheets.palette.alpha.value() != 1. {
@@ -3086,8 +3184,23 @@ impl TextCheck {
                 }
                 shortcut(w, cx, "ctrl-e");
                 shortcut(w, cx, "ctrl-f");
-                root.update(cx, |v, _| v.field.set("文学"));
-                shortcut(w, cx, "enter");
+                root.update(cx, |v, cx| v.replace_text_in_range(None, "文旧词学", w, cx));
+                draw(w, cx);
+                let field = &root.read(cx).field;
+                let a = field.field_point("文旧词".len()).unwrap();
+                let b = field.field_point("文".len()).unwrap();
+                press(w, cx, a, MouseButton::Left, 1);
+                drag_tab(w, cx, b);
+                release(w, cx, b, 1);
+                shortcut(w, cx, "backspace");
+                ensure!(
+                    root.read(cx).field.value == "文学",
+                    "输入框反向框选没有正确替换"
+                );
+                ensure!(
+                    tab(cx, id).text().unwrap().flow.pending.is_some(),
+                    "输入未自动触发搜索"
+                );
                 self.stage = 9;
                 return Ok(false);
             }
@@ -3100,7 +3213,65 @@ impl TextCheck {
                     !s.flow.hits.is_empty() && !s.flow.range().is_empty(),
                     "搜索未定位"
                 );
+                let n = s.flow.hits.len();
+                let viewport = s.flow.list.viewport_bounds();
+                click(w, cx, viewport.center());
+                draw(w, cx);
+                ensure!(
+                    root.read(cx).find_open(cx)
+                        && root.read(cx).modal == Modal::None
+                        && tab(cx, id).text().unwrap().flow.hits.len() == n,
+                    "点击正文后未保留搜索"
+                );
+                root.update(cx, |v, cx| v.act(Cmd::FindList, w, cx));
+                draw(w, cx);
+                let bounds = tab(cx, id)
+                    .find()
+                    .unwrap()
+                    .scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .bounds();
+                ensure!(
+                    bounds.size.height > px(90.) && root.read(cx).find_width > 0.,
+                    "结果侧栏未展开"
+                );
+                if n > 1 {
+                    click(w, cx, bounds.origin + point(px(80.), px(86.)));
+                    let f = &tab(cx, id).text().unwrap().flow;
+                    ensure!(
+                        f.index == 1 && f.range() == f.hits[1].range,
+                        "第二项没有跳到实际匹配位置"
+                    );
+                }
+                if n > 20 {
+                    let h = tab(cx, id)
+                        .find()
+                        .unwrap()
+                        .scroll
+                        .0
+                        .borrow()
+                        .base_handle
+                        .clone();
+                    let start = point(bounds.right() + px(6.), bounds.top() + px(10.));
+                    let end = point(start.x, bounds.bottom() - px(3.));
+                    press(w, cx, start, MouseButton::Left, 1);
+                    drag_tab(w, cx, end);
+                    release(w, cx, end, 1);
+                    draw(w, cx);
+                    ensure!(
+                        h.offset().y < -px(80.) && tab(cx, id).text().unwrap().flow.index == 1,
+                        "结果滑块没有独立滚动"
+                    );
+                }
                 shortcut(w, cx, "escape");
+                ensure!(
+                    !root.read(cx).find_open(cx)
+                        && tab(cx, id).text().unwrap().flow.hits.is_empty(),
+                    "手动关闭后残留搜索"
+                );
+                println!("输入自动检索、输入框反向划词、正文焦点、结果列表跳转与滚动、显式关闭 OK");
                 let v = root.read(cx);
                 let prior = v.nav.tabs.len();
                 let p = v.probes[ADD_TAB].get().center();

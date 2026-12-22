@@ -7,6 +7,7 @@ pub enum Target {
     Tabs(Vec<TabId>),
     Window,
     Quit,
+    Update,
 }
 pub struct ClosePlan {
     target: Target,
@@ -18,7 +19,7 @@ pub struct ClosePlan {
 impl ClosePlan {
     fn next(&self, nav: &Navigation, a: &AppState) -> Option<TabId> {
         let mut ids = match &self.target {
-            Target::Quit => a.sessions.keys().copied().collect(),
+            Target::Quit | Target::Update => a.sessions.keys().copied().collect(),
             Target::Window => nav.tabs.clone(),
             Target::Tabs(ids) => ids.clone(),
         };
@@ -80,6 +81,7 @@ impl WorkspaceWindow {
         }
         match plan.target {
             Target::Quit => cx.quit(),
+            Target::Update => self.apply_update(cx),
             Target::Window => w.remove_window(),
             Target::Tabs(ids) => {
                 for id in ids {
@@ -452,6 +454,7 @@ mod tests {
     fn entry(file: &SharedFile, owner: u64) -> TabEntry {
         TabEntry {
             owner: owner.into(),
+            tree: None,
             content: TabContent::Text(TextSession::new(file.clone(), &AppConfig::default())),
         }
     }

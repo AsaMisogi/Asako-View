@@ -132,6 +132,24 @@ fn inspect(engine: &PdfEngine, path: &Path, query: &str) -> Result<()> {
         text.chars.iter().filter(|c| c.bounds.is_some()).count(),
         sel.chars().count()
     );
+    // 先计时实时查询，确保首批计时不受同词全书检索预热。
+    let t = Instant::now();
+    let stream = engine.search_stream(info.id, query.into());
+    let mut first_ms = None;
+    let mut collected = Vec::new();
+    let mut snippets = 0;
+    while let Ok(batch) = stream.recv_blocking() {
+        let batch = batch?;
+        first_ms.get_or_insert_with(|| ms(t));
+        ensure!(batch.excerpts.len() == batch.hits.len());
+        snippets += batch.excerpts.iter().filter(|s| !s.is_empty()).count();
+        collected.extend(batch.hits);
+    }
+    println!(
+        "live first={first_ms:.3?} ms all={:.3} ms excerpts={snippets}/{}",
+        ms(t),
+        collected.len()
+    );
     let t = Instant::now();
     let hits = wait(engine.search(info.id, query.into()))?;
     let search_ms = ms(t);
@@ -145,6 +163,11 @@ fn inspect(engine: &PdfEngine, path: &Path, query: &str) -> Result<()> {
         hits.iter().map(|v| v.rects.len()).sum::<usize>(),
         hits.first().map(|m| m.page + 1)
     );
+    // 同一本书、同一查询，验证边搜边看的页序和实际高亮框都没有变化。
+    ensure!(collected.len() == hits.len());
+    for (a, b) in collected.iter().zip(&hits) {
+        ensure!(a.page == b.page && a.rects == b.rects);
+    }
     wait(engine.close(info.id))?;
     Ok(())
 }

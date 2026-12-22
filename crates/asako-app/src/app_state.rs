@@ -77,6 +77,7 @@ pub(super) fn release(images: Vec<Image>, mut window: Option<&mut Window>, cx: &
 pub struct Search {
     pub query: String,
     pub hits: Vec<SearchMatch>,
+    pub excerpts: Vec<String>,
     pub index: usize,
     pub pending: bool,
     pub task: Option<gpui::Task<()>>,
@@ -120,6 +121,7 @@ pub struct DocumentSession {
     failures: HashMap<Key, Retry>,
     pub owner: gpui::EntityId,
     pub visible: bool,
+    pub find: Option<Box<find::Pane>>,
     pub search: Search,
     // 与查询结构分开：Esc 清空结果后，再搜同一个词也不能复用代次。
     pub search_generation: u64,
@@ -189,6 +191,7 @@ impl DocumentSession {
             issued: Default::default(),
             owner,
             visible: true,
+            find: None,
             search: Default::default(),
             search_generation: 0,
             selection: Default::default(),
@@ -228,6 +231,7 @@ pub fn test_session() -> DocumentSession {
 }
 
 pub struct AppState {
+    pub updates: updates::State,
     pub backup_busy: bool,
     pub font_index: font_index::Index,
     pub test: bool,
@@ -298,6 +302,7 @@ impl AppState {
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
+            updates: Default::default(),
             test,
             data_dir,
             backup_busy: false,

@@ -19,6 +19,12 @@ macro_rules! parts {
 }
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "wechat-appreciation.png" {
+            // 保持用户提供的可扫码原件，不依赖网络，也不以主题色重绘码点。
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/wechat-appreciation.png"
+            ))));
+        }
         Ok(MASKS
             .iter()
             .find(|(key, _)| *key == path)
@@ -33,6 +39,8 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    TREE line "M5 8v10q0 1 1 1h3M5 12h4M3 3h6v5H3Z";
+    TREE_LEAVES line "M12 9h9v5h-9ZM12 17h9v5h-9Z";
     PICTURE line "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 16l5-5 4 4 3-3 6 6";
     PICTURE_SUN fill "M17.7 8.4a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 1 1 3.4 0Z";
     PDF_MARK line "M5 17q4 1 7-9c1-4-3-4-2 0q3 8 8 7c2-2-2-3-6-2q-7 1-7 4Z";
@@ -279,6 +287,7 @@ catalog! {
         Book => "book",
         File => "file",
         Picture => "picture",
+        Tree => "tree",
     Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
         Max => "max",
@@ -301,6 +310,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::Tree => {
+            draw(part(TREE));
+            draw(part(TREE_LEAVES).shift(1.1 * v, 0.));
+        }
         Glyph::Picture => {
             draw(part(PICTURE));
             draw(glow(PICTURE_SUN).shift(0., -1.1 * v));
@@ -676,6 +689,7 @@ pub fn path_icon(path: &Path) -> &'static str {
 impl TabEntry {
     pub fn icon(&self) -> &'static str {
         match &self.content {
+            TabContent::Home if self.tree.is_some() => "open",
             TabContent::Home => "home",
             TabContent::Picture(_) => "picture",
             TabContent::Pdf(s) => format(s.meta.kind),
@@ -719,6 +733,7 @@ mod tests {
             "selbar",
             "side",
             "open",
+            "tree",
             "select",
             "hand",
             "highlight",

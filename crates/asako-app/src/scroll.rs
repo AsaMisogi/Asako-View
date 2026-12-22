@@ -18,13 +18,39 @@ pub struct Motion {
     target: f32,
     last: Instant,
 }
-struct Track {
-    top: f32,
-    thumb: f32,
+pub(crate) struct Track {
+    pub top: f32,
+    pub thumb: f32,
     travel: f32,
     max: f32,
 }
 impl Track {
+    pub fn measure(handle: &ScrollHandle) -> Option<Self> {
+        let max = f32::from(handle.max_offset().y);
+        (max > 0.5).then(|| {
+            Self::new(
+                f32::from(handle.bounds().size.height),
+                max,
+                -f32::from(handle.offset().y),
+            )
+        })
+    }
+    pub fn grab(&self, y: f32) -> f32 {
+        let dy = y - self.top;
+        if (0.0..=self.thumb).contains(&dy) {
+            dy
+        } else {
+            self.thumb / 2.
+        }
+    }
+    pub fn drag(handle: &ScrollHandle, p: Point<Pixels>, offset: f32) {
+        if let Some(track) = Self::measure(handle) {
+            set(
+                handle,
+                track.project(f32::from(p.y - handle.bounds().top()), offset),
+            );
+        }
+    }
     fn new(view: f32, max: f32, y: f32) -> Self {
         let length = (view - 12.).max(1.);
         let thumb = (length * view / (view + max)).max(30.).min(length);
@@ -124,13 +150,7 @@ impl WorkspaceWindow {
         }
     }
     pub fn drag_scroll(&self, g: Grab, p: Point<Pixels>) {
-        let h = self.handle(g.area);
-        let b = h.bounds();
-        let max = f32::from(h.max_offset().y);
-        if max > 0.5 {
-            let track = Track::new(f32::from(b.size.height), max, -f32::from(h.offset().y));
-            set(h, track.project(f32::from(p.y - b.top()), g.offset));
-        }
+        Track::drag(self.handle(g.area), p, g.offset);
     }
     pub fn scroll_box(&self, area: Area, content: Div, cx: &Context<Self>) -> Div {
         let h = self.handle(area).clone();
@@ -231,12 +251,7 @@ impl WorkspaceWindow {
                                 && over(e.position)
                                 && box_id.is_hovered(w)
                             {
-                                let dy = f32::from(e.position.y - rect.top());
-                                let offset = if (0.0..=track.thumb).contains(&dy) {
-                                    dy
-                                } else {
-                                    track.thumb / 2.
-                                };
+                                let offset = track.grab(f32::from(e.position.y - b.top()));
                                 let _ = view.update(cx, |this, cx| {
                                     if this.active_area() != Some(area) {
                                         return;

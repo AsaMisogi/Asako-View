@@ -115,6 +115,8 @@ pub struct Editor {
     history: History,
     rendering: bool,
     progress: Option<Progress>,
+    // 从右键「批量处理」进入时先选输入；仅在本次编辑会话保留。
+    batch: Vec<PathBuf>,
     notice: String,
     stage: Stage,
     tool: Tool,

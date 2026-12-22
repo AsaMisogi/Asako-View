@@ -7,7 +7,9 @@ mod editor;
 mod folder;
 pub(crate) use folder::natural_cmp;
 mod controls;
+mod playback;
 mod raster;
+mod timeline;
 mod view;
 use view::Camera;
 pub use view::Grab;
@@ -54,6 +56,9 @@ impl Picture {
     }
     fn double(&self) -> bool {
         self.prefs.layout == PageLayoutMode::Double
+    }
+    fn right_to_left(&self) -> bool {
+        self.double() && self.prefs.order == SpreadOrder::RightToLeft
     }
     fn visible(&self) -> &[PathBuf] {
         let n = if self.double() { 2 } else { 1 };
@@ -130,6 +135,7 @@ impl WorkspaceWindow {
             id,
             TabEntry {
                 owner,
+                tree: None,
                 content: TabContent::Picture(session),
             },
         );
@@ -185,7 +191,21 @@ impl WorkspaceWindow {
             );
         }
         match cmd {
-            PictureEdit => self.start_picture_edit(id, w, cx),
+            PictureEdit | PictureBatch => {
+                // 双页右键按实际命中的图片编辑，不能总是把第一张拿去裁剪。
+                if let Modal::Bars(point) = old
+                    && p.camera
+                        .secondary
+                        .is_some_and(|bounds| bounds.contains(&point))
+                {
+                    self.seek_picture(id, p.index + 1, w, cx);
+                }
+                if cmd == PictureBatch {
+                    self.choose_batch(id, w, cx);
+                } else {
+                    self.start_picture_edit(id, w, cx);
+                }
+            }
             PictureReload => {
                 raster::clear(id, cx);
                 self.refresh_folder(id, w, cx);

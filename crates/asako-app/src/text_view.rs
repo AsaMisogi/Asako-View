@@ -148,8 +148,17 @@ impl Painter<'_> {
         let hits = &self.flow.hits;
         let first = hits.partition_point(|m| m.range.end <= start);
         let end = spans.last().map_or(start + text.len(), |(_, b, _)| b.end);
-        for m in hits[first..].iter().take_while(|m| m.range.start < end) {
-            band(m.range.clone(), rgba(0xe4a83c70), false);
+        for (n, m) in hits[first..]
+            .iter()
+            .take_while(|m| m.range.start < end)
+            .enumerate()
+        {
+            let color = if first + n == self.flow.index {
+                0xe58a28a0
+            } else {
+                0xe4a83c65
+            };
+            band(m.range.clone(), rgba(color), false);
         }
         if let Some(r) = &self.flow.marked {
             band(r.clone(), t.accent, true);
@@ -1050,7 +1059,9 @@ impl WorkspaceWindow {
                 let i = s.current();
                 s.source.active = true;
                 s.source.flow.reset(s.meta.pages.len(), i);
-                self.drawer = 0;
+                if self.drawer != tree::DRAWER {
+                    self.drawer = 0;
+                }
             }
         }
         self.last_hud_page = None;
@@ -1096,12 +1107,7 @@ impl WorkspaceWindow {
         }
         match cmd {
             Cancel => {
-                if old == Modal::Search {
-                    tab_mut(cx, id).flow_mut().unwrap().clear_search();
-                    if let Some(s) = tab_mut(cx, id).pdf_mut() {
-                        s.search = Default::default();
-                    }
-                } else if old == Modal::None {
+                if old == Modal::None {
                     if tab(cx, id).text().is_some_and(|s| s.inline.is_some()) {
                         self.finish_block(cx);
                     } else {
@@ -1224,52 +1230,6 @@ impl WorkspaceWindow {
         cx.notify();
         true
     }
-    pub fn search_text(&mut self, id: TabId, query: String, back: bool, cx: &mut Context<Self>) {
-        fn show(s: &mut TextSession) {
-            if let Some(hit) = s.flow.hits.get(s.flow.index) {
-                let (from, to) = (hit.range.start, hit.range.end);
-                s.locate(from);
-                s.flow.head = to;
-                s.flow.reveal = true;
-            }
-        }
-        let s = tab_mut(cx, id).text_mut().unwrap();
-        if query == s.flow.query {
-            let n = s.flow.hits.len();
-            if n != 0 {
-                s.flow.index = (s.flow.index + if back { n - 1 } else { 1 }) % n;
-                show(s);
-            }
-            return;
-        }
-        s.flow.clear_search();
-        s.flow.query = query.clone();
-        let value = s.file.borrow().display(s.mode).text().to_owned();
-        let task =
-            cx.background_spawn(async move { asako_text::TextBuffer::new(&value).search(&query) });
-        let pending = cx.spawn(async move |_, cx| {
-            let hits = task.await;
-            cx.update(|cx| {
-                let Some(e) = state(cx).sessions.get_mut(&id) else {
-                    return;
-                };
-                let owner = e.owner;
-                let Some(s) = e.text_mut() else { return };
-                s.flow.pending = None;
-                let f = s.file.borrow();
-                s.flow.hit_items = hits.iter().map(|hit| s.item(&f, hit.range.start)).collect();
-                s.flow.hit_items.dedup();
-                drop(f);
-                s.flow.hits = hits;
-                if back {
-                    s.flow.index = s.flow.hits.len().saturating_sub(1);
-                }
-                show(s);
-                cx.notify(owner);
-            });
-        });
-        tab_mut(cx, id).flow_mut().unwrap().pending = Some(pending);
-    }
     pub fn text_chip(
         &self,
         label: impl Into<String>,
@@ -1360,7 +1320,7 @@ impl WorkspaceWindow {
                 "search",
                 "全文搜索|Ctrl+F",
                 Cmd::Search,
-                self.modal == Modal::Search,
+                self.find_open(cx),
                 cx,
             ))
             .when(
@@ -1517,8 +1477,9 @@ impl WorkspaceWindow {
     ) -> Div {
         let width = (f32::from(w.viewport_size().width)
             - self.sidebar_width()
-            - self.flow_rail_width(id, cx))
-        .max(1.);
+            - self.flow_rail_width(id, cx)
+            - self.find_width)
+            .max(1.);
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         if flow.motion.running() {
             let dy = flow.motion.frame(frame.now);
@@ -1695,8 +1656,8 @@ impl WorkspaceWindow {
             )
             .child(
                 gpui::canvas(
-                    |_, _, _| (),
-                    move |b, _, w, cx| {
+                    |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
+                    move |b, hit, w, cx| {
                         flow_rail::progress(id, b, t, w, cx);
                         if numbers {
                             paint_numbers(id, b, column, t, w, cx);
@@ -1758,9 +1719,11 @@ impl WorkspaceWindow {
                                 }
                             }
                         }
+                        let hitbox = hit.id;
                         w.on_mouse_event(move |e: &gpui::ScrollEvent, phase, w, cx| {
                             if !phase.capture()
                                 || !b.contains(&e.position)
+                                || !hitbox.should_handle_scroll(w)
                                 || view.upgrade().is_none_or(|v| {
                                     !matches!(v.read(cx).modal, Modal::None | Modal::Search)
                                 })
@@ -1811,9 +1774,14 @@ impl WorkspaceWindow {
             .min_h_0()
             .w_full()
             .when(self.sidebar_width() > 0., |d| {
-                d.child(self.flow_sidebar(id, cx))
+                d.child(if self.drawer == tree::DRAWER {
+                    self.tree_panel(id, cx)
+                } else {
+                    self.flow_sidebar(id, cx)
+                })
             })
             .child(page)
+            .child(self.find_space())
     }
 }
 

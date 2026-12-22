@@ -4,6 +4,8 @@ pub mod edit;
 mod mip;
 mod orient;
 mod psd;
+mod timeline;
+pub use timeline::{Timeline, timeline};
 #[cfg(test)]
 mod tests;
 pub use orient::rotate;
@@ -157,6 +159,36 @@ pub fn can_animate((w, h): (u32, u32)) -> bool {
 /// 顺序交付一轮动画（含首帧）。不 sleep，不收集整段帧，交给调用方同步播放、
 /// 暂停或取消；静态 GIF 交付一帧，静态 PNG/WebP 不重复解码。
 pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -> Result<()> {
+    if let Some(frames) = animation_frames(path)? {
+        for frame in frames {
+            let (pixels, delay) = frame?;
+            if !publish(pixels, delay) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 帧迭代器保留合成画布和前一帧的处置状态。时间轴向前定位可沿用此游标，
+/// 不必每发出一个跳转请求就重新打开文件。
+pub struct AnimationFrames {
+    frames: image::Frames<'static>,
+    orientation: image::metadata::Orientation,
+}
+impl Iterator for AnimationFrames {
+    type Item = Result<(RgbaImage, Duration)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frames.next().map(|frame| {
+            let frame = frame?;
+            let delay = Duration::from(frame.delay()).max(Duration::from_millis(10));
+            let image = DynamicImage::ImageRgba8(frame.into_buffer());
+            Ok((orient::apply(image, self.orientation), delay))
+        })
+    }
+}
+
+pub fn animation_frames(path: &Path) -> Result<Option<AnimationFrames>> {
     let mut input = BufReader::with_capacity(64 << 10, open(path)?);
     ensure!(
         input.get_ref().metadata()?.len() <= MAX_BYTES,
@@ -167,7 +199,7 @@ pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -
         Some(ImageFormat::Gif) => {
             let mut gif = GifDecoder::new(input)?;
             if !can_animate(gif.dimensions()) {
-                return Ok(());
+                return Ok(None);
             }
             gif.set_limits(limits())?;
             (
@@ -178,7 +210,7 @@ pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -
         Some(ImageFormat::WebP) => {
             let mut webp = WebPDecoder::new(input)?;
             if !webp.has_animation() || !can_animate(webp.dimensions()) {
-                return Ok(());
+                return Ok(None);
             }
             webp.set_limits(limits())?;
             let orientation = webp.orientation()?;
@@ -187,20 +219,15 @@ pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -
         Some(ImageFormat::Png) => {
             let mut png = PngDecoder::with_limits(input, limits())?;
             if !png.is_apng()? || !can_animate(png.dimensions()) {
-                return Ok(());
+                return Ok(None);
             }
             let orientation = png.orientation()?;
             (png.apng()?.into_frames(), orientation)
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    for frame in frames {
-        let frame = frame?;
-        let delay = Duration::from(frame.delay()).max(Duration::from_millis(10));
-        let pixels = DynamicImage::ImageRgba8(frame.into_buffer());
-        if !publish(orient::apply(pixels, orientation), delay) {
-            break;
-        }
-    }
-    Ok(())
+    Ok(Some(AnimationFrames {
+        frames,
+        orientation,
+    }))
 }

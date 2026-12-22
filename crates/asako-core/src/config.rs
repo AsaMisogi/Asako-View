@@ -186,6 +186,8 @@ pub struct FontConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub check_updates: bool,
+    pub update_source: UpdateSource,
     pub pictures: PicturePrefs,
     pub fonts: FontConfig,
     pub ui_font_scale: f32,
@@ -239,6 +241,8 @@ fn read_margin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            check_updates: true,
+            update_source: UpdateSource::Auto,
             fonts: FontConfig::default(),
             pictures: Default::default(),
             ui_font_scale: 1.,
@@ -279,6 +283,15 @@ impl Default for AppConfig {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    #[default]
+    Auto,
+    Mirror,
+    GitHub,
+}
+
 impl AppConfig {
     pub fn store_session(&mut self, files: Vec<PathBuf>, active: usize) {
         self.last_session = if self.keep_open_files {

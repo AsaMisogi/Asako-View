@@ -3,13 +3,16 @@
 mod anim;
 mod annotations;
 mod app_state;
+mod associations;
 #[cfg(windows)]
 mod autostart;
 mod backup;
 mod canvas;
 mod ebook;
 mod encoding_menu;
+mod updates;
 use encoding_menu::EncodingMode;
+mod find;
 mod flow_rail;
 mod flow_scroll;
 mod font_index;
@@ -34,6 +37,7 @@ mod text_editor;
 mod text_session;
 mod text_view;
 mod theme;
+mod tree;
 use save::ClosePlan;
 use text_session::*;
 #[cfg(windows)]
@@ -63,6 +67,9 @@ use theme::*;
 use window::*;
 
 fn main() -> anyhow::Result<()> {
+    if asako_update::run_helper()? {
+        return Ok(());
+    }
     let mut test = false;
     let mut text_test = false;
     let mut image_test = false;
@@ -215,6 +222,12 @@ placement=["palette"]
                 Ok(handle) => {
                     let _ = handle.update(cx, |this, w, cx| {
                         this.load_tabs(startup.files, restoring.then_some(startup.active), w, cx);
+                        if !test {
+                            asako_update::started();
+                            if !safe && app(cx).config.check_updates {
+                                updates::startup(cx);
+                            }
+                        }
                         if image_test {
                             smoke::image_run(w, cx, done);
                         } else if text_test {

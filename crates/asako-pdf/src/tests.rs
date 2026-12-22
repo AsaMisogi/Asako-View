@@ -108,6 +108,18 @@ fn native_bgra_stitch_rotation_text_and_cancellation() -> Result<()> {
         let hits = engine.search(doc.id, "Asako".into()).recv_blocking()??;
         assert_eq!(hits.len(), 1);
         assert!(!hits[0].rects.is_empty());
+        let stream = engine.search_stream(doc.id, "sAk".into());
+        let batch = stream.recv_blocking()??;
+        assert_eq!(batch.excerpts, ["Asako"]);
+        assert_eq!(batch.hits[0].page, 0);
+        assert!(!batch.hits[0].rects.is_empty());
+        assert!(stream.recv_blocking().is_err());
+        assert!(
+            engine
+                .search_stream(doc.id, "not found".into())
+                .recv_blocking()
+                .is_err()
+        );
         let old = clock.current();
         clock.advance();
         let cancelled = engine

@@ -204,6 +204,14 @@ impl Editor {
 }
 
 impl WorkspaceWindow {
+    /// 编辑器在自有画布上捕获中键和笔划，不经过文档视图的 Drag 枚举。
+    pub(crate) fn picture_editor_dragging(&self, cx: &App) -> bool {
+        self.nav
+            .reading()
+            .and_then(|id| tab(cx, id).picture())
+            .is_some_and(|p| p.editor.stage.pan.is_some() || !p.editor.stage.points.is_empty())
+    }
+
     pub(super) fn edit_stage(&self, id: TabId, cx: &Context<Self>) -> Div {
         let typing = self.modal == Modal::PictureText;
         let editor = &pic(cx, id).editor;

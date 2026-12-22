@@ -9,6 +9,7 @@ use text_editor::Flow;
 
 pub struct TabEntry {
     pub owner: gpui::EntityId,
+    pub tree: Option<Box<tree::Tree>>,
     pub content: TabContent,
 }
 // 会话在标签表中按值保存，只有新开/关闭才移动；PDF 的渲染回调直接借用会话。
@@ -129,7 +130,10 @@ impl TabEntry {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            _ => "主页".into(),
+            _ => self
+                .tree
+                .as_ref()
+                .map_or_else(|| "主页".into(), |t| t.title()),
         }
     }
     pub fn capabilities(&self) -> DocumentCapabilities {
@@ -505,6 +509,7 @@ pub struct InlineEdit {
     pub range: Range<usize>,
 }
 pub struct TextSession {
+    pub find: Option<Box<find::Pane>>,
     /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
     pub first_col: usize,
     pub file: SharedFile,
@@ -515,6 +520,7 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig) -> Self {
         let mut s = Self {
+            find: None,
             first_col: 0,
             file,
             mode: ViewMode::Reading,
@@ -683,6 +689,7 @@ impl WorkspaceWindow {
             id,
             TabEntry {
                 owner,
+                tree: None,
                 content: TabContent::Text(s),
             },
         );
@@ -704,16 +711,31 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(home) = home
+        // 树内换文件先读成功，再替换标签。读盘间隙也可能产生新修改，必须在这里复查。
+        // 有未存工作时自动保留原标签，无需关闭或丢弃来继续浏览。
+        let home = home.filter(|old| self.nav.tabs.contains(old));
+        let keep = home.is_some_and(|old| {
+            let entry = tab(cx, old);
+            entry.dirty(&app(cx).notes)
+                || entry.text().is_some_and(|s| s.file.borrow().saving)
+                || entry.picture().is_some_and(|p| p.editor.active())
+        });
+        if let Some(home) = home.filter(|_| !keep)
             && let Some(i) = self.nav.tabs.iter().position(|&t| t == home)
         {
+            self.finish_block(cx);
+            let tree = tab_mut(cx, home).tree.take();
+            tab_mut(cx, id).tree = tree;
             self.nav.tabs[i] = id;
             if self.nav.active == Some(home) {
                 self.nav.active = None;
             }
-            state(cx).sessions.remove(&home);
+            AppState::retire(home, true, Some(w), cx);
         } else {
             self.nav.tabs.push(id);
+            if keep {
+                self.notify("已保留原标签的编辑，新文件在另一标签打开", cx);
+            }
         }
         if activate {
             self.activate(id, w, cx);

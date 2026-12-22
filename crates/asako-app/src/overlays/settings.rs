@@ -1,4 +1,4 @@
-//! 固定外框和四页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
+//! 固定外框和六页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
 use super::*;
 impl WorkspaceWindow {
     pub(super) fn settings(
@@ -19,8 +19,9 @@ impl WorkspaceWindow {
         }
         let index = self.settings_page as usize;
         let sheets = &self.ui.sheets;
-        // 两侧各 16，关闭键 30，间隔 16，外框边线 2。四个热区不随文字宽度改变。
-        let step = ((dims.width - px(80.)) / 4.).max(px(0.));
+        // 六个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
+        let step = ((dims.width - px(80.)) / self.settings_scroll.len() as f32).max(px(0.));
+        let compact = step < px(85. * app(cx).config.ui_font_scale);
         let mut tabs = row()
             .relative()
             .h(px(34.))
@@ -38,10 +39,12 @@ impl WorkspaceWindow {
                     .rounded_full(),
             );
         for (i, (label, cmd)) in [
-            ("外观与字体", Cmd::Appearance),
-            ("阅读与编辑", Cmd::Reading),
-            ("系统与数据", Cmd::System),
-            ("插件与 Mod", Cmd::Mods),
+            (if compact { "外观" } else { "外观与字体" }, Cmd::Appearance),
+            (if compact { "阅读" } else { "阅读与编辑" }, Cmd::Reading),
+            (if compact { "系统" } else { "系统与数据" }, Cmd::System),
+            (if compact { "插件" } else { "插件与 Mod" }, Cmd::Mods),
+            (if compact { "关联" } else { "文件关联" }, Cmd::Associations),
+            ("关于", Cmd::About),
         ]
         .into_iter()
         .enumerate()
@@ -89,6 +92,8 @@ impl WorkspaceWindow {
             ),
             SettingsPage::System => self.system_settings(live, cx),
             SettingsPage::Mods => self.mod_manager(live, cx),
+            SettingsPage::Associations => self.association_page(live, cx),
+            SettingsPage::About => self.about_page(live, cx),
         };
         // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
         // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
@@ -880,11 +885,6 @@ impl WorkspaceWindow {
                                     .border_color(t.line),
                             ),
                     ),
-            )
-            .child(
-                section(t)
-                    .py(px(18.))
-                    .child(welcome::signature(live, true, cx)),
             )
     }
     fn mod_manager(&self, live: bool, cx: &Cx) -> Div {

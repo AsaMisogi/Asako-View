@@ -1,0 +1,445 @@
+//! Windows 文件关联：程序只能注册“我能打开什么”，用户的默认选择由系统界面确认。
+//! 不写 UserChoice，不替换其他软件的 ProgID，也不把脚本的默认执行方式改为阅读器。
+use super::*;
+use gpui::Stateful;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+type Ext = &'static str;
+const COMMON: &[&str] = &[
+    "pdf", "epub", "txt", "md", "jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff", "cbz",
+];
+fn all() -> impl Iterator<Item = Ext> {
+    DocumentKind::EXTENSIONS
+        .iter()
+        .flat_map(|(_, list)| list.iter().copied())
+}
+fn group(kind: DocumentKind) -> &'static str {
+    use DocumentKind::*;
+    match kind {
+        Pdf => "PDF",
+        Image => "图片",
+        Epub | Comic => "电子书",
+        Word => "Word",
+        Workbook => "Excel",
+        Markdown => "Markdown",
+        PlainText => "文本",
+        Code => "代码与配置",
+    }
+}
+#[derive(Default)]
+struct Current {
+    app: String,
+    ours: bool,
+}
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::{System::Registry::*, UI::Shell::*};
+    fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(Some(0)).collect()
+    }
+    fn query(ext: &[u16], field: ASSOCSTR) -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: 扩展名为带终止符的宽字符串，输出以字符为单位；仅在完整成功时读取。
+        let rc = unsafe {
+            AssocQueryStringW(
+                ASSOCF_NOTRUNCATE,
+                field,
+                ext.as_ptr(),
+                null(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len < 2 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize - 1]))
+    }
+    pub(super) fn current(ext: Ext) -> Current {
+        let key = wide(format!(".{ext}"));
+        let prog = query(&key, ASSOCSTR_PROGID);
+        let ours = prog.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case(&format!("AsakoView.{ext}"))
+                || s.eq_ignore_ascii_case(r"Applications\asako-app.exe")
+        });
+        let app = if ours {
+            "AsakoView".into()
+        } else {
+            query(&key, ASSOCSTR_FRIENDLYAPPNAME)
+                .or(prog)
+                .unwrap_or_else(|| "未指定".into())
+        };
+        Current { app, ours }
+    }
+    /// 先准备命令和图标，最后才向 RegisteredApplications 发布能力。多次点击只更新
+    /// 自己的路径和选中的扩展名；“常用”绝不会删掉用户已注册过的其它格式。
+    fn plan(exe: &Path, exts: &[Ext]) -> Vec<(String, String, String)> {
+        let mut entries = Vec::new();
+        let mut put = |key: &str, name: &str, value: &str| {
+            entries.push((key.to_string(), name.to_string(), value.to_string()))
+        };
+        let caps = r"Software\AsakoView\Capabilities";
+        let exe = exe.display().to_string();
+        let icon = format!(r#""{exe}",0"#);
+        put(caps, "ApplicationName", "AsakoView");
+        put(caps, "ApplicationDescription", "本地图片与多格式文档阅读器");
+        put(caps, "ApplicationIcon", &icon);
+        let command = format!(r#""{exe}" "%1""#);
+        for ext in exts {
+            let prog = format!("AsakoView.{ext}");
+            let class = format!(r"Software\Classes\{prog}");
+            put(
+                &class,
+                "",
+                &format!("AsakoView · {} 文件", ext.to_ascii_uppercase()),
+            );
+            put(&format!(r"{class}\DefaultIcon"), "", &icon);
+            put(&format!(r"{class}\shell\open\command"), "", &command);
+            put(
+                &format!(r"{caps}\FileAssociations"),
+                &format!(".{ext}"),
+                &prog,
+            );
+        }
+        put(r"Software\RegisteredApplications", "AsakoView", caps);
+        entries
+    }
+    pub(super) fn register(selected: &[Ext]) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        anyhow::ensure!(
+            exe.to_str().is_some(),
+            "程序路径不能转换为 Windows 注册表字符串"
+        );
+        for (key, name, data) in plan(&exe, selected) {
+            let data = wide(data);
+            // SAFETY: 仅写入当前用户的 AsakoView 专属项，数据长度包括结尾 NUL。
+            let rc = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    wide(key).as_ptr(),
+                    wide(name).as_ptr(),
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+            }
+        }
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+        }
+        Ok(())
+    }
+    #[test]
+    fn registration_is_additive_and_quotes_both_paths() {
+        let entries = plan(Path::new(r"D:\我的 应用\asako-app.exe"), &["pdf", "jpg"]);
+        assert!(entries.iter().all(
+            |(key, _, _)| key.starts_with(r"Software\Classes\AsakoView.")
+                || key.starts_with(r"Software\AsakoView\Capabilities")
+                || key == r"Software\RegisteredApplications"
+        ));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|(k, _, cmd)| k.ends_with(r"\shell\open\command")
+                    && cmd == r#""D:\我的 应用\asako-app.exe" "%1""#)
+                .count(),
+            2
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|(k, _, _)| k.ends_with("FileAssociations"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            entries.last().unwrap().0,
+            r"Software\RegisteredApplications"
+        );
+    }
+}
+#[derive(Default)]
+pub struct Page {
+    current: HashMap<Ext, Current>,
+    selected: Option<HashSet<Ext>>,
+    group: usize,
+    loading: bool,
+    message: String,
+}
+impl Page {
+    fn selected(&self) -> HashSet<Ext> {
+        self.selected
+            .clone()
+            .unwrap_or_else(|| COMMON.iter().copied().collect())
+    }
+}
+fn button(live: bool, label: impl Into<String>, selected: bool, cx: &Cx) -> Stateful<Div> {
+    let t = theme(cx);
+    let label = label.into();
+    row()
+        .id(gpui::SharedString::from(format!("assoc-{label}")))
+        .px_2()
+        .h(px(30.))
+        .justify_center()
+        .rounded_md()
+        .text_size(ui_size(12.))
+        .when(selected, |d| d.bg(t.soft).text_color(t.accent))
+        .when(live, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(t.chrome).text_color(t.accent))
+        })
+        .child(label)
+}
+fn mark(selected: bool, t: Theme) -> Div {
+    row()
+        .size(px(15.))
+        .justify_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if selected { t.accent } else { t.muted })
+        .when(selected, |d| {
+            d.bg(t.accent)
+                .child(icon("check", 12.).text_color(t.elevated))
+        })
+}
+impl WorkspaceWindow {
+    pub fn refresh_associations(&mut self, cx: &mut Cx) {
+        if self.associations.loading || app(cx).test {
+            return;
+        }
+        self.associations.loading = true;
+        #[cfg(windows)]
+        {
+            // 查询 shell 可能唤醒系统组件；全部扩展名不能在设置页绘制线程排队。
+            let job = cx.background_spawn(async move {
+                all()
+                    .map(|e| (e, windows::current(e)))
+                    .collect::<HashMap<_, _>>()
+            });
+            cx.spawn(async move |this, cx| {
+                let current = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.associations.loading = false;
+                    this.associations.current = current;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+    fn register_types(&mut self, exts: Vec<Ext>, cx: &mut Cx) {
+        if app(cx).test || exts.is_empty() || self.associations.loading {
+            return;
+        }
+        self.associations.loading = true;
+        self.associations.message = "正在注册…".into();
+        #[cfg(windows)]
+        {
+            let n = exts.len();
+            let job = cx.background_spawn(async move { windows::register(&exts) });
+            cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.associations.loading = false;
+                    this.associations.message = match result {
+                        Ok(()) => {
+                            cx.open_url("ms-settings:defaultapps?registeredAppUser=AsakoView");
+                            format!("已注册 {n} 种格式，请在 Windows 中确认默认应用。")
+                        }
+                        Err(e) => format!("注册未完成：{e}"),
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+    pub fn association_page(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let a = &self.associations;
+        let selected = a.selected();
+        let enabled = live && !a.loading;
+        let n = all().count();
+        let assigned = a.current.values().filter(|v| v.ours).count();
+        let current = if a.loading {
+            "正在读取…".into()
+        } else {
+            format!("默认使用 AsakoView   {assigned} / {n}")
+        };
+        let mut options = row().gap_1().flex_wrap().flex_none();
+        let groups = std::iter::once(("常用", COMMON))
+            .chain(DocumentKind::EXTENSIONS.iter().map(|&(k, e)| (group(k), e)));
+        let mut extensions = COMMON;
+        for (i, (title, list)) in groups.enumerate() {
+            if i == a.group {
+                extensions = list;
+            }
+            let label = format!("{title} {}", list.len());
+            options = options.child(button(live, label, i == a.group, cx).when(live, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.associations.group = i;
+                    cx.notify();
+                }))
+            }));
+        }
+        let mut shortcuts = row().gap_1().flex_wrap().flex_none();
+        for (i, label) in ["常用格式", "全选", "清空"].into_iter().enumerate() {
+            shortcuts = shortcuts.child(button(live, label, false, cx).when(live, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.associations.selected = Some(match i {
+                        0 => COMMON.iter().copied().collect(),
+                        1 => all().collect(),
+                        _ => HashSet::new(),
+                    });
+                    cx.notify();
+                }))
+            }));
+        }
+        shortcuts = shortcuts.child(div().flex_1());
+        for (all_types, label) in [
+            (false, format!("关联所选 ({})", selected.len())),
+            (true, format!("关联全部 ({n})")),
+        ] {
+            let active = enabled && (all_types || !selected.is_empty());
+            shortcuts = shortcuts.child(
+                button(false, label, false, cx)
+                    .border_1()
+                    .border_color(t.line)
+                    .when(!all_types, |d| d.bg(t.accent).text_color(t.elevated))
+                    .when(!active, |d| d.opacity(0.55))
+                    .when(active, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let exts = if all_types {
+                                    all().collect()
+                                } else {
+                                    this.associations.selected().into_iter().collect()
+                                };
+                                this.register_types(exts, cx);
+                            }))
+                    }),
+            );
+        }
+        let mut list = col()
+            .flex_none()
+            .rounded(px(12.))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.line)
+            .p_2();
+        let checked = extensions.iter().all(|e| selected.contains(e));
+        list = list.child(
+            row()
+                .id("assoc-header")
+                .h(px(32.))
+                .px_2()
+                .gap_2()
+                .text_color(t.muted)
+                .text_size(ui_size(12.))
+                .child(mark(checked, t))
+                .child(div().w(px(119.)).child("本组扩展名"))
+                .child("当前默认应用")
+                .when(live, |r| {
+                    r.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut new = this.associations.selected();
+                            for &ext in extensions {
+                                if checked {
+                                    new.remove(ext);
+                                } else {
+                                    new.insert(ext);
+                                }
+                            }
+                            this.associations.selected = Some(new);
+                            cx.notify();
+                        }))
+                }),
+        );
+        for &ext in extensions {
+            let c = a.current.get(ext);
+            let checked = selected.contains(ext);
+            let ours = c.is_some_and(|v| v.ours);
+            let app = c.map_or_else(|| "…".into(), |v| v.app.clone());
+            list = list.child(
+                row()
+                    .id(gpui::SharedString::from(format!("extension-{ext}")))
+                    .h(px(32.))
+                    .flex_none()
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .child(mark(checked, t))
+                    .child(mono(cx).w(px(119.)).child(format!(".{ext}")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if ours { t.accent } else { t.ink })
+                            .child(app),
+                    )
+                    .when(live, |r| {
+                        r.cursor_pointer()
+                            .hover(move |s| s.bg(t.chrome))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut new = this.associations.selected();
+                                if !new.remove(ext) {
+                                    new.insert(ext);
+                                }
+                                this.associations.selected = Some(new);
+                                cx.notify();
+                            }))
+                    }),
+            );
+        }
+        col()
+            .p_4()
+            .gap_3()
+            .flex_none()
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(current))
+                    .child(div().flex_1())
+                    .child(button(enabled, "刷新", false, cx).when(enabled, |b| {
+                        b.on_click(cx.listener(|this, _, _, cx| this.refresh_associations(cx)))
+                    }))
+                    .child(button(live, "系统默认应用 ↗", true, cx).when(live, |b| {
+                        b.on_click(|_, _, cx| cx.open_url("ms-settings:defaultapps"))
+                    })),
+            )
+            .child(
+                div().text_size(ui_size(12.)).text_color(t.muted).child(
+                    "勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。",
+                ),
+            )
+            .child(shortcuts)
+            .when(!a.message.is_empty(), |d| {
+                d.child(div().text_color(t.accent).child(a.message.clone()))
+            })
+            .child(options)
+            .child(list)
+    }
+}
+#[test]
+fn registration_matches_file_dispatch() {
+    let mut seen = HashSet::new();
+    for &(kind, list) in DocumentKind::EXTENSIONS {
+        for ext in list {
+            assert!(seen.insert(*ext));
+            assert_eq!(
+                DocumentKind::from_path(Path::new(&format!("x.{ext}"))),
+                Some(kind)
+            );
+        }
+    }
+    assert!(COMMON.iter().all(|e| seen.contains(e)));
+}

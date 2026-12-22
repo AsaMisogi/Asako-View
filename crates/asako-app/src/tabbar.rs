@@ -167,9 +167,18 @@ impl WorkspaceWindow {
     }
     pub fn capture(&self, cx: &Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
+        // 在最上层绘制阶段设置全窗光标，跨过文字、菜单、滚动轨也不会变回箭头。
+        // GPUI 每一帧重新采集光标；松手、Esc、取消拖动后无需手动恢复。
+        let grabbing = self
+            .drag
+            .is_some_and(|d| !matches!(d, Drag::Tab(t) if !t.started))
+            || self.picture_editor_dragging(cx);
         gpui::canvas(
             |_, _, _| (),
             move |_, _, w, _| {
+                if grabbing {
+                    w.set_window_cursor_style(CursorStyle::ClosedHand);
+                }
                 let brake = entity.clone();
                 w.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
                     if phase.capture() {
@@ -197,6 +206,8 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
+                            Drag::Field(anchor) => this.drag_field(anchor, p, w),
+                            Drag::FindScroll(id, offset) => find::drag_list(id, p, offset, cx),
                             Drag::Picture(grab) => this.picture_drag(grab, p, w, cx),
                             Drag::Text(id, start, _) => {
                                 this.drag_text(id, start, p, cx);
@@ -268,6 +279,9 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::FindScroll(id, offset) = drag {
+                            find::drag_list(id, e.position, offset, cx);
+                        }
                         if let Drag::Picture(grab) = drag {
                             this.picture_drag(grab, e.position, w, cx);
                             cx.notify();
@@ -734,7 +748,16 @@ impl WorkspaceWindow {
         let reading = self.nav.reading();
         if reading.is_some() && self.supports(Side, cx) {
             left = left
-                .child(tool("side", "侧边栏", Side, self.side && !self.clean, cx))
+                .child(tool(
+                    "side",
+                    "文档侧边栏",
+                    Side,
+                    self.side && !self.clean && self.drawer != tree::DRAWER,
+                    cx,
+                ))
+                .when(self.supports(Tree, cx), |l| {
+                    l.child(self.tree_button(cx).w(px(slot)))
+                })
                 .child(line(t));
         }
         left = left
@@ -890,7 +913,7 @@ impl WorkspaceWindow {
                     .relative()
                     .flex_none()
                     .h(px(29.))
-                    .w(px(if narrow { 65. } else { 96. }))
+                    .px(px(if narrow { 6. } else { 10. }))
                     .mx(px(if narrow { 2. } else { 5. }))
                     .justify_center()
                     .gap(px(4.))
@@ -899,12 +922,17 @@ impl WorkspaceWindow {
                     .bg(if active { t.soft } else { t.chrome })
                     .text_color(if active { t.accent } else { t.ink })
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                    .when(!narrow, |r| {
+                    .when(w.viewport_size().width >= px(960.), |r| {
                         r.child(self.glyph(glyph, 16., active, t.muted, cx))
                     })
+                    .child(div().text_size(ui_size(12.)).child(if narrow {
+                        "布局"
+                    } else {
+                        "页面布局"
+                    }))
                     .child(
                         mono(cx)
-                            .text_size(ui_size(13.))
+                            .text_size(ui_size(12.))
                             .child(format!("{:.0}%", s.displayed().zoom() * 100.)),
                     )
                     .child(icon("down", 12.).text_color(t.muted))
@@ -913,7 +941,7 @@ impl WorkspaceWindow {
                             .absolute()
                             .inset_0(),
                     )
-                    .tooltip(|_, cx| cx.new(|_| Tip("视图与缩放".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip("页面布局、双页顺序与缩放".into())).into())
                     .on_click(cx.listener(|this, _, w, cx| this.act(ViewMenu, w, cx)));
                 right = right.child(self.icon_events(button, glyph, cx));
             }
@@ -922,7 +950,7 @@ impl WorkspaceWindow {
                     "search",
                     "全文搜索|Ctrl+F",
                     Search,
-                    self.modal == Modal::Search,
+                    self.find_open(cx),
                     cx,
                 ));
             }

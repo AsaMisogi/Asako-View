@@ -43,9 +43,7 @@ pub(super) struct Asset {
     waiting: bool,
     visible: Arc<AtomicBool>,
     playing: Option<gpui::Task<()>>,
-    checked: bool,
-    pub animated: bool,
-    pub paused: bool,
+    pub player: Option<playback::Player>,
 }
 pub(super) fn texture(mut pixels: RgbaImage) -> Image {
     // 图像库与导出使用直通 RGBA；GPUI 的 Windows 贴图要求 BGRA。
@@ -62,7 +60,7 @@ impl Asset {
     fn discard(&mut self, cx: &mut App, all: bool) {
         self.levels.clear();
         self.playing = None;
-        self.checked = false;
+        self.player = None;
         self.cutting = false;
         for (_, image) in self.tiles.drain() {
             cx.drop_image(image, None);
@@ -223,7 +221,7 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
         let was = a.visible.swap(show, Ordering::Relaxed);
         if !show && was {
             a.playing = None;
-            a.checked = false;
+            a.player = None;
             if a.preview.is_none()
                 || a.size
                     .is_some_and(|(w, h)| w as usize * h as usize * 4 > keep)
@@ -244,8 +242,7 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
             && (a.loading.is_none() || restart);
         let play = show
             && a.ready
-            && !a.checked
-            && !a.paused
+            && a.playing.is_none()
             && a.size.is_some_and(asako_image::can_animate)
             && path.extension().is_some_and(|e| {
                 matches!(
@@ -269,7 +266,8 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
             );
         }
         if play {
-            start_animation(id, path, cx);
+            let job = playback::start(id, path.clone(), cx);
+            pic_mut(cx, id).assets.get_mut(&path).unwrap().playing = Some(job);
         }
     }
     for (_, mut a) in old {
@@ -277,58 +275,63 @@ pub(super) fn sync(id: TabId, cx: &mut Context<WorkspaceWindow>) {
     }
 }
 
-fn start_animation(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>) {
-    let key = path.clone();
-    let turns = pic(cx, id).rotation;
-    let task = cx.spawn(async move |_, cx| {
-        let (tx, rx) = async_channel::bounded(1);
-        let file = path.clone();
-        // 流式播放，消费端限速，至多一张待播帧；切图会关闭通道并中止循环。
-        std::thread::spawn(move || {
-            loop {
-                let mut count = 0;
-                let result = asako_image::play(&file, |pixels, delay| {
-                    count += 1;
-                    !tx.is_closed()
-                        && tx
-                            .send_blocking((texture(rotated(pixels, turns)), delay, count))
-                            .is_ok()
-                });
-                if tx.is_closed() || count <= 1 || result.is_err() {
-                    break;
-                }
-            }
-        });
-        while let Ok((frame, delay, n)) = rx.recv().await {
-            let start = Instant::now();
-            cx.update(|cx| {
-                let Some(e) = state(cx).sessions.get_mut(&id) else {
-                    return;
-                };
-                let owner = e.owner;
-                let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(&path)) else {
-                    return;
-                };
-                a.animated |= n > 1;
-                let prev = a.preview.replace((1, frame));
-                if let Some((_, old)) = prev {
-                    cx.drop_image(old, None);
-                }
-                cx.notify(owner);
-            });
-            cx.background_executor()
-                .timer(delay.saturating_sub(start.elapsed()))
-                .await;
-        }
-    });
-    let a = pic_mut(cx, id).assets.get_mut(&key).unwrap();
-    a.checked = true;
-    a.playing = Some(task);
+pub(super) fn attach_player(
+    cx: &mut App,
+    id: TabId,
+    path: &Path,
+    player: playback::Player,
+) -> bool {
+    let Some(e) = state(cx).sessions.get_mut(&id) else {
+        return false;
+    };
+    let owner = e.owner;
+    let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(path)) else {
+        return false;
+    };
+    if !a.visible.load(Ordering::Relaxed) {
+        return false;
+    }
+    a.player = Some(player);
+    // 确认存在时间轴后马上释放静态封面的高分辨率层；动图使用整帧纹理。
+    a.levels.clear();
+    for (_, tile) in std::mem::take(&mut a.tiles) {
+        cx.drop_image(tile, None);
+    }
+    cx.notify(owner);
+    true
 }
-pub(super) fn pause(a: &mut Asset) {
-    a.paused = !a.paused;
-    a.playing = None;
-    a.checked = false;
+
+pub(super) fn receive(
+    cx: &mut App,
+    id: TabId,
+    path: &Path,
+    message: anyhow::Result<playback::Frame>,
+) {
+    let Some(e) = state(cx).sessions.get_mut(&id) else {
+        return;
+    };
+    let owner = e.owner;
+    let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(path)) else {
+        return;
+    };
+    let Some(player) = a.player.as_mut() else {
+        return;
+    };
+    match message {
+        Ok(frame) => {
+            if !player.receive(&frame) {
+                return;
+            }
+            if let Some((_, old)) = a.preview.replace((1, frame.pixels)) {
+                cx.drop_image(old, None);
+            }
+        }
+        Err(error) => {
+            a.player = None;
+            a.error = Some(format!("动图播放失败：{error:#}"));
+        }
+    }
+    cx.notify(owner);
 }
 
 // 一块保留两像素外沿，绘制时只在屏幕坐标裁剪内部，不对源 UV 做整数截断。
@@ -381,7 +384,7 @@ pub(super) fn paint(
         .filter(|(s, _)| ratio * (*s as f64) <= 1.00001)
         .max_by_key(|(s, _)| *s)
         .or_else(|| a.levels.iter().min_by_key(|(s, _)| *s));
-    if mini || a.animated || ratio * (*scale as f64) <= 1.00001 || choice.is_none() {
+    if mini || a.player.is_some() || ratio * (*scale as f64) <= 1.00001 || choice.is_none() {
         draw(w, base, preview);
         return;
     }

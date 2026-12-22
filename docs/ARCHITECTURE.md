@@ -23,7 +23,7 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义（v0.8.0）
+├── Cargo.toml                  # Rust Workspace 定义（v0.9.0）
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
 │   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark
@@ -39,6 +39,7 @@ Asako-View/
 │   │   └── save.rs             # 原生 PDF 标注读取、写入与原子安全保存（写临时文件再替换）
 │   ├── asako-office/           # Office 包读写、空白模板、旧版文档导入（零 GPUI 依赖）
 │   ├── asako-image/            # 解码、分辨率层、动图和像素编辑与导出（零 GPUI 依赖）
+│   ├── asako-update/           # 便携包发布、更新校验、二进制差分和重启恢复
 │   ├── asako-text/             # 纯逻辑多格式文本 / Markdown 引擎（零 GPUI 依赖）
 │   │   ├── encoding.rs         # BOM / UTF-8 / UTF-16 LE·BE / GB18030 检测、往返编码、有损写保护与原子保存
 │   │   ├── buffer.rs           # 行索引编辑缓冲、UTF-16/UTF-8 映射、撤销重做与全文搜索
@@ -74,7 +75,7 @@ Asako-View/
 │       ├── sidebar.rs          # 左侧可折叠面板（PDF/Markdown/代码目录大纲 / 缩略图 / 标注列表）
 │       ├── annotations.rs      # 划词浮条、四色标注投影、Undo/Redo 与后台异步单写者本地持久化
 │       ├── ink.rs              # 手绘自由墨迹采样、抗旋转归一化与二次曲线渲染
-│       ├── overlays.rs         # 文件菜单、主题下拉、标签右键、命令面板、HUD、四页设置中心与字体选择器
+│       ├── overlays.rs         # 文件菜单、主题下拉、标签右键、命令面板、HUD、六页设置中心与字体选择器
 │       └── welcome.rs          # 现代书桌主页（多格式拖放区、最近阅读书架与作者朝禊ASOGI落款外链）
 ├── plugins/                    # 开箱即用的示例 Mod 插件
 │   ├── markdown-quote/         # 示例脚本插件：将选中文本格式化为 Markdown 引用（含书名与页码）
@@ -157,6 +158,12 @@ Asako-View/
 首次打开时，`ebook::excerpt` 从容器开头提取有限的正文，`ebook::preview` 独立承载试读滚动，不把临时段落编号写入书签。全本同时在后台生成：`ebook::comic` 用原 JPEG 流直接生成兼容 CBZ 的 PDF 副本，其他书由本机 Calibre 排版。相同书只启动一次排版；多选时最多提前准备下一本。详见[试读与分段计时](EBOOK.md)。
 
 缓存键包含原路径、文件长度、修改时间和版式版本；排版完成并复查源文件后才发布到用户数据目录的 `books/`。传给 PDFium 的路径始终指向 PDF 副本；标签、最近文件、书签、本地批注和插件仍按原书路径识别。保存写入副本，另存为生成可分享的 PDF。原书内容或排版改变时页码可能变化，旧标注不会按文本重新锚定。
+
+### 文件树、关联、搜索与更新
+
+- 文件树按标签持有，后台只枚举当前展开的目录，展开编号可使收起、刷新之前的结果失效。替换文档经过既有加载入口，在成功交付前复查请求编号、标签归属与未保存状态。文件类型和 Windows 注册共用 `DocumentKind::EXTENSIONS`。
+- [查找](SEARCH.md)的内容与高亮属于文档，输入焦点属于窗口。PDF 每页可让位于可见区域的渲染，匹配分批交付。结果采用虚拟行与独立滚动轨。
+- [更新](UPDATE.md)任务由进程共用。正式便携版通过内置公钥校验清单。用户选择重启安装后，先通过统一的退出检查，再交接给更新助手。源码工作区只下载。
 
 ### 图片：以路径而非页码识别原件
 

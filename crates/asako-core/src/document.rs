@@ -77,6 +77,126 @@ pub struct DocumentCapabilities {
     pub text_encoding: bool,
 }
 impl DocumentKind {
+    // 唯一一份可按扩展名打开的格式表。文件树、文档分流和 Windows 关联从这里取值；
+    // README、Dockerfile 等按整名匹配的文件没有通用后缀，不应注册为全局默认。
+    pub const EXTENSIONS: &'static [(Self, &'static [&'static str])] = &[
+        (Self::Pdf, &["pdf"]),
+        (
+            Self::Image,
+            &[
+                "png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff",
+                "ico", "psd", "tga", "qoi", "pnm", "ppm", "pgm", "pbm", "dds", "hdr",
+            ],
+        ),
+        (Self::Epub, &["epub", "mobi", "azw", "azw3", "fb2", "cbz"]),
+        (Self::Word, &["doc", "docx"]),
+        (Self::Workbook, &["xls", "xlsx"]),
+        (
+            Self::Markdown,
+            &[
+                "md", "mdx", "mdown", "markdown", "mkd", "mkdn", "mdwn", "rmd", "qmd",
+            ],
+        ),
+        (
+            Self::PlainText,
+            &[
+                "txt", "text", "log", "csv", "tsv", "rst", "org", "adoc", "asciidoc", "srt", "ass",
+                "vtt", "nfo", "lst", "out", "tex", "diff", "patch",
+            ],
+        ),
+        (
+            Self::Code,
+            &[
+                "rs",
+                "c",
+                "cpp",
+                "cc",
+                "cxx",
+                "h",
+                "hpp",
+                "hh",
+                "hxx",
+                "m",
+                "mm",
+                "cs",
+                "fs",
+                "fsx",
+                "go",
+                "java",
+                "kt",
+                "kts",
+                "scala",
+                "swift",
+                "dart",
+                "py",
+                "pyw",
+                "pyi",
+                "rb",
+                "php",
+                "pl",
+                "r",
+                "lua",
+                "rhai",
+                "sql",
+                "graphql",
+                "js",
+                "jsx",
+                "mjs",
+                "cjs",
+                "ts",
+                "tsx",
+                "mts",
+                "cts",
+                "vue",
+                "svelte",
+                "html",
+                "htm",
+                "xhtml",
+                "xml",
+                "xaml",
+                "svg",
+                "css",
+                "scss",
+                "sass",
+                "less",
+                "json",
+                "jsonc",
+                "json5",
+                "jsonl",
+                "ndjson",
+                "yaml",
+                "yml",
+                "toml",
+                "ini",
+                "conf",
+                "config",
+                "cfg",
+                "env",
+                "properties",
+                "gradle",
+                "cmake",
+                "mk",
+                "sh",
+                "bash",
+                "zsh",
+                "fish",
+                "ps1",
+                "psm1",
+                "bat",
+                "cmd",
+                "vbs",
+                "hs",
+                "zig",
+                "ex",
+                "exs",
+                "jl",
+                "clj",
+                "vim",
+                "proto",
+                "asm",
+            ],
+        ),
+    ];
     /// 仅按文件名分流，不在 UI 线程试读文件。文本解码器另做二进制检测。
     pub fn from_path(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -85,32 +205,13 @@ impl DocumentKind {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        Some(match ext.as_str() {
-            "pdf" => Self::Pdf,
-            "png" | "apng" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "tif"
-            | "tiff" | "ico" | "psd" | "tga" | "qoi" | "pnm" | "ppm" | "pgm" | "pbm" | "dds"
-            | "hdr" => Self::Image,
-            "epub" | "mobi" | "azw" | "azw3" | "fb2" | "cbz" => Self::Epub,
-            "doc" | "docx" => Self::Word,
-            "xls" | "xlsx" => Self::Workbook,
-            "md" | "mdx" | "mdown" | "markdown" | "mkd" | "mkdn" | "mdwn" | "rmd" | "qmd" => {
-                Self::Markdown
-            }
-            "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "org" | "adoc" | "asciidoc"
-            | "srt" | "ass" | "vtt" | "nfo" | "lst" | "out" | "tex" | "diff" | "patch" => {
-                Self::PlainText
-            }
-            "rs" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "m" | "mm" | "cs"
-            | "fs" | "fsx" | "go" | "java" | "kt" | "kts" | "scala" | "swift" | "dart" | "py"
-            | "pyw" | "pyi" | "rb" | "php" | "pl" | "r" | "lua" | "rhai" | "sql" | "graphql"
-            | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte"
-            | "html" | "htm" | "xhtml" | "xml" | "xaml" | "svg" | "css" | "scss" | "sass"
-            | "less" | "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "yaml" | "yml"
-            | "toml" | "ini" | "conf" | "config" | "cfg" | "env" | "properties" | "gradle"
-            | "cmake" | "mk" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd"
-            | "vbs" | "hs" | "zig" | "ex" | "exs" | "jl" | "clj" | "vim" | "proto" | "asm" => {
-                Self::Code
-            }
+        if let Some(&(kind, _)) = Self::EXTENSIONS
+            .iter()
+            .find(|(_, list)| list.contains(&ext.as_str()))
+        {
+            return Some(kind);
+        }
+        Some(match name.as_str() {
             _ if matches!(
                 name.as_str(),
                 "readme"

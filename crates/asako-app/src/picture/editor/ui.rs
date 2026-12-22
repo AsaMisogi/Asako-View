@@ -14,6 +14,7 @@ pub(super) enum Action {
     Redo,
     Fit,
     Export(bool),
+    ChooseBatch,
     Cancel,
     Rotate(bool),
     Flip(bool),
@@ -65,6 +66,7 @@ impl WorkspaceWindow {
             Action::Undo => self.preview_step(id, Step::Undo, cx),
             Action::Redo => self.preview_step(id, Step::Redo, cx),
             Action::Export(batch) => self.choose_output(id, batch, w, cx),
+            Action::ChooseBatch => self.choose_batch(id, w, cx),
             Action::Fit => e.stage.reset(),
             Action::Tool(tool) => e.tool = tool,
             Action::Weight(i) => e.weight = i,
@@ -174,7 +176,7 @@ impl WorkspaceWindow {
             }
             toolbar = toolbar
                 .child(button("批量导出…", Action::Export(true)).tooltip(|_, cx| {
-                    cx.new(|_| Tip("选择多张图片，按相同比例应用当前编辑".into()))
+                    cx.new(|_| Tip("按相同比例对所选图片应用当前编辑".into()))
                         .into()
                 }))
                 .child(button("导出副本…", Action::Export(false)).tooltip(|_, cx| {
@@ -304,7 +306,7 @@ impl Controls<'_, '_> {
                 _ => e.preview.is_some(),
             }
         };
-        let primary = matches!(action, Action::Export(false) | Action::Text(true));
+        let primary = action == Action::Export(!e.batch.is_empty()) || action == Action::Text(true);
         let bg = if primary {
             t.accent
         } else if selected {
@@ -387,6 +389,23 @@ impl Controls<'_, '_> {
             .p_3()
             .gap(px(6.))
             .text_size(ui_size(12.))
+            .when(!e.batch.is_empty(), |b| {
+                b.child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(t.accent)
+                                .child(format!("批量处理 · {} 张", e.batch.len())),
+                        )
+                        .child(self.button("重新选择…", Action::ChooseBatch)),
+                )
+                .child(
+                    div()
+                        .text_color(t.muted)
+                        .child("当前图作样板；只导出选中的文件。"),
+                )
+            })
             .child(self.heading("变换"))
             .child(self.pair([
                 ("左转 90°", Action::Rotate(false)),

@@ -5,4 +5,4 @@ mod save;
 #[cfg(test)]
 mod tests;
 mod text;
-pub use engine::{Cancelled, PdfEngine, locate_pdfium};
+pub use engine::{Cancelled, PdfEngine, SearchBatch, locate_pdfium};

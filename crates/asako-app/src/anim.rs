@@ -336,7 +336,10 @@ impl Ui {
                     update(Cmd::Toggle(i), item.plugin.enabled);
                 }
             }
-            None => {}
+            Some(SettingsPage::About) => {
+                update(Cmd::Update(updates::Action::AutoCheck), c.check_updates)
+            }
+            Some(SettingsPage::Associations) | None => {}
         }
         self.switches.truncate(index);
     }

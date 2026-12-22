@@ -15,7 +15,59 @@ struct Plan {
     batch: bool,
 }
 
+fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>>> + use<> {
+    let files = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("选择要应用同一组编辑的图片".into()),
+    });
+    async move {
+        let Some(inputs) = files.await?? else {
+            return Ok(None);
+        };
+        ensure!(
+            !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+            "批量导出只接受支持的图片格式"
+        );
+        Ok(Some(inputs))
+    }
+}
+
 impl WorkspaceWindow {
+    /// 先选择输入，取消不会打断看图。保留当前图作样板，只有明确选中的原件才导出。
+    pub(crate) fn choose_batch(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        let p = pic(cx, id);
+        let source = p.path.clone();
+        let revision = p.editor.revision();
+        let files = batch_files(cx);
+        cx.spawn_in(w, async move |this, cx| {
+            let result = files.await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                if this.nav.reading() != Some(id)
+                    || !tab(cx, id).picture().is_some_and(|p| {
+                        p.path == source && p.editor.revision() == revision && !p.editor.busy()
+                    })
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(inputs)) => {
+                        this.start_picture_edit(id, w, cx);
+                        pic_mut(cx, id).editor.batch = inputs;
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.notify(format!("选择失败：{error:#}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn choose_output(
         &mut self,
         id: TabId,
@@ -31,22 +83,17 @@ impl WorkspaceWindow {
         let revision = e.revision();
         let format = e.format;
         let dialog = if batch {
-            let files = cx.prompt_for_paths(gpui::PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: Some("选择要应用同一组编辑的图片".into()),
-            });
+            let inputs = e.batch.clone();
+            let files = inputs.is_empty().then(|| batch_files(cx));
             cx.spawn_in(w, async move |_, cx| -> Result<Option<Plan>> {
-                let Some(inputs) = files.await?? else {
-                    return Ok(None);
-                };
-                ensure!(
+                let inputs = if let Some(files) = files {
+                    let Some(selected) = files.await? else {
+                        return Ok(None);
+                    };
+                    selected
+                } else {
                     inputs
-                        .iter()
-                        .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
-                    "批量导出只接受支持的图片格式"
-                );
+                };
                 let folder = cx.update(|_, cx| {
                     cx.prompt_for_paths(gpui::PathPromptOptions {
                         files: false,

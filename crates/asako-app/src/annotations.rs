@@ -725,7 +725,8 @@ impl WorkspaceWindow {
                 if y - 54. >= top { y - 54. } else { end + 8. },
             )
         };
-        let right = (f32::from(screen.width) - self.rail_width() - width - 8.).max(8.);
+        let right =
+            (f32::from(screen.width) - self.rail_width() - self.find_width - width - 8.).max(8.);
         let mut tools = row()
             .absolute()
             .occlude()

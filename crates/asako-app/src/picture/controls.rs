@@ -68,6 +68,10 @@ fn bind(prefs: &mut PicturePrefs, slot: usize, key: String) {
     }
     prefs.keys[slot] = key;
 }
+/// 屏幕位置与文件序号互相换算共用镜像规则，单页不受双页方向设置影响。
+pub(super) fn strip_fraction(r: f32, rtl: bool) -> f32 {
+    if rtl { 1. - r } else { r }
+}
 impl WorkspaceWindow {
     pub fn picture_key(&mut self, e: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Cx) -> bool {
         let k = &e.keystroke;
@@ -131,21 +135,20 @@ impl WorkspaceWindow {
         match key.as_str() {
             "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => self.act(Cmd::PictureEdit, w, cx),
             "f5" if !e.is_held => self.act(Cmd::PictureReload, w, cx),
-            "space" if p.assets.get(&p.path).is_some_and(|a| a.animated) => {
-                if !e.is_held {
-                    self.toggle_picture_play(id, cx);
+            "space" => {
+                let Some(slot) = p.first_animation() else {
+                    return false;
+                };
+                if !e.is_held
+                    && let Some(player) = pic_mut(cx, id).player_mut(slot)
+                {
+                    player.toggle();
+                    cx.notify();
                 }
             }
             _ => return false,
         }
         true
-    }
-    fn toggle_picture_play(&mut self, id: TabId, cx: &mut Cx) {
-        let p = pic_mut(cx, id);
-        if let Some(a) = p.assets.get_mut(&p.path) {
-            raster::pause(a);
-        }
-        cx.notify();
     }
     fn sort_choices(&self, prefix: &'static str, cx: &Cx) -> Div {
         let p = &app(cx).config.pictures;
@@ -289,9 +292,10 @@ impl WorkspaceWindow {
             .px(px(10.))
             .gap(px(3.))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .child(self.tree_button(cx))
             .child(self.button("open", "打开文件|Ctrl+O", Cmd::Open, false, cx))
             .child(line(t));
-        if width > 760. {
+        if width > 840. {
             tools = tools
                 .child(
                     div()
@@ -300,7 +304,7 @@ impl WorkspaceWindow {
                         .child("排序"),
                 )
                 .child(self.sort_choices("bar-sort", cx));
-        } else {
+        } else if width > 420. {
             tools = tools.child(
                 chip("compact-sort", "排序", false, t)
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Reading, w, cx))),
@@ -361,14 +365,6 @@ impl WorkspaceWindow {
                 p.prefs.minimap,
                 cx,
             ));
-        if let Some(a) = p.assets.get(&p.path)
-            && a.animated
-        {
-            tools = tools.child(
-                chip("play", if a.paused { "播放" } else { "暂停" }, false, t)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_picture_play(id, cx))),
-            );
-        }
         tools = tools.child(div().flex_1()).child(
             chip(
                 "pic-edit",
@@ -401,6 +397,8 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let n = p.files.len();
         let r = p.index as f32 / (n - 1).max(1) as f32;
+        let rtl = p.right_to_left();
+        let left = self.sidebar_width();
         let margin = 18.;
         let travel = (width - 2. * margin).max(1.);
         let strip = div()
@@ -418,12 +416,20 @@ impl WorkspaceWindow {
                     .h(px(3.))
                     .rounded_full()
                     .bg(t.line)
-                    .child(div().h_full().rounded_full().w(px(travel * r)).bg(t.accent)),
+                    .child(
+                        div()
+                            .absolute()
+                            .when(rtl, |bar| bar.right_0())
+                            .h_full()
+                            .rounded_full()
+                            .w(px(travel * r))
+                            .bg(t.accent),
+                    ),
             )
             .child(
                 div()
                     .absolute()
-                    .left(px(margin + travel * r - 6.))
+                    .left(px(margin + travel * strip_fraction(r, rtl) - 6.))
                     .top(px(2.5))
                     .size(px(12.))
                     .rounded_full()
@@ -434,7 +440,7 @@ impl WorkspaceWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    let grab = Grab::Strip(id, margin, travel);
+                    let grab = Grab::Strip(id, left + margin, travel);
                     this.drag = Some(Drag::Picture(grab));
                     this.picture_drag(grab, e.position, w, cx);
                     cx.stop_propagation();
@@ -451,13 +457,21 @@ impl WorkspaceWindow {
             .h(px(34.))
             .px(px(10.))
             .gap(px(3.))
-            .child(self.button("prev", "上一张", Cmd::Prev, false, cx))
+            .child(if rtl {
+                self.button("prev", "下一张", Cmd::Next, false, cx)
+            } else {
+                self.button("prev", "上一张", Cmd::Prev, false, cx)
+            })
             .child(
                 chip("pic-index", index, false, t)
                     .font_family(mono_family(cx))
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Go, w, cx))),
             )
-            .child(self.button("next", "下一张", Cmd::Next, false, cx));
+            .child(if rtl {
+                self.button("next", "上一张", Cmd::Prev, false, cx)
+            } else {
+                self.button("next", "下一张", Cmd::Next, false, cx)
+            });
         let width = width / app(cx).config.ui_font_scale.max(1.);
         if width > 730.
             && let Some((iw, ih)) = p.assets[&p.path].size
@@ -476,24 +490,36 @@ impl WorkspaceWindow {
         };
         bar = bar
             .child(div().flex_1())
-            .child(self.button("minus", "缩小|Ctrl+-", Cmd::Scale(0.8), false, cx))
-            .child(
-                chip("pic-percent", zoom, false, t)
-                    .w(px(78.))
-                    .font_family(mono_family(cx))
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
-            )
-            .child(self.button("plus", "放大|Ctrl+=", Cmd::Scale(1.25), false, cx))
-            .child(line(t))
-            .child(self.button("width", "适应宽度|Ctrl+1", Cmd::Fit(true), false, cx))
-            .child(self.button("fit", "适应窗口|Ctrl+2", Cmd::Fit(false), false, cx))
-            .child(self.button(
-                "actual",
-                "实际大小|Ctrl+0",
-                Cmd::Zoom(1.),
-                p.camera.zoom == 1.,
-                cx,
-            ));
+            .when(width > 440., |b| {
+                b.child(self.button("minus", "缩小|Ctrl+-", Cmd::Scale(0.8), false, cx))
+            })
+            .when(width > 305., |b| {
+                b.child(
+                    chip("pic-percent", zoom, false, t)
+                        .w(px(78.))
+                        .font_family(mono_family(cx))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
+                )
+            })
+            .when(width > 440., |b| {
+                b.child(self.button("plus", "放大|Ctrl+=", Cmd::Scale(1.25), false, cx))
+                    .child(line(t))
+            })
+            .when(width > 365., |b| {
+                b.child(self.button("width", "适应宽度|Ctrl+1", Cmd::Fit(true), false, cx))
+            })
+            .when(width > 220., |b| {
+                b.child(self.button("fit", "适应窗口|Ctrl+2", Cmd::Fit(false), false, cx))
+            })
+            .when(width > 255., |b| {
+                b.child(self.button(
+                    "actual",
+                    "实际大小|Ctrl+0",
+                    Cmd::Zoom(1.),
+                    p.camera.zoom == 1.,
+                    cx,
+                ))
+            });
         col()
             .h(px(54.))
             .flex_none()
@@ -504,6 +530,15 @@ impl WorkspaceWindow {
     }
 }
 
+#[test]
+fn folder_strip_endpoints_follow_reading_direction() {
+    assert_eq!(strip_fraction(0., true), 1.);
+    assert_eq!(strip_fraction(1., true), 0.);
+    for rtl in [false, true] {
+        let r = strip_fraction(0.25, rtl);
+        assert_eq!(strip_fraction(r, rtl), 0.25);
+    }
+}
 #[test]
 fn binding_is_exclusive() {
     let mut p = PicturePrefs::default();

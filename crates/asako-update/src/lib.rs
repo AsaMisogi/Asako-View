@@ -1,0 +1,16 @@
+//! 通过公开 GitHub Release 安装 AsakoView 便携版更新。网络和文件操作只从后台任务调用。
+mod install;
+mod package;
+mod transport;
+
+#[cfg(any(test, feature = "publisher"))]
+pub mod publish;
+
+pub use install::{Ready, run_helper, started};
+pub use transport::{Offer, Source, check, download};
+
+/// 普通开发构建没有发布者公钥，只允许查看公开发布和下载，不自替换。
+pub const SIGNED: bool = option_env!("ASAKO_UPDATE_KEY").is_some();
+pub const RELEASES: &str = concat!("https://github.com/", env!("ASAKO_REPO"), "/releases");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = env!("ASAKO_REPO");

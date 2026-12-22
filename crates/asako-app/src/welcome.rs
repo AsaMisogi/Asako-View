@@ -74,7 +74,7 @@ impl WorkspaceWindow {
         let primary = cmd == Cmd::Open;
         let fg = if primary { t.elevated } else { t.ink };
         let color = if primary { t.elevated } else { t.accent };
-        let open = primary || matches!(cmd, Cmd::OpenSeparate);
+        let open = primary || matches!(cmd, Cmd::OpenSeparate | Cmd::OpenDirectory);
         row()
             .id(label)
             .flex_none()
@@ -103,7 +103,7 @@ impl WorkspaceWindow {
             .map(|r| self.icon_events(r, anim::IconId("welcome", glyph, 0), cx))
             .child(self.glyph(anim::IconId("welcome", glyph, 0), 16., false, color, cx))
             .child(label)
-            .when(open && key.is_empty(), |r| {
+            .when(open && key.is_empty() && cmd != Cmd::OpenDirectory, |r| {
                 let keys = match cmd {
                     Cmd::Open => "Ctrl+O",
                     _ => "Ctrl+Shift+O",
@@ -332,7 +332,7 @@ impl WorkspaceWindow {
             .iter()
             .filter(|&&id| !matches!(tab(cx, id).content, TabContent::Home))
             .count();
-        let keys = width > 593. * c.ui_font_scale;
+        let keys = width > 630. * c.ui_font_scale;
         let key = |s| if keys { s } else { "" };
         let mut desk = col()
             .w(px(width))
@@ -429,7 +429,7 @@ impl WorkspaceWindow {
                                         cx,
                                     ))
                                     .child(
-                                        "拖入图片、PDF、电子书、Office 文档或文本，可同时打开多份",
+                                        "拖入文件或文件夹，支持图片、PDF、电子书、Office 和文本",
                                     ),
                             )
                             .child(
@@ -440,6 +440,13 @@ impl WorkspaceWindow {
                                         "打开文档",
                                         key("Ctrl+O"),
                                         Cmd::Open,
+                                        cx,
+                                    ))
+                                    .child(self.shortcut(
+                                        "tree",
+                                        "打开文件夹",
+                                        "",
+                                        Cmd::OpenDirectory,
                                         cx,
                                     ))
                                     .child(self.shortcut(

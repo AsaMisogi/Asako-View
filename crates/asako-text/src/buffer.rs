@@ -252,17 +252,41 @@ impl TextBuffer {
     }
 
     pub fn search(&self, query: &str) -> Vec<TextMatch> {
+        Self::search_text(&self.text, query)
+    }
+
+    /// 对已规范化为 LF 的正文快照搜索。后台检索只需要字节范围和行号，
+    /// 不必为每次按键重建 TextBuffer 的全文副本、UTF-16 索引和撤销结构。
+    pub fn search_text(text: &str, query: &str) -> Vec<TextMatch> {
         if query.is_empty() {
             return vec![];
+        }
+        let mut scanned = 0;
+        let mut line = 0;
+        let mut record = |range: Range<usize>| {
+            line += text[scanned..range.start].matches('\n').count();
+            scanned = range.start;
+            TextMatch { range, line }
+        };
+        // 常见汉字和数字原样匹配。其它字符仍走下面完整的大小写映射，
+        // 例如纯小写 ASCII 也可能匹配到小写后字节长度变化的字符。
+        if query
+            .chars()
+            .all(|ch| matches!(ch, '\u{3400}'..='\u{9fff}' | '0'..='9'))
+        {
+            return text
+                .match_indices(query)
+                .map(|(i, s)| record(i..i + s.len()))
+                .collect();
         }
         // 查询与正文共用逐字符映射，避免词尾 Σ 的上下文小写与逐字转换不一致。
         let fold = |ch: char| if ch == 'ς' { 'σ' } else { ch }.to_lowercase();
         let query: String = normalize(query).chars().flat_map(fold).collect();
         // İ 等字符小写后可能改变字节数。只为长度变化记录校正点，不能用小写串
         // 的下标直接切原文，也无需为几百万个等长汉字各存一条映射。
-        let mut folded = String::with_capacity(self.text.len());
+        let mut folded = String::with_capacity(text.len());
         let mut offsets = vec![(0, 0)];
-        for (i, ch) in self.text.char_indices() {
+        for (i, ch) in text.char_indices() {
             let from = folded.len();
             folded.extend(fold(ch));
             if folded.len() - from != ch.len_utf8() {
@@ -283,10 +307,7 @@ impl TextBuffer {
             .match_indices(&query)
             .map(|(i, s)| {
                 let start = original(i, false);
-                TextMatch {
-                    range: start..original(i + s.len(), true),
-                    line: self.line_of(start),
-                }
+                record(start..original(i + s.len(), true))
             })
             .collect()
     }
@@ -295,6 +316,19 @@ impl TextBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn light_search_tracks_lines_and_unicode_ranges() {
+        let text = "一页📚\nİ\n一页 一页\nA\n";
+        for needle in ["一页", "页", "i", "a", "页\r\nA"] {
+            let buffer = TextBuffer::new(text);
+            let hits = TextBuffer::search_text(text, needle);
+            assert!(!hits.is_empty());
+            for hit in hits {
+                assert_eq!(hit.line, buffer.line_of(hit.range.start));
+                assert!(text.get(hit.range).is_some());
+            }
+        }
+    }
     #[test]
     fn ime_and_incremental_lines() {
         let mut buf = TextBuffer::new("a😀中\r\n二\n");

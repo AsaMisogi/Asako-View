@@ -145,6 +145,25 @@ pub fn prepare(id: TabId, cx: &mut App) {
             }
             source.flow.hits.sort_by_key(|h| h.range.start);
         }
+        // PDF 文字版只保留视口邻页，当前命中的本地下标会随页面淘汰而变化。
+        // 按页和本页内序号重算，避免用户点正文后强调色跑到缓存第一处。
+        source.flow.index = usize::MAX;
+        if let Some(active) = s.search.hits.get(s.search.index) {
+            let before = s.search.hits.partition_point(|h| h.page < active.page);
+            let local = source
+                .flow
+                .hits
+                .partition_point(|h| h.range.start / PAGE < active.page);
+            let candidate = local + s.search.index - before;
+            if source
+                .flow
+                .hits
+                .get(candidate)
+                .is_some_and(|h| h.range.start / PAGE == active.page)
+            {
+                source.flow.index = candidate;
+            }
+        }
         if let Some((page, n)) = source.target
             && source.indexed.contains(&page)
         {

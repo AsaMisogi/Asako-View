@@ -1,5 +1,6 @@
 //! 阅读控件只覆盖画布，不参与连续布局。工具切换、菜单与键盘最终都调用同一条命令。
 use super::*;
+mod about;
 mod settings;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
@@ -150,6 +151,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let mut m = Menu::new(self, t);
         m.item("打开文件…", "open", Open, "Ctrl+O", cx);
+        m.item("打开文件夹…", "tree", OpenDirectory, "", cx);
         m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
         m.item("新建 Markdown", "markdown", NewDraft("md"), "Ctrl+N", cx);
         m.item("新建其他格式…", "home", NewHome, "Ctrl+T", cx);
@@ -212,6 +214,7 @@ impl WorkspaceWindow {
             );
             m.item("导出纯文本…", "file", ExportText, "", cx);
             if tab(cx, id).path().is_some() {
+                m.item("文件树", "tree", Tree, "Ctrl+Shift+E", cx);
                 m.item("打开文件所在目录", "open", Reveal(id), "", cx);
             }
         }
@@ -398,6 +401,11 @@ impl WorkspaceWindow {
             m.divider();
             m.item("取消选择", "close", Deselect, "", cx);
         } else {
+            if self.supports(PictureEdit, cx) && p.y >= px(self.header(cx)) {
+                m.item("图片编辑", "ink", PictureEdit, "Ctrl+E", cx);
+                m.item("批量处理…", "save", PictureBatch, "", cx);
+                m.divider();
+            }
             m.item(
                 if c.toolbar.visible(self.clean && !self.nav.home) {
                     "隐藏顶部工具栏"
@@ -597,7 +605,7 @@ impl WorkspaceWindow {
             mono(cx)
                 .absolute()
                 .bottom(px(20.))
-                .right(px(self.rail_width() + 20.))
+                .right(px(self.rail_width() + self.find_width + 20.))
                 .text_size(ui_size(14.))
                 .text_color(t.surface)
                 .bg(t.ink)
@@ -624,7 +632,8 @@ impl WorkspaceWindow {
             return;
         }
         let viewport = w.viewport_size();
-        let center = (viewport.width + px(self.sidebar_width() - self.rail_width())) / 2.;
+        let center =
+            (viewport.width + px(self.sidebar_width() - self.rail_width() - self.find_width)) / 2.;
         // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
         let margin = if self.hud_state.near { 32. } else { 0. };
         let near = pos.x >= px(self.sidebar_width())
@@ -726,7 +735,11 @@ impl WorkspaceWindow {
             )
     }
     fn compact_hud(&self, w: &Window) -> bool {
-        f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width() < 550.
+        f32::from(w.viewport_size().width)
+            - self.sidebar_width()
+            - self.rail_width()
+            - self.find_width
+            < 550.
     }
     pub fn hud(&self, id: TabId, v: &ViewportState, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
@@ -911,7 +924,7 @@ impl WorkspaceWindow {
         row()
             .absolute()
             .left(px(self.sidebar_width()))
-            .right(px(self.rail_width()))
+            .right(px(self.rail_width() + self.find_width))
             .bottom(px(20.))
             .justify_center()
             .child(pill)
@@ -1428,17 +1441,24 @@ impl WorkspaceWindow {
                     | Modal::FileMenu
             )
         {
-            root = root.child(div().absolute().inset_0().occlude().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, w, cx| {
-                    let dismiss = if matches!(this.modal, Modal::Bars(_)) {
-                        Cmd::Deselect
-                    } else {
-                        Cmd::Cancel
-                    };
-                    this.act(dismiss, w, cx);
-                }),
-            ));
+            // 关闭菜单是窗口动作，不应走 Deselect：图片、空白页和扫描件无选区，
+            // 有文字选区时也不能因为点了一次菜单外部就丢掉用户选中的内容。
+            let mut backdrop = div().absolute().inset_0().occlude();
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                backdrop = backdrop.on_mouse_down(
+                    button,
+                    cx.listener(|this, _, w, cx| {
+                        cx.stop_propagation();
+                        if matches!(this.modal, Modal::Bars(_) | Modal::Tab(..)) {
+                            this.modal = Modal::None;
+                            cx.notify();
+                        } else {
+                            this.act(Cmd::Cancel, w, cx);
+                        }
+                    }),
+                );
+            }
+            root = root.child(backdrop);
         }
         let dims_settings = settings_size(dims);
         if palette_live {
@@ -1605,80 +1625,12 @@ impl WorkspaceWindow {
                     row()
                         .absolute()
                         .left(px(self.sidebar_width()))
-                        .right(px(self.rail_width()))
+                        .right(px(self.rail_width() + self.find_width))
                         .bottom(px(74.) - rise)
                         .opacity(alpha)
                         .justify_center()
                         .child(menu),
                 );
-            }
-            Modal::Search => {
-                if let Some(id) = self.nav.reading() {
-                    let entry = tab(cx, id);
-                    let (pending, index, len) = if let Some(s) = entry.text() {
-                        (s.flow.pending.is_some(), s.flow.index, s.flow.hits.len())
-                    } else {
-                        let s = &doc(cx, id).search;
-                        (s.pending, s.index, s.hits.len())
-                    };
-                    let count = if self.field.value.trim() != entry.query() {
-                        if self.field.value.trim().is_empty() {
-                            String::new()
-                        } else {
-                            "回车搜索".into()
-                        }
-                    } else if pending {
-                        "搜索中".into()
-                    } else if entry.query().is_empty() {
-                        String::new()
-                    } else if len == 0 {
-                        "0 / 0".into()
-                    } else {
-                        format!("{} / {}", index + 1, len)
-                    };
-                    root = root.child(
-                        panel(t)
-                            .absolute()
-                            .top(px(self.header(cx) + 10.) + rise)
-                            .opacity(alpha)
-                            .right(px(15. + self.rail_width()))
-                            .w(px(387.))
-                            .p(px(7.))
-                            .child(
-                                row()
-                                    .pl_2()
-                                    .gap_1()
-                                    .child(self.editor("查找文档内容…", cx))
-                                    .child(
-                                        mono(cx)
-                                            .text_size(ui_size(12.))
-                                            .text_color(t.muted)
-                                            .child(count),
-                                    )
-                                    .child(self.button_in(
-                                        anim::IconId("search", "up", 0),
-                                        "上一个|Shift+Enter",
-                                        Cmd::NextHit(true),
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(self.button_in(
-                                        anim::IconId("search", "down", 0),
-                                        "下一个|Enter",
-                                        Cmd::NextHit(false),
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(self.button_in(
-                                        anim::IconId("search", "close", 0),
-                                        "关闭搜索|Esc",
-                                        Cmd::Cancel,
-                                        false,
-                                        cx,
-                                    )),
-                            ),
-                    );
-                }
             }
             Modal::Page
                 if !self.hud_visible(cx)
@@ -1692,7 +1644,7 @@ impl WorkspaceWindow {
                         row()
                             .absolute()
                             .left(px(self.sidebar_width()))
-                            .right(px(self.rail_width()))
+                            .right(px(self.rail_width() + self.find_width))
                             .bottom(px(20.) - rise)
                             .opacity(alpha)
                             .justify_center()

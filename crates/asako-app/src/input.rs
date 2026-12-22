@@ -8,6 +8,9 @@ use std::ops::Range;
 pub struct Field {
     pub value: String,
     selected: Range<usize>,
+    /// 区间始终升序，保留活动端以便向左拖选、Shift 扩选和跟随滚动。
+    reversed: bool,
+    offset: Pixels,
     marked: Option<Range<usize>>,
     line: Option<(gpui::ShapedLine, Point<Pixels>)>,
 }
@@ -22,6 +25,36 @@ fn byte(text: &str, n: usize) -> usize {
     text.len()
 }
 impl Field {
+    /// 冒烟使用本帧真正排出的文字坐标，而非猜输入框相对于窗口的固定位置。
+    pub fn field_point(&self, byte: usize) -> Option<Point<Pixels>> {
+        let (line, origin) = self.line.as_ref()?;
+        Some(*origin + point(line.x_for_index(byte), px(11.)))
+    }
+    fn select(&mut self, anchor: usize, head: usize) {
+        self.selected = anchor.min(head)..anchor.max(head);
+        self.reversed = head < anchor;
+    }
+    fn head(&self) -> usize {
+        if self.reversed {
+            self.selected.start
+        } else {
+            self.selected.end
+        }
+    }
+    fn anchor(&self) -> usize {
+        if self.reversed {
+            self.selected.end
+        } else {
+            self.selected.start
+        }
+    }
+    fn at(&self, p: Point<Pixels>) -> Option<usize> {
+        let (line, origin) = self.line.as_ref()?;
+        Some(
+            self.value
+                .floor_char_boundary(line.closest_index_for_x(p.x - origin.x)),
+        )
+    }
     pub fn is_composing(&self) -> bool {
         self.marked.is_some()
     }
@@ -33,7 +66,8 @@ impl Field {
     }
     pub fn set(&mut self, text: &str) {
         self.value = text.to_owned();
-        self.selected = 0..text.len();
+        self.marked = None;
+        self.select(0, text.len());
     }
     fn insert(&mut self, r: Option<Range<usize>>, text: &str) -> usize {
         let range = r
@@ -43,7 +77,7 @@ impl Field {
         let start = range.start;
         self.value.replace_range(range, text);
         let end = start + text.len();
-        self.selected = end..end;
+        self.select(end, end);
         self.marked = None;
         start
     }
@@ -59,6 +93,9 @@ impl WorkspaceWindow {
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
         let entity = cx.entity();
         let focus = self.focus.clone();
+        let active = self.typing();
+        let head = self.field.head();
+        let offset = self.field.offset;
         let selected = self.field.selected.clone();
         let text = self.field.value.clone();
         let t = theme(cx);
@@ -70,13 +107,29 @@ impl WorkspaceWindow {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                    if let Some((line, origin)) = &this.field.line {
-                        let pos = line
-                            .closest_index_for_x(e.position.x - origin.x)
-                            .min(this.field.value.len());
-                        this.field.selected = pos..pos;
+                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                    if !this.typing() && this.find_open(cx) {
+                        this.finish_block(cx);
+                        this.modal = Modal::Search;
+                    }
+                    if !this.field.is_composing()
+                        && let Some(pos) = this.field.at(e.position)
+                    {
+                        if e.click_count >= 2 {
+                            this.field.select(0, this.field.value.len());
+                        } else {
+                            let anchor = if e.modifiers.shift {
+                                this.field.anchor()
+                            } else {
+                                pos
+                            };
+                            this.field.select(anchor, pos);
+                            this.drag = Some(Drag::Field(anchor));
+                        }
+                        w.focus(&this.focus, cx);
+                        w.notify_text_selection_changed(&this.focus);
                         cx.notify();
+                        cx.stop_propagation();
                     }
                 }),
             )
@@ -84,7 +137,9 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        w.handle_input(&focus, ElementInputHandler::new(b, entity.clone()), cx);
+                        if active {
+                            w.handle_input(&focus, ElementInputHandler::new(b, entity.clone()), cx);
+                        }
                         let empty = text.is_empty();
                         let display = if empty { placeholder.to_string() } else { text };
                         let run = TextRun {
@@ -103,27 +158,53 @@ impl WorkspaceWindow {
                         );
                         let end = line.x_for_index(selected.end);
                         let start = line.x_for_index(selected.start);
-                        let origin =
-                            b.origin - point((end - b.size.width + px(2.)).max(px(0.)), px(0.));
-                        if !selected.is_empty() {
+                        let caret = line.x_for_index(head);
+                        // 横向长词只在光标走出可视范围时滚动。若每帧强制把光标贴到右边，
+                        // 向左拖选时整行会突然回跳，使鼠标下的字不断变化。
+                        let offset = if active {
+                            let width = (b.size.width - px(2.)).max(px(0.));
+                            offset
+                                .max(caret - width)
+                                .min(caret)
+                                .min(line.width - width)
+                                .max(px(0.))
+                        } else {
+                            px(0.)
+                        };
+                        let origin = b.origin - point(offset, px(0.));
+                        if active && !selected.is_empty() {
                             w.paint_quad(fill(
                                 Bounds::new(
                                     origin + point(start, px(2.)),
                                     size(end - start, px(21.)),
                                 ),
-                                t.soft,
+                                mix(t.soft, t.accent, 0.28),
                             ));
                         }
                         let _ = line.paint(origin, px(25.), gpui::TextAlign::Left, None, w, cx);
-                        w.paint_quad(fill(
-                            Bounds::new(origin + point(end, px(4.)), size(px(1.5), px(17.))),
-                            t.accent,
-                        ));
-                        entity.update(cx, |this, _| this.field.line = Some((line, origin)));
+                        if active {
+                            w.paint_quad(fill(
+                                Bounds::new(origin + point(caret, px(4.)), size(px(1.5), px(17.))),
+                                t.accent,
+                            ));
+                        }
+                        entity.update(cx, |this, _| {
+                            this.field.offset = offset;
+                            this.field.line = Some((line, origin));
+                        });
                     },
                 )
                 .size_full(),
             )
+    }
+    pub fn drag_field(&mut self, anchor: usize, pos: Point<Pixels>, w: &mut Window) {
+        if self.typing()
+            && let Some(head) = self.field.at(pos)
+        {
+            self.field
+                .select(self.field.value.floor_char_boundary(anchor), head);
+            w.notify_text_selection_changed(&self.focus);
+        }
     }
     pub fn edit_key(&mut self, key: &str, ctrl: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.field.marked.is_some() {
@@ -140,7 +221,7 @@ impl WorkspaceWindow {
             .next()
             .map_or(sel.end, |c| sel.end + c.len_utf8());
         match key {
-            "a" if ctrl => self.field.selected = 0..text.len(),
+            "a" if ctrl => self.field.select(0, text.len()),
             "c" | "x" if ctrl => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text[sel].to_string()));
                 if key == "x" {
@@ -153,13 +234,21 @@ impl WorkspaceWindow {
                 }
             }
             "left" | "right" | "home" | "end" => {
+                let extend = w.modifiers().shift;
+                let pos = self.field.head();
                 let n = match key {
-                    "left" => prev,
-                    "right" => next,
+                    "left" if !extend && !sel.is_empty() => sel.start,
+                    "right" if !extend && !sel.is_empty() => sel.end,
+                    "left" => text[..pos].char_indices().next_back().map_or(0, |(i, _)| i),
+                    "right" => text[pos..]
+                        .chars()
+                        .next()
+                        .map_or(pos, |ch| pos + ch.len_utf8()),
                     "home" => 0,
                     _ => text.len(),
                 };
-                self.field.selected = n..n;
+                self.field
+                    .select(if extend { self.field.anchor() } else { n }, n);
             }
             "backspace" | "delete" => {
                 if sel.is_empty() {
@@ -207,103 +296,31 @@ impl WorkspaceWindow {
         cx.stop_propagation();
     }
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
-    /// 编辑时就清掉旧高亮和缩略轨标记，不等下一次 Enter 才撤销异步任务。
-    fn invalidate_draft(&mut self, cx: &mut App) {
+    /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
+    fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
         if self.font_picker.is_some() {
             self.scroll_motion = None;
             self.fonts_scroll.set_offset(Default::default());
         }
-        if self.modal == Modal::Search
-            && let Some(id) = self.nav.reading()
-        {
-            if let Some(s) = tab_mut(cx, id).text_mut() {
-                if self.field.value.trim() != s.flow.query {
-                    s.flow.clear_search();
-                }
-                return;
-            }
-            let s = edit(cx, id);
-            if self.field.value.trim() != s.search.query {
-                s.search = Search::default();
-            }
+        if self.modal == Modal::Search && !self.field.is_composing() {
+            self.update_find(cx);
         }
-    }
-    pub fn search(&mut self, back: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.nav.reading() else { return };
-        let query = self.field.value.trim().to_owned();
-        if query.is_empty() {
-            return;
-        }
-        if tab(cx, id).text().is_some() {
-            return self.search_text(id, query, back, cx);
-        }
-        let s = edit(cx, id);
-        if s.search.query == query {
-            let n = s.search.hits.len();
-            if n != 0 {
-                s.search.index = (s.search.index + if back { n - 1 } else { 1 }) % n;
-                s.show_hit();
-                state(cx).remember(id);
-            }
-            return;
-        }
-        // 释放旧 Task 即关闭旧接收端。后端每搜索一页都会检查并让位给阅读请求。
-        s.search = Search {
-            query: query.clone(),
-            pending: true,
-            ..Default::default()
-        };
-        s.search_generation = s.search_generation.wrapping_add(1);
-        let generation = s.search_generation;
-        let book = s.meta.id;
-        let rx = app(cx).engine.as_ref().unwrap().search(book, query);
-        let task = cx.spawn(async move |this, cx| {
-            let result = rx.recv().await;
-            let _ = this.update(cx, |this, cx| {
-                let owner = cx.entity_id();
-                let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
-                    return;
-                };
-                if !s.accepts_search(owner, book, generation) {
-                    return;
-                }
-                if this.nav.reading() != Some(id)
-                    || this.modal != Modal::Search
-                    || this.field.value.trim() != s.search.query
-                {
-                    s.search = Search::default();
-                    return;
-                }
-                s.search.pending = false;
-                match result {
-                    Ok(Ok(hits)) => {
-                        s.search.hits = hits;
-                        if back {
-                            s.search.index = s.search.hits.len().saturating_sub(1);
-                        }
-                        s.show_hit();
-                    }
-                    _ => {
-                        s.search.query.clear();
-                        s.error = Some("搜索失败，请重新打开文档".into());
-                    }
-                }
-                state(cx).remember(id);
-                cx.notify();
-            });
-        });
-        edit(cx, id).search.task = Some(task);
     }
 }
 impl DocumentSession {
-    fn accepts_search(&self, owner: gpui::EntityId, book: DocumentId, generation: u64) -> bool {
+    pub(crate) fn accepts_search(
+        &self,
+        owner: gpui::EntityId,
+        book: DocumentId,
+        generation: u64,
+    ) -> bool {
         self.visible
             && self.owner == owner
             && self.meta.id == book
             && self.search.pending
             && self.search_generation == generation
     }
-    fn show_hit(&mut self) {
+    pub(crate) fn show_hit(&mut self) {
         let start = self.displayed();
         let Some(hit) = self.search.hits.get(self.search.index) else {
             return;
@@ -354,11 +371,12 @@ impl EntityInputHandler for WorkspaceWindow {
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.field.units(self.field.selected.clone()),
-            reversed: false,
+            reversed: self.field.reversed,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
         self.field.selected = self.field.index(r);
+        self.field.reversed = false;
         w.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -442,6 +460,17 @@ impl EntityInputHandler for WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reverse_selection_replaces_only_the_dragged_range() {
+        let mut field = Field::default();
+        field.set("一📚二");
+        field.select(7, 3);
+        assert_eq!(field.head(), 3);
+        assert_eq!(field.anchor(), 7);
+        assert_eq!(field.units(field.selected.clone()), 1..3);
+        field.insert(None, "三");
+        assert_eq!(field.value, "一三二");
+    }
     #[test]
     fn stale_answer_cannot_move_new_search() {
         let mut s = test_session();

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+asako-update = { path = "../asako-update" }
 zune-jpeg = "0.5"
 zune-core = "0.5"
 asako-image = { path = "../asako-image" }

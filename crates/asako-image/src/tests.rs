@@ -14,6 +14,7 @@ fn file_signature_wins_and_static_png_does_not_animate() -> Result<()> {
     image.save_with_format(&path, ImageFormat::Png)?;
     assert_eq!(decode(&path)?, image);
     play(&path, |_, _| panic!("静态 PNG 不应重复解码"))?;
+    assert!(timeline(&path, || true)?.is_none());
     Ok(())
 }
 
@@ -62,6 +63,14 @@ fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
         true
     })?;
     assert_eq!(frames, [(0, 50), (255, 90)]);
+    let timeline = timeline(&path, || true)?.unwrap();
+    assert_eq!(timeline.count(), 2);
+    assert_eq!(timeline.total(), Duration::from_millis(140));
+    assert_eq!(timeline.start(1), Duration::from_millis(50));
+    assert_eq!(timeline.delay(1), Duration::from_millis(90));
+    for (ms, index) in [(0, 0), (49, 0), (50, 1), (100, 1), (140, 1)] {
+        assert_eq!(timeline.frame_at(Duration::from_millis(ms)), index);
+    }
     let mut count = 0;
     play(&path, |_, _| {
         count += 1;

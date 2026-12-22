@@ -21,6 +21,8 @@ pub(super) struct Camera {
     center: XY,
     extent: XY,
     screen: XY,
+    origin: XY,
+    pub(super) secondary: Option<Bounds<Pixels>>,
     dpi: f64,
     mode: Fit,
     chase: Option<Chase>,
@@ -166,6 +168,7 @@ pub enum Grab {
     Pan(TabId, Point<Pixels>, XY),
     Map(TabId, Rect, XY),
     Strip(TabId, f32, f32),
+    Timeline(TabId, usize, Bounds<Pixels>),
 }
 fn xy(p: Point<Pixels>) -> XY {
     (f32::from(p.x) as f64, f32::from(p.y) as f64)
@@ -183,8 +186,17 @@ impl WorkspaceWindow {
         };
         let (x, y) = xy(p);
         match grab {
+            Grab::Timeline(tab, slot, bar) if tab == id => {
+                if let Some(player) = pic_mut(cx, id).player_mut(slot) {
+                    let r = (p.x - bar.origin.x) / bar.size.width.max(px(1.));
+                    player.seek(f64::from(r));
+                    cx.notify();
+                }
+                return;
+            }
             Grab::Strip(tab, l, width) if tab == id => {
                 let r = ((x as f32 - l) / width.max(1.)).clamp(0., 1.);
+                let r = controls::strip_fraction(r, pic(cx, id).right_to_left());
                 let i = (r * (pic(cx, id).files.len() - 1) as f32).round() as usize;
                 self.seek_picture(id, i, w, cx);
                 return;
@@ -215,7 +227,6 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else {
             return;
         };
-        let header = self.header(cx);
         let c = &mut pic_mut(cx, id).camera;
         c.chase = None;
         if e.click_count == 2 {
@@ -223,7 +234,7 @@ impl WorkspaceWindow {
                 c.fit(false);
             } else {
                 let (x, y) = xy(e.position);
-                c.anchored(1., (x, y - header as f64));
+                c.anchored(1., (x - c.origin.0, y - c.origin.1));
             }
         } else {
             self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center)));
@@ -251,7 +262,6 @@ impl WorkspaceWindow {
         if count == 0. {
             return;
         }
-        let header = self.header(cx);
         let instant = precise || cx.reduce_motion() || app(cx).config.reduce_motion;
         let p = pic_mut(cx, id);
         if key == p.prefs.wheel {
@@ -273,8 +283,9 @@ impl WorkspaceWindow {
             }
         } else if key == p.prefs.zoom_wheel {
             let (x, y) = xy(e.position);
+            let (left, top) = p.camera.origin;
             p.camera
-                .wheel(2f64.powf(count / 4.6), (x, y - header as f64), instant);
+                .wheel(2f64.powf(count / 4.6), (x - left, y - top), instant);
             cx.notify();
         }
         cx.stop_propagation();
@@ -289,7 +300,7 @@ impl WorkspaceWindow {
             (c.screen.1 / c.factor() * k).min(mh),
         );
         let (l, top) = (c.center.0 * k - bw / 2., c.center.1 * k - bh / 2.);
-        let (left, up) = (c.screen.0 - mw - 22., self.header(cx) as f64 + 22.);
+        let (left, up) = (c.origin.0 + c.screen.0 - mw - 22., c.origin.1 + 22.);
         let m = Rect {
             x: left,
             y: up,
@@ -383,10 +394,12 @@ impl WorkspaceWindow {
         raster::sync(id, cx);
         let header = self.header(cx);
         let hud = self.hud_visible(cx);
-        let (sw, sh) = (
-            f32::from(w.viewport_size().width),
-            (f32::from(w.viewport_size().height) - header - if hud { 54. } else { 0. }).max(1.),
-        );
+        let full = f32::from(w.viewport_size().width);
+        let sidebar = self.sidebar_width();
+        let sw = (full - sidebar).max(1.);
+        let (timeline, track_h) = self.picture_timeline(id, sw, cx);
+        let top = header + track_h;
+        let sh = (f32::from(w.viewport_size().height) - top - if hud { 54. } else { 0. }).max(1.);
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
@@ -399,12 +412,16 @@ impl WorkspaceWindow {
                 parts.push((path.clone(), iw as f64, ih as f64));
             }
         }
-        if p.prefs.order == SpreadOrder::RightToLeft {
+        if p.right_to_left() {
             parts.reverse();
         }
         let height = parts.iter().map(|s| s.2).fold(0f64, f64::max);
         let width = parts.iter().map(|s| s.1).sum();
         let c = &mut p.camera;
+        // 手势用全窗口坐标，而相机和图块使用画布局部坐标。记录同一帧的原点，
+        // 文件树展开、动图播放条入场和 DPI 变化时仍能保持光标对应的图像像素。
+        c.origin = (sidebar as f64, top as f64);
+        c.secondary = None;
         let mut layout = vec![];
         if height > 0. {
             c.arrange(
@@ -425,6 +442,12 @@ impl WorkspaceWindow {
                     h: ih * c.factor(),
                 };
                 r.x += b.w;
+                if path != p.path {
+                    c.secondary = Some(Bounds::new(
+                        point(px(sidebar + b.x as f32), px(top + b.y as f32)),
+                        size(px(b.w as f32), px(b.h as f32)),
+                    ));
+                }
                 layout.push((path, b));
             }
         }
@@ -437,7 +460,7 @@ impl WorkspaceWindow {
         let busy = layout.is_empty() && errors.is_empty();
         let mut body = col().flex_1().w_full().min_h_0();
         if header > 36. {
-            body = body.child(self.picture_toolbar(id, sw, cx));
+            body = body.child(self.picture_toolbar(id, full, cx));
         }
         let mut surface = div()
             .relative()
@@ -457,9 +480,8 @@ impl WorkspaceWindow {
             .on_pinch(cx.listener(move |_, e: &gpui::PinchEvent, _, cx| {
                 if e.phase == gpui::TouchPhase::Moved {
                     let (x, y) = xy(e.position);
-                    pic_mut(cx, id)
-                        .camera
-                        .wheel(1. + e.delta as f64, (x, y - header as f64), true);
+                    let c = &mut pic_mut(cx, id).camera;
+                    c.wheel(1. + e.delta as f64, (x - c.origin.0, y - c.origin.1), true);
                     cx.notify();
                 }
             }))
@@ -483,11 +505,23 @@ impl WorkspaceWindow {
                 }),
             ));
         }
-        body = body.child(surface.children(map));
+        let mut picture = col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(timeline)
+            .child(surface.children(map));
         if hud {
-            body = body.child(self.picture_hud(id, sw, cx));
+            picture = picture.child(self.picture_hud(id, sw, cx));
         }
-        body
+        body.child(
+            row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .when(sidebar > 0., |b| b.child(self.tree_panel(id, cx)))
+                .child(picture),
+        )
     }
 }
 

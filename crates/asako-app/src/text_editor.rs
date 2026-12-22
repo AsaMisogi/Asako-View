@@ -280,6 +280,7 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                     let before = old.pretty.as_ref().unwrap_or(&f.buf);
                     let after = f.display(s.mode);
                     if before.text() != after.text() {
+                        s.flow.clear_search();
                         let convert = |p| json_index(before.text(), after.text(), p);
                         byte = convert(byte);
                         s.flow.head = convert(s.flow.head);
@@ -747,7 +748,10 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal != Modal::None {
+        if self.modal == Modal::Search {
+            // 交还输入焦点但保留搜索与结果；同一次单击仍可放置光标或选字。
+            self.modal = Modal::None;
+        } else if self.modal != Modal::None {
             self.act(Cmd::Cancel, w, cx);
             return;
         }

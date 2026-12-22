@@ -17,6 +17,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 /// 环境变量既可以指定目录也可以指定动态库。显式指定而路径错误时不要静默换成另一版本。
@@ -74,6 +75,41 @@ impl fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 type Tx<T> = Sender<Result<T>>;
+
+/// 增量结果严格按页序发送。上下文与 hits 逐项对应，只用于预览；
+/// 跳转、标记仍以 PDFium 的命中框为准，不猜测文字在 PDF 中的字节偏移。
+#[derive(Default)]
+pub struct SearchBatch {
+    pub hits: Vec<SearchMatch>,
+    pub excerpts: Vec<String>,
+}
+enum SearchReply {
+    All(Tx<Vec<SearchMatch>>),
+    Live(Tx<SearchBatch>, Option<Instant>),
+}
+impl SearchReply {
+    fn closed(&self) -> bool {
+        match self {
+            Self::All(tx) => tx.is_closed(),
+            Self::Live(tx, _) => tx.is_closed(),
+        }
+    }
+    fn publish(&mut self, batch: &mut SearchBatch, done: bool) {
+        match self {
+            Self::All(tx) if done => {
+                let _ = tx.try_send(Ok(std::mem::take(&mut batch.hits)));
+            }
+            Self::Live(tx, last) if !batch.hits.is_empty() => {
+                // 首个命中页立即可用，后续合并刷新；UI 不消费时也绝不阻塞 PDF 工作线程。
+                if done || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(40)) {
+                    let _ = tx.try_send(Ok(std::mem::take(batch)));
+                    *last = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+}
 enum Job {
     Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
     Save(
@@ -90,8 +126,8 @@ enum Job {
         doc: DocumentId,
         query: String,
         page: usize,
-        hits: Vec<SearchMatch>,
-        reply: Tx<Vec<SearchMatch>>,
+        batch: SearchBatch,
+        reply: SearchReply,
     },
 }
 
@@ -139,6 +175,22 @@ impl PdfEngine {
     /// 只有应用掌握某一本地标注层时才隐藏相应的 PDF 对象；普通 open 始终显示完整 PDF。
     pub fn open_layer(&self, path: PathBuf, layer: Option<NativeLayer>) -> Reply<DocumentMetadata> {
         self.submit(Priority::VisibleTile, |tx| Job::Open(path, layer, tx))
+    }
+    /// 逐批交付、通道关闭即完成。释放接收端会撤销未扫描的页面。
+    /// 已有 DocumentBackend::search 仍一次返回全部结果，不生成摘要。
+    pub fn search_stream(&self, doc: DocumentId, query: String) -> Reply<SearchBatch> {
+        let (tx, rx) = async_channel::unbounded();
+        let job = Job::Search {
+            doc,
+            query,
+            page: 0,
+            batch: Default::default(),
+            reply: SearchReply::Live(tx.clone(), None),
+        };
+        if self.0.send((Priority::Search, job)).is_err() {
+            let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
+        }
+        rx
     }
     /// None 表示明确写回原书。Some 表示副本，不允许以不同的拼写指向源文件。
     pub fn save_annotations(
@@ -194,8 +246,8 @@ impl DocumentBackend for PdfEngine {
             doc: id,
             query,
             page: 0,
-            hits: vec![],
-            reply,
+            batch: Default::default(),
+            reply: SearchReply::All(reply),
         })
     }
 }
@@ -297,14 +349,20 @@ impl<'a> Book<'a> {
         }
         Ok(&self.hot.as_ref().unwrap().1)
     }
-    fn search_step(&self, index: usize, query: &str, hits: &mut Vec<SearchMatch>) -> Result<bool> {
+    fn search_step(
+        &self,
+        index: usize,
+        query: &str,
+        batch: &mut SearchBatch,
+        preview: bool,
+    ) -> Result<bool> {
         if let Some((n, page)) = &self.hot
             && *n == index
         {
-            text::search_page(page, index, query, hits)?;
+            text::search_page(page, index, query, batch, preview)?;
         } else {
             let page = self.doc.pages().get(index.try_into()?)?;
-            text::search_page(&page, index, query, hits)?;
+            text::search_page(&page, index, query, batch, preview)?;
         }
         Ok(index + 1 < self.doc.pages().len() as usize)
     }
@@ -327,7 +385,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 false
             }
             Job::Text(_, _, reply) if reply.is_closed() => false,
-            Job::Search { reply, .. } if reply.is_closed() => false,
+            Job::Search { reply, .. } if reply.closed() => false,
             _ => true,
         });
         let job = match queue.pop_ranked(|job| match job {
@@ -421,31 +479,46 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 doc,
                 query,
                 page,
-                mut hits,
-                reply,
+                mut batch,
+                mut reply,
             } => {
-                if reply.is_closed() {
+                if reply.closed() {
                     continue;
                 }
-                let step = books
-                    .get(&doc)
-                    .context("文档已关闭")
-                    .and_then(|b| b.search_step(page, &query, &mut hits));
+                let step = books.get(&doc).context("文档已关闭").and_then(|b| {
+                    b.search_step(
+                        page,
+                        &query,
+                        &mut batch,
+                        matches!(reply, SearchReply::Live(..)),
+                    )
+                });
                 match step {
                     // 每页结束主动以最低 Search 优先级让出执行权，绝不阻塞视口渲染、划词与缩略图。
-                    Ok(true) => queue.push(
-                        Priority::Search,
-                        Job::Search {
-                            doc,
-                            query,
-                            page: page + 1,
-                            hits,
-                            reply,
-                        },
-                    ),
-                    done => {
-                        let _ = reply.try_send(done.map(|_| hits));
+                    Ok(more) => {
+                        reply.publish(&mut batch, !more);
+                        if !more {
+                            continue;
+                        }
+                        queue.push(
+                            Priority::Search,
+                            Job::Search {
+                                doc,
+                                query,
+                                page: page + 1,
+                                batch,
+                                reply,
+                            },
+                        )
                     }
+                    Err(e) => match reply {
+                        SearchReply::All(tx) => {
+                            let _ = tx.try_send(Err(e));
+                        }
+                        SearchReply::Live(tx, _) => {
+                            let _ = tx.try_send(Err(e));
+                        }
+                    },
                 }
             }
         }

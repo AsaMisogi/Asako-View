@@ -11,6 +11,8 @@ pub enum SettingsPage {
     Reading,
     System,
     Mods,
+    Associations,
+    About,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preference {
@@ -164,6 +166,9 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     PictureEdit,
+    PictureBatch,
+    Tree,
+    OpenDirectory,
     PictureReload,
     NewDraft(&'static str),
     NewHome,
@@ -246,11 +251,14 @@ pub enum Cmd {
     Reveal(TabId),
     CopyPath(TabId),
     About,
+    Associations,
+    Update(updates::Action),
     Backup(bool),
     Presets,
     Cancel,
     Copy,
     FindSelection,
+    FindList,
     Deselect,
     FreeAnchor,
     Minimap,
@@ -269,7 +277,7 @@ impl Cmd {
             SaveText(_) | Cut | Paste | Cmd::Undo(_) => c.editable,
             ExportText => c.paginated && !c.editable && c.dual_mode,
             SavePdf(_) => c.save_back && c.paginated,
-            Search | NextHit(_) => c.text_search,
+            Search | NextHit(_) | FindList => c.text_search,
             FindSelection => c.text_search && c.text_selection,
             Hand(false) | SelectionBar | Copy | Deselect => c.text_selection,
             Mark(Highlight(_) | Underline | Strike | Note(None)) => {
@@ -315,6 +323,8 @@ pub enum Modal {
 }
 #[derive(Clone, Copy)]
 pub enum Drag {
+    Field(usize),
+    FindScroll(TabId, f32),
     Picture(picture::Grab),
     Text(TabId, Point<Pixels>, bool),
     FlowPan(TabId, Point<Pixels>),
@@ -378,6 +388,8 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    /// 展开结果列表时为正文预留的右侧空间；窄窗浮层不挤压正文。
+    pub find_width: f32,
     pub picture_binding: Option<usize>,
     pub closing: Option<ClosePlan>,
     pub text_input: gpui::Entity<text_editor::EditorInput>,
@@ -392,7 +404,8 @@ pub struct WorkspaceWindow {
     pub pen: bool,
     pub pen_style: ink::Pen,
     pub settings_page: SettingsPage,
-    pub settings_scroll: [gpui::ScrollHandle; 4],
+    pub settings_scroll: [gpui::ScrollHandle; 6],
+    pub associations: associations::Page,
     pub books_scroll: gpui::ScrollHandle,
     pub fonts_scroll: gpui::ScrollHandle,
     pub scroll_motion: Option<scroll::Motion>,
@@ -487,6 +500,11 @@ pub fn open_window(
             cx.observe_window_activation(w, move |this: &mut WorkspaceWindow, w, cx| {
                 if w.is_window_active() {
                     state(cx).focused = Some(window_id);
+                    if this.modal == Modal::Settings
+                        && this.settings_page == SettingsPage::Associations
+                    {
+                        this.refresh_associations(cx);
+                    }
                 } else {
                     this.finish_block(cx);
                     this.space = false;
@@ -498,6 +516,8 @@ pub fn open_window(
                         this.drag,
                         Some(
                             Drag::Scroll(_)
+                                | Drag::Field(_)
+                                | Drag::FindScroll(..)
                                 | Drag::Picture(_)
                                 | Drag::Margin(_)
                                 | Drag::FlowPan(..)
@@ -552,6 +572,7 @@ pub fn open_window(
                 pen: false,
                 pen_style: Default::default(),
                 settings_page: SettingsPage::Reading,
+                associations: Default::default(),
                 books_scroll: Default::default(),
                 fonts_scroll: Default::default(),
                 scroll_motion: None,
@@ -560,6 +581,7 @@ pub fn open_window(
                 settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
                 pdf_drag: 0,
                 palette_exit: None,
+                find_width: 0.,
                 picture_binding: None,
                 placement: None,
                 toast: None,
@@ -679,6 +701,16 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_at(paths, restore, tree::OpenAt::Normal, w, cx);
+    }
+    pub fn load_at(
+        &mut self,
+        paths: Vec<PathBuf>,
+        restore: Option<usize>,
+        target: tree::OpenAt,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -688,7 +720,7 @@ impl WorkspaceWindow {
         self.modal = Modal::None;
         self.font_picker = None;
         // 文件读取可能耗时；只消耗启动这次打开时所在的主页，不占用用户随后新建的主页。
-        let mut home = self.current_home(cx);
+        let mut home = target.slot(self, cx);
         let batch = self.opening.new_batch(w, cx);
         self.loading += paths.len();
         cx.notify();
@@ -708,6 +740,9 @@ impl WorkspaceWindow {
                         .await;
                     let _ = this.update_in(cx, |this, w, cx| {
                         this.loading -= 1;
+                        if !target.valid(this, cx) {
+                            return;
+                        }
                         if let Some(path) = path {
                             let activate =
                                 restore.is_none_or(|i| i == index) || this.nav.active.is_none();
@@ -742,6 +777,9 @@ impl WorkspaceWindow {
                     };
                     let _ = this.update_in(cx, |this, w, cx| {
                         this.loading -= 1;
+                        if !target.valid(this, cx) {
+                            return;
+                        }
                         let file = app(cx).shared(&key).or(shared).or_else(|| match file {
                             Ok(f) => f.map(|f| std::rc::Rc::new(std::cell::RefCell::new(f))),
                             Err(e) => {
@@ -831,6 +869,12 @@ impl WorkspaceWindow {
                     .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
                     this.loading -= 1;
+                    if !target.valid(this, cx) {
+                        if preview {
+                            this.opening.finish(ticket, None, w, cx);
+                        }
+                        return;
+                    }
                     if preview && !matches!(result, Ok(Some(_))) {
                         this.opening.finish(ticket, None, w, cx);
                     }
@@ -874,6 +918,7 @@ impl WorkspaceWindow {
                                 id,
                                 TabEntry {
                                     owner,
+                                    tree: None,
                                     content: TabContent::Pdf(session),
                                 },
                             );
@@ -918,7 +963,11 @@ impl WorkspaceWindow {
         if !caps.canvas_annotations {
             self.pen = false;
         }
-        if tab(cx, id).picture().is_none() && !Cmd::Drawer(self.drawer).supported(caps) {
+        if tab(cx, id).picture().is_none()
+            && !(self.drawer == tree::DRAWER
+                && (tab(cx, id).path().is_some() || self.folder_home(cx).is_some()))
+            && !Cmd::Drawer(self.drawer).supported(caps)
+        {
             if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
                 self.drawer = i;
             } else {
@@ -1070,8 +1119,18 @@ impl WorkspaceWindow {
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
         let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
-        if matches!(cmd, Cmd::PictureEdit | Cmd::PictureReload) {
+        if matches!(
+            cmd,
+            Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureReload
+        ) {
             return picture.is_some_and(|p| !p.editor.active());
+        }
+        if cmd == Cmd::Tree {
+            return self
+                .nav
+                .reading()
+                .is_some_and(|i| tab(cx, i).path().is_some())
+                && picture.is_none_or(|s| !s.editor.active());
         }
         if picture.is_some()
             && self.modal != Modal::Settings
@@ -1185,6 +1244,7 @@ impl WorkspaceWindow {
                     | NextHit(_)
                     | Presets
                     | FindSelection
+                    | FindList
                     | Prev
                     | Next
                     | Home
@@ -1211,6 +1271,7 @@ impl WorkspaceWindow {
             FileMenu
                 | ThemeMenu
                 | About
+                | Associations
                 | Settings
                 | Reading
                 | Mods
@@ -1241,8 +1302,16 @@ impl WorkspaceWindow {
             }
             About => {
                 self.modal = Modal::Settings;
-                self.settings_page = SettingsPage::System;
-                self.settings_scroll[SettingsPage::System as usize].scroll_to_bottom();
+                self.settings_page = SettingsPage::About;
+            }
+            Associations => {
+                self.modal = Modal::Settings;
+                self.settings_page = SettingsPage::Associations;
+                self.refresh_associations(cx);
+            }
+            Update(op) => {
+                self.modal = Modal::Settings;
+                self.update_command(op, w, cx);
             }
             Backup(import) => {
                 if old == Modal::Settings {
@@ -1281,6 +1350,7 @@ impl WorkspaceWindow {
                     id,
                     TabEntry {
                         owner,
+                        tree: None,
                         content: TabContent::Home,
                     },
                 );
@@ -1394,6 +1464,9 @@ impl WorkspaceWindow {
                     self.export_pdf_text(id, w, cx)
                 }
             }
+            Cancel if matches!(old, Modal::Search | Modal::None) && self.find_open(cx) => {
+                self.close_find(cx);
+            }
             _ if self.picture_command(cmd, old, w, cx) => {}
             _ if self.flow_command(cmd, old, w, cx) => {}
             Desk => self.toggle_home(w, cx),
@@ -1409,10 +1482,8 @@ impl WorkspaceWindow {
                     if let Some((_, text)) = &sel.text
                         && let Some(query) = text.selection(sel.range.clone())
                     {
-                        self.modal = Modal::Search;
-                        self.field = Default::default();
+                        self.focus_find(id, w, cx);
                         self.field.set(query.trim());
-                        w.focus(&self.focus, cx);
                         self.search(false, cx);
                     }
                 }
@@ -1432,13 +1503,10 @@ impl WorkspaceWindow {
                         edit(cx, id).error = None;
                     }
                 }
-                if old == Modal::Search
-                    && let Some(id) = self.nav.active
-                {
-                    edit(cx, id).search = Default::default();
-                }
             }
             Open | OpenSeparate => self.choose(cmd == OpenSeparate, w, cx),
+            OpenDirectory => self.choose_directory(w, cx),
+            Tree => self.toggle_tree(cx),
             Close => {
                 if let Some(id) = self.nav.active
                     && (!self.nav.home || matches!(tab(cx, id).content, TabContent::Home))
@@ -1504,7 +1572,12 @@ impl WorkspaceWindow {
             }
             Run(i, j) => self.run_plugin(i, j, w, cx),
             Side => {
-                self.side = !self.side;
+                if self.drawer == tree::DRAWER {
+                    self.drawer = 0;
+                    self.side = true;
+                } else {
+                    self.side = !self.side;
+                }
                 self.list_page = None;
             }
             Drawer(i) => {
@@ -1530,16 +1603,17 @@ impl WorkspaceWindow {
                 if cmd != Palette && self.nav.active.is_none() {
                     return;
                 }
-                self.modal = match cmd {
-                    Palette | Extensions(_) => Modal::Palette,
-                    Go => Modal::Page,
-                    _ => Modal::Search,
-                };
-                self.field = Field::default();
                 if cmd == Search
-                    && let Some(id) = self.nav.active
+                    && let Some(id) = self.nav.reading()
                 {
-                    self.field.set(tab(cx, id).query());
+                    self.focus_find(id, w, cx);
+                } else {
+                    self.modal = if cmd == Go {
+                        Modal::Page
+                    } else {
+                        Modal::Palette
+                    };
+                    self.field = Field::default();
                 }
                 self.choice = 0;
                 w.focus(&self.focus, cx);
@@ -1556,8 +1630,19 @@ impl WorkspaceWindow {
                 }
             }
             NextHit(back) => {
-                self.modal = Modal::Search;
+                if old != Modal::Search
+                    && let Some(id) = self.nav.reading()
+                {
+                    self.finish_block(cx);
+                    self.focus_find(id, w, cx);
+                } else {
+                    self.modal = Modal::Search;
+                }
                 self.search(back, cx);
+            }
+            FindList => {
+                self.modal = old;
+                self.toggle_find(cx);
             }
             Layout(_) | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar | FreeAnchor
             | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Invert | Toolbar(_) | Hud(_) => {
@@ -1744,6 +1829,15 @@ impl WorkspaceWindow {
             return;
         }
         self.brake_flow(cx);
+        if key == "f3"
+            && matches!(self.modal, Modal::None | Modal::Search)
+            && self.find_open(cx)
+            && !self.field.is_composing()
+        {
+            self.act(NextHit(shift), w, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.modal == Modal::None
             && key == "space"
             && !k.modifiers.control
@@ -1800,6 +1894,7 @@ impl WorkspaceWindow {
                     self.close_plan(save::Target::Quit, w, cx);
                     return;
                 }
+                "e" if shift => Tree,
                 "e" => Mode,
                 "n" => NewDraft("md"),
                 "t" => NewHome,
@@ -1883,12 +1978,8 @@ impl Render for WorkspaceWindow {
         let mut frame = anim::Frame::new(now, cx.reduce_motion() || app(cx).config.reduce_motion);
         self.scroll_frame(now, cx.reduce_motion() || app(cx).config.reduce_motion, w);
         self.animate_ui(&mut frame, cx);
-        if let Some(id) = self.nav.reading()
-            && self.modal != Modal::Search
-            && tab(cx, id).pdf().is_some_and(|s| s.search.pending)
-        {
-            edit(cx, id).search = Search::default();
-        }
+        self.sync_tree(cx);
+        self.prepare_find(w, cx);
         let mut root = col()
             .relative()
             .size_full()
@@ -1916,7 +2007,7 @@ impl Render for WorkspaceWindow {
                         .drag(cx)
                         .paths()
                         .iter()
-                        .filter(|p| DocumentKind::from_path(p).is_some())
+                        .filter(|p| DocumentKind::from_path(p).is_some() || p.extension().is_none())
                         .count();
                     if this.pdf_drag != n {
                         this.pdf_drag = n;
@@ -1926,16 +2017,37 @@ impl Render for WorkspaceWindow {
             )
             .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
                 this.pdf_drag = 0;
-                let files = p
-                    .paths()
-                    .iter()
-                    .filter(|p| DocumentKind::from_path(p).is_some())
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if files.is_empty() {
-                    this.notify("请拖入图片、PDF、电子书、Office 或文本文件", cx);
-                } else if this.closing.is_none() && !app(cx).backup_busy {
-                    this.open_files(files, false, w, cx)
+                if this.closing.is_none() && !app(cx).backup_busy {
+                    let paths = p.paths().to_vec();
+                    // 拖过窗口时不做磁盘探测；松手后在后台识别带扩展名的文件夹和网络路径。
+                    cx.spawn_in(w, async move |this, cx| {
+                        let (dirs, mut files): (Vec<_>, Vec<_>) = cx
+                            .background_spawn(
+                                async move { paths.into_iter().partition(|p| p.is_dir()) },
+                            )
+                            .await;
+                        files.retain(|p| DocumentKind::from_path(p).is_some());
+                        let _ = this.update_in(cx, |this, w, cx| {
+                            if this.closing.is_some() || app(cx).backup_busy {
+                                return;
+                            }
+                            if files.is_empty() && dirs.is_empty() {
+                                this.notify("请拖入文件夹或支持的文档", cx);
+                            }
+                            let folders = !dirs.is_empty();
+                            for dir in dirs {
+                                this.show_directory(dir, false, w, cx);
+                            }
+                            if !files.is_empty() {
+                                if folders {
+                                    this.load_at(files, None, tree::OpenAt::New, w, cx)
+                                } else {
+                                    this.open_files(files, false, w, cx)
+                                }
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }))
             .child(self.tabbar(w, cx));
@@ -1964,7 +2076,8 @@ impl Render for WorkspaceWindow {
                 // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
                 let screen = w.viewport_size();
                 let dims = (
-                    (f32::from(screen.width) - width - self.rail_width()).max(1.) as f64,
+                    (f32::from(screen.width) - width - self.rail_width() - self.find_width).max(1.)
+                        as f64,
                     (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
                     w.scale_factor() as f64,
                 );
@@ -1990,16 +2103,24 @@ impl Render for WorkspaceWindow {
                             .h_full()
                             .overflow_hidden()
                             .child(
-                                self.sidebar(id, &v, cx)
-                                    .absolute()
-                                    .right_0()
-                                    .top_0()
-                                    .opacity(self.ui.drawer.value()),
+                                (if self.drawer == tree::DRAWER {
+                                    self.tree_panel(id, cx)
+                                } else {
+                                    self.sidebar(id, &v, cx)
+                                })
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .opacity(self.ui.drawer.value()),
                             ),
                     );
                 }
                 let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
-                root = root.child(body.child(self.reader(id, &v, cx)).child(rail));
+                root = root.child(
+                    body.child(self.reader(id, &v, cx))
+                        .child(rail)
+                        .child(self.find_space()),
+                );
                 let tools = self.selection_tools(id, &v, w, cx);
                 let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
                 if let Some(tools) = tools {
@@ -2044,9 +2165,16 @@ impl Render for WorkspaceWindow {
         } else {
             self.ui.selection = Default::default();
             root = root.child(
-                self.welcome(w, cx)
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
+                (if let Some(id) = self.folder_home(cx) {
+                    self.folder_body(id, cx)
+                } else {
+                    self.welcome(w, cx)
+                })
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
             );
+        }
+        if let Some(panel) = self.find_panel(w, cx) {
+            root = root.child(panel);
         }
         let mut root = self.decorate(root, w, cx, &mut frame);
         // GPUI 的 Exited/Ended 会撤销 active_drag 并触发一次刷新，没有额外定时器。
@@ -2077,7 +2205,7 @@ impl Render for WorkspaceWindow {
                             .gap_2()
                             .text_color(t.accent)
                             .child(icon("open", 20.).text_color(t.accent))
-                            .child(format!("松开以打开 {} 个文档", self.pdf_drag)),
+                            .child(format!("松开以打开 {} 个项目", self.pdf_drag)),
                     ),
             );
         }
