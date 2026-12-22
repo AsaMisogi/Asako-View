@@ -33,6 +33,15 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    PDF_MARK line "M5 17q4 1 7-9c1-4-3-4-2 0q3 8 8 7c2-2-2-3-6-2q-7 1-7 4Z";
+    MD_MARK line "M5.6 15V9l3.2 3.4L12 9v6m4.5-6v6m-2-2 2 2 2-2";
+    BRACKETS line "M7 6 1.8 12 7 18m10-12 5.2 6-5.2 6";
+    SLASH line "M14 4 10 20";
+    TV line "M5 6h14q3 0 3 3v9q0 3-3 3H5q-3 0-3-3V9q0-3 3-3Z M7 2l4 4m6-4-4 4";
+    TV_EYES fill "M7 11h2.5v5H7zM14.5 11H17v5h-2.5Z";
+    CAT fill "M12 1a11 11 0 0 0-3.5 21.4c.6.1.8-.2.8-.6v-2c-3.2.7-3.8-1.4-3.8-1.4-.6-1.4-1.5-1.8-1.5-1.8-1-.7.1-.7.1-.7 1.2.1 1.9 1.2 1.9 1.2 1 1.8 2.8 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.2-1.3-5.2-5.6 0-1.2.4-2.2 1.2-3-.1-.3-.5-1.6.1-3.2 0 0 1-.3 3.3 1.2a11 11 0 0 1 5.9 0C17.7 4.4 18.7 4.7 18.7 4.7c.7 1.6.3 2.9.2 3.2.7.8 1.1 1.8 1.1 3 0 4.3-2.6 5.3-5.1 5.6.4.4.8 1.1.8 2.1v3.2c0 .4.2.7.8.6A11 11 0 0 0 12 1Z";
+    BARS line "M3 8h18M3 16h18";
+    EXPAND line "M9 10l3-3 3 3M9 14l3 3 3-3";
     LOGO_BACK brand "M42 60H164V217H60Q42 217 42 199Z";
     LOGO_PAGE brand "M74 36H160L213 89V190Q213 207 196 207H74Q59 207 59 192V51Q59 36 74 36Z";
     LOGO_FOLD brand "M160 36L213 89H171Q160 89 160 78Z";
@@ -267,6 +276,7 @@ catalog! {
         Keys => "keys",
         Book => "book",
         File => "file",
+    Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
         Max => "max",
         Restore => "restore"
@@ -511,6 +521,31 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
                 draw(layer.about(12., 18.).turn(-6. * v));
             }
         }
+        Glyph::Pdf => {
+            draw(part(PAGE));
+            draw(part(PDF_MARK).shift(0., 1. - h));
+        }
+        Glyph::Markdown => {
+            draw(part(FRAME));
+            draw(part(MD_MARK).shift(0., -h));
+        }
+        Glyph::Code => {
+            draw(part(BRACKETS));
+            draw(part(SLASH).turn(-8. * h));
+        }
+        Glyph::Bili => {
+            draw(part(TV));
+            draw(part(TV_EYES));
+        }
+        Glyph::Github => draw(part(CAT)),
+        Glyph::Bars => {
+            draw(part(FRAME));
+            draw(part(BARS).stretch(1., 1. - 0.3 * h));
+        }
+        Glyph::Expand => {
+            draw(part(FRAME));
+            draw(part(EXPAND).stretch(1., 1. + 0.18 * h));
+        }
         Glyph::File => {
             draw(glow(RANGE).stretch(0.8, 0.64).shift(0., 2.));
             draw(part(PAGE));
@@ -617,6 +652,28 @@ pub fn paint(
     root
 }
 
+/// 文档类型只在这里映射一次。未保存的草稿也按实际格式取图标。
+pub fn format(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::Pdf => "pdf",
+        DocumentKind::Markdown => "markdown",
+        DocumentKind::Code => "code",
+        _ => "file",
+    }
+}
+pub fn path_icon(path: &Path) -> &'static str {
+    format(DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText))
+}
+impl TabEntry {
+    pub fn icon(&self) -> &'static str {
+        match &self.content {
+            TabContent::Home => "home",
+            TabContent::Pdf(_) => "pdf",
+            TabContent::Text(s) => format(s.file.borrow().kind),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +739,13 @@ mod tests {
             "tear",
             "book",
             "file",
+            "pdf",
+            "markdown",
+            "code",
+            "bilibili",
+            "github",
+            "bars",
+            "expand",
             "keys",
             "check",
             "save",
@@ -690,7 +754,7 @@ mod tests {
             "copy",
         ];
         let assets = Assets;
-        assert_eq!(NAMES.len(), 42);
+        assert_eq!(NAMES.len(), 49);
         assert_eq!(
             names.into_iter().collect::<HashSet<_>>(),
             NAMES.iter().copied().collect()
@@ -719,7 +783,10 @@ mod tests {
                     seen.insert(layer.mask);
                 });
             }
-            assert!(layers >= 2, "缺少分件：{name}");
+            assert!(
+                layers >= 2 || name == "github" && layers == 1,
+                "缺少分件：{name}"
+            );
         }
         assert_eq!(seen.len() + 5, MASKS.len()); // 其余五层是应用标志。
     }

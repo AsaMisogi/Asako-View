@@ -1,0 +1,358 @@
+//! 统一坐标：区间左闭右开，行、列均从 0 开始。列是 Unicode 标量数，
+//! GPUI/IME 传入的 UTF-16 码元位置另走专门的转换，不能直接当作字节下标。
+use crate::encoding::normalize;
+use std::ops::Range;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextMatch {
+    pub range: Range<usize>,
+    pub line: usize,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct Line {
+    byte: usize,
+    utf16: usize,
+}
+
+#[derive(Debug)]
+struct Edit {
+    start: usize,
+    removed: String,
+    inserted: String,
+    before: u64,
+    after: u64,
+}
+impl Edit {
+    // 仅合并连续输入、同一段 IME 的反复替换、连续退格或 Delete。
+    fn merge(&mut self, next: &Self) -> bool {
+        if next.start == self.start + self.inserted.len() && next.removed.is_empty() {
+            self.inserted.push_str(&next.inserted);
+        } else if next.start == self.start && next.removed == self.inserted {
+            self.inserted.clone_from(&next.inserted);
+        } else if self.inserted.is_empty()
+            && next.inserted.is_empty()
+            && next.start + next.removed.len() == self.start
+        {
+            self.start = next.start;
+            self.removed.insert_str(0, &next.removed);
+        } else {
+            return false;
+        }
+        self.after = next.after;
+        true
+    }
+}
+
+#[derive(Debug)]
+pub struct TextBuffer {
+    text: String,
+    lines: Vec<Line>,
+    revision: u64,
+    saved_revision: u64,
+    // undo 会回到旧版本号，新分支必须从历史最大值往后分配，不能撞上旧存盘点。
+    serial: u64,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    merging: bool,
+}
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+impl TextBuffer {
+    pub fn new(text: &str) -> Self {
+        let text = normalize(text);
+        let mut lines = vec![Line::default()];
+        lines.extend(Self::starts(&text, Line::default()));
+        Self {
+            text,
+            lines,
+            revision: 0,
+            saved_revision: 0,
+            serial: 0,
+            undo: vec![],
+            redo: vec![],
+            merging: false,
+        }
+    }
+    fn starts(text: &str, start: Line) -> impl Iterator<Item = Line> + '_ {
+        let mut utf16 = start.utf16;
+        text.char_indices().filter_map(move |(i, ch)| {
+            utf16 += ch.len_utf16();
+            (ch == '\n').then_some(Line {
+                byte: start.byte + i + 1,
+                utf16,
+            })
+        })
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn saved_revision(&self) -> u64 {
+        self.saved_revision
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+    /// 后台写入完成时，当前版本可能已前进；只能标记实际写入磁盘的快照。
+    pub fn saved_snapshot(&mut self, revision: u64) {
+        self.saved_revision = revision;
+    }
+    /// 起点、将删除的字节数与重放的字节数，供所有共享视图同步光标。
+    pub fn history_change(&self, redo: bool) -> Option<(usize, usize, usize)> {
+        let e = if redo {
+            self.redo.last()
+        } else {
+            self.undo.last()
+        }?;
+        let (a, b) = (e.removed.len(), e.inserted.len());
+        Some(if redo {
+            (e.start, a, b)
+        } else {
+            (e.start, b, a)
+        })
+    }
+    pub fn mark_saved(&mut self) {
+        self.saved_snapshot(self.revision);
+        self.end_edit_group();
+    }
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+    pub fn line_start(&self, row: usize) -> Option<usize> {
+        self.lines.get(row).map(|l| l.byte)
+    }
+    pub fn line_range(&self, row: usize) -> Option<Range<usize>> {
+        let start = self.line_start(row)?;
+        Some(start..self.line_start(row + 1).map_or(self.text.len(), |n| n - 1))
+    }
+    pub fn line(&self, row: usize) -> Option<&str> {
+        Some(&self.text[self.line_range(row)?])
+    }
+    pub fn line_of(&self, byte: usize) -> usize {
+        self.lines.partition_point(|l| l.byte <= byte) - 1
+    }
+    pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
+        let row = self.line_of(byte);
+        (
+            row,
+            self.text[self.lines[row].byte..self.text.floor_char_boundary(byte)]
+                .chars()
+                .count(),
+        )
+    }
+    pub fn line_col_to_byte(&self, row: usize, col: usize) -> usize {
+        let Some(line) = self.line(row) else {
+            return self.text.len();
+        };
+        self.lines[row].byte + line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+    }
+    pub fn byte_to_utf16(&self, byte: usize) -> usize {
+        let start = self.lines[self.line_of(byte)];
+        start.utf16
+            + self.text[start.byte..self.text.floor_char_boundary(byte)]
+                .encode_utf16()
+                .count()
+    }
+    /// 非法的半个代理对、半个 UTF-8 字符均向前吸附，越界则落到文末。
+    pub fn utf16_to_byte(&self, offset: usize) -> usize {
+        let row = self.lines.partition_point(|l| l.utf16 <= offset) - 1;
+        let mut pos = self.lines[row];
+        for ch in self.text[pos.byte..].chars() {
+            pos.utf16 += ch.len_utf16();
+            if pos.utf16 > offset {
+                break;
+            }
+            pos.byte += ch.len_utf8();
+        }
+        pos.byte
+    }
+
+    /// 仅扫描增删片段的字符。后续各行直接平移两个坐标，避免每敲一字解码整本书。
+    fn apply(&mut self, range: Range<usize>, inserted: &str) {
+        let start = Line {
+            byte: range.start,
+            utf16: self.byte_to_utf16(range.start),
+        };
+        let removed_units = self.text[range.clone()].encode_utf16().count();
+        let added_units = inserted.encode_utf16().count();
+        let first = self.line_of(range.start) + 1;
+        let tail = self.line_of(range.end) + 1;
+        if range.len() != inserted.len() || removed_units != added_units {
+            for l in &mut self.lines[tail..] {
+                l.byte = l.byte - range.len() + inserted.len();
+                l.utf16 = l.utf16 - removed_units + added_units;
+            }
+        }
+        self.lines
+            .splice(first..tail, Self::starts(inserted, start));
+        self.text.replace_range(range, inserted);
+    }
+
+    /// 返回是否改变了正文。过期或切断字符的选区会被拒绝。
+    pub fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
+        self.edit(range, text, false)
+    }
+    pub fn replace_merged(&mut self, range: Range<usize>, text: &str) -> bool {
+        self.edit(range, text, true)
+    }
+    /// 光标移动、结束输入法合成或一次输入停顿时由调用方划分撤销单元。
+    pub fn end_edit_group(&mut self) {
+        self.merging = false;
+    }
+    fn edit(&mut self, range: Range<usize>, text: &str, merge: bool) -> bool {
+        let Some(old) = self.text.get(range.clone()) else {
+            return false;
+        };
+        let inserted = normalize(text);
+        if old == inserted {
+            return false;
+        }
+        self.serial += 1;
+        let edit = Edit {
+            start: range.start,
+            removed: old.to_owned(),
+            inserted,
+            before: self.revision,
+            after: self.serial,
+        };
+        self.apply(range, &edit.inserted);
+        self.revision = self.serial;
+        self.redo.clear();
+        if !(merge && self.merging && self.undo.last_mut().is_some_and(|prev| prev.merge(&edit))) {
+            self.undo.push(edit);
+        }
+        self.merging = merge;
+        true
+    }
+    pub fn undo(&mut self) -> bool {
+        let Some(edit) = self.undo.pop() else {
+            return false;
+        };
+        self.apply(edit.start..edit.start + edit.inserted.len(), &edit.removed);
+        self.revision = edit.before;
+        self.redo.push(edit);
+        self.end_edit_group();
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        let Some(edit) = self.redo.pop() else {
+            return false;
+        };
+        self.apply(edit.start..edit.start + edit.removed.len(), &edit.inserted);
+        self.revision = edit.after;
+        self.undo.push(edit);
+        self.end_edit_group();
+        true
+    }
+
+    pub fn search(&self, query: &str) -> Vec<TextMatch> {
+        if query.is_empty() {
+            return vec![];
+        }
+        // 查询与正文共用逐字符映射，避免词尾 Σ 的上下文小写与逐字转换不一致。
+        let fold = |ch: char| if ch == 'ς' { 'σ' } else { ch }.to_lowercase();
+        let query: String = normalize(query).chars().flat_map(fold).collect();
+        // İ 等字符小写后可能改变字节数。只为长度变化记录校正点，不能用小写串
+        // 的下标直接切原文，也无需为几百万个等长汉字各存一条映射。
+        let mut folded = String::with_capacity(self.text.len());
+        let mut offsets = vec![(0, 0)];
+        for (i, ch) in self.text.char_indices() {
+            let from = folded.len();
+            folded.extend(fold(ch));
+            if folded.len() - from != ch.len_utf8() {
+                offsets.push((from, i));
+                offsets.push((folded.len(), i + ch.len_utf8()));
+            }
+        }
+        let original = |pos: usize, end: bool| {
+            let idx = offsets.partition_point(|&(f, _)| f <= pos) - 1;
+            let (f, b) = offsets[idx];
+            if idx % 2 != 0 && pos > f {
+                if end { offsets[idx + 1].1 } else { b }
+            } else {
+                b + (pos - f)
+            }
+        };
+        folded
+            .match_indices(&query)
+            .map(|(i, s)| {
+                let start = original(i, false);
+                TextMatch {
+                    range: start..original(i + s.len(), true),
+                    line: self.line_of(start),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ime_and_incremental_lines() {
+        let mut buf = TextBuffer::new("a😀中\r\n二\n");
+        assert_eq!(buf.line_count(), 3);
+        assert_eq!(buf.line(2), Some(""));
+        assert_eq!(buf.utf16_to_byte(2), 1);
+        assert_eq!(buf.byte_to_line_col(3), (0, 1));
+        assert!(!buf.replace(2..4, "x"));
+        for (range, s) in [(1..8, "甲\n乙😀"), (0..4, "\r\n"), (2..2, "新\n行")] {
+            buf.replace(range, s);
+            for (byte, _) in buf.text().char_indices().chain([(buf.text().len(), '\0')]) {
+                let prefix = &buf.text()[..byte];
+                let (row, col) = buf.byte_to_line_col(byte);
+                assert_eq!(row, prefix.matches('\n').count());
+                assert_eq!(buf.line_col_to_byte(row, col), byte);
+                let units = prefix.encode_utf16().count();
+                assert_eq!(units, buf.byte_to_utf16(byte));
+                assert_eq!(buf.utf16_to_byte(units), byte);
+            }
+        }
+    }
+    #[test]
+    fn late_save_never_clears_later_edits() {
+        let mut b = TextBuffer::default();
+        b.replace_merged(0..0, "原稿");
+        b.end_edit_group();
+        let saved = b.revision();
+        b.replace_merged(6..6, "续写");
+        b.saved_snapshot(saved);
+        assert!(b.is_dirty());
+        assert_eq!(b.history_change(false), Some((6, 6, 0)));
+        assert!(b.undo() && !b.is_dirty());
+        assert!(b.redo() && b.is_dirty());
+    }
+    #[test]
+    fn undo_merge_and_branch() {
+        let mut b = TextBuffer::default();
+        b.replace_merged(0..0, "n");
+        b.replace_merged(0..1, "你");
+        b.replace_merged(3..3, "好");
+        b.mark_saved();
+        b.replace_merged(6..6, "!");
+        assert!(b.is_dirty() && b.undo() && !b.is_dirty());
+        assert_eq!(b.text(), "你好");
+        assert!(b.undo() && b.text().is_empty() && b.redo() && !b.is_dirty());
+        b.undo();
+        b.replace(0..0, "别的");
+        assert!(b.is_dirty() && !b.redo());
+    }
+    #[test]
+    fn search_uses_original_bytes() {
+        let b = TextBuffer::new("İt🦊\n甲AB\n甲aB");
+        let hits = b.search("甲ab");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 1);
+        assert_eq!(&b.text()[hits[1].range.clone()], "甲aB");
+        assert_eq!(b.search("i")[0].range, 0..2);
+        assert_eq!(b.search("b\n甲").len(), 1);
+        assert_eq!(TextBuffer::new("ΟΣ ος").search("ΟΣ").len(), 2);
+    }
+}

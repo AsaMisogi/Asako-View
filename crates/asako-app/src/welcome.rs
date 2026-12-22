@@ -1,9 +1,66 @@
-//! 书桌只消费内存中的最近文件与书签；不在界面线程探测路径或打开 PDF。
+//! 书桌只消费内存中的最近文件与书签；不在界面线程探测路径或打开文档。
 //! 整个窗口共用根节点的文件投放逻辑。卡片内的次级按钮独立命中，避免一次开两份。
 use super::*;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 
+/// 主页和「关于」共用品牌、外链与可访问提示。退场时仅绘制，不保留链接热区。
+pub fn signature(live: bool, about: bool, cx: &Cx) -> Div {
+    let t = theme(cx);
+    let mut bar = row()
+        .justify_center()
+        .gap(px(8.))
+        .text_size(ui_size(12.))
+        .text_color(t.muted)
+        .when(about, |r| r.child(logo(38.)))
+        .child(if about {
+            col()
+                .flex_1()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_color(t.ink)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(ui_size(15.))
+                        .child(concat!("AsakoView v", env!("CARGO_PKG_VERSION"))),
+                )
+                .child("作者：朝禊ASOGI")
+        } else {
+            div().child(concat!(
+                "AsakoView v",
+                env!("CARGO_PKG_VERSION"),
+                "  ·  作者 朝禊ASOGI"
+            ))
+        });
+    for (glyph, label, url) in [
+        ("bilibili", "B站空间", "https://space.bilibili.com/315312"),
+        (
+            "github",
+            "GitHub",
+            "https://github.com/AsaMisogi/Asako-View",
+        ),
+    ] {
+        bar = bar.child(
+            row()
+                .id(gpui::SharedString::from(format!("author-{about}-{glyph}")))
+                .h(px(32.))
+                .rounded(px(8.))
+                .px(px(8.))
+                .gap(px(6.))
+                .text_color(t.accent)
+                .child(icon(glyph, 17.).text_color(t.accent))
+                .child(label)
+                .when(live, |r| {
+                    r.cursor_pointer()
+                        .hover(move |s| s.bg(t.soft).text_color(t.ink))
+                        .active(move |s| s.bg(t.line))
+                        .tooltip(move |_, cx| cx.new(|_| Tip(url.into())).into())
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                }),
+        );
+    }
+    bar
+}
 impl WorkspaceWindow {
     fn shortcut(
         &self,
@@ -17,7 +74,7 @@ impl WorkspaceWindow {
         let primary = cmd == Cmd::Open;
         let fg = if primary { t.elevated } else { t.ink };
         let color = if primary { t.elevated } else { t.accent };
-        let open = primary || cmd == Cmd::OpenSeparate;
+        let open = primary || matches!(cmd, Cmd::OpenSeparate | Cmd::NewDraft);
         row()
             .id(label)
             .flex_none()
@@ -25,10 +82,10 @@ impl WorkspaceWindow {
             .gap(px(8.))
             .justify_center()
             .h(px(if open { 38. } else { 32. }))
-            .px(px(if open { 16. } else { 10. }))
+            .px(px(if open { 11. } else { 9. }))
             .rounded(px(10.))
             .text_color(fg)
-            .text_size(px(if open { 14. } else { 13. }))
+            .text_size(ui_size(if open { 14. } else { 13. }))
             .when(open, |r| {
                 r.border_1()
                     .border_color(if primary { t.accent } else { t.line })
@@ -46,10 +103,18 @@ impl WorkspaceWindow {
             .map(|r| self.icon_events(r, anim::IconId("welcome", glyph, 0), cx))
             .child(self.glyph(anim::IconId("welcome", glyph, 0), 16., false, color, cx))
             .child(label)
+            .when(open && key.is_empty(), |r| {
+                let keys = match cmd {
+                    Cmd::Open => "Ctrl+O",
+                    Cmd::NewDraft => "Ctrl+N",
+                    _ => "Ctrl+Shift+O",
+                };
+                r.tooltip(move |_, cx| cx.new(|_| Tip(format!("{label}|{keys}"))).into())
+            })
             .when(!key.is_empty(), |r| {
                 r.child(
-                    mono()
-                        .text_size(px(12.))
+                    mono(cx)
+                        .text_size(ui_size(12.))
                         .text_color(if primary { t.elevated } else { t.muted })
                         .opacity(0.9)
                         .child(key),
@@ -68,9 +133,25 @@ impl WorkspaceWindow {
         let full = path.display().to_string();
         let open = path.to_owned();
         let separate = open.clone();
+        let glyph = icons::path_icon(path);
+        let c = &app(cx).config;
+        let text = c.text_bookmarks.iter().find(|b| b.path == path);
+        let kind = match glyph {
+            "pdf" => "PDF",
+            "markdown" => "MD",
+            "code"
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json")) =>
+            {
+                "JSON"
+            }
+            "code" => "CODE",
+            _ => "TXT",
+        };
         row()
             .id(("book", i))
-            .map(|r| self.icon_events(r, anim::IconId("recent", "file", i), cx))
+            .map(|r| self.icon_events(r, anim::IconId("recent", glyph, i), cx))
             .flex_none()
             .gap(px(14.))
             .px(px(14.))
@@ -93,7 +174,7 @@ impl WorkspaceWindow {
                     .rounded(px(9.))
                     .justify_center()
                     .bg(t.soft)
-                    .child(self.glyph(anim::IconId("recent", "file", i), 24., false, t.accent, cx)),
+                    .child(self.glyph(anim::IconId("recent", glyph, i), 24., false, t.accent, cx)),
             )
             .child(
                 col()
@@ -103,19 +184,62 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(14.))
+                            .text_size(ui_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(ui_size(12.))
                             .text_color(t.muted)
                             .child(folder),
                     ),
             )
-            .when_some(bookmark, |r, b| {
+            .child(
+                mono(cx)
+                    .flex_none()
+                    .text_size(ui_size(11.))
+                    .text_color(t.accent)
+                    .rounded(px(5.))
+                    .bg(t.soft)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .child(kind),
+            )
+            .when_some(text.filter(|_| glyph != "pdf"), |r, b| {
+                let progress = b.scroll_ratio.clamp(0., 1.) as f32;
+                let mode = if b.view_mode == ViewMode::Reading {
+                    "阅览"
+                } else {
+                    "源码"
+                };
+                r.child(
+                    col()
+                        .w(px(134.))
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(div().text_color(t.muted).child(mode))
+                                .child(
+                                    mono(cx)
+                                        .text_color(t.accent)
+                                        .child(format!("{:.0}%", 100. * progress)),
+                                ),
+                        )
+                        .child(
+                            div().h(px(3.)).rounded_full().bg(t.line).child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .w(gpui::relative(progress)),
+                            ),
+                        ),
+                )
+            })
+            .when_some(bookmark.filter(|_| glyph == "pdf"), |r, b| {
                 let page = b.page.saturating_add(1);
                 let total = b.page_count;
                 let known = total >= page;
@@ -137,10 +261,15 @@ impl WorkspaceWindow {
                         .child(
                             row()
                                 .justify_between()
-                                .child(mono().text_color(t.muted).text_size(px(13.)).child(pages))
                                 .child(
-                                    mono()
-                                        .text_size(px(12.))
+                                    mono(cx)
+                                        .text_color(t.muted)
+                                        .text_size(ui_size(13.))
+                                        .child(pages),
+                                )
+                                .child(
+                                    mono(cx)
+                                        .text_size(ui_size(12.))
                                         .text_color(t.accent)
                                         .bg(t.soft)
                                         .rounded(px(6.))
@@ -192,11 +321,19 @@ impl WorkspaceWindow {
         let progress = self.ui.desk.value();
         let recent_enabled = c.show_recent_on_home && !c.recent_files.is_empty();
         let short = w.viewport_size().height < px(650.);
+        let count = self
+            .nav
+            .tabs
+            .iter()
+            .filter(|&&id| !matches!(tab(cx, id).content, TabContent::Home))
+            .count();
+        let keys = width > 593. * c.ui_font_scale;
+        let key = |s| if keys { s } else { "" };
         let mut desk = col()
             .w(px(width))
             .flex_none()
             .py(px(if short { 10. } else { 32. }))
-            .when(!self.nav.tabs.is_empty(), |d| {
+            .when(count > 0, |d| {
                 let id = anim::IconId("resume", "book", 0);
                 let pose = self.ui.icons.borrow_mut().pose(id, false);
                 d.child(
@@ -209,16 +346,13 @@ impl WorkspaceWindow {
                         .mb(px(if short { 8. } else { 24. }))
                         .h(px(if short { 28. } else { 34. }))
                         .rounded(px(10.))
-                        .text_size(px(12.))
+                        .text_size(ui_size(12.))
                         .bg(t.soft)
                         .text_color(t.accent)
                         .hover(move |s| s.bg(t.elevated))
                         .active(move |s| s.bg(t.line))
                         .child(self.paint_glyph(id, 15., pose, t.accent, t.accent))
-                        .child(format!(
-                            "当前已打开 {} 个文档   ·   点击顶部标签或按 Esc 返回阅读",
-                            self.nav.tabs.len()
-                        ))
+                        .child(format!("已打开 {} 个文档   ·   按 Esc 返回阅读", count))
                         .child(self.paint_glyph(
                             anim::IconId("resume", "next", 0),
                             13.,
@@ -239,12 +373,15 @@ impl WorkspaceWindow {
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .font_family("Georgia")
-                                    .text_size(px(if short { 30. } else { 38. }))
-                                    .line_height(px(if short { 32. } else { 42. }))
+                                    .font_family(text_view::family(
+                                        &c.fonts.heading_font,
+                                        "Georgia",
+                                    ))
+                                    .text_size(ui_size(if short { 30. } else { 38. }))
+                                    .line_height(ui_size(if short { 36. } else { 46. }))
                                     .child("AsakoView"),
                             )
-                            .child(div().text_color(t.muted).child("本地阅读，专注于每一页")),
+                            .child(div().text_color(t.muted).child("阅读与书写")),
                     ),
             )
             .child(
@@ -286,22 +423,29 @@ impl WorkspaceWindow {
                                         t.accent,
                                         cx,
                                     ))
-                                    .child("拖入 PDF 文件，可同时打开多本书"),
+                                    .child("拖入 PDF、Markdown、代码或文本文件，可同时打开多份"),
                             )
                             .child(
                                 row()
                                     .gap(px(12.))
                                     .child(self.shortcut(
                                         "open",
-                                        "打开 PDF",
-                                        "Ctrl+O",
+                                        "打开文档",
+                                        key("Ctrl+O"),
                                         Cmd::Open,
+                                        cx,
+                                    ))
+                                    .child(self.shortcut(
+                                        "markdown",
+                                        "新建空白文档",
+                                        key("Ctrl+N"),
+                                        Cmd::NewDraft,
                                         cx,
                                     ))
                                     .child(self.shortcut(
                                         "tear",
                                         "在新窗口打开",
-                                        "Ctrl+Shift+O",
+                                        key("Ctrl+Shift+O"),
                                         Cmd::OpenSeparate,
                                         cx,
                                     )),
@@ -333,13 +477,13 @@ impl WorkspaceWindow {
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(ui_size(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("最近阅读"),
                     )
                     .child(
-                        mono()
-                            .text_size(px(12.))
+                        mono(cx)
+                            .text_size(ui_size(12.))
                             .text_color(t.muted)
                             .child(c.recent_files.len().to_string()),
                     )
@@ -353,21 +497,24 @@ impl WorkspaceWindow {
                 );
             }
         }
-        // 只保留一个滚动容器，短屏与长书架都能从最上面滚到最后一本。
-        div()
+        let desk = col()
+            .flex_none()
+            .min_h_full()
+            .items_center()
+            .justify_center()
+            .opacity(progress)
+            .child(desk.mt(px((1. - progress) * 8.)));
+        col()
             .flex_1()
             .min_h_0()
             .bg(mix(t.canvas, t.surface, 0.42))
+            .child(self.scroll_box(scroll::Area::Books, desk, cx))
             .child(
-                col()
-                    .id("welcome")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .items_center()
-                    .opacity(progress)
-                    .child(div().flex_1())
-                    .child(desk.mt(px((1. - progress) * 8.)))
-                    .child(div().flex_1()),
+                signature(true, false, cx)
+                    .flex_none()
+                    .h(px(if short { 40. } else { 56. }))
+                    .border_t_1()
+                    .border_color(t.line),
             )
     }
 }

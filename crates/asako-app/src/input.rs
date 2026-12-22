@@ -47,10 +47,11 @@ impl Field {
 }
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
-        matches!(
-            self.modal,
-            Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_)
-        )
+        self.font_picker.is_some()
+            || matches!(
+                self.modal,
+                Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_)
+            )
     }
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
         let entity = cx.entity();
@@ -91,9 +92,12 @@ impl WorkspaceWindow {
                             underline: None,
                             strikethrough: None,
                         };
-                        let line =
-                            w.text_system()
-                                .shape_line(display.into(), px(13.), &[run], None);
+                        let line = w.text_system().shape_line(
+                            display.into(),
+                            px(13. * app(cx).config.ui_font_scale),
+                            &[run],
+                            None,
+                        );
                         let end = line.x_for_index(selected.end);
                         let start = line.x_for_index(selected.start);
                         let origin =
@@ -201,10 +205,20 @@ impl WorkspaceWindow {
     }
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 编辑时就清掉旧高亮和缩略轨标记，不等下一次 Enter 才撤销异步任务。
-    fn invalidate_draft(&self, cx: &mut App) {
+    fn invalidate_draft(&mut self, cx: &mut App) {
+        if self.font_picker.is_some() {
+            self.scroll_motion = None;
+            self.fonts_scroll.set_offset(Default::default());
+        }
         if self.modal == Modal::Search
             && let Some(id) = self.nav.reading()
         {
+            if let Some(s) = tab_mut(cx, id).text_mut() {
+                if self.field.value.trim() != s.flow.query {
+                    s.flow.clear_search();
+                }
+                return;
+            }
             let s = edit(cx, id);
             if self.field.value.trim() != s.search.query {
                 s.search = Search::default();
@@ -216,6 +230,9 @@ impl WorkspaceWindow {
         let query = self.field.value.trim().to_owned();
         if query.is_empty() {
             return;
+        }
+        if tab(cx, id).text().is_some() {
+            return self.search_text(id, query, back, cx);
         }
         let s = edit(cx, id);
         if s.search.query == query {
@@ -241,7 +258,7 @@ impl WorkspaceWindow {
             let result = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
                 let owner = cx.entity_id();
-                let Some(s) = state(cx).sessions.get_mut(&id) else {
+                let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
                     return;
                 };
                 if !s.accepts_search(owner, book, generation) {
@@ -291,6 +308,13 @@ impl DocumentSession {
         // 搜索命中的页可能不在当前对开，先切行再按字框定位。
         let page = hit.page;
         let rect = hit.rects.first().copied();
+        if self.source.active {
+            let first = self.search.hits.partition_point(|h| h.page < page);
+            self.source.target = Some((page, self.search.index.saturating_sub(first)));
+            self.source.flow.scroll(page);
+            self.jump(page);
+            return;
+        }
         self.focus_page(page);
         if let Some(r) = rect {
             let z = self.view.zoom();

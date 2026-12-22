@@ -62,7 +62,7 @@ impl WorkspaceWindow {
     }
     pub fn extend_ink(&self, id: TabId, pos: Point<Pixels>, cx: &mut App) {
         let p = self.local(pos, cx);
-        let Some(s) = state(cx).sessions.get_mut(&id) else {
+        let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
             return;
         };
         let Some(Annotation {
@@ -97,7 +97,7 @@ impl WorkspaceWindow {
     }
     pub fn cancel_ink(&mut self, cx: &mut App) {
         if let Some(Drag::Ink(id)) = self.drag {
-            if let Some(s) = state(cx).sessions.get_mut(&id) {
+            if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
                 s.draft = None;
             }
             self.drag = None;
@@ -105,7 +105,7 @@ impl WorkspaceWindow {
     }
     pub fn finish_ink(&mut self, id: TabId, cx: &mut Context<Self>) {
         let a = state(cx);
-        let s = a.sessions.get_mut(&id).unwrap();
+        let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         if let Some(mut stroke) = s.draft.take() {
             // 单点也写为一段极短的圆头线，兼容忽略单点 InkList 的阅读器。
             if let Mark::Ink { strokes, .. } = &mut stroke.mark

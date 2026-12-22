@@ -134,9 +134,25 @@ pub struct LastSession {
     pub active: usize,
 }
 
+/// 空字体名跟随应用默认字体，避免换电脑后强行依赖原机的字体。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontConfig {
+    pub ui_font: String,
+    pub reading_font: String,
+    pub heading_font: String,
+    pub mono_font: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub fonts: FontConfig,
+    pub ui_font_scale: f32,
+    pub content_font_size: f32,
+    pub source_word_wrap: bool,
+    pub bars_collapsed: bool,
+    pub text_bookmarks: Vec<crate::TextBookmark>,
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub autostart: bool,
@@ -175,6 +191,12 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            fonts: FontConfig::default(),
+            ui_font_scale: 1.,
+            content_font_size: 16.,
+            source_word_wrap: true,
+            bars_collapsed: false,
+            text_bookmarks: vec![],
             minimize_to_tray: false,
             close_to_tray: false,
             autostart: false,
@@ -260,6 +282,16 @@ mod tests {
         std::fs::write(&path, "dark_invert = true")?;
         let mut config = AppConfig::load(&path)?;
         assert!(config.dark_invert && !config.reduce_motion);
+        assert!(config.source_word_wrap && !config.bars_collapsed);
+        assert_eq!((config.ui_font_scale, config.content_font_size), (1., 16.));
+        assert_eq!(config.fonts, FontConfig::default());
+        config.fonts.reading_font = "宋体".into();
+        config.text_bookmarks.push(crate::TextBookmark {
+            path: "笔记.md".into(),
+            byte_offset: 42,
+            scroll_ratio: 0.35,
+            view_mode: crate::ViewMode::Source,
+        });
         assert!(config.show_hud_on_page_change);
         assert_eq!(config.page_layout, PageLayoutMode::Single);
         assert_eq!(config.spread_order, SpreadOrder::LeftToRight);

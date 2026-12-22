@@ -39,7 +39,7 @@ struct WriteStatus {
     closed: bool,
 }
 struct Sidecar {
-    tx: Option<mpsc::Sender<Change>>,
+    tx: Option<mpsc::Sender<Option<Change>>>,
     worker: Option<thread::JoinHandle<()>>,
     status: Arc<Mutex<WriteStatus>>,
 }
@@ -49,12 +49,14 @@ impl Sidecar {
             books: initial.books.clone(),
             layers: initial.layers.clone(),
         };
-        let (tx, rx) = mpsc::channel::<Change>();
+        let (tx, rx) = mpsc::channel::<Option<Change>>();
         let status = Arc::new(Mutex::new(WriteStatus::default()));
         let signal = status.clone();
         let worker = thread::spawn(move || {
             while let Ok(first) = rx.recv() {
-                first.apply(&mut mirror);
+                if let Some(first) = first {
+                    first.apply(&mut mirror);
+                }
                 // 短突发合并；连续书写时也至多等 450ms。断开发送端会立即
                 // 唤醒 recv_timeout，队列中最后一条仍然经过同一个原子替换。
                 let deadline = Instant::now() + Duration::from_millis(450);
@@ -65,7 +67,9 @@ impl Sidecar {
                     let Ok(change) = rx.recv_timeout(wait) else {
                         break;
                     };
-                    change.apply(&mut mirror);
+                    if let Some(change) = change {
+                        change.apply(&mut mirror);
+                    }
                 }
                 let error = mirror
                     .save(&path)
@@ -160,6 +164,7 @@ struct History {
 #[derive(Default)]
 pub struct Notes {
     writer: Option<Sidecar>,
+    paused: bool,
     pub write_error: Option<String>,
     notebook: Notebook,
     histories: HashMap<DocumentId, History>,
@@ -180,6 +185,42 @@ impl Notes {
             },
         }
     }
+    pub fn busy(&self) -> bool {
+        !self.saving.is_empty()
+    }
+    /// 备份只暂停写者，不清空撤销栈；仅在导入成功时换掉整本笔记。
+    pub fn pause(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
+        self.paused = true;
+        let writer = self.writer.take();
+        move || {
+            let writer = writer.ok_or_else(|| anyhow::anyhow!("本地标注不可写"))?;
+            let status = writer.status.clone();
+            // 强制提交镜像：即使上一次写入因磁盘已满失败、期间没有新笔画，也不能导出陈旧标注。
+            if let Some(tx) = &writer.tx {
+                tx.send(None)
+                    .map_err(|_| anyhow::anyhow!("标注写入线程已退出"))?;
+            }
+            drop(writer);
+            let s = status.lock().unwrap();
+            anyhow::ensure!(s.closed, "标注写入线程提前退出");
+            if let Some(e) = &s.error {
+                anyhow::bail!("{e}");
+            }
+            Ok(())
+        }
+    }
+    pub fn resume(&mut self, path: PathBuf) {
+        self.paused = false;
+        if self.error.is_none() {
+            self.writer = Some(Sidecar::start(path, &self.notebook));
+        }
+    }
+    pub fn restored(notebook: Notebook) -> Self {
+        Self {
+            notebook,
+            ..Self::default()
+        }
+    }
     pub fn shutdown(&mut self) {
         if let Some(writer) = self.writer.take() {
             let status = writer.status.clone();
@@ -198,11 +239,11 @@ impl Notes {
                         .cloned(),
                 )
             });
-            tx.send(Change {
+            tx.send(Some(Change {
                 book: path.to_owned(),
                 mark,
                 layer: self.notebook.layers[path].clone(),
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("本地标注写入线程已停止"))?;
         }
         Ok(())
@@ -225,6 +266,9 @@ impl Notes {
         insert: Option<Annotation>,
     ) -> anyhow::Result<()> {
         use Annotate::*;
+        if self.paused {
+            anyhow::bail!("备份期间暂停修改标注");
+        }
         if let Some(e) = &self.error {
             anyhow::bail!("{e}");
         }
@@ -591,7 +635,7 @@ impl WorkspaceWindow {
                     None
                 };
                 let a = state(cx);
-                let s = &a.sessions[&id];
+                let s = a.sessions[&id].pdf().unwrap();
                 let result = a.notes.commit(s, action, note, None);
                 if let Err(e) = result {
                     self.message = Some(format!("标注未保存：{e:#}"));
@@ -774,7 +818,7 @@ impl WorkspaceWindow {
                                 .h(px(27.))
                                 .justify_center()
                                 .text_color(t.accent)
-                                .text_size(px(12.))
+                                .text_size(ui_size(12.))
                                 .rounded_md()
                                 .hover(move |s| s.bg(t.soft))
                                 .cursor_pointer()
@@ -832,7 +876,7 @@ impl WorkspaceWindow {
             let head = row()
                 .gap(px(8.))
                 .text_color(t.muted)
-                .text_size(px(12.))
+                .text_size(ui_size(12.))
                 .child(
                     div()
                         .bg(t.chrome)
@@ -940,7 +984,7 @@ impl WorkspaceWindow {
     pub fn save_pdf(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
         if !copy {
-            return self.write_pdf(id, None, cx);
+            return self.write_pdf(id, None, w, cx);
         }
         let path = &doc(cx, id).meta.path;
         let picker = cx.prompt_for_new_path(
@@ -949,7 +993,7 @@ impl WorkspaceWindow {
         );
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update(cx, |this, cx| match result {
+            let _ = this.update_in(cx, |this, w, cx| match result {
                 Ok(Some(mut path)) => {
                     if path.extension().is_none() {
                         path.set_extension("pdf");
@@ -964,7 +1008,7 @@ impl WorkspaceWindow {
                     {
                         return this.notify("副本扩展名应为 .pdf", cx);
                     }
-                    this.write_pdf(id, Some(path), cx);
+                    this.write_pdf(id, Some(path), w, cx);
                 }
                 Ok(None) => {}
                 Err(e) => this.notify(format!("保存对话框：{e}"), cx),
@@ -972,9 +1016,17 @@ impl WorkspaceWindow {
         })
         .detach();
     }
-    pub fn write_pdf(&mut self, id: TabId, copy: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub fn write_pdf(
+        &mut self,
+        id: TabId,
+        copy: Option<PathBuf>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let a = state(cx);
-        let Some(s) = a.sessions.get(&id) else { return };
+        let Some(s) = a.sessions.get(&id).and_then(TabEntry::pdf) else {
+            return;
+        };
         let meta = s.meta.clone();
         if let Some(e) = a.notes.error.clone() {
             return self.notify(e, cx);
@@ -993,6 +1045,7 @@ impl WorkspaceWindow {
             marks.clone(),
         );
         self.notify("正在写入并校验 PDF…", cx);
+        let window = w.window_handle().downcast::<WorkspaceWindow>();
         cx.spawn(async move |this, cx| {
             let result = rx.recv().await.map_err(anyhow::Error::from).and_then(|r| r);
             // 即使切换标签或关闭发起窗口，也只提交原文档的那份快照。
@@ -1023,6 +1076,11 @@ impl WorkspaceWindow {
                 }
                 this.notify(msg, cx)
             });
+            if written && let Some(h) = window {
+                let _ = h.update(cx, |this, w, cx| {
+                    this.hook(id, asako_plugin::Hook::SaveDocument, w, cx)
+                });
+            }
         })
         .detach();
     }

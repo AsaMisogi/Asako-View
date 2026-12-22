@@ -36,7 +36,7 @@ impl WorkspaceWindow {
                     .h(px(30.))
                     .cursor_pointer()
                     .text_color(t.muted)
-                    .text_size(px(12.))
+                    .text_size(ui_size(12.))
                     .when(active, |r| {
                         r.bg(t.elevated).shadow_sm().text_color(t.accent)
                     })
@@ -44,10 +44,10 @@ impl WorkspaceWindow {
                     .active(move |r| r.bg(t.line))
                     .child(name)
                     .child(
-                        mono()
+                        mono(cx)
                             .rounded_full()
                             .px(px(4.))
-                            .text_size(px(11.))
+                            .text_size(ui_size(11.))
                             .bg(if active { t.soft } else { t.canvas })
                             .child(if total > 9999 {
                                 "9k+".into()
@@ -96,7 +96,7 @@ impl WorkspaceWindow {
                     .text_color(t.muted)
                     .child(icon(name, 28.).text_color(t.muted))
                     .child(div().mt_2().text_color(t.ink).child(title))
-                    .child(div().text_size(px(12.)).child(help)),
+                    .child(div().text_size(ui_size(12.)).child(help)),
             );
         }
         let index = if thumb { current } else { chapter.unwrap_or(0) };
@@ -166,10 +166,10 @@ impl WorkspaceWindow {
                                     })
                                     .child(frame)
                                     .child(
-                                        mono()
+                                        mono(cx)
                                             .rounded_full()
                                             .px(px(9.))
-                                            .text_size(px(12.))
+                                            .text_size(ui_size(12.))
                                             .when(spread.contains(&i), |d| d.bg(t.soft))
                                             .text_color(if spread.contains(&i) {
                                                 t.accent
@@ -200,7 +200,7 @@ impl WorkspaceWindow {
                                             .gap_2()
                                             .pl(px(12. + item.depth.min(9) as f32 * 12.))
                                             .pr(px(9.))
-                                            .text_size(px(12.))
+                                            .text_size(ui_size(12.))
                                             .when(selected, |r| {
                                                 r.bg(t.soft)
                                                     .text_color(t.accent)
@@ -237,8 +237,8 @@ impl WorkspaceWindow {
                                                     })
                                                     .active(move |d| d.bg(t.line))
                                                     .child(
-                                                        mono()
-                                                            .text_size(px(12.))
+                                                        mono(cx)
+                                                            .text_size(ui_size(12.))
                                                             .text_color(t.muted)
                                                             .child((p + 1).to_string()),
                                                     )
@@ -258,6 +258,110 @@ impl WorkspaceWindow {
             .flex_1()
             .min_h_0()
             .w_full(),
+        );
+        panel
+    }
+}
+
+/// 文本目录只持有源锚点；与 PDF 文字版共用样式和虚拟滚动，不生成缩略图。
+impl WorkspaceWindow {
+    pub fn flow_sidebar(&self, id: TabId, cx: &Context<Self>) -> Div {
+        let t = theme(cx);
+        let entry = tab(cx, id);
+        let count = if let Some(s) = entry.text() {
+            s.file.borrow().outline(s.mode).len()
+        } else {
+            doc(cx, id).meta.outline.len()
+        };
+        let mut panel = col()
+            .flex_none()
+            .w(px(self.sidebar_width()))
+            .overflow_hidden()
+            .h_full()
+            .bg(t.chrome)
+            .border_r_1()
+            .border_color(t.line)
+            .child(
+                row()
+                    .px_4()
+                    .h(px(52.))
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("文档大纲")
+                    .child(div().flex_1())
+                    .child(mono(cx).text_color(t.muted).child(count.to_string())),
+            );
+        if count == 0 {
+            return panel.child(div().p_4().text_color(t.muted).child("未找到章节或符号"));
+        }
+        panel = panel.child(
+            uniform_list(
+                ("flow-outline", id),
+                count,
+                cx.processor(move |_, range: Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let (title, depth, target, current) =
+                                if let Some(s) = tab(cx, id).text() {
+                                    let f = s.file.borrow();
+                                    let items = f.outline(s.mode);
+                                    let item = &items[i];
+                                    let active = items
+                                        .partition_point(|o| o.byte_offset <= s.top(&f))
+                                        .saturating_sub(1);
+                                    (
+                                        item.title.clone(),
+                                        item.level.saturating_sub(1) as usize,
+                                        Some(item.byte_offset),
+                                        active == i,
+                                    )
+                                } else {
+                                    let s = doc(cx, id);
+                                    let o = &s.meta.outline[i];
+                                    (
+                                        o.title.clone(),
+                                        o.depth,
+                                        o.page,
+                                        o.page == Some(s.source.current()),
+                                    )
+                                };
+                            div().h(px(35.)).px_2().child(
+                                row()
+                                    .id(("flow-heading", i))
+                                    .h(px(32.))
+                                    .pl(px(11. + depth.min(8) as f32 * 12.))
+                                    .pr_2()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_size(ui_size(12.))
+                                    .text_color(t.muted)
+                                    .when(current, |d| {
+                                        d.bg(t.soft)
+                                            .text_color(t.accent)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .hover(move |d| d.bg(t.surface).text_color(t.ink))
+                                    .child(div().truncate().child(title))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if let Some(pos) = target {
+                                            if let Some(s) = tab_mut(cx, id).text_mut() {
+                                                s.finish_inline();
+                                                s.locate(pos);
+                                                let item = s.flow.list.logical_scroll_top().item_ix;
+                                                s.flow.jump = Some((item, anim::Tween::at(18.)));
+                                                cx.notify();
+                                            } else {
+                                                v.act(Cmd::Jump(pos), w, cx);
+                                            }
+                                        }
+                                    })),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h_0(),
         );
         panel
     }

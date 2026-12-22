@@ -2,30 +2,39 @@
 //! 跨窗口统一刷新；旧命令回到 UI 时必须仍属于同一代、同一标签与同一选区。
 use super::*;
 use asako_core::annotation::{Annotation, Color, Mark};
+use asako_plugin::Hook;
 use asako_plugin::{Action, Catalog};
+use std::sync::atomic::{AtomicBool, Ordering};
+pub struct Running {
+    pub plugin: String,
+    pub cancel: Arc<AtomicBool>,
+}
 pub struct Mods {
+    pub running: HashMap<usize, Running>,
+    serial: usize,
+    pending: Vec<(TabId, Hook)>,
     pub catalog: Catalog,
     pub themes: Vec<Swatch>,
+    // 命令可跨帧存活，保留只增不改的 ID 表，绝不以本轮扫描的位置代表主题。
+    pub theme_ids: Vec<String>,
     pub generation: usize,
     pub loading: bool,
 }
 impl Default for Mods {
     fn default() -> Self {
         Self {
+            running: Default::default(),
+            serial: 0,
+            pending: vec![],
             catalog: Catalog::default(),
             themes: themes().into(),
+            theme_ids: themes().map(|t| t.id).into(),
             generation: 0,
             loading: false,
         }
     }
 }
-fn folder() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("AsakoView/plugins")
-}
-fn roots(test: bool) -> Vec<PathBuf> {
+fn roots(user: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = vec![];
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin) = exe.parent()
@@ -37,8 +46,8 @@ fn roots(test: bool) -> Vec<PathBuf> {
             dirs.push(root.join("plugins"));
         }
     }
-    if !test {
-        dirs.push(folder());
+    if let Some(path) = user {
+        dirs.push(path.join("plugins"));
     }
     dirs
 }
@@ -51,19 +60,24 @@ fn sync(a: &mut AppState) {
             .themes()
             .map(|t| tokens(&t.id, &t.name, t.colors)),
     );
+    for swatch in &mods.themes {
+        if !mods.theme_ids.contains(&swatch.id) {
+            mods.theme_ids.push(swatch.id.clone());
+        }
+    }
     if !mods.themes.iter().any(|t| t.id == a.config.theme_id) {
         a.config.theme_id = "paper".into();
     }
 }
 pub fn reload(cx: &mut App) {
     let a = state(cx);
-    if a.mods.loading {
+    if a.safe_mode || a.mods.loading {
         return;
     }
     a.mods.loading = true;
-    let test = a.test;
+    let user = a.data_dir.clone();
     let disabled = a.config.disabled_plugins.clone();
-    let task = cx.background_spawn(async move { Catalog::discover(&roots(test), &disabled) });
+    let task = cx.background_spawn(async move { Catalog::discover(&roots(user), &disabled) });
     cx.spawn(async move |cx| {
         let mut catalog = task.await;
         cx.update(|cx| {
@@ -71,12 +85,29 @@ pub fn reload(cx: &mut App) {
             for p in &mut catalog.installed {
                 p.plugin.enabled = !a.config.disabled_plugins.contains(&p.plugin.manifest.id);
             }
+            for r in a.mods.running.values() {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
             a.mods.catalog = catalog;
             a.mods.loading = false;
             let old_theme = a.config.theme_id.clone();
             sync(a);
             if old_theme != a.config.theme_id {
                 a.save();
+            }
+            let pending = std::mem::take(&mut a.mods.pending);
+            for h in cx
+                .windows()
+                .into_iter()
+                .filter_map(|h| h.downcast::<WorkspaceWindow>())
+            {
+                let _ = h.update(cx, |v, w, cx| {
+                    for &(id, hook) in &pending {
+                        if v.nav.tabs.contains(&id) {
+                            v.hook(id, hook, w, cx);
+                        }
+                    }
+                });
             }
             cx.refresh_windows();
         });
@@ -91,6 +122,14 @@ pub fn toggle(index: usize, cx: &mut App) {
         let disabled = &mut a.config.disabled_plugins;
         disabled.retain(|id| id != &p.manifest.id);
         if !p.enabled {
+            for r in a
+                .mods
+                .running
+                .values()
+                .filter(|r| r.plugin == p.manifest.id)
+            {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
             disabled.push(p.manifest.id.clone());
         }
         sync(a);
@@ -144,9 +183,11 @@ impl WorkspaceWindow {
                 .right_0()
                 .top(px(self.header(cx) + 16. + 6. * (1. - alpha)))
                 .justify_center()
+                .px(px(14.))
                 .child(
                     row()
-                        .max_w(px(510.))
+                        // 随界面字号放宽；窄窗允许折行，保证备份汇总、回滚位置都能读完。
+                        .max_w(gpui::rems(32.))
                         .px_4()
                         .py_2()
                         .rounded(px(11.))
@@ -155,13 +196,15 @@ impl WorkspaceWindow {
                         .bg(t.ink)
                         .text_color(t.elevated)
                         .gap_2()
-                        .child(div().size(px(6.)).rounded_full().bg(t.soft))
-                        .child(div().min_w_0().truncate().child(message)),
+                        .child(div().flex_none().size(px(6.)).rounded_full().bg(t.soft))
+                        .child(div().min_w_0().line_clamp(3).child(message)),
                 ),
         )
     }
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
-        let path = folder();
+        let Some(path) = app(cx).data_dir.as_ref().map(|d| d.join("plugins")) else {
+            return self.notify("系统数据目录不可用", cx);
+        };
         match std::fs::create_dir_all(&path) {
             Ok(()) => cx.open_with_system(&path),
             Err(e) => self.notify(format!("无法打开目录：{e}"), cx),
@@ -174,114 +217,421 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else {
             return self.notify("请先打开文档", cx);
         };
+        self.launch(id, (i, script, entry), None, w, cx);
+    }
+    pub fn hook(&mut self, id: TabId, hook: Hook, w: &mut Window, cx: &mut Context<Self>) {
+        if app(cx).backup_busy || app(cx).safe_mode || !app(cx).sessions.contains_key(&id) {
+            return;
+        }
+        if app(cx).mods.loading {
+            state(cx).mods.pending.push((id, hook));
+            return;
+        }
+        let scripts = app(cx).mods.catalog.hooks(hook).collect::<Vec<_>>();
+        for (i, script, entry) in scripts {
+            self.launch(id, (i, script, entry), Some(hook), w, cx);
+        }
+    }
+    fn launch(
+        &mut self,
+        id: TabId,
+        (i, script, entry): (usize, asako_plugin::Script, String),
+        hook: Option<Hook>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let generation = app(cx).mods.generation;
-        let s = doc(cx, id);
-        let sel = &s.selection;
-        let token = (sel.start, sel.range.clone());
-        let ctx = asako_plugin::Context {
-            doc_title: s
-                .meta
-                .title
-                .clone()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| filename(&s.meta.path)),
-            doc_path: s.meta.path.display().to_string(),
-            page_number: sel.start.map_or_else(|| s.current(), |p| p.0) + 1,
-            page_count: s.meta.pages.len(),
-            selected_text: sel
-                .text
-                .as_ref()
-                .and_then(|(_, t)| t.selection(sel.range.clone()))
+        let e = tab(cx, id);
+        let token = selection_token(e);
+        let mut ctx = asako_plugin::Context {
+            doc_title: e.title(),
+            doc_path: e
+                .path()
+                .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            zoom_percent: s.view.zoom() * 100.,
+            selected_text: e.selection(),
+            theme_id: app(cx).config.theme_id.clone(),
+            view_mode: if e.mode() == ViewMode::Source {
+                "source"
+            } else {
+                "reading"
+            }
+            .into(),
+            data_dir: app(cx)
+                .data_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            ..Default::default()
         };
-        let task = cx.background_spawn(async move { script.run(&entry, ctx) });
-        cx.spawn_in(w, async move |this, cx| {
+        if let Some(s) = e.pdf() {
+            ctx.doc_kind = "pdf".into();
+            if let Some(title) = s.meta.title.as_ref().filter(|t| !t.trim().is_empty()) {
+                ctx.doc_title = title.clone();
+            }
+            let page = if s.source.active {
+                s.source.current()
+            } else {
+                s.selection.start.map_or_else(|| s.current(), |p| p.0)
+            };
+            ctx.page_number = page + 1;
+            ctx.page_count = s.meta.pages.len();
+            ctx.zoom_percent = e.flow().map_or(s.view.zoom(), |f| f.zoom) * 100.;
+            // PDF 的上下文只提供当前页，禁止钩子在打开时读取整本书。
+            ctx.document_text = s
+                .source
+                .pages
+                .get(&page)
+                .map(|p| p.formatted_text())
+                .or_else(|| {
+                    s.selection
+                        .text
+                        .as_ref()
+                        .filter(|p| p.0 == page)
+                        .map(|p| p.1.text())
+                })
+                .unwrap_or_default();
+        } else if let Some(s) = e.text() {
+            let f = s.file.borrow();
+            ctx.doc_kind = match f.kind {
+                DocumentKind::Markdown => "markdown",
+                DocumentKind::Code => "code",
+                _ => "text",
+            }
+            .into();
+            ctx.document_text = f.buf.text().into();
+            ctx.zoom_percent = s.flow.zoom * 100.;
+            ctx.page_count = 1;
+            ctx.page_number = 1;
+        }
+        let page_text = if e.pdf().is_some() && ctx.document_text.is_empty() {
+            app(cx)
+                .engine
+                .as_ref()
+                .map(|engine| engine.page_text(doc(cx, id).meta.id, ctx.page_number - 1))
+        } else {
+            None
+        };
+        let mods = &mut state(cx).mods;
+        mods.serial += 1;
+        let serial = mods.serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        mods.running.insert(
+            serial,
+            Running {
+                plugin: mods.catalog.installed[i].plugin.manifest.id.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        cx.refresh_windows();
+        let task = cx.background_spawn(async move {
+            if let Some(rx) = page_text
+                && let Ok(Ok(text)) = rx.recv().await
+            {
+                ctx.document_text = text.text();
+            }
+            script.run_cancellable(&entry, ctx, cancel)
+        });
+        // 退出、拆窗、重载或选择变化后，后台回调不能改写另一份文档。
+        let handle = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
+        cx.spawn(async move |_, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, w, cx| {
-                if this.nav.reading() != Some(id) || app(cx).mods.generation != generation {
+            let apply = cx.update(|cx| {
+                cx.refresh_windows();
+                let mods = &mut state(cx).mods;
+                let run = mods.running.remove(&serial);
+                mods.generation == generation
+                    && run.is_some_and(|r| !r.cancel.load(Ordering::Relaxed))
+            });
+            if !apply {
+                return;
+            }
+            let _ = handle.update(cx, |this, w, cx| {
+                let Some(e) = app(cx).sessions.get(&id) else {
+                    return;
+                };
+                if e.owner != cx.entity_id() || selection_token(e) != token {
                     return;
                 }
-                let sel = &doc(cx, id).selection;
-                if (sel.start, sel.range.clone()) != token {
-                    return;
-                }
-                match result {
-                    Err(e) => this.notify(format!("Mod 执行失败：{e}"), cx),
-                    Ok(actions) => {
-                        for action in actions {
-                            let text = match action {
-                                Action::Toast(msg) => msg,
-                                Action::Copy(text, msg) => {
-                                    if !app(cx).test {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            text,
-                                        ));
-                                    }
-                                    if msg.is_empty() {
-                                        "已复制".into()
-                                    } else {
-                                        msg
-                                    }
-                                }
-                                Action::Goto(page, msg) => {
-                                    if page > doc(cx, id).meta.pages.len() {
-                                        return this.notify("Mod 指定的页码超出范围", cx);
-                                    }
-                                    this.act(Cmd::Jump(page - 1), w, cx);
-                                    msg
-                                }
-                                Action::AddNote(text, color, msg) => {
-                                    let color = match color.as_str() {
-                                        "rose" => Color::Rose,
-                                        "sage" => Color::Sage,
-                                        "sky" => Color::Sky,
-                                        _ => Color::Amber,
-                                    };
-                                    let a = state(cx);
-                                    let s = &a.sessions[&id];
-                                    let Some((page, _)) = &s.selection.text else {
-                                        return this.notify("请先选中文字", cx);
-                                    };
-                                    let Some(b) = s.selection.lines.first() else {
-                                        return this.notify("请先选中文字", cx);
-                                    };
-                                    let note = Annotation {
-                                        id: 0,
-                                        page: *page,
-                                        color,
-                                        mark: Mark::Note {
-                                            position: (b.x, b.y),
-                                            text,
-                                        },
-                                    };
-                                    use annotations::Annotate::*;
-                                    if let Err(e) = a
-                                        .notes
-                                        .commit(s, Highlight(color), None, None)
-                                        .and_then(|_| a.notes.commit(s, Save, None, Some(note)))
-                                    {
-                                        return this.notify(format!("标注失败：{e}"), cx);
-                                    }
-                                    edit(cx, id).selection.clear();
-                                    cx.refresh_windows();
-                                    if msg.is_empty() {
-                                        "已添加高亮与批注".into()
-                                    } else {
-                                        msg
-                                    }
-                                }
-                            };
-                            if !text.is_empty() {
-                                this.notify(text, cx);
-                            }
-                        }
+                let actions = match result {
+                    Ok(a) => a,
+                    Err(e) => return this.notify(format!("Mod 执行失败：{e}"), cx),
+                };
+                for action in actions {
+                    if this.nav.reading() != Some(id)
+                        && !matches!(
+                            action,
+                            Action::Toast(_)
+                                | Action::Log(_)
+                                | Action::SetConfig(..)
+                                | Action::SetTheme(_)
+                                | Action::OpenFile(_)
+                                | Action::OpenUrl(_)
+                                | Action::Copy(..)
+                        )
+                    {
+                        continue;
+                    }
+                    if let Err(err) = this.apply_action(id, action, hook, w, cx) {
+                        this.notify(format!("Mod：{err}"), cx);
+                        break;
                     }
                 }
             });
         })
         .detach();
     }
+    fn apply_action(
+        &mut self,
+        id: TabId,
+        action: Action,
+        hook: Option<Hook>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context as _, ensure};
+        let msg = match action {
+            Action::Toast(msg) => msg,
+            // 运行时将 Log/print/debug 统一记录在 Installed::script().logs()。
+            Action::Log(_) => return Ok(()),
+            Action::OpenFile(path) => {
+                self.open_files(vec![path.into()], false, w, cx);
+                return Ok(());
+            }
+            Action::OpenUrl(url) => {
+                if !app(cx).test {
+                    cx.open_url(&url);
+                }
+                return Ok(());
+            }
+            Action::ReplaceSelection(_) | Action::InsertText(_) | Action::SetDocumentText(_) => {
+                ensure!(tab(cx, id).text().is_some(), "PDF 正文只读");
+                if !tab(cx, id).text().unwrap().editable() {
+                    self.toggle_mode(w, cx);
+                }
+                let s = tab(cx, id).text().unwrap();
+                let (r, value) = match action {
+                    Action::ReplaceSelection(value) => (s.flow.range(), value),
+                    Action::InsertText(value) => (s.flow.head..s.flow.head, value),
+                    Action::SetDocumentText(value) => (0..s.file.borrow().buf.text().len(), value),
+                    _ => unreachable!(),
+                };
+                text_editor::replace(id, r, &value, false, cx);
+                return Ok(());
+            }
+            Action::SaveDocument => {
+                ensure!(hook != Some(Hook::SaveDocument), "不能从保存钩子重复保存");
+                self.act(
+                    if tab(cx, id).text().is_some() {
+                        Cmd::SaveText(false)
+                    } else {
+                        Cmd::SavePdf(false)
+                    },
+                    w,
+                    cx,
+                );
+                return Ok(());
+            }
+            Action::SetTheme(name) => {
+                ensure!(
+                    app(cx).mods.themes.iter().any(|t| t.id == name),
+                    "找不到指定主题"
+                );
+                self.act(theme_command(&name, cx), w, cx);
+                return Ok(());
+            }
+            Action::SetViewMode(mode) => {
+                if (mode == "source") != (tab(cx, id).mode() == ViewMode::Source) {
+                    ensure!(hook != Some(Hook::ModeChange), "模式钩子不能递归切换");
+                    self.act(Cmd::Mode, w, cx);
+                }
+                return Ok(());
+            }
+            Action::SetConfig(key, value) => {
+                apply_config(&key, value, w, cx)?;
+                return Ok(());
+            }
+            Action::RunCommand(key) => {
+                let command = match key.as_str() {
+                    "save" | "save_document" => {
+                        if tab(cx, id).text().is_some() {
+                            Cmd::SaveText(false)
+                        } else {
+                            Cmd::SavePdf(false)
+                        }
+                    }
+                    "toggle_mode" | "toggle_view_mode" => Cmd::Mode,
+                    "toggle_wrap" => Cmd::Wrap,
+                    "open" => Cmd::Open,
+                    "zoom_in" => Cmd::Scale(1.25),
+                    "zoom_out" => Cmd::Scale(0.8),
+                    "zoom_reset" => Cmd::Zoom(1.),
+                    "new" | "new_document" => Cmd::NewDraft,
+                    "close" => Cmd::Close,
+                    "search" => Cmd::Search,
+                    "settings" => Cmd::Settings,
+                    "undo" => Cmd::Undo(false),
+                    "redo" => Cmd::Undo(true),
+                    _ => {
+                        self.commands(cx)
+                            .into_iter()
+                            .find(|(c, label, tag, _)| {
+                                !matches!(c, Cmd::Run(..))
+                                    && (label == &key
+                                        || *tag == key
+                                        || format!("{c:?}").eq_ignore_ascii_case(&key))
+                            })
+                            .context("找不到内置命令")?
+                            .0
+                    }
+                };
+                ensure!(
+                    !matches!(
+                        (hook, command),
+                        (Some(Hook::ModeChange), Cmd::Mode)
+                            | (Some(Hook::SaveDocument), Cmd::SaveText(_) | Cmd::SavePdf(_))
+                    ),
+                    "钩子不能递归触发自身"
+                );
+                self.act(command, w, cx);
+                return Ok(());
+            }
+            Action::Copy(text, msg) => {
+                if !app(cx).test {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+                if msg.is_empty() {
+                    "已复制".into()
+                } else {
+                    msg
+                }
+            }
+            Action::Goto(page, msg) => {
+                if let Some(s) = tab_mut(cx, id).text_mut() {
+                    let at = s
+                        .file
+                        .borrow()
+                        .display(s.mode)
+                        .line_start(page - 1)
+                        .context("行号超出范围")?;
+                    s.locate(at);
+                    cx.notify();
+                } else {
+                    ensure!(page <= doc(cx, id).meta.pages.len(), "页码超出范围");
+                    self.act(Cmd::Jump(page - 1), w, cx);
+                }
+                msg
+            }
+            Action::AddNote(text, color, msg) => {
+                let color = match color.as_str() {
+                    "rose" => Color::Rose,
+                    "sage" => Color::Sage,
+                    "sky" => Color::Sky,
+                    _ => Color::Amber,
+                };
+                let a = state(cx);
+                let s = a.sessions[&id]
+                    .pdf()
+                    .filter(|s| !s.source.active)
+                    .context("请先在 PDF 纸面选中文字")?;
+                let (page, _) = s.selection.text.as_ref().context("请先选中文字")?;
+                let b = s.selection.lines.first().context("请先选中文字")?;
+                let note = Annotation {
+                    id: 0,
+                    page: *page,
+                    color,
+                    mark: Mark::Note {
+                        position: (b.x, b.y),
+                        text,
+                    },
+                };
+                use annotations::Annotate::*;
+                a.notes.commit(s, Highlight(color), None, None)?;
+                a.notes.commit(s, Save, None, Some(note))?;
+                edit(cx, id).selection.clear();
+                cx.refresh_windows();
+                if msg.is_empty() {
+                    "已添加高亮与批注".into()
+                } else {
+                    msg
+                }
+            }
+        };
+        if !msg.is_empty() {
+            self.notify(msg, cx);
+        }
+        Ok(())
+    }
+}
+type SelectionToken = (ViewMode, u64, usize, usize, Option<(usize, f64, f64)>);
+fn selection_token(e: &TabEntry) -> SelectionToken {
+    if let Some(f) = e.flow() {
+        (
+            e.mode(),
+            e.text().map_or(0, |s| s.file.borrow().buf.revision()),
+            f.head,
+            f.anchor,
+            None,
+        )
+    } else if let Some(s) = e.pdf() {
+        let r = &s.selection;
+        (e.mode(), 0, r.range.start, r.range.end, r.start)
+    } else {
+        (e.mode(), 0, 0, 0, None)
+    }
+}
+fn apply_config(
+    key: &str,
+    value: serde_json::Value,
+    w: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+    let a = state(cx);
+    let mut config = serde_json::to_value(&a.config)?;
+    let mut slot = &mut config;
+    for field in key.split('.') {
+        slot = slot.get_mut(field).context("不存在这个配置项")?;
+    }
+    *slot = value;
+    let c: AppConfig = serde_json::from_value(config)?;
+    ensure!(
+        (0.85..=1.4).contains(&c.ui_font_scale)
+            && (9.0..=48.).contains(&c.content_font_size)
+            && (0.0..=24.).contains(&c.page_gap)
+            && (128..=1024).contains(&c.cache_limit_mb),
+        "配置超出有效范围"
+    );
+    let old = std::mem::replace(&mut a.config, c);
+    if old.fonts != a.config.fonts {
+        a.invalidate_fonts();
+    }
+    let c = &a.config;
+    for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+        if (old.page_layout, old.scroll_mode, old.spread_order)
+            != (c.page_layout, c.scroll_mode, c.spread_order)
+        {
+            s.arrange(c);
+        }
+        if old.page_gap != c.page_gap {
+            s.gap(c.page_gap);
+        }
+        if old.dark_invert != c.dark_invert {
+            s.invalidate_content();
+        }
+        s.free_anchor = c.free_zoom_anchor;
+    }
+    let mb = c.cache_limit_mb;
+    let plugins = old.disabled_plugins != c.disabled_plugins;
+    a.save();
+    if old.cache_limit_mb != mb {
+        TextureCache::resize(mb, w, cx);
+    }
+    if plugins {
+        reload(cx);
+    }
+    cx.refresh_windows();
+    Ok(())
 }
 #[cfg(test)]
 mod tests {

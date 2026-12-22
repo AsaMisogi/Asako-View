@@ -160,7 +160,7 @@ fn menu(hwnd: HWND) -> i32 {
             return 0;
         }
         AppendMenuW(m, MF_STRING, 1, w!("显示 AsakoView"));
-        AppendMenuW(m, MF_STRING, 2, w!("打开 PDF..."));
+        AppendMenuW(m, MF_STRING, 2, w!("打开文档..."));
         AppendMenuW(m, MF_STRING, 3, w!("新建独立窗口"));
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, 4, w!("退出 AsakoView"));
@@ -286,16 +286,12 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
     cx.spawn(async move |cx| {
         while let Ok(action) = rx.recv().await {
             match action {
-                Action::Exit => {
-                    cx.update(|cx| cx.quit());
-                    break;
-                }
                 Action::New => {
                     if let Err(e) = cx.update(|cx| open_window(None, None, false, cx)).await {
                         eprintln!("无法新建独立窗口：{e}");
                     }
                 }
-                Action::Show | Action::Open => {
+                Action::Show | Action::Open | Action::Exit => {
                     let mut windows = cx.update(|cx| {
                         let mut windows: Vec<_> = cx
                             .windows()
@@ -331,7 +327,10 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                             }
                         }
                     }
-                    if action == Action::Open {
+                    if action == Action::Exit {
+                        let _ = active
+                            .update(cx, |this, w, cx| this.close_plan(save::Target::Quit, w, cx));
+                    } else if action == Action::Open {
                         let _ = active.update(cx, |this, w, cx| this.act(Cmd::Open, w, cx));
                     }
                 }

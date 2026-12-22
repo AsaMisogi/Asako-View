@@ -1,0 +1,977 @@
+//! 固定外框和四页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
+use super::*;
+impl WorkspaceWindow {
+    pub(super) fn settings(&self, dims: gpui::Size<Pixels>, mode: Paint, cx: &Cx) -> Div {
+        let live = mode == Paint::Live;
+        let t = theme(cx);
+        if live && let Some(role) = self.font_picker {
+            return sheet_panel(t, true)
+                .w(dims.width)
+                .h(dims.height)
+                .bg(t.surface)
+                .child(self.font_sheet(role, dims, cx));
+        }
+        let index = self.settings_page as usize;
+        let sheets = &self.ui.sheets;
+        // 两侧各 16，关闭键 30，间隔 16，外框边线 2。四个热区不随文字宽度改变。
+        let step = ((dims.width - px(80.)) / 4.).max(px(0.));
+        let mut tabs = row()
+            .relative()
+            .h(px(34.))
+            .rounded_full()
+            .bg(t.chrome)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3.) + step * sheets.tab.value())
+                    .w((step - px(6.)).max(px(0.)))
+                    .h(px(28.))
+                    .bg(t.elevated)
+                    .shadow_sm()
+                    .rounded_full(),
+            );
+        for (i, (label, cmd)) in [
+            ("外观与字体", Cmd::Appearance),
+            ("阅读与编辑", Cmd::Reading),
+            ("系统与数据", Cmd::System),
+            ("插件与 Mod", Cmd::Mods),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tabs = tabs.child(
+                row()
+                    .id(("settings-section", i))
+                    .flex_none()
+                    .w(step)
+                    .h_full()
+                    .justify_center()
+                    .text_color(if index == i { t.accent } else { t.muted })
+                    .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
+                    .when(live, |r| {
+                        r.cursor_pointer()
+                            .hover(move |s| s.text_color(t.ink))
+                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                    })
+                    .child(label),
+            );
+        }
+        let close = self
+            .settings_button(live, "close", "关闭设置|Esc", Cmd::Cancel, cx)
+            .when(app(cx).test, |r| {
+                r.relative().child(self.probe(smoke::CLOSE))
+            });
+        let header = row()
+            .flex_none()
+            .px(px(16.))
+            .gap(px(16.))
+            .h(px(60.))
+            .border_b_1()
+            .border_color(t.line)
+            .bg(t.elevated)
+            .rounded_t(px(13.))
+            .child(tabs)
+            .child(close);
+        let handle = &self.settings_scroll[index];
+        let body = match self.settings_page {
+            SettingsPage::Appearance => self.appearance(live, cx),
+            SettingsPage::Reading => self.reading_settings(live, cx),
+            SettingsPage::System => self.system_settings(live, cx),
+            SettingsPage::Mods => self.mod_manager(live, cx),
+        };
+        // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
+        // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
+        let progress = sheets.content.value();
+        let offset = if live { px(0.) } else { handle.offset().y };
+        let content = body
+            .relative()
+            .top(offset + px(3. * (1. - progress)))
+            .opacity(progress)
+            .pb(px(14.));
+        let viewport = col().relative().flex_1().min_h_0().overflow_hidden();
+        let viewport = if live {
+            self.scroll_box(scroll::Area::Settings(index), content, cx)
+        } else {
+            viewport.child(content)
+        };
+        let mut shell = sheet_panel(t, live)
+            .w(dims.width)
+            .h(dims.height)
+            .flex_none()
+            .bg(t.surface)
+            .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
+            .child(header)
+            .child(viewport);
+        if self.settings_page == SettingsPage::Mods {
+            let mut footer = row()
+                .flex_none()
+                .justify_between()
+                .px(px(20.))
+                .h(px(58.))
+                .border_t_1()
+                .border_color(t.line)
+                .bg(t.elevated)
+                .rounded_b(px(13.))
+                .opacity(progress);
+            for (name, label, cmd) in [
+                ("open", "打开插件目录", Cmd::Folder),
+                (
+                    "refresh",
+                    if app(cx).mods.loading {
+                        "正在扫描…"
+                    } else {
+                        "重新扫描"
+                    },
+                    Cmd::Reload,
+                ),
+            ] {
+                let id = anim::IconId("settings", name, 0);
+                let b = row()
+                    .id(name)
+                    .rounded(px(8.))
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .text_color(t.accent)
+                    .when(cmd == Cmd::Reload, |r| r.bg(t.soft));
+                footer = footer.child(
+                    if live {
+                        self.icon_events(b, id, cx)
+                            .cursor_pointer()
+                            .hover(move |r| r.bg(t.chrome))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if cmd == Cmd::Reload {
+                                    this.ui.icons.get_mut().kick(id);
+                                }
+                                this.act(cmd, w, cx)
+                            }))
+                            .child(self.glyph(id, 16., false, t.accent, cx))
+                    } else {
+                        b.child(icon(name, 16.).text_color(t.accent))
+                    }
+                    .child(label),
+                );
+            }
+            shell = shell.child(footer);
+        }
+        shell
+    }
+    fn settings_button(
+        &self,
+        live: bool,
+        name: &'static str,
+        hint: &'static str,
+        cmd: Cmd,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        if live {
+            self.button_in(anim::IconId("settings", name, 0), hint, cmd, false, cx)
+        } else {
+            row()
+                .id(name)
+                .flex_none()
+                .justify_center()
+                .w(px(30.))
+                .h(px(28.))
+                .child(icon(name, 17.))
+        }
+    }
+    fn stepper(&self, live: bool, cmd: fn(i8) -> Cmd, text: String, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let control = |delta, label: &'static str| {
+            action(live, label, cmd(delta), false, cx)
+                .id(gpui::SharedString::from(format!("step-{:?}", cmd(delta))))
+                .px(px(8.))
+                .text_color(t.accent)
+        };
+        row()
+            .gap(px(4.))
+            .child(
+                row()
+                    .p(px(2.))
+                    .rounded(px(9.))
+                    .bg(t.chrome)
+                    .child(control(-1, "−"))
+                    .child(mono(cx).text_center().w(px(76.)).child(text))
+                    .child(control(1, "＋")),
+            )
+            .child(control(0, "重置"))
+    }
+    fn appearance(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let all = &app(cx).mods.themes;
+        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
+        for (i, entry) in all.iter().enumerate() {
+            let swatch = entry.colors;
+            let selected = c.theme_id == entry.id;
+            let title = entry.name.clone();
+            let cmd = theme_command(&entry.id, cx);
+            // 双语主题在卡面优先使用完整中文名；上方标题和悬停仍给出原名。
+            let short = title
+                .split_once(' ')
+                .filter(|(name, _)| !name.is_ascii())
+                .map_or(title.as_str(), |(name, _)| name)
+                .to_owned();
+            // 预览完全取自同一组 Theme token，插件不需要额外缩略图或特殊分支。
+            let preview = col()
+                .rounded(px(6.))
+                .overflow_hidden()
+                .h(px(62.))
+                .bg(swatch.canvas)
+                .child(
+                    row()
+                        .h(px(13.))
+                        .bg(swatch.chrome)
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .child(div().size(px(5.)).rounded_full().bg(swatch.accent))
+                        .child(div().h(px(3.)).w(px(24.)).rounded_full().bg(swatch.muted)),
+                )
+                .child(
+                    row().flex_1().justify_center().child(
+                        row()
+                            .w(px(61.))
+                            .h(px(36.))
+                            .rounded(px(4.))
+                            .bg(swatch.surface)
+                            .justify_center()
+                            .gap(px(5.))
+                            .shadow_sm()
+                            .child(
+                                div()
+                                    .font_family(font_index::Role::Heading.resolved(c))
+                                    .text_size(ui_size(18.))
+                                    .text_color(swatch.ink)
+                                    .child("Aa"),
+                            )
+                            .child(
+                                col()
+                                    .gap(px(4.))
+                                    .child(div().w(px(17.)).h(px(2.)).bg(swatch.muted))
+                                    .child(div().w(px(12.)).h(px(2.)).bg(swatch.accent)),
+                            ),
+                    ),
+                );
+            let check_id = anim::IconId("theme-card", "check", i);
+            let check = if live {
+                self.glyph(check_id, 12., selected, t.elevated, cx)
+            } else {
+                icon("check", 12.).text_color(t.elevated)
+            };
+            cards = cards.child(
+                col()
+                    .id(("theme", i))
+                    .relative()
+                    .flex_none()
+                    .w(px(108.))
+                    .p(px(4.))
+                    .border_1()
+                    .rounded(px(10.))
+                    .border_color(if selected { t.accent } else { t.line })
+                    .when(selected, |r| r.bg(t.soft).text_color(t.accent))
+                    .when(live, |r| {
+                        self.icon_events(r, check_id, cx)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(t.accent).shadow_sm())
+                            .active(move |s| s.bg(t.canvas))
+                            .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
+                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                    })
+                    .child(preview)
+                    .child(
+                        row()
+                            .justify_center()
+                            .h(px(26.))
+                            .text_size(ui_size(12.))
+                            .child(div().min_w_0().truncate().child(short)),
+                    )
+                    .when(selected, |r| {
+                        r.child(
+                            row()
+                                .absolute()
+                                .top(px(7.))
+                                .right(px(7.))
+                                .justify_center()
+                                .size(px(17.))
+                                .rounded_full()
+                                .bg(t.accent)
+                                .shadow_sm()
+                                .child(check),
+                        )
+                    }),
+            );
+        }
+        let mut roles = section(t);
+        for (i, role) in font_index::Role::ALL.into_iter().enumerate() {
+            let name = role.resolved(c);
+            let choose =
+                action(live, "选择字体", Cmd::PickFont(role), true, cx).id(("choose-font", i));
+            let reset = action(live, "恢复默认", Cmd::ResetFont(role), false, cx)
+                .id(("reset-font", i))
+                .text_color(t.muted);
+            roles = roles.when(i != 0, |r| r.child(divider(t))).child(
+                row()
+                    .h(px(71.))
+                    .gap(px(6.))
+                    .child(
+                        col()
+                            .min_w_0()
+                            .flex_1()
+                            .gap(px(4.))
+                            .child(
+                                row()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(role.title()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(t.muted)
+                                            .text_size(ui_size(12.))
+                                            .child(name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(name)
+                                    .text_size(ui_size(15.))
+                                    .child(if i == 3 {
+                                        "Aa  0123   { let x = 42; }"
+                                    } else {
+                                        "朝禊  ·  山色入窗来   Aa 123"
+                                    }),
+                            ),
+                    )
+                    .child(choose)
+                    .child(reset),
+            );
+        }
+        let current = all
+            .iter()
+            .find(|entry| entry.id == c.theme_id)
+            .unwrap_or(&all[0]);
+        col()
+            .flex_none()
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                section(t)
+                    .child(
+                        row()
+                            .h(px(33.))
+                            .mb(px(6.))
+                            .gap(px(10.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("界面主题"))
+                            .child(
+                                div()
+                                    .text_size(ui_size(12.))
+                                    .text_color(t.muted)
+                                    .truncate()
+                                    .child(current.name.clone()),
+                            ),
+                    )
+                    .child(cards),
+            )
+            .child(roles)
+            .child(
+                section(t)
+                    .child(setting("界面字号缩放").child(self.stepper(
+                        live,
+                        Cmd::UiFont,
+                        format!("{:.0}%", 100. * c.ui_font_scale),
+                        cx,
+                    )))
+                    .child(divider(t))
+                    .child(setting("减弱界面动效").child(self.switch(
+                        live,
+                        Cmd::Prefer(Preference::ReduceMotion),
+                        c.reduce_motion,
+                        cx,
+                    ))),
+            )
+    }
+    fn reading_settings(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let gap = c.page_gap;
+        let mut budget = row().gap_1();
+        for mb in [128, 256, 512, 768, 1024] {
+            budget = budget.child(
+                action(
+                    live,
+                    mb.to_string(),
+                    Cmd::Budget(mb),
+                    mb == c.cache_limit_mb,
+                    cx,
+                )
+                .font_family(mono_family(cx))
+                .px(px(6.)),
+            );
+        }
+        let policies = |label, mode, cmd: fn(BarPolicy) -> Cmd| {
+            let mut choices = row().bg(t.chrome).rounded(px(8.)).p(px(2.));
+            for (name, policy) in [
+                ("默认", BarPolicy::Default),
+                ("始终隐藏", BarPolicy::Hidden),
+                ("始终显示", BarPolicy::Shown),
+            ] {
+                choices = choices.child(
+                    action(live, name, cmd(policy), mode == policy, cx)
+                        .id(gpui::SharedString::from(format!("{label}-{name}")))
+                        .w(px(81. * c.ui_font_scale.max(1.)))
+                        .px(px(4.))
+                        .text_size(ui_size(12.))
+                        .when(mode == policy, |r| r.bg(t.elevated).shadow_sm()),
+                );
+            }
+            setting(label).child(choices)
+        };
+        col()
+            .flex_none()
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                section(t)
+                    .child(
+                        setting("源码模式超出宽度自动换行　 Alt+Z").child(self.switch(
+                            live,
+                            Cmd::Wrap,
+                            c.source_word_wrap,
+                            cx,
+                        )),
+                    )
+                    .child(divider(t))
+                    .child(setting("默认阅读字号").child(self.stepper(
+                        live,
+                        Cmd::DefaultSize,
+                        format!("{:.0} px", c.content_font_size),
+                        cx,
+                    ))),
+            )
+            .child(section(t).child(self.reading_choices(live, false, cx)))
+            .child(
+                section(t)
+                    .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
+                    .child(divider(t))
+                    .when(
+                        self.supports(Cmd::ViewMenu, cx) || self.nav.reading().is_some(),
+                        |d| d.child(policies("底部阅读栏", c.hud, Cmd::Hud)),
+                    )
+                    .when(self.supports(Cmd::AutoHud, cx), |d| {
+                        d.child(divider(t)).child(
+                            row()
+                                .justify_between()
+                                .h(px(60.))
+                                .child(col().gap(px(3.)).child("翻页时自动显示底部栏").child(
+                                    caption(
+                                        t,
+                                        "默认模式下短暂显示页码。纯净阅读或始终隐藏时不弹出。",
+                                    ),
+                                ))
+                                .child(self.switch(
+                                    live,
+                                    Cmd::AutoHud,
+                                    c.show_hud_on_page_change,
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                section(t)
+                    .when(self.supports(Cmd::Invert, cx), |d| {
+                        d.child(setting("夜间纸面").child(self.switch(
+                            live,
+                            Cmd::Invert,
+                            c.dark_invert,
+                            cx,
+                        )))
+                        .child(divider(t))
+                    })
+                    .when(self.supports(Cmd::Swap, cx), |d| {
+                        d.child(
+                            row()
+                                .h(px(59.))
+                                .justify_between()
+                                .child(col().gap(px(3.)).child("反转滚轮行为").child(caption(
+                                    t,
+                                    if c.swap_wheel_zoom {
+                                        "滚轮缩放，Ctrl + 滚轮滚动"
+                                    } else {
+                                        "滚轮滚动，Ctrl + 滚轮缩放"
+                                    },
+                                )))
+                                .child(self.switch(live, Cmd::Swap, c.swap_wheel_zoom, cx)),
+                        )
+                        .child(divider(t))
+                        .child(
+                            row()
+                                .h(px(59.))
+                                .justify_between()
+                                .child(col().gap(px(3.)).child("自由锚点缩放").child(caption(
+                                    t,
+                                    "默认窄页居中。开启后，窄页也会跟随指针左右移动。",
+                                )))
+                                .child(self.switch(live, Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
+                        )
+                        .child(divider(t))
+                    })
+                    .when(self.supports(Cmd::Seam, cx), |d| {
+                        d.child(
+                            setting("页间距").child(
+                                row()
+                                    .gap_1()
+                                    .child(action(live, "无缝", Cmd::Gap(0.), gap == 0., cx))
+                                    .child(self.settings_button(
+                                        live,
+                                        "minus",
+                                        "减小间距",
+                                        Cmd::Gap((gap - 1.).max(0.)),
+                                        cx,
+                                    ))
+                                    .child(
+                                        mono(cx)
+                                            .w(px(46. * c.ui_font_scale.max(1.)))
+                                            .text_center()
+                                            .child(format!("{gap:.0} px")),
+                                    )
+                                    .child(self.settings_button(
+                                        live,
+                                        "plus",
+                                        "增大间距",
+                                        Cmd::Gap((gap + 1.).min(24.)),
+                                        cx,
+                                    )),
+                            ),
+                        )
+                        .child(divider(t))
+                    })
+                    .child(setting("纹理缓存上限  ·  MB").child(budget)),
+            )
+    }
+    fn system_settings(&self, live: bool, cx: &Cx) -> Div {
+        use Preference::*;
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let data_path = app(cx).data_dir.as_ref().map_or_else(
+            || "系统用户数据目录不可用".to_owned(),
+            |p| p.display().to_string(),
+        );
+        let heading = |label: &'static str| {
+            row()
+                .mt(px(5.))
+                .mb(px(5.))
+                .gap_3()
+                .text_color(t.muted)
+                .text_size(ui_size(12.))
+                .child(label)
+                .child(div().flex_1().h(px(1.)).bg(t.line))
+        };
+        let check = |pref, label: &'static str, on: bool, nested: bool, enabled: bool| {
+            let cmd = Cmd::Prefer(pref);
+            let id = anim::IconId(label, "check", 0);
+            let check = if live && enabled {
+                self.glyph(id, 13., on, t.elevated, cx)
+            } else {
+                icon("check", 13.).text_color(t.elevated)
+            };
+            row()
+                .id(label)
+                .h(px(37.))
+                .gap(px(10.))
+                .px_2()
+                .rounded_md()
+                .when(nested, |r| r.ml(px(26.)))
+                .when(!enabled, |r| r.text_color(t.muted).opacity(0.65))
+                .when(enabled && live, |r| {
+                    self.icon_events(r, id, cx)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.chrome))
+                        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                })
+                .child(
+                    row()
+                        .size(px(16.))
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if on { t.accent } else { t.muted })
+                        .when(on, |d| d.bg(t.accent).child(check)),
+                )
+                .child(label)
+        };
+        let mut choices = row().p(px(3.)).rounded(px(9.)).bg(t.chrome);
+        for (new, label) in [(false, "标签页内打开"), (true, "新窗口独立打开")] {
+            let selected = new == c.open_in_new_window;
+            choices = choices.child(
+                action(live, label, Cmd::Prefer(OpenWindow(new)), selected, cx)
+                    .w(px(119. * c.ui_font_scale.max(1.)))
+                    .px(px(4.))
+                    .h(px(30.))
+                    .when(selected, |s| s.bg(t.elevated).shadow_sm()),
+            );
+        }
+        let toggle = |label: &'static str, pref, on| {
+            row()
+                .h(px(42.))
+                .justify_between()
+                .px_2()
+                .child(label)
+                .child(self.switch(live, Cmd::Prefer(pref), on, cx))
+        };
+        col()
+            .flex_none()
+            .p(px(16.))
+            .gap(px(12.))
+            .child(section(t).child(setting("新打开文档的默认方式").px_2().child(choices)))
+            .child(
+                section(t)
+                    .child(heading("启动时页面"))
+                    .child(check(
+                        Recent,
+                        "主页显示最近打开的文件列表",
+                        c.show_recent_on_home,
+                        false,
+                        true,
+                    ))
+                    .child(check(
+                        KeepFiles,
+                        "保留之前打开的文件",
+                        c.keep_open_files,
+                        false,
+                        true,
+                    ))
+                    .child(check(
+                        Restore,
+                        "启动时加载之前关闭时正在浏览的文件",
+                        c.restore_last_session,
+                        false,
+                        c.keep_open_files,
+                    ))
+                    .child(
+                        check(
+                            Position,
+                            "定位到之前阅读的位置",
+                            c.restore_reading_position,
+                            true,
+                            true,
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_size(12.))
+                                .text_color(t.muted)
+                                .child("手动打开时也生效"),
+                        ),
+                    ),
+            )
+            .child(
+                section(t)
+                    .child(heading("系统托盘"))
+                    .child(toggle(
+                        "最小化时隐藏到右下角系统托盘",
+                        Minimize,
+                        c.minimize_to_tray,
+                    ))
+                    .child(toggle("点击关闭按钮时最小化到托盘", Close, c.close_to_tray))
+                    .child(
+                        row()
+                            .px_2()
+                            .text_color(t.muted)
+                            .text_size(ui_size(12.))
+                            .child("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。"),
+                    ),
+            )
+            .child(
+                section(t)
+                    .child(heading("随 Windows 启动"))
+                    .child(toggle("开机自动启动 AsakoView", Autostart, c.autostart))
+                    .child(check(
+                        StartHidden,
+                        "开机自启时最小化到托盘",
+                        c.autostart_minimized,
+                        true,
+                        c.autostart,
+                    )),
+            )
+            .child(
+                section(t)
+                    .py(px(15.))
+                    .gap(px(10.))
+                    .child(heading("用户数据与备份"))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(ui_size(12.))
+                            .text_color(t.muted)
+                            .child(data_path.clone())
+                            .id("data-path")
+                            .when(live, |r| {
+                                r.tooltip(move |_, cx| cx.new(|_| Tip(data_path.clone())).into())
+                            }),
+                    )
+                    .child(caption(
+                        t,
+                        "包含设置、阅读位置、标注与用户插件，不含文档原件。",
+                    ))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(action(live, "打开数据目录", Cmd::DataFolder, false, cx))
+                            .child(div().flex_1())
+                            .child(action(live, "导出备份…", Cmd::Backup(false), true, cx))
+                            .child(
+                                action(live, "导入备份…", Cmd::Backup(true), false, cx)
+                                    .border_1()
+                                    .border_color(t.line),
+                            ),
+                    ),
+            )
+            .child(
+                section(t)
+                    .py(px(18.))
+                    .child(welcome::signature(live, true, cx)),
+            )
+    }
+    fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
+        use asako_plugin::Hook::*;
+        use std::sync::atomic::Ordering;
+        let t = theme(cx);
+        let mods = &app(cx).mods;
+        let catalog = &mods.catalog;
+        let mut list = col().flex_none().p(px(20.)).child(
+            row()
+                .justify_between()
+                .mb_3()
+                .child(
+                    div()
+                        .text_size(ui_size(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("本地插件"),
+                )
+                .child(
+                    div()
+                        .text_size(ui_size(12.))
+                        .text_color(t.muted)
+                        .child(format!(
+                            "已启用 {} / {}",
+                            catalog
+                                .installed
+                                .iter()
+                                .filter(|p| p.plugin.enabled)
+                                .count(),
+                            catalog.installed.len()
+                        )),
+                ),
+        );
+        list = list.child(
+            caption(
+                t,
+                if app(cx).safe_mode{"安全模式 · 本次启动未加载插件。正常启动即可恢复。"}else{"开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。"},
+            )
+            .p(px(12.)).rounded(px(9.)).bg(t.soft).text_color(t.ink).mb_3(),
+        );
+        let card = || {
+            col()
+                .flex_none()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.elevated)
+                .p(px(15.))
+                .mb_3()
+                .gap_2()
+        };
+        let caption = || div().text_size(ui_size(12.)).text_color(t.muted);
+        for (i, item) in catalog.installed.iter().enumerate() {
+            let p = &item.plugin;
+            let m = &p.manifest;
+            let script = item.script();
+            let glyph = if script.is_some() { "puzzle" } else { "theme" };
+            let hooks = [Load, OpenDocument, SaveDocument, Selection, ModeChange]
+                .into_iter()
+                .any(|h| m.hooks.entry(h).is_some());
+            let badges = [
+                ("主题", item.theme().is_some()),
+                ("脚本", script.is_some()),
+                ("钩子", hooks),
+            ]
+            .into_iter()
+            .filter(|(_, show)| *show)
+            .map(|(label, _)| {
+                div()
+                    .flex_none()
+                    .rounded(px(5.))
+                    .bg(t.soft)
+                    .text_color(t.accent)
+                    .text_size(ui_size(11.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .child(label)
+            });
+            let mut head = row()
+                .gap_3()
+                .child(
+                    row()
+                        .size(px(36.))
+                        .bg(t.soft)
+                        .rounded(px(10.))
+                        .justify_center()
+                        .child(icon(glyph, 19.).text_color(t.accent)),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(m.name.clone()),
+                                )
+                                .children(badges),
+                        )
+                        .child(
+                            caption()
+                                .truncate()
+                                .child(format!("v{}   ·   {}", m.version, m.author)),
+                        ),
+                );
+            if let Some(theme) = item.theme() {
+                for index in [0, 6, 7] {
+                    head = head.child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(rgb(theme.colors[index])),
+                    );
+                }
+            }
+            let path = p.directory.display().to_string();
+            list = list.child(
+                card()
+                    .child(head.child(self.switch(live, Cmd::Toggle(i), p.enabled, cx)))
+                    .child(m.description.clone())
+                    .when_some(script, |d, script| {
+                        let active = mods
+                            .running
+                            .values()
+                            .filter(|r| r.plugin == m.id)
+                            .map(|r| r.cancel.clone())
+                            .collect::<Vec<_>>();
+                        let open = self.console.as_ref() == Some(&m.id);
+                        let id = m.id.clone();
+                        let mut tools = row().gap(px(6.));
+                        for (n, label) in [
+                            (
+                                0,
+                                if open {
+                                    "收起 Console"
+                                } else {
+                                    "Console 日志"
+                                },
+                            ),
+                            (1, "清空日志"),
+                            (2, "停止运行"),
+                        ] {
+                            if n == 1 && !open || n == 2 && active.is_empty() {
+                                continue;
+                            }
+                            if n == 2 {
+                                tools = tools
+                                    .child(div().flex_1())
+                                    .child(div().text_color(t.accent).child("●  运行中"));
+                            }
+                            let id = id.clone();
+                            let script = script.clone();
+                            let stops = active.clone();
+                            tools = tools.child(
+                                row()
+                                    .id(("console", i * 3 + n))
+                                    .rounded(px(7.))
+                                    .h(px(29.))
+                                    .px(px(9.))
+                                    .bg(if n == 2 { t.soft } else { t.chrome })
+                                    .text_color(t.accent)
+                                    .text_size(ui_size(12.))
+                                    .child(label)
+                                    .when(live, |r| {
+                                        r.cursor_pointer().hover(move |r| r.bg(t.line)).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                match n {
+                                                    0 => this.console = (!open).then(|| id.clone()),
+                                                    1 => {
+                                                        script.drain_logs();
+                                                    }
+                                                    _ => {
+                                                        for stop in &stops {
+                                                            stop.store(true, Ordering::Relaxed);
+                                                        }
+                                                    }
+                                                }
+                                                cx.refresh_windows();
+                                            }),
+                                        )
+                                    }),
+                            );
+                        }
+                        d.child(tools).when(open, |d| {
+                            let logs = script.logs();
+                            let mut output = col()
+                                .flex_none()
+                                .bg(t.chrome)
+                                .rounded(px(8.))
+                                .gap(px(5.))
+                                .p(px(12.))
+                                .text_size(ui_size(12.))
+                                .font_family(mono_family(cx));
+                            if logs.is_empty() {
+                                output = output.child(div().text_color(t.muted).child("暂无输出"));
+                            }
+                            for entry in logs.iter().rev() {
+                                output =
+                                    output.child(format!("[{:?}]  {}", entry.level, entry.message));
+                            }
+                            d.child(output)
+                        })
+                    })
+                    .child(
+                        caption()
+                            .id(("source", i))
+                            .truncate()
+                            .child(path.clone())
+                            .when(live, |r| {
+                                r.tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into())
+                            }),
+                    ),
+            );
+        }
+        for err in &catalog.errors {
+            list = list.child(
+                card()
+                    .child(
+                        div()
+                            .text_color(rgb(0xc56651))
+                            .child(format!("异常  ·  {}", err.path.display())),
+                    )
+                    .child(caption().child(err.message.clone())),
+            );
+        }
+        if catalog.installed.is_empty() && catalog.errors.is_empty() {
+            list =
+                list.child(card().child("把包含 plugin.toml 的文件夹放进插件目录，再点重新扫描。"));
+        }
+        list
+    }
+}

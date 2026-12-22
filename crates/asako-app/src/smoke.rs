@@ -14,7 +14,10 @@ pub const ACTUAL: usize = 5;
 pub const DOUBLE: usize = 6;
 pub const RTL: usize = 7;
 pub const PAGED: usize = 8;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 9]>;
+pub const SEPIA: usize = 9;
+pub const BARS: usize = 10;
+pub const ADD_TAB: usize = 11;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 12]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -154,6 +157,68 @@ fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     );
 }
 impl Check {
+    /// 在书桌覆盖层检查标题栏，避免为测按钮而扰动既有 6400% 纸面视口。
+    fn chrome(&self, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let frame = |w: &mut Window, cx: &mut App| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        };
+        let logo = point(px(23.), px(17.));
+        click(w, cx, logo);
+        ensure!(
+            self.root.read(cx).modal == Modal::FileMenu,
+            "Logo 未打开文件菜单"
+        );
+        frame(w, cx);
+        click(w, cx, w.viewport_size().center());
+        ensure!(
+            self.root.read(cx).modal == Modal::None,
+            "外部点击未关闭文件菜单"
+        );
+        frame(w, cx);
+        click(w, cx, logo);
+        shortcut(w, cx, "escape");
+        ensure!(self.root.read(cx).modal == Modal::None);
+        frame(w, cx);
+        let p = self.root.read(cx).theme_anchor.get().center();
+        click(w, cx, p);
+        ensure!(
+            self.root.read(cx).modal == Modal::ThemeMenu,
+            "主题按钮未命中"
+        );
+        frame(w, cx);
+        let sepia = self.root.read(cx).probes[SEPIA].get().center();
+        click(w, cx, sepia);
+        ensure!(
+            app(cx).config.theme_id == "sepia" && self.root.read(cx).modal == Modal::None,
+            "主题直选未生效"
+        );
+        self.root
+            .update(cx, |v, cx| v.act(theme_command("paper", cx), w, cx));
+        frame(w, cx);
+        let c = &app(cx).config;
+        let policies = (c.toolbar, c.hud);
+        let p = self.root.read(cx).probes[BARS].get().center();
+        click(w, cx, p);
+        frame(w, cx);
+        let root = self.root.read(cx);
+        ensure!(
+            app(cx).config.bars_collapsed && root.header(cx) == 36. && !root.hud_visible(cx),
+            "收展按钮未生效"
+        );
+        shortcut(w, cx, "ctrl-shift-b");
+        frame(w, cx);
+        let c = &app(cx).config;
+        ensure!(
+            !c.bars_collapsed
+                && (c.toolbar, c.hud) == policies
+                && self.root.read(cx).header(cx) == 78.,
+            "收展改变了策略"
+        );
+        println!("文件菜单外部点击与 Esc、按 ID 主题直选、标题栏收展与快捷键 OK");
+        Ok(())
+    }
     fn step(&mut self, w: &mut Window, cx: &mut App) -> bool {
         match self.check(w, cx) {
             Ok(false) if self.start.elapsed() < Duration::from_secs(25) => {
@@ -509,8 +574,36 @@ impl Check {
             }
             31 => {
                 ensure!(root.nav.home);
+                self.chrome(w, cx)?;
+
                 println!("Alt+Home、Esc、主页按钮、命令面板与 6400% 视口保持 OK");
                 let button = MouseButton::Left;
+                let before = self.root.read(cx).nav.tabs.clone();
+                press(w, cx, point(px(300.), px(19.)), button, 1);
+                for (x, started) in [(303., false), (120., true)] {
+                    w.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(x), px(19.)),
+                            pressed_button: Some(button),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    ensure!(
+                        matches!(self.root.read(cx).drag,Some(Drag::Tab(d)) if d.started==started),
+                        "拖动阈值异常"
+                    );
+                }
+                shortcut(w, cx, "escape");
+                release(w, cx, point(px(120.), px(19.)), 1);
+                ensure!(
+                    self.root.read(cx).drag.is_none() && self.root.read(cx).nav.tabs == before,
+                    "取消拖动未恢复顺序"
+                );
+                // 等取消后的槽位重新参与命中，再按下原标签；不向上一帧凹槽派发第二次按下。
+                w.refresh();
+                w.draw(cx).clear(cx);
+
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         button,
@@ -533,8 +626,10 @@ impl Check {
                     let root = self.root.read(cx);
                     ensure!(
                         root.nav.tabs[slot] == original[1]
-                            && matches!(root.drag, Some(Drag::Tab(_, _, false))),
-                        "水平重排或插入目标失效"
+                            && matches!(root.drag, Some(Drag::Tab(d)) if d.started && !d.detach),
+                        "水平重排或插入目标失效：x={x}, before={original:?}, after={:?}, drag={}",
+                        root.nav.tabs,
+                        matches!(root.drag, Some(Drag::Tab(_)))
                     );
                 }
                 let position = point(px(320.), px(135.));
@@ -547,7 +642,7 @@ impl Check {
                     cx,
                 );
                 ensure!(
-                    matches!(self.root.read(cx).drag, Some(Drag::Tab(_, _, true))),
+                    matches!(self.root.read(cx).drag, Some(Drag::Tab(d)) if d.started && d.detach),
                     "未出现拆窗提示"
                 );
                 self.stage = 3;
@@ -852,9 +947,9 @@ impl Check {
                 }
                 let index = app(cx)
                     .mods
-                    .themes
+                    .theme_ids
                     .iter()
-                    .position(|t| t.id == "matcha-paper")
+                    .position(|t| t == "matcha-paper")
                     .ok_or_else(|| anyhow::anyhow!("找不到抹茶主题"))?;
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Cancel, w, cx);
@@ -1225,11 +1320,11 @@ impl Check {
                     root.modal == Modal::Settings && root.settings_page == SettingsPage::Reading
                 );
                 w.resize(size(px(660.), px(470.)));
-                self.stage = 55;
+                self.stage = 100;
             }
             // 两轮实际 prepaint；分别比较外框与关闭热区，不用公式推算位置。
-            55..=62 => {
-                let small = self.stage <= 58;
+            100..=109 => {
+                let small = self.stage <= 104;
                 let target = if small {
                     size(px(660.), px(470.))
                 } else {
@@ -1245,7 +1340,7 @@ impl Check {
                     "顶栏视图按钮越界：{trigger:?}"
                 );
 
-                let slot = (self.stage - 55) % 4;
+                let slot = (self.stage - 100) % 5;
                 ensure!(
                     actual[0].size == overlays::settings_size(target)
                         && actual[1].size.width > px(0.),
@@ -1254,9 +1349,50 @@ impl Check {
                 if slot == 0 {
                     self.geometry = actual;
                     if small {
-                        let handle = &root.settings_scroll[0];
+                        let handle = root.settings_scroll[1].clone();
                         ensure!(handle.max_offset().y > px(0.), "正文没有可用滚动范围");
-                        handle.set_offset(point(px(0.), px(-45.)));
+                        let b = handle.bounds();
+                        let wheel = |delta, w: &mut Window, cx: &mut App| {
+                            w.dispatch_event(
+                                PlatformInput::Scroll(ScrollEvent {
+                                    position: b.center(),
+                                    delta,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        };
+                        wheel(ScrollDelta::Pixels(point(px(0.), px(-19.))), w, cx);
+                        ensure!(
+                            handle.offset().y == px(-19.),
+                            "像素滚动不为 1:1：{:?}",
+                            handle.offset()
+                        );
+                        wheel(ScrollDelta::Lines(point(0., -2.)), w, cx);
+                        ensure!(
+                            self.root.read(cx).scroll_motion.is_some()
+                                && handle.offset().y == px(-19.),
+                            "行滚动被重复消费"
+                        );
+                        let p = point(b.right() - px(8.), b.bottom() - px(10.));
+                        press(w, cx, p, MouseButton::Left, 1);
+                        ensure!(
+                            matches!(self.root.read(cx).drag, Some(Drag::Scroll(_)))
+                                && handle.offset().y == -handle.max_offset().y,
+                            "轨道跳转失败"
+                        );
+                        w.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: point(p.x, b.top()),
+                                pressed_button: Some(MouseButton::Left),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        release(w, cx, point(p.x, b.top()), 1);
+                        ensure!(handle.offset().y == px(0.), "滚动条没有拖回顶部");
+                        wheel(ScrollDelta::Pixels(point(px(0.), px(-45.))), w, cx);
+                        println!("设置滚轮阻尼、像素 1:1、轨道跳转和抓取拖动 OK");
                     }
                 } else {
                     ensure!(
@@ -1265,20 +1401,22 @@ impl Check {
                         self.geometry
                     );
                     ensure!(
-                        root.settings_scroll[1].offset().y == px(0.)
+                        root.settings_scroll[0].offset().y == px(0.)
+                            && root.settings_scroll[3].offset().y == px(0.)
                             && root.settings_scroll[2].offset().y == px(0.),
                         "页签串用滚动位置"
                     );
                 }
-                if slot == 3 {
+                let root = self.root.read(cx);
+                if slot == 4 {
                     if small {
                         ensure!(
-                            root.settings_scroll[0].offset().y == px(-45.),
+                            root.settings_scroll[1].offset().y == px(-45.),
                             "页签滚动位置丢失"
                         );
                     }
-                    println!("视口 {target:?} 设置/关闭热区 {actual:?}，三页签偏差 0px");
-                    root.settings_scroll[0].set_offset(point(px(0.), px(0.)));
+                    println!("视口 {target:?} 设置/关闭热区 {actual:?}，四页签偏差 0px");
+                    root.settings_scroll[1].set_offset(point(px(0.), px(0.)));
                     if small {
                         w.resize(size(px(1160.), px(850.)));
                     } else {
@@ -1292,10 +1430,58 @@ impl Check {
                         ensure!(self.root.read(cx).field.value == "open");
                     }
                 } else {
-                    let cmd = [Cmd::System, Cmd::Mods, Cmd::Reading][slot];
+                    if slot == 3 && !small {
+                        self.root.update(cx, |v, cx| {
+                            v.act(Cmd::PickFont(font_index::Role::Mono), w, cx)
+                        });
+                        self.stage = 110;
+                        return Ok(false);
+                    }
+                    let cmd = [Cmd::System, Cmd::Mods, Cmd::Appearance, Cmd::Reading][slot];
                     self.root.update(cx, |this, cx| this.act(cmd, w, cx));
                 }
-                self.stage += 1;
+                self.stage = if self.stage == 109 {
+                    63
+                } else {
+                    self.stage + 1
+                };
+            }
+            110 => {
+                if !matches!(app(cx).font_index, font_index::Index::Ready(_)) {
+                    return Ok(false);
+                }
+                ensure!(
+                    root.fonts_scroll.max_offset().y > px(0.),
+                    "字体列表无滚动范围"
+                );
+                self.root.update(cx, |v, cx| {
+                    gpui::EntityInputHandler::replace_text_in_range(v, None, "consolas", w, cx)
+                });
+                self.stage = 111;
+            }
+            111 => {
+                ensure!(
+                    root.fonts_scroll.max_offset().y == px(0.),
+                    "字体筛选后滚动条未消失"
+                );
+                let position = root.fonts_scroll.bounds().origin + point(px(84.), px(20.));
+                click(w, cx, position);
+                ensure!(
+                    self.root.read(cx).font_picker.is_none()
+                        && app(cx)
+                            .config
+                            .fonts
+                            .mono_font
+                            .eq_ignore_ascii_case("Consolas"),
+                    "真实字体行点击未生效"
+                );
+                self.root.update(cx, |v, cx| {
+                    v.act(Cmd::ResetFont(font_index::Role::Mono), w, cx);
+                    v.act(Cmd::Reading, w, cx);
+                });
+                ensure!(app(cx).config.fonts.mono_font.is_empty());
+                println!("后台字体枚举、筛选、点击与恢复默认 OK");
+                self.stage = 109;
             }
             63..=66 => {
                 if root.ui.sheets.palette.alpha.value() != 1. {
@@ -1758,7 +1944,7 @@ impl Check {
                     this.act(Cmd::Cancel, w, cx);
                 });
                 println!(
-                    "Ctrl+F、启动与系统、标签/独立窗分流、旋转与行内偏移续读、会话顺序与无效路径跳过 OK"
+                    "Ctrl+F、系统与数据、标签/独立窗分流、旋转与行内偏移续读、会话顺序与无效路径跳过 OK"
                 );
                 return Ok(true);
             }
@@ -1796,4 +1982,402 @@ pub fn verify_exit(path: &Path) -> anyhow::Result<()> {
     );
     println!("Ctrl+Q 三窗退出，6 个标签、顺序与活动项已从隔离 settings.toml 回读");
     Ok(())
+}
+
+/// 与历史 PDF 验收各走独立入口，所有保存操作都落在 main 准备的临时副本。
+/// 直接调用生产 IME 实体，避免依赖开发机安装哪一种拼音输入法。
+pub fn text_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
+    let handle = w.window_handle();
+    let root = cx.entity();
+    let mut check = TextCheck {
+        root,
+        start: Instant::now(),
+        stage: 0,
+        frames: vec![],
+        page: 0,
+    };
+    cx.spawn(async move |_, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(5))
+                .await;
+            match handle.update(cx, |_, w, cx| check.step(w, cx)) {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => ok.set(true),
+                other => eprintln!("文本冒烟失败，阶段 {}：{other:?}", check.stage),
+            }
+            cx.update(|cx| cx.quit());
+            break;
+        }
+    })
+    .detach();
+}
+
+struct TextCheck {
+    root: Entity<WorkspaceWindow>,
+    start: Instant,
+    stage: usize,
+    frames: Vec<f64>,
+    page: usize,
+}
+impl TextCheck {
+    fn step(&mut self, w: &mut Window, cx: &mut App) -> anyhow::Result<bool> {
+        use anyhow::ensure;
+        use gpui::EntityInputHandler;
+        ensure!(
+            self.start.elapsed() < Duration::from_secs(30),
+            "阶段 {} 超时",
+            self.stage
+        );
+        let frame = Instant::now();
+        w.refresh();
+        w.draw(cx).clear(cx);
+        let scene = frame.elapsed().as_secs_f64() * 1000.;
+        let root = &self.root;
+        let v = root.read(cx);
+        if v.loading > 0 {
+            return Ok(false);
+        }
+        ensure!(v.message.is_none(), "打开失败：{:?}", v.message);
+        let id = v.nav.active.unwrap();
+        let entry = tab(cx, id);
+        match self.stage {
+            0 => {
+                ensure!(v.nav.tabs.len() == 5, "请提供一份 Markdown 长文和一本 PDF");
+                let other = tab(cx, v.nav.tabs[3]).text().unwrap();
+                let s = entry.text().unwrap();
+                ensure!(Rc::ptr_eq(&s.file, &other.file) && !s.flow.geometry.borrow().is_empty());
+                let p = s.flow.geometry.borrow()[0].origin + point(px(15.), px(15.));
+                println!(
+                    "长文、PDF、JSON、两份共享样本首屏 {:.1} ms",
+                    self.start.elapsed().as_secs_f64() * 1000.
+                );
+                let task = s
+                    .flow
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.line.text.as_ref() == "标出天窗位置")
+                    .map(|h| h.origin + point(px(-18.), h.height * 0.5));
+                {
+                    let task = task.ok_or_else(|| anyhow::anyhow!("未绘制样例中的任务框"))?;
+                    let file = s.file.clone();
+                    click(w, cx, task);
+                    ensure!(
+                        file.borrow().buf.text().contains("[x] 标出天窗位置"),
+                        "任务框未修改正文"
+                    );
+                    shortcut(w, cx, "ctrl-z");
+                    ensure!(!file.borrow().buf.is_dirty(), "任务框无法撤销");
+                }
+                click(w, cx, p);
+            }
+            1 => {
+                let s = entry.text().unwrap();
+                ensure!(s.inline.is_some(), "点击标题未进入块编辑");
+                if s.inline.as_ref().unwrap().delta == 0 {
+                    let input = v.text_input.clone();
+                    input.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, "增补题记", w, cx)
+                    });
+                    ensure!(
+                        tab(cx, id)
+                            .text()
+                            .unwrap()
+                            .file
+                            .borrow()
+                            .buf
+                            .text()
+                            .contains("增补题记")
+                    );
+                    return Ok(false);
+                }
+                if !s.file.borrow().fresh() {
+                    return Ok(false);
+                }
+                let expected = s.file.borrow().buf.text().find("建筑的尺度").unwrap();
+                let p = s
+                    .flow
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.line.text.starts_with("建筑的尺度"))
+                    .map(|h| h.origin + point(px(2.), h.height * 0.5))
+                    .ok_or_else(|| anyhow::anyhow!("标题编辑时相邻段落消失"))?;
+                click(w, cx, p);
+                let after = tab(cx, id).text().unwrap();
+                ensure!(
+                    after
+                        .inline
+                        .as_ref()
+                        .is_some_and(|i| i.range.start == expected)
+                        && after.flow.head == expected,
+                    "插入汉字后段落点击位置偏移"
+                );
+                shortcut(w, cx, "escape");
+                shortcut(w, cx, "ctrl-e");
+                w.resize(size(px(660.), px(470.)));
+            }
+            2 => {
+                let input = v.text_input.clone();
+                let s = entry.text().unwrap();
+                ensure!(s.mode == ViewMode::Source);
+                let file = s.file.clone();
+                let n = file.borrow().buf.text().len();
+                let (row_start, row_end) = {
+                    let geometry = s.flow.geometry.clone();
+                    let g = geometry.borrow();
+                    let h = g
+                        .iter()
+                        .find(|h| !h.line.wrap_boundaries.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("窄窗未折行"))?;
+                    let boundary = h.line.wrap_boundaries[0];
+                    let at = h.start
+                        + h.line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                            .index;
+                    let units = file.borrow().buf.byte_to_utf16(at);
+                    let caret = input
+                        .update(cx, |input, cx| {
+                            input.bounds_for_range(units..units, Default::default(), w, cx)
+                        })
+                        .unwrap();
+                    ensure!(caret.top() == h.origin.y + h.height, "IME 候选框未对齐续行");
+                    (h.start, h.start + h.line.len())
+                };
+                ensure!(row_end > row_start);
+                shortcut(w, cx, "ctrl-end");
+                w.resize(size(px(1160.), px(850.)));
+                input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "zh", Some(2..2), w, cx);
+                    input.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                    input.replace_text_in_range(None, "中😀", w, cx);
+                });
+                ensure!(file.borrow().buf.text().ends_with("中😀"));
+                shortcut(w, cx, "ctrl-z");
+                ensure!(file.borrow().buf.text().len() == n, "合成未合并撤销");
+                shortcut(w, cx, "ctrl-y");
+                shortcut(w, cx, "enter");
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "第二行", w, cx)
+                });
+                shortcut(w, cx, "ctrl-w");
+                ensure!(root.read(cx).closing.is_none() && root.read(cx).nav.tabs.len() == 4);
+                shortcut(w, cx, "ctrl-w");
+                ensure!(root.read(cx).closing.is_some(), "最后视图未确认");
+            }
+            3 => {
+                // 用破损 UTF-8 BOM 样本的实际解码标志验证覆盖保护。
+                let file = entry.text().unwrap().file.clone();
+                let original = std::fs::read(entry.path().unwrap())?;
+                shortcut(w, cx, "escape");
+                file.borrow_mut().format.lossy =
+                    asako_text::decode(b"\xef\xbb\xbf\xff")?.format.lossy;
+                shortcut(w, cx, "ctrl-s");
+                ensure!(
+                    file.borrow().buf.is_dirty()
+                        && !file.borrow().saving
+                        && original == std::fs::read(file.borrow().path.as_ref().unwrap())?
+                );
+                file.borrow_mut().format.lossy = false;
+                shortcut(w, cx, "ctrl-s");
+            }
+            4 => {
+                let s = entry.text().unwrap();
+                if s.file.borrow().saving {
+                    return Ok(false);
+                }
+                ensure!(
+                    !s.file.borrow().buf.is_dirty()
+                        && std::fs::read_to_string(entry.path().unwrap())?
+                            .ends_with("中😀\n第二行")
+                );
+                println!("原位编辑、中文组合串、UTF-16、多行编辑、共享撤销、关闭取消与原子保存 OK");
+                shortcut(w, cx, "ctrl-w");
+            }
+            5 => {
+                let s = entry.text().unwrap();
+                ensure!(s.file.borrow().preview.outline.len() == 2 && s.flow.list.item_count() > 2);
+                shortcut(w, cx, "ctrl-e");
+                shortcut(w, cx, "alt-z");
+                ensure!(!app(cx).config.source_word_wrap);
+                shortcut(w, cx, "ctrl-=");
+                shortcut(w, cx, "ctrl-alt-=");
+                ensure!(
+                    tab(cx, id).flow().unwrap().zoom > 1.
+                        && app(cx).config.content_font_size == 17.
+                );
+                shortcut(w, cx, "alt-z");
+                shortcut(w, cx, "ctrl-alt-0");
+                shortcut(w, cx, "ctrl-w");
+                self.page = 12;
+                root.update(cx, |v, cx| {
+                    let id = v.nav.reading().unwrap();
+                    edit(cx, id).jump(self.page);
+                    v.act(Cmd::Mode, w, cx);
+                });
+            }
+            6 => {
+                let s = entry.pdf().unwrap();
+                let source = &s.source;
+                if !source.pages.contains_key(&self.page) {
+                    return Ok(false);
+                }
+                ensure!(source.current() == self.page && source.pages.len() <= 13);
+                if !source.pages[&self.page].lines.is_empty() {
+                    let expected = source.pages[&self.page].formatted_text();
+                    shortcut(w, cx, "ctrl-a");
+                    ensure!(tab(cx, id).selection() == expected, "页眉或行号混入选择");
+                }
+                shortcut(w, cx, "pagedown");
+            }
+            7 => {
+                shortcut(w, cx, "ctrl-e");
+                ensure!(doc(cx, id).current() == self.page + 1, "文字版返回页码错误");
+                println!("JSON 美化、大纲、自动换行、两种缩放、PDF 懒加载及双向页码 OK");
+                shortcut(w, cx, "ctrl-w");
+            }
+            8 => {
+                let s = entry.text().unwrap();
+                ensure!(s.flow.list.item_count() > 100 && s.flow.geometry.borrow().len() < 200);
+                self.frames.push(scene);
+                if self.frames.len() < 60 {
+                    scroll(w, cx, false, -2.);
+                    return Ok(false);
+                }
+                ensure!(s.flow.list.logical_scroll_top().item_ix > 0);
+                self.frames.sort_by(f64::total_cmp);
+                println!(
+                    "长文 {} 字节 · {} 项 · 60 帧场景构建 P50 {:.2} / P95 {:.2} ms",
+                    s.file.borrow().buf.text().len(),
+                    s.flow.list.item_count(),
+                    self.frames[30],
+                    self.frames[56]
+                );
+                shortcut(w, cx, "ctrl-f");
+                root.update(cx, |v, _| v.field.set("文学"));
+                shortcut(w, cx, "enter");
+            }
+            9 => {
+                let s = entry.text().unwrap();
+                if s.flow.pending.is_some() {
+                    return Ok(false);
+                }
+                ensure!(
+                    !s.flow.hits.is_empty() && !s.flow.range().is_empty(),
+                    "搜索未定位"
+                );
+                shortcut(w, cx, "escape");
+                let v = root.read(cx);
+                let prior = v.nav.tabs.len();
+                let p = v.probes[ADD_TAB].get().center();
+                w.refresh();
+                w.draw(cx).clear(cx);
+                click(w, cx, p);
+                let v = root.read(cx);
+                let home = v.nav.active.unwrap();
+                ensure!(
+                    v.nav.home && v.nav.tabs.len() == prior + 1 && tab(cx, home).icon() == "home",
+                    "加号未创建主页"
+                );
+                shortcut(w, cx, "ctrl-n");
+                ensure!(
+                    root.read(cx).nav.tabs.len() == prior + 1
+                        && !app(cx).sessions.contains_key(&home),
+                    "未原位替换主页"
+                );
+                shortcut(w, cx, "ctrl-shift-b");
+                ensure!(root.read(cx).header(cx) == 36. && !root.read(cx).hud_visible(cx));
+                shortcut(w, cx, "ctrl-shift-b");
+                let swap = app(cx).config.swap_wheel_zoom;
+                root.update(cx, |v, cx| {
+                    v.act(Cmd::Reading, w, cx);
+                    v.act(Cmd::Swap, w, cx);
+                });
+                ensure!(
+                    root.read(cx).modal == Modal::Settings
+                        && app(cx).config.swap_wheel_zoom != swap,
+                    "在文本标签内无法设置 PDF 滚轮偏好"
+                );
+                root.update(cx, |v, cx| v.act(Cmd::Swap, w, cx));
+                shortcut(w, cx, "escape");
+                println!("加号新建主页、原位替换、文本收展及跨格式设置 OK");
+            }
+            10 => {
+                let input = v.text_input.clone();
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "未命名草稿", w, cx)
+                });
+                shortcut(w, cx, "ctrl-q");
+                ensure!(root.read(cx).closing.is_some(), "Ctrl+Q 丢稿");
+            }
+            11 => {
+                shortcut(w, cx, "escape");
+                shortcut(w, cx, "ctrl-z");
+                ensure!(!tab(cx, id).text().unwrap().file.borrow().buf.is_dirty());
+                println!("长文检索、草稿退出保护 OK");
+                if app(cx).safe_mode {
+                    ensure!(app(cx).mods.catalog.installed.is_empty());
+                    return Ok(true);
+                }
+                let i = app(cx)
+                    .mods
+                    .catalog
+                    .installed
+                    .iter()
+                    .position(|i| i.plugin.manifest.id == "session-test")
+                    .ok_or_else(|| anyhow::anyhow!("找不到测试脚本"))?;
+                let file = app(cx).data_dir.as_ref().unwrap().join("脚本.md");
+                std::fs::write(&file, "测试")?;
+                root.update(cx, |v, cx| v.load_tabs(vec![file], None, w, cx));
+                ensure!(
+                    !app(cx).mods.catalog.installed[i]
+                        .script()
+                        .unwrap()
+                        .logs()
+                        .is_empty()
+                );
+            }
+            12 => {
+                let i = app(cx)
+                    .mods
+                    .catalog
+                    .installed
+                    .iter()
+                    .position(|i| i.plugin.manifest.id == "session-test")
+                    .unwrap();
+                root.update(cx, |v, cx| v.act(Cmd::Run(i, 0), w, cx));
+            }
+            _ => {
+                let a = app(cx);
+                if !a.mods.running.is_empty() || entry.text().unwrap().file.borrow().saving {
+                    return Ok(false);
+                }
+                let plugin = a
+                    .mods
+                    .catalog
+                    .installed
+                    .iter()
+                    .find(|i| i.plugin.manifest.id == "session-test")
+                    .unwrap();
+                let logs = plugin.script().unwrap().logs();
+                ensure!(
+                    logs.iter().any(|l| l.message == "打开:markdown")
+                        && logs.iter().any(|l| l.message == "模式:source")
+                        && logs.iter().any(|l| l.message == "保存:脚本.md"),
+                    "钩子日志缺失：{logs:?}"
+                );
+                ensure!(
+                    a.config.theme_id == "obsidian"
+                        && a.config.content_font_size == 19.
+                        && entry.flow().unwrap().zoom > 1.
+                );
+                ensure!(std::fs::read_to_string(entry.path().unwrap())? == "替换插入完成");
+                println!("Rhai 上下文、动作队列、主题、配置、命令、三类文档钩子与日志 OK");
+                return Ok(true);
+            }
+        }
+
+        self.stage += 1;
+        Ok(false)
+    }
 }

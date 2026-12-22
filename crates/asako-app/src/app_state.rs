@@ -10,20 +10,23 @@ pub type Image = Arc<RenderImage>;
 /// 写入串行化。滚动中连续更新的进度合并成最后一份快照，避免 fsync 阻塞 UI。
 struct Writer {
     tx: Option<mpsc::Sender<AppConfig>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<anyhow::Result<()>>>,
 }
 impl Writer {
     fn start(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<AppConfig>();
         let thread = thread::spawn(move || {
+            let mut last = Ok(());
             while let Ok(mut config) = rx.recv() {
                 while let Ok(next) = rx.recv_timeout(Duration::from_millis(350)) {
                     config = next;
                 }
-                if let Err(e) = config.save(&path) {
+                last = config.save(&path);
+                if let Err(e) = &last {
                     eprintln!("无法保存阅读设置：{e:#}");
                 }
             }
+            last
         });
         Self {
             tx: Some(tx),
@@ -97,6 +100,7 @@ impl Selection {
     }
 }
 pub struct DocumentSession {
+    pub source: pdf_source_view::PdfSource,
     pub meta: Arc<DocumentMetadata>,
     pub layout: ContinuousLayout,
     pub view: ViewportState,
@@ -169,6 +173,7 @@ impl DocumentSession {
         }
         let paged = (caps.paginated && config.scroll_mode == ScrollMode::Paged).then_some(0);
         Self {
+            source: Default::default(),
             meta,
             layout,
             view: ViewportState::default(),
@@ -223,6 +228,8 @@ pub fn test_session() -> DocumentSession {
 }
 
 pub struct AppState {
+    pub backup_busy: bool,
+    pub font_index: font_index::Index,
     pub test: bool,
     pub focused: Option<gpui::WindowId>,
     pub shutting_down: bool,
@@ -234,7 +241,10 @@ pub struct AppState {
     writer: Option<Writer>,
     pub warning: Option<String>,
     pub engine: Option<PdfEngine>,
-    pub sessions: HashMap<TabId, DocumentSession>,
+    pub sessions: HashMap<TabId, TabEntry>,
+    pub safe_mode: bool,
+    pub data_dir: Option<PathBuf>,
+    pub writing: HashSet<PathBuf>,
     pub next_id: TabId,
     pub cache: TextureCache,
     pub opens: usize,
@@ -247,26 +257,27 @@ pub fn app(cx: &App) -> &AppState {
     cx.global::<AppState>()
 }
 pub fn doc(cx: &App, id: TabId) -> &DocumentSession {
-    &app(cx).sessions[&id]
+    tab(cx, id).pdf().expect("纸面命令只能发给 PDF")
 }
 pub fn edit(cx: &mut App, id: TabId) -> &mut DocumentSession {
-    state(cx).sessions.get_mut(&id).expect("标签应有对应会话")
+    state(cx)
+        .sessions
+        .get_mut(&id)
+        .and_then(TabEntry::pdf_mut)
+        .expect("标签应有对应会话")
 }
 
 impl AppState {
     pub fn new(test: bool) -> Self {
-        let path = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("AsakoView/settings.toml");
-        let notes = if test {
-            annotations::Notes::default()
-        } else {
+        let root = (!test).then(storage::data_dir).transpose();
+        let data_dir = root.as_ref().ok().cloned().flatten();
+        let path = data_dir.as_ref().map(|d| d.join("settings.toml"));
+        let notes = if let Some(path) = &path {
             annotations::Notes::load(path.with_file_name("annotations.toml"))
-        };
-        let (mut config, writer, warning) = if test {
-            (AppConfig::default(), None, None)
         } else {
+            annotations::Notes::default()
+        };
+        let (mut config, writer, warning) = if let Some(path) = path {
             match AppConfig::load(&path) {
                 Ok(c) => (c, Some(Writer::start(path)), None),
                 Err(e) => (
@@ -275,16 +286,23 @@ impl AppState {
                     Some(format!("配置读取失败，已暂停写入：{e}")),
                 ),
             }
+        } else {
+            (
+                AppConfig::default(),
+                None,
+                root.err().map(|e| format!("无法读取系统数据目录：{e}")),
+            )
         };
-        config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
-        config.page_gap = config.page_gap.clamp(0., 24.);
-        if !config.keep_open_files {
-            config.last_session = Default::default();
-        }
+        Self::normalize(&mut config);
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
             test,
+            data_dir,
+            backup_busy: false,
+            font_index: Default::default(),
+            safe_mode: false,
+            writing: Default::default(),
             focused: None,
             shutting_down: false,
             #[cfg(windows)]
@@ -300,6 +318,52 @@ impl AppState {
             opens: 0,
         }
     }
+    pub fn normalize(config: &mut AppConfig) {
+        config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
+        config.page_gap = config.page_gap.clamp(0., 24.);
+        config.ui_font_scale = if config.ui_font_scale.is_finite() {
+            config.ui_font_scale.clamp(0.85, 1.4)
+        } else {
+            1.
+        };
+        config.content_font_size = if config.content_font_size.is_finite() {
+            config.content_font_size.clamp(9., 48.)
+        } else {
+            16.
+        };
+        if !config.keep_open_files {
+            config.last_session = Default::default();
+        }
+    }
+    /// 备份期间断开发送端，在工作线程等待最终原子写入；两个 join 都完成后才可恢复。
+    pub fn pause_writers(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
+        self.save();
+        let mut writer = self.writer.take();
+        let notes = self.notes.pause();
+        self.backup_busy = true;
+        move || {
+            let side = notes();
+            let w = writer
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("配置写入已暂停"))?;
+            w.tx.take();
+            w.thread
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| anyhow::anyhow!("设置写入线程提前退出"))??;
+            side
+        }
+    }
+    pub fn resume_writers(&mut self) {
+        let root = self.data_dir.as_ref().unwrap();
+        self.writer = Some(Writer::start(root.join("settings.toml")));
+        self.notes.resume(root.join("annotations.toml"));
+        self.backup_busy = false;
+    }
+    pub fn writable(&self) -> bool {
+        self.writer.is_some() && self.data_dir.is_some()
+    }
     pub fn save(&self) {
         if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
             let _ = tx.send(self.config.clone());
@@ -307,25 +371,32 @@ impl AppState {
     }
     pub fn smoke_writer(&mut self, path: PathBuf) {
         assert!(self.test);
+        self.data_dir = path.parent().map(Path::to_owned);
         self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
         self.writer = Some(Writer::start(path));
     }
     /// 同一文件可能在多窗出现。先记普通标签，最后让活动标签决定该书的续读位置。
     pub fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
-        let index = tabs
-            .iter()
-            .position(|&id| Some(id) == active)
-            .unwrap_or_default();
-        let files = tabs
-            .iter()
-            .map(|id| self.sessions[id].meta.path.clone())
-            .collect();
+        let mut index = 0;
+        let mut files = vec![];
+        for &id in tabs {
+            if let Some(path) = self.sessions.get(&id).and_then(TabEntry::path) {
+                if Some(id) == active {
+                    index = files.len();
+                }
+                files.push(path);
+            }
+        }
         self.config.store_session(files, index);
         for &id in tabs
             .iter()
             .filter(|&&id| Some(id) != active)
             .chain(active.iter())
         {
+            // 快照已经包含这一帧；不能让先前的节流任务跨过导入边界再写入旧位置。
+            if let Some(s) = self.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
+                s.bookmark_task = None;
+            }
             self.update_bookmark(id);
         }
         self.save();
@@ -356,6 +427,9 @@ impl AppState {
         }
         let a = state(cx);
         a.shutting_down = true;
+        for run in a.mods.running.values() {
+            run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(windows)]
         drop(a.tray.take());
         if any {
@@ -380,13 +454,21 @@ impl AppState {
         edit(cx, id).bookmark_task = Some(task);
     }
     pub fn remember(&mut self, id: TabId) {
-        self.sessions.get_mut(&id).unwrap().bookmark_task = None;
+        if let Some(s) = self.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
+            s.bookmark_task = None;
+        }
         if self.update_bookmark(id) {
             self.save();
         }
     }
     fn update_bookmark(&mut self, id: TabId) -> bool {
-        let s = &self.sessions[&id];
+        let Some(entry) = self.sessions.get(&id) else {
+            return false;
+        };
+        if let Some(text) = entry.text() {
+            return text.remember(&mut self.config);
+        }
+        let Some(s) = entry.pdf() else { return false };
         if s.dimensions.0 == 0. {
             return false;
         }
@@ -411,7 +493,12 @@ impl AppState {
     /// 旋转、夜读已由 Key 区分，不必清空其他窗口仍在显示的变体；重开有新 DocumentId。
     pub fn written(document: DocumentId, cx: &mut App) {
         let a = state(cx);
-        for s in a.sessions.values_mut().filter(|s| s.meta.id == document) {
+        for s in a
+            .sessions
+            .values_mut()
+            .filter_map(TabEntry::pdf_mut)
+            .filter(|s| s.meta.id == document)
+        {
             s.invalidate_content();
         }
         let removed = a.cache.lru.remove_where(|k| k.0.document == document);
@@ -421,13 +508,22 @@ impl AppState {
     /// 拆窗不经过此处，保留在途请求及其代次。
     pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
         let a = state(cx);
-        if !a.sessions.contains_key(&id) {
+        let Some(entry) = a.sessions.get(&id) else {
+            return;
+        };
+        if entry.pdf().is_none() {
+            if !a.shutting_down {
+                a.remember(id);
+            }
+            if close {
+                a.sessions.remove(&id);
+            }
             return;
         }
-        if a.sessions[&id].visible && !a.shutting_down {
+        if entry.pdf().is_some_and(|s| s.visible) && !a.shutting_down {
             a.remember(id);
         }
-        let s = a.sessions.get_mut(&id).unwrap();
+        let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         s.visible = false;
         if s.search.pending {
             s.search = Search::default();
@@ -446,10 +542,16 @@ impl AppState {
         if !a
             .sessions
             .values()
+            .filter_map(TabEntry::pdf)
             .any(|s| s.meta.id == document && s.visible)
         {
             let images = a.cache.lru.remove_where(|k| k.0.document == document);
-            if !a.sessions.values().any(|s| s.meta.id == document) {
+            if !a
+                .sessions
+                .values()
+                .filter_map(TabEntry::pdf)
+                .any(|s| s.meta.id == document)
+            {
                 a.notes.close(document);
                 drop(a.engine.as_ref().unwrap().close(document));
             }
@@ -480,7 +582,7 @@ fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
 /// 挤走同帧可见块再触发无休止的补图。缓存命中也要计入这份工作集。
 pub fn dispatch(id: TabId, ordered: Vec<(Key, Priority)>, cx: &mut App) {
     let a = state(cx);
-    let s = a.sessions.get_mut(&id).unwrap();
+    let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
     let mut room = a.cache.lru.budget();
     // 本轮差分只读 issued；复用上一帧的需求表，不在每次滚动重分配。
     let mut wanted = std::mem::take(&mut s.wanted);
@@ -540,7 +642,7 @@ impl Retry {
 fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) {
     let a = state(cx);
     let Some(engine) = &a.engine else { return };
-    let s = a.sessions.get_mut(&id).unwrap();
+    let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
     let generation = s.content_gen.current();
     let ticket = PaintTicket::new(priority, index);
     s.issued.insert(key, ticket.clone());
@@ -562,7 +664,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                 a.cache.stale += 1;
                 return None;
             }
-            let s = a.sessions.get_mut(&id)?;
+            let s = a.sessions.get_mut(&id)?.pdf_mut()?;
             s.issued.remove(&key);
             if !s.visible {
                 return None;
@@ -603,7 +705,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                 .await;
             cx.update(|cx| {
                 if generation.is_current()
-                    && let Some(s) = app(cx).sessions.get(&id)
+                    && let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf)
                     && s.failures
                         .get(&key)
                         .is_some_and(|f| f.next == Some(deadline))

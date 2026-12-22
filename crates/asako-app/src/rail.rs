@@ -323,7 +323,12 @@ impl WorkspaceWindow {
                     .bg(t.ink)
                     .text_color(t.surface)
                     .shadow_md()
-                    .child(mono().text_size(px(13.)).whitespace_nowrap().child(hint)),
+                    .child(
+                        mono(cx)
+                            .text_size(ui_size(13.))
+                            .whitespace_nowrap()
+                            .child(hint),
+                    ),
             );
         }
         rail
@@ -357,8 +362,8 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
         .items_center()
         .gap(px(4.))
         .child(
-            mono()
-                .text_size(px(11.))
+            mono(cx)
+                .text_size(ui_size(11.))
                 .text_color(if active { t.accent } else { t.muted })
                 .child((page + 1).to_string()),
         )
@@ -396,7 +401,7 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
 
 /// 命中可能有数千条；相邻的同色刻度按屏幕像素合并，避免构造几千个交互元素。
 fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
-    let Some(s) = app(cx).sessions.get(&id) else {
+    let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
         return;
     };
     let height = s.layout.bounds(z).height;

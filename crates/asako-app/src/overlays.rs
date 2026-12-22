@@ -1,5 +1,6 @@
 //! 阅读控件只覆盖画布，不参与连续布局。工具切换、菜单与键盘最终都调用同一条命令。
 use super::*;
+mod settings;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 /// 退场层只读最后一帧的内容。禁止给它注册命中、滚动、编辑器或提示。
@@ -16,7 +17,7 @@ pub struct PaletteSnapshot {
 }
 pub fn settings_size(view: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     let side = |v: Pixels, max| (v - px(48.)).clamp(px(0.), px(max));
-    size(side(view.width, 620.), side(view.height, 680.))
+    size(side(view.width, 680.), side(view.height, 700.))
 }
 pub fn palette_top(height: Pixels) -> Pixels {
     (height * 0.13).max(px(84.))
@@ -34,6 +35,9 @@ pub struct HudState {
     alpha: anim::Tween,
 }
 impl HudState {
+    pub fn zooming(&self, id: TabId) -> bool {
+        self.badge == Some(id) && self.until.is_some()
+    }
     pub fn badge_opacity(&self) -> f32 {
         self.badge_alpha.value()
     }
@@ -113,7 +117,12 @@ impl<'a> Menu<'a> {
             .cursor_pointer()
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .active(move |d| d.bg(t.line))
-            .child(mono().text_color(t.muted).text_size(px(12.)).child(key))
+            .child(
+                mono(cx)
+                    .text_color(t.muted)
+                    .text_size(ui_size(12.))
+                    .child(key),
+            )
             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)));
         self.items.push(item.into_any_element());
     }
@@ -136,6 +145,190 @@ impl<'a> Menu<'a> {
     }
 }
 impl WorkspaceWindow {
+    fn file_menu(&self, w: &Window, cx: &Cx) -> Div {
+        use Cmd::*;
+        let t = theme(cx);
+        let mut m = Menu::new(self, t);
+        m.item("打开文件…", "open", Open, "Ctrl+O", cx);
+        m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
+        m.item(
+            "新建空白文档 (Markdown)",
+            "markdown",
+            NewDraft,
+            "Ctrl+N",
+            cx,
+        );
+        m.item("新建主页标签", "home", NewHome, "Ctrl+T", cx);
+        let recent = &app(cx).config.recent_files;
+        if !recent.is_empty() {
+            m.divider();
+            m.items.push(
+                div()
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(9.))
+                    .text_size(ui_size(11.))
+                    .text_color(t.muted)
+                    .child("最近打开")
+                    .into_any_element(),
+            );
+            m.height += 24.;
+            for path in recent.iter().take(5) {
+                let target = path.clone();
+                let hint = path.display().to_string();
+                let entry = m
+                    .entry(
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        icons::path_icon(path),
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                    .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone())).into())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.modal = Modal::None;
+                        this.open_files(vec![target.clone()], false, w, cx);
+                    }));
+                m.items.push(entry.into_any_element());
+            }
+        }
+        if let Some(id) = self.nav.reading() {
+            m.divider();
+            let save = if tab(cx, id).text().is_some() {
+                SaveText
+            } else {
+                SavePdf
+            };
+            m.item("保存", "save", save(false), "Ctrl+S", cx);
+            m.item("另存为…", "copy", save(true), "Ctrl+Shift+S", cx);
+            m.item("导出纯文本…", "file", ExportText, "", cx);
+            if tab(cx, id).path().is_some() {
+                m.item("打开文件所在目录", "open", Reveal(id), "", cx);
+            }
+        }
+        m.divider();
+        m.item("导出用户数据备份…", "up", Backup(false), "", cx);
+        m.item("导入用户数据备份…", "down", Backup(true), "", cx);
+        m.divider();
+        m.item("阅读设置", "settings", Reading, "Ctrl+,", cx);
+        m.item("插件与 Mod", "puzzle", Mods, "", cx);
+        m.item("关于 AsakoView（朝禊ASOGI）", "book", About, "", cx);
+        m.divider();
+        if self.nav.reading().is_some()
+            || self
+                .nav
+                .active
+                .is_some_and(|id| matches!(tab(cx, id).content, TabContent::Home))
+        {
+            m.item("关闭当前标签页", "close", Close, "Ctrl+W", cx);
+        }
+        m.item("退出 AsakoView", "collapse", Quit, "Ctrl+Q", cx);
+        let max = w.viewport_size().height - px(62.);
+        panel(t)
+            .absolute()
+            .left(px(8.))
+            .top(px(36.))
+            .w(px(310. * app(cx).config.ui_font_scale.max(1.)))
+            .p(px(6.))
+            .child(
+                col()
+                    .id("file-options")
+                    .max_h(max)
+                    .overflow_y_scroll()
+                    .children(m.items),
+            )
+    }
+    fn theme_menu(&self, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let a = self.theme_anchor.get();
+        let dims = w.viewport_size();
+        let width = px(264. * c.ui_font_scale.max(1.));
+        let top = if self.header(cx) > 36. {
+            a.bottom() + px(7.)
+        } else {
+            px(38.)
+        };
+        let x = if self.header(cx) > 36. {
+            a.center().x - width * 0.5
+        } else {
+            dims.width - width - px(14.)
+        };
+        let mut list = col()
+            .id("theme-options")
+            .max_h(dims.height - top - px(82.))
+            .overflow_y_scroll();
+        for (i, swatch) in app(cx).mods.themes.iter().enumerate() {
+            let cmd = theme_command(&swatch.id, cx);
+            let selected = c.theme_id == swatch.id;
+            let colors = swatch.colors;
+            let dots = [colors.canvas, colors.surface, colors.accent].map(|color| {
+                div()
+                    .size(px(13.))
+                    .ml(px(-2.))
+                    .bg(color)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(mix(color, t.ink, 0.2))
+            });
+            list = list.child(
+                row()
+                    .id(("choose-theme", i))
+                    .when(app(cx).test && swatch.id == "sepia", |r| {
+                        r.relative().child(self.probe(smoke::SEPIA))
+                    })
+                    .h(px(38.))
+                    .flex_none()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .when(selected, |r| r.bg(t.soft).text_color(t.accent))
+                    .hover(move |r| r.bg(t.chrome))
+                    .child(row().children(dots))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(swatch.name.clone()),
+                    )
+                    .when(i >= 4, |r| {
+                        r.child(
+                            mono(cx)
+                                .text_size(ui_size(11.))
+                                .text_color(t.accent)
+                                .rounded_md()
+                                .bg(t.soft)
+                                .px(px(5.))
+                                .child("Mod"),
+                        )
+                    })
+                    .when(selected, |r| {
+                        r.child(icon("check", 15.).text_color(t.accent))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
+            );
+        }
+        panel(t)
+            .absolute()
+            .w(width)
+            .left(x.clamp(px(8.), (dims.width - width - px(8.)).max(px(8.))))
+            .top(top)
+            .p(px(6.))
+            .child(list)
+            .when(
+                self.nav.reading().is_some() && self.supports(Cmd::Invert, cx),
+                |d| {
+                    d.child(divider(t).mt(px(5.))).child(
+                        setting("夜间纸面反色")
+                            .px(px(10.))
+                            .h(px(40.))
+                            .child(self.switch(true, Cmd::Invert, c.dark_invert, cx)),
+                    )
+                },
+            )
+    }
     fn context_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
         use annotations::Annotate::*;
@@ -144,8 +337,32 @@ impl WorkspaceWindow {
         if self
             .nav
             .reading()
-            .is_some_and(|id| !doc(cx, id).selection.lines.is_empty())
-            && f32::from(p.y) >= self.header(cx)
+            .is_some_and(|id| tab(cx, id).flow().is_some())
+            && p.y >= px(self.header(cx))
+        {
+            m.item("复制", "copy", Copy, "Ctrl+C", cx);
+            m.item("剪切", "select", Cut, "Ctrl+X", cx);
+            m.item("粘贴", "note", Paste, "Ctrl+V", cx);
+            m.item("全选", "select", All, "Ctrl+A", cx);
+            m.item("查找选中文字", "search", FindSelection, "Ctrl+F", cx);
+            m.divider();
+            m.item("切换阅览 / 源码", "book", Mode, "Ctrl+E", cx);
+            m.item("自动换行", "keys", Wrap, "Alt+Z", cx);
+            m.item("保存", "save", SaveText(false), "Ctrl+S", cx);
+            m.item("另存为…", "save", SaveText(true), "Ctrl+Shift+S", cx);
+            m.item("导出纯文本…", "save", ExportText, "", cx);
+            for (i, j, command) in app(cx)
+                .mods
+                .catalog
+                .commands(asako_plugin::Placement::Selection)
+            {
+                m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
+            }
+        } else if self.nav.reading().is_some_and(|id| {
+            tab(cx, id)
+                .pdf()
+                .is_some_and(|s| !s.selection.lines.is_empty())
+        }) && f32::from(p.y) >= self.header(cx)
         {
             m.item("复制选中文字", "copy", Copy, "Ctrl+C", cx);
             m.item("在文档中搜索所选词", "search", FindSelection, "", cx);
@@ -183,7 +400,12 @@ impl WorkspaceWindow {
                 "",
                 cx,
             );
-            if self.supports(ViewMenu, cx) {
+            if self.supports(ViewMenu, cx)
+                || self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).flow().is_some())
+            {
                 m.item(
                     if c.hud.visible(self.clean) {
                         "隐藏底部阅读栏"
@@ -243,7 +465,7 @@ impl WorkspaceWindow {
                 m.item("快速跳页", "book", Go, "Ctrl+G", cx);
             }
             m.divider();
-            m.item("打开 PDF…", "open", Open, "Ctrl+O", cx);
+            m.item("打开文档…", "open", Open, "Ctrl+O", cx);
             m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
             m.item("阅读设置", "settings", Settings, "Ctrl+,", cx);
         }
@@ -271,7 +493,7 @@ impl WorkspaceWindow {
         let c = &app(cx).config;
         if prev.is_some_and(|(old, p)| old == id && p != page)
             && c.show_hud_on_page_change
-            && c.hud != BarPolicy::Hidden
+            && self.hud_visible(cx)
             && !self.clean
             && !self.blocks_hud()
         {
@@ -280,14 +502,14 @@ impl WorkspaceWindow {
     }
     pub fn pulse_hud(&mut self, cx: &Context<Self>) {
         self.hud_dismissed = false;
-        if app(cx).config.hud != BarPolicy::Default || self.clean {
+        if !self.hud_visible(cx) || app(cx).config.hud != BarPolicy::Default || self.clean {
             return;
         }
         self.pulse_until(None, 1850, cx);
     }
     pub fn zoom_feedback(&mut self, id: TabId, cx: &Context<Self>) {
         self.hud_dismissed = false;
-        if !app(cx).config.hud.visible(self.clean) {
+        if tab(cx, id).flow().is_some() || !self.hud_visible(cx) {
             self.pulse_until(Some(id), 900, cx);
         } else {
             self.pulse_hud(cx);
@@ -337,8 +559,9 @@ impl WorkspaceWindow {
         frame: &mut anim::Frame,
         cx: &App,
     ) -> Option<Div> {
+        let visible = self.hud_visible(cx);
         let h = &mut self.hud_state;
-        if h.badge != Some(id) || app(cx).config.hud.visible(self.clean) {
+        if h.badge != Some(id) || visible {
             h.badge_alpha = Default::default();
             return None;
         }
@@ -348,11 +571,11 @@ impl WorkspaceWindow {
         }
         let t = theme(cx);
         Some(
-            mono()
+            mono(cx)
                 .absolute()
                 .bottom(px(20.))
                 .right(px(self.rail_width() + 20.))
-                .text_size(px(14.))
+                .text_size(ui_size(14.))
                 .text_color(t.surface)
                 .bg(t.ink)
                 .rounded(px(8.))
@@ -392,7 +615,7 @@ impl WorkspaceWindow {
         let h = &mut self.hud_state;
         // 显式隐藏时立即释放输入框，避免和独立 Ctrl+G 同时响应；
         // 临时遮挡则从当前透明度继续退场，常显策略也可被单次收起。
-        if !mode.visible(self.clean) {
+        if app(cx).config.bars_collapsed || !mode.visible(self.clean) {
             h.alpha = Default::default();
             return 0.;
         }
@@ -445,7 +668,10 @@ fn divider(t: Theme) -> Div {
     div().h(px(1.)).flex_none().bg(t.line)
 }
 fn caption(t: Theme, label: &'static str) -> Div {
-    div().text_size(px(12.)).text_color(t.muted).child(label)
+    div()
+        .text_size(ui_size(12.))
+        .text_color(t.muted)
+        .child(label)
 }
 impl WorkspaceWindow {
     fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
@@ -542,16 +768,16 @@ impl WorkspaceWindow {
                         } else {
                             8.
                         }))
-                        .font_family("Consolas")
-                        .text_size(px(if narrow { 12. } else { 14. }))
+                        .font_family(mono_family(cx))
+                        .text_size(ui_size(if narrow { 12. } else { 14. }))
                         .text_color(t.accent)
                         .tooltip(|_, cx| cx.new(|_| Tip("跳转页码|Ctrl+G".into())).into()),
                 );
             }
             pill = pill.child(
-                mono()
+                mono(cx)
                     .whitespace_nowrap()
-                    .text_size(px(if narrow { 12. } else { 14. }))
+                    .text_size(ui_size(if narrow { 12. } else { 14. }))
                     .text_color(t.muted)
                     .pr(px(if narrow { 2. } else { 5. }))
                     .child(format!("/ {}", s.meta.pages.len())),
@@ -604,8 +830,8 @@ impl WorkspaceWindow {
                     })
                     .into()
                 })
-                .font_family("Consolas")
-                .text_size(px(if narrow { 12. } else { 14. })),
+                .font_family(mono_family(cx))
+                .text_size(ui_size(if narrow { 12. } else { 14. })),
             );
             pill = pill.child(
                 self.button_in(
@@ -710,7 +936,7 @@ impl WorkspaceWindow {
         ];
         let mut first = true;
         for (title, current, options, probe) in choices {
-            if !self.supports(current, cx) {
+            if compact && !self.supports(current, cx) {
                 continue;
             }
             let mut segment = row().flex_none().rounded(px(9.)).bg(t.chrome).p(px(2.));
@@ -723,7 +949,7 @@ impl WorkspaceWindow {
                         )))
                         .w(px(if compact { 88. } else { 122. }))
                         .px(px(3.))
-                        .text_size(px(12.))
+                        .text_size(ui_size(12.))
                         .when(on, |r| {
                             r.bg(t.elevated)
                                 .shadow_sm()
@@ -809,8 +1035,8 @@ impl WorkspaceWindow {
                     })
                     .child(div().flex_1())
                     .child(
-                        mono()
-                            .text_size(px(12.))
+                        mono(cx)
+                            .text_size(ui_size(12.))
                             .text_color(t.muted)
                             .rounded(px(5.))
                             .px(px(6.))
@@ -829,7 +1055,7 @@ impl WorkspaceWindow {
                 presets = presets.child(
                     action(true, format!("{z}%"), Zoom(scale), false, cx)
                         .id(("view-scale", z as usize))
-                        .font_family("Consolas")
+                        .font_family(mono_family(cx))
                         .flex_1()
                         .px(px(2.))
                         .bg(t.chrome)
@@ -878,728 +1104,15 @@ impl WorkspaceWindow {
             .p(px(9.))
             .child(body)
     }
-    fn settings(&self, dims: gpui::Size<Pixels>, mode: Paint, cx: &Cx) -> Div {
-        let live = mode == Paint::Live;
-        let t = theme(cx);
-        let index = self.settings_page as usize;
-        let sheets = &self.ui.sheets;
-        // 两侧各 16，关闭键 30，间隔 16，外框边线 2。三个热区不随文字宽度改变。
-        let step = ((dims.width - px(80.)) / 3.).max(px(0.));
-        let mut tabs = row()
-            .relative()
-            .h(px(34.))
-            .rounded_full()
-            .bg(t.chrome)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(3.))
-                    .left(px(3.) + step * sheets.tab.value())
-                    .w((step - px(6.)).max(px(0.)))
-                    .h(px(28.))
-                    .bg(t.elevated)
-                    .shadow_sm()
-                    .rounded_full(),
-            );
-        for (i, (label, cmd)) in [
-            ("外观与阅读", Cmd::Reading),
-            ("启动与系统", Cmd::System),
-            ("插件与 Mod", Cmd::Mods),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tabs = tabs.child(
-                row()
-                    .id(("settings-section", i))
-                    .flex_none()
-                    .w(step)
-                    .h_full()
-                    .justify_center()
-                    .text_color(if index == i { t.accent } else { t.muted })
-                    .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
-                    .when(live, |r| {
-                        r.cursor_pointer()
-                            .hover(move |s| s.text_color(t.ink))
-                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
-                    })
-                    .child(label),
-            );
-        }
-        let close = self
-            .settings_button(live, "close", "关闭设置|Esc", Cmd::Cancel, cx)
-            .when(app(cx).test, |r| {
-                r.relative().child(self.probe(smoke::CLOSE))
-            });
-        let header = row()
-            .flex_none()
-            .px(px(16.))
-            .gap(px(16.))
-            .h(px(60.))
-            .border_b_1()
-            .border_color(t.line)
-            .bg(t.elevated)
-            .rounded_t(px(13.))
-            .child(tabs)
-            .child(close);
-        let handle = &self.settings_scroll[index];
-        let body = match self.settings_page {
-            SettingsPage::Reading => self.reading_settings(live, cx),
-            SettingsPage::System => self.system_settings(live, cx),
-            SettingsPage::Mods => self.mod_manager(live, cx),
-        };
-        // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
-        // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
-        let progress = sheets.content.value();
-        let offset = if live { px(0.) } else { handle.offset().y };
-        let content = body
-            .relative()
-            .top(offset + px(3. * (1. - progress)))
-            .opacity(progress)
-            .pb(px(24.));
-        let viewport = col().relative().flex_1().min_h_0().overflow_hidden();
-        let viewport = if live {
-            viewport
-                .id(("settings-scroll", index))
-                .overflow_y_scroll()
-                .track_scroll(handle)
-                .child(content)
-                .into_any_element()
-        } else {
-            viewport.child(content).into_any_element()
-        };
-        let mut shell = sheet_panel(t, live)
-            .w(dims.width)
-            .h(dims.height)
-            .flex_none()
-            .bg(t.surface)
-            .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
-            .child(header)
-            .child(viewport);
-        if self.settings_page == SettingsPage::Mods {
-            let mut footer = row()
-                .flex_none()
-                .justify_between()
-                .px(px(20.))
-                .h(px(58.))
-                .border_t_1()
-                .border_color(t.line)
-                .bg(t.elevated)
-                .rounded_b(px(13.))
-                .opacity(progress);
-            for (name, label, cmd) in [
-                ("open", "打开插件目录", Cmd::Folder),
-                (
-                    "refresh",
-                    if app(cx).mods.loading {
-                        "正在扫描…"
-                    } else {
-                        "重新扫描"
-                    },
-                    Cmd::Reload,
-                ),
-            ] {
-                let id = anim::IconId("settings", name, 0);
-                let b = row()
-                    .id(name)
-                    .rounded(px(8.))
-                    .h(px(32.))
-                    .px_3()
-                    .gap_2()
-                    .text_color(t.accent)
-                    .when(cmd == Cmd::Reload, |r| r.bg(t.soft));
-                footer = footer.child(
-                    if live {
-                        self.icon_events(b, id, cx)
-                            .cursor_pointer()
-                            .hover(move |r| r.bg(t.chrome))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if cmd == Cmd::Reload {
-                                    this.ui.icons.get_mut().kick(id);
-                                }
-                                this.act(cmd, w, cx)
-                            }))
-                            .child(self.glyph(id, 16., false, t.accent, cx))
-                    } else {
-                        b.child(icon(name, 16.).text_color(t.accent))
-                    }
-                    .child(label),
-                );
-            }
-            shell = shell.child(footer);
-        }
-        shell
-    }
-    fn settings_button(
-        &self,
-        live: bool,
-        name: &'static str,
-        hint: &'static str,
-        cmd: Cmd,
-        cx: &Cx,
-    ) -> Stateful<Div> {
-        if live {
-            self.button_in(anim::IconId("settings", name, 0), hint, cmd, false, cx)
-        } else {
-            row()
-                .id(name)
-                .flex_none()
-                .justify_center()
-                .w(px(30.))
-                .h(px(28.))
-                .child(icon(name, 17.))
-        }
-    }
-    fn reading_settings(&self, live: bool, cx: &Cx) -> Div {
-        let t = theme(cx);
-        let c = &app(cx).config;
-        let all = &app(cx).mods.themes;
-        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
-        for (i, entry) in all.iter().enumerate() {
-            let swatch = entry.colors;
-            let selected = c.theme_id == entry.id;
-            let title = entry.name.clone();
-            // 双语主题在卡面优先使用完整中文名；上方标题和悬停仍给出原名。
-            let short = title
-                .split_once(' ')
-                .filter(|(name, _)| !name.is_ascii())
-                .map_or(title.as_str(), |(name, _)| name)
-                .to_owned();
-            // 预览完全取自同一组 Theme token，插件不需要额外缩略图或特殊分支。
-            let preview = col()
-                .rounded(px(6.))
-                .overflow_hidden()
-                .h(px(62.))
-                .bg(swatch.canvas)
-                .child(
-                    row()
-                        .h(px(13.))
-                        .bg(swatch.chrome)
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .child(div().size(px(5.)).rounded_full().bg(swatch.accent))
-                        .child(div().h(px(3.)).w(px(24.)).rounded_full().bg(swatch.muted)),
-                )
-                .child(
-                    row().flex_1().justify_center().child(
-                        row()
-                            .w(px(61.))
-                            .h(px(36.))
-                            .rounded(px(4.))
-                            .bg(swatch.surface)
-                            .justify_center()
-                            .gap(px(5.))
-                            .shadow_sm()
-                            .child(
-                                div()
-                                    .font_family("Georgia")
-                                    .text_size(px(18.))
-                                    .text_color(swatch.ink)
-                                    .child("Aa"),
-                            )
-                            .child(
-                                col()
-                                    .gap(px(4.))
-                                    .child(div().w(px(17.)).h(px(2.)).bg(swatch.muted))
-                                    .child(div().w(px(12.)).h(px(2.)).bg(swatch.accent)),
-                            ),
-                    ),
-                );
-            let check_id = anim::IconId("theme-card", "check", i);
-            let check = if live {
-                self.glyph(check_id, 12., selected, t.elevated, cx)
-            } else {
-                icon("check", 12.).text_color(t.elevated)
-            };
-            cards = cards.child(
-                col()
-                    .id(("theme", i))
-                    .relative()
-                    .flex_none()
-                    .w(px(101.))
-                    .p(px(4.))
-                    .border_1()
-                    .rounded(px(10.))
-                    .border_color(if selected { t.accent } else { t.line })
-                    .when(selected, |r| r.bg(t.soft).text_color(t.accent))
-                    .when(live, |r| {
-                        self.icon_events(r, check_id, cx)
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(t.accent).shadow_sm())
-                            .active(move |s| s.bg(t.canvas))
-                            .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
-                            .on_click(
-                                cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx)),
-                            )
-                    })
-                    .child(preview)
-                    .child(
-                        row()
-                            .justify_center()
-                            .h(px(26.))
-                            .text_size(px(12.))
-                            .child(div().min_w_0().truncate().child(short)),
-                    )
-                    .when(selected, |r| {
-                        r.child(
-                            row()
-                                .absolute()
-                                .top(px(7.))
-                                .right(px(7.))
-                                .justify_center()
-                                .size(px(17.))
-                                .rounded_full()
-                                .bg(t.accent)
-                                .shadow_sm()
-                                .child(check),
-                        )
-                    }),
-            );
-        }
-        let gap = c.page_gap;
-        let mut budget = row().gap_1();
-        for mb in [128, 256, 512, 768, 1024] {
-            budget = budget.child(
-                action(
-                    live,
-                    mb.to_string(),
-                    Cmd::Budget(mb),
-                    mb == c.cache_limit_mb,
-                    cx,
-                )
-                .font_family("Consolas"),
-            );
-        }
-        let policies = |label, mode, cmd: fn(BarPolicy) -> Cmd| {
-            let mut choices = row().bg(t.chrome).rounded(px(8.)).p(px(2.));
-            for (name, policy) in [
-                ("默认", BarPolicy::Default),
-                ("始终隐藏", BarPolicy::Hidden),
-                ("始终显示", BarPolicy::Shown),
-            ] {
-                choices = choices.child(
-                    action(live, name, cmd(policy), mode == policy, cx)
-                        .id(gpui::SharedString::from(format!("{label}-{name}")))
-                        .w(px(81.))
-                        .text_size(px(12.))
-                        .when(mode == policy, |r| r.bg(t.elevated).shadow_sm()),
-                );
-            }
-            setting(label).child(choices)
-        };
-        let current = all
-            .iter()
-            .find(|entry| entry.id == c.theme_id)
-            .unwrap_or(&all[0]);
-        col()
-            .flex_none()
-            .p(px(16.))
-            .gap(px(12.))
-            .child(
-                section(t)
-                    .child(
-                        row()
-                            .h(px(33.))
-                            .mb(px(6.))
-                            .gap(px(10.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("界面主题"))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(t.muted)
-                                    .truncate()
-                                    .child(current.name.clone()),
-                            ),
-                    )
-                    .child(cards),
-            )
-            .when(self.supports(Cmd::AutoHud, cx), |d| {
-                d.child(section(t).child(self.reading_choices(live, false, cx)))
-            })
-            .child(
-                section(t)
-                    .child(setting("减弱界面动效").child(self.switch(
-                        live,
-                        Cmd::Prefer(Preference::ReduceMotion),
-                        c.reduce_motion,
-                        cx,
-                    )))
-                    .child(divider(t))
-                    .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
-                    .child(divider(t))
-                    .when(self.supports(Cmd::ViewMenu, cx), |d| {
-                        d.child(policies("底部阅读栏", c.hud, Cmd::Hud))
-                    })
-                    .when(self.supports(Cmd::AutoHud, cx), |d| {
-                        d.child(divider(t)).child(
-                            row()
-                                .justify_between()
-                                .h(px(60.))
-                                .child(col().gap(px(3.)).child("翻页时自动显示底部栏").child(
-                                    caption(
-                                        t,
-                                        "默认模式下短暂显示页码。纯净阅读或始终隐藏时不弹出。",
-                                    ),
-                                ))
-                                .child(self.switch(
-                                    live,
-                                    Cmd::AutoHud,
-                                    c.show_hud_on_page_change,
-                                    cx,
-                                )),
-                        )
-                    }),
-            )
-            .child(
-                section(t)
-                    .when(self.supports(Cmd::Invert, cx), |d| {
-                        d.child(setting("夜间纸面").child(self.switch(
-                            live,
-                            Cmd::Invert,
-                            c.dark_invert,
-                            cx,
-                        )))
-                        .child(divider(t))
-                    })
-                    .when(self.supports(Cmd::Swap, cx), |d| {
-                        d.child(
-                            row()
-                                .h(px(59.))
-                                .justify_between()
-                                .child(col().gap(px(3.)).child("反转滚轮行为").child(caption(
-                                    t,
-                                    if c.swap_wheel_zoom {
-                                        "滚轮缩放，Ctrl + 滚轮滚动"
-                                    } else {
-                                        "滚轮滚动，Ctrl + 滚轮缩放"
-                                    },
-                                )))
-                                .child(self.switch(live, Cmd::Swap, c.swap_wheel_zoom, cx)),
-                        )
-                        .child(divider(t))
-                        .child(
-                            row()
-                                .h(px(59.))
-                                .justify_between()
-                                .child(col().gap(px(3.)).child("自由锚点缩放").child(caption(
-                                    t,
-                                    "默认窄页居中。开启后，窄页也会跟随指针左右移动。",
-                                )))
-                                .child(self.switch(live, Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
-                        )
-                        .child(divider(t))
-                    })
-                    .when(self.supports(Cmd::Seam, cx), |d| {
-                        d.child(
-                            setting("页间距").child(
-                                row()
-                                    .gap_1()
-                                    .child(action(live, "无缝", Cmd::Gap(0.), gap == 0., cx))
-                                    .child(self.settings_button(
-                                        live,
-                                        "minus",
-                                        "减小间距",
-                                        Cmd::Gap((gap - 1.).max(0.)),
-                                        cx,
-                                    ))
-                                    .child(
-                                        mono()
-                                            .w(px(46.))
-                                            .text_center()
-                                            .child(format!("{gap:.0} px")),
-                                    )
-                                    .child(self.settings_button(
-                                        live,
-                                        "plus",
-                                        "增大间距",
-                                        Cmd::Gap((gap + 1.).min(24.)),
-                                        cx,
-                                    )),
-                            ),
-                        )
-                        .child(divider(t))
-                    })
-                    .child(setting("纹理缓存上限  ·  MB").child(budget)),
-            )
-    }
-    fn system_settings(&self, live: bool, cx: &Cx) -> Div {
-        use Preference::*;
-        let t = theme(cx);
-        let c = &app(cx).config;
-        let heading = |label: &'static str| {
-            row()
-                .mt(px(5.))
-                .mb(px(5.))
-                .gap_3()
-                .text_color(t.muted)
-                .text_size(px(12.))
-                .child(label)
-                .child(div().flex_1().h(px(1.)).bg(t.line))
-        };
-        let check = |pref, label: &'static str, on: bool, nested: bool, enabled: bool| {
-            let cmd = Cmd::Prefer(pref);
-            let id = anim::IconId(label, "check", 0);
-            let check = if live && enabled {
-                self.glyph(id, 13., on, t.elevated, cx)
-            } else {
-                icon("check", 13.).text_color(t.elevated)
-            };
-            row()
-                .id(label)
-                .h(px(37.))
-                .gap(px(10.))
-                .px_2()
-                .rounded_md()
-                .when(nested, |r| r.ml(px(26.)))
-                .when(!enabled, |r| r.text_color(t.muted).opacity(0.65))
-                .when(enabled && live, |r| {
-                    self.icon_events(r, id, cx)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(t.chrome))
-                        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
-                })
-                .child(
-                    row()
-                        .size(px(16.))
-                        .justify_center()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(if on { t.accent } else { t.muted })
-                        .when(on, |d| d.bg(t.accent).child(check)),
-                )
-                .child(label)
-        };
-        let mut choices = row().p(px(3.)).rounded(px(9.)).bg(t.chrome);
-        for (new, label) in [(false, "标签页内打开"), (true, "新窗口独立打开")] {
-            let selected = new == c.open_in_new_window;
-            choices = choices.child(
-                action(live, label, Cmd::Prefer(OpenWindow(new)), selected, cx)
-                    .w(px(119.))
-                    .h(px(30.))
-                    .when(selected, |s| s.bg(t.elevated).shadow_sm()),
-            );
-        }
-        let toggle = |label: &'static str, pref, on| {
-            row()
-                .h(px(42.))
-                .justify_between()
-                .px_2()
-                .child(label)
-                .child(self.switch(live, Cmd::Prefer(pref), on, cx))
-        };
-        col()
-            .flex_none()
-            .p(px(16.))
-            .gap(px(12.))
-            .child(section(t).child(setting("新打开文档的默认方式").px_2().child(choices)))
-            .child(
-                section(t)
-                    .child(heading("启动时页面"))
-                    .child(check(
-                        Recent,
-                        "主页显示最近打开的文件列表",
-                        c.show_recent_on_home,
-                        false,
-                        true,
-                    ))
-                    .child(check(
-                        KeepFiles,
-                        "保留之前打开的文件",
-                        c.keep_open_files,
-                        false,
-                        true,
-                    ))
-                    .child(check(
-                        Restore,
-                        "启动时加载之前关闭时正在浏览的文件",
-                        c.restore_last_session,
-                        false,
-                        c.keep_open_files,
-                    ))
-                    .child(
-                        check(
-                            Position,
-                            "定位到之前阅读的位置",
-                            c.restore_reading_position,
-                            true,
-                            true,
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.muted)
-                                .child("手动打开时也生效"),
-                        ),
-                    ),
-            )
-            .child(
-                section(t)
-                    .child(heading("系统托盘"))
-                    .child(toggle(
-                        "最小化时隐藏到右下角系统托盘",
-                        Minimize,
-                        c.minimize_to_tray,
-                    ))
-                    .child(toggle("点击关闭按钮时最小化到托盘", Close, c.close_to_tray))
-                    .child(
-                        row()
-                            .px_2()
-                            .text_color(t.muted)
-                            .text_size(px(12.))
-                            .child("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。"),
-                    ),
-            )
-            .child(
-                section(t)
-                    .child(heading("随 Windows 启动"))
-                    .child(toggle("开机自动启动 AsakoView", Autostart, c.autostart))
-                    .child(check(
-                        StartHidden,
-                        "开机自启时最小化到托盘",
-                        c.autostart_minimized,
-                        true,
-                        c.autostart,
-                    )),
-            )
-    }
-    fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
-        use asako_plugin::Kind;
-        let t = theme(cx);
-        let mods = &app(cx).mods;
-        let catalog = &mods.catalog;
-        let mut list = col().flex_none().p(px(20.)).child(
-            row()
-                .justify_between()
-                .mb_3()
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("本地插件"),
-                )
-                .child(div().text_size(px(12.)).text_color(t.muted).child(format!(
-                        "已启用 {} / {}",
-                        catalog
-                            .installed
-                            .iter()
-                            .filter(|p| p.plugin.enabled)
-                            .count(),
-                        catalog.installed.len()
-                    ))),
-        );
-        list = list.child(
-            caption(
-                t,
-                "主题启用后可在「外观与阅读」中预览，脚本命令可在命令面板中查找。",
-            )
-            .mb_3(),
-        );
-        let card = || {
-            col()
-                .flex_none()
-                .rounded(px(11.))
-                .border_1()
-                .border_color(t.line)
-                .bg(t.elevated)
-                .p(px(15.))
-                .mb_3()
-                .gap_2()
-        };
-        let caption = || div().text_size(px(12.)).text_color(t.muted);
-        for (i, item) in catalog.installed.iter().enumerate() {
-            let p = &item.plugin;
-            let m = &p.manifest;
-            let (kind, glyph) = match &item.kind {
-                Kind::Theme(_) => ("主题", "theme"),
-                Kind::Script(_) => ("脚本", "puzzle"),
-            };
-            let mut head = row()
-                .gap_3()
-                .child(
-                    row()
-                        .size(px(36.))
-                        .bg(t.soft)
-                        .rounded(px(10.))
-                        .justify_center()
-                        .child(icon(glyph, 19.).text_color(t.accent)),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(m.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .rounded_md()
-                                        .bg(t.soft)
-                                        .text_color(t.accent)
-                                        .text_size(px(11.))
-                                        .px_2()
-                                        .child(kind),
-                                ),
-                        )
-                        .child(
-                            caption()
-                                .truncate()
-                                .child(format!("v{}   ·   {}", m.version, m.author)),
-                        ),
-                );
-            if let Kind::Theme(theme) = &item.kind {
-                for index in [0, 6, 7] {
-                    head = head.child(
-                        div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(rgb(theme.colors[index])),
-                    );
-                }
-            }
-            let path = p.directory.display().to_string();
-            list = list.child(
-                card()
-                    .child(head.child(self.switch(live, Cmd::Toggle(i), p.enabled, cx)))
-                    .child(m.description.clone())
-                    .child(
-                        caption()
-                            .id(("source", i))
-                            .truncate()
-                            .child(path.clone())
-                            .when(live, |r| {
-                                r.tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into())
-                            }),
-                    ),
-            );
-        }
-        for err in &catalog.errors {
-            list = list.child(
-                card()
-                    .child(
-                        div()
-                            .text_color(rgb(0xc56651))
-                            .child(format!("异常  ·  {}", err.path.display())),
-                    )
-                    .child(caption().child(err.message.clone())),
-            );
-        }
-        if catalog.installed.is_empty() && catalog.errors.is_empty() {
-            list =
-                list.child(card().child("把包含 plugin.toml 的文件夹放进插件目录，再点重新扫描。"));
-        }
-        list
-    }
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
-            (Open, "打开 PDF", "open file", "Ctrl+O"),
+            (NewDraft, "新建 Markdown 草稿", "new markdown", "Ctrl+N"),
+            (NewHome, "新建主页", "new tab", "Ctrl+T"),
+            (UiFont(1), "放大界面字号", "ui font up", ""),
+            (UiFont(-1), "缩小界面字号", "ui font down", ""),
+            (UiFont(0), "还原界面字号", "ui font reset", ""),
+            (Open, "打开文档", "open file", "Ctrl+O"),
             (
                 OpenSeparate,
                 "在新独立窗口打开…",
@@ -1616,8 +1129,20 @@ impl WorkspaceWindow {
                 "home desk",
                 "Alt+Home",
             ),
-            (System, "启动与系统", "startup tray system", ""),
-            (Cycle, "切换主题", "theme cycle", ""),
+            (
+                System,
+                "系统与数据",
+                "启动与系统 备份 startup tray system backup",
+                "",
+            ),
+            (Appearance, "外观与字体", "appearance fonts 字体", ""),
+            (ThemeMenu, "切换主题", "theme", ""),
+            (
+                BarsToggle,
+                "收起 / 展开工具栏与底栏",
+                "bars",
+                "Ctrl+Shift+B",
+            ),
             (Swap, "反转滚轮行为", "swap wheel zoom", ""),
             (Mods, "管理插件 / Mod", "plugin manager", ""),
             (Settings, "阅读设置", "settings preferences", "Ctrl+,"),
@@ -1652,6 +1177,14 @@ impl WorkspaceWindow {
                 ),
                 (Scroll(ScrollMode::Continuous), "连续滚动", "continuous", ""),
                 (Scroll(ScrollMode::Paged), "传统切页", "paged", ""),
+                (Mode, "切换阅览 / 源码", "toggle_mode", "Ctrl+E"),
+                (SaveText(false), "保存文档", "save", "Ctrl+S"),
+                (SaveText(true), "另存为…", "save_as", "Ctrl+Shift+S"),
+                (ExportText, "导出纯文本…", "export_text", ""),
+                (Wrap, "切换源码自动换行", "word_wrap", "Alt+Z"),
+                (Font(1), "放大字号", "font_up", "Ctrl+Alt+="),
+                (Font(-1), "缩小字号", "font_down", "Ctrl+Alt+-"),
+                (Font(0), "重置字号", "font_reset", "Ctrl+Alt+0"),
                 (SavePdf(false), "保存到 PDF", "save", "Ctrl+S"),
                 (
                     SavePdf(true),
@@ -1687,7 +1220,7 @@ impl WorkspaceWindow {
             .collect();
         for (i, t) in app(cx).mods.themes.iter().enumerate() {
             items.push((
-                Theme(i),
+                theme_command(&t.id, cx),
                 t.name.clone(),
                 "主题 theme asako",
                 if i >= 4 { "Mod" } else { "" },
@@ -1737,7 +1270,12 @@ impl WorkspaceWindow {
                                 snapshot.text.clone()
                             })
                     })
-                    .child(mono().text_size(px(12.)).text_color(t.muted).child("Esc")),
+                    .child(
+                        mono(cx)
+                            .text_size(ui_size(12.))
+                            .text_color(t.muted)
+                            .child("Esc"),
+                    ),
             )
             .child(div().h(px(1.)).mb_1().bg(t.line));
         let entries = &snapshot.rows;
@@ -1760,8 +1298,8 @@ impl WorkspaceWindow {
                     })
                     .child(div().min_w_0().truncate().child(name))
                     .child(
-                        mono()
-                            .text_size(px(12.))
+                        mono(cx)
+                            .text_size(ui_size(12.))
                             .text_color(t.muted)
                             .when(key == "Mod", |d| {
                                 d.bg(t.soft).text_color(t.accent).px_2().py_1().rounded_md()
@@ -1786,11 +1324,11 @@ impl WorkspaceWindow {
                 .pt_2()
                 .pb_1()
                 .text_color(t.muted)
-                .text_size(px(12.))
+                .text_size(ui_size(12.))
                 .child("↑ ↓  选择      Enter  执行")
                 .child(
-                    mono()
-                        .text_size(px(12.))
+                    mono(cx)
+                        .text_size(ui_size(12.))
                         .child(format!("{} / {n}", (snapshot.choice + 1).min(n))),
                 ),
         )
@@ -1816,7 +1354,12 @@ impl WorkspaceWindow {
         if dark
             || matches!(
                 self.modal,
-                Modal::Tab(..) | Modal::Bars(_) | Modal::Presets | Modal::ViewMenu
+                Modal::Tab(..)
+                    | Modal::Bars(_)
+                    | Modal::Presets
+                    | Modal::ViewMenu
+                    | Modal::ThemeMenu
+                    | Modal::FileMenu
             )
         {
             root = root.child(div().absolute().inset_0().occlude().on_mouse_down(
@@ -1870,16 +1413,19 @@ impl WorkspaceWindow {
             }
         }
         match self.modal {
+            Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::Bars(p) => {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
             Modal::Tab(id, x, y) => {
+                let width = px(192. * app(cx).config.ui_font_scale.max(1.));
                 let mut menu = panel(t)
                     .absolute()
-                    .left(px(x).min(dims.width - px(193.)))
+                    .left(px(x).min(dims.width - width - px(8.)))
                     .top(px(y) + rise)
                     .opacity(alpha)
-                    .w(px(185.))
+                    .w(width)
                     .p(px(5.));
                 for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
                     .into_iter()
@@ -1901,20 +1447,43 @@ impl WorkspaceWindow {
                                     0 => this.tear(id, point(px(x), px(y + 55.)), w, cx),
                                     1 => this.remove(id, false, w, cx),
                                     _ => {
-                                        let tabs = this.nav.tabs.clone();
-                                        let mut right = false;
-                                        for other in tabs {
-                                            if other == id {
-                                                right = true;
-                                            } else if i == 2 || right {
-                                                this.remove(other, false, w, cx);
-                                            }
-                                        }
+                                        let tabs = this
+                                            .nav
+                                            .tabs
+                                            .iter()
+                                            .copied()
+                                            .skip_while(|&t| i != 2 && t != id)
+                                            .filter(|&t| t != id)
+                                            .collect();
+                                        this.close_plan(save::Target::Tabs(tabs), w, cx);
                                     }
                                 }
                                 cx.notify();
                             })),
                     );
+                }
+                if app(cx).sessions.get(&id).and_then(TabEntry::path).is_some() {
+                    menu = menu.child(divider(t));
+                    for (i, (name, cmd)) in [
+                        ("打开文件所在目录", Cmd::Reveal(id)),
+                        ("复制文件路径", Cmd::CopyPath(id)),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        menu = menu.child(
+                            row()
+                                .id(("path-action", i))
+                                .h(px(33.))
+                                .rounded_md()
+                                .px_3()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.soft))
+                                .active(move |s| s.bg(t.line))
+                                .child(name)
+                                .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
+                        );
+                    }
                 }
                 root = root.child(menu);
             }
@@ -1950,7 +1519,7 @@ impl WorkspaceWindow {
                 for z in [50, 75, 100, 125, 150, 200, 400, 800, 1600] {
                     menu = menu.child(
                         action(true, format!("{z}%"), Cmd::Zoom(z as f64 / 100.), false, cx)
-                            .font_family("Consolas"),
+                            .font_family(mono_family(cx)),
                     );
                 }
                 root = root.child(
@@ -1966,21 +1535,27 @@ impl WorkspaceWindow {
             }
             Modal::Search => {
                 if let Some(id) = self.nav.reading() {
-                    let s = &doc(cx, id).search;
-                    let count = if self.field.value.trim() != s.query {
+                    let entry = tab(cx, id);
+                    let (pending, index, len) = if let Some(s) = entry.text() {
+                        (s.flow.pending.is_some(), s.flow.index, s.flow.hits.len())
+                    } else {
+                        let s = &doc(cx, id).search;
+                        (s.pending, s.index, s.hits.len())
+                    };
+                    let count = if self.field.value.trim() != entry.query() {
                         if self.field.value.trim().is_empty() {
                             String::new()
                         } else {
                             "回车搜索".into()
                         }
-                    } else if s.pending {
+                    } else if pending {
                         "搜索中".into()
-                    } else if s.query.is_empty() {
+                    } else if entry.query().is_empty() {
                         String::new()
-                    } else if s.hits.is_empty() {
+                    } else if len == 0 {
                         "0 / 0".into()
                     } else {
-                        format!("{} / {}", s.index + 1, s.hits.len())
+                        format!("{} / {}", index + 1, len)
                     };
                     root = root.child(
                         panel(t)
@@ -1996,7 +1571,10 @@ impl WorkspaceWindow {
                                     .gap_1()
                                     .child(self.editor("查找文档内容…", cx))
                                     .child(
-                                        mono().text_size(px(12.)).text_color(t.muted).child(count),
+                                        mono(cx)
+                                            .text_size(ui_size(12.))
+                                            .text_color(t.muted)
+                                            .child(count),
                                     )
                                     .child(self.button_in(
                                         anim::IconId("search", "up", 0),
@@ -2023,7 +1601,13 @@ impl WorkspaceWindow {
                     );
                 }
             }
-            Modal::Page if !app(cx).config.hud.visible(self.clean) => {
+            Modal::Page
+                if !self.hud_visible(cx)
+                    || self
+                        .nav
+                        .reading()
+                        .is_some_and(|id| tab(cx, id).flow().is_some()) =>
+            {
                 if let Some(id) = self.nav.reading() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
                     root =
@@ -2041,7 +1625,7 @@ impl WorkspaceWindow {
                                             .gap_2()
                                             .child("跳至")
                                             .child(self.editor("页码", cx))
-                                            .child(mono().text_color(t.muted).child(format!(
+                                            .child(mono(cx).text_color(t.muted).child(format!(
                                                 "/ {}",
                                                 doc(cx, id).meta.pages.len()
                                             ))),
@@ -2052,31 +1636,21 @@ impl WorkspaceWindow {
             }
             _ => {}
         }
-        if let Some(Drag::Tab(id, p, true)) = self.drag {
-            root = root.child(
-                panel(t)
-                    .absolute()
-                    .left(p.x.min(dims.width - px(230.)).max(px(8.)))
-                    .top(p.y.min(dims.height - px(87.)).max(px(40.)))
-                    .p_3()
-                    .w(px(220.))
-                    .gap_2()
-                    .child(
-                        row()
-                            .gap_2()
-                            .text_color(t.accent)
-                            .child(icon("tear", 16.).text_color(t.accent))
-                            .child("松开以移到独立窗口"),
-                    )
-                    .child(div().truncate().child(filename(&doc(cx, id).meta.path))),
-            );
+        if let Some(Drag::Tab(d)) = self.drag
+            && d.started
+        {
+            root = root.child(self.tab_ghost(d, dims, cx, frame));
         }
         let message = app(cx)
             .notes
             .write_error
             .clone()
             .or_else(|| self.message.clone())
-            .or_else(|| self.nav.reading().and_then(|id| doc(cx, id).error.clone()))
+            .or_else(|| {
+                self.nav
+                    .reading()
+                    .and_then(|id| tab(cx, id).pdf().and_then(|s| s.error.clone()))
+            })
             .or_else(|| (self.loading > 0).then(|| "正在打开…".to_string()));
         let show = self.ui.notice.enter(message.is_some(), 150, frame);
         if let Some(msg) = message {
@@ -2102,7 +1676,7 @@ mod geometry {
     fn sheets_fit_and_palette_top_is_independent_of_results() {
         for (w, h, width, height, top) in [
             (660., 470., 612., 422., 84.),
-            (1160., 850., 620., 680., 110.5),
+            (1160., 850., 680., 700., 110.5),
             (0., 12., 0., 0., 84.),
         ] {
             assert_eq!(

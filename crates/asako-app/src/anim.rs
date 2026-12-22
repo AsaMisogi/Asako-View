@@ -277,6 +277,7 @@ pub struct Ui {
     pub mode: Tween,
     pub tool_pop: Tween,
     pub desk: Tween,
+    pub detach: Tween,
     pub overlay: Tween,
     pub selection: Tween,
     pub notice: Tween,
@@ -313,8 +314,11 @@ impl Ui {
             index += 1;
         };
         match page {
+            Some(SettingsPage::Appearance) => {
+                update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion)
+            }
             Some(SettingsPage::Reading) => {
-                update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion);
+                update(Cmd::Wrap, c.source_word_wrap);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
                 update(Cmd::Invert, c.dark_invert);
                 update(Cmd::Swap, c.swap_wheel_zoom);
@@ -454,27 +458,27 @@ mod tests {
             )
         };
         assert_eq!(
-            at(0, Modal::Settings, Reading, false),
+            at(0, Modal::Settings, Appearance, false),
             (0., 10., 0., 0., true)
         );
-        let open = at(90, Modal::Settings, Reading, false);
-        assert_eq!(open, at(90, Modal::None, Reading, false));
-        let exit = at(135, Modal::None, Reading, false);
+        let open = at(90, Modal::Settings, Appearance, false);
+        assert_eq!(open, at(90, Modal::None, Appearance, false));
+        let exit = at(135, Modal::None, Appearance, false);
         assert!(exit.0 < open.0 && exit.1 > open.1);
-        assert_eq!(exit, at(135, Modal::Settings, Reading, false));
+        assert_eq!(exit, at(135, Modal::Settings, Appearance, false));
         assert_eq!(
-            at(350, Modal::Settings, Reading, false),
+            at(350, Modal::Settings, Appearance, false),
             (1., 0., 1., 0., false)
         );
         at(350, Modal::Settings, Mods, false);
         let half = at(400, Modal::Settings, Mods, false);
-        assert_eq!(half, at(400, Modal::Settings, Reading, false));
-        assert_eq!(at(410, Modal::Palette, Reading, false).2, 1.);
+        assert_eq!(half, at(400, Modal::Settings, Appearance, false));
+        assert_eq!(at(410, Modal::Palette, Appearance, false).2, 1.);
         assert_eq!(
             at(411, Modal::Settings, System, true),
-            (1., 0., 1., 1., false)
+            (1., 0., 1., 2., false)
         );
-        assert_eq!(at(412, Modal::None, System, true), (0., 8., 0., 1., false));
+        assert_eq!(at(412, Modal::None, System, true), (0., 8., 0., 2., false));
     }
     #[test]
     fn independent_instances_release_and_idle() {

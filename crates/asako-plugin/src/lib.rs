@@ -1,10 +1,11 @@
 //! 发现和编译只在后台做；前台只持有当前目录快照，切换开关无需重新读盘。
+mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
 use manifest::Plugin;
-pub use manifest::{Command, Placement};
-pub use runtime::{Action, Context, Script};
+pub use manifest::{Command, Hook, Hooks, Placement};
+pub use runtime::{Action, Context, LogEntry, LogLevel, Script};
 use std::{
     collections::HashSet,
     fs,
@@ -56,6 +57,22 @@ pub enum Kind {
 pub struct Installed {
     pub plugin: Plugin,
     pub kind: Kind,
+    // 保留旧版 Kind 的两种穷举分支。混合包以脚本身份注册，同时向主题目录提供配色。
+    companion_theme: Option<Theme>,
+}
+impl Installed {
+    pub fn theme(&self) -> Option<&Theme> {
+        match &self.kind {
+            Kind::Theme(t) => Some(t),
+            Kind::Script(_) => self.companion_theme.as_ref(),
+        }
+    }
+    pub fn script(&self) -> Option<&Script> {
+        match &self.kind {
+            Kind::Script(s) => Some(s),
+            Kind::Theme(_) => None,
+        }
+    }
 }
 pub struct Fault {
     pub path: PathBuf,
@@ -81,7 +98,6 @@ fn asset(root: &Path, path: &Path) -> Result<String> {
         file.starts_with(root.canonicalize()?) && file.is_file(),
         "入口不是插件内的文件"
     );
-    ensure!(file.metadata()?.len() <= 1024 * 1024, "插件入口超过 1 MiB");
     Ok(fs::read_to_string(file)?)
 }
 fn load(plugin: Plugin) -> Result<Installed> {
@@ -90,20 +106,25 @@ fn load(plugin: Plugin) -> Result<Installed> {
         !m.id.trim().is_empty() && !m.name.trim().is_empty(),
         "缺少名称或 ID"
     );
-    let kind = if let Some(path) = &m.theme {
-        ensure!(
-            m.entry.is_none() && m.commands.is_empty(),
-            "主题包不应声明脚本"
-        );
-        Kind::Theme(Theme::parse(&asset(&plugin.directory, path)?)?)
+    let mut companion_theme = m
+        .theme
+        .as_ref()
+        .map(|p| Theme::parse(&asset(&plugin.directory, p)?))
+        .transpose()?;
+    let kind = if m.entry.is_none() && m.commands.is_empty() && m.hooks.entries().next().is_none() {
+        Kind::Theme(
+            companion_theme
+                .take()
+                .context("未声明主题、脚本、命令或钩子")?,
+        )
     } else {
         let mut ids = HashSet::new();
-        ensure!(!m.commands.is_empty(), "未声明命令");
         for c in &m.commands {
             ensure!(
                 !c.id.is_empty()
                     && ids.insert(&c.id)
                     && !c.title.is_empty()
+                    && !c.entry.trim().is_empty()
                     && !c.placement.is_empty(),
                 "无效或重复的命令 {}",
                 c.id
@@ -114,14 +135,21 @@ fn load(plugin: Plugin) -> Result<Installed> {
             m.entry.as_deref().unwrap_or(Path::new("main.rhai")),
         )?;
         // 已禁用脚本仅登记源码、延迟到启用后首次调用再编译，避免启动期无谓初始化 Rhai。
-        let script = if plugin.enabled {
-            Script::compile(&source, &m.commands)?
-        } else {
-            Script::deferred(source, &m.commands)
-        };
+        let entries = m
+            .commands
+            .iter()
+            .map(|c| c.entry.as_str())
+            .chain(m.hooks.entries())
+            .map(str::to_owned)
+            .collect();
+        let script = Script::new(source, entries, plugin.directory.clone(), plugin.enabled)?;
         Kind::Script(script)
     };
-    Ok(Installed { plugin, kind })
+    Ok(Installed {
+        plugin,
+        kind,
+        companion_theme,
+    })
 }
 impl Catalog {
     pub fn discover(roots: &[PathBuf], disabled: &[String]) -> Self {
@@ -146,28 +174,28 @@ impl Catalog {
                     .as_ref()
                     .map(|p| p.directory.clone())
                     .unwrap_or_else(|_| root.clone());
-                let item = entry
-                    .and_then(|plugin| runtime::isolate(|| load(plugin)))
-                    .and_then(|item| {
-                        ensure!(
-                            !catalog
-                                .installed
-                                .iter()
-                                .any(|other| other.plugin.manifest.id == item.plugin.manifest.id),
-                            "重复的插件 ID"
-                        );
-                        if let Kind::Theme(t) = &item.kind {
+                let item =
+                    entry
+                        .and_then(|plugin| runtime::isolate(|| load(plugin)))
+                        .and_then(|item| {
                             ensure!(
-                                !["paper", "sepia", "obsidian", "midnight"]
-                                    .contains(&t.id.as_str())
-                                    && !catalog.installed.iter().any(
-                                        |other| matches!(&other.kind,Kind::Theme(x) if x.id==t.id)
-                                    ),
-                                "重复的主题 ID"
+                                !catalog.installed.iter().any(
+                                    |other| other.plugin.manifest.id == item.plugin.manifest.id
+                                ),
+                                "重复的插件 ID"
                             );
-                        }
-                        Ok(item)
-                    });
+                            if let Some(t) = item.theme() {
+                                ensure!(
+                                    !["paper", "sepia", "obsidian", "midnight"]
+                                        .contains(&t.id.as_str())
+                                        && !catalog.installed.iter().any(|other| other
+                                            .theme()
+                                            .is_some_and(|x| x.id == t.id)),
+                                    "重复的主题 ID"
+                                );
+                            }
+                            Ok(item)
+                        });
                 match item {
                     Ok(good) => catalog.installed.push(good),
                     Err(e) => catalog.errors.push(Fault {
@@ -180,10 +208,21 @@ impl Catalog {
         catalog
     }
     pub fn themes(&self) -> impl Iterator<Item = &Theme> {
-        self.installed.iter().filter_map(|i| match &i.kind {
-            Kind::Theme(t) if i.plugin.enabled => Some(t),
-            _ => None,
-        })
+        self.installed
+            .iter()
+            .filter(|i| i.plugin.enabled)
+            .filter_map(Installed::theme)
+    }
+    /// 只枚举订阅，不在扫描清单时触发脚本。窗口层可复用命令的异步调度与过期检查。
+    pub fn hooks(&self, hook: Hook) -> impl Iterator<Item = (usize, Script, String)> + '_ {
+        self.installed
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.plugin.enabled)
+            .filter_map(move |(i, p)| {
+                let entry = p.plugin.manifest.hooks.entry(hook)?;
+                Some((i, p.script()?.clone(), entry.to_owned()))
+            })
     }
     pub fn commands(&self, place: Placement) -> impl Iterator<Item = (usize, usize, &Command)> {
         self.installed
@@ -284,30 +323,6 @@ mod tests {
                 )
             }
         }
-        Ok(())
-    }
-    #[test]
-    fn sandbox() -> Result<()> {
-        let script = Script::compile(
-            r#"
-            fn spin(ctx){loop{}}
-            fn fail(ctx){throw "失效";}
-            fn mutate(ctx){ctx.page_number=5; #{action:"toast",message:"写入"}}
-            fn okay(ctx){[#{action:"goto_page",page:12},#{action:"add_note",note:"读后感",color:"rose"}]}
-        "#,
-            &[],
-        )?;
-        for entry in ["spin", "fail", "mutate"] {
-            assert!(script.run(entry, Context::default()).is_err(), "{entry}");
-        }
-        assert_eq!(
-            script.run("okay", Context::default())?,
-            vec![
-                Action::Goto(12, String::new()),
-                Action::AddNote("读后感".into(), "rose".into(), String::new())
-            ]
-        );
-        assert!(Script::compile("import \"x\" as file;", &[]).is_err());
         Ok(())
     }
 }

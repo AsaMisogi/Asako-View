@@ -11,3 +11,5 @@ lru.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 tempfile.workspace = true
+zip.workspace = true
+serde_json.workspace = true

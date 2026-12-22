@@ -504,7 +504,7 @@ fn paint(
     w: &mut Window,
     cx: &mut App,
 ) {
-    let Some(s) = app(cx).sessions.get(&id) else {
+    let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
         return;
     };
     let night = s.capabilities().paper_invert && app(cx).config.dark_invert;
@@ -520,7 +520,7 @@ fn paint(
         theme(cx).surface
     };
     let a = state(cx);
-    let s = a.sessions.get_mut(&id).unwrap();
+    let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
     let cache = &mut a.cache.lru;
     s.painted.clear();
     let pages = s.pages(v);
@@ -851,7 +851,7 @@ fn resolve_text(id: TabId, page: usize, cx: &mut App) {
     cx.spawn(async move |cx| {
         if let Ok(Ok(text)) = rx.recv().await {
             cx.update(|cx| {
-                if let Some(s) = state(cx).sessions.get_mut(&id)
+                if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
                     && s.selection.start.is_some_and(|p| p.0 == page)
                     && s.selection.end.is_some()
                 {

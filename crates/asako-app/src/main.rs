@@ -5,20 +5,31 @@ mod annotations;
 mod app_state;
 #[cfg(windows)]
 mod autostart;
+mod backup;
 mod canvas;
+mod font_index;
 mod icons;
 mod ink;
 mod input;
 mod mods;
 mod motion;
 mod overlays;
+mod pdf_source_view;
 mod rail;
+mod save;
+mod scroll;
 #[cfg(windows)]
 mod shortcut;
 mod sidebar;
 mod smoke;
+mod syntax_theme;
 mod tabbar;
+mod text_editor;
+mod text_session;
+mod text_view;
 mod theme;
+use save::ClosePlan;
+use text_session::*;
 #[cfg(windows)]
 mod tray;
 mod welcome;
@@ -47,16 +58,29 @@ use window::*;
 
 fn main() -> anyhow::Result<()> {
     let mut test = false;
+    let mut text_test = false;
+    let mut safe = false;
     let mut minimized = false;
     let mut paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
-        if arg == "--smoke" {
+        if arg == "--smoke-text" {
+            test = true;
+            text_test = true;
+        } else if arg == "--safe-mode" {
+            safe = true;
+        } else if arg == "--smoke" {
             test = true;
         } else if arg == "--minimized" {
             minimized = true;
         } else {
             paths.push(PathBuf::from(arg));
         }
+    }
+    if text_test && paths.is_empty() {
+        paths = vec![
+            r"E:\学习\markdown切割工具\草稿\文学创作论-孙绍振著.md".into(),
+            r"E:\学习\世界戏剧史-上-第10版-文本化.pdf".into(),
+        ];
     }
     if test && paths.is_empty() {
         paths = vec![
@@ -68,9 +92,47 @@ fn main() -> anyhow::Result<()> {
     let sandbox = if test {
         let dir = tempfile::tempdir()?;
         for (i, path) in paths.iter_mut().enumerate() {
-            let file = dir.path().join(format!("{i}-{}.pdf", filename(path)));
+            let file = if text_test {
+                dir.path().join(format!(
+                    "{i}-{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            } else {
+                dir.path().join(format!("{i}-{}.pdf", filename(path)))
+            };
             std::fs::copy(&*path, &file)?;
             *path = file;
+        }
+        if text_test {
+            let json = dir.path().join("文档.json");
+            std::fs::write(&json, r#"{"标题":"书","a":[1,2]}"#)?;
+            let md = dir.path().join("样本.md");
+            std::fs::write(&md, include_str!("../tests/reading.md"))?;
+            paths.extend([json, md.clone(), md]);
+            let plugin = dir.path().join("plugins/session-test");
+            std::fs::create_dir_all(&plugin)?;
+            std::fs::write(
+                plugin.join("plugin.toml"),
+                r#"
+id="session-test"
+name="会话测试"
+version="1"
+entry="main.rhai"
+[hooks]
+on_open_document="opened"
+on_mode_change="switched"
+on_save_document="saved"
+[[commands]]
+id="edit"
+title="编辑"
+entry="change"
+placement=["palette"]
+"#,
+            )?;
+            std::fs::write(
+                plugin.join("main.rhai"),
+                include_str!("../tests/session.rhai"),
+            )?;
         }
         Some(dir)
     } else {
@@ -85,6 +147,7 @@ fn main() -> anyhow::Result<()> {
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
+            state(cx).safe_mode = safe;
             if let Some(path) = writer_path {
                 state(cx).smoke_writer(path);
             }
@@ -122,7 +185,9 @@ fn main() -> anyhow::Result<()> {
                 Ok(handle) => {
                     let _ = handle.update(cx, |this, w, cx| {
                         this.load_tabs(startup.files, restoring.then_some(startup.active), w, cx);
-                        if test {
+                        if text_test {
+                            smoke::text_run(w, cx, done);
+                        } else if test {
                             smoke::run(w, cx, done);
                         }
                     });
@@ -135,7 +200,7 @@ fn main() -> anyhow::Result<()> {
             .detach();
         });
     anyhow::ensure!(!test || ok.get(), "未完成隐藏真书验证");
-    if let Some(path) = smoke_settings {
+    if !text_test && let Some(path) = smoke_settings {
         smoke::verify_exit(&path)?;
     }
     Ok(())

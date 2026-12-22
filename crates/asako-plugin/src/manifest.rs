@@ -21,6 +21,43 @@ pub struct Command {
     pub entry: String,
     pub placement: Vec<Placement>,
 }
+
+/// 值是插件入口脚本中的函数名；不声明即不订阅。一次事件按插件发现顺序分发。
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
+pub struct Hooks {
+    pub on_load: Option<String>,
+    pub on_open_document: Option<String>,
+    pub on_save_document: Option<String>,
+    pub on_selection: Option<String>,
+    pub on_mode_change: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hook {
+    Load,
+    OpenDocument,
+    SaveDocument,
+    Selection,
+    ModeChange,
+}
+impl Hooks {
+    pub fn entry(&self, hook: Hook) -> Option<&str> {
+        match hook {
+            Hook::Load => &self.on_load,
+            Hook::OpenDocument => &self.on_open_document,
+            Hook::SaveDocument => &self.on_save_document,
+            Hook::Selection => &self.on_selection,
+            Hook::ModeChange => &self.on_mode_change,
+        }
+        .as_deref()
+    }
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &str> {
+        use Hook::*;
+        [Load, OpenDocument, SaveDocument, Selection, ModeChange]
+            .into_iter()
+            .filter_map(|h| self.entry(h))
+    }
+}
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub id: String,
@@ -36,6 +73,8 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub commands: Vec<Command>,
+    #[serde(default)]
+    pub hooks: Hooks,
 }
 #[derive(Debug)]
 pub struct Plugin {

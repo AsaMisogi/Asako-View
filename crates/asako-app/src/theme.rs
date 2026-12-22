@@ -52,7 +52,7 @@ pub fn themes() -> [Swatch; 4] {
     [
         tokens(
             "paper",
-            "Paper",
+            "宣纸 Paper",
             [
                 0xece9e2, 0xf4f2ec, 0xfaf9f5, 0xffffff, 0xe2ddd2, 0x1e1d1a, 0x6a655d, 0x2b627a,
                 0xe3eef3,
@@ -60,7 +60,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "sepia",
-            "Sepia",
+            "护眼纸感 Sepia",
             [
                 0xe6dec8, 0xefe8d7, 0xf7f2e6, 0xfcf9f0, 0xd9cfb9, 0x2c241b, 0x6e614e, 0x8c5327,
                 0xefe2d1,
@@ -68,7 +68,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "obsidian",
-            "Obsidian",
+            "曜石暗色 Obsidian",
             [
                 0x131417, 0x191b20, 0x1f2229, 0x262a33, 0x2b2f3a, 0xecebe6, 0x9298a6, 0x5b9ec2,
                 0x213340,
@@ -76,7 +76,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "midnight",
-            "Midnight",
+            "深夜 OLED Midnight",
             [
                 0x090a0c, 0x101115, 0x15171c, 0x1c1f26, 0x232731, 0xf0efea, 0x858b99, 0x6aaed4,
                 0x1b2b36,
@@ -95,8 +95,18 @@ pub fn row() -> Div {
 pub fn col() -> Div {
     div().flex().flex_col()
 }
-pub fn mono() -> Div {
-    div().font_family("Consolas").text_size(px(14.))
+/// 界面字号使用 rem，正文保留按角色计算的逻辑像素；两者缩放互不叠乘。
+pub fn ui_size(base: f32) -> gpui::Rems {
+    gpui::rems(base / 16.)
+}
+pub fn mono_family(cx: &App) -> String {
+    text_view::family(&app(cx).config.fonts.mono_font, "Consolas")
+}
+pub fn ui_family(cx: &App) -> String {
+    text_view::family(&app(cx).config.fonts.ui_font, "Microsoft YaHei UI")
+}
+pub fn mono(cx: &App) -> Div {
+    div().font_family(mono_family(cx)).text_size(ui_size(14.))
 }
 pub fn line(t: Theme) -> Div {
     div().flex_none().w(px(1.)).h(px(16.)).mx(px(6.)).bg(t.line)
@@ -134,13 +144,13 @@ impl Render for Tip {
             .rounded_md()
             .px_2()
             .py_1()
-            .text_size(px(12.))
-            .font_family("Microsoft YaHei UI")
+            .text_size(ui_size(12.))
+            .font_family(ui_family(cx))
             .child(name.to_owned())
             .when(!key.is_empty(), |r| {
                 r.child(
-                    mono()
-                        .text_size(px(12.))
+                    mono(cx)
+                        .text_size(ui_size(12.))
                         .border_1()
                         .border_color(t.muted)
                         .px_1()
@@ -256,4 +266,15 @@ impl WorkspaceWindow {
                 this.act(cmd, w, cx)
             }))
     }
+}
+
+pub fn theme_command(id: &str, cx: &App) -> Cmd {
+    Cmd::Theme(
+        app(cx)
+            .mods
+            .theme_ids
+            .iter()
+            .position(|key| key == id)
+            .expect("已发布主题必须有稳定 ID"),
+    )
 }

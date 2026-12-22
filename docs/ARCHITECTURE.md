@@ -23,39 +23,55 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义
+├── Cargo.toml                  # Rust Workspace 定义（v0.5.0）
 ├── crates/
-│   ├── asako-core/             # 统一核心抽象层（与任何 UI 或 PDF 引擎无关）
-│   │   ├── document.rs         # DocumentBackend / DocumentKind / DocumentCapabilities(11 项能力位) / Outline / SearchHit
+│   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
+│   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark
 │   │   ├── viewport.rs         # 单页与双页对开虚拟布局（L1R2/L2R1、0px 无缝/装订缝、Prefix-Sum O(log N) 定位与无漂移缩放）
 │   │   ├── tile.rs             # 双层 LOD 瓦片金字塔调度、PaintTicket 在途保活队列、LRU 缓存预算策略
 │   │   ├── annotation.rs       # 通用标注数据模型（Highlight/Underline/Strikeout/Ink/Note）与 Undo/Redo 栈
-│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（布局/双页顺序/翻阅模式/底栏策略/滚轮/主题/书签）
-│   │   └── command.rs          # 统一命令注册表（供工具栏、快捷键、命令面板、插件共用）
+│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（含四角色字体、字号缩放、源码折行、双栏收展与文本书签）
+│   │   └── storage.rs          # 系统独立数据目录（%APPDATA%\AsakoView\）与 .asakobak ZIP 备份导出/校验/导入回滚
 │   ├── asako-pdf/              # PDF 格式后端实现（基于 pdfium-render）
-│   │   ├── engine.rs           # 独占后台 PDF 工作线程 + 优先级调度 + 代次（Generation）瞬时取消
+│   │   ├── engine.rs           # 独占后台 PDF 工作线程 + 7 级优先级调度 + 代次（Generation）瞬时取消
 │   │   ├── renderer.rs         # Base 层与 512×512 局部裁剪瓦片渲染（BGRA 零冗余转换）
 │   │   ├── text.rs             # 延迟按页提取字符框、词/行聚类、选区文本合并与全文搜索
-│   │   └── annotations.rs      # 原生 PDF 标注读取、写入与原子安全保存（写临时文件再替换）
-│   ├── asako-plugin/           # 插件 / Mod 引擎
-│   │   ├── manifest.rs         # plugin.toml 解析、能力声明、启用状态管理
-│   │   ├── runtime.rs          # Rhai 嵌入式安全脚本运行时（自定义命令、划词处理器、钩子）
-│   │   └── theme_mod.rs        # 外部主题包加载器（用户放 TOML 即可换肤）
+│   │   └── save.rs             # 原生 PDF 标注读取、写入与原子安全保存（写临时文件再替换）
+│   ├── asako-text/             # 纯逻辑多格式文本 / Markdown 引擎（零 GPUI 依赖）
+│   │   ├── encoding.rs         # BOM / UTF-8 / UTF-16 LE·BE / GB18030 检测、往返编码、有损写保护与原子保存
+│   │   ├── buffer.rs           # 行索引编辑缓冲、UTF-16/UTF-8 映射、撤销重做与全文搜索
+│   │   ├── markdown.rs         # pulldown-cmark 块模型（Callouts/表格/任务框/原位编辑源区间）
+│   │   ├── highlight.rs        # 可扩展多语言逐行语义语法高亮器
+│   │   ├── outline.rs          # Markdown 标题、JSON 顶层键、代码符号与中文章节目录提取
+│   │   └── pdf_source.rs       # 将 PDF PageText 重构为代码级易读的纯文本页结构
+│   ├── asako-plugin/           # 完全开放的插件 / Mod 引擎
+│   │   ├── manifest.rs         # plugin.toml 解析（支持主题 + 脚本 + 生命周期钩子混合声明）
+│   │   ├── host.rs             # 开放本机宿主 API（FS、exec/shell、环境变量、时间、JSON/TOML）
+│   │   └── runtime.rs          # 无人工上限的 Rhai 运行时、目录模块解析、Console 日志采集与协作式取消
 │   └── asako-app/              # GPUI 桌面前端应用
-│       ├── app_state.rs        # 全局跨窗口状态（共享会话池、瓦片差分派发、标签页转移、配置后台写者）
+│       ├── app_state.rs        # 全局跨窗口状态（TabEntry 统一主页/PDF/文本会话、写者排空协调与纹理缓存）
+│       ├── text_session.rs     # 共享文本缓冲、后台 Markdown/JSON 预览解析与主页原位替换
+│       ├── text_view.rs        # 虚拟化实时阅览渲染、原位块编辑、任务框翻转与文本 HUD
+│       ├── text_editor.rs      # 虚拟化多行源码编辑器与独立多行中文 IME EntityInputHandler
+│       ├── pdf_source_view.rs  # PDF 懒加载只读源码模式、双向页码同步与纯文本导出
+│       ├── syntax_theme.rs     # 主题明暗自适应语法高亮配色
+│       ├── font_index.rs       # DirectWrite 中英双语系统字体别名索引与异步搜索缓存
+│       ├── scroll.rs           # 自定义可拖拽平滑滚动条与无过冲阻尼滚轮
+│       ├── backup.rs           # .asakobak 备份导入导出事务、后台写者排空与全窗热重载
+│       ├── save.rs             # 文本原子保存、另存为与未保存草稿关闭保护（ClosePlan）
 │       ├── motion.rs           # Xodo 级防过头滚动/对数缩放物理引擎、速度窗口与解析阻尼曲线
 │       ├── anim.rs             # 零空转微动画调度、双向弹窗状态机（Sheets）与多实例动态图标状态池
-│       ├── icons.rs            # 全量 41 枚多部件动态图标库（79 个静态 SVG 蒙版 AssetSource + 原生墨线）
-│       ├── theme.rs            # AsakoView 设计令牌、4 套精选内置主题、共享动效按钮与插件主题叠加
-│       ├── window.rs           # 无边框主窗口、命令分发、防长按快捷键过滤与外部拖放高亮
-│       ├── tabbar.rs           # 无边框融合标签栏（带重排指示线与向下拆窗）及分组语境顶栏
-│       ├── canvas.rs           # 144Hz+ 高刷阅读画布（相邻倍率瓦片接力、on_pinch 捏合、drop_image 回收）
+│       ├── icons.rs            # 全量多部件动态图标库（含多格式图标与 B站/GitHub 品牌矢量）
+│       ├── theme.rs            # AsakoView 设计令牌、4 套精选内置主题、动态字体角色与插件主题叠加
+│       ├── window.rs           # 无边框主窗口、统一命令分发、双模式与字号缩放路由
+│       ├── tabbar.rs           # 无边框融合标签栏（左上角文件菜单、+ 新建主页、幽灵拖拽反馈、一键双栏收展）
+│       ├── canvas.rs           # 144Hz+ 高刷 PDF 阅读画布（相邻倍率瓦片接力、on_pinch 捏合、drop_image 回收）
 │       ├── rail.rs             # 右侧双模快速导航轨（12px 现代滚动条 ↔ 86px 虚拟化缩略图 Minimap）
-│       ├── sidebar.rs          # 左侧可折叠面板（目录大纲 / 缩略图 / 标注列表）
+│       ├── sidebar.rs          # 左侧可折叠面板（PDF/Markdown/代码目录大纲 / 缩略图 / 标注列表）
 │       ├── annotations.rs      # 划词浮条、四色标注投影、Undo/Redo 与后台异步单写者本地持久化
 │       ├── ink.rs              # 手绘自由墨迹采样、抗旋转归一化与二次曲线渲染
-│       ├── overlays.rs         # 固定高度双向过渡设置中心、固定上沿命令面板、HUD、倍率徽章与右键菜单
-│       └── welcome.rs          # 现代书桌主页（拖放开书区、快捷入口、带真实进度的最近书架）
+│       ├── overlays.rs         # 文件菜单、主题下拉、标签右键、命令面板、HUD、四页设置中心与字体选择器
+│       └── welcome.rs          # 现代书桌主页（多格式拖放区、最近阅读书架与作者朝禊ASOGI落款外链）
 ├── plugins/                    # 开箱即用的示例 Mod 插件
 │   ├── markdown-quote/         # 示例脚本插件：将选中文本格式化为 Markdown 引用（含书名与页码）
 │   └── matcha-paper-theme/     # 示例主题插件：抹茶纸感自定义主题包
@@ -109,14 +125,10 @@ Asako-View/
 - 支持高亮、下划线、删除线、手绘墨迹与便签批注，所有操作进入 `UndoStack`（支持 `Ctrl+Z` / `Ctrl+Y`）。
 - **原子安全保存**：用户按 `Ctrl+S` 保存到 PDF 时，先通过 PDFium 写入同目录临时文件 `*.asako.tmp`，校验写入成功后再原子替换目标文件，杜绝中途异常损坏珍贵电子书。同时提供 `Ctrl+Shift+S`「另存为」和自动轻量会话恢复（记录每本书的上次页码与缩放）。
 
-## 六、插件 / Mod 系统设计（V1）
+## 六、完全开放的插件 / Mod 系统与用户数据分离（v0.5.0）
 
-- 启动时自动扫描 `./plugins/` 与 `%APPDATA%/AsakoView/plugins/` 下包含 `plugin.toml` 的目录。
-- **三大开箱扩展点**：
-  1. **主题包 Mod（`theme.toml`）**：无需写代码，配置一组色板即可注册到主题切换器。
-  2. **脚本命令 Mod（`main.rhai`）**：注册到命令面板（`Ctrl+K`）与工具栏插件菜单，可读取当前文档元信息（文件名、总页数、当前页、选中文本）并执行动作（写入剪贴板、弹出通知、跳页、插入标注等）。
-  3. **划词快捷动作 Mod**：注册到划词悬浮栏，选中任意文字一键触发自定义加工（如「复制为带出处 Markdown 引用」「字数统计」）。
-- 设置面板内提供可视化「插件管理器」：查看已装 Mod、一键开关启用/禁用、热重载插件目录、一键在资源管理器中打开 `plugins` 文件夹。
+- **独立用户数据与备份（`asako-core/src/storage.rs` + `backup.rs`）**：配置（`settings.toml`）、本地标注（`annotations.toml`）与用户插件（`plugins\`）严格存放在系统目录 `%APPDATA%\AsakoView\` 下，与软件程序本体彻底分离；支持 `.asakobak`（ZIP）完整导出与导入（导入前全量验包、排空后台写者并在 `backups\` 自动留存回滚副本，导入后全窗热重载）。
+- **完全开放的开源插件体系**：启动时自动扫描 `./plugins/` 与 `%APPDATA%\AsakoView\plugins/`，允许同一插件同时提供主题、多文件 Rhai 脚本与 5 类生命周期钩子；取消操作数/大小/动作数硬限制，开放文件读写、进程/Shell、JSON/TOML、时间与 15 种宿主动作，并通过协作式取消令牌、Console 日志面板与 `--safe-mode` 保障可控调试体验。
 
 ## 七、面向未来的多格式文档能力架构（`DocumentCapabilities`）
 

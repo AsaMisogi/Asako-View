@@ -15,7 +15,98 @@ fn group(t: Theme) -> Div {
 fn outside(p: Point<Pixels>, w: &Window) -> bool {
     p.y > px(36. + 36.) || p.y < px(0.) || p.x < px(0.) || p.x > w.viewport_size().width
 }
+#[derive(Clone, Copy)]
+pub struct TabDrag {
+    pub id: TabId,
+    origin: Point<Pixels>,
+    p: Point<Pixels>,
+    original: usize,
+    grab_x: f32,
+    pub started: bool,
+    pub detach: bool,
+}
 impl WorkspaceWindow {
+    // 只移动被抓取的一项，取消时还原原下标；期间新增的标签不能被旧快照覆盖。
+    pub fn cancel_tab_drag(&mut self) -> bool {
+        let Some(Drag::Tab(d)) = self.drag else {
+            return false;
+        };
+        self.drag = None;
+        if let Some(i) = self.nav.tabs.iter().position(|&id| id == d.id) {
+            self.nav.tabs.remove(i);
+            self.nav
+                .tabs
+                .insert(d.original.min(self.nav.tabs.len()), d.id);
+        }
+        self.reveal = true;
+        true
+    }
+    pub fn tab_ghost(
+        &mut self,
+        d: TabDrag,
+        dims: gpui::Size<Pixels>,
+        cx: &App,
+        frame: &mut anim::Frame,
+    ) -> Div {
+        let t = theme(cx);
+        let tab = tab(cx, d.id);
+        let v = self.ui.detach.to(f32::from(d.detach), 125, frame);
+        let x = (d.p.x - px(d.grab_x)).clamp(px(4.), (dims.width - px(TAB + 4.)).max(px(4.)));
+        let y = (d.p.y - px(14.)).clamp(px(4.), (dims.height - px(76.)).max(px(4.)));
+        col()
+            .absolute()
+            .left(x)
+            .top(px(5.) + (y - px(5.)) * v)
+            .w(px(TAB))
+            .h(px(34. + 32. * v))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(mix(t.line, t.accent, 0.7))
+            .rounded(px(9.))
+            .shadow_lg()
+            .opacity(0.96)
+            .overflow_hidden()
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(32.))
+                    .px(px(12.))
+                    .gap(px(8.))
+                    .child(icon(tab.icon(), 16.).text_color(t.accent))
+                    .child(div().min_w_0().truncate().child(tab.title())),
+            )
+            .when(v > 0., |d| {
+                d.child(
+                    row()
+                        .flex_none()
+                        .h(px(32.))
+                        .bg(t.soft)
+                        .text_color(t.accent)
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .opacity(v)
+                        .child(icon("tear", 15.).text_color(t.accent))
+                        .child("松开以移到独立窗口"),
+                )
+            })
+    }
+    pub fn theme_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let anchor = self.theme_anchor.clone();
+        self.button(
+            "theme",
+            "切换主题",
+            Cmd::ThemeMenu,
+            self.modal == Modal::ThemeMenu,
+            cx,
+        )
+        .relative()
+        .child(
+            gpui::canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                .absolute()
+                .inset_0(),
+        )
+    }
+
     pub fn tear(&mut self, id: TabId, pos: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         if self.transferring.is_some() {
             return;
@@ -65,6 +156,10 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
+                            Drag::Text(id, start, _) => {
+                                this.drag_text(id, start, p, cx);
+                            }
+                            Drag::Scroll(g) => this.drag_scroll(g, p),
                             Drag::Rail(grab) => this.drag_rail(grab, p, cx),
                             Drag::Pan(start) => {
                                 if let Some(id) = this.nav.reading() {
@@ -82,7 +177,14 @@ impl WorkspaceWindow {
                             }
                             Drag::Select(origin) => this.selecting(origin, p, cx),
                             Drag::Ink(id) => this.extend_ink(id, p, cx),
-                            Drag::Tab(id, _, _) => {
+                            Drag::Tab(mut d) => {
+                                let diff = p - d.origin;
+                                if !d.started && f32::from(diff.x).hypot(f32::from(diff.y)) < 5. {
+                                    return;
+                                }
+                                d.started = true;
+                                d.p = p;
+                                let id = d.id;
                                 let detach = outside(p, w);
                                 if !detach
                                     && let Some(from) = this.nav.tabs.iter().position(|t| *t == id)
@@ -97,7 +199,8 @@ impl WorkspaceWindow {
                                         this.nav.tabs.insert(to, id);
                                     }
                                 }
-                                this.drag = Some(Drag::Tab(id, p, detach));
+                                d.detach = detach;
+                                this.drag = Some(Drag::Tab(d));
                             }
                         }
                         cx.notify();
@@ -114,6 +217,9 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::Text(id, start, single) = drag {
+                            this.end_text_drag(id, start, e.position, single, w, cx);
+                        }
                         if let Drag::Rail(grab) = drag {
                             this.drag_rail(grab, e.position, cx);
                             if let Some(id) = this.nav.reading() {
@@ -152,10 +258,11 @@ impl WorkspaceWindow {
                             this.extend_ink(id, e.position, cx);
                             this.finish_ink(id, cx);
                         }
-                        if let Drag::Tab(id, ..) = drag
+                        if let Drag::Tab(d) = drag
+                            && d.started
                             && outside(e.position, w)
                         {
-                            this.tear(id, e.position, w, cx);
+                            this.tear(d.id, e.position, w, cx);
                         }
                         cx.notify();
                     });
@@ -183,7 +290,7 @@ impl WorkspaceWindow {
     }
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 230.)
+        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 264.)
             .min(TAB * self.nav.tabs.len() as f32);
         if self.reveal {
             self.reveal = false;
@@ -191,7 +298,7 @@ impl WorkspaceWindow {
                 .nav
                 .tabs
                 .iter()
-                .position(|&id| Some(id) == self.nav.reading())
+                .position(|&id| Some(id) == self.nav.active)
             {
                 let x = f32::from(self.tab_scroll.offset().x);
                 let offset = x.min(width - (i + 1) as f32 * TAB).max(-(i as f32) * TAB);
@@ -213,10 +320,45 @@ impl WorkspaceWindow {
                 }
             }));
         for &id in &self.nav.tabs {
-            let s = doc(cx, id);
-            let active = self.nav.reading() == Some(id);
-            let name = filename(&s.meta.path);
-            let path = s.meta.path.display().to_string();
+            let s = tab(cx, id);
+            let active = self.nav.reading() == Some(id)
+                || self.nav.active == Some(id) && matches!(s.content, TabContent::Home);
+            let glyph = s.icon();
+            if matches!(self.drag,Some(Drag::Tab(d)) if d.id==id && d.started) {
+                tabs = tabs.child(
+                    row()
+                        .flex_none()
+                        .relative()
+                        .w(px(TAB))
+                        .h_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(4.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_dashed()
+                                .border_color(mix(t.line, t.accent, 0.55))
+                                .bg(mix(t.canvas, t.soft, 0.42)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(px(2.))
+                                .bg(t.accent)
+                                .rounded_full(),
+                        ),
+                );
+                continue;
+            }
+            let name = s.title();
+            let path = s
+                .path()
+                .map_or_else(|| name.clone(), |p| p.display().to_string());
+            let dirty = s.text().is_some_and(|s| s.file.borrow().buf.is_dirty())
+                || s.pdf().is_some_and(|s| app(cx).notes.dirty(&s.meta.path));
             let tab = row()
                 .id(("tab", id))
                 .group("tab")
@@ -228,7 +370,7 @@ impl WorkspaceWindow {
                 .px(px(9.))
                 .gap(px(7.))
                 .rounded_t(px(8.))
-                .text_size(px(12.))
+                .text_size(ui_size(12.))
                 .text_color(t.muted)
                 .cursor_pointer()
                 .when(active, |r| {
@@ -250,16 +392,16 @@ impl WorkspaceWindow {
                 })
                 .when(!active, |r| r.hover(move |s| s.bg(t.elevated)))
                 .active(move |s| s.bg(t.line))
-                .map(|r| self.icon_events(r, anim::IconId("tab", "file", id), cx))
+                .map(|r| self.icon_events(r, anim::IconId("tab", glyph, id), cx))
                 .child(self.glyph(
-                    anim::IconId("tab", "file", id),
+                    anim::IconId("tab", glyph, id),
                     14.,
                     active,
                     if active { t.accent } else { t.muted },
                     cx,
                 ))
                 .child(div().min_w_0().flex_1().truncate().child(name))
-                .when(app(cx).notes.dirty(&s.meta.path), |r| {
+                .when(dirty, |r| {
                     r.child(div().rounded_full().size(px(6.)).bg(t.accent))
                 })
                 .child(
@@ -299,8 +441,24 @@ impl WorkspaceWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                        let Some(original) = this.nav.tabs.iter().position(|&i| i == id) else {
+                            return;
+                        };
+                        let left = this.tabs_left(cx)
+                            + original as f32 * TAB
+                            + f32::from(this.tab_scroll.offset().x);
                         this.activate(id, w, cx);
-                        this.drag = Some(Drag::Tab(id, e.position, false));
+                        this.reveal = false;
+                        this.ui.detach = Default::default();
+                        this.drag = Some(Drag::Tab(TabDrag {
+                            id,
+                            original,
+                            p: e.position,
+                            origin: e.position,
+                            grab_x: f32::from(e.position.x) - left,
+                            started: false,
+                            detach: false,
+                        }));
                     }),
                 )
                 .on_mouse_down(
@@ -315,22 +473,6 @@ impl WorkspaceWindow {
                         cx.notify();
                     }),
                 );
-            // 复用已重排的槽位坐标；绝对定位的指示线不占宽，随标签滚动、裁剪。
-            let tab = tab.when(
-                matches!(self.drag,Some(Drag::Tab(d,_,false)) if d==id) && self.nav.tabs.len() > 1,
-                |r| {
-                    r.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(3.))
-                            .bottom(px(3.))
-                            .w(px(2.))
-                            .rounded_full()
-                            .bg(t.accent),
-                    )
-                },
-            );
             tabs = tabs.child(tab);
         }
         let mut bar = row()
@@ -339,30 +481,66 @@ impl WorkspaceWindow {
             .h(px(36.))
             .bg(t.chrome)
             .child(
-                row()
-                    .w(px(LEFT))
-                    .h_full()
-                    .justify_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(logo(21.)),
+                row().w(px(LEFT)).h_full().justify_center().child(
+                    row()
+                        .id("file-menu")
+                        .size(px(30.))
+                        .justify_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(self.modal == Modal::FileMenu, |r| {
+                            r.bg(t.soft).border_1().border_color(t.accent)
+                        })
+                        .hover(move |r| r.bg(t.elevated).shadow_sm())
+                        .active(move |r| r.bg(t.line))
+                        .child(logo(25.))
+                        .tooltip(|_, cx| cx.new(|_| Tip("文件".into())).into())
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
+                ),
             )
             .when(self.header(cx) == 36., |b| {
                 b.child(row().w(px(36.)).child(self.home_button(cx)))
             })
             .child(tabs)
-            .child(div().id("add-tab").mx(px(5.)).child(self.button_in(
-                anim::IconId("tab", "plus", 0),
-                "打开 PDF|Ctrl+O",
-                Cmd::Open,
-                false,
-                cx,
-            )))
+            .child(
+                div()
+                    .id("add-tab")
+                    .when(app(cx).test, |r| {
+                        r.relative().child(self.probe(smoke::ADD_TAB))
+                    })
+                    .mx(px(5.))
+                    .child(self.button_in(
+                        anim::IconId("tab", "plus", 0),
+                        "新建主页标签|Ctrl+T",
+                        Cmd::NewHome,
+                        false,
+                        cx,
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             );
+        let collapsed = app(cx).config.bars_collapsed;
+        bar = bar.child(
+            self.button_in(
+                anim::IconId("tab", if collapsed { "expand" } else { "bars" }, 0),
+                if collapsed {
+                    "展开工具栏与底栏|Ctrl+Shift+B"
+                } else {
+                    "收起工具栏与底栏|Ctrl+Shift+B"
+                },
+                Cmd::BarsToggle,
+                collapsed,
+                cx,
+            )
+            .when(app(cx).test, |r| {
+                r.relative().child(self.probe(smoke::BARS))
+            })
+            .mr(px(6.)),
+        );
         for name in [
             "minus",
             if w.is_maximized() { "restore" } else { "max" },
@@ -396,17 +574,17 @@ impl WorkspaceWindow {
                     })
                     .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
                     .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
-                    .on_click(move |_, w, cx| {
+                    .on_click(cx.listener(move |this, _, w, cx| {
                         #[cfg(windows)]
                         if matches!(name, "minus" | "close") && tray::hide(w, cx, name == "close") {
                             return;
                         }
                         match name {
                             "minus" => w.minimize_window(),
-                            "close" => w.remove_window(),
+                            "close" => this.close_plan(save::Target::Window, w, cx),
                             _ => w.zoom_window(),
                         }
-                    }),
+                    })),
             );
         }
         bar
@@ -439,7 +617,7 @@ impl WorkspaceWindow {
                 .child(line(t));
         }
         left = left
-            .child(tool("open", "打开 PDF|Ctrl+O", Open, false, cx))
+            .child(tool("open", "打开文档|Ctrl+O", Open, false, cx))
             .child(tool(
                 "tear",
                 "在新窗口打开|Ctrl+Shift+O",
@@ -447,7 +625,13 @@ impl WorkspaceWindow {
                 false,
                 cx,
             ));
+        if let Some(id) = reading
+            && tab(cx, id).flow().is_some()
+        {
+            return self.flow_toolbar(id, left, w, cx);
+        }
         if let Some(id) = reading {
+            middle = middle.child(self.mode_pill(id, cx));
             let s = doc(cx, id);
             let caps = s.capabilities();
             if caps.save_back {
@@ -528,7 +712,20 @@ impl WorkspaceWindow {
                 }
                 middle = middle.child(marks);
             }
-            if caps.text_selection || caps.thumbnails {
+            if w.viewport_size().width >= px(1040.) && !self.pen {
+                right = right.child(
+                    group(t)
+                        .child(self.text_chip("A−", Font(-1), false, cx).tooltip(|_, cx| {
+                            cx.new(|_| Tip("纸面等比缩小 · 文字版可单调字号|Ctrl+Alt+-".into()))
+                                .into()
+                        }))
+                        .child(self.text_chip("A+", Font(1), false, cx).tooltip(|_, cx| {
+                            cx.new(|_| Tip("纸面等比放大 · 文字版可单调字号|Ctrl+Alt+=".into()))
+                                .into()
+                        })),
+                );
+            }
+            if (caps.text_selection || caps.thumbnails) && w.viewport_size().width >= px(960.) {
                 let mut group = group(t);
                 if caps.text_selection {
                     group = group.child(tool(
@@ -581,8 +778,8 @@ impl WorkspaceWindow {
                         r.child(self.glyph(glyph, 16., active, t.muted, cx))
                     })
                     .child(
-                        mono()
-                            .text_size(px(13.))
+                        mono(cx)
+                            .text_size(ui_size(13.))
                             .child(format!("{:.0}%", s.displayed().zoom() * 100.)),
                     )
                     .child(icon("down", 12.).text_color(t.muted))
@@ -629,7 +826,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(line(t))
-            .child(tool("theme", "切换主题", Cycle, false, cx))
+            .child(self.theme_button(cx))
             .when(self.supports(Invert, cx), |r| {
                 r.child(tool("night", "夜间纸面", Invert, c.dark_invert, cx))
             })

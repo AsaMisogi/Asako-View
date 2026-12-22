@@ -1,7 +1,11 @@
 //! 页序号、字符序号从 0 开始。所有页内坐标以显示页左上为原点，向右、向下为正。
 //! 后端负责消化源文件自带的旋转和裁切；用户旋转是视图变换，不改动标注原始坐标。
 use crate::tile::{Priority, RasterKey, ViewportGen};
-use std::{ops::Range, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);
@@ -13,10 +17,29 @@ pub enum DocumentKind {
     Image,
     Comic,
     Markdown,
+    Code,
     #[serde(alias = "Ebook")]
     Epub,
     #[serde(alias = "Text")]
     PlainText,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Reading,
+    Source,
+}
+
+/// 字节偏移相对于解码和统一换行后的文本。文件变更后可用滚动比例兜底。
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextBookmark {
+    pub path: PathBuf,
+    pub byte_offset: usize,
+    pub scroll_ratio: f64,
+    pub view_mode: ViewMode,
 }
 
 /// UI 和命令路由共用这张能力表。未声明的能力默认关闭，不能因有页图就假定有文字层。
@@ -44,8 +67,83 @@ pub struct DocumentCapabilities {
     pub save_back: bool,
     /// 纸面像素适用夜间反色，不反转自然图像。
     pub paper_invert: bool,
+    pub dual_mode: bool,
+    /// 编辑的是文档正文；PDF 标注写回并不等于可以编辑 PDF 正文。
+    pub editable: bool,
+    pub font_scale: bool,
 }
 impl DocumentKind {
+    /// 仅按文件名分流，不在 UI 线程试读文件。文本解码器另做二进制检测。
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Some(match ext.as_str() {
+            "pdf" => Self::Pdf,
+            "md" | "mdx" | "mdown" | "markdown" | "mkd" | "mkdn" | "mdwn" | "rmd" | "qmd" => {
+                Self::Markdown
+            }
+            "txt" | "text" | "log" | "csv" | "tsv" | "rst" | "org" | "adoc" | "asciidoc"
+            | "srt" | "ass" | "vtt" | "nfo" | "lst" | "out" | "tex" | "diff" | "patch" => {
+                Self::PlainText
+            }
+            "rs" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hh" | "hxx" | "m" | "mm" | "cs"
+            | "fs" | "fsx" | "go" | "java" | "kt" | "kts" | "scala" | "swift" | "dart" | "py"
+            | "pyw" | "pyi" | "rb" | "php" | "pl" | "r" | "lua" | "rhai" | "sql" | "graphql"
+            | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte"
+            | "html" | "htm" | "xhtml" | "xml" | "xaml" | "svg" | "css" | "scss" | "sass"
+            | "less" | "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "yaml" | "yml"
+            | "toml" | "ini" | "conf" | "config" | "cfg" | "env" | "properties" | "gradle"
+            | "cmake" | "mk" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd"
+            | "vbs" | "hs" | "zig" | "ex" | "exs" | "jl" | "clj" | "vim" | "proto" | "asm" => {
+                Self::Code
+            }
+            _ if matches!(
+                name.as_str(),
+                "readme"
+                    | "license"
+                    | "licence"
+                    | "copying"
+                    | "authors"
+                    | "changelog"
+                    | "notice"
+                    | "todo"
+            ) =>
+            {
+                Self::PlainText
+            }
+            _ if matches!(
+                name.as_str(),
+                "makefile"
+                    | "gnumakefile"
+                    | "dockerfile"
+                    | "containerfile"
+                    | "gemfile"
+                    | "rakefile"
+                    | "procfile"
+                    | ".env"
+                    | ".gitignore"
+                    | ".gitattributes"
+                    | ".gitconfig"
+                    | ".editorconfig"
+                    | ".dockerignore"
+                    | ".bashrc"
+                    | ".zshrc"
+                    | ".profile"
+                    | ".npmrc"
+                    | "cargo.lock"
+            ) || name.starts_with(".env.")
+                || name.starts_with("dockerfile.") =>
+            {
+                Self::Code
+            }
+            _ => return None,
+        })
+    }
+
     pub fn capabilities(&self) -> DocumentCapabilities {
         let canvas = DocumentCapabilities {
             canvas_zoom: true,
@@ -66,6 +164,8 @@ impl DocumentKind {
         };
         match self {
             Self::Pdf => DocumentCapabilities {
+                dual_mode: true,
+                font_scale: true,
                 text_selection: true,
                 text_search: true,
                 outline: true,
@@ -76,11 +176,18 @@ impl DocumentKind {
             Self::Image => canvas,
             Self::Comic => book,
             // 流式内容用主题和字号重排，目录锚点独立于固定页码。
-            Self::Markdown | Self::Epub => DocumentCapabilities {
+            Self::Epub => DocumentCapabilities {
                 outline: true,
                 ..text
             },
-            Self::PlainText => text,
+            Self::Markdown | Self::Code | Self::PlainText => DocumentCapabilities {
+                outline: true,
+                save_back: true,
+                dual_mode: true,
+                editable: true,
+                font_scale: true,
+                ..text
+            },
         }
     }
 }
@@ -226,12 +333,13 @@ mod tests {
         use DocumentKind::*;
         // 位序与结构体字段顺序一致；完整检查每一个开、关位。
         for (kind, expected) in [
-            (Pdf, "11111111111"),
-            (Image, "00110010000"),
-            (Comic, "11110010100"),
-            (Markdown, "00001101000"),
-            (Epub, "00001101000"),
-            (PlainText, "00001100000"),
+            (Pdf, "11111111111101"),
+            (Image, "00110010000000"),
+            (Comic, "11110010100000"),
+            (Markdown, "00001101010111"),
+            (Code, "00001101010111"),
+            (Epub, "00001101000000"),
+            (PlainText, "00001101010111"),
         ] {
             let c = kind.capabilities();
             let actual: String = [
@@ -246,6 +354,9 @@ mod tests {
                 c.thumbnails,
                 c.save_back,
                 c.paper_invert,
+                c.dual_mode,
+                c.editable,
+                c.font_scale,
             ]
             .into_iter()
             .map(|b| if b { '1' } else { '0' })
@@ -253,6 +364,24 @@ mod tests {
             assert_eq!(actual, expected, "{kind:?}");
         }
         assert_eq!(toml::Value::try_from(Pdf).unwrap().as_str(), Some("Pdf"));
+    }
+    #[test]
+    fn dispatch_by_file_name() {
+        use DocumentKind::*;
+        for (file, kind) in [
+            ("示例.PDF", Pdf),
+            ("a.Markdown", Markdown),
+            ("目录/README", PlainText),
+            ("LICENSE", PlainText),
+            ("Dockerfile", Code),
+            ("Makefile", Code),
+            (".env.local", Code),
+            ("页面.HTML", Code),
+            ("a.Json", Code),
+        ] {
+            assert_eq!(DocumentKind::from_path(Path::new(file)), Some(kind));
+        }
+        assert_eq!(DocumentKind::from_path(Path::new("a.exe")), None);
     }
     #[test]
     fn chinese_punctuation_joins_line_without_crossing_columns() {
