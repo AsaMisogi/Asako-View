@@ -44,10 +44,10 @@ Windows 本机 Release，三张样图逐张处理，每张一次。测试先裁�
 ## 回归检查
 
 ```powershell
-cargo test -p asako-image edit::
-cargo test -p asako-app picture::editor::
+cargo test -p asakoview-image edit::
+cargo test -p asakoview-app picture::editor::
 
 # 可选：真实大图只读，WebP 副本写入临时目录，回读核对尺寸后清理。
-$env:ASAKO_IMAGE_EDIT_SAMPLES = 'D:\样图\照片.jpg;D:\样图\线稿.png;D:\样图\合成.psd'
-cargo test -p asako-image --release edit::tests::real_batch_webp -- --ignored --nocapture
+$env:ASAKOVIEW_IMAGE_EDIT_SAMPLES = 'D:\样图\照片.jpg;D:\样图\线稿.png;D:\样图\合成.psd'
+cargo test -p asakoview-image --release edit::tests::real_batch_webp -- --ignored --nocapture
 ```

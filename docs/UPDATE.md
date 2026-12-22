@@ -14,11 +14,13 @@
 - 正式版使用构建时固定的公开仓和 RSA 公钥。清单地址是 GitHub [最新正式版附件](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) `/releases/latest/download/update.json`。下载程序时锁定清单中的确切版本，避免检查与下载之间发生换版。
 - 「国内优先」在公开下载 URL 前加 [https://gh-proxy.org/](https://gh-proxy.org/)，连接、传输或验证失败再试 GitHub。固定线路不自动换源。该服务是第三方代理，不需要额外上传，也不依赖自建服务器。代理可能滞后，签名可验证内容但不能保证代理一定返回最新版本。
 - 不信任镜像给出的下载地址或公钥。程序按固定规则拼接附件名，校验清单签名、仓库名和版本，再检查 ZIP 大小、SHA-256 和最终两个文件的大小与 SHA-256。只接受正式三段版本号且不降级；不执行下载包里的脚本。
-- 普通源码构建没有内置发布公钥，先**直连 GitHub 官方公开 API** 取得[附件摘要](https://github.blog/changelog/2025-06-03-releases-now-expose-digests-for-release-assets/)，再通过所选线路取清单、核对摘要。官方元数据不可用时不信任镜像。开发版默认查 `AsaMisogi/Asako-View`，可在编译前设 `ASAKO_UPDATE_REPO=所有者/公开下载仓`。请求不附带 GitHub 令牌或本机文件信息。
+- 普通源码构建没有内置发布公钥，先**直连 GitHub 官方公开 API** 取得[附件摘要](https://github.blog/changelog/2025-06-03-releases-now-expose-digests-for-release-assets/)，再通过所选线路取清单、核对摘要。官方元数据不可用时不信任镜像。开发版默认查 `AsaMisogi/Asako-View`，可在编译前设 `ASAKOVIEW_UPDATE_REPO=所有者/公开下载仓`。请求不附带 GitHub 令牌或本机文件信息。
 
 ## 从旧版换到 v0.11.0
 
-这一版改用了 `asako-view.exe`。请退出旧程序（包括托盘），把完整包解压到新目录，再启动新程序。设置、书签、收藏和个人插件继续从 `%APPDATA%\AsakoView` 读取。放在旧程序旁的自装插件可单独复制。
+这一版改用了 `asako-view.exe`。请退出旧程序（包括托盘），把完整包解压到新目录，再启动新程序。设置、书签、收藏和个人插件继续从 `%APPDATA%\AsakoView` 读取。放在旧程序旁的自装插件可单独复制。备份改用 `.asakoviewbak`，旧 `.asakobak` 仍可直接导入。
+
+- 自定 PDFium 和 Calibre 路径优先读取 `ASAKOVIEW_PDFIUM_PATH`、`ASAKOVIEW_EBOOK_CONVERT`，未设置时仍识别旧 `ASAKO_PDFIUM_PATH`、`ASAKO_EBOOK_CONVERT`。构建、测试与发布脚本统一使用 `ASAKOVIEW_` 前缀。
 
 - 重新创建指向新文件的快捷方式。用过文件关联的，在新版「设置 → 文件关联」重新注册需要的格式，再到「系统默认应用」确认。
 - 用过开机启动的，在「设置 → 系统与数据」重新打开「开机自动启动 AsakoView」（已开启则先关闭）。启动程序本身不会改写这些系统选项。
@@ -26,13 +28,13 @@
 
 ## 更新失败与恢复
 
-助手在程序旁的 `.asako-update-随机名` 目录工作。先等旧进程退出，重新验签并核对待装文件，备份为 `previous`，再逐个原子替换 DLL、EXE。替换失败或新版创建首窗前退出，助手尝试恢复并启动旧版。遇到长时间无回执的进程不会强制结束它。
+助手在程序旁的 `.asakoview-update-随机名` 目录工作。先等旧进程退出，重新验签并核对待装文件，备份为 `previous`，再逐个原子替换 DLL、EXE。替换失败或新版创建首窗前退出，助手尝试恢复并启动旧版。遇到长时间无回执的进程不会强制结束它。
 
 两个文件并非一次磁盘事务。断电或恢复失败时，先关闭这个目录下的程序和助手，查看对应目录里的 `update-error.txt`。可把完整的 `previous` 中的两份文件复制到空目录启动，也可以在新目录解压正式完整包。新版运行稳定后再清理旧的更新目录。不要删除 `%APPDATA%\AsakoView`。只读目录请先把便携版移到有写入权限的位置。
 
 ## 仅供本机使用的便携包
 
-没有更新签名证书时，使用 `cargo build --locked --release -p asako-app` 的产物。把 `target/release/asako-view.exe`、`runtime/pdfium.dll` 放在同一个空目录，附上该版 PDFium 的许可证和第三方声明，再压缩整个目录的内容。解压后从该目录启动程序验证。可选 Calibre、个人配置、收藏与样书都不打入包。
+没有更新签名证书时，使用 `cargo build --locked --release -p asakoview-app` 的产物。把 `target/release/asako-view.exe`、`runtime/pdfium.dll` 放在同一个空目录，附上该版 PDFium 的许可证和第三方声明，再压缩整个目录的内容。解压后从该目录启动程序验证。可选 Calibre、个人配置、收藏与样书都不打入包。
 
 本地包放在 `target/local-packages/`，不占用下方正式发布目录，不生成 `update.json`，不作为补丁基线。更新时退出程序，解压新版手动替换；如选择新目录，重新注册需要的打开方式。
 
@@ -78,9 +80,9 @@ $thumb = '当前用户证书的40位指纹'
 ## 开发验证
 
 ```powershell
-cargo test -p asako-update
+cargo test -p asakoview-update
 # 可选：用本机配置的发行仓检查在线元数据，不安装
-cargo test -p asako-update public_metadata -- --ignored --nocapture
+cargo test -p asakoview-update public_metadata -- --ignored --nocapture
 # Windows 隔离端到端：需要 runtime/pdfium.dll，无需正式证书、GitHub 登录或上架
 .\scripts\test-update.ps1
 ```

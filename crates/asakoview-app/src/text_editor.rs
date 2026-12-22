@@ -1,0 +1,1090 @@
+//! 正文与查找框分别注册输入实体。编辑坐标是全文 UTF-8；只在系统边界转换
+//! UTF-16。命中、上下移动、光标和候选窗都复用 paint 实际用过的 WrappedLine。
+use super::*;
+use asakoview_text::{TextBuffer, TextMatch};
+use gpui::{
+    EntityInputHandler, FocusHandle, ListAlignment, ListOffset, ListState, UTF16Selection,
+    WrappedLine,
+};
+use std::{cell::RefCell, ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub struct Hit {
+    /// 多列排版用整个格子命中，不能按文字末端猜测边界（特别是空格、空单元格）。
+    pub cell: Option<Bounds<Pixels>>,
+    pub origin: Point<Pixels>,
+    pub height: Pixels,
+    pub line: Rc<WrappedLine>,
+    pub start: usize,
+    // 富文本的显示字节与 Markdown 源字节并非一一对应。
+    pub spans: Vec<(Range<usize>, Range<usize>, Option<String>)>,
+}
+impl Hit {
+    pub fn source(&self, offset: usize) -> usize {
+        for (a, b, _) in &self.spans {
+            if offset <= a.end {
+                return if offset == a.end {
+                    b.end
+                } else {
+                    b.start + offset.saturating_sub(a.start).min(b.len())
+                };
+            }
+        }
+        self.start + offset
+    }
+    pub fn at(&self, p: Point<Pixels>) -> usize {
+        let mut relative = p - self.origin;
+        relative.y = relative.y.clamp(
+            px(0.),
+            self.height * (1 + self.line.wrap_boundaries.len()) as f32 - px(0.5),
+        );
+        self.line
+            .closest_index_for_position(relative, self.height)
+            .unwrap_or_else(|n| n)
+            .min(self.line.len())
+    }
+    pub fn caret(&self, n: usize) -> Option<Bounds<Pixels>> {
+        let offset = if self.spans.is_empty() {
+            n.checked_sub(self.start)?
+        } else {
+            let (a, b, _) = self
+                .spans
+                .iter()
+                .find(|(_, b, _)| b.start <= n && n <= b.end)?;
+            a.start + (n - b.start).min(a.len())
+        };
+        let mut pos = self.line.position_for_index(offset, self.height)?;
+        // 恰好在折行边界时，GPUI 默认给出上一视觉行的尾部；插入点应在下一行首。
+        if let Some(i) = self.line.wrap_boundaries.iter().position(|b| {
+            self.line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index == offset
+        }) {
+            pos = point(px(0.), self.height * (i + 1) as f32);
+        }
+        Some(Bounds::new(self.origin + pos, size(px(1.5), self.height)))
+    }
+}
+pub type Geometry = Rc<RefCell<Vec<Hit>>>;
+pub struct Flow {
+    pub list: ListState,
+    pub motion: flow_scroll::Motion,
+    pub fraction: Option<(usize, f32)>,
+    pub hit_items: Vec<usize>,
+    pub zoom: f64,
+    pub x: f32,
+    pub head: usize,
+    pub anchor: usize,
+    pub marked: Option<Range<usize>>,
+    pub geometry: Geometry,
+    pub query: String,
+    pub hits: Vec<TextMatch>,
+    pub index: usize,
+    pub pending: Option<gpui::Task<()>>,
+    pub reveal: bool,
+    /// 闪烁只在当前窗口有插入点时唤醒；输入与移动都从亮相位重新开始。
+    pub blink_start: Instant,
+    pub blink_timer: Option<gpui::Task<()>>,
+    pub metrics: (f32, f32, bool),
+    pub display_size: Option<anim::Tween>,
+    pub jump: Option<(usize, anim::Tween)>,
+}
+impl Default for Flow {
+    fn default() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, px(320.)),
+            motion: Default::default(),
+            fraction: None,
+            hit_items: vec![],
+            zoom: 1.,
+            x: 0.,
+            head: 0,
+            anchor: 0,
+            marked: None,
+            geometry: Default::default(),
+            query: String::new(),
+            hits: vec![],
+            index: 0,
+            pending: None,
+            reveal: false,
+            blink_start: Instant::now(),
+            blink_timer: None,
+            metrics: Default::default(),
+            display_size: None,
+            jump: None,
+        }
+    }
+}
+impl Flow {
+    /// 远距离目录跳转先直接选中目标，再用很小的页内行程落位；不会为过渡
+    /// 逐一测量经过的几千个块。手动滚动、选字和模式切换随时能接管。
+    pub fn animate(&mut self, target: f32, frame: &mut anim::Frame) -> f32 {
+        if let Some((index, offset)) = &mut self.jump {
+            let y = offset.to(0., 140, frame);
+            self.list.scroll_to(ListOffset {
+                item_ix: *index,
+                offset_in_item: px(y),
+            });
+            if !offset.running() {
+                self.jump = None;
+            }
+        }
+        self.display_size
+            .get_or_insert_with(|| anim::Tween::at(target))
+            .to(target, 105, frame)
+    }
+    pub fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.head.max(self.anchor)
+    }
+    pub fn move_to(&mut self, p: usize, extend: bool) {
+        self.brake();
+        self.blink_start = Instant::now();
+        self.blink_timer = None;
+        self.head = p;
+        if !extend {
+            self.anchor = p;
+        }
+        self.marked = None;
+    }
+    pub fn scroll(&self, i: usize) {
+        self.list.scroll_to(ListOffset {
+            item_ix: i.min(self.list.item_count().saturating_sub(1)),
+            offset_in_item: px(0.),
+        });
+    }
+    pub fn reset(&self, n: usize, i: usize) {
+        self.list.reset(n);
+        self.scroll(i);
+    }
+    pub fn clear_search(&mut self) {
+        self.hits.clear();
+        self.hit_items.clear();
+        self.pending = None;
+        self.query.clear();
+        self.index = 0;
+    }
+    // 按实际视觉行而非固定行高跳转。跨段留白、标题和表格行高都不同；
+    // 只比较目标方向的行，再在最近一行按横坐标命中，避免停在原行。
+    fn adjacent(&self, up: bool) -> Option<usize> {
+        let caret = self.caret(self.head)?;
+        let g = self.geometry.borrow();
+        let mut best = None;
+        for h in g.iter() {
+            let n = h.line.wrap_boundaries.len() + 1;
+            let y = if up {
+                let k = ((caret.top() - h.origin.y) / h.height)
+                    .floor()
+                    .min(n as f32);
+                if k < 1. {
+                    continue;
+                }
+                h.origin.y + h.height * (k - 0.5)
+            } else {
+                let k = ((caret.bottom() - h.origin.y) / h.height).ceil().max(0.);
+                if k >= n as f32 {
+                    continue;
+                }
+                h.origin.y + h.height * (k + 0.5)
+            };
+            let p = point(caret.left(), y);
+            let dx = (h.origin.x - p.x)
+                .max(p.x - h.origin.x - h.line.unwrapped_layout.width)
+                .max(px(0.));
+            let distance = f32::from((y - caret.center().y).abs()) * 10000. + f32::from(dx);
+            if best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, h.source(h.at(p))));
+            }
+        }
+        best.map(|(_, n)| n)
+    }
+    pub fn nearest(&self, p: Point<Pixels>) -> Option<(usize, Option<String>)> {
+        let g = self.geometry.borrow();
+        let h = g.iter().min_by_key(|h| {
+            if h.cell.is_some_and(|cell| cell.contains(&p)) {
+                return 0;
+            }
+            let d = p - h.origin;
+            let dy = (-d.y)
+                .max(d.y - h.height * (1 + h.line.wrap_boundaries.len()) as f32)
+                .max(px(0.));
+            let dx = (-d.x).max(d.x - h.line.unwrapped_layout.width).max(px(0.));
+            1 + (f32::from(dy) * 10000. + f32::from(dx)) as usize
+        })?;
+        let at = h.at(p);
+        let link = h
+            .spans
+            .iter()
+            .find(|(r, _, _)| r.contains(&at))
+            .and_then(|s| s.2.clone());
+        Some((h.source(at), link))
+    }
+    pub fn caret(&self, n: usize) -> Option<Bounds<Pixels>> {
+        self.geometry.borrow().iter().find_map(|h| h.caret(n))
+    }
+}
+pub fn rebuild(file: &SharedFile, cx: &mut App) {
+    let weak = Rc::downgrade(file);
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(105))
+            .await;
+        let Some(file) = weak.upgrade() else { return };
+        let (text, lang, json, revision) = {
+            let f = file.borrow();
+            (
+                f.buf.text().to_owned(),
+                f.lang,
+                f.title().to_ascii_lowercase().ends_with(".json"),
+                f.buf.revision(),
+            )
+        };
+        let preview = cx
+            .background_spawn(async move { Preview::build(&text, lang, json, revision) })
+            .await;
+        cx.update(|cx| {
+            if file.borrow().buf.revision() != revision {
+                return;
+            }
+            let mut f = file.borrow_mut();
+            let mut preview = preview;
+            if let Some(o) = &f.office {
+                preview.office_outline(o, &f.buf);
+            }
+            let editing = app(cx)
+                .sessions
+                .values()
+                .filter_map(TabEntry::text)
+                .any(|s| Rc::ptr_eq(&s.file, &file) && s.inline.is_some());
+            // 必须先记录投影里的滚动锚点，再取走旧投影。否则会把显示坐标二次转换。
+            let keep_projection = editing && f.projecting;
+            let anchors = app(cx)
+                .sessions
+                .iter()
+                .filter_map(|(&id, e)| {
+                    let s = e
+                        .text()
+                        .filter(|s| Rc::ptr_eq(&s.file, &file) && s.mode == ViewMode::Reading)?;
+                    Some((
+                        id,
+                        s.top(&f),
+                        s.flow.list.logical_scroll_top().offset_in_item,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if keep_projection {
+                preview.pretty = f.preview.pretty.take();
+            }
+            let old = std::mem::replace(&mut f.preview, preview);
+            f.projecting = false;
+            for (id, mut byte, offset) in anchors {
+                let s = tab_mut(cx, id).text_mut().unwrap();
+                if !keep_projection && (f.preview.pretty.is_some() || old.pretty.is_some()) {
+                    let before = old.pretty.as_ref().unwrap_or(&f.buf);
+                    let after = f.display(s.mode);
+                    if before.text() != after.text() {
+                        s.flow.clear_search();
+                        let convert = |p| json_index(before.text(), after.text(), p);
+                        byte = convert(byte);
+                        s.flow.head = convert(s.flow.head);
+                        s.flow.anchor = convert(s.flow.anchor);
+                    }
+                }
+                if s.inline.is_some() {
+                    s.bind_inline(&f);
+                }
+                let count = s.count(&f);
+                let item_ix = s.item(&f, byte);
+                let list = &s.flow.list;
+                if count != list.item_count() {
+                    list.reset(count);
+                    list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: offset,
+                    });
+                } else if item_ix != list.logical_scroll_top().item_ix {
+                    list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: offset,
+                    });
+                }
+            }
+            cx.refresh_windows();
+        });
+    });
+    file.borrow_mut().parse = Some(task);
+}
+/// 同文件其他窗口的选区也要重定位；旧坐标即使没有越界，也可能指向半个汉字。
+fn changed(
+    id: TabId,
+    file: &SharedFile,
+    range: Range<usize>,
+    len: usize,
+    displayed: Option<Range<usize>>,
+    cx: &mut App,
+) {
+    let blocks = {
+        let f = &mut *file.borrow_mut();
+        f.preview
+            .md
+            .as_mut()
+            .map(|md| md.edit_blocks(f.buf.text(), range.clone(), len))
+    };
+    let f = file.borrow();
+    for (&other, e) in &mut state(cx).sessions {
+        let Some(s) = e.text_mut().filter(|s| Rc::ptr_eq(&s.file, file)) else {
+            continue;
+        };
+        let b = f.display(s.mode);
+        let range = if s.mode == ViewMode::Reading {
+            displayed.as_ref().unwrap_or(&range)
+        } else {
+            &range
+        };
+        let map = |n: usize| {
+            b.text().floor_char_boundary(if n <= range.start {
+                n
+            } else if n <= range.end {
+                range.start + len
+            } else {
+                n - range.len() + len
+            })
+        };
+        s.flow.clear_search();
+        if other != id {
+            s.flow.move_to(map(s.flow.head), true);
+            s.flow.anchor = map(s.flow.anchor);
+            s.inline = None;
+        } else {
+            s.flow
+                .move_to(b.text().floor_char_boundary(range.start + len), false);
+            if s.inline.is_some() {
+                s.bind_inline(&f);
+            }
+            s.flow.reveal = s.editable();
+        }
+        let list = &s.flow.list;
+        let n = s.count(&f);
+        if s.mode == ViewMode::Reading
+            && let Some((old, count)) = &blocks
+        {
+            if n != list.item_count() {
+                let top = list.logical_scroll_top();
+                list.splice(old.clone(), *count);
+                if old.contains(&top.item_ix) {
+                    list.scroll_to(ListOffset {
+                        item_ix: top.item_ix.min(old.start + count - 1),
+                        ..top
+                    });
+                }
+            }
+        } else if n != list.item_count() {
+            // 源码/纯文本只增删变动行，保留其余行的实测高度和首行的像素偏移。
+            let old = list.item_count();
+            let at = (b.line_of(range.start) + 1).min(old.min(n));
+            list.splice(at..at + old.saturating_sub(n), n.saturating_sub(old));
+        }
+    }
+    drop(f);
+    rebuild(file, cx);
+    cx.refresh_windows();
+}
+pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
+    let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
+        return false;
+    };
+    let mut f = file.borrow_mut();
+    let grid;
+    let mut caret = None;
+    let (r, text) = if f.kind == DocumentKind::Workbook {
+        let Some(change) =
+            text_view::office::grid_change(f.office.as_ref().unwrap(), &f.buf, r, text)
+        else {
+            return false;
+        };
+        caret = Some(change.caret);
+        grid = change.text;
+        (change.range, grid.as_str())
+    } else {
+        (r, text)
+    };
+    let projected = tab(cx, id).mode() == ViewMode::Reading
+        && (f.fresh() || f.projecting)
+        && f.preview.pretty.is_some();
+    let displayed = projected.then(|| r.clone());
+    let r = if projected {
+        let convert = |p| json_index(f.display(ViewMode::Reading).text(), f.buf.text(), p);
+        convert(r.start)..convert(r.end)
+    } else {
+        r
+    };
+    let old = f.buf.text().len();
+    let applied = if merge {
+        f.buf.replace_merged(r.clone(), text)
+    } else {
+        f.buf.replace(r.clone(), text)
+    };
+    if applied {
+        let len = f.buf.text().len() - (old - r.len());
+        f.projecting = projected;
+        if !projected {
+            f.preview.pretty = None;
+        }
+        if let Some(p) = &displayed {
+            f.preview.pretty.as_mut().unwrap().replace(p.clone(), text);
+        }
+        drop(f);
+        changed(id, &file, r, len, displayed, cx);
+    } else {
+        // 即使粘贴的是相同内容，下面重新定位单元格也需要借用文件。
+        drop(f);
+    }
+    if let Some(pos) = caret {
+        let s = tab_mut(cx, id).text_mut().unwrap();
+        s.flow.move_to(pos, false);
+        s.flow.reveal = true;
+        s.bind_inline(&file.borrow());
+    }
+    true
+}
+pub fn history(id: TabId, redo: bool, cx: &mut App) {
+    let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
+        return;
+    };
+    let mut f = file.borrow_mut();
+    let Some((start, removed, inserted)) = f.buf.history_change(redo) else {
+        return;
+    };
+    // 撤销也要同步显示投影，否则压缩 JSON 会短暂退回一条超长源码行。
+    let displayed = f.preview.pretty.as_ref().map(|view| {
+        let convert = |p| json_index(f.buf.text(), view.text(), p);
+        convert(start)..convert(start + removed)
+    });
+    if redo {
+        f.buf.redo();
+    } else {
+        f.buf.undo();
+    }
+    if let Some(p) = &displayed {
+        let value = f.buf.text()[start..start + inserted].to_owned();
+        f.preview
+            .pretty
+            .as_mut()
+            .unwrap()
+            .replace(p.clone(), &value);
+        f.projecting = true;
+    }
+    drop(f);
+    changed(id, &file, start..start + removed, inserted, displayed, cx);
+}
+fn units(b: &TextBuffer, r: Range<usize>) -> Range<usize> {
+    b.byte_to_utf16(r.start)..b.byte_to_utf16(r.end)
+}
+fn bytes(b: &TextBuffer, r: Range<usize>) -> Range<usize> {
+    b.utf16_to_byte(r.start)..b.utf16_to_byte(r.end)
+}
+pub struct EditorInput {
+    owner: gpui::WeakEntity<WorkspaceWindow>,
+    focus: FocusHandle,
+}
+impl EditorInput {
+    pub fn new(owner: gpui::WeakEntity<WorkspaceWindow>, focus: FocusHandle) -> Self {
+        Self { owner, focus }
+    }
+    fn id(&self, cx: &App) -> Option<TabId> {
+        let entity = self.owner.upgrade()?;
+        let view = entity.read(cx);
+        if view.modal != Modal::None || view.closing.is_some() {
+            return None;
+        }
+        let id = view.nav.reading()?;
+        tab(cx, id).text().filter(|s| s.editable()).map(|_| id)
+    }
+    fn session<'a>(&self, cx: &'a App) -> Option<&'a TextSession> {
+        tab(cx, self.id(cx)?).text()
+    }
+    fn insert(
+        &self,
+        r: Option<Range<usize>>,
+        text: &str,
+        mark: bool,
+        selection: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.id(cx) else { return };
+        let s = tab(cx, id).text().unwrap();
+        let file = s.file.clone();
+        let mode = s.mode;
+        if text == " "
+            && !mark
+            && s.flow.marked.is_none()
+            && self.owner.upgrade().is_some_and(|v| v.read(cx).space)
+        {
+            // Windows 可能在 KeyDown 后另发 WM_CHAR；待松键时只提交一次。
+            return;
+        }
+        let range = r
+            .map(|r| bytes(file.borrow().display(mode), r))
+            .or_else(|| s.flow.marked.clone())
+            .unwrap_or_else(|| s.flow.range());
+        let start = range.start;
+        let composing = s.flow.marked.is_some();
+        if mark && !composing {
+            file.borrow_mut().buf.end_edit_group();
+        }
+        if !replace(id, range, text, true, cx) {
+            return;
+        }
+        let mut file = file.borrow_mut();
+        let f = file.display(mode);
+        let flow = tab_mut(cx, id).flow_mut().unwrap();
+        let base = f.byte_to_utf16(start);
+        let end = f.utf16_to_byte(base + text.replace("\r\n", "\n").encode_utf16().count());
+        flow.move_to(end, false);
+        if mark && !text.is_empty() {
+            flow.marked = Some(start..end);
+            if let Some(sel) = selection {
+                flow.anchor = f.utf16_to_byte(base + sel.start).min(end);
+                flow.head = f.utf16_to_byte(base + sel.end).min(end);
+            }
+        } else if composing {
+            file.buf.end_edit_group();
+        }
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+}
+impl EntityInputHandler for EditorInput {
+    fn text_for_range(
+        &mut self,
+        r: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let s = self.session(cx)?;
+        let file = s.file.borrow();
+        let b = file.display(s.mode);
+        let r = bytes(b, r);
+        *actual = Some(units(b, r.clone()));
+        b.text().get(r).map(str::to_owned)
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let s = self.session(cx)?;
+        Some(UTF16Selection {
+            range: units(s.file.borrow().display(s.mode), s.flow.range()),
+            reversed: s.flow.head < s.flow.anchor,
+        })
+    }
+    fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.id(cx) {
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            let r = bytes(s.file.borrow().display(s.mode), r);
+            s.flow.anchor = r.start;
+            s.flow.head = r.end;
+            w.notify_text_selection_changed(&self.focus);
+            cx.refresh_windows();
+        }
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let s = self.session(cx)?;
+        let file = s.file.borrow();
+        let b = file.display(s.mode);
+        Some(b.byte_to_utf16(b.text().len()))
+    }
+    fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        let s = self.session(cx)?;
+        Some(units(
+            s.file.borrow().display(s.mode),
+            s.flow.marked.clone()?,
+        ))
+    }
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.id(cx) {
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            s.flow.marked = None;
+            s.file.borrow_mut().buf.end_edit_group();
+            w.notify_text_input_changed(&self.focus);
+            cx.refresh_windows();
+        }
+    }
+    fn replace_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert(r, text, false, None, w, cx);
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        r: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert(r, text, true, selection, w, cx);
+    }
+    fn bounds_for_range(
+        &mut self,
+        r: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let s = self.session(cx)?;
+        s.flow
+            .caret(s.file.borrow().display(s.mode).utf16_to_byte(r.start))
+            .or_else(|| s.flow.caret(s.flow.head))
+    }
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let s = self.session(cx)?;
+        Some(
+            s.file
+                .borrow()
+                .display(s.mode)
+                .byte_to_utf16(s.flow.nearest(p)?.0),
+        )
+    }
+}
+pub fn word(text: &str, byte: usize) -> Range<usize> {
+    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    let mut start = 0;
+    for end in segmenter.segment_str(text) {
+        if end > byte {
+            return start..end;
+        }
+        start = end;
+    }
+    start..start
+}
+/// 回车以选区起点为基准。只在阅览模式续写列表，源码、代码围栏和 Shift+Enter
+/// 保持普通换行；空列表项直接去掉前缀，不会无限生成空项目。
+fn line_break(b: &TextBuffer, r: Range<usize>, list: bool) -> (Range<usize>, String) {
+    let row = b.line_range(b.line_of(r.start)).unwrap();
+    let before = &b.text()[row.start..r.start];
+    let raw = before.trim_start_matches([' ', '\t']);
+    let indent = &before[..before.len() - raw.len()];
+    let plain = || (r.clone(), format!("\n{indent}"));
+    if !list || !r.is_empty() {
+        return plain();
+    }
+    let Some((prefix, rest)) = raw.split_once([' ', '\t']) else {
+        return plain();
+    };
+    let marker = if matches!(prefix, "-" | "+" | "*") {
+        prefix.to_owned()
+    } else if let Some(num) = prefix.strip_suffix(['.', ')'])
+        && num.len() <= 9
+        && num.bytes().all(|v| v.is_ascii_digit())
+        && let Ok(n) = num.parse::<u32>()
+    {
+        format!("{}{}", n + 1, &prefix[num.len()..])
+    } else {
+        return plain();
+    };
+    let rest = rest.trim_start();
+    let task = rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ");
+    let content = if task { &rest[4..] } else { rest };
+    if content.trim().is_empty() && b.text()[r.end..row.end].trim().is_empty() {
+        (row, indent.to_owned())
+    } else {
+        (
+            r,
+            format!("\n{indent}{marker} {}", if task { "[ ] " } else { "" }),
+        )
+    }
+}
+
+#[test]
+fn list_breaks_continue_or_exit_without_trapping_the_caret() {
+    for (line, list, expected) in [
+        ("  - 项", true, "  - 项\n  - "),
+        ("- [x] 已读", true, "- [x] 已读\n- [ ] "),
+        ("3. 词条", true, "3. 词条\n4. "),
+        ("- ", true, ""),
+        ("- [ ] ", true, ""),
+        ("- abc", false, "- abc\n"),
+    ] {
+        let mut b = TextBuffer::new(line);
+        let n = line.len();
+        let (range, insert) = line_break(&b, n..n, list);
+        assert!(b.replace(range, &insert));
+        assert_eq!(b.text(), expected);
+    }
+}
+
+impl WorkspaceWindow {
+    pub fn finish_block(&mut self, cx: &mut App) {
+        if let Some(id) = self.nav.reading()
+            && let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut)
+        {
+            let file = s.file.clone();
+            let reflow = s.inline.is_some() && {
+                let f = file.borrow();
+                f.preview.pretty.is_some() && f.preview.invalid.is_some()
+            };
+            s.finish_inline();
+            if reflow {
+                // 编辑中出现语法错误时不突然收掉 JSON 缩进，离开光标态后再回到原文。
+                rebuild(&file, cx);
+            }
+        }
+    }
+    pub fn press_text(
+        &mut self,
+        id: TabId,
+        e: &gpui::MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_window(e, w) {
+            return;
+        }
+        if self.modal == Modal::Search {
+            // 交还输入焦点但保留搜索与结果；同一次单击仍可放置光标或选字。
+            self.modal = Modal::None;
+        } else if self.modal != Modal::None {
+            self.act(Cmd::Cancel, w, cx);
+            return;
+        }
+        if self.space || e.button == MouseButton::Middle {
+            self.space_tap = None;
+            self.drag = Some(Drag::FlowPan(id, e.position));
+            cx.notify();
+            return;
+        }
+        w.focus(&self.focus, cx);
+        // 文末下方的整片空纸都代表“继续写”，不按横坐标跳回末行中间，
+        // 也不能误点末行上的超链接。表格仍按单元格矩形命中。
+        let entry = tab(cx, id);
+        let end = entry.text().and_then(|s| {
+            let f = s.file.borrow();
+            let last = s.flow.list.bounds_for_item(s.count(&f) - 1)?;
+            (f.kind != DocumentKind::Workbook && e.position.y >= last.bottom())
+                .then(|| (f.display(s.mode).text().len(), None))
+        });
+        let Some((mut pos, link)) = end.or_else(|| entry.flow().unwrap().nearest(e.position))
+        else {
+            return;
+        };
+        if (e.modifiers.control || !tab(cx, id).text().is_some_and(TextSession::editable))
+            && link
+                .as_ref()
+                .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            cx.open_url(link.as_ref().unwrap());
+            return;
+        }
+        let entry = tab_mut(cx, id);
+        let sel = if let Some(s) = entry.text() {
+            let mut f = s.file.borrow_mut();
+            f.buf.end_edit_group();
+            let b = f.display(s.mode);
+            pos = b.text().floor_char_boundary(pos);
+            let r = b.line_range(b.line_of(pos)).unwrap();
+            if e.click_count == 2 {
+                let range = word(&b.text()[r.clone()], pos - r.start);
+                r.start + range.start..r.start + range.end
+            } else if e.click_count >= 3 {
+                r
+            } else {
+                pos..pos
+            }
+        } else {
+            entry.pdf().unwrap().source.click(pos, e.click_count)
+        };
+        let flow = entry.flow_mut().unwrap();
+        if !e.modifiers.shift {
+            flow.anchor = sel.start;
+        }
+        flow.move_to(sel.end, true);
+        self.drag = Some(Drag::Text(
+            id,
+            e.position,
+            e.click_count == 1 && !e.modifiers.shift,
+        ));
+        w.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+    pub fn drag_text(
+        &mut self,
+        id: TabId,
+        from: Point<Pixels>,
+        p: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav.reading() != Some(id) || (p.x - from.x).abs() + (p.y - from.y).abs() < px(4.) {
+            return;
+        }
+        let e = tab_mut(cx, id);
+        let Some((mut n, _)) = e.flow().and_then(|flow| flow.nearest(p)) else {
+            return;
+        };
+        if let Some(s) = e.text() {
+            n = s
+                .file
+                .borrow()
+                .display(s.mode)
+                .text()
+                .floor_char_boundary(n);
+        }
+        e.flow_mut().unwrap().move_to(n, true);
+        self.drag = Some(Drag::Text(id, from, false));
+    }
+    pub fn end_text_drag(
+        &mut self,
+        id: TabId,
+        _: Point<Pixels>,
+        _: Point<Pixels>,
+        single: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav.reading() != Some(id) {
+            return;
+        }
+        if !single {
+            // 松手不退出编辑。选区存在时保持原排版，真正替换后再展开新光标所在块。
+            if let Some(s) = tab_mut(cx, id).text_mut() {
+                let file = s.file.clone();
+                s.bind_inline(&file.borrow());
+                w.notify_text_selection_changed(&self.focus);
+                cx.notify();
+            }
+            self.hook(id, asakoview_plugin::Hook::Selection, w, cx);
+            return;
+        }
+        let Some(s) = tab_mut(cx, id).text_mut() else {
+            return;
+        };
+        if s.mode == ViewMode::Source {
+            return;
+        }
+        let file = s.file.clone();
+        s.bind_inline(&file.borrow());
+        w.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+    pub fn text_key(
+        &mut self,
+        k: &gpui::Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.nav.reading() else {
+            return false;
+        };
+        let Some(flow) = tab(cx, id).flow() else {
+            return false;
+        };
+        if flow.marked.is_some() {
+            return true;
+        }
+        let shift = k.modifiers.shift;
+        let ctrl = k.modifiers.control;
+        let key = k.key.as_str();
+        if k.modifiers.alt || key == "escape" || key == "f10" || key == "f11" {
+            return false;
+        }
+        if ctrl {
+            let cmd = match key {
+                "c" => Cmd::Copy,
+                "a" => Cmd::All,
+                "x" => Cmd::Cut,
+                "v" => Cmd::Paste,
+                "z" => Cmd::Undo(shift),
+                "y" => Cmd::Undo(true),
+                "home" | "end" => Cmd::Deselect,
+                _ => return false,
+            };
+            if cmd != Cmd::Deselect {
+                self.act(cmd, w, cx);
+                return true;
+            }
+        }
+        let Some(s) = tab(cx, id).text() else {
+            return false;
+        };
+        if !s.editable() {
+            let h = w.viewport_size().height - px(self.header(cx));
+            match key {
+                "down" => flow.list.scroll_by(px(44.)),
+                "up" => flow.list.scroll_by(px(-44.)),
+                "pagedown" | "space" => flow.list.scroll_by(h * 0.85),
+                "pageup" => flow.list.scroll_by(h * (-0.85)),
+                "home" => flow.scroll(0),
+                "end" => flow.list.scroll_to_end(),
+                _ => return true,
+            }
+            cx.notify();
+            return true;
+        }
+        let f = s.file.borrow();
+        let b = f.display(s.mode);
+        let r = flow.range();
+        let head = flow.head;
+        if f.kind == DocumentKind::Workbook && matches!(key, "enter" | "tab") {
+            let target = text_view::office::advance(b, head, key, shift);
+            drop(f);
+            if let Some(r) = target {
+                let s = tab_mut(cx, id).text_mut().unwrap();
+                s.flow.move_to(r.end, false);
+                s.flow.anchor = r.start;
+                let file = s.file.clone();
+                file.borrow_mut().buf.end_edit_group();
+                s.bind_inline(&file.borrow());
+                s.flow.reveal = true;
+                w.notify_text_selection_changed(&self.focus);
+                cx.notify();
+            }
+            return true;
+        }
+        let (row, col) = b.byte_to_line_col(head);
+        // 按用户看到的字符移动/删除：肤色修饰、组合重音、家庭表情都算一个字。
+        let prev = |at: usize| {
+            b.text()[..at]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |p| p.0)
+        };
+        let next = |at: usize| at + b.text()[at..].graphemes(true).next().map_or(0, str::len);
+        let mut change = None;
+        let to = match key {
+            "backspace" | "delete" => {
+                let r = if !r.is_empty() {
+                    r
+                } else if key == "delete" {
+                    head..next(head)
+                } else {
+                    prev(head)..head
+                };
+                change = Some((r, String::new()));
+                head
+            }
+            "enter" => {
+                let list = !shift
+                    && s.markdown(&f).is_some_and(|md| {
+                        md.blocks.get(s.item(&f, r.start)).is_some_and(|block| {
+                            !matches!(block.kind, asakoview_text::BlockKind::CodeBlock { .. })
+                        })
+                    });
+                change = Some(line_break(b, r, list));
+                head
+            }
+            "tab" if !r.is_empty() || shift => {
+                let first = b.line_of(r.start);
+                let last = b.line_of(r.end.saturating_sub(usize::from(!r.is_empty())));
+                let r = b.line_start(first).unwrap()..b.line_range(last).unwrap().end;
+                let value = b.text()[r.clone()]
+                    .split('\n')
+                    .map(|l| {
+                        if shift {
+                            l.strip_prefix('\t')
+                                .or_else(|| l.strip_prefix("    "))
+                                .unwrap_or(l)
+                                .to_owned()
+                        } else {
+                            format!("\t{l}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                change = Some((r, value));
+                head
+            }
+            "tab" => {
+                change = Some((r, "\t".into()));
+                head
+            }
+            "left" if !shift && !r.is_empty() => r.start,
+            "right" if !shift && !r.is_empty() => r.end,
+            "left" => prev(head),
+            "right" => next(head),
+            "home" => {
+                if ctrl {
+                    0
+                } else {
+                    b.line_start(row).unwrap()
+                }
+            }
+            "end" => {
+                if ctrl {
+                    b.text().len()
+                } else {
+                    b.line_range(row).unwrap().end
+                }
+            }
+            "up" | "down" | "pageup" | "pagedown" => {
+                let up = matches!(key, "up" | "pageup");
+                let step = if key.starts_with("page") {
+                    (f32::from(w.viewport_size().height)
+                        / (app(cx).config.content_font_size * flow.zoom as f32 * 1.7))
+                        .max(1.) as usize
+                } else {
+                    1
+                };
+                let fallback = b.line_col_to_byte(
+                    if up {
+                        row.saturating_sub(step)
+                    } else {
+                        row + step
+                    },
+                    col,
+                );
+                if step == 1 {
+                    flow.adjacent(up)
+                        .unwrap_or_else(|| s.adjacent_block(&f, up, col).unwrap_or(fallback))
+                } else {
+                    flow.caret(head)
+                        .and_then(|c| {
+                            let p = c.origin
+                                + point(
+                                    px(0.),
+                                    c.size.height
+                                        * (if up {
+                                            0.5 - step as f32
+                                        } else {
+                                            0.5 + step as f32
+                                        }),
+                                );
+                            if p.y < px(self.header(cx)) || p.y > w.viewport_size().height {
+                                return None;
+                            }
+                            flow.nearest(p).map(|p| p.0)
+                        })
+                        .unwrap_or(fallback)
+                }
+            }
+            _ => return false,
+        };
+        let to = b.text().floor_char_boundary(to);
+        drop(f);
+        if let Some((range, value)) = change {
+            if !replace(id, range, &value, false, cx) {
+                self.notify("请在同一张未保护的工作表内编辑", cx);
+            }
+            w.notify_text_input_changed(&self.focus);
+        } else {
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            s.file.borrow_mut().buf.end_edit_group();
+            s.flow.move_to(to, shift);
+            let file = s.file.clone();
+            s.bind_inline(&file.borrow());
+            s.flow.reveal = s.editable();
+            w.notify_text_selection_changed(&self.focus);
+        }
+        cx.notify();
+        true
+    }
+}

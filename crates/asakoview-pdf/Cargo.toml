@@ -1,0 +1,12 @@
+[package]
+name = "asakoview-pdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+asakoview-core.workspace = true
+pdfium-render.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+tempfile.workspace = true

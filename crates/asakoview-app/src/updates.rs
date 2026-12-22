@@ -1,0 +1,189 @@
+//! 更新任务在应用级共享，窗口只负责展示。检查与下载都不堵塞绘制；安装走正常退出保护。
+use super::*;
+use asakoview_core::config::UpdateSource;
+use asakoview_update::{Offer, Ready, Source};
+use std::sync::atomic::{AtomicBool, Ordering};
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    AutoCheck,
+    Source(UpdateSource),
+    Check,
+    Download(bool),
+    Cancel,
+    Open,
+    Restart,
+}
+#[derive(Default)]
+pub struct State {
+    pub checking: bool,
+    pub offer: Option<Offer>,
+    pub ready: Option<Ready>,
+    pub note: String,
+    pub transfer: Option<(u64, u64)>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+impl State {
+    pub fn busy(&self) -> bool {
+        self.checking || self.transfer.is_some()
+    }
+}
+pub fn startup(cx: &mut Cx) {
+    // 先给启动文件的首屏让路。延迟内手动检查、改设置或关闭窗口均不重复请求。
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(Duration::from_secs(5)).await;
+        let _ = this.update(cx, |_, cx| {
+            let a = app(cx);
+            if a.config.check_updates && a.updates.note.is_empty() && a.updates.offer.is_none() {
+                check(cx);
+            }
+        });
+    })
+    .detach();
+}
+fn check(cx: &mut Cx) {
+    let a = state(cx);
+    if a.test || a.updates.busy() || a.updates.ready.is_some() {
+        return;
+    }
+    let source = match a.config.update_source {
+        UpdateSource::Auto => Source::Auto,
+        UpdateSource::Mirror => Source::Mirror,
+        UpdateSource::GitHub => Source::GitHub,
+    };
+    a.updates = State {
+        checking: true,
+        ..Default::default()
+    };
+    let job = cx.background_spawn(async move { asakoview_update::check(source) });
+    cx.spawn(async move |this, cx| {
+        let result = job.await;
+        let version = cx.update(|cx| {
+            let updates = &mut state(cx).updates;
+            updates.checking = false;
+            match result {
+                Ok(Some(offer)) => updates.offer = Some(offer),
+                Ok(None) => updates.note = "已是最新版本".into(),
+                Err(e) => updates.note = format!("检查未完成：{e:#}"),
+            }
+            let v = updates.offer.as_ref().map(|o| o.version.clone());
+            cx.refresh_windows();
+            v
+        });
+        if let Some(version) = version {
+            let _ = this.update(cx, |this, cx| {
+                this.notify(format!("发现 v{version}，可在「设置 → 关于」更新"), cx)
+            });
+        }
+    })
+    .detach();
+    cx.refresh_windows();
+}
+fn download(full: bool, cx: &mut Cx) {
+    let a = state(cx);
+    if a.test || a.updates.busy() || a.updates.ready.is_some() {
+        return;
+    }
+    let Some(offer) = a.updates.offer.clone() else {
+        return;
+    };
+    a.updates.note.clear();
+    a.updates.transfer = Some((
+        0,
+        if full {
+            offer.full_size
+        } else {
+            offer.patch_size.unwrap_or(offer.full_size)
+        },
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    a.updates.cancel = Some(cancel.clone());
+    // 进度通知限速并合并，无论磁盘或网络多快都不会排队几十万次刷新。
+    let (tx, rx) = async_channel::bounded(1);
+    let job = cx.background_spawn(async move {
+        let mut at = Instant::now();
+        asakoview_update::download(&offer, full, |current, total| {
+            if current == total || at.elapsed() >= Duration::from_millis(100) {
+                let _ = tx.try_send((current, total));
+                at = Instant::now();
+            }
+            !cancel.load(Ordering::Relaxed)
+        })
+    });
+    cx.spawn(async move |_, cx| {
+        while let Ok(progress) = rx.recv().await {
+            cx.update(|cx| {
+                state(cx).updates.transfer = Some(progress);
+                cx.refresh_windows();
+            });
+        }
+        let result = job.await;
+        cx.update(|cx| {
+            let u = &mut state(cx).updates;
+            let cancelled = u.cancel.take().is_some_and(|f| f.load(Ordering::Relaxed));
+            u.transfer = None;
+            match result {
+                Ok(ready) => u.ready = Some(ready),
+                Err(_) if cancelled => u.note = "已取消下载".into(),
+                Err(e) => u.note = format!("下载未完成：{e:#}"),
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    cx.refresh_windows();
+}
+impl WorkspaceWindow {
+    pub fn update_command(&mut self, op: Action, w: &mut Window, cx: &mut Cx) {
+        let a = state(cx);
+        match op {
+            Action::AutoCheck => {
+                a.config.check_updates = !a.config.check_updates;
+                a.save();
+            }
+            Action::Source(s) if !a.updates.busy() && a.config.update_source != s => {
+                a.config.update_source = s;
+                a.save();
+                if a.updates.ready.is_none() {
+                    a.updates = State::default();
+                }
+            }
+            Action::Check => check(cx),
+            Action::Download(full) => download(full, cx),
+            Action::Cancel => {
+                if let Some(f) = &a.updates.cancel {
+                    f.store(true, Ordering::Relaxed);
+                    a.updates.note = "正在停止下载…".into();
+                }
+            }
+            Action::Open => {
+                if let Some(path) = a.updates.ready.as_ref().map(|r| r.path.clone()) {
+                    cx.open_with_system(&path)
+                }
+            }
+            Action::Restart if a.updates.ready.as_ref().is_some_and(|r| r.can_install) => {
+                self.close_plan(save::Target::Update, w, cx)
+            }
+            _ => {}
+        }
+        cx.refresh_windows();
+    }
+    pub fn apply_update(&mut self, cx: &mut Cx) {
+        let a = state(cx);
+        if !a.writing.is_empty() || a.backup_busy {
+            self.notify("请等文件保存完成后再重启更新", cx);
+            return;
+        }
+        let Some(ready) = &a.updates.ready else {
+            return;
+        };
+        match ready.restart() {
+            Ok(()) => cx.quit(),
+            Err(e) => {
+                a.updates.note = format!("更新助手启动失败：{e:#}");
+                cx.refresh_windows();
+            }
+        }
+    }
+}

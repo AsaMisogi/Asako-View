@@ -35,7 +35,7 @@
 - **只留内容**：点工具栏的无边框按钮，或右键选「无边框」（`F10`）。左键拖动整个窗口，滚轮以鼠标为中心整体缩放。图片和 PDF 纸面自动贴边。按住 `Alt` 再拖动或滚动可操作正文；`Esc` 或右键退出并还原窗口。右键的「固定窗口位置」「窗口置顶」可独立使用，普通窗口也适用。阴影在「设置 → 外观与字体」关闭。
 - **常用文件和文件夹**：点星标或按 `Ctrl+D`，创建分组后添加文件、文件夹或当前文档。收藏只保存路径，移除不会删除原件。
 - **查一个词**：选中文字，点浮条上的地球图标，或右键「用默认浏览器搜索选词」。会用系统浏览器打开必应；只想在书里找请用 `Ctrl+F`。
-- **更多格式**：文件树、打开与关联共用 [321 个扩展名](crates/asako-core/src/document.rs)。HEIC、AVIF、相机 RAW 等取决于 Windows 解码器；CBR、DjVu、RTF、ODT 等经本机 Calibre 转为阅读副本。建议先试开，再关联。
+- **更多格式**：文件树、打开与关联共用 [321 个扩展名](crates/asakoview-core/src/document.rs)。HEIC、AVIF、相机 RAW 等取决于 Windows 解码器；CBR、DjVu、RTF、ODT 等经本机 Calibre 转为阅读副本。建议先试开，再关联。
 - **删除便携版前**：在「设置 → 文件关联 → 系统默认应用」把需要的格式切换给其他应用，再回到阅读器点「撤销注册」。直接删除目录不会运行清理。
 
 ## 文件树、实时搜索与动图
@@ -43,7 +43,7 @@
 - **从文件夹开始**：点主页的「打开文件夹」，或把文件夹拖进窗口。已打开文件时用 `Ctrl+Shift+E` 展开左侧文件树，单击在当前标签切换，`Ctrl+单击` 或点行尾的 ＋ 另开标签。遇到未保存的修改会保留原标签。子目录按需读取。
 - **边读边找**：`Ctrl+F` 输入后自动检索。可在框里拖选、复制和替换关键词。点「结果列表」按摘要、页码或行号跳转；回到正文后搜索框与高亮仍在。见[实时搜索](docs/SEARCH.md)。
 - **分清两条进度条**：动图上方按时间定位，拖动后暂停，空格继续；底部在文件夹内切图，右起双页时首张和进度起点都在右边。右键图片可直接进入编辑或批量处理。
-- **设置 → 文件关联**：查看当前默认程序，选常用、分组、单项或「关联全部」。程序向当前 Windows 用户注册打开方式，默认程序由你在系统设置里确认。不会替你改脚本执行方式。见[文件关联说明](crates/asako-app/README.md#文件关联与关于)。
+- **设置 → 文件关联**：查看当前默认程序，选常用、分组、单项或「关联全部」。程序向当前 Windows 用户注册打开方式，默认程序由你在系统设置里确认。不会替你改脚本执行方式。见[文件关联说明](crates/asakoview-app/README.md#文件关联与关于)。
 - **设置 → 关于**：查看作者、版本、微信赞赏码与更新状态。默认启动时后台检查、下载优先国内线路，可指定 GitHub。正式便携版支持签名增量更新；开发构建只下载，不覆盖项目。见[客户端更新与首次发版](docs/UPDATE.md)。
 
 ## 看图与批量编辑
@@ -90,7 +90,7 @@
 - **顶栏一键收起/展开上下工具栏（`Ctrl+Shift+B`）**：标题栏常驻收展按钮，一键同时收起顶部工具栏与底部悬浮阅读栏，再次点击精准展开。
 - **下拉式主题选择器**：工具栏主题按钮改为锚定下拉菜单，带三色预览点、当前勾选与 `Mod` 徽章，直接点选全部内置主题与插件主题。
 - **六页固定外框设置中心 + 平滑滚动条 + 中英双语字体搜索**：重构为「外观与字体 / 阅读与编辑 / 系统与数据 / 插件与 Mod / 文件关联 / 关于」，配备可拖拽自定义滚动条、阻尼平滑滚轮与边缘渐隐提示；基于 DirectWrite 枚举本机全部字体并建立中英双语别名索引，可分别为**界面默认、文档阅读、文档标题、等宽源码**搜索切换任意已安装字体并实时预览。
-- **用户数据分离与 `.asakobak` 备份导出/导入**：所有配置、书签、标注与用户插件独立存储在 `%APPDATA%\AsakoView\`；支持一键导出完整 `.asakobak`（ZIP）备份，导入前自动校验并留存回滚快照至 `backups/`，导入后全窗热重载。
+- **用户数据分离与 `.asakoviewbak` 备份导出/导入**：所有配置、书签、标注与用户插件独立存储在 `%APPDATA%\AsakoView\`；支持一键导出完整 `.asakoviewbak`（ZIP）备份，旧 `.asakobak` 可直接导入，导入前自动校验并留存回滚快照至 `backups/`，导入后全窗热重载。
 
 ### 四、完全开放的开源插件 / Mod 体系
 - 自动扫描程序目录 `plugins/` 与 `%APPDATA%\AsakoView\plugins/`，单个插件支持同时提供**主题 + 脚本命令 + 生命周期钩子**。
@@ -101,7 +101,7 @@
 
 ## 真实文件性能实测（Windows 11 / Release）
 
-v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实测](docs/IMAGE_ENGINE.md#便携包实测)。下表保留历次基准：图片和文本测量隐藏窗口中的 GPUI 场景构建，不含启动程序、样本复制与桌面合成，未清空系统磁盘缓存。电子书和 PDF 测量后端耗时，PDF 沿用此前基准。
+v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实测](docs/IMAGE_ENGINE.md#便携包实测)。[果核看图：参考与取舍](docs/IMAGE_ENGINE.md#果核看图参考与取舍)说明了采用与暂缓的方案。下表保留历次基准：图片和文本测量隐藏窗口中的 GPUI 场景构建，不含启动程序、样本复制与桌面合成，未清空系统磁盘缓存。电子书和 PDF 测量后端耗时，PDF 沿用此前基准。
 
 | 测试样本 | 规格 | 核心指标 |
 | :--- | :--- | :--- |
@@ -116,7 +116,7 @@ v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实�
 ## 快速开始（Windows）
 
 ### 已有本地构建
-从 v0.10 或更早版本升级，先看[旧版换版说明](docs/UPDATE.md#从旧版换到-v0110)。新版主程序为 `asako-view.exe`。
+从 v0.10 或更早版本升级，先看[旧版换版说明](docs/UPDATE.md#从旧版换到-v0110)。新版主程序为 `asako-view.exe`。内部目录与 Cargo 包统一为 `asakoview-*`，例如 `crates/asakoview-app`。
 
 双击根目录 **[启动AsakoView.bat](启动AsakoView.bat)** 即可启动，也可以将文档拖到脚本上。脚本使用已有的 `target/release/asako-view.exe`；首次从 Git 克隆请先编译。
 
@@ -129,21 +129,21 @@ v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实�
 .\scripts\fetch-calibre.ps1
 
 # 2. 编译 Release 版本
-cargo build --release -p asako-app
+cargo build --release -p asakoview-app
 
 # 3. 启动（支持传入多格式路径、--minimized 静默驻留、--safe-mode 禁用插件）
 .\target\release\asako-view.exe
 .\target\release\asako-view.exe "D:\Notes\README.md" "D:\Books\example.pdf"
 ```
 
-[Calibre 便携版](https://calibre-ebook.com/download_portable) 与文档均不进入仓库。安装目录过长或使用自定义安装时，将环境变量 `ASAKO_EBOOK_CONVERT` 设为 [ebook-convert](https://manual.calibre-ebook.com/generated/en/ebook-convert.html) 的绝对路径。没有排版器仍可使用其他格式。
+[Calibre 便携版](https://calibre-ebook.com/download_portable) 与文档均不进入仓库。安装目录过长或使用自定义安装时，将环境变量 `ASAKOVIEW_EBOOK_CONVERT` 设为 [ebook-convert](https://manual.calibre-ebook.com/generated/en/ebook-convert.html) 的绝对路径。没有排版器仍可使用其他格式。
 
 ### 运行测试与回归检查
-冒烟测试需要样书，路径参数见[测试说明](crates/asako-app/README.md)。
+冒烟测试需要样书，路径参数见[测试说明](crates/asakoview-app/README.md)。
 ```powershell
 cargo test --workspace
 # 已安装 Calibre 和 PDFium 时再跑电子书端到端测试
-cargo test -p asako-app ebook::tests -- --ignored
+cargo test -p asakoview-app ebook::tests -- --ignored
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 .\target\release\asako-view.exe --smoke
@@ -193,14 +193,14 @@ cargo fmt --check
 Asako-View/
 ├── assets/                 # 品牌矢量图标与多分辨率 icon.ico
 ├── crates/
-│   ├── asako-core/         # 格式无关核心层（能力契约、虚拟布局、瓦片调度、标注、配置、独立存储与 ZIP 备份）
-│   ├── asako-pdf/          # PDFium 后端（7 级优先级工作线程、16px 抗锯齿瓦片、划词检索、原子写回）
-│   ├── asako-text/         # 纯文本与 Markdown 引擎（多编码识别、编辑缓冲、GFM/Callout 解析、语法高亮、PDF 源码排版）
-│   ├── asako-office/       # Word 正文与 Excel 工作表、空白模板、旧格式导入、保存前回读校验
-│   ├── asako-image/        # 图片解码、多级分辨率、动图、像素编辑与批量导出
-│   ├── asako-update/       # 公开发行包、签名校验、差分重建与重启安装
-│   ├── asako-plugin/       # 完全开放插件引擎（混合主题/脚本/钩子、全能力 Rhai 运行时、日志与协作取消）
-│   └── asako-app/          # GPUI 原生桌面前端（多格式标签、双模式阅读编辑、文件菜单、字体搜索、平滑滚动与托盘）
+│   ├── asakoview-core/         # 格式无关核心层（能力契约、虚拟布局、瓦片调度、标注、配置、独立存储与 ZIP 备份）
+│   ├── asakoview-pdf/          # PDFium 后端（7 级优先级工作线程、16px 抗锯齿瓦片、划词检索、原子写回）
+│   ├── asakoview-text/         # 纯文本与 Markdown 引擎（多编码识别、编辑缓冲、GFM/Callout 解析、语法高亮、PDF 源码排版）
+│   ├── asakoview-office/       # Word 正文与 Excel 工作表、空白模板、旧格式导入、保存前回读校验
+│   ├── asakoview-image/        # 图片解码、多级分辨率、动图、像素编辑与批量导出
+│   ├── asakoview-update/       # 公开发行包、签名校验、差分重建与重启安装
+│   ├── asakoview-plugin/       # 完全开放插件引擎（混合主题/脚本/钩子、全能力 Rhai 运行时、日志与协作取消）
+│   └── asakoview-app/          # GPUI 原生桌面前端（多格式标签、双模式阅读编辑、文件菜单、字体搜索、平滑滚动与托盘）
 ├── plugins/                # 开箱即用示例 Mod（Markdown 摘录、抹茶宣纸主题）
 ├── scripts/                # PDFium、可选 Calibre 便携版安装脚本与图标生成脚本
 ├── docs/                   # 愿景、架构、设计规范与开放插件开发指南
@@ -218,4 +218,4 @@ Asako-View/
 - [实时搜索与结果列表](docs/SEARCH.md) · [软件更新与发布](docs/UPDATE.md)
 - [前端视觉与交互设计规范](docs/DESIGN_SYSTEM.md)
 - [插件 / Mod 开放开发指南](docs/PLUGINS.md)
-- [阅读器日常使用与内部实现说明](crates/asako-app/README.md)
+- [阅读器日常使用与内部实现说明](crates/asakoview-app/README.md)

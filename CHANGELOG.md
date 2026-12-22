@@ -6,8 +6,9 @@
 
 - **无边框**：修复左键拖动卡住的问题。按 `F10` 后拖动整窗，滚轮围绕指针等比缩放，图片与 PDF 纸面贴合窗口。按 `Esc` 还原。
 - **拖动分栏**：同窗或独立窗口的文档标签拖到正文左右边缘即可插栏；可继续添加、调宽或移走其中一栏。放回标签栏仍是合并。
-- **托盘**：右键菜单取消动画，退出时不再先恢复全部窗口。未保存内容仍会要求确认。
+- **托盘**：右键菜单取消动画，隐藏的托盘窗口不再请求输入法。退出时不再先恢复全部窗口。未保存内容仍会要求确认。
 - **Windows 程序**：文件和进程改为 `asako-view.exe`。从旧版升级请使用[完整包换版说明](docs/UPDATE.md#从旧版换到-v0110)。
+- **内部命名**：8 个模块目录和 Cargo 包改为 `asakoview-*`，Rust 导入、构建脚本、更新助手和临时文件同步。新备份用 `.asakoviewbak`，可导入原 `.asakobak`，保留原用户数据目录及已有 PDFium、Calibre 路径设置。
 
 ## [0.10.0] - 2026-12-22
 
@@ -32,7 +33,7 @@
 ## [0.8.0] - 2026-12-22
 
 ### 图片浏览与编辑
-- 新增 `asako-image` 与独立图片标签。文件夹按修改时间、名称、大小或类型排序，方向键、Ctrl+滚轮、底部拖条和序号跳转都在原标签内切换。设置中可改键和滚轮组合。
+- 新增 `asakoview-image` 与独立图片标签。文件夹按修改时间、名称、大小或类型排序，方向键、Ctrl+滚轮、底部拖条和序号跳转都在原标签内切换。设置中可改键和滚轮组合。
 - 支持鼠标锚点缩放、手形拖动、缩略图定位、适页、适宽、实际大小、左右双页、旋转与动图播放。大图在后台解码，按可见区域上传高分辨率图块，预读邻图，快速跳过时取消过期请求。
 - Ctrl+E 打开编辑与导出：裁剪、旋转、翻转、画笔、马赛克、高斯模糊、箭头、内边框、文字、撤销与重做。单张或批量导出 PNG、JPEG、WebP、TIFF、BMP 副本，不覆盖原图。动图和 PSD 导出为静态图，详见[编辑说明](docs/IMAGE_EDIT.md)。
 
@@ -44,7 +45,7 @@
 
 ### 新增
 - 主页和「+」提供 Markdown、TXT、Word、Excel、CSV、JSON 空白草稿。打开即可输入，首次保存选择路径，同类草稿跨窗编号。命令面板另有 HTML / Python。
-- 新增 `asako-office`：DOCX 正文与 XLSX 表格可阅览、编辑、撤销、保存和另存。按需改写 XML，保留未触及的包部件；外部修改冲突可从打开时的快照另存。旧 DOC / XLS 经本机 Office 转换器导入，不回写旧文件。
+- 新增 `asakoview-office`：DOCX 正文与 XLSX 表格可阅览、编辑、撤销、保存和另存。按需改写 XML，保留未触及的包部件；外部修改冲突可从打开时的快照另存。旧 DOC / XLS 经本机 Office 转换器导入，不回写旧文件。
 - EPUB / MOBI / AZW / AZW3 / FB2 / CBZ 可用本地 Calibre 生成分页阅读副本，复用 PDF 阅读、搜索、标注与导出。新增可选安装脚本 `scripts/fetch-calibre.ps1`。
 
 ### 编辑体验
@@ -60,7 +61,7 @@
 - **真正无感的类 Obsidian 实时阅览编辑 + 阅览行号开关（`text_view.rs`、`text_editor.rs`、`markdown.rs`）**：
   - 彻底移除点击段落时突兀弹出灰底边框与 60px 等宽行号盒的割裂交互，改用原位无框实时阅览（Live Preview）：当前编辑块保持与美化态一致的透明纸面、字体（标题沿用 `heading_font` 及对应 H1–H6 字号/字重，正文沿用 `reading_font`）、行高与精确水平对齐，仅以柔和色彩显露该块/表格单元格/代码围栏的原始 Markdown 标记；支持单击直接落光标打字/中文输入与上下方向键跨块平滑漫游。
   - 新增设置项 `reading_line_numbers`（默认关闭隐藏），可在设置 →「阅读与编辑」随时切换阅览模式行号显隐。
-- **全能编码切换、换行符切换与指定编码另存为（`asako-text/src/encoding.rs`、`encoding_menu.rs`、`save.rs`）**：
+- **全能编码切换、换行符切换与指定编码另存为（`asakoview-text/src/encoding.rs`、`encoding_menu.rs`、`save.rs`）**：
   - 扩展支持 9 种常用编码：`UTF-8`、`UTF-8 BOM`、`UTF-16 LE`、`UTF-16 BE`、`GB18030 / GBK`、`Big5`、`Shift-JIS`、`EUC-KR`、`Windows-1252` 与 `LF` / `CRLF` 换行符。
   - 底部 HUD 编码胶囊改为可点击锚定菜单（同步接入文件菜单与命令面板），一站支持「转换保存编码（自动标脏，按 `Ctrl+S` 原地转码）」、「以指定编码重新打开磁盘文件（秒修乱码）」与「以指定编码另存为独立副本」。
 - **PDF 级文本平滑滚动物理 + 右侧双模滚动条与 VS Code 风格文本缩略图条（`flow_scroll.rs`、`flow_rail.rs`、`motion.rs`）**：
@@ -74,7 +75,7 @@
   - 拖动任意标签至其他打开的 AsakoView 窗口顶栏区域时，自动进行跨屏多 DPI 物理/逻辑坐标换算与顶层窗口命中检测，在目标窗口标签栏呈现 3px 强调色插入线高亮、浮卡文案平滑切换为「松开以合并到此窗口标签栏」；松手零重载转移 `TabId` 与 `owner`（原样保留 6400% PDF 高清纹理或未保存文本草稿/撤销栈/滚动位），原单标签独立窗自动优雅关闭；多窗时标签右键菜单同步追加「合并到其他窗口」。
 
 ### 验证与工程保障（Quality）
-- 工作区单元测试扩充至 **112 项全部通过**（`asako-app` 66、`asako-core` 23、`asako-pdf` 3、`asako-plugin` 6、`asako-text` 14），`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` 零警告通过。
+- 工作区单元测试扩充至 **112 项全部通过**（`asakoview-app` 66、`asakoview-core` 23、`asakoview-pdf` 3、`asakoview-plugin` 6、`asakoview-text` 14），`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` 零警告通过。
 - Release 构建（版本元数据统一升级为 `0.6.0`）通过 `--smoke`、`--smoke-text` 与 `--safe-mode --smoke-text` 三套自动化实书与跨窗合并回归验证。
 
 ## [0.5.0] - 2026-12-22
@@ -82,7 +83,7 @@
 里程碑级升级为**多格式本地阅读与编辑工作台**：新增完整的 **Markdown / 代码 / JSON / 纯文本双模式阅读编辑引擎**、**PDF 代码级只读源码模式**、**全套现代顶栏与标签交互精修**、**用户数据备份导入导出**、**中英双语本机字体自定义**，并彻底解放为**完全开放的开源插件 / Mod 生态**。
 
 ### 新增功能（Added）
-- **多格式文本 / 代码 / JSON 阅读与编辑引擎（新建 `asako-text` Crate + `text_session.rs` / `text_view.rs` / `text_editor.rs` / `syntax_theme.rs`）**：
+- **多格式文本 / 代码 / JSON 阅读与编辑引擎（新建 `asakoview-text` Crate + `text_session.rs` / `text_view.rs` / `text_editor.rs` / `syntax_theme.rs`）**：
   - 全面支持 Markdown（`.md`/`.markdown`/`.mdx`）、JSON/配置（`.json`/`.toml`/`.yaml`/`.xml`/`.ini`/`.csv`）、主流源代码（Rust/Python/JS/TS/C/C++/C#/Java/Go/HTML/CSS/SQL/Shell/PowerShell/Rhai 等）与纯文本（`.txt`/`.log` 及无后缀常见文本如 `README`/`LICENSE`/`Makefile`），自动识别 UTF-8 / UTF-16 LE·BE / GB18030 中文编码，保留原换行符与末尾换行并对有损解码做写保护。
   - 标签页、欢迎页最近书架与文件菜单为 PDF、Markdown、代码/JSON、纯文本、主页提供差异化专属图标与格式徽章。
   - **类 Obsidian 双模式（默认实时阅览 ↔ 源码模式，`Ctrl+E` 或顶栏胶囊切换）**：
@@ -100,20 +101,20 @@
   - **丝滑标签页拖拽视觉反馈**：引入 5px 启动阈值、凹槽虚线占位符、强调色插入线、跟随光标的浮起标签幽灵卡片与拖出拆窗预览卡，`Esc`/失焦自动恢复原序。
   - **顶栏一键收起/展开顶部工具栏与底部小工具栏**：标题栏右侧常驻切换按钮（快捷键 `Ctrl+Shift+B`），一键同时收展顶栏工具栏与底栏 HUD，再次点击精准恢复原显示策略。
   - **【切换主题】改为锚定下拉框直选**：列出全部内置主题与已启用插件主题（三色预览点、当前勾选、`Mod` 徽章与夜间纸面反色快捷开关），按稳定主题 ID 切换。
-- **用户数据分离与 `.asakobak` 备份导出/导入（`asako-core/src/storage.rs`、`backup.rs`）**：
+- **用户数据分离与 `.asakobak` 备份导出/导入（`asakoview-core/src/storage.rs`、`backup.rs`）**：
   - 统一规范系统数据目录 `%APPDATA%\AsakoView\`（绝不回退到软件所在目录），并在设置中心展示路径与「打开数据目录」入口。
   - 新增版本化 ZIP 备份（`.asakobak`）导出与导入：打包配置、阅读书签、标注笔记本与用户插件；导入前执行全量完整性校验与弹窗确认、自动排空后台写者并在 `backups/` 留存回滚快照，导入后全窗热重载生效。
 - **设置中心 4 页重构、平滑自定义滚动条与中英双语可搜索字体选择器（`overlays/settings.rs`、`scroll.rs`、`font_index.rs`）**：
   - 重构为「外观与字体 / 阅读与编辑 / 系统与数据 / 插件与 Mod」四页固定外框（最大 `680×700`，小窗自适应），配备按需显示的 6–8 px 圆角可拖拽滚动条、轨道点击跳转、上下边缘渐隐提示以及无过冲阻尼平滑滚轮（触控板 1:1 跟手）。
   - 基于 DirectWrite `GetFamilyNames()` 惰性建立中英双语系统字体别名索引（实测枚举 360 族），支持为「界面默认 / 文档阅读 / 文档标题 / 等宽源码」四个角色分别搜索中英文名、实时字体预览与一键恢复默认。
-- **完全开放的开源插件 / Mod 生态（`asako-plugin`、`mods.rs`）**：
+- **完全开放的开源插件 / Mod 生态（`asakoview-plugin`、`mods.rs`）**：
   - 彻底移除人工步数、大小、动作数与脚本/主题互斥限制，开放 Rhai 完整语言特性（模块 `import`、闭包、时间、`eval`、`print`/`debug` 日志采集）与本机宿主 API（文件读写列删、`exec`/`shell`、环境变量、JSON/TOML、时间）。
   - 扩展 `Context` 与 15 种宿主动作（含直接改文、保存、切主题/模式、改配置、触发内置命令、打开文件/外链）及 5 类生命周期钩子；采用协作式取消令牌，在插件管理器中支持「停止运行中脚本」与查看/清空 Console 日志，并提供 `--safe-mode` 安全启动参数。
 - **作者署名与开源外链（`welcome.rs`、`icons.rs`、`overlays/settings.rs`）**：
   - 在主页底栏与设置「关于 AsakoView」卡片优雅展示作者 **朝禊ASOGI**，并配备专属 **B站图标**（跳转 `https://space.bilibili.com/315312`）与 **GitHub 图标**（跳转 `https://github.com/AsaMisogi/Asako-View`）。
 
 ### 验证与工程保障（Quality）
-- 工作区单元测试扩充至 **100 项全部通过**（`asako-app` 56、`asako-core` 23、`asako-pdf` 3、`asako-plugin` 6、`asako-text` 12），`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` 零警告通过。
+- 工作区单元测试扩充至 **100 项全部通过**（`asakoview-app` 56、`asakoview-core` 23、`asakoview-pdf` 3、`asakoview-plugin` 6、`asakoview-text` 12），`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check` 零警告通过。
 - Release 构建通过 `--smoke`（双真书 PDF）、`--smoke-text`（1.61 MB Markdown + PDF + JSON + 开放插件混合冒烟）与 `--safe-mode --smoke-text` 三套自动化回归验证。
 
 ## [0.4.0] - 2026-12-22
@@ -134,7 +135,7 @@
   - 新增 `collapse` 动态图标（全量图标增至 42 枚），在底栏最右侧添加「单次收起」按钮：点击立即平滑淡出且不篡改永久底栏策略，移离再近下沿或翻页即可自然唤回；同步放宽底栏下沿热区并统一平滑淡出过渡、高亮当前激活的适宽/适页图标。
 - **顶栏整合「视图与缩放」下拉菜单（`tabbar.rs`、`overlays.rs`）**：
   - 顶栏右侧新增紧凑胶囊触发器（视图图标 + 当前倍率 + 下箭头），点击展开精致分组面板，一站集合适配宽度、适配整页、实际大小 100%、5 档快捷倍率、单/双页、左 1 右 2 / 左 2 右 1、连续/切页、无缝拼接与顺时针旋转。
-- **面向多格式的文档能力架构（`asako-core/src/document.rs`）**：
+- **面向多格式的文档能力架构（`asakoview-core/src/document.rs`）**：
   - 定义 `DocumentCapabilities` 11 项能力声明与 6 种格式预设（`Pdf`、`Image`、`Comic`、`Markdown`、`Epub`、`PlainText`），前端工具栏、底栏、侧栏、右键菜单与快捷键统一按能力位动态控制显隐与权限，避免 UI 散落格式硬编码。
 
 ### 修复与工程保障（Fixed & Quality）
@@ -171,7 +172,7 @@
   - 新增持久化「减弱界面动效」偏好开关（与系统偏好取或），开启后界面过渡与动态图标直达终态、零持续帧请求。
 
 ### 验证与工程保障（Quality）
-- 全工作区单元测试扩充至 **66 项全部通过**（`asako-app` 44、`asako-core` 16、`asako-pdf` 3、`asako-plugin` 3），覆盖 105 档滚轮单调性、4,141 组图标静态资源采样、84 张蒙版非空光栅化、双向弹窗穿透与中断、双组真实书籍 `--smoke` 回归及离屏界面核验。
+- 全工作区单元测试扩充至 **66 项全部通过**（`asakoview-app` 44、`asakoview-core` 16、`asakoview-pdf` 3、`asakoview-plugin` 3），覆盖 105 档滚轮单调性、4,141 组图标静态资源采样、84 张蒙版非空光栅化、双向弹窗穿透与中断、双组真实书籍 `--smoke` 回归及离屏界面核验。
 - 同步升级工作区与 Windows 可执行文件版本元数据至 `0.3.0`。
 
 ## [0.2.0] - 2026-12-21
@@ -213,7 +214,7 @@ AsakoView 首个完整可用的本地原生 PDF 阅读器里程碑版本，奠�
 ### 新增功能（Added）
 
 #### 核心架构与极速渲染引擎
-- 建立多 Crate 模块化工作区：`asako-core`（格式无关核心底座）、`asako-pdf`（PDFium 渲染与写回后端）、`asako-plugin`（Mod/插件引擎）、`asako-app`（GPUI 原生桌面应用）。
+- 建立多 Crate 模块化工作区：`asakoview-core`（格式无关核心底座）、`asakoview-pdf`（PDFium 渲染与写回后端）、`asakoview-plugin`（Mod/插件引擎）、`asakoview-app`（GPUI 原生桌面应用）。
 - 实现基于前缀和 `O(log N)` 的连续虚拟文档布局 `ContinuousLayout`，支持 0px 无缝拼接与卡片分页间距无缝切换及四向旋转。
 - 实现双层 LOD 纹理金字塔（1440px 长边 Base 层 + 512×512 物理像素局部裁剪瓦片），支持 **10% ～ 6400%** 焦点锚定自由缩放，单字放大至铺满屏幕依然高清无锯齿。
 - 瓦片渲染增加左/上 16px 抗锯齿余量并原地裁剪，消除跨缝字形栅格漂移，实现四向旋转零字节误差。
@@ -222,7 +223,7 @@ AsakoView 首个完整可用的本地原生 PDF 阅读器里程碑版本，奠�
 - 提供 `scripts/fetch-pdfium.ps1` 一键下载官方预编译非 V8 轻量版 `pdfium.dll`（约 7.5 MiB）。
 
 #### 现代原生界面、多标签拆窗与高刷体验
-- 落地 4 套精选内置配色主题（`Asako Paper`、`Asako Sepia`、`Asako Obsidian`、`Asako Midnight`）以及暗色阅读专用的夜间纸面柔和护眼滤镜。
+- 落地 4 套精选内置配色主题（`AsakoView Paper`、`AsakoView Sepia`、`AsakoView Obsidian`、`AsakoView Midnight`）以及暗色阅读专用的夜间纸面柔和护眼滤镜。
 - 无边框自定义标题栏融合现代圆角多标签栏：支持标签左右拖拽重排、中键关闭、右键菜单，以及**向下拖出标签栏拆分为独立原生窗口**（原样继承页码、滚动、缩放、旋转与共享纹理，零重载）。
 - 底部居中悬浮阅读 HUD 胶囊：支持闲置自动淡出、悬停画布下沿唤醒，并与顶部工具栏各自独立配置显示策略（默认跟随纯净模式 / 始终显示 / 始终隐藏）。
 - 左侧可折叠抽屉：内置层级目录大纲、虚拟化按需渲染缩略图、标注管理列表。

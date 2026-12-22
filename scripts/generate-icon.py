@@ -4,7 +4,7 @@ import subprocess
 
 if __name__ == "__main__":
     subprocess.run(
-        ["cargo", "run", "--locked", "-p", "asako-image", "--example", "app_icon"],
+        ["cargo", "run", "--locked", "-p", "asakoview-image", "--example", "app_icon"],
         cwd=Path(__file__).resolve().parents[1],
         check=True,
     )

@@ -5,19 +5,19 @@ param()
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
 Push-Location (Split-Path $PSScriptRoot -Parent)
-$oldKey, $oldVariant = $env:ASAKO_UPDATE_KEY, $env:ASAKO_QA_NEXT
+$oldKey, $oldVariant = $env:ASAKOVIEW_UPDATE_KEY, $env:ASAKOVIEW_QA_NEXT
 $rsa = [Security.Cryptography.RSA]::Create(2048)
 try {
     $qa = (New-Item -Type Directory -Path "target/update-qa-$([guid]::NewGuid().ToString('N'))").FullName
-    $env:ASAKO_UPDATE_KEY = [Convert]::ToHexString($rsa.ExportRSAPublicKey())
-    $env:ASAKO_QA_NEXT = $null
+    $env:ASAKOVIEW_UPDATE_KEY = [Convert]::ToHexString($rsa.ExportRSAPublicKey())
+    $env:ASAKOVIEW_QA_NEXT = $null
     $old = Join-Path $qa 'old'
     $next = Join-Path $qa 'next'
     foreach ($dir in @($old, $next)) {
         $null = New-Item -Type Directory -Path "$dir/package" -Force
         Set-Content -LiteralPath "$dir/fixture" -Value 'keep'
-        if ($dir -eq $next) { $env:ASAKO_QA_NEXT = '1' }
-        cargo build --locked -p asako-update --features publisher --example update-probe --target-dir target/update-qa-build
+        if ($dir -eq $next) { $env:ASAKOVIEW_QA_NEXT = '1' }
+        cargo build --locked -p asakoview-update --features publisher --example update-probe --target-dir target/update-qa-build
         if ($LASTEXITCODE) { throw '探针编译失败' }
         Copy-Item -LiteralPath 'target/update-qa-build/debug/examples/update-probe.exe' -Destination "$dir/asako-view.exe"
         Copy-Item -LiteralPath 'runtime/pdfium.dll' -Destination $dir
@@ -32,7 +32,7 @@ try {
     $limit = [DateTime]::UtcNow.AddSeconds(25)
     do {
         Start-Sleep -Milliseconds 160
-        $stage = Get-ChildItem -LiteralPath $old -Directory -Filter '.asako-update-*' -Force | Select-Object -First 1
+        $stage = Get-ChildItem -LiteralPath $old -Directory -Filter '.asakoview-update-*' -Force | Select-Object -First 1
         if ($stage -and (Test-Path -LiteralPath "$stage/update-error.txt")) { throw (Get-Content -LiteralPath "$stage/update-error.txt") }
         if ([DateTime]::UtcNow -gt $limit) { throw "未收到启动回执，检查 $old" }
     } until ($stage -and (Test-Path -LiteralPath "$stage/started"))
@@ -41,7 +41,7 @@ try {
     Write-Host "已验签、增量安装、新版回执、保留旧版和旁侧文件：$old"
 } finally {
     $rsa.Dispose()
-    $env:ASAKO_UPDATE_KEY = $oldKey
-    $env:ASAKO_QA_NEXT = $oldVariant
+    $env:ASAKOVIEW_UPDATE_KEY = $oldKey
+    $env:ASAKOVIEW_QA_NEXT = $oldVariant
     Pop-Location
 }

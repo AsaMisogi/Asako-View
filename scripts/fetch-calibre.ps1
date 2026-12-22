@@ -8,7 +8,7 @@ $folder = Join-Path $runtime 'Calibre Portable'
 $tool = Join-Path $folder 'Calibre\ebook-convert.exe'
 if (Test-Path -LiteralPath $tool -PathType Leaf) { Write-Host "Ready: $tool"; return }
 if ($folder.Length -gt 58) {
-    throw 'Calibre Portable requires a shorter path. Install it separately and set ASAKO_EBOOK_CONVERT to the full path to ebook-convert.exe.'
+    throw 'Calibre Portable requires a shorter path. Install it separately and set ASAKOVIEW_EBOOK_CONVERT to the full path to ebook-convert.exe.'
 }
 $file = "calibre-portable-installer-$Version.exe"
 $exe = Join-Path $runtime ("calibre-portable-installer-" + [guid]::NewGuid().ToString("N") + ".exe")

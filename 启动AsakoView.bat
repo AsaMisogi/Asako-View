@@ -16,7 +16,7 @@ if not exist "%DLL%" (
 
 if not exist "%EXE%" (
     echo [AsakoView] Release binary not found: %EXE%
-    echo [AsakoView] Please run once: cargo build --release -p asako-app
+    echo [AsakoView] Please run once: cargo build --release -p asakoview-app
     pause
     exit /b 1
 )

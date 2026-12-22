@@ -1,0 +1,271 @@
+//! 图片会话与 PDF 共享标签生命周期，但文件夹并不是一本固定页数的 PDF。
+//! 路径才是缓存、排序和重扫时的身份；下标仅用于定位，不能让旧解码结果串到新图。
+use super::*;
+use asakoview_core::config::{PicturePrefs, PictureSort};
+use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
+mod clipboard;
+mod editor;
+mod folder;
+pub(crate) use folder::natural_cmp;
+mod controls;
+mod playback;
+mod raster;
+mod timeline;
+mod view;
+use view::Camera;
+pub use view::Grab;
+
+pub struct Picture {
+    pub path: PathBuf,
+    pub files: Arc<Vec<PathBuf>>,
+    pub index: usize,
+    pub editor: editor::Editor,
+    camera: Camera,
+    rotation: u8,
+    prefs: PicturePrefs,
+    scan: Option<gpui::Task<()>>,
+    assets: HashMap<PathBuf, raster::Asset>,
+    forward: bool,
+    // 触控板/高精度滚轮一次可能只送来很小一部分行程。
+    wheel: f64,
+    last_wheel: Option<Instant>,
+    last_jump: Option<Instant>,
+}
+
+fn pic(cx: &App, id: TabId) -> &Picture {
+    tab(cx, id).picture().expect("图片会话")
+}
+fn pic_mut(cx: &mut App, id: TabId) -> &mut Picture {
+    tab_mut(cx, id).picture_mut().expect("图片会话")
+}
+impl Picture {
+    pub(crate) fn smoke_state(&self) -> (bool, bool, bool) {
+        let available = self
+            .visible()
+            .iter()
+            .all(|path| self.assets.get(path).is_some_and(|a| a.size.is_some()));
+        (
+            available,
+            self.double(),
+            self.assets
+                .get(&self.path)
+                .is_some_and(raster::Asset::native_tiles),
+        )
+    }
+    pub fn zoom_percent(&self) -> f64 {
+        self.camera.zoom * 100.
+    }
+    /// 双页按等高排版计算总宽；等两幅均解码出尺寸后才调整原生窗口。
+    pub fn aspect(&self) -> Option<f64> {
+        self.visible().iter().try_fold(0., |ratio, path| {
+            let (w, h) = self.assets.get(path)?.size?;
+            Some(ratio + w as f64 / h as f64)
+        })
+    }
+    fn double(&self) -> bool {
+        self.prefs.layout == PageLayoutMode::Double
+    }
+    fn right_to_left(&self) -> bool {
+        self.double() && self.prefs.order == SpreadOrder::RightToLeft
+    }
+    fn visible(&self) -> &[PathBuf] {
+        let n = if self.double() { 2 } else { 1 };
+        &self.files[self.index..(self.index + n).min(self.files.len())]
+    }
+    fn neighbour(&self, forward: bool, count: usize) -> usize {
+        let step = if self.double() { 2 } else { 1 };
+        let end = self.files.len() - 1;
+        let distance = count.min(end) * step;
+        if forward {
+            // 最后一组已显示到末张时，不再向前错一张。键盘与合并滚轮共用。
+            let last = self.index + (end - self.index) / step * step;
+            (self.index + distance).min(last)
+        } else {
+            self.index.saturating_sub(distance)
+        }
+    }
+    fn jump(&mut self, index: usize) {
+        if index == self.index || index >= self.files.len() {
+            return;
+        }
+        self.forward = index > self.index;
+        self.index = index;
+        self.path = self.files[index].clone();
+        self.camera.reset();
+        self.last_jump = Some(Instant::now());
+    }
+}
+
+pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
+    // 失去可见性就撤回预读和原图。拆窗仅转移 owner，不会走这个分支。
+    raster::clear(id, cx);
+    if close
+        && let Some(mut entry) = state(cx).sessions.remove(&id)
+        && let Some(p) = entry.picture_mut()
+    {
+        p.editor.release(w, cx);
+    }
+}
+
+impl WorkspaceWindow {
+    pub fn add_picture(
+        &mut self,
+        path: PathBuf,
+        activate: bool,
+        recent: bool,
+        home: Option<TabId>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity_id();
+        let a = state(cx);
+        a.next_id += 1;
+        let id = a.next_id;
+        if recent {
+            a.recent(path.clone());
+        }
+        let session = Picture {
+            files: Arc::new(vec![path.clone()]),
+            path,
+            index: 0,
+            editor: Default::default(),
+            camera: Default::default(),
+            rotation: 0,
+            prefs: a.config.pictures.clone(),
+            scan: None,
+            assets: Default::default(),
+            forward: true,
+            wheel: 0.,
+            last_wheel: None,
+            last_jump: None,
+        };
+        a.sessions.insert(
+            id,
+            TabEntry {
+                owner,
+                tree: None,
+                content: TabContent::Picture(session),
+            },
+        );
+        self.attach(id, activate, home, w, cx);
+        // 列目录和解码并行；几万张照片的目录也不会拖住当前文件。
+        self.refresh_folder(id, w, cx);
+    }
+
+    fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let p = pic_mut(cx, id);
+        if index >= p.files.len() {
+            return;
+        }
+        let changed = p.index != index;
+        p.jump(index);
+        // 按实际可见的整组判断末张；重复顶到边界也要反馈，不能悄悄吞掉操作。
+        if index == 0 || index + p.visible().len() == p.files.len() {
+            let label = if p.files.len() == 1 {
+                "文件夹里只有这一张"
+            } else if index == 0 && p.visible().len() == p.files.len() {
+                "已显示全部图片"
+            } else if index == 0 {
+                "已到第一张"
+            } else {
+                "已到最后一张"
+            };
+            self.notify(label, cx);
+        }
+        if !changed {
+            return;
+        }
+        w.set_window_title(&format!("{}  —  AsakoView", tab(cx, id).title()));
+        self.reveal = true;
+        cx.notify();
+    }
+
+    /// 只消费看图命令，设置弹窗里的 PDF 排版选项仍然走原先的分支。
+    pub fn picture_command(
+        &mut self,
+        cmd: Cmd,
+        old: Modal,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use Cmd::*;
+        let Some(id) = self.nav.reading() else {
+            return false;
+        };
+        let Some(p) = tab(cx, id).picture() else {
+            return false;
+        };
+        if old == Modal::Settings {
+            return false;
+        }
+        if p.editor.active() {
+            return matches!(
+                cmd,
+                Prev | Next
+                    | Jump(_)
+                    | Home
+                    | End
+                    | Fit(_)
+                    | Scale(_)
+                    | Zoom(_)
+                    | Rotate
+                    | Go
+                    | Layout(_)
+                    | Order(_)
+                    | Minimap
+            );
+        }
+        match cmd {
+            Copy => {
+                let second = matches!(old, Modal::Bars(point) if p.camera.secondary.is_some_and(|b| b.contains(&point)));
+                self.copy_picture(id, usize::from(second), w, cx);
+            }
+            PictureEdit | PictureBatch => {
+                self.frame.bare = false;
+                // 双页右键按实际命中的图片编辑，不能总是把第一张拿去裁剪。
+                if let Modal::Bars(point) = old
+                    && p.camera
+                        .secondary
+                        .is_some_and(|bounds| bounds.contains(&point))
+                {
+                    self.seek_picture(id, p.index + 1, w, cx);
+                }
+                if cmd == PictureBatch {
+                    self.choose_batch(id, w, cx);
+                } else {
+                    self.start_picture_edit(id, w, cx);
+                }
+            }
+            PictureReload => {
+                raster::clear(id, cx);
+                self.refresh_folder(id, w, cx);
+            }
+            Prev | Next => self.seek_picture(id, p.neighbour(cmd == Next, 1), w, cx),
+            Home => self.seek_picture(id, 0, w, cx),
+            End => self.seek_picture(id, p.files.len() - 1, w, cx),
+            Jump(i) => self.seek_picture(id, i, w, cx),
+            Layout(_) | Order(_) | Minimap => {
+                let a = state(cx);
+                let prefs = &mut a.config.pictures;
+                match cmd {
+                    Layout(mode) => prefs.layout = mode,
+                    Order(order) => prefs.order = order,
+                    _ => prefs.minimap = !prefs.minimap,
+                }
+                a.save();
+                cx.refresh_windows();
+            }
+            Fit(width) => pic_mut(cx, id).camera.fit(width),
+            Zoom(z) => pic_mut(cx, id).camera.absolute(z),
+            Scale(factor) => pic_mut(cx, id).camera.step(factor),
+            Rotate => {
+                raster::clear(id, cx);
+                let p = pic_mut(cx, id);
+                p.rotation = (p.rotation + 1) % 4;
+                p.camera.reset();
+            }
+            _ => return false,
+        }
+        true
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "asakoview-office"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+roxmltree = "0.21"
+similar = { version = "2.7", default-features = false }

@@ -9,5 +9,5 @@ Thumbs.db
 /runtime/*.tgz
 /runtime/*.log
 /runtime/target/
-/.asako-cache/
+/.asakoview-cache/
 /screenshots/

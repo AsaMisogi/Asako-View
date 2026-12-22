@@ -195,17 +195,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-app"
+name = "asakoview-app"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "asako-core",
- "asako-image",
- "asako-office",
- "asako-pdf",
- "asako-plugin",
- "asako-text",
- "asako-update",
+ "asakoview-core",
+ "asakoview-image",
+ "asakoview-office",
+ "asakoview-pdf",
+ "asakoview-plugin",
+ "asakoview-text",
+ "asakoview-update",
  "async-channel",
  "embed-resource",
  "encoding_rs",
@@ -228,7 +228,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-core"
+name = "asakoview-core"
 version = "0.11.0"
 dependencies = [
  "anyhow",
@@ -242,12 +242,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-image"
+name = "asakoview-image"
 version = "0.11.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
- "asako-core",
+ "asakoview-core",
  "flate2",
  "image",
  "rayon",
@@ -259,7 +259,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-office"
+name = "asakoview-office"
 version = "0.11.0"
 dependencies = [
  "anyhow",
@@ -270,18 +270,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-pdf"
+name = "asakoview-pdf"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "asako-core",
+ "asakoview-core",
  "async-channel",
  "pdfium-render",
  "tempfile",
 ]
 
 [[package]]
-name = "asako-plugin"
+name = "asakoview-plugin"
 version = "0.11.0"
 dependencies = [
  "anyhow",
@@ -294,11 +294,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-text"
+name = "asakoview-text"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "asako-core",
+ "asakoview-core",
  "encoding_rs",
  "pulldown-cmark",
  "serde_json",
@@ -306,7 +306,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "asako-update"
+name = "asakoview-update"
 version = "0.11.0"
 dependencies = [
  "anyhow",

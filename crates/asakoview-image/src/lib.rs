@@ -1,0 +1,244 @@
+//! 图片浏览和编辑共用的离线解码入口。这里不依赖窗口、GPU 或用户配置，
+//! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
+pub mod edit;
+mod extra;
+mod mip;
+mod orient;
+mod psd;
+mod timeline;
+pub use timeline::{Timeline, timeline};
+#[cfg(test)]
+mod tests;
+pub use orient::rotate;
+
+use anyhow::{Context, Result, ensure};
+use image::{
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
+    codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
+};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+    time::Duration,
+};
+
+/// width/height 始终是按 EXIF 摆正后的原图像素数。图层尺寸为各自除以 scale
+/// 后向上取整；画布投影必须使用原始宽高，避免奇数尺寸换层时边缘漂移。
+pub struct Level {
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+    /// RGBA8（直通 alpha）。只有 GPU 上传时才转 BGRA 或预乘。
+    pub pixels: RgbaImage,
+}
+
+// 限制的是单张位图/解码器申请量，不是用户的缓存总量。即使输入压缩到几 KB，
+// 也要在分配前核对真实像素数。另限边长，避免畸形单行图片产生巨量行缓冲。
+const MAX_BYTES: u64 = 512 << 20;
+const MAX_EDGE: u32 = 100_000;
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_EDGE);
+    limits.max_image_height = Some(MAX_EDGE);
+    limits.max_alloc = Some(MAX_BYTES);
+    limits
+}
+
+fn check_size(w: u32, h: u32) -> Result<()> {
+    ensure!(
+        (1..=MAX_EDGE).contains(&w)
+            && (1..=MAX_EDGE).contains(&h)
+            && u64::from(w) * u64::from(h) <= MAX_BYTES / 4,
+        "图片尺寸无效或超过单张解码上限：{w} × {h}"
+    );
+    Ok(())
+}
+
+/// 取消检查放在 BufReader **下面**，而不是每读几个像素都查询消息通道。
+/// PNG 解码按块读取；PSD 的 read_exact 也按至多 1 MiB 一次分段。
+struct Source<'a> {
+    file: File,
+    active: &'a dyn Fn() -> bool,
+}
+impl Read for Source<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if !(self.active)() {
+            // Interrupted 会被 read_exact 自动重试，不能拿来表达用户取消。
+            return Err(io::Error::other("已切换图片"));
+        }
+        let n = bytes.len().min(1 << 20);
+        self.file.read(&mut bytes[..n])
+    }
+}
+impl Seek for Source<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+fn open(path: &Path) -> Result<File> {
+    File::open(path).with_context(|| format!("无法读取图片：{}", path.display()))
+}
+
+/// 完整读取一张原图（动画取封面/首帧）。浏览和导出必须遵循相同的方向、
+/// 透明度规则，避免在竖拍照片的预览上框好选区后却裁到别处。
+pub fn decode(path: &Path) -> Result<RgbaImage> {
+    decode_while(path, &|| true)
+}
+
+fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
+    let mut input = BufReader::with_capacity(
+        64 << 10,
+        Source {
+            file: open(path)?,
+            active,
+        },
+    );
+    if input.fill_buf()?.starts_with(b"8BPS") {
+        return psd::composite(input);
+    }
+    // 部分编解码器（例如 JPEG）会先读完整压缩流。PSD 则可以跳过全部图层，
+    // 只检查实际需要的合成图大小，不因容器超过此限制而拒绝。
+    ensure!(
+        input.get_ref().file.metadata()?.len() <= MAX_BYTES,
+        "图片文件超过 512 MiB"
+    );
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext = ext.to_ascii_lowercase();
+        if matches!(ext.as_str(), "svg" | "svgz") {
+            return extra::vector(input, ext == "svgz");
+        }
+        #[cfg(windows)]
+        if asakoview_core::DocumentKind::SYSTEM_IMAGES.contains(&ext.as_str()) {
+            return extra::system(path, active);
+        }
+    }
+    let mut reader = ImageReader::new(input).with_guessed_format()?;
+    if reader.format().is_none()
+        && let Ok(format) = ImageFormat::from_path(path)
+    {
+        // TGA 没有可靠的文件头；其它格式始终让实际内容优先于后缀。
+        reader.set_format(format);
+    }
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder().context("图片头损坏或格式暂不支持")?;
+    let (w, h) = decoder.dimensions();
+    check_size(w, h)?;
+    ensure!(
+        decoder.total_bytes() <= MAX_BYTES,
+        "高位深图片解码后超过 512 MiB"
+    );
+    let orientation = decoder.orientation()?;
+    ensure!(active(), "已切换图片");
+    let image = DynamicImage::from_decoder(decoder).context("图片像素解码失败")?;
+    ensure!(active(), "已切换图片");
+    Ok(orient::apply(image, orientation))
+}
+
+/// 单次解码，按快览 → 中间层 → 原图的顺序交接所有权。调用者返回 false
+/// 表示画面已经切走或只需要预览，未发送的层随即释放。
+pub fn load(path: &Path, publish: impl FnMut(Level) -> bool) -> Result<()> {
+    load_while(path, || true, publish)
+}
+
+/// 切图时调用者关闭接收端，active 从此返回 false。取消属于正常完成，
+/// 已过期的错误也不再干扰新图。已读进内存的单次编解码调用不可抢占，
+/// 在下一次文件读取、图层构建或交付边界停止。
+pub fn load_while(
+    path: &Path,
+    active: impl Fn() -> bool,
+    publish: impl FnMut(Level) -> bool,
+) -> Result<()> {
+    if active() {
+        let result = decode_while(path, &active);
+        if active() {
+            mip::publish(result?, active, publish);
+        }
+    }
+    Ok(())
+}
+
+/// 动画解码还会同时保留画布、上一帧和合成结果。大于此阈值时只显示
+/// decode 的静态结果，避免超大动图在切换文件时瞬间占用数 GB。
+/// 与静态分块绘制不同，动画整帧上传，需符合 DirectX 图集的单纹理边长上限。
+pub fn can_animate((w, h): (u32, u32)) -> bool {
+    (1..=16_384).contains(&w)
+        && (1..=16_384).contains(&h)
+        && u64::from(w) * u64::from(h) <= 16_000_000
+}
+
+/// 顺序交付一轮动画（含首帧）。不 sleep，不收集整段帧，交给调用方同步播放、
+/// 暂停或取消；静态 GIF 交付一帧，静态 PNG/WebP 不重复解码。
+pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -> Result<()> {
+    if let Some(frames) = animation_frames(path)? {
+        for frame in frames {
+            let (pixels, delay) = frame?;
+            if !publish(pixels, delay) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 帧迭代器保留合成画布和前一帧的处置状态。时间轴向前定位可沿用此游标，
+/// 不必每发出一个跳转请求就重新打开文件。
+pub struct AnimationFrames {
+    frames: image::Frames<'static>,
+    orientation: image::metadata::Orientation,
+}
+impl Iterator for AnimationFrames {
+    type Item = Result<(RgbaImage, Duration)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frames.next().map(|frame| {
+            let frame = frame?;
+            let delay = Duration::from(frame.delay()).max(Duration::from_millis(10));
+            let image = DynamicImage::ImageRgba8(frame.into_buffer());
+            Ok((orient::apply(image, self.orientation), delay))
+        })
+    }
+}
+
+pub fn animation_frames(path: &Path) -> Result<Option<AnimationFrames>> {
+    let mut input = BufReader::with_capacity(64 << 10, open(path)?);
+    ensure!(
+        input.get_ref().metadata()?.len() <= MAX_BYTES,
+        "动图文件超过 512 MiB"
+    );
+    let format = image::guess_format(input.fill_buf()?).ok();
+    let (frames, orientation) = match format {
+        Some(ImageFormat::Gif) => {
+            let mut gif = GifDecoder::new(input)?;
+            if !can_animate(gif.dimensions()) {
+                return Ok(None);
+            }
+            gif.set_limits(limits())?;
+            (
+                gif.into_frames(),
+                image::metadata::Orientation::NoTransforms,
+            )
+        }
+        Some(ImageFormat::WebP) => {
+            let mut webp = WebPDecoder::new(input)?;
+            if !webp.has_animation() || !can_animate(webp.dimensions()) {
+                return Ok(None);
+            }
+            webp.set_limits(limits())?;
+            let orientation = webp.orientation()?;
+            (webp.into_frames(), orientation)
+        }
+        Some(ImageFormat::Png) => {
+            let mut png = PngDecoder::with_limits(input, limits())?;
+            if !png.is_apng()? || !can_animate(png.dimensions()) {
+                return Ok(None);
+            }
+            let orientation = png.orientation()?;
+            (png.apng()?.into_frames(), orientation)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(AnimationFrames {
+        frames,
+        orientation,
+    }))
+}

@@ -1,0 +1,48 @@
+[package]
+name = "asakoview-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# 工作区统一使用 asakoview-*；独立指定对外的 EXE、进程和升级清单中的文件名。
+[[bin]]
+name = "asako-view"
+path = "src/main.rs"
+
+[dependencies]
+asakoview-update = { path = "../asakoview-update" }
+zune-jpeg = "0.5"
+zune-core = "0.5"
+asakoview-image = { path = "../asakoview-image" }
+quick-xml = "0.41"
+roxmltree = "0.21"
+percent-encoding = "2"
+encoding_rs.workspace = true
+async-channel.workspace = true
+asakoview-text = { path = "../asakoview-text" }
+asakoview-office = { path = "../asakoview-office" }
+serde_json.workspace = true
+zip.workspace = true
+asakoview-plugin = { path = "../asakoview-plugin" }
+tempfile.workspace = true
+asakoview-core.workspace = true
+asakoview-pdf.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+# 与 GPUI 共用 ICU4X 数据，双击按中英文真实词边界选择。
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = "1.14"
+image.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite"] }
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime", "Win32_UI_Shell",
+    "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_LibraryLoader",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"

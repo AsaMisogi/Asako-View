@@ -1,0 +1,258 @@
+//! AsakoView 原生入口。窗口只存标签 id 与交互态；工作线程和纹理都不绑定 HWND。
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod anim;
+mod annotations;
+mod app_state;
+mod associations;
+#[cfg(windows)]
+mod autostart;
+mod backup;
+mod canvas;
+mod ebook;
+mod encoding_menu;
+mod updates;
+use encoding_menu::EncodingMode;
+mod favorites;
+mod find;
+mod flow_rail;
+mod flow_scroll;
+mod font_index;
+mod frame;
+mod icons;
+mod ink;
+mod input;
+mod mods;
+mod motion;
+mod overlays;
+mod pdf_source_view;
+mod picture;
+mod rail;
+mod save;
+mod scroll;
+#[cfg(windows)]
+mod shortcut;
+mod sidebar;
+mod smoke;
+mod split;
+mod syntax_theme;
+mod tabbar;
+mod text_editor;
+mod text_session;
+mod text_view;
+mod theme;
+mod tree;
+use save::ClosePlan;
+use text_session::*;
+#[cfg(windows)]
+mod tray;
+mod welcome;
+mod window;
+
+use app_state::*;
+use asakoview_core::{
+    config::{AppConfig, BarPolicy, Bookmark},
+    tile::*,
+    viewport::*,
+    *,
+};
+use asakoview_pdf::PdfEngine;
+use gpui::{
+    App, Bounds, Context, CursorStyle, Div, FontWeight, MouseButton, Pixels, Point, RenderImage,
+    Window, div, point, prelude::*, px, rgb, rgba, size,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use theme::*;
+use window::*;
+
+fn main() -> anyhow::Result<()> {
+    if asakoview_update::run_helper()? {
+        return Ok(());
+    }
+    let mut test = false;
+    let mut text_test = false;
+    let mut image_test = false;
+    let mut safe = false;
+    let mut minimized = false;
+    let mut paths = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--smoke-image" {
+            test = true;
+            image_test = true;
+        } else if arg == "--smoke-text" {
+            test = true;
+            text_test = true;
+        } else if arg == "--safe-mode" {
+            safe = true;
+        } else if arg == "--smoke" {
+            test = true;
+        } else if arg == "--minimized" {
+            minimized = true;
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    if image_test {
+        anyhow::ensure!(
+            !text_test
+                && paths.len() >= 2
+                && paths
+                    .iter()
+                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+            "--smoke-image 后至少传两张图片，第一张长边应超过 2300 像素"
+        );
+    }
+    if text_test && paths.is_empty() {
+        paths = vec![
+            r"E:\学习\markdown切割工具\草稿\文学创作论-孙绍振著.md".into(),
+            r"E:\学习\世界戏剧史-上-第10版-文本化.pdf".into(),
+        ];
+    }
+    if test && paths.is_empty() {
+        paths = vec![
+            r"E:\学习\世界戏剧史-上-第10版-文本化.pdf".into(),
+            r"E:\学习\小书柜\马工程管理学（课本）.pdf".into(),
+        ];
+    }
+    // 隔离在入口完成：所有冒烟会话（包括拆窗）从一开始就只知道临时路径。
+    let sandbox = if test {
+        let dir = tempfile::tempdir()?;
+        for (i, path) in paths.iter_mut().enumerate() {
+            let file = if text_test || image_test {
+                dir.path().join(format!(
+                    "{i}-{}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            } else {
+                dir.path().join(format!("{i}-{}.pdf", filename(path)))
+            };
+            std::fs::copy(&*path, &file)?;
+            *path = file;
+        }
+        if image_test {
+            // 同目录的其余测试图由真实扫描通道发现，不另建标签。
+            paths.truncate(1);
+        } else if text_test {
+            let json = dir.path().join("文档.json");
+            std::fs::write(&json, r#"{"标题":"书","a":[1,2]}"#)?;
+            let md = dir
+                .path()
+                .join("用于验证标签栏文件名过长也不会挤掉修改标记的共享样本.md");
+            std::fs::write(&md, include_str!("../tests/reading.md"))?;
+            paths.extend([json, md.clone(), md]);
+            let plugin = dir.path().join("plugins/session-test");
+            std::fs::create_dir_all(&plugin)?;
+            std::fs::write(
+                plugin.join("plugin.toml"),
+                r#"
+id="session-test"
+name="会话测试"
+version="1"
+entry="main.rhai"
+[hooks]
+on_open_document="opened"
+on_mode_change="switched"
+on_save_document="saved"
+[[commands]]
+id="edit"
+title="编辑"
+entry="change"
+placement=["palette"]
+"#,
+            )?;
+            std::fs::write(
+                plugin.join("main.rhai"),
+                include_str!("../tests/session.rhai"),
+            )?;
+        }
+        Some(dir)
+    } else {
+        None
+    };
+    let smoke_settings = sandbox.as_ref().map(|d| d.path().join("settings.toml"));
+    let writer_path = smoke_settings.clone();
+    let ok = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done = ok.clone();
+    gpui_platform::application()
+        .with_assets(icons::Assets)
+        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            cx.set_global(AppState::new(test));
+            if image_test {
+                // 复制文件可能保留原始 mtime；测试用文件名前缀保证大图始终排第一。
+                state(cx).config.pictures.sort = asakoview_core::config::PictureSort::Name;
+            }
+            cx.on_window_closed(tabbar::window_closed).detach();
+            state(cx).safe_mode = safe;
+            if let Some(path) = writer_path {
+                state(cx).smoke_writer(path);
+            }
+            annotations::observe_writes(cx);
+            cx.on_app_quit(|cx| {
+                AppState::shutdown(cx);
+                std::future::ready(())
+            })
+            .detach();
+            #[cfg(windows)]
+            if !test {
+                if let Err(e) = autostart::read(&mut state(cx).config) {
+                    state(cx)
+                        .warning
+                        .get_or_insert_with(|| format!("无法读取开机启动项：{e}"));
+                }
+                match tray::install(cx) {
+                    Ok(tray) => state(cx).tray = Some(tray),
+                    Err(e) if minimized => {
+                        // 静默启动没有可用的唤醒入口时，不留下找不到的后台进程。
+                        eprintln!("{e}");
+                        cx.quit();
+                        return;
+                    }
+                    Err(e) => {
+                        state(cx).warning.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+            mods::reload(cx);
+            let restoring = paths.is_empty();
+            let startup = app(cx).config.startup(paths);
+            let open = open_window(None, None, minimized && cfg!(windows), cx);
+            cx.spawn(async move |cx| match open.await {
+                Ok(handle) => {
+                    let _ = handle.update(cx, |this, w, cx| {
+                        this.load_tabs(startup.files, restoring.then_some(startup.active), w, cx);
+                        if !test {
+                            asakoview_update::started();
+                            if !safe && app(cx).config.check_updates {
+                                updates::startup(cx);
+                            }
+                        }
+                        if image_test {
+                            smoke::image_run(w, cx, done);
+                        } else if text_test {
+                            smoke::text_run(w, cx, done);
+                        } else if test {
+                            smoke::run(w, cx, done);
+                        }
+                    });
+                }
+                Err(e) => {
+                    eprintln!("窗口创建失败：{e:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
+    anyhow::ensure!(!test || ok.get(), "未完成隐藏真书验证");
+    if !text_test
+        && !image_test
+        && let Some(path) = smoke_settings
+    {
+        smoke::verify_exit(&path)?;
+    }
+    Ok(())
+}

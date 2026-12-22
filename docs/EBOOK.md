@@ -43,8 +43,8 @@ Windows 本机，测试包《第十七张船票》六种格式。每种使用空
 在仓库根目录准备好 PDFium、Calibre 和对应测试包；测试使用临时副本，不读写日常阅读配置。
 
 ~~~powershell
-$env:ASAKO_EBOOK_SAMPLES = 'D:\AsakoView 测试包\03 电子书与漫画'
-cargo test --release -p asako-app ebook:: -- --include-ignored --nocapture --test-threads=1
+$env:ASAKOVIEW_EBOOK_SAMPLES = 'D:\AsakoView 测试包\03 电子书与漫画'
+cargo test --release -p asakoview-app ebook:: -- --include-ignored --nocapture --test-threads=1
 ~~~
 
-测试检查每份文字书的试读和全文搜索都能找到「阿禾」、首屏不是白页、画册全 16 页、原始 JPEG 数据与页序，以及带标注副本复用。未指定样本目录时跳过外部计时；不依赖 Calibre 和样书的单元测试直接运行 cargo test -p asako-app ebook:: 即可。
+测试检查每份文字书的试读和全文搜索都能找到「阿禾」、首屏不是白页、画册全 16 页、原始 JPEG 数据与页序，以及带标注副本复用。未指定样本目录时跳过外部计时；不依赖 Calibre 和样书的单元测试直接运行 cargo test -p asakoview-app ebook:: 即可。
