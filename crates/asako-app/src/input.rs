@@ -194,9 +194,22 @@ impl WorkspaceWindow {
             }
             _ => return,
         }
+        self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();
         cx.stop_propagation();
+    }
+    /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
+    /// 编辑时就清掉旧高亮和缩略轨标记，不等下一次 Enter 才撤销异步任务。
+    fn invalidate_draft(&self, cx: &mut App) {
+        if self.modal == Modal::Search
+            && let Some(id) = self.nav.reading()
+        {
+            let s = edit(cx, id);
+            if self.field.value.trim() != s.search.query {
+                s.search = Search::default();
+            }
+        }
     }
     pub fn search(&mut self, back: bool, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
@@ -220,14 +233,27 @@ impl WorkspaceWindow {
             pending: true,
             ..Default::default()
         };
+        s.search_generation = s.search_generation.wrapping_add(1);
+        let generation = s.search_generation;
         let book = s.meta.id;
         let rx = app(cx).engine.as_ref().unwrap().search(book, query);
-        let task = cx.spawn(async move |_, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = rx.recv().await;
-            cx.update(|cx| {
+            let _ = this.update(cx, |this, cx| {
+                let owner = cx.entity_id();
                 let Some(s) = state(cx).sessions.get_mut(&id) else {
                     return;
                 };
+                if !s.accepts_search(owner, book, generation) {
+                    return;
+                }
+                if this.nav.reading() != Some(id)
+                    || this.modal != Modal::Search
+                    || this.field.value.trim() != s.search.query
+                {
+                    s.search = Search::default();
+                    return;
+                }
                 s.search.pending = false;
                 match result {
                     Ok(Ok(hits)) => {
@@ -237,17 +263,26 @@ impl WorkspaceWindow {
                         }
                         s.show_hit();
                     }
-                    _ => s.error = Some("搜索失败，请重新打开文档".into()),
+                    _ => {
+                        s.search.query.clear();
+                        s.error = Some("搜索失败，请重新打开文档".into());
+                    }
                 }
-                let owner = s.owner;
                 state(cx).remember(id);
-                cx.notify(owner);
+                cx.notify();
             });
         });
         edit(cx, id).search.task = Some(task);
     }
 }
 impl DocumentSession {
+    fn accepts_search(&self, owner: gpui::EntityId, book: DocumentId, generation: u64) -> bool {
+        self.visible
+            && self.owner == owner
+            && self.meta.id == book
+            && self.search.pending
+            && self.search_generation == generation
+    }
     fn show_hit(&mut self) {
         let start = self.displayed();
         let Some(hit) = self.search.hits.get(self.search.index) else {
@@ -308,6 +343,7 @@ impl EntityInputHandler for WorkspaceWindow {
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.field.marked = None;
+        self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -323,6 +359,7 @@ impl EntityInputHandler for WorkspaceWindow {
         }
         self.field.insert(r, text);
         self.choice = 0;
+        self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -334,12 +371,16 @@ impl EntityInputHandler for WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.typing() {
+            return;
+        }
         let start = self.field.insert(r, text);
         self.field.marked = (!text.is_empty()).then_some(start..start + text.len());
         if let Some(r) = selection {
             self.field.selected = start + byte(text, r.start)..start + byte(text, r.end);
         }
         self.choice = 0;
+        self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -374,6 +415,22 @@ impl EntityInputHandler for WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_answer_cannot_move_new_search() {
+        let mut s = test_session();
+        let owner = s.owner;
+        s.search.pending = true;
+        s.search_generation = 3;
+        assert!(s.accepts_search(owner, DocumentId(1), 3));
+        assert!(!s.accepts_search(owner, DocumentId(1), 2));
+        assert!(!s.accepts_search(owner, DocumentId(2), 3));
+        assert!(!s.accepts_search(2u64.into(), DocumentId(1), 3));
+        s.visible = false;
+        assert!(!s.accepts_search(owner, DocumentId(1), 3));
+        s.visible = true;
+        s.search = Search::default();
+        assert!(!s.accepts_search(owner, DocumentId(1), 3));
+    }
     #[test]
     fn ime_replaces_only_the_marked_span() {
         let mut f = Field::default();

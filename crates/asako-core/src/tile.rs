@@ -7,7 +7,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -119,14 +119,15 @@ pub fn visible_tiles(size: PageMetrics, visible: TextRect, scale: f64) -> Vec<Ti
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
-    VisibleTile,
     VisibleBase,
+    VisibleTile,
+    Landing,
     Prefetch,
     Thumbnail,
 }
 
-/// 四个独立 FIFO，避免同一优先级任务在快速连续输入时倒序或饥饿。
-pub struct PriorityQueue<T>([VecDeque<T>; 4]);
+/// 各级独立 FIFO，避免同一优先级任务在快速连续输入时倒序或饥饿。
+pub struct PriorityQueue<T>([VecDeque<T>; 5]);
 impl<T> Default for PriorityQueue<T> {
     fn default() -> Self {
         Self(Default::default())
@@ -139,6 +140,23 @@ impl<T> PriorityQueue<T> {
     pub fn pop(&mut self) -> Option<T> {
         self.0.iter_mut().find_map(VecDeque::pop_front)
     }
+    /// 工作者每次取件时读取最新顺序。视口只覆盖少量块，用一次线性选择代替
+    /// 跨线程撤回再投递；预取变成可见时，原来的工作项原地升档。同分仍按 FIFO。
+    pub fn pop_ranked(&mut self, rank: impl Fn(&T) -> Option<usize>) -> Option<T> {
+        let (q, index, _) = self
+            .0
+            .iter()
+            .enumerate()
+            .flat_map(|(q, items)| {
+                let rank = &rank;
+                items
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, item)| (q, index, rank(item).unwrap_or(q * RANK_STRIDE)))
+            })
+            .min_by_key(|&(_, _, order)| order)?;
+        self.0[q].remove(index)
+    }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         for q in &mut self.0 {
             q.retain(&mut keep);
@@ -146,8 +164,52 @@ impl<T> PriorityQueue<T> {
     }
 }
 
-/// 每个视口独立一条时间线。克隆快照交给工作线程；更新代次只需一次原子写，
-/// 不依赖工作线程处理“取消”消息，另一个窗口或标签不受影响。
+// 低位存中心距离排序，高位存优先级；另留两个哨兵表示已开工和已撤回。
+const RANK_STRIDE: usize = 1 << 24;
+const STARTED: usize = usize::MAX - 1;
+const CANCELLED: usize = usize::MAX;
+
+/// 每个键的一张派工单。仅在排队时允许更新顺序或取消；一旦 PDF 线程领到，
+/// 即使临时滚出视口也让它完成。没有先检查再取消的竞态，内容失效另由代次处理。
+#[derive(Debug, Clone)]
+pub struct PaintTicket(Arc<AtomicUsize>);
+impl PaintTicket {
+    fn order(p: Priority, index: usize) -> usize {
+        p as usize * RANK_STRIDE + index.min(RANK_STRIDE - 1)
+    }
+    pub fn new(p: Priority, index: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(Self::order(p, index))))
+    }
+    pub fn rank(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+    fn transition(&self, next: usize) -> bool {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old < STARTED).then_some(next)
+            })
+            .is_ok()
+    }
+    pub fn reprioritize(&self, p: Priority, index: usize) {
+        let order = Self::order(p, index);
+        let current = self.rank();
+        if current != order && current < STARTED {
+            self.transition(order);
+        }
+    }
+    pub fn start(&self) -> bool {
+        self.transition(STARTED)
+    }
+    pub fn withdraw(&self) -> bool {
+        self.transition(CANCELLED)
+    }
+    pub fn withdrawn(&self) -> bool {
+        self.rank() == CANCELLED
+    }
+}
+
+/// 后端通用的失效令牌。阅读器每会话一条内容时间线，不随滚动、缩放或尺寸变化推进。
+/// 关闭、写回、旋转及切换滤镜才使旧任务失效，其他窗口不受影响。
 #[derive(Debug, Default)]
 pub struct ViewportClock(Arc<AtomicU64>);
 #[derive(Clone, Debug)]
@@ -189,6 +251,13 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
             used: 0,
             entries: LruCache::unbounded(),
         }
+    }
+    /// 仅读取键，不刷新 LRU；只有确实参与合成的旧级瓦片才应提升热度。
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+    pub fn budget(&self) -> usize {
+        self.budget
     }
     pub fn used(&self) -> usize {
         self.used
@@ -356,7 +425,37 @@ mod tests {
             std::iter::from_fn(|| q.pop())
                 .map(|v| v.0)
                 .collect::<Vec<_>>(),
-            [0, 1, 2, 3, 4]
+            [2, 0, 1, 3, 4]
+        );
+    }
+
+    #[test]
+    fn moving_view_reorders_in_place_without_cancelling_started_work() {
+        let mut q = PriorityQueue::default();
+        let a = PaintTicket::new(Priority::Prefetch, 8);
+        q.push(Priority::Prefetch, a.clone());
+        for p in [
+            Priority::Thumbnail,
+            Priority::Landing,
+            Priority::VisibleTile,
+        ] {
+            q.push(p, PaintTicket::new(p, 2));
+        }
+        a.reprioritize(Priority::VisibleBase, 0);
+        let first = q.pop_ranked(|t| Some(t.rank())).unwrap();
+        assert!(first.start());
+        assert!(!a.withdraw());
+        a.reprioritize(Priority::Thumbnail, 0);
+        assert!(!a.start());
+        let next = q.pop_ranked(|t| Some(t.rank())).unwrap();
+        assert_eq!(
+            next.rank(),
+            PaintTicket::new(Priority::VisibleTile, 2).rank()
+        );
+        assert!(next.withdraw() && !next.start());
+        assert_eq!(
+            q.pop_ranked(|t| Some(t.rank())).unwrap().rank(),
+            PaintTicket::new(Priority::Landing, 2).rank()
         );
     }
 }

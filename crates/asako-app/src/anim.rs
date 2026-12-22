@@ -6,9 +6,6 @@ use super::*;
 pub fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
-pub fn ease_out_quint(t: f32) -> f32 {
-    1. - (1. - t).powi(5)
-}
 pub fn ease_out_back(t: f32) -> f32 {
     // 仅给图标的变换使用；不让回弹越出布局边界或透明度区间。
     let x = t - 1.;
@@ -38,12 +35,18 @@ impl Frame {
 
 /// 一个槽只驱动一个连续属性（或共享进度的一组属性）。from/target 是逻辑值，
 /// 不必限于 0..1，例如分段控件可直接用 0、1、2 三个位置。
-#[derive(Default)]
 pub struct Tween {
     from: f32,
     target: f32,
     value: f32,
     start: Option<Instant>,
+    duration_ms: u64,
+    curve: fn(f32) -> f32,
+}
+impl Default for Tween {
+    fn default() -> Self {
+        Self::at(0.)
+    }
 }
 impl Tween {
     pub fn at(value: f32) -> Self {
@@ -52,6 +55,8 @@ impl Tween {
             target: value,
             value,
             start: None,
+            duration_ms: 0,
+            curve: ease_out_cubic,
         }
     }
     pub fn running(&self) -> bool {
@@ -71,14 +76,16 @@ impl Tween {
         // 先采样旧轨迹，再从该点掉头。连点不会跳回 0/1，也不会延长同向动画。
         if let Some(start) = self.start {
             let elapsed = frame.now.saturating_duration_since(start);
-            if elapsed >= Duration::from_millis(ms) {
+            if elapsed >= Duration::from_millis(self.duration_ms) {
                 *self = Self::at(self.target);
             } else {
-                let t = elapsed.as_secs_f32() * 1000. / ms as f32;
-                self.value = self.from + (self.target - self.from) * curve(t);
+                let t = elapsed.as_secs_f32() * 1000. / self.duration_ms as f32;
+                self.value = self.from + (self.target - self.from) * (self.curve)(t);
             }
         }
         if target != self.target {
+            self.duration_ms = ms;
+            self.curve = curve;
             self.from = self.value;
             self.target = target;
             self.start = (self.from != target).then_some(frame.now);
@@ -96,6 +103,172 @@ impl Tween {
     }
 }
 
+/// 每个面板保留自己的透明度和位移。开合距离不同，不能把位移写成
+/// (1-alpha)*距离，否则中断的一帧会从 10px 的轨道跳到 8px。
+#[derive(Default)]
+pub struct Sheet {
+    pub alpha: Tween,
+    pub y: Tween,
+}
+impl Sheet {
+    fn update(&mut self, open: bool, frame: &mut Frame) {
+        if !self.alpha.running() && self.alpha.value() == 0. {
+            if !open {
+                return;
+            }
+            self.y = Tween::at(10.);
+        }
+        let ms = if open { 200 } else { 150 };
+        self.alpha.to(f32::from(open), ms, frame);
+        self.y.to(if open { 0. } else { 8. }, ms, frame);
+    }
+}
+#[derive(Default)]
+pub struct Sheets {
+    pub shade: Tween,
+    pub settings: Sheet,
+    pub palette: Sheet,
+    pub tab: Tween,
+    pub content: Tween,
+    page: Option<SettingsPage>,
+}
+impl Sheets {
+    fn update(&mut self, modal: Modal, page: SettingsPage, f: &mut Frame) {
+        let settings = modal == Modal::Settings;
+        let palette = modal == Modal::Palette;
+        let dark = settings || palette;
+        self.shade
+            .to(f32::from(dark), if dark { 160 } else { 140 }, f);
+        self.settings.update(settings, f);
+        self.palette.update(palette, f);
+        if settings {
+            let target = page as usize as f32;
+            if self.page.is_none() {
+                self.tab = Tween::at(target);
+                self.content = Tween::at(1.);
+            } else if self.page != Some(page) {
+                self.content = Tween::default();
+            }
+            self.tab.to(target, 150, f);
+            self.content.to(1., 110, f);
+            self.page = Some(page);
+        } else if !self.settings.alpha.running() {
+            self.page = None;
+        }
+    }
+}
+
+/// 按界面、图形、业务实例区分，不能拿命令当键：同一命令可能同时出现在三处。
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct IconId(pub &'static str, pub &'static str, pub usize);
+#[derive(Clone, Copy, Default)]
+pub struct Pose {
+    pub hover: f32,
+    pub press: f32,
+    pub active: f32,
+    pub kick: f32,
+}
+#[derive(Default)]
+struct Slot {
+    inside: bool,
+    down: bool,
+    hover: Tween,
+    press: Tween,
+    active: Tween,
+    kick: Tween,
+}
+/// mounted 只存本帧的业务位，供下帧区分“初次显示”和“用户切换”。
+/// 大对象只分配给有交互的图标；卸载时即便鼠标没离开也能收回。
+#[derive(Default)]
+pub struct Icons {
+    mounted: HashMap<IconId, bool>,
+    previous: HashMap<IconId, bool>,
+    slots: HashMap<IconId, Slot>,
+    frame: Option<Frame>,
+}
+impl Icons {
+    pub fn begin(&mut self, f: &Frame) {
+        std::mem::swap(&mut self.previous, &mut self.mounted);
+        self.mounted.clear();
+        self.frame = Some(Frame::new(f.now, f.reduced));
+    }
+    pub fn end(&mut self, f: &mut Frame) {
+        self.slots.retain(|id, _| self.mounted.contains_key(id));
+        f.pending |= self.frame.take().is_some_and(|f| f.pending);
+    }
+    fn slot(&mut self, id: IconId) -> &mut Slot {
+        let on = self
+            .mounted
+            .get(&id)
+            .or_else(|| self.previous.get(&id))
+            .copied()
+            .unwrap_or(false);
+        self.slots.entry(id).or_insert_with(|| Slot {
+            active: Tween::at(f32::from(on)),
+            kick: Tween::at(1.),
+            ..Default::default()
+        })
+    }
+    pub fn hover(&mut self, id: IconId, inside: bool) {
+        let s = self.slot(id);
+        s.inside = inside;
+        if !inside {
+            s.down = false;
+        }
+    }
+    pub fn press(&mut self, id: IconId) {
+        self.slot(id).down = true;
+    }
+    pub fn release(&mut self) -> bool {
+        let mut changed = false;
+        for s in self.slots.values_mut() {
+            changed |= s.down;
+            s.down = false;
+        }
+        changed
+    }
+    pub fn leave(&mut self) {
+        for s in self.slots.values_mut() {
+            s.inside = false;
+            s.down = false;
+        }
+    }
+    pub fn kick(&mut self, id: IconId) {
+        self.slot(id).kick = Tween::default();
+    }
+    pub fn pose(&mut self, id: IconId, on: bool) -> Pose {
+        self.mounted.insert(id, on);
+        let prev = self.previous.get(&id).copied().unwrap_or(on);
+        if prev != on && !self.slots.contains_key(&id) {
+            self.slot(id).active = Tween::at(f32::from(prev));
+        }
+        let Some(s) = self.slots.get_mut(&id) else {
+            return Pose {
+                active: f32::from(on),
+                ..Default::default()
+            };
+        };
+        let f = self.frame.as_mut().expect("图标须在 render 内采样");
+        let pose = Pose {
+            hover: s.hover.to(f32::from(s.inside), 115, f),
+            press: s.press.to(f32::from(s.down), 85, f),
+            active: s.active.to(f32::from(on), 175, f),
+            kick: s
+                .kick
+                .sample(1., if id.1 == "save" { 780 } else { 370 }, f, |v| v),
+        };
+        if !(s.inside
+            || s.down
+            || s.hover.running()
+            || s.press.running()
+            || s.active.running()
+            || s.kick.running())
+        {
+            self.slots.remove(&id);
+        }
+        pose
+    }
+}
 pub const SIDE: f32 = 268.;
 #[derive(Default)]
 pub struct Ui {
@@ -107,10 +280,8 @@ pub struct Ui {
     pub overlay: Tween,
     pub selection: Tween,
     pub notice: Tween,
-    pub hover: Tween,
-    // 同一命令在标题栏、工具栏可能有不同按钮，不能同时亮起。
-    pub hot: Option<(&'static str, Cmd)>,
-    inside: bool,
+    pub icons: std::cell::RefCell<Icons>,
+    pub sheets: Sheets,
     last_modal: Option<Modal>,
     switches: Vec<(Cmd, Tween)>,
 }
@@ -128,19 +299,6 @@ impl Ui {
             .find(|(key, _)| *key == cmd)
             .map_or(f32::from(on), |(_, v)| v.value())
     }
-    pub fn hover(&mut self, name: &'static str, cmd: Cmd, inside: bool) {
-        let key = Some((name, cmd));
-        if inside && self.hot != key {
-            self.hot = key;
-            self.hover = Tween::default();
-        }
-        if self.hot == key {
-            self.inside = inside;
-        }
-    }
-    pub fn leave(&mut self) {
-        self.inside = false;
-    }
     // 只在当前设置页保留槽位；首次挂载直接显示真实开关状态，不做假切换。
     fn toggles(&mut self, page: Option<SettingsPage>, cx: &App, frame: &mut Frame) {
         let c = &app(cx).config;
@@ -156,6 +314,7 @@ impl Ui {
         };
         match page {
             Some(SettingsPage::Reading) => {
+                update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion);
                 update(Cmd::Invert, c.dark_invert);
                 update(Cmd::Swap, c.swap_wheel_zoom);
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
@@ -196,18 +355,20 @@ impl WorkspaceWindow {
         ui.mode.to(mode, 150, frame);
         ui.tool_pop.sample(1., 150, frame, |t| t);
         ui.desk.enter(!reading, 160, frame);
-        ui.hover
-            .sample(f32::from(ui.inside), 125, frame, ease_out_quint);
-        if !ui.inside && !ui.hover.running() {
-            ui.hot = None;
-        }
+        ui.icons.get_mut().begin(frame);
+        ui.sheets.update(self.modal, self.settings_page, frame);
         if ui.last_modal != Some(self.modal) {
             ui.overlay = Tween::default();
             ui.last_modal = Some(self.modal);
         }
-        ui.overlay.enter(self.modal != Modal::None, 150, frame);
+        ui.overlay.enter(
+            !matches!(self.modal, Modal::None | Modal::Settings | Modal::Palette),
+            150,
+            frame,
+        );
         ui.toggles(
-            (self.modal == Modal::Settings).then_some(self.settings_page),
+            (self.modal == Modal::Settings || ui.sheets.settings.alpha.value() > 0.)
+                .then_some(self.settings_page),
             cx,
             frame,
         );
@@ -250,5 +411,102 @@ mod tests {
         let mut f = Frame::new(now, true);
         assert_eq!(v.to(1., 150, &mut f), 1.);
         assert!(!f.pending);
+    }
+
+    #[test]
+    fn old_curve_and_duration_control_the_turning_point() {
+        let t = Instant::now();
+        let mut v = Tween::default();
+        let mut at = |ms, target, duration, curve| {
+            v.sample(
+                target,
+                duration,
+                &mut Frame::new(t + Duration::from_millis(ms), false),
+                curve,
+            )
+        };
+        assert_eq!(at(0, 1., 200, ease_out_cubic), 0.);
+        assert_eq!(at(100, 0., 140, |x| x), 0.875);
+        assert_eq!(at(170, 1., 200, ease_out_cubic), 0.4375);
+    }
+    #[test]
+    fn sheets_reverse_in_place_and_keep_the_same_scrim() {
+        use SettingsPage::*;
+        let start = Instant::now();
+        let mut sheets = Sheets::default();
+        let mut at = |ms, modal, page, reduced| {
+            let mut frame = Frame::new(start + Duration::from_millis(ms), reduced);
+            sheets.update(modal, page, &mut frame);
+            (
+                sheets.settings.alpha.value(),
+                sheets.settings.y.value(),
+                sheets.shade.value(),
+                sheets.tab.value(),
+                frame.pending,
+            )
+        };
+        assert_eq!(
+            at(0, Modal::Settings, Reading, false),
+            (0., 10., 0., 0., true)
+        );
+        let open = at(90, Modal::Settings, Reading, false);
+        assert_eq!(open, at(90, Modal::None, Reading, false));
+        let exit = at(135, Modal::None, Reading, false);
+        assert!(exit.0 < open.0 && exit.1 > open.1);
+        assert_eq!(exit, at(135, Modal::Settings, Reading, false));
+        assert_eq!(
+            at(350, Modal::Settings, Reading, false),
+            (1., 0., 1., 0., false)
+        );
+        at(350, Modal::Settings, Mods, false);
+        let half = at(400, Modal::Settings, Mods, false);
+        assert_eq!(half, at(400, Modal::Settings, Reading, false));
+        assert_eq!(at(410, Modal::Palette, Reading, false).2, 1.);
+        assert_eq!(
+            at(411, Modal::Settings, System, true),
+            (1., 0., 1., 1., false)
+        );
+        assert_eq!(at(412, Modal::None, System, true), (0., 8., 0., 1., false));
+    }
+    #[test]
+    fn independent_instances_release_and_idle() {
+        let t = Instant::now();
+        let mut pool = Icons::default();
+        let a = IconId("toolbar", "note", 0);
+        let b = IconId("selection", "note", 0);
+        let at = |pool: &mut Icons, ms, on, reduced| {
+            let mut f = Frame::new(t + Duration::from_millis(ms), reduced);
+            pool.begin(&f);
+            let pair = (pool.pose(a, on), pool.pose(b, false));
+            pool.end(&mut f);
+            (pair.0, pair.1, f.pending)
+        };
+        let (first, _, pending) = at(&mut pool, 0, true, false);
+        assert!(!pending && first.active == 1.);
+        pool.hover(a, true);
+        pool.press(a);
+        assert!(at(&mut pool, 1, true, false).2);
+        assert_eq!(at(&mut pool, 100, true, false).0.press, 1.);
+        pool.release();
+        pool.hover(a, false);
+        pool.hover(b, true);
+        at(&mut pool, 101, false, false);
+        let (left, right, pending) = at(&mut pool, 130, false, false);
+        assert!(
+            pending
+                && left.hover > 0.
+                && right.hover > 0.
+                && left.active > 0.
+                && right.active == 0.
+        );
+        assert!(!at(&mut pool, 400, false, false).2);
+        pool.leave();
+        pool.kick(a);
+        at(&mut pool, 401, false, false);
+        assert!(!at(&mut pool, 900, false, false).2 && pool.slots.is_empty());
+        pool.kick(a);
+        let (a, _, pending) = at(&mut pool, 910, true, true);
+        assert_eq!(a.active, 1.);
+        assert!(!pending && pool.slots.is_empty());
     }
 }

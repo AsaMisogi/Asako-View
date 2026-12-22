@@ -5,6 +5,23 @@ use gpui::{
     ScrollEvent,
 };
 use std::{cell::Cell, rc::Rc};
+pub const SETTINGS: usize = 0;
+pub const CLOSE: usize = 1;
+pub const PALETTE: usize = 2;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 3]>;
+impl WorkspaceWindow {
+    /// 记录最终排版结果，不用布局公式自身来证明布局正确。
+    pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
+        let probes = self.probes.clone();
+        // 绝对定位的原点是父级边框内缘，探针向外扩回 1px，记录完整外框。
+        gpui::canvas(
+            move |bounds, _, _| probes[index].set(bounds),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset(px(-1.))
+    }
+}
 struct Check {
     root: Entity<WorkspaceWindow>,
     ok: Rc<Cell<bool>>,
@@ -12,6 +29,8 @@ struct Check {
     stage: usize,
     events: usize,
     since: Instant,
+    geometry: [Bounds<Pixels>; 2],
+    palette_top: Pixels,
     bookmark: Option<Bookmark>,
     transfer: Option<(TabId, Arc<DocumentMetadata>, ViewportState, Key, Image)>,
 }
@@ -25,6 +44,8 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
         stage: 0,
         events: 0,
         since: now,
+        geometry: Default::default(),
+        palette_top: px(0.),
         bookmark: None,
         transfer: None,
     };
@@ -157,7 +178,7 @@ impl Check {
         match self.stage {
             0 => {
                 ensure!(root.nav.tabs.len() == 2, "请提供两本 PDF");
-                if s.last_frame.is_empty() {
+                if s.painted.is_empty() {
                     return Ok(false);
                 }
                 println!(
@@ -195,13 +216,47 @@ impl Check {
                         );
                     }
                 }
+                let s = doc(cx, id);
+                ensure!(
+                    s.view.scroll_y == y + 25.75 && s.motion.is_none(),
+                    "触控板 Ended 追加了惯性"
+                );
+                let z = s.view.zoom();
+                scroll(w, cx, false, -1.);
+                for (phase, delta) in [
+                    (gpui::TouchPhase::Started, 0.),
+                    (gpui::TouchPhase::Moved, 0.25),
+                    (gpui::TouchPhase::Ended, 0.),
+                ] {
+                    w.dispatch_event(
+                        PlatformInput::Pinch(gpui::PinchEvent {
+                            position,
+                            delta,
+                            phase,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    let s = doc(cx, id);
+                    ensure!(
+                        s.motion.is_none()
+                            && s.view.zoom()
+                                == if phase == gpui::TouchPhase::Started {
+                                    z
+                                } else {
+                                    z * 1.25
+                                },
+                        "原生捏合未直接跟手"
+                    );
+                }
+                scroll(w, cx, false, -1.);
                 press(w, cx, position, MouseButton::Left, 1);
                 release(w, cx, position, 1);
                 ensure!(
                     doc(cx, id).motion.is_none() && doc(cx, id).selection.start.is_none(),
                     "点击未刹停或残留选区"
                 );
-                println!("像素流 1:1、点击刹停 OK");
+                println!("像素流 1:1、Ended 无二次惯性、原生捏合与点击刹停 OK");
                 self.since = Instant::now();
                 self.stage = 1;
             }
@@ -218,6 +273,14 @@ impl Check {
                     let z = doc(cx, id).view.zoom();
                     scroll(w, cx, true, 3.);
                     ensure!(doc(cx, id).view.zoom() > z, "Ctrl 缩放失败");
+                    scroll(w, cx, true, -1.);
+                    let s = doc(cx, id);
+                    let t = Instant::now();
+                    ensure!(
+                        s.displayed_at(t + Duration::from_millis(5)).zoom()
+                            < s.displayed_at(t).zoom(),
+                        "反滚仍在放大"
+                    );
                     self.root.update(cx, |this, cx| this.act(Cmd::Swap, w, cx));
                     let v = doc(cx, id).view.clone();
                     scroll(w, cx, true, -1.);
@@ -235,23 +298,49 @@ impl Check {
                             && s.motion.is_none()
                     );
                     let (x, y, _) = s.dimensions;
-                    let anchor = |v: &ViewportState| {
+                    let page = s
+                        .layout
+                        .visible(s.view.scroll_y + y / 2., 1., s.view.zoom())
+                        .start;
+                    let anchor = |s: &DocumentSession, v: &ViewportState| {
+                        let p = s.layout.page_rect(page, v.zoom());
                         (
-                            (v.scroll_x + x / 2. + 43.) / v.zoom(),
-                            (v.scroll_y + y / 2.) / v.zoom(),
+                            (v.scroll_x + x / 2. + 43. - p.x) / v.zoom(),
+                            (v.scroll_y + y / 2. - p.y) / v.zoom(),
                         )
                     };
-                    let old = anchor(&s.view);
+                    // 窄页默认居中，偏心锚点需用“自由锚点”路径验证。
+                    if s.layout.bounds(s.view.zoom()).width <= x {
+                        ensure!(s.view.scroll_x == (s.layout.bounds(s.view.zoom()).width - x) / 2.);
+                    }
+                    let old = anchor(s, &s.view);
+                    self.root
+                        .update(cx, |this, cx| this.act(Cmd::FreeAnchor, w, cx));
                     scroll(w, cx, false, 150.);
                     let s = doc(cx, id);
-                    let middle =
-                        anchor(&s.displayed_at(Instant::now() + Duration::from_millis(35)));
+                    let middle = anchor(
+                        s,
+                        &s.displayed_at(Instant::now() + Duration::from_millis(35)),
+                    );
                     ensure!(
                         (middle.0 - old.0).abs() < 0.01 && (middle.1 - old.1).abs() < 0.01,
-                        "中间帧锚点漂移"
+                        "中间帧锚点漂移 {old:?} → {middle:?}"
                     );
-                    let v = &doc(cx, id).view;
-                    let new = anchor(v);
+                    ensure!(
+                        s.view.zoom() <= target.zoom() * 1.721,
+                        "超大合包突破缩放尾程"
+                    );
+                    // 不能靠单个合包直达 6400%。按真实阻尼时长逐段采样，保留末段动画交给绘制。
+                    let s = edit(cx, id);
+                    for _ in 0..16 {
+                        if s.view.zoom() == MAX_ZOOM {
+                            break;
+                        }
+                        s.frame(Instant::now() + Duration::from_millis(250));
+                        s.zoom_wheel((x / 2. + 43., y / 2.), 720., Instant::now());
+                    }
+                    let v = &s.view;
+                    let new = anchor(s, v);
                     ensure!(
                         v.zoom() == 64.
                             && (new.0 - old.0).abs() < 0.01
@@ -264,20 +353,56 @@ impl Check {
             }
             2 => {
                 let visible = s
-                    .last_frame
+                    .painted
                     .iter()
-                    .filter(|(k, _)| matches!(k.0.layer, Layer::Detail(_)))
+                    .filter(|k| matches!(k.0.layer, Layer::Detail(t) if t.level == Level::for_scale(s.view.zoom()*s.dimensions.2)))
                     .count();
                 if s.motion.is_some() || visible == 0 {
                     return Ok(false);
                 }
                 let key = s
-                    .last_frame
+                    .painted
                     .iter()
-                    .find(|(k, _)| matches!(k.0.layer, Layer::Detail(_)))
-                    .unwrap()
-                    .0;
+                    .find(|k| matches!(k.0.layer, Layer::Detail(t) if t.level == Level::for_scale(s.view.zoom()*s.dimensions.2)))
+                    .copied().unwrap();
+                ensure!(s.pending(&key).is_none(), "已交付的键仍在 issued 表中");
                 let (meta, view) = (s.meta.clone(), s.view.clone());
+                // 同一主线程回合内改变 LOD 并立即画一帧，后端还没有机会交付新图。
+                // 旧级中心块必须以新的页内坐标出现，接着还原供拆窗复用测试。
+                let center = (s.dimensions.0 / 2., s.dimensions.1 / 2.);
+                let token = s.content_gen.current();
+                edit(cx, id).pinch(center, 0.625, Instant::now());
+                w.refresh();
+                w.draw(cx).clear(cx);
+                ensure!(
+                    token.is_current() && doc(cx, id).painted.contains(&key),
+                    "缩放丢失相邻级接力"
+                );
+                // 同一主线程回合再滚半个像素，交集内的旧工单不能撤回或重投。
+                let pending: Vec<_> = doc(cx, id)
+                    .pending_tiles()
+                    .map(|(k, t)| (*k, t.clone()))
+                    .collect();
+                edit(cx, id).pixels((0., 0.5));
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let s = doc(cx, id);
+                let mut kept = 0;
+                for (k, ticket) in &pending {
+                    if s.pending(k).is_some() {
+                        ensure!(!ticket.withdrawn(), "同键撤回重投");
+                        kept += 1;
+                    }
+                }
+                ensure!(kept > 0 && token.is_current(), "视口交集未保留");
+                println!(
+                    "同页相邻倍率接力，微滚保留 {kept}/{} 张在途工单",
+                    pending.len()
+                );
+                let s = edit(cx, id);
+                s.view = view.clone();
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::FreeAnchor, w, cx));
                 let image = state(cx).cache.lru.get(&key).unwrap().clone();
                 println!(
                     "6400% 首批合成 {visible} 块，含动画 {:.1} ms",
@@ -333,6 +458,23 @@ impl Check {
                     }),
                     cx,
                 );
+                let original = self.root.read(cx).nav.tabs.clone();
+                for (x, slot) in [(120., 0), (300., 1)] {
+                    w.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(x), px(19.)),
+                            pressed_button: Some(button),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    let root = self.root.read(cx);
+                    ensure!(
+                        root.nav.tabs[slot] == original[1]
+                            && matches!(root.drag, Some(Drag::Tab(_, _, false))),
+                        "水平重排或插入目标失效"
+                    );
+                }
                 let position = point(px(320.), px(135.));
                 w.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -417,7 +559,7 @@ impl Check {
                     s.meta.pages.len(),
                     s.dimensions
                 );
-                if s.thumb_range.is_empty() {
+                if s.motion.is_some() || s.thumb_range.is_empty() {
                     return Ok(false);
                 }
                 ensure!(
@@ -446,9 +588,9 @@ impl Check {
                     "固定显隐未覆盖 F11"
                 );
                 if !s
-                    .last_frame
+                    .painted
                     .iter()
-                    .any(|(k, _)| k.1 && k.0.rotation == Rotation::R90)
+                    .any(|k| k.1 && k.0.rotation == Rotation::R90)
                 {
                     return Ok(false);
                 }
@@ -550,7 +692,71 @@ impl Check {
                 if root.hud_state.opacity() != 0. {
                     return Ok(false);
                 }
-                println!("右键恢复、闲置淡出、下沿自动唤醒、固定隐藏优先 OK");
+                // 阶段 1 已交换滚轮含义。普通位移不能唤醒徽章，只有缩放可以。
+                scroll(w, cx, true, -1.);
+                self.since = Instant::now();
+                self.stage = 40;
+            }
+            40 => {
+                if self.since.elapsed() < Duration::from_millis(160) {
+                    return Ok(false);
+                }
+                ensure!(root.hud_state.badge_opacity() == 0., "普通滚动弹出了倍率");
+                scroll(w, cx, false, 1.);
+                self.since = Instant::now();
+                self.stage = 41;
+            }
+            41 => {
+                if self.since.elapsed() < Duration::from_millis(180) {
+                    return Ok(false);
+                }
+                ensure!(
+                    root.hud_state.badge_opacity() == 1. && root.hud_state.opacity() == 0.,
+                    "隐藏 HUD 时倍率徽章未单独显示"
+                );
+                // 在徽章正下方派发中键，必须穿透到抓手。
+                let p = point(
+                    w.viewport_size().width - px(root.rail_width() + 42.),
+                    w.viewport_size().height - px(34.),
+                );
+                press(w, cx, p, MouseButton::Middle, 1);
+                ensure!(
+                    matches!(self.root.read(cx).drag, Some(Drag::Pan(_))),
+                    "徽章阻挡鼠标"
+                );
+                w.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: p,
+                        button: MouseButton::Middle,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                self.stage = 42;
+            }
+            42 => {
+                if self.since.elapsed() < Duration::from_millis(1150) {
+                    return Ok(false);
+                }
+                ensure!(root.hud_state.badge_opacity() == 0., "倍率徽章没有淡出");
+                println!("右键恢复、闲置淡出、下沿自动唤醒、固定隐藏、倍率徽章穿透与淡出 OK");
+                let pen = self.root.read(cx).pen;
+                let clean = self.root.read(cx).clean;
+                for key in ["p", "ctrl-shift-f", "f11", "ctrl-,", "ctrl-k"] {
+                    w.dispatch_event(
+                        PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                            is_held: true,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                }
+                let root = self.root.read(cx);
+                ensure!(
+                    pen == root.pen && clean == root.clean && root.modal == Modal::None,
+                    "按住开关键产生了重复切换"
+                );
                 for (key, expected) in [
                     ("ctrl-,", Modal::Settings),
                     ("escape", Modal::None),
@@ -599,9 +805,6 @@ impl Check {
                 if s.motion.is_some() {
                     return Ok(false);
                 }
-                // 此路径来自 main 的 TempDir，不指向用户配置。覆盖真实 TOML 持久化而非内存替身。
-                let notebook = s.meta.path.with_file_name("annotations.toml");
-                state(cx).notes = annotations::Notes::load(notebook);
                 let p = point(
                     w.viewport_size().width * 0.5,
                     w.viewport_size().height * 0.5,
@@ -672,9 +875,14 @@ impl Check {
                 ensure!(app(cx).notes.list(&s.meta).len() == 1, "墨迹撤销/重做失败");
                 let saved =
                     annotation::Notebook::load(&s.meta.path.with_file_name("annotations.toml"))?;
+                // PDF 与 sidecar 各有一个写者；允许本地基线在下一次合并时才落盘。
+                ensure!(app(cx).notes.write_error.is_none(), "后台写入失败");
+                if saved.layers.get(&s.meta.path).is_none_or(|v| v.dirty) {
+                    return Ok(false);
+                }
                 ensure!(
-                    saved.books[&s.meta.path] == app(cx).notes.list(&s.meta)
-                        && !saved.layers[&s.meta.path].dirty,
+                    saved.books.get(&s.meta.path).map(Vec::as_slice)
+                        == Some(app(cx).notes.list(&s.meta)),
                     "本地笔迹回读不一致"
                 );
                 println!(
@@ -717,6 +925,10 @@ impl Check {
                 );
                 self.root.update(cx, |this, cx| {
                     this.toast = None;
+                    this.field.set("旧检索");
+                    this.edit_key("enter", false, w, cx);
+                    this.edit_key("backspace", false, w, cx);
+                    assert!(!doc(cx, id).search.pending && doc(cx, id).search.query.is_empty());
                     this.field.set("戏剧");
                     this.edit_key("enter", false, w, cx);
                 });
@@ -768,9 +980,9 @@ impl Check {
                 }
                 ensure!(
                     !s.selection.lines.is_empty()
-                        && self
-                            .root
-                            .update(cx, |this, cx| this.selection_tools(id, w, cx).is_none()),
+                        && self.root.update(cx, |this, cx| this
+                            .selection_tools(id, &doc(cx, id).displayed(), w, cx)
+                            .is_none()),
                     "关闭浮条影响划词"
                 );
                 press(w, cx, point(px(160.), px(130.)), MouseButton::Right, 1);
@@ -944,25 +1156,201 @@ impl Check {
                 self.stage = 33;
             }
             33 => {
-                if root.ui.overlay.value() != 1. {
+                if root.ui.sheets.settings.alpha.value() != 1. {
                     return Ok(false);
                 }
                 ensure!(
                     root.modal == Modal::Settings && root.settings_page == SettingsPage::Reading
                 );
+                w.resize(size(px(660.), px(470.)));
+                self.stage = 55;
+            }
+            // 两轮实际 prepaint；分别比较外框与关闭热区，不用公式推算位置。
+            55..=62 => {
+                let small = self.stage <= 58;
+                let target = if small {
+                    size(px(660.), px(470.))
+                } else {
+                    size(px(1160.), px(850.))
+                };
+                if w.viewport_size() != target {
+                    return Ok(false);
+                }
+                let actual = [root.probes[SETTINGS].get(), root.probes[CLOSE].get()];
+                let slot = (self.stage - 55) % 4;
+                ensure!(
+                    actual[0].size == overlays::settings_size(target)
+                        && actual[1].size.width > px(0.),
+                    "布局测量异常：{actual:?}"
+                );
+                if slot == 0 {
+                    self.geometry = actual;
+                    if small {
+                        let handle = &root.settings_scroll[0];
+                        ensure!(handle.max_offset().y > px(0.), "正文没有可用滚动范围");
+                        handle.set_offset(point(px(0.), px(-45.)));
+                    }
+                } else {
+                    ensure!(
+                        actual == self.geometry,
+                        "切页偏移：{actual:?} != {:?}",
+                        self.geometry
+                    );
+                    ensure!(
+                        root.settings_scroll[1].offset().y == px(0.)
+                            && root.settings_scroll[2].offset().y == px(0.),
+                        "页签串用滚动位置"
+                    );
+                }
+                if slot == 3 {
+                    if small {
+                        ensure!(
+                            root.settings_scroll[0].offset().y == px(-45.),
+                            "页签滚动位置丢失"
+                        );
+                    }
+                    println!("视口 {target:?} 设置/关闭热区 {actual:?}，三页签偏差 0px");
+                    root.settings_scroll[0].set_offset(point(px(0.), px(0.)));
+                    if small {
+                        w.resize(size(px(1160.), px(850.)));
+                    } else {
+                        shortcut(w, cx, "ctrl-k");
+                        ensure!(self.root.read(cx).typing());
+                        self.root.update(cx, |this, cx| {
+                            gpui::EntityInputHandler::replace_text_in_range(
+                                this, None, "open", w, cx,
+                            )
+                        });
+                        ensure!(self.root.read(cx).field.value == "open");
+                    }
+                } else {
+                    let cmd = [Cmd::System, Cmd::Mods, Cmd::Reading][slot];
+                    self.root.update(cx, |this, cx| this.act(cmd, w, cx));
+                }
+                self.stage += 1;
+            }
+            63..=66 => {
+                if root.ui.sheets.palette.alpha.value() != 1. {
+                    return Ok(false);
+                }
+                ensure!(root.ui.sheets.shade.value() == 1., "切换遮罩闪烁");
+                let y = root.probes[PALETTE].get().origin.y;
+                if self.stage == 63 {
+                    self.palette_top = y;
+                    ensure!((y - overlays::palette_top(w.viewport_size().height)).abs() < px(1.));
+                } else {
+                    ensure!(self.palette_top == y, "命令面板上沿偏移");
+                }
+                match self.stage {
+                    63 => self.root.update(cx, |this, _| this.field.set("实际大小")),
+                    64 => {
+                        ensure!(root.commands(cx).len() == 1);
+                        self.root.update(cx, |this, _| this.field.set(""))
+                    }
+                    65 => {
+                        ensure!(root.commands(cx).len() >= 7);
+                        self.root
+                            .update(cx, |this, _| this.field.set("无匹配项-00000"))
+                    }
+                    _ => {
+                        ensure!(root.commands(cx).is_empty());
+                        shortcut(w, cx, "ctrl-,");
+                    }
+                }
+                self.stage += 1;
+            }
+            67 => {
+                let alpha = root.ui.sheets.settings.alpha.value();
+                if alpha <= 0.1 {
+                    return Ok(false);
+                }
+                shortcut(w, cx, "escape");
+                ensure!(self.root.read(cx).modal == Modal::None && !self.root.read(cx).typing());
+                self.stage = 68;
+            }
+            68 => {
+                ensure!(root.ui.sheets.settings.alpha.value() > 0., "缺少设置退场层");
+                let y = s.view.scroll_y;
+                let position = w.viewport_size().center();
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-7.))),
+                        modifiers: Modifiers {
+                            control: app(cx).config.swap_wheel_zoom,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                ensure!(doc(cx, id).view.scroll_y > y, "纯绘制层拦截了正文滚轮");
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::Hand(true), w, cx));
+                press(w, cx, position, MouseButton::Left, 1);
+                ensure!(
+                    matches!(self.root.read(cx).drag, Some(Drag::Pan(_))),
+                    "纯绘制层拦截了正文点击"
+                );
+                release(w, cx, position, 1);
+                shortcut(w, cx, "ctrl-,");
+                self.stage = 69;
+            }
+            69 => {
+                ensure!(
+                    root.ui.sheets.settings.alpha.value() > 0. && root.modal == Modal::Settings,
+                    "反向重开闪回零"
+                );
                 self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::ReduceMotion), w, cx)
+                });
+                self.stage = 70;
+            }
+            70 => {
+                ensure!(
+                    root.ui.sheets.settings.alpha.value() == 1.
+                        && root.ui.sheets.settings.y.value() == 0.
+                );
+                let pos = root.probes[CLOSE].get().center();
+                press(w, cx, pos, MouseButton::Left, 1);
+                release(w, cx, pos, 1);
+                ensure!(self.root.read(cx).modal == Modal::None, "关闭按钮失效");
+                self.stage = 71;
+            }
+            71 => {
+                ensure!(
+                    root.ui.sheets.settings.alpha.value() == 0.
+                        && root.ui.sheets.shade.value() == 0.
+                );
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Prefer(Preference::ReduceMotion), w, cx);
                     this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Hand(false), w, cx);
                     this.act(Cmd::Side, w, cx);
                     this.act(Cmd::Minimap, w, cx);
                     this.act(Cmd::Hud(BarPolicy::Hidden), w, cx);
                 });
+                let position = point(px(400.), px(300.));
+                let paths =
+                    gpui::ExternalPaths(["a.pdf".into(), "b.PDF".into()].into_iter().collect());
+                w.dispatch_event(
+                    PlatformInput::FileDrop(gpui::FileDropEvent::Entered { position, paths }),
+                    cx,
+                );
+                ensure!(self.root.read(cx).pdf_drag == 2, "外部拖入数量错误");
+                w.dispatch_event(PlatformInput::FileDrop(gpui::FileDropEvent::Exited), cx);
                 self.stage = 34;
             }
             34 => {
+                ensure!(root.pdf_drag == 0, "外部拖拽未清理");
                 if root.sidebar_width() != 0. || root.rail_width() != 12. {
                     return Ok(false);
                 }
                 println!("侧栏与 Minimap 双向伸缩、设置入场终态 OK");
+                println!(
+                    "命令面板上沿 {:?}，切页、退场滚轮/点击穿透、打断重开、减弱动效、外部拖拽 OK",
+                    self.palette_top
+                );
                 self.root.update(cx, |this, cx| {
                     // 后续原有精确续读回归继续验证 90°，不能用零旋转代替。
                     this.act(Cmd::Rotate, w, cx);
@@ -1076,6 +1464,15 @@ impl Check {
 /// run 返回后读取临时目录内的真实 settings.toml，覆盖后台写线程的最终刷盘。
 pub fn verify_exit(path: &Path) -> anyhow::Result<()> {
     let config = AppConfig::load(path)?;
+    let notes = annotation::Notebook::load(&path.with_file_name("annotations.toml"))?;
+    anyhow::ensure!(
+        notes
+            .books
+            .values()
+            .flatten()
+            .any(|m| matches!(m.annotation.mark, annotation::Mark::Ink { .. })),
+        "退出后缺少本地笔迹"
+    );
     let session = config.startup(vec![]);
     anyhow::ensure!(
         config.close_to_tray && session.files.len() == 6 && session.active == 5,

@@ -3,7 +3,7 @@ use super::*;
 use gpui::{ScrollStrategy, img, uniform_list};
 use std::ops::Range;
 impl WorkspaceWindow {
-    pub fn sidebar(&mut self, id: TabId, cx: &Context<Self>) -> Div {
+    pub fn sidebar(&mut self, id: TabId, v: &ViewportState, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let s = doc(cx, id);
         let mut tabs = row()
@@ -37,7 +37,7 @@ impl WorkspaceWindow {
                         r.bg(t.elevated).shadow_sm().text_color(t.accent)
                     })
                     .hover(move |r| r.text_color(t.accent).bg(t.elevated))
-                    .active(move |r| r.bg(t.line).pt(px(2.)))
+                    .active(move |r| r.bg(t.line))
                     .child(name)
                     .child(
                         mono()
@@ -66,7 +66,7 @@ impl WorkspaceWindow {
             .child(tabs);
         let pages = s.meta.pages.len();
         let outline = &s.meta.outline;
-        let current = s.current();
+        let current = s.current_at(v);
         let chapter = outline
             .iter()
             .enumerate()
@@ -113,13 +113,9 @@ impl WorkspaceWindow {
                 cx.processor(move |_, range: Range<usize>, _, cx| {
                     let night = app(cx).config.dark_invert;
                     // uniform_list 额外测量一个样本项；指定可见目标为样本，避免滚到末尾仍去请求首页。
-                    if thumb && range.len() > 1 {
-                        let nearby = range.start.saturating_sub(1)..(range.end + 1).min(pages);
-                        let s = edit(cx, id);
-                        if s.thumb_range != nearby {
-                            s.invalidate_thumbs();
-                            s.thumb_range = nearby.clone();
-                        }
+                    if thumb && (range.len() > 1 || pages == 1) {
+                        edit(cx, id).thumb_range =
+                            range.start.saturating_sub(1)..(range.end + 1).min(pages);
                     }
                     range
                         .map(|i| {
@@ -154,7 +150,7 @@ impl WorkspaceWindow {
                                     .cursor_pointer()
                                     .rounded(px(12.))
                                     .hover(move |d| d.bg(t.chrome))
-                                    .active(move |d| d.bg(t.soft).pt(px(2.)))
+                                    .active(move |d| d.bg(t.soft))
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| Tip(format!("跳到第 {} 页", i + 1))).into()
                                     })
@@ -229,7 +225,7 @@ impl WorkspaceWindow {
                                                             t.chrome
                                                         })
                                                     })
-                                                    .active(move |d| d.bg(t.line).pt(px(2.)))
+                                                    .active(move |d| d.bg(t.line))
                                                     .child(
                                                         mono()
                                                             .text_size(px(12.))

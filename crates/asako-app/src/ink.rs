@@ -6,7 +6,7 @@ use gpui::{ContentMask, LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions
 type XY = (f64, f64);
 #[derive(Clone, Copy)]
 pub struct Pen {
-    color: Color,
+    pub color: Color,
     width: f64,
 }
 impl Default for Pen {
@@ -149,7 +149,7 @@ impl WorkspaceWindow {
                         r.border_2().border_color(ink)
                     })
                     .hover(move |s| s.bg(t.elevated))
-                    .active(move |s| s.bg(t.line).pt(px(2.)))
+                    .active(move |s| s.bg(t.line))
                     .child(div().size(px(15.)).rounded_full().bg(ink))
                     .tooltip(move |_, cx| {
                         cx.new(|_| Tip(["琥珀", "青苔", "晴空", "珊瑚"][i].into()))
@@ -176,7 +176,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .when(self.pen_style.width == width, |r| r.bg(t.soft))
                     .hover(move |s| s.bg(t.elevated))
-                    .active(move |s| s.bg(t.line).pt(px(2.)))
+                    .active(move |s| s.bg(t.line))
                     .child(
                         div()
                             .w(px(17.))
@@ -195,7 +195,13 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        strip.child(self.button("check", "结束手绘|P", Cmd::Pen, false, cx))
+        strip.child(self.button_in(
+            anim::IconId("ink-tools", "check", 0),
+            "结束手绘|P",
+            Cmd::Pen,
+            false,
+            cx,
+        ))
     }
 }
 pub fn paint(

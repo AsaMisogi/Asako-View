@@ -151,22 +151,25 @@ impl WorkspaceWindow {
         if next != s.view.scroll_y {
             s.destination = None;
             s.view.scroll_y = next;
-            s.advance();
         }
     }
-    pub fn rail(&self, id: TabId, now: Instant, side_thumbs: bool, cx: &mut Context<Self>) -> Div {
+    pub fn rail(
+        &self,
+        id: TabId,
+        v: &ViewportState,
+        side_thumbs: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = theme(cx);
         let mini = app(cx).config.minimap_rail || self.ui.rail.value() > 0.;
         let dragging = matches!(self.drag, Some(Drag::Rail(_)));
         let s = edit(cx, id);
-        let v = s.displayed_at(now);
-        let map = Map::new(s, &v, mini);
-        if s.rail_range != map.pages || (!side_thumbs && !s.thumb_range.is_empty()) {
-            s.rail_range = map.pages.clone();
-            if !side_thumbs {
-                s.thumb_range = 0..0
-            }
-            s.invalidate_thumbs();
+        let map = Map::new(s, v, mini);
+        let zoom = v.zoom();
+        // 两侧只公布范围，布局完成后由画布统一做并集差分。
+        s.rail_range = map.pages.clone();
+        if !side_thumbs {
+            s.thumb_range = 0..0;
         }
         let mut track = div()
             .id("reader-rail")
@@ -222,7 +225,11 @@ impl WorkspaceWindow {
         } else {
             track = track
                 .child(
-                    canvas(|_, _, _| (), move |area, _, w, cx| ruler(id, area, w, cx)).size_full(),
+                    canvas(
+                        |_, _, _| (),
+                        move |area, _, w, cx| ruler(id, zoom, area, w, cx),
+                    )
+                    .size_full(),
                 )
                 .child(
                     div()
@@ -250,7 +257,7 @@ impl WorkspaceWindow {
             let s = doc(cx, id);
             let hint = format!(
                 "第 {} / {} 页 · {:.0}%",
-                s.current() + 1,
+                s.current_at(v) + 1,
                 s.meta.pages.len(),
                 map.progress * 100.
             );
@@ -334,11 +341,10 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
 }
 
 /// 命中可能有数千条；相邻的同色刻度按屏幕像素合并，避免构造几千个交互元素。
-fn ruler(id: TabId, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
+fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
     let Some(s) = app(cx).sessions.get(&id) else {
         return;
     };
-    let z = s.view.zoom();
     let height = s.layout.bounds(z).height;
     let h = f32::from(area.size.height);
     let project = |page: usize, b: Option<TextRect>| {

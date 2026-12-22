@@ -2,7 +2,7 @@ use crate::{renderer, save, text};
 use anyhow::{Context, Result, bail, ensure};
 use asako_core::annotation::{LocalMark, NativeLayer};
 use asako_core::{
-    tile::{Priority, PriorityQueue, RasterKey, ViewportGen},
+    tile::{PaintTicket, Priority, PriorityQueue, RasterKey, ViewportGen},
     *,
 };
 use async_channel::Sender;
@@ -84,7 +84,7 @@ enum Job {
         Tx<()>,
     ),
     Close(DocumentId, Tx<()>),
-    Paint(RasterKey, ViewportGen, Tx<Raster>),
+    Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
     Text(DocumentId, usize, Tx<PageText>),
     Search {
         doc: DocumentId,
@@ -152,6 +152,16 @@ impl PdfEngine {
             Job::Save(id, copy, layer, marks, tx)
         })
     }
+    /// 调度端保留 ticket，就能调整排队顺序而不重发请求。普通后端调用仍走 render。
+    pub fn render_tracked(
+        &self,
+        key: RasterKey,
+        priority: Priority,
+        generation: ViewportGen,
+        ticket: PaintTicket,
+    ) -> Reply<Raster> {
+        self.submit(priority, |tx| Job::Paint(key, generation, ticket, tx))
+    }
     fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
         let (tx, rx) = async_channel::bounded(1);
         if self.0.send((p, build(tx.clone()))).is_err() {
@@ -174,7 +184,7 @@ impl DocumentBackend for PdfEngine {
         priority: Priority,
         viewport_gen: ViewportGen,
     ) -> Reply<Raster> {
-        self.submit(priority, |tx| Job::Paint(key, viewport_gen, tx))
+        self.render_tracked(key, priority, viewport_gen, PaintTicket::new(priority, 0))
     }
     fn page_text(&self, id: DocumentId, page: usize) -> Reply<PageText> {
         self.submit(Priority::VisibleBase, |tx| Job::Text(id, page, tx))
@@ -308,7 +318,20 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
         for (p, job) in rx.try_iter() {
             queue.push(p, job);
         }
-        let job = match queue.pop() {
+        // 只清理尚未领走的过期任务。退回明确的取消结果，让等待方能区分撤回与渲染失败。
+        queue.retain(|job| {
+            if let Job::Paint(_, generation, ticket, reply) = job
+                && (ticket.withdrawn() || !generation.is_current() || reply.is_closed())
+            {
+                let _ = reply.try_send(Err(Cancelled.into()));
+                return false;
+            }
+            true
+        });
+        let job = match queue.pop_ranked(|job| match job {
+            Job::Paint(_, _, ticket, _) => Some(ticket.rank()),
+            _ => None,
+        }) {
             Some(job) => job,
             None => match rx.recv() {
                 Ok((p, j)) => {
@@ -358,12 +381,12 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 books.remove(&id);
                 let _ = reply.try_send(Ok(()));
             }
-            Job::Paint(key, generation, reply) => {
+            Job::Paint(key, generation, ticket, reply) => {
                 if reply.is_closed() {
                     continue;
                 }
                 let result = (|| {
-                    if !generation.is_current() {
+                    if !ticket.start() || !generation.is_current() {
                         return Err(Cancelled.into());
                     }
                     let page = books

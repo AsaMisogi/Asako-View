@@ -123,6 +123,8 @@ pub struct AppConfig {
     pub page_gap: f64,
     pub theme_id: String,
     pub dark_invert: bool,
+    /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
+    pub reduce_motion: bool,
     pub toolbar: BarPolicy,
     pub hud: BarPolicy,
     pub cache_limit_mb: usize,
@@ -150,6 +152,7 @@ impl Default for AppConfig {
             page_gap: 0.,
             theme_id: "paper".into(),
             dark_invert: false,
+            reduce_motion: false,
             toolbar: BarPolicy::Default,
             hud: BarPolicy::Default,
             cache_limit_mb: 256,
@@ -206,6 +209,19 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_settings_and_motion_roundtrip() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "dark_invert = true")?;
+        let mut config = AppConfig::load(&path)?;
+        assert!(config.dark_invert && !config.reduce_motion);
+        config.reduce_motion = true;
+        config.save(&path)?;
+        assert_eq!(config, AppConfig::load(&path)?);
+        Ok(())
+    }
+
     use super::*;
     #[test]
     fn legacy_settings_and_restore_policy() -> Result<()> {

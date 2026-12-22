@@ -6,6 +6,7 @@ mod app_state;
 #[cfg(windows)]
 mod autostart;
 mod canvas;
+mod icons;
 mod ink;
 mod input;
 mod mods;
@@ -80,12 +81,14 @@ fn main() -> anyhow::Result<()> {
     let ok = std::rc::Rc::new(std::cell::Cell::new(false));
     let done = ok.clone();
     gpui_platform::application()
+        .with_assets(icons::Assets)
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
             if let Some(path) = writer_path {
                 state(cx).smoke_writer(path);
             }
+            annotations::observe_writes(cx);
             cx.on_app_quit(|cx| {
                 AppState::shutdown(cx);
                 std::future::ready(())

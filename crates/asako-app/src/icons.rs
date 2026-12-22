@@ -1,0 +1,717 @@
+//! 24×24 光学网格。一个零件只有一个资源名，线、底色是独立的 alpha 蒙版。
+//! 不走 Svg::data（每次都会复制字节、计算键）；GPUI 只在首次光栅化时读取静态表。
+//! 新增图标时先画静息构件，再在 compose 中编排局部铰链、颜色和笔画。
+use super::*;
+use anim::Pose;
+use gpui::{AssetSource, Rgba, Transformation};
+use std::borrow::Cow;
+pub struct Assets;
+macro_rules! mask {
+    (line,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d=""#,$d,r#""/></svg>"#).as_bytes()};
+    (fill,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d=""#,$d,r#""/></svg>"#).as_bytes()};
+    (brand,$d:literal) => {concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path d=""#,$d,r#""/></svg>"#).as_bytes()};
+}
+macro_rules! parts {
+    ($($name:ident $kind:ident $d:literal;)*)=>{
+        $(const $name:&str=concat!("icons/",stringify!($name),".svg");)*
+        const MASKS:&[(&str,&[u8])]=&[$(($name,mask!($kind,$d)),)*];
+    }
+}
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        Ok(MASKS
+            .iter()
+            .find(|(key, _)| *key == path)
+            .map(|(_, data)| Cow::Borrowed(*data)))
+    }
+    fn list(&self, prefix: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
+        Ok(MASKS
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, _)| (*k).into())
+            .collect())
+    }
+}
+parts! {
+    LOGO_BACK brand "M42 60H164V217H60Q42 217 42 199Z";
+    LOGO_PAGE brand "M74 36H160L213 89V190Q213 207 196 207H74Q59 207 59 192V51Q59 36 74 36Z";
+    LOGO_FOLD brand "M160 36L213 89H171Q160 89 160 78Z";
+    LOGO_TAB brand "M87 36H115V96L101 84L87 96Z";
+    LOGO_INK brand "M88 123H181V136H88ZM88 152H153V165H88Z";
+    GEAR line "M10.8 2.1h2.4q.8 0 1 1l.35 1.47 2.05 1.18 1.52-.45q.9-.29 1.37.53l1.28 2.21q.45.8-.21 1.46l-1.12 1.14v2.72l1.12 1.14q.66.66.21 1.46l-1.28 2.21q-.47.82-1.37.53l-1.52-.45-2.05 1.18-.35 1.47q-.2 1-1 1h-2.4q-.8 0-1-1l-.35-1.47-2.05-1.18-1.52.45q-.9.29-1.37-.53l-1.28-2.21q-.45-.8.21-1.46l1.12-1.14v-2.72L3.44 9.5q-.66-.66-.21-1.46l1.28-2.21q.47-.82 1.37-.53l1.52.45 2.05-1.18.35-1.47q.2-1 1-1Z";
+    HUB line "M15.25 12a3.25 3.25 0 1 1-6.5 0 3.25 3.25 0 1 1 6.5 0Z";
+    RING fill "M17.6 12a5.6 5.6 0 1 1-11.2 0 5.6 5.6 0 1 1 11.2 0 M14.9 12a2.9 2.9 0 1 0-5.8 0 2.9 2.9 0 1 0 5.8 0";
+    FRAME line "M5.6 3.8h12.8q2.8 0 2.8 2.8v10.8q0 2.8-2.8 2.8H5.6q-2.8 0-2.8-2.8V6.6q0-2.8 2.8-2.8Z";
+    SPINE line "M7 4v16";
+    SPINE_BG fill "M3 7Q3 4 6 4h1v16H6q-3 0-3-3Z";
+    RULER line "M17 4v16";
+    TRACK fill "M17 4h1q3 0 3 3v10q0 3-3 3h-1Z";
+    THUMBS line "M17.3 8h.9m-.9 4h.9m-.9 4h.9";
+    HOUSE line "M5 10v8q0 2.5 2.4 2.5h2.35v-5q0-1.3 1.3-1.3h1.9q1.3 0 1.3 1.3v5h2.35Q19 20.5 19 18v-8";
+    ROOF line "M2.4 11.1 10.5 4q1.5-1.35 3 0l8.1 7.1";
+    ROOF_BG fill "M3.4 10.8 12 3l8.6 7.8Z";
+    FOLDER line "M2.75 17V6.8q0-2.3 2.3-2.3h4l3.1 3H18q2 0 2 2";
+    PAPER line "M7.5 11.4V10q0-1.2 1.2-1.2h7.6q1.2 0 1.2 1.2v1.4";
+    FLAP line "M2.75 17.5 5.2 12q.45-1 1.7-1h13.4q1.9 0 1.25 1.8l-2.05 5.5q-.45 1.2-2 1.2H4.3q-2.1 0-1.55-2Z";
+    FLAP_BG fill "M2.8 18.5 5.8 11h16l-3 8.5H4Z";
+    DISK line "M8.5 3h7.3L21 8.2V18q0 3-3 3H6q-3 0-3-3V6q0-3 3-3ZM8 17h8";
+    DROP line "M12 6v7m-3-3 3 3 3-3";
+    TICK line "m7.8 10 3 3 5.5-6";
+    BOX line "M11 4H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-6";
+    LAUNCH line "m11 13 8-8m-6 0h6v6";
+    LENS line "M17 10.2a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 1 1 13.6 0Z";
+    LENS_BG fill "M17 10.2a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 1 1 13.6 0Z";
+    HANDLE line "m15.3 15.3 5.3 5.3";
+    CORNER line "M4 9V6q0-2 2-2h3";
+    CENTER fill "M9 9h6v6H9Z";
+    PAGE_A line "M5 10.4V5q0-1.6 1.6-1.6h10.8Q19 3.4 19 5v5.4Z";
+    PAGE_B line "M5 13.6h14V19q0 1.6-1.6 1.6H6.6Q5 20.6 5 19Z";
+    JOIN fill "M5 9h14v6H5Z";
+    SELECT line "M8.5 4Q12 4 12 7q0-3 3.5-3M12 7v10q0 3-3.5 3M12 17q0 3 3.5 3M9 12h6";
+    RANGE fill "M4 6h16v12H4Z";
+    PALM line "M7 12V6.4a1.65 1.65 0 0 1 3.3 0V11 4.1a1.65 1.65 0 0 1 3.3 0V11 5.4a1.65 1.65 0 0 1 3.3 0V12 8.3a1.65 1.65 0 0 1 3.3 0v6q0 7-7 7.2-4.2.15-6.7-3.4L3 12.8q-.85-1.4.55-2.05 1.2-.6 3.45 1.25Z";
+    GRIP fill "M7.2 12.2 20 10v5q0 6.3-7 6.3-4.2 0-6.4-3.5L3 12.4Z";
+    NIB line "M3.2 18.5 5.6 8.4 14 6l4 4-2.4 8.1-12.4.4ZM3.8 18l5.1-5.1m5.1-7L17.5 2.5l4 4L18 10M11 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0Z";
+    NIB_BG fill "M3.5 18.5 14 6l4 4-2.5 8Z";
+    MARKER line "m5.7 13 10-10 5.2 5.2-10 10-5.2-5.2Zm1 1-3.3 4h7M13 6l5 5";
+    BAND fill "M3 18h18v4H3Z";
+    U line "M6.4 4v7.4a5.6 5.6 0 1 0 11.2 0V4";
+    S line "M17.4 6.3Q15.9 3.5 12 3.5q-5.5 0-5.5 4 0 1.6 2.3 2.7m6.4 3.6q2.6 1 2.6 3.1 0 3.6-5.8 3.6-4.4 0-6.1-3.2";
+    RULE line "M3.5 12h17";
+    BUBBLE line "M5.5 4H18.5Q21 4 21 6.5v9q0 2.5-2.5 2.5h-8l-5 3.4V18Q3 18 3 15.5v-9Q3 4 5.5 4Z";
+    TEXT line "M7.5 9h9";
+    BASE line "M5 16v5m14-5v5M5 18.5h14";
+    FLOAT line "M5 4h14q2 0 2 2v4q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM7 8h.1m4.85 0h.1m4.85 0h.1";
+    FLOAT_BG fill "M3 4h18v8H3Z";
+    BACK line "M5.1 16.5q-2 0-2-2V5.2q0-2 2-2h9.3q2 0 2 2";
+    FRONT line "M10 8h8q2 0 2 2v8q0 2-2 2h-8q-2 0-2-2v-8q0-2 2-2Z";
+    FRONT_BG fill "M8 8h12v12H8Z";
+    BIN line "m5.6 6 .9 12.3Q6.7 21 9 21h6q2.3 0 2.5-2.7L18.4 6M10 10v7m4-7v7";
+    LID line "M3.5 6h17M9 6V4q0-1.5 1.5-1.5h3Q15 2.5 15 4v2";
+    MOON line "M20.6 14.2A8.8 8.8 0 0 1 9.8 3.4 8.8 8.8 0 1 0 20.6 14.2Z";
+    STAR line "M17 2.9q.4 3.2 3.6 3.6Q17.4 7 17 10.1 16.5 7 13.4 6.5 16.5 6 17 2.9Z";
+    STAR_BG fill "M17 2.9 20.6 6.5 17 10.1 13.4 6.5Z";
+    SUN line "M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z";
+    SUN_BG fill "M12 7a5 5 0 0 1 0 10Z";
+    TURN line "M20.2 10A8.4 8.4 0 1 0 18 18";
+    TIP line "M20.2 4.5V10h-5.5";
+    ARC line "M3.5 10A8.6 8.6 0 0 1 19 7.2L21 10m0-5v5h-5";
+    BOUNDS line "M3 5v14M21 5v14";
+    ARROW line "m9 9-3 3 3 3M6 12h6";
+    FIT line "M7 3h10q1.5 0 1.5 1.5v15Q18.5 21 17 21H7q-1.5 0-1.5-1.5v-15Q5.5 3 7 3Z";
+    ONE line "m3.5 10 3-2.5V17M16 10l3-2.5V17";
+    DOTS line "M11.5 10v.15m0 4.2v.15";
+    CHEVRON line "m15 5.5-6.5 6.5 6.5 6.5";
+    DASH line "M5 12h14";
+    CROSS line "M5.5 5.5l13 13";
+    PUZZLE line "M4 5h5a3 3 0 1 1 6 0h5v5a3 3 0 1 0 0 6v4q0 1-1 1h-4a3 3 0 1 0-6 0H5q-1 0-1-1v-4a3 3 0 1 0 0-6Z";
+    KEYS line "M7 10h.15m4.8 0h.15m4.8 0h.15M8.5 14.3h7";
+    LEFT line "M12 6Q8 3.6 3 5v14q5-1.4 9 1Z";
+    RIGHT line "M12 6q4-2.4 9-1v14q-5-1.4-9 1";
+    LEAF fill "M12 6q4-2.4 9-1v14q-5-1.4-9 1Z";
+    PAGE line "M5 5q0-2 2-2h7l5 5v11q0 2-2 2H7q-2 0-2-2ZM14 3v5h5";
+    LINES line "M9 12h6m-6 4h4";
+    CHECK line "m4.5 12 5 5";
+    SWEEP line "M9.5 17 20 6.5";
+    TAIL line "M9 12h10";
+    SHORT line "M5 12h7";
+    MAX line "M6 4h12q2 0 2 2v12q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z";
+    OVER line "M8 5.2q0-1.7 2-1.7h8.5q2 0 2 2V14q0 2-1.7 2";
+}
+pub fn logo(n: f32) -> Div {
+    let mut logo = div()
+        .relative()
+        .flex_none()
+        .size(px(n))
+        .rounded(px(n * 0.23))
+        .bg(rgb(0x24536a));
+    for (path, color) in [
+        (LOGO_BACK, 0x628697),
+        (LOGO_PAGE, 0xfaf9f4),
+        (LOGO_FOLD, 0xb8d4e0),
+        (LOGO_TAB, 0xeeac40),
+        (LOGO_INK, 0x48758a),
+    ] {
+        logo = logo.child(
+            gpui::svg()
+                .path(path)
+                .absolute()
+                .inset_0()
+                .size(px(n))
+                .text_color(rgb(color)),
+        );
+    }
+    logo
+}
+
+/// 局部姿态均以 24 格计量。GPUI 的中心为整个 SVG 的中心，不是路径重心。
+#[derive(Clone, Copy)]
+struct Part {
+    mask: &'static str,
+    dx: f32,
+    dy: f32,
+    angle: f32,
+    sx: f32,
+    sy: f32,
+    pivot: (f32, f32),
+    color: Option<Rgba>,
+    alpha: f32,
+}
+fn part(mask: &'static str) -> Part {
+    Part {
+        mask,
+        dx: 0.,
+        dy: 0.,
+        angle: 0.,
+        sx: 1.,
+        sy: 1.,
+        pivot: (12., 12.),
+        color: None,
+        alpha: 1.,
+    }
+}
+impl Part {
+    fn shift(mut self, x: f32, y: f32) -> Self {
+        self.dx = x;
+        self.dy = y;
+        self
+    }
+    fn about(mut self, x: f32, y: f32) -> Self {
+        self.pivot = (x, y);
+        self
+    }
+    fn turn(mut self, angle: f32) -> Self {
+        self.angle = angle;
+        self
+    }
+    fn stretch(mut self, x: f32, y: f32) -> Self {
+        self.sx = x;
+        self.sy = y;
+        self
+    }
+    fn wash(mut self, color: Rgba, alpha: f32) -> Self {
+        self.color = Some(color);
+        self.alpha = alpha;
+        self
+    }
+    fn fade(mut self, alpha: f32) -> Self {
+        self.alpha = alpha;
+        self
+    }
+    fn transform(&self, n: f32, press: f32) -> Transformation {
+        let scale = 1. - 0.06 * press;
+        let r = self.angle.to_radians();
+        let (s, c) = r.sin_cos();
+        let (x, y) = (self.pivot.0 - 12., self.pivot.1 - 12.);
+        // translation = (I - R·S)(p - c)，再叠加部件位移和整枚按压。
+        let tx = x - (c * self.sx * x - s * self.sy * y) + self.dx;
+        let ty = y - (s * self.sx * x + c * self.sy * y) + self.dy;
+        Transformation::scale(size(self.sx * scale, self.sy * scale))
+            .with_rotation(gpui::radians(r))
+            .with_translation(point(px(tx * n * scale / 24.), px(ty * n * scale / 24.)))
+            .with_alpha(self.alpha.clamp(0., 1.))
+    }
+}
+/// 从单一清单生成名字和枚举。新增了键却没有编排时，Rust 的穷尽匹配会直接报错。
+macro_rules! catalog {
+    ($($id:ident => $name:literal),* $(,)?)=>{
+        enum Glyph { $($id),* }
+        impl Glyph {
+            fn lookup(name:&str)->Self {
+                match name { $($name=>Self::$id,)* _=>unreachable!("未注册的图标 {name}") }
+            }
+        }
+        #[cfg(test)]
+        const NAMES:&[&str]=&[$($name),*];
+    };
+}
+catalog! {
+        Settings => "settings",
+        Side => "side",
+        Minimap => "minimap",
+        Home => "home",
+        Open => "open",
+        Save => "save",
+        Tear => "tear",
+        Search => "search",
+        Focus => "focus",
+        Seam => "seam",
+        Select => "select",
+        Hand => "hand",
+        Ink => "ink",
+        Highlight => "highlight",
+        Underline => "underline",
+        Strike => "strike",
+        Note => "note",
+        Selbar => "selbar",
+        Copy => "copy",
+        Delete => "delete",
+        Night => "night",
+        Theme => "theme",
+        Rotate => "rotate",
+        Refresh => "refresh",
+        Width => "width",
+        Fit => "fit",
+        Actual => "actual",
+        Prev => "prev",
+        Next => "next",
+        Up => "up",
+        Down => "down",
+        Plus => "plus",
+        Minus => "minus",
+        Close => "close",
+        Puzzle => "puzzle",
+        Keys => "keys",
+        Book => "book",
+        File => "file",
+        Check => "check",
+        Max => "max",
+        Restore => "restore"
+}
+fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut(Part)) {
+    let (h, a, k) = (p.hover, p.active, p.kick);
+    let v = a + (1. - a) * h;
+    let light = 0.19 * h + 0.29 * a;
+    let spin = anim::ease_out_back(k);
+    let glow = |mask| part(mask).wash(accent, light);
+    let direction = |angle: f32| {
+        let (s, c) = angle.to_radians().sin_cos();
+        let head = part(CHEVRON).turn(angle).shift(-1.8 * h * c, -1.8 * h * s);
+        let tail = part(TAIL).stretch(h, 1.).turn(angle).wash(accent, 0.7 * h);
+        [tail, head]
+    };
+    let ruler = |angle: f32| {
+        let (s, c) = angle.to_radians().sin_cos();
+        part(ARROW).turn(angle).shift(-v * c, -v * s)
+    };
+    match Glyph::lookup(name) {
+        Glyph::Settings => {
+            draw(glow(RING));
+            draw(part(GEAR).turn(24. * h * (1. - a) + 60. * a));
+            draw(part(HUB));
+        }
+        Glyph::Side => {
+            let x = 2.6 * a + 0.9 * h;
+            draw(glow(SPINE_BG).about(3., 12.).stretch(1. + x / 4., 1.));
+            draw(part(FRAME));
+            draw(part(SPINE).shift(x, 0.));
+        }
+        Glyph::Minimap => {
+            let x = 2.4 * a + h;
+            draw(glow(TRACK).about(21., 12.).stretch(1. + x / 4., 1.));
+            draw(part(FRAME));
+            draw(part(RULER).shift(-x, 0.));
+            draw(part(THUMBS).fade(v).shift(1.5 - 0.52 * x, 0.6 * (1. - v)));
+        }
+        Glyph::Home => {
+            draw(part(HOUSE));
+            draw(part(ROOF_BG).wash(rgb(0xe6a44c), light).shift(0., -h));
+            draw(part(ROOF).shift(0., -h));
+        }
+        Glyph::Open => {
+            draw(part(FOLDER));
+            draw(part(PAPER).shift(0., -2.7 * v));
+            for layer in [glow(FLAP_BG), part(FLAP)] {
+                draw(layer.about(12., 19.5).stretch(1., 1. - 0.24 * v));
+            }
+        }
+        Glyph::Save => {
+            // 只由成功写回触发；对勾停留片刻，再把箭头交还给常态。
+            let done = (k * 5.).min((1. - k) * 5.).clamp(0., 1.);
+            let pop = 0.6 + 0.4 * anim::ease_out_back((k * 3.6).min(1.));
+            draw(part(DISK));
+            draw(part(DROP).shift(0., h).fade(1. - done));
+            draw(part(TICK).wash(accent, done).stretch(pop, pop));
+        }
+        Glyph::Tear => {
+            draw(part(BOX));
+            draw(part(LAUNCH).shift(2. * v, -2. * v));
+        }
+        Glyph::Search => {
+            for layer in [glow(LENS_BG), part(LENS), part(HANDLE)] {
+                draw(
+                    layer
+                        .about(10.2, 10.2)
+                        .turn(-7. * v)
+                        .stretch(1. + 0.06 * v, 1. + 0.06 * v),
+                );
+            }
+        }
+        Glyph::Focus => {
+            let d = 2. * a - 1.2 * h * (1. - a);
+            draw(glow(CENTER));
+            for (i, (x, y)) in [(d, d), (-d, d), (-d, -d), (d, -d)].into_iter().enumerate() {
+                draw(part(CORNER).turn(90. * i as f32).shift(x, y));
+            }
+        }
+        Glyph::Seam => {
+            draw(glow(JOIN).stretch(1., v));
+            draw(part(PAGE_A).shift(0., 1.6 * a + 0.35 * h * (1. - a)));
+            draw(part(PAGE_B).shift(0., -1.6 * a - 0.35 * h * (1. - a)));
+        }
+        Glyph::Select => {
+            draw(glow(RANGE).stretch(0.55 + 0.45 * v, 1.));
+            draw(part(SELECT));
+        }
+        Glyph::Hand => {
+            for layer in [glow(GRIP), part(PALM)] {
+                draw(layer.about(13., 20.).turn(-8. * h - 3. * a + 5. * p.press));
+            }
+        }
+        Glyph::Ink => {
+            for layer in [glow(NIB_BG), part(NIB)] {
+                draw(layer.about(16., 7.).turn(-6. * h + 3. * a));
+            }
+        }
+        Glyph::Highlight => {
+            draw(
+                part(BAND)
+                    .wash(rgb(0xefbb36), 0.32 + 0.58 * v)
+                    .about(3., 18.)
+                    .stretch(0.37 + 0.63 * v, 1.),
+            );
+            draw(part(MARKER).about(6., 17.).turn(-7. * v));
+        }
+        Glyph::Underline => {
+            draw(part(U).shift(0., -v));
+            draw(part(RULE).stretch(0.79 + 0.21 * v, 1.).shift(0., 8.5));
+        }
+        Glyph::Strike => {
+            draw(part(S));
+            draw(
+                part(RULE)
+                    .stretch(0.77 + 0.23 * v, 1.)
+                    .shift(-1.6 * (1. - v), 0.),
+            );
+        }
+        Glyph::Note => {
+            draw(part(BUBBLE).shift(0., -1.4 * v));
+            draw(part(TEXT).shift(0., -1.4 * v).fade(0.75 + 0.25 * v));
+            draw(
+                part(TEXT)
+                    .about(7.5, 9.)
+                    .stretch(0.44 + 0.22 * v * v, 1.)
+                    .shift(0., 4. - 1.4 * v)
+                    .fade(0.6 + 0.4 * v),
+            );
+        }
+        Glyph::Selbar => {
+            draw(part(BASE));
+            draw(glow(FLOAT_BG).shift(0., -h));
+            draw(part(FLOAT).shift(0., -h).fade(0.65 + 0.35 * v));
+            // 以左上端为枢轴展开，保持末端扫过最后一条文字基线。
+            draw(
+                part(CROSS)
+                    .about(5.5, 5.5)
+                    .stretch(1.38 * (1. - a), 1.38 * (1. - a))
+                    .shift(-2.5, -2.5)
+                    .fade(1. - a),
+            );
+        }
+        Glyph::Copy => {
+            draw(part(BACK));
+            draw(glow(FRONT_BG).shift(v, v));
+            draw(part(FRONT).shift(v, v));
+        }
+        Glyph::Delete => {
+            draw(part(BIN));
+            draw(part(LID).about(19., 6.).turn(18. * v));
+        }
+        Glyph::Night => {
+            draw(part(MOON).turn(-6. * v).shift(-v, 0.45 * v));
+            for layer in [part(STAR_BG).wash(accent, a), part(STAR)] {
+                draw(
+                    layer
+                        .about(17., 6.5)
+                        .turn(90. * v)
+                        .stretch(0.76 + 0.24 * v, 0.76 + 0.24 * v),
+                );
+            }
+        }
+        Glyph::Theme => {
+            let angle = 36. * h + 180. * spin;
+            // 半盘翻面后用互补蒙版交接，避免回到静态造型时闪一下。
+            draw(part(SUN_BG).wash(accent, 0.75 * (1. - k)).turn(angle));
+            draw(part(SUN_BG).wash(accent, 0.75 * k).turn(angle + 180.));
+            draw(part(SUN).turn(angle));
+        }
+        Glyph::Rotate => {
+            let angle = 30. * h + 360. * spin;
+            draw(part(TURN).turn(angle));
+            draw(part(TIP).turn(angle));
+        }
+        Glyph::Refresh => {
+            for extra in [0., 180.] {
+                draw(part(ARC).turn(extra + 30. * h + 360. * spin));
+            }
+        }
+        Glyph::Width => {
+            draw(part(BOUNDS));
+            draw(ruler(0.));
+            draw(ruler(180.));
+            draw(part(DASH).stretch(0.25, 1.));
+        }
+        Glyph::Fit => {
+            draw(part(FIT));
+            draw(ruler(90.).shift(0., 0.85 - v));
+            draw(ruler(270.).shift(0., v - 0.85));
+        }
+        Glyph::Actual => {
+            draw(part(ONE).stretch(1. - 0.1 * v, 1. + 0.12 * v));
+            draw(part(DOTS).stretch(1., 1. + 0.26 * v));
+        }
+        Glyph::Prev => {
+            direction(0.).into_iter().for_each(draw);
+        }
+        Glyph::Next => {
+            direction(180.).into_iter().for_each(draw);
+        }
+        Glyph::Up => {
+            direction(90.).into_iter().for_each(draw);
+        }
+        Glyph::Down => {
+            direction(270.).into_iter().for_each(draw);
+        }
+        Glyph::Plus => {
+            for base in [0., 90.] {
+                draw(part(DASH).turn(base + 10. * h).stretch(1. + 0.09 * h, 1.));
+            }
+        }
+        Glyph::Minus => {
+            let extension = if system { 0.04 } else { 0.17 };
+            for angle in [0., 180.] {
+                draw(part(SHORT).turn(angle).stretch(1. + extension * h, 1.));
+            }
+        }
+        Glyph::Close => {
+            for base in [0., 90.] {
+                draw(part(CROSS).turn(base + if system { 0. } else { 90. * h }));
+            }
+        }
+        Glyph::Puzzle => {
+            draw(glow(CENTER).turn(45.));
+            draw(part(PUZZLE).turn(8. * v).shift(0., -0.7 * h));
+        }
+        Glyph::Keys => {
+            draw(glow(RANGE));
+            draw(part(FRAME));
+            draw(part(KEYS).shift(0., v - 1.4 * p.press));
+        }
+        Glyph::Book => {
+            draw(part(LEFT));
+            for layer in [glow(LEAF), part(RIGHT)] {
+                draw(layer.about(12., 18.).turn(-6. * v));
+            }
+        }
+        Glyph::File => {
+            draw(glow(RANGE).stretch(0.8, 0.64).shift(0., 2.));
+            draw(part(PAGE));
+            draw(part(LINES).shift(0., -v));
+        }
+        Glyph::Check => {
+            draw(part(CHECK).about(9.5, 17.).turn(5. * h));
+            draw(
+                part(SWEEP)
+                    .about(9.5, 17.)
+                    .turn(-6. * h)
+                    .stretch(1. + 0.09 * h, 1.),
+            );
+        }
+        Glyph::Max => {
+            draw(glow(RANGE));
+            draw(part(MAX).stretch(1. + 0.05 * h, 1. + 0.05 * h));
+        }
+        Glyph::Restore => {
+            draw(part(OVER).shift(0.6 * h, -0.6 * h));
+            draw(glow(FRONT_BG).shift(-4., 0.));
+            draw(part(FRONT).shift(-4. - 0.6 * h, 0.6 * h));
+        }
+    }
+}
+
+/// 静态装饰与动态图标共用同一套零件。Svg 的 paint 只读取自身
+/// style.text.color，并不继承父 div 的文字色，因此必须显式下发到每层。
+#[derive(gpui::IntoElement)]
+pub struct StaticIcon(&'static str, f32);
+pub fn icon(name: &'static str, n: f32) -> StaticIcon {
+    StaticIcon(name, n)
+}
+impl StaticIcon {
+    pub fn text_color(self, color: Rgba) -> Div {
+        paint(self.0, self.1, Pose::default(), false, color, color, color)
+    }
+}
+impl gpui::RenderOnce for StaticIcon {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.text_color(theme(cx).ink)
+    }
+}
+pub fn paint(
+    name: &str,
+    n: f32,
+    p: Pose,
+    system: bool,
+    color: Rgba,
+    accent: Rgba,
+    ink: Rgba,
+) -> Div {
+    let mut root = div().relative().flex_none().size(px(n));
+    compose(name, p, system, accent, |layer| {
+        if layer.alpha <= 0. {
+            return;
+        }
+        let svg = gpui::svg()
+            .path(layer.mask)
+            .absolute()
+            .inset_0()
+            .size(px(n))
+            .with_transformation(layer.transform(n, p.press))
+            .text_color(layer.color.unwrap_or(color));
+        root.extend([svg.into_any_element()]);
+    });
+    let progress = p.active + 0.43 * p.hover * (1. - p.active);
+    if name == "ink" && progress > 0. {
+        // 只改变墨迹端点，不缩放笔画宽度；与 SVG 共用中心、按压比例与裁剪。
+        root = root.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |b, _, w, _| {
+                    use gpui::{LineCap, PathBuilder, PathStyle, StrokeOptions};
+                    let unit = n * (1. - 0.06 * p.press) / 24.;
+                    let style = StrokeOptions {
+                        line_width: 1.9 * unit,
+                        line_cap: LineCap::Round,
+                        ..Default::default()
+                    };
+                    let mut pen = PathBuilder::stroke(px(style.line_width))
+                        .with_style(PathStyle::Stroke(style));
+                    let at = |t: f32| {
+                        b.center()
+                            + point(
+                                px((-8. + 17. * t) * unit),
+                                px((9.5 - 0.45 * (t * 5.).sin()) * unit),
+                            )
+                    };
+                    pen.move_to(at(0.));
+                    for i in 1..=8 {
+                        pen.line_to(at(progress * i as f32 / 8.));
+                    }
+                    if let Ok(path) = pen.build() {
+                        w.paint_path(path, ink);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size(px(n)),
+        );
+    }
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_part_rasterizes_to_visible_pixels() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(Assets));
+        for &(key, bytes) in MASKS {
+            let tree = renderer.parse_svg(bytes).unwrap();
+            let raster = renderer
+                .render_parsed(
+                    &tree,
+                    gpui::SvgSize::ExactSize(size(gpui::DevicePixels(34), gpui::DevicePixels(34))),
+                )
+                .unwrap();
+            assert!(
+                raster
+                    .as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[3] != 0),
+                "{key} 蒙版为空"
+            );
+        }
+    }
+    #[test]
+    fn complete_catalog_only_addresses_static_masks() {
+        let names = [
+            "home",
+            "delete",
+            "minimap",
+            "selbar",
+            "side",
+            "open",
+            "select",
+            "hand",
+            "highlight",
+            "strike",
+            "underline",
+            "ink",
+            "note",
+            "search",
+            "theme",
+            "night",
+            "settings",
+            "focus",
+            "prev",
+            "next",
+            "up",
+            "down",
+            "minus",
+            "plus",
+            "width",
+            "fit",
+            "actual",
+            "seam",
+            "rotate",
+            "close",
+            "max",
+            "restore",
+            "tear",
+            "book",
+            "file",
+            "keys",
+            "check",
+            "save",
+            "puzzle",
+            "refresh",
+            "copy",
+        ];
+        let assets = Assets;
+        assert_eq!(NAMES.len(), 41);
+        assert_eq!(
+            names.into_iter().collect::<HashSet<_>>(),
+            NAMES.iter().copied().collect()
+        );
+        let mut seen = HashSet::new();
+        for name in names {
+            let mut ids = HashSet::new();
+            let mut layers = 0;
+            for i in 0..=100 {
+                let x = i as f32 / 100.;
+                let pose = Pose {
+                    hover: x,
+                    press: x,
+                    active: x,
+                    kick: x,
+                };
+                compose(name, pose, false, rgb(0), |layer| {
+                    let data = assets.load(layer.mask).unwrap().unwrap();
+                    assert!(matches!(data, Cow::Borrowed(_)));
+                    assert!(data.starts_with(b"<svg") && data.ends_with(b"</svg>"));
+                    if i == 0 {
+                        layers += 1;
+                        ids.insert((layer.mask, data.as_ptr()));
+                    }
+                    assert!(ids.contains(&(layer.mask, data.as_ptr())));
+                    seen.insert(layer.mask);
+                });
+            }
+            assert!(layers >= 2, "缺少分件：{name}");
+        }
+        assert_eq!(seen.len() + 5, MASKS.len()); // 其余五层是应用标志。
+    }
+}

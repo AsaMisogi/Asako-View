@@ -102,30 +102,54 @@ pub struct DocumentSession {
     /// 多页同屏且已滚到底时，单靠 scroll_y 无法区分用户指定的最后几页。
     pub destination: Option<usize>,
     pub dimensions: (f64, f64, f64),
-    pub clock: ViewportClock,
-    pub thumbs: ViewportClock,
+    pub content_gen: ViewportClock,
     pub thumb_range: std::ops::Range<usize>,
     pub rail_range: std::ops::Range<usize>,
-    pub issued: HashSet<Key>,
+    // wanted 是本帧需求并集；issued 只含排队、光栅化、转换中尚未交还的键。
+    wanted: HashMap<Key, Priority>,
+    issued: HashMap<Key, PaintTicket>,
+    failures: HashMap<Key, Retry>,
     pub owner: gpui::EntityId,
     pub visible: bool,
     pub search: Search,
+    // 与查询结构分开：Esc 清空结果后，再搜同一个词也不能复用代次。
+    pub search_generation: u64,
     pub selection: Selection,
     pub draft: Option<Annotation>,
     pub error: Option<String>,
     pub motion: Option<motion::Motion>,
     pub input: motion::Kinetics,
     pub free_anchor: bool,
-    pub last_frame: Vec<(Key, TextRect)>,
+    // 仅冒烟检查记录实际送入场景的键；不保存或重放旧屏幕坐标。
+    pub painted: Vec<Key>,
 }
 impl DocumentSession {
+    /// 明确导航（含搜索跳转）允许再次尝试先前放弃的页，不影响在途任务和短期退避。
     pub fn advance(&mut self) {
-        self.clock.advance();
-        self.issued.retain(|k| k.is_thumb());
+        self.failures.retain(|_, retry| retry.next.is_some());
     }
-    pub fn invalidate_thumbs(&mut self) {
-        self.thumbs.advance();
-        self.issued.retain(|k| !k.is_thumb());
+    pub fn pending(&self, key: &Key) -> Option<&PaintTicket> {
+        self.issued.get(key)
+    }
+    pub fn pending_tiles(&self) -> impl Iterator<Item = (&Key, &PaintTicket)> {
+        self.issued
+            .iter()
+            .filter(|(k, _)| matches!(k.0.layer, Layer::Detail(_)))
+    }
+    pub fn invalidate_content(&mut self) {
+        self.content_gen.advance();
+        self.issued.clear();
+        self.failures.clear();
+        self.wanted.clear();
+        self.painted.clear();
+    }
+    /// 只撤回离开并集且尚未开工的键。已开工的离屏工作保留到完成，
+    /// 此时若反向滚回，同一张工单仍在 issued 中，不会发第二次。
+    fn reconcile(&mut self, wanted: HashMap<Key, Priority>) {
+        self.issued
+            .retain(|key, ticket| wanted.contains_key(key) || !ticket.withdraw());
+        self.failures.retain(|key, _| wanted.contains_key(key));
+        self.wanted = wanted;
     }
     pub fn new(meta: Arc<DocumentMetadata>, owner: gpui::EntityId, config: &AppConfig) -> Self {
         let layout = ContinuousLayout::new(&meta.pages, config.page_gap);
@@ -135,21 +159,23 @@ impl DocumentSession {
             view: ViewportState::default(),
             destination: None,
             dimensions: (0., 0., 0.),
-            clock: Default::default(),
-            thumbs: Default::default(),
+            content_gen: Default::default(),
+            wanted: Default::default(),
+            failures: Default::default(),
             thumb_range: 0..0,
             rail_range: 0..0,
             issued: Default::default(),
             owner,
             visible: true,
             search: Default::default(),
+            search_generation: 0,
             selection: Default::default(),
             draft: None,
             error: None,
             motion: None,
             input: Default::default(),
             free_anchor: config.free_zoom_anchor,
-            last_frame: vec![],
+            painted: vec![],
         }
     }
 }
@@ -263,6 +289,7 @@ impl AppState {
     }
     pub fn smoke_writer(&mut self, path: PathBuf) {
         assert!(self.test);
+        self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
         self.writer = Some(Writer::start(path));
     }
     /// 同一文件可能在多窗出现。先记普通标签，最后让活动标签决定该书的续读位置。
@@ -318,6 +345,7 @@ impl AppState {
         }
         // 关闭通道立即解除 350ms 写入合并等待，等原子替换完成再结束进程。
         drop(a.writer.take());
+        a.notes.shutdown();
     }
     pub fn remember(&mut self, id: TabId) {
         if self.update_bookmark(id) {
@@ -345,6 +373,17 @@ impl AppState {
         }
         true
     }
+    /// 同一 DocumentId 的所有窗口共享像素版本。原书写回成功时在同一次主线程更新中
+    /// 废止每条会话时间线并清空该书 LRU，保证相邻倍率检索永远看不到旧版本。
+    /// 旋转、夜读已由 Key 区分，不必清空其他窗口仍在显示的变体；重开有新 DocumentId。
+    pub fn written(document: DocumentId, cx: &mut App) {
+        let a = state(cx);
+        for s in a.sessions.values_mut().filter(|s| s.meta.id == document) {
+            s.invalidate_content();
+        }
+        let removed = a.cache.lru.remove_where(|k| k.0.document == document);
+        release(removed, None, cx);
+    }
     /// 离开文档就释放专属贴图；若另一扇窗口还在看它，共享纹理必须继续存活。
     /// 拆窗不经过此处，保留在途请求及其代次。
     pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
@@ -357,9 +396,15 @@ impl AppState {
         }
         let s = a.sessions.get_mut(&id).unwrap();
         s.visible = false;
-        s.advance();
-        s.invalidate_thumbs();
-        s.last_frame.clear();
+        if s.search.pending {
+            s.search = Search::default();
+        }
+        if close {
+            s.invalidate_content();
+        } else {
+            s.reconcile(HashMap::new());
+            s.painted.clear();
+        }
         s.stop_input();
         let document = s.meta.id;
         if close {
@@ -380,11 +425,6 @@ impl AppState {
     }
 }
 
-impl Key {
-    pub fn is_thumb(self) -> bool {
-        matches!(self.0.layer,Layer::Base{long_edge} if long_edge!=BASE_LONG_EDGE)
-    }
-}
 /// BGRA 直接交给 GPUI，不交换红蓝。夜读以暖灰替换高亮白纸，并压低墨色的峰值亮度。
 fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     if night {
@@ -403,64 +443,183 @@ fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
-/// 先查共享缓存。每视口、每代、每键最多排队一次；即使总工作集大于预算也不会反复驱逐、重绘。
-/// 回调不能捕获旧窗口：拆窗过程中由 session.owner 指向新的视图。
-pub fn request(id: TabId, key: Key, priority: Priority, cx: &mut App) -> Option<Image> {
-    if let Some(img) = state(cx).cache.lru.get(&key) {
-        return Some(img.clone());
+/// 一帧只提交一次并集。按优先级预留真实 BGRA 字节，低优先级的预取不能
+/// 挤走同帧可见块再触发无休止的补图。缓存命中也要计入这份工作集。
+pub fn dispatch(id: TabId, ordered: Vec<(Key, Priority)>, cx: &mut App) {
+    let a = state(cx);
+    let s = a.sessions.get_mut(&id).unwrap();
+    let mut room = a.cache.lru.budget();
+    let mut wanted = HashMap::with_capacity(ordered.len());
+    let mut missing = Vec::new();
+    let now = Instant::now();
+    for (index, (key, priority)) in ordered.into_iter().enumerate() {
+        if wanted.contains_key(&key) {
+            continue;
+        }
+        let Some(region) = key.0.layer.region(s.layout.size(key.0.page)) else {
+            continue;
+        };
+        let bytes = region.width as usize * region.height as usize * 4;
+        if bytes > room {
+            continue;
+        }
+        room -= bytes;
+        wanted.insert(key, priority);
+        if a.cache.lru.get(&key).is_some() {
+            s.failures.remove(&key);
+        } else if let Some(ticket) = s.pending(&key) {
+            ticket.reprioritize(priority, index);
+        } else if s
+            .failures
+            .get(&key)
+            .is_none_or(|f| f.next.is_some_and(|t| t <= now))
+        {
+            missing.push((key, priority, index));
+        }
     }
-    let s = edit(cx, id);
-    if !s.issued.insert(key) {
-        return None;
+    s.reconcile(wanted);
+    for (key, priority, index) in missing {
+        request(id, key, priority, index, cx);
     }
-    let generation = if priority == Priority::Thumbnail {
-        s.thumbs.current()
-    } else {
-        s.clock.current()
-    };
-    let rx = app(cx)
-        .engine
-        .as_ref()?
-        .render(key.0, priority, generation.clone());
+}
+
+/// 三次退避后停止自动重试；离开需求区、明确重新导航或内容变化可恢复。
+#[derive(Default)]
+struct Retry {
+    attempts: usize,
+    next: Option<Instant>,
+}
+impl Retry {
+    fn fail(&mut self, now: Instant) -> Option<Instant> {
+        self.next = [80, 240, 720]
+            .get(self.attempts)
+            .map(|&ms| now + Duration::from_millis(ms));
+        self.attempts += 1;
+        self.next
+    }
+}
+
+/// 回调只捕获会话 id，拆窗后由 session.owner 找到新视图。撤回与旧代的回调
+/// 不能移除后来为同一键新建的工单。成功和失败都先摘除本次 issued，再做交接。
+fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) {
+    let a = state(cx);
+    let Some(engine) = &a.engine else { return };
+    let s = a.sessions.get_mut(&id).unwrap();
+    let generation = s.content_gen.current();
+    let ticket = PaintTicket::new(priority, index);
+    s.issued.insert(key, ticket.clone());
+    let rx = engine.render_tracked(key.0, priority, generation.clone(), ticket.clone());
     let token = generation.clone();
     let task = cx.background_spawn(async move {
         let raster = rx.recv().await??;
         if !token.is_current() {
-            anyhow::bail!("请求已失效");
+            anyhow::bail!("内容已失效");
         }
         let bytes = raster.bgra.len();
         Ok::<_, anyhow::Error>((convert(raster, key.1)?, bytes))
     });
     cx.spawn(async move |cx| {
         let result = task.await;
-        cx.update(|cx| {
+        let retry = cx.update(|cx| {
             let a = state(cx);
-            if !generation.is_current() {
+            if !generation.is_current() || ticket.withdrawn() {
                 a.cache.stale += 1;
-                return;
+                return None;
             }
-            let Some(s) = a.sessions.get_mut(&id) else {
-                return;
-            };
+            let s = a.sessions.get_mut(&id)?;
+            s.issued.remove(&key);
+            if !s.visible {
+                return None;
+            }
             let owner = s.owner;
+            let current = s.wanted.get(&key).copied();
+            let notify = current.is_some_and(|p| p != Priority::Prefetch);
             match result {
                 Ok((image, bytes)) => {
-                    // 两个窗口可能同时首次请求同一页。仅接纳第一份，另一份从未入图集。
+                    s.failures.remove(&key);
+                    // 预取可能已经变为可见，反之亦然。回调按最新优先级决定是否唤醒。
                     if a.cache.lru.get(&key).is_none() {
-                        if priority == Priority::VisibleTile {
+                        if matches!(key.0.layer, Layer::Detail(_)) {
                             a.cache.tiles += 1;
                         }
                         let removed = a.cache.lru.insert(key, image, bytes);
                         release(removed, None, cx);
                     }
                 }
-                Err(e) => s.error = Some(format!("第 {} 页：{e:#}", key.0.page + 1)),
+                Err(e) => {
+                    current?;
+                    if let Some(deadline) = s.failures.entry(key).or_default().fail(Instant::now())
+                    {
+                        return Some(deadline);
+                    }
+                    s.error = Some(format!("第 {} 页：{e:#}", key.0.page + 1));
+                }
             }
-            if priority != Priority::Prefetch {
+            if notify {
                 cx.notify(owner);
             }
+            None
         });
+        // 无动画时也要能从一次临时失败自行恢复。只唤醒仍需要此键的当前窗口。
+        if let Some(deadline) = retry {
+            cx.background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()))
+                .await;
+            cx.update(|cx| {
+                if generation.is_current()
+                    && let Some(s) = app(cx).sessions.get(&id)
+                    && s.failures
+                        .get(&key)
+                        .is_some_and(|f| f.next == Some(deadline))
+                {
+                    cx.notify(s.owner);
+                }
+            });
+        }
     })
     .detach();
-    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_intersection_and_inflight_across_view_changes() {
+        let mut s = test_session();
+        let token = s.content_gen.current();
+        let keys = [4, 5, 6].map(|p| canvas::thumbnail(&s, p, false));
+        let tickets = keys.map(|k| {
+            let ticket = PaintTicket::new(Priority::Thumbnail, 0);
+            s.issued.insert(k, ticket.clone());
+            ticket
+        });
+        assert!(tickets[1].start());
+        s.roll((0., 1.), Instant::now());
+        s.zoom_wheel((300., 100.), 72., Instant::now());
+        s.reconcile(HashMap::from([(keys[0], Priority::Thumbnail)]));
+        assert!(token.is_current());
+        assert!(s.pending(&keys[0]).unwrap().start() && !tickets[0].start());
+        assert!(s.pending(&keys[1]).is_some() && !tickets[1].withdrawn());
+        assert!(s.pending(&keys[2]).is_none() && tickets[2].withdrawn());
+        s.rotate();
+        assert!(!token.is_current() && s.issued.is_empty());
+    }
+
+    #[test]
+    fn failed_work_has_a_bounded_retry_budget() {
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        for delay in [80, 240, 720] {
+            assert_eq!(retry.fail(now), Some(now + Duration::from_millis(delay)));
+        }
+        assert_eq!(retry.fail(now), None);
+        let mut s = test_session();
+        let key = canvas::thumbnail(&s, 0, false);
+        s.failures.insert(key, retry);
+        s.reconcile(HashMap::from([(key, Priority::Thumbnail)]));
+        assert!(s.failures.contains_key(&key));
+        s.advance();
+        assert!(!s.failures.contains_key(&key));
+    }
 }

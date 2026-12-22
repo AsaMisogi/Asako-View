@@ -76,7 +76,6 @@ impl WorkspaceWindow {
                                         ),
                                         Instant::now(),
                                     );
-                                    s.advance();
                                     // 拖动中只改视口；抬手（含甩动尾程）再提交一次书签。
                                     this.drag = Some(Drag::Pan(p));
                                 }
@@ -109,6 +108,9 @@ impl WorkspaceWindow {
                         return;
                     }
                     let _ = entity.update(cx, |this, cx| {
+                        if this.ui.icons.get_mut().release() {
+                            cx.notify();
+                        }
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
@@ -141,8 +143,7 @@ impl WorkspaceWindow {
                                     now,
                                 );
                             }
-                            s.release(now, false);
-                            s.advance();
+                            s.release(now);
                             state(cx).remember(id);
                         }
                         if let Drag::Ink(id) = drag
@@ -248,8 +249,15 @@ impl WorkspaceWindow {
                         )
                 })
                 .when(!active, |r| r.hover(move |s| s.bg(t.elevated)))
-                .active(move |s| s.bg(t.line).pt(px(2.)))
-                .child(icon("file", 14.).text_color(if active { t.accent } else { t.muted }))
+                .active(move |s| s.bg(t.line))
+                .map(|r| self.icon_events(r, anim::IconId("tab", "file", id), cx))
+                .child(self.glyph(
+                    anim::IconId("tab", "file", id),
+                    14.,
+                    active,
+                    if active { t.accent } else { t.muted },
+                    cx,
+                ))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .when(app(cx).notes.dirty(&s.meta.path), |r| {
                     r.child(div().rounded_full().size(px(6.)).bg(t.accent))
@@ -264,7 +272,7 @@ impl WorkspaceWindow {
                             x.opacity(0.).group_hover("tab", |s| s.opacity(1.))
                         })
                         .hover(move |s| s.bg(t.line))
-                        .active(move |s| s.bg(t.canvas).pt(px(2.)))
+                        .active(move |s| s.bg(t.canvas))
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
                                 Tip(if active {
@@ -276,7 +284,14 @@ impl WorkspaceWindow {
                             })
                             .into()
                         })
-                        .child(icon("close", 13.).text_color(t.muted))
+                        .map(|r| self.icon_events(r, anim::IconId("tab", "close", id), cx))
+                        .child(self.glyph(
+                            anim::IconId("tab", "close", id),
+                            13.,
+                            false,
+                            t.muted,
+                            cx,
+                        ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, w, cx| this.remove(id, false, w, cx))),
                 )
@@ -300,6 +315,22 @@ impl WorkspaceWindow {
                         cx.notify();
                     }),
                 );
+            // 复用已重排的槽位坐标；绝对定位的指示线不占宽，随标签滚动、裁剪。
+            let tab = tab.when(
+                matches!(self.drag,Some(Drag::Tab(d,_,false)) if d==id) && self.nav.tabs.len() > 1,
+                |r| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(3.))
+                            .bottom(px(3.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                },
+            );
             tabs = tabs.child(tab);
         }
         let mut bar = row()
@@ -319,8 +350,8 @@ impl WorkspaceWindow {
                 b.child(row().w(px(36.)).child(self.home_button(cx)))
             })
             .child(tabs)
-            .child(div().id("add-tab").mx(px(5.)).child(self.button(
-                "plus",
+            .child(div().id("add-tab").mx(px(5.)).child(self.button_in(
+                anim::IconId("tab", "plus", 0),
                 "打开 PDF|Ctrl+O",
                 Cmd::Open,
                 false,
@@ -350,7 +381,7 @@ impl WorkspaceWindow {
                             s.bg(t.line)
                         }
                     })
-                    .active(move |s| s.bg(t.canvas).pt(px(2.)))
+                    .active(move |s| s.bg(t.canvas))
                     .tooltip(move |_, cx| {
                         cx.new(|_| {
                             Tip(match name {
@@ -363,7 +394,8 @@ impl WorkspaceWindow {
                         })
                         .into()
                     })
-                    .child(icon(name, 15.).text_color(t.ink))
+                    .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
+                    .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
                     .on_click(move |_, w, cx| {
                         #[cfg(windows)]
                         if matches!(name, "minus" | "close") && tray::hide(w, cx, name == "close") {

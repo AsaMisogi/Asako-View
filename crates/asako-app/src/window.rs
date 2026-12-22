@@ -22,12 +22,14 @@ pub enum Preference {
     Close,
     Autostart,
     StartHidden,
+    ReduceMotion,
 }
 impl Preference {
     fn apply(self, a: &mut AppState) -> anyhow::Result<()> {
         let c = &mut a.config;
         match self {
             Self::OpenWindow(value) => c.open_in_new_window = value,
+            Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
             Self::Recent => c.show_recent_on_home = !c.show_recent_on_home,
             Self::KeepFiles => {
                 c.keep_open_files = !c.keep_open_files;
@@ -76,6 +78,22 @@ mod tests {
         nav.select(2);
         assert_eq!(nav.reading(), Some(2));
         assert_eq!(nav.tabs, [2, 9]);
+    }
+    #[test]
+    fn repeat_only_navigation_and_edits() {
+        for cmd in [
+            Cmd::Clean,
+            Cmd::Pen,
+            Cmd::Reading,
+            Cmd::Settings,
+            Cmd::Palette,
+            Cmd::Cancel,
+        ] {
+            assert!(!repeatable(cmd));
+        }
+        for cmd in [Cmd::Prev, Cmd::Next, Cmd::Mark(annotations::Annotate::Undo)] {
+            assert!(repeatable(cmd));
+        }
     }
     #[test]
     fn alt_home_routes_only_exact_chord() {
@@ -217,9 +235,22 @@ fn desk_shortcut(k: &gpui::Keystroke) -> bool {
         && !k.modifiers.shift
         && !k.modifiers.platform
 }
+// 文本编辑、光标移动在解析命令之前处理，不应把正常的连发也吃掉。
+fn repeatable(cmd: Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Prev
+            | Cmd::Next
+            | Cmd::Home
+            | Cmd::End
+            | Cmd::NextTab(_)
+            | Cmd::Mark(annotations::Annotate::Undo | annotations::Annotate::Redo)
+    )
+}
 pub struct WorkspaceWindow {
     pub nav: Navigation,
     pub ui: anim::Ui,
+    pub probes: smoke::Probes,
     pub focus: FocusHandle,
     pub side: bool,
     pub drawer: usize,
@@ -228,6 +259,9 @@ pub struct WorkspaceWindow {
     pub pen: bool,
     pub pen_style: ink::Pen,
     pub settings_page: SettingsPage,
+    pub settings_scroll: [gpui::ScrollHandle; 3],
+    pub pdf_drag: usize,
+    pub palette_exit: Option<overlays::PaletteSnapshot>,
     pub placement: Option<asako_plugin::Placement>,
     pub toast: Option<mods::Toast>,
     pub space: bool,
@@ -295,9 +329,12 @@ pub fn open_window(
             }
             let window_id = w.window_handle().window_id();
             state(cx).focused = Some(window_id);
-            cx.observe_window_activation(w, move |_, w, cx| {
+            cx.observe_window_activation(w, move |this: &mut WorkspaceWindow, w, cx| {
                 if w.is_window_active() {
                     state(cx).focused = Some(window_id);
+                } else {
+                    this.ui.icons.get_mut().leave();
+                    cx.notify();
                 }
             })
             .detach();
@@ -326,6 +363,7 @@ pub fn open_window(
             let mut workspace = WorkspaceWindow {
                 nav: Navigation::new(active),
                 ui: anim::Ui::new(app(cx).config.minimap_rail),
+                probes: Default::default(),
                 focus,
                 side: false,
                 drawer: 0,
@@ -334,6 +372,9 @@ pub fn open_window(
                 pen: false,
                 pen_style: Default::default(),
                 settings_page: SettingsPage::Reading,
+                settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
+                pdf_drag: 0,
+                palette_exit: None,
                 placement: None,
                 toast: None,
                 space: false,
@@ -672,7 +713,16 @@ impl WorkspaceWindow {
         {
             return;
         }
+        if matches!(cmd, Hand(_) | Pen | Swap)
+            && let Some(id) = self.nav.reading()
+        {
+            edit(cx, id).brake(Instant::now());
+            state(cx).remember(id);
+        }
         let old = self.modal;
+        if matches!(old, Modal::Settings | Modal::Palette) {
+            w.focus(&self.focus, cx);
+        }
         self.modal = Modal::None;
         self.message = None;
         match cmd {
@@ -851,6 +901,7 @@ impl WorkspaceWindow {
                     FreeAnchor => {
                         c.free_zoom_anchor = !c.free_zoom_anchor;
                         for s in a.sessions.values_mut() {
+                            s.brake(Instant::now());
                             s.free_anchor = c.free_zoom_anchor;
                             if !s.free_anchor && s.dimensions.0 > 0. {
                                 s.view.scroll_x = motion::horizontal(
@@ -858,7 +909,6 @@ impl WorkspaceWindow {
                                     s.layout.bounds(s.view.zoom()).width,
                                     s.dimensions.0,
                                 );
-                                s.advance();
                             }
                         }
                     }
@@ -872,8 +922,7 @@ impl WorkspaceWindow {
                     Invert => {
                         c.dark_invert = !c.dark_invert;
                         for s in a.sessions.values_mut() {
-                            s.advance();
-                            s.invalidate_thumbs();
+                            s.invalidate_content();
                         }
                     }
                     Cycle | Theme(_) => {
@@ -987,11 +1036,8 @@ impl WorkspaceWindow {
                 "tab" => NextTab(shift),
                 "k" => Palette,
                 "g" => Go,
-                "," | "，" | "comma"
-                    if !e.is_held && !shift && !k.modifiers.alt && !k.modifiers.platform =>
-                {
-                    self.modal = Modal::None;
-                    Settings
+                "," | "，" | "comma" if !shift && !k.modifiers.alt && !k.modifiers.platform => {
+                    Reading
                 }
                 "f" if shift => Clean,
                 "f" => Search,
@@ -1023,6 +1069,12 @@ impl WorkspaceWindow {
                 "home" => Home,
                 "end" => End,
                 "space" => {
+                    if !self.space
+                        && let Some(id) = self.nav.reading()
+                    {
+                        edit(cx, id).brake(Instant::now());
+                        state(cx).remember(id);
+                    }
                     self.space = true;
                     cx.notify();
                     return;
@@ -1030,7 +1082,9 @@ impl WorkspaceWindow {
                 _ => return,
             }
         };
-        self.act(cmd, w, cx);
+        if !e.is_held || repeatable(cmd) {
+            self.act(cmd, w, cx);
+        }
         cx.stop_propagation();
     }
 }
@@ -1039,8 +1093,14 @@ impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let now = Instant::now();
-        let mut frame = anim::Frame::new(now, cx.reduce_motion());
+        let mut frame = anim::Frame::new(now, cx.reduce_motion() || app(cx).config.reduce_motion);
         self.animate_ui(&mut frame, cx);
+        if let Some(id) = self.nav.reading()
+            && self.modal != Modal::Search
+            && doc(cx, id).search.pending
+        {
+            edit(cx, id).search = Search::default();
+        }
         let mut root = col()
             .relative()
             .size_full()
@@ -1050,7 +1110,7 @@ impl Render for WorkspaceWindow {
             .bg(t.canvas)
             .track_focus(&self.focus)
             .on_mouse_exit(cx.listener(|this, _, _, cx| {
-                this.ui.leave();
+                this.ui.icons.get_mut().leave();
                 this.set_near(false, cx);
                 cx.notify();
             }))
@@ -1061,7 +1121,22 @@ impl Render for WorkspaceWindow {
                     cx.notify();
                 }
             }))
+            .on_drag_move(
+                cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                    let n = e
+                        .drag(cx)
+                        .paths()
+                        .iter()
+                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                        .count();
+                    if this.pdf_drag != n {
+                        this.pdf_drag = n;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
+                this.pdf_drag = 0;
                 this.open_files(p.paths().to_vec(), false, w, cx)
             }))
             .child(self.tabbar(w, cx));
@@ -1071,6 +1146,23 @@ impl Render for WorkspaceWindow {
         if let Some(id) = self.nav.reading() {
             let mut body = row().flex_1().min_h_0().w_full();
             let width = self.sidebar_width();
+            // 先落实本帧两侧栏与工具栏尺寸，再且仅采样一次。paint 阶段不得重新
+            // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
+            let screen = w.viewport_size();
+            let dims = (
+                (f32::from(screen.width) - width - self.rail_width()).max(1.) as f64,
+                (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
+                w.scale_factor() as f64,
+            );
+            let s = edit(cx, id);
+            if s.dimensions != dims {
+                s.dimensions = dims;
+                s.constrain();
+            }
+            let v = s.frame(now);
+            if s.motion.is_some() {
+                w.request_animation_frame();
+            }
             if width > 0. {
                 // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
                 body = body.child(
@@ -1081,7 +1173,7 @@ impl Render for WorkspaceWindow {
                         .h_full()
                         .overflow_hidden()
                         .child(
-                            self.sidebar(id, cx)
+                            self.sidebar(id, &v, cx)
                                 .absolute()
                                 .right_0()
                                 .top_0()
@@ -1089,9 +1181,9 @@ impl Render for WorkspaceWindow {
                         ),
                 );
             }
-            let rail = self.rail(id, now, width > 0. && self.drawer == 1, cx);
-            root = root.child(body.child(self.reader(id, now, cx)).child(rail));
-            let tools = self.selection_tools(id, w, cx);
+            let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
+            root = root.child(body.child(self.reader(id, &v, cx)).child(rail));
+            let tools = self.selection_tools(id, &v, w, cx);
             let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
             if let Some(tools) = tools {
                 let progress = if matches!(self.modal, Modal::Note(_)) {
@@ -1104,10 +1196,13 @@ impl Render for WorkspaceWindow {
             let opacity = self.hud_opacity(&mut frame, cx);
             if opacity > 0. {
                 root = root.child(
-                    self.hud(id, w, cx)
+                    self.hud(id, &v, w, cx)
                         .opacity(opacity)
                         .bottom(px(10. + 10. * opacity)),
                 );
+            }
+            if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
+                root = root.child(badge);
             }
             if self.pen && self.modal == Modal::None && !self.inline_ink(w, cx) {
                 let alpha = self.ui.tool_pop.value();
@@ -1131,10 +1226,43 @@ impl Render for WorkspaceWindow {
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
             );
         }
-        let root = self.decorate(root, w, cx, &mut frame);
+        let mut root = self.decorate(root, w, cx, &mut frame);
+        // GPUI 的 Exited/Ended 会撤销 active_drag 并触发一次刷新，没有额外定时器。
+        if !cx.has_active_drag() {
+            self.pdf_drag = 0;
+        }
+        if self.pdf_drag > 0 {
+            root = root.child(
+                row()
+                    .absolute()
+                    .inset(px(10.))
+                    .rounded(px(17.))
+                    .border_2()
+                    .border_dashed()
+                    .border_color(t.accent)
+                    .bg(gpui::Rgba {
+                        a: 0.08,
+                        ..t.accent
+                    })
+                    .justify_center()
+                    .child(
+                        row()
+                            .rounded_full()
+                            .bg(t.elevated)
+                            .shadow_lg()
+                            .px_5()
+                            .py_3()
+                            .gap_2()
+                            .text_color(t.accent)
+                            .child(icon("open", 20.).text_color(t.accent))
+                            .child(format!("松开以打开 {} 个 PDF", self.pdf_drag)),
+                    ),
+            );
+        }
         let root = self
             .paint_toast(root, &mut frame, cx)
             .child(self.capture(cx));
+        self.ui.icons.get_mut().end(&mut frame);
         frame.finish(w);
         root
     }

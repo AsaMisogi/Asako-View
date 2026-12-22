@@ -5,6 +5,137 @@ use asako_core::annotation::{
     Annotation, Color, Edit, LocalMark, Mark, NativeLayer, Notebook, UndoRedoStack,
 };
 use gpui::Rgba;
+use std::{
+    sync::{Mutex, mpsc},
+    thread,
+};
+
+/// Sidecar 单写者是整个应用共享的，按 UI 提交顺序重放增量。每次松笔只复制
+/// 这一笔和页索引，不在主线程克隆整本书，更不把 PDF 原件路径交给写入函数。
+struct Change {
+    book: PathBuf,
+    layer: NativeLayer,
+    // None 表示仅更新 PDF 写回基线；Some((id,None)) 表示删除。
+    mark: Option<(u64, Option<LocalMark>)>,
+}
+impl Change {
+    fn apply(self, mirror: &mut Notebook) {
+        if let Some((id, mark)) = self.mark {
+            let items = mirror.books.entry(self.book.clone()).or_default();
+            items.retain(|m| m.annotation.id != id);
+            if let Some(mark) = mark {
+                let key = (mark.annotation.page, id);
+                let at = items.partition_point(|m| (m.annotation.page, m.annotation.id) < key);
+                items.insert(at, mark);
+            }
+        }
+        mirror.layers.insert(self.book, self.layer);
+    }
+}
+#[derive(Default)]
+struct WriteStatus {
+    error: Option<String>,
+    waiter: Option<std::task::Waker>,
+    closed: bool,
+}
+struct Sidecar {
+    tx: Option<mpsc::Sender<Change>>,
+    worker: Option<thread::JoinHandle<()>>,
+    status: Arc<Mutex<WriteStatus>>,
+}
+impl Sidecar {
+    fn start(path: PathBuf, initial: &Notebook) -> Self {
+        let mut mirror = Notebook {
+            books: initial.books.clone(),
+            layers: initial.layers.clone(),
+        };
+        let (tx, rx) = mpsc::channel::<Change>();
+        let status = Arc::new(Mutex::new(WriteStatus::default()));
+        let signal = status.clone();
+        let worker = thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                first.apply(&mut mirror);
+                // 短突发合并；连续书写时也至多等 450ms。断开发送端会立即
+                // 唤醒 recv_timeout，队列中最后一条仍然经过同一个原子替换。
+                let deadline = Instant::now() + Duration::from_millis(450);
+                while Instant::now() < deadline {
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(120));
+                    let Ok(change) = rx.recv_timeout(wait) else {
+                        break;
+                    };
+                    change.apply(&mut mirror);
+                }
+                let error = mirror
+                    .save(&path)
+                    .err()
+                    .map(|e| format!("本地标注未保存，下次编辑时重试：{e:#}"));
+                let mut state = signal.lock().unwrap();
+                if state.error != error {
+                    if let Some(msg) = &error {
+                        eprintln!("{msg}");
+                    }
+                    state.error = error;
+                    if let Some(w) = state.waiter.take() {
+                        w.wake();
+                    }
+                }
+            }
+            let mut state = signal.lock().unwrap();
+            state.closed = true;
+            if let Some(w) = state.waiter.take() {
+                w.wake();
+            }
+        });
+        Self {
+            tx: Some(tx),
+            worker: Some(worker),
+            status,
+        }
+    }
+}
+impl Drop for Sidecar {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("标注写入线程异常退出");
+        }
+    }
+}
+/// 仅错误发生/解除时唤醒 GPUI。等待期间没有轮询、没有持锁 I/O，也不依赖发起编辑的窗口仍然存在。
+pub fn observe_writes(cx: &mut App) {
+    let Some(writer) = &app(cx).notes.writer else {
+        return;
+    };
+    let status = writer.status.clone();
+    cx.spawn(async move |cx| {
+        let mut last = None;
+        while let Some(error) = std::future::poll_fn(|ctx| {
+            use std::task::Poll;
+            let mut state = status.lock().unwrap();
+            if state.closed {
+                return Poll::Ready(None);
+            }
+            if state.error != last {
+                return Poll::Ready(Some(state.error.clone()));
+            }
+            state.waiter = Some(ctx.waker().clone());
+            Poll::Pending
+        })
+        .await
+        {
+            last = error.clone();
+            cx.update(|cx| {
+                state(cx).notes.write_error = error;
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Annotate {
@@ -28,7 +159,8 @@ struct History {
 }
 #[derive(Default)]
 pub struct Notes {
-    path: Option<PathBuf>,
+    writer: Option<Sidecar>,
+    pub write_error: Option<String>,
     notebook: Notebook,
     histories: HashMap<DocumentId, History>,
     error: Option<String>,
@@ -38,7 +170,7 @@ impl Notes {
     pub fn load(path: PathBuf) -> Self {
         match Notebook::load(&path) {
             Ok(notebook) => Self {
-                path: Some(path),
+                writer: Some(Sidecar::start(path, &notebook)),
                 notebook,
                 ..Default::default()
             },
@@ -47,6 +179,33 @@ impl Notes {
                 ..Default::default()
             },
         }
+    }
+    pub fn shutdown(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let status = writer.status.clone();
+            drop(writer);
+            self.write_error = status.lock().unwrap().error.clone();
+        }
+    }
+    fn enqueue(&self, path: &Path, id: Option<u64>) -> anyhow::Result<()> {
+        if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
+            let mark = id.map(|id| {
+                (
+                    id,
+                    self.notebook.books[path]
+                        .iter()
+                        .find(|m| m.annotation.id == id)
+                        .cloned(),
+                )
+            });
+            tx.send(Change {
+                book: path.to_owned(),
+                mark,
+                layer: self.notebook.layers[path].clone(),
+            })
+            .map_err(|_| anyhow::anyhow!("本地标注写入线程已停止"))?;
+        }
+        Ok(())
     }
     pub fn close(&mut self, id: DocumentId) {
         self.histories.remove(&id);
@@ -166,6 +325,7 @@ impl Notes {
             }
         };
         let Some(edit) = edit else { return Ok(()) };
+        let changed = edit.after.as_ref().or(edit.before.as_ref()).map(|a| a.id);
         if !matches!(action, Undo | Redo) {
             h.stack.record(edit.clone());
         }
@@ -185,11 +345,7 @@ impl Notes {
         let layer = self.notebook.layers.entry(s.meta.path.clone()).or_default();
         layer.dirty = h.baseline.as_ref() != Some(items);
         layer.pages.extend(items.iter().map(|m| m.annotation.page));
-        // 仅在一次编辑完成后原子替换；拖选、缩放和键入备注期间绝不写盘。
-        if let Some(path) = &self.path {
-            self.notebook.save(path)?;
-        }
-        Ok(())
+        self.enqueue(&s.meta.path, changed)
     }
 }
 
@@ -275,9 +431,13 @@ pub fn paint_marks(
 }
 
 impl WorkspaceWindow {
-    pub fn note_pins(&self, id: TabId, now: Instant, cx: &Context<Self>) -> Vec<impl IntoElement> {
+    pub fn note_pins(
+        &self,
+        id: TabId,
+        view: &ViewportState,
+        cx: &Context<Self>,
+    ) -> Vec<impl IntoElement + use<>> {
         let s = doc(cx, id);
-        let view = s.displayed_at(now);
         let z = view.zoom();
         let (width, height, _) = s.dimensions;
         let pages = s.layout.visible(view.scroll_y, height, z);
@@ -326,7 +486,14 @@ impl WorkspaceWindow {
                     .bg(rgba(tint(a.color, 250)))
                     .cursor_pointer()
                     .hover(|r| r.bg(rgb(0xffdd7e)))
-                    .child(icon("note", 14.).text_color(rgb(0x49331d)))
+                    .map(|r| self.icon_events(r, anim::IconId("pin", "note", key as usize), cx))
+                    .child(self.glyph(
+                        anim::IconId("pin", "note", key as usize),
+                        14.,
+                        false,
+                        rgb(0x49331d),
+                        cx,
+                    ))
                     .tooltip(move |_, cx| cx.new(|_| Tip(text.clone())).into())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -434,7 +601,13 @@ impl WorkspaceWindow {
         cx.notify();
     }
     /// 选区跨多行时以最上方可见行定位，优先放在上方；贴近顶栏时让位到下方。
-    pub fn selection_tools(&self, id: TabId, w: &Window, cx: &Context<Self>) -> Option<Div> {
+    pub fn selection_tools(
+        &self,
+        id: TabId,
+        v: &ViewportState,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         use Annotate::*;
         let s = doc(cx, id);
         let t = theme(cx);
@@ -466,12 +639,12 @@ impl WorkspaceWindow {
             (left + 8., top + 8.)
         } else {
             let (page, _) = s.selection.text.as_ref()?;
-            let z = s.view.zoom();
+            let z = v.zoom();
             let p = s.layout.page_rect(*page, z);
             let mut visible = s.selection.lines.iter().filter_map(|&r| {
                 let b = s.layout.rotation(*page).rect(r, s.meta.pages[*page]);
-                let x = p.x + b.x * z - s.view.scroll_x;
-                let y = p.y + b.y * z - s.view.scroll_y;
+                let x = p.x + b.x * z - v.scroll_x;
+                let y = p.y + b.y * z - v.scroll_y;
                 let (vw, vh, _) = s.dimensions;
                 if x >= vw || x + b.width * z < 0. || y >= vh || y + b.height * z < 0. {
                     return None;
@@ -512,23 +685,59 @@ impl WorkspaceWindow {
                 .gap_2()
                 .child(icon("note", 16.).text_color(t.accent))
                 .child(self.editor("添加本地备注…", cx))
-                .child(self.button("check", "保存备注|Enter", Cmd::Mark(Save), true, cx))
-                .child(self.button("close", "取消备注|Esc", Cmd::Cancel, false, cx));
+                .child(self.button_in(
+                    anim::IconId("selection", "check", 0),
+                    "保存备注|Enter",
+                    Cmd::Mark(Save),
+                    true,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("selection", "close", 0),
+                    "取消备注|Esc",
+                    Cmd::Cancel,
+                    false,
+                    cx,
+                ));
         } else {
             tools = tools
-                .child(self.button("copy", "复制|Ctrl+C", Cmd::Copy, false, cx))
+                .child(self.button_in(
+                    anim::IconId("selection", "copy", 0),
+                    "复制|Ctrl+C",
+                    Cmd::Copy,
+                    false,
+                    cx,
+                ))
                 .child(line(t));
             tools = tools.child(swatches(cx));
             tools = tools
                 .child(line(t))
-                .child(self.button("underline", "下划线", Cmd::Mark(Underline), false, cx))
-                .child(self.button("strike", "删除线", Cmd::Mark(Strike), false, cx))
-                .child(self.button("note", "添加备注", Cmd::Mark(Note(None)), false, cx));
+                .child(self.button_in(
+                    anim::IconId("selection", "underline", 0),
+                    "下划线",
+                    Cmd::Mark(Underline),
+                    false,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("selection", "strike", 0),
+                    "删除线",
+                    Cmd::Mark(Strike),
+                    false,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("selection", "note", 0),
+                    "添加备注",
+                    Cmd::Mark(Note(None)),
+                    false,
+                    cx,
+                ));
             if !extensions.is_empty() {
                 tools = tools.child(line(t));
                 if extensions.len() > 2 {
-                    tools = tools.child(self.button(
-                        "puzzle",
+                    tools = tools.child(self.button_in(
+                        anim::IconId("selection", "puzzle", 0),
                         "划词 Mod",
                         Cmd::Extensions(asako_plugin::Placement::Selection),
                         false,
@@ -589,16 +798,16 @@ impl WorkspaceWindow {
                 .opacity(0.)
                 .group_hover("mark", |r| r.opacity(1.))
                 .when(note.is_some(), |r| {
-                    r.child(self.button(
-                        "ink",
+                    r.child(self.button_in(
+                        anim::IconId("marks", "ink", key as usize),
                         "编辑备注",
                         Cmd::Mark(Annotate::Note(Some(key))),
                         false,
                         cx,
                     ))
                 })
-                .child(self.button(
-                    "delete",
+                .child(self.button_in(
+                    anim::IconId("marks", "delete", key as usize),
                     "删除标注",
                     Cmd::Mark(Annotate::Delete(key)),
                     false,
@@ -708,10 +917,7 @@ impl Notes {
         if let Some(h) = self.histories.get_mut(&meta.id) {
             h.baseline = Some(snapshot);
         }
-        if let Some(path) = &self.path {
-            self.notebook.save(path)?;
-        }
-        Ok(())
+        self.enqueue(&meta.path, None)
     }
 }
 impl WorkspaceWindow {
@@ -774,9 +980,10 @@ impl WorkspaceWindow {
         cx.spawn(async move |this, cx| {
             let result = rx.recv().await.map_err(anyhow::Error::from).and_then(|r| r);
             // 即使切换标签或关闭发起窗口，也只提交原文档的那份快照。
-            let msg = cx.update(|cx| {
+            let (msg, written) = cx.update(|cx| {
                 let a = state(cx);
                 a.notes.saving.remove(&meta.path);
+                let written = !export && result.is_ok();
                 let msg = match result {
                     Err(e) => format!("保存失败：{e:#}"),
                     Ok(()) if export => "已另存带标注副本 · 原书未改动".into(),
@@ -785,11 +992,80 @@ impl WorkspaceWindow {
                         Err(e) => format!("PDF 已写入，本地状态保存失败：{e}"),
                     },
                 };
+                if written {
+                    AppState::written(meta.id, cx);
+                }
                 cx.refresh_windows();
-                msg
+                (msg, written)
             });
-            let _ = this.update(cx, |this, cx| this.notify(msg, cx));
+            let _ = this.update(cx, |this, cx| {
+                if written && this.nav.reading() == Some(id) {
+                    this.ui
+                        .icons
+                        .get_mut()
+                        .kick(anim::IconId("toolbar", "save", 0));
+                }
+                this.notify(msg, cx)
+            });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod persistence {
+    use super::*;
+    fn add(notes: &mut Notes, s: &DocumentSession) -> anyhow::Result<()> {
+        notes.commit(
+            s,
+            Annotate::Save,
+            None,
+            Some(Annotation {
+                id: 0,
+                page: 1,
+                color: Color::Rose,
+                mark: Mark::Ink {
+                    width: 2.,
+                    strokes: vec![vec![(0., 0.), (0.5, 0.5)]],
+                },
+            }),
+        )
+    }
+
+    #[test]
+    fn sidecar_drains_ordered_edits_and_baseline() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notes::load(path.clone());
+        let s = test_session();
+        for _ in 0..8 {
+            add(&mut notes, &s)?;
+        }
+        notes.commit(&s, Annotate::Undo, None, None)?;
+        notes.commit(&s, Annotate::Redo, None, None)?;
+        notes.commit(&s, Annotate::Delete(3), None, None)?;
+        notes.saved(
+            &s.meta,
+            notes.list(&s.meta).to_vec(),
+            notes.layer(&s.meta.path).unwrap(),
+        )?;
+        notes.shutdown();
+        assert_eq!(Notebook::load(&path)?, notes.notebook);
+        assert!(!notes.dirty(&s.meta.path));
+        assert_eq!(notes.list(&s.meta).len(), 7);
+        Ok(())
+    }
+    #[test]
+    fn failed_replace_reports_error_without_discarding_ink() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notes::load(path.clone());
+        std::fs::create_dir(path)?;
+        let s = test_session();
+        add(&mut notes, &s)?;
+        notes.shutdown();
+        assert!(notes.write_error.is_some());
+        assert_eq!(notes.list(&s.meta).len(), 1);
+        Ok(())
     }
 }

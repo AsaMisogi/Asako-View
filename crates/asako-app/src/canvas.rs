@@ -28,15 +28,18 @@ fn detail_rect(r: TextRect, region: Region, z: f64) -> TextRect {
     }
 }
 pub fn thumbnail(s: &DocumentSession, page: usize, night: bool) -> Key {
-    let size = s.layout.size(page);
+    thumbnail_for(&s.layout, s.meta.id, page, night)
+}
+fn thumbnail_for(layout: &ContinuousLayout, document: DocumentId, page: usize, night: bool) -> Key {
+    let size = layout.size(page);
     let long_edge = (220. * (size.height / size.width).max(1.))
         .round()
         .min(1440.) as u32;
     Key(
         RasterKey {
-            document: s.meta.id,
+            document,
             page,
-            rotation: s.layout.rotation(page),
+            rotation: layout.rotation(page),
             layer: Layer::Base { long_edge },
         },
         night,
@@ -45,18 +48,24 @@ pub fn thumbnail(s: &DocumentSession, page: usize, night: bool) -> Key {
 impl DocumentSession {
     /// 以视口上部的阅读线为准。缩小到一屏多页时，跳到第 n 页后不会误报成 n+3。
     pub fn current(&self) -> usize {
-        if let Some(page) = self.destination {
+        self.current_at(&self.view)
+    }
+    pub fn current_at(&self, v: &ViewportState) -> usize {
+        // 明确跳页在真正抵达时才覆盖阅读线，保留 10% 多页同屏指定末页的语义。
+        if *v == self.view
+            && let Some(page) = self.destination
+        {
             return page;
         }
-        let z = self.view.zoom();
+        let z = v.zoom();
         let first = self
             .layout
-            .visible(self.view.scroll_y, self.dimensions.1, z)
+            .visible(v.scroll_y, self.dimensions.1, z)
             .start
             .min(self.meta.pages.len() - 1);
         let offset = (self.layout.size(first).height * z * 0.45).min(self.dimensions.1 * 0.35);
         self.layout
-            .visible(self.view.scroll_y + offset, 1., z)
+            .visible(v.scroll_y + offset, 1., z)
             .start
             .min(self.meta.pages.len() - 1)
     }
@@ -124,7 +133,7 @@ impl DocumentSession {
         self.view.scroll_x = new.x + (1. - y.clamp(0., 1.)) * new.width - w / 2.;
         self.view.scroll_y = new.y + x.clamp(0., 1.) * new.height - h / 2.;
         self.constrain();
-        self.invalidate_thumbs();
+        self.invalidate_content();
     }
     pub fn gap(&mut self, gap: f64) {
         let i = self.current();
@@ -171,6 +180,77 @@ impl DocumentSession {
             }
         }
         layers
+    }
+    /// 眼前的整页覆盖优先于局部锐度，高清块按视口中心向外。目标与预取
+    /// 放在其后，左右虚拟列表最后汇入；dispatch 按第一次出现保留最高优先级。
+    fn demand(
+        &self,
+        v: &ViewportState,
+        visible: &[(Key, TextRect)],
+        night: bool,
+    ) -> Vec<(Key, Priority)> {
+        let (w, h, _) = self.dimensions;
+        let distance = |r: &TextRect| {
+            let x = r.x + (r.width - w) / 2.;
+            let y = r.y + (r.height - h) / 2.;
+            x * x + y * y
+        };
+        let mut ordered = visible.to_vec();
+        ordered.sort_by(|(a, ra), (b, rb)| {
+            matches!(a.0.layer, Layer::Detail(_))
+                .cmp(&matches!(b.0.layer, Layer::Detail(_)))
+                .then_with(|| distance(ra).total_cmp(&distance(rb)))
+        });
+        let mut keys: Vec<_> = ordered
+            .into_iter()
+            .map(|(k, _)| {
+                let p = match k.0.layer {
+                    Layer::Detail(_) => Priority::VisibleTile,
+                    Layer::Base { .. } => Priority::VisibleBase,
+                };
+                (k, p)
+            })
+            .collect();
+        if *v != self.view {
+            let mut landing = self.layers(&self.view, night);
+            landing.sort_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
+            keys.extend(landing.into_iter().map(|(k, _)| (k, Priority::Landing)));
+        }
+        // 高速移动时预热两端，先走前进方向。反滚时工单重新排序，无需换代。
+        let forward = self.view.scroll_y >= v.scroll_y;
+        for pages in [self.pages(&self.view), self.pages(v)] {
+            for n in 0..2 {
+                let mut neighbors = [Some(pages.end + n), pages.start.checked_sub(n + 1)];
+                if !forward {
+                    neighbors.reverse();
+                }
+                for page in neighbors
+                    .into_iter()
+                    .flatten()
+                    .filter(|&p| p < self.meta.pages.len())
+                {
+                    let key = RasterKey {
+                        document: self.meta.id,
+                        page,
+                        rotation: self.layout.rotation(page),
+                        layer: Layer::Base {
+                            long_edge: BASE_LONG_EDGE,
+                        },
+                    };
+                    keys.push((Key(key, night), Priority::Prefetch));
+                }
+            }
+            if *v == self.view {
+                break;
+            }
+        }
+        keys.extend(
+            self.thumb_range
+                .clone()
+                .chain(self.rail_range.clone())
+                .map(|page| (thumbnail(self, page, night), Priority::Thumbnail)),
+        );
+        keys
     }
     /// 先把原页字框变换到旋转后的逻辑页，再乘倍率。搜索和划词共用这一条路径。
     fn highlights(&self, v: &ViewportState, notes: &annotations::Notes) -> Vec<(TextRect, u32)> {
@@ -220,146 +300,182 @@ impl DocumentSession {
         result
     }
 }
-/// 在事件与光栅结果驱动下绘制，无动画时不跑空循环。
+fn overlaps(a: TextRect, b: TextRect) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+/// 仅有缺口时，每页每帧至多扫描一次共享 LRU。先按同书、同页、旋转和
+/// 滤镜过滤，再用本帧纸面原点重投影；不持有纹理，也不沿用旧屏幕坐标。
+#[derive(Default)]
+struct Relay {
+    pieces: Vec<(f64, Key, TextRect)>,
+}
+impl Relay {
+    fn load(
+        &mut self,
+        cached: impl Iterator<Item = Key>,
+        missing: Key,
+        size: PageMetrics,
+        page: TextRect,
+        screen: TextRect,
+        z: f64,
+    ) {
+        self.pieces.clear();
+        let target = match missing.0.layer {
+            Layer::Detail(t) => t.level.scale(),
+            Layer::Base { .. } => BASE_LONG_EDGE as f64 / size.width.max(size.height),
+        };
+        for key in cached {
+            let Layer::Detail(tile) = key.0.layer else {
+                continue;
+            };
+            // 同级相邻块只能贴边。避免浮点舍入造成的极细交集把真正的旧级挤掉。
+            if key.0.document != missing.0.document
+                || key.0.page != missing.0.page
+                || key.0.rotation != missing.0.rotation
+                || key.1 != missing.1
+                || matches!(missing.0.layer, Layer::Detail(t) if tile.level == t.level)
+            {
+                continue;
+            }
+            let Some(region) = key.0.layer.region(size) else {
+                continue;
+            };
+            let r = detail_rect(page, region, z);
+            if overlaps(r, screen) {
+                // 对数距离等价于半倍频级数差。距离相同时向高清侧打破平局。
+                let scale = tile.level.scale();
+                let score = (scale / target).log2().abs() + if scale < target { 1e-7 } else { 0. };
+                self.pieces.push((score, key, r));
+            }
+        }
+        self.pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    /// 缺口会横跨多个旧格，取覆盖它的最近一级的所有块；目标块已到时完全跳过。
+    fn covering(&self, clip: TextRect) -> impl Iterator<Item = (Key, TextRect)> {
+        let mut best = None;
+        self.pieces
+            .iter()
+            .copied()
+            .filter(move |&(_, _, r)| overlaps(r, clip))
+            .take_while(move |&(score, _, _)| score == *best.get_or_insert(score))
+            .map(|(_, key, r)| (key, r))
+    }
+}
+
+/// 纸、瓦片和所有上层标记只接受根视图采样过一次的 v。没有可用像素时也画
+/// 当前页的准确纸面，不得把上一页文字或相反滤镜临时拼在新标注下面。
 fn paint(
     id: TabId,
-    now: Instant,
+    v: &ViewportState,
     progress: bool,
-    sliding: bool,
     area: Bounds<Pixels>,
     w: &mut Window,
     cx: &mut App,
 ) {
-    if !app(cx).sessions.contains_key(&id) {
+    let Some(s) = app(cx).sessions.get(&id) else {
         return;
-    }
+    };
     let night = app(cx).config.dark_invert;
     let gap = app(cx).config.page_gap;
-    let dims = (
-        f32::from(area.size.width) as f64,
-        f32::from(area.size.height) as f64,
-        w.scale_factor() as f64,
-    );
-    let s = edit(cx, id);
-    if s.dimensions != dims {
-        // 两侧栏滑动时只改变可见宽度，不改变瓦片坐标或采样倍率。
-        // 沿用在途请求，避免每一帧作废、重发同一批高清图；动画已负责调度下一帧。
-        let width_only = sliding && dims.1 == s.dimensions.1 && dims.2 == s.dimensions.2;
-        s.dimensions = dims;
-        s.constrain();
-        if !width_only {
-            s.advance();
-            let owner = s.owner;
-            cx.notify(owner);
-        }
-    }
-    let s = edit(cx, id);
-    let v = s.frame(now);
-    if s.motion.is_some() {
-        w.request_animation_frame();
-    }
-    let mut layers = s.layers(&s.view, night);
-    let pages = s.pages(&s.view);
-    let mut prefetch = vec![];
-    for page in pages.start.saturating_sub(2)..(pages.end + 2).min(s.meta.pages.len()) {
-        if !pages.contains(&page) {
-            prefetch.push(Key(
-                RasterKey {
-                    document: s.meta.id,
-                    page,
-                    rotation: s.layout.rotation(page),
-                    layer: Layer::Base {
-                        long_edge: BASE_LONG_EDGE,
-                    },
-                },
-                night,
-            ));
-        }
-    }
-    // 先发目标的高清请求；图像到达前仍可按任意倍率绘制同页的整页底图。
-    for (key, _) in layers.iter().rev() {
-        request(
-            id,
-            *key,
-            if matches!(key.0.layer, Layer::Detail(_)) {
-                Priority::VisibleTile
-            } else {
-                Priority::VisibleBase
-            },
-            cx,
-        );
-    }
-    for key in prefetch {
-        request(id, key, Priority::Prefetch, cx);
-    }
-    // 两个虚拟列表在布局阶段只公布窗口，统一在高清目标之后派发；
-    // 共享代次与键，避免一边滚动取消另一边的请求，也不会重复渲染交集。
-    let s = doc(cx, id);
-    for i in s.thumb_range.clone().chain(s.rail_range.clone()) {
-        let key = thumbnail(doc(cx, id), i, night);
-        request(id, key, Priority::Thumbnail, cx);
-    }
-    let s = doc(cx, id);
-    if s.motion.is_some() {
-        layers = s.layers(&v, night);
-    }
-    let highlights = s.highlights(&v, &app(cx).notes);
-    let mut painted = vec![];
-    let mut frame = vec![];
-    for (mut key, r) in layers {
-        let base = matches!(key.0.layer, Layer::Base { .. });
-        let mut image = state(cx).cache.lru.get(&key).cloned();
-        if image.is_none() && base {
-            // 反色转换异步完成之前沿用原图；有缩略图时也可充当最低分辨率兜底。
-            for fallback in [
-                Key(key.0, !night),
-                thumbnail(doc(cx, id), key.0.page, night),
-            ] {
-                if let Some(img) = state(cx).cache.lru.get(&fallback) {
-                    key = fallback;
-                    image = Some(img.clone());
-                    break;
-                }
-            }
-        }
-        if let Some(img) = image {
-            painted.push((img, r, base));
-            frame.push((key, r));
-        }
-    }
-    // 跨越预取带的大跳转只冻结最后一张可用帧，不持有额外 Arc，不能绕开 LRU 预算。
-    if painted.is_empty() {
-        for (k, r) in doc(cx, id).last_frame.clone() {
-            if let Some(img) = state(cx).cache.lru.get(&k) {
-                painted.push((img.clone(), r, false));
-            }
-        }
+    let layers = s.layers(v, night);
+    let demand = s.demand(v, &layers, night);
+    let highlights = s.highlights(v, &app(cx).notes);
+    dispatch(id, demand, cx);
+    let test = app(cx).test;
+    let paper = if night {
+        rgb(0x1d2025)
     } else {
-        edit(cx, id).last_frame = frame;
-    }
-    for (img, r, base) in painted {
-        let b = bounds(r, area.origin);
-        if base && gap > 0. {
-            w.paint_drop_shadows(
-                b,
-                Default::default(),
-                &[BoxShadow {
-                    color: rgba(0x17120b28).into(),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(6.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }],
-            );
+        theme(cx).surface
+    };
+    let a = state(cx);
+    let s = a.sessions.get_mut(&id).unwrap();
+    let cache = &mut a.cache.lru;
+    s.painted.clear();
+    let mut draw = |key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
+        let b = bounds(rect, area.origin);
+        // 用内容遮罩裁掉缺口以外的部分。直接裁源纹理会把 UV 取整到旧倍率的
+        // 整像素，高倍下会在网格边界产生可见接缝。
+        let mask = gpui::ContentMask {
+            bounds: bounds(clip, area.origin),
+        };
+        w.with_content_mask(Some(mask), |w| {
+            if let Err(e) = w.paint_image(b, b, Default::default(), image, 0, false) {
+                eprintln!("图集绘制失败：{e}");
+            } else if test {
+                s.painted.push(key);
+            }
+        });
+    };
+    let screen = TextRect {
+        x: 0.,
+        y: 0.,
+        width: s.dimensions.0,
+        height: s.dimensions.1,
+    };
+    let mut relay = Relay::default();
+    let mut relay_page = None;
+    for (index, &(key, r)) in layers.iter().enumerate() {
+        let base = matches!(key.0.layer, Layer::Base { .. });
+        let page = key.0.page;
+        if base {
+            let b = bounds(r, area.origin);
+            if gap > 0. {
+                w.paint_drop_shadows(
+                    b,
+                    Default::default(),
+                    &[BoxShadow {
+                        color: rgba(0x17120b28).into(),
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(6.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }],
+                );
+            }
+            if let Some(img) = cache.get(&key) {
+                draw(key, r, r, img.clone(), w);
+                continue;
+            }
+            w.paint_quad(fill(b, paper));
+            let thumb = thumbnail_for(&s.layout, key.0.document, page, night);
+            if let Some(img) = cache.get(&thumb) {
+                draw(thumb, r, r, img.clone(), w);
+            }
+            // 高清层有自己的缺口，避免重复画一整页旧级。
+            if layers
+                .get(index + 1)
+                .is_some_and(|(next, _)| next.0.page == page)
+            {
+                continue;
+            }
+        } else if let Some(img) = cache.get(&key) {
+            draw(key, r, r, img.clone(), w);
+            continue;
         }
-        if let Err(e) = w.paint_image(b, b, Default::default(), img, 0, false) {
-            eprintln!("图集绘制失败：{e}");
+        if relay_page != Some(page) {
+            let origin = relative(&s.layout, page, v);
+            relay.load(
+                cache.keys().copied(),
+                key,
+                s.layout.size(page),
+                origin,
+                screen,
+                v.zoom(),
+            );
+            relay_page = Some(page);
+        }
+        for (old, rect) in relay.covering(r) {
+            if let Some(img) = cache.get(&old) {
+                draw(old, rect, r, img.clone(), w);
+            }
         }
     }
     for (r, color) in highlights {
         w.paint_quad(fill(bounds(r, area.origin), rgba(color)));
     }
-    ink::paint(doc(cx, id), &v, area, w, cx);
+    ink::paint(doc(cx, id), v, area, w, cx);
     // 以实际显示帧而非输入目标计算，和滚动条共享整书像素行程；不另开动画或命中层。
     if progress {
         let s = doc(cx, id);
@@ -381,9 +497,8 @@ fn paint(
 }
 
 impl WorkspaceWindow {
-    pub fn reader(&self, id: TabId, now: Instant, cx: &Context<Self>) -> Div {
-        // 布局阶段的便签与稍后 paint 中的纸面、墨迹共用同一帧采样时刻。
-        let sliding = self.ui.drawer.running() || self.ui.rail.running();
+    pub fn reader(&self, id: TabId, v: &ViewportState, cx: &Context<Self>) -> Div {
+        let display = v.clone();
         let progress = !self.clean && app(cx).config.toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
@@ -402,23 +517,46 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .cursor(cursor)
             .on_scroll(cx.listener(Self::wheel))
+            .on_pinch(cx.listener(Self::pinch))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::begin_drag))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_drag))
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |b, _, w, cx| paint(id, now, progress, sliding, b, w, cx),
+                    move |b, _, w, cx| paint(id, &display, progress, b, w, cx),
                 )
                 .size_full(),
             )
-            .children(self.note_pins(id, now, cx))
+            .children(self.note_pins(id, v, cx))
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
             (f32::from(p.x) - self.sidebar_width()) as f64,
             (f32::from(p.y) - self.header(cx)) as f64,
         )
+    }
+    fn pinch(&mut self, e: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.nav.reading() else { return };
+        if self.drag.is_some() {
+            return;
+        }
+        let cursor = self.local(e.position, cx);
+        let now = Instant::now();
+        let s = edit(cx, id);
+        match e.phase {
+            TouchPhase::Started => s.brake(now),
+            TouchPhase::Moved => {
+                // DirectManipulation 提供本次 / 上次倍率 − 1；直接应用，不再套滚轮阻尼。
+                s.pinch(cursor, 1. + f64::from(e.delta), now);
+                self.zoom_feedback(id, cx);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {}
+        }
+        if e.phase != TouchPhase::Moved {
+            state(cx).remember(id);
+        }
+        cx.notify();
     }
     pub fn wheel(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
@@ -438,11 +576,18 @@ impl WorkspaceWindow {
             }
         };
         if zooming {
-            let dy = match e.delta {
-                ScrollDelta::Lines(d) => motion::notches(d.y, false) * 72.,
-                ScrollDelta::Pixels(d) => f32::from(d.y) as f64,
-            };
-            s.zoom_wheel(cursor, dy, now);
+            match e.delta {
+                ScrollDelta::Lines(d) => {
+                    s.zoom_wheel(cursor, motion::notches(d.y, false) * 72., now)
+                }
+                ScrollDelta::Pixels(d)
+                    if e.touch_phase != TouchPhase::Cancelled
+                        && (e.touch_phase == TouchPhase::Started || d.y != px(0.)) =>
+                {
+                    s.pinch(cursor, 2f64.powf(f32::from(d.y) as f64 / 360.), now);
+                }
+                _ => {}
+            }
         } else {
             match e.delta {
                 ScrollDelta::Lines(d) => {
@@ -451,27 +596,22 @@ impl WorkspaceWindow {
                     s.roll((x * scale, y * scale), now);
                 }
                 ScrollDelta::Pixels(d) => {
-                    // 精确像素流不经过加速器、不叠加上帧尾速，手指移动多少纸面就跟多少。
+                    // Windows 已提供带减速的像素序列。直接跟随，包括最后一笔非零
+                    // 位移；不记录抓手轨迹，Ended 也不再人为续一段惯性。
                     if e.touch_phase == TouchPhase::Started || s.motion.is_some() {
                         s.brake(now);
-                        s.track(now);
                     }
-                    if e.touch_phase == TouchPhase::Cancelled {
-                        s.stop_input();
-                    } else {
-                        let delta = axes(f32::from(d.x).into(), f32::from(d.y).into());
-                        if delta != (0., 0.) {
-                            s.direct(delta, now);
-                        }
-                        if e.touch_phase == TouchPhase::Ended {
-                            s.release(now, true);
-                        }
+                    let delta = axes(f32::from(d.x).into(), f32::from(d.y).into());
+                    if e.touch_phase != TouchPhase::Cancelled && delta != (0., 0.) {
+                        s.pixels(delta);
                     }
                 }
             }
         }
         if s.view != before {
-            s.advance();
+            if zooming {
+                self.zoom_feedback(id, cx);
+            }
             state(cx).remember(id);
             cx.notify();
         }
@@ -733,5 +873,122 @@ mod tests {
         s.selection.clicks = 3;
         s.select();
         assert_eq!(s.selection.range, 0..13);
+    }
+
+    #[test]
+    fn single_frame_drives_reading_line_layers_and_landing() {
+        let mut s = test_session();
+        s.zoom(4.);
+        s.jump(40);
+        // 位于第 40 页下半部；距离下一页不到两屏，不触发远距跳转的目的地收尾。
+        s.view.scroll_y += 2200.;
+        let from = s.view.clone();
+        s.jump(41);
+        s.animate_to(from);
+        let eye = s.frame(Instant::now());
+        assert_eq!(s.current_at(&eye), 40);
+        assert_eq!(s.current(), 41);
+        let layers = s.layers(&eye, false);
+        assert_eq!(layers[0].1, relative(&s.layout, 40, &eye));
+        s.thumb_range = 38..42;
+        s.rail_range = 40..46;
+        let demand = s.demand(&eye, &layers, false);
+        assert_eq!(demand[0].1, Priority::VisibleBase);
+        assert_eq!(demand[0].0.0.page, 40);
+        assert!(
+            demand
+                .windows(2)
+                .all(|pair| (pair[0].1 as usize) <= (pair[1].1 as usize))
+        );
+        assert!(
+            demand
+                .iter()
+                .any(|(k, p)| *p == Priority::Landing && k.0.page == 41)
+        );
+        let thumbs: HashSet<_> = demand
+            .iter()
+            .filter(|(_, p)| *p == Priority::Thumbnail)
+            .map(|(k, _)| k.0.page)
+            .collect();
+        assert_eq!(thumbs, (38..46).collect());
+        let distances: Vec<_> = demand
+            .iter()
+            .filter(|(_, p)| *p == Priority::VisibleTile)
+            .map(|(key, _)| {
+                let r = layers.iter().find(|(k, _)| k == key).unwrap().1;
+                (r.x + r.width / 2. - 450.).hypot(r.y + r.height / 2. - 360.)
+            })
+            .collect();
+        assert!(distances.len() > 1 && distances.windows(2).all(|x| x[0] <= x[1]));
+        s.zoom(0.1);
+        s.jump(520);
+        assert_eq!(s.current_at(&s.view), 520);
+    }
+
+    #[test]
+    fn relay_reprojects_nearest_level_and_rejects_foreign_pixels() {
+        let s = test_session();
+        let size = s.layout.size(40);
+        let page = TextRect {
+            x: -440.5,
+            y: -82.75,
+            width: 2400.,
+            height: 3200.,
+        };
+        let tile = |scale, col| {
+            Key(
+                RasterKey {
+                    document: s.meta.id,
+                    page: 40,
+                    rotation: Rotation::R0,
+                    layer: Layer::Detail(Tile {
+                        level: Level::for_scale(scale),
+                        row: 0,
+                        col,
+                    }),
+                },
+                false,
+            )
+        };
+        let missing = tile(4., 1);
+        let clip = detail_rect(page, missing.0.layer.region(size).unwrap(), 4.);
+        let k = tile(2.5, 0);
+        let neighbor = tile(2.5, 1);
+        let invalid = [
+            Key(k.0, true),
+            Key(RasterKey { page: 41, ..k.0 }, false),
+            Key(
+                RasterKey {
+                    document: DocumentId(7),
+                    ..k.0
+                },
+                false,
+            ),
+            Key(
+                RasterKey {
+                    rotation: Rotation::R90,
+                    ..k.0
+                },
+                false,
+            ),
+            tile(2.5, 2),
+        ];
+        let mut relay = Relay::default();
+        relay.load(invalid.into_iter(), missing, size, page, page, 4.);
+        assert!(relay.covering(clip).next().is_none());
+        relay.load(
+            [tile(2., 0), k, neighbor, tile(4., 0)].into_iter(),
+            missing,
+            size,
+            page,
+            page,
+            4.,
+        );
+        let pieces: Vec<_> = relay.covering(clip).collect();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!((pieces[0].0, pieces[1].0), (k, neighbor));
+        assert_eq!(pieces[0].1.x, page.x);
+        assert_eq!(pieces[0].1.x + pieces[0].1.width, pieces[1].1.x);
+        assert!((pieces[1].1.x - page.x - 512. * 2f64.sqrt()).abs() < 1e-9);
     }
 }

@@ -2,6 +2,25 @@
 use super::*;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
+/// 退场层只读最后一帧的内容。禁止给它注册命中、滚动、编辑器或提示。
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Live,
+    ExitPaint,
+}
+
+pub struct PaletteSnapshot {
+    text: String,
+    rows: Vec<Action>,
+    choice: usize,
+}
+pub fn settings_size(view: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    let side = |v: Pixels, max| (v - px(48.)).clamp(px(0.), px(max));
+    size(side(view.width, 620.), side(view.height, 680.))
+}
+pub fn palette_top(height: Pixels) -> Pixels {
+    (height * 0.13).max(px(84.))
+}
 type Action = (Cmd, String, &'static str, &'static str);
 /// 默认底栏有三个唤醒源：短暂的页码反馈、鼠标靠近、正在操作的输入框/菜单。
 /// 只在淡入淡出期间申请帧；静止阅读不轮询，也不留透明热区抢走滚轮与选词事件。
@@ -9,23 +28,31 @@ type Action = (Cmd, String, &'static str, &'static str);
 pub struct HudState {
     near: bool,
     pulse: Option<gpui::Task<()>>,
+    until: Option<Instant>,
+    badge: Option<TabId>,
+    badge_alpha: anim::Tween,
     alpha: anim::Tween,
 }
 impl HudState {
+    pub fn badge_opacity(&self) -> f32 {
+        self.badge_alpha.value()
+    }
     pub fn opacity(&self) -> f32 {
         self.alpha.value()
     }
 }
 /// 菜单项数由当前选区和启用的插件决定。先排出真实行高，再贴边翻转；
 /// 小窗口或大量插件时允许内部滚动，底部操作不会掉出窗口。
-struct Menu {
+struct Menu<'a> {
+    owner: &'a WorkspaceWindow,
     items: Vec<gpui::AnyElement>,
     height: f32,
     theme: Theme,
 }
-impl Menu {
-    fn new(t: Theme) -> Self {
+impl<'a> Menu<'a> {
+    fn new(owner: &'a WorkspaceWindow, t: Theme) -> Self {
         Self {
+            owner,
             items: vec![],
             height: 0.,
             theme: t,
@@ -41,7 +68,7 @@ impl Menu {
         self.items.push(d.into_any_element());
         self.height += 9.;
     }
-    fn entry(&mut self, label: impl Into<String>, glyph: &'static str) -> Stateful<Div> {
+    fn entry(&mut self, label: impl Into<String>, glyph: &'static str, cx: &Cx) -> Stateful<Div> {
         let id = self.items.len();
         self.height += 29.;
         row()
@@ -51,7 +78,22 @@ impl Menu {
             .px(px(9.))
             .gap(px(10.))
             .rounded(px(6.))
-            .child(icon(glyph, 16.).text_color(self.theme.muted))
+            .map(|r| {
+                self.owner
+                    .icon_events(r, anim::IconId("menu", glyph, id), cx)
+            })
+            .child(self.owner.glyph(
+                anim::IconId("menu", glyph, id),
+                16.,
+                match glyph {
+                    "minimap" => app(cx).config.minimap_rail,
+                    "selbar" => app(cx).config.show_selection_bar,
+                    "focus" => self.owner.clean,
+                    _ => false,
+                },
+                self.theme.muted,
+                cx,
+            ))
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
     }
     fn item(
@@ -64,7 +106,7 @@ impl Menu {
     ) {
         let t = self.theme;
         let item = self
-            .entry(label, glyph)
+            .entry(label, glyph, cx)
             .cursor_pointer()
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .active(move |d| d.bg(t.line))
@@ -95,7 +137,7 @@ impl WorkspaceWindow {
         use Cmd::*;
         use annotations::Annotate::*;
         let c = &app(cx).config;
-        let mut m = Menu::new(theme(cx));
+        let mut m = Menu::new(self, theme(cx));
         if self
             .nav
             .reading()
@@ -106,7 +148,7 @@ impl WorkspaceWindow {
             m.item("在文档中搜索所选词", "search", FindSelection, "", cx);
             m.divider();
             let colors = m
-                .entry("荧光高亮", "highlight")
+                .entry("荧光高亮", "highlight", cx)
                 .child(annotations::swatches(cx));
             m.items.push(colors.into_any_element());
             m.item("添加下划线", "underline", Mark(Underline), "", cx);
@@ -204,15 +246,83 @@ impl WorkspaceWindow {
         if app(cx).config.hud != BarPolicy::Default || self.clean {
             return;
         }
+        self.pulse_until(None, 1850, cx);
+    }
+    pub fn zoom_feedback(&mut self, id: TabId, cx: &Context<Self>) {
+        if !app(cx).config.hud.visible(self.clean) {
+            self.pulse_until(Some(id), 900, cx);
+        } else {
+            self.pulse_hud(cx);
+        }
+    }
+    /// 事件只更新截止时间。每个窗口最多一个休眠任务，醒来若仍在捏合就
+    /// 继续等剩余时间，不创建一串互相取消的计时器，也不让静止徽章空跑帧。
+    fn pulse_until(&mut self, badge: Option<TabId>, ms: u64, cx: &Context<Self>) {
+        let mut deadline = Instant::now() + Duration::from_millis(ms);
+        // 从 1850ms 胶囊切到 900ms 徽章时换一次计时器，避免等到旧期限才醒来。
+        if self.hud_state.badge != badge {
+            self.hud_state.pulse = None;
+        }
+        self.hud_state.until = Some(deadline);
+        self.hud_state.badge = badge;
+        if self.hud_state.pulse.is_some() {
+            return;
+        }
         self.hud_state.pulse = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1850))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.hud_state.pulse = None;
-                cx.notify();
-            });
+            loop {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                let Ok(Some(next)) = this.update(cx, |this, cx| {
+                    let h = &mut this.hud_state;
+                    if let Some(until) = h.until
+                        && until > Instant::now()
+                    {
+                        return Some(until);
+                    }
+                    h.until = None;
+                    h.pulse = None;
+                    cx.notify();
+                    None
+                }) else {
+                    break;
+                };
+                deadline = next;
+            }
         }));
+    }
+    /// 纯视觉读数，没有 occlude、交互 id 或监听器；不遮挡下方正文命中。
+    pub fn zoom_badge(
+        &mut self,
+        id: TabId,
+        v: &ViewportState,
+        frame: &mut anim::Frame,
+        cx: &App,
+    ) -> Option<Div> {
+        let h = &mut self.hud_state;
+        if h.badge != Some(id) || app(cx).config.hud.visible(self.clean) {
+            h.badge_alpha = Default::default();
+            return None;
+        }
+        let alpha = h.badge_alpha.to(f32::from(h.until.is_some()), 140, frame);
+        if alpha == 0. {
+            return None;
+        }
+        let t = theme(cx);
+        Some(
+            mono()
+                .absolute()
+                .bottom(px(20.))
+                .right(px(self.rail_width() + 20.))
+                .text_size(px(14.))
+                .text_color(t.surface)
+                .bg(t.ink)
+                .rounded(px(8.))
+                .px(px(11.))
+                .py(px(6.))
+                .opacity(alpha * 0.9)
+                .child(format!("{:.0}%", v.zoom() * 100.)),
+        )
     }
     pub fn set_near(&mut self, near: bool, cx: &mut Context<Self>) {
         if self.hud_state.near != near {
@@ -252,12 +362,19 @@ impl WorkspaceWindow {
             h.alpha = anim::Tween::at(f32::from(mode.visible(self.clean)));
             return h.alpha.value();
         }
-        let show =
-            h.near || h.pulse.is_some() || matches!(self.modal, Modal::Page | Modal::Presets);
+        let show = h.near
+            || (h.badge.is_none() && h.pulse.is_some())
+            || matches!(self.modal, Modal::Page | Modal::Presets);
         h.alpha.to(f32::from(show), 180, frame)
     }
 }
-fn action(label: impl Into<String>, cmd: Cmd, selected: bool, cx: &Cx) -> Stateful<Div> {
+fn action(
+    live: bool,
+    label: impl Into<String>,
+    cmd: Cmd,
+    selected: bool,
+    cx: &Cx,
+) -> Stateful<Div> {
     let t = theme(cx);
     let label = label.into();
     row()
@@ -266,12 +383,14 @@ fn action(label: impl Into<String>, cmd: Cmd, selected: bool, cx: &Cx) -> Statef
         .rounded(px(6.))
         .px_2()
         .h(px(28.))
-        .cursor_pointer()
         .when(selected, |s| s.bg(t.soft).text_color(t.accent))
-        .hover(move |s| s.bg(t.canvas))
-        .active(move |s| s.bg(t.line).pt(px(2.)))
         .child(label)
-        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+        .when(live, |r| {
+            r.cursor_pointer()
+                .hover(move |s| s.bg(t.canvas))
+                .active(move |s| s.bg(t.line))
+                .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+        })
 }
 fn setting(name: &'static str) -> Div {
     row().h(px(48.)).justify_between().child(name)
@@ -293,7 +412,7 @@ fn caption(t: Theme, label: &'static str) -> Div {
     div().text_size(px(12.)).text_color(t.muted).child(label)
 }
 impl WorkspaceWindow {
-    fn switch(&self, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
+    fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
         let t = theme(cx);
         let v = self.ui.switch(cmd, on);
         row()
@@ -304,9 +423,12 @@ impl WorkspaceWindow {
             .h(px(21.))
             .rounded_full()
             .bg(mix(mix(t.line, t.muted, 0.46), t.accent, v))
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.88))
-            .active(|s| s.opacity(0.76))
+            .when(live, |r| {
+                r.cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.76))
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+            })
             .child(
                 div()
                     .absolute()
@@ -317,16 +439,15 @@ impl WorkspaceWindow {
                     .bg(rgb(0xffffff))
                     .shadow_sm(),
             )
-            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
     }
     fn compact_hud(&self, w: &Window) -> bool {
         f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width() < 490.
     }
-    pub fn hud(&self, id: TabId, w: &Window, cx: &Cx) -> Div {
+    pub fn hud(&self, id: TabId, v: &ViewportState, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let s = doc(cx, id);
-        let page = s.current() + 1;
+        let page = s.current_at(v) + 1;
         let gap = app(cx).config.page_gap;
         let compact = self.compact_hud(w);
         let mut pill = row()
@@ -339,7 +460,13 @@ impl WorkspaceWindow {
             .h(px(46.))
             .px(px(if compact { 5. } else { 11. }))
             .occlude()
-            .child(self.button("prev", "上一页|PageUp", Prev, false, cx));
+            .child(self.button_in(
+                anim::IconId("hud", "prev", 0),
+                "上一页|PageUp",
+                Prev,
+                false,
+                cx,
+            ));
         if self.modal == Modal::Page {
             pill = pill.child(
                 row()
@@ -354,7 +481,7 @@ impl WorkspaceWindow {
             );
         } else {
             pill = pill.child(
-                action(page.to_string(), Go, false, cx)
+                action(true, page.to_string(), Go, false, cx)
                     .min_w(px(38.))
                     .px(px(if compact { 4. } else { 8. }))
                     .font_family("Consolas")
@@ -373,12 +500,25 @@ impl WorkspaceWindow {
             );
         }
         pill = pill
-            .child(self.button("next", "下一页|PageDown", Next, false, cx))
+            .child(self.button_in(
+                anim::IconId("hud", "next", 0),
+                "下一页|PageDown",
+                Next,
+                false,
+                cx,
+            ))
             .child(line(t))
-            .child(self.button("minus", "缩小", Scale(0.8), false, cx))
+            .child(self.button_in(
+                anim::IconId("hud", "minus", 0),
+                "缩小",
+                Scale(0.8),
+                false,
+                cx,
+            ))
             .child(
                 action(
-                    format!("{:.0}%", s.view.zoom() * 100.),
+                    true,
+                    format!("{:.0}%", v.zoom() * 100.),
                     Presets,
                     self.modal == Modal::Presets,
                     cx,
@@ -398,16 +538,40 @@ impl WorkspaceWindow {
                 .font_family("Consolas")
                 .text_size(px(14.)),
             )
-            .child(self.button("plus", "放大", Scale(1.25), false, cx));
+            .child(self.button_in(
+                anim::IconId("hud", "plus", 0),
+                "放大",
+                Scale(1.25),
+                false,
+                cx,
+            ));
         if !compact {
             pill = pill
                 .child(line(t))
-                .child(self.button("width", "适配宽度|Ctrl+1", Fit(true), false, cx))
-                .child(self.button("fit", "适配整页|Ctrl+2", Fit(false), false, cx));
-            pill = pill.child(self.button("actual", "实际大小|Ctrl+0", Zoom(1.), false, cx));
+                .child(self.button_in(
+                    anim::IconId("hud", "width", 0),
+                    "适配宽度|Ctrl+1",
+                    Fit(true),
+                    false,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("hud", "fit", 0),
+                    "适配整页|Ctrl+2",
+                    Fit(false),
+                    false,
+                    cx,
+                ));
+            pill = pill.child(self.button_in(
+                anim::IconId("hud", "actual", 0),
+                "实际大小|Ctrl+0",
+                Zoom(1.),
+                false,
+                cx,
+            ));
             pill = pill
-                .child(self.button(
-                    "seam",
+                .child(self.button_in(
+                    anim::IconId("hud", "seam", 0),
                     if gap == 0. {
                         "切换为卡片间距"
                     } else {
@@ -417,7 +581,13 @@ impl WorkspaceWindow {
                     gap == 0.,
                     cx,
                 ))
-                .child(self.button("rotate", "顺时针旋转", Rotate, false, cx));
+                .child(self.button_in(
+                    anim::IconId("hud", "rotate", 0),
+                    "顺时针旋转",
+                    Rotate,
+                    false,
+                    cx,
+                ));
         }
         row()
             .absolute()
@@ -427,55 +597,181 @@ impl WorkspaceWindow {
             .justify_center()
             .child(pill)
     }
-    fn settings(&self, height: Pixels, cx: &Cx) -> Div {
+    fn settings(&self, dims: gpui::Size<Pixels>, mode: Paint, cx: &Cx) -> Div {
+        let live = mode == Paint::Live;
         let t = theme(cx);
-        let c = &app(cx).config;
-        let tabs = row()
+        let index = self.settings_page as usize;
+        let sheets = &self.ui.sheets;
+        // 两侧各 16，关闭键 30，间隔 16，外框边线 2。三个热区不随文字宽度改变。
+        let step = ((dims.width - px(80.)) / 3.).max(px(0.));
+        let mut tabs = row()
+            .relative()
+            .h(px(34.))
+            .rounded_full()
+            .bg(t.chrome)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3.) + step * sheets.tab.value())
+                    .w((step - px(6.)).max(px(0.)))
+                    .h(px(28.))
+                    .bg(t.elevated)
+                    .shadow_sm()
+                    .rounded_full(),
+            );
+        for (i, (label, cmd)) in [
+            ("外观与阅读", Cmd::Reading),
+            ("启动与系统", Cmd::System),
+            ("插件与 Mod", Cmd::Mods),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tabs = tabs.child(
+                row()
+                    .id(("settings-section", i))
+                    .flex_none()
+                    .w(step)
+                    .h_full()
+                    .justify_center()
+                    .text_color(if index == i { t.accent } else { t.muted })
+                    .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
+                    .when(live, |r| {
+                        r.cursor_pointer()
+                            .hover(move |s| s.text_color(t.ink))
+                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                    })
+                    .child(label),
+            );
+        }
+        let close = self
+            .settings_button(live, "close", "关闭设置|Esc", Cmd::Cancel, cx)
+            .when(app(cx).test, |r| {
+                r.relative().child(self.probe(smoke::CLOSE))
+            });
+        let header = row()
             .flex_none()
-            .gap_2()
-            .px(px(18.))
+            .px(px(16.))
+            .gap(px(16.))
             .h(px(60.))
             .border_b_1()
             .border_color(t.line)
-            .child(action(
-                "外观与阅读",
-                Cmd::Reading,
-                self.settings_page == SettingsPage::Reading,
-                cx,
-            ))
-            .child(action(
-                "启动与系统",
-                Cmd::System,
-                self.settings_page == SettingsPage::System,
-                cx,
-            ))
-            .child(action(
-                "插件与 Mod",
-                Cmd::Mods,
-                self.settings_page == SettingsPage::Mods,
-                cx,
-            ))
-            .child(div().flex_1())
-            .child(self.button("close", "关闭设置|Esc", Cmd::Cancel, false, cx));
-        let shared = |body: Div| {
-            panel(t)
-                .w(px(606.))
-                .bg(t.surface)
-                .child(tabs.bg(t.elevated).rounded_t(px(13.)))
-                .child(
-                    col()
-                        .id(("settings-scroll", self.settings_page as usize))
-                        .max_h(height - px(90.))
-                        .overflow_y_scroll()
-                        .child(body),
-                )
+            .bg(t.elevated)
+            .rounded_t(px(13.))
+            .child(tabs)
+            .child(close);
+        let handle = &self.settings_scroll[index];
+        let body = match self.settings_page {
+            SettingsPage::Reading => self.reading_settings(live, cx),
+            SettingsPage::System => self.system_settings(live, cx),
+            SettingsPage::Mods => self.mod_manager(live, cx),
         };
+        // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
+        // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
+        let progress = sheets.content.value();
+        let offset = if live { px(0.) } else { handle.offset().y };
+        let content = body
+            .relative()
+            .top(offset + px(3. * (1. - progress)))
+            .opacity(progress)
+            .pb(px(24.));
+        let viewport = col().relative().flex_1().min_h_0().overflow_hidden();
+        let viewport = if live {
+            viewport
+                .id(("settings-scroll", index))
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .child(content)
+                .into_any_element()
+        } else {
+            viewport.child(content).into_any_element()
+        };
+        let mut shell = sheet_panel(t, live)
+            .w(dims.width)
+            .h(dims.height)
+            .flex_none()
+            .bg(t.surface)
+            .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
+            .child(header)
+            .child(viewport);
         if self.settings_page == SettingsPage::Mods {
-            return shared(self.mod_manager(cx));
+            let mut footer = row()
+                .flex_none()
+                .justify_between()
+                .px(px(20.))
+                .h(px(58.))
+                .border_t_1()
+                .border_color(t.line)
+                .bg(t.elevated)
+                .rounded_b(px(13.))
+                .opacity(progress);
+            for (name, label, cmd) in [
+                ("open", "打开插件目录", Cmd::Folder),
+                (
+                    "refresh",
+                    if app(cx).mods.loading {
+                        "正在扫描…"
+                    } else {
+                        "重新扫描"
+                    },
+                    Cmd::Reload,
+                ),
+            ] {
+                let id = anim::IconId("settings", name, 0);
+                let b = row()
+                    .id(name)
+                    .rounded(px(8.))
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .text_color(t.accent)
+                    .when(cmd == Cmd::Reload, |r| r.bg(t.soft));
+                footer = footer.child(
+                    if live {
+                        self.icon_events(b, id, cx)
+                            .cursor_pointer()
+                            .hover(move |r| r.bg(t.chrome))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if cmd == Cmd::Reload {
+                                    this.ui.icons.get_mut().kick(id);
+                                }
+                                this.act(cmd, w, cx)
+                            }))
+                            .child(self.glyph(id, 16., false, t.accent, cx))
+                    } else {
+                        b.child(icon(name, 16.).text_color(t.accent))
+                    }
+                    .child(label),
+                );
+            }
+            shell = shell.child(footer);
         }
-        if self.settings_page == SettingsPage::System {
-            return shared(self.system_settings(cx));
+        shell
+    }
+    fn settings_button(
+        &self,
+        live: bool,
+        name: &'static str,
+        hint: &'static str,
+        cmd: Cmd,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        if live {
+            self.button_in(anim::IconId("settings", name, 0), hint, cmd, false, cx)
+        } else {
+            row()
+                .id(name)
+                .flex_none()
+                .justify_center()
+                .w(px(30.))
+                .h(px(28.))
+                .child(icon(name, 17.))
         }
+    }
+    fn reading_settings(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
         let all = &app(cx).mods.themes;
         let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
         for (i, entry) in all.iter().enumerate() {
@@ -528,6 +824,12 @@ impl WorkspaceWindow {
                             ),
                     ),
                 );
+            let check_id = anim::IconId("theme-card", "check", i);
+            let check = if live {
+                self.glyph(check_id, 12., selected, t.elevated, cx)
+            } else {
+                icon("check", 12.).text_color(t.elevated)
+            };
             cards = cards.child(
                 col()
                     .id(("theme", i))
@@ -537,11 +839,18 @@ impl WorkspaceWindow {
                     .p(px(4.))
                     .border_1()
                     .rounded(px(10.))
-                    .cursor_pointer()
                     .border_color(if selected { t.accent } else { t.line })
                     .when(selected, |r| r.bg(t.soft).text_color(t.accent))
-                    .hover(move |s| s.border_color(t.accent).shadow_sm())
-                    .active(move |s| s.bg(t.canvas))
+                    .when(live, |r| {
+                        self.icon_events(r, check_id, cx)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(t.accent).shadow_sm())
+                            .active(move |s| s.bg(t.canvas))
+                            .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx)),
+                            )
+                    })
                     .child(preview)
                     .child(
                         row()
@@ -561,19 +870,23 @@ impl WorkspaceWindow {
                                 .rounded_full()
                                 .bg(t.accent)
                                 .shadow_sm()
-                                .child(icon("check", 12.).text_color(t.elevated)),
+                                .child(check),
                         )
-                    })
-                    .tooltip(move |_, cx| cx.new(|_| Tip(title.clone())).into())
-                    .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Theme(i), w, cx))),
+                    }),
             );
         }
         let gap = c.page_gap;
         let mut budget = row().gap_1();
         for mb in [128, 256, 512, 768, 1024] {
             budget = budget.child(
-                action(mb.to_string(), Cmd::Budget(mb), mb == c.cache_limit_mb, cx)
-                    .font_family("Consolas"),
+                action(
+                    live,
+                    mb.to_string(),
+                    Cmd::Budget(mb),
+                    mb == c.cache_limit_mb,
+                    cx,
+                )
+                .font_family("Consolas"),
             );
         }
         let policies = |label, mode, cmd: fn(BarPolicy) -> Cmd| {
@@ -584,7 +897,7 @@ impl WorkspaceWindow {
                 ("始终显示", BarPolicy::Shown),
             ] {
                 choices = choices.child(
-                    action(name, cmd(policy), mode == policy, cx)
+                    action(live, name, cmd(policy), mode == policy, cx)
                         .id(gpui::SharedString::from(format!("{label}-{name}")))
                         .w(px(81.))
                         .text_size(px(12.))
@@ -597,7 +910,7 @@ impl WorkspaceWindow {
             .iter()
             .find(|entry| entry.id == c.theme_id)
             .unwrap_or(&all[0]);
-        let body = col()
+        col()
             .flex_none()
             .p(px(16.))
             .gap(px(12.))
@@ -621,6 +934,13 @@ impl WorkspaceWindow {
             )
             .child(
                 section(t)
+                    .child(setting("减弱界面动效").child(self.switch(
+                        live,
+                        Cmd::Prefer(Preference::ReduceMotion),
+                        c.reduce_motion,
+                        cx,
+                    )))
+                    .child(divider(t))
                     .child(policies("顶部工具栏", c.toolbar, Cmd::Toolbar))
                     .child(divider(t))
                     .child(policies("底部阅读栏", c.hud, Cmd::Hud))
@@ -631,7 +951,12 @@ impl WorkspaceWindow {
             )
             .child(
                 section(t)
-                    .child(setting("夜间纸面").child(self.switch(Cmd::Invert, c.dark_invert, cx)))
+                    .child(setting("夜间纸面").child(self.switch(
+                        live,
+                        Cmd::Invert,
+                        c.dark_invert,
+                        cx,
+                    )))
                     .child(divider(t))
                     .child(
                         row()
@@ -645,7 +970,7 @@ impl WorkspaceWindow {
                                     "滚轮滚动，Ctrl + 滚轮缩放"
                                 },
                             )))
-                            .child(self.switch(Cmd::Swap, c.swap_wheel_zoom, cx)),
+                            .child(self.switch(live, Cmd::Swap, c.swap_wheel_zoom, cx)),
                     )
                     .child(divider(t))
                     .child(
@@ -656,19 +981,19 @@ impl WorkspaceWindow {
                                 t,
                                 "默认窄页居中。开启后，窄页也会跟随指针左右移动。",
                             )))
-                            .child(self.switch(Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
+                            .child(self.switch(live, Cmd::FreeAnchor, c.free_zoom_anchor, cx)),
                     )
                     .child(divider(t))
                     .child(
                         setting("页间距").child(
                             row()
                                 .gap_1()
-                                .child(action("无缝", Cmd::Gap(0.), gap == 0., cx))
-                                .child(self.button(
+                                .child(action(live, "无缝", Cmd::Gap(0.), gap == 0., cx))
+                                .child(self.settings_button(
+                                    live,
                                     "minus",
                                     "减小间距",
                                     Cmd::Gap((gap - 1.).max(0.)),
-                                    false,
                                     cx,
                                 ))
                                 .child(
@@ -677,21 +1002,20 @@ impl WorkspaceWindow {
                                         .text_center()
                                         .child(format!("{gap:.0} px")),
                                 )
-                                .child(self.button(
+                                .child(self.settings_button(
+                                    live,
                                     "plus",
                                     "增大间距",
                                     Cmd::Gap((gap + 1.).min(24.)),
-                                    false,
                                     cx,
                                 )),
                         ),
                     )
                     .child(divider(t))
                     .child(setting("纹理缓存上限  ·  MB").child(budget)),
-            );
-        shared(body)
+            )
     }
-    fn system_settings(&self, cx: &Cx) -> Div {
+    fn system_settings(&self, live: bool, cx: &Cx) -> Div {
         use Preference::*;
         let t = theme(cx);
         let c = &app(cx).config;
@@ -707,6 +1031,12 @@ impl WorkspaceWindow {
         };
         let check = |pref, label: &'static str, on: bool, nested: bool, enabled: bool| {
             let cmd = Cmd::Prefer(pref);
+            let id = anim::IconId(label, "check", 0);
+            let check = if live && enabled {
+                self.glyph(id, 13., on, t.elevated, cx)
+            } else {
+                icon("check", 13.).text_color(t.elevated)
+            };
             row()
                 .id(label)
                 .h(px(37.))
@@ -715,8 +1045,9 @@ impl WorkspaceWindow {
                 .rounded_md()
                 .when(nested, |r| r.ml(px(26.)))
                 .when(!enabled, |r| r.text_color(t.muted).opacity(0.65))
-                .when(enabled, |r| {
-                    r.cursor_pointer()
+                .when(enabled && live, |r| {
+                    self.icon_events(r, id, cx)
+                        .cursor_pointer()
                         .hover(move |s| s.bg(t.chrome))
                         .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                 })
@@ -727,10 +1058,7 @@ impl WorkspaceWindow {
                         .rounded(px(4.))
                         .border_1()
                         .border_color(if on { t.accent } else { t.muted })
-                        .when(on, |d| {
-                            d.bg(t.accent)
-                                .child(icon("check", 13.).text_color(t.elevated))
-                        }),
+                        .when(on, |d| d.bg(t.accent).child(check)),
                 )
                 .child(label)
         };
@@ -738,7 +1066,7 @@ impl WorkspaceWindow {
         for (new, label) in [(false, "标签页内打开"), (true, "新窗口独立打开")] {
             let selected = new == c.open_in_new_window;
             choices = choices.child(
-                action(label, Cmd::Prefer(OpenWindow(new)), selected, cx)
+                action(live, label, Cmd::Prefer(OpenWindow(new)), selected, cx)
                     .w(px(119.))
                     .h(px(30.))
                     .when(selected, |s| s.bg(t.elevated).shadow_sm()),
@@ -750,7 +1078,7 @@ impl WorkspaceWindow {
                 .justify_between()
                 .px_2()
                 .child(label)
-                .child(self.switch(Cmd::Prefer(pref), on, cx))
+                .child(self.switch(live, Cmd::Prefer(pref), on, cx))
         };
         col()
             .flex_none()
@@ -827,7 +1155,7 @@ impl WorkspaceWindow {
                     )),
             )
     }
-    fn mod_manager(&self, cx: &Cx) -> Div {
+    fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
         use asako_plugin::Kind;
         let t = theme(cx);
         let mods = &app(cx).mods;
@@ -931,14 +1259,16 @@ impl WorkspaceWindow {
             let path = p.directory.display().to_string();
             list = list.child(
                 card()
-                    .child(head.child(self.switch(Cmd::Toggle(i), p.enabled, cx)))
+                    .child(head.child(self.switch(live, Cmd::Toggle(i), p.enabled, cx)))
                     .child(m.description.clone())
                     .child(
                         caption()
                             .id(("source", i))
                             .truncate()
                             .child(path.clone())
-                            .tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into()),
+                            .when(live, |r| {
+                                r.tooltip(move |_, cx| cx.new(|_| Tip(path.clone())).into())
+                            }),
                     ),
             );
         }
@@ -955,34 +1285,9 @@ impl WorkspaceWindow {
         }
         if catalog.installed.is_empty() && catalog.errors.is_empty() {
             list =
-                list.child(card().child("把包含 plugin.toml 的文件夹放进插件目录，再点热重载。"));
+                list.child(card().child("把包含 plugin.toml 的文件夹放进插件目录，再点重新扫描。"));
         }
-        list.child(
-            row()
-                .mt_1()
-                .justify_between()
-                .child(
-                    row()
-                        .gap_1()
-                        .child(icon("open", 16.).text_color(t.muted))
-                        .child(action("打开插件目录", Cmd::Folder, false, cx)),
-                )
-                .child(
-                    row()
-                        .gap_1()
-                        .child(icon("refresh", 16.).text_color(t.accent))
-                        .child(action(
-                            if mods.loading {
-                                "正在重载…"
-                            } else {
-                                "热重载插件"
-                            },
-                            Cmd::Reload,
-                            true,
-                            cx,
-                        )),
-                ),
-        )
+        list
     }
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
@@ -1071,9 +1376,11 @@ impl WorkspaceWindow {
         });
         items
     }
-    fn palette(&self, cx: &Cx) -> Div {
+    fn palette(&self, snapshot: &PaletteSnapshot, mode: Paint, cx: &Cx) -> Div {
         let t = theme(cx);
-        let mut list = panel(t)
+        let live = mode == Paint::Live;
+        let mut list = sheet_panel(t, live)
+            .when(app(cx).test, |r| r.child(self.probe(smoke::PALETTE)))
             .w(px(508.))
             .p(px(7.))
             .child(
@@ -1082,14 +1389,27 @@ impl WorkspaceWindow {
                     .px(px(10.))
                     .h(px(42.))
                     .child(icon("search", 17.).text_color(t.muted))
-                    .child(self.editor("输入命令名称或关键词…", cx))
+                    .child(if live {
+                        self.editor("输入命令名称或关键词…", cx)
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(snapshot.text.is_empty(), |r| r.text_color(t.muted))
+                            .child(if snapshot.text.is_empty() {
+                                "输入命令名称或关键词…".to_owned()
+                            } else {
+                                snapshot.text.clone()
+                            })
+                    })
                     .child(mono().text_size(px(12.)).text_color(t.muted).child("Esc")),
             )
             .child(div().h(px(1.)).mb_1().bg(t.line));
-        let entries = self.commands(cx);
+        let entries = &snapshot.rows;
         let n = entries.len();
-        let first = self.choice.saturating_sub(6);
-        for (i, (cmd, name, _, key)) in entries.into_iter().enumerate().skip(first).take(7) {
+        let first = snapshot.choice.saturating_sub(6);
+        for (i, (cmd, name, _, key)) in entries.iter().cloned().enumerate().skip(first).take(7) {
             list = list.child(
                 row()
                     .id(("cmd", i))
@@ -1097,10 +1417,13 @@ impl WorkspaceWindow {
                     .px_3()
                     .h(px(36.))
                     .justify_between()
-                    .cursor_pointer()
-                    .when(self.choice == i, |r| r.bg(t.soft).text_color(t.accent))
-                    .hover(move |s| s.bg(t.canvas))
-                    .active(move |s| s.bg(t.line))
+                    .when(snapshot.choice == i, |r| r.bg(t.soft).text_color(t.accent))
+                    .when(live, |r| {
+                        r.cursor_pointer()
+                            .hover(move |s| s.bg(t.canvas))
+                            .active(move |s| s.bg(t.line))
+                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                    })
                     .child(div().min_w_0().truncate().child(name))
                     .child(
                         mono()
@@ -1110,8 +1433,7 @@ impl WorkspaceWindow {
                                 d.bg(t.soft).text_color(t.accent).px_2().py_1().rounded_md()
                             })
                             .child(key),
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
+                    ),
             );
         }
         if n == 0 {
@@ -1135,7 +1457,7 @@ impl WorkspaceWindow {
                 .child(
                     mono()
                         .text_size(px(12.))
-                        .child(format!("{} / {n}", (self.choice + 1).min(n))),
+                        .child(format!("{} / {n}", (snapshot.choice + 1).min(n))),
                 ),
         )
     }
@@ -1144,47 +1466,71 @@ impl WorkspaceWindow {
         let rise = px(6. * (1. - alpha));
         let t = theme(cx);
         let dims = w.viewport_size();
-        if matches!(
-            self.modal,
-            Modal::Settings | Modal::Palette | Modal::Tab(..) | Modal::Bars(_) | Modal::Presets
-        ) {
-            let blocker = div()
-                .absolute()
-                .inset_0()
-                .opacity(alpha)
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, w, cx| {
-                        let dismiss = if matches!(this.modal, Modal::Bars(_)) {
-                            Cmd::Deselect
-                        } else {
-                            Cmd::Cancel
-                        };
-                        this.act(dismiss, w, cx);
-                    }),
-                );
-            root = root.child(blocker.when(
-                matches!(self.modal, Modal::Settings | Modal::Palette),
-                |d| d.bg(rgba(0x10141a59)),
+        let sheets = &self.ui.sheets;
+        let dark = matches!(self.modal, Modal::Settings | Modal::Palette);
+        let settings_live = self.modal == Modal::Settings;
+        let palette_live = self.modal == Modal::Palette;
+        if dark || sheets.shade.value() > 0. {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x10141a59))
+                    .opacity(sheets.shade.value()),
+            );
+        }
+        if dark || matches!(self.modal, Modal::Tab(..) | Modal::Bars(_) | Modal::Presets) {
+            root = root.child(div().absolute().inset_0().occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    let dismiss = if matches!(this.modal, Modal::Bars(_)) {
+                        Cmd::Deselect
+                    } else {
+                        Cmd::Cancel
+                    };
+                    this.act(dismiss, w, cx);
+                }),
             ));
         }
-        match self.modal {
-            Modal::Settings | Modal::Palette => {
+        let dims_settings = settings_size(dims);
+        if palette_live {
+            self.palette_exit = Some(PaletteSnapshot {
+                text: self.field.value.clone(),
+                rows: self.commands(cx),
+                choice: self.choice,
+            });
+        } else if sheets.palette.alpha.value() == 0. {
+            self.palette_exit = None;
+        }
+        // 同时可见时先画旧面板，保证新输入框第一帧就处在最上层。
+        for mode in [Paint::ExitPaint, Paint::Live] {
+            if settings_live == (mode == Paint::Live)
+                && (settings_live || sheets.settings.alpha.value() > 0.)
+            {
                 root = root.child(
-                    row()
+                    self.settings(dims_settings, mode, cx)
                         .absolute()
-                        .inset_0()
-                        .opacity(alpha)
-                        .pt(rise * 2.)
-                        .justify_center()
-                        .child(if self.modal == Modal::Settings {
-                            self.settings(dims.height, cx)
-                        } else {
-                            self.palette(cx)
-                        }),
+                        .left((dims.width - dims_settings.width) / 2.)
+                        .top(
+                            (dims.height - dims_settings.height) / 2.
+                                + px(sheets.settings.y.value()),
+                        )
+                        .opacity(sheets.settings.alpha.value()),
                 );
             }
+            if palette_live == (mode == Paint::Live)
+                && let Some(snapshot) = &self.palette_exit
+            {
+                root = root.child(
+                    self.palette(snapshot, mode, cx)
+                        .absolute()
+                        .left((dims.width - px(508.)) / 2.)
+                        .top(palette_top(dims.height) + px(sheets.palette.y.value()))
+                        .opacity(sheets.palette.alpha.value()),
+                );
+            }
+        }
+        match self.modal {
             Modal::Bars(p) => {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
@@ -1241,41 +1587,47 @@ impl WorkspaceWindow {
                         .child(
                             row()
                                 .justify_center()
-                                .child(self.button(
-                                    "width",
+                                .child(self.button_in(
+                                    anim::IconId("presets", "width", 0),
                                     "适配宽度|Ctrl+1",
                                     Cmd::Fit(true),
                                     false,
                                     cx,
                                 ))
-                                .child(self.button(
-                                    "fit",
+                                .child(self.button_in(
+                                    anim::IconId("presets", "fit", 0),
                                     "适配整页|Ctrl+2",
                                     Cmd::Fit(false),
                                     false,
                                     cx,
                                 ))
-                                .child(self.button(
-                                    "actual",
+                                .child(self.button_in(
+                                    anim::IconId("presets", "actual", 0),
                                     "实际大小|Ctrl+0",
                                     Cmd::Zoom(1.),
                                     false,
                                     cx,
                                 ))
-                                .child(self.button(
-                                    "seam",
+                                .child(self.button_in(
+                                    anim::IconId("presets", "seam", 0),
                                     "切换无缝拼接",
                                     Cmd::Seam,
                                     app(cx).config.page_gap == 0.,
                                     cx,
                                 ))
-                                .child(self.button("rotate", "顺时针旋转", Cmd::Rotate, false, cx)),
+                                .child(self.button_in(
+                                    anim::IconId("presets", "rotate", 0),
+                                    "顺时针旋转",
+                                    Cmd::Rotate,
+                                    false,
+                                    cx,
+                                )),
                         )
                         .child(divider(t).my(px(5.)));
                 }
                 for z in [50, 75, 100, 125, 150, 200, 400, 800, 1600] {
                     menu = menu.child(
-                        action(format!("{z}%"), Cmd::Zoom(z as f64 / 100.), false, cx)
+                        action(true, format!("{z}%"), Cmd::Zoom(z as f64 / 100.), false, cx)
                             .font_family("Consolas"),
                     );
                 }
@@ -1293,7 +1645,13 @@ impl WorkspaceWindow {
             Modal::Search => {
                 if let Some(id) = self.nav.reading() {
                     let s = &doc(cx, id).search;
-                    let count = if s.pending {
+                    let count = if self.field.value.trim() != s.query {
+                        if self.field.value.trim().is_empty() {
+                            String::new()
+                        } else {
+                            "回车搜索".into()
+                        }
+                    } else if s.pending {
                         "搜索中".into()
                     } else if s.query.is_empty() {
                         String::new()
@@ -1318,22 +1676,22 @@ impl WorkspaceWindow {
                                     .child(
                                         mono().text_size(px(12.)).text_color(t.muted).child(count),
                                     )
-                                    .child(self.button(
-                                        "up",
+                                    .child(self.button_in(
+                                        anim::IconId("search", "up", 0),
                                         "上一个|Shift+Enter",
                                         Cmd::NextHit(true),
                                         false,
                                         cx,
                                     ))
-                                    .child(self.button(
-                                        "down",
+                                    .child(self.button_in(
+                                        anim::IconId("search", "down", 0),
                                         "下一个|Enter",
                                         Cmd::NextHit(false),
                                         false,
                                         cx,
                                     ))
-                                    .child(self.button(
-                                        "close",
+                                    .child(self.button_in(
+                                        anim::IconId("search", "close", 0),
                                         "关闭搜索|Esc",
                                         Cmd::Cancel,
                                         false,
@@ -1391,9 +1749,11 @@ impl WorkspaceWindow {
                     .child(div().truncate().child(filename(&doc(cx, id).meta.path))),
             );
         }
-        let message = self
-            .message
+        let message = app(cx)
+            .notes
+            .write_error
             .clone()
+            .or_else(|| self.message.clone())
             .or_else(|| self.nav.reading().and_then(|id| doc(cx, id).error.clone()))
             .or_else(|| (self.loading > 0).then(|| "正在打开…".to_string()));
         let show = self.ui.notice.enter(message.is_some(), 150, frame);
@@ -1410,5 +1770,24 @@ impl WorkspaceWindow {
             );
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod geometry {
+    use super::*;
+    #[test]
+    fn sheets_fit_and_palette_top_is_independent_of_results() {
+        for (w, h, width, height, top) in [
+            (660., 470., 612., 422., 84.),
+            (1160., 850., 620., 680., 110.5),
+            (0., 12., 0., 0., 84.),
+        ] {
+            assert_eq!(
+                settings_size(size(px(w), px(h))),
+                size(px(width), px(height))
+            );
+            assert!((f32::from(palette_top(px(h))) - top).abs() < 0.001);
+        }
     }
 }
