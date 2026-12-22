@@ -2,6 +2,29 @@ use super::*;
 use BlockKind::*;
 
 #[test]
+fn editor_preserves_every_gap_and_shifts_nested_task_positions() {
+    for text in ["", "\n", "\n\n  \n", "甲\n\n\n乙\n", "# 甲\n\n- 乙\n\n\n"] {
+        let doc = MarkdownDoc::for_editor(text);
+        let lines: Vec<_> = doc
+            .blocks
+            .iter()
+            .map(|b| &text[b.source_range.clone()])
+            .collect();
+        assert_eq!(lines.join("\n"), text);
+    }
+    let mut raw = String::from("# 题\n\n段落\n\n- [ ] 事项\n");
+    let mut doc = MarkdownDoc::for_editor(&raw);
+    for (range, s) in [(0..0, "😀\n\n"), (0..6, ""), (2..5, "标题")] {
+        raw.replace_range(range.clone(), s);
+        doc.edit_blocks(&raw, range, s.len());
+        assert_eq!(
+            format!("{:?}", doc.blocks),
+            format!("{:?}", MarkdownDoc::for_editor(&raw).blocks)
+        );
+    }
+}
+
+#[test]
 fn quote_table_task_and_ranges() {
     let src = "# **标题**\n\n> [!TIP] 提示标题\n> 这是正文\n\n- [ ] 检查\n  - [X] 子任务\n\n|甲|乙|\n|:--|--:|\n|A|B|\n";
     let doc = MarkdownDoc::parse(src);

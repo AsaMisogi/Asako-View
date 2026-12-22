@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 asako-text = { path = "../asako-text" }
+asako-office = { path = "../asako-office" }
 serde_json.workspace = true
 zip.workspace = true
 asako-plugin = { path = "../asako-plugin" }
@@ -16,6 +17,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 # 与 GPUI 共用 ICU4X 数据，双击按中英文真实词边界选择。
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
+unicode-segmentation = "1.14"
 image.workspace = true
 anyhow.workspace = true
 

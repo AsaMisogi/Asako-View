@@ -26,14 +26,22 @@
 
 ---
 
-## 核心特性（v0.6.0）
+## 从空白页开始（v0.7.0）
+
+点标签栏的 **+**（`Ctrl+T`），在主页选 **Markdown、纯文本、Word、Excel、CSV 或 JSON**。选完直接输入，第一次按 `Ctrl+S` 时再选文件名和位置。用 `Ctrl+N` 直接写 Markdown；用 `Ctrl+K` 搜「新建」还能创建 HTML 和 Python 文件。
+
+- **写作**：在阅览或源码里拖选，按退格、Delete 或直接打字替换。连续按 Enter 保留空行；Markdown 阅览里 Enter 续写列表，再按一次退出空项，Shift+Enter 只换行。源码编辑不再把当前行反复顶到屏幕上方。
+- **Word / Excel**：直接打开、编辑和保存 `.docx` 正文、`.xlsx` 工作表，不要求安装 Office。Word 展示标题、正文和部分行内样式；Excel 支持切换工作表、按 Tab / Enter 移动和粘贴多行多列。显示的是原始值和公式，计算和复杂版式请用 Office。旧版 `.doc` / `.xls` 需要本机 Microsoft Office 转换器，保存为新版格式，保留旧文件。
+- **电子书**：EPUB、MOBI、AZW、AZW3、FB2、CBZ 由本机 Calibre 首次排成阅读副本，之后可像 PDF 一样缩放、双页阅读、跳页和标注。划词和搜索需要文字层，不解密或做 OCR。`Ctrl+S` 把标注写到阅读副本，不改原书；`Ctrl+Shift+S` 另存带标注的 PDF。
+
+## 核心特性
 
 ### 一、多格式文本 / Markdown / 代码 / JSON 无感阅读与编辑
-- **主流格式与 9 种编码自由切换**：支持 PDF、Markdown（`.md`/`.markdown`/`.mdx`）、JSON/配置（`.json`/`.toml`/`.yaml`/`.xml`/`.csv`）、主流源代码与纯文本；内置 `UTF-8`、`UTF-8 BOM`、`UTF-16 LE`、`UTF-16 BE`、`GB18030 / GBK`、`Big5`、`Shift-JIS`、`EUC-KR`、`Windows-1252` 与 `LF`/`CRLF` 换行符管理，点击底栏编码胶囊或文件菜单即可随时**以指定编码重新打开（秒修乱码）**、**转换保存编码**或**以指定编码另存为独立副本**。
+- **主流格式与 9 种编码自由切换**：支持 Markdown（`.md`/`.markdown`/`.mdx`）、JSON/配置（`.json`/`.toml`/`.yaml`/`.xml`/`.csv`）、主流源代码与纯文本；内置 `UTF-8`、`UTF-8 BOM`、`UTF-16 LE`、`UTF-16 BE`、`GB18030 / GBK`、`Big5`、`Shift-JIS`、`EUC-KR`、`Windows-1252` 与 `LF`/`CRLF` 换行符管理，点击底栏编码胶囊或文件菜单即可随时**以指定编码重新打开（秒修乱码）**、**转换保存编码**或**以指定编码另存为独立副本**。
 - **差异化图标、醒目脏标与跨窗自由合并**：PDF、Markdown、代码/JSON、纯文本与主页标签页并存且图标区分鲜明；修改后的标签（正文编辑、编码转换、草稿或 PDF 标注）常显固定 7px 未保存圆点；**支持拖出成独立窗口，也支持将独立窗口的标签直接拖回合并到其他窗口标签栏**（零重载保留 6400% 高清纹理、滚动位与撤销栈）。
 - **无感类 Obsidian 双模式（`Ctrl+E` 切换）**：
   - **无感实时阅览模式**：点击任意段落、标题、表格单元格或代码围栏直接原位落光标编辑，无突兀灰框与字号/位置跳变，仅柔和显露当前块 Markdown 标记，支持上下方向键跨块平滑漫游、任务框直点勾选与本地图片渲染；设置中提供「阅览模式显示行号」（默认隐藏）与 **0%–35% 左右留白自由滑块**（`Ctrl+Alt+[` / `Ctrl+Alt+]` 实时调宽窄）。
-  - **PDF 级文本平滑手感 + 右侧双模导航轨**：文本与 PDF 源码全面接入与 PDF 同源的 100% 守恒阻尼平滑滚动、触控板 1:1 跟手、中键/空格抓手平移、顶部 2px 进度细线，以及**右侧 12px 现代滚动条 ↔ 86px VS Code 风格文本缩略图 Minimap**（1.61 MB 长文同时开启行号与缩略图，Release 60 帧场景构建中位数 **1.29 ms**）。
+  - **右侧导航**：12 px 滚动条与缩略图可以随时切换。文本缩略图宽 108 px，拖动框最小高度 48 px，PDF 保持原有尺寸。支持触控板、中键或空格抓手平移、顶部进度线与搜索刻度。
   - **源码模式**：虚拟化多行原生编辑器，配备独立多行 Windows 中文 IME 桥接、等宽行号槽、当前行高亮、多语言语法高亮、`Ctrl+S` 原子保存、`Ctrl+Shift+S` 另存为、`Ctrl+N` 新建空白 Markdown，以及**源码模式超出宽度自动换行**（默认启用，`Alt+Z` 快捷切换）。
 - **PDF 代码级只读源码模式**：PDF 同样支持 `Ctrl+E` 切换至纯文本源码视图，按需懒提取当前页与邻近页文字，带分节页眉（跳回原页 / 复制本页）、行号槽、清晰段落排版、双向页码同步与「导出纯文本…」功能。
 
@@ -59,9 +67,11 @@
 
 ## 真实文件性能实测（Windows 11 / Release）
 
+文本数据来自本版普通模式 `--smoke-text`；PDF 数据沿用此前的独立后端基准。
+
 | 测试样本 | 规格 | 核心指标 |
 | :--- | :--- | :--- |
-| 1.61 MB 长篇 Markdown《文学创作论》 | 9,365 行 / 4,489 块 / 309 目录 | `pulldown-cmark` 解析 **0.75 ms**；60 帧虚拟滚动场景构建 **P50 1.01 ms / P95 1.47 ms** |
+| 1.61 MB 长篇 Markdown《文学创作论》 | 8,974 个布局项（含可编辑空行） | v0.7.0，开启行号与缩略图，60 帧 GPUI 场景构建（不含桌面合成）**P50 1.51 ms / P95 2.15 ms** |
 | 187.0 MB 扫描全彩教材 PDF | 379 页 | 元数据打开 **3.84 ms**；首屏 Base **24.91 ms**；6400% 单瓦片热页 **0.55 ms** |
 | 43.4 MB 文本层大部头 PDF | 521 页 / 31 目录 | 元数据打开 **8.98 ms**；单页文本提取 **0.38 ms**；6400% 单瓦片热页 **0.44 ms** |
 
@@ -69,13 +79,16 @@
 
 ## 快速开始（Windows）
 
-### 方式一：免编译直接运行
-双击根目录 **[启动AsakoView.bat](启动AsakoView.bat)** 即可启动，也支持直接拖入 PDF、Markdown、代码或纯文本文件打开。
+### 已有本地构建
+双击根目录 **[启动AsakoView.bat](启动AsakoView.bat)** 即可启动，也可以将文档拖到脚本上。脚本使用已有的 `target/release/asako-app.exe`；首次从 Git 克隆请先编译。
 
-### 方式二：从源码编译构建
+### 从源码构建
 ```powershell
 # 1. 下载预编译轻量版 pdfium.dll 到 runtime/pdfium.dll（首次执行）
 .\scripts\fetch-pdfium.ps1
+
+# 可选：阅读电子书时需要。已有系统版 Calibre 可跳过。
+.\scripts\fetch-calibre.ps1
 
 # 2. 编译 Release 版本
 cargo build --release -p asako-app
@@ -85,9 +98,14 @@ cargo build --release -p asako-app
 .\target\release\asako-app.exe "D:\Notes\README.md" "D:\Books\example.pdf"
 ```
 
+[Calibre 便携版](https://calibre-ebook.com/download_portable) 与文档均不进入仓库。安装目录过长或使用自定义安装时，将环境变量 `ASAKO_EBOOK_CONVERT` 设为 [ebook-convert](https://manual.calibre-ebook.com/generated/en/ebook-convert.html) 的绝对路径。没有排版器仍可使用其他格式。
+
 ### 运行测试与回归检查
+冒烟测试需要样书，路径参数见[测试说明](crates/asako-app/README.md)。
 ```powershell
 cargo test --workspace
+# 已安装 Calibre 和 PDFium 时再跑电子书端到端测试
+cargo test -p asako-app ebook::tests -- --ignored
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 .\target\release\asako-app.exe --smoke
@@ -109,9 +127,9 @@ cargo fmt --check
 | `Ctrl + Alt + [` / `]` | 减小 / 增大文本左右留白（实时调宽窄） |
 | `Ctrl + Shift + B` | 一键收起 / 展开顶部工具栏与底部小工具栏 |
 | `Ctrl + O` / `Ctrl + Shift + O` | 打开文档 / 强制在新独立窗口打开 |
-| `Ctrl + N` / `Ctrl + T` | 新建空白 Markdown 草稿 / 新建主页标签页 |
+| `Ctrl + N` / `Ctrl + T` | 新建空白 Markdown 草稿 / 打开可选择格式的新主页 |
 | `Alt + Home` | 临时切回主页书桌（保留全部标签，按 `Esc` 瞬回阅读） |
-| `Ctrl + S` / `Ctrl + Shift + S` | 原子安全保存（文本/Markdown 原地保存或 PDF 写回）/ 另存为 |
+| `Ctrl + S` / `Ctrl + Shift + S` | 保存文档或标注 / 另存为 |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做（编辑与 PDF 标注均支持） |
 | `Ctrl + F` / `Enter` / `Shift + Enter` | 全文搜索 / 下一个 / 上一个命中 |
 | `Ctrl + G` | PDF 快速输入页码跳转 |
@@ -132,10 +150,11 @@ Asako-View/
 │   ├── asako-core/         # 格式无关核心层（能力契约、虚拟布局、瓦片调度、标注、配置、独立存储与 ZIP 备份）
 │   ├── asako-pdf/          # PDFium 后端（7 级优先级工作线程、16px 抗锯齿瓦片、划词检索、原子写回）
 │   ├── asako-text/         # 纯文本与 Markdown 引擎（多编码识别、编辑缓冲、GFM/Callout 解析、语法高亮、PDF 源码排版）
+│   ├── asako-office/       # Word 正文与 Excel 工作表、空白模板、旧格式导入、保存前回读校验
 │   ├── asako-plugin/       # 完全开放插件引擎（混合主题/脚本/钩子、全能力 Rhai 运行时、日志与协作取消）
 │   └── asako-app/          # GPUI 原生桌面前端（多格式标签、双模式阅读编辑、文件菜单、字体搜索、平滑滚动与托盘）
 ├── plugins/                # 开箱即用示例 Mod（Markdown 摘录、抹茶宣纸主题）
-├── scripts/                # pdfium.dll 拉取脚本与图标生成脚本
+├── scripts/                # PDFium、可选 Calibre 便携版安装脚本与图标生成脚本
 ├── docs/                   # 愿景、架构、设计规范与开放插件开发指南
 ├── 启动AsakoView.bat        # Windows 免编译一键启动脚本（支持拖入多格式文档）
 └── CHANGELOG.md            # 版本更新日志

@@ -59,14 +59,22 @@ impl Map {
         } else if pdf {
             78.
         } else {
-            (height / n).clamp(3.5, 18.)
+            // 比例只由文档项数和轨道高度决定。末行恰好折到屏外时，不能因为
+            // 可见项数变化就切换缩放比例，导致右侧缩略图整列闪跳。
+            (height / n).max(3.5)
+        };
+        // 文本只有一两行可见时（长段、放大）仍留足抓取面积，不影响 PDF 的微缩轨。
+        let minimum = if !mini {
+            30.
+        } else if pdf {
+            12.
+        } else {
+            48.
         };
         let thumb = if visible >= n {
             height
         } else {
-            (visible * step)
-                .max(if mini { 12. } else { 30. })
-                .min(height)
+            (visible * step).max(minimum).min(height)
         };
         let top = progress * ((n * step).min(height) - thumb).max(0.);
         let offset = (step * n - height).max(0.) * progress;
@@ -230,13 +238,9 @@ fn draw_rail(
             let md = s.markdown(&file);
             for i in first..end {
                 let block = md.and_then(|doc| doc.blocks.get(i));
-                let row = block.map_or(i, |b| {
-                    buf.line_of(file.current_byte(b.source_range.start, false))
-                });
+                let row = block.map_or(i, |b| buf.line_of(b.source_range.start));
                 let rows = block.map_or(1, |b| {
-                    buf.line_of(file.current_byte(b.source_range.end.saturating_sub(1), true))
-                        .saturating_sub(row)
-                        + 1
+                    buf.line_of(b.source_range.end).saturating_sub(row) + 1
                 });
                 let kind = match block.map(|b| &b.kind) {
                     Some(BlockKind::Heading { .. }) => TokenKind::Heading,
@@ -341,9 +345,16 @@ fn draw_rail(
 }
 
 impl WorkspaceWindow {
+    pub fn flow_rail_width(&self, id: TabId, cx: &App) -> f32 {
+        if tab(cx, id).text().is_some() {
+            self.rail_width() + 22. * self.ui.rail.value()
+        } else {
+            self.rail_width()
+        }
+    }
     pub fn flow_rail(&self, id: TabId, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = self.rail_width();
+        let width = self.flow_rail_width(id, cx);
         let mini = width > 20.;
         let pdf = tab(cx, id).pdf().is_some();
         let dragging = matches!(self.drag, Some(Drag::FlowRail(_)));
@@ -453,6 +464,9 @@ mod tests {
     use super::*;
     #[test]
     fn full_book_drag_and_local_targets() {
+        let map = Map::new(1, 0.4, 0.41, 700., true, false);
+        assert_eq!(map.thumb, 48.);
+        assert!(map.top > 0. && map.top + map.thumb < map.height);
         for mini in [false, true] {
             let map = Map::new(9365, 4672.5, 4692.5, 700., mini, false);
             assert_eq!(map.progress, 0.5);

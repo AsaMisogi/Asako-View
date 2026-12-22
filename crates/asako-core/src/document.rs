@@ -22,6 +22,8 @@ pub enum DocumentKind {
     Epub,
     #[serde(alias = "Text")]
     PlainText,
+    Word,
+    Workbook,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +65,7 @@ pub struct DocumentCapabilities {
     pub outline: bool,
     /// 可生成缩略图列表与右侧微缩导航。
     pub thumbnails: bool,
-    /// 可把修改直接写回原文件。
+    /// 可保存修改；电子书写入排版副本，旧版 Office 需另存为 OOXML。
     pub save_back: bool,
     /// 纸面像素适用夜间反色，不反转自然图像。
     pub paper_invert: bool,
@@ -71,6 +73,8 @@ pub struct DocumentCapabilities {
     /// 编辑的是文档正文；PDF 标注写回并不等于可以编辑 PDF 正文。
     pub editable: bool,
     pub font_scale: bool,
+    /// 仅字节流文本有可更换的编码，Office 的 XML 封装不能走纯文本保存。
+    pub text_encoding: bool,
 }
 impl DocumentKind {
     /// 仅按文件名分流，不在 UI 线程试读文件。文本解码器另做二进制检测。
@@ -83,6 +87,9 @@ impl DocumentKind {
             .to_ascii_lowercase();
         Some(match ext.as_str() {
             "pdf" => Self::Pdf,
+            "epub" | "mobi" | "azw" | "azw3" | "fb2" | "cbz" => Self::Epub,
+            "doc" | "docx" => Self::Word,
+            "xls" | "xlsx" => Self::Workbook,
             "md" | "mdx" | "mdown" | "markdown" | "mkd" | "mkdn" | "mdwn" | "rmd" | "qmd" => {
                 Self::Markdown
             }
@@ -175,19 +182,19 @@ impl DocumentKind {
             },
             Self::Image => canvas,
             Self::Comic => book,
-            // 流式内容用主题和字号重排，目录锚点独立于固定页码。
-            Self::Epub => DocumentCapabilities {
-                outline: true,
-                ..text
-            },
-            Self::Markdown | Self::Code | Self::PlainText => DocumentCapabilities {
-                outline: true,
-                save_back: true,
-                dual_mode: true,
-                editable: true,
-                font_scale: true,
-                ..text
-            },
+            // 格式适配层生成固定版面，允许保存标注的是本地阅读副本。
+            Self::Epub => Self::Pdf.capabilities(),
+            Self::Markdown | Self::Code | Self::PlainText | Self::Word | Self::Workbook => {
+                DocumentCapabilities {
+                    text_encoding: !matches!(self, Self::Word | Self::Workbook),
+                    outline: true,
+                    save_back: true,
+                    dual_mode: true,
+                    editable: true,
+                    font_scale: true,
+                    ..text
+                }
+            }
         }
     }
 }
@@ -338,7 +345,7 @@ mod tests {
             (Comic, "11110010100000"),
             (Markdown, "00001101010111"),
             (Code, "00001101010111"),
-            (Epub, "00001101000000"),
+            (Epub, "11111111111101"),
             (PlainText, "00001101010111"),
         ] {
             let c = kind.capabilities();
@@ -370,6 +377,10 @@ mod tests {
         use DocumentKind::*;
         for (file, kind) in [
             ("示例.PDF", Pdf),
+            ("红楼梦.ePub", Epub),
+            ("book.azw3", Epub),
+            ("文档.DOCX", Word),
+            ("报表.Xlsx", Workbook),
             ("a.Markdown", Markdown),
             ("目录/README", PlainText),
             ("LICENSE", PlainText),

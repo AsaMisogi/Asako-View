@@ -1,0 +1,198 @@
+//! 只编辑 OOXML 中明确映射到正文的节点。没有将整本书导入再从零导出：
+//! 未触及的 ZIP 条目（图片、图表、样式等）直接复制压缩数据，未改动的 XML 保留原字节。
+mod sheet;
+mod template;
+mod word;
+use anyhow::{Context, Result, ensure};
+use roxmltree::{Document, Node};
+pub use sheet::{Sheet, column};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Read, Write},
+    ops::Range,
+    path::Path,
+    time::SystemTime,
+};
+pub use word::Paragraph;
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+type Package = ZipArchive<File>;
+type Parts = BTreeMap<String, String>;
+type Changes = Vec<(Range<usize>, String)>;
+
+#[derive(Debug)]
+pub enum Layout {
+    Word(Vec<Paragraph>),
+    Workbook(Vec<Sheet>),
+}
+pub struct OfficeFile {
+    pub layout: Layout,
+    source: std::path::PathBuf,
+    // 独立的压缩包快照。外部覆盖时仍可以从打开时的版本“另存为”，
+    // 不将新磁盘文件中的表格、图片和用户正在编辑的旧正文混合。
+    snapshot: tempfile::TempPath,
+    stamp: (u64, SystemTime),
+}
+
+fn stamp(path: &Path) -> Result<(u64, SystemTime)> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.len(), meta.modified()?))
+}
+
+/// 禁止外部实体和 DTD，限制解压到内存的单个 XML；二进制附件从不解包到文件系统。
+fn xml(package: &mut Package, name: &str) -> Result<String> {
+    let file = package
+        .by_name(name)
+        .with_context(|| format!("缺少文档部件 {name}"))?;
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    ensure!(
+        file.size() <= LIMIT,
+        "{name} 解压后超过 128 MiB，请用 Office 打开"
+    );
+    let mut s = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut s)?;
+    ensure!(s.len() <= LIMIT as usize, "文档部件过大");
+    Ok(s)
+}
+fn tag(node: Node, name: &str) -> bool {
+    node.is_element() && node.tag_name().name() == name
+}
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+/// 区间相对于只读旧 XML；按原顺序一次拼接，避免逐次 replace_range 搬动大文件。
+fn patch(source: &str, mut changes: Changes) -> Result<String> {
+    changes.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (r, replacement) in changes {
+        out.push_str(
+            source
+                .get(cursor..r.start)
+                .context("文档结构重叠，已取消保存")?,
+        );
+        out.push_str(&replacement);
+        cursor = r.end;
+    }
+    out.push_str(&source[cursor..]);
+    Document::parse(&out).context("生成的 XML 无效，未写入原文件")?;
+    Ok(out)
+}
+
+impl OfficeFile {
+    pub fn load(path: &Path) -> Result<(Self, String)> {
+        if Self::legacy(path) {
+            #[cfg(windows)]
+            return Self::import(path);
+            #[cfg(not(windows))]
+            anyhow::bail!("请先将旧版文档另存为 .docx 或 .xlsx");
+        }
+        let original = stamp(path)?;
+        let mut snapshot = tempfile::NamedTempFile::new()?;
+        std::io::copy(&mut File::open(path)?, snapshot.as_file_mut())?;
+        ensure!(stamp(path)? == original, "打开期间文档已更改，请重新打开");
+        let mut zip = ZipArchive::new(snapshot.reopen()?)
+            .context("无法读取 Office 文件，请确认文件完整且未加密")?;
+        ensure!(
+            !zip.file_names()
+                .any(|name| name.is_ok_and(|s| s.starts_with("_xmlsignatures/"))),
+            "此文件带有数字签名，请在 Office 中编辑"
+        );
+        let (layout, text) = if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("docx"))
+        {
+            word::read(&mut zip)?
+        } else {
+            sheet::read(&mut zip)?
+        };
+        Ok((
+            Self {
+                layout,
+                stamp: original,
+                source: path.into(),
+                snapshot: snapshot.into_temp_path(),
+            },
+            text,
+        ))
+    }
+    pub fn sheets(&self) -> &[Sheet] {
+        match &self.layout {
+            Layout::Workbook(s) => s,
+            _ => &[],
+        }
+    }
+    pub fn sheet(&self, row: usize) -> Option<&Sheet> {
+        let sheets = self.sheets();
+        let i = sheets.partition_point(|s| s.start <= row);
+        i.checked_sub(1)
+            .and_then(|i| sheets.get(i))
+            .filter(|s| row < s.start + s.rows.len())
+    }
+
+    /// 每次以最近保存的版本为底稿，支持保存后再修改、撤销和另存为。
+    /// 写完先用同一个读取器重新建立坐标并核对正文，再在同目录原子替换。
+    pub fn save(&self, target: &Path, text: &str) -> Result<Self> {
+        let same = target == self.source
+            || target
+                .canonicalize()
+                .is_ok_and(|p| self.source.canonicalize().is_ok_and(|s| s == p));
+        ensure!(
+            !same || stamp(target)? == self.stamp,
+            "文件已在外部修改。请按 Ctrl+Shift+S 另存为，保留两份内容"
+        );
+        ensure!(
+            !text.chars().any(|c| c < ' ' && !matches!(c, '\n' | '\t')),
+            "正文中包含 Office 不支持的控制字符"
+        );
+        let mut package = ZipArchive::new(File::open(&self.snapshot)?)?;
+        let (suffix, parts) = match &self.layout {
+            Layout::Word(_) => (".docx", word::update(&mut package, text)?),
+            Layout::Workbook(sheets) => (".xlsx", sheet::update(&mut package, sheets, text)?),
+        };
+        ensure!(
+            target
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&suffix[1..])),
+            "请保存为 {suffix} 文件"
+        );
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".asako-")
+            .suffix(suffix)
+            .tempfile_in(parent)?;
+        let mut writer = ZipWriter::new(temp.as_file_mut());
+        for i in 0..package.len() {
+            let part = package.by_index(i)?;
+            if let Some(s) = parts.get(part.name()?.as_ref()) {
+                writer.start_file(
+                    part.name()?,
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )?;
+                writer.write_all(s.as_bytes())?;
+            } else {
+                writer.raw_copy_file(part)?;
+            }
+        }
+        writer.finish()?.sync_all()?;
+        drop(package);
+        let (mut saved, readback) = Self::load(temp.path())?;
+        ensure!(text == readback, "保存后正文与输入不一致，原文件未改动");
+        ensure!(
+            !same || stamp(target)? == self.stamp,
+            "保存期间原文件发生变化，已停止覆盖"
+        );
+        temp.persist(target)
+            .context("替换失败，请检查文件是否被 Office 占用")?;
+        saved.stamp = stamp(target)?;
+        saved.source = target.into();
+        Ok(saved)
+    }
+}

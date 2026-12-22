@@ -7,8 +7,11 @@ use gpui::{
     WrappedLine,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Hit {
+    /// 多列排版用整个格子命中，不能按文字末端猜测边界（特别是空格、空单元格）。
+    pub cell: Option<Bounds<Pixels>>,
     pub origin: Point<Pixels>,
     pub height: Pixels,
     pub line: Rc<WrappedLine>,
@@ -77,6 +80,9 @@ pub struct Flow {
     pub index: usize,
     pub pending: Option<gpui::Task<()>>,
     pub reveal: bool,
+    /// 闪烁只在当前窗口有插入点时唤醒；输入与移动都从亮相位重新开始。
+    pub blink_start: Instant,
+    pub blink_timer: Option<gpui::Task<()>>,
     pub metrics: (f32, f32, bool),
     pub display_size: Option<anim::Tween>,
     pub jump: Option<(usize, anim::Tween)>,
@@ -99,6 +105,8 @@ impl Default for Flow {
             index: 0,
             pending: None,
             reveal: false,
+            blink_start: Instant::now(),
+            blink_timer: None,
             metrics: Default::default(),
             display_size: None,
             jump: None,
@@ -128,6 +136,8 @@ impl Flow {
     }
     pub fn move_to(&mut self, p: usize, extend: bool) {
         self.brake();
+        self.blink_start = Instant::now();
+        self.blink_timer = None;
         self.head = p;
         if !extend {
             self.anchor = p;
@@ -188,12 +198,15 @@ impl Flow {
     pub fn nearest(&self, p: Point<Pixels>) -> Option<(usize, Option<String>)> {
         let g = self.geometry.borrow();
         let h = g.iter().min_by_key(|h| {
+            if h.cell.is_some_and(|cell| cell.contains(&p)) {
+                return 0;
+            }
             let d = p - h.origin;
             let dy = (-d.y)
                 .max(d.y - h.height * (1 + h.line.wrap_boundaries.len()) as f32)
                 .max(px(0.));
             let dx = (-d.x).max(d.x - h.line.unwrapped_layout.width).max(px(0.));
-            (f32::from(dy) * 10000. + f32::from(dx)) as usize
+            1 + (f32::from(dy) * 10000. + f32::from(dx)) as usize
         })?;
         let at = h.at(p);
         let link = h
@@ -232,6 +245,9 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
             }
             let mut f = file.borrow_mut();
             let mut preview = preview;
+            if let Some(o) = &f.office {
+                preview.office_outline(o, &f.buf);
+            }
             let editing = app(cx)
                 .sessions
                 .values()
@@ -257,7 +273,6 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                 preview.pretty = f.preview.pretty.take();
             }
             let old = std::mem::replace(&mut f.preview, preview);
-            f.edits.clear();
             f.projecting = false;
             for (id, mut byte, offset) in anchors {
                 let s = tab_mut(cx, id).text_mut().unwrap();
@@ -275,13 +290,20 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                     s.bind_inline(&f);
                 }
                 let count = s.count(&f);
-                if count != s.flow.list.item_count() {
-                    s.flow.list.reset(count);
+                let item_ix = s.item(&f, byte);
+                let list = &s.flow.list;
+                if count != list.item_count() {
+                    list.reset(count);
+                    list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: offset,
+                    });
+                } else if item_ix != list.logical_scroll_top().item_ix {
+                    list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: offset,
+                    });
                 }
-                s.flow.list.scroll_to(ListOffset {
-                    item_ix: s.item(&f, byte),
-                    offset_in_item: offset,
-                });
             }
             cx.refresh_windows();
         });
@@ -297,9 +319,13 @@ fn changed(
     displayed: Option<Range<usize>>,
     cx: &mut App,
 ) {
-    if file.borrow().preview.md.is_some() {
-        file.borrow_mut().edits.push((range.clone(), len));
-    }
+    let blocks = {
+        let f = &mut *file.borrow_mut();
+        f.preview
+            .md
+            .as_mut()
+            .map(|md| md.edit_blocks(f.buf.text(), range.clone(), len))
+    };
     let f = file.borrow();
     for (&other, e) in &mut state(cx).sessions {
         let Some(s) = e.text_mut().filter(|s| Rc::ptr_eq(&s.file, file)) else {
@@ -333,28 +359,51 @@ fn changed(
             }
             s.flow.reveal = s.editable();
         }
-        let item = s.item(&f, s.flow.head);
         let list = &s.flow.list;
         let n = s.count(&f);
-        if n != list.item_count() {
-            let mut top = list.logical_scroll_top();
-            top.item_ix = top.item_ix.min(n.saturating_sub(1));
-            list.reset(n);
-            list.scroll_to(top);
-        } else if item < n && list.bounds_for_item(item).is_none() {
-            // 可见项下帧本来就会自动排版，先令其失效反而会让光标跟随误判为离屏。
-            list.remeasure_items(item..item + 1);
+        if s.mode == ViewMode::Reading
+            && let Some((old, count)) = &blocks
+        {
+            if n != list.item_count() {
+                let top = list.logical_scroll_top();
+                list.splice(old.clone(), *count);
+                if old.contains(&top.item_ix) {
+                    list.scroll_to(ListOffset {
+                        item_ix: top.item_ix.min(old.start + count - 1),
+                        ..top
+                    });
+                }
+            }
+        } else if n != list.item_count() {
+            // 源码/纯文本只增删变动行，保留其余行的实测高度和首行的像素偏移。
+            let old = list.item_count();
+            let at = (b.line_of(range.start) + 1).min(old.min(n));
+            list.splice(at..at + old.saturating_sub(n), n.saturating_sub(old));
         }
     }
     drop(f);
     rebuild(file, cx);
     cx.refresh_windows();
 }
-pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) {
+pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
     let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
-        return;
+        return false;
     };
     let mut f = file.borrow_mut();
+    let grid;
+    let mut caret = None;
+    let (r, text) = if f.kind == DocumentKind::Workbook {
+        let Some(change) =
+            text_view::office::grid_change(f.office.as_ref().unwrap(), &f.buf, r, text)
+        else {
+            return false;
+        };
+        caret = Some(change.caret);
+        grid = change.text;
+        (change.range, grid.as_str())
+    } else {
+        (r, text)
+    };
     let projected = tab(cx, id).mode() == ViewMode::Reading
         && (f.fresh() || f.projecting)
         && f.preview.pretty.is_some();
@@ -382,7 +431,17 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
         }
         drop(f);
         changed(id, &file, r, len, displayed, cx);
+    } else {
+        // 即使粘贴的是相同内容，下面重新定位单元格也需要借用文件。
+        drop(f);
     }
+    if let Some(pos) = caret {
+        let s = tab_mut(cx, id).text_mut().unwrap();
+        s.flow.move_to(pos, false);
+        s.flow.reveal = true;
+        s.bind_inline(&file.borrow());
+    }
+    true
 }
 pub fn history(id: TabId, redo: bool, cx: &mut App) {
     let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
@@ -470,7 +529,9 @@ impl EditorInput {
         if mark && !composing {
             file.borrow_mut().buf.end_edit_group();
         }
-        replace(id, range, text, true, cx);
+        if !replace(id, range, text, true, cx) {
+            return;
+        }
         let mut file = file.borrow_mut();
         let f = file.display(mode);
         let flow = tab_mut(cx, id).flow_mut().unwrap();
@@ -606,6 +667,62 @@ pub fn word(text: &str, byte: usize) -> Range<usize> {
     }
     start..start
 }
+/// 回车以选区起点为基准。只在阅览模式续写列表，源码、代码围栏和 Shift+Enter
+/// 保持普通换行；空列表项直接去掉前缀，不会无限生成空项目。
+fn line_break(b: &TextBuffer, r: Range<usize>, list: bool) -> (Range<usize>, String) {
+    let row = b.line_range(b.line_of(r.start)).unwrap();
+    let before = &b.text()[row.start..r.start];
+    let raw = before.trim_start_matches([' ', '\t']);
+    let indent = &before[..before.len() - raw.len()];
+    let plain = || (r.clone(), format!("\n{indent}"));
+    if !list || !r.is_empty() {
+        return plain();
+    }
+    let Some((prefix, rest)) = raw.split_once([' ', '\t']) else {
+        return plain();
+    };
+    let marker = if matches!(prefix, "-" | "+" | "*") {
+        prefix.to_owned()
+    } else if let Some(num) = prefix.strip_suffix(['.', ')'])
+        && num.len() <= 9
+        && num.bytes().all(|v| v.is_ascii_digit())
+        && let Ok(n) = num.parse::<u32>()
+    {
+        format!("{}{}", n + 1, &prefix[num.len()..])
+    } else {
+        return plain();
+    };
+    let rest = rest.trim_start();
+    let task = rest.starts_with("[ ] ") || rest.starts_with("[x] ") || rest.starts_with("[X] ");
+    let content = if task { &rest[4..] } else { rest };
+    if content.trim().is_empty() && b.text()[r.end..row.end].trim().is_empty() {
+        (row, indent.to_owned())
+    } else {
+        (
+            r,
+            format!("\n{indent}{marker} {}", if task { "[ ] " } else { "" }),
+        )
+    }
+}
+
+#[test]
+fn list_breaks_continue_or_exit_without_trapping_the_caret() {
+    for (line, list, expected) in [
+        ("  - 项", true, "  - 项\n  - "),
+        ("- [x] 已读", true, "- [x] 已读\n- [ ] "),
+        ("3. 词条", true, "3. 词条\n4. "),
+        ("- ", true, ""),
+        ("- [ ] ", true, ""),
+        ("- abc", false, "- abc\n"),
+    ] {
+        let mut b = TextBuffer::new(line);
+        let n = line.len();
+        let (range, insert) = line_break(&b, n..n, list);
+        assert!(b.replace(range, &insert));
+        assert_eq!(b.text(), expected);
+    }
+}
+
 impl WorkspaceWindow {
     pub fn finish_block(&mut self, cx: &mut App) {
         if let Some(id) = self.nav.reading()
@@ -641,7 +758,17 @@ impl WorkspaceWindow {
             return;
         }
         w.focus(&self.focus, cx);
-        let Some((mut pos, link)) = tab(cx, id).flow().unwrap().nearest(e.position) else {
+        // 文末下方的整片空纸都代表“继续写”，不按横坐标跳回末行中间，
+        // 也不能误点末行上的超链接。表格仍按单元格矩形命中。
+        let entry = tab(cx, id);
+        let end = entry.text().and_then(|s| {
+            let f = s.file.borrow();
+            let last = s.flow.list.bounds_for_item(s.count(&f) - 1)?;
+            (f.kind != DocumentKind::Workbook && e.position.y >= last.bottom())
+                .then(|| (f.display(s.mode).text().len(), None))
+        });
+        let Some((mut pos, link)) = end.or_else(|| entry.flow().unwrap().nearest(e.position))
+        else {
             return;
         };
         if (e.modifiers.control || !tab(cx, id).text().is_some_and(TextSession::editable))
@@ -721,7 +848,13 @@ impl WorkspaceWindow {
             return;
         }
         if !single {
-            self.finish_block(cx);
+            // 松手不退出编辑。选区存在时保持原排版，真正替换后再展开新光标所在块。
+            if let Some(s) = tab_mut(cx, id).text_mut() {
+                let file = s.file.clone();
+                s.bind_inline(&file.borrow());
+                w.notify_text_selection_changed(&self.focus);
+                cx.notify();
+            }
             self.hook(id, asako_plugin::Hook::Selection, w, cx);
             return;
         }
@@ -794,9 +927,31 @@ impl WorkspaceWindow {
         let b = f.display(s.mode);
         let r = flow.range();
         let head = flow.head;
+        if f.kind == DocumentKind::Workbook && matches!(key, "enter" | "tab") {
+            let target = text_view::office::advance(b, head, key, shift);
+            drop(f);
+            if let Some(r) = target {
+                let s = tab_mut(cx, id).text_mut().unwrap();
+                s.flow.move_to(r.end, false);
+                s.flow.anchor = r.start;
+                let file = s.file.clone();
+                file.borrow_mut().buf.end_edit_group();
+                s.bind_inline(&file.borrow());
+                s.flow.reveal = true;
+                w.notify_text_selection_changed(&self.focus);
+                cx.notify();
+            }
+            return true;
+        }
         let (row, col) = b.byte_to_line_col(head);
-        let prev = |at: usize| b.text()[..at].char_indices().next_back().map_or(0, |p| p.0);
-        let next = |at: usize| at + b.text()[at..].chars().next().map_or(0, char::len_utf8);
+        // 按用户看到的字符移动/删除：肤色修饰、组合重音、家庭表情都算一个字。
+        let prev = |at: usize| {
+            b.text()[..at]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |p| p.0)
+        };
+        let next = |at: usize| at + b.text()[at..].graphemes(true).next().map_or(0, str::len);
         let mut change = None;
         let to = match key {
             "backspace" | "delete" => {
@@ -811,14 +966,13 @@ impl WorkspaceWindow {
                 head
             }
             "enter" => {
-                let indent: String = b
-                    .line(row)
-                    .unwrap()
-                    .chars()
-                    .take(col)
-                    .take_while(|c| matches!(c, ' ' | '\t'))
-                    .collect();
-                change = Some((r, format!("\n{indent}")));
+                let list = !shift
+                    && s.markdown(&f).is_some_and(|md| {
+                        md.blocks.get(s.item(&f, r.start)).is_some_and(|block| {
+                            !matches!(block.kind, asako_text::BlockKind::CodeBlock { .. })
+                        })
+                    });
+                change = Some(line_break(b, r, list));
                 head
             }
             "tab" if !r.is_empty() || shift => {
@@ -910,7 +1064,9 @@ impl WorkspaceWindow {
         let to = b.text().floor_char_boundary(to);
         drop(f);
         if let Some((range, value)) = change {
-            replace(id, range, &value, false, cx);
+            if !replace(id, range, &value, false, cx) {
+                self.notify("请在同一张未保护的工作表内编辑", cx);
+            }
             w.notify_text_input_changed(&self.focus);
         } else {
             let s = tab_mut(cx, id).text_mut().unwrap();

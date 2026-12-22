@@ -74,7 +74,7 @@ impl WorkspaceWindow {
         let primary = cmd == Cmd::Open;
         let fg = if primary { t.elevated } else { t.ink };
         let color = if primary { t.elevated } else { t.accent };
-        let open = primary || matches!(cmd, Cmd::OpenSeparate | Cmd::NewDraft);
+        let open = primary || matches!(cmd, Cmd::OpenSeparate);
         row()
             .id(label)
             .flex_none()
@@ -106,7 +106,6 @@ impl WorkspaceWindow {
             .when(open && key.is_empty(), |r| {
                 let keys = match cmd {
                     Cmd::Open => "Ctrl+O",
-                    Cmd::NewDraft => "Ctrl+N",
                     _ => "Ctrl+Shift+O",
                 };
                 r.tooltip(move |_, cx| cx.new(|_| Tip(format!("{label}|{keys}"))).into())
@@ -138,6 +137,9 @@ impl WorkspaceWindow {
         let text = c.text_bookmarks.iter().find(|b| b.path == path);
         let kind = match glyph {
             "pdf" => "PDF",
+            "book" => "电子书",
+            _ if DocumentKind::from_path(path) == Some(DocumentKind::Word) => "Word",
+            _ if DocumentKind::from_path(path) == Some(DocumentKind::Workbook) => "Excel",
             "markdown" => "MD",
             "code"
                 if path
@@ -239,57 +241,60 @@ impl WorkspaceWindow {
                         ),
                 )
             })
-            .when_some(bookmark.filter(|_| glyph == "pdf"), |r, b| {
-                let page = b.page.saturating_add(1);
-                let total = b.page_count;
-                let known = total >= page;
-                let pages = if known {
-                    format!("{page} / {total}")
-                } else {
-                    format!("第 {page} 页")
-                };
-                let badge = if known {
-                    format!("{}%", (page * 100 / total).min(100))
-                } else {
-                    format!("缩放 {:.0}%", b.zoom * 100.)
-                };
-                r.child(
-                    col()
-                        .w(px(148.))
-                        .gap(px(8.))
-                        .flex_none()
-                        .child(
-                            row()
-                                .justify_between()
-                                .child(
-                                    mono(cx)
-                                        .text_color(t.muted)
-                                        .text_size(ui_size(13.))
-                                        .child(pages),
-                                )
-                                .child(
-                                    mono(cx)
-                                        .text_size(ui_size(12.))
-                                        .text_color(t.accent)
-                                        .bg(t.soft)
-                                        .rounded(px(6.))
-                                        .px(px(6.))
-                                        .child(badge),
-                                ),
-                        )
-                        .when(known, |c| {
-                            c.child(
-                                div().h(px(4.)).w_full().rounded_full().bg(t.line).child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(t.accent)
-                                        .w(gpui::relative(page as f32 / total as f32)),
-                                ),
+            .when_some(
+                bookmark.filter(|_| matches!(glyph, "pdf" | "book")),
+                |r, b| {
+                    let page = b.page.saturating_add(1);
+                    let total = b.page_count;
+                    let known = total >= page;
+                    let pages = if known {
+                        format!("{page} / {total}")
+                    } else {
+                        format!("第 {page} 页")
+                    };
+                    let badge = if known {
+                        format!("{}%", (page * 100 / total).min(100))
+                    } else {
+                        format!("缩放 {:.0}%", b.zoom * 100.)
+                    };
+                    r.child(
+                        col()
+                            .w(px(148.))
+                            .gap(px(8.))
+                            .flex_none()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .child(
+                                        mono(cx)
+                                            .text_color(t.muted)
+                                            .text_size(ui_size(13.))
+                                            .child(pages),
+                                    )
+                                    .child(
+                                        mono(cx)
+                                            .text_size(ui_size(12.))
+                                            .text_color(t.accent)
+                                            .bg(t.soft)
+                                            .rounded(px(6.))
+                                            .px(px(6.))
+                                            .child(badge),
+                                    ),
                             )
-                        }),
-                )
-            })
+                            .when(known, |c| {
+                                c.child(
+                                    div().h(px(4.)).w_full().rounded_full().bg(t.line).child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(t.accent)
+                                            .w(gpui::relative(page as f32 / total as f32)),
+                                    ),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 row()
                     .id(("separate", i))
@@ -423,7 +428,7 @@ impl WorkspaceWindow {
                                         t.accent,
                                         cx,
                                     ))
-                                    .child("拖入 PDF、Markdown、代码或文本文件，可同时打开多份"),
+                                    .child("拖入 PDF、电子书、Office 文档或文本，可同时打开多份"),
                             )
                             .child(
                                 row()
@@ -433,13 +438,6 @@ impl WorkspaceWindow {
                                         "打开文档",
                                         key("Ctrl+O"),
                                         Cmd::Open,
-                                        cx,
-                                    ))
-                                    .child(self.shortcut(
-                                        "markdown",
-                                        "新建空白文档",
-                                        key("Ctrl+N"),
-                                        Cmd::NewDraft,
                                         cx,
                                     ))
                                     .child(self.shortcut(
@@ -469,6 +467,79 @@ impl WorkspaceWindow {
                             )),
                     ),
             );
+        // 新建是独立操作，放在拖放区外。点击卡片不会冒泡成“打开文件”。
+        // 窄窗或大字号用两行三列，各格式保留完整名称和文件后缀。
+        let formats = [
+            ("Markdown", "md", 0x765baa),
+            ("纯文本", "txt", 0x516677),
+            ("Word", "docx", 0x2d66b0),
+            ("Excel", "xlsx", 0x247550),
+            ("CSV", "csv", 0x208081),
+            ("JSON", "json", 0xa96d29),
+        ];
+        let columns = if width < 650. * c.ui_font_scale { 3 } else { 6 };
+        desk = desk
+            .child(
+                row()
+                    .mt(px(if short { 10. } else { 24. }))
+                    .mb(px(10.))
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_size(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("新建文件"),
+                    )
+                    .child(div().h(px(1.)).bg(t.line).flex_1())
+                    .child(
+                        mono(cx)
+                            .text_color(t.muted)
+                            .text_size(ui_size(12.))
+                            .child("Ctrl+N  ·  Markdown"),
+                    ),
+            )
+            .child(col().gap_2().children(formats.chunks(columns).map(|chunk| {
+                row()
+                    .gap_2()
+                    .children(chunk.iter().map(|&(label, ext, ink)| {
+                        let ink = mix(rgb(ink), t.ink, 0.18);
+                        col()
+                            .id(ext)
+                            .flex_1()
+                            .min_w_0()
+                            .justify_center()
+                            .items_center()
+                            .h(px(if short { 58. } else { 76. }))
+                            .gap(px(4.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(t.line)
+                            .bg(t.surface)
+                            .cursor_pointer()
+                            .hover(move |d| {
+                                d.border_color(ink)
+                                    .bg(mix(t.surface, ink, 0.06))
+                                    .shadow_sm()
+                            })
+                            .active(move |d| d.bg(t.soft))
+                            .child(
+                                mono(cx)
+                                    .text_size(ui_size(12.))
+                                    .text_color(ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!(".{ext}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_size(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(label),
+                            )
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.act(Cmd::NewDraft(ext), w, cx)
+                            }))
+                    }))
+            })));
         if recent_enabled {
             desk = desk.child(
                 row()

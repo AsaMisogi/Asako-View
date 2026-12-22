@@ -139,6 +139,9 @@ impl TabEntry {
 }
 pub type SharedFile = Rc<RefCell<TextFile>>;
 pub struct TextFile {
+    draft_name: String,
+    /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
+    pub office: Option<Arc<asako_office::OfficeFile>>,
     pub path: Option<PathBuf>,
     pub kind: DocumentKind,
     pub lang: SyntaxLang,
@@ -147,8 +150,6 @@ pub struct TextFile {
     pub saved_format: FileFormat,
     pub buf: TextBuffer,
     pub preview: Preview,
-    // 后台重新解析前，旧块表到当前缓冲的坐标变换。跨块点击不必等 105ms。
-    pub edits: Vec<(Range<usize>, usize)>,
     pub projecting: bool,
     pub saving: bool,
     pub queued: bool,
@@ -170,8 +171,39 @@ pub struct Preview {
     pub tones: Vec<asako_text::TokenKind>,
 }
 impl Preview {
+    pub fn office_outline(&mut self, office: &asako_office::OfficeFile, b: &TextBuffer) {
+        use asako_office::Layout;
+        let mut entries = vec![];
+        let mut add = |line, level, title| {
+            if let Some(byte_offset) = b.line_start(line) {
+                entries.push(TextOutlineItem {
+                    title,
+                    level,
+                    line,
+                    byte_offset,
+                });
+            }
+        };
+        match &office.layout {
+            Layout::Workbook(sheets) => {
+                for sheet in sheets {
+                    add(sheet.start, 1, sheet.name.clone());
+                }
+            }
+            Layout::Word(paragraphs) => {
+                for (i, p) in paragraphs.iter().enumerate() {
+                    if p.level > 0
+                        && let Some(title) = b.line(i)
+                    {
+                        add(i, p.level, title.to_string());
+                    }
+                }
+            }
+        }
+        self.outline = entries;
+    }
     pub fn build(text: &str, lang: SyntaxLang, json: bool, revision: u64) -> Self {
-        let mut md = (lang == SyntaxLang::Markdown).then(|| MarkdownDoc::parse(text));
+        let mut md = (lang == SyntaxLang::Markdown).then(|| MarkdownDoc::for_editor(text));
         let mut invalid = None;
         let pretty = if json {
             match serde_json::from_str::<serde_json::Value>(text) {
@@ -334,10 +366,40 @@ impl TextFile {
         path: Option<PathBuf>,
         encoding: Option<asako_text::TextEncoding>,
     ) -> anyhow::Result<Self> {
-        let p = path.as_deref().unwrap_or(Path::new("未命名.md"));
+        Self::open(path, encoding, "未命名.md".into())
+    }
+    /// 草稿名仅用于识别语法、标签和另存为的建议名，不是磁盘路径。
+    pub fn draft_name(ext: &str, number: usize) -> String {
+        if number == 1 {
+            format!("未命名.{ext}")
+        } else {
+            format!("未命名 {number}.{ext}")
+        }
+    }
+    pub fn draft(name: String) -> anyhow::Result<Self> {
+        Self::open(None, None, name)
+    }
+    fn open(
+        path: Option<PathBuf>,
+        encoding: Option<asako_text::TextEncoding>,
+        draft_name: String,
+    ) -> anyhow::Result<Self> {
+        let p = path.as_deref().unwrap_or(Path::new(&draft_name));
         let lang = SyntaxLang::from_path(p);
         let kind = DocumentKind::from_path(p).unwrap_or(DocumentKind::PlainText);
-        let decoded = if let Some(enc) = encoding {
+        let mut office = None;
+        let decoded = if matches!(kind, DocumentKind::Word | DocumentKind::Workbook) {
+            let (layout, text) = if path.is_none() {
+                asako_office::OfficeFile::blank(kind == DocumentKind::Workbook)?
+            } else {
+                asako_office::OfficeFile::load(p)?
+            };
+            office = Some(Arc::new(layout));
+            asako_text::DecodedText {
+                text,
+                format: FileFormat::default(),
+            }
+        } else if let Some(enc) = encoding {
             asako_text::decode_with(&std::fs::read(p)?, enc)?
         } else if path.is_some() {
             asako_text::load(p)?
@@ -347,17 +409,22 @@ impl TextFile {
         let json = p
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("json"));
-        let preview = Preview::build(&decoded.text, lang, json, 0);
+        let mut preview = Preview::build(&decoded.text, lang, json, 0);
+        let buf = TextBuffer::new(&decoded.text);
+        if let Some(o) = &office {
+            preview.office_outline(o, &buf);
+        }
         Ok(Self {
+            office,
             key: file_key(p),
+            draft_name,
             kind,
             lang,
             saved_format: decoded.format.clone(),
             format: decoded.format,
-            buf: TextBuffer::new(&decoded.text),
+            buf,
             path,
             preview,
-            edits: vec![],
             projecting: false,
             saving: false,
             queued: false,
@@ -369,7 +436,7 @@ impl TextFile {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "未命名.md".into())
+            .unwrap_or_else(|| self.draft_name.clone())
     }
     pub fn is_dirty(&self) -> bool {
         self.buf.is_dirty() || self.format != self.saved_format
@@ -386,35 +453,11 @@ impl TextFile {
             &self.preview.outline
         }
     }
-    pub fn current_byte(&self, mut byte: usize, right: bool) -> usize {
-        for (old, len) in &self.edits {
-            if byte > old.end || byte == old.end && (!old.is_empty() || right) {
-                byte = byte - old.len() + len;
-            } else if byte > old.start {
-                byte = old.start + if right { *len } else { 0 };
-            }
-        }
-        self.buf.text().floor_char_boundary(byte)
-    }
     pub fn block_range(&self, index: usize) -> Range<usize> {
         let Some(block) = self.preview.md.as_ref().and_then(|m| m.blocks.get(index)) else {
             return 0..self.buf.text().len();
         };
-        let start = self.current_byte(block.source_range.start, false);
-        let mut end = self.current_byte(block.source_range.end, true).max(start);
-        // 两个块无空行紧邻时，后一块行首的插入不属于前一块。
-        if let Some(next) = self
-            .preview
-            .md
-            .as_ref()
-            .and_then(|m| m.blocks.get(index + 1))
-        {
-            end = end.min(self.current_byte(next.source_range.start, false));
-        }
-        if self.buf.text()[start..end].ends_with('\n') {
-            end -= 1;
-        }
-        start..end
+        block.source_range.clone()
     }
     pub fn display(&self, mode: ViewMode) -> &TextBuffer {
         if mode == ViewMode::Reading
@@ -432,6 +475,8 @@ pub struct InlineEdit {
     pub range: Range<usize>,
 }
 pub struct TextSession {
+    /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
+    pub first_col: usize,
     pub file: SharedFile,
     pub mode: ViewMode,
     pub flow: Flow,
@@ -440,6 +485,7 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig) -> Self {
         let mut s = Self {
+            first_col: 0,
             file,
             mode: ViewMode::Reading,
             flow: Flow::default(),
@@ -485,7 +531,7 @@ impl TextSession {
     pub fn item(&self, f: &TextFile, byte: usize) -> usize {
         if let Some(m) = self.markdown(f) {
             m.blocks
-                .partition_point(|b| f.current_byte(b.source_range.start, false) <= byte)
+                .partition_point(|b| b.source_range.start <= byte)
                 .saturating_sub(1)
         } else {
             f.display(self.mode).line_of(byte)
@@ -494,9 +540,7 @@ impl TextSession {
     pub fn top(&self, f: &TextFile) -> usize {
         let i = self.flow.list.logical_scroll_top().item_ix;
         if let Some(m) = self.markdown(f) {
-            m.blocks
-                .get(i)
-                .map_or(0, |b| f.current_byte(b.source_range.start, false))
+            m.blocks.get(i).map_or(0, |b| b.source_range.start)
         } else {
             f.display(self.mode).line_start(i).unwrap_or(0)
         }
@@ -538,7 +582,7 @@ impl TextSession {
         self.flow.move_to(p, false);
         self.flow.scroll(self.item(&f, p));
     }
-    /// 相邻项未进入绘制区时直接查块表，不把 Markdown 的空白分隔行当成目标。
+    /// 相邻项未进入绘制区时直接查块表，空白行也有独立的源码坐标。
     pub fn adjacent_block(&self, f: &TextFile, up: bool, col: usize) -> Option<usize> {
         let edit = self.inline.as_ref()?;
         let md = self.markdown(f)?;
@@ -598,7 +642,12 @@ impl WorkspaceWindow {
         }
         let mut s = TextSession::new(file, &a.config);
         if draft {
-            s.mode = ViewMode::Source;
+            let file = s.file.clone();
+            if file.borrow().office.is_some() {
+                s.bind_inline(&file.borrow());
+            } else {
+                s.mode = ViewMode::Source;
+            }
         }
         a.sessions.insert(
             id,
@@ -607,6 +656,9 @@ impl WorkspaceWindow {
                 content: TabContent::Text(s),
             },
         );
+        if draft {
+            w.focus(&self.focus, cx);
+        }
         self.attach(id, activate, home, w, cx);
     }
     pub fn current_home(&self, cx: &App) -> Option<TabId> {
@@ -670,7 +722,7 @@ mod tests {
         assert!(invalid.pretty.is_none() && invalid.invalid.is_some());
     }
     #[test]
-    fn roam_during_reparse_keeps_utf8_and_skips_separators() {
+    fn roam_during_reparse_keeps_utf8_and_blank_lines() {
         let mut f = TextFile::load(None).unwrap();
         let raw = "# 标题\n\n甲乙\n\n> 引文\n";
         f.buf = TextBuffer::new(raw);
@@ -681,13 +733,19 @@ mod tests {
         s.bind_inline(&file.borrow());
         let mut f = file.borrow_mut();
         f.buf.replace(2..2, "中");
-        f.edits.push((2..2, 3));
+        let file_ref = &mut *f;
+        file_ref
+            .preview
+            .md
+            .as_mut()
+            .unwrap()
+            .edit_blocks(file_ref.buf.text(), 2..2, 3);
         let second = f.buf.text().find("甲乙").unwrap();
-        assert_eq!(s.adjacent_block(&f, false, 0), Some(second));
+        assert_eq!(s.adjacent_block(&f, false, 0), Some(second - 1));
         s.flow.move_to(second, false);
         s.bind_inline(&f);
         assert_eq!(s.inline.as_ref().unwrap().range, second..second + 6);
-        assert_eq!(s.adjacent_block(&f, true, 2), Some(2));
+        assert_eq!(s.adjacent_block(&f, true, 2), Some(second - 1));
         assert_eq!(s.mode, ViewMode::Reading);
     }
     #[test]

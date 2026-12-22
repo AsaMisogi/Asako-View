@@ -151,14 +151,8 @@ impl WorkspaceWindow {
         let mut m = Menu::new(self, t);
         m.item("打开文件…", "open", Open, "Ctrl+O", cx);
         m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
-        m.item(
-            "新建空白文档 (Markdown)",
-            "markdown",
-            NewDraft,
-            "Ctrl+N",
-            cx,
-        );
-        m.item("新建主页标签", "home", NewHome, "Ctrl+T", cx);
+        m.item("新建 Markdown", "markdown", NewDraft("md"), "Ctrl+N", cx);
+        m.item("新建其他格式…", "home", NewHome, "Ctrl+T", cx);
         let recent = &app(cx).config.recent_files;
         if !recent.is_empty() {
             m.divider();
@@ -1121,7 +1115,19 @@ impl WorkspaceWindow {
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
-            (NewDraft, "新建 Markdown 草稿", "new markdown", "Ctrl+N"),
+            (
+                NewDraft("md"),
+                "新建 Markdown 草稿",
+                "new markdown",
+                "Ctrl+N",
+            ),
+            (NewDraft("txt"), "新建纯文本", "new txt", ""),
+            (NewDraft("docx"), "新建 Word 文档", "new word docx", ""),
+            (NewDraft("xlsx"), "新建 Excel 工作簿", "new excel xlsx", ""),
+            (NewDraft("csv"), "新建 CSV", "new csv", ""),
+            (NewDraft("json"), "新建 JSON", "new json", ""),
+            (NewDraft("html"), "新建 HTML", "new html", ""),
+            (NewDraft("py"), "新建 Python 脚本", "new python py", ""),
             (NewHome, "新建主页", "new tab", "Ctrl+T"),
             (UiFont(1), "放大界面字号", "ui font up", ""),
             (UiFont(-1), "缩小界面字号", "ui font down", ""),

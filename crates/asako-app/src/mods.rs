@@ -269,7 +269,12 @@ impl WorkspaceWindow {
             ..Default::default()
         };
         if let Some(s) = e.pdf() {
-            ctx.doc_kind = "pdf".into();
+            ctx.doc_kind = if s.meta.kind == DocumentKind::Epub {
+                "ebook"
+            } else {
+                "pdf"
+            }
+            .into();
             if let Some(title) = s.meta.title.as_ref().filter(|t| !t.trim().is_empty()) {
                 ctx.doc_title = title.clone();
             }
@@ -300,6 +305,8 @@ impl WorkspaceWindow {
             ctx.doc_kind = match f.kind {
                 DocumentKind::Markdown => "markdown",
                 DocumentKind::Code => "code",
+                DocumentKind::Word => "word",
+                DocumentKind::Workbook => "excel",
                 _ => "text",
             }
             .into();
@@ -472,7 +479,7 @@ impl WorkspaceWindow {
                     "zoom_in" => Cmd::Scale(1.25),
                     "zoom_out" => Cmd::Scale(0.8),
                     "zoom_reset" => Cmd::Zoom(1.),
-                    "new" | "new_document" => Cmd::NewDraft,
+                    "new" | "new_document" => Cmd::NewDraft("md"),
                     "close" => Cmd::Close,
                     "search" => Cmd::Search,
                     "settings" => Cmd::Settings,

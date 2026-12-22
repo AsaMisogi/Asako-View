@@ -1057,6 +1057,9 @@ impl WorkspaceWindow {
                     Err(e) => format!("保存失败：{e:#}"),
                     Ok(()) if export => "已另存带标注副本 · 原书未改动".into(),
                     Ok(()) => match a.notes.saved(&meta, marks, layer) {
+                        Ok(()) if meta.kind == DocumentKind::Epub => {
+                            "标注已保存到阅读副本 · 原书未改动".into()
+                        }
                         Ok(()) => "已保存到 PDF".into(),
                         Err(e) => format!("PDF 已写入，本地状态保存失败：{e}"),
                     },

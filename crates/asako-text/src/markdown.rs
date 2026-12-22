@@ -18,6 +18,8 @@ pub struct Block {
 }
 #[derive(Debug)]
 pub enum BlockKind {
+    /// 阅读器占位行。普通 Markdown 解析不会生成它，避免改变导出与目录语义。
+    LiteralLine,
     Heading {
         level: u8,
         content: Inlines,
@@ -353,7 +355,111 @@ impl Frame<'_> {
     }
 }
 
+/// 局部重排后，未触及的块只平移坐标，保留已解析的样式、链接与嵌套结构。
+/// 子块和文字命中区与顶层块共用全文坐标，移动时必须一起修改。
+impl Block {
+    fn shift(&mut self, delta: isize) {
+        let shift = |r: &mut Range<usize>| {
+            r.start = r.start.checked_add_signed(delta).unwrap();
+            r.end = r.end.checked_add_signed(delta).unwrap();
+        };
+        let inline = |s: &mut Inline| shift(&mut s.source_range);
+        shift(&mut self.source_range);
+        match &mut self.kind {
+            BlockKind::Heading { content, .. } | BlockKind::Paragraph(content) => {
+                content.iter_mut().for_each(inline)
+            }
+            BlockKind::BlockQuote { blocks, .. } | BlockKind::Footnote { blocks, .. } => {
+                blocks.iter_mut().for_each(|b| b.shift(delta))
+            }
+            BlockKind::List { items, .. } => {
+                for i in items {
+                    shift(&mut i.source_range);
+                    if let Some(task) = &mut i.task {
+                        shift(&mut task.source_range);
+                    }
+                    i.blocks.iter_mut().for_each(|b| b.shift(delta));
+                }
+            }
+            BlockKind::Table { rows, .. } => rows.iter_mut().flatten().flatten().for_each(inline),
+            _ => {}
+        }
+    }
+}
+
 impl MarkdownDoc {
+    /// 键入、撤销和重做共用的同步路径：替换覆盖到的完整块，不等防抖定时器。
+    /// 一起解析前后相邻块，让刚输入的列表符、表格分隔线立即与上下文结合。
+    /// 跨文档引用、目录和统计仍由异步的完整解析统一校正。
+    pub fn edit_blocks(
+        &mut self,
+        text: &str,
+        old: Range<usize>,
+        inserted: usize,
+    ) -> (Range<usize>, usize) {
+        let index = |n| {
+            self.blocks
+                .partition_point(|b| b.source_range.start <= n)
+                .saturating_sub(1)
+        };
+        let first = index(old.start).saturating_sub(1);
+        let end = (index(old.end) + 2).min(self.blocks.len());
+        let delta = inserted as isize - old.len() as isize;
+        let from = self.blocks[first].source_range.start;
+        let to = self.blocks[end - 1]
+            .source_range
+            .end
+            .checked_add_signed(delta)
+            .unwrap();
+        let mut part = Self::for_editor(&text[from..to]).blocks;
+        let count = part.len();
+        for b in &mut part {
+            b.shift(from as isize);
+        }
+        if delta != 0 {
+            for b in &mut self.blocks[end..] {
+                b.shift(delta);
+            }
+        }
+        self.blocks.splice(first..end, part);
+        (first..end, count)
+    }
+
+    /// CommonMark 会跳过段间空行、文末换行和引用定义；编辑器却必须能逐行落笔。
+    /// 将解析器没有消费的物理行也放入同一张虚拟列表。块区间不含最后的 LF，
+    /// 这样 “甲\n\n” 的三个光标位置不会在后台解析后合并成一个段落。
+    pub fn for_editor(source: &str) -> Self {
+        let mut doc = Self::parse(source);
+        let mut rows = Vec::with_capacity(doc.blocks.len());
+        let mut cursor = 0;
+        let gap = |rows: &mut Vec<Block>, mut start: usize, until: usize| {
+            while start < until {
+                let end = source[start..]
+                    .find('\n')
+                    .map_or(source.len(), |n| start + n);
+                rows.push(Block {
+                    source_range: start..end,
+                    kind: BlockKind::LiteralLine,
+                });
+                start = end + 1;
+            }
+        };
+        for mut block in doc.blocks {
+            let r = &mut block.source_range;
+            let start = source[..r.start].rfind('\n').map_or(0, |n| n + 1);
+            gap(&mut rows, cursor, start);
+            // 列表等容器的事件范围有时吞掉尾部空白；只把最后一个有内容的行交给它。
+            let last = r.start + source[r.clone()].trim_end().len();
+            r.start = start;
+            r.end = source[last..].find('\n').map_or(source.len(), |n| last + n);
+            cursor = r.end + 1;
+            rows.push(block);
+        }
+        gap(&mut rows, cursor, source.len() + 1);
+        doc.blocks = rows;
+        doc
+    }
+
     pub fn parse(source: &str) -> Self {
         let opts = Options::ENABLE_TABLES
             | Options::ENABLE_FOOTNOTES

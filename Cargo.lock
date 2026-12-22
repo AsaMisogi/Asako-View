@@ -180,10 +180,11 @@ dependencies = [
 
 [[package]]
 name = "asako-app"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "asako-core",
+ "asako-office",
  "asako-pdf",
  "asako-plugin",
  "asako-text",
@@ -196,6 +197,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "tempfile",
+ "unicode-segmentation",
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "zip",
@@ -203,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "asako-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -216,8 +218,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "asako-office"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "roxmltree",
+ "similar",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "asako-pdf"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -228,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "asako-plugin"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -241,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "asako-text"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -4417,6 +4430,12 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simplecss"

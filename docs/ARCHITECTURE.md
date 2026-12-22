@@ -15,7 +15,7 @@
 | **极端缩放（单字满屏）** | 原生提供 `FPDF_RenderPageBitmapWithMatrix`（仿射矩阵 + 设备裁剪框），可精准光栅化任意局部 512×512 瓦片 | 同样支持矩阵裁剪，但 C 绑定层封装薄 | PDFium 在 6400% 缩放下内存恒定在数 MB 内 |
 | **字体、CJK 与复杂 PDF** | Chrome / Edge 同源引擎，中文/复杂渐变/透明叠加/扫描件兼容性行业顶尖 | 速度优秀，但极少数复杂中文/表单 PDF 存在边缘兼容差异 | PDFium 面对国内教材、扫描书、学术 PDF 还原度最稳 |
 | **标注写回与选词** | 完整字符级包围盒、全文搜索、原生 PDF 标注读取/创建/写回 | 支持标注，Rust 封装较底层 | PDFium 开箱即用覆盖 V1 全部交互需求 |
-| **未来多格式兼容** | 专注 PDF | 内置 EPUB/XPS 等，但耦合重且体验不如专用引擎 | 通过 `DocumentBackend` 分格式挂载专用引擎（如 `asako-markdown`、`asako-image`），架构更干净 |
+| **未来多格式兼容** | 专注 PDF | 内置 EPUB/XPS 等，但耦合重且体验不如专用引擎 | 通过 `DocumentBackend` 分格式挂载专用引擎（如 `asako-text`、`asako-office`），架构更干净 |
 
 > 若未来确有需要，只需新增 `crates/asako-mupdf` 实现同一套 `DocumentBackend` trait，即可零侵入切换或并存。
 
@@ -23,7 +23,7 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义（v0.6.0）
+├── Cargo.toml                  # Rust Workspace 定义（v0.7.0）
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
 │   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark
@@ -37,6 +37,7 @@ Asako-View/
 │   │   ├── renderer.rs         # Base 层与 512×512 局部裁剪瓦片渲染（BGRA 零冗余转换）
 │   │   ├── text.rs             # 延迟按页提取字符框、词/行聚类、选区文本合并与全文搜索
 │   │   └── save.rs             # 原生 PDF 标注读取、写入与原子安全保存（写临时文件再替换）
+│   ├── asako-office/           # Office 包读写、空白模板、旧版文档导入（零 GPUI 依赖）
 │   ├── asako-text/             # 纯逻辑多格式文本 / Markdown 引擎（零 GPUI 依赖）
 │   │   ├── encoding.rs         # BOM / UTF-8 / UTF-16 LE·BE / GB18030 检测、往返编码、有损写保护与原子保存
 │   │   ├── buffer.rs           # 行索引编辑缓冲、UTF-16/UTF-8 映射、撤销重做与全文搜索
@@ -50,6 +51,8 @@ Asako-View/
 │   │   └── runtime.rs          # 无人工上限的 Rhai 运行时、目录模块解析、Console 日志采集与协作式取消
 │   └── asako-app/              # GPUI 桌面前端应用
 │       ├── app_state.rs        # 全局跨窗口状态（TabEntry 统一主页/PDF/文本会话、写者排空协调与纹理缓存）
+│       ├── ebook.rs            # 本机分页转换和缓存，只向引擎提供阅读副本
+│       ├── text_view/office.rs # Word 行内样式、工作表列窗口与批量编辑
 │       ├── text_session.rs     # 共享文本缓冲、后台 Markdown/JSON 预览解析与主页原位替换
 │       ├── text_view.rs        # 虚拟化实时阅览渲染、原位块编辑、任务框翻转与文本 HUD
 │       ├── text_editor.rs      # 虚拟化多行源码编辑器与独立多行中文 IME EntityInputHandler
@@ -76,6 +79,7 @@ Asako-View/
 │   ├── markdown-quote/         # 示例脚本插件：将选中文本格式化为 Markdown 引用（含书名与页码）
 │   └── matcha-paper-theme/     # 示例主题插件：抹茶纸感自定义主题包
 ├── scripts/
+│   ├── fetch-calibre.ps1       # 可选：验证发行者签名，安装便携版电子书排版器
 │   └── fetch-pdfium.ps1        # 一键拉取匹配平台的官方预编译 pdfium.dll
 └── docs/                       # 愿景、架构、设计规范与插件文档
 ```
@@ -130,11 +134,23 @@ Asako-View/
 - **独立用户数据与备份（`asako-core/src/storage.rs` + `backup.rs`）**：配置（`settings.toml`）、本地标注（`annotations.toml`）与用户插件（`plugins\`）严格存放在系统目录 `%APPDATA%\AsakoView\` 下，与软件程序本体彻底分离；支持 `.asakobak`（ZIP）完整导出与导入（导入前全量验包、排空后台写者并在 `backups\` 自动留存回滚副本，导入后全窗热重载）。
 - **完全开放的开源插件体系**：启动时自动扫描 `./plugins/` 与 `%APPDATA%\AsakoView\plugins/`，允许同一插件同时提供主题、多文件 Rhai 脚本与 5 类生命周期钩子；取消操作数/大小/动作数硬限制，开放文件读写、进程/Shell、JSON/TOML、时间与 15 种宿主动作，并通过协作式取消令牌、Console 日志面板与 `--safe-mode` 保障可控调试体验。
 
-## 七、面向未来的多格式文档能力架构（`DocumentCapabilities`）
+## 七、文档能力与编辑边界
 
-随着 AsakoView 从原生 PDF 阅读器逐步演进为统一本地文档工作台（图片/漫画包、Markdown、EPUB、纯文本等），不同格式天然拥有差异化的专属能力（例如图片/漫画需要双页对开、右翻顺序与画布缩放但没有字符划词和 PDF 写回；Markdown/EPUB 需要目录大纲、全文检索和字号重排而非画布旋转）。
+`asako-core/src/document.rs` 以 `DocumentKind` 和 `DocumentCapabilities` 分派打开、工具栏、命令与保存。是否可编辑正文（`editable`）、是否支持编码转换（`text_encoding`）、是否可保存（`save_back`）是三件事。比如 Office 可以编辑但不允许直接把 ZIP 写成纯文本，电子书只能保存标注到阅读副本。
 
-为避免前端 UI 散落大量 `if kind == Pdf` 硬编码，系统在 `asako-core/src/document.rs` 中建立了声明式的 **能力驱动 UI 契约**：
-- `DocumentKind` 枚举预留 `Pdf`、`Image`、`Comic`、`Markdown`、`Epub`、`PlainText` 六类格式。
-- 每份文档通过 `DocumentMetadata::capabilities() -> DocumentCapabilities` 对外声明 11 项原子能力：`paginated`、`spread_layout`、`canvas_zoom`、`rotate`、`text_selection`、`text_search`、`canvas_annotations`、`outline`、`thumbnails`、`save_back`、`paper_invert`。
-- 前端工具栏（`tabbar.rs`）、侧栏页签（`sidebar.rs`）、底部阅读栏与视图下拉（`overlays.rs`）、右键菜单及命令路由（`window.rs`）全部通过能力位决定按钮显隐与快捷键生效范围。未来接入任何新格式引擎，只需实现 `DocumentBackend` 并声明对应能力位即可自动获得干净、克制、专属的界面形态。
+### 文本视图：保持编辑位置
+
+- 主页与命令面板共用 `NewDraft`。扩展名决定语法、空白模板和建议文件名。草稿在首次保存前没有磁盘路径，不会进入最近阅读和会话恢复。
+- 一份 `TextFile` 可供多个窗口共享，保存点与撤销记录归文件，光标、选择、滚动和工作表列窗口归视图。内部统一 UTF-8 字节偏移，系统输入边界转换 UTF-16；按可见字符移动和删除。选区、IME 候选框与光标复用实际绘制的行布局。
+- `MarkdownDoc::for_editor` 补齐解析器跳过的物理行，包括最后一个换行后的空行。编辑时同步重建受影响块及相邻块、偏移后续源区间；停笔 105 ms 后后台全量校正跨块语法和目录，按修订号过滤过期结果。
+- 行数变化只替换虚拟列表中的差异区间。等实际绘制后判断插入点是否越界，不把「尚未测量」误判成「光标在屏幕外」。缩略图只绘制可见区域，文本抓手与 PDF 导航轨分别计算。
+
+### Word 和 Excel：保留原包
+
+`asako-office` 保留打开时的临时快照。DOCX 以段落为行，先对比段落再把字符变化分配给原有文字节点。XLSX 记录每张可见工作表的起始行与实际行列号，Tab 分列、LF 分行；跨格修改必须保留结构分隔符。虚拟列表仅为可见行和一屏列创建单元格控件。原始数值、公式和显示格式不混为一谈，阅读器不执行公式。
+
+保存只改有变化的 XML，原样复制其余压缩条目。同目录临时文件写完后回读并核对正文；覆盖前复查大小和修改时间。冲突时保留内存修改与打开时的快照，用户可换路径另存。带数字签名的包、无法安全改写的域、数组公式等不强行覆盖。旧 DOC / XLS 仅通过本机 Office 转换器导入临时目录，保存使用新格式。
+
+### 电子书：原书身份与排版副本分开
+
+`ebook::paginate` 在后台调用本地 Calibre。缓存键包含原路径、文件长度、修改时间和版式版本；排版完成并复查源文件后才发布到用户数据目录的 `books/`。传给 PDFium 的路径始终指向 PDF 副本；标签、最近文件、书签、本地批注和插件仍按原书路径识别。保存写入副本，另存为生成可分享的 PDF。原书内容或排版改变时页码可能变化，旧标注不会按文本重新锚定。

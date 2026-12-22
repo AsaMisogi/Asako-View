@@ -9,6 +9,7 @@ use gpui::{ClipboardItem, ElementInputHandler, TextAlign, TextRun};
 use std::{ops::Range, rc::Rc};
 use syntax_theme::{run, syntax};
 use text_editor::{Flow, Hit};
+pub mod office;
 
 /// 留白按已扣除侧栏和导航轨的可视宽度算；窄窗优先保证正文宽度。
 pub fn reading_width(viewport: f32, pct: u8) -> f32 {
@@ -55,7 +56,7 @@ pub struct Painter<'a> {
     pub flow: &'a Flow,
     pub w: &'a mut Window,
     pub editing: bool,
-    base: usize,
+    show_caret: bool,
     live: bool,
 }
 struct LineStyle {
@@ -66,11 +67,6 @@ struct LineStyle {
     align: TextAlign,
 }
 impl Painter<'_> {
-    /// 未编辑的块仍使用原排版；鼠标、选区、任务框则必须读写实时缓冲中的字节位置。
-    fn source_range(&self, old: &Range<usize>) -> Range<usize> {
-        old.start + self.base..old.end + self.base
-    }
-
     /// run 的字节长度与传给 shape_text 的字符串完全一致。软换行后的每条
     /// 视觉行独立绘制交集，行号只在第一个基线上绘制。
     fn line(
@@ -117,7 +113,7 @@ impl Painter<'_> {
         let height = h * (line.wrap_boundaries.len() + 1) as f32;
         let geometry = self.flow.geometry.clone();
         let head = self.flow.head;
-        let caret = self.editing
+        let caret = self.show_caret
             && head >= start
             && head <= spans.last().map_or(start + text.len(), |s| s.1.end);
         let x = if wrap { 0. } else { self.flow.x };
@@ -237,6 +233,7 @@ impl Painter<'_> {
                         }
                         let _ = line.paint(origin, h, TextAlign::Left, None, w, cx);
                         let hit = Hit {
+                            cell: None,
                             origin,
                             height: h,
                             line,
@@ -323,11 +320,7 @@ impl Painter<'_> {
                     s.text.replace('\n', " ")
                 };
                 value.push_str(&label);
-                map.push((
-                    from..value.len(),
-                    self.source_range(&s.source_range),
-                    a.link.clone(),
-                ));
+                map.push((from..value.len(), s.source_range.clone(), a.link.clone()));
                 let font = if a.code {
                     &fmt.mono
                 } else if level > 0 {
@@ -424,7 +417,7 @@ impl Painter<'_> {
             return self.prose(spans, width, level, TextAlign::Left);
         }
         let source = file.buf.text();
-        let local = &source[self.base..];
+        let local = source;
         let range = b.source_range.clone();
         let mut start = range.start;
         let mut lines = col().w_full().flex_none();
@@ -449,6 +442,11 @@ impl Painter<'_> {
                     .take_while(|c| syntax(*c))
                     .count();
                 right += local[right..].chars().take_while(|c| syntax(*c)).count();
+                // 紧凑列表末尾的空格不在解析器的文本事件里，但光标可以落在它之后。
+                right += local[right..]
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
             }
             let revealed = asako_text::markdown::reveal_line(local, left..right, group);
             let mut row = self
@@ -458,7 +456,7 @@ impl Painter<'_> {
             if !prefix.is_empty() && (level > 0 || prefix.trim() == ">") {
                 let marker = self.marker(
                     prefix,
-                    self.base + line_start,
+                    line_start,
                     if level > 0 { self.fmt.hanging } else { 15. },
                     (self.fmt.size
                         * HEADING_SCALE[level as usize]
@@ -477,6 +475,23 @@ impl Painter<'_> {
         let t = fmt.t;
         let em = fmt.size;
         match &b.kind {
+            BlockKind::LiteralLine => {
+                let r = b.source_range.clone();
+                let raw = &file.buf.text()[r.clone()];
+                self.line(
+                    raw,
+                    r.start,
+                    vec![run(&fmt.reading, raw.len(), t.ink)],
+                    vec![],
+                    LineStyle {
+                        width,
+                        em,
+                        leading: if raw.is_empty() { 1.3 } else { 1.88 },
+                        wrap: true,
+                        align: TextAlign::Left,
+                    },
+                )
+            }
             BlockKind::Heading { level, content } => self
                 .live_prose(b, content, width, *level, file)
                 .pt(px(em * 0.72))
@@ -484,6 +499,7 @@ impl Painter<'_> {
                     d.pb(px(em * 0.48)).border_b_1().border_color(t.line)
                 }),
             BlockKind::Paragraph(spans) => self.live_prose(b, spans, width, 0, file),
+            BlockKind::Rule if self.live => self.live_prose(b, &[], width, 0, file),
             BlockKind::Rule => div().my_3().bg(t.line).h(px(1.)).w_full(),
             BlockKind::BlockQuote { callout, blocks } => {
                 let (color, title) = match callout {
@@ -537,11 +553,17 @@ impl Painter<'_> {
                             .justify_center()
                             .text_color(t.accent)
                             .text_size(px(em));
-                        if self.live {
-                            let from = self.source_range(&item.source_range).start;
+                        let line_start = item.source_range.start;
+                        let content = item.blocks.first().map(|b| b.source_range.start);
+                        // 不把整张列表一起切成源码。只有光标进入前缀才露出该项的原始标记。
+                        if self.live
+                            && self.flow.head >= line_start
+                            && self.flow.head < content.unwrap_or(item.source_range.end)
+                        {
+                            let from = item.source_range.start;
                             let raw = &file.buf.text()[from..];
                             let marker = if let Some(task) = &item.task {
-                                self.source_range(&task.source_range).end - from
+                                task.source_range.end - from
                             } else {
                                 raw.find(char::is_whitespace).unwrap_or(0)
                             };
@@ -549,8 +571,8 @@ impl Painter<'_> {
                                 marker + raw[marker..].chars().take_while(|c| *c == ' ').count();
                             mark = mark.child(self.marker(&raw[..n], from, 35., em * 1.88));
                         } else if let Some(task) = &item.task {
-                            let mut task = task.clone();
-                            task.source_range = self.source_range(&task.source_range);
+                            let task = task.clone();
+
                             let view = fmt.view.clone();
                             let id = fmt.id;
                             mark = mark.child(
@@ -600,11 +622,56 @@ impl Painter<'_> {
                                 start.map_or_else(|| "•".into(), |n| format!("{}.", n + i as u64)),
                             );
                         }
-                        row().items_start().child(mark).child(
+                        let mut body =
                             col().flex_1().min_w_0().gap_1().children(
                                 item.blocks.iter().map(|b| self.block(b, width - 35., file)),
-                            ),
-                        )
+                            );
+                        if item.blocks.is_empty() {
+                            let tail = file.buf.text()[line_start..]
+                                .split('\n')
+                                .next()
+                                .unwrap()
+                                .len();
+                            body = body.child(self.line(
+                                "",
+                                line_start + tail,
+                                vec![],
+                                vec![],
+                                LineStyle {
+                                    width: width - 35.,
+                                    em,
+                                    leading: 1.88,
+                                    wrap: true,
+                                    align: TextAlign::Left,
+                                },
+                            ));
+                        }
+                        let mut group = col().w_full();
+                        if i > 0 {
+                            // 松散列表内部的空行不属于任何段落，但仍是可点击、可输入的行。
+                            let text = file.buf.text();
+                            let prev = items[i - 1].source_range.start;
+                            let end = prev + text[prev..line_start].trim_end().len();
+                            let first = file.buf.line_of(end) + 1;
+                            for row in first..file.buf.line_of(line_start) {
+                                let range = file.buf.line_range(row).unwrap();
+                                let raw = &text[range.clone()];
+                                group = group.child(self.line(
+                                    raw,
+                                    range.start,
+                                    vec![run(&fmt.reading, raw.len(), t.ink)],
+                                    vec![],
+                                    LineStyle {
+                                        width,
+                                        em,
+                                        leading: 1.3,
+                                        wrap: true,
+                                        align: TextAlign::Left,
+                                    },
+                                ));
+                            }
+                        }
+                        group.child(row().items_start().child(mark).child(body))
                     }))
             }
             BlockKind::CodeBlock { language, code } => {
@@ -612,7 +679,7 @@ impl Painter<'_> {
                     SyntaxLang::from_label(language.split_whitespace().next().unwrap_or_default());
                 let mut state = HighlightState::default();
                 let copy = code.clone();
-                let range = self.source_range(&b.source_range);
+                let range = b.source_range.clone();
                 let mut source = range.start;
                 let raw = file.buf.text().get(range.clone()).unwrap_or("");
                 if raw.trim_start().starts_with("\u{60}\u{60}\u{60}")
@@ -726,7 +793,7 @@ impl Painter<'_> {
                                 let sp = if self.live
                                     && let (Some(a), Some(z)) = (sp.first(), sp.last())
                                 {
-                                    let local = &file.buf.text()[self.base..];
+                                    let local = file.buf.text();
                                     let start = a.source_range.start;
                                     let end = z.source_range.end;
                                     let first =
@@ -833,52 +900,24 @@ impl Painter<'_> {
         let mut body = col()
             .flex_none()
             .w(px(width))
-            .when(prose, |d| d.mb(px(fmt.size * 0.82)));
-        self.live = s.inline.as_ref().is_some_and(|e| e.index == i);
+            .when(prose && f.kind == DocumentKind::PlainText, |d| {
+                d.mb(px(fmt.size * 0.42))
+            });
+        self.live = s.inline.as_ref().is_some_and(|e| e.index == i) && s.flow.range().is_empty();
         if let Some(m) = s.markdown(&f) {
-            let range = s
-                .inline
-                .as_ref()
-                .filter(|e| e.index == i)
-                .map_or_else(|| f.block_range(i), |e| e.range.clone());
-            if let Some(block) = m.blocks.get(i)
-                && (f.edits.is_empty()
-                    || f.edits.iter().all(|e| block.source_range.end < e.0.start))
-            {
+            if let Some(block) = m.blocks.get(i) {
                 body = body.child(self.block(block, width, &f));
-            } else {
-                // 后台块表尚未就绪时，只解析当前可见项。所有 span 加回绝对字节基址。
-                self.base = range.start;
-                let raw = &b.text()[range.clone()];
-                let local = asako_text::MarkdownDoc::parse(raw);
-                for block in &local.blocks {
-                    body = body.child(self.block(block, width, &f));
-                }
-            }
-            // 空文档、Enter 后的空白尾行也要生成 Hit，IME 才能取得候选窗坐标。
-            let raw = &b.text()[range.clone()];
-            if range.is_empty()
-                || (self.live && raw.ends_with('\n'))
-                || (m.blocks.is_empty() && raw.trim().is_empty())
-            {
-                let tail = if self.live { range.end } else { range.start };
-                body = body.child(self.line(
-                    "",
-                    tail,
-                    vec![],
-                    vec![],
-                    LineStyle {
-                        width,
-                        em: fmt.size,
-                        leading: 1.88,
-                        wrap: true,
-                        align: TextAlign::Left,
-                    },
-                ));
             }
         } else if let Some(line) = b.line(i) {
             let start = b.line_start(i).unwrap();
-            if prose && f.kind == DocumentKind::PlainText {
+            if prose && let Some(book) = &f.office {
+                body = body.child(match &book.layout {
+                    asako_office::Layout::Word(paras) => self.word(paras.get(i), line, start),
+                    asako_office::Layout::Workbook(_) => {
+                        self.grid_row(s, book.sheet(i).unwrap(), i, line, start)
+                    }
+                });
+            } else if prose && f.kind == DocumentKind::PlainText {
                 let heading = f
                     .preview
                     .outline
@@ -920,7 +959,9 @@ impl Painter<'_> {
         row()
             .w_full()
             .justify_center()
-            .when(i == 0, |d| d.pt(px(if prose { 30. } else { 14. })))
+            .when(i == 0 && f.kind != DocumentKind::Workbook, |d| {
+                d.pt(px(if prose { 30. } else { 14. }))
+            })
             .child(body)
     }
 }
@@ -1110,13 +1151,35 @@ impl WorkspaceWindow {
                     s.bind_inline(&file.borrow());
                 }
                 let range = tab(cx, id).flow().unwrap().range();
-                text_editor::replace(id, range, &value, false, cx);
+                if !text_editor::replace(id, range, &value, false, cx)
+                    && tab(cx, id).text().is_some()
+                {
+                    self.notify(
+                        "无法编辑：请检查工作表保护和粘贴范围，不能跨表或超出当前行列",
+                        cx,
+                    );
+                }
             }
             All => {
                 let e = tab_mut(cx, id);
                 if let Some(s) = e.text_mut() {
-                    s.flow.anchor = 0;
-                    s.flow.head = s.file.borrow().display(s.mode).text().len();
+                    let file = s.file.clone();
+                    let f = file.borrow();
+                    let buf = f.display(s.mode);
+                    // 工作簿的缓冲包含所有可见表，Ctrl+A 仅作用于当前工作表。
+                    let range = f
+                        .office
+                        .as_ref()
+                        .and_then(|book| book.sheet(buf.line_of(s.flow.head)))
+                        .map(|sheet| {
+                            let last = sheet.start + sheet.rows.len() - 1;
+                            buf.line_start(sheet.start).unwrap()..buf.line_range(last).unwrap().end
+                        })
+                        .unwrap_or(0..buf.text().len());
+                    s.flow.anchor = range.start;
+                    s.flow.move_to(range.end, true);
+                    s.bind_inline(&f);
+                    w.notify_text_selection_changed(&self.focus);
                 } else if let Some(s) = e.pdf_mut() {
                     s.source.select_page();
                 }
@@ -1236,7 +1299,12 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let reading = tab(cx, id).mode() == ViewMode::Reading;
         let mut pill = row().flex_none().bg(t.chrome).p(px(3.)).rounded(px(11.));
-        for (label, on) in [("阅览", reading), ("源码", !reading)] {
+        let labels = match tab(cx, id).text().map(|s| s.file.borrow().kind) {
+            Some(DocumentKind::Word) => ["阅览", "正文"],
+            Some(DocumentKind::Workbook) => ["表格", "数据"],
+            _ => ["阅览", "源码"],
+        };
+        for (label, on) in [(labels[0], reading), (labels[1], !reading)] {
             let button = row()
                 .id(label)
                 .w(px(46.))
@@ -1255,7 +1323,10 @@ impl WorkspaceWindow {
                         .hover(move |d| d.text_color(t.ink))
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
                 })
-                .tooltip(|_, cx| cx.new(|_| Tip("切换阅览 / 源码|Ctrl+E".into())).into())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| Tip(format!("切换{} / {}|Ctrl+E", labels[0], labels[1])))
+                        .into()
+                })
                 .child(label);
             pill = pill.child(button);
         }
@@ -1337,10 +1408,19 @@ impl WorkspaceWindow {
             let file = s.file.borrow();
             let st = &file.preview.stats;
             let (r, col) = file.display(s.mode).byte_to_line_col(f.head);
-            (
-                format!("{}:{} ", r + 1, col + 1),
-                format!("{} 字符 · {} 汉字", st.chars, st.han),
-            )
+            if let Some(book) = &file.office
+                && file.kind == DocumentKind::Workbook
+            {
+                (
+                    office::status(book, &file.buf, f.head).unwrap_or_default(),
+                    "Tab 换列 · Enter 换行".into(),
+                )
+            } else {
+                (
+                    format!("{}:{} ", r + 1, col + 1),
+                    format!("{} 字符 · {} 汉字", st.chars, st.han),
+                )
+            }
         } else {
             let s = e.pdf().unwrap();
             (
@@ -1378,36 +1458,39 @@ impl WorkspaceWindow {
                         ))
                     })
                     .when(width > 840., |d| d.child(div().px_2().child(extra)))
-                    .when_some(e.text(), |d, s| {
-                        let file = s.file.borrow();
-                        let format = &file.format;
-                        let anchor = self.encoding_anchor.clone();
-                        d.child(
-                            row()
-                                .relative()
-                                .child(self.text_chip(
-                                    format!("{} ▾", format.encoding.short_label()),
-                                    Cmd::Encoding(EncodingMode::Convert),
-                                    matches!(self.modal, Modal::EncodingMenu(_)),
-                                    cx,
-                                ))
-                                .child(self.text_chip(
-                                    if format.mixed_endings.is_empty() {
-                                        format.line_ending.label()
-                                    } else {
-                                        "混合"
-                                    },
-                                    Cmd::Encoding(EncodingMode::Convert),
-                                    false,
-                                    cx,
-                                ))
-                                .child(
-                                    gpui::canvas(|_, _, _| (), move |b, _, _, _| anchor.set(b))
-                                        .absolute()
-                                        .inset_0(),
-                                ),
-                        )
-                    })
+                    .when_some(
+                        e.text().filter(|s| s.file.borrow().office.is_none()),
+                        |d, s| {
+                            let file = s.file.borrow();
+                            let format = &file.format;
+                            let anchor = self.encoding_anchor.clone();
+                            d.child(
+                                row()
+                                    .relative()
+                                    .child(self.text_chip(
+                                        format!("{} ▾", format.encoding.short_label()),
+                                        Cmd::Encoding(EncodingMode::Convert),
+                                        matches!(self.modal, Modal::EncodingMenu(_)),
+                                        cx,
+                                    ))
+                                    .child(self.text_chip(
+                                        if format.mixed_endings.is_empty() {
+                                            format.line_ending.label()
+                                        } else {
+                                            "混合"
+                                        },
+                                        Cmd::Encoding(EncodingMode::Convert),
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(
+                                        gpui::canvas(|_, _, _| (), move |b, _, _, _| anchor.set(b))
+                                            .absolute()
+                                            .inset_0(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(width > 540., |d| d.child(div().px_1().child(status)))
                     .child(self.text_chip(
                         if c.source_word_wrap {
@@ -1432,8 +1515,10 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
-        let width =
-            (f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width()).max(1.);
+        let width = (f32::from(w.viewport_size().width)
+            - self.sidebar_width()
+            - self.flow_rail_width(id, cx))
+        .max(1.);
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         if flow.motion.running() {
             let dy = flow.motion.frame(frame.now);
@@ -1452,8 +1537,12 @@ impl WorkspaceWindow {
         let size = flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame);
         let c = &app(cx).config;
         let reading = !pdf && tab(cx, id).mode() == ViewMode::Reading;
-        let numbers = reading && c.reading_line_numbers;
-        let column = if pdf || reading {
+        let grid = reading
+            && tab(cx, id)
+                .text()
+                .is_some_and(|s| s.file.borrow().kind == DocumentKind::Workbook);
+        let numbers = reading && !grid && c.reading_line_numbers;
+        let column = if pdf || reading && !grid {
             column_width(width, c.reading_margin_pct, numbers)
         } else {
             width
@@ -1471,9 +1560,41 @@ impl WorkspaceWindow {
             view: cx.weak_entity(),
         };
         let input_ready = !pdf && self.modal == Modal::None && self.closing.is_none();
+        if grid {
+            office::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
+        }
         let editing = self.modal == Modal::None
             && self.closing.is_none()
             && tab(cx, id).text().is_some_and(TextSession::editable);
+        let focused = editing && w.is_window_active() && self.focus.is_focused(w);
+        // 不为闪烁跑常驻动画。每次只预约下一次明暗切换，离开编辑或窗口失焦即停。
+        let mut show_caret = focused;
+        if let Some(flow) = tab_mut(cx, id).flow_mut() {
+            if !focused || !flow.range().is_empty() || flow.marked.is_some() {
+                flow.blink_timer = None;
+                show_caret &= flow.range().is_empty();
+            } else {
+                let ms = flow.blink_start.elapsed().as_millis() as u64;
+                show_caret = ms % 1060 < 530;
+                if flow.blink_timer.is_none() {
+                    let timer = cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(530 - ms % 530))
+                            .await;
+                        cx.update(|cx| {
+                            if let Some(entry) = state(cx).sessions.get_mut(&id) {
+                                let owner = entry.owner;
+                                if let Some(flow) = entry.flow_mut() {
+                                    flow.blink_timer = None;
+                                    cx.notify(owner);
+                                }
+                            }
+                        });
+                    });
+                    tab_mut(cx, id).flow_mut().unwrap().blink_timer = Some(timer);
+                }
+            }
+        }
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         // GPUI 每帧自动布局可见项，宽度变化也会自动清空测量缓存。
         // 只在字号动画落定后更新离屏高度，避免每帧遍历整本书的 SumTree。
@@ -1501,6 +1622,9 @@ impl WorkspaceWindow {
             .bg(t.surface);
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
+            if grid && let Some(book) = &f.office {
+                page = page.child(office::controls(id, s, book, column, size, cx));
+            }
             let hint = if f.format.lossy {
                 Some("解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。")
             } else if reading && f.preview.pretty.is_some() {
@@ -1518,22 +1642,6 @@ impl WorkspaceWindow {
                         .bg(t.soft)
                         .child(hint.to_string()),
                 );
-            }
-            if s.flow.reveal {
-                let item = s.item(&f, s.flow.head);
-                if list.bounds_for_item(item).is_none_or(|b| {
-                    b.top()
-                        >= w.viewport_size().height
-                            - px(if self.hud_visible(cx) { 55. } else { 0. })
-                        || b.bottom() <= px(self.header(cx))
-                }) {
-                    let top = list.logical_scroll_top().item_ix;
-                    if item > top && list.bounds_for_item(item).is_some() {
-                        list.scroll_to_reveal_item(item);
-                    } else if item != top {
-                        s.flow.scroll(item);
-                    }
-                }
             }
         }
         let focus = self.focus.clone();
@@ -1573,8 +1681,8 @@ impl WorkspaceWindow {
                         flow: e.flow().unwrap(),
                         w,
                         editing,
+                        show_caret,
                         live: false,
-                        base: 0,
                     };
                     let d = if let Some(s) = e.text() {
                         painter.text_item(s, i)
@@ -1597,27 +1705,57 @@ impl WorkspaceWindow {
                             w.handle_input(&focus, ElementInputHandler::new(b, input), cx);
                         }
                         let wrap = app(cx).config.source_word_wrap;
-                        let f = tab_mut(cx, id).flow_mut().unwrap();
-                        if std::mem::take(&mut f.reveal)
-                            && let Some(c) = f.caret(f.head)
-                        {
-                            let dy = if c.top() < b.top() {
-                                c.top() - b.top()
-                            } else {
-                                (c.bottom() - b.bottom()).max(px(0.))
-                            };
-                            let before = f.x;
-                            if !wrap {
-                                f.x = (f.x
-                                    + f32::from(
-                                        (c.left() - b.left() - px(100.)).min(px(0.))
-                                            + (c.right() - b.right() + px(18.)).max(px(0.)),
-                                    ))
-                                .max(0.);
-                            }
-                            if dy != px(0.) || before != f.x {
-                                f.list.scroll_by(dy);
-                                w.refresh();
+                        // 先画、再看插入点是否真的出界。刚换行时新项还没量过，
+                        // bounds_for_item 返回 None 并不等于它在屏幕之外。
+                        let entry = tab_mut(cx, id);
+                        let f = entry.flow_mut().unwrap();
+                        if std::mem::take(&mut f.reveal) {
+                            if let Some(c) = f.caret(f.head) {
+                                let dy = if c.top() < b.top() {
+                                    c.top() - b.top()
+                                } else {
+                                    (c.bottom() - b.bottom()).max(px(0.))
+                                };
+                                let before = f.x;
+                                if !wrap {
+                                    f.x = (f.x
+                                        + f32::from(
+                                            (c.left() - b.left() - px(100.)).min(px(0.))
+                                                + (c.right() - b.right() + px(18.)).max(px(0.)),
+                                        ))
+                                    .max(0.);
+                                }
+                                if dy != px(0.) || before != f.x {
+                                    f.list.scroll_by(dy);
+                                    w.refresh();
+                                }
+                            } else if let Some(s) = entry.text() {
+                                let item = s.item(&s.file.borrow(), s.flow.head);
+                                let list = &s.flow.list;
+                                let top = list.logical_scroll_top().item_ix;
+                                let moved = if item < top {
+                                    s.flow.scroll(item);
+                                    true
+                                } else if let Some(row) = list.bounds_for_item(item) {
+                                    let dy = row.bottom() - b.bottom();
+                                    if row.top() >= b.bottom() {
+                                        list.scroll_by(dy.min(row.top() - b.top()));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    // 远距离跳转到未测量的目标时，保留约半屏上文。
+                                    list.scroll_to(gpui::ListOffset {
+                                        item_ix: item,
+                                        offset_in_item: -b.size.height * 0.45,
+                                    });
+                                    true
+                                };
+                                if moved {
+                                    entry.flow_mut().unwrap().reveal = true;
+                                    w.refresh();
+                                }
                             }
                         }
                         w.on_mouse_event(move |e: &gpui::ScrollEvent, phase, w, cx| {

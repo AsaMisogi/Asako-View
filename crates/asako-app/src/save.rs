@@ -210,7 +210,13 @@ impl WorkspaceWindow {
             }
             return;
         }
-        if !copy && let Some(path) = path {
+        let legacy = path
+            .as_deref()
+            .is_some_and(asako_office::OfficeFile::legacy);
+        if !copy
+            && !legacy
+            && let Some(path) = path
+        {
             return self.write_text(id, file, path, None, w, cx);
         }
         let dir = path
@@ -218,6 +224,9 @@ impl WorkspaceWindow {
             .and_then(Path::parent)
             .unwrap_or(Path::new("."));
         let mut name = file.borrow().title();
+        if legacy {
+            name.push('x');
+        }
         if export.is_some() {
             name.insert_str(name.rfind('.').unwrap_or(name.len()), " - 副本");
         }
@@ -227,7 +236,13 @@ impl WorkspaceWindow {
             let _ = this.update_in(cx, |this, w, cx| match result {
                 Ok(Some(mut path)) => {
                     if path.extension().is_none() && DocumentKind::from_path(&path).is_none() {
-                        path.set_extension("md");
+                        let suggested = file.borrow().title();
+                        let ext = match file.borrow().kind {
+                            DocumentKind::Word => "docx",
+                            DocumentKind::Workbook => "xlsx",
+                            _ => suggested.rsplit_once('.').map_or("txt", |(_, ext)| ext),
+                        };
+                        path.set_extension(ext);
                         if path.exists() {
                             return this.save_error("同名文件已存在，请指定完整文件名", cx);
                         }
@@ -261,8 +276,16 @@ impl WorkspaceWindow {
         {
             return self.save_error("原标签已关闭", cx);
         }
-        if DocumentKind::from_path(&path).is_none_or(|k| k == DocumentKind::Pdf) {
-            return self.save_error("请选择受支持的文本扩展名，不能覆盖 PDF", cx);
+        let dest = DocumentKind::from_path(&path);
+        if file.borrow().office.is_some() {
+            if dest != Some(file.borrow().kind)
+                || export.is_some()
+                || asako_office::OfficeFile::legacy(&path)
+            {
+                return self.save_error("Word 请另存为 .docx，Excel 请另存为 .xlsx", cx);
+            }
+        } else if !dest.is_some_and(|k| k.capabilities().text_encoding) {
+            return self.save_error("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档", cx);
         }
         if app(cx).shared(&key).is_some_and(|s| !Rc::ptr_eq(&file, &s))
             || app(cx).writing.contains(&key)
@@ -300,10 +323,15 @@ impl WorkspaceWindow {
         f.buf.end_edit_group();
         let revision = f.buf.revision();
         let text = f.buf.text().to_owned();
+        let office = f.office.clone();
         drop(f);
         state(cx).writing.insert(key.clone());
         let task = cx.background_spawn(async move {
-            let result = asako_text::save_atomic(&path, &text, &format);
+            let result = if let Some(office) = office {
+                office.save(&path, &text).map(|book| Some(Arc::new(book)))
+            } else {
+                asako_text::save_atomic(&path, &text, &format).map(|_| None)
+            };
             (path, format, result)
         });
         let handle = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
@@ -314,7 +342,10 @@ impl WorkspaceWindow {
                 state(cx).writing.remove(&key);
                 let mut f = file.borrow_mut();
                 f.saving = false;
-                if result.is_ok() && export.is_none() {
+                if let Ok(office) = &result
+                    && export.is_none()
+                {
+                    f.office = office.clone();
                     f.buf.saved_snapshot(revision);
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
@@ -329,6 +360,8 @@ impl WorkspaceWindow {
                     drop(f);
                     if changed {
                         state(cx).recent(path);
+                    }
+                    if changed || office.is_some() {
                         text_editor::rebuild(&file, cx);
                     }
                 }

@@ -656,6 +656,7 @@ pub fn paint(
 pub fn format(kind: DocumentKind) -> &'static str {
     match kind {
         DocumentKind::Pdf => "pdf",
+        DocumentKind::Epub => "book",
         DocumentKind::Markdown => "markdown",
         DocumentKind::Code => "code",
         _ => "file",
@@ -668,7 +669,7 @@ impl TabEntry {
     pub fn icon(&self) -> &'static str {
         match &self.content {
             TabContent::Home => "home",
-            TabContent::Pdf(_) => "pdf",
+            TabContent::Pdf(s) => format(s.meta.kind),
             TabContent::Text(s) => format(s.file.borrow().kind),
         }
     }

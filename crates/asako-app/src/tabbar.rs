@@ -753,7 +753,11 @@ impl WorkspaceWindow {
             if caps.save_back {
                 left = left.child(tool(
                     "save",
-                    "写回保存到 PDF|Ctrl+S",
+                    if s.meta.kind == DocumentKind::Epub {
+                        "保存标注到阅读副本|Ctrl+S"
+                    } else {
+                        "写回保存到 PDF|Ctrl+S"
+                    },
                     SavePdf(false),
                     false,
                     cx,

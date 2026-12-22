@@ -163,7 +163,7 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
-    NewDraft,
+    NewDraft(&'static str),
     NewHome,
     Mode,
     Wrap,
@@ -263,7 +263,8 @@ impl Cmd {
         match self {
             // 文本也能原地保存，但不能走 PDF 写回管线。
             Mode | Font(_) => c.dual_mode,
-            Encoding(_) | SaveText(_) | Cut | Paste | Cmd::Undo(_) => c.editable,
+            Encoding(_) => c.editable && c.text_encoding,
+            SaveText(_) | Cut | Paste | Cmd::Undo(_) => c.editable,
             ExportText => c.paginated && !c.editable && c.dual_mode,
             SavePdf(_) => c.save_back && c.paginated,
             Search | NextHit(_) => c.text_search,
@@ -684,7 +685,8 @@ impl WorkspaceWindow {
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
             for (index, path) in paths.into_iter().enumerate() {
-                if DocumentKind::from_path(&path) != Some(DocumentKind::Pdf) {
+                let kind = DocumentKind::from_path(&path);
+                if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub)) {
                     let key = file_key(&path);
                     let Ok(shared) = cx.update(|_, cx| app(cx).shared(&key)) else {
                         break;
@@ -737,13 +739,34 @@ impl WorkspaceWindow {
                 let result = if let Some(meta) = existing {
                     Ok(Some((None, meta)))
                 } else {
-                    let layer = cx.update(|_, cx| app(cx).notes.layer(&path)).ok().flatten();
+                    let Ok((layer, cache)) =
+                        cx.update(|_, cx| (app(cx).notes.layer(&path), app(cx).data_dir.clone()))
+                    else {
+                        break;
+                    };
+                    if kind == Some(DocumentKind::Epub) {
+                        let _ = this.update(cx, |this, cx| {
+                            this.message = Some("正在排版电子书，首次打开可能需要一点时间…".into());
+                            cx.notify();
+                        });
+                    }
                     cx.background_spawn(async move {
                         if restore.is_some() && !path.is_file() {
                             return Ok(None);
                         }
                         let engine = PdfEngine::new()?;
-                        let meta = engine.open_layer(path, layer).recv().await??;
+                        let meta = if kind == Some(DocumentKind::Epub) {
+                            let dir = cache
+                                .ok_or_else(|| anyhow::anyhow!("无法创建电子书阅读副本"))?
+                                .join("books");
+                            let pages = ebook::paginate(&path, &dir)?;
+                            let mut meta = engine.open_layer(pages, layer).recv().await??;
+                            meta.path = path;
+                            meta.kind = DocumentKind::Epub;
+                            meta
+                        } else {
+                            engine.open_layer(path, layer).recv().await??
+                        };
                         Ok::<_, anyhow::Error>(Some((Some(engine), Arc::new(meta))))
                     })
                     .await
@@ -755,6 +778,9 @@ impl WorkspaceWindow {
                     .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
                     this.loading -= 1;
+                    if kind == Some(DocumentKind::Epub) {
+                        this.message = None;
+                    }
                     match result {
                         Err(e) => this.message = Some(format!("{e:#}")),
                         Ok(None) => {}
@@ -1168,14 +1194,31 @@ impl WorkspaceWindow {
                 self.nav.tabs.push(id);
                 self.activate(id, w, cx);
             }
-            NewDraft => self.add_text(
-                std::rc::Rc::new(std::cell::RefCell::new(TextFile::load(None).unwrap())),
-                true,
-                false,
-                self.current_home(cx),
-                w,
-                cx,
-            ),
+            NewDraft(ext) => {
+                // 跨窗口按实际占用的草稿名去重，关掉中间一份也不会有两个同名标签。
+                let used: HashSet<_> = app(cx)
+                    .sessions
+                    .values()
+                    .filter_map(TabEntry::text)
+                    .filter(|s| s.file.borrow().path.is_none())
+                    .map(|s| s.file.borrow().title())
+                    .collect();
+                let name = (1..)
+                    .map(|i| TextFile::draft_name(ext, i))
+                    .find(|title| !used.contains(title))
+                    .unwrap();
+                match TextFile::draft(name) {
+                    Ok(file) => self.add_text(
+                        std::rc::Rc::new(std::cell::RefCell::new(file)),
+                        true,
+                        false,
+                        self.current_home(cx),
+                        w,
+                        cx,
+                    ),
+                    Err(e) => self.notify(format!("无法创建文档：{e:#}"), cx),
+                }
+            }
             Mode => self.toggle_mode(w, cx),
             Encoding(mode) => self.modal = Modal::EncodingMenu(mode),
             LineNumbers | Margin(_) | Wrap => {
@@ -1655,7 +1698,7 @@ impl WorkspaceWindow {
                     return;
                 }
                 "e" => Mode,
-                "n" => NewDraft,
+                "n" => NewDraft("md"),
                 "t" => NewHome,
                 "s" if self
                     .nav

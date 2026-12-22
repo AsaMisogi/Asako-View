@@ -7,6 +7,7 @@ mod app_state;
 mod autostart;
 mod backup;
 mod canvas;
+mod ebook;
 mod encoding_menu;
 use encoding_menu::EncodingMode;
 mod flow_rail;

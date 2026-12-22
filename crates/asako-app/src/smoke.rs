@@ -2338,9 +2338,18 @@ impl TextCheck {
                 release(w, cx, body, 1);
                 let dragged = tab(cx, id).text().unwrap();
                 ensure!(
-                    !dragged.editable() && dragged.selected().contains("\n\n建筑"),
-                    "跨段拖选意外进入编辑或选区错误"
+                    dragged.editable() && dragged.selected().contains("\n\n建筑"),
+                    "跨段拖选未保留可替换的选区"
                 );
+                let file = dragged.file.clone();
+                let selection = dragged.flow.range();
+                let mut expected = file.borrow().buf.text().to_owned();
+                expected.replace_range(selection, "");
+                shortcut(w, cx, "backspace");
+                ensure!(file.borrow().buf.text() == expected, "跨段退格只应删除选区");
+                shortcut(w, cx, "ctrl-z");
+                w.refresh();
+                w.draw(cx).clear(cx);
                 click(w, cx, p);
                 w.refresh();
                 w.draw(cx).clear(cx);
@@ -2359,10 +2368,36 @@ impl TextCheck {
                 shortcut(w, cx, "down");
                 w.refresh();
                 w.draw(cx).clear(cx);
+                let gap = tab(cx, id).flow().unwrap();
+                ensure!(
+                    gap.caret(gap.head).is_some()
+                        && gap.head == file.borrow().buf.line_start(1).unwrap()
+                );
+                let y = gap.caret(gap.head).unwrap().top();
+                // 不能只检查字符串里有 LF，必须看到每次 Enter 后插入点实际下移。
+                for i in 1..=4 {
+                    shortcut(w, cx, "enter");
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let flow = tab(cx, id).flow().unwrap();
+                    ensure!(
+                        flow.caret(flow.head)
+                            .is_some_and(|c| c.top() >= y + px(16. * i as f32)),
+                        "空行第 {i} 次回车后光标未移动"
+                    );
+                }
+                for _ in 0..4 {
+                    shortcut(w, cx, "ctrl-z");
+                }
+                w.refresh();
+                w.draw(cx).clear(cx);
+                shortcut(w, cx, "down");
+                w.refresh();
+                w.draw(cx).clear(cx);
                 let s = tab(cx, id).text().unwrap();
                 ensure!(
                     s.mode == ViewMode::Reading
-                        && s.inline.as_ref().is_some_and(|i| i.index == 1)
+                        && s.inline.as_ref().is_some_and(|i| i.index == 2)
                         && s.flow
                             .geometry
                             .borrow()
@@ -2370,6 +2405,9 @@ impl TextCheck {
                             .any(|h| h.height == px(31.) && h.line.text.contains("**身体**")),
                     "下移没有保留段落层级或语法"
                 );
+                shortcut(w, cx, "up");
+                w.refresh();
+                w.draw(cx).clear(cx);
                 shortcut(w, cx, "up");
                 ensure!(
                     tab(cx, id)
@@ -2402,7 +2440,7 @@ impl TextCheck {
                         .unwrap()
                         .inline
                         .as_ref()
-                        .is_some_and(|i| i.index == 4)
+                        .is_some_and(|i| i.index == 8)
                 );
                 ensure!(
                     tab(cx, id)
@@ -2883,6 +2921,39 @@ impl TextCheck {
                     self.frames[30],
                     self.frames[56]
                 );
+                // 在书中间找一行实测可见的正文，不让 Ctrl+End 或鼠标滚动掩盖退格跳顶。
+                shortcut(w, cx, "ctrl-e");
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let list = tab(cx, id).flow().unwrap().list.clone();
+                let viewport = list.viewport_bounds();
+                let point = tab(cx, id)
+                    .flow()
+                    .unwrap()
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| {
+                        h.origin.y > viewport.top() + px(80.)
+                            && h.origin.y < viewport.bottom() - px(55.)
+                            && h.line.len() > 4
+                    })
+                    .map(|h| h.origin + point(px(45.), h.height * 0.5))
+                    .ok_or_else(|| anyhow::anyhow!("未找到可退格的正文行"))?;
+                click(w, cx, point);
+                let before = list.logical_scroll_top();
+                for key in ["backspace", "ctrl-z", "enter", "ctrl-z"] {
+                    shortcut(w, cx, key);
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let top = list.logical_scroll_top();
+                    ensure!(
+                        top.item_ix == before.item_ix
+                            && (top.offset_in_item - before.offset_in_item).abs() < px(1.),
+                        "缩略图开启时 {key} 改变了可见首行位置"
+                    );
+                }
+                shortcut(w, cx, "ctrl-e");
                 shortcut(w, cx, "ctrl-f");
                 root.update(cx, |v, _| v.field.set("文学"));
                 shortcut(w, cx, "enter");
@@ -2911,6 +2982,30 @@ impl TextCheck {
                     v.nav.home && v.nav.tabs.len() == prior + 1 && tab(cx, home).icon() == "home",
                     "加号未创建主页"
                 );
+                // 从真实主页开始走每种草稿的生产输入路径，包括空的 A1 和中文。
+                // 撤销应能回到干净状态；关闭后不应残留“未保存”弹窗。
+                for ext in ["txt", "docx", "xlsx", "csv", "json", "html", "py"] {
+                    let start = root.read(cx).nav.active.unwrap();
+                    root.update(cx, |v, cx| v.act(Cmd::NewDraft(ext), w, cx));
+                    ensure!(!app(cx).sessions.contains_key(&start), "{ext} 未替换主页");
+                    let draft = root.read(cx).nav.reading().unwrap();
+                    let f = tab(cx, draft).text().unwrap().file.clone();
+                    ensure!(f.borrow().path.is_none() && f.borrow().title().ends_with(ext));
+                    let input = root.read(cx).text_input.clone();
+                    input.update(cx, |input, cx| {
+                        input.replace_text_in_range(None, "测试", w, cx)
+                    });
+                    ensure!(
+                        f.borrow().buf.text().starts_with("测试") && f.borrow().is_dirty(),
+                        "{ext} 输入失败"
+                    );
+                    shortcut(w, cx, "ctrl-z");
+                    ensure!(!f.borrow().is_dirty(), "{ext} 草稿撤销失败");
+                    shortcut(w, cx, "ctrl-w");
+                    ensure!(!app(cx).sessions.contains_key(&draft), "{ext} 草稿未关闭");
+                    shortcut(w, cx, "ctrl-t");
+                }
+                let home = root.read(cx).nav.active.unwrap();
                 shortcut(w, cx, "ctrl-n");
                 ensure!(
                     root.read(cx).nav.tabs.len() == prior + 1
@@ -2932,7 +3027,7 @@ impl TextCheck {
                 );
                 root.update(cx, |v, cx| v.act(Cmd::Swap, w, cx));
                 shortcut(w, cx, "escape");
-                println!("加号新建主页、原位替换、文本收展及跨格式设置 OK");
+                println!("加号新建主页、多格式草稿输入与撤销、原位替换、文本收展及跨格式设置 OK");
             }
             10 => {
                 let input = v.text_input.clone();
