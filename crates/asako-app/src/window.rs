@@ -333,7 +333,7 @@ pub enum Modal {
 }
 #[derive(Clone, Copy)]
 pub enum Drag {
-    Split,
+    Split(usize),
     Field(usize),
     FindScroll(TabId, f32),
     Picture(picture::Grab),
@@ -1072,12 +1072,8 @@ impl WorkspaceWindow {
                 .nav
                 .active
                 .is_some_and(|t| !matches!(tab(cx, t).content, TabContent::Home));
-        let peer = self
-            .split
-            .as_ref()
-            .filter(|s| s.ids.contains(&id))
-            .and_then(|s| s.ids.iter().copied().find(|&i| i != id));
-        if peer.is_some() {
+        let peer = self.split.as_mut().and_then(|s| s.remove(id));
+        if self.split.as_ref().is_some_and(|s| s.ids.len() < 2) {
             self.split = None;
         }
         self.nav.tabs.remove(i);
@@ -1350,6 +1346,23 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         self.message = None;
+        // 完整设置、对话框与保存流程需要普通窗口的可用面积，贴图小窗不硬塞。
+        if matches!(
+            cmd,
+            Settings
+                | Reading
+                | System
+                | About
+                | Associations
+                | Mods
+                | Favorites
+                | Palette
+                | Presets
+                | ThemeMenu
+                | FileMenu
+        ) {
+            self.frame.bare = false;
+        }
         if matches!(cmd, Tree | Side | Drawer(_) | PictureEdit | PictureBatch) {
             self.leave_split(w, cx);
             self.frame.bare = false;
@@ -2200,9 +2213,8 @@ impl Render for WorkspaceWindow {
                     (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
                     w.scale_factor() as f64,
                 );
-                let s = edit(cx, id);
-                s.resize_view(dims);
-                let v = s.frame(now);
+                let v = self.paper_frame(id, dims, now, cx);
+                let s = doc(cx, id);
                 if s.motion.is_some() {
                     w.request_animation_frame();
                 }
@@ -2296,6 +2308,7 @@ impl Render for WorkspaceWindow {
         if let Some(panel) = self.find_panel(w, cx) {
             root = root.child(panel);
         }
+        let root = root.children(self.drop_preview(w, cx));
         let mut root = self.decorate(root, w, cx, &mut frame);
         // GPUI 的 Exited/Ended 会撤销 active_drag 并触发一次刷新，没有额外定时器。
         if !cx.has_active_drag() {

@@ -109,6 +109,109 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
     })
     .detach();
 }
+// 向本进程的隐藏 HWND 投递真实 Win32 消息，不移动系统指针、不激活窗口。
+// 不能用内部 GPUI MouseMove 代替：那样跳过了非客户区转发和 Windows 鼠标捕获。
+#[cfg(windows)]
+#[derive(Default)]
+struct NativeDrag {
+    normal: (i32, i32, i32, i32),
+    bare: (i32, i32, i32, i32),
+}
+#[cfg(windows)]
+impl NativeDrag {
+    fn rect(w: &Window) -> anyhow::Result<(i32, i32, i32, i32)> {
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::*,
+        };
+        let h = frame::hwnd(w).unwrap();
+        let mut p = POINT::default();
+        let mut b = RECT::default();
+        unsafe {
+            anyhow::ensure!(
+                GetClientRect(h, &mut b) != 0
+                    && ClientToScreen(h, &mut p) != 0
+                    && IsWindowVisible(h) == 0
+            );
+        }
+        Ok((p.x, p.y, b.right, b.bottom))
+    }
+    fn start(&mut self, w: &Window) -> anyhow::Result<()> {
+        self.normal = Self::rect(w)?;
+        Ok(())
+    }
+    fn check(
+        &mut self,
+        stage: &mut i32,
+        w: &mut Window,
+        cx: &mut App,
+        ratio: f64,
+    ) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let h = frame::hwnd(w).unwrap();
+        let post = |msg, wp, x: i32, y: i32| -> anyhow::Result<()> {
+            let pos = (x as u16 as isize) | ((y as u16 as isize) << 16);
+            ensure!(unsafe { PostMessageW(h, msg, wp, pos) } != 0);
+            Ok(())
+        };
+        let b = Self::rect(w)?;
+        match *stage {
+            50 => {
+                self.bare = b;
+                ensure!(
+                    (b.2 as f64 - b.3 as f64 * ratio).abs() <= ratio.max(1.),
+                    "贴图比例错误 {b:?} {ratio}"
+                );
+                let (x, y) = (b.2 / 2, b.3 / 2);
+                post(WM_LBUTTONDOWN, 1, x, y)?;
+                post(WM_MOUSEMOVE, 1, x + 34, y + 21)?;
+                post(WM_LBUTTONUP, 0, x, y)?;
+            }
+            51 => {
+                let (x, y, width, height) = self.bare;
+                ensure!(
+                    b == (x + 34, y + 21, width, height),
+                    "原生拖动未移动窗口或改变了尺寸：{:?} → {b:?}",
+                    self.bare
+                );
+                post(
+                    WM_MOUSEWHEEL,
+                    (-120i16 as u16 as usize) << 16,
+                    b.0 + width / 2,
+                    b.1 + height / 2,
+                )?;
+            }
+            52 => {
+                ensure!(
+                    b.2 < self.bare.2
+                        && b.3 < self.bare.3
+                        && (b.2 as f64 - b.3 as f64 * ratio).abs() <= ratio.max(1.),
+                    "滚轮未等比缩放 {b:?}"
+                );
+                shortcut(w, cx, "escape");
+                draw(w, cx);
+            }
+            53 => {
+                ensure!(
+                    self.normal == b,
+                    "未恢复之前的几何 {:?} → {b:?}",
+                    self.normal
+                );
+                println!(
+                    "原生客户区 {:?} → {:?}，拖动 (+34,+21)、滚轮等比缩放、Esc 还原通过",
+                    self.normal, self.bare
+                );
+                *stage = 1;
+                return Ok(());
+            }
+            _ => unreachable!(),
+        }
+        *stage += 1;
+        Ok(())
+    }
+}
 /// 首图、切换、原像素层和关闭保护使用真实 GPUI 场景，不调用文件对话框。
 /// 计时起于创建隐藏窗口之后，不计测试样本复制、桌面合成或进程启动。
 pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
@@ -117,6 +220,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
     let start = Instant::now();
     cx.spawn(async move |_, cx| {
         let mut stage = 0;
+        #[cfg(windows)]
+        let mut native_test = NativeDrag::default();
         let mut fixture = PathBuf::new();
         let mut unsaved = 0;
         let mut first = 0;
@@ -247,7 +352,34 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 root.read(cx).split.is_none()
                                     && tab(cx, unsaved).dirty(&app(cx).notes)
                             );
-                            println!("混合双栏、首次点击、无边框、收藏分组与脏标签保留通过");
+                            // 从非活动标签拖入左右边缘，当前布局须保持到松键。
+                            let width = w.viewport_size().width;
+                            for (x, right, n) in [(340., false, 2), (565., true, 3)] {
+                                let start = point(px(x), px(18.));
+                                let end =
+                                    point(if right { width - px(30.) } else { px(30.) }, px(260.));
+                                hover(w, cx, start);
+                                press(w, cx, start, MouseButton::Left, 1);
+                                drag_tab(w, cx, end);
+                                draw(w, cx);
+                                ensure!(
+                                    app(cx).tab_dock.is_some_and(|d| d.column.is_some()),
+                                    "缺少第 {n} 栏预览"
+                                );
+                                release(w, cx, end, 1);
+                                draw(w, cx);
+                                ensure!(
+                                    root.read(cx)
+                                        .split
+                                        .as_ref()
+                                        .is_some_and(|s| s.ids.len() == n),
+                                    "第 {n} 栏未落地"
+                                );
+                            }
+                            ensure!(tab(cx, unsaved).dirty(&app(cx).notes));
+                            println!(
+                                "混合双栏、首次点击、无边框、收藏分组、拖入第三栏与脏标签保留通过"
+                            );
                             return Ok(true);
                         }
                         _ => {}
@@ -273,7 +405,21 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             p.files.len()
                         );
                         root.update(cx, |v, cx| v.act(Cmd::Jump(0), w, cx));
-                        stage = 1;
+                        #[cfg(windows)]
+                        {
+                            native_test.start(w)?;
+                            shortcut(w, cx, "f10");
+                            draw(w, cx);
+                            stage = 50;
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            stage = 1;
+                        }
+                    }
+                    #[cfg(windows)]
+                    50..=53 if available => {
+                        native_test.check(&mut stage, w, cx, p.aspect().unwrap())?;
                     }
                     1 if available => {
                         zoom = p.zoom_percent();
@@ -614,7 +760,42 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
         drag_tab(w, cx, first);
         ensure!(app(cx).tab_dock.is_some_and(|d| d.insert_index == scrolled));
         // 最后一次移动在可见首位，松键在相邻插槽：只信松键坐标。
-        release(w, cx, end, 1);
+        let drop = if view.is_some() {
+            // 最后一次移动在标签栏；松键落在另一窗口的右页边缘，必须直接并排。
+            main.update(cx, |_, other, _| {
+                on_bar(w, other, f32::from(other.viewport_size().width) - 44., 320.)
+            })?
+        } else {
+            end
+        };
+        if view.is_some() {
+            drag_tab(w, cx, drop);
+            let target = dst.read(cx);
+            ensure!(
+                app(cx).tab_dock.is_some_and(|d| d.column == Some(1)),
+                "右边缘未命中：{drop:?} {:?}, current={:?} modal={:?} transfer={:?} opening={}",
+                app(cx).tab_dock,
+                target.nav.reading(),
+                target.modal,
+                target.transferring,
+                target.opening.visible()
+            );
+        }
+        release(w, cx, drop, 1);
+        if view.is_some() {
+            ensure!(
+                dst.read(cx)
+                    .split
+                    .as_ref()
+                    .is_some_and(|s| s.ids.last() == Some(&id)),
+                "跨窗未并排，松键 {drop:?}，目标标签 {:?} / {:?} 源窗 {:?}",
+                dst.read(cx).nav.tabs,
+                dst.read(cx).split.as_ref().map(|s| &s.ids),
+                src.read(cx).nav.tabs
+            );
+            main.update(cx, |_, other, cx| shortcut(other, cx, "ctrl-\\"))?;
+            println!("跨窗拖到正文右侧并排 OK");
+        }
         ensure!(
             app(cx).tab_dock.is_none()
                 && dst.read(cx).nav.tabs == expected
@@ -3456,6 +3637,16 @@ impl TextCheck {
                 check_dot(root, w, cx, true)?;
                 shortcut(w, cx, "ctrl-q");
                 ensure!(root.read(cx).closing.is_some(), "Ctrl+Q 丢稿");
+                #[cfg(windows)]
+                {
+                    shortcut(w, cx, "escape");
+                    ensure!(
+                        root.update(cx, |v, cx| tray::request_exit(v, w, cx))
+                            && root.read(cx).closing.is_some(),
+                        "托盘退出时没有要求恢复草稿确认窗口"
+                    );
+                    println!("托盘退出保留未保存草稿确认通过");
+                }
             }
             11 => {
                 shortcut(w, cx, "escape");

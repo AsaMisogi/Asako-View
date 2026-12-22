@@ -63,7 +63,9 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let tab = tab(cx, d.id);
         let v = self.ui.detach.to(f32::from(d.detach), 125, frame);
-        let docking = app(cx).tab_dock.is_some_and(|target| target.tab_id == d.id);
+        let target = app(cx).tab_dock.filter(|target| target.tab_id == d.id);
+        let column = target.and_then(|t| t.column);
+        let docking = target.is_some();
         let blend = self.ui.dock.to(f32::from(docking), 110, frame);
         let x = (d.p.x - px(d.grab_x)).clamp(px(4.), (dims.width - px(TAB + 4.)).max(px(4.)));
         let y = (d.p.y - px(14.)).clamp(px(4.), (dims.height - px(76.)).max(px(4.)));
@@ -72,7 +74,7 @@ impl WorkspaceWindow {
             .left(x)
             .top(px(5.) + (y - px(5.)) * v)
             .w(px(TAB))
-            .h(px(34. + 32. * v))
+            .h(px(if column.is_some() { 34. } else { 34. + 32. * v }))
             .bg(t.elevated)
             .border_1()
             .border_color(mix(t.line, t.accent, 0.7))
@@ -92,7 +94,7 @@ impl WorkspaceWindow {
                         row.child(self.dirty_dot(t, smoke::GHOST_DOT, cx))
                     }),
             )
-            .when(v > 0., |d| {
+            .when(v > 0. && column.is_none(), |d| {
                 let hint = |glyph, text: &'static str, opacity: f32| {
                     row()
                         .absolute()
@@ -206,11 +208,9 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
-                            Drag::Split => {
+                            Drag::Split(index) => {
                                 if let Some(split) = &mut this.split {
-                                    split.ratio = (f32::from(p.x)
-                                        / f32::from(w.viewport_size().width))
-                                    .clamp(0., 1.);
+                                    split.resize(index, e.position.x.into());
                                 }
                             }
                             Drag::Field(anchor) => this.drag_field(anchor, p, w),
@@ -250,7 +250,7 @@ impl WorkspaceWindow {
                                 let id = d.id;
                                 let detach = outside(p, w);
                                 let target = if detach {
-                                    dock::hit(id, p, w, cx)
+                                    dock::hit(this, id, p, w, cx)
                                 } else {
                                     None
                                 };
@@ -351,11 +351,21 @@ impl WorkspaceWindow {
                             if d.started && e.button == MouseButton::Left && outside(e.position, w)
                             {
                                 // 松键有自己的坐标；不能把最后一次 Move 的目标当作承诺。
-                                if let Some(target) = dock::hit(d.id, e.position, w, cx) {
-                                    this.merge_tab(target, w, cx);
+                                if let Some(target) = dock::hit(this, d.id, e.position, w, cx) {
+                                    if target.source_window == target.target_window {
+                                        if let Some(slot) = target.column {
+                                            this.insert_column(d.id, slot, w, cx);
+                                        }
+                                    } else {
+                                        this.merge_tab(target, w, cx);
+                                    }
                                 } else if this.nav.tabs.len() > 1 {
                                     this.tear(d.id, e.position, w, cx);
                                 }
+                            } else if e.button == MouseButton::Left
+                                && this.nav.reading() != Some(d.id)
+                            {
+                                this.activate(d.id, w, cx);
                             }
                         }
                         cx.notify();
@@ -552,7 +562,13 @@ impl WorkspaceWindow {
                         let left = this.tabs_left(cx)
                             + original as f32 * TAB
                             + f32::from(this.tab_scroll.offset().x);
-                        this.activate(id, w, cx);
+                        // 先保留当前正文。否则一按下第三个标签，原有两栏已经被切走，
+                        // 无法再把它拖入原来的布局。普通单击在抬键时完成切换。
+                        // 主页没有可比较的正文；先像原来一样返回对应标签，拆走后
+                        // 另一份文档才会在旧窗口可见，支持从独立窗口拖回来并排。
+                        if this.nav.home {
+                            this.activate(id, w, cx);
+                        }
                         this.reveal = false;
                         this.ui.detach = Default::default();
                         this.ui.dock = Default::default();
@@ -641,9 +657,9 @@ impl WorkspaceWindow {
             bar = bar.child(self.button_in(
                 anim::IconId("tab", "pair", 0),
                 if self.split.is_some() {
-                    "退出左右双栏|Ctrl+\\"
+                    "退出分栏|Ctrl+\\"
                 } else {
-                    "左右双栏对照|Ctrl+\\"
+                    "分栏对照 · 可拖标签到正文两侧|Ctrl+\\"
                 },
                 Cmd::Split(None),
                 self.split.is_some(),
@@ -716,6 +732,7 @@ impl WorkspaceWindow {
             );
         }
         if let Some(d) = app(cx).tab_dock
+            && d.column.is_none()
             && d.target_window == w.window_handle().window_id()
         {
             // 放在滚动裁剪区外；空栏也有槽，末端、滚出视口的插槽贴住可见边缘。

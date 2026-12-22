@@ -26,11 +26,13 @@
 
 ---
 
-## 两份内容放在一起看（v0.10.0）
+## 多份内容放在一起看（v0.11.0）
 
-先打开一份文档，再右键另一个标签选 **与当前标签并排**。例如，左边放教材，右边记笔记。点击或滚动哪一栏，顶部工具和快捷键就操作哪一栏。拖中线调宽，双击恢复等宽。`Ctrl+\` 快速与相邻标签并排，再按一次回到单栏。**双页**则是把同一本书或同一文件夹里的连续两页放在一起。
+把标签拖到 **正文左边缘或右边缘**，看到「松开置于第 N 栏」再松手。独立窗口里的标签也一样。比如左边放教材，右边记笔记，再拖一张图到笔记右侧做第三栏。拖到另一窗口的标签栏则合并标签，不分栏。
 
-- **只留内容**：点工具栏的无边框按钮，或右键选「无边框」（`F10`）。左键拖窗口，`Alt+左键` 操作内容；`Esc` 或右键退出。右键的「固定窗口位置」「窗口置顶」可独立使用，普通窗口也适用。阴影在「设置 → 外观与字体」关闭。
+也可右键另一个标签选 **与当前标签并排**。点击或滚动哪一栏，顶部工具和快捷键就操作哪一栏。拖分隔线调宽，双击恢复等宽。`Ctrl+\` 快速与相邻标签并排，再按一次回到单栏。**双页**则是把同一本书或同一文件夹里的连续两页放在一起。
+
+- **只留内容**：点工具栏的无边框按钮，或右键选「无边框」（`F10`）。左键拖动整个窗口，滚轮以鼠标为中心整体缩放。图片和 PDF 纸面自动贴边。按住 `Alt` 再拖动或滚动可操作正文；`Esc` 或右键退出并还原窗口。右键的「固定窗口位置」「窗口置顶」可独立使用，普通窗口也适用。阴影在「设置 → 外观与字体」关闭。
 - **常用文件和文件夹**：点星标或按 `Ctrl+D`，创建分组后添加文件、文件夹或当前文档。收藏只保存路径，移除不会删除原件。
 - **查一个词**：选中文字，点浮条上的地球图标，或右键「用默认浏览器搜索选词」。会用系统浏览器打开必应；只想在书里找请用 `Ctrl+F`。
 - **更多格式**：文件树、打开与关联共用 [321 个扩展名](crates/asako-core/src/document.rs)。HEIC、AVIF、相机 RAW 等取决于 Windows 解码器；CBR、DjVu、RTF、ODT 等经本机 Calibre 转为阅读副本。建议先试开，再关联。
@@ -114,7 +116,9 @@ v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实�
 ## 快速开始（Windows）
 
 ### 已有本地构建
-双击根目录 **[启动AsakoView.bat](启动AsakoView.bat)** 即可启动，也可以将文档拖到脚本上。脚本使用已有的 `target/release/asako-app.exe`；首次从 Git 克隆请先编译。
+从 v0.10 或更早版本升级，先看[旧版换版说明](docs/UPDATE.md#从旧版换到-v0110)。新版主程序为 `asako-view.exe`。
+
+双击根目录 **[启动AsakoView.bat](启动AsakoView.bat)** 即可启动，也可以将文档拖到脚本上。脚本使用已有的 `target/release/asako-view.exe`；首次从 Git 克隆请先编译。
 
 ### 从源码构建
 ```powershell
@@ -128,8 +132,8 @@ v0.10.0 的大图与旧版对照、内存峰值及复制开销见[便携包实�
 cargo build --release -p asako-app
 
 # 3. 启动（支持传入多格式路径、--minimized 静默驻留、--safe-mode 禁用插件）
-.\target\release\asako-app.exe
-.\target\release\asako-app.exe "D:\Notes\README.md" "D:\Books\example.pdf"
+.\target\release\asako-view.exe
+.\target\release\asako-view.exe "D:\Notes\README.md" "D:\Books\example.pdf"
 ```
 
 [Calibre 便携版](https://calibre-ebook.com/download_portable) 与文档均不进入仓库。安装目录过长或使用自定义安装时，将环境变量 `ASAKO_EBOOK_CONVERT` 设为 [ebook-convert](https://manual.calibre-ebook.com/generated/en/ebook-convert.html) 的绝对路径。没有排版器仍可使用其他格式。
@@ -142,10 +146,10 @@ cargo test --workspace
 cargo test -p asako-app ebook::tests -- --ignored
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-.\target\release\asako-app.exe --smoke
-.\target\release\asako-app.exe --smoke-text
-.\target\release\asako-app.exe --smoke-text --safe-mode
-.\target\release\asako-app.exe --smoke-image "D:\样图\长边超过2300像素.png" "D:\样图\照片.jpg"
+.\target\release\asako-view.exe --smoke
+.\target\release\asako-view.exe --smoke-text
+.\target\release\asako-view.exe --smoke-text --safe-mode
+.\target\release\asako-view.exe --smoke-image "D:\样图\长边超过2300像素.png" "D:\样图\照片.jpg"
 ```
 
 ---
@@ -155,7 +159,7 @@ cargo fmt --check
 | 快捷键 / 操作 | 功能说明 |
 | :--- | :--- |
 | `F10` / `Esc` | 切换无边框 / 退出当前浮层或无边框 |
-| `Ctrl + \` | 切换左右双栏 |
+| `Ctrl + \` | 与相邻标签并排 / 退出分栏 |
 | `Ctrl + D` | 打开收藏夹 |
 | `Ctrl + C` | 复制选中文字或正在浏览的图片 |
 | `Ctrl + E` | 图片进入编辑与导出；文本 / Markdown / 代码 / PDF 切换阅览与源码 |
@@ -175,7 +179,7 @@ cargo fmt --check
 | `Ctrl + Shift + E` | 展开或关闭当前文件的文件树 |
 | `Ctrl + F` / `Enter` / `Shift + Enter` | 输入自动搜索 / 下一个 / 上一个；回到正文也可用 F3 / Shift+F3 |
 | `Ctrl + G` | PDF 按页码、图片按当前排序的序号跳转 |
-| `Ctrl + W` / `中键标签` / `Ctrl + Tab` | 关闭标签 / 切换标签（向下拖出标签栏拆分为独立窗口） |
+| `Ctrl + W` / `中键标签` / `Ctrl + Tab` | 关闭标签 / 切换标签（拖到正文侧边插栏，向下拖到中部拆为独立窗口） |
 | `Ctrl + K` | 打开 Zed 风格命令面板（含主题与插件命令） |
 | `Ctrl + ,` | 打开设置中心 |
 | `F11` / `Ctrl + Shift + F` | 切换纯净阅读模式 |

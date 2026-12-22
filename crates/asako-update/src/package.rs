@@ -15,7 +15,7 @@ use std::{
 };
 use zip::ZipArchive;
 
-pub const EXE: &str = "asako-app.exe";
+pub const EXE: &str = "asako-view.exe";
 pub const FILES: [&str; 2] = [EXE, "pdfium.dll"];
 pub const MANIFEST: &str = "update.json";
 pub const LIMIT: u64 = 128 * 1024 * 1024;

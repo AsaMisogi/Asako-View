@@ -432,7 +432,34 @@ impl WorkspaceWindow {
         c.origin = ((origin + sidebar) as f64, top as f64);
         c.secondary = None;
         let mut layout = vec![];
-        if height > 0. {
+        if self.frame.bare && height > 0. {
+            // 贴图模式直接使用客户区，舍去普通浏览相机的 8px 安全边和临时平移。
+            // 双页等高排版；末端对齐整窗，不将像素取整误差留作一条底色。
+            let ratio: f64 = parts.iter().map(|(_, iw, ih)| iw / ih).sum();
+            let mut left = 0.;
+            let count = parts.len();
+            for (index, (path, iw, ih)) in parts.into_iter().enumerate() {
+                let right = if index + 1 == count {
+                    sw as f64
+                } else {
+                    left + sw as f64 * (iw / ih) / ratio
+                };
+                let b = Rect {
+                    x: left,
+                    y: 0.,
+                    w: right - left,
+                    h: sh as f64,
+                };
+                if path != p.path {
+                    c.secondary = Some(Bounds::new(
+                        point(px(origin + left as f32), px(0.)),
+                        size(px(b.w as f32), px(sh)),
+                    ));
+                }
+                left = right;
+                layout.push((path, b));
+            }
+        } else if height > 0. {
             c.arrange(
                 (width, height),
                 (sw as f64, sh as f64),

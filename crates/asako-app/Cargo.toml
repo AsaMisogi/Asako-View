@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+# 保持工作区包名和 cargo -p 入口稳定；对外的 EXE、进程和升级包一律使用产品名。
+[[bin]]
+name = "asako-view"
+path = "src/main.rs"
+
 [dependencies]
 asako-update = { path = "../asako-update" }
 zune-jpeg = "0.5"

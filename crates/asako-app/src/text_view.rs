@@ -1500,7 +1500,11 @@ impl WorkspaceWindow {
         }
         let base = app(cx).config.content_font_size;
         let flow = tab_mut(cx, id).flow_mut().unwrap();
-        let size = flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame);
+        let size = if self.frame.bare {
+            (base * flow.zoom as f32 * self.flow_scale(w)).clamp(5., 160.)
+        } else {
+            flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame)
+        };
         let c = &app(cx).config;
         let reading = !pdf && tab(cx, id).mode() == ViewMode::Reading;
         let grid = reading

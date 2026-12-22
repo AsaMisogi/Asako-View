@@ -62,7 +62,7 @@ mod windows {
         let prog = query(&key, ASSOCSTR_PROGID);
         let ours = prog.as_deref().is_some_and(|s| {
             s.eq_ignore_ascii_case(&format!("AsakoView.{ext}"))
-                || s.eq_ignore_ascii_case(r"Applications\asako-app.exe")
+                || s.eq_ignore_ascii_case(r"Applications\asako-view.exe")
         });
         let app = if ours {
             "AsakoView".into()
@@ -229,7 +229,7 @@ mod windows {
     }
     #[test]
     fn registration_is_additive_and_quotes_both_paths() {
-        let entries = plan(Path::new(r"D:\我的 应用\asako-app.exe"), &["pdf", "jpg"]);
+        let entries = plan(Path::new(r"D:\我的 应用\asako-view.exe"), &["pdf", "jpg"]);
         assert!(entries.iter().all(
             |(key, _, _)| key.starts_with(r"Software\Classes\AsakoView.")
                 || key.starts_with(r"Software\AsakoView\Capabilities")
@@ -239,7 +239,7 @@ mod windows {
             entries
                 .iter()
                 .filter(|(k, _, cmd)| k.ends_with(r"\shell\open\command")
-                    && cmd == r#""D:\我的 应用\asako-app.exe" "%1""#)
+                    && cmd == r#""D:\我的 应用\asako-view.exe" "%1""#)
                 .count(),
             2
         );

@@ -140,10 +140,10 @@ impl<'a> Menu<'a> {
     }
     fn panel(self, p: Point<Pixels>, w: &Window) -> Div {
         let dims = w.viewport_size();
-        let h = self.height.min(f32::from(dims.height) - 30.);
+        let h = self.height.min((f32::from(dims.height) - 30.).max(1.));
         panel(self.theme)
             .absolute()
-            .w(px(262.))
+            .w(px(262.).min((dims.width - px(16.)).max(px(1.))))
             .p(px(6.))
             .left(p.x.min(dims.width - px(270.)).max(px(8.)))
             .top(p.y.min(dims.height - px(h + 22.)).max(px(8.)))
@@ -379,9 +379,9 @@ impl WorkspaceWindow {
         }
         m.item(
             if self.split.is_some() {
-                "退出双栏"
+                "退出分栏"
             } else {
-                "左右双栏对照"
+                "左右分栏对照"
             },
             "pair",
             Split(None),
@@ -1102,7 +1102,8 @@ impl WorkspaceWindow {
         let anchor = self.view_anchor.get();
         let dims = w.viewport_size();
         let top = px(self.header(cx) + 5.);
-        let left = (anchor.center().x - px(151.)).clamp(px(8.), dims.width - px(310.));
+        let left =
+            (anchor.center().x - px(151.)).clamp(px(8.), (dims.width - px(310.)).max(px(8.)));
         let mut body = col()
             .id("view-controls")
             .max_h(dims.height - top - px(26.))
@@ -1227,7 +1228,7 @@ impl WorkspaceWindow {
         let mut items = vec![
             (Favorites, "收藏夹", "favorites", "Ctrl+D"),
             (Borderless, "切换无边框", "borderless", "F10"),
-            (Split(None), "切换左右双栏", "split", "Ctrl+\\"),
+            (Split(None), "切换分栏对照", "split", "Ctrl+\\"),
             (LockWindow, "切换固定窗口位置", "lock", ""),
             (Topmost, "切换窗口置顶", "topmost", ""),
             (SvgPreview, "预览 SVG 图片", "svg preview", ""),
@@ -1607,7 +1608,7 @@ impl WorkspaceWindow {
                     .p(px(5.));
                 if self.supports(Cmd::Split(None), cx) && self.can_pair(id, cx) {
                     let label = if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
-                        "退出双栏"
+                        "退出分栏"
                     } else if self.nav.reading() == Some(id) {
                         "与相邻标签并排"
                     } else {

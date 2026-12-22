@@ -55,6 +55,13 @@ impl Picture {
     pub fn zoom_percent(&self) -> f64 {
         self.camera.zoom * 100.
     }
+    /// 双页按等高排版计算总宽；等两幅均解码出尺寸后才调整原生窗口。
+    pub fn aspect(&self) -> Option<f64> {
+        self.visible().iter().try_fold(0., |ratio, path| {
+            let (w, h) = self.assets.get(path)?.size?;
+            Some(ratio + w as f64 / h as f64)
+        })
+    }
     fn double(&self) -> bool {
         self.prefs.layout == PageLayoutMode::Double
     }

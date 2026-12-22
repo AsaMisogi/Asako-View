@@ -1,7 +1,7 @@
 @echo off
 setlocal
 set "ROOT=%~dp0"
-set "EXE=%ROOT%target\release\asako-app.exe"
+set "EXE=%ROOT%target\release\asako-view.exe"
 set "DLL=%ROOT%runtime\pdfium.dll"
 
 if not exist "%DLL%" (

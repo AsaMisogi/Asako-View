@@ -32,7 +32,7 @@ try {
     if ($LASTEXITCODE) { throw '编译发布工具失败' }
     $tool = "$target/release/examples/release.exe"
     $staging = (New-Item -Type Directory -Path "$target/pack-$([guid]::NewGuid().ToString('N'))").FullName
-    Copy-Item -LiteralPath "$target/release/asako-app.exe", 'runtime/pdfium.dll' -Destination $staging
+    Copy-Item -LiteralPath "$target/release/asako-view.exe", 'runtime/pdfium.dll' -Destination $staging
     $candidate = (New-Item -Type Directory -Path "$staging/candidate").FullName
     $options = @('pack', $staging, $candidate)
     if ($BaseRelease) { $options += $BaseRelease }

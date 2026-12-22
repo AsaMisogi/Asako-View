@@ -110,7 +110,8 @@ fn menu(hwnd: HWND) -> i32 {
         SetForegroundWindow(hwnd);
         let item = TrackPopupMenu(
             m,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+            // 仅此菜单禁用系统滑出/渐隐，不改用户的全局菜单动画设置。
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_NOANIMATION,
             p.x,
             p.y,
             0,
@@ -172,6 +173,16 @@ impl Drop for Tray {
             DestroyIcon(data.hIcon);
         }
     }
+}
+
+/// 返回值只决定是否需要展示确认框，保存、取消与正常退出仍由统一关闭流程处理。
+pub fn request_exit(
+    this: &mut WorkspaceWindow,
+    w: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) -> bool {
+    this.close_plan(save::Target::Quit, w, cx);
+    this.closing.is_some() || app(cx).backup_busy
 }
 
 pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
@@ -247,6 +258,15 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     let Some(active) = windows.pop() else {
                         continue;
                     };
+                    // 退出不等于「先恢复全部，再退出」。无修改时不要唤醒任何
+                    // 隐藏窗口的交换链。只有关闭计划确实需要交互时才显示承载询问的窗口。
+                    if action == Action::Exit {
+                        let prompt = active.update(cx, request_exit);
+                        if !matches!(prompt, Ok(true)) {
+                            continue;
+                        }
+                        windows.clear();
+                    }
                     // 先找回其余藏到托盘的窗口，最后激活离开前那扇。ShowWindow 会同步
                     // 派发 WM_SIZE/WM_ACTIVATE，务必在 GPUI update 作用域外调用。
                     for h in windows.into_iter().chain([active]) {
@@ -268,10 +288,7 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                             }
                         }
                     }
-                    if action == Action::Exit {
-                        let _ = active
-                            .update(cx, |this, w, cx| this.close_plan(save::Target::Quit, w, cx));
-                    } else if action == Action::Open {
+                    if action == Action::Open {
                         let _ = active.update(cx, |this, w, cx| this.act(Cmd::Open, w, cx));
                     }
                 }

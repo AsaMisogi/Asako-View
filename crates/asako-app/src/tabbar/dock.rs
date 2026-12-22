@@ -7,6 +7,8 @@ pub struct TabDockTarget {
     pub source_window: WindowId,
     pub target_window: WindowId,
     pub insert_index: usize,
+    // None：目标标签栏插槽。Some：保留原活动内容，在正文插入指定栏。
+    pub column: Option<usize>,
     pub tab_id: TabId,
 }
 
@@ -95,7 +97,13 @@ fn others(w: &Window, cx: &App) -> impl Iterator<Item = WindowHandle<WorkspaceWi
         .filter_map(|h| h.downcast::<WorkspaceWindow>())
 }
 
-pub(super) fn hit(id: TabId, p: Point<Pixels>, w: &Window, cx: &mut App) -> Option<TabDockTarget> {
+pub(super) fn hit(
+    source: &WorkspaceWindow,
+    id: TabId,
+    p: Point<Pixels>,
+    w: &Window,
+    cx: &mut App,
+) -> Option<TabDockTarget> {
     let screen = origin(w)? + p.map(f32::from) * scale(w);
     // 两个窗口并排时，指针正下方的标签栏优先于邻窗的 ±8px 扩展区。
     let mut edge = None;
@@ -104,18 +112,31 @@ pub(super) fn hit(id: TabId, p: Point<Pixels>, w: &Window, cx: &mut App) -> Opti
             let base = origin(other)?;
             let p = local(screen, base, scale(other));
             let width = other.viewport_size().width;
-            let insert_index = insertion(
+            let bar = insertion(
                 p,
                 width,
                 target.tabs_left(cx),
                 target.tab_scroll.offset().x,
                 target.nav.tabs.len(),
-            )?;
-            // 冒烟用真实隐藏 HWND 与内部事件，既不能显示窗口，也不能命中桌面窗口。
+            );
+            if bar.is_none()
+                && (p.x < px(0.) || p.x >= width || p.y >= other.viewport_size().height)
+            {
+                return None;
+            }
+            // 冒烟使用真实隐藏 HWND；正常交互不能隔着前景窗口命中后面的正文。
             #[cfg(windows)]
             if !app(cx).test && !exposed(other, screen, base) {
                 return None;
             }
+            let (insert_index, column) = if let Some(slot) = bar {
+                (slot, None)
+            } else {
+                (
+                    target.nav.tabs.len(),
+                    Some(target.column_slot(id, p, other, cx)?),
+                )
+            };
             let direct = p.y >= px(0.) && p.x >= px(0.) && p.x < width;
             target.accepts_tab(id).then_some((
                 direct,
@@ -123,6 +144,7 @@ pub(super) fn hit(id: TabId, p: Point<Pixels>, w: &Window, cx: &mut App) -> Opti
                     source_window: w.window_handle().window_id(),
                     target_window: other.window_handle().window_id(),
                     insert_index,
+                    column,
                     tab_id: id,
                 },
             ))
@@ -134,7 +156,17 @@ pub(super) fn hit(id: TabId, p: Point<Pixels>, w: &Window, cx: &mut App) -> Opti
         }
         edge.get_or_insert(target);
     }
-    edge
+    let window = w.window_handle().window_id();
+    source
+        .column_slot(id, p, w, cx)
+        .map(|slot| TabDockTarget {
+            source_window: window,
+            target_window: window,
+            insert_index: 0,
+            tab_id: id,
+            column: Some(slot),
+        })
+        .or(edge)
 }
 
 impl WorkspaceWindow {
@@ -149,6 +181,7 @@ impl WorkspaceWindow {
                 source_window: w.window_handle().window_id(),
                 target_window: gpui::AnyWindowHandle::from(h).window_id(),
                 insert_index: target.nav.tabs.len(),
+                column: None,
                 tab_id: id,
             })
         })
@@ -180,7 +213,11 @@ impl WorkspaceWindow {
             target.nav.tabs.insert(index, id);
             let owner = cx.entity_id();
             tab_mut(cx, id).transfer_to(owner);
-            target.activate(id, other, cx);
+            if let Some(slot) = d.column {
+                target.insert_column(id, slot, other, cx);
+            } else {
+                target.activate(id, other, cx);
+            }
             other.focus(&target.focus, cx);
             if !app(cx).test {
                 other.activate_window();

@@ -70,6 +70,8 @@ impl WorkspaceWindow {
             return;
         };
         if let Some(id) = plan.next(&self.nav, app(cx)) {
+            // 小幅无边框图片的窗口可能窄于保存确认框，先恢复普通窗口。
+            self.frame.bare = false;
             self.drag = None;
             self.modal = Modal::None;
             self.font_picker = None;

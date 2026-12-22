@@ -19,15 +19,15 @@ try {
         if ($dir -eq $next) { $env:ASAKO_QA_NEXT = '1' }
         cargo build --locked -p asako-update --features publisher --example update-probe --target-dir target/update-qa-build
         if ($LASTEXITCODE) { throw '探针编译失败' }
-        Copy-Item -LiteralPath 'target/update-qa-build/debug/examples/update-probe.exe' -Destination "$dir/asako-app.exe"
+        Copy-Item -LiteralPath 'target/update-qa-build/debug/examples/update-probe.exe' -Destination "$dir/asako-view.exe"
         Copy-Item -LiteralPath 'runtime/pdfium.dll' -Destination $dir
         $options = @('pack')
         if ($dir -eq $next) { $options += "$old/package" }
-        & "$dir/asako-app.exe" @options
+        & "$dir/asako-view.exe" @options
         if ($LASTEXITCODE) { throw '打包失败' }
         Write-UpdateManifest $rsa "$dir/package"
     }
-    & "$old/asako-app.exe" upgrade "$next/package"
+    & "$old/asako-view.exe" upgrade "$next/package"
     if ($LASTEXITCODE) { throw '未能启动升级' }
     $limit = [DateTime]::UtcNow.AddSeconds(25)
     do {
@@ -36,7 +36,7 @@ try {
         if ($stage -and (Test-Path -LiteralPath "$stage/update-error.txt")) { throw (Get-Content -LiteralPath "$stage/update-error.txt") }
         if ([DateTime]::UtcNow -gt $limit) { throw "未收到启动回执，检查 $old" }
     } until ($stage -and (Test-Path -LiteralPath "$stage/started"))
-    if (!(Test-Path -LiteralPath "$old/new-started") -or !(Test-Path -LiteralPath "$stage/previous/asako-app.exe") -or (Get-Content -LiteralPath "$old/fixture") -ne 'keep') { throw '启动、备份或用户文件保留失败' }
+    if (!(Test-Path -LiteralPath "$old/new-started") -or !(Test-Path -LiteralPath "$stage/previous/asako-view.exe") -or (Get-Content -LiteralPath "$old/fixture") -ne 'keep') { throw '启动、备份或用户文件保留失败' }
     Get-ChildItem -LiteralPath "$next/package" | Select-Object Name,Length
     Write-Host "已验签、增量安装、新版回执、保留旧版和旁侧文件：$old"
 } finally {

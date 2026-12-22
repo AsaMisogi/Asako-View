@@ -736,7 +736,7 @@ impl WorkspaceWindow {
             .absolute()
             .occlude()
             .left(px(x.clamp(left.min(right), right)))
-            .top(px(y.clamp(top, f32::from(screen.height) - 53.)))
+            .top(px(y.clamp(top, (f32::from(screen.height) - 53.).max(top))))
             .h(px(43.))
             .w(px(width))
             .px(px(7.))
