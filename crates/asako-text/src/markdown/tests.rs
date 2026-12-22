@@ -106,3 +106,32 @@ fn real_book_if_present() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn revealed_inline_markers_round_trip_without_losing_styles() {
+    let raw = "中文**粗体** *斜体* ~~删~~ ==亮== \u{60}grid\u{60} [链接](url)";
+    let doc = MarkdownDoc::parse(raw);
+    let Paragraph(parts) = &doc.blocks[0].kind else {
+        panic!()
+    };
+    let visible = reveal_line(raw, 0..raw.len(), parts);
+    assert_eq!(plain_text(&visible), raw);
+    for part in &visible {
+        assert_eq!(&raw[part.source_range.clone()], part.text);
+        match part.text.as_str() {
+            "粗体" => assert!(part.style.bold),
+            "斜体" => assert!(part.style.italic),
+            "删" => assert!(part.style.strike),
+            "亮" => assert!(part.style.highlight),
+            "grid" => assert!(part.style.code),
+            "链接" => assert_eq!(part.style.link.as_deref(), Some("url")),
+            _ => {}
+        }
+    }
+    let markers = visible
+        .iter()
+        .filter(|s| s.style.marker)
+        .map(|s| s.text.as_str())
+        .collect::<String>();
+    assert_eq!(markers, "******~~~~====\u{60}\u{60}[](url)");
+}

@@ -1,6 +1,8 @@
 //! 拖动使用 GPUI 的窗口级捕获，而非只监听标签命中区。Windows 的鼠标捕获可在窗口外收到松键。
 use super::*;
 use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, WindowControlArea};
+mod dock;
+pub use dock::{TabDockTarget, window_closed};
 const TAB: f32 = 226.;
 const LEFT: f32 = 45.;
 const MODE: f32 = 34.;
@@ -27,10 +29,11 @@ pub struct TabDrag {
 }
 impl WorkspaceWindow {
     // 只移动被抓取的一项，取消时还原原下标；期间新增的标签不能被旧快照覆盖。
-    pub fn cancel_tab_drag(&mut self) -> bool {
+    pub fn cancel_tab_drag(&mut self, cx: &mut App) -> bool {
         let Some(Drag::Tab(d)) = self.drag else {
             return false;
         };
+        dock::set_target(None, cx);
         self.drag = None;
         if let Some(i) = self.nav.tabs.iter().position(|&id| id == d.id) {
             self.nav.tabs.remove(i);
@@ -40,6 +43,15 @@ impl WorkspaceWindow {
         }
         self.reveal = true;
         true
+    }
+    fn dirty_dot(&self, t: Theme, probe: usize, cx: &App) -> Div {
+        div()
+            .relative()
+            .flex_none()
+            .size(px(7.))
+            .rounded_full()
+            .bg(t.accent)
+            .when(app(cx).test, |d| d.child(self.probe_exact(probe)))
     }
     pub fn tab_ghost(
         &mut self,
@@ -51,6 +63,8 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let tab = tab(cx, d.id);
         let v = self.ui.detach.to(f32::from(d.detach), 125, frame);
+        let docking = app(cx).tab_dock.is_some_and(|target| target.tab_id == d.id);
+        let blend = self.ui.dock.to(f32::from(docking), 110, frame);
         let x = (d.p.x - px(d.grab_x)).clamp(px(4.), (dims.width - px(TAB + 4.)).max(px(4.)));
         let y = (d.p.y - px(14.)).clamp(px(4.), (dims.height - px(76.)).max(px(4.)));
         col()
@@ -73,20 +87,33 @@ impl WorkspaceWindow {
                     .px(px(12.))
                     .gap(px(8.))
                     .child(icon(tab.icon(), 16.).text_color(t.accent))
-                    .child(div().min_w_0().truncate().child(tab.title())),
+                    .child(div().flex_1().min_w_0().truncate().child(tab.title()))
+                    .when(tab.dirty(&app(cx).notes), |row| {
+                        row.child(self.dirty_dot(t, smoke::GHOST_DOT, cx))
+                    }),
             )
             .when(v > 0., |d| {
-                d.child(
+                let hint = |glyph, text: &'static str, opacity: f32| {
                     row()
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px((12. * app(cx).config.ui_font_scale).min(16.)))
+                        .opacity(opacity)
+                        .child(icon(glyph, 15.).text_color(t.accent))
+                        .child(text)
+                };
+                d.child(
+                    div()
+                        .relative()
                         .flex_none()
                         .h(px(32.))
                         .bg(t.soft)
                         .text_color(t.accent)
-                        .gap(px(8.))
-                        .px(px(12.))
                         .opacity(v)
-                        .child(icon("tear", 15.).text_color(t.accent))
-                        .child("松开以移到独立窗口"),
+                        .child(hint("tear", "松开以移到独立窗口", 1. - blend))
+                        .child(hint("plus", "松开以合并到此窗口标签栏", blend)),
                 )
             })
     }
@@ -143,12 +170,26 @@ impl WorkspaceWindow {
         gpui::canvas(
             |_, _, _| (),
             move |_, _, w, _| {
+                let brake = entity.clone();
+                w.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = brake.update(cx, |this, cx| {
+                            if this.cancel_tab_drag(cx) {
+                                cx.notify();
+                            }
+                            this.brake_flow(cx);
+                        });
+                    }
+                });
                 let view = entity.clone();
                 w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
                     if !phase.capture() {
                         return;
                     }
                     let _ = view.update(cx, |this, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) && this.cancel_tab_drag(cx) {
+                            cx.notify();
+                        }
                         if e.pressed_button.is_none() {
                             this.hud_pointer(e.position, w, cx);
                             return;
@@ -159,6 +200,9 @@ impl WorkspaceWindow {
                             Drag::Text(id, start, _) => {
                                 this.drag_text(id, start, p, cx);
                             }
+                            Drag::Margin(b) => this.drag_margin(b, p, cx),
+                            Drag::FlowPan(id, last) => this.pan_flow(id, last, p, cx),
+                            Drag::FlowRail(g) => g.drag(p, cx),
                             Drag::Scroll(g) => this.drag_scroll(g, p),
                             Drag::Rail(grab) => this.drag_rail(grab, p, cx),
                             Drag::Pan(start) => {
@@ -186,6 +230,12 @@ impl WorkspaceWindow {
                                 d.p = p;
                                 let id = d.id;
                                 let detach = outside(p, w);
+                                let target = if detach {
+                                    dock::hit(id, p, w, cx)
+                                } else {
+                                    None
+                                };
+                                dock::set_target(target, cx);
                                 if !detach
                                     && let Some(from) = this.nav.tabs.iter().position(|t| *t == id)
                                 {
@@ -219,6 +269,18 @@ impl WorkspaceWindow {
                         };
                         if let Drag::Text(id, start, single) = drag {
                             this.end_text_drag(id, start, e.position, single, w, cx);
+                        }
+                        if let Drag::FlowRail(g) = drag {
+                            g.drag(e.position, cx);
+                            state(cx).remember(g.id);
+                        }
+                        if let Drag::FlowPan(id, last) = drag {
+                            this.pan_flow(id, last, e.position, cx);
+                            this.drag = None;
+                            state(cx).remember(id);
+                        }
+                        if let Drag::Margin(b) = drag {
+                            this.drag_margin(b, e.position, cx);
                         }
                         if let Drag::Rail(grab) = drag {
                             this.drag_rail(grab, e.position, cx);
@@ -258,11 +320,17 @@ impl WorkspaceWindow {
                             this.extend_ink(id, e.position, cx);
                             this.finish_ink(id, cx);
                         }
-                        if let Drag::Tab(d) = drag
-                            && d.started
-                            && outside(e.position, w)
-                        {
-                            this.tear(d.id, e.position, w, cx);
+                        if let Drag::Tab(d) = drag {
+                            dock::set_target(None, cx);
+                            if d.started && e.button == MouseButton::Left && outside(e.position, w)
+                            {
+                                // 松键有自己的坐标；不能把最后一次 Move 的目标当作承诺。
+                                if let Some(target) = dock::hit(d.id, e.position, w, cx) {
+                                    this.merge_tab(target, w, cx);
+                                } else if this.nav.tabs.len() > 1 {
+                                    this.tear(d.id, e.position, w, cx);
+                                }
+                            }
                         }
                         cx.notify();
                     });
@@ -292,7 +360,8 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 264.)
             .min(TAB * self.nav.tabs.len() as f32);
-        if self.reveal {
+        // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
+        if self.reveal || px(width) < self.tab_scroll.bounds().size.width {
             self.reveal = false;
             if let Some(i) = self
                 .nav
@@ -357,8 +426,12 @@ impl WorkspaceWindow {
             let path = s
                 .path()
                 .map_or_else(|| name.clone(), |p| p.display().to_string());
-            let dirty = s.text().is_some_and(|s| s.file.borrow().buf.is_dirty())
-                || s.pdf().is_some_and(|s| app(cx).notes.dirty(&s.meta.path));
+            let dirty = s.dirty(&app(cx).notes);
+            let path = if dirty {
+                format!("{path} · 有未保存的修改")
+            } else {
+                path
+            };
             let tab = row()
                 .id(("tab", id))
                 .group("tab")
@@ -402,11 +475,17 @@ impl WorkspaceWindow {
                 ))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .when(dirty, |r| {
-                    r.child(div().rounded_full().size(px(6.)).bg(t.accent))
+                    let probe = if active {
+                        smoke::ACTIVE_DOT
+                    } else {
+                        smoke::INACTIVE_DOT
+                    };
+                    r.child(self.dirty_dot(t, probe, cx))
                 })
                 .child(
                     row()
                         .id(("x", id))
+                        .flex_none()
                         .size(px(19.))
                         .rounded_md()
                         .justify_center()
@@ -450,6 +529,7 @@ impl WorkspaceWindow {
                         this.activate(id, w, cx);
                         this.reveal = false;
                         this.ui.detach = Default::default();
+                        this.ui.dock = Default::default();
                         this.drag = Some(Drag::Tab(TabDrag {
                             id,
                             original,
@@ -476,6 +556,7 @@ impl WorkspaceWindow {
             tabs = tabs.child(tab);
         }
         let mut bar = row()
+            .relative()
             .flex_none()
             .w_full()
             .h(px(36.))
@@ -585,6 +666,41 @@ impl WorkspaceWindow {
                             _ => w.zoom_window(),
                         }
                     })),
+            );
+        }
+        if let Some(d) = app(cx).tab_dock
+            && d.target_window == w.window_handle().window_id()
+        {
+            // 放在滚动裁剪区外；空栏也有槽，末端、滚出视口的插槽贴住可见边缘。
+            let left = self.tabs_left(cx);
+            let x = left
+                + (d.insert_index as f32 * TAB + f32::from(self.tab_scroll.offset().x))
+                    .clamp(0., width.max(0.));
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(x - 8.))
+                    .w(px(16.))
+                    .h(px(31.))
+                    .rounded(px(6.))
+                    .bg(gpui::Rgba {
+                        a: 0.18,
+                        ..t.accent
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(1.))
+                            .bottom(px(1.))
+                            .left(px(6.5))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(t.accent)
+                            .when(app(cx).test, |d| {
+                                d.child(self.probe_exact(smoke::DOCK_LINE))
+                            }),
+                    ),
             );
         }
         bar

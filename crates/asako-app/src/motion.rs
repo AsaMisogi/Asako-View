@@ -39,12 +39,12 @@ fn base_step(span: f64) -> f64 {
 }
 
 #[derive(Default)]
-struct Wheel {
+pub(crate) struct Wheel {
     samples: VecDeque<(Instant, f64)>,
 }
 
 impl Wheel {
-    fn step(&mut self, now: Instant, count: f64, span: f64) -> f64 {
+    pub(crate) fn step(&mut self, now: Instant, count: f64, span: f64) -> f64 {
         let base = count * base_step(span);
         if count == 0. {
             return 0.;

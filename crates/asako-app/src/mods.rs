@@ -165,6 +165,10 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn paint_toast(&mut self, root: Div, frame: &mut anim::Frame, cx: &App) -> Div {
+        // 窄窗或居中的标签上，上一条临时提示会遮住菜单和拖拽卡片。
+        if matches!(self.modal, Modal::Tab(..)) || matches!(self.drag, Some(Drag::Tab(_))) {
+            return root;
+        }
         let Some(toast) = &mut self.toast else {
             return root;
         };
@@ -413,7 +417,9 @@ impl WorkspaceWindow {
                 let (r, value) = match action {
                     Action::ReplaceSelection(value) => (s.flow.range(), value),
                     Action::InsertText(value) => (s.flow.head..s.flow.head, value),
-                    Action::SetDocumentText(value) => (0..s.file.borrow().buf.text().len(), value),
+                    Action::SetDocumentText(value) => {
+                        (0..s.file.borrow().display(s.mode).text().len(), value)
+                    }
                     _ => unreachable!(),
                 };
                 text_editor::replace(id, r, &value, false, cx);

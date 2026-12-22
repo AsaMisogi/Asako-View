@@ -7,7 +7,8 @@ pub mod outline;
 pub mod pdf_source;
 pub use buffer::{TextBuffer, TextMatch};
 pub use encoding::{
-    DecodedText, FileFormat, LineEnding, TextEncoding, decode, encode, load, save_atomic,
+    DecodedText, FileFormat, LineEnding, TextEncoding, decode, decode_with, encode, load,
+    save_atomic,
 };
 pub use highlight::{HighlightState, SyntaxLang, Token, TokenKind, highlight_line};
 pub use markdown::{Block, BlockKind, MarkdownDoc};

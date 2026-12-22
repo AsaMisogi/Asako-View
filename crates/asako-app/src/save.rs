@@ -1,7 +1,7 @@
 //! 退出是两阶段操作：先取得每个「最后视图」的许可，再一次性移除。
 //! 许可只适用于被询问的修订。另一窗口继续编辑，必须重新确认。
 use super::*;
-use asako_text::{FileFormat, SyntaxLang};
+use asako_text::{FileFormat, SyntaxLang, TextEncoding};
 use std::rc::Rc;
 pub enum Target {
     Tabs(Vec<TabId>),
@@ -10,7 +10,7 @@ pub enum Target {
 }
 pub struct ClosePlan {
     target: Target,
-    discarded: Vec<(SharedFile, u64)>,
+    discarded: Vec<(SharedFile, u64, FileFormat)>,
     ask: TabId,
     busy: bool,
 }
@@ -27,9 +27,12 @@ impl ClosePlan {
                 return false;
             };
             let f = s.file.borrow();
-            (f.buf.is_dirty() || f.saving)
-                && !self.discarded.iter().any(|(file, rev)| {
-                    Rc::ptr_eq(file, &s.file) && *rev == f.buf.revision() && !f.saving
+            (f.is_dirty() || f.saving)
+                && !self.discarded.iter().any(|(file, rev, format)| {
+                    Rc::ptr_eq(file, &s.file)
+                        && *rev == f.buf.revision()
+                        && *format == f.format
+                        && !f.saving
                 })
                 && !a.sessions.iter().any(|(other, e)| {
                     !ids.contains(other) && e.text().is_some_and(|t| Rc::ptr_eq(&t.file, &s.file))
@@ -45,6 +48,7 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        self.cancel_tab_drag(cx);
         self.closing = Some(ClosePlan {
             target,
             discarded: vec![],
@@ -125,8 +129,11 @@ impl WorkspaceWindow {
                                         p.busy = true;
                                         return this.save_text(id, false, w, cx);
                                     }
-                                    p.discarded
-                                        .push((s.file.clone(), s.file.borrow().buf.revision()));
+                                    p.discarded.push((
+                                        s.file.clone(),
+                                        s.file.borrow().buf.revision(),
+                                        s.file.borrow().format.clone(),
+                                    ));
                                 }
                                 this.advance_close(w, cx);
                             }))
@@ -175,6 +182,17 @@ impl WorkspaceWindow {
         self.notify(msg, cx);
     }
     pub fn save_text(&mut self, id: TabId, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(id, copy, None, w, cx)
+    }
+    // 普通「另存为」会切换当前路径；指定编码导出只写副本，不推进原缓冲保存点。
+    pub fn save_as(
+        &mut self,
+        id: TabId,
+        copy: bool,
+        export: Option<TextEncoding>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(file) = app(cx)
             .sessions
             .get(&id)
@@ -193,13 +211,17 @@ impl WorkspaceWindow {
             return;
         }
         if !copy && let Some(path) = path {
-            return self.write_text(id, file, path, w, cx);
+            return self.write_text(id, file, path, None, w, cx);
         }
         let dir = path
             .as_deref()
             .and_then(Path::parent)
             .unwrap_or(Path::new("."));
-        let picker = cx.prompt_for_new_path(dir, Some(&file.borrow().title()));
+        let mut name = file.borrow().title();
+        if export.is_some() {
+            name.insert_str(name.rfind('.').unwrap_or(name.len()), " - 副本");
+        }
+        let picker = cx.prompt_for_new_path(dir, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, w, cx| match result {
@@ -210,7 +232,7 @@ impl WorkspaceWindow {
                             return this.save_error("同名文件已存在，请指定完整文件名", cx);
                         }
                     }
-                    this.write_text(id, file, path, w, cx)
+                    this.write_text(id, file, path, export, w, cx)
                 }
                 Ok(None) => {
                     this.closing = None;
@@ -221,11 +243,12 @@ impl WorkspaceWindow {
         })
         .detach();
     }
-    fn write_text(
+    pub fn write_text(
         &mut self,
         id: TabId,
         file: SharedFile,
         path: PathBuf,
+        export: Option<TextEncoding>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -248,7 +271,24 @@ impl WorkspaceWindow {
             return self.save_error("另一个文档正在使用这个路径", cx);
         }
         let mut f = file.borrow_mut();
-        let format = if f.format.lossy {
+        let format = if let Some(encoding) = export {
+            if f.path.is_some()
+                && (f.key == key
+                    || std::fs::canonicalize(&path).ok().is_some_and(|p| {
+                        f.path
+                            .as_ref()
+                            .and_then(|old| std::fs::canonicalize(old).ok())
+                            == Some(p)
+                    }))
+            {
+                return self.save_error("副本不能覆盖原文件，请选择其他路径", cx);
+            }
+            FileFormat {
+                encoding,
+                lossy: false,
+                ..f.format.clone()
+            }
+        } else if f.format.lossy {
             if f.key == key {
                 return self.save_error("原文解码有损，请用 Ctrl+Shift+S 另存为 UTF-8 副本", cx);
             }
@@ -274,14 +314,18 @@ impl WorkspaceWindow {
                 state(cx).writing.remove(&key);
                 let mut f = file.borrow_mut();
                 f.saving = false;
-                if result.is_ok() {
+                if result.is_ok() && export.is_none() {
                     f.buf.saved_snapshot(revision);
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
                     f.lang = SyntaxLang::from_path(&path);
                     f.kind = DocumentKind::from_path(&path).unwrap();
                     f.path = Some(path.clone());
-                    f.format = format;
+                    // 只提交实际写出的格式；写入期间的后续选择不能被旧任务回滚。
+                    if f.format.lossy {
+                        f.format = format.clone();
+                    }
+                    f.saved_format = format;
                     drop(f);
                     if changed {
                         state(cx).recent(path);
@@ -290,13 +334,16 @@ impl WorkspaceWindow {
                 }
                 cx.refresh_windows();
                 // 保存中的发起视图可以先于另一份共享视图关闭，交给仍存活的文件所有者。
-                if handle.read(cx).is_ok() && app(cx).sessions.contains_key(&id) {
+                if handle.read(cx).is_ok_and(|v| v.nav.tabs.contains(&id)) {
                     return Some((handle, id));
                 }
-                let (&remaining, e) = app(cx)
-                    .sessions
-                    .iter()
-                    .find(|(_, e)| e.text().is_some_and(|s| Rc::ptr_eq(&s.file, &file)))?;
+                // 发起窗口仍在、标签却已合并到别处时，先跟随原标签的新 owner。
+                let sessions = &app(cx).sessions;
+                let (&remaining, e) = sessions.get_key_value(&id).or_else(|| {
+                    sessions
+                        .iter()
+                        .find(|(_, e)| e.text().is_some_and(|s| Rc::ptr_eq(&s.file, &file)))
+                })?;
                 cx.windows()
                     .into_iter()
                     .filter_map(|h| h.downcast::<WorkspaceWindow>())
@@ -309,8 +356,15 @@ impl WorkspaceWindow {
                 if let Err(e) = result {
                     return this.save_error(format!("保存失败：{e:#}"), cx);
                 }
-                if queued && file.borrow().buf.is_dirty() {
+                if queued && file.borrow().is_dirty() {
                     return this.save_text(id, false, w, cx);
+                }
+                if let Some(encoding) = export {
+                    this.notify(format!("已另存 {} 副本", encoding.short_label()), cx);
+                    if this.closing.as_ref().is_some_and(|p| p.ask == id) {
+                        this.advance_close(w, cx);
+                    }
+                    return;
                 }
                 if this.nav.reading() == Some(id) {
                     w.set_window_title(&format!("{}  —  AsakoView", file.borrow().title()));
@@ -338,6 +392,36 @@ mod tests {
         }
     }
     #[test]
+    fn tab_dot_tracks_unsaved_draft_undo_and_format_save_point() {
+        let notes = annotations::Notes::default();
+        let file = Rc::new(RefCell::new(TextFile::load(None).unwrap()));
+        let tab = entry(&file, 1);
+        assert!(!tab.dirty(&notes));
+        file.borrow_mut().buf.replace(0..0, "草稿");
+        assert!(tab.dirty(&notes));
+        file.borrow_mut().buf.undo();
+        assert!(!tab.dirty(&notes));
+        file.borrow_mut().format.encoding = TextEncoding::Utf16Be;
+        assert!(tab.dirty(&notes));
+        let mut f = file.borrow_mut();
+        f.saved_format = f.format.clone();
+        drop(f);
+        assert!(!tab.dirty(&notes));
+        file.borrow_mut().format.line_ending = asako_text::LineEnding::CrLf;
+        assert!(tab.dirty(&notes));
+    }
+    #[test]
+    fn format_only_change_is_dirty() {
+        let mut f = TextFile::load(None).unwrap();
+        assert!(!f.is_dirty());
+        f.format.encoding = TextEncoding::Big5;
+        assert!(f.is_dirty() && !f.buf.is_dirty());
+        f.format.encoding = TextEncoding::Utf8;
+        assert!(!f.is_dirty());
+        f.format.line_ending = asako_text::LineEnding::CrLf;
+        assert!(f.is_dirty());
+    }
+    #[test]
     fn quit_rechecks_discarded_revision_and_last_window() {
         let mut a = AppState::new(true);
         let file = Rc::new(RefCell::new(TextFile::load(None).unwrap()));
@@ -359,8 +443,11 @@ mod tests {
         plan.target = Target::Tabs(vec![1, 2]);
         assert_eq!(plan.next(&nav, &a), Some(1));
         plan.target = Target::Quit;
-        plan.discarded
-            .push((file.clone(), file.borrow().buf.revision()));
+        plan.discarded.push((
+            file.clone(),
+            file.borrow().buf.revision(),
+            file.borrow().format.clone(),
+        ));
         assert_eq!(plan.next(&nav, &a), None);
         file.borrow_mut().buf.replace(0..0, "新");
         assert_eq!(plan.next(&nav, &a), Some(1));

@@ -201,6 +201,20 @@ impl WorkspaceWindow {
             };
             m.item("保存", "save", save(false), "Ctrl+S", cx);
             m.item("另存为…", "copy", save(true), "Ctrl+Shift+S", cx);
+            m.item(
+                "编码与换行符…",
+                "keys",
+                Encoding(EncodingMode::Convert),
+                "",
+                cx,
+            );
+            m.item(
+                "以指定编码另存为…",
+                "copy",
+                Encoding(EncodingMode::Copy),
+                "",
+                cx,
+            );
             m.item("导出纯文本…", "file", ExportText, "", cx);
             if tab(cx, id).path().is_some() {
                 m.item("打开文件所在目录", "open", Reveal(id), "", cx);
@@ -1181,6 +1195,30 @@ impl WorkspaceWindow {
                 (SaveText(false), "保存文档", "save", "Ctrl+S"),
                 (SaveText(true), "另存为…", "save_as", "Ctrl+Shift+S"),
                 (ExportText, "导出纯文本…", "export_text", ""),
+                (
+                    Encoding(EncodingMode::Convert),
+                    "编码与换行符…",
+                    "encoding utf gbk lf crlf",
+                    "",
+                ),
+                (
+                    Encoding(EncodingMode::Reopen),
+                    "以编码重新打开…",
+                    "reopen encoding",
+                    "",
+                ),
+                (
+                    Encoding(EncodingMode::Copy),
+                    "以指定编码另存为…",
+                    "copy encoding",
+                    "",
+                ),
+                (
+                    LineNumbers,
+                    "切换阅览模式显示行号",
+                    "reading line numbers",
+                    "",
+                ),
                 (Wrap, "切换源码自动换行", "word_wrap", "Alt+Z"),
                 (Font(1), "放大字号", "font_up", "Ctrl+Alt+="),
                 (Font(-1), "缩小字号", "font_down", "Ctrl+Alt+-"),
@@ -1358,6 +1396,7 @@ impl WorkspaceWindow {
                     | Modal::Bars(_)
                     | Modal::Presets
                     | Modal::ViewMenu
+                    | Modal::EncodingMenu(_)
                     | Modal::ThemeMenu
                     | Modal::FileMenu
             )
@@ -1390,7 +1429,7 @@ impl WorkspaceWindow {
                 && (settings_live || sheets.settings.alpha.value() > 0.)
             {
                 root = root.child(
-                    self.settings(dims_settings, mode, cx)
+                    self.settings(dims_settings, dims.width, mode, cx)
                         .absolute()
                         .left((dims.width - dims_settings.width) / 2.)
                         .top(
@@ -1413,6 +1452,9 @@ impl WorkspaceWindow {
             }
         }
         match self.modal {
+            Modal::EncodingMenu(mode) => {
+                root = root.child(self.encoding_menu(mode, w, cx).opacity(alpha).mt(rise))
+            }
             Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::Bars(p) => {
@@ -1427,13 +1469,18 @@ impl WorkspaceWindow {
                     .opacity(alpha)
                     .w(width)
                     .p(px(5.));
+                let destination = self.merge_destination(id, w, cx);
                 for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
                     .into_iter()
+                    .chain(destination.map(|_| "合并到其他窗口"))
                     .enumerate()
                 {
                     menu = menu.child(
                         row()
                             .id(("context", i))
+                            .when(i == 4 && app(cx).test, |r| {
+                                r.relative().child(self.probe_exact(smoke::MERGE_TAB))
+                            })
                             .h(px(33.))
                             .rounded_md()
                             .px_3()
@@ -1446,6 +1493,11 @@ impl WorkspaceWindow {
                                 match i {
                                     0 => this.tear(id, point(px(x), px(y + 55.)), w, cx),
                                     1 => this.remove(id, false, w, cx),
+                                    4 => {
+                                        if let Some(d) = destination {
+                                            this.merge_tab(d, w, cx);
+                                        }
+                                    }
                                     _ => {
                                         let tabs = this
                                             .nav

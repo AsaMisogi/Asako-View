@@ -17,18 +17,29 @@ pub const PAGED: usize = 8;
 pub const SEPIA: usize = 9;
 pub const BARS: usize = 10;
 pub const ADD_TAB: usize = 11;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 12]>;
+pub const MARGIN: usize = 12;
+pub const UTF16: usize = 13;
+pub const CRLF: usize = 14;
+pub const ACTIVE_DOT: usize = 15;
+pub const INACTIVE_DOT: usize = 16;
+pub const GHOST_DOT: usize = 17;
+pub const DOCK_LINE: usize = 18;
+pub const MERGE_TAB: usize = 19;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 20]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
-        let probes = self.probes.clone();
         // 绝对定位的原点是父级边框内缘，探针向外扩回 1px，记录完整外框。
+        self.probe_exact(index).inset(px(-1.))
+    }
+    pub fn probe_exact(&self, index: usize) -> impl IntoElement + Styled + use<> {
+        let probes = self.probes.clone();
         gpui::canvas(
             move |bounds, _, _| probes[index].set(bounds),
             |_, _, _, _| {},
         )
         .absolute()
-        .inset(px(-1.))
+        .inset_0()
     }
 }
 struct Check {
@@ -68,6 +79,15 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
             cx.background_executor()
                 .timer(Duration::from_millis(4))
                 .await;
+            if check.stage == 120 {
+                // 先释放主窗的 GPUI 借用，再从另一窗派发捕获事件。
+                if let Err(e) = cx.update(|cx| dock_back(handle, cx)) {
+                    eprintln!("PDF 拖回失败：{e:#}");
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+                check.stage = 121;
+            }
             let result = handle.update(cx, |_, w, cx| {
                 let started = Instant::now();
                 w.refresh();
@@ -137,6 +157,198 @@ fn hover(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
         }),
         cx,
     );
+}
+fn drag_tab(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    w.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+fn draw(w: &mut Window, cx: &mut App) {
+    w.refresh();
+    w.draw(cx).clear(cx);
+}
+// 主动清空上一帧读数，确保消失测试不是拿缓存的脏状态作判断。
+fn check_dot(
+    root: &Entity<WorkspaceWindow>,
+    w: &mut Window,
+    cx: &mut App,
+    dirty: bool,
+) -> anyhow::Result<()> {
+    let probes = root.read(cx).probes.clone();
+    probes[ACTIVE_DOT].set(Default::default());
+    draw(w, cx);
+    let dot = probes[ACTIVE_DOT].get();
+    let diameter = if dirty { px(7.) } else { px(0.) };
+    anyhow::ensure!(
+        dot.size == size(diameter, diameter),
+        "活动标签脏点异常：dirty={dirty}, {dot:?}"
+    );
+    if dirty {
+        let bounds = root.read(cx).tab_scroll.bounds();
+        anyhow::ensure!(
+            dot.left() >= bounds.left() && dot.right() <= bounds.right(),
+            "活动标签脏点被栏裁剪：{dot:?}，{bounds:?}"
+        );
+    }
+    Ok(())
+}
+// 用独立的客户区转换构造目标栏上的真实松键位置（并非直接指定目标或插槽）。
+fn on_bar(source: &Window, dest: &Window, x: f32, y: f32) -> Point<Pixels> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{ClientToScreen, ScreenToClient},
+        };
+        let mut p = POINT {
+            x: (x * dest.scale_factor()).round() as i32,
+            y: (y * dest.scale_factor()).round() as i32,
+        };
+        unsafe {
+            assert_ne!(ClientToScreen(tray::native(dest).unwrap(), &mut p), 0);
+            assert_ne!(ScreenToClient(tray::native(source).unwrap(), &mut p), 0);
+        }
+        point(px(p.x as f32), px(p.y as f32)) / source.scale_factor()
+    }
+    #[cfg(not(windows))]
+    {
+        dest.bounds().origin + point(px(x), px(y)) - source.bounds().origin
+    }
+}
+fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let source = cx.windows().into_iter().find(|&h| h != main).unwrap();
+    let src = source.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
+    let dst = main.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
+    let id = src.read(cx).nav.active.unwrap();
+    ensure!(src.read(cx).nav.tabs == [id] && tab(cx, id).owner == src.entity_id());
+    let mut expected = dst.read(cx).nav.tabs.clone();
+    // PDF 拖到末尾；文本拖进横向滚掉一整格的多标签栏中间。
+    let scrolled = usize::from(tab(cx, id).text().is_some());
+    let slot = scrolled + 1;
+    expected.insert(slot, id);
+    let prev = app(cx).config.reduce_motion;
+    state(cx).config.reduce_motion = true;
+    source.update(cx, |_, w, cx| -> anyhow::Result<()> {
+        let start = point(px(112.), px(18.));
+        dst.read(cx)
+            .tab_scroll
+            .set_offset(point(px(-226. * scrolled as f32), px(0.)));
+        main.update(cx, |_, w, cx| draw(w, cx))?;
+        let end = main.update(cx, |_, other, _| on_bar(w, other, 295., 5.))?;
+        let away = point(px(175.), px(300.));
+        draw(w, cx);
+        press(w, cx, start, MouseButton::Left, 1);
+        drag_tab(w, cx, end);
+        ensure!(
+            app(cx)
+                .tab_dock
+                .is_some_and(|d| d.target_window == main.window_id()
+                    && d.insert_index == slot
+                    && d.tab_id == id),
+            "未命中插槽 {slot}：{end:?} {:?}",
+            app(cx).tab_dock
+        );
+        let line = dst.read(cx).probes.clone();
+        main.update(cx, |_, w, cx| draw(w, cx))?;
+        let mark = line[DOCK_LINE].take();
+        ensure!(
+            mark.size.width == px(3.)
+                && mark.size.height > px(20.)
+                && (mark.center().x - px(271.)).abs() <= px(1.),
+            "插入线缺失：{mark:?}"
+        );
+        draw(w, cx);
+        if tab(cx, id).dirty(&app(cx).notes) {
+            ensure!(
+                src.read(cx).probes[GHOST_DOT].get().size == size(px(7.), px(7.)),
+                "浮卡脏点消失"
+            );
+        }
+        shortcut(w, cx, "escape");
+        release(w, cx, end, 1);
+        main.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(
+            app(cx).tab_dock.is_none()
+                && src.read(cx).drag.is_none()
+                && line[DOCK_LINE].get().size.width == px(0.)
+                && tab(cx, id).owner == src.entity_id(),
+            "Esc 未清理停靠"
+        );
+        draw(w, cx);
+        press(w, cx, start, MouseButton::Left, 1);
+        drag_tab(w, cx, end);
+        // 模拟捕获中断：没有 MouseUp，下一次移动已经没有左键。
+        hover(w, cx, end);
+        ensure!(
+            app(cx).tab_dock.is_none() && src.read(cx).drag.is_none(),
+            "中断遗留高亮"
+        );
+        draw(w, cx);
+        press(w, cx, start, MouseButton::Left, 1);
+        drag_tab(w, cx, end);
+        drag_tab(w, cx, away);
+        ensure!(app(cx).tab_dock.is_none());
+        release(w, cx, away, 1);
+        ensure!(
+            src.read(cx).transferring.is_none(),
+            "单标签源窗不应重复拆窗"
+        );
+        draw(w, cx);
+        let text = tab(cx, id).text().map(|s| {
+            (
+                s.file.clone(),
+                s.mode,
+                s.flow.head,
+                s.flow.anchor,
+                s.flow.list.logical_scroll_top(),
+            )
+        });
+        let view = tab(cx, id).pdf().map(|s| (s.current(), s.view.clone()));
+        press(w, cx, start, MouseButton::Left, 1);
+        let first = main.update(cx, |_, other, _| on_bar(w, other, 90., 5.))?;
+        drag_tab(w, cx, first);
+        ensure!(app(cx).tab_dock.is_some_and(|d| d.insert_index == scrolled));
+        // 最后一次移动在可见首位，松键在相邻插槽：只信松键坐标。
+        release(w, cx, end, 1);
+        ensure!(
+            app(cx).tab_dock.is_none()
+                && dst.read(cx).nav.tabs == expected
+                && dst.read(cx).nav.reading() == Some(id)
+                && tab(cx, id).owner == dst.entity_id(),
+            "合并位置或 owner 错误"
+        );
+        if let Some((file, mode, head, anchor, top)) = text {
+            let s = tab(cx, id).text().unwrap();
+            ensure!(
+                Rc::ptr_eq(&file, &s.file)
+                    && s.mode == mode
+                    && s.flow.head == head
+                    && s.flow.anchor == anchor
+                    && s.flow.list.logical_scroll_top() == top
+                    && head > 0
+                    && top.item_ix > 0,
+                "文本位置或缓冲丢失：{top:?}"
+            );
+        }
+        if let Some((page, view)) = view {
+            let s = doc(cx, id);
+            ensure!(
+                s.owner == dst.entity_id() && s.current() == page && s.view == view,
+                "PDF 视口或 owner 丢失"
+            );
+        }
+        Ok(())
+    })??;
+    state(cx).config.reduce_motion = prev;
+    ensure!(cx.windows() == [main], "单标签源窗没有自动关闭");
+    println!("跨窗首位/中间插槽、插入线、Esc、移离、单标签空放、松键重算、owner 和源窗关闭 OK");
+    Ok(())
 }
 fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     let p = w.viewport_size();
@@ -681,6 +893,29 @@ impl Check {
                     Arc::ptr_eq(img, state(cx).cache.lru.get(k).unwrap()),
                     "未保留共享贴图"
                 );
+                self.stage = 120;
+            }
+            121 => {
+                let (moved, meta, v, k, img) = self.transfer.as_ref().unwrap();
+                ensure!(
+                    id == *moved
+                        && s.owner == self.root.entity_id()
+                        && Arc::ptr_eq(meta, &s.meta)
+                        && app(cx).opens == 2
+                        && v.zoom() == s.view.zoom()
+                        && Arc::ptr_eq(img, state(cx).cache.lru.get(k).unwrap()),
+                    "拖回后 PDF 纹理或会话被替换"
+                );
+                println!("拖回后复用 6400% PDF 元数据和同一块高清纹理，未重开文件");
+                // 恢复原有多窗退出测试的布局。
+                self.root
+                    .update(cx, |v, cx| v.tear(id, point(px(320.), px(135.)), w, cx));
+                self.stage = 122;
+            }
+            122 => {
+                if root.nav.tabs.len() != 1 || cx.windows().len() != 2 {
+                    return Ok(false);
+                }
                 let before = app(cx).cache.lru.used();
                 let count = app(cx).cache.drops;
                 // 测试专用极小预算：驱逐实际已绘制的纹理，而非伪造 Arc 或模拟 drop。
@@ -1006,14 +1241,13 @@ impl Check {
                 );
                 let path = doc(cx, id).meta.path.clone();
                 ensure!(app(cx).notes.dirty(&path), "墨迹未提交");
-                self.root.update(cx, |this, cx| {
-                    this.act(Cmd::Mark(annotations::Annotate::Undo), w, cx);
-                });
+                check_dot(&self.root, w, cx, true)?;
+                shortcut(w, cx, "ctrl-z");
                 ensure!(!app(cx).notes.dirty(&path), "撤销至空白后仍显示未保存");
-                self.root.update(cx, |this, cx| {
-                    this.act(Cmd::Mark(annotations::Annotate::Redo), w, cx)
-                });
+                check_dot(&self.root, w, cx, false)?;
+                shortcut(w, cx, "ctrl-y");
                 ensure!(app(cx).notes.dirty(&path), "重做后未显示未保存");
+                check_dot(&self.root, w, cx, true)?;
                 w.dispatch_event(
                     PlatformInput::KeyDown(gpui::KeyDownEvent {
                         keystroke: gpui::Keystroke::parse("ctrl-s").unwrap(),
@@ -1030,8 +1264,11 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(app(cx).notes.list(&s.meta).len() == 1, "墨迹撤销/重做失败");
-                let saved =
-                    annotation::Notebook::load(&s.meta.path.with_file_name("annotations.toml"))?;
+                check_dot(&self.root, w, cx, false)?;
+                let saved = annotation::Notebook::load(
+                    &doc(cx, id).meta.path.with_file_name("annotations.toml"),
+                )?;
+                let s = doc(cx, id);
                 // PDF 与 sidecar 各有一个写者；允许本地基线在下一次合并时才落盘。
                 ensure!(app(cx).notes.write_error.is_none(), "后台写入失败");
                 if saved.layers.get(&s.meta.path).is_none_or(|v| v.dirty) {
@@ -2001,6 +2238,14 @@ pub fn text_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<b
             cx.background_executor()
                 .timer(Duration::from_millis(5))
                 .await;
+            if check.stage == 27 {
+                if let Err(e) = cx.update(|cx| dock_back(handle, cx)) {
+                    eprintln!("文本拖回失败：{e:#}");
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+                check.stage = 28;
+            }
             match handle.update(cx, |_, w, cx| check.step(w, cx)) {
                 Ok(Ok(false)) => continue,
                 Ok(Ok(true)) => ok.set(true),
@@ -2070,12 +2315,111 @@ impl TextCheck {
                     shortcut(w, cx, "ctrl-z");
                     ensure!(!file.borrow().buf.is_dirty(), "任务框无法撤销");
                 }
+                let original = tab(cx, id).flow().unwrap().geometry.borrow()[0].origin;
+                // 按下后跨过段落才松手，不应先展开语法导致拖选目标偏移。
+                let body = tab(cx, id)
+                    .flow()
+                    .unwrap()
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.line.text.starts_with("建筑的尺度"))
+                    .map(|h| h.origin + point(px(64.), h.height * 0.5))
+                    .unwrap();
+                press(w, cx, p, MouseButton::Left, 1);
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: body,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                release(w, cx, body, 1);
+                let dragged = tab(cx, id).text().unwrap();
+                ensure!(
+                    !dragged.editable() && dragged.selected().contains("\n\n建筑"),
+                    "跨段拖选意外进入编辑或选区错误"
+                );
+                click(w, cx, p);
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let title = tab(cx, id)
+                    .flow()
+                    .unwrap()
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.line.text.starts_with("光与空间"))
+                    .map(|h| (h.origin, h.height));
+                ensure!(
+                    title == Some((original, px(47.))),
+                    "激活标题时位置或字号变化：{title:?}"
+                );
+                shortcut(w, cx, "down");
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let s = tab(cx, id).text().unwrap();
+                ensure!(
+                    s.mode == ViewMode::Reading
+                        && s.inline.as_ref().is_some_and(|i| i.index == 1)
+                        && s.flow
+                            .geometry
+                            .borrow()
+                            .iter()
+                            .any(|h| h.height == px(31.) && h.line.text.contains("**身体**")),
+                    "下移没有保留段落层级或语法"
+                );
+                shortcut(w, cx, "up");
+                ensure!(
+                    tab(cx, id)
+                        .text()
+                        .unwrap()
+                        .inline
+                        .as_ref()
+                        .is_some_and(|i| i.index == 0),
+                    "未返回标题"
+                );
+                shortcut(w, cx, "escape");
+                ensure!(!tab(cx, id).text().unwrap().editable());
+                w.refresh();
+                w.draw(cx).clear(cx);
+                let cell = tab(cx, id)
+                    .flow()
+                    .unwrap()
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.line.text == "回廊")
+                    .map(|h| h.origin + point(px(6.), px(8.)))
+                    .unwrap();
+                click(w, cx, cell);
+                w.refresh();
+                w.draw(cx).clear(cx);
+                ensure!(
+                    tab(cx, id)
+                        .text()
+                        .unwrap()
+                        .inline
+                        .as_ref()
+                        .is_some_and(|i| i.index == 4)
+                );
+                ensure!(
+                    tab(cx, id)
+                        .flow()
+                        .unwrap()
+                        .geometry
+                        .borrow()
+                        .iter()
+                        .any(|h| h.line.text == "回廊")
+                );
+                shortcut(w, cx, "escape");
                 click(w, cx, p);
             }
             1 => {
                 let s = entry.text().unwrap();
                 ensure!(s.inline.is_some(), "点击标题未进入块编辑");
-                if s.inline.as_ref().unwrap().delta == 0 {
+                if !s.file.borrow().buf.text().contains("增补题记") {
                     let input = v.text_input.clone();
                     input.update(cx, |input, cx| {
                         input.replace_text_in_range(None, "增补题记", w, cx)
@@ -2153,8 +2497,23 @@ impl TextCheck {
                     input.replace_text_in_range(None, "中😀", w, cx);
                 });
                 ensure!(file.borrow().buf.text().ends_with("中😀"));
+                check_dot(root, w, cx, true)?;
+                let close =
+                    root.read(cx).probes[ACTIVE_DOT].get().center() + point(px(20.), px(0.));
+                hover(w, cx, close);
+                check_dot(root, w, cx, true)?;
+                ensure!(
+                    root.read(cx).probes[INACTIVE_DOT].get().size == size(px(7.), px(7.)),
+                    "共享文件非活动标签脏点消失"
+                );
                 shortcut(w, cx, "ctrl-z");
                 ensure!(file.borrow().buf.text().len() == n, "合成未合并撤销");
+                // 此时仍有上一阶段的标题修改；再撤销一次才回到存盘点。
+                check_dot(root, w, cx, true)?;
+                shortcut(w, cx, "ctrl-z");
+                ensure!(!file.borrow().buf.is_dirty());
+                check_dot(root, w, cx, false)?;
+                shortcut(w, cx, "ctrl-y");
                 shortcut(w, cx, "ctrl-y");
                 shortcut(w, cx, "enter");
                 input.update(cx, |input, cx| {
@@ -2191,12 +2550,151 @@ impl TextCheck {
                         && std::fs::read_to_string(entry.path().unwrap())?
                             .ends_with("中😀\n第二行")
                 );
-                println!("原位编辑、中文组合串、UTF-16、多行编辑、共享撤销、关闭取消与原子保存 OK");
+                println!(
+                    "原位编辑、上下漫游、表格命中、中文组合串、UTF-16、多行编辑、共享撤销、关闭取消与原子保存 OK"
+                );
+                check_dot(root, w, cx, false)?;
+                let anchor = root.read(cx).encoding_anchor.get();
+                click(w, cx, anchor.center() - point(px(10.), px(0.)));
+                ensure!(
+                    root.read(cx).modal == Modal::EncodingMenu(EncodingMode::Convert),
+                    "HUD 编码入口未打开"
+                );
+                self.stage = 20;
+                return Ok(false);
+            }
+            20 => {
+                let file = entry.text().unwrap().file.clone();
+                let p = v.probes[CRLF].get().center();
+                click(w, cx, p);
+                ensure!(
+                    file.borrow().format.line_ending == asako_text::LineEnding::CrLf
+                        && file.borrow().is_dirty()
+                );
+                check_dot(root, w, cx, true)?;
+                let p = root.read(cx).probes[UTF16].get().center();
+                click(w, cx, p);
+                ensure!(file.borrow().format.encoding == asako_text::TextEncoding::Utf16Be);
+                check_dot(root, w, cx, true)?;
                 shortcut(w, cx, "ctrl-w");
+                ensure!(root.read(cx).closing.is_some(), "仅格式变化没有退出保护");
+                shortcut(w, cx, "escape");
+                shortcut(w, cx, "ctrl-s");
+            }
+            21 => {
+                let file = entry.text().unwrap().file.clone();
+                if file.borrow().saving {
+                    return Ok(false);
+                }
+                let path = entry.path().unwrap();
+                let doc = asako_text::load(&path)?;
+                ensure!(
+                    !file.borrow().is_dirty()
+                        && doc.format == file.borrow().format
+                        && doc.text == file.borrow().buf.text()
+                );
+                check_dot(root, w, cx, false)?;
+                println!("长标题活动/非活动 7px 脏点、输入/撤销、换行与编码转换、保存清除 OK");
+                // 直接把临时目录中的测试路径交给原生对话框之后的生产写入函数。
+                root.update(cx, |v, cx| {
+                    v.write_text(
+                        id,
+                        file,
+                        path.with_file_name("副本.txt"),
+                        Some(asako_text::TextEncoding::Utf8Bom),
+                        w,
+                        cx,
+                    )
+                });
+            }
+            22 => {
+                let file = entry.text().unwrap().file.clone();
+                if file.borrow().saving {
+                    return Ok(false);
+                }
+                let path = entry.path().unwrap();
+                let copy = asako_text::load(&path.with_file_name("副本.txt"))?;
+                ensure!(
+                    copy.format.encoding == asako_text::TextEncoding::Utf8Bom
+                        && copy.text == file.borrow().buf.text()
+                );
+                ensure!(
+                    !file.borrow().is_dirty()
+                        && file.borrow().format.encoding == asako_text::TextEncoding::Utf16Be
+                        && asako_text::load(&path)?.format == file.borrow().format
+                );
+                asako_text::save_atomic(
+                    &path,
+                    "テスト",
+                    &asako_text::FileFormat {
+                        encoding: asako_text::TextEncoding::ShiftJis,
+                        ..Default::default()
+                    },
+                )?;
+                root.update(cx, |v, cx| {
+                    v.choose_encoding(
+                        id,
+                        EncodingMode::Reopen,
+                        asako_text::TextEncoding::ShiftJis,
+                        w,
+                        cx,
+                    )
+                });
+            }
+            23 => {
+                let file = entry.text().unwrap().file.borrow();
+                if file.format.encoding != asako_text::TextEncoding::ShiftJis {
+                    return Ok(false);
+                }
+                ensure!(!file.is_dirty() && file.buf.text() == "テスト");
+                drop(file);
+                println!("HUD 编码、换行符、格式标脏、Ctrl+S 转码、独立副本及从磁盘重新解码 OK");
+                shortcut(w, cx, "ctrl-w");
+                self.stage = 5;
+                return Ok(false);
             }
             5 => {
                 let s = entry.text().unwrap();
                 ensure!(s.file.borrow().preview.outline.len() == 2 && s.flow.list.item_count() > 2);
+                let file = s.file.clone();
+                let input = v.text_input.clone();
+                let p = s
+                    .flow
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .find_map(|h| {
+                        let at = h.line.text.find("书")?;
+                        Some(h.caret(h.start + at)?.center())
+                    })
+                    .unwrap();
+                click(w, cx, p);
+                ensure!(tab(cx, id).text().unwrap().mode == ViewMode::Reading);
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, "新", w, cx)
+                });
+                ensure!(
+                    file.borrow().buf.text() == r#"{"标题":"新书","a":[1,2]}"#,
+                    "编辑 JSON 时更改了无关格式"
+                );
+                self.stage = 24;
+                return Ok(false);
+            }
+            24 => {
+                let s = entry.text().unwrap();
+                let file = s.file.clone();
+                if !file.borrow().fresh() {
+                    return Ok(false);
+                }
+                ensure!(
+                    file.borrow().display(s.mode).text()[s.flow.head..].starts_with("书"),
+                    "后台排版移动了 JSON 光标"
+                );
+                shortcut(w, cx, "ctrl-z");
+                ensure!(
+                    !file.borrow().is_dirty()
+                        && file.borrow().display(ViewMode::Reading).line_count() > 2
+                );
                 shortcut(w, cx, "ctrl-e");
                 shortcut(w, cx, "alt-z");
                 ensure!(!app(cx).config.source_word_wrap);
@@ -2215,6 +2713,8 @@ impl TextCheck {
                     edit(cx, id).jump(self.page);
                     v.act(Cmd::Mode, w, cx);
                 });
+                self.stage = 6;
+                return Ok(false);
             }
             6 => {
                 let s = entry.pdf().unwrap();
@@ -2228,9 +2728,19 @@ impl TextCheck {
                     shortcut(w, cx, "ctrl-a");
                     ensure!(tab(cx, id).selection() == expected, "页眉或行号混入选择");
                 }
+                state(cx).config.reduce_motion = true;
+                root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
+                w.refresh();
+                w.draw(cx).clear(cx);
+                ensure!(
+                    root.read(cx).rail_width() == 86.
+                        && tab(cx, id).flow().unwrap().list.viewport_bounds().right()
+                            == w.viewport_size().width - px(86.)
+                );
                 shortcut(w, cx, "pagedown");
             }
             7 => {
+                root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
                 shortcut(w, cx, "ctrl-e");
                 ensure!(doc(cx, id).current() == self.page + 1, "文字版返回页码错误");
                 println!("JSON 美化、大纲、自动换行、两种缩放、PDF 懒加载及双向页码 OK");
@@ -2239,23 +2749,145 @@ impl TextCheck {
             8 => {
                 let s = entry.text().unwrap();
                 ensure!(s.flow.list.item_count() > 100 && s.flow.geometry.borrow().len() < 200);
+                if self.frames.is_empty() {
+                    let list = s.flow.list.clone();
+                    let b = list.viewport_bounds();
+                    ensure!(b.right() == w.viewport_size().width - px(12.));
+                    scroll(w, cx, false, -1.);
+                    ensure!(tab(cx, id).flow().unwrap().motion.running());
+                    let p = b.center();
+                    let before = list.logical_scroll_top();
+                    w.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: p,
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-13.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    ensure!(
+                        !tab(cx, id).flow().unwrap().motion.running()
+                            && list.logical_scroll_top().offset_in_item
+                                == before.offset_in_item + px(13.),
+                        "触控板未 1:1 接管"
+                    );
+                    press(w, cx, p, MouseButton::Middle, 1);
+                    ensure!(matches!(root.read(cx).drag, Some(Drag::FlowPan(..))));
+                    w.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            position: p - point(px(0.), px(12.)),
+                            button: MouseButton::Middle,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    shortcut(w, cx, "space");
+                    press(w, cx, p, MouseButton::Left, 1);
+                    ensure!(matches!(root.read(cx).drag, Some(Drag::FlowPan(..))));
+                    release(w, cx, p - point(px(0.), px(12.)), 1);
+                    w.dispatch_event(
+                        PlatformInput::KeyUp(gpui::KeyUpEvent {
+                            keystroke: gpui::Keystroke::parse("space").unwrap(),
+                        }),
+                        cx,
+                    );
+                    ensure!(root.read(cx).space_tap.is_none() && !root.read(cx).space);
+                    let mid = point(b.right() + px(6.), p.y);
+                    click(w, cx, mid);
+                    ensure!(
+                        list.logical_scroll_top()
+                            .item_ix
+                            .abs_diff(list.item_count() / 2)
+                            < 40,
+                        "常规轨无法跳转中点"
+                    );
+                    root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let mid = point(w.viewport_size().width - px(45.), p.y);
+                    press(w, cx, mid, MouseButton::Left, 1);
+                    ensure!(matches!(root.read(cx).drag, Some(Drag::FlowRail(_))));
+                    let dest = point(mid.x, b.top() + b.size.height * 0.2);
+                    w.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: dest,
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    release(w, cx, dest, 1);
+                    ensure!(
+                        list.logical_scroll_top().item_ix < list.item_count() / 3,
+                        "微缩轨抓取无法跨书漫游"
+                    );
+                    shortcut(w, cx, "ctrl-alt-[");
+                    ensure!(app(cx).config.reading_margin_pct == 13);
+                    shortcut(w, cx, "ctrl-alt-]");
+                    ensure!(app(cx).config.reading_margin_pct == 14);
+                    root.update(cx, |v, cx| v.act(Cmd::Reading, w, cx));
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let track = root.read(cx).probes[MARGIN].get();
+                    press(w, cx, track.center(), MouseButton::Left, 1);
+                    ensure!(
+                        matches!(root.read(cx).drag, Some(Drag::Margin(_))),
+                        "留白滑块未命中"
+                    );
+                    release(w, cx, point(track.right(), track.center().y), 1);
+                    ensure!(app(cx).config.reading_margin_pct == 35);
+                    // 铺满时开关行号：测量实际字形起点而非只读配置。
+                    let first_x =
+                        |cx: &App| tab(cx, id).flow().unwrap().geometry.borrow()[0].origin.x;
+                    root.update(cx, |v, cx| v.act(Cmd::Margin(0), w, cx));
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let no_gutter = first_x(cx);
+                    root.update(cx, |v, cx| v.act(Cmd::LineNumbers, w, cx));
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    ensure!(first_x(cx) - no_gutter == px(40.), "行号未留出独立轻量槽");
+                    root.update(cx, |v, cx| v.act(Cmd::Margin(14), w, cx));
+                    ensure!(
+                        app(cx).config.reading_line_numbers
+                            && root.read(cx).modal == Modal::Settings
+                    );
+                    shortcut(w, cx, "escape");
+                    println!("像素接管、中键与空格抓手、双轨跳转与拖动、行号、留白滑块和快捷键 OK");
+                    self.stage = 25;
+                    return Ok(false);
+                }
+            }
+            25 => {
                 self.frames.push(scene);
                 if self.frames.len() < 60 {
                     scroll(w, cx, false, -2.);
                     return Ok(false);
                 }
-                ensure!(s.flow.list.logical_scroll_top().item_ix > 0);
+                ensure!(
+                    tab(cx, id)
+                        .flow()
+                        .unwrap()
+                        .list
+                        .logical_scroll_top()
+                        .item_ix
+                        > 0
+                );
                 self.frames.sort_by(f64::total_cmp);
                 println!(
-                    "长文 {} 字节 · {} 项 · 60 帧场景构建 P50 {:.2} / P95 {:.2} ms",
-                    s.file.borrow().buf.text().len(),
-                    s.flow.list.item_count(),
+                    "长文 {} 字节 · {} 项 · 开启行号与微缩轨 60 帧场景构建 P50 {:.2} / P95 {:.2} ms",
+                    tab(cx, id).text().unwrap().file.borrow().buf.text().len(),
+                    tab(cx, id).flow().unwrap().list.item_count(),
                     self.frames[30],
                     self.frames[56]
                 );
                 shortcut(w, cx, "ctrl-f");
                 root.update(cx, |v, _| v.field.set("文学"));
                 shortcut(w, cx, "enter");
+                self.stage = 9;
+                return Ok(false);
             }
             9 => {
                 let s = entry.text().unwrap();
@@ -2305,16 +2937,63 @@ impl TextCheck {
             10 => {
                 let input = v.text_input.clone();
                 input.update(cx, |input, cx| {
-                    input.replace_text_in_range(None, "未命名草稿", w, cx)
+                    input.replace_text_in_range(None, &"未命名草稿\n".repeat(120), w, cx)
                 });
+                check_dot(root, w, cx, true)?;
                 shortcut(w, cx, "ctrl-q");
                 ensure!(root.read(cx).closing.is_some(), "Ctrl+Q 丢稿");
             }
             11 => {
                 shortcut(w, cx, "escape");
+                let mut b = w.bounds();
+                b.origin += point(px(75.), px(130.));
+                open_window(Some(b), None, false, cx).detach();
+                self.stage = 26;
+                return Ok(false);
+            }
+            26 => {
+                let Some(other) = cx.windows().into_iter().find(|h| *h != w.window_handle()) else {
+                    return Ok(false);
+                };
+                let p = v.probes[ACTIVE_DOT].get().center() - point(px(32.), px(0.));
+                // 隐藏 HWND 往往按系统默认步长层叠；取下缘热区，避开源窗重排区。
+                let end = other.update(cx, |_, other, _| on_bar(w, other, 130., 60.))?;
+                press(w, cx, p, MouseButton::Left, 1);
+                drag_tab(w, cx, end);
+                ensure!(
+                    app(cx)
+                        .tab_dock
+                        .is_some_and(|d| d.insert_index == 0 && d.tab_id == id),
+                    "空窗未命中：{p:?} → {end:?}"
+                );
+                other.update(cx, |_, w, cx| draw(w, cx))?;
+                let dest = other.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
+                ensure!(dest.read(cx).probes[DOCK_LINE].get().size.width == px(3.));
+                shortcut(w, cx, "escape");
+                release(w, cx, end, 1);
+                draw(w, cx);
+                press(w, cx, p, MouseButton::Right, 1);
+                draw(w, cx);
+                let menu = root.read(cx).probes[MERGE_TAB].get();
+                ensure!(menu.size.height > px(0.), "标签右键没有合并入口");
+                click(w, cx, menu.center());
+                ensure!(
+                    dest.read(cx).nav.reading() == Some(id)
+                        && !root.read(cx).nav.tabs.contains(&id),
+                    "右键合并未转移草稿"
+                );
+                println!("空栏插入线、右键合并未保存草稿 OK");
+                for _ in 0..7 {
+                    shortcut(w, cx, "ctrl-t");
+                }
+                draw(w, cx);
+            }
+            28 => {
+                check_dot(root, w, cx, true)?;
                 shortcut(w, cx, "ctrl-z");
-                ensure!(!tab(cx, id).text().unwrap().file.borrow().buf.is_dirty());
-                println!("长文检索、草稿退出保护 OK");
+                ensure!(!tab(cx, id).text().unwrap().file.borrow().is_dirty());
+                check_dot(root, w, cx, false)?;
+                println!("长文检索、草稿退出保护、拖回后光标/滚动/模式、缓冲及撤销栈保留 OK");
                 if app(cx).safe_mode {
                     ensure!(app(cx).mods.catalog.installed.is_empty());
                     return Ok(true);
@@ -2336,6 +3015,8 @@ impl TextCheck {
                         .logs()
                         .is_empty()
                 );
+                self.stage = 12;
+                return Ok(false);
             }
             12 => {
                 let i = app(cx)

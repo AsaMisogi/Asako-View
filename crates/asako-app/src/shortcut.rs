@@ -12,7 +12,11 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
-type Signal = async_channel::Sender<()>;
+enum Event {
+    Settings,
+    CaptureLost,
+}
+type Signal = async_channel::Sender<Event>;
 fn comma(vk: u16, ime: u16, scan: u16, ctrl: bool, other: bool) -> bool {
     ctrl && !other
         && (vk == VK_OEM_COMMA
@@ -51,6 +55,9 @@ unsafe extern "system" fn dispatch(
         if msg == WM_NCDESTROY {
             RemoveWindowSubclass(hwnd, Some(dispatch), id);
             drop(Box::from_raw(data as *mut Signal));
+        } else if msg == WM_CANCELMODE || (msg == WM_CAPTURECHANGED && pressed(VK_LBUTTON)) {
+            // 正常抬键也会 ReleaseCapture；只转发按住左键时被其他窗口抢走的捕获。
+            let _ = (&*(data as *const Signal)).try_send(Event::CaptureLost);
         } else if GetFocus() == hwnd {
             let matched = match msg {
                 WM_INPUT if wp == RIM_INPUT as usize => {
@@ -78,7 +85,7 @@ unsafe extern "system" fn dispatch(
                 _ => false,
             };
             if matched {
-                let _ = (&*(data as *const Signal)).try_send(());
+                let _ = (&*(data as *const Signal)).try_send(Event::Settings);
                 if msg == WM_CHAR {
                     return 0;
                 }
@@ -95,7 +102,7 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
         return;
     };
     let hwnd = win.hwnd.get() as HWND;
-    let (tx, rx) = async_channel::bounded::<()>(1);
+    let (tx, rx) = async_channel::bounded::<Event>(2);
     let data = Box::into_raw(Box::new(tx));
     // hwndTarget 为空且没有 INPUTSINK：系统只投递给拥有焦点的本进程窗口。
     let device = RAWINPUTDEVICE {
@@ -115,12 +122,14 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
     }
     // 避免在 WndProc 重入 GPUI；同一按键从 GPUI 和 WM_INPUT 同时到达也只能打开，不能再关一次。
     cx.spawn_in(w, async move |this, cx| {
-        while rx.recv().await.is_ok() {
+        while let Ok(event) = rx.recv().await {
             if this
-                .update_in(cx, |this, w, cx| {
-                    if w.is_window_active() && this.modal != Modal::Settings {
+                .update_in(cx, |this, w, cx| match event {
+                    Event::Settings if w.is_window_active() && this.modal != Modal::Settings => {
                         this.act(Cmd::Settings, w, cx);
                     }
+                    Event::CaptureLost if this.cancel_tab_drag(cx) => cx.notify(),
+                    _ => {}
                 })
                 .is_err()
             {

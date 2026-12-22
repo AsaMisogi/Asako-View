@@ -90,6 +90,8 @@ pub struct Inline {
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InlineStyle {
+    /// 实时阅览补回的源语法，使用同一排版，仅降低颜色对比度。
+    pub marker: bool,
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
@@ -149,6 +151,53 @@ fn highlights(input: Inlines, source: &str) -> Inlines {
         }
     }
     result
+}
+
+/// 基于解析器给出的 UTF-8 区间补齐行内语法；不再用正则猜测嵌套的强调、链接或高亮。
+/// 行首的块级标记由视图悬挂在左侧；这里仅负责一条物理行。
+pub fn reveal_line(source: &str, range: Range<usize>, spans: &[Inline]) -> Inlines {
+    let mut out = Vec::new();
+    let mut cursor = range.start;
+    let mut append = |r: Range<usize>, style: InlineStyle| {
+        if let Some(text) = source.get(r.clone()) {
+            out.push(Inline {
+                text: text.into(),
+                source_range: r,
+                style,
+            });
+        }
+    };
+    let marker = || InlineStyle {
+        marker: true,
+        ..Default::default()
+    };
+    for span in spans {
+        let mut r = span.source_range.clone();
+        r.start = r.start.max(cursor);
+        r.end = r.end.min(range.end);
+        if r.start >= r.end {
+            continue;
+        }
+        if span.style.code
+            && let Some(raw) = source.get(r.clone())
+        {
+            r.start += raw.len() - raw.trim_start_matches('\u{60}').len();
+            r.end -= raw.len() - raw.trim_end_matches('\u{60}').len();
+        }
+        if r.start > cursor {
+            append(cursor..r.start, marker());
+        }
+        cursor = r.end;
+        let mut style = span.style.clone();
+        if style.image.take().is_some() {
+            style.marker = true;
+        }
+        append(r, style);
+    }
+    if cursor < range.end || range.is_empty() {
+        append(cursor..range.end, marker());
+    }
+    out
 }
 
 fn paragraph(content: Inlines) -> BlockKind {
@@ -284,6 +333,14 @@ impl Frame<'_> {
                 return;
             }
             Tag::TableCell => {
+                // 空单元格也要保留可点击的源位置，不能把输入送到文档开头。
+                if self.content.is_empty() {
+                    self.content.push(Inline {
+                        text: String::new(),
+                        style: Default::default(),
+                        source_range: range.start..range.start,
+                    });
+                }
                 parent.cells.push(highlights(self.content, source));
                 return;
             }

@@ -1,7 +1,13 @@
 //! 固定外框和四页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
 use super::*;
 impl WorkspaceWindow {
-    pub(super) fn settings(&self, dims: gpui::Size<Pixels>, mode: Paint, cx: &Cx) -> Div {
+    pub(super) fn settings(
+        &self,
+        dims: gpui::Size<Pixels>,
+        screen: Pixels,
+        mode: Paint,
+        cx: &Cx,
+    ) -> Div {
         let live = mode == Paint::Live;
         let t = theme(cx);
         if live && let Some(role) = self.font_picker {
@@ -76,7 +82,11 @@ impl WorkspaceWindow {
         let handle = &self.settings_scroll[index];
         let body = match self.settings_page {
             SettingsPage::Appearance => self.appearance(live, cx),
-            SettingsPage::Reading => self.reading_settings(live, cx),
+            SettingsPage::Reading => self.reading_settings(
+                live,
+                f32::from(screen) - self.sidebar_width() - self.rail_width(),
+                cx,
+            ),
             SettingsPage::System => self.system_settings(live, cx),
             SettingsPage::Mods => self.mod_manager(live, cx),
         };
@@ -398,7 +408,130 @@ impl WorkspaceWindow {
                     ))),
             )
     }
-    fn reading_settings(&self, live: bool, cx: &Cx) -> Div {
+    pub fn drag_margin(&mut self, b: Bounds<Pixels>, p: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.modal != Modal::Settings {
+            return;
+        }
+        let value = (((p.x - b.left()) / b.size.width).clamp(0., 1.) * 35.).round() as u8;
+        let a = state(cx);
+        if a.config.reading_margin_pct != value {
+            a.config.reading_margin_pct = value;
+            a.save();
+            cx.refresh_windows();
+        }
+    }
+    fn margins(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let c = &app(cx).config;
+        let pct = c.reading_margin_pct;
+        let width = text_view::column_width(
+            viewport,
+            pct,
+            c.reading_line_numbers
+                && self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).text().is_some()),
+        );
+        let view = cx.weak_entity();
+        let slider = gpui::canvas(
+            |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
+            move |b, hit, w, _| {
+                let center = b.center().y;
+                let x = b.left() + b.size.width * (pct as f32 / 35.);
+                for (end, ink) in [(b.right(), t.line), (x, t.accent)] {
+                    w.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                point(b.left(), center - px(2.)),
+                                size(end - b.left(), px(4.)),
+                            ),
+                            ink,
+                        )
+                        .corner_radii(px(2.)),
+                    );
+                }
+                for (r, color) in [(8., t.accent), (4.5, t.elevated)] {
+                    w.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                point(x - px(r), center - px(r)),
+                                size(px(2. * r), px(2. * r)),
+                            ),
+                            color,
+                        )
+                        .corner_radii(px(r)),
+                    );
+                }
+                if live {
+                    w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
+                        if phase.capture()
+                            && e.button == MouseButton::Left
+                            && b.contains(&e.position)
+                            && hit.id.is_hovered(w)
+                        {
+                            let _ = view.update(cx, |this, cx| {
+                                this.scroll_motion = None;
+                                this.drag = Some(Drag::Margin(b));
+                                this.drag_margin(b, e.position, cx);
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    });
+                }
+            },
+        )
+        .h(px(30.))
+        .w_full();
+        let mut presets = row().gap_2().justify_between();
+        for (label, n) in [("铺满", 0), ("宽幅", 8), ("舒适", 14), ("专注", 24)] {
+            presets = presets.child(
+                action(live, format!("{label}  {n}%"), Cmd::Margin(n), pct == n, cx)
+                    .flex_1()
+                    .rounded(px(8.))
+                    .text_size(ui_size(12.))
+                    .when(n != pct, |d| d.bg(t.chrome)),
+            );
+        }
+        section(t)
+            .py_3()
+            .gap_2()
+            .child(
+                row().justify_between().child("左右留白").child(
+                    div()
+                        .text_color(t.accent)
+                        .child(format!("每侧 {pct}% · 正文宽约 {width:.0} px")),
+                ),
+            )
+            .child(
+                row()
+                    .gap_4()
+                    .child(
+                        action(live, "−", Cmd::Margin(pct.saturating_sub(1)), false, cx)
+                            .id("margin-dec"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .cursor_pointer()
+                            .child(slider)
+                            .when(app(cx).test, |d| {
+                                d.relative().child(self.probe(smoke::MARGIN))
+                            }),
+                    )
+                    .child(
+                        action(live, "+", Cmd::Margin((pct + 1).min(35)), false, cx)
+                            .id("margin-inc"),
+                    ),
+            )
+            .child(presets)
+            .child(caption(
+                t,
+                "适用于文本阅览和 PDF 源码　 Ctrl+Alt+[ / ] 微调",
+            ))
+    }
+    fn reading_settings(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = &app(cx).config;
         let gap = c.page_gap;
@@ -449,6 +582,13 @@ impl WorkspaceWindow {
                         )),
                     )
                     .child(divider(t))
+                    .child(setting("阅览模式显示行号").child(self.switch(
+                        live,
+                        Cmd::LineNumbers,
+                        c.reading_line_numbers,
+                        cx,
+                    )))
+                    .child(divider(t))
                     .child(setting("默认阅读字号").child(self.stepper(
                         live,
                         Cmd::DefaultSize,
@@ -456,6 +596,7 @@ impl WorkspaceWindow {
                         cx,
                     ))),
             )
+            .child(self.margins(live, viewport, cx))
             .child(section(t).child(self.reading_choices(live, false, cx)))
             .child(
                 section(t)

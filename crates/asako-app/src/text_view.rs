@@ -10,6 +10,20 @@ use std::{ops::Range, rc::Rc};
 use syntax_theme::{run, syntax};
 use text_editor::{Flow, Hit};
 
+/// 留白按已扣除侧栏和导航轨的可视宽度算；窄窗优先保证正文宽度。
+pub fn reading_width(viewport: f32, pct: u8) -> f32 {
+    let viewport = viewport.max(1.);
+    let margin = (viewport * pct.min(35) as f32 / 100.).max(20.);
+    (viewport - 2. * margin).max(320.).min(viewport)
+}
+pub fn column_width(viewport: f32, pct: u8, numbers: bool) -> f32 {
+    let width = reading_width(viewport, pct);
+    if numbers {
+        width.min((viewport - 120.).max(320.))
+    } else {
+        width
+    }
+}
 pub fn family(name: &str, default: &str) -> String {
     if name.trim().is_empty() {
         default.into()
@@ -17,6 +31,12 @@ pub fn family(name: &str, default: &str) -> String {
         name.to_owned()
     }
 }
+fn closing_fence(raw: &str) -> Option<&str> {
+    raw.lines()
+        .next_back()
+        .filter(|l| l.starts_with("\u{60}\u{60}\u{60}") || l.starts_with("~~~"))
+}
+const HEADING_SCALE: [f32; 7] = [1., 1.94, 1.55, 1.31, 1.17, 1.08, 1.];
 pub struct Format {
     pub id: TabId,
     pub width: f32,
@@ -25,6 +45,7 @@ pub struct Format {
     pub reading: String,
     pub heading: String,
     pub wrap: bool,
+    pub hanging: f32,
     pub t: Theme,
     pub view: gpui::WeakEntity<WorkspaceWindow>,
 }
@@ -34,7 +55,8 @@ pub struct Painter<'a> {
     pub flow: &'a Flow,
     pub w: &'a mut Window,
     pub editing: bool,
-    delta: isize,
+    base: usize,
+    live: bool,
 }
 struct LineStyle {
     width: f32,
@@ -46,7 +68,7 @@ struct LineStyle {
 impl Painter<'_> {
     /// 未编辑的块仍使用原排版；鼠标、选区、任务框则必须读写实时缓冲中的字节位置。
     fn source_range(&self, old: &Range<usize>) -> Range<usize> {
-        old.start.saturating_add_signed(self.delta)..old.end.saturating_add_signed(self.delta)
+        old.start + self.base..old.end + self.base
     }
 
     /// run 的字节长度与传给 shape_text 的字符串完全一致。软换行后的每条
@@ -95,7 +117,9 @@ impl Painter<'_> {
         let height = h * (line.wrap_boundaries.len() + 1) as f32;
         let geometry = self.flow.geometry.clone();
         let head = self.flow.head;
-        let caret = self.editing && head >= start && head <= start + text.len();
+        let caret = self.editing
+            && head >= start
+            && head <= spans.last().map_or(start + text.len(), |s| s.1.end);
         let x = if wrap { 0. } else { self.flow.x };
         let mut bands = vec![];
         let mut band = |r: Range<usize>, color: gpui::Rgba, underline: bool| {
@@ -284,7 +308,7 @@ impl Painter<'_> {
     fn prose(&self, spans: &[Inline], width: f32, level: u8, align: TextAlign) -> Div {
         let fmt = self.fmt;
         let t = fmt.t;
-        let em = fmt.size * [1., 1.94, 1.55, 1.31, 1.17, 1.08, 1.][level.min(6) as usize];
+        let em = fmt.size * HEADING_SCALE[level.min(6) as usize];
         let mut out = col().w_full().flex_none();
         for group in spans.split(|s| s.text == "\n") {
             let mut value = String::new();
@@ -314,7 +338,9 @@ impl Painter<'_> {
                 let mut r = run(
                     font,
                     label.len(),
-                    if a.link.is_some() || a.code || a.footnote.is_some() {
+                    if a.marker {
+                        t.muted
+                    } else if a.link.is_some() || a.code || a.footnote.is_some() {
                         t.accent
                     } else {
                         t.ink
@@ -368,18 +394,96 @@ impl Painter<'_> {
         }
         out
     }
+    /// 块标记悬挂在排版列之外，不参与正文折行。标题显露 # 时，首字的基线、
+    /// x 坐标与行宽都不变。列表用原来 35px 的标记槽，引用用左侧内边距。
+    fn marker(&self, raw: &str, at: usize, width: f32, height: f32) -> Div {
+        let em = (self.fmt.size * 0.77).min(width / (raw.chars().count().max(1) as f32 * 0.62));
+        self.line(
+            raw,
+            at,
+            vec![run(&self.fmt.mono, raw.len(), self.fmt.t.muted)],
+            vec![],
+            LineStyle {
+                width,
+                em,
+                leading: height / em,
+                wrap: true,
+                align: TextAlign::Right,
+            },
+        )
+    }
+    fn live_prose(
+        &self,
+        b: &Block,
+        spans: &[Inline],
+        width: f32,
+        level: u8,
+        file: &TextFile,
+    ) -> Div {
+        if !self.live {
+            return self.prose(spans, width, level, TextAlign::Left);
+        }
+        let source = file.buf.text();
+        let local = &source[self.base..];
+        let range = b.source_range.clone();
+        let mut start = range.start;
+        let mut lines = col().w_full().flex_none();
+        let mut groups = spans.split(|s| s.text == "\n");
+        for raw in local[range].split_terminator('\n') {
+            let group = groups.next().unwrap_or_default();
+            let end = start + raw.len();
+            // 紧凑列表中的 Paragraph 区间有时只覆盖正文。把紧贴正文的强调符也计入。
+            let line_start = local[..start].rfind('\n').map_or(0, |p| p + 1);
+            let mut left = start;
+            let mut right = end;
+            if level > 0 {
+                left += raw.len() - raw.trim_start_matches('#').trim_start().len();
+            } else {
+                if let Some(rest) = raw.strip_prefix('>') {
+                    left += raw.len() - rest.trim_start().len();
+                }
+                let syntax = |ch: char| matches!(ch, '*' | '_' | '~' | '=' | '[' | ']');
+                left -= local[line_start..left]
+                    .chars()
+                    .rev()
+                    .take_while(|c| syntax(*c))
+                    .count();
+                right += local[right..].chars().take_while(|c| syntax(*c)).count();
+            }
+            let revealed = asako_text::markdown::reveal_line(local, left..right, group);
+            let mut row = self
+                .prose(&revealed, width, level, TextAlign::Left)
+                .relative();
+            let prefix = &local[line_start..left];
+            if !prefix.is_empty() && (level > 0 || prefix.trim() == ">") {
+                let marker = self.marker(
+                    prefix,
+                    self.base + line_start,
+                    if level > 0 { self.fmt.hanging } else { 15. },
+                    (self.fmt.size
+                        * HEADING_SCALE[level as usize]
+                        * if level == 0 { 1.88 } else { 1.5 })
+                    .ceil(),
+                );
+                row = row.child(marker.absolute().right(gpui::relative(1.)).top_0());
+            }
+            lines = lines.child(row);
+            start = end + 1;
+        }
+        lines
+    }
     fn block(&self, b: &Block, width: f32, file: &TextFile) -> Div {
         let fmt = self.fmt;
         let t = fmt.t;
         let em = fmt.size;
         match &b.kind {
             BlockKind::Heading { level, content } => self
-                .prose(content, width, *level, TextAlign::Left)
+                .live_prose(b, content, width, *level, file)
                 .pt(px(em * 0.72))
                 .when(*level <= 2, |d| {
                     d.pb(px(em * 0.48)).border_b_1().border_color(t.line)
                 }),
-            BlockKind::Paragraph(spans) => self.prose(spans, width, 0, TextAlign::Left),
+            BlockKind::Paragraph(spans) => self.live_prose(b, spans, width, 0, file),
             BlockKind::Rule => div().my_3().bg(t.line).h(px(1.)).w_full(),
             BlockKind::BlockQuote { callout, blocks } => {
                 let (color, title) = match callout {
@@ -433,7 +537,18 @@ impl Painter<'_> {
                             .justify_center()
                             .text_color(t.accent)
                             .text_size(px(em));
-                        if let Some(task) = &item.task {
+                        if self.live {
+                            let from = self.source_range(&item.source_range).start;
+                            let raw = &file.buf.text()[from..];
+                            let marker = if let Some(task) = &item.task {
+                                self.source_range(&task.source_range).end - from
+                            } else {
+                                raw.find(char::is_whitespace).unwrap_or(0)
+                            };
+                            let n =
+                                marker + raw[marker..].chars().take_while(|c| *c == ' ').count();
+                            mark = mark.child(self.marker(&raw[..n], from, 35., em * 1.88));
+                        } else if let Some(task) = &item.task {
                             let mut task = task.clone();
                             task.source_range = self.source_range(&task.source_range);
                             let view = fmt.view.clone();
@@ -499,7 +614,7 @@ impl Painter<'_> {
                 let copy = code.clone();
                 let range = self.source_range(&b.source_range);
                 let mut source = range.start;
-                let raw = file.buf.text().get(range).unwrap_or("");
+                let raw = file.buf.text().get(range.clone()).unwrap_or("");
                 if raw.trim_start().starts_with("\u{60}\u{60}\u{60}")
                     || raw.trim_start().starts_with("~~~")
                 {
@@ -518,21 +633,27 @@ impl Painter<'_> {
                             .border_b_1()
                             .border_color(t.line)
                             .text_color(t.muted)
-                            .child(
+                            .child(if self.live && source > range.start {
+                                self.marker(
+                                    raw.lines().next().unwrap_or_default(),
+                                    range.start,
+                                    (width - 140.).clamp(60., 160.),
+                                    35.,
+                                )
+                            } else {
                                 div()
                                     .font_family(fmt.mono.clone())
-                                    .text_size(ui_size(14.))
                                     .text_size(ui_size(12.))
                                     .child(if language.is_empty() {
                                         "text".into()
                                     } else {
                                         language.clone()
-                                    }),
-                            )
+                                    })
+                            })
                             .child(div().flex_1())
                             .child(
                                 row()
-                                    .id(("copy-code", b.source_range.start))
+                                    .id(("copy-code", range.start))
                                     .gap_1()
                                     .rounded_md()
                                     .px_2()
@@ -573,6 +694,15 @@ impl Painter<'_> {
                             },
                         )
                     })))
+                    .when_some(closing_fence(raw).filter(|_| self.live), |d, fence| {
+                        let at = range.start + raw.trim_end_matches('\n').len() - fence.len();
+                        d.relative().child(
+                            self.marker(fence, at, 28., 14.)
+                                .absolute()
+                                .bottom_0()
+                                .right(px(15.)),
+                        )
+                    })
             }
             BlockKind::Table { alignments, rows } => {
                 let cell = (width - 2.) / alignments.len().max(1) as f32;
@@ -591,6 +721,29 @@ impl Painter<'_> {
                                     Some(Alignment::Right) => TextAlign::Right,
                                     Some(Alignment::Center) => TextAlign::Center,
                                     _ => TextAlign::Left,
+                                };
+                                let projected;
+                                let sp = if self.live
+                                    && let (Some(a), Some(z)) = (sp.first(), sp.last())
+                                {
+                                    let local = &file.buf.text()[self.base..];
+                                    let start = a.source_range.start;
+                                    let end = z.source_range.end;
+                                    let first =
+                                        local[..start].rfind(['|', '\n']).map_or(0, |p| p + 1);
+                                    let last = local[end..]
+                                        .find(['|', '\n'])
+                                        .map_or(local.len(), |n| end + n);
+                                    let pad = local[first..start].trim_start().len();
+                                    let tail = local[end..last].trim_end().len();
+                                    projected = asako_text::markdown::reveal_line(
+                                        local,
+                                        start - pad..end + tail,
+                                        sp,
+                                    );
+                                    &projected
+                                } else {
+                                    sp
                                 };
                                 div()
                                     .w(px(cell))
@@ -671,56 +824,47 @@ impl Painter<'_> {
                 .children(blocks.iter().map(|b| self.block(b, width, file))),
         }
     }
-    fn text_item(&self, s: &TextSession, i: usize) -> Div {
+    fn text_item(&mut self, s: &TextSession, i: usize) -> Div {
         let f = s.file.borrow();
         let fmt = self.fmt;
         let b = f.display(s.mode);
         let prose = s.mode == ViewMode::Reading && f.kind != DocumentKind::Code;
-        let width = if prose {
-            (fmt.width - 64.).min((fmt.size * 43.).clamp(610., 960.))
-        } else {
-            fmt.width
-        };
+        let width = fmt.width;
         let mut body = col()
             .flex_none()
             .w(px(width))
             .when(prose, |d| d.mb(px(fmt.size * 0.82)));
-        if let Some(e) = &s.inline
-            && e.index == i
-        {
-            let mut start = e.range.start;
-            body = body
-                .rounded(px(8.))
-                .bg(fmt.t.chrome)
-                .border_l_2()
-                .border_color(fmt.t.accent)
-                .py_2()
-                .children(
-                    f.buf
-                        .text()
-                        .get(e.range.clone())
-                        .unwrap_or_default()
-                        .split('\n')
-                        .enumerate()
-                        .map(|(j, line)| {
-                            let at = start;
-                            start += line.len() + 1;
-                            self.numbered(
-                                line,
-                                at,
-                                f.buf.line_of(e.range.start) + j + 1,
-                                Some((f.lang, Default::default())),
-                                width - 2.,
-                            )
-                        }),
-                );
-        } else if let Some(m) = s.markdown(&f) {
-            if let Some(block) = m.blocks.get(i) {
+        self.live = s.inline.as_ref().is_some_and(|e| e.index == i);
+        if let Some(m) = s.markdown(&f) {
+            let range = s
+                .inline
+                .as_ref()
+                .filter(|e| e.index == i)
+                .map_or_else(|| f.block_range(i), |e| e.range.clone());
+            if let Some(block) = m.blocks.get(i)
+                && (f.edits.is_empty()
+                    || f.edits.iter().all(|e| block.source_range.end < e.0.start))
+            {
                 body = body.child(self.block(block, width, &f));
             } else {
+                // 后台块表尚未就绪时，只解析当前可见项。所有 span 加回绝对字节基址。
+                self.base = range.start;
+                let raw = &b.text()[range.clone()];
+                let local = asako_text::MarkdownDoc::parse(raw);
+                for block in &local.blocks {
+                    body = body.child(self.block(block, width, &f));
+                }
+            }
+            // 空文档、Enter 后的空白尾行也要生成 Hit，IME 才能取得候选窗坐标。
+            let raw = &b.text()[range.clone()];
+            if range.is_empty()
+                || (self.live && raw.ends_with('\n'))
+                || (m.blocks.is_empty() && raw.trim().is_empty())
+            {
+                let tail = if self.live { range.end } else { range.start };
                 body = body.child(self.line(
                     "",
-                    0,
+                    tail,
                     vec![],
                     vec![],
                     LineStyle {
@@ -753,7 +897,24 @@ impl Painter<'_> {
                 ));
             } else {
                 let state = f.preview.states.get(i).copied().unwrap_or_default();
-                body = body.child(self.numbered(line, start, i + 1, Some((f.lang, state)), width));
+                body = body.child(if s.mode == ViewMode::Reading {
+                    let mut state = state;
+                    self.line(
+                        line,
+                        start,
+                        syntax(line, f.lang, &mut state, &fmt.mono, fmt.t),
+                        vec![],
+                        LineStyle {
+                            width,
+                            em: fmt.size,
+                            leading: 1.7,
+                            wrap: fmt.wrap,
+                            align: TextAlign::Left,
+                        },
+                    )
+                } else {
+                    self.numbered(line, start, i + 1, Some((f.lang, state)), width)
+                });
             }
         }
         row()
@@ -764,6 +925,46 @@ impl Painter<'_> {
     }
 }
 
+/// 行号直接使用正文绘制留下的首个命中基线。表格多列、软换行或悬挂语法不重复编号。
+fn paint_numbers(
+    id: TabId,
+    b: Bounds<Pixels>,
+    column: f32,
+    t: Theme,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let s = tab(cx, id).text().unwrap();
+    let file = s.file.clone();
+    let current = s.inline.as_ref().map(|_| s.flow.head);
+    let file = file.borrow();
+    let buf = file.display(s.mode);
+    let geometry = s.flow.geometry.clone();
+    let mut prev = None;
+    let mono = mono_family(cx);
+    for h in geometry.borrow().iter() {
+        let row = buf.line_of(h.start);
+        if prev == Some(row) {
+            continue;
+        }
+        prev = Some(row);
+        let label = (row + 1).to_string();
+        let ink = if current.is_some_and(|n| buf.line_of(n) == row) {
+            t.accent
+        } else {
+            mix(t.surface, t.muted, 0.76)
+        };
+        let line = w.text_system().shape_line(
+            label.clone().into(),
+            px(11.),
+            &[run(&mono, label.len(), ink)],
+            None,
+        );
+        let x =
+            b.left() + px(((f32::from(b.size.width) - column) / 2. - 88.).max(36.)) - line.width;
+        let _ = line.paint(point(x, h.origin.y), h.height, TextAlign::Left, None, w, cx);
+    }
+}
 impl WorkspaceWindow {
     pub fn toggle_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
@@ -775,7 +976,7 @@ impl WorkspaceWindow {
         if let Some(s) = entry.text_mut() {
             let f = s.file.borrow();
             let mut top = s.top(&f);
-            s.flow.jump = None;
+            s.flow.brake();
             s.mode = if s.mode == ViewMode::Reading {
                 ViewMode::Source
             } else {
@@ -785,23 +986,13 @@ impl WorkspaceWindow {
             s.flow.marked = None;
             s.flow.clear_search();
             let b = f.display(s.mode);
-            if f.preview.pretty.is_some() && f.fresh() {
+            if f.preview.pretty.is_some() && (f.fresh() || f.projecting) {
                 let old = f.display(if s.mode == ViewMode::Reading {
                     ViewMode::Source
                 } else {
                     ViewMode::Reading
                 });
-                let convert = |i: usize| {
-                    let n = old.text()[..old.text().floor_char_boundary(i)]
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .count();
-                    b.text()
-                        .char_indices()
-                        .filter(|(_, c)| !c.is_whitespace())
-                        .nth(n)
-                        .map_or(b.text().len(), |p| p.0)
-                };
+                let convert = |i: usize| json_index(old.text(), b.text(), i);
                 top = convert(top);
                 s.flow.head = convert(s.flow.head);
                 s.flow.anchor = convert(s.flow.anchor);
@@ -912,8 +1103,11 @@ impl WorkspaceWindow {
                 } else {
                     String::new()
                 };
-                if tab(cx, id).text().is_some_and(|s| !s.editable()) {
-                    self.toggle_mode(w, cx);
+                if let Some(s) = tab_mut(cx, id).text_mut()
+                    && !s.editable()
+                {
+                    let file = s.file.clone();
+                    s.bind_inline(&file.borrow());
                 }
                 let range = tab(cx, id).flow().unwrap().range();
                 text_editor::replace(id, range, &value, false, cx);
@@ -999,6 +1193,10 @@ impl WorkspaceWindow {
                 let owner = e.owner;
                 let Some(s) = e.text_mut() else { return };
                 s.flow.pending = None;
+                let f = s.file.borrow();
+                s.flow.hit_items = hits.iter().map(|hit| s.item(&f, hit.range.start)).collect();
+                s.flow.hit_items.dedup();
+                drop(f);
                 s.flow.hits = hits;
                 if back {
                     s.flow.index = s.flow.hits.len().saturating_sub(1);
@@ -1111,6 +1309,17 @@ impl WorkspaceWindow {
                     ))
                 },
             )
+            .child(self.button(
+                "minimap",
+                if app(cx).config.minimap_rail {
+                    "切换常规滚动条"
+                } else {
+                    "切换文本缩略图条"
+                },
+                Cmd::Minimap,
+                app(cx).config.minimap_rail,
+                cx,
+            ))
             .child(self.button("keys", "命令面板|Ctrl+K", Cmd::Palette, false, cx))
             .child(self.theme_button(cx))
             .when(wide, |d| {
@@ -1128,16 +1337,8 @@ impl WorkspaceWindow {
             let file = s.file.borrow();
             let st = &file.preview.stats;
             let (r, col) = file.display(s.mode).byte_to_line_col(f.head);
-            use asako_text::TextEncoding::*;
-            let enc = match file.format.encoding {
-                Utf8 => "UTF-8",
-                Utf8Bom => "UTF-8 BOM",
-                Utf16Le => "UTF-16 LE",
-                Utf16Be => "UTF-16 BE",
-                Gb18030 => "GB18030",
-            };
             (
-                format!("{}　{}:{} ", enc, r + 1, col + 1),
+                format!("{}:{} ", r + 1, col + 1),
                 format!("{} 字符 · {} 汉字", st.chars, st.han),
             )
         } else {
@@ -1164,7 +1365,7 @@ impl WorkspaceWindow {
                     .border_color(t.line)
                     .text_color(t.muted)
                     .text_size(ui_size(12.))
-                    .when(width > 450., |d| {
+                    .when(width > 630., |d| {
                         d.child(self.text_chip(
                             if e.mode() == ViewMode::Reading {
                                 "阅览"
@@ -1176,8 +1377,38 @@ impl WorkspaceWindow {
                             cx,
                         ))
                     })
-                    .when(width > 710., |d| d.child(div().px_2().child(extra)))
-                    .when(width > 390., |d| d.child(div().px_1().child(status)))
+                    .when(width > 840., |d| d.child(div().px_2().child(extra)))
+                    .when_some(e.text(), |d, s| {
+                        let file = s.file.borrow();
+                        let format = &file.format;
+                        let anchor = self.encoding_anchor.clone();
+                        d.child(
+                            row()
+                                .relative()
+                                .child(self.text_chip(
+                                    format!("{} ▾", format.encoding.short_label()),
+                                    Cmd::Encoding(EncodingMode::Convert),
+                                    matches!(self.modal, Modal::EncodingMenu(_)),
+                                    cx,
+                                ))
+                                .child(self.text_chip(
+                                    if format.mixed_endings.is_empty() {
+                                        format.line_ending.label()
+                                    } else {
+                                        "混合"
+                                    },
+                                    Cmd::Encoding(EncodingMode::Convert),
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    gpui::canvas(|_, _, _| (), move |b, _, _, _| anchor.set(b))
+                                        .absolute()
+                                        .inset_0(),
+                                ),
+                        )
+                    })
+                    .when(width > 540., |d| d.child(div().px_1().child(status)))
                     .child(self.text_chip(
                         if c.source_word_wrap {
                             "自动换行"
@@ -1201,7 +1432,16 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
-        let width = f32::from(w.viewport_size().width) - self.sidebar_width();
+        let width =
+            (f32::from(w.viewport_size().width) - self.sidebar_width() - self.rail_width()).max(1.);
+        let flow = tab_mut(cx, id).flow_mut().unwrap();
+        if flow.motion.running() {
+            let dy = flow.motion.frame(frame.now);
+            flow.list.scroll_by(px(dy));
+            if flow.motion.running() {
+                w.request_animation_frame();
+            }
+        }
         let t = theme(cx);
         let pdf = tab(cx, id).pdf().is_some();
         if pdf {
@@ -1211,9 +1451,17 @@ impl WorkspaceWindow {
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         let size = flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame);
         let c = &app(cx).config;
+        let reading = !pdf && tab(cx, id).mode() == ViewMode::Reading;
+        let numbers = reading && c.reading_line_numbers;
+        let column = if pdf || reading {
+            column_width(width, c.reading_margin_pct, numbers)
+        } else {
+            width
+        };
         let fmt = Format {
             id,
-            width,
+            width: column,
+            hanging: ((width - column) / 2. - if numbers { 40. } else { 0. }).clamp(16., 80.),
             size,
             wrap: c.source_word_wrap,
             mono: family(&c.fonts.mono_font, "Consolas"),
@@ -1222,15 +1470,25 @@ impl WorkspaceWindow {
             t,
             view: cx.weak_entity(),
         };
+        let input_ready = !pdf && self.modal == Modal::None && self.closing.is_none();
         let editing = self.modal == Modal::None
             && self.closing.is_none()
             && tab(cx, id).text().is_some_and(TextSession::editable);
         let flow = tab_mut(cx, id).flow_mut().unwrap();
-        let metrics = (width, fmt.size, fmt.wrap);
-        if metrics != flow.metrics {
+        // GPUI 每帧自动布局可见项，宽度变化也会自动清空测量缓存。
+        // 只在字号动画落定后更新离屏高度，避免每帧遍历整本书的 SumTree。
+        let metrics = (fmt.width, fmt.size, fmt.wrap);
+        if metrics != flow.metrics
+            && !flow.display_size.as_ref().is_some_and(anim::Tween::running)
+            && !self.ui.rail.running()
+            && !self.ui.drawer.running()
+            && !matches!(self.drag, Some(Drag::Margin(_)))
+        {
+            if flow.metrics.1 > 0. && f32::from(flow.list.viewport_bounds().size.width) == width {
+                flow.list.remeasure();
+            }
             flow.metrics = metrics;
             flow.x = 0.;
-            flow.list.remeasure();
         }
         flow.geometry.borrow_mut().clear();
         let list = flow.list.clone();
@@ -1244,7 +1502,10 @@ impl WorkspaceWindow {
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
             let hint = if f.format.lossy {
-                Some("解码存在替换字符，原文件已保护。请另存为 UTF-8 副本。")
+                Some("解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。")
+            } else if reading && f.preview.pretty.is_some() {
+                // JSON 还在输入、暂缺引号或逗号时保持原有版面。离开编辑且仍无效才展示原文提示。
+                None
             } else {
                 f.preview.invalid.as_deref()
             };
@@ -1266,7 +1527,12 @@ impl WorkspaceWindow {
                             - px(if self.hud_visible(cx) { 55. } else { 0. })
                         || b.bottom() <= px(self.header(cx))
                 }) {
-                    s.flow.scroll(item);
+                    let top = list.logical_scroll_top().item_ix;
+                    if item > top && list.bounds_for_item(item).is_some() {
+                        list.scroll_to_reveal_item(item);
+                    } else if item != top {
+                        s.flow.scroll(item);
+                    }
                 }
             }
         }
@@ -1277,9 +1543,20 @@ impl WorkspaceWindow {
             .relative()
             .flex_1()
             .min_h_0()
-            .w_full()
+            .min_w_0()
+            .h_full()
             .overflow_hidden()
-            .cursor_text()
+            .cursor(if matches!(self.drag, Some(Drag::FlowPan(..))) {
+                CursorStyle::ClosedHand
+            } else if self.space {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, e, w, cx| this.press_text(id, e, w, cx)),
+            )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1291,16 +1568,13 @@ impl WorkspaceWindow {
                         pdf_source_view::fetch(id, i, cx);
                     }
                     let e = tab(cx, id);
-                    let painter = Painter {
+                    let mut painter = Painter {
                         fmt: &fmt,
                         flow: e.flow().unwrap(),
                         w,
                         editing,
-                        delta: e
-                            .text()
-                            .and_then(|s| s.inline.as_ref())
-                            .filter(|e| e.index < i && e.preview.md.is_some())
-                            .map_or(0, |e| e.delta),
+                        live: false,
+                        base: 0,
                     };
                     let d = if let Some(s) = e.text() {
                         painter.text_item(s, i)
@@ -1315,7 +1589,11 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        if editing {
+                        flow_rail::progress(id, b, t, w, cx);
+                        if numbers {
+                            paint_numbers(id, b, column, t, w, cx);
+                        }
+                        if input_ready {
                             w.handle_input(&focus, ElementInputHandler::new(b, input), cx);
                         }
                         let wrap = app(cx).config.source_word_wrap;
@@ -1351,49 +1629,23 @@ impl WorkspaceWindow {
                             {
                                 return;
                             }
-                            if let Some(flow) =
-                                state(cx).sessions.get_mut(&id).and_then(TabEntry::flow_mut)
-                            {
-                                flow.jump = None;
-                            } else {
-                                return;
-                            }
-                            let delta = e.delta.pixel_delta(px(28.));
-                            if e.modifiers.control {
-                                let _ = view.update(cx, |v, cx| {
-                                    v.act(
-                                        Cmd::Scale(
-                                            (f32::from(delta.y) * 0.004).clamp(-0.3, 0.3).exp()
-                                                as f64,
-                                        ),
-                                        w,
-                                        cx,
-                                    )
-                                });
-                                cx.stop_propagation();
-                            } else if !wrap && (e.modifiers.shift || delta.x != px(0.)) {
-                                let f = tab_mut(cx, id).flow_mut().unwrap();
-                                let dx = if delta.x == px(0.) { delta.y } else { delta.x };
-                                let max = f
-                                    .geometry
-                                    .borrow()
-                                    .iter()
-                                    .map(|h| {
-                                        f32::from(h.line.unwrapped_layout.width - b.size.width)
-                                            + 120.
-                                    })
-                                    .fold(0., f32::max);
-                                f.x = (f.x - f32::from(dx)).clamp(0., max);
-                                w.refresh();
-                                cx.stop_propagation();
-                            }
+                            let _ = view.update(cx, |this, cx| this.wheel_flow(id, e, w, cx));
+                            cx.stop_propagation();
                         });
                     },
                 )
                 .absolute()
                 .inset_0(),
             );
-        page = page.child(viewport);
+        page = page.child(
+            row()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(viewport)
+                .child(self.flow_rail(id, cx)),
+        );
         if self.hud_visible(cx) {
             page = page.child(self.flow_hud(id, width, cx));
         }
@@ -1424,5 +1676,25 @@ impl WorkspaceWindow {
                 d.child(self.flow_sidebar(id, cx))
             })
             .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn margins_clamp_without_squeezing_narrow_windows() {
+        assert_eq!(column_width(1200., 0, false), 1160.);
+        assert_eq!(column_width(1200., 0, true), 1080.);
+        assert_eq!(column_width(1200., 14, true), 864.);
+        for (width, pct, expected) in [
+            (1200., 0, 1160.),
+            (1200., 14, 864.),
+            (1200., 255, 360.),
+            (600., 35, 320.),
+            (300., 14, 300.),
+        ] {
+            assert_eq!(reading_width(width, pct), expected);
+        }
     }
 }

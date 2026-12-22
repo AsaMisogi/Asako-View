@@ -232,6 +232,7 @@ pub struct AppState {
     pub font_index: font_index::Index,
     pub test: bool,
     pub focused: Option<gpui::WindowId>,
+    pub tab_dock: Option<tabbar::TabDockTarget>,
     pub shutting_down: bool,
     #[cfg(windows)]
     pub tray: Option<tray::Tray>,
@@ -304,6 +305,7 @@ impl AppState {
             safe_mode: false,
             writing: Default::default(),
             focused: None,
+            tab_dock: None,
             shutting_down: false,
             #[cfg(windows)]
             tray: None,

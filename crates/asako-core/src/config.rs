@@ -151,6 +151,10 @@ pub struct AppConfig {
     pub ui_font_scale: f32,
     pub content_font_size: f32,
     pub source_word_wrap: bool,
+    pub reading_line_numbers: bool,
+    /// 每侧占流式视口的百分比；实际排版还要保护最小正文宽度。
+    #[serde(deserialize_with = "read_margin")]
+    pub reading_margin_pct: u8,
     pub bars_collapsed: bool,
     pub text_bookmarks: Vec<crate::TextBookmark>,
     pub minimize_to_tray: bool,
@@ -188,6 +192,10 @@ pub struct AppConfig {
     pub bookmarks: Vec<Bookmark>,
     pub disabled_plugins: Vec<String>,
 }
+fn read_margin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(i64::deserialize(d)?.clamp(0, 35) as u8)
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -195,6 +203,8 @@ impl Default for AppConfig {
             ui_font_scale: 1.,
             content_font_size: 16.,
             source_word_wrap: true,
+            reading_line_numbers: false,
+            reading_margin_pct: 14,
             bars_collapsed: false,
             text_bookmarks: vec![],
             minimize_to_tray: false,
@@ -284,6 +294,18 @@ mod tests {
         assert!(config.dark_invert && !config.reduce_motion);
         assert!(config.source_word_wrap && !config.bars_collapsed);
         assert_eq!((config.ui_font_scale, config.content_font_size), (1., 16.));
+        assert!(!config.reading_line_numbers);
+        assert_eq!(config.reading_margin_pct, 14);
+        assert_eq!(
+            toml::from_str::<AppConfig>("reading_margin_pct = 99")?.reading_margin_pct,
+            35
+        );
+        assert_eq!(
+            toml::from_str::<AppConfig>("reading_margin_pct = -1")?.reading_margin_pct,
+            0
+        );
+        config.reading_line_numbers = true;
+        config.reading_margin_pct = 8;
         assert_eq!(config.fonts, FontConfig::default());
         config.fonts.reading_font = "宋体".into();
         config.text_bookmarks.push(crate::TextBookmark {

@@ -26,6 +26,20 @@ pub fn tab_mut(cx: &mut App, id: TabId) -> &mut TabEntry {
 }
 
 impl TabEntry {
+    pub fn transfer_to(&mut self, owner: gpui::EntityId) {
+        self.owner = owner;
+        if let Some(s) = self.pdf_mut() {
+            s.owner = owner;
+            s.visible = true;
+        }
+    }
+    pub fn dirty(&self, notes: &annotations::Notes) -> bool {
+        match &self.content {
+            TabContent::Text(s) => s.file.borrow().is_dirty(),
+            TabContent::Pdf(s) => notes.dirty(&s.meta.path),
+            TabContent::Home => false,
+        }
+    }
     pub fn pdf(&self) -> Option<&DocumentSession> {
         if let TabContent::Pdf(s) = &self.content {
             Some(s)
@@ -129,8 +143,13 @@ pub struct TextFile {
     pub kind: DocumentKind,
     pub lang: SyntaxLang,
     pub format: FileFormat,
+    /// 保存点同时包含内容修订和写盘格式；仅转换编码也必须参与关闭保护。
+    pub saved_format: FileFormat,
     pub buf: TextBuffer,
-    pub preview: Arc<Preview>,
+    pub preview: Preview,
+    // 后台重新解析前，旧块表到当前缓冲的坐标变换。跨块点击不必等 105ms。
+    pub edits: Vec<(Range<usize>, usize)>,
+    pub projecting: bool,
     pub saving: bool,
     pub queued: bool,
     pub parse: Option<gpui::Task<()>>,
@@ -142,9 +161,13 @@ pub struct Preview {
     pub pretty: Option<TextBuffer>,
     pub invalid: Option<String>,
     pub outline: Vec<TextOutlineItem>,
+    /// 目录按源码定位，微缩轨按渲染块定位；在解析线程完成两者的映射。
+    pub heading_items: Vec<usize>,
     pub source_outline: Option<Vec<TextOutlineItem>>,
     pub stats: asako_text::TextStats,
     pub states: Vec<HighlightState>,
+    // 微缩条使用后台解析阶段提取的主色，不在滚轮帧中重跑词法器。
+    pub tones: Vec<asako_text::TokenKind>,
 }
 impl Preview {
     pub fn build(text: &str, lang: SyntaxLang, json: bool, revision: u64) -> Self {
@@ -170,17 +193,43 @@ impl Preview {
         } else {
             asako_text::extract_outline(pretty.as_ref().map_or(text, TextBuffer::text), lang)
         };
+        let heading_items = md.as_ref().map_or_else(Vec::new, |doc| {
+            outline
+                .iter()
+                .map(|mark| {
+                    doc.blocks
+                        .partition_point(|b| b.source_range.start <= mark.byte_offset)
+                        .saturating_sub(1)
+                })
+                .collect()
+        });
         let source_outline = pretty
             .as_ref()
             .map(|_| asako_text::extract_outline(text, lang));
         let mut state = HighlightState::default();
-        let states = if lang == SyntaxLang::Plain || lang == SyntaxLang::Json {
+        let mut tones = vec![];
+        let states = if lang == SyntaxLang::Plain {
             vec![]
         } else {
-            text.split('\n')
+            pretty
+                .as_ref()
+                .map_or(text, TextBuffer::text)
+                .split('\n')
                 .map(|line| {
                     let before = state;
-                    state.line(lang, line);
+                    let tokens = state.line(lang, line);
+                    tones.push(
+                        tokens
+                            .iter()
+                            .find(|t| {
+                                !matches!(
+                                    t.kind,
+                                    asako_text::TokenKind::Plain
+                                        | asako_text::TokenKind::Punctuation
+                                )
+                            })
+                            .map_or(asako_text::TokenKind::Plain, |t| t.kind),
+                    );
                     before
                 })
                 .collect()
@@ -191,8 +240,10 @@ impl Preview {
             pretty,
             invalid,
             outline,
+            heading_items,
             source_outline,
             states,
+            tones,
             stats: asako_text::statistics(text),
         }
     }
@@ -242,6 +293,31 @@ fn format_json(s: &str) -> String {
     }
     out
 }
+/// JSON 美化只增删字符串以外的空白。按非空白字节配对，再补齐相邻空白；
+/// 保留字符串内空格的精确光标位置，不把显示缩进写回压缩过的源文件。
+pub fn json_index(from: &str, to: &str, at: usize) -> usize {
+    let at = from.floor_char_boundary(at);
+    if at == from.len() {
+        return to.len();
+    }
+    let prefix = &from[..at];
+    let mut cursor = 0;
+    let mut source = 0;
+    for (i, ch) in prefix.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+        let rest = to[cursor..].trim_start();
+        if !rest.starts_with(ch) {
+            return to.floor_char_boundary(at);
+        }
+        cursor = to.len() - rest.len() + ch.len_utf8();
+        source = i + ch.len_utf8();
+    }
+    let spaces = to[cursor..].len() - to[cursor..].trim_start().len();
+    if from[at..].starts_with(char::is_whitespace) {
+        to.floor_char_boundary(cursor + (at - source).min(spaces))
+    } else {
+        cursor + spaces
+    }
+}
 pub fn file_key(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
     #[cfg(windows)]
@@ -252,10 +328,18 @@ pub fn file_key(path: &Path) -> PathBuf {
 }
 impl TextFile {
     pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
+        Self::load_with(path, None)
+    }
+    pub fn load_with(
+        path: Option<PathBuf>,
+        encoding: Option<asako_text::TextEncoding>,
+    ) -> anyhow::Result<Self> {
         let p = path.as_deref().unwrap_or(Path::new("未命名.md"));
         let lang = SyntaxLang::from_path(p);
         let kind = DocumentKind::from_path(p).unwrap_or(DocumentKind::PlainText);
-        let decoded = if path.is_some() {
+        let decoded = if let Some(enc) = encoding {
+            asako_text::decode_with(&std::fs::read(p)?, enc)?
+        } else if path.is_some() {
             asako_text::load(p)?
         } else {
             asako_text::decode(b"")?
@@ -263,15 +347,18 @@ impl TextFile {
         let json = p
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("json"));
-        let preview = Arc::new(Preview::build(&decoded.text, lang, json, 0));
+        let preview = Preview::build(&decoded.text, lang, json, 0);
         Ok(Self {
             key: file_key(p),
             kind,
             lang,
+            saved_format: decoded.format.clone(),
             format: decoded.format,
             buf: TextBuffer::new(&decoded.text),
             path,
             preview,
+            edits: vec![],
+            projecting: false,
             saving: false,
             queued: false,
             parse: None,
@@ -283,6 +370,9 @@ impl TextFile {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "未命名.md".into())
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.buf.is_dirty() || self.format != self.saved_format
     }
     pub fn fresh(&self) -> bool {
         self.buf.revision() == self.preview.revision
@@ -296,9 +386,39 @@ impl TextFile {
             &self.preview.outline
         }
     }
+    pub fn current_byte(&self, mut byte: usize, right: bool) -> usize {
+        for (old, len) in &self.edits {
+            if byte > old.end || byte == old.end && (!old.is_empty() || right) {
+                byte = byte - old.len() + len;
+            } else if byte > old.start {
+                byte = old.start + if right { *len } else { 0 };
+            }
+        }
+        self.buf.text().floor_char_boundary(byte)
+    }
+    pub fn block_range(&self, index: usize) -> Range<usize> {
+        let Some(block) = self.preview.md.as_ref().and_then(|m| m.blocks.get(index)) else {
+            return 0..self.buf.text().len();
+        };
+        let start = self.current_byte(block.source_range.start, false);
+        let mut end = self.current_byte(block.source_range.end, true).max(start);
+        // 两个块无空行紧邻时，后一块行首的插入不属于前一块。
+        if let Some(next) = self
+            .preview
+            .md
+            .as_ref()
+            .and_then(|m| m.blocks.get(index + 1))
+        {
+            end = end.min(self.current_byte(next.source_range.start, false));
+        }
+        if self.buf.text()[start..end].ends_with('\n') {
+            end -= 1;
+        }
+        start..end
+    }
     pub fn display(&self, mode: ViewMode) -> &TextBuffer {
         if mode == ViewMode::Reading
-            && self.fresh()
+            && (self.fresh() || self.projecting)
             && let Some(b) = &self.preview.pretty
         {
             b
@@ -309,10 +429,7 @@ impl TextFile {
 }
 pub struct InlineEdit {
     pub index: usize,
-    // 编辑中冻结 Markdown 的块结构；后续块的旧锚点都要加上本块的 UTF-8 字节增量。
-    pub delta: isize,
     pub range: Range<usize>,
-    pub preview: Arc<Preview>,
 }
 pub struct TextSession {
     pub file: SharedFile,
@@ -353,9 +470,6 @@ impl TextSession {
         if self.mode != ViewMode::Reading {
             return None;
         }
-        if let Some(i) = &self.inline {
-            return i.preview.md.as_ref();
-        }
         // 等解析线程交还新版期间仍用上一帧的块；不能把块号当成行号跳回书首。
         f.preview.md.as_ref()
     }
@@ -369,14 +483,9 @@ impl TextSession {
         )
     }
     pub fn item(&self, f: &TextFile, byte: usize) -> usize {
-        if let Some(edit) = &self.inline
-            && (edit.range.start..=edit.range.end).contains(&byte)
-        {
-            return edit.index;
-        }
         if let Some(m) = self.markdown(f) {
             m.blocks
-                .partition_point(|b| b.source_range.start <= byte)
+                .partition_point(|b| f.current_byte(b.source_range.start, false) <= byte)
                 .saturating_sub(1)
         } else {
             f.display(self.mode).line_of(byte)
@@ -385,14 +494,9 @@ impl TextSession {
     pub fn top(&self, f: &TextFile) -> usize {
         let i = self.flow.list.logical_scroll_top().item_ix;
         if let Some(m) = self.markdown(f) {
-            let delta = self
-                .inline
-                .as_ref()
-                .filter(|e| e.index < i)
-                .map_or(0, |e| e.delta);
             m.blocks
                 .get(i)
-                .map_or(0, |b| b.source_range.start.saturating_add_signed(delta))
+                .map_or(0, |b| f.current_byte(b.source_range.start, false))
         } else {
             f.display(self.mode).line_start(i).unwrap_or(0)
         }
@@ -434,20 +538,44 @@ impl TextSession {
         self.flow.move_to(p, false);
         self.flow.scroll(self.item(&f, p));
     }
-    pub fn finish_inline(&mut self) {
-        if self.inline.is_none() {
+    /// 相邻项未进入绘制区时直接查块表，不把 Markdown 的空白分隔行当成目标。
+    pub fn adjacent_block(&self, f: &TextFile, up: bool, col: usize) -> Option<usize> {
+        let edit = self.inline.as_ref()?;
+        let md = self.markdown(f)?;
+        let index = if up {
+            edit.index.checked_sub(1)?
+        } else {
+            edit.index + 1
+        };
+        md.blocks.get(index)?;
+        let r = f.block_range(index);
+        let row = f.buf.line_of(if up { r.end } else { r.start });
+        Some(f.buf.line_col_to_byte(row, col).clamp(r.start, r.end))
+    }
+    pub fn bind_inline(&mut self, f: &TextFile) {
+        if self.mode != ViewMode::Reading {
             return;
         }
-        let f = self.file.borrow();
-        let top = self.top(&f);
-        let offset = self.flow.list.logical_scroll_top().offset_in_item;
-        self.inline = None;
-        self.flow.marked = None;
-        self.flow.list.reset(self.count(&f));
-        self.flow.list.scroll_to(gpui::ListOffset {
-            item_ix: self.item(&f, top),
-            offset_in_item: offset,
-        });
+        let p = self.flow.head;
+        let index = self.item(f, p);
+        let range = if self.markdown(f).is_some() {
+            let mut r = f.block_range(index);
+            // 末尾刚按过 Enter 时，解析器尚未产出空白段，也需要可落笔的一行。
+            r.end = r.end.max(p.min(f.buf.text().len()));
+            r.start = r.start.min(p);
+            r
+        } else {
+            f.display(self.mode).line_range(index).unwrap_or_default()
+        };
+        self.inline = Some(InlineEdit { index, range });
+    }
+    pub fn finish_inline(&mut self) {
+        if let Some(edit) = self.inline.take() {
+            self.flow.marked = None;
+            if edit.index < self.flow.list.item_count() {
+                self.flow.list.remeasure_items(edit.index..edit.index + 1);
+            }
+        }
     }
 }
 impl WorkspaceWindow {
@@ -540,6 +668,38 @@ mod tests {
         assert_eq!(valid.source_outline.unwrap()[1].line, 0);
         let invalid = Preview::build(&source[1..], SyntaxLang::Json, true, 1);
         assert!(invalid.pretty.is_none() && invalid.invalid.is_some());
+    }
+    #[test]
+    fn roam_during_reparse_keeps_utf8_and_skips_separators() {
+        let mut f = TextFile::load(None).unwrap();
+        let raw = "# 标题\n\n甲乙\n\n> 引文\n";
+        f.buf = TextBuffer::new(raw);
+        f.preview = Preview::build(raw, SyntaxLang::Markdown, false, 0);
+        let file = Rc::new(RefCell::new(f));
+        let mut s = TextSession::new(file.clone(), &AppConfig::default());
+        s.flow.move_to(2, false);
+        s.bind_inline(&file.borrow());
+        let mut f = file.borrow_mut();
+        f.buf.replace(2..2, "中");
+        f.edits.push((2..2, 3));
+        let second = f.buf.text().find("甲乙").unwrap();
+        assert_eq!(s.adjacent_block(&f, false, 0), Some(second));
+        s.flow.move_to(second, false);
+        s.bind_inline(&f);
+        assert_eq!(s.inline.as_ref().unwrap().range, second..second + 6);
+        assert_eq!(s.adjacent_block(&f, true, 2), Some(2));
+        assert_eq!(s.mode, ViewMode::Reading);
+    }
+    #[test]
+    fn pretty_edits_project_quoted_spaces_and_utf8() {
+        let raw = r#"{"标题":"中 文","n":2}"#;
+        let view = format_json(raw);
+        for ch in ["文", "中", "2", " 文"] {
+            let a = view.find(ch).unwrap();
+            let b = raw.find(ch).unwrap();
+            assert_eq!(json_index(&view, raw, a), b);
+            assert_eq!(json_index(raw, &view, b), a);
+        }
     }
     #[test]
     fn pretty_keeps_keys_numbers_and_escapes() {

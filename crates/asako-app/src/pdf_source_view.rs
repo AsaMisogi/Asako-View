@@ -185,7 +185,7 @@ impl Painter<'_> {
         let fmt = self.fmt;
         let t = fmt.t;
         let id = fmt.id;
-        let width = (fmt.width - 48.).min(1020.);
+        let width = fmt.width;
         let mut body = col().w(px(width)).pt_5().pb_4().gap_2();
         let mut header = row()
             .h(px(43.))

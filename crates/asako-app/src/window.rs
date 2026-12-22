@@ -75,12 +75,15 @@ mod tests {
             Rotate,
             Pen,
             Drawer(1),
-            Minimap,
             Layout(PageLayoutMode::Double),
             Scroll(ScrollMode::Paged),
         ] {
             assert!(cmd.supported(comic) && !cmd.supported(text));
         }
+        // 右侧文本导航与 PDF 共用按钮，但左侧缩略页仍要求真正的页图。
+        assert!(Minimap.supported(text) && Minimap.supported(comic) && !Minimap.supported(image));
+        assert!(Encoding(EncodingMode::Convert).supported(text));
+        assert!(!Encoding(EncodingMode::Copy).supported(DocumentKind::Pdf.capabilities()));
         for cmd in [SelectionBar, Copy, Search, Hand(false)] {
             assert!(cmd.supported(text) && !cmd.supported(comic));
         }
@@ -171,6 +174,9 @@ pub enum Cmd {
     ResetFont(font_index::Role),
     DataFolder,
     SaveText(bool),
+    Encoding(EncodingMode),
+    LineNumbers,
+    Margin(u8),
     ExportText,
     Cut,
     Paste,
@@ -257,7 +263,7 @@ impl Cmd {
         match self {
             // 文本也能原地保存，但不能走 PDF 写回管线。
             Mode | Font(_) => c.dual_mode,
-            SaveText(_) | Cut | Paste | Cmd::Undo(_) => c.editable,
+            Encoding(_) | SaveText(_) | Cut | Paste | Cmd::Undo(_) => c.editable,
             ExportText => c.paginated && !c.editable && c.dual_mode,
             SavePdf(_) => c.save_back && c.paginated,
             Search | NextHit(_) => c.text_search,
@@ -267,7 +273,8 @@ impl Cmd {
                 c.text_selection && c.canvas_annotations
             }
             Pen | Mark(_) => c.canvas_annotations,
-            Minimap | Drawer(1) => c.thumbnails,
+            Minimap => c.thumbnails || c.font_scale,
+            Drawer(1) => c.thumbnails,
             Drawer(0) => c.outline,
             Drawer(2) => c.canvas_annotations,
             Drawer(_) => false,
@@ -288,6 +295,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    EncodingMenu(EncodingMode),
     FileMenu,
     ThemeMenu,
     None,
@@ -304,6 +312,9 @@ pub enum Modal {
 #[derive(Clone, Copy)]
 pub enum Drag {
     Text(TabId, Point<Pixels>, bool),
+    FlowPan(TabId, Point<Pixels>),
+    FlowRail(flow_rail::Grab),
+    Margin(Bounds<Pixels>),
     Pan(Point<Pixels>),
     Rail(rail::Grab),
     Scroll(scroll::Grab),
@@ -351,6 +362,7 @@ fn repeatable(cmd: Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Arrow { .. }
+            | Cmd::Margin(_)
             | Cmd::Scale(_)
             | Cmd::Prev
             | Cmd::Next
@@ -385,6 +397,7 @@ pub struct WorkspaceWindow {
     pub placement: Option<asako_plugin::Placement>,
     pub toast: Option<mods::Toast>,
     pub space: bool,
+    pub space_tap: Option<TabId>,
     pub modal: Modal,
     pub field: Field,
     pub choice: usize,
@@ -400,6 +413,7 @@ pub struct WorkspaceWindow {
     /// 每个窗口独立记录显示帧，不把短暂收起或菜单定位写入偏好。
     pub last_hud_page: Option<(TabId, usize)>,
     pub hud_dismissed: bool,
+    pub encoding_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub theme_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub view_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
@@ -468,9 +482,20 @@ pub fn open_window(
                     state(cx).focused = Some(window_id);
                 } else {
                     this.finish_block(cx);
+                    this.space = false;
+                    this.space_tap = None;
+                    this.brake_flow(cx);
                     this.ui.icons.get_mut().leave();
-                    this.cancel_tab_drag();
-                    if matches!(this.drag, Some(Drag::Scroll(_))) {
+                    this.cancel_tab_drag(cx);
+                    if matches!(
+                        this.drag,
+                        Some(
+                            Drag::Scroll(_)
+                                | Drag::Margin(_)
+                                | Drag::FlowPan(..)
+                                | Drag::FlowRail(_)
+                        )
+                    ) {
                         this.drag = None;
                     }
                     cx.notify();
@@ -495,11 +520,7 @@ pub fn open_window(
             if let Some(id) = active {
                 let owner = cx.entity_id();
                 let e = tab_mut(cx, id);
-                e.owner = owner;
-                if let Some(s) = e.pdf_mut() {
-                    s.owner = owner;
-                    s.visible = true;
-                }
+                e.transfer_to(owner);
                 w.set_window_title(&format!("{}  —  AsakoView", e.title()));
             }
             let weak = cx.weak_entity();
@@ -534,6 +555,7 @@ pub fn open_window(
                 placement: None,
                 toast: None,
                 space: false,
+                space_tap: None,
                 modal: Modal::None,
                 field: Default::default(),
                 choice: 0,
@@ -548,6 +570,7 @@ pub fn open_window(
                 hud_state: Default::default(),
                 last_hud_page: None,
                 hud_dismissed: false,
+                encoding_anchor: Default::default(),
                 theme_anchor: Default::default(),
                 view_anchor: Default::default(),
             }
@@ -787,7 +810,10 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_tab_drag(cx);
         if self.nav.active != Some(id) {
+            self.brake_flow(cx);
+            self.space_tap = None;
             self.finish_block(cx);
         }
         if let Some(old) = self.nav.active
@@ -873,6 +899,7 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_tab_drag(cx);
         let Some(i) = self.nav.tabs.iter().position(|&t| t == id) else {
             return;
         };
@@ -987,6 +1014,9 @@ impl WorkspaceWindow {
     }
     pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
+        if self.cancel_tab_drag(cx) {
+            cx.notify();
+        }
         if app(cx).backup_busy {
             return;
         }
@@ -1010,6 +1040,7 @@ impl WorkspaceWindow {
             && matches!(
                 cmd,
                 Mode | Font(_)
+                    | Encoding(_)
                     | SaveText(_)
                     | ExportText
                     | Cut
@@ -1146,10 +1177,20 @@ impl WorkspaceWindow {
                 cx,
             ),
             Mode => self.toggle_mode(w, cx),
-            Wrap => {
+            Encoding(mode) => self.modal = Modal::EncodingMenu(mode),
+            LineNumbers | Margin(_) | Wrap => {
                 let a = state(cx);
-                a.config.source_word_wrap = !a.config.source_word_wrap;
+                match cmd {
+                    Margin(n) => a.config.reading_margin_pct = n.min(35),
+                    LineNumbers => a.config.reading_line_numbers = !a.config.reading_line_numbers,
+                    _ => a.config.source_word_wrap = !a.config.source_word_wrap,
+                }
                 a.save();
+                if let Margin(n) = cmd
+                    && old != Modal::Settings
+                {
+                    self.notify(format!("左右留白 {}%", n.min(35)), cx);
+                }
                 if old == Modal::Settings {
                     self.modal = old;
                 }
@@ -1551,10 +1592,30 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        if key == "escape" && self.cancel_tab_drag() {
+        if key == "escape" && self.cancel_tab_drag(cx) {
             cx.notify();
             cx.stop_propagation();
             return;
+        }
+        self.brake_flow(cx);
+        if self.modal == Modal::None
+            && key == "space"
+            && !k.modifiers.control
+            && !k.modifiers.alt
+            && let Some(id) = self.nav.reading()
+            && tab(cx, id).flow().is_some_and(|f| f.marked.is_none())
+        {
+            // 按下先预备抓手，松开且未拖动才执行原来的翻屏或空格输入。
+            if !self.space {
+                self.space = true;
+                self.space_tap = Some(id);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.space_tap.is_some() {
+            self.finish_space(w, cx);
         }
         if self.modal == Modal::None && self.text_key(k, w, cx) {
             cx.stop_propagation();
@@ -1565,6 +1626,12 @@ impl WorkspaceWindow {
                 "+" | "=" | "plus" | "add" => Font(1),
                 "-" | "minus" | "subtract" => Font(-1),
                 "0" => Font(0),
+                "[" | "bracketleft" | "【" => {
+                    Margin(app(cx).config.reading_margin_pct.saturating_sub(1))
+                }
+                "]" | "bracketright" | "】" => {
+                    Margin((app(cx).config.reading_margin_pct + 1).min(35))
+                }
                 _ => return,
             }
         } else if k.modifiers.alt && key == "z" {
@@ -1690,8 +1757,9 @@ impl Render for WorkspaceWindow {
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::key))
-            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| {
+            .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, w, cx| {
                 if e.keystroke.key == "space" {
+                    this.finish_space(w, cx);
                     this.space = false;
                     cx.notify();
                 }

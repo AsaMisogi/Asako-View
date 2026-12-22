@@ -63,6 +63,9 @@ impl Hit {
 pub type Geometry = Rc<RefCell<Vec<Hit>>>;
 pub struct Flow {
     pub list: ListState,
+    pub motion: flow_scroll::Motion,
+    pub fraction: Option<(usize, f32)>,
+    pub hit_items: Vec<usize>,
     pub zoom: f64,
     pub x: f32,
     pub head: usize,
@@ -81,7 +84,10 @@ pub struct Flow {
 impl Default for Flow {
     fn default() -> Self {
         Self {
-            list: ListState::new(0, ListAlignment::Top, px(240.)),
+            list: ListState::new(0, ListAlignment::Top, px(320.)),
+            motion: Default::default(),
+            fraction: None,
+            hit_items: vec![],
             zoom: 1.,
             x: 0.,
             head: 0,
@@ -121,7 +127,7 @@ impl Flow {
         self.anchor.min(self.head)..self.head.max(self.anchor)
     }
     pub fn move_to(&mut self, p: usize, extend: bool) {
-        self.jump = None;
+        self.brake();
         self.head = p;
         if !extend {
             self.anchor = p;
@@ -140,9 +146,44 @@ impl Flow {
     }
     pub fn clear_search(&mut self) {
         self.hits.clear();
+        self.hit_items.clear();
         self.pending = None;
         self.query.clear();
         self.index = 0;
+    }
+    // 按实际视觉行而非固定行高跳转。跨段留白、标题和表格行高都不同；
+    // 只比较目标方向的行，再在最近一行按横坐标命中，避免停在原行。
+    fn adjacent(&self, up: bool) -> Option<usize> {
+        let caret = self.caret(self.head)?;
+        let g = self.geometry.borrow();
+        let mut best = None;
+        for h in g.iter() {
+            let n = h.line.wrap_boundaries.len() + 1;
+            let y = if up {
+                let k = ((caret.top() - h.origin.y) / h.height)
+                    .floor()
+                    .min(n as f32);
+                if k < 1. {
+                    continue;
+                }
+                h.origin.y + h.height * (k - 0.5)
+            } else {
+                let k = ((caret.bottom() - h.origin.y) / h.height).ceil().max(0.);
+                if k >= n as f32 {
+                    continue;
+                }
+                h.origin.y + h.height * (k + 0.5)
+            };
+            let p = point(caret.left(), y);
+            let dx = (h.origin.x - p.x)
+                .max(p.x - h.origin.x - h.line.unwrapped_layout.width)
+                .max(px(0.));
+            let distance = f32::from((y - caret.center().y).abs()) * 10000. + f32::from(dx);
+            if best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, h.source(h.at(p))));
+            }
+        }
+        best.map(|(_, n)| n)
     }
     pub fn nearest(&self, p: Point<Pixels>) -> Option<(usize, Option<String>)> {
         let g = self.geometry.borrow();
@@ -183,26 +224,64 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
             )
         };
         let preview = cx
-            .background_spawn(async move { Arc::new(Preview::build(&text, lang, json, revision)) })
+            .background_spawn(async move { Preview::build(&text, lang, json, revision) })
             .await;
         cx.update(|cx| {
             if file.borrow().buf.revision() != revision {
                 return;
             }
-            let mut anchors = vec![];
-            for (&id, e) in &app(cx).sessions {
-                if let Some(s) = e.text()
-                    && Rc::ptr_eq(&s.file, &file)
-                    && !s.editable()
-                {
-                    anchors.push((id, s.top(&file.borrow())));
-                }
+            let mut f = file.borrow_mut();
+            let mut preview = preview;
+            let editing = app(cx)
+                .sessions
+                .values()
+                .filter_map(TabEntry::text)
+                .any(|s| Rc::ptr_eq(&s.file, &file) && s.inline.is_some());
+            // 必须先记录投影里的滚动锚点，再取走旧投影。否则会把显示坐标二次转换。
+            let keep_projection = editing && f.projecting;
+            let anchors = app(cx)
+                .sessions
+                .iter()
+                .filter_map(|(&id, e)| {
+                    let s = e
+                        .text()
+                        .filter(|s| Rc::ptr_eq(&s.file, &file) && s.mode == ViewMode::Reading)?;
+                    Some((
+                        id,
+                        s.top(&f),
+                        s.flow.list.logical_scroll_top().offset_in_item,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if keep_projection {
+                preview.pretty = f.preview.pretty.take();
             }
-            file.borrow_mut().preview = preview;
-            for (id, byte) in anchors {
+            let old = std::mem::replace(&mut f.preview, preview);
+            f.edits.clear();
+            f.projecting = false;
+            for (id, mut byte, offset) in anchors {
                 let s = tab_mut(cx, id).text_mut().unwrap();
-                let f = file.borrow();
-                s.flow.reset(s.count(&f), s.item(&f, byte));
+                if !keep_projection && (f.preview.pretty.is_some() || old.pretty.is_some()) {
+                    let before = old.pretty.as_ref().unwrap_or(&f.buf);
+                    let after = f.display(s.mode);
+                    if before.text() != after.text() {
+                        let convert = |p| json_index(before.text(), after.text(), p);
+                        byte = convert(byte);
+                        s.flow.head = convert(s.flow.head);
+                        s.flow.anchor = convert(s.flow.anchor);
+                    }
+                }
+                if s.inline.is_some() {
+                    s.bind_inline(&f);
+                }
+                let count = s.count(&f);
+                if count != s.flow.list.item_count() {
+                    s.flow.list.reset(count);
+                }
+                s.flow.list.scroll_to(ListOffset {
+                    item_ix: s.item(&f, byte),
+                    offset_in_item: offset,
+                });
             }
             cx.refresh_windows();
         });
@@ -210,20 +289,36 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
     file.borrow_mut().parse = Some(task);
 }
 /// 同文件其他窗口的选区也要重定位；旧坐标即使没有越界，也可能指向半个汉字。
-fn changed(id: TabId, file: &SharedFile, range: Range<usize>, len: usize, cx: &mut App) {
+fn changed(
+    id: TabId,
+    file: &SharedFile,
+    range: Range<usize>,
+    len: usize,
+    displayed: Option<Range<usize>>,
+    cx: &mut App,
+) {
+    if file.borrow().preview.md.is_some() {
+        file.borrow_mut().edits.push((range.clone(), len));
+    }
     let f = file.borrow();
-    let map = |n: usize| {
-        f.buf.text().floor_char_boundary(if n <= range.start {
-            n
-        } else if n <= range.end {
-            range.start + len
-        } else {
-            n - range.len() + len
-        })
-    };
     for (&other, e) in &mut state(cx).sessions {
         let Some(s) = e.text_mut().filter(|s| Rc::ptr_eq(&s.file, file)) else {
             continue;
+        };
+        let b = f.display(s.mode);
+        let range = if s.mode == ViewMode::Reading {
+            displayed.as_ref().unwrap_or(&range)
+        } else {
+            &range
+        };
+        let map = |n: usize| {
+            b.text().floor_char_boundary(if n <= range.start {
+                n
+            } else if n <= range.end {
+                range.start + len
+            } else {
+                n - range.len() + len
+            })
         };
         s.flow.clear_search();
         if other != id {
@@ -231,15 +326,10 @@ fn changed(id: TabId, file: &SharedFile, range: Range<usize>, len: usize, cx: &m
             s.flow.anchor = map(s.flow.anchor);
             s.inline = None;
         } else {
-            s.flow.move_to(range.start + len, false);
-            if let Some(i) = &mut s.inline {
-                if range.start >= i.range.start && range.end <= i.range.end {
-                    i.range.end = i.range.end - range.len() + len;
-                    i.delta += len as isize - range.len() as isize;
-                } else {
-                    s.inline = None;
-                    s.mode = ViewMode::Source;
-                }
+            s.flow
+                .move_to(b.text().floor_char_boundary(range.start + len), false);
+            if s.inline.is_some() {
+                s.bind_inline(&f);
             }
             s.flow.reveal = s.editable();
         }
@@ -247,9 +337,12 @@ fn changed(id: TabId, file: &SharedFile, range: Range<usize>, len: usize, cx: &m
         let list = &s.flow.list;
         let n = s.count(&f);
         if n != list.item_count() {
-            let old = list.logical_scroll_top().item_ix;
-            s.flow.reset(n, old);
-        } else if item < n {
+            let mut top = list.logical_scroll_top();
+            top.item_ix = top.item_ix.min(n.saturating_sub(1));
+            list.reset(n);
+            list.scroll_to(top);
+        } else if item < n && list.bounds_for_item(item).is_none() {
+            // 可见项下帧本来就会自动排版，先令其失效反而会让光标跟随误判为离屏。
             list.remeasure_items(item..item + 1);
         }
     }
@@ -262,6 +355,16 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
         return;
     };
     let mut f = file.borrow_mut();
+    let projected = tab(cx, id).mode() == ViewMode::Reading
+        && (f.fresh() || f.projecting)
+        && f.preview.pretty.is_some();
+    let displayed = projected.then(|| r.clone());
+    let r = if projected {
+        let convert = |p| json_index(f.display(ViewMode::Reading).text(), f.buf.text(), p);
+        convert(r.start)..convert(r.end)
+    } else {
+        r
+    };
     let old = f.buf.text().len();
     let applied = if merge {
         f.buf.replace_merged(r.clone(), text)
@@ -270,8 +373,15 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
     };
     if applied {
         let len = f.buf.text().len() - (old - r.len());
+        f.projecting = projected;
+        if !projected {
+            f.preview.pretty = None;
+        }
+        if let Some(p) = &displayed {
+            f.preview.pretty.as_mut().unwrap().replace(p.clone(), text);
+        }
         drop(f);
-        changed(id, &file, r, len, cx);
+        changed(id, &file, r, len, displayed, cx);
     }
 }
 pub fn history(id: TabId, redo: bool, cx: &mut App) {
@@ -282,13 +392,27 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
     let Some((start, removed, inserted)) = f.buf.history_change(redo) else {
         return;
     };
+    // 撤销也要同步显示投影，否则压缩 JSON 会短暂退回一条超长源码行。
+    let displayed = f.preview.pretty.as_ref().map(|view| {
+        let convert = |p| json_index(f.buf.text(), view.text(), p);
+        convert(start)..convert(start + removed)
+    });
     if redo {
         f.buf.redo();
     } else {
         f.buf.undo();
     }
+    if let Some(p) = &displayed {
+        let value = f.buf.text()[start..start + inserted].to_owned();
+        f.preview
+            .pretty
+            .as_mut()
+            .unwrap()
+            .replace(p.clone(), &value);
+        f.projecting = true;
+    }
     drop(f);
-    changed(id, &file, start..start + removed, inserted, cx);
+    changed(id, &file, start..start + removed, inserted, displayed, cx);
 }
 fn units(b: &TextBuffer, r: Range<usize>) -> Range<usize> {
     b.byte_to_utf16(r.start)..b.byte_to_utf16(r.end)
@@ -328,8 +452,17 @@ impl EditorInput {
         let Some(id) = self.id(cx) else { return };
         let s = tab(cx, id).text().unwrap();
         let file = s.file.clone();
+        let mode = s.mode;
+        if text == " "
+            && !mark
+            && s.flow.marked.is_none()
+            && self.owner.upgrade().is_some_and(|v| v.read(cx).space)
+        {
+            // Windows 可能在 KeyDown 后另发 WM_CHAR；待松键时只提交一次。
+            return;
+        }
         let range = r
-            .map(|r| bytes(&file.borrow().buf, r))
+            .map(|r| bytes(file.borrow().display(mode), r))
             .or_else(|| s.flow.marked.clone())
             .unwrap_or_else(|| s.flow.range());
         let start = range.start;
@@ -338,7 +471,8 @@ impl EditorInput {
             file.borrow_mut().buf.end_edit_group();
         }
         replace(id, range, text, true, cx);
-        let f = &mut file.borrow_mut().buf;
+        let mut file = file.borrow_mut();
+        let f = file.display(mode);
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         let base = f.byte_to_utf16(start);
         let end = f.utf16_to_byte(base + text.replace("\r\n", "\n").encode_utf16().count());
@@ -350,7 +484,7 @@ impl EditorInput {
                 flow.head = f.utf16_to_byte(base + sel.end).min(end);
             }
         } else if composing {
-            f.end_edit_group();
+            file.buf.end_edit_group();
         }
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -364,10 +498,12 @@ impl EntityInputHandler for EditorInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let f = self.session(cx)?.file.borrow();
-        let r = bytes(&f.buf, r);
-        *actual = Some(units(&f.buf, r.clone()));
-        f.buf.text().get(r).map(str::to_owned)
+        let s = self.session(cx)?;
+        let file = s.file.borrow();
+        let b = file.display(s.mode);
+        let r = bytes(b, r);
+        *actual = Some(units(b, r.clone()));
+        b.text().get(r).map(str::to_owned)
     }
     fn selected_text_range(
         &mut self,
@@ -377,14 +513,14 @@ impl EntityInputHandler for EditorInput {
     ) -> Option<UTF16Selection> {
         let s = self.session(cx)?;
         Some(UTF16Selection {
-            range: units(&s.file.borrow().buf, s.flow.range()),
+            range: units(s.file.borrow().display(s.mode), s.flow.range()),
             reversed: s.flow.head < s.flow.anchor,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.id(cx) {
             let s = tab_mut(cx, id).text_mut().unwrap();
-            let r = bytes(&s.file.borrow().buf, r);
+            let r = bytes(s.file.borrow().display(s.mode), r);
             s.flow.anchor = r.start;
             s.flow.head = r.end;
             w.notify_text_selection_changed(&self.focus);
@@ -392,12 +528,17 @@ impl EntityInputHandler for EditorInput {
         }
     }
     fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
-        let f = self.session(cx)?.file.borrow();
-        Some(f.buf.byte_to_utf16(f.buf.text().len()))
+        let s = self.session(cx)?;
+        let file = s.file.borrow();
+        let b = file.display(s.mode);
+        Some(b.byte_to_utf16(b.text().len()))
     }
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
         let s = self.session(cx)?;
-        Some(units(&s.file.borrow().buf, s.flow.marked.clone()?))
+        Some(units(
+            s.file.borrow().display(s.mode),
+            s.flow.marked.clone()?,
+        ))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.id(cx) {
@@ -436,7 +577,7 @@ impl EntityInputHandler for EditorInput {
     ) -> Option<Bounds<Pixels>> {
         let s = self.session(cx)?;
         s.flow
-            .caret(s.file.borrow().buf.utf16_to_byte(r.start))
+            .caret(s.file.borrow().display(s.mode).utf16_to_byte(r.start))
             .or_else(|| s.flow.caret(s.flow.head))
     }
     fn character_index_for_point(
@@ -446,7 +587,12 @@ impl EntityInputHandler for EditorInput {
         cx: &mut Context<Self>,
     ) -> Option<usize> {
         let s = self.session(cx)?;
-        Some(s.file.borrow().buf.byte_to_utf16(s.flow.nearest(p)?.0))
+        Some(
+            s.file
+                .borrow()
+                .display(s.mode)
+                .byte_to_utf16(s.flow.nearest(p)?.0),
+        )
     }
 }
 pub fn word(text: &str, byte: usize) -> Range<usize> {
@@ -465,7 +611,16 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading()
             && let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut)
         {
+            let file = s.file.clone();
+            let reflow = s.inline.is_some() && {
+                let f = file.borrow();
+                f.preview.pretty.is_some() && f.preview.invalid.is_some()
+            };
             s.finish_inline();
+            if reflow {
+                // 编辑中出现语法错误时不突然收掉 JSON 缩进，离开光标态后再回到原文。
+                rebuild(&file, cx);
+            }
         }
     }
     pub fn press_text(
@@ -479,13 +634,20 @@ impl WorkspaceWindow {
             self.act(Cmd::Cancel, w, cx);
             return;
         }
+        if self.space || e.button == MouseButton::Middle {
+            self.space_tap = None;
+            self.drag = Some(Drag::FlowPan(id, e.position));
+            cx.notify();
+            return;
+        }
         w.focus(&self.focus, cx);
         let Some((mut pos, link)) = tab(cx, id).flow().unwrap().nearest(e.position) else {
             return;
         };
-        if link
-            .as_ref()
-            .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+        if (e.modifiers.control || !tab(cx, id).text().is_some_and(TextSession::editable))
+            && link
+                .as_ref()
+                .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
         {
             cx.open_url(link.as_ref().unwrap());
             return;
@@ -559,6 +721,7 @@ impl WorkspaceWindow {
             return;
         }
         if !single {
+            self.finish_block(cx);
             self.hook(id, asako_plugin::Hook::Selection, w, cx);
             return;
         }
@@ -568,51 +731,10 @@ impl WorkspaceWindow {
         if s.mode == ViewMode::Source {
             return;
         }
-        // 点击相邻块时先释放旧快照。命中已经映射到新正文，不能再拿它查旧块表。
-        let pos = s.file.borrow().buf.text().floor_char_boundary(s.flow.head);
-        if let Some(edit) = &s.inline {
-            if (edit.range.start..=edit.range.end).contains(&pos) {
-                return;
-            }
-            s.finish_inline();
-        }
-        let f = s.file.borrow();
-        if let Some(m) = s.markdown(&f) {
-            if !f.fresh() {
-                return;
-            }
-            let index = s.item(&f, pos);
-            let mut r = m
-                .blocks
-                .get(index)
-                .map_or(0..f.buf.text().len(), |b| b.source_range.clone());
-            if f.buf
-                .text()
-                .get(r.clone())
-                .is_some_and(|s| s.ends_with('\n'))
-            {
-                r.end -= 1;
-            }
-            s.flow.move_to(pos.clamp(r.start, r.end), false);
-            s.inline = Some(InlineEdit {
-                index,
-                delta: 0,
-                range: r,
-                preview: f.preview.clone(),
-            });
-            s.flow.list.remeasure_items(index..index + 1);
-        } else if f.kind == DocumentKind::PlainText {
-            let index = f.buf.line_of(pos);
-            s.inline = Some(InlineEdit {
-                index,
-                delta: 0,
-                range: f.buf.line_range(index).unwrap(),
-                preview: f.preview.clone(),
-            });
-        } else {
-            drop(f);
-            self.toggle_mode(w, cx);
-        }
+        let file = s.file.clone();
+        s.bind_inline(&file.borrow());
+        w.notify_text_selection_changed(&self.focus);
+        cx.notify();
     }
     pub fn text_key(
         &mut self,
@@ -669,7 +791,7 @@ impl WorkspaceWindow {
             return true;
         }
         let f = s.file.borrow();
-        let b = &f.buf;
+        let b = f.display(s.mode);
         let r = flow.range();
         let head = flow.head;
         let (row, col) = b.byte_to_line_col(head);
@@ -759,24 +881,29 @@ impl WorkspaceWindow {
                     },
                     col,
                 );
-                flow.caret(head)
-                    .and_then(|c| {
-                        let p = c.origin
-                            + point(
-                                px(0.),
-                                c.size.height
-                                    * (if up {
-                                        0.5 - step as f32
-                                    } else {
-                                        0.5 + step as f32
-                                    }),
-                            );
-                        if p.y < px(self.header(cx)) || p.y > w.viewport_size().height {
-                            return None;
-                        }
-                        flow.nearest(p).map(|p| p.0)
-                    })
-                    .unwrap_or(fallback)
+                if step == 1 {
+                    flow.adjacent(up)
+                        .unwrap_or_else(|| s.adjacent_block(&f, up, col).unwrap_or(fallback))
+                } else {
+                    flow.caret(head)
+                        .and_then(|c| {
+                            let p = c.origin
+                                + point(
+                                    px(0.),
+                                    c.size.height
+                                        * (if up {
+                                            0.5 - step as f32
+                                        } else {
+                                            0.5 + step as f32
+                                        }),
+                                );
+                            if p.y < px(self.header(cx)) || p.y > w.viewport_size().height {
+                                return None;
+                            }
+                            flow.nearest(p).map(|p| p.0)
+                        })
+                        .unwrap_or(fallback)
+                }
             }
             _ => return false,
         };
@@ -787,15 +914,10 @@ impl WorkspaceWindow {
             w.notify_text_input_changed(&self.focus);
         } else {
             let s = tab_mut(cx, id).text_mut().unwrap();
-            if s.inline
-                .as_ref()
-                .is_some_and(|i| to < i.range.start || to > i.range.end)
-            {
-                s.mode = ViewMode::Source;
-                s.finish_inline();
-            }
             s.file.borrow_mut().buf.end_edit_group();
             s.flow.move_to(to, shift);
+            let file = s.file.clone();
+            s.bind_inline(&file.borrow());
             s.flow.reveal = s.editable();
             w.notify_text_selection_changed(&self.focus);
         }

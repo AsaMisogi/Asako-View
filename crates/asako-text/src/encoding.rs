@@ -1,7 +1,7 @@
 //! 解码只做一次；编辑期间只保留 UTF-8 和 LF。行尾换行就是正文最后的 '\n'，
 //! 不在保存时 trim 或额外补行，这样用户删掉/添加末行也能精确写回。
 use anyhow::{Result, ensure};
-use encoding_rs::{GB18030, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use std::{fs, io::Write, path::Path};
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
@@ -12,6 +12,60 @@ pub enum TextEncoding {
     Utf16Le,
     Utf16Be,
     Gb18030,
+    Big5,
+    ShiftJis,
+    EucKr,
+    Windows1252,
+}
+impl TextEncoding {
+    pub const ALL: [Self; 9] = [
+        Self::Utf8,
+        Self::Utf8Bom,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::Gb18030,
+        Self::Big5,
+        Self::ShiftJis,
+        Self::EucKr,
+        Self::Windows1252,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gb18030 => "GB18030 / GBK",
+            Self::Big5 => "Big5 · 繁体中文",
+            Self::ShiftJis => "Shift-JIS · 日文",
+            Self::EucKr => "EUC-KR · 韩文",
+            Self::Windows1252 => "Windows-1252 · 西欧",
+            _ => self.short_label(),
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        use TextEncoding::*;
+        match self {
+            Utf8 => "UTF-8",
+            Utf8Bom => "UTF-8 BOM",
+            Utf16Le => "UTF-16 LE",
+            Utf16Be => "UTF-16 BE",
+            Gb18030 => "GB18030",
+            Big5 => "Big5",
+            ShiftJis => "Shift-JIS",
+            EucKr => "EUC-KR",
+            Windows1252 => "Windows-1252",
+        }
+    }
+    fn codec(self) -> &'static encoding_rs::Encoding {
+        use TextEncoding::*;
+        match self {
+            Utf8 | Utf8Bom => UTF_8,
+            Utf16Le => UTF_16LE,
+            Utf16Be => UTF_16BE,
+            Gb18030 => GB18030,
+            Big5 => BIG5,
+            ShiftJis => SHIFT_JIS,
+            EucKr => EUC_KR,
+            Windows1252 => WINDOWS_1252,
+        }
+    }
 }
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum LineEnding {
@@ -21,6 +75,13 @@ pub enum LineEnding {
     Cr,
 }
 impl LineEnding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::CrLf => "CRLF",
+            Self::Cr => "CR",
+        }
+    }
     fn as_str(self) -> &'static str {
         match self {
             Self::Lf => "\n",
@@ -29,7 +90,7 @@ impl LineEnding {
         }
     }
 }
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileFormat {
     pub encoding: TextEncoding,
     pub line_ending: LineEnding,
@@ -59,18 +120,31 @@ pub(crate) fn normalize(s: &str) -> String {
 pub fn decode(bytes: &[u8]) -> Result<DecodedText> {
     use TextEncoding::*;
     // 先处理 BOM 再查 NUL：UTF-16 的 ASCII 字符本身就含有大量零字节。
-    let (encoding, codec, payload) = if let Some(body) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        (Utf8Bom, UTF_8, body)
-    } else if let Some(body) = bytes.strip_prefix(b"\xff\xfe") {
-        (Utf16Le, UTF_16LE, body)
-    } else if let Some(body) = bytes.strip_prefix(b"\xfe\xff") {
-        (Utf16Be, UTF_16BE, body)
+    let encoding = if bytes.starts_with(b"\xef\xbb\xbf") {
+        Utf8Bom
+    } else if bytes.starts_with(b"\xff\xfe") {
+        Utf16Le
+    } else if bytes.starts_with(b"\xfe\xff") {
+        Utf16Be
     } else if std::str::from_utf8(bytes).is_ok() {
-        (Utf8, UTF_8, bytes)
+        Utf8
     } else {
-        (Gb18030, GB18030, bytes)
+        Gb18030
     };
-    let (raw, lossy) = codec.decode_without_bom_handling(payload);
+    decode_with(bytes, encoding)
+}
+
+/// 用户明确指定编码时不再猜测。只剥离匹配的签名，不允许库根据 BOM 偷换解码器。
+pub fn decode_with(bytes: &[u8], encoding: TextEncoding) -> Result<DecodedText> {
+    use TextEncoding::*;
+    let bom: &[u8] = match encoding {
+        Utf8 | Utf8Bom => b"\xef\xbb\xbf",
+        Utf16Le => b"\xff\xfe",
+        Utf16Be => b"\xfe\xff",
+        _ => b"",
+    };
+    let payload = bytes.strip_prefix(bom).unwrap_or(bytes);
+    let (raw, lossy) = encoding.codec().decode_without_bom_handling(payload);
     let controls = raw
         .bytes()
         .filter(|b| matches!(b,0..=8 | 14..=31 | 127))
@@ -145,9 +219,13 @@ pub fn encode(text: &str, format: &FileFormat) -> Result<Vec<u8>> {
             }
             out
         }
-        Gb18030 => {
-            let (encoded, _, errors) = GB18030.encode(&raw);
-            ensure!(!errors, "存在无法编码为 GB18030 的字符，请另存为 UTF-8");
+        legacy => {
+            let (encoded, _, errors) = legacy.codec().encode(&raw);
+            ensure!(
+                !errors,
+                "正文含有 {} 无法表示的字符，请选择 UTF-8 或 UTF-16",
+                legacy.short_label()
+            );
             encoded.into_owned()
         }
     })
@@ -198,6 +276,42 @@ mod tests {
         assert_eq!(decode(b"\xfe\xff\x4e\x2d")?.text, "中");
         assert_eq!(decode(b"\xff\xfe\x2d\x4e")?.text, "中");
         assert_eq!(decode(b"\xd6\xd0\xce\xc4")?.text, "中文");
+        Ok(())
+    }
+    #[test]
+    fn explicit_codecs_and_atomic_copies() -> Result<()> {
+        use TextEncoding::*;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("副本.txt");
+        for encoding in TextEncoding::ALL {
+            let text = match encoding {
+                Windows1252 => "café €",
+                EucKr => "한글",
+                ShiftJis => "かな",
+                Big5 => "國語",
+                _ => "汉字😀",
+            };
+            for line_ending in [LineEnding::Lf, LineEnding::CrLf] {
+                let format = FileFormat {
+                    encoding,
+                    line_ending,
+                    ..Default::default()
+                };
+                let value = format!("{text}\n");
+                save_atomic(&path, &value, &format)?;
+                let decoded = decode_with(&fs::read(&path)?, encoding)?;
+                assert_eq!(decoded.text, value);
+                assert_eq!(decoded.format, format);
+                if matches!(encoding, Big5 | EucKr | ShiftJis | Windows1252) {
+                    let error = save_atomic(&path, "😀", &format).unwrap_err();
+                    assert!(error.to_string().contains(encoding.short_label()));
+                    assert_eq!(fs::read(&path)?, encode(&value, &format)?);
+                }
+            }
+        }
+        assert_eq!(decode_with(b"\x2d\x4e", Utf16Le)?.text, "中");
+        assert_eq!(decode_with(b"\xc3\xa9", Windows1252)?.text, "Ã©");
+        assert!(decode_with(b"\xff", Utf8)?.format.lossy);
         Ok(())
     }
     #[test]

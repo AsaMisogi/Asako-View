@@ -278,6 +278,7 @@ pub struct Ui {
     pub tool_pop: Tween,
     pub desk: Tween,
     pub detach: Tween,
+    pub dock: Tween,
     pub overlay: Tween,
     pub selection: Tween,
     pub notice: Tween,
@@ -319,6 +320,7 @@ impl Ui {
             }
             Some(SettingsPage::Reading) => {
                 update(Cmd::Wrap, c.source_word_wrap);
+                update(Cmd::LineNumbers, c.reading_line_numbers);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
                 update(Cmd::Invert, c.dark_invert);
                 update(Cmd::Swap, c.swap_wheel_zoom);

@@ -23,7 +23,7 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义（v0.5.0）
+├── Cargo.toml                  # Rust Workspace 定义（v0.6.0）
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
 │   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark

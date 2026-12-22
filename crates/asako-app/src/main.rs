@@ -7,6 +7,10 @@ mod app_state;
 mod autostart;
 mod backup;
 mod canvas;
+mod encoding_menu;
+use encoding_menu::EncodingMode;
+mod flow_rail;
+mod flow_scroll;
 mod font_index;
 mod icons;
 mod ink;
@@ -106,7 +110,9 @@ fn main() -> anyhow::Result<()> {
         if text_test {
             let json = dir.path().join("文档.json");
             std::fs::write(&json, r#"{"标题":"书","a":[1,2]}"#)?;
-            let md = dir.path().join("样本.md");
+            let md = dir
+                .path()
+                .join("用于验证标签栏文件名过长也不会挤掉修改标记的共享样本.md");
             std::fs::write(&md, include_str!("../tests/reading.md"))?;
             paths.extend([json, md.clone(), md]);
             let plugin = dir.path().join("plugins/session-test");
@@ -147,6 +153,7 @@ placement=["palette"]
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
+            cx.on_window_closed(tabbar::window_closed).detach();
             state(cx).safe_mode = safe;
             if let Some(path) = writer_path {
                 state(cx).smoke_writer(path);
