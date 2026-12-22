@@ -87,6 +87,9 @@ impl DocumentKind {
             .to_ascii_lowercase();
         Some(match ext.as_str() {
             "pdf" => Self::Pdf,
+            "png" | "apng" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "tif"
+            | "tiff" | "ico" | "psd" | "tga" | "qoi" | "pnm" | "ppm" | "pgm" | "pbm" | "dds"
+            | "hdr" => Self::Image,
             "epub" | "mobi" | "azw" | "azw3" | "fb2" | "cbz" => Self::Epub,
             "doc" | "docx" => Self::Word,
             "xls" | "xlsx" => Self::Workbook,
@@ -180,7 +183,11 @@ impl DocumentKind {
                 paper_invert: true,
                 ..book
             },
-            Self::Image => canvas,
+            // 文件夹就是图片的页序。图像编辑导出副本，不进入 PDF 墨迹/原地保存管线。
+            Self::Image => DocumentCapabilities {
+                canvas_annotations: false,
+                ..book
+            },
             Self::Comic => book,
             // 格式适配层生成固定版面，允许保存标注的是本地阅读副本。
             Self::Epub => Self::Pdf.capabilities(),
@@ -341,7 +348,7 @@ mod tests {
         // 位序与结构体字段顺序一致；完整检查每一个开、关位。
         for (kind, expected) in [
             (Pdf, "11111111111101"),
-            (Image, "00110010000000"),
+            (Image, "11110000100000"),
             (Comic, "11110010100000"),
             (Markdown, "00001101010111"),
             (Code, "00001101010111"),
@@ -377,6 +384,8 @@ mod tests {
         use DocumentKind::*;
         for (file, kind) in [
             ("示例.PDF", Pdf),
+            ("图片.JpG", Image),
+            ("分层.PSD", Image),
             ("红楼梦.ePub", Epub),
             ("book.azw3", Epub),
             ("文档.DOCX", Word),

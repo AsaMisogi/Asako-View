@@ -81,13 +81,13 @@ mod tests {
             assert!(cmd.supported(comic) && !cmd.supported(text));
         }
         // 右侧文本导航与 PDF 共用按钮，但左侧缩略页仍要求真正的页图。
-        assert!(Minimap.supported(text) && Minimap.supported(comic) && !Minimap.supported(image));
+        assert!(Minimap.supported(text) && Minimap.supported(comic) && Minimap.supported(image));
         assert!(Encoding(EncodingMode::Convert).supported(text));
         assert!(!Encoding(EncodingMode::Copy).supported(DocumentKind::Pdf.capabilities()));
         for cmd in [SelectionBar, Copy, Search, Hand(false)] {
             assert!(cmd.supported(text) && !cmd.supported(comic));
         }
-        assert!(!Go.supported(image) && Zoom(1.).supported(image));
+        assert!(Go.supported(image) && Zoom(1.).supported(image) && !Pen.supported(image));
         assert!(Drawer(0).supported(DocumentKind::Markdown.capabilities()));
         for cmd in [
             SavePdf(false),
@@ -163,6 +163,8 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    PictureEdit,
+    PictureReload,
     NewDraft(&'static str),
     NewHome,
     Mode,
@@ -296,6 +298,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    PictureText,
     EncodingMenu(EncodingMode),
     FileMenu,
     ThemeMenu,
@@ -312,6 +315,7 @@ pub enum Modal {
 }
 #[derive(Clone, Copy)]
 pub enum Drag {
+    Picture(picture::Grab),
     Text(TabId, Point<Pixels>, bool),
     FlowPan(TabId, Point<Pixels>),
     FlowRail(flow_rail::Grab),
@@ -374,6 +378,7 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    pub picture_binding: Option<usize>,
     pub closing: Option<ClosePlan>,
     pub text_input: gpui::Entity<text_editor::EditorInput>,
     pub nav: Navigation,
@@ -406,6 +411,7 @@ pub struct WorkspaceWindow {
     pub list: UniformListScrollHandle,
     pub list_page: Option<(TabId, usize, usize)>,
     pub loading: usize,
+    pub opening: ebook::Opening,
     pub message: Option<String>,
     pub tab_scroll: gpui::ScrollHandle,
     pub reveal: bool,
@@ -492,6 +498,7 @@ pub fn open_window(
                         this.drag,
                         Some(
                             Drag::Scroll(_)
+                                | Drag::Picture(_)
                                 | Drag::Margin(_)
                                 | Drag::FlowPan(..)
                                 | Drag::FlowRail(_)
@@ -553,6 +560,7 @@ pub fn open_window(
                 settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
                 pdf_drag: 0,
                 palette_exit: None,
+                picture_binding: None,
                 placement: None,
                 toast: None,
                 space: false,
@@ -564,6 +572,7 @@ pub fn open_window(
                 list: UniformListScrollHandle::new(),
                 list_page: None,
                 loading: 0,
+                opening: Default::default(),
                 message: state(cx).warning.take(),
                 tab_scroll: gpui::ScrollHandle::new(),
                 reveal: true,
@@ -601,7 +610,7 @@ impl WorkspaceWindow {
     }
     pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.nav.reading()
-            && tab(cx, id).flow().is_none()
+            && tab(cx, id).pdf().is_some_and(|s| !s.source.active)
         {
             edit(cx, id).freeze();
             state(cx).remember(id);
@@ -680,12 +689,36 @@ impl WorkspaceWindow {
         self.font_picker = None;
         // 文件读取可能耗时；只消耗启动这次打开时所在的主页，不占用用户随后新建的主页。
         let mut home = self.current_home(cx);
+        let batch = self.opening.new_batch(w, cx);
         self.loading += paths.len();
         cx.notify();
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
-            for (index, path) in paths.into_iter().enumerate() {
+            let mut paths = paths.into_iter().enumerate().peekable();
+            let mut ahead = None;
+            while let Some((index, path)) = paths.next() {
+                let prepared = ahead.take();
                 let kind = DocumentKind::from_path(&path);
+                if kind == Some(DocumentKind::Image) {
+                    let path = cx
+                        .background_spawn(async move {
+                            let path = std::path::absolute(&path).unwrap_or(path);
+                            path.is_file().then_some(path)
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, w, cx| {
+                        this.loading -= 1;
+                        if let Some(path) = path {
+                            let activate =
+                                restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            this.add_picture(path, activate, restore.is_none(), home.take(), w, cx);
+                        } else if restore.is_none() {
+                            this.message = Some("图片不存在或无法读取".into());
+                        }
+                        cx.notify();
+                    });
+                    continue;
+                }
                 if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub)) {
                     let key = file_key(&path);
                     let Ok(shared) = cx.update(|_, cx| app(cx).shared(&key)) else {
@@ -736,6 +769,10 @@ impl WorkspaceWindow {
                 let Ok(existing) = existing else {
                     break;
                 };
+                let preview = existing.is_none()
+                    && kind == Some(DocumentKind::Epub)
+                    && restore.is_none_or(|i| i == index);
+                let ticket = (batch, index);
                 let result = if let Some(meta) = existing {
                     Ok(Some((None, meta)))
                 } else {
@@ -744,11 +781,23 @@ impl WorkspaceWindow {
                     else {
                         break;
                     };
-                    if kind == Some(DocumentKind::Epub) {
-                        let _ = this.update(cx, |this, cx| {
-                            this.message = Some("正在排版电子书，首次打开可能需要一点时间…".into());
-                            cx.notify();
+                    if preview {
+                        // 不等试读完成才开始排版，两个任务并行；缓存命中不会闪出试读层。
+                        let _ = this.update_in(cx, |this, w, cx| {
+                            this.peek_book(ticket, path.clone(), w, cx);
                         });
+                    }
+                    // 连开书籍最多预排下一本，不为整个目录同时启动几十个转换器。
+                    // 这里只准备磁盘副本；标签顺序、原书校验和 PDFium 句柄仍在当轮决定。
+                    if kind == Some(DocumentKind::Epub)
+                        && let Some((_, next)) = paths.peek()
+                        && next != &path
+                        && DocumentKind::from_path(next) == Some(DocumentKind::Epub)
+                        && let Some(dir) = cache.as_ref().map(|d| d.join("books"))
+                    {
+                        let next = next.clone();
+                        ahead =
+                            Some(cx.background_spawn(async move { ebook::paginate(&next, &dir) }));
                     }
                     cx.background_spawn(async move {
                         if restore.is_some() && !path.is_file() {
@@ -759,6 +808,10 @@ impl WorkspaceWindow {
                             let dir = cache
                                 .ok_or_else(|| anyhow::anyhow!("无法创建电子书阅读副本"))?
                                 .join("books");
+                            if let Some(job) = prepared {
+                                job.await?;
+                            }
+                            // 预排完成至本轮之间，文件可能已被替换；再次查最新缓存键。
                             let pages = ebook::paginate(&path, &dir)?;
                             let mut meta = engine.open_layer(pages, layer).recv().await??;
                             meta.path = path;
@@ -778,14 +831,16 @@ impl WorkspaceWindow {
                     .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
                     this.loading -= 1;
-                    if kind == Some(DocumentKind::Epub) {
-                        this.message = None;
+                    if preview && !matches!(result, Ok(Some(_))) {
+                        this.opening.finish(ticket, None, w, cx);
                     }
                     match result {
                         Err(e) => this.message = Some(format!("{e:#}")),
                         Ok(None) => {}
                         Ok(Some((engine, meta))) => {
                             let owner = cx.entity_id();
+                            let id = app(cx).next_id + 1;
+                            let focus = !preview || this.finish_book_preview(ticket, id, w, cx);
                             let a = state(cx);
                             let meta = if let Some(known) = a
                                 .sessions
@@ -807,12 +862,12 @@ impl WorkspaceWindow {
                                 a.config.recent_files.insert(0, meta.path.clone());
                                 a.save();
                             }
-                            a.next_id += 1;
-                            let id = a.next_id;
+                            a.next_id = id;
                             // 用原始下标选择活动项，丢失文件不会把后面的标签错位。
                             // 恢复其余书只建会话，不反复切换/重建 GPU 图集。
-                            let activate =
-                                restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            let activate = focus
+                                && (restore.is_none_or(|i| i == index)
+                                    || this.nav.active.is_none());
                             let mut session = DocumentSession::new(meta, owner, &a.config);
                             session.visible = activate;
                             a.sessions.insert(
@@ -822,7 +877,8 @@ impl WorkspaceWindow {
                                     content: TabContent::Pdf(session),
                                 },
                             );
-                            this.attach(id, activate, home.take(), w, cx);
+                            // 主动转入后台，或者已在另一标签阅读：只加入标签栏，不占用主页。
+                            this.attach(id, activate, home.take().filter(|_| focus), w, cx);
                         }
                     }
                     cx.notify();
@@ -836,6 +892,7 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.opening.activate(id, w, cx);
         self.cancel_tab_drag(cx);
         if self.nav.active != Some(id) {
             self.brake_flow(cx);
@@ -861,7 +918,7 @@ impl WorkspaceWindow {
         if !caps.canvas_annotations {
             self.pen = false;
         }
-        if !Cmd::Drawer(self.drawer).supported(caps) {
+        if tab(cx, id).picture().is_none() && !Cmd::Drawer(self.drawer).supported(caps) {
             if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
                 self.drawer = i;
             } else {
@@ -938,6 +995,9 @@ impl WorkspaceWindow {
                 .active
                 .is_some_and(|t| !matches!(tab(cx, t).content, TabContent::Home));
         self.nav.tabs.remove(i);
+        if self.nav.active == Some(id) {
+            self.opening.dismiss(w, cx);
+        }
         if !moving {
             AppState::retire(id, true, Some(w), cx);
         }
@@ -986,6 +1046,12 @@ impl WorkspaceWindow {
             self.space = false;
             self.hud_state = Default::default();
             if let Some(id) = self.nav.active
+                && tab(cx, id).picture().is_some()
+            {
+                // 书桌盖住画布后不应在后台继续逐帧播放动画。
+                picture::retire(id, false, Some(w), cx);
+            }
+            if let Some(id) = self.nav.active
                 && tab(cx, id).pdf().is_some()
             {
                 let book = edit(cx, id);
@@ -1003,6 +1069,32 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
+        if matches!(cmd, Cmd::PictureEdit | Cmd::PictureReload) {
+            return picture.is_some_and(|p| !p.editor.active());
+        }
+        if picture.is_some()
+            && self.modal != Modal::Settings
+            && matches!(
+                cmd,
+                Cmd::Side
+                    | Cmd::Drawer(_)
+                    | Cmd::Scroll(_)
+                    | Cmd::Gap(_)
+                    | Cmd::Seam
+                    | Cmd::ViewMenu
+                    | Cmd::Presets
+                    | Cmd::Hand(_)
+                    | Cmd::FreeAnchor
+                    | Cmd::Swap
+                    | Cmd::AutoHud
+                    | Cmd::Arrow { .. }
+                    | Cmd::Wrap
+                    | Cmd::LineNumbers
+            )
+        {
+            return false;
+        }
         if self.modal == Modal::Settings
             && matches!(
                 cmd,
@@ -1061,6 +1153,7 @@ impl WorkspaceWindow {
         if !self.supports(cmd, cx) {
             return;
         }
+        self.picture_binding = None;
         // 保留当前会话并不意味着可在主页用 Ctrl+W、Ctrl+S 等修改它。
         if self.nav.home
             && matches!(
@@ -1108,7 +1201,7 @@ impl WorkspaceWindow {
         // 在任意标签上都可修改全局滚轮偏好；只有正在显示的 PDF 纸面需要刹车。
         if matches!(cmd, Hand(_) | Pen | Swap)
             && let Some(id) = self.nav.reading()
-            && tab(cx, id).flow().is_none()
+            && tab(cx, id).pdf().is_some_and(|s| !s.source.active)
         {
             edit(cx, id).freeze();
             state(cx).remember(id);
@@ -1301,6 +1394,7 @@ impl WorkspaceWindow {
                     self.export_pdf_text(id, w, cx)
                 }
             }
+            _ if self.picture_command(cmd, old, w, cx) => {}
             _ if self.flow_command(cmd, old, w, cx) => {}
             Desk => self.toggle_home(w, cx),
             Cancel if self.nav.home && old == Modal::None => self.toggle_home(w, cx),
@@ -1331,7 +1425,9 @@ impl WorkspaceWindow {
                     if self.clean {
                         self.clean = false;
                     }
-                    if let Some(id) = self.nav.active {
+                    if let Some(id) = self.nav.active
+                        && tab(cx, id).pdf().is_some()
+                    {
                         edit(cx, id).selection.clear();
                         edit(cx, id).error = None;
                     }
@@ -1552,6 +1648,9 @@ impl WorkspaceWindow {
                     cx.notify();
                     return;
                 };
+                if tab(cx, id).pdf().is_none() {
+                    return;
+                }
                 let s = edit(cx, id);
                 let start = s.displayed();
                 match cmd {
@@ -1637,6 +1736,10 @@ impl WorkspaceWindow {
         }
         if key == "escape" && self.cancel_tab_drag(cx) {
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.preview_key(k, w, cx) || self.picture_key(e, w, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1753,7 +1856,7 @@ impl WorkspaceWindow {
                 "space" => {
                     if !self.space
                         && let Some(id) = self.nav.reading()
-                        && tab(cx, id).flow().is_none()
+                        && tab(cx, id).pdf().is_some_and(|s| !s.source.active)
                     {
                         edit(cx, id).freeze();
                         state(cx).remember(id);
@@ -1830,18 +1933,26 @@ impl Render for WorkspaceWindow {
                     .cloned()
                     .collect::<Vec<_>>();
                 if files.is_empty() {
-                    this.notify("请拖入 PDF、Markdown、代码或文本文件", cx);
+                    this.notify("请拖入图片、PDF、电子书、Office 或文本文件", cx);
                 } else if this.closing.is_none() && !app(cx).backup_busy {
                     this.open_files(files, false, w, cx)
                 }
             }))
             .child(self.tabbar(w, cx));
         // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
-        if self.nav.home && self.header(cx) > 36. {
+        if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
             root = root.child(self.toolbar(w, cx));
         }
-        if let Some(id) = self.nav.reading() {
-            if tab(cx, id).flow().is_some() {
+        if let Some(preview) = self.book_preview(cx) {
+            root = root.child(preview);
+        } else if let Some(id) = self.nav.reading() {
+            if let Some(p) = tab(cx, id).picture() {
+                if p.editor.active() {
+                    root = root.child(self.picture_editor(id, w, cx));
+                } else {
+                    root = root.child(self.picture_body(id, w, cx));
+                }
+            } else if tab(cx, id).flow().is_some() {
                 if self.header(cx) > 36. {
                     root = root.child(self.toolbar(w, cx));
                 }

@@ -3,7 +3,7 @@
   <h1>AsakoView</h1>
   <p><strong>极速、丝滑、现代化的本地原生多格式阅读与编辑工作台</strong></p>
   <p>
-    以 <strong>Rust + GPUI + PDFium + 自研文本/Markdown 引擎</strong> 打造，完全本地运行、零内嵌浏览器，集 <strong>Xodo 级原生 PDF 阅读标注</strong> 与 <strong>类 Obsidian 实时阅览/源码双模式文本编辑</strong> 于一体。
+    基于 <strong>Rust + GPUI + PDFium</strong>，在同一窗口阅读和标注 PDF 与电子书、浏览大图、批量处理图片、编辑文本和 Markdown。完全本地运行，无内嵌浏览器。
   </p>
   <p>
     作者：<strong>朝禊ASOGI</strong> ·
@@ -26,13 +26,26 @@
 
 ---
 
-## 从空白页开始（v0.7.0）
+## 看图与批量编辑（v0.8.0）
+
+把一张图片拖进窗口，就可以在**同一标签**看完整个文件夹。默认按修改时间从早到晚排列，工具栏可改为按名称、大小或类型排序，也能反转顺序。
+
+- **找图**：按方向键或 `Ctrl+滚轮` 切换，拖底部进度条快速跳图。到「设置 → 阅读与编辑 → 图片浏览」可单独改键和滚轮组合。双页支持左右两种阅读方向。
+- **看细节**：滚轮以鼠标为中心缩放，左键或中键拖动画面。双击切换适应与原尺寸。放大后可点右上角缩略图，或拖动其中的方框定位。支持 PNG、JPEG、WebP、GIF、TIFF、兼容 PSD 合成图等，详见[格式与大图性能](docs/IMAGE_ENGINE.md)。
+- **改一张或一批**：按 `Ctrl+E` 裁剪、旋转、翻转，添加笔迹、箭头、文字和边框，或局部打马赛克、高斯模糊。选 PNG、JPEG、WebP（有损或无损）、TIFF 或 BMP 导出副本。批量时把同一套操作按比例应用到选中的图片，**不覆盖原件**。见[图片编辑与批量导出](docs/IMAGE_EDIT.md)。
+
+## 电子书：先读开篇
+
+首次打开 EPUB、FB2、MOBI、AZW 或 AZW3 时，能提取正文的书先显示「开篇试读」，本机 Calibre 同时在后台排全本。滚动过试读后，按 Enter 再进入全本。普通 JPEG 漫画 CBZ 可直接排页，不再等待 Calibre。已有阅读副本和标注继续沿用。[格式限制与六种样书实测](docs/EBOOK.md)
+
+全本支持缩放、双页、跳页和标注。划词和搜索需要文字层，不解密或做 OCR。`Ctrl+S` 把标注写到阅读副本，不改原书；`Ctrl+Shift+S` 另存带标注的 PDF。
+
+## 从空白页开始
 
 点标签栏的 **+**（`Ctrl+T`），在主页选 **Markdown、纯文本、Word、Excel、CSV 或 JSON**。选完直接输入，第一次按 `Ctrl+S` 时再选文件名和位置。用 `Ctrl+N` 直接写 Markdown；用 `Ctrl+K` 搜「新建」还能创建 HTML 和 Python 文件。
 
 - **写作**：在阅览或源码里拖选，按退格、Delete 或直接打字替换。连续按 Enter 保留空行；Markdown 阅览里 Enter 续写列表，再按一次退出空项，Shift+Enter 只换行。源码编辑不再把当前行反复顶到屏幕上方。
 - **Word / Excel**：直接打开、编辑和保存 `.docx` 正文、`.xlsx` 工作表，不要求安装 Office。Word 展示标题、正文和部分行内样式；Excel 支持切换工作表、按 Tab / Enter 移动和粘贴多行多列。显示的是原始值和公式，计算和复杂版式请用 Office。旧版 `.doc` / `.xls` 需要本机 Microsoft Office 转换器，保存为新版格式，保留旧文件。
-- **电子书**：EPUB、MOBI、AZW、AZW3、FB2、CBZ 由本机 Calibre 首次排成阅读副本，之后可像 PDF 一样缩放、双页阅读、跳页和标注。划词和搜索需要文字层，不解密或做 OCR。`Ctrl+S` 把标注写到阅读副本，不改原书；`Ctrl+Shift+S` 另存带标注的 PDF。
 
 ## 核心特性
 
@@ -67,11 +80,13 @@
 
 ## 真实文件性能实测（Windows 11 / Release）
 
-文本数据来自本版普通模式 `--smoke-text`；PDF 数据沿用此前的独立后端基准。
+图片和文本测量隐藏窗口中的 GPUI 场景构建，不含启动程序、样本复制与桌面合成，未清空系统磁盘缓存。电子书和 PDF 测量后端耗时，PDF 沿用此前基准。
 
 | 测试样本 | 规格 | 核心指标 |
 | :--- | :--- | :--- |
-| 1.61 MB 长篇 Markdown《文学创作论》 | 8,974 个布局项（含可编辑空行） | v0.7.0，开启行号与缩略图，60 帧 GPUI 场景构建（不含桌面合成）**P50 1.51 ms / P95 2.15 ms** |
+| 11.1 MB PNG | 11555 × 6500 | 首屏 **314.9 ms**；原尺寸拖动 60 帧 **P50 0.59 ms / P95 0.94 ms** |
+| 电子书 / 漫画 | 5 种文字书、1 本 16 页 JPEG 漫画 | 取出开篇文字 **0.15–0.34 ms**，全本排版仍约 4–7 秒；CBZ 全本含首屏 **11.60 ms** |
+| 1.61 MB 长篇 Markdown《文学创作论》 | 8,974 个布局项（含可编辑空行） | 开启行号与缩略图，60 帧 **P50 1.32 ms / P95 1.79 ms** |
 | 187.0 MB 扫描全彩教材 PDF | 379 页 | 元数据打开 **3.84 ms**；首屏 Base **24.91 ms**；6400% 单瓦片热页 **0.55 ms** |
 | 43.4 MB 文本层大部头 PDF | 521 页 / 31 目录 | 元数据打开 **8.98 ms**；单页文本提取 **0.38 ms**；6400% 单瓦片热页 **0.44 ms** |
 
@@ -87,7 +102,7 @@
 # 1. 下载预编译轻量版 pdfium.dll 到 runtime/pdfium.dll（首次执行）
 .\scripts\fetch-pdfium.ps1
 
-# 可选：阅读电子书时需要。已有系统版 Calibre 可跳过。
+# 可选：流式电子书及复杂 CBZ 排版需要。已有系统版 Calibre 可跳过。
 .\scripts\fetch-calibre.ps1
 
 # 2. 编译 Release 版本
@@ -111,6 +126,7 @@ cargo fmt --check
 .\target\release\asako-app.exe --smoke
 .\target\release\asako-app.exe --smoke-text
 .\target\release\asako-app.exe --smoke-text --safe-mode
+.\target\release\asako-app.exe --smoke-image "D:\样图\长边超过2300像素.png" "D:\样图\照片.jpg"
 ```
 
 ---
@@ -119,7 +135,9 @@ cargo fmt --check
 
 | 快捷键 / 操作 | 功能说明 |
 | :--- | :--- |
-| `Ctrl + E` | 切换「实时阅览模式 ↔ 源码模式」（文本 / Markdown / 代码 / PDF 均支持） |
+| `Ctrl + E` | 图片进入编辑与导出；文本 / Markdown / 代码 / PDF 切换阅览与源码 |
+| 图片：`滚轮` / `Ctrl + 滚轮` | 缩放 / 同标签切图；默认也可用 ← ↑ 上一张、→ ↓ 下一张 |
+| 图片浏览：`Ctrl + 0` / `Ctrl + 1` / `Ctrl + 2` | 实际大小 / 适宽 / 适页 |
 | `Alt + Z` | 切换源码模式超出宽度自动换行 |
 | `滚轮` / `Ctrl + 滚轮` | 丝滑上下滚动 / 内容比例缩放（PDF 10%–6400%，文本平滑缩放） |
 | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0` | 放大 / 缩小 / 重置比例（PDF 支持 `Ctrl+1` 适宽、`Ctrl+2` 适页） |
@@ -132,7 +150,7 @@ cargo fmt --check
 | `Ctrl + S` / `Ctrl + Shift + S` | 保存文档或标注 / 另存为 |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做（编辑与 PDF 标注均支持） |
 | `Ctrl + F` / `Enter` / `Shift + Enter` | 全文搜索 / 下一个 / 上一个命中 |
-| `Ctrl + G` | PDF 快速输入页码跳转 |
+| `Ctrl + G` | PDF 按页码、图片按当前排序的序号跳转 |
 | `Ctrl + W` / `中键标签` / `Ctrl + Tab` | 关闭标签 / 切换标签（向下拖出标签栏拆分为独立窗口） |
 | `Ctrl + K` | 打开 Zed 风格命令面板（含主题与插件命令） |
 | `Ctrl + ,` | 打开设置中心 |
@@ -151,6 +169,7 @@ Asako-View/
 │   ├── asako-pdf/          # PDFium 后端（7 级优先级工作线程、16px 抗锯齿瓦片、划词检索、原子写回）
 │   ├── asako-text/         # 纯文本与 Markdown 引擎（多编码识别、编辑缓冲、GFM/Callout 解析、语法高亮、PDF 源码排版）
 │   ├── asako-office/       # Word 正文与 Excel 工作表、空白模板、旧格式导入、保存前回读校验
+│   ├── asako-image/        # 图片解码、多级分辨率、动图、像素编辑与批量导出
 │   ├── asako-plugin/       # 完全开放插件引擎（混合主题/脚本/钩子、全能力 Rhai 运行时、日志与协作取消）
 │   └── asako-app/          # GPUI 原生桌面前端（多格式标签、双模式阅读编辑、文件菜单、字体搜索、平滑滚动与托盘）
 ├── plugins/                # 开箱即用示例 Mod（Markdown 摘录、抹茶宣纸主题）
@@ -165,6 +184,8 @@ Asako-View/
 - [更新日志（CHANGELOG）](CHANGELOG.md)
 - [产品愿景与长期路线图](docs/VISION.md)
 - [系统架构与核心性能设计](docs/ARCHITECTURE.md)
+- [图片解码与大图性能](docs/IMAGE_ENGINE.md) · [图片编辑与批量导出](docs/IMAGE_EDIT.md)
+- [电子书开篇试读、完整排版与实测](docs/EBOOK.md)
 - [前端视觉与交互设计规范](docs/DESIGN_SYSTEM.md)
 - [插件 / Mod 开放开发指南](docs/PLUGINS.md)
 - [阅读器日常使用与内部实现说明](crates/asako-app/README.md)

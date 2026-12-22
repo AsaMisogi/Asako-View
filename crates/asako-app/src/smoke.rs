@@ -106,6 +106,137 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
     })
     .detach();
 }
+/// 首图、切换、原像素层和关闭保护使用真实 GPUI 场景，不调用文件对话框。
+/// 计时起于创建隐藏窗口之后，不计测试样本复制、桌面合成或进程启动。
+pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
+    let root = cx.entity();
+    let handle = w.window_handle();
+    let start = Instant::now();
+    cx.spawn(async move |_, cx| {
+        let mut stage = 0;
+        let mut first = 0;
+        let mut zoom = 0.;
+        let mut times = vec![];
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(4))
+                .await;
+            let result = handle.update(cx, |_, w, cx| -> anyhow::Result<bool> {
+                use anyhow::ensure;
+                ensure!(start.elapsed().as_secs() < 30, "看图检查超时，阶段 {stage}");
+                let at = Instant::now();
+                draw(w, cx);
+                let Some(id) = root.read(cx).nav.reading() else {
+                    return Ok(false);
+                };
+                let p = tab(cx, id).picture().unwrap();
+                let (available, double, native) = p.smoke_state();
+                ensure!(root.read(cx).nav.tabs == [id], "切图不应另开标签");
+                if stage > 0 {
+                    ensure!(id == first, "切图不应替换标签");
+                }
+                let screen = w.viewport_size();
+                match stage {
+                    0 if available && p.files.len() >= 2 => {
+                        first = id;
+                        println!(
+                            "图片首屏场景 {:.1} ms · {} 张",
+                            start.elapsed().as_secs_f64() * 1000.,
+                            p.files.len()
+                        );
+                        root.update(cx, |v, cx| v.act(Cmd::Jump(0), w, cx));
+                        stage = 1;
+                    }
+                    1 if available => {
+                        zoom = p.zoom_percent();
+                        scroll(w, cx, false, 2.);
+                        stage = 2;
+                    }
+                    2 if p.zoom_percent() > zoom => {
+                        shortcut(w, cx, "ctrl-0");
+                        stage = 3;
+                    }
+                    3 if native => {
+                        ensure!(p.zoom_percent() == 100.);
+                        times.push(at.elapsed().as_secs_f64() * 1000.);
+                        let mid = point(screen.width * 0.5, screen.height * 0.5);
+                        if times.len() == 1 {
+                            press(w, cx, mid, MouseButton::Left, 1);
+                        }
+                        let pos = mid + point(px(times.len() as f32 * 4.), px(40.));
+                        drag_tab(w, cx, pos);
+                        if times.len() == 60 {
+                            release(w, cx, pos, 1);
+                            times.sort_by(f64::total_cmp);
+                            println!(
+                                "原图拖动 60 帧场景 · P50 {:.2} ms / P95 {:.2} ms",
+                                times[29], times[56]
+                            );
+                            shortcut(w, cx, "right");
+                            stage = 4;
+                        }
+                    }
+                    4 if available => {
+                        ensure!(p.index == 1, "方向键应切到下一张");
+                        scroll(w, cx, true, 1.);
+                        stage = 5;
+                    }
+                    5 if available => {
+                        ensure!(p.index == 0, "Ctrl+滚轮应切回第一张");
+                        root.update(cx, |v, cx| {
+                            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx)
+                        });
+                        stage = 6;
+                    }
+                    6 if double && available => {
+                        let y = screen.height - px(46.);
+                        press(w, cx, point(px(18.), y), MouseButton::Left, 1);
+                        let pos = point(screen.width - px(18.), y);
+                        drag_tab(w, cx, pos);
+                        release(w, cx, pos, 1);
+                        stage = 7;
+                    }
+                    7 if available => {
+                        ensure!(p.index + 1 == p.files.len(), "拖条应抵达末张");
+                        shortcut(w, cx, "ctrl-e");
+                        stage = 8;
+                    }
+                    8 if p.editor.active() && !p.editor.busy() => {
+                        let center = point((screen.width - px(260.)) * 0.5, screen.height * 0.5);
+                        let d = point(px(24.), px(28.));
+                        press(w, cx, center - d, MouseButton::Left, 1);
+                        drag_tab(w, cx, center + d);
+                        release(w, cx, center + d, 1);
+                        stage = 9;
+                    }
+                    9 if p.editor.dirty() && !p.editor.busy() => {
+                        shortcut(w, cx, "ctrl-w");
+                        ensure!(root.read(cx).closing.is_some(), "未导出时应先提醒");
+                        draw(w, cx);
+                        shortcut(w, cx, "escape");
+                        shortcut(w, cx, "ctrl-z");
+                        stage = 10;
+                    }
+                    10 if !p.editor.busy() => {
+                        ensure!(!p.editor.dirty(), "撤销后应回到原图");
+                        println!("同标签切图、双页、拖条、编辑、关闭保护与撤销通过");
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+                Ok(false)
+            });
+            match result {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => ok.set(true),
+                Err(err) | Ok(Err(err)) => eprintln!("图片冒烟失败：{err:#}"),
+            }
+            cx.update(|cx| cx.quit());
+            break;
+        }
+    })
+    .detach();
+}
 fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
     w.dispatch_event(
         PlatformInput::KeyDown(gpui::KeyDownEvent {

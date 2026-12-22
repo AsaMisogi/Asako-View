@@ -188,6 +188,7 @@ impl WorkspaceWindow {
         }
         if let Some(id) = self.nav.reading() {
             m.divider();
+            m.item("编辑与批量导出…", "ink", PictureEdit, "Ctrl+E", cx);
             let save = if tab(cx, id).text().is_some() {
                 SaveText
             } else {
@@ -412,6 +413,10 @@ impl WorkspaceWindow {
                 || self
                     .nav
                     .reading()
+                    .is_some_and(|id| tab(cx, id).picture().is_some())
+                || self
+                    .nav
+                    .reading()
                     .is_some_and(|id| tab(cx, id).flow().is_some())
             {
                 m.item(
@@ -428,7 +433,17 @@ impl WorkspaceWindow {
             }
             if self.nav.reading().is_some() {
                 m.item(
-                    if c.minimap_rail {
+                    if self
+                        .nav
+                        .reading()
+                        .is_some_and(|id| tab(cx, id).picture().is_some())
+                    {
+                        if c.pictures.minimap {
+                            "隐藏定位小窗"
+                        } else {
+                            "显示定位小窗"
+                        }
+                    } else if c.minimap_rail {
                         "切回常规滚动条"
                     } else {
                         "显示右侧缩略图条"
@@ -909,7 +924,11 @@ impl WorkspaceWindow {
         let mut rows = col().flex_none();
         let choices = [
             (
-                "页面排布",
+                if compact {
+                    "页面排布"
+                } else {
+                    "PDF / 电子书排布"
+                },
                 Layout(c.page_layout),
                 [
                     (
@@ -1172,6 +1191,13 @@ impl WorkspaceWindow {
         if self.nav.reading().is_some() {
             items.extend([
                 (
+                    PictureEdit,
+                    "编辑图片与批量导出",
+                    "image edit webp crop",
+                    "Ctrl+E",
+                ),
+                (PictureReload, "重新加载图片与文件夹", "image refresh", "F5"),
+                (
                     Layout(PageLayoutMode::Single),
                     "单页视图",
                     "single page",
@@ -1244,12 +1270,7 @@ impl WorkspaceWindow {
                 (Rotate, "顺时针旋转", "rotate", ""),
                 (Go, "跳转页码", "go to page", "Ctrl+G"),
                 (Search, "全文搜索", "search find", "Ctrl+F"),
-                (
-                    Minimap,
-                    "切换右侧缩略图条 / 常规滚动条",
-                    "minimap rail scrollbar",
-                    "",
-                ),
+                (Minimap, "切换缩略图导航", "minimap rail scrollbar", ""),
                 (SelectionBar, "切换划词悬浮工具条", "selection toolbar", ""),
                 (Side, "切换侧边栏", "sidebar", ""),
                 (Clean, "纯净阅读", "focus", "F11"),
@@ -1661,35 +1682,34 @@ impl WorkspaceWindow {
             }
             Modal::Page
                 if !self.hud_visible(cx)
-                    || self
-                        .nav
-                        .reading()
-                        .is_some_and(|id| tab(cx, id).flow().is_some()) =>
+                    || self.nav.reading().is_some_and(|id| {
+                        tab(cx, id).flow().is_some() || tab(cx, id).picture().is_some()
+                    }) =>
             {
                 if let Some(id) = self.nav.reading() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
-                    root =
-                        root.child(
-                            row()
-                                .absolute()
-                                .left(px(self.sidebar_width()))
-                                .right(px(self.rail_width()))
-                                .bottom(px(20.) - rise)
-                                .opacity(alpha)
-                                .justify_center()
-                                .child(
-                                    panel(t).w(px(200.)).px_3().py_2().child(
-                                        row()
-                                            .gap_2()
-                                            .child("跳至")
-                                            .child(self.editor("页码", cx))
-                                            .child(mono(cx).text_color(t.muted).child(format!(
-                                                "/ {}",
-                                                doc(cx, id).meta.pages.len()
-                                            ))),
-                                    ),
+                    root = root.child(
+                        row()
+                            .absolute()
+                            .left(px(self.sidebar_width()))
+                            .right(px(self.rail_width()))
+                            .bottom(px(20.) - rise)
+                            .opacity(alpha)
+                            .justify_center()
+                            .child(
+                                panel(t).w(px(200.)).px_3().py_2().child(
+                                    row()
+                                        .gap_2()
+                                        .child("跳至")
+                                        .child(self.editor("页码", cx))
+                                        .child(
+                                            mono(cx)
+                                                .text_color(t.muted)
+                                                .child(format!("/ {}", tab(cx, id).page_count())),
+                                        ),
                                 ),
-                        );
+                            ),
+                    );
                 }
             }
             _ => {}
@@ -1709,7 +1729,9 @@ impl WorkspaceWindow {
                     .reading()
                     .and_then(|id| tab(cx, id).pdf().and_then(|s| s.error.clone()))
             })
-            .or_else(|| (self.loading > 0).then(|| "正在打开…".to_string()));
+            .or_else(|| {
+                (self.loading > 0 && !self.opening.visible()).then(|| "正在打开…".to_string())
+            });
         let show = self.ui.notice.enter(message.is_some(), 150, frame);
         if let Some(msg) = message {
             root = root.child(

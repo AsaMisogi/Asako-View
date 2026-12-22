@@ -78,12 +78,12 @@ on_mode_change = "on_mode"
 | :--- | :--- | :--- |
 | `ctx.doc_title` | `String` | 当前文档标题或文件名 |
 | `ctx.doc_path` | `String` | 当前文档完整路径（未保存草稿为空） |
-| `ctx.doc_kind` | `String` | 文档类型（`"pdf"` / `"ebook"` / `"markdown"` / `"code"` / `"text"` / `"word"` / `"excel"`） |
+| `ctx.doc_kind` | `String` | 文档类型（`"pdf"` / `"ebook"` / `"image"` / `"markdown"` / `"code"` / `"text"` / `"word"` / `"excel"`） |
 | `ctx.view_mode` | `String` | 当前视图模式（`"reading"` / `"source"`） |
-| `ctx.page_number` | `i64` | 当前页码（PDF 从 1 开始） |
-| `ctx.page_count` | `i64` | 总页数 |
+| `ctx.page_number` | `i64` | 当前页码；图片为当前排序中的序号，均从 1 开始 |
+| `ctx.page_count` | `i64` | 总页数；图片为当前已发现的同目录图片数 |
 | `ctx.selected_text` | `String` | 当前选中文本 |
-| `ctx.document_text` | `String` | 文本为原始全文；PDF / 电子书为当前页文字；Word 为按段落分行的正文；Excel 为可见工作表依次拼接的缓冲（Tab 分列、LF 分行，含空白格） |
+| `ctx.document_text` | `String` | 图片为空字符串；文本为原始全文；PDF / 电子书为当前页文字；Word 为按段落分行的正文；Excel 为可见工作表依次拼接的缓冲（Tab 分列、LF 分行，含空白格） |
 | `ctx.zoom_percent` | `f64` | 当前缩放百分比 |
 | `ctx.theme_id` | `String` | 当前生效的主题 ID |
 | `ctx.plugin_dir` | `String` | 当前插件所在目录 |

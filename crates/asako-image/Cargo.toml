@@ -1,0 +1,14 @@
+[package]
+name = "asako-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "webp", "bmp", "tiff", "ico", "gif", "pnm", "tga", "qoi", "hdr", "dds"] }
+rayon = "1"
+webp = { version = "0.3", default-features = false }
+ab_glyph = "0.2"
+tempfile.workspace = true
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }

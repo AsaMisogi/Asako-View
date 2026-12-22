@@ -428,7 +428,9 @@ impl WorkspaceWindow {
                                         t.accent,
                                         cx,
                                     ))
-                                    .child("拖入 PDF、电子书、Office 文档或文本，可同时打开多份"),
+                                    .child(
+                                        "拖入图片、PDF、电子书、Office 文档或文本，可同时打开多份",
+                                    ),
                             )
                             .child(
                                 row()

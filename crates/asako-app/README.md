@@ -1,6 +1,6 @@
 # AsakoView · 原生阅读窗口
 
-双击根目录的 **启动AsakoView.bat** 使用已构建的 Release 版，也可以把 PDF、电子书、Office、Markdown、文本和代码文件一起拖到它上面。脚本只转交参数，不重新编译。开发时在仓库根目录执行 `cargo run --release -p asako-app`，可在 `--` 后传入多个路径。开发版从 `runtime/pdfium.dll` 加载引擎。正常启动使用 `%APPDATA%\AsakoView`，自动化冒烟测试不读写个人配置或标注。
+双击根目录的 **启动AsakoView.bat** 使用已构建的 Release 版，也可以把图片、PDF、电子书、Office、Markdown、文本和代码文件一起拖到它上面。脚本只转交参数，不重新编译。开发时在仓库根目录执行 `cargo run --release -p asako-app`，可在 `--` 后传入多个路径。开发版从 `runtime/pdfium.dll` 加载引擎。正常启动使用 `%APPDATA%\AsakoView`，自动化冒烟测试不读写个人配置或标注。
 
 ## 从主页开始
 
@@ -30,10 +30,18 @@
 - 单元格显示底层内容，例如日期可能是序号，公式显示为 `=SUM(B2:C2)`。新格子可输入公式；已有文本格保持文本类型。重算、改格式、修改共享或数组公式以及增删行列请用 Excel。隐藏工作表不参与编辑，受保护的表不可写。
 - **保存**：Ctrl+S 保存，Ctrl+Shift+S 另存。如果别的软件改过文件，换个名字另存自己的版本。旧 `.doc` / `.xls` 需要 Microsoft Office 自带的转换器，只能另存为 `.docx` / `.xlsx`。加密或带数字签名的包请用 Office 打开。
 
+## 图片
+
+- **同一标签看整个目录**：按 ← / ↑ 看上张，→ / ↓ 看下张，或按住 Ctrl 滚动。底部横条点按或拖动跳转，Ctrl+G 输入序号，Home / End 到首尾。目录变化后按 F5 刷新。默认按修改时间升序；工具栏可切换名称、大小、类型和升降序，改排序时仍停留在当前文件。
+- **自定义**：Ctrl+, 打开「阅读与编辑 → 图片浏览」。上一张、下一张各能设两个键，点按键槽后按新组合，退格清空，Esc 取消。切换和缩放可分别选用滚轮或 Ctrl、Alt、Shift 加滚轮；选中对方的组合时自动互换。与 PDF 和文本的滚轮设置相互独立。
+- **局部定位**：滚轮以光标为中心缩放，左键或中键拖动。双击切换适应与原尺寸；Ctrl+0 显示实际大小，Ctrl+1 适宽，Ctrl+2 适应窗口。画面超出窗口时可在右上角缩略图上点击位置或拖动视口框。双页模式可选阅读方向，每次翻一组。空格暂停或继续播放动图。
+- **编辑与导出**：Ctrl+E 打开编辑器，滚轮看局部，中键移动，左键应用所选工具。Ctrl+S 导出副本；批量导出会对另选的一组原件重放当前步骤。看图时的临时旋转不会写入。详见[编辑步骤与导出限制](../../docs/IMAGE_EDIT.md)、[支持格式与像素上限](../../docs/IMAGE_ENGINE.md)。
+
 ## 电子书
 
 - 支持未加密的 EPUB、MOBI、AZW、AZW3、FB2、CBZ。已安装标准路径的 Calibre 可直接使用；也可以在仓库根目录运行 `.\scripts\fetch-calibre.ps1` 安装便携版，或将 `ASAKO_EBOOK_CONVERT` 指向本机 `ebook-convert.exe` 的完整路径。
-- 首次打开需等待本机排版，副本在 `%APPDATA%\AsakoView\books`。同一文件再次打开复用副本。书签、最近阅读与本地标注按原书路径记录。与 PDF 一样可对开、缩放、切换缩略图、夜读、划词和手写。目录取决于转换结果；图片书没有文字层时无法划词或搜索。
+- 首次排版时，能提取文字的书先显示可滚动的开篇。滚动过后按 Enter 进入全本，按 Esc 转入后台。普通 JPEG 画册 CBZ 可直接排页，无需 Calibre。详见[电子书开篇与排版](../../docs/EBOOK.md)。
+- 阅读副本在 `%APPDATA%\AsakoView\books`。同一文件再次打开复用副本。书签、最近阅读与本地标注按原书路径记录。与 PDF 一样可对开、缩放、切换缩略图、夜读、划词和手写。目录取决于转换结果；图片书没有文字层时无法划词或搜索。
 - **Ctrl+S** 将标注写入阅读副本，原书不变。**Ctrl+Shift+S** 导出带标注 PDF。若要换机器、换版本或清理副本，建议先导出；原书更新或排版变化后，旧标注可能与新页码不再对齐。
 
 ## PDF 纸面阅读
@@ -103,7 +111,10 @@ $p = Start-Process .\target\release\asako-app.exe -ArgumentList '--smoke' -Windo
 $p.ExitCode
 .\target\release\asako-app.exe --smoke-text
 .\target\release\asako-app.exe --safe-mode --smoke-text
+.\target\release\asako-app.exe --smoke-image "D:\样图\线稿.png" "D:\样图\照片.jpg"
 ```
+
+`--smoke-image` 后至少传入两张图片，第一张用长边超过 2300 像素的大幅静态图。样本复制到临时目录，检查同标签切图、滚轮与方向键、原尺寸图块、双页、拖条、裁剪、未导出提醒和撤销。首屏计时从隐藏窗口就绪开始；拖动只统计 60 帧 GPUI 场景构建，不含桌面合成。
 
 安装 Calibre 和 PDFium 后，运行 `cargo test -p asako-app ebook::tests -- --ignored`，用临时中文 FB2 检查分页、搜索、缓存复用和原书不变。`cargo test -p asako-office` 覆盖 Word / Excel 空白模板、编辑、保存回读和冲突另存。
 

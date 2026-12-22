@@ -20,6 +20,7 @@ mod mods;
 mod motion;
 mod overlays;
 mod pdf_source_view;
+mod picture;
 mod rail;
 mod save;
 mod scroll;
@@ -64,11 +65,15 @@ use window::*;
 fn main() -> anyhow::Result<()> {
     let mut test = false;
     let mut text_test = false;
+    let mut image_test = false;
     let mut safe = false;
     let mut minimized = false;
     let mut paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
-        if arg == "--smoke-text" {
+        if arg == "--smoke-image" {
+            test = true;
+            image_test = true;
+        } else if arg == "--smoke-text" {
             test = true;
             text_test = true;
         } else if arg == "--safe-mode" {
@@ -80,6 +85,16 @@ fn main() -> anyhow::Result<()> {
         } else {
             paths.push(PathBuf::from(arg));
         }
+    }
+    if image_test {
+        anyhow::ensure!(
+            !text_test
+                && paths.len() >= 2
+                && paths
+                    .iter()
+                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+            "--smoke-image 后至少传两张图片，第一张长边应超过 2300 像素"
+        );
     }
     if text_test && paths.is_empty() {
         paths = vec![
@@ -97,7 +112,7 @@ fn main() -> anyhow::Result<()> {
     let sandbox = if test {
         let dir = tempfile::tempdir()?;
         for (i, path) in paths.iter_mut().enumerate() {
-            let file = if text_test {
+            let file = if text_test || image_test {
                 dir.path().join(format!(
                     "{i}-{}",
                     path.file_name().unwrap_or_default().to_string_lossy()
@@ -108,7 +123,10 @@ fn main() -> anyhow::Result<()> {
             std::fs::copy(&*path, &file)?;
             *path = file;
         }
-        if text_test {
+        if image_test {
+            // 同目录的其余测试图由真实扫描通道发现，不另建标签。
+            paths.truncate(1);
+        } else if text_test {
             let json = dir.path().join("文档.json");
             std::fs::write(&json, r#"{"标题":"书","a":[1,2]}"#)?;
             let md = dir
@@ -154,6 +172,10 @@ placement=["palette"]
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
+            if image_test {
+                // 复制文件可能保留原始 mtime；测试用文件名前缀保证大图始终排第一。
+                state(cx).config.pictures.sort = asako_core::config::PictureSort::Name;
+            }
             cx.on_window_closed(tabbar::window_closed).detach();
             state(cx).safe_mode = safe;
             if let Some(path) = writer_path {
@@ -193,7 +215,9 @@ placement=["palette"]
                 Ok(handle) => {
                     let _ = handle.update(cx, |this, w, cx| {
                         this.load_tabs(startup.files, restoring.then_some(startup.active), w, cx);
-                        if text_test {
+                        if image_test {
+                            smoke::image_run(w, cx, done);
+                        } else if text_test {
                             smoke::text_run(w, cx, done);
                         } else if test {
                             smoke::run(w, cx, done);
@@ -208,7 +232,10 @@ placement=["palette"]
             .detach();
         });
     anyhow::ensure!(!test || ok.get(), "未完成隐藏真书验证");
-    if !text_test && let Some(path) = smoke_settings {
+    if !text_test
+        && !image_test
+        && let Some(path) = smoke_settings
+    {
         smoke::verify_exit(&path)?;
     }
     Ok(())

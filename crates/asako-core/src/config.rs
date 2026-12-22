@@ -126,6 +126,45 @@ impl Bookmark {
     }
 }
 
+/// 文件夹内以修改时间从早到晚为默认顺序；并列项按自然文件名决胜。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureSort {
+    #[default]
+    Modified,
+    Name,
+    Size,
+    Type,
+}
+
+/// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PicturePrefs {
+    pub sort: PictureSort,
+    pub descending: bool,
+    pub layout: PageLayoutMode,
+    pub order: SpreadOrder,
+    pub minimap: bool,
+    pub keys: [String; 4],
+    pub wheel: String,
+    pub zoom_wheel: String,
+}
+impl Default for PicturePrefs {
+    fn default() -> Self {
+        Self {
+            sort: PictureSort::Modified,
+            descending: false,
+            layout: PageLayoutMode::Single,
+            order: SpreadOrder::LeftToRight,
+            minimap: true,
+            keys: ["left", "right", "up", "down"].map(String::from),
+            wheel: "ctrl+wheel".into(),
+            zoom_wheel: "wheel".into(),
+        }
+    }
+}
+
 /// 按标签顺序保存，活动项用下标而非路径，同一本书可在多窗重复打开。
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,6 +186,7 @@ pub struct FontConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub pictures: PicturePrefs,
     pub fonts: FontConfig,
     pub ui_font_scale: f32,
     pub content_font_size: f32,
@@ -200,6 +240,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             fonts: FontConfig::default(),
+            pictures: Default::default(),
             ui_font_scale: 1.,
             content_font_size: 16.,
             source_word_wrap: true,

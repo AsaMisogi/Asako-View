@@ -597,6 +597,7 @@ impl WorkspaceWindow {
                     ))),
             )
             .child(self.margins(live, viewport, cx))
+            .child(self.picture_settings(live, cx))
             .child(section(t).child(self.reading_choices(live, false, cx)))
             .child(
                 section(t)
@@ -642,14 +643,19 @@ impl WorkspaceWindow {
                             row()
                                 .h(px(59.))
                                 .justify_between()
-                                .child(col().gap(px(3.)).child("反转滚轮行为").child(caption(
-                                    t,
-                                    if c.swap_wheel_zoom {
-                                        "滚轮缩放，Ctrl + 滚轮滚动"
-                                    } else {
-                                        "滚轮滚动，Ctrl + 滚轮缩放"
-                                    },
-                                )))
+                                .child(
+                                    col()
+                                        .gap(px(3.))
+                                        .child("文档滚轮行为反转（不含图片）")
+                                        .child(caption(
+                                            t,
+                                            if c.swap_wheel_zoom {
+                                                "滚轮缩放，Ctrl + 滚轮滚动"
+                                            } else {
+                                                "滚轮滚动，Ctrl + 滚轮缩放"
+                                            },
+                                        )),
+                                )
                                 .child(self.switch(live, Cmd::Swap, c.swap_wheel_zoom, cx)),
                         )
                         .child(divider(t))

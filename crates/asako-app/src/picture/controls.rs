@@ -1,0 +1,512 @@
+//! 看图专用键位优先于普通方向键，但只在浏览状态生效。
+//! 修改按键时点击槽位后直接按键；切换与缩放若选中同一滚轮组合则互换。
+use super::*;
+use gpui::Stateful;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+pub(super) fn chord(m: &gpui::Modifiers, key: &str) -> String {
+    let mut s = String::new();
+    if m.control {
+        s.push_str("ctrl+");
+    }
+    if m.alt {
+        s.push_str("alt+");
+    }
+    if m.shift {
+        s.push_str("shift+");
+    }
+    s.push_str(key);
+    s
+}
+fn display(key: &str) -> String {
+    match key {
+        "" => "未设置".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        _ => key.to_uppercase().replace("WHEEL", "滚轮"),
+    }
+}
+const SORTS: [(PictureSort, &str); 4] = [
+    (PictureSort::Modified, "时间"),
+    (PictureSort::Name, "名称"),
+    (PictureSort::Size, "大小"),
+    (PictureSort::Type, "类型"),
+];
+fn chip(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(gpui::SharedString::from(key.into()))
+        .h(px(28.))
+        .flex_none()
+        .justify_center()
+        .rounded(px(7.))
+        .px(px(9.))
+        .text_size(ui_size(12.))
+        .cursor_pointer()
+        .text_color(if selected { t.accent } else { t.ink })
+        .when(selected, |b| b.bg(t.soft).font_weight(FontWeight::SEMIBOLD))
+        .hover(move |s| s.bg(t.chrome).text_color(t.accent))
+        .active(move |s| s.bg(t.line))
+        .child(label.into())
+}
+fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
+    let a = state(cx);
+    update(&mut a.config.pictures);
+    a.save();
+    cx.refresh_windows();
+}
+fn bind(prefs: &mut PicturePrefs, slot: usize, key: String) {
+    for k in &mut prefs.keys {
+        if *k == key {
+            k.clear();
+        }
+    }
+    prefs.keys[slot] = key;
+}
+impl WorkspaceWindow {
+    pub fn picture_key(&mut self, e: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Cx) -> bool {
+        let k = &e.keystroke;
+        let name = k.key.as_str();
+        if self.modal == Modal::Settings
+            && self.font_picker.is_none()
+            && let Some(slot) = self.picture_binding
+        {
+            self.picture_binding = None;
+            if name != "escape" {
+                let key = chord(&k.modifiers, name);
+                if k.modifiers.platform
+                    || matches!(
+                        key.as_str(),
+                        "ctrl+q"
+                            | "ctrl+w"
+                            | "ctrl+,"
+                            | "ctrl+tab"
+                            | "ctrl+shift+tab"
+                            | "ctrl+o"
+                            | "ctrl+s"
+                            | "ctrl+e"
+                            | "ctrl+shift+s"
+                    )
+                {
+                    self.notify("这个组合键是窗口或编辑命令，请换一个", cx);
+                } else {
+                    set_pref(cx, |p| {
+                        bind(
+                            p,
+                            slot,
+                            if name == "backspace" || name == "delete" {
+                                String::new()
+                            } else {
+                                key
+                            },
+                        )
+                    });
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if !matches!(self.modal, Modal::None | Modal::PictureText) {
+            return false;
+        }
+        let Some(id) = self.nav.reading() else {
+            return false;
+        };
+        let Some(p) = tab(cx, id).picture() else {
+            return false;
+        };
+        if p.editor.active() {
+            return self.picture_editor_key(id, e, w, cx);
+        }
+        let key = chord(&k.modifiers, name);
+        if let Some(i) = p.prefs.keys.iter().position(|binding| binding == &key) {
+            self.act(if i % 2 == 0 { Cmd::Prev } else { Cmd::Next }, w, cx);
+            return true;
+        }
+        match key.as_str() {
+            "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => self.act(Cmd::PictureEdit, w, cx),
+            "f5" if !e.is_held => self.act(Cmd::PictureReload, w, cx),
+            "space" if p.assets.get(&p.path).is_some_and(|a| a.animated) => {
+                if !e.is_held {
+                    self.toggle_picture_play(id, cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn toggle_picture_play(&mut self, id: TabId, cx: &mut Cx) {
+        let p = pic_mut(cx, id);
+        if let Some(a) = p.assets.get_mut(&p.path) {
+            raster::pause(a);
+        }
+        cx.notify();
+    }
+    fn sort_choices(&self, prefix: &'static str, cx: &Cx) -> Div {
+        let p = &app(cx).config.pictures;
+        let t = theme(cx);
+        let mut choices = row().gap(px(2.));
+        for (sort, name) in SORTS {
+            choices = choices.child(
+                chip(format!("{prefix}-{name}"), name, p.sort == sort, t)
+                    .on_click(cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.sort = sort))),
+            );
+        }
+        choices.child(
+            chip(
+                format!("{prefix}-reverse"),
+                if p.descending {
+                    "降序 ↓"
+                } else {
+                    "升序 ↑"
+                },
+                false,
+                t,
+            )
+            .on_click(cx.listener(|_, _, _, cx| set_pref(cx, |p| p.descending = !p.descending))),
+        )
+    }
+    pub fn picture_settings(&self, live: bool, cx: &Cx) -> Div {
+        let p = &app(cx).config.pictures;
+        let t = theme(cx);
+        let mut card = col()
+            .flex_none()
+            .px(px(15.))
+            .py_3()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.line)
+            .bg(t.elevated)
+            .gap_2()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_color(t.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(icon("picture", 17.))
+                            .child("图片浏览"),
+                    )
+                    .child(chip("reset-picture", "恢复看图默认值", false, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.picture_binding = None;
+                            set_pref(cx, |p| *p = PicturePrefs::default());
+                        }),
+                    )),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .child("文件夹排序")
+                    .child(self.sort_choices("config-sort", cx)),
+            )
+            .child(
+                div()
+                    .text_color(t.muted)
+                    .text_size(ui_size(12.))
+                    .child("时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。"),
+            );
+        let mut bindings = row().justify_between();
+        for (i, label) in ["上一张", "下一张"].into_iter().enumerate() {
+            let mut keys = row().gap_1().child(label);
+            for slot in [i, i + 2] {
+                let active = self.picture_binding == Some(slot);
+                let name = if active {
+                    "请按键…".into()
+                } else {
+                    display(&p.keys[slot])
+                };
+                keys = keys.child(
+                    chip(format!("pic-key-{slot}"), name, active, t)
+                        .min_w(px(52.))
+                        .max_w(px(108.))
+                        .truncate()
+                        .border_1()
+                        .border_color(t.line)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if !live {
+                                return;
+                            }
+                            this.picture_binding = (!active).then_some(slot);
+                            w.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            bindings = bindings.child(keys);
+        }
+        card = card.child(bindings);
+        for (i, label) in ["切换图片", "缩放图片"].into_iter().enumerate() {
+            let mut buttons = row().gap_1();
+            for key in ["wheel", "ctrl+wheel", "shift+wheel", "alt+wheel"] {
+                let active = if i == 0 {
+                    p.wheel == key
+                } else {
+                    p.zoom_wheel == key
+                };
+                buttons = buttons.child(
+                    chip(format!("wheel-{i}-{key}"), display(key), active, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.picture_binding = None;
+                            set_pref(cx, |p| {
+                                let (a, b) = if i == 0 {
+                                    (&mut p.wheel, &mut p.zoom_wheel)
+                                } else {
+                                    (&mut p.zoom_wheel, &mut p.wheel)
+                                };
+                                if b == key {
+                                    std::mem::swap(a, b);
+                                } else {
+                                    *a = key.into();
+                                }
+                            });
+                        }),
+                    ),
+                );
+            }
+            card = card.child(row().justify_between().child(label).child(buttons));
+        }
+        card
+    }
+    pub(super) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+        let p = pic(cx, id);
+        let t = theme(cx);
+        let width = width / app(cx).config.ui_font_scale.max(1.);
+        let mut tools = row()
+            .flex_none()
+            .w_full()
+            .h(px(42.))
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.line)
+            .px(px(10.))
+            .gap(px(3.))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .child(self.button("open", "打开文件|Ctrl+O", Cmd::Open, false, cx))
+            .child(line(t));
+        if width > 760. {
+            tools = tools
+                .child(
+                    div()
+                        .text_size(ui_size(12.))
+                        .text_color(t.muted)
+                        .child("排序"),
+                )
+                .child(self.sort_choices("bar-sort", cx));
+        } else {
+            tools = tools.child(
+                chip("compact-sort", "排序", false, t)
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Reading, w, cx))),
+            );
+        }
+        if width > 930. {
+            tools = tools.child(self.button(
+                "refresh",
+                "重新读取文件夹与原图|F5",
+                Cmd::PictureReload,
+                false,
+                cx,
+            ));
+        }
+        tools = tools.child(line(t));
+        for (mode, label) in [
+            (PageLayoutMode::Single, "单页"),
+            (PageLayoutMode::Double, "双页"),
+        ] {
+            tools = tools.child(
+                chip(
+                    format!("pic-view-{label}"),
+                    label,
+                    p.prefs.layout == mode,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Layout(mode), w, cx))),
+            );
+        }
+        if p.double() && width > 550. {
+            let rtl = p.prefs.order == SpreadOrder::RightToLeft;
+            tools = tools.child(
+                chip(
+                    "pic-side",
+                    if rtl { "右 → 左" } else { "左 → 右" },
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.act(
+                        Cmd::Order(if rtl {
+                            SpreadOrder::LeftToRight
+                        } else {
+                            SpreadOrder::RightToLeft
+                        }),
+                        w,
+                        cx,
+                    )
+                })),
+            );
+        }
+        tools = tools
+            .child(self.button("rotate", "顺时针旋转视图", Cmd::Rotate, false, cx))
+            .child(self.button(
+                "minimap",
+                "放大时显示定位小窗",
+                Cmd::Minimap,
+                p.prefs.minimap,
+                cx,
+            ));
+        if let Some(a) = p.assets.get(&p.path)
+            && a.animated
+        {
+            tools = tools.child(
+                chip("play", if a.paused { "播放" } else { "暂停" }, false, t)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_picture_play(id, cx))),
+            );
+        }
+        tools = tools.child(div().flex_1()).child(
+            chip(
+                "pic-edit",
+                if width > 660. {
+                    "编辑与导出"
+                } else {
+                    "编辑"
+                },
+                true,
+                t,
+            )
+            .gap_1()
+            .child(icon("ink", 15.))
+            .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::PictureEdit, w, cx))),
+        );
+        if width > 530. {
+            tools = tools.child(line(t)).child(self.theme_button(cx));
+        }
+        tools.child(self.button(
+            "settings",
+            "阅读与编辑设置|Ctrl+,",
+            Cmd::Settings,
+            false,
+            cx,
+        ))
+    }
+
+    pub(super) fn picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+        let p = pic(cx, id);
+        let t = theme(cx);
+        let n = p.files.len();
+        let r = p.index as f32 / (n - 1).max(1) as f32;
+        let margin = 18.;
+        let travel = (width - 2. * margin).max(1.);
+        let strip = div()
+            .relative()
+            .w_full()
+            .h(px(16.))
+            .flex_none()
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(margin))
+                    .right(px(margin))
+                    .top(px(7.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(t.line)
+                    .child(div().h_full().rounded_full().w(px(travel * r)).bg(t.accent)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(margin + travel * r - 6.))
+                    .top(px(2.5))
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(t.accent)
+                    .border_1()
+                    .border_color(t.surface),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    let grab = Grab::Strip(id, margin, travel);
+                    this.drag = Some(Drag::Picture(grab));
+                    this.picture_drag(grab, e.position, w, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        let index = if p.visible().len() == 2 {
+            format!("{}–{} / {n}", p.index + 1, p.index + 2)
+        } else {
+            format!("{} / {n}", p.index + 1)
+        };
+        let mut bar = row()
+            .w_full()
+            .flex_none()
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(3.))
+            .child(self.button("prev", "上一张", Cmd::Prev, false, cx))
+            .child(
+                chip("pic-index", index, false, t)
+                    .font_family(mono_family(cx))
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Go, w, cx))),
+            )
+            .child(self.button("next", "下一张", Cmd::Next, false, cx));
+        let width = width / app(cx).config.ui_font_scale.max(1.);
+        if width > 730.
+            && let Some((iw, ih)) = p.assets[&p.path].size
+        {
+            bar = bar.child(line(t)).child(
+                mono(cx)
+                    .text_size(ui_size(13.))
+                    .text_color(t.muted)
+                    .child(format!("{iw} × {ih}")),
+            );
+        }
+        let zoom = if p.camera.zoom > 0. {
+            format!("{:.1}%", p.zoom_percent())
+        } else {
+            "—".into()
+        };
+        bar = bar
+            .child(div().flex_1())
+            .child(self.button("minus", "缩小|Ctrl+-", Cmd::Scale(0.8), false, cx))
+            .child(
+                chip("pic-percent", zoom, false, t)
+                    .w(px(78.))
+                    .font_family(mono_family(cx))
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
+            )
+            .child(self.button("plus", "放大|Ctrl+=", Cmd::Scale(1.25), false, cx))
+            .child(line(t))
+            .child(self.button("width", "适应宽度|Ctrl+1", Cmd::Fit(true), false, cx))
+            .child(self.button("fit", "适应窗口|Ctrl+2", Cmd::Fit(false), false, cx))
+            .child(self.button(
+                "actual",
+                "实际大小|Ctrl+0",
+                Cmd::Zoom(1.),
+                p.camera.zoom == 1.,
+                cx,
+            ));
+        col()
+            .h(px(54.))
+            .flex_none()
+            .w_full()
+            .bg(t.surface)
+            .child(strip)
+            .child(bar)
+    }
+}
+
+#[test]
+fn binding_is_exclusive() {
+    let mut p = PicturePrefs::default();
+    bind(&mut p, 0, "right".into());
+    assert_eq!(p.keys, ["right", "", "up", "down"]);
+}

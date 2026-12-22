@@ -509,6 +509,15 @@ impl AppState {
     /// 离开文档就释放专属贴图；若另一扇窗口还在看它，共享纹理必须继续存活。
     /// 拆窗不经过此处，保留在途请求及其代次。
     pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
+        if app(cx)
+            .sessions
+            .get(&id)
+            .and_then(TabEntry::picture)
+            .is_some()
+        {
+            picture::retire(id, close, w, cx);
+            return;
+        }
         let a = state(cx);
         let Some(entry) = a.sessions.get(&id) else {
             return;

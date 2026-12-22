@@ -22,6 +22,9 @@ fn byte(text: &str, n: usize) -> usize {
     text.len()
 }
 impl Field {
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
     fn index(&self, r: Range<usize>) -> Range<usize> {
         byte(&self.value, r.start)..byte(&self.value, r.end)
     }
@@ -50,7 +53,7 @@ impl WorkspaceWindow {
         self.font_picker.is_some()
             || matches!(
                 self.modal,
-                Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_)
+                Modal::Page | Modal::Palette | Modal::Search | Modal::Note(_) | Modal::PictureText
             )
     }
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
@@ -175,7 +178,7 @@ impl WorkspaceWindow {
             "enter" if self.modal == Modal::Page => {
                 if let Ok(page) = text.trim().parse::<usize>()
                     && let Some(id) = self.nav.reading()
-                    && (1..=doc(cx, id).meta.pages.len()).contains(&page)
+                    && (1..=tab(cx, id).page_count()).contains(&page)
                 {
                     self.act(Cmd::Jump(page - 1), w, cx);
                 } else {

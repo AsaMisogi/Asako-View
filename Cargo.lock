@@ -3,6 +3,22 @@
 version = 4
 
 [[package]]
+name = "ab_glyph"
+version = "0.2.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
+dependencies = [
+ "ab_glyph_rasterizer",
+ "owned_ttf_parser",
+]
+
+[[package]]
+name = "ab_glyph_rasterizer"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
+
+[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -180,32 +196,39 @@ dependencies = [
 
 [[package]]
 name = "asako-app"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "asako-core",
+ "asako-image",
  "asako-office",
  "asako-pdf",
  "asako-plugin",
  "asako-text",
  "async-channel",
  "embed-resource",
+ "encoding_rs",
  "gpui",
  "gpui_platform",
  "icu_segmenter",
  "image",
+ "percent-encoding",
+ "quick-xml",
  "raw-window-handle",
+ "roxmltree",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "asako-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -218,8 +241,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "asako-image"
+version = "0.8.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "image",
+ "rayon",
+ "tempfile",
+ "tiny-skia",
+ "webp",
+]
+
+[[package]]
 name = "asako-office"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -230,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "asako-pdf"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -241,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "asako-plugin"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -254,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "asako-text"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "asako-core",
@@ -1603,6 +1639,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2652,6 +2694,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libwebp-sys"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54cd30df7c7165ce74a456e4ca9732c603e8dc5e60784558c1c6dc047f876733"
+dependencies = [
+ "cc",
+ "glob",
+]
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3480,6 +3532,15 @@ checksum = "7e27344bab6bd370563c941d3bc338c1af8c6b93245abbe4a9a75f7c03a8c41f"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "owned_ttf_parser"
+version = "0.25.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
+dependencies = [
+ "ttf-parser",
 ]
 
 [[package]]
@@ -5356,6 +5417,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webp"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c071456adef4aca59bf6a583c46b90ff5eb0b4f758fc347cea81290288f37ce1"
+dependencies = [
+ "libwebp-sys",
 ]
 
 [[package]]

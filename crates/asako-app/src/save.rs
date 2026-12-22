@@ -10,6 +10,7 @@ pub enum Target {
 }
 pub struct ClosePlan {
     target: Target,
+    pictures: Vec<(TabId, u64)>,
     discarded: Vec<(SharedFile, u64, FileFormat)>,
     ask: TabId,
     busy: bool,
@@ -23,6 +24,11 @@ impl ClosePlan {
         };
         ids.sort_unstable();
         ids.iter().copied().find(|id| {
+            if let Some(s) = a.sessions.get(id).and_then(TabEntry::picture) {
+                // 导出中不可关闭；同一修订已经确认丢弃才可越过这一步。
+                return s.editor.busy()
+                    || (s.editor.dirty() && !self.pictures.contains(&(*id, s.editor.revision())));
+            }
             let Some(s) = a.sessions.get(id).and_then(TabEntry::text) else {
                 return false;
             };
@@ -50,6 +56,7 @@ impl WorkspaceWindow {
         }
         self.cancel_tab_drag(cx);
         self.closing = Some(ClosePlan {
+            pictures: vec![],
             target,
             discarded: vec![],
             ask: 0,
@@ -92,13 +99,19 @@ impl WorkspaceWindow {
             .get(&id)
             .and_then(TabEntry::text)
             .map(|s| s.file.clone());
-        let name = file
-            .as_ref()
-            .map(|f| f.borrow().title())
-            .unwrap_or_default();
-        let busy = plan.busy || file.as_ref().is_some_and(|f| f.borrow().saving);
+        let entry = app(cx).sessions.get(&id);
+        let image = entry.and_then(TabEntry::picture);
+        let name = entry.map(TabEntry::title).unwrap_or_default();
+        let busy = plan.busy
+            || file.as_ref().is_some_and(|f| f.borrow().saving)
+            || image.is_some_and(|s| s.editor.busy());
         let mut actions = row().mt_5().gap_2();
-        for (n, label) in ["不保存", "取消", "保存"].into_iter().enumerate() {
+        let labels = if image.is_some() {
+            ["丢弃编辑", "取消", "继续编辑"]
+        } else {
+            ["不保存", "取消", "保存"]
+        };
+        for (n, label) in labels.into_iter().enumerate() {
             if n == 1 {
                 actions = actions.child(div().flex_1());
             }
@@ -123,6 +136,22 @@ impl WorkspaceWindow {
                                     return;
                                 }
                                 let Some(p) = &mut this.closing else { return };
+                                if let Some(s) =
+                                    app(cx).sessions.get(&id).and_then(TabEntry::picture)
+                                {
+                                    if n == 2 {
+                                        this.closing = None;
+                                        if this.nav.tabs.contains(&id) {
+                                            this.activate(id, w, cx);
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if s.editor.busy() {
+                                        return;
+                                    }
+                                    p.pictures.push((id, s.editor.revision()));
+                                }
                                 if let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::text)
                                 {
                                     if n == 2 {
@@ -170,6 +199,8 @@ impl WorkspaceWindow {
                         )
                         .child(div().text_color(t.muted).child(if busy {
                             "正在保存…"
+                        } else if image.is_some() {
+                            "尚未导出的编辑将丢失。继续编辑后可导出副本。"
                         } else {
                             "如果不保存，上次保存后的修改将会丢失。"
                         }))
@@ -467,6 +498,7 @@ mod tests {
             home: false,
         };
         let mut plan = ClosePlan {
+            pictures: vec![],
             target: Target::Window,
             discarded: vec![],
             ask: 0,

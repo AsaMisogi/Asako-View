@@ -1,0 +1,469 @@
+//! 工具常驻右侧；小窗口滚动工具区，导出和返回保持可见。
+//! 单击会立即执行的几何按钮，与需在画面上继续拖动的工具分组显示。
+use super::*;
+use gpui::Stateful;
+
+pub(super) const COLORS: [u32; 7] = [
+    0xda4855, 0xf09b31, 0xd9bc38, 0x429571, 0x357fc1, 0x212533, 0xffffff,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Back,
+    Undo,
+    Redo,
+    Fit,
+    Export(bool),
+    Cancel,
+    Rotate(bool),
+    Flip(bool),
+    Border,
+    Tool(Tool),
+    Weight(usize),
+    Color(u32),
+    Text(bool),
+    Format(Format),
+    Quality(i8),
+    Lossless,
+}
+
+impl WorkspaceWindow {
+    fn edit_action(&mut self, id: TabId, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        let e = &mut pic_mut(cx, id).editor;
+        if let Action::Cancel = action
+            && let Some(task) = e.progress.as_mut()
+        {
+            task.cancel = true;
+            cx.notify();
+            return;
+        }
+        if e.busy() {
+            return;
+        }
+        if self.modal == Modal::PictureText
+            && !matches!(
+                action,
+                Action::Text(_) | Action::Color(_) | Action::Weight(_) | Action::Fit
+            )
+        {
+            return;
+        }
+        let op = match action {
+            Action::Rotate(true) => Some(Op::Clockwise),
+            Action::Rotate(false) => Some(Op::CounterClockwise),
+            Action::Flip(true) => Some(Op::FlipHorizontal),
+            Action::Flip(false) => Some(Op::FlipVertical),
+            Action::Border => Some(Op::Border(e.color, e.width())),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.preview_step(id, Step::Append(op), cx);
+            return;
+        }
+        match action {
+            Action::Back => self.leave_editor(id, w, cx),
+            Action::Undo => self.preview_step(id, Step::Undo, cx),
+            Action::Redo => self.preview_step(id, Step::Redo, cx),
+            Action::Export(batch) => self.choose_output(id, batch, w, cx),
+            Action::Fit => e.stage.reset(),
+            Action::Tool(tool) => e.tool = tool,
+            Action::Weight(i) => e.weight = i,
+            Action::Color(rgb) => e.color = rgb,
+            Action::Text(true) => self.apply_text(id, cx),
+            Action::Text(false) => {
+                e.text_at = None;
+                self.modal = Modal::None;
+            }
+            Action::Format(f) => e.format = f,
+            Action::Quality(step) => {
+                e.quality = e.quality.saturating_add_signed(step).clamp(5, 100)
+            }
+            Action::Lossless => e.lossless = !e.lossless,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn picture_editor(
+        &mut self,
+        id: TabId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme(cx);
+        let e = &pic(cx, id).editor;
+        let typing = self.modal == Modal::PictureText;
+        let compact = f32::from(w.viewport_size().width) < 900.;
+        let controls = Controls {
+            id,
+            t,
+            e,
+            cx,
+            typing,
+        };
+        let button = |label, action| controls.button(label, action);
+        let mut toolbar = row()
+            .w_full()
+            .flex_none()
+            .h(px(46.))
+            .px_3()
+            .gap_1()
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.line)
+            .child(button("返回看图", Action::Back))
+            .child(line(t))
+            .child(
+                button("撤销", Action::Undo)
+                    .tooltip(|_, cx| cx.new(|_| Tip("撤销|Ctrl+Z".into())).into()),
+            )
+            .child(
+                button("重做", Action::Redo)
+                    .tooltip(|_, cx| cx.new(|_| Tip("重做|Ctrl+Y".into())).into()),
+            )
+            .when(!typing, |b| b.child(div().flex_1()));
+        // 输入框不能放在滚动工具栏底部：小窗点文字时可能根本看不到输入焦点。
+        if typing {
+            toolbar = toolbar
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(32.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(t.elevated)
+                        .border_1()
+                        .border_color(t.accent)
+                        .child(self.editor("输入文字后按 Enter", cx)),
+                )
+                .child(button("取消", Action::Text(false)))
+                .child(button("放置文字", Action::Text(true)));
+        } else if let Some(task) = &e.progress {
+            toolbar = toolbar.child(
+                mono(cx)
+                    .text_color(t.accent)
+                    .child(format!("导出中  {} / {}", task.done, task.total)),
+            );
+            if task.total > 1 {
+                toolbar = toolbar.child(button(
+                    if task.cancel {
+                        "正在停止"
+                    } else {
+                        "停止批量"
+                    },
+                    Action::Cancel,
+                ));
+            }
+        } else {
+            if !compact {
+                let status = if e.rendering {
+                    "正在准备预览…".into()
+                } else if e.dirty() {
+                    format!("{} 步编辑 · 尚未导出", e.history.ops.len())
+                } else {
+                    "原图不变".into()
+                };
+                toolbar = toolbar.child(
+                    div()
+                        .text_color(t.muted)
+                        .text_size(ui_size(12.))
+                        .mr_2()
+                        .child(status),
+                );
+            }
+            toolbar = toolbar
+                .child(button("批量导出…", Action::Export(true)).tooltip(|_, cx| {
+                    cx.new(|_| Tip("选择多张图片，按相同比例应用当前编辑".into()))
+                        .into()
+                }))
+                .child(button("导出副本…", Action::Export(false)).tooltip(|_, cx| {
+                    cx.new(|_| Tip("按原图分辨率导出，不覆盖原件|Ctrl+S".into()))
+                        .into()
+                }));
+        }
+        let base = col().w_full().flex_1().min_h_0().child(toolbar);
+        let Some(mut dims) = e.size() else {
+            let message = if e.rendering {
+                "正在准备编辑预览…".to_string()
+            } else {
+                e.notice.clone()
+            };
+            return base.child(
+                row()
+                    .flex_1()
+                    .justify_center()
+                    .p_5()
+                    .text_color(t.muted)
+                    .child(message),
+            );
+        };
+        if e.tool == Tool::Crop {
+            dims = e.stage.crop_size(dims);
+        }
+        let size_label = format!("{} × {}", dims.0, dims.1);
+        let foot = row()
+            .h(px(36.))
+            .w_full()
+            .px_3()
+            .flex_none()
+            .gap_2()
+            .bg(t.chrome)
+            .child(
+                mono(cx)
+                    .text_size(ui_size(12.))
+                    .text_color(t.muted)
+                    .child(size_label),
+            )
+            .child(div().flex_1())
+            .when(!compact, |r| {
+                r.child(
+                    div()
+                        .text_color(t.muted)
+                        .text_size(ui_size(12.))
+                        .child("滚轮缩放 · 中键平移"),
+                )
+            })
+            .child(button("适应", Action::Fit));
+        let stage = col()
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .child(self.edit_stage(id, cx))
+            .child(foot);
+        let mut panel = controls.tools();
+        panel = panel.child(controls.output());
+        if !e.notice.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(ui_size(12.))
+                    .text_color(t.accent)
+                    .child(e.notice.clone()),
+            );
+        }
+        let width = (257. * app(cx).config.ui_font_scale).clamp(240., 326.);
+        let rail = div()
+            .id(("picture-tools", id))
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .bg(t.surface)
+            .border_l_1()
+            .border_color(t.line)
+            .overflow_y_scroll()
+            .child(panel);
+        base.child(row().flex_1().min_h_0().w_full().child(stage).child(rail))
+    }
+}
+
+struct Controls<'a, 'cx> {
+    id: TabId,
+    t: Theme,
+    e: &'a Editor,
+    cx: &'a Context<'cx, WorkspaceWindow>,
+    typing: bool,
+}
+impl Controls<'_, '_> {
+    fn button(&self, label: &'static str, action: Action) -> Stateful<Div> {
+        let Self {
+            id,
+            t,
+            e,
+            cx,
+            typing,
+        } = *self;
+        let selected = match action {
+            Action::Tool(tool) => e.tool == tool,
+            Action::Weight(n) => e.weight == n,
+            Action::Format(f) => e.format == f,
+            Action::Lossless => e.lossless,
+            _ => false,
+        };
+        let enabled = if action == Action::Cancel {
+            true
+        } else if e.busy()
+            || (typing
+                && !matches!(
+                    action,
+                    Action::Color(_) | Action::Weight(_) | Action::Text(_) | Action::Fit
+                ))
+        {
+            false
+        } else {
+            match action {
+                Action::Back => true,
+                Action::Undo => !e.history.ops.is_empty(),
+                Action::Redo => !e.history.redo.is_empty(),
+                Action::Quality(step) => {
+                    if step > 0 {
+                        e.quality < 100
+                    } else {
+                        e.quality > 5
+                    }
+                }
+                _ => e.preview.is_some(),
+            }
+        };
+        let primary = matches!(action, Action::Export(false) | Action::Text(true));
+        let bg = if primary {
+            t.accent
+        } else if selected {
+            t.soft
+        } else {
+            t.chrome
+        };
+        let ink = if primary {
+            t.elevated
+        } else if selected {
+            t.accent
+        } else {
+            t.ink
+        };
+        row()
+            .id((label, id))
+            .h(px(29.))
+            .px_2()
+            .rounded(px(7.))
+            .justify_center()
+            .text_size(ui_size(12.))
+            .whitespace_nowrap()
+            .bg(bg)
+            .text_color(ink)
+            .when(!enabled, |b| b.opacity(0.43))
+            .when(enabled, |b| {
+                b.cursor_pointer()
+                    .hover(move |s| s.bg(mix(bg, ink, 0.09)))
+                    .active(move |s| s.bg(mix(bg, ink, 0.18)))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.edit_action(id, action, w, cx)),
+                    )
+            })
+            .child(label)
+    }
+    fn pair<const N: usize>(&self, items: [(&'static str, Action); N]) -> Div {
+        row().gap(px(5.)).w_full().children(
+            items
+                .into_iter()
+                .map(|(label, action)| self.button(label, action).flex_1()),
+        )
+    }
+    fn heading(&self, s: &'static str) -> Div {
+        div()
+            .mt_1()
+            .text_size(ui_size(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.t.muted)
+            .child(s)
+    }
+    fn tools(&self) -> Div {
+        let Self { id, t, e, cx, .. } = *self;
+        let mut colors = row().w_full().justify_between().py(px(2.));
+        for (i, c) in COLORS.into_iter().enumerate() {
+            colors = colors.child(
+                row()
+                    .id(("paint-color", i))
+                    .size(px(26.))
+                    .justify_center()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if e.color == c { t.accent } else { t.surface })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.line))
+                    .child(
+                        div()
+                            .size(px(17.))
+                            .rounded_full()
+                            .bg(rgb(c))
+                            .border_1()
+                            .border_color(t.line),
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.edit_action(id, Action::Color(c), w, cx)
+                    })),
+            );
+        }
+        col()
+            .w_full()
+            .p_3()
+            .gap(px(6.))
+            .text_size(ui_size(12.))
+            .child(self.heading("变换"))
+            .child(self.pair([
+                ("左转 90°", Action::Rotate(false)),
+                ("右转 90°", Action::Rotate(true)),
+            ]))
+            .child(self.pair([
+                ("水平翻转", Action::Flip(true)),
+                ("垂直翻转", Action::Flip(false)),
+            ]))
+            .child(self.heading("画布工具"))
+            .child(self.pair([
+                ("裁剪", Action::Tool(Tool::Crop)),
+                ("画笔", Action::Tool(Tool::Pen)),
+                ("箭头", Action::Tool(Tool::Arrow)),
+            ]))
+            .child(self.pair([
+                ("马赛克", Action::Tool(Tool::Mosaic)),
+                ("高斯模糊", Action::Tool(Tool::Gaussian)),
+                ("文字", Action::Tool(Tool::Text)),
+            ]))
+            .child(div().text_color(t.accent).child(e.tool.hint()))
+            .child(colors)
+            .child(self.pair([
+                ("小", Action::Weight(0)),
+                ("中", Action::Weight(1)),
+                ("大", Action::Weight(2)),
+            ]))
+            .child(self.button("添加内边框", Action::Border).w_full())
+    }
+    fn output(&self) -> Div {
+        let Self { e, t, .. } = *self;
+        let mut output = col()
+            .w_full()
+            .gap(px(6.))
+            .mt_1()
+            .border_t_1()
+            .border_color(t.line)
+            .pt_1()
+            .child(self.heading("导出格式"))
+            .child(self.pair([
+                ("PNG", Action::Format(Format::Png)),
+                ("JPEG", Action::Format(Format::Jpeg)),
+                ("WebP", Action::Format(Format::WebP)),
+            ]))
+            .child(self.pair([
+                ("TIFF", Action::Format(Format::Tiff)),
+                ("BMP", Action::Format(Format::Bmp)),
+            ]));
+        if e.format == Format::WebP {
+            output = output.child(self.button(
+                if e.lossless {
+                    "无损压缩  ✓"
+                } else {
+                    "无损压缩"
+                },
+                Action::Lossless,
+            ));
+        }
+        if let Some(q) = e.encoding().quality {
+            output = output.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(self.button("−", Action::Quality(-5)))
+                    .child(
+                        mono(self.cx)
+                            .text_size(ui_size(12.))
+                            .child(format!("质量  {q}")),
+                    )
+                    .child(self.button("+", Action::Quality(5))),
+            );
+        }
+        let hint = if e.format == Format::Jpeg {
+            "JPEG 透明处填白 · 仅导出静态画面"
+        } else {
+            "仅导出静态画面 · 不包含原始元数据"
+        };
+        output.child(div().text_color(t.muted).child(hint))
+    }
+}

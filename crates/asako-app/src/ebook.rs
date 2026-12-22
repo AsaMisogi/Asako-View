@@ -1,11 +1,18 @@
 //! 电子书只在打开边界转换。书签、最近文件、标注和插件都看原路径；
 //! PDFium 得到的却始终是版式副本，因此连 Ctrl+S 也绝不会改写 EPUB 容器。
+mod comic;
+mod excerpt;
+mod kindle;
+mod preview;
+pub use preview::Opening;
+
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex, Weak},
 };
 
 fn converter() -> Result<PathBuf> {
@@ -62,10 +69,59 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
     if target.is_file() {
         return Ok(target);
     }
+    // 同一原书被拖入两个窗口时，只启动一次昂贵的排版。全局锁只保护登记表，
+    // 等待者持有的是这一本的锁，完全不阻塞其他文件或已经命中的副本。
+    type Job = (u64, Weak<Mutex<()>>);
+    static RUNNING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+    let guard = {
+        let mut running = RUNNING.lock().unwrap();
+        running.retain(|(_, job)| job.strong_count() != 0);
+        if let Some(lock) = running
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.upgrade())
+        {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            running.push((key, Arc::downgrade(&lock)));
+            lock
+        }
+    };
+    let _hold = guard.lock().unwrap_or_else(|e| e.into_inner());
+    if target.is_file() {
+        return Ok(target);
+    }
     fs::create_dir_all(cache)?;
     // 不把未完成的半本书暴露给其他窗口；失败、取消均由临时目录回收。
     let stage = tempfile::tempdir_in(cache)?;
     let output = stage.path().join("book.pdf");
+    // 旧缓存可能已带标注，始终由上面的命中分支接管。新画册才尝试直接嵌入；
+    // 对非 JPEG、特殊色彩/方向或格式异常的包，交回原有排版器处理整本书。
+    if !is_comic(&source) || comic::direct(&source, &output).is_err() {
+        // 即使直接嵌入在中途停止，也不能把半本 PDF 当作 Calibre 的成功结果。
+        if output.exists() {
+            fs::remove_file(&output)?;
+        }
+        convert(&source, &output, stage.path())?;
+    }
+    ensure!(identity(&source)? == key, "排版期间原书已变更，请重新打开");
+    ensure!(output.metadata()?.len() > 0, "未生成有效书页");
+    // 同一时间打开两次时用先完成的副本，不能覆写已打开、可能带标注的版本。
+    if let Err(e) = tempfile::TempPath::try_from_path(output)?.persist_noclobber(&target)
+        && !target.is_file()
+    {
+        return Err(e).context("保存阅读副本失败");
+    }
+    Ok(target)
+}
+
+fn is_comic(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+}
+
+fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
     let mut cmd = Command::new(converter()?);
     #[cfg(windows)]
     {
@@ -73,10 +129,10 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let result = cmd
-        .current_dir(stage.path())
-        .env("CALIBRE_CONFIG_DIRECTORY", stage.path().join("settings"))
-        .arg(&source)
-        .arg(&output)
+        .current_dir(stage)
+        .env("CALIBRE_CONFIG_DIRECTORY", stage.join("settings"))
+        .arg(source)
+        .arg(output)
         .args([
             "--paper-size",
             "a5",
@@ -111,24 +167,153 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
             detail.chars().take(160).collect::<String>()
         );
     }
-    ensure!(identity(&source)? == key, "排版期间原书已变更，请重新打开");
-    ensure!(output.metadata()?.len() > 0, "未生成有效书页");
-    // 同一时间打开两次时用先完成的副本，不能覆写已打开、可能带标注的版本。
-    if let Err(e) = fs::hard_link(&output, &target)
-        && !target.exists()
-    {
-        #[cfg(windows)]
-        fs::rename(&output, &target).with_context(|| format!("保存阅读副本失败：{e}"))?;
-        #[cfg(not(windows))]
-        return Err(e.into());
-    }
-    Ok(target)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use asako_core::DocumentBackend;
+    use std::io::Write;
+
+    fn archive(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+        for &(name, data) in files {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn package_reading_order_and_preview_limits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("sample.epub");
+        archive(
+            &path,
+            &[
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfile full-path="sub/package.opf"/></container>"#,
+                ),
+                (
+                    "sub/package.opf",
+                    br#"<package><manifest>
+                <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+                <item id="a" href="../a%20a.xhtml" media-type="application/xhtml+xml"/>
+                </manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+                ),
+                ("sub/b.xhtml", b"<p>second</p>"),
+                ("a a.xhtml", b"<style>first</style><p>one &amp; two</p>"),
+            ],
+        )?;
+        assert_eq!(excerpt::read(&path)?, ["one & two", "second"]);
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_comic_has_natural_order_and_unchanged_compressed_pages() -> Result<()> {
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("画册.cbz");
+        let mut red = vec![];
+        let mut blue = vec![];
+        JpegEncoder::new(&mut red).encode(&[255, 0, 0], 1, 1, ExtendedColorType::Rgb8)?;
+        JpegEncoder::new(&mut blue).encode(&[0, 0, 255], 1, 1, ExtendedColorType::Rgb8)?;
+        archive(&file, &[("10.jpg", &blue), ("2.jpg", &red)])?;
+        let sample = comic::cover(&file)?;
+        assert!(sample[(0, 0)][2] > 240); // 预览送入 GPUI 的是 BGRA
+        let copy = paginate(&file, tmp.path())?;
+        let pdf = fs::read(&copy)?;
+        let find = |bytes: &[u8]| pdf.windows(bytes.len()).position(|s| s == bytes).unwrap();
+        assert!(find(&red) < find(&blue));
+        // 模拟副本被写入新标注，二次打开绝不能按源书重新生成。
+        fs::write(&copy, "annotated")?;
+        assert_eq!(fs::read(paginate(&file, tmp.path())?)?, b"annotated");
+        archive(&file, &[("2.jpg", &red), ("3.png", &blue)])?;
+        assert!(comic::direct(&file, &tmp.path().join("partial.pdf")).is_err());
+        Ok(())
+    }
+
+    /// 仅在提供用户测试包时运行。速度受机器、杀毒软件、文件系统缓存影响，
+    /// 不设会偶发失败的绝对时间断言；校验首屏确实含正文/图像和完整阅读副本。
+    #[test]
+    #[ignore = "设置 ASAKO_EBOOK_SAMPLES 指向测试包内的“03 电子书与漫画”"]
+    fn sample_timings() -> Result<()> {
+        use asako_core::{tile::*, viewport::Rotation};
+        use std::time::Instant;
+        let Some(dir) = env::var_os("ASAKO_EBOOK_SAMPLES") else {
+            eprintln!("未指定 ASAKO_EBOOK_SAMPLES，跳过外部样本计时");
+            return Ok(());
+        };
+        let files = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        let engine = asako_pdf::PdfEngine::new()?;
+        let tmp = tempfile::tempdir()?;
+        for ext in ["epub", "fb2", "mobi", "azw", "azw3", "cbz"] {
+            let file = files
+                .iter()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == ext))
+                .with_context(|| format!("缺少 {ext} 样本"))?;
+            let t = Instant::now();
+            if is_comic(&file) {
+                let cover = comic::cover(&file)?;
+                assert!(cover.width() > 100);
+            } else {
+                let lines = excerpt::read(&file)?;
+                assert!(
+                    lines.iter().any(|line| line.contains("阿禾")),
+                    "{ext} 试读缺少正文"
+                );
+            }
+            let preview = t.elapsed();
+            let t = Instant::now();
+            let copy = paginate(&file, tmp.path())?;
+            let layout = t.elapsed();
+            let meta = engine.open(copy).recv_blocking()??;
+            let clock = ViewportClock::default();
+            let raster = engine
+                .render(
+                    RasterKey {
+                        document: meta.id,
+                        page: 0,
+                        rotation: Rotation::R0,
+                        layer: Layer::Base {
+                            long_edge: BASE_LONG_EDGE,
+                        },
+                    },
+                    Priority::VisibleBase,
+                    clock.current(),
+                )
+                .recv_blocking()??;
+            let first = t.elapsed();
+            let non_blank = raster
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] != [255; 3]);
+            assert!(non_blank, "{ext} 首屏空白");
+            if is_comic(&file) {
+                assert_eq!(meta.pages.len(), 16);
+            } else {
+                assert!(
+                    !engine
+                        .search(meta.id, "阿禾".into())
+                        .recv_blocking()??
+                        .is_empty(),
+                    "{ext} 全文查询未命中"
+                );
+            }
+            engine.close(meta.id).recv_blocking()??;
+            println!(
+                "{ext}: preview={preview:?}, layout={layout:?}, PDF Base={first:?}, pages={}",
+                meta.pages.len()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "需要本机 Calibre 与 PDFium"]

@@ -33,6 +33,8 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    PICTURE line "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 16l5-5 4 4 3-3 6 6";
+    PICTURE_SUN fill "M17.7 8.4a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 1 1 3.4 0Z";
     PDF_MARK line "M5 17q4 1 7-9c1-4-3-4-2 0q3 8 8 7c2-2-2-3-6-2q-7 1-7 4Z";
     MD_MARK line "M5.6 15V9l3.2 3.4L12 9v6m4.5-6v6m-2-2 2 2 2-2";
     BRACKETS line "M7 6 1.8 12 7 18m10-12 5.2 6-5.2 6";
@@ -276,6 +278,7 @@ catalog! {
         Keys => "keys",
         Book => "book",
         File => "file",
+        Picture => "picture",
     Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
         Max => "max",
@@ -298,6 +301,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::Picture => {
+            draw(part(PICTURE));
+            draw(glow(PICTURE_SUN).shift(0., -1.1 * v));
+        }
         Glyph::Settings => {
             draw(glow(RING));
             draw(part(GEAR).turn(24. * h * (1. - a) + 60. * a));
@@ -656,6 +663,7 @@ pub fn paint(
 pub fn format(kind: DocumentKind) -> &'static str {
     match kind {
         DocumentKind::Pdf => "pdf",
+        DocumentKind::Image => "picture",
         DocumentKind::Epub => "book",
         DocumentKind::Markdown => "markdown",
         DocumentKind::Code => "code",
@@ -669,6 +677,7 @@ impl TabEntry {
     pub fn icon(&self) -> &'static str {
         match &self.content {
             TabContent::Home => "home",
+            TabContent::Picture(_) => "picture",
             TabContent::Pdf(s) => format(s.meta.kind),
             TabContent::Text(s) => format(s.file.borrow().kind),
         }
@@ -740,6 +749,7 @@ mod tests {
             "tear",
             "book",
             "file",
+            "picture",
             "pdf",
             "markdown",
             "code",
@@ -755,7 +765,7 @@ mod tests {
             "copy",
         ];
         let assets = Assets;
-        assert_eq!(NAMES.len(), 49);
+        assert_eq!(NAMES.len(), names.len());
         assert_eq!(
             names.into_iter().collect::<HashSet<_>>(),
             NAMES.iter().copied().collect()

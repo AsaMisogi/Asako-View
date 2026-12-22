@@ -1,0 +1,520 @@
+//! 视口用原图物理像素描述。相机只有一个倍率和一个中心点，双页、底图、细节、
+//! 定位框都从同一份屏幕快照投影，避免高 DPI 下的 100% 变成 150%。
+use super::*;
+use raster::Rect;
+type XY = (f64, f64);
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Fit {
+    #[default]
+    Page,
+    Width,
+    Free,
+}
+struct Chase {
+    target: f64,
+    cursor: XY,
+    at: Instant,
+}
+#[derive(Default)]
+pub(super) struct Camera {
+    pub zoom: f64,
+    center: XY,
+    extent: XY,
+    screen: XY,
+    dpi: f64,
+    mode: Fit,
+    chase: Option<Chase>,
+}
+impl Camera {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn arrange(&mut self, extent: XY, screen: XY, dpi: f64) {
+        let changed = self.extent != extent;
+        if !changed && self.screen == screen && self.dpi == dpi {
+            return;
+        }
+        if self.extent == (0., 0.) {
+            self.center = (extent.0 * 0.5, extent.1 * 0.5);
+        }
+        self.extent = extent;
+        self.screen = screen;
+        self.dpi = dpi;
+        self.chase = None;
+        if self.mode != Fit::Free || self.zoom <= 0. {
+            self.fit(self.mode == Fit::Width);
+        } else {
+            self.constrain();
+        }
+    }
+    fn factor(&self) -> f64 {
+        self.zoom / self.dpi.max(0.01)
+    }
+    fn mid(&self) -> XY {
+        (self.screen.0 * 0.5, self.screen.1 * 0.5)
+    }
+    pub fn fit(&mut self, width: bool) {
+        self.chase = None;
+        self.mode = if width { Fit::Width } else { Fit::Page };
+        let (w, h) = self.extent;
+        if w == 0. || h == 0. {
+            return;
+        }
+        let zx = (self.screen.0 - 16.).max(1.) / w;
+        let zy = (self.screen.1 - 16.).max(1.) / h;
+        self.zoom = (self.dpi * if width { zx } else { zx.min(zy) }).min(64.);
+        self.center = (w / 2., if width { 0. } else { h / 2. });
+        self.constrain();
+    }
+    fn constrain(&mut self) {
+        let mid = self.mid();
+        let k = self.factor();
+        let clamp = |v: f64, span: f64, half: f64| {
+            let edge = (half / k).min(span / 2.);
+            v.clamp(edge, span - edge)
+        };
+        self.center = (
+            clamp(self.center.0, self.extent.0, mid.0),
+            clamp(self.center.1, self.extent.1, mid.1),
+        );
+    }
+    fn anchored(&mut self, z: f64, cursor: XY) {
+        if self.zoom <= 0. {
+            return;
+        }
+        let mid = self.mid();
+        let d = self.dpi * (1. / self.zoom - 1. / z);
+        self.center.0 += (cursor.0 - mid.0) * d;
+        self.center.1 += (cursor.1 - mid.1) * d;
+        self.zoom = z;
+        self.mode = Fit::Free;
+        self.constrain();
+    }
+    pub fn absolute(&mut self, z: f64) {
+        self.chase = None;
+        // 大文件还在解码时已经按下 Ctrl+0：把意图留到首帧，而不是丢掉输入。
+        if self.extent == (0., 0.) {
+            self.mode = Fit::Free;
+            self.zoom = z.clamp(0.001, 64.);
+            return;
+        }
+        self.anchored(z.clamp(0.001, 64.), self.mid());
+    }
+    pub fn step(&mut self, f: f64) {
+        self.wheel(f, self.mid(), false);
+    }
+    fn wheel(&mut self, f: f64, cursor: XY, instant: bool) {
+        if self.zoom <= 0. || !f.is_finite() || f <= 0. {
+            return;
+        }
+        let now = Instant::now();
+        self.sample(now);
+        // 与 PDF 的 4.6 格翻倍、55ms 指数跟随一致。反向从眼前画面开始，绝不反冲。
+        let base = self
+            .chase
+            .as_ref()
+            .filter(|m| (m.target - self.zoom) * (f - 1.) > 0.)
+            .map_or(self.zoom, |m| m.target);
+        let target = (base * f).clamp(0.001, 64.);
+        if instant {
+            self.chase = None;
+            self.anchored(target, cursor);
+        } else {
+            self.chase = Some(Chase {
+                target,
+                cursor,
+                at: now,
+            });
+        }
+    }
+    fn sample(&mut self, now: Instant) {
+        let Some(mut m) = self.chase.take() else {
+            return;
+        };
+        let dt = now.saturating_duration_since(m.at).as_secs_f64();
+        let z = m.target + (self.zoom - m.target) * (-dt / 0.055).exp();
+        if (z - m.target).abs() < 0.00015 * m.target {
+            self.anchored(m.target, m.cursor);
+        } else {
+            self.anchored(z, m.cursor);
+            m.at = now;
+            self.chase = Some(m);
+        }
+    }
+    fn rect(&self) -> Rect {
+        let (x, y) = self.mid();
+        let f = self.factor();
+        // 100% 逐像素对齐，避免奇数尺寸的视口把一根细线模糊成两根。
+        let align = |p: f64| {
+            if self.zoom == 1. {
+                (p * self.dpi).round() / self.dpi
+            } else {
+                p
+            }
+        };
+        Rect {
+            x: align(x - self.center.0 * f),
+            y: align(y - self.center.1 * f),
+            w: self.extent.0 * f,
+            h: self.extent.1 * f,
+        }
+    }
+}
+/// 捕获在窗口上；光标移出小地图或进度条仍能持续追踪到释放。
+#[derive(Clone, Copy)]
+pub enum Grab {
+    Pan(TabId, Point<Pixels>, XY),
+    Map(TabId, Rect, XY),
+    Strip(TabId, f32, f32),
+}
+fn xy(p: Point<Pixels>) -> XY {
+    (f32::from(p.x) as f64, f32::from(p.y) as f64)
+}
+impl WorkspaceWindow {
+    pub fn picture_drag(
+        &mut self,
+        grab: Grab,
+        p: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.nav.reading() else {
+            return;
+        };
+        let (x, y) = xy(p);
+        match grab {
+            Grab::Strip(tab, l, width) if tab == id => {
+                let r = ((x as f32 - l) / width.max(1.)).clamp(0., 1.);
+                let i = (r * (pic(cx, id).files.len() - 1) as f32).round() as usize;
+                self.seek_picture(id, i, w, cx);
+                return;
+            }
+            Grab::Map(tab, b, off) if tab == id => {
+                let c = &mut pic_mut(cx, id).camera;
+                c.center = (
+                    (x - b.x - off.0) / b.w * c.extent.0,
+                    (y - b.y - off.1) / b.h * c.extent.1,
+                );
+            }
+            Grab::Pan(tab, origin, center) if tab == id => {
+                let c = &mut pic_mut(cx, id).camera;
+                let (dx, dy) = xy(origin - p);
+                if c.factor() <= 0. {
+                    return;
+                }
+                c.center = (center.0 + dx / c.factor(), center.1 + dy / c.factor());
+            }
+            _ => return,
+        }
+        let c = &mut pic_mut(cx, id).camera;
+        c.chase = None;
+        c.constrain();
+        cx.notify();
+    }
+    fn picture_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.nav.reading() else {
+            return;
+        };
+        let header = self.header(cx);
+        let c = &mut pic_mut(cx, id).camera;
+        c.chase = None;
+        if e.click_count == 2 {
+            if c.zoom == 1. {
+                c.fit(false);
+            } else {
+                let (x, y) = xy(e.position);
+                c.anchored(1., (x, y - header as f64));
+            }
+        } else {
+            self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center)));
+        }
+        cx.notify();
+    }
+    fn picture_scroll(&mut self, e: &ScrollEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.nav.reading() else {
+            return;
+        };
+        if self.drag.is_some() || self.modal != Modal::None {
+            return;
+        }
+        let key = controls::chord(&e.modifiers, "wheel");
+        let (count, precise) = match e.delta {
+            ScrollDelta::Lines(d) => (
+                motion::notches(if d.y == 0. { d.x } else { d.y }, e.modifiers.shift),
+                false,
+            ),
+            ScrollDelta::Pixels(d) => (
+                f32::from(if d.y == px(0.) { d.x } else { d.y }) as f64 / 80.,
+                true,
+            ),
+        };
+        if count == 0. {
+            return;
+        }
+        let header = self.header(cx);
+        let instant = precise || cx.reduce_motion() || app(cx).config.reduce_motion;
+        let p = pic_mut(cx, id);
+        if key == p.prefs.wheel {
+            let now = Instant::now();
+            if p.wheel * count < 0.
+                || p.last_wheel
+                    .is_none_or(|t| now.duration_since(t) > Duration::from_millis(300))
+            {
+                p.wheel = 0.;
+            }
+            p.last_wheel = Some(now);
+            p.wheel += count;
+            let n = p.wheel.abs().floor() as usize;
+            if n > 0 {
+                let next = p.wheel < 0.;
+                p.wheel = p.wheel.fract();
+                let target = p.neighbour(next, n);
+                self.seek_picture(id, target, w, cx);
+            }
+        } else if key == p.prefs.zoom_wheel {
+            let (x, y) = xy(e.position);
+            p.camera
+                .wheel(2f64.powf(count / 4.6), (x, y - header as f64), instant);
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+    fn picture_map(&self, id: TabId, layout: Vec<(PathBuf, Rect)>, cx: &Context<Self>) -> Div {
+        let c = &pic(cx, id).camera;
+        let t = theme(cx);
+        let k = (172. / c.extent.0).min(126. / c.extent.1);
+        let (mw, mh) = (c.extent.0 * k, c.extent.1 * k);
+        let (bw, bh) = (
+            (c.screen.0 / c.factor() * k).min(mw),
+            (c.screen.1 / c.factor() * k).min(mh),
+        );
+        let (l, top) = (c.center.0 * k - bw / 2., c.center.1 * k - bh / 2.);
+        let (left, up) = (c.screen.0 - mw - 22., self.header(cx) as f64 + 22.);
+        let m = Rect {
+            x: left,
+            y: up,
+            w: mw,
+            h: mh,
+        };
+        let r = c.rect();
+        let f = k / c.factor();
+        panel(t)
+            .absolute()
+            .right(px(15.))
+            .top(px(15.))
+            .p(px(6.))
+            .rounded(px(10.))
+            .child(
+                div()
+                    .relative()
+                    .w(px(mw as f32))
+                    .h(px(mh as f32))
+                    .bg(t.canvas)
+                    .overflow_hidden()
+                    .cursor(CursorStyle::Crosshair)
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |area, _, w, cx| {
+                                for (path, b) in &layout {
+                                    raster::paint(
+                                        id,
+                                        path,
+                                        Rect {
+                                            x: (b.x - r.x) * f,
+                                            y: (b.y - r.y) * f,
+                                            w: b.w * f,
+                                            h: b.h * f,
+                                        },
+                                        area,
+                                        true,
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(l as f32))
+                            .top(px(top as f32))
+                            .w(px(bw.max(2.) as f32))
+                            .h(px(bh.max(2.) as f32))
+                            .bg(rgba(0x52b9ff24))
+                            .border_2()
+                            .border_color(rgb(0x39b2ff))
+                            .shadow_sm()
+                            .cursor(CursorStyle::OpenHand),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                            let (x, y) = xy(e.position);
+                            let (dx, dy) = (x - left - l - bw / 2., y - up - top - bh / 2.);
+                            let off = if dx.abs() <= bw / 2. && dy.abs() <= bh / 2. {
+                                (dx, dy)
+                            } else {
+                                (0., 0.)
+                            };
+                            let grab = Grab::Map(id, m, off);
+                            this.drag = Some(Drag::Picture(grab));
+                            this.picture_drag(grab, e.position, w, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+    }
+
+    pub fn picture_body(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = theme(cx);
+        let prefs = app(cx).config.pictures.clone();
+        let p = pic_mut(cx, id);
+        let rescan = p.prefs.sort != prefs.sort || p.prefs.descending != prefs.descending;
+        if p.prefs.layout != prefs.layout || p.prefs.order != prefs.order {
+            p.camera.reset();
+        }
+        p.prefs = prefs;
+        if rescan {
+            self.refresh_folder(id, w, cx);
+        }
+        raster::sync(id, cx);
+        let header = self.header(cx);
+        let hud = self.hud_visible(cx);
+        let (sw, sh) = (
+            f32::from(w.viewport_size().width),
+            (f32::from(w.viewport_size().height) - header - if hud { 54. } else { 0. }).max(1.),
+        );
+        let p = pic_mut(cx, id);
+        let mut parts = vec![];
+        let mut errors = vec![];
+        for path in p.visible() {
+            let a = &p.assets[path];
+            if let Some(e) = &a.error {
+                errors.push(e.clone());
+            }
+            if let Some((iw, ih)) = a.size {
+                parts.push((path.clone(), iw as f64, ih as f64));
+            }
+        }
+        if p.prefs.order == SpreadOrder::RightToLeft {
+            parts.reverse();
+        }
+        let height = parts.iter().map(|s| s.2).fold(0f64, f64::max);
+        let width = parts.iter().map(|s| s.1).sum();
+        let c = &mut p.camera;
+        let mut layout = vec![];
+        if height > 0. {
+            c.arrange(
+                (width, height),
+                (sw as f64, sh as f64),
+                w.scale_factor() as f64,
+            );
+            c.sample(Instant::now());
+            if c.chase.is_some() {
+                w.request_animation_frame();
+            }
+            let mut r = c.rect();
+            for (path, iw, ih) in parts {
+                let b = Rect {
+                    x: r.x,
+                    y: r.y + (height - ih) * c.factor() / 2.,
+                    w: iw * c.factor(),
+                    h: ih * c.factor(),
+                };
+                r.x += b.w;
+                layout.push((path, b));
+            }
+        }
+        let show_map = !layout.is_empty()
+            && p.prefs.minimap
+            && (c.rect().w > sw as f64 + 1. || c.rect().h > sh as f64 + 1.)
+            && sw > 400.
+            && sh > 230.;
+        let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
+        let busy = layout.is_empty() && errors.is_empty();
+        let mut body = col().flex_1().w_full().min_h_0();
+        if header > 36. {
+            body = body.child(self.picture_toolbar(id, sw, cx));
+        }
+        let mut surface = div()
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .cursor(if matches!(self.drag, Some(Drag::Picture(_))) {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::picture_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::picture_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .on_scroll(cx.listener(Self::picture_scroll))
+            .on_pinch(cx.listener(move |_, e: &gpui::PinchEvent, _, cx| {
+                if e.phase == gpui::TouchPhase::Moved {
+                    let (x, y) = xy(e.position);
+                    pic_mut(cx, id)
+                        .camera
+                        .wheel(1. + e.delta as f64, (x, y - header as f64), true);
+                    cx.notify();
+                }
+            }))
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |area, _, w, cx| {
+                        for (path, r) in layout {
+                            raster::paint(id, &path, r, area, false, w, cx);
+                        }
+                    },
+                )
+                .size_full(),
+            );
+        if busy || !errors.is_empty() {
+            surface = surface.child(row().absolute().inset_0().justify_center().child(
+                panel(t).px_5().py_3().text_color(t.muted).child(if busy {
+                    "正在打开图片…".to_string()
+                } else {
+                    format!("{}　·　F5 重试", errors.join(" / "))
+                }),
+            ));
+        }
+        body = body.child(surface.children(map));
+        if hud {
+            body = body.child(self.picture_hud(id, sw, cx));
+        }
+        body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actual_before_decode_survives_first_layout() {
+        let mut c = Camera::default();
+        c.absolute(1.);
+        c.arrange((8471., 4320.), (900., 720.), 2.);
+        assert_eq!(c.zoom, 1.);
+        assert_eq!(c.center, (4235.5, 2160.));
+    }
+    #[test]
+    fn cursor_anchor_and_actual_pixels() {
+        let mut c = Camera::default();
+        c.arrange((11555., 6500.), (1280., 720.), 1.5);
+        c.absolute(1.);
+        assert_eq!(c.rect().w * 1.5, 11555.);
+        let cursor = (530., 202.);
+        let before = c.center.0 + (cursor.0 - c.mid().0) / c.factor();
+        c.anchored(17., cursor);
+        assert!((before - c.center.0 - (cursor.0 - c.mid().0) / c.factor()).abs() < 0.0001);
+        c.fit(true);
+        assert!((c.rect().w - 1264.).abs() < 0.001);
+        c.fit(false);
+        assert!(c.rect().h <= 704.01);
+    }
+}

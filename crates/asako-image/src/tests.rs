@@ -1,0 +1,145 @@
+//! 完整文件入口的回归：编解码器、EXIF、动图时间线、PSD 分支与资源限制。
+use super::*;
+use image::{
+    Delay, Frame, ImageEncoder, Rgb, RgbImage, Rgba, codecs::gif::GifEncoder,
+    codecs::jpeg::JpegEncoder,
+};
+use std::{fs, io::Cursor};
+
+#[test]
+fn file_signature_wins_and_static_png_does_not_animate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("错后缀.jpg");
+    let image = RgbaImage::from_fn(7, 5, |x, y| Rgba([x as u8, 5, 3, y as u8]));
+    image.save_with_format(&path, ImageFormat::Png)?;
+    assert_eq!(decode(&path)?, image);
+    play(&path, |_, _| panic!("静态 PNG 不应重复解码"))?;
+    Ok(())
+}
+
+#[test]
+fn photograph_is_oriented_before_exposing_any_pixels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("旋转.jpg");
+    // IFD0 的 0x0112=6：顺时针转 90°，左半黑、右半白应变成上黑下白。
+    let exif = vec![
+        73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let source = RgbImage::from_fn(32, 16, |x, _| Rgb([if x < 16 { 0 } else { 255 }; 3]));
+    let mut encoder = JpegEncoder::new(File::create(&path)?);
+    encoder.set_exif_metadata(exif)?;
+    encoder.encode_image(&source)?;
+    drop(encoder);
+    let image = decode(&path)?;
+    assert_eq!(image.dimensions(), (16, 32));
+    assert!(image[(8, 0)][0] < 5);
+    assert!(image[(8, 31)][0] > 250);
+    load(&path, |level| {
+        assert_eq!((level.width, level.height), (16, 32));
+        assert_eq!(level.pixels, image);
+        true
+    })?;
+    Ok(())
+}
+
+#[test]
+fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("帧.gif");
+    let mut gif = GifEncoder::new(File::create(&path)?);
+    for (color, ms) in [(0u8, 50), (255, 90)] {
+        gif.encode_frame(Frame::from_parts(
+            RgbaImage::from_pixel(2, 3, Rgba([color, 0, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(ms, 1),
+        ))?;
+    }
+    drop(gif);
+    let mut frames = vec![];
+    play(&path, |image, delay| {
+        frames.push((image[(0, 0)][0], delay.as_millis()));
+        true
+    })?;
+    assert_eq!(frames, [(0, 50), (255, 90)]);
+    let mut count = 0;
+    play(&path, |_, _| {
+        count += 1;
+        false
+    })?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+fn psd_header(channels: u16, w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = b"8BPS\x00\x01".to_vec();
+    bytes.extend([0; 6]);
+    bytes.extend(channels.to_be_bytes());
+    bytes.extend(h.to_be_bytes());
+    bytes.extend(w.to_be_bytes());
+    bytes.extend([0, 8, 0, 3]);
+    bytes.extend([0; 8]);
+    bytes
+}
+
+#[test]
+fn psd_skips_layers_and_decodes_planes_and_negative_alpha_flag() -> Result<()> {
+    let mut raw = psd_header(4, 1, 1);
+    raw.extend([0; 6]); // 无图层，未压缩。额外通道不应被看作 alpha。
+    raw.extend([1, 2, 3, 0]);
+    assert_eq!(psd::composite(Cursor::new(raw))?[(0, 0)].0, [1, 2, 3, 255]);
+
+    let mut data = psd_header(4, 2, 1);
+    data.extend([0, 0, 0, 8, 0, 0, 0, 4, 255, 255, 0, 0]); // 层数 -1
+    data.extend([0, 1]); // PackBits
+    data.extend([0, 2, 0, 3, 0, 2, 0, 3]); // 各通道压缩字节数
+    data.extend([255, 255, 1, 127, 8, 255, 127, 1, 128, 255]);
+    let image = psd::composite(Cursor::new(&data))?;
+    assert_eq!(image[(0, 0)].0, [255, 0, 0, 128]);
+    assert_eq!(image[(1, 0)].0, [255, 8, 127, 255]);
+    let mut truncated = data.clone();
+    truncated.pop();
+    assert!(psd::composite(Cursor::new(truncated)).is_err());
+    // 首行声明两个像素，实际要求写三个，必须在本行失败。
+    let first_row = data.len() - 10;
+    data[first_row] = 254;
+    assert!(psd::composite(Cursor::new(data)).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_dimensions_and_broken_input_fail_without_publishing() -> Result<()> {
+    assert!(check_size(0, 1).is_err());
+    assert!(check_size(1, u32::MAX).is_err());
+    assert!(check_size(20000, 20000).is_err());
+    assert!(check_size(11555, 6500).is_ok());
+    assert!(can_animate((4000, 4000)));
+    assert!(!can_animate((4001, 4000)));
+    assert!(!can_animate((1, 16385)));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("截断.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\n")?;
+    assert!(load(&path, |_| panic!("不得交付损坏文件")).is_err());
+    fs::write(&path, psd_header(3, u32::MAX, u32::MAX))?;
+    assert!(decode(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn cancelled_read_does_not_report_an_error_or_publish_pixels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("切换.bmp");
+    RgbaImage::new(512, 512).save(&path)?;
+    let calls = std::cell::Cell::new(0);
+    // 第一次检查与第一次读允许通过，随后模拟关闭接收端。
+    load_while(
+        &path,
+        || {
+            calls.set(calls.get() + 1);
+            calls.get() <= 2
+        },
+        |_| panic!("过期图片不能发给新画布"),
+    )?;
+    assert!(calls.get() > 2);
+    Ok(())
+}

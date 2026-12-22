@@ -15,6 +15,7 @@ pub struct TabEntry {
 #[allow(clippy::large_enum_variant)]
 pub enum TabContent {
     Home,
+    Picture(picture::Picture),
     Pdf(DocumentSession),
     Text(TextSession),
 }
@@ -37,8 +38,29 @@ impl TabEntry {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().is_dirty(),
             TabContent::Pdf(s) => notes.dirty(&s.meta.path),
+            TabContent::Picture(s) => s.editor.dirty(),
             TabContent::Home => false,
         }
+    }
+    pub fn picture(&self) -> Option<&picture::Picture> {
+        if let TabContent::Picture(s) = &self.content {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn picture_mut(&mut self) -> Option<&mut picture::Picture> {
+        if let TabContent::Picture(s) = &mut self.content {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn page_count(&self) -> usize {
+        self.picture().map_or_else(
+            || self.pdf().map_or(0, |s| s.meta.pages.len()),
+            |s| s.files.len(),
+        )
     }
     pub fn pdf(&self) -> Option<&DocumentSession> {
         if let TabContent::Pdf(s) = &self.content {
@@ -93,6 +115,7 @@ impl TabEntry {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().path.clone(),
             TabContent::Pdf(s) => Some(s.meta.path.clone()),
+            TabContent::Picture(s) => Some(s.path.clone()),
             _ => None,
         }
     }
@@ -100,6 +123,12 @@ impl TabEntry {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().title(),
             TabContent::Pdf(s) => filename(&s.meta.path),
+            TabContent::Picture(s) => s
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             _ => "主页".into(),
         }
     }
@@ -113,6 +142,7 @@ impl TabEntry {
                 ..DocumentKind::PlainText.capabilities()
             },
             TabContent::Pdf(s) => s.capabilities(),
+            TabContent::Picture(_) => DocumentKind::Image.capabilities(),
             _ => Default::default(),
         }
     }

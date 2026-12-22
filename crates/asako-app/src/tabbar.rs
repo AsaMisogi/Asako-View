@@ -197,6 +197,7 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag else { return };
                         let p = e.position;
                         match drag {
+                            Drag::Picture(grab) => this.picture_drag(grab, p, w, cx),
                             Drag::Text(id, start, _) => {
                                 this.drag_text(id, start, p, cx);
                             }
@@ -267,6 +268,10 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::Picture(grab) = drag {
+                            this.picture_drag(grab, e.position, w, cx);
+                            cx.notify();
+                        }
                         if let Drag::Text(id, start, single) = drag {
                             this.end_text_drag(id, start, e.position, single, w, cx);
                         }

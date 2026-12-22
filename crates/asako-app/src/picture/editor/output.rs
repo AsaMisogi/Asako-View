@@ -1,0 +1,223 @@
+//! 选择文件在原生窗口完成；之后只按 TabId + 修订号投递。
+//! 一次最多解码/编码一张。批量可在两张之间停止，已导出的副本仍然可用。
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub(super) done: usize,
+    pub(super) total: usize,
+    pub(super) cancel: bool,
+}
+
+struct Plan {
+    inputs: Vec<PathBuf>,
+    destination: PathBuf,
+    batch: bool,
+}
+
+impl WorkspaceWindow {
+    pub(super) fn choose_output(
+        &mut self,
+        id: TabId,
+        batch: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = pic(cx, id);
+        let e = &p.editor;
+        if e.busy() || e.preview.is_none() || self.modal == Modal::PictureText {
+            return;
+        }
+        let revision = e.revision();
+        let format = e.format;
+        let dialog = if batch {
+            let files = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("选择要应用同一组编辑的图片".into()),
+            });
+            cx.spawn_in(w, async move |_, cx| -> Result<Option<Plan>> {
+                let Some(inputs) = files.await?? else {
+                    return Ok(None);
+                };
+                ensure!(
+                    inputs
+                        .iter()
+                        .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+                    "批量导出只接受支持的图片格式"
+                );
+                let folder = cx.update(|_, cx| {
+                    cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("选择存放图片副本的文件夹".into()),
+                    })
+                })?;
+                Ok(folder
+                    .await??
+                    .and_then(|mut folders| folders.pop())
+                    .map(|destination| Plan {
+                        inputs,
+                        destination,
+                        batch,
+                    }))
+            })
+        } else {
+            let dir = p.path.parent().unwrap_or_else(|| Path::new("."));
+            let name = engine::suggested_name(&p.path, format);
+            let save = cx.prompt_for_new_path(dir, Some(&name));
+            let inputs = vec![p.path.clone()];
+            cx.spawn_in(w, async move |_, _| -> Result<Option<Plan>> {
+                Ok(save.await??.map(|destination| Plan {
+                    inputs,
+                    destination,
+                    batch,
+                }))
+            })
+        };
+        cx.spawn_in(w, async move |this, cx| {
+            let result = dialog.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let Some(e) = pending(cx, id, revision) else {
+                    return;
+                };
+                match result {
+                    Ok(Some(plan)) if !e.busy() => this.run_export(id, plan, cx),
+                    Err(err) => {
+                        e.notice = format!("导出失败：{err:#}");
+                        let message = e.notice.clone();
+                        this.notify(message, cx);
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_export(&self, id: TabId, plan: Plan, cx: &mut Context<Self>) {
+        let p = pic_mut(cx, id);
+        let source = file_key(&p.path);
+        let e = &mut p.editor;
+        let Some(preview) = &e.preview else { return };
+        let stamp = preview.source;
+        let revision = e.revision;
+        let ops = Arc::new(e.history.ops.clone());
+        let encoding = e.encoding();
+        let Plan {
+            inputs,
+            destination,
+            batch,
+        } = plan;
+        let total = inputs.len();
+        e.progress = Some(Progress {
+            total,
+            ..Default::default()
+        });
+        e.notice.clear();
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let mut successes = 0;
+            let mut failures = Vec::new();
+            let mut last_output = None;
+            let mut current_saved = false;
+            for (i, input) in inputs.into_iter().enumerate() {
+                let stop = cx.update(|cx| {
+                    let Some(editor) = pending(cx, id, revision) else {
+                        return true;
+                    };
+                    let Some(progress) = editor.progress.as_mut() else {
+                        return true;
+                    };
+                    progress.done = i;
+                    let stop = progress.cancel;
+                    // 长批次只唤醒持有此标签的窗口，不让其它阅读窗口逐张重绘。
+                    let owner = tab(cx, id).owner;
+                    cx.notify(owner);
+                    stop
+                });
+                if stop {
+                    break;
+                }
+                let is_current = file_key(&input) == source;
+                let name = input
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let out = destination.clone();
+                let edits = ops.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        let _slot = raster::permit().await;
+                        engine::export(
+                            &input,
+                            &out,
+                            batch,
+                            is_current.then_some(stamp),
+                            &edits,
+                            encoding,
+                        )
+                    })
+                    .await;
+                match result {
+                    Ok(path) => {
+                        current_saved |= is_current;
+                        last_output = Some(path);
+                        successes += 1;
+                    }
+                    Err(err) => failures.push(format!("{name}：{err:#}")),
+                }
+            }
+            cx.update(|cx| {
+                let Some(e) = pending(cx, id, revision) else {
+                    return;
+                };
+                e.progress = None;
+                if current_saved {
+                    e.history.saved = Some(e.history.ops.len());
+                }
+                let stopped = successes + failures.len() < total;
+                let summary = if !batch {
+                    match &last_output {
+                        Some(path) => format!("已导出：{}", path.display()),
+                        None => format!("导出失败：{}", failures.join("；")),
+                    }
+                } else {
+                    let status = if stopped { "已停止" } else { "批量完成" };
+                    format!(
+                        "{status} · {successes}/{total} 张已导出，{} 张失败",
+                        failures.len()
+                    )
+                };
+                e.notice = summary.clone();
+                if !failures.is_empty() && batch {
+                    e.notice.push_str(&format!("\n{}", failures.join("\n")));
+                }
+                // 标签可能已拆到别的窗口。只通知现在的所有者，不强制切回编辑页。
+                for handle in cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<Self>())
+                {
+                    if handle.read(cx).is_ok_and(|v| v.nav.tabs.contains(&id)) {
+                        let _ = handle.update(cx, |this, w, cx| {
+                            if last_output
+                                .as_ref()
+                                .is_some_and(|path| file_key(path).parent() == source.parent())
+                            {
+                                this.refresh_folder(id, w, cx);
+                            }
+                            this.notify(summary, cx);
+                        });
+                        break;
+                    }
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+}

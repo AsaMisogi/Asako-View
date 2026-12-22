@@ -300,6 +300,11 @@ impl WorkspaceWindow {
                         .map(|p| p.1.text())
                 })
                 .unwrap_or_default();
+        } else if let Some(s) = e.picture() {
+            ctx.doc_kind = "image".into();
+            ctx.page_count = s.files.len();
+            ctx.page_number = s.index + 1;
+            ctx.zoom_percent = s.zoom_percent();
         } else if let Some(s) = e.text() {
             let f = s.file.borrow();
             ctx.doc_kind = match f.kind {
@@ -530,7 +535,7 @@ impl WorkspaceWindow {
                     s.locate(at);
                     cx.notify();
                 } else {
-                    ensure!(page <= doc(cx, id).meta.pages.len(), "页码超出范围");
+                    ensure!(page <= tab(cx, id).page_count(), "页码超出范围");
                     self.act(Cmd::Jump(page - 1), w, cx);
                 }
                 msg
@@ -589,6 +594,8 @@ fn selection_token(e: &TabEntry) -> SelectionToken {
     } else if let Some(s) = e.pdf() {
         let r = &s.selection;
         (e.mode(), 0, r.range.start, r.range.end, r.start)
+    } else if let Some(p) = e.picture() {
+        (e.mode(), 0, p.index, p.index, None)
     } else {
         (e.mode(), 0, 0, 0, None)
     }

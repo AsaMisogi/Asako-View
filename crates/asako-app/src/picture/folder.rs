@@ -1,0 +1,148 @@
+//! 目录快照只扫一层。Windows 的 DirEntry 已包含时间、大小，不为排序重复 stat。
+use super::*;
+use std::cmp::Ordering;
+use std::time::SystemTime;
+
+struct File {
+    path: PathBuf,
+    name: String,
+    modified: Option<SystemTime>,
+    size: u64,
+}
+/// 不把数字串转为整数，超长序号也能排在正确位置。相同数值的前导零最后决胜。
+pub(crate) fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let (mut a, mut b) = (left.as_bytes(), right.as_bytes());
+    while let (Some(x), Some(y)) = (a.first(), b.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+            let (na, nb) = (digits(a), digits(b));
+            let (sa, sb) = (&a[..na], &b[..nb]);
+            let zeros = |s: &[u8]| s.iter().take_while(|c| **c == b'0').count();
+            let (sa, sb) = (&sa[zeros(sa)..], &sb[zeros(sb)..]);
+            let cmp = sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb));
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+            a = &a[na..];
+            b = &b[nb..];
+        } else {
+            if x != y {
+                return x.cmp(y);
+            }
+            a = &a[1..];
+            b = &b[1..];
+        }
+    }
+    a.len().cmp(&b.len())
+}
+fn scan(path: &Path, prefs: &PicturePrefs) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))?.flatten() {
+        let f = entry.path();
+        if DocumentKind::from_path(&f) != Some(DocumentKind::Image) {
+            continue;
+        }
+        let Ok(m) = entry.metadata() else {
+            continue;
+        };
+        if m.is_dir() {
+            continue;
+        }
+        files.push(File {
+            name: entry.file_name().to_string_lossy().to_lowercase(),
+            path: f,
+            modified: m.modified().ok(),
+            size: m.len(),
+        });
+    }
+    files.sort_unstable_by(|a, b| {
+        let cmp = match prefs.sort {
+            PictureSort::Modified => a.modified.cmp(&b.modified),
+            PictureSort::Size => a.size.cmp(&b.size),
+            PictureSort::Type => a.name.rsplit('.').next().cmp(&b.name.rsplit('.').next()),
+            PictureSort::Name => Ordering::Equal,
+        }
+        .then_with(|| natural_cmp(&a.name, &b.name))
+        .then_with(|| a.path.cmp(&b.path));
+        if prefs.descending { cmp.reverse() } else { cmp }
+    });
+    Ok(files.into_iter().map(|f| f.path).collect())
+}
+impl WorkspaceWindow {
+    pub(crate) fn refresh_folder(&mut self, id: TabId, _: &mut Window, cx: &mut Context<Self>) {
+        let path = pic(cx, id).path.clone();
+        let prefs = app(cx).config.pictures.clone();
+        let job = cx.background_spawn(async move { scan(&path, &prefs) });
+        let task = cx.spawn(async move |_, cx| {
+            let result = job.await;
+            cx.update(|cx| {
+                let Some(entry) = state(cx).sessions.get_mut(&id) else {
+                    return;
+                };
+                let owner = entry.owner;
+                let Some(p) = entry.picture_mut() else {
+                    return;
+                };
+                if let Ok(mut files) = result {
+                    // 扫描完成前可能又切过一张；始终跟住“现在”在看的文件。
+                    let index = files
+                        .iter()
+                        .position(|f| f == &p.path)
+                        .or_else(|| {
+                            let name = p.path.file_name()?.to_string_lossy().to_lowercase();
+                            files.iter().position(|f| {
+                                f.file_name()
+                                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == name)
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            files.push(p.path.clone());
+                            files.len() - 1
+                        });
+                    files[index] = p.path.clone();
+                    p.files = Arc::new(files);
+                    p.index = index;
+                }
+                cx.notify(owner);
+            });
+        });
+        pic_mut(cx, id).scan = Some(task);
+    }
+}
+#[test]
+fn folder_respects_time_direction_and_filters_non_images() -> std::io::Result<()> {
+    use std::fs::{File, FileTimes};
+    let dir = tempfile::tempdir()?;
+    for (name, second) in [
+        ("2.JPG", 100),
+        ("10.png", 50),
+        ("memo.md", 60),
+        ("a.psd", 50),
+    ] {
+        File::create(dir.path().join(name))?.set_times(
+            FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(second)),
+        )?;
+    }
+    let mut p = PicturePrefs::default();
+    let names = |p: &PicturePrefs| -> std::io::Result<Vec<String>> {
+        Ok(scan(&dir.path().join("10.png"), p)?
+            .into_iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect())
+    };
+    assert_eq!(names(&p)?, ["10.png", "a.psd", "2.JPG"]);
+    p.descending = true;
+    assert_eq!(names(&p)?, ["2.JPG", "a.psd", "10.png"]);
+    p.sort = PictureSort::Name;
+    assert_eq!(names(&p)?, ["a.psd", "10.png", "2.JPG"]);
+    Ok(())
+}
+#[test]
+fn natural_names_do_not_overflow() {
+    let mut names = ["pic10", "pic2", "pic999999999999999999999999999", "pic0003"];
+    names.sort_by(|a, b| natural_cmp(a, b));
+    assert_eq!(
+        names,
+        ["pic2", "pic0003", "pic10", "pic999999999999999999999999999"]
+    );
+}

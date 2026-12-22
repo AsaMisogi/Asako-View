@@ -23,7 +23,7 @@
 
 ```text
 Asako-View/
-├── Cargo.toml                  # Rust Workspace 定义（v0.7.0）
+├── Cargo.toml                  # Rust Workspace 定义（v0.8.0）
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或后端引擎无关）
 │   │   ├── document.rs         # DocumentBackend / DocumentKind(含 Code) / DocumentCapabilities / ViewMode / TextBookmark
@@ -38,6 +38,7 @@ Asako-View/
 │   │   ├── text.rs             # 延迟按页提取字符框、词/行聚类、选区文本合并与全文搜索
 │   │   └── save.rs             # 原生 PDF 标注读取、写入与原子安全保存（写临时文件再替换）
 │   ├── asako-office/           # Office 包读写、空白模板、旧版文档导入（零 GPUI 依赖）
+│   ├── asako-image/            # 解码、分辨率层、动图和像素编辑与导出（零 GPUI 依赖）
 │   ├── asako-text/             # 纯逻辑多格式文本 / Markdown 引擎（零 GPUI 依赖）
 │   │   ├── encoding.rs         # BOM / UTF-8 / UTF-16 LE·BE / GB18030 检测、往返编码、有损写保护与原子保存
 │   │   ├── buffer.rs           # 行索引编辑缓冲、UTF-16/UTF-8 映射、撤销重做与全文搜索
@@ -153,4 +154,12 @@ Asako-View/
 
 ### 电子书：原书身份与排版副本分开
 
-`ebook::paginate` 在后台调用本地 Calibre。缓存键包含原路径、文件长度、修改时间和版式版本；排版完成并复查源文件后才发布到用户数据目录的 `books/`。传给 PDFium 的路径始终指向 PDF 副本；标签、最近文件、书签、本地批注和插件仍按原书路径识别。保存写入副本，另存为生成可分享的 PDF。原书内容或排版改变时页码可能变化，旧标注不会按文本重新锚定。
+首次打开时，`ebook::excerpt` 从容器开头提取有限的正文，`ebook::preview` 独立承载试读滚动，不把临时段落编号写入书签。全本同时在后台生成：`ebook::comic` 用原 JPEG 流直接生成兼容 CBZ 的 PDF 副本，其他书由本机 Calibre 排版。相同书只启动一次排版；多选时最多提前准备下一本。详见[试读与分段计时](EBOOK.md)。
+
+缓存键包含原路径、文件长度、修改时间和版式版本；排版完成并复查源文件后才发布到用户数据目录的 `books/`。传给 PDFium 的路径始终指向 PDF 副本；标签、最近文件、书签、本地批注和插件仍按原书路径识别。保存写入副本，另存为生成可分享的 PDF。原书内容或排版改变时页码可能变化，旧标注不会按文本重新锚定。
+
+### 图片：以路径而非页码识别原件
+
+- `TabContent::Picture` 保存当前路径、目录快照、相机与编辑会话。先打开指定文件，再异步枚举同目录图片。重排后按路径找回当前项，切图无需新建标签。双页仅改变可见文件和步长，不改原图。
+- `picture::raster` 限制跨窗重型解码并发，合并快速跳图，撤销过期请求。先显示整图快览，再就近选择分辨率层，按视口切出 768 像素图块。放大至原尺寸时取原图像素；缩略图与主画布共用相机变换。后台标签释放浏览图像资源。详见[图片引擎](IMAGE_ENGINE.md)。
+- `picture::editor` 按需开启。历史记录保存操作而非整图快照；预览使用小图，导出由 `asako_image::edit` 按原始分辨率重放。批量逐张处理，在输出目录生成临时文件并以不覆盖方式发布。详见[编辑与批量导出](IMAGE_EDIT.md)。
