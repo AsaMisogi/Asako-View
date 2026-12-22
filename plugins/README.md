@@ -1,49 +1,24 @@
-# AsakoView Mod V1
+# 示例插件与主题包
 
-从 [Markdown 摘录](markdown-quote/) 或 [抹茶宣纸](matcha-paper-theme/) 复制一个目录，改为独有的 `id`，在设置 → 插件与 Mod 中热重载。新包默认启用。目录示例：
+本目录包含仓库自带的两个示例插件，展示如何通过主题配色或 Rhai 脚本扩展 AsakoView：
 
-```text
-%APPDATA%\AsakoView\plugins\
-  my-reading-tool\
-    plugin.toml
-    main.rhai
-```
+- **[matcha-paper-theme](matcha-paper-theme/)（抹茶宣纸主题）**：一套柔和青绿纸感的自定义配色主题包。
+- **[markdown-quote](markdown-quote/)（Markdown 摘录）**：提供「复制为 Markdown 引用」（附带文档名与页码）和「统计选中字数」两条常用命令，挂载在划词菜单与命令面板中。
 
-## 写一条命令
+> [!NOTE]
+> 正式便携压缩包默认只包含主程序与 PDF 引擎，不包含这两个示例。如果你希望在日常使用的版本中启用它们，可以按下方步骤手动安装。
 
-```toml
-id = "my-reading-tool"
-name = "阅读札记"
-version = "1.0.0"
-author = "我"
-description = "把划词标成待复习"
-entry = "main.rhai"
+## 如何安装
 
-[[commands]]
-id = "review"
-title = "标为待复习"
-entry = "review"
-placement = ["selection", "palette", "toolbar"]
-```
+1. 打开 AsakoView，按 `Ctrl+,` 进入 **设置 → 插件与 Mod**，点击 **打开插件目录**（默认路径为 `%APPDATA%\AsakoView\plugins\`）。
+2. 将 `matcha-paper-theme` 或 `markdown-quote` 整个文件夹复制进去。
+3. 回到设置页点击 **重新扫描**，新发现的插件会立刻出现在列表中，可直接启用或停用，无需重启软件。
 
-```rhai
-fn review(ctx) {
-    if ctx.selected_text == "" {
-        return #{ action: "toast", message: "请先选中文字" };
-    }
-    #{ action: "add_note", note: "待复习", color: "sage", toast: "已标为待复习" }
-}
-```
+如果你从源码目录直接运行程序，AsakoView 也会自动扫描程序旁或仓库根目录下的 `plugins/` 文件夹。
 
-- `selection` 在划词浮条；超过两条时由拼图按钮展开。`palette` 在 Ctrl+K；`toolbar` 在工具栏的 Mod 命令下拉入口，拼图本身直达管理器。
-- 入口函数的唯一参数名为 `ctx`，是只读快照：`doc_title`、`doc_path`、`page_number`、`page_count`、`selected_text`、`zoom_percent`。有划词时使用其页码，否则是当前页。页码从 1 开始；100% 缩放传 100.0。
-- 返回单个动作 Map，或按顺序返回动作数组。`copy` 要求 `text`，`toast` 要求 `message`，`goto_page` 要求正整数 `page`，`add_note` 要求 `note`，会给当前选区加高亮和便签。颜色为 `amber`、`sage`、`sky`、`rose`。除 toast 本身，其他动作均可附带 `toast` 字符串。
-- 脚本在调用命令时于后台运行。没有导入模块、动态 eval、文件、网络或系统命令接口。每次执行最多 50,000 次操作、32 层调用，单个入口文件及脚本字符串最多 1 MiB，最多返回 32 个动作。切换文档、改变选区或热重载后丢弃过时结果。只安装你信任的包：运行命令会把文档路径和划词交给该脚本，且复制动作会改写剪贴板。
+## 安全提醒与故障排查
 
-## 制作主题
+- **完全开放的本机权限**：AsakoView 的脚本插件运行在开放的 Rhai 环境中，可以读写本地文件、执行系统程序或命令。**请只安装并启用你完全信任来源的插件**，不要把来路不明的插件放进插件目录。
+- **安全模式启动**：如果某个插件导致软件启动异常，可在命令行使用 `asako-view.exe --safe-mode` 启动。安全模式会跳过全部插件加载，方便你先停用或移除异常插件。
 
-在清单保留基本信息，用 `theme = "theme.toml"` 代替脚本和命令。参考 [theme.toml](matcha-paper-theme/theme.toml)，给主题指定独有的 `id` 与显示用 `name`，再填写 9 个 `#RRGGBB` 色值：
-
-- `canvas` 画布、`chrome` 窗框、`surface` 工具面、`elevated` 浮层；
-- `line` 分隔线、`ink` 主文字、`muted` 辅助文字；
-- `accent` 强调色、`soft` 选中底色。
+想自己制作配色主题或编写实用脚本？请查阅完整指南：[插件与自定义主题指南](../docs/PLUGINS.md)。
