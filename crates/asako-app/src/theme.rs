@@ -150,6 +150,22 @@ impl Render for Tip {
             })
     }
 }
+/// GPUI 命中与动效槽共享完整实例键，不能让两个区域的同名图标共用悬停状态。
+fn button_id(id: IconId) -> gpui::SharedString {
+    format!("icon-{}-{}-{}", id.0, id.1, id.2).into()
+}
+#[test]
+fn instance_keys_include_region_glyph_and_index() {
+    let id = button_id(IconId("hud", "rotate", 0));
+    for other in [
+        IconId("view", "rotate", 0),
+        IconId("hud", "fit", 0),
+        IconId("hud", "rotate", 1),
+    ] {
+        assert_ne!(id, button_id(other));
+    }
+}
+
 impl WorkspaceWindow {
     /// 监听器只装在固定热区上，不让内部多个零件各自抢事件。
     pub fn icon_events(
@@ -210,7 +226,7 @@ impl WorkspaceWindow {
         let pose = self.ui.icons.borrow_mut().pose(id, selected);
         let color = mix(t.ink, t.accent, pose.active.max(pose.hover));
         let button = row()
-            .id(name)
+            .id(button_id(id))
             .flex_none()
             .justify_center()
             .w(px(30.))

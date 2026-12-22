@@ -288,19 +288,19 @@ impl DocumentSession {
         let Some(hit) = self.search.hits.get(self.search.index) else {
             return;
         };
-        self.destination = Some(hit.page);
-        if let Some(r) = hit.rects.first() {
+        // 搜索命中的页可能不在当前对开，先切行再按字框定位。
+        let page = hit.page;
+        let rect = hit.rects.first().copied();
+        self.focus_page(page);
+        if let Some(r) = rect {
             let z = self.view.zoom();
-            let p = self.layout.page_rect(hit.page, z);
-            let r = self
-                .layout
-                .rotation(hit.page)
-                .rect(*r, self.meta.pages[hit.page]);
+            let p = self.layout.page_rect(page, z);
+            let r = self.layout.rotation(page).rect(r, self.meta.pages[page]);
             self.view.scroll_y = p.y + r.y * z - self.dimensions.1 * 0.28;
             self.view.scroll_x = p.x + (r.x + r.width / 2.) * z - self.dimensions.0 / 2.;
             self.constrain();
         } else {
-            self.jump(hit.page);
+            self.jump(page);
         }
         self.animate_to(start);
         self.advance();

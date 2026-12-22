@@ -2,7 +2,59 @@
 use super::Command;
 use anyhow::{Context as _, Result, bail, ensure};
 use rhai::{AST, Array, Dynamic, Engine, INT, Map, Scope};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// 全局共享一只只读沙箱 Rhai 引擎，首次需要编译或执行脚本时才惰性初始化；
+/// 若用户未启用任何脚本插件，冷启动全程零 Rhai 内存与初始化开销。
+fn shared_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut engine = Engine::new();
+        engine
+            .set_max_operations(50_000)
+            .set_max_call_levels(32)
+            .set_max_expr_depths(48, 32)
+            .set_max_string_size(1 << 20)
+            .set_max_map_size(256)
+            .set_max_array_size(8192)
+            .set_max_variables(256)
+            .set_max_functions(128)
+            .disable_symbol("eval")
+            .disable_symbol("print")
+            .disable_symbol("debug");
+        // 大段划词由原生单遍统计，避免每个字符都花掉脚本的解释执行预算。
+        engine.register_fn("han_count", |s: &str| {
+            s.chars()
+                .filter(|&c| {
+                    matches!(
+                        c,
+                        '\u{3400}'..='\u{4dbf}'
+                            | '\u{4e00}'..='\u{9fff}'
+                            | '\u{f900}'..='\u{faff}'
+                            | '\u{20000}'..='\u{2fa1f}'
+                            | '\u{30000}'..='\u{3347f}'
+                    )
+                })
+                .count() as INT
+        });
+        engine.register_fn("non_blank_count", |s: &str| {
+            s.chars().filter(|c| !c.is_whitespace()).count() as INT
+        });
+        // Rhai 普通函数形参在入栈时会恢复可写。解析 ctx 时返回只读值，
+        // 而不是把底层 Map 借给脚本（on_var 是 1.27 标记为易变的扩展 API）。
+        #[allow(deprecated)]
+        engine.on_var(|name, _, ctx| {
+            Ok(if name == "ctx" {
+                ctx.scope()
+                    .get_value::<Dynamic>(name)
+                    .map(Dynamic::into_read_only)
+            } else {
+                None
+            })
+        });
+        engine
+    })
+}
 
 #[derive(Default)]
 pub struct Context {
@@ -70,61 +122,58 @@ pub(crate) fn isolate<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| anyhow::anyhow!("脚本异常，已中止"))?
 }
+struct ScriptInner {
+    source: String,
+    entries: Vec<String>,
+    ast: OnceLock<std::result::Result<AST, String>>,
+}
+
 #[derive(Clone)]
-pub struct Script(Arc<(Engine, AST)>);
+pub struct Script(Arc<ScriptInner>);
 impl Script {
-    pub(crate) fn compile(src: &str, commands: &[Command]) -> Result<Self> {
-        let mut engine = Engine::new();
-        engine
-            .set_max_operations(50_000)
-            .set_max_call_levels(32)
-            .set_max_expr_depths(48, 32)
-            .set_max_string_size(1 << 20)
-            .set_max_map_size(256)
-            .set_max_array_size(8192)
-            .set_max_variables(256)
-            .set_max_functions(128)
-            .disable_symbol("eval")
-            .disable_symbol("print")
-            .disable_symbol("debug");
-        // 大段划词由原生单遍统计，避免每个字符都花掉脚本的解释执行预算。
-        engine.register_fn("han_count", |s: &str| {
-            s.chars().filter(|&c| matches!(c,
-                '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' |
-                '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}'
-            )).count() as INT
-        });
-        engine.register_fn("non_blank_count", |s: &str| {
-            s.chars().filter(|c| !c.is_whitespace()).count() as INT
-        });
-        // Rhai 普通函数形参在入栈时会恢复可写。解析 ctx 时返回只读值，
-        // 而不是把底层 Map 借给脚本（on_var 是 1.27 标记为易变的扩展 API）。
-        #[allow(deprecated)]
-        engine.on_var(|name, _, ctx| {
-            Ok(if name == "ctx" {
-                ctx.scope()
-                    .get_value::<Dynamic>(name)
-                    .map(Dynamic::into_read_only)
-            } else {
-                None
-            })
-        });
-        let ast = engine.compile(src)?;
-        for command in commands {
+    fn compile_ast(src: &str, entries: &[String]) -> Result<AST> {
+        let ast = shared_engine().compile(src)?;
+        for entry in entries {
             ensure!(
                 ast.iter_functions()
-                    .any(|f| f.name == command.entry && f.params == ["ctx"]),
-                "找不到函数 {}(ctx)",
-                command.entry
+                    .any(|f| f.name == *entry && f.params == ["ctx"]),
+                "找不到函数 {entry}(ctx)",
             );
         }
-        Ok(Self(Arc::new((engine, ast))))
+        Ok(ast)
+    }
+    /// 立即校验并编译（用于已启用脚本的后台健康检查与沙箱测试）。
+    pub(crate) fn compile(src: &str, commands: &[Command]) -> Result<Self> {
+        let entries: Vec<String> = commands.iter().map(|c| c.entry.clone()).collect();
+        let ast = Self::compile_ast(src, &entries)?;
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(ast));
+        Ok(Self(Arc::new(ScriptInner {
+            source: src.to_owned(),
+            entries,
+            ast: cell,
+        })))
+    }
+    /// 延迟编译（用于已禁用脚本，启动期零 Rhai 初始化开销；启用后首次调用再按需编译）。
+    pub(crate) fn deferred(src: String, commands: &[Command]) -> Self {
+        Self(Arc::new(ScriptInner {
+            source: src,
+            entries: commands.iter().map(|c| c.entry.clone()).collect(),
+            ast: OnceLock::new(),
+        }))
     }
     pub fn run(&self, entry: &str, ctx: Context) -> Result<Vec<Action>> {
         isolate(|| {
-            let (engine, ast) = &*self.0;
-            let result =
-                engine.call_fn::<Dynamic>(&mut Scope::new(), ast, entry, (ctx.snapshot(),))?;
+            let compiled = self.0.ast.get_or_init(|| {
+                Self::compile_ast(&self.0.source, &self.0.entries).map_err(|e| format!("{e:#}"))
+            });
+            let ast = compiled.as_ref().map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            let result = shared_engine().call_fn::<Dynamic>(
+                &mut Scope::new(),
+                ast,
+                entry,
+                (ctx.snapshot(),),
+            )?;
             let values = if result.is_array() {
                 result.cast::<Array>()
             } else {

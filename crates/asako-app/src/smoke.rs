@@ -8,7 +8,13 @@ use std::{cell::Cell, rc::Rc};
 pub const SETTINGS: usize = 0;
 pub const CLOSE: usize = 1;
 pub const PALETTE: usize = 2;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 3]>;
+pub const COLLAPSE: usize = 3;
+pub const FIT_WIDTH: usize = 4;
+pub const ACTUAL: usize = 5;
+pub const DOUBLE: usize = 6;
+pub const RTL: usize = 7;
+pub const PAGED: usize = 8;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 9]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -27,7 +33,8 @@ struct Check {
     ok: Rc<Cell<bool>>,
     start: Instant,
     stage: usize,
-    events: usize,
+    scroll_frames: Vec<f64>,
+    last_y: f64,
     since: Instant,
     geometry: [Bounds<Pixels>; 2],
     palette_top: Pixels,
@@ -42,7 +49,8 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
         ok,
         start: now,
         stage: 0,
-        events: 0,
+        scroll_frames: vec![],
+        last_y: 0.,
         since: now,
         geometry: Default::default(),
         palette_top: px(0.),
@@ -58,8 +66,14 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
                 .timer(Duration::from_millis(4))
                 .await;
             let result = handle.update(cx, |_, w, cx| {
+                let started = Instant::now();
                 w.refresh();
                 w.draw(cx).clear(cx);
+                if check.stage == 1 {
+                    check
+                        .scroll_frames
+                        .push(started.elapsed().as_secs_f64() * 1000.);
+                }
                 check.step(w, cx)
             });
             if !matches!(result, Ok(false)) {
@@ -102,6 +116,20 @@ fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: u
             position,
             button: MouseButton::Left,
             click_count,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+/// 通过真实 prepaint 热区派发按下与抬起，不能用直接调用命令替代菜单命中测试。
+fn click(w: &mut Window, cx: &mut App, p: Point<Pixels>) {
+    press(w, cx, p, MouseButton::Left, 1);
+    release(w, cx, p, 1);
+}
+fn hover(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    w.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
             ..Default::default()
         }),
         cx,
@@ -186,6 +214,10 @@ impl Check {
                     s.meta.pages.len(),
                     self.start.elapsed().as_secs_f64() * 1000.
                 );
+                ensure!(
+                    !root.hud_dismissed && root.hud_state.opacity() == 0.,
+                    "首次打开误弹底栏"
+                );
                 // 在 GPUI 内派发带小数的触控板输入，验证没有复用鼠标步进或延迟插值。
                 let position = point(px(300.), px(265.));
                 let y = s.view.scroll_y;
@@ -250,35 +282,61 @@ impl Check {
                     );
                 }
                 scroll(w, cx, false, -1.);
+                let eye = doc(cx, id).displayed();
                 press(w, cx, position, MouseButton::Left, 1);
                 release(w, cx, position, 1);
                 ensure!(
-                    doc(cx, id).motion.is_none() && doc(cx, id).selection.start.is_none(),
+                    doc(cx, id).view == eye
+                        && doc(cx, id).motion.is_none()
+                        && doc(cx, id).selection.start.is_none(),
                     "点击未刹停或残留选区"
                 );
                 println!("像素流 1:1、Ended 无二次惯性、原生捏合与点击刹停 OK");
+                self.last_y = doc(cx, id).displayed().scroll_y;
                 self.since = Instant::now();
                 self.stage = 1;
             }
             1 => {
+                let eye = s.displayed().scroll_y;
                 let y = s.view.scroll_y;
-                scroll(w, cx, false, -1.);
-                ensure!(doc(cx, id).view.scroll_y > y, "普通滚轮未滚动");
-                self.events += 1;
-                if self.events == 24 {
+                ensure!(eye >= self.last_y && eye <= y, "连续滚轮显示态回退或越界");
+                self.last_y = eye;
+                let count = if self.scroll_frames.len() == 1 {
+                    5.
+                } else {
+                    1.
+                };
+                let step = (s.dimensions.1 * 0.145).clamp(96., 132.);
+                scroll(w, cx, false, -count);
+                ensure!(
+                    doc(cx, id).view.scroll_y - y >= step * f64::from(count) - 0.001,
+                    "滚轮丢格"
+                );
+                if self.scroll_frames.len() == 24 {
+                    self.scroll_frames.sort_by(f64::total_cmp);
                     println!(
-                        "24 帧输入+绘制回调 {:.1} ms",
-                        self.since.elapsed().as_secs_f64() * 1000.
+                        "24 帧输入+绘制回调 {:.1} ms，隐藏窗口场景构建 p50 {:.3} / p95 {:.3} / max {:.3} ms",
+                        self.since.elapsed().as_secs_f64() * 1000.,
+                        self.scroll_frames[11],
+                        self.scroll_frames[22],
+                        self.scroll_frames[23]
                     );
                     let z = doc(cx, id).view.zoom();
-                    scroll(w, cx, true, 3.);
-                    ensure!(doc(cx, id).view.zoom() > z, "Ctrl 缩放失败");
-                    scroll(w, cx, true, -1.);
-                    let s = doc(cx, id);
-                    let t = Instant::now();
+                    let bookmarks = app(cx).config.bookmarks.clone();
+                    for _ in 0..8 {
+                        scroll(w, cx, true, 1.);
+                    }
+                    ensure!(app(cx).config.bookmarks == bookmarks, "逐格改写了书签");
                     ensure!(
-                        s.displayed_at(t + Duration::from_millis(5)).zoom()
-                            < s.displayed_at(t).zoom(),
+                        (doc(cx, id).view.zoom() / z - 2f64.powf(8. / 4.6)).abs() < 0.00001,
+                        "Ctrl 缩放丢格"
+                    );
+                    scroll(w, cx, true, -1.);
+                    let s = edit(cx, id);
+                    let t = Instant::now();
+                    let at = s.frame(t).zoom();
+                    ensure!(
+                        s.frame(t + Duration::from_millis(5)).zoom() < at,
                         "反滚仍在放大"
                     );
                     self.root.update(cx, |this, cx| this.act(Cmd::Swap, w, cx));
@@ -289,14 +347,14 @@ impl Check {
                         s.view.zoom() == v.zoom() && s.view.scroll_y > v.scroll_y,
                         "反转滚动失败"
                     );
-                    // 隐藏窗口可没有 VSync。用与绘制一致的采样器指定时刻，验证中途
-                    // 到达的输入会从可见位置起步，且超时后精确停在目标。
+                    // 按 30Hz 推进至落点，不能用一个超长后台帧代替连续采样。
                     let s = edit(cx, id);
                     let target = s.view.clone();
-                    ensure!(
-                        s.frame(Instant::now() + Duration::from_millis(281)) == target
-                            && s.motion.is_none()
-                    );
+                    let t = Instant::now();
+                    for i in 1..=12 {
+                        s.frame(t + Duration::from_secs_f64(i as f64 / 30.));
+                    }
+                    ensure!(s.displayed() == target && s.motion.is_none());
                     let (x, y, _) = s.dimensions;
                     let page = s
                         .layout
@@ -304,9 +362,11 @@ impl Check {
                         .start;
                     let anchor = |s: &DocumentSession, v: &ViewportState| {
                         let p = s.layout.page_rect(page, v.zoom());
+                        // 快滚停在缝里时，页边前的空隙保持屏幕像素，不除以倍率。
+                        let dy = v.scroll_y + y / 2. - p.y;
                         (
                             (v.scroll_x + x / 2. + 43. - p.x) / v.zoom(),
-                            (v.scroll_y + y / 2. - p.y) / v.zoom(),
+                            if dy < 0. { dy } else { dy / v.zoom() },
                         )
                     };
                     // 窄页默认居中，偏心锚点需用“自由锚点”路径验证。
@@ -317,28 +377,17 @@ impl Check {
                     self.root
                         .update(cx, |this, cx| this.act(Cmd::FreeAnchor, w, cx));
                     scroll(w, cx, false, 150.);
-                    let s = doc(cx, id);
-                    let middle = anchor(
-                        s,
-                        &s.displayed_at(Instant::now() + Duration::from_millis(35)),
-                    );
+                    let s = edit(cx, id);
+                    let mid = s.frame(Instant::now() + Duration::from_millis(35));
+                    let middle = anchor(s, &mid);
                     ensure!(
                         (middle.0 - old.0).abs() < 0.01 && (middle.1 - old.1).abs() < 0.01,
                         "中间帧锚点漂移 {old:?} → {middle:?}"
                     );
                     ensure!(
-                        s.view.zoom() <= target.zoom() * 1.721,
-                        "超大合包突破缩放尾程"
+                        target.zoom() < mid.zoom() && mid.zoom() < MAX_ZOOM,
+                        "缩放未平滑推进"
                     );
-                    // 不能靠单个合包直达 6400%。按真实阻尼时长逐段采样，保留末段动画交给绘制。
-                    let s = edit(cx, id);
-                    for _ in 0..16 {
-                        if s.view.zoom() == MAX_ZOOM {
-                            break;
-                        }
-                        s.frame(Instant::now() + Duration::from_millis(250));
-                        s.zoom_wheel((x / 2. + 43., y / 2.), 720., Instant::now());
-                    }
                     let v = &s.view;
                     let new = anchor(s, v);
                     ensure!(
@@ -360,6 +409,11 @@ impl Check {
                 if s.motion.is_some() || visible == 0 {
                     return Ok(false);
                 }
+                let saved = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
+                ensure!(
+                    app(cx).config.bookmarks.contains(&saved),
+                    "未保存合并后的缩放落点"
+                );
                 let key = s
                     .painted
                     .iter()
@@ -371,12 +425,20 @@ impl Check {
                 // 旧级中心块必须以新的页内坐标出现，接着还原供拆窗复用测试。
                 let center = (s.dimensions.0 / 2., s.dimensions.1 / 2.);
                 let token = s.content_gen.current();
+                // 连续追随可能已画过下一档。只逐出测试页该档，确实制造冷缺口。
+                let cold = Level::for_scale(view.zoom() * 0.625 * s.dimensions.2);
+                let removed = state(cx).cache.lru.remove_where(|k| {
+                    k.0.document == key.0.document
+                        && k.0.page == key.0.page
+                        && matches!(k.0.layer, Layer::Detail(t) if t.level == cold)
+                });
+                app_state::release(removed, Some(w), cx);
                 edit(cx, id).pinch(center, 0.625, Instant::now());
                 w.refresh();
                 w.draw(cx).clear(cx);
                 ensure!(
                     token.is_current() && doc(cx, id).painted.contains(&key),
-                    "缩放丢失相邻级接力"
+                    "缩放丢失相邻级接力 {key:?}"
                 );
                 // 同一主线程回合再滚半个像素，交集内的旧工单不能撤回或重投。
                 let pending: Vec<_> = doc(cx, id)
@@ -1177,6 +1239,12 @@ impl Check {
                     return Ok(false);
                 }
                 let actual = [root.probes[SETTINGS].get(), root.probes[CLOSE].get()];
+                let trigger = root.view_anchor.get();
+                ensure!(
+                    trigger.size.width > px(0.) && trigger.right() < target.width,
+                    "顶栏视图按钮越界：{trigger:?}"
+                );
+
                 let slot = (self.stage - 55) % 4;
                 ensure!(
                     actual[0].size == overlays::settings_size(target)
@@ -1351,7 +1419,245 @@ impl Check {
                     "命令面板上沿 {:?}，切页、退场滚轮/点击穿透、打断重开、减弱动效、外部拖拽 OK",
                     self.palette_top
                 );
+                // 先用常显模式检查真实收起热区；再验证默认模式开关和翻页唤回。
                 self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
+                    this.act(Cmd::Jump(20), w, cx);
+                });
+                self.stage = 72;
+            }
+            72 => {
+                if root.hud_state.opacity() != 1. || s.motion.is_some() {
+                    return Ok(false);
+                }
+                let p = root.probes[COLLAPSE].get().center();
+                hover(w, cx, p);
+                click(w, cx, p);
+                ensure!(
+                    self.root.read(cx).hud_dismissed && app(cx).config.hud == BarPolicy::Shown,
+                    "收起键未命中或写坏策略"
+                );
+                hover(w, cx, p);
+                self.stage = 73;
+            }
+            73 => {
+                if root.hud_state.opacity() != 0. {
+                    return Ok(false);
+                }
+                ensure!(root.hud_dismissed, "指针未离开就重新弹出");
+                let p = root.probes[COLLAPSE].get().center();
+                hover(w, cx, point(px(100.), px(140.)));
+                ensure!(self.root.read(cx).hud_dismissed);
+                hover(w, cx, p);
+                ensure!(!self.root.read(cx).hud_dismissed);
+                self.stage = 74;
+            }
+            74 => {
+                if root.hud_state.opacity() != 1. {
+                    return Ok(false);
+                }
+                let p = root.probes[COLLAPSE].get().center();
+                click(w, cx, p);
+                hover(w, cx, point(px(100.), px(140.)));
+                shortcut(w, cx, "pagedown");
+                self.stage = 75;
+            }
+            75 => {
+                if s.motion.is_some() || root.hud_state.opacity() != 1. {
+                    return Ok(false);
+                }
+                ensure!(s.current() == 21 && !root.hud_dismissed, "翻页未恢复常显");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Hud(BarPolicy::Default), w, cx);
+                    this.act(Cmd::AutoHud, w, cx);
+                    this.act(Cmd::DismissHud, w, cx);
+                });
+                shortcut(w, cx, "pagedown");
+                self.stage = 76;
+            }
+            76 => {
+                if s.motion.is_some() || root.hud_state.opacity() != 0. {
+                    return Ok(false);
+                }
+                ensure!(
+                    s.current() == 22
+                        && root.hud_dismissed
+                        && app(cx).config.hud == BarPolicy::Default,
+                    "关闭唤醒后误弹"
+                );
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::AutoHud, w, cx));
+                shortcut(w, cx, "pagedown");
+                self.stage = 77;
+            }
+            77 => {
+                if s.motion.is_some() || root.hud_state.opacity() != 1. {
+                    return Ok(false);
+                }
+                ensure!(
+                    s.current() == 23 && !root.hud_dismissed,
+                    "翻页未唤回默认底栏"
+                );
+                println!("开书静默、收起不改策略、移离重入、翻页开关与常显恢复 OK");
+                click(w, cx, root.view_anchor.get().center());
+                self.stage = 78;
+            }
+            78..=82 => {
+                ensure!(root.modal == Modal::ViewMenu, "未打开视图菜单");
+                if root.ui.overlay.value() != 1. {
+                    return Ok(false);
+                }
+                let i = [FIT_WIDTH, ACTUAL, DOUBLE, RTL, PAGED][self.stage - 78];
+                let bounds = root.probes[i].get();
+                ensure!(
+                    bounds.size.width > px(0.) && bounds.bottom() < w.viewport_size().height,
+                    "菜单项越界 {bounds:?}"
+                );
+                click(w, cx, bounds.center());
+                let s = doc(cx, id);
+                match i {
+                    FIT_WIDTH => {
+                        ensure!(
+                            s.fitted == Some(true)
+                                && (s
+                                    .layout
+                                    .row_bounds(s.layout.row_of(s.current()), s.view.zoom())
+                                    .width
+                                    - s.dimensions.0
+                                    + 32.)
+                                    .abs()
+                                    < 2.,
+                            "适宽未生效"
+                        );
+                    }
+                    ACTUAL => ensure!(s.view.zoom() == 1. && s.fitted.is_none(), "实际大小未生效"),
+                    DOUBLE => ensure!(
+                        s.layout.spread_range(s.current()) == (22..24),
+                        "切换双页丢失当前页"
+                    ),
+                    RTL => ensure!(
+                        s.layout.page_rect(22, 1.).x > s.layout.page_rect(23, 1.).x,
+                        "左右顺序未反转"
+                    ),
+                    PAGED => ensure!(s.paged.is_some(), "切页模式未生效"),
+                    _ => unreachable!(),
+                }
+                self.stage = match i {
+                    FIT_WIDTH => 83,
+                    ACTUAL => 84,
+                    PAGED => 85,
+                    _ => self.stage + 1,
+                };
+            }
+            83 | 84 => {
+                if s.motion.is_some() {
+                    return Ok(false);
+                }
+                click(w, cx, root.view_anchor.get().center());
+                self.stage = if self.stage == 83 { 79 } else { 80 };
+            }
+            85 => {
+                shortcut(w, cx, "escape");
+                shortcut(w, cx, "ctrl-2");
+                self.stage = 86;
+            }
+            86 => {
+                if s.motion.is_some() {
+                    return Ok(false);
+                }
+                ensure!(s.pages(&s.view) == (22..24));
+                shortcut(w, cx, "pagedown");
+                ensure!(doc(cx, id).pages(&doc(cx, id).view) == (24..26));
+                shortcut(w, cx, "right");
+                ensure!(
+                    doc(cx, id).pages(&doc(cx, id).view) == (22..24),
+                    "右翻书方向错误"
+                );
+                shortcut(w, cx, "down");
+                ensure!(
+                    doc(cx, id).pages(&doc(cx, id).view) == (24..26),
+                    "方向键未切组"
+                );
+                self.stage = 87;
+            }
+            87 => {
+                if s.motion.is_some() || s.painted.is_empty() {
+                    return Ok(false);
+                }
+                ensure!(
+                    s.painted.iter().all(|k| (24..26).contains(&k.0.page)),
+                    "切页模式混入邻页"
+                );
+                let z = s.view.zoom();
+                shortcut(w, cx, "ctrl-=");
+                ensure!(
+                    (doc(cx, id).view.zoom() - z * 1.25).abs() < 1e-6,
+                    "Ctrl+= 未放大"
+                );
+                shortcut(w, cx, "ctrl--");
+                ensure!((doc(cx, id).view.zoom() - z).abs() < 1e-6, "Ctrl+- 未缩小");
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Side, w, cx);
+                    this.act(Cmd::Minimap, w, cx);
+                    this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
+                });
+                w.resize(size(px(660.), px(470.)));
+                self.stage = 88;
+            }
+            88 => {
+                if w.viewport_size() != size(px(660.), px(470.))
+                    || root.sidebar_width() != 268.
+                    || root.rail_width() != 86.
+                    || root.hud_state.opacity() != 1.
+                {
+                    return Ok(false);
+                }
+                let collapse = root.probes[COLLAPSE].get();
+                ensure!(
+                    collapse.size.width > px(20.)
+                        && collapse.right() <= px(574.)
+                        && collapse.left() > px(268.),
+                    "窄窗收起键越界 {collapse:?}"
+                );
+                click(w, cx, collapse.center());
+                ensure!(self.root.read(cx).hud_dismissed);
+                shortcut(w, cx, "ctrl-g");
+                ensure!(
+                    !self.root.read(cx).hud_dismissed && self.root.read(cx).modal == Modal::Page
+                );
+                shortcut(w, cx, "escape");
+                click(w, cx, self.root.read(cx).view_anchor.get().center());
+                self.stage = 89;
+            }
+            89 => {
+                ensure!(root.modal == Modal::ViewMenu);
+                if root.ui.overlay.value() != 1. {
+                    return Ok(false);
+                }
+                ensure!(root.probes[PAGED].get().bottom() < px(470.));
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Cancel, w, cx);
+                    this.act(Cmd::Side, w, cx);
+                    this.act(Cmd::Minimap, w, cx);
+                });
+                w.resize(size(px(1160.), px(850.)));
+                self.stage = 90;
+            }
+            90 => {
+                if w.viewport_size() != size(px(1160.), px(850.))
+                    || root.sidebar_width() != 0.
+                    || root.rail_width() != 12.
+                {
+                    return Ok(false);
+                }
+                println!(
+                    "视图下拉、适宽、100%、双页顺序、切页、画布隔离、缩放键、306px 胶囊与 Ctrl+G 唤回 OK"
+                );
+                self.root.update(cx, |this, cx| {
+                    this.act(Cmd::Layout(PageLayoutMode::Single), w, cx);
+                    this.act(Cmd::Order(SpreadOrder::LeftToRight), w, cx);
+                    this.act(Cmd::Scroll(ScrollMode::Continuous), w, cx);
+                    this.act(Cmd::Hud(BarPolicy::Hidden), w, cx);
                     // 后续原有精确续读回归继续验证 90°，不能用零旋转代替。
                     this.act(Cmd::Rotate, w, cx);
                     this.field.set("");
@@ -1378,7 +1684,7 @@ impl Check {
                     s.view.scroll_x += 41.125;
                     s.view.scroll_y += 201.875;
                     s.constrain();
-                    state(cx).remember(id);
+                    AppState::remember_soon(id, cx);
                     this.open_files(vec![path], false, w, cx);
                 });
                 let s = doc(cx, id);

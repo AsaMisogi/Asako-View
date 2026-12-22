@@ -1,6 +1,7 @@
 //! 会话与 GPU 图集生命周期。后台只产出像素，所有权交接与图集释放必须回主线程。
 use super::*;
 use asako_core::annotation::Annotation;
+pub use asako_core::config::{PageLayoutMode, ScrollMode, SpreadOrder};
 use std::sync::mpsc;
 use std::thread;
 pub type TabId = usize;
@@ -62,7 +63,7 @@ impl TextureCache {
         release(removed, Some(w), cx);
     }
 }
-fn release(images: Vec<Image>, mut window: Option<&mut Window>, cx: &mut App) {
+pub(super) fn release(images: Vec<Image>, mut window: Option<&mut Window>, cx: &mut App) {
     state(cx).cache.drops += images.len();
     for img in images {
         cx.drop_image(img, window.as_deref_mut());
@@ -101,6 +102,10 @@ pub struct DocumentSession {
     pub view: ViewportState,
     /// 多页同屏且已滚到底时，单靠 scroll_y 无法区分用户指定的最后几页。
     pub destination: Option<usize>,
+    /// 传统切页的独立页锁。自由缩放会清除跳页目标，但不能因此画出相邻行。
+    pub paged: Option<usize>,
+    /// 最后一次明确选择的适配方式；换排布时按新行重新计算，自由缩放后失效。
+    pub fitted: Option<bool>,
     pub dimensions: (f64, f64, f64),
     pub content_gen: ViewportClock,
     pub thumb_range: std::ops::Range<usize>,
@@ -119,11 +124,16 @@ pub struct DocumentSession {
     pub error: Option<String>,
     pub motion: Option<motion::Motion>,
     pub input: motion::Kinetics,
+    bookmark_task: Option<gpui::Task<()>>,
     pub free_anchor: bool,
     // 仅冒烟检查记录实际送入场景的键；不保存或重放旧屏幕坐标。
     pub painted: Vec<Key>,
 }
 impl DocumentSession {
+    pub fn capabilities(&self) -> DocumentCapabilities {
+        self.meta.capabilities()
+    }
+
     /// 明确导航（含搜索跳转）允许再次尝试先前放弃的页，不影响在途任务和短期退避。
     pub fn advance(&mut self) {
         self.failures.retain(|_, retry| retry.next.is_some());
@@ -152,12 +162,19 @@ impl DocumentSession {
         self.wanted = wanted;
     }
     pub fn new(meta: Arc<DocumentMetadata>, owner: gpui::EntityId, config: &AppConfig) -> Self {
-        let layout = ContinuousLayout::new(&meta.pages, config.page_gap);
+        let mut layout = ContinuousLayout::new(&meta.pages, config.page_gap);
+        let caps = meta.capabilities();
+        if caps.spread_layout {
+            layout.arrange(config.page_layout, config.spread_order);
+        }
+        let paged = (caps.paginated && config.scroll_mode == ScrollMode::Paged).then_some(0);
         Self {
             meta,
             layout,
             view: ViewportState::default(),
             destination: None,
+            paged,
+            fitted: None,
             dimensions: (0., 0., 0.),
             content_gen: Default::default(),
             wanted: Default::default(),
@@ -174,6 +191,7 @@ impl DocumentSession {
             error: None,
             motion: None,
             input: Default::default(),
+            bookmark_task: None,
             free_anchor: config.free_zoom_anchor,
             painted: vec![],
         }
@@ -347,7 +365,22 @@ impl AppState {
         drop(a.writer.take());
         a.notes.shutdown();
     }
+    /// 连续输入每个标签只挂一个计时器；醒来再读最新位置、查书签、克隆配置。
+    /// 不依赖触控板发 Ended。切换/关闭直接 remember，退出仍取完整 snapshot。
+    pub fn remember_soon(id: TabId, cx: &mut App) {
+        if doc(cx, id).bookmark_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            cx.update(|cx| state(cx).remember(id));
+        });
+        edit(cx, id).bookmark_task = Some(task);
+    }
     pub fn remember(&mut self, id: TabId) {
+        self.sessions.get_mut(&id).unwrap().bookmark_task = None;
         if self.update_bookmark(id) {
             self.save();
         }
@@ -449,13 +482,16 @@ pub fn dispatch(id: TabId, ordered: Vec<(Key, Priority)>, cx: &mut App) {
     let a = state(cx);
     let s = a.sessions.get_mut(&id).unwrap();
     let mut room = a.cache.lru.budget();
-    let mut wanted = HashMap::with_capacity(ordered.len());
+    // 本轮差分只读 issued；复用上一帧的需求表，不在每次滚动重分配。
+    let mut wanted = std::mem::take(&mut s.wanted);
+    wanted.clear();
+    wanted.reserve(ordered.len());
     let mut missing = Vec::new();
     let now = Instant::now();
     for (index, (key, priority)) in ordered.into_iter().enumerate() {
-        if wanted.contains_key(&key) {
+        let std::collections::hash_map::Entry::Vacant(entry) = wanted.entry(key) else {
             continue;
-        }
+        };
         let Some(region) = key.0.layer.region(s.layout.size(key.0.page)) else {
             continue;
         };
@@ -464,7 +500,7 @@ pub fn dispatch(id: TabId, ordered: Vec<(Key, Priority)>, cx: &mut App) {
             continue;
         }
         room -= bytes;
-        wanted.insert(key, priority);
+        entry.insert(priority);
         if a.cache.lru.get(&key).is_some() {
             s.failures.remove(&key);
         } else if let Some(ticket) = s.pending(&key) {
@@ -596,7 +632,7 @@ mod tests {
         });
         assert!(tickets[1].start());
         s.roll((0., 1.), Instant::now());
-        s.zoom_wheel((300., 100.), 72., Instant::now());
+        s.zoom_wheel((300., 100.), 1., Instant::now());
         s.reconcile(HashMap::from([(keys[0], Priority::Thumbnail)]));
         assert!(token.is_current());
         assert!(s.pending(&keys[0]).unwrap().start() && !tickets[0].start());

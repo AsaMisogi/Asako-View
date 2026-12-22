@@ -20,6 +20,10 @@ impl WorkspaceWindow {
             app(cx).notes.list(&s.meta).len(),
         ];
         for (i, name) in ["目录", "缩略图", "标注"].into_iter().enumerate() {
+            // 页签保留固定语义编号，隐藏目录时缩略图仍是 Drawer(1)。
+            if !Cmd::Drawer(i).supported(s.capabilities()) {
+                continue;
+            }
             let active = self.drawer == i;
             let total = counts[i];
             tabs = tabs.child(
@@ -67,6 +71,7 @@ impl WorkspaceWindow {
         let pages = s.meta.pages.len();
         let outline = &s.meta.outline;
         let current = s.current_at(v);
+        let spread = s.layout.spread_range(current);
         let chapter = outline
             .iter()
             .enumerate()
@@ -111,7 +116,8 @@ impl WorkspaceWindow {
                 ("entries", self.drawer),
                 if thumb { pages } else { outline.len() },
                 cx.processor(move |_, range: Range<usize>, _, cx| {
-                    let night = app(cx).config.dark_invert;
+                    let night =
+                        doc(cx, id).capabilities().paper_invert && app(cx).config.dark_invert;
                     // uniform_list 额外测量一个样本项；指定可见目标为样本，避免滚到末尾仍去请求首页。
                     if thumb && (range.len() > 1 || pages == 1) {
                         edit(cx, id).thumb_range =
@@ -129,7 +135,11 @@ impl WorkspaceWindow {
                                     .p(px(2.))
                                     .rounded(px(7.))
                                     .border_2()
-                                    .border_color(if i == current { t.accent } else { t.surface })
+                                    .border_color(if spread.contains(&i) {
+                                        t.accent
+                                    } else {
+                                        t.surface
+                                    })
                                     .child(
                                         div()
                                             .bg(t.canvas)
@@ -160,8 +170,8 @@ impl WorkspaceWindow {
                                             .rounded_full()
                                             .px(px(9.))
                                             .text_size(px(12.))
-                                            .when(i == current, |d| d.bg(t.soft))
-                                            .text_color(if i == current {
+                                            .when(spread.contains(&i), |d| d.bg(t.soft))
+                                            .text_color(if spread.contains(&i) {
                                                 t.accent
                                             } else {
                                                 t.muted

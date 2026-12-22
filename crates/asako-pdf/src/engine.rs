@@ -187,10 +187,10 @@ impl DocumentBackend for PdfEngine {
         self.render_tracked(key, priority, viewport_gen, PaintTicket::new(priority, 0))
     }
     fn page_text(&self, id: DocumentId, page: usize) -> Reply<PageText> {
-        self.submit(Priority::VisibleBase, |tx| Job::Text(id, page, tx))
+        self.submit(Priority::Text, |tx| Job::Text(id, page, tx))
     }
     fn search(&self, id: DocumentId, query: String) -> Reply<Vec<SearchMatch>> {
-        self.submit(Priority::Thumbnail, |reply| Job::Search {
+        self.submit(Priority::Search, |reply| Job::Search {
             doc: id,
             query,
             page: 0,
@@ -318,15 +318,17 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
         for (p, job) in rx.try_iter() {
             queue.push(p, job);
         }
-        // 只清理尚未领走的过期任务。退回明确的取消结果，让等待方能区分撤回与渲染失败。
-        queue.retain(|job| {
-            if let Job::Paint(_, generation, ticket, reply) = job
-                && (ticket.withdrawn() || !generation.is_current() || reply.is_closed())
+        // 只清理尚未领走的过期/已取消任务。退回明确的取消结果，让等待方能区分撤回与渲染失败。
+        queue.retain(|job| match job {
+            Job::Paint(_, generation, ticket, reply)
+                if ticket.withdrawn() || !generation.is_current() || reply.is_closed() =>
             {
                 let _ = reply.try_send(Err(Cancelled.into()));
-                return false;
+                false
             }
-            true
+            Job::Text(_, _, reply) if reply.is_closed() => false,
+            Job::Search { reply, .. } if reply.is_closed() => false,
+            _ => true,
         });
         let job = match queue.pop_ranked(|job| match job {
             Job::Paint(_, _, ticket, _) => Some(ticket.rank()),
@@ -430,9 +432,9 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     .context("文档已关闭")
                     .and_then(|b| b.search_step(page, &query, &mut hits));
                 match step {
-                    // 每页结束主动让出执行权，滚轮和划词无需等待全文搜索结束。
+                    // 每页结束主动以最低 Search 优先级让出执行权，绝不阻塞视口渲染、划词与缩略图。
                     Ok(true) => queue.push(
-                        Priority::Thumbnail,
+                        Priority::Search,
                         Job::Search {
                             doc,
                             query,

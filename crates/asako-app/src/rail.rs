@@ -19,6 +19,8 @@ pub struct Grab {
     progress: f64,
     travel: f64,
     local: bool,
+    /// 局部点击保留真实页号；同一对开的两页共享纵坐标，但放大后落点不同。
+    target: Option<usize>,
 }
 impl Grab {
     fn progress(self, y: f64, h: f64) -> f64 {
@@ -52,8 +54,8 @@ fn page_coord(layout: &ContinuousLayout, z: f64, n: usize, y: f64) -> f64 {
     if i == n {
         return n as f64;
     }
-    let r = layout.page_rect(i, z);
-    i as f64 + ((y - r.y) / r.height).clamp(0., 1.)
+    let r = layout.row_bounds(layout.row_of(i), z);
+    i as f64 + layout.spread_range(i).len() as f64 * ((y - r.y) / r.height).clamp(0., 1.)
 }
 impl Map {
     fn new(s: &DocumentSession, v: &ViewportState, mini: bool) -> Self {
@@ -61,7 +63,11 @@ impl Map {
         let z = v.zoom();
         let n = s.meta.pages.len();
         let (min, span) = limits(s.layout.bounds(z).height, height);
-        let progress = if span > 0. {
+        let current = s.current_at(v);
+        let range = s.layout.spread_range(current);
+        let progress = if s.paged.is_some() {
+            s.layout.row_of(current) as f64 / s.layout.row_count().saturating_sub(1).max(1) as f64
+        } else if span > 0. {
             ((v.scroll_y - min) / span).clamp(0., 1.)
         } else {
             0.
@@ -80,8 +86,15 @@ impl Map {
                 travel,
             };
         }
-        let first = page_coord(&s.layout, z, n, v.scroll_y);
-        let last = page_coord(&s.layout, z, n, v.scroll_y + height);
+        // 页带始终按书序排列。对开/切页用完整组框，不把右页误当作左页的下半截。
+        let (first, last) = if s.paged.is_some() || s.layout.row_count() < n {
+            (range.start as f64, range.end as f64)
+        } else {
+            (
+                page_coord(&s.layout, z, n, v.scroll_y),
+                page_coord(&s.layout, z, n, v.scroll_y + height),
+            )
+        };
         // 极小倍率下一屏可能跨许多页；仍为拖动留出行程。短文档不强行拉伸缩略图。
         let step = STEP.min(height * 0.76 / (last - first).max(1.));
         let strip = n as f64 * step;
@@ -106,16 +119,36 @@ impl Map {
         let center = self.top + self.extent / 2.;
         let hit = (y - center).abs() <= (self.extent / 2.).max(7.);
         let local = !hit && self.step > 0.;
+        // 放大后点选框内的另一张纸也应定位到对应一侧，不把它误判为原地拖动。
+        let mut target = if hit && self.step > 0. && s.layout.row_count() < s.meta.pages.len() {
+            let page = ((y + self.offset) / self.step) as usize;
+            let current = s.current();
+            (page != current && s.layout.spread_range(current).contains(&page)).then_some(page)
+        } else {
+            None
+        };
         let progress = if hit {
             self.progress
         } else if local {
             let page = (y + self.offset) / self.step;
             let i = (page as usize).min(s.meta.pages.len() - 1);
             let z = s.view.zoom();
-            let rect = s.layout.page_rect(i, z);
+            let rect = s.layout.row_bounds(s.layout.row_of(i), z);
+            let exact = s.paged.is_some() || s.layout.row_count() < s.meta.pages.len();
+            if exact {
+                target = Some(i);
+            }
             let (min, span) = limits(s.layout.bounds(z).height, self.height);
-            ((rect.y + rect.height * (page - i as f64) - self.height / 2. - min) / span.max(1.))
-                .clamp(0., 1.)
+            if s.paged.is_some() {
+                s.layout.row_of(i) as f64 / s.layout.row_count().saturating_sub(1).max(1) as f64
+            } else {
+                let y = if exact {
+                    rect.y - 10.
+                } else {
+                    rect.y + rect.height * (page - i as f64) - self.height / 2.
+                };
+                ((y - min) / span.max(1.)).clamp(0., 1.)
+            }
         } else {
             ((y - self.extent / 2.) / self.travel.max(1.)).clamp(0., 1.)
         };
@@ -124,13 +157,15 @@ impl Map {
             progress,
             travel: self.travel,
             local,
+            target,
         }
     }
 }
 impl WorkspaceWindow {
     fn grab_rail(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
-        let mini = app(cx).config.minimap_rail || self.ui.rail.value() > 0.;
+        let mini = doc(cx, id).capabilities().thumbnails
+            && (app(cx).config.minimap_rail || self.ui.rail.value() > 0.);
         let y = self.local(e.position, cx).1;
         let s = edit(cx, id);
         s.brake(Instant::now());
@@ -147,7 +182,21 @@ impl WorkspaceWindow {
         let s = edit(cx, id);
         let h = s.dimensions.1;
         let (min, span) = limits(s.layout.bounds(s.view.zoom()).height, h);
-        let next = min + grab.progress(y, h) * span;
+        if y == grab.pointer
+            && let Some(page) = grab.target
+        {
+            s.jump(page);
+            return;
+        }
+        let progress = grab.progress(y, h);
+        if let Some(page) = s.paged {
+            let row = (progress * s.layout.row_count().saturating_sub(1) as f64).round() as usize;
+            if s.layout.row_of(page) != row {
+                s.jump(row * s.layout.spread_range(0).len());
+            }
+            return;
+        }
+        let next = min + progress * span;
         if next != s.view.scroll_y {
             s.destination = None;
             s.view.scroll_y = next;
@@ -161,7 +210,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = theme(cx);
-        let mini = app(cx).config.minimap_rail || self.ui.rail.value() > 0.;
+        let mini = doc(cx, id).capabilities().thumbnails
+            && (app(cx).config.minimap_rail || self.ui.rail.value() > 0.);
         let dragging = matches!(self.drag, Some(Drag::Rail(_)));
         let s = edit(cx, id);
         let map = Map::new(s, v, mini);
@@ -295,7 +345,11 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
         .get(notes.partition_point(|m| m.annotation.page < page))
         .filter(|m| m.annotation.page == page)
         .map(|m| rgba(annotations::tint(m.annotation.color, 255)));
-    let key = canvas::thumbnail(s, page, app(cx).config.dark_invert);
+    let key = canvas::thumbnail(
+        s,
+        page,
+        s.capabilities().paper_invert && app(cx).config.dark_invert,
+    );
     let cached = state(cx).cache.lru.get(&key).cloned();
     let active = y < (map.top + map.extent) as f32 && y + map.step as f32 > map.top as f32;
     let label = col()
@@ -348,6 +402,10 @@ fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
     let height = s.layout.bounds(z).height;
     let h = f32::from(area.size.height);
     let project = |page: usize, b: Option<TextRect>| {
+        if s.paged.is_some() {
+            return ((s.layout.row_of(page) as f32 + 0.5) / s.layout.row_count() as f32 * h)
+                .floor();
+        }
         let page_rect = s.layout.page_rect(page, z);
         let y = b.map_or(page_rect.height / 2., |r| {
             let r = s.layout.rotation(page).rect(r, s.meta.pages[page]);
@@ -399,6 +457,27 @@ fn ruler(id: TabId, z: f64, area: Bounds<Pixels>, w: &mut Window, cx: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minimap_preserves_both_targets_in_a_spread() {
+        let mut s = test_session();
+        for mode in [ScrollMode::Continuous, ScrollMode::Paged] {
+            s.arrange(&AppConfig {
+                page_layout: PageLayoutMode::Double,
+                scroll_mode: mode,
+                spread_order: SpreadOrder::RightToLeft,
+                ..Default::default()
+            });
+            s.jump(40);
+            let map = Map::new(&s, &s.view, true);
+            assert_eq!(map.extent, 2. * STEP);
+            for i in [39, 41, 42, 43] {
+                let y = (i as f64 + 0.5) * map.step - map.offset;
+                assert_eq!(map.grab(&s, y).target, Some(i));
+            }
+            s.jump(520);
+            assert_eq!(Map::new(&s, &s.view, true).extent, STEP);
+        }
+    }
     #[test]
     fn full_travel_without_grab_jump() {
         let mut s = test_session();

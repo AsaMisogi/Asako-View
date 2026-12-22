@@ -77,6 +77,8 @@ parts! {
     BAND fill "M3 18h18v4H3Z";
     U line "M6.4 4v7.4a5.6 5.6 0 1 0 11.2 0V4";
     S line "M17.4 6.3Q15.9 3.5 12 3.5q-5.5 0-5.5 4 0 1.6 2.3 2.7m6.4 3.6q2.6 1 2.6 3.1 0 3.6-5.8 3.6-4.4 0-6.1-3.2";
+    FOLD_DOWN line "M5.5 6.5 12 13l6.5-6.5";
+    FOOT line "M4.5 18.5h15";
     RULE line "M3.5 12h17";
     BUBBLE line "M5.5 4H18.5Q21 4 21 6.5v9q0 2.5-2.5 2.5h-8l-5 3.4V18Q3 18 3 15.5v-9Q3 4 5.5 4Z";
     TEXT line "M7.5 9h9";
@@ -257,6 +259,7 @@ catalog! {
         Next => "next",
         Up => "up",
         Down => "down",
+    Collapse => "collapse",
         Plus => "plus",
         Minus => "minus",
         Close => "close",
@@ -469,6 +472,11 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Up => {
             direction(90.).into_iter().for_each(draw);
         }
+        Glyph::Collapse => {
+            // 底线钉在原位，只有箭头向下轻沉；两片蒙版在整个动效中复用。
+            draw(part(FOOT));
+            draw(part(FOLD_DOWN).shift(0., 1.8 * h));
+        }
         Glyph::Down => {
             direction(270.).into_iter().for_each(draw);
         }
@@ -660,6 +668,7 @@ mod tests {
             "next",
             "up",
             "down",
+            "collapse",
             "minus",
             "plus",
             "width",
@@ -681,7 +690,7 @@ mod tests {
             "copy",
         ];
         let assets = Assets;
-        assert_eq!(NAMES.len(), 41);
+        assert_eq!(NAMES.len(), 42);
         assert_eq!(
             names.into_iter().collect::<HashSet<_>>(),
             NAMES.iter().copied().collect()

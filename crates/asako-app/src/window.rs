@@ -63,6 +63,39 @@ fn separate(c: &AppConfig, explicit: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn hidden_document_tools_have_no_keyboard_back_door() {
+        use Cmd::*;
+        let text = DocumentKind::PlainText.capabilities();
+        let comic = DocumentKind::Comic.capabilities();
+        let image = DocumentKind::Image.capabilities();
+        for cmd in [
+            Go,
+            Fit(true),
+            Rotate,
+            Pen,
+            Drawer(1),
+            Minimap,
+            Layout(PageLayoutMode::Double),
+            Scroll(ScrollMode::Paged),
+        ] {
+            assert!(cmd.supported(comic) && !cmd.supported(text));
+        }
+        for cmd in [SelectionBar, Copy, Search, Hand(false)] {
+            assert!(cmd.supported(text) && !cmd.supported(comic));
+        }
+        assert!(!Go.supported(image) && Zoom(1.).supported(image));
+        assert!(Drawer(0).supported(DocumentKind::Markdown.capabilities()));
+        for cmd in [
+            SavePdf(false),
+            SavePdf(true),
+            Invert,
+            Mark(annotations::Annotate::Underline),
+        ] {
+            assert!(cmd.supported(DocumentKind::Pdf.capabilities()));
+            assert!(!cmd.supported(comic) && !cmd.supported(text) && !cmd.supported(image));
+        }
+    }
+    #[test]
     fn desk_retains_tabs_and_returns_to_same_session() {
         let mut nav = Navigation::new(None);
         nav.toggle_home();
@@ -166,6 +199,17 @@ pub enum Cmd {
     Budget(usize),
     Toolbar(BarPolicy),
     Hud(BarPolicy),
+    AutoHud,
+    DismissHud,
+    ViewMenu,
+    Layout(PageLayoutMode),
+    Order(SpreadOrder),
+    Scroll(ScrollMode),
+    /// 两轴都按屏幕方向传入，只有横向翻页时才按阅读顺序反转。
+    Arrow {
+        horizontal: bool,
+        positive: bool,
+    },
     Invert,
     Swap,
     Theme(usize),
@@ -180,6 +224,38 @@ pub enum Cmd {
     SelectionBar,
     Mark(annotations::Annotate),
 }
+impl Cmd {
+    /// 工具、菜单、命令面板以及快捷键共用这一道门。隐藏控件不能留下可执行的快捷键。
+    pub fn supported(self, c: DocumentCapabilities) -> bool {
+        use Cmd::*;
+        use annotations::Annotate::*;
+        match self {
+            SavePdf(_) => c.save_back,
+            Search | NextHit(_) => c.text_search,
+            FindSelection => c.text_search && c.text_selection,
+            Hand(false) | SelectionBar | Copy | Deselect => c.text_selection,
+            Mark(Highlight(_) | Underline | Strike | Note(None)) => {
+                c.text_selection && c.canvas_annotations
+            }
+            Pen | Mark(_) => c.canvas_annotations,
+            Minimap | Drawer(1) => c.thumbnails,
+            Drawer(0) => c.outline,
+            Drawer(2) => c.canvas_annotations,
+            Drawer(_) => false,
+            Side => c.outline || c.thumbnails || c.canvas_annotations,
+            ViewMenu => c.canvas_zoom || c.spread_layout || c.paginated || c.rotate,
+            Presets | Scale(_) | Zoom(_) | Fit(_) | FreeAnchor | Swap => c.canvas_zoom,
+            Go | Prev | Next | Jump(_) | Home | End | Scroll(_) | Seam | Gap(_) | AutoHud => {
+                c.paginated
+            }
+            Arrow { .. } => c.canvas_zoom || c.paginated,
+            Layout(_) | Order(_) => c.spread_layout,
+            Rotate => c.rotate,
+            Invert => c.paper_invert,
+            _ => true,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
     None,
@@ -188,6 +264,7 @@ pub enum Modal {
     Page,
     Search,
     Presets,
+    ViewMenu,
     Tab(TabId, f32, f32),
     Bars(Point<Pixels>),
     Note(Option<u64>),
@@ -239,7 +316,9 @@ fn desk_shortcut(k: &gpui::Keystroke) -> bool {
 fn repeatable(cmd: Cmd) -> bool {
     matches!(
         cmd,
-        Cmd::Prev
+        Cmd::Arrow { .. }
+            | Cmd::Scale(_)
+            | Cmd::Prev
             | Cmd::Next
             | Cmd::Home
             | Cmd::End
@@ -277,6 +356,10 @@ pub struct WorkspaceWindow {
     pub reveal: bool,
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
+    /// 每个窗口独立记录显示帧，不把短暂收起或菜单定位写入偏好。
+    pub last_hud_page: Option<(TabId, usize)>,
+    pub hud_dismissed: bool,
+    pub view_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 pub fn open_window(
@@ -360,7 +443,7 @@ pub fn open_window(
                 s.visible = true;
                 w.set_window_title(&format!("{}  —  AsakoView", filename(&s.meta.path)));
             }
-            let mut workspace = WorkspaceWindow {
+            WorkspaceWindow {
                 nav: Navigation::new(active),
                 ui: anim::Ui::new(app(cx).config.minimap_rail),
                 probes: Default::default(),
@@ -390,11 +473,10 @@ pub fn open_window(
                 reveal: true,
                 transferring: None,
                 hud_state: Default::default(),
-            };
-            if active.is_some() {
-                workspace.pulse_hud(cx);
+                last_hud_page: None,
+                hud_dismissed: false,
+                view_anchor: Default::default(),
             }
-            workspace
         })
     })
 }
@@ -415,7 +497,7 @@ impl WorkspaceWindow {
     }
     pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.nav.reading() {
-            edit(cx, id).brake(Instant::now());
+            edit(cx, id).freeze();
             state(cx).remember(id);
         }
         self.modal = Modal::Bars(e.position);
@@ -580,8 +662,23 @@ impl WorkspaceWindow {
             AppState::retire(old, false, Some(w), cx);
         }
         self.cancel_ink(cx);
+        if self.nav.reading() != Some(id) {
+            self.last_hud_page = None;
+            self.hud_state = Default::default();
+            self.hud_dismissed = false;
+        }
         self.nav.select(id);
-        self.pulse_hud(cx);
+        let caps = doc(cx, id).capabilities();
+        if !caps.canvas_annotations {
+            self.pen = false;
+        }
+        if !Cmd::Drawer(self.drawer).supported(caps) {
+            if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
+                self.drawer = i;
+            } else {
+                self.side = false;
+            }
+        }
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (
@@ -597,7 +694,7 @@ impl WorkspaceWindow {
                 && let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path)
             {
                 if b.restore(&mut s.layout, &mut s.view) {
-                    s.destination = Some(b.page);
+                    s.focus_page(b.page);
                     // 老版本书签可能含自由偏移；默认模式应立即按当前可用宽度回正。
                     let bounds = s.layout.bounds(s.view.zoom());
                     if s.view.scroll_x >= bounds.width
@@ -606,6 +703,8 @@ impl WorkspaceWindow {
                         || s.view.scroll_y <= -s.dimensions.1
                     {
                         s.jump(b.page);
+                    } else if s.paged.is_some() {
+                        s.constrain();
                     } else if !s.free_anchor {
                         s.view.scroll_x =
                             motion::horizontal(s.view.scroll_x, bounds.width, s.dimensions.0);
@@ -666,7 +765,7 @@ impl WorkspaceWindow {
             self.hud_state = Default::default();
             if let Some(id) = self.nav.active {
                 let book = edit(cx, id);
-                book.brake(Instant::now());
+                book.freeze();
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
                     book.search = Default::default();
@@ -678,13 +777,26 @@ impl WorkspaceWindow {
             self.activate(id, w, cx);
         }
     }
+    /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
+    pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        self.nav
+            .reading()
+            .is_none_or(|id| cmd.supported(doc(cx, id).capabilities()))
+    }
     pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
+        if !self.supports(cmd, cx) {
+            return;
+        }
         // 保留当前会话并不意味着可在主页用 Ctrl+W、Ctrl+S 等修改它。
         if self.nav.home
             && matches!(
                 cmd,
                 Close
+                    | ViewMenu
+                    | DismissHud
+                    | Arrow { .. }
+                    | Drawer(_)
                     | Tear
                     | Hand(_)
                     | Pen
@@ -716,7 +828,7 @@ impl WorkspaceWindow {
         if matches!(cmd, Hand(_) | Pen | Swap)
             && let Some(id) = self.nav.reading()
         {
-            edit(cx, id).brake(Instant::now());
+            edit(cx, id).freeze();
             state(cx).remember(id);
         }
         let old = self.modal;
@@ -870,6 +982,12 @@ impl WorkspaceWindow {
                 self.choice = 0;
                 w.focus(&self.focus, cx);
             }
+            ViewMenu => {
+                if old != Modal::ViewMenu {
+                    self.modal = Modal::ViewMenu;
+                }
+            }
+            DismissHud => self.dismiss_hud(),
             Presets => {
                 if old != Modal::Presets {
                     self.modal = Modal::Presets;
@@ -879,13 +997,30 @@ impl WorkspaceWindow {
                 self.modal = Modal::Search;
                 self.search(back, cx);
             }
-            Minimap | SelectionBar | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_)
-            | Cycle | Invert | Toolbar(_) | Hud(_) => {
+            Layout(_) | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar | FreeAnchor
+            | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Cycle | Invert | Toolbar(_)
+            | Hud(_) => {
                 let a = state(cx);
                 let c = &mut a.config;
                 match cmd {
                     Toolbar(mode) => c.toolbar = mode,
                     Hud(mode) => c.hud = mode,
+                    AutoHud => c.show_hud_on_page_change = !c.show_hud_on_page_change,
+                    Layout(_) | Order(_) | Scroll(_) => {
+                        match cmd {
+                            Layout(mode) => c.page_layout = mode,
+                            Order(order) => c.spread_order = order,
+                            Scroll(mode) => c.scroll_mode = mode,
+                            _ => unreachable!(),
+                        }
+                        // 活动和后台标签都从各自的当前页重排，切回时不再套用旧的行号。
+                        for s in a.sessions.values_mut() {
+                            if s.capabilities().paginated {
+                                s.arrange(c);
+                            }
+                        }
+                        self.last_hud_page = None;
+                    }
                     Gap(_) | Seam => {
                         c.page_gap = if let Gap(g) = cmd {
                             g
@@ -895,20 +1030,24 @@ impl WorkspaceWindow {
                             12.
                         };
                         for s in a.sessions.values_mut() {
-                            s.gap(c.page_gap);
+                            if s.capabilities().paginated {
+                                s.gap(c.page_gap);
+                            }
                         }
                     }
                     FreeAnchor => {
                         c.free_zoom_anchor = !c.free_zoom_anchor;
                         for s in a.sessions.values_mut() {
-                            s.brake(Instant::now());
+                            s.freeze();
                             s.free_anchor = c.free_zoom_anchor;
                             if !s.free_anchor && s.dimensions.0 > 0. {
-                                s.view.scroll_x = motion::horizontal(
-                                    s.view.scroll_x,
-                                    s.layout.bounds(s.view.zoom()).width,
-                                    s.dimensions.0,
-                                );
+                                let b = s.extent(s.view.zoom());
+                                s.view.scroll_x = b.x
+                                    + motion::horizontal(
+                                        s.view.scroll_x - b.x,
+                                        b.width,
+                                        s.dimensions.0,
+                                    );
                             }
                         }
                     }
@@ -943,7 +1082,10 @@ impl WorkspaceWindow {
                     }
                     _ => unreachable!(),
                 }
-                if old == Modal::Settings {
+                if old == Modal::Settings
+                    || (old == Modal::ViewMenu
+                        && matches!(cmd, Layout(_) | Order(_) | Scroll(_) | Seam))
+                {
                     self.modal = old;
                 }
                 app(cx).save();
@@ -955,7 +1097,6 @@ impl WorkspaceWindow {
                     return;
                 };
                 let s = edit(cx, id);
-                let page = s.current();
                 let start = s.displayed();
                 match cmd {
                     Copy => {
@@ -970,8 +1111,29 @@ impl WorkspaceWindow {
                         }
                         return;
                     }
-                    Prev => s.jump(page.saturating_sub(1)),
-                    Next => s.jump(page + 1),
+                    Prev | Next => {
+                        s.step_page(cmd == Next);
+                    }
+                    Arrow {
+                        horizontal,
+                        positive,
+                    } => {
+                        let delta = if positive { 1. } else { -1. };
+                        let b = s.extent(start.zoom());
+                        if horizontal && b.width <= s.dimensions.0 {
+                            if s.capabilities().paginated {
+                                s.step_page(positive != s.layout.rtl());
+                            }
+                        } else {
+                            s.roll(
+                                if horizontal { (delta, 0.) } else { (0., delta) },
+                                Instant::now(),
+                            );
+                            AppState::remember_soon(id, cx);
+                            cx.notify();
+                            return;
+                        }
+                    }
                     Home => s.jump(0),
                     End => s.jump(s.meta.pages.len() - 1),
                     Jump(i) => s.jump(i),
@@ -990,20 +1152,12 @@ impl WorkspaceWindow {
                 state(cx).remember(id);
             }
         }
-        if matches!(
-            cmd,
-            Next | Prev
-                | Home
-                | End
-                | Jump(_)
-                | Fit(_)
-                | Scale(_)
-                | Zoom(_)
-                | Hud(_)
-                | Clean
-                | Go
-                | NextHit(_)
-        ) {
+        // 跳页只按实际显示页变化唤醒，不能在命令发出时绕过关闭开关。
+        if matches!(cmd, Fit(_) | Scale(_) | Zoom(_))
+            && let Some(id) = self.nav.reading()
+        {
+            self.zoom_feedback(id, cx);
+        } else if matches!(cmd, Hud(_) | Clean | Go) {
             self.pulse_hud(cx);
         }
         cx.notify();
@@ -1041,6 +1195,8 @@ impl WorkspaceWindow {
                 }
                 "f" if shift => Clean,
                 "f" => Search,
+                "+" | "=" | "plus" | "add" => Scale(1.25),
+                "-" | "minus" | "subtract" => Scale(0.8),
                 "0" => Zoom(1.),
                 "1" => Fit(true),
                 "2" => Fit(false),
@@ -1064,6 +1220,10 @@ impl WorkspaceWindow {
                 "p" => Pen,
                 "h" => Hand(true),
                 "f11" => Clean,
+                "up" | "down" | "left" | "right" => Arrow {
+                    horizontal: matches!(key, "left" | "right"),
+                    positive: matches!(key, "down" | "right"),
+                },
                 "pageup" => Prev,
                 "pagedown" => Next,
                 "home" => Home,
@@ -1072,7 +1232,7 @@ impl WorkspaceWindow {
                     if !self.space
                         && let Some(id) = self.nav.reading()
                     {
-                        edit(cx, id).brake(Instant::now());
+                        edit(cx, id).freeze();
                         state(cx).remember(id);
                     }
                     self.space = true;
@@ -1140,7 +1300,8 @@ impl Render for WorkspaceWindow {
                 this.open_files(p.paths().to_vec(), false, w, cx)
             }))
             .child(self.tabbar(w, cx));
-        if app(cx).config.toolbar.visible(self.clean && !self.nav.home) {
+        // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
+        if self.nav.home && app(cx).config.toolbar.visible(false) {
             root = root.child(self.toolbar(w, cx));
         }
         if let Some(id) = self.nav.reading() {
@@ -1155,13 +1316,16 @@ impl Render for WorkspaceWindow {
                 w.scale_factor() as f64,
             );
             let s = edit(cx, id);
-            if s.dimensions != dims {
-                s.dimensions = dims;
-                s.constrain();
-            }
+            s.resize_view(dims);
             let v = s.frame(now);
             if s.motion.is_some() {
                 w.request_animation_frame();
+            }
+            // 用正在画的页而非滚轮的远端目标，避免大步滚动时提前跳号。
+            let page = s.layout.spread_range(s.current_at(&v)).start;
+            self.track_hud_page(id, page, cx);
+            if app(cx).config.toolbar.visible(self.clean) {
+                root = root.child(self.toolbar(w, cx));
             }
             if width > 0. {
                 // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
@@ -1194,7 +1358,7 @@ impl Render for WorkspaceWindow {
                 root = root.child(tools.opacity(progress).mt(px(5. * (1. - progress))));
             }
             let opacity = self.hud_opacity(&mut frame, cx);
-            if opacity > 0. {
+            if opacity > 0. && self.supports(Cmd::ViewMenu, cx) {
                 root = root.child(
                     self.hud(id, &v, w, cx)
                         .opacity(opacity)
@@ -1204,7 +1368,11 @@ impl Render for WorkspaceWindow {
             if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
                 root = root.child(badge);
             }
-            if self.pen && self.modal == Modal::None && !self.inline_ink(w, cx) {
+            if self.pen
+                && self.supports(Cmd::Pen, cx)
+                && self.modal == Modal::None
+                && !self.inline_ink(w, cx)
+            {
                 let alpha = self.ui.tool_pop.value();
                 root = root.child(
                     self.ink_tools(cx)

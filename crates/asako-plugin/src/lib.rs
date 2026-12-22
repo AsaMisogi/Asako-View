@@ -113,7 +113,13 @@ fn load(plugin: Plugin) -> Result<Installed> {
             &plugin.directory,
             m.entry.as_deref().unwrap_or(Path::new("main.rhai")),
         )?;
-        Kind::Script(Script::compile(&source, &m.commands)?)
+        // 已禁用脚本仅登记源码、延迟到启用后首次调用再编译，避免启动期无谓初始化 Rhai。
+        let script = if plugin.enabled {
+            Script::compile(&source, &m.commands)?
+        } else {
+            Script::deferred(source, &m.commands)
+        };
+        Kind::Script(script)
     };
     Ok(Installed { plugin, kind })
 }

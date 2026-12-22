@@ -8,6 +8,37 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// 每行的页数。双页从第一页配对，不额外插入封面空白。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageLayoutMode {
+    #[default]
+    Single,
+    Double,
+}
+
+/// 只交换物理槽位；页码、搜索结果和标注仍使用原书顺序。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpreadOrder {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+}
+
+/// 传统切页限制在一行内平移；连续模式使用整本书的行程。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollMode {
+    #[default]
+    Continuous,
+    Paged,
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// 两条工具栏分别记录策略，而非把一次 F11 临时隐藏存成下次启动的状态。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +151,15 @@ pub struct AppConfig {
     pub free_zoom_anchor: bool,
     pub minimap_rail: bool,
     pub show_selection_bar: bool,
+    /// 仅控制翻页唤醒，不改变常显/隐藏策略与手动呼出。
+    #[serde(default = "yes")]
+    pub show_hud_on_page_change: bool,
+    #[serde(default)]
+    pub page_layout: PageLayoutMode,
+    #[serde(default)]
+    pub spread_order: SpreadOrder,
+    #[serde(default)]
+    pub scroll_mode: ScrollMode,
     pub page_gap: f64,
     pub theme_id: String,
     pub dark_invert: bool,
@@ -149,6 +189,10 @@ impl Default for AppConfig {
             free_zoom_anchor: false,
             minimap_rail: false,
             show_selection_bar: true,
+            show_hud_on_page_change: true,
+            page_layout: Default::default(),
+            spread_order: Default::default(),
+            scroll_mode: Default::default(),
             page_gap: 0.,
             theme_id: "paper".into(),
             dark_invert: false,
@@ -216,6 +260,14 @@ mod tests {
         std::fs::write(&path, "dark_invert = true")?;
         let mut config = AppConfig::load(&path)?;
         assert!(config.dark_invert && !config.reduce_motion);
+        assert!(config.show_hud_on_page_change);
+        assert_eq!(config.page_layout, PageLayoutMode::Single);
+        assert_eq!(config.spread_order, SpreadOrder::LeftToRight);
+        assert_eq!(config.scroll_mode, ScrollMode::Continuous);
+        config.show_hud_on_page_change = false;
+        config.page_layout = PageLayoutMode::Double;
+        config.spread_order = SpreadOrder::RightToLeft;
+        config.scroll_mode = ScrollMode::Paged;
         config.reduce_motion = true;
         config.save(&path)?;
         assert_eq!(config, AppConfig::load(&path)?);

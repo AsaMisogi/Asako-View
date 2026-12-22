@@ -51,6 +51,9 @@ impl DocumentSession {
         self.current_at(&self.view)
     }
     pub fn current_at(&self, v: &ViewportState) -> usize {
+        if let Some(page) = self.paged {
+            return self.focus_in_spread(page, v);
+        }
         // 明确跳页在真正抵达时才覆盖阅读线，保留 10% 多页同屏指定末页的语义。
         if *v == self.view
             && let Some(page) = self.destination
@@ -63,51 +66,163 @@ impl DocumentSession {
             .visible(v.scroll_y, self.dimensions.1, z)
             .start
             .min(self.meta.pages.len() - 1);
-        let offset = (self.layout.size(first).height * z * 0.45).min(self.dimensions.1 * 0.35);
-        self.layout
+        let row = self.layout.row_bounds(self.layout.row_of(first), z);
+        let offset = (row.height * 0.45).min(self.dimensions.1 * 0.35);
+        let page = self
+            .layout
             .visible(v.scroll_y + offset, 1., z)
             .start
-            .min(self.meta.pages.len() - 1)
+            .min(self.meta.pages.len() - 1);
+        self.focus_in_spread(page, v)
+    }
+    /// 整组可见时优先保留指定页。放大后横移到配页，再换单页应保留眼前的那张纸。
+    fn focus_in_spread(&self, page: usize, v: &ViewportState) -> usize {
+        if self.destination.is_some() && *v == self.view {
+            return page;
+        }
+        let z = v.zoom();
+        let pages = self.layout.spread_range(page);
+        let r = self.layout.row_bounds(self.layout.row_of(page), z);
+        if pages.len() == 2 && r.width > self.dimensions.0 {
+            let x = v.scroll_x + self.dimensions.0 / 2.;
+            for i in pages {
+                let p = self.layout.page_rect(i, z);
+                if (p.x..p.x + p.width).contains(&x) {
+                    return i;
+                }
+            }
+        }
+        page
+    }
+    /// 全书与传统模式都使用文档绝对坐标。只替换可平移边界，瓦片、字框、墨迹不需要第二套变换。
+    pub fn extent(&self, z: f64) -> TextRect {
+        motion::extent(&self.layout, self.paged, z)
     }
     pub fn constrain(&mut self) {
         let (w, h, _) = self.dimensions;
-        let b = self.layout.bounds(self.view.zoom());
+        let b = self.extent(self.view.zoom());
         let limit = |p: f64, length: f64, screen: f64| {
             let (min, span) = motion::limits(length, screen);
             p.clamp(min, min + span)
         };
-        self.view.scroll_x = if self.free_anchor {
-            limit(self.view.scroll_x, b.width, w)
-        } else {
-            motion::horizontal(self.view.scroll_x, b.width, w)
-        };
-        self.view.scroll_y = limit(self.view.scroll_y, b.height, h);
+        let x = self.view.scroll_x - b.x;
+        self.view.scroll_x = b.x
+            + if self.free_anchor {
+                limit(x, b.width, w)
+            } else {
+                motion::horizontal(x, b.width, w)
+            };
+        self.view.scroll_y = b.y + limit(self.view.scroll_y - b.y, b.height, h);
+    }
+    /// 搜索、书签和主动跳转必须同步更新页锁，不能只设置阅读线。
+    pub fn focus_page(&mut self, page: usize) {
+        self.destination = Some(page);
+        if self.paged.is_some() {
+            self.paged = Some(page);
+        }
     }
     pub fn jump(&mut self, page: usize) {
         let page = page.min(self.meta.pages.len() - 1);
-        self.destination = Some(page);
-        let r = self.layout.page_rect(page, self.view.zoom());
-        self.view.scroll_y = r.y - 10.;
-        self.view.scroll_x = r.x + (r.width - self.dimensions.0).min(0.) * 0.5;
+        self.focus_page(page);
+        // 传统模式可能从整组翻到落单末页，或切入尺寸不同的插页；显式适配应跟随新行。
+        if self.paged.is_some()
+            && let Some(width) = self.fitted
+        {
+            self.fit_scale(page, width);
+        }
+        let row = self.layout.row_of(page);
+        let r = self.layout.row_bounds(row, self.view.zoom());
+        let (w, h, _) = self.dimensions;
+        let p = self.layout.page_rect(page, self.view.zoom());
+        let top = if p.y >= r.y + h { p.y } else { r.y };
+        self.view.scroll_y = top - if self.paged.is_some() { 12. } else { 10. };
+        // 一组能放下就整组居中，放大后跳到指定的那一侧（右翻书从右边缘起读）。
+        self.view.scroll_x = if r.width <= w {
+            r.x + (r.width - w) / 2.
+        } else if self.layout.rtl() {
+            p.x + p.width - w
+        } else {
+            p.x
+        };
         self.constrain();
+    }
+    /// “上一组”从本组首张向前找，避免奇数末页和从右页出发时跳错一组。
+    pub fn step_page(&mut self, forward: bool) -> bool {
+        let range = self.layout.spread_range(self.current());
+        let page = if forward {
+            range.end
+        } else if range.start > 0 {
+            self.layout.spread_range(range.start - 1).start
+        } else {
+            return false;
+        };
+        if page >= self.meta.pages.len() {
+            return false;
+        }
+        self.jump(page);
+        true
+    }
+    fn fit_scale(&mut self, page: usize, width: bool) {
+        let (w, h, _) = self.dimensions;
+        let z = self.layout.fit_zoom(page, w - 32., h - 24., width);
+        self.view.zoom_at(&self.layout, (0., 0.), z);
     }
     pub fn fit(&mut self, width: bool) {
         let i = self.current();
-        let p = self.layout.size(i);
-        let (w, h, _) = self.dimensions;
-        let z = (w - 32.) / p.width;
-        self.view.zoom_at(
-            &self.layout,
-            (0., 0.),
-            if width {
-                z
-            } else {
-                z.min((h - 24.) / p.height)
-            },
-        );
+        self.fitted = Some(width);
+        if self.paged.is_none() {
+            self.fit_scale(i, width);
+        }
         self.jump(i);
     }
+    /// 重排只做一次坐标迁移。以当前页内阅读线为锚，不把已经读到半页的用户送回页首。
+    fn reflow(&mut self, change: impl FnOnce(&mut Self, usize)) {
+        self.freeze();
+        let i = self.current();
+        let z = self.view.zoom();
+        let before = self.layout.page_rect(i, z);
+        let old = self.view.clone();
+        change(self, i);
+        let (w, h, _) = self.dimensions;
+        if w == 0. {
+            return;
+        }
+        self.focus_page(i);
+        if let Some(width) = self.fitted {
+            self.fit_scale(i, width);
+        }
+        let after = self.layout.page_rect(i, self.view.zoom());
+        let scale = self.view.zoom() / z;
+        let offset = old.scroll_y - before.y;
+        let line = (h * 0.35).min(before.height * 0.45);
+        self.view.scroll_y = after.y
+            + if offset <= 0. {
+                offset
+            } else {
+                (offset + line) * scale - line
+            };
+        let row = self
+            .layout
+            .row_bounds(self.layout.row_of(i), self.view.zoom());
+        self.view.scroll_x = if row.width <= w && (!self.free_anchor || self.fitted.is_some()) {
+            row.x + (row.width - w) / 2.
+        } else {
+            after.x + (old.scroll_x + w / 2. - before.x) * scale - w / 2.
+        };
+        self.constrain();
+        self.advance();
+    }
+    pub fn arrange(&mut self, c: &AppConfig) {
+        self.reflow(|s, i| {
+            let caps = s.capabilities();
+            if caps.spread_layout {
+                s.layout.arrange(c.page_layout, c.spread_order);
+            }
+            s.paged = (caps.paginated && c.scroll_mode == ScrollMode::Paged).then_some(i);
+        });
+    }
     pub fn zoom(&mut self, z: f64) {
+        self.fitted = None;
         self.destination = None;
         let (w, h, _) = self.dimensions;
         self.view.zoom_at(&self.layout, (w / 2., h / 2.), z);
@@ -115,6 +230,7 @@ impl DocumentSession {
     }
     pub fn rotate(&mut self) {
         use Rotation::*;
+        self.fitted = None;
         let i = self.current();
         self.destination = Some(i);
         let old = self.layout.page_rect(i, self.view.zoom());
@@ -136,16 +252,28 @@ impl DocumentSession {
         self.invalidate_content();
     }
     pub fn gap(&mut self, gap: f64) {
-        let i = self.current();
-        let top = self.layout.page_rect(i, self.view.zoom()).y;
-        self.layout.set_gap(gap);
-        self.view.scroll_y += self.layout.page_rect(i, self.view.zoom()).y - top;
-        self.advance();
-        self.stop_input();
-        self.constrain();
+        self.reflow(|s, _| s.layout.set_gap(gap));
     }
-    fn pages(&self, v: &ViewportState) -> Range<usize> {
-        self.layout.visible(v.scroll_y, self.dimensions.1, v.zoom())
+    /// 所有覆盖层与相邻倍率接力都从这里拿候选页，传统模式永远不跨行。
+    pub fn pages(&self, v: &ViewportState) -> Range<usize> {
+        if let Some(page) = self.paged {
+            self.layout.spread_range(page)
+        } else {
+            self.layout.visible(v.scroll_y, self.dimensions.1, v.zoom())
+        }
+    }
+    /// 先二分定位行，再按两张真实纸面的半开矩形命中；装订缝及短页上下留白不可落笔。
+    fn hit_page(&self, x: f64, y: f64) -> Option<usize> {
+        let v = &self.view;
+        let pages = if self.paged.is_some() {
+            self.pages(v)
+        } else {
+            self.layout.visible(v.scroll_y + y, 1., v.zoom())
+        };
+        pages.into_iter().find(|&i| {
+            let p = relative(&self.layout, i, v);
+            (p.x..p.x + p.width).contains(&x) && (p.y..p.y + p.height).contains(&y)
+        })
     }
     fn layers(&self, v: &ViewportState, night: bool) -> Vec<(Key, TextRect)> {
         let (w, h, dpi) = self.dimensions;
@@ -269,7 +397,9 @@ impl DocumentSession {
                 color,
             ));
         };
-        annotations::paint_marks(notes.list(&self.meta), pages.clone(), v.zoom(), &mut add);
+        if self.capabilities().canvas_annotations {
+            annotations::paint_marks(notes.list(&self.meta), pages.clone(), v.zoom(), &mut add);
+        }
         let hits = &self.search.hits;
         let start = hits.partition_point(|hit| hit.page < pages.start);
         for (i, hit) in hits
@@ -304,7 +434,7 @@ fn overlaps(a: TextRect, b: TextRect) -> bool {
     a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
-/// 仅有缺口时，每页每帧至多扫描一次共享 LRU。先按同书、同页、旋转和
+/// 仅有缺口时，每帧至多扫描一次共享 LRU。先按同书、同页、旋转和
 /// 滤镜过滤，再用本帧纸面原点重投影；不持有纹理，也不沿用旧屏幕坐标。
 #[derive(Default)]
 struct Relay {
@@ -377,7 +507,7 @@ fn paint(
     let Some(s) = app(cx).sessions.get(&id) else {
         return;
     };
-    let night = app(cx).config.dark_invert;
+    let night = s.capabilities().paper_invert && app(cx).config.dark_invert;
     let gap = app(cx).config.page_gap;
     let layers = s.layers(v, night);
     let demand = s.demand(v, &layers, night);
@@ -393,6 +523,7 @@ fn paint(
     let s = a.sessions.get_mut(&id).unwrap();
     let cache = &mut a.cache.lru;
     s.painted.clear();
+    let pages = s.pages(v);
     let mut draw = |key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
         let b = bounds(rect, area.origin);
         // 用内容遮罩裁掉缺口以外的部分。直接裁源纹理会把 UV 取整到旧倍率的
@@ -416,6 +547,7 @@ fn paint(
     };
     let mut relay = Relay::default();
     let mut relay_page = None;
+    let mut candidates = None;
     for (index, &(key, r)) in layers.iter().enumerate() {
         let base = matches!(key.0.layer, Layer::Base { .. });
         let page = key.0.page;
@@ -456,8 +588,21 @@ fn paint(
         }
         if relay_page != Some(page) {
             let origin = relative(&s.layout, page, v);
+            // 多页同屏时共用候选键，不为每张缺底图的纸再遍历整份缓存。
+            let keys = candidates.get_or_insert_with(|| {
+                cache
+                    .keys()
+                    .copied()
+                    .filter(|k| {
+                        k.0.document == key.0.document
+                            && k.1 == night
+                            && pages.contains(&k.0.page)
+                            && matches!(k.0.layer, Layer::Detail(_))
+                    })
+                    .collect::<Vec<_>>()
+            });
             relay.load(
-                cache.keys().copied(),
+                keys.iter().copied(),
                 key,
                 s.layout.size(page),
                 origin,
@@ -480,7 +625,9 @@ fn paint(
     if progress {
         let s = doc(cx, id);
         let (min, span) = motion::limits(s.layout.bounds(v.zoom()).height, s.dimensions.1);
-        let fraction = if span > 0. {
+        let fraction = if s.paged.is_some() {
+            (s.layout.row_of(s.current_at(v)) + 1) as f32 / s.layout.row_count() as f32
+        } else if span > 0. {
             ((v.scroll_y - min) / span).clamp(0., 1.) as f32
         } else {
             1.
@@ -499,10 +646,15 @@ fn paint(
 impl WorkspaceWindow {
     pub fn reader(&self, id: TabId, v: &ViewportState, cx: &Context<Self>) -> Div {
         let display = v.clone();
-        let progress = !self.clean && app(cx).config.toolbar != BarPolicy::Hidden;
+        let progress = doc(cx, id).capabilities().paginated
+            && !self.clean
+            && app(cx).config.toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
-        } else if self.hand || self.space {
+        } else if self.hand
+            || self.space
+            || (!doc(cx, id).capabilities().text_selection && !self.pen)
+        {
             CursorStyle::OpenHand
         } else if self.pen {
             CursorStyle::Crosshair
@@ -538,7 +690,7 @@ impl WorkspaceWindow {
     }
     fn pinch(&mut self, e: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
-        if self.drag.is_some() {
+        if self.drag.is_some() || !doc(cx, id).capabilities().canvas_zoom {
             return;
         }
         let cursor = self.local(e.position, cx);
@@ -563,11 +715,13 @@ impl WorkspaceWindow {
         if self.drag.is_some() {
             return;
         }
-        let zooming = !e.modifiers.shift && (e.modifiers.control ^ app(cx).config.swap_wheel_zoom);
+        let zooming = doc(cx, id).capabilities().canvas_zoom
+            && !e.modifiers.shift
+            && (e.modifiers.control ^ app(cx).config.swap_wheel_zoom);
         let cursor = self.local(e.position, cx);
         let s = edit(cx, id);
         let now = Instant::now();
-        let before = s.view.clone();
+        let before = s.view.zoom();
         let axes = |x: f64, y: f64| {
             if e.modifiers.shift && x == 0. {
                 (-y, 0.)
@@ -577,9 +731,7 @@ impl WorkspaceWindow {
         };
         if zooming {
             match e.delta {
-                ScrollDelta::Lines(d) => {
-                    s.zoom_wheel(cursor, motion::notches(d.y, false) * 72., now)
-                }
+                ScrollDelta::Lines(d) => s.zoom_wheel(cursor, motion::notches(d.y, false), now),
                 ScrollDelta::Pixels(d)
                     if e.touch_phase != TouchPhase::Cancelled
                         && (e.touch_phase == TouchPhase::Started || d.y != px(0.)) =>
@@ -591,30 +743,36 @@ impl WorkspaceWindow {
         } else {
             match e.delta {
                 ScrollDelta::Lines(d) => {
-                    let (x, y) = axes(d.x.into(), d.y.into());
-                    let scale = motion::notches(1., x != 0.);
-                    s.roll((x * scale, y * scale), now);
+                    let x = motion::notches(d.x, true);
+                    let y = motion::notches(d.y, e.modifiers.shift);
+                    s.roll(axes(x, y), now);
                 }
                 ScrollDelta::Pixels(d) => {
                     // Windows 已提供带减速的像素序列。直接跟随，包括最后一笔非零
                     // 位移；不记录抓手轨迹，Ended 也不再人为续一段惯性。
-                    if e.touch_phase == TouchPhase::Started || s.motion.is_some() {
+                    let delta = axes(f32::from(d.x).into(), f32::from(d.y).into());
+                    if e.touch_phase == TouchPhase::Started {
                         s.brake(now);
                     }
-                    let delta = axes(f32::from(d.x).into(), f32::from(d.y).into());
-                    if e.touch_phase != TouchPhase::Cancelled && delta != (0., 0.) {
+                    // 先让翻页器消费边界碎格；不要在触控板每个尾包上刹掉切页微动与防重状态。
+                    if e.touch_phase != TouchPhase::Cancelled
+                        && delta != (0., 0.)
+                        && !s.paged_wheel(delta.1 / 96., now)
+                    {
+                        if s.motion.is_some() {
+                            s.brake(now);
+                        }
                         s.pixels(delta);
                     }
                 }
             }
         }
-        if s.view != before {
-            if zooming {
-                self.zoom_feedback(id, cx);
-            }
-            state(cx).remember(id);
-            cx.notify();
+        if zooming && s.view.zoom() != before {
+            self.zoom_feedback(id, cx);
         }
+        AppState::remember_soon(id, cx);
+        // 即使目标已在边界，显示态可能还没追上，或刚好在本次输入中收尾。
+        cx.notify();
     }
     fn begin_drag(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
@@ -622,30 +780,29 @@ impl WorkspaceWindow {
         self.drag = None;
         let (x, y) = self.local(e.position, cx);
         let now = Instant::now();
-        edit(cx, id).brake(now);
+        edit(cx, id).freeze();
         state(cx).remember(id);
         cx.notify();
         let s = edit(cx, id);
-        if self.hand || self.space || e.button == MouseButton::Middle {
+        if self.hand
+            || self.space
+            || (!s.capabilities().text_selection && !self.pen)
+            || e.button == MouseButton::Middle
+        {
             s.track(now);
             self.drag = Some(Drag::Pan(e.position));
             return;
         }
         s.selection.clear();
-        let page = s
-            .layout
-            .visible(y + s.view.scroll_y, 1., s.view.zoom())
-            .start;
-        if page >= s.meta.pages.len() {
+        let Some(page) = s.hit_page(x, y) else {
             return;
-        }
+        };
         let p = relative(&s.layout, page, &s.view);
-        // 页外空白和装订缝均不参与命中，防止贴边点按吸到另一页。
-        if !(p.x..=p.x + p.width).contains(&x) || !(p.y..=p.y + p.height).contains(&y) {
+        if self.pen && s.capabilities().canvas_annotations {
+            self.start_ink(id, page, e.position, cx);
             return;
         }
-        if self.pen {
-            self.start_ink(id, page, e.position, cx);
+        if !s.capabilities().text_selection {
             return;
         }
         let (x, y) = ((x - p.x) / s.view.zoom(), (y - p.y) / s.view.zoom());
@@ -821,6 +978,96 @@ impl DocumentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spread_fit_hit_highlight_and_last_page_follow_the_same_paper() {
+        let mut s = test_session();
+        s.jump(41);
+        let mut c = AppConfig {
+            page_layout: PageLayoutMode::Double,
+            scroll_mode: ScrollMode::Paged,
+            ..Default::default()
+        };
+        let mark = TextRect {
+            x: 20.,
+            y: 18.,
+            width: 12.,
+            height: 7.,
+        };
+        s.search.hits = vec![
+            SearchMatch {
+                page: 41,
+                rects: vec![mark],
+            },
+            SearchMatch {
+                page: 42,
+                rects: vec![mark],
+            },
+        ];
+        for order in [SpreadOrder::LeftToRight, SpreadOrder::RightToLeft] {
+            c.spread_order = order;
+            s.arrange(&c);
+            assert_eq!(s.current(), 41);
+            for gap in [0., 11.] {
+                s.gap(gap);
+                for _ in 0..4 {
+                    s.fit(false);
+                    let row = s.extent(s.view.zoom());
+                    assert!((row.width - 868.).abs() < 1e-7);
+                    assert!((row.y - s.view.scroll_y - (720. - row.height) / 2.).abs() < 1e-7);
+                    for page in 40..42 {
+                        let r = relative(&s.layout, page, &s.view);
+                        assert_eq!(
+                            s.hit_page(r.x + r.width / 2., r.y + r.height / 2.),
+                            Some(page)
+                        );
+                    }
+                    let mid = s.hit_page(450., 360.);
+                    if gap > 0. {
+                        assert_eq!(mid, None);
+                    } else {
+                        assert!(mid.is_some());
+                    }
+                    let marks = s.highlights(&s.view, &annotations::Notes::default());
+                    assert_eq!(marks.len(), 1);
+                    assert_eq!(s.hit_page(marks[0].0.x, marks[0].0.y), Some(41));
+                    assert!(
+                        s.layers(&s.view, false)
+                            .iter()
+                            .all(|(k, _)| (40..42).contains(&k.0.page))
+                    );
+                    s.rotate();
+                }
+            }
+        }
+        s.jump(519);
+        assert!(s.step_page(true));
+        assert_eq!(s.pages(&s.view), 520..521);
+        assert!(!s.step_page(true));
+        assert!(s.step_page(false));
+        assert_eq!(s.current(), 518);
+    }
+    #[test]
+    fn changing_order_keeps_the_enlarged_page_and_its_reading_line() {
+        let mut s = test_session();
+        let mut c = AppConfig {
+            page_layout: PageLayoutMode::Double,
+            scroll_mode: ScrollMode::Paged,
+            ..Default::default()
+        };
+        s.zoom(3.);
+        s.jump(41);
+        s.arrange(&c);
+        s.pixels((80., 220.));
+        let before = relative(&s.layout, 41, &s.view);
+        c.spread_order = SpreadOrder::RightToLeft;
+        s.arrange(&c);
+        assert_eq!(relative(&s.layout, 41, &s.view), before);
+        s.pixels((2200., 0.));
+        assert_eq!(s.current(), 40);
+        c.page_layout = PageLayoutMode::Single;
+        s.arrange(&c);
+        assert_eq!(s.current(), 40);
+    }
     #[test]
     fn dead_zone_is_in_screen_pixels() {
         let origin = point(px(140.), px(210.));

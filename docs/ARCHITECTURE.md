@@ -26,11 +26,11 @@ Asako-View/
 ├── Cargo.toml                  # Rust Workspace 定义
 ├── crates/
 │   ├── asako-core/             # 统一核心抽象层（与任何 UI 或 PDF 引擎无关）
-│   │   ├── document.rs         # DocumentBackend / DocumentSession / PageMetrics / Outline / SearchHit
-│   │   ├── viewport.rs         # 连续虚拟布局计算（Prefix-Sum O(log N) 定位、焦点缩放、无缝/卡片间距）
-│   │   ├── tile.rs             # 双层 LOD 瓦片金字塔调度、缩放层级量化、LRU 缓存预算策略
+│   │   ├── document.rs         # DocumentBackend / DocumentKind / DocumentCapabilities(11 项能力位) / Outline / SearchHit
+│   │   ├── viewport.rs         # 单页与双页对开虚拟布局（L1R2/L2R1、0px 无缝/装订缝、Prefix-Sum O(log N) 定位与无漂移缩放）
+│   │   ├── tile.rs             # 双层 LOD 瓦片金字塔调度、PaintTicket 在途保活队列、LRU 缓存预算策略
 │   │   ├── annotation.rs       # 通用标注数据模型（Highlight/Underline/Strikeout/Ink/Note）与 Undo/Redo 栈
-│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（滚轮方向、主题、间距、缓存上限、最近文件）
+│   │   ├── config.rs           # 用户配置模型与 TOML 持久化（布局/双页顺序/翻阅模式/底栏策略/滚轮/主题/书签）
 │   │   └── command.rs          # 统一命令注册表（供工具栏、快捷键、命令面板、插件共用）
 │   ├── asako-pdf/              # PDF 格式后端实现（基于 pdfium-render）
 │   │   ├── engine.rs           # 独占后台 PDF 工作线程 + 优先级调度 + 代次（Generation）瞬时取消
@@ -81,13 +81,15 @@ Asako-View/
 
 ### 3. 在途保活差分调度（`PaintTicket`）与相邻倍率瓦片接力
 - 将「文档内容失效（`content_gen`：仅在关闭、写回、旋转、切换夜读滤镜时推进）」与「视口需求变更」彻底解耦。
-- 后台 PDF 工作线程维护五级可原地升档队列（`PriorityQueue::pop_ranked` + `PaintTicket`）：
-  1. `VisibleBase`：当前显示视口内缺失的整页基础层
-  2. `VisibleTile`：当前显示视口中心优先的高清瓦片
-  3. `Landing`：滚动/缩放落点与预测方向的关键图块
-  4. `Prefetch`：前后 ±2 页的预取基础层
-  5. `Thumbnail`：左侧栏与右侧 Minimap 并集去重后的低分辨率缩略图
-- 滚动与缩放仅按需差分并**保留交集在途工单**，已开工任务不被反复作废重算；排队中任务可随视口变化原地升档或无锁撤回，失败带 80/240/720ms 三次受限退避重试。
+- 后台 PDF 工作线程维护七级可原地升档队列（`PriorityQueue::pop_ranked` + `PaintTicket`）：
+  1. `P0 VisibleBase`：当前显示视口内缺失的整页基础层
+  2. `P1 VisibleTile`：当前显示视口中心优先的高清瓦片
+  3. `P2 Text`：用户正在进行的划词与字符框提取
+  4. `P3 Landing`：滚动/缩放落点与预测方向的关键图块
+  5. `P4 Prefetch`：前后 ±2 页的预取基础层
+  6. `P5 Thumbnail`：左侧栏与右侧 Minimap 并集去重后的低分辨率缩略图
+  7. `P6 Search`：全文搜索后台分页索引（每页主动让出，且在取消时立即从队列移除）
+- 说明：PDFium 的矩阵局部裁剪接口（`FPDF_RenderPageBitmapWithMatrix`）为单次同步调用，但因瓦片严格裁剪为 512×512 物理像素（实测 0.4–6 ms）且 Base 封顶 1440 px（实测 6–16 ms），不存在整页 300 ms 级阻塞；滚动与缩放期间按需差分并**保留交集在途工单**，排队中任务可原地升档或无锁撤回，失败带 80/240/720ms 三次受限退避重试。
 - 缩放期间若目标级瓦片尚未到达，`canvas.rs` 的 `Relay` 自动检索同书、同页、同旋转、同滤镜下最近相邻倍率的已缓存瓦片，用当前显示视口坐标精确重投影并经 `ContentMask` 裁剪兜底，目标块到达后直接无缝替换。
 
 ### 4. 严格的显存/内存 LRU 预算与 GPUI `drop_image` 卫生
@@ -115,3 +117,12 @@ Asako-View/
   2. **脚本命令 Mod（`main.rhai`）**：注册到命令面板（`Ctrl+K`）与工具栏插件菜单，可读取当前文档元信息（文件名、总页数、当前页、选中文本）并执行动作（写入剪贴板、弹出通知、跳页、插入标注等）。
   3. **划词快捷动作 Mod**：注册到划词悬浮栏，选中任意文字一键触发自定义加工（如「复制为带出处 Markdown 引用」「字数统计」）。
 - 设置面板内提供可视化「插件管理器」：查看已装 Mod、一键开关启用/禁用、热重载插件目录、一键在资源管理器中打开 `plugins` 文件夹。
+
+## 七、面向未来的多格式文档能力架构（`DocumentCapabilities`）
+
+随着 AsakoView 从原生 PDF 阅读器逐步演进为统一本地文档工作台（图片/漫画包、Markdown、EPUB、纯文本等），不同格式天然拥有差异化的专属能力（例如图片/漫画需要双页对开、右翻顺序与画布缩放但没有字符划词和 PDF 写回；Markdown/EPUB 需要目录大纲、全文检索和字号重排而非画布旋转）。
+
+为避免前端 UI 散落大量 `if kind == Pdf` 硬编码，系统在 `asako-core/src/document.rs` 中建立了声明式的 **能力驱动 UI 契约**：
+- `DocumentKind` 枚举预留 `Pdf`、`Image`、`Comic`、`Markdown`、`Epub`、`PlainText` 六类格式。
+- 每份文档通过 `DocumentMetadata::capabilities() -> DocumentCapabilities` 对外声明 11 项原子能力：`paginated`、`spread_layout`、`canvas_zoom`、`rotate`、`text_selection`、`text_search`、`canvas_annotations`、`outline`、`thumbnails`、`save_back`、`paper_invert`。
+- 前端工具栏（`tabbar.rs`）、侧栏页签（`sidebar.rs`）、底部阅读栏与视图下拉（`overlays.rs`）、右键菜单及命令路由（`window.rs`）全部通过能力位决定按钮显隐与快捷键生效范围。未来接入任何新格式引擎，只需实现 `DocumentBackend` 并声明对应能力位即可自动获得干净、克制、专属的界面形态。

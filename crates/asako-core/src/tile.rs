@@ -119,15 +119,24 @@ pub fn visible_tiles(size: PageMetrics, visible: TextRect, scale: f64) -> Vec<Ti
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
+    /// P0：当前视野缺失的基础页底图。
     VisibleBase,
+    /// P1：当前视野中心优先的高清瓦片。
     VisibleTile,
+    /// P2：用户正在进行的划词与页面字符提取。
+    Text,
+    /// P3：滚动/缩放落点与预测方向图块。
     Landing,
+    /// P4：相邻页面预渲染。
     Prefetch,
+    /// P5：侧栏缩略图与右侧 Minimap。
     Thumbnail,
+    /// P6：全文搜索后台分页索引（最低优先级，每页主动让出）。
+    Search,
 }
 
 /// 各级独立 FIFO，避免同一优先级任务在快速连续输入时倒序或饥饿。
-pub struct PriorityQueue<T>([VecDeque<T>; 5]);
+pub struct PriorityQueue<T>([VecDeque<T>; 7]);
 impl<T> Default for PriorityQueue<T> {
     fn default() -> Self {
         Self(Default::default())
@@ -410,8 +419,10 @@ mod tests {
         let (a, b) = (ViewportClock::default(), ViewportClock::default());
         let mut q = PriorityQueue::default();
         for (p, id) in [
+            (Priority::Search, 5),
             (Priority::Thumbnail, 4),
             (Priority::VisibleTile, 0),
+            (Priority::Text, 6),
             (Priority::VisibleBase, 2),
             (Priority::Prefetch, 3),
             (Priority::VisibleTile, 1),
@@ -425,7 +436,7 @@ mod tests {
             std::iter::from_fn(|| q.pop())
                 .map(|v| v.0)
                 .collect::<Vec<_>>(),
-            [2, 0, 1, 3, 4]
+            [2, 0, 1, 6, 3, 4, 5]
         );
     }
 

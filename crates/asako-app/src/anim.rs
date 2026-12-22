@@ -315,6 +315,7 @@ impl Ui {
         match page {
             Some(SettingsPage::Reading) => {
                 update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion);
+                update(Cmd::AutoHud, c.show_hud_on_page_change);
                 update(Cmd::Invert, c.dark_invert);
                 update(Cmd::Swap, c.swap_wheel_zoom);
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
@@ -337,9 +338,11 @@ impl Ui {
 impl WorkspaceWindow {
     pub fn animate_ui(&mut self, frame: &mut Frame, cx: &App) {
         let reading = self.nav.reading().is_some();
+        let mini = f32::from(app(cx).config.minimap_rail && self.supports(Cmd::Minimap, cx));
+        let has_select = self.supports(Cmd::Hand(false), cx);
         let ui = &mut self.ui;
         let side = f32::from(self.side && !self.clean);
-        let mini = f32::from(app(cx).config.minimap_rail);
+
         // 主页不再画正文，保留返回时的可用宽度，避免切回时重跑两侧入场。
         if reading {
             ui.drawer.to(side, 175, frame);
@@ -348,7 +351,12 @@ impl WorkspaceWindow {
             ui.drawer = Tween::at(side);
             ui.rail = Tween::at(mini);
         }
-        let mode = if self.pen { 2. } else { f32::from(self.hand) };
+        // 无文字层时隐藏第一个槽位，背板跟随实际热区而非 PDF 的固定下标。
+        let mode = if self.pen {
+            1. + f32::from(has_select)
+        } else {
+            f32::from(self.hand && has_select)
+        };
         if ui.mode.target != mode {
             ui.tool_pop = Tween::default();
         }

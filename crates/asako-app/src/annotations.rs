@@ -440,7 +440,10 @@ impl WorkspaceWindow {
         let s = doc(cx, id);
         let z = view.zoom();
         let (width, height, _) = s.dimensions;
-        let pages = s.layout.visible(view.scroll_y, height, z);
+        if !s.capabilities().canvas_annotations {
+            return vec![];
+        }
+        let pages = s.pages(view);
         let marks = app(cx).notes.list(&s.meta);
         let start = marks.partition_point(|m| m.annotation.page < pages.start);
         let mut pins = vec![];
@@ -573,7 +576,7 @@ impl WorkspaceWindow {
                 s.advance();
                 s.selection.clear();
                 state(cx).remember(id);
-                self.pulse_hud(cx);
+                // 页码变化交给显示帧统一决定是否唤醒底栏。
             }
             _ => {
                 let note = if let Modal::Note(key) = previous {
@@ -611,7 +614,11 @@ impl WorkspaceWindow {
         use Annotate::*;
         let s = doc(cx, id);
         let t = theme(cx);
+        let caps = s.capabilities();
         let note = matches!(self.modal, Modal::Note(_));
+        if (!note && !caps.text_selection) || (note && !caps.canvas_annotations) {
+            return None;
+        }
         let editing = matches!(self.modal, Modal::Note(Some(_)));
         if (!note
             && (!app(cx).config.show_selection_bar
@@ -633,12 +640,21 @@ impl WorkspaceWindow {
             1 | 2 => extensions.len() as f32 * 36. + 14.,
             _ => 46.,
         };
-        let width = if note { 336. } else { 248. + extra };
+        let width = if note {
+            336.
+        } else if caps.canvas_annotations {
+            248. + extra
+        } else {
+            48. + extra
+        };
         let screen = w.viewport_size();
         let (x, y) = if editing {
             (left + 8., top + 8.)
         } else {
             let (page, _) = s.selection.text.as_ref()?;
+            if !note && !s.pages(v).contains(page) {
+                return None;
+            }
             let z = v.zoom();
             let p = s.layout.page_rect(*page, z);
             let mut visible = s.selection.lines.iter().filter_map(|&r| {
@@ -700,39 +716,39 @@ impl WorkspaceWindow {
                     cx,
                 ));
         } else {
-            tools = tools
-                .child(self.button_in(
-                    anim::IconId("selection", "copy", 0),
-                    "复制|Ctrl+C",
-                    Cmd::Copy,
-                    false,
-                    cx,
-                ))
-                .child(line(t));
-            tools = tools.child(swatches(cx));
-            tools = tools
-                .child(line(t))
-                .child(self.button_in(
-                    anim::IconId("selection", "underline", 0),
-                    "下划线",
-                    Cmd::Mark(Underline),
-                    false,
-                    cx,
-                ))
-                .child(self.button_in(
-                    anim::IconId("selection", "strike", 0),
-                    "删除线",
-                    Cmd::Mark(Strike),
-                    false,
-                    cx,
-                ))
-                .child(self.button_in(
-                    anim::IconId("selection", "note", 0),
-                    "添加备注",
-                    Cmd::Mark(Note(None)),
-                    false,
-                    cx,
-                ));
+            tools = tools.child(self.button_in(
+                anim::IconId("selection", "copy", 0),
+                "复制|Ctrl+C",
+                Cmd::Copy,
+                false,
+                cx,
+            ));
+            if caps.canvas_annotations {
+                tools = tools.child(line(t)).child(swatches(cx));
+                tools = tools
+                    .child(line(t))
+                    .child(self.button_in(
+                        anim::IconId("selection", "underline", 0),
+                        "下划线",
+                        Cmd::Mark(Underline),
+                        false,
+                        cx,
+                    ))
+                    .child(self.button_in(
+                        anim::IconId("selection", "strike", 0),
+                        "删除线",
+                        Cmd::Mark(Strike),
+                        false,
+                        cx,
+                    ))
+                    .child(self.button_in(
+                        anim::IconId("selection", "note", 0),
+                        "添加备注",
+                        Cmd::Mark(Note(None)),
+                        false,
+                        cx,
+                    ));
+            }
             if !extensions.is_empty() {
                 tools = tools.child(line(t));
                 if extensions.len() > 2 {

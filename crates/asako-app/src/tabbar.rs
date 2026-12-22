@@ -413,28 +413,52 @@ impl WorkspaceWindow {
     }
 
     pub fn inline_ink(&self, w: &Window, cx: &App) -> bool {
-        self.header(cx) > 36. && w.viewport_size().width >= px(900.)
+        self.header(cx) > 36. && w.viewport_size().width >= px(1040.)
     }
 
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let c = &app(cx).config;
-        let mut left = row().flex_none().gap(px(3.)).child(self.home_button(cx));
+        // 最小窗口缩短组间空白和图标槽，保留工具与实际倍率；笔盒仍可浮在画布上。
+        let narrow = w.viewport_size().width < px(790.);
+        let slot = if narrow { 26. } else { 30. };
+        let tool = |name, hint, cmd, on, cx: &Context<Self>| {
+            self.button(name, hint, cmd, on, cx).w(px(slot))
+        };
+        let mut left = row()
+            .flex_none()
+            .gap(px(if narrow { 0. } else { 3. }))
+            .child(self.home_button(cx).w(px(slot)));
         let mut middle = row().gap(px(8.)).flex_none();
-        let mut right = row().gap(px(2.)).flex_none();
+        let mut right = row().gap(px(if narrow { 0. } else { 2. })).flex_none();
         let reading = self.nav.reading();
-        if reading.is_some() {
+        if reading.is_some() && self.supports(Side, cx) {
             left = left
-                .child(self.button("side", "侧边栏", Side, self.side && !self.clean, cx))
+                .child(tool("side", "侧边栏", Side, self.side && !self.clean, cx))
                 .child(line(t));
         }
         left = left
-            .child(self.button("open", "打开 PDF|Ctrl+O", Open, false, cx))
-            .child(self.button("tear", "在新窗口打开|Ctrl+Shift+O", OpenSeparate, false, cx));
+            .child(tool("open", "打开 PDF|Ctrl+O", Open, false, cx))
+            .child(tool(
+                "tear",
+                "在新窗口打开|Ctrl+Shift+O",
+                OpenSeparate,
+                false,
+                cx,
+            ));
         if let Some(id) = reading {
-            left =
-                left.child(self.button("save", "写回保存到 PDF|Ctrl+S", SavePdf(false), false, cx));
+            let s = doc(cx, id);
+            let caps = s.capabilities();
+            if caps.save_back {
+                left = left.child(tool(
+                    "save",
+                    "写回保存到 PDF|Ctrl+S",
+                    SavePdf(false),
+                    false,
+                    cx,
+                ));
+            }
             // 背板在最底层独立移动，三个热区在过渡中始终不变。
             let mut modes = row()
                 .relative()
@@ -460,13 +484,22 @@ impl WorkspaceWindow {
                 ("hand", "抓手平移|H", Hand(true), self.hand),
                 ("ink", "手绘墨迹|P", Pen, self.pen),
             ] {
-                modes = modes.child(self.button(name, hint, cmd, active, cx).w(px(MODE)));
+                if !cmd.supported(caps) {
+                    continue;
+                }
+                modes = modes.child(tool(name, hint, cmd, active, cx).w(px(MODE)));
             }
-            middle = middle.child(modes);
+            if caps.text_selection || caps.canvas_annotations {
+                middle = middle.child(modes);
+            }
             // 窄窗用画布上的独立笔盒，保证色宽与主要工具都能直接点到。
             if self.pen && self.inline_ink(w, cx) {
                 middle = middle.child(self.ink_tools(cx).opacity(self.ui.tool_pop.value()));
-            } else if !self.pen && w.viewport_size().width >= px(790.) {
+            } else if !self.pen
+                && caps.text_selection
+                && caps.canvas_annotations
+                && w.viewport_size().width >= px(880.)
+            {
                 use annotations::Annotate::*;
                 let selected = !doc(cx, id).selection.lines.is_empty();
                 let mut marks = row();
@@ -476,7 +509,7 @@ impl WorkspaceWindow {
                     ("note", "添加批注", Note(None)),
                 ] {
                     if selected {
-                        marks = marks.child(self.button(name, hint, Mark(op), false, cx));
+                        marks = marks.child(tool(name, hint, Mark(op), false, cx));
                     } else {
                         marks = marks.child(
                             row()
@@ -495,39 +528,82 @@ impl WorkspaceWindow {
                 }
                 middle = middle.child(marks);
             }
-            right = right
-                .child(
-                    group(t)
-                        .child(self.button(
-                            "selbar",
-                            if c.show_selection_bar {
-                                "关闭划词悬浮条"
-                            } else {
-                                "开启划词悬浮条"
-                            },
-                            SelectionBar,
-                            c.show_selection_bar,
-                            cx,
-                        ))
-                        .child(self.button(
-                            "minimap",
-                            if c.minimap_rail {
-                                "切回常规滚动条"
-                            } else {
-                                "显示右侧缩略图条"
-                            },
-                            Minimap,
-                            c.minimap_rail,
-                            cx,
-                        )),
-                )
-                .child(self.button(
+            if caps.text_selection || caps.thumbnails {
+                let mut group = group(t);
+                if caps.text_selection {
+                    group = group.child(tool(
+                        "selbar",
+                        if c.show_selection_bar {
+                            "关闭划词悬浮条"
+                        } else {
+                            "开启划词悬浮条"
+                        },
+                        SelectionBar,
+                        c.show_selection_bar,
+                        cx,
+                    ));
+                }
+                if caps.thumbnails {
+                    group = group.child(tool(
+                        "minimap",
+                        if c.minimap_rail {
+                            "切回常规滚动条"
+                        } else {
+                            "显示右侧缩略图条"
+                        },
+                        Minimap,
+                        c.minimap_rail,
+                        cx,
+                    ));
+                }
+                right = right.child(group);
+            }
+            if ViewMenu.supported(caps) {
+                let active = self.modal == Modal::ViewMenu;
+                let glyph = anim::IconId("toolbar", "book", 0);
+                let anchor = self.view_anchor.clone();
+                // 记录真实槽位而非按右侧图标数量猜坐标，插件和不同格式增删工具都不影响锚点。
+                let button = row()
+                    .id("view-menu-trigger")
+                    .relative()
+                    .flex_none()
+                    .h(px(29.))
+                    .w(px(if narrow { 65. } else { 96. }))
+                    .mx(px(if narrow { 2. } else { 5. }))
+                    .justify_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if active { t.soft } else { t.chrome })
+                    .text_color(if active { t.accent } else { t.ink })
+                    .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                    .when(!narrow, |r| {
+                        r.child(self.glyph(glyph, 16., active, t.muted, cx))
+                    })
+                    .child(
+                        mono()
+                            .text_size(px(13.))
+                            .child(format!("{:.0}%", s.displayed().zoom() * 100.)),
+                    )
+                    .child(icon("down", 12.).text_color(t.muted))
+                    .child(
+                        gpui::canvas(move |b, _, _| anchor.set(b), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .tooltip(|_, cx| cx.new(|_| Tip("视图与缩放".into())).into())
+                    .on_click(cx.listener(|this, _, w, cx| this.act(ViewMenu, w, cx)));
+                right = right.child(self.icon_events(button, glyph, cx));
+            }
+            if caps.text_search {
+                right = right.child(tool(
                     "search",
                     "全文搜索|Ctrl+F",
                     Search,
                     self.modal == Modal::Search,
                     cx,
                 ));
+            }
             if app(cx)
                 .mods
                 .catalog
@@ -535,7 +611,7 @@ impl WorkspaceWindow {
                 .next()
                 .is_some()
             {
-                right = right.child(self.button(
+                right = right.child(tool(
                     "down",
                     "工具栏 Mod 命令",
                     Extensions(asako_plugin::Placement::Toolbar),
@@ -545,7 +621,7 @@ impl WorkspaceWindow {
             }
         }
         right = right
-            .child(self.button(
+            .child(tool(
                 "keys",
                 "命令面板|Ctrl+K",
                 Palette,
@@ -553,16 +629,18 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(line(t))
-            .child(self.button("theme", "切换主题", Cycle, false, cx))
-            .child(self.button("night", "夜间纸面", Invert, c.dark_invert, cx))
-            .child(self.button(
+            .child(tool("theme", "切换主题", Cycle, false, cx))
+            .when(self.supports(Invert, cx), |r| {
+                r.child(tool("night", "夜间纸面", Invert, c.dark_invert, cx))
+            })
+            .child(tool(
                 "puzzle",
                 "插件与 Mod",
                 Mods,
                 self.settings_page == SettingsPage::Mods && self.modal == Modal::Settings,
                 cx,
             ))
-            .child(self.button(
+            .child(tool(
                 "settings",
                 "阅读设置|Ctrl+,",
                 Settings,
@@ -570,15 +648,15 @@ impl WorkspaceWindow {
                 cx,
             ));
         if reading.is_some() {
-            right = right.child(self.button("focus", "纯净阅读|F11", Clean, self.clean, cx));
+            right = right.child(tool("focus", "纯净阅读|F11", Clean, self.clean, cx));
         }
         row()
             .flex_none()
             .w_full()
             .h(px(42.))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
-            .px(px(10.))
-            .gap(px(8.))
+            .px(px(if narrow { 6. } else { 10. }))
+            .gap(px(if narrow { 4. } else { 8. }))
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)

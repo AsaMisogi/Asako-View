@@ -211,14 +211,18 @@ pub fn paint(
     w: &mut Window,
     cx: &App,
 ) {
-    let visible = s.layout.visible(v.scroll_y, s.dimensions.1, v.zoom());
+    // 放大、翻页以及草稿尚未提交时都遵守同一对开范围。
+    if !s.capabilities().canvas_annotations {
+        return;
+    }
+    let visible = s.pages(v);
     let items = app(cx).notes.list(&s.meta);
     let start = items.partition_point(|m| m.annotation.page < visible.start);
     for a in items[start..]
         .iter()
         .map(|m| &m.annotation)
         .take_while(|a| a.page < visible.end)
-        .chain(s.draft.iter())
+        .chain(s.draft.iter().filter(|a| visible.contains(&a.page)))
     {
         let Mark::Ink { strokes, width } = &a.mark else {
             continue;
