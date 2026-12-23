@@ -31,6 +31,8 @@ struct Current {
     ours: bool,
 }
 #[cfg(windows)]
+mod explorer;
+#[cfg(windows)]
 mod windows {
     use super::*;
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
@@ -263,50 +265,144 @@ mod windows {
         }
         Ok(())
     }
-    fn verbs(root: HKEY, exe: &str, enabled: bool) -> anyhow::Result<()> {
+    fn group_key(key: &str) -> String {
+        format!(r"{}\AsakoView.Images", key.rsplit_once('\\').unwrap().0)
+    }
+    fn target(key: &str, flag: &str, grouped: bool) -> String {
+        if grouped {
+            let id = if flag == "--edit-image" {
+                "01Edit"
+            } else {
+                "02Batch"
+            };
+            format!(r"{}\shell\{id}", group_key(key))
+        } else {
+            key.to_owned()
+        }
+    }
+    fn remove_key(root: HKEY, key: &str) -> anyhow::Result<()> {
+        let rc = unsafe { RegDeleteTreeW(root, wide(key).as_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+        }
+        Ok(())
+    }
+    // On Windows 11 packaged commands also appear in the classic menu. Never install
+    // static verbs alongside them; remove the 0.13.0 entries on upgrade.
+    fn verbs(root: HKEY, exe: &str, enabled: bool, grouped: bool) -> anyhow::Result<()> {
+        let icon = format!(r#""{exe}",0"#);
         for (key, label, flag) in image_keys() {
             let command = format!(r#""{exe}" {flag} "%1""#);
-            let sub = format!(r"{key}\command");
-            if enabled {
-                set(root, &sub, "", &command)?;
-                set(root, &key, "Icon", &format!(r#""{exe}",0"#))?;
-                set(root, &key, "MultiSelectModel", "Document")?;
-                set(root, &key, "", tr(label))?;
-            } else if string(root, &sub, "").is_some_and(|v| v.eq_ignore_ascii_case(&command)) {
-                let rc = unsafe { RegDeleteTreeW(root, wide(&key).as_ptr()) };
-                if rc != 0 {
-                    return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+            if (!enabled || grouped)
+                && string(root, &format!(r"{key}\command"), "")
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&command))
+            {
+                remove_key(root, &key)?;
+            }
+            if flag == "--edit-image" {
+                let parent = group_key(&key);
+                if enabled && grouped {
+                    set(root, &parent, "MUIVerb", "AsakoView")?;
+                    set(root, &parent, "Icon", &icon)?;
+                    set(root, &parent, "SubCommands", "")?;
+                } else if string(root, &parent, "Icon")
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&icon))
+                {
+                    remove_key(root, &parent)?;
                 }
+            }
+            if enabled {
+                let path = target(&key, flag, grouped);
+                let title = if !grouped {
+                    tr(label)
+                } else if flag == "--edit-image" {
+                    tr("编辑")
+                } else {
+                    tr("批量编辑")
+                };
+                set(root, &format!(r"{path}\command"), "", &command)?;
+                set(root, &path, "Icon", &icon)?;
+                set(root, &path, "MultiSelectModel", "Document")?;
+                set(root, &path, "", title)?;
             }
         }
         Ok(())
     }
-    pub(super) fn menu_enabled() -> bool {
-        let Ok(exe) = std::env::current_exe() else {
-            return false;
-        };
-        image_keys().all(|(key, _, flag)| {
-            string(HKEY_CURRENT_USER, &format!(r"{key}\command"), "").is_some_and(|v| {
-                v.eq_ignore_ascii_case(&format!(r#""{}" {flag} "%1""#, exe.display()))
-            })
-        })
+    fn preference(name: &str, value: &str) -> bool {
+        string(HKEY_CURRENT_USER, MENU_STATE, name).as_deref() == Some(value)
     }
-    pub(super) fn menu(enabled: bool, remember: bool) -> anyhow::Result<()> {
+    pub(super) fn menu_status() -> ImageMenu {
+        let mut status = ImageMenu {
+            grouped: preference("ImageMenuStyle", "grouped"),
+            ..Default::default()
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return status;
+        };
+        status.modern = exe
+            .parent()
+            .is_some_and(|dir| explorer::installed(dir).unwrap_or(false));
+        status.enabled = if status.modern && preference("ImageMenuProvider", "explorer") {
+            preference("ImageContextMenu", "on")
+        } else {
+            image_keys().all(|(key, _, flag)| {
+                let path = target(&key, flag, status.grouped);
+                string(HKEY_CURRENT_USER, &format!(r"{path}\command"), "").is_some_and(|v| {
+                    v.eq_ignore_ascii_case(&format!(r#""{}" {flag} "%1""#, exe.display()))
+                })
+            })
+        };
+        status
+    }
+    pub(super) fn menu(enabled: bool, grouped: bool, setup: bool) -> anyhow::Result<()> {
         let exe = std::env::current_exe()?;
+        let dir = exe.parent().unwrap();
+        let modern = enabled
+            && dir.join("asakoview_shell.dll").is_file()
+            && ((!setup && explorer::installed(dir).unwrap_or(false))
+                || match explorer::install(dir) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("Explorer integration: {e:#}");
+                        explorer::installed(dir).unwrap_or(false)
+                    }
+                });
+        let root = HKEY_CURRENT_USER;
         verbs(
-            HKEY_CURRENT_USER,
+            root,
             exe.to_str()
                 .ok_or_else(|| anyhow::anyhow!(tr("程序路径不能转换为 Windows 注册表字符串")))?,
-            enabled,
+            enabled && !modern,
+            grouped,
         )?;
-        if remember {
-            set(
-                HKEY_CURRENT_USER,
-                MENU_STATE,
-                "ImageContextMenu",
-                if enabled { "on" } else { "off" },
-            )?;
+        if modern {
+            for (name, title) in [
+                ("ImageEditTitle", tr("通过AsakoView编辑")),
+                ("ImageBatchTitle", tr("通过AsakoView批量编辑")),
+                ("ImageEditShort", tr("编辑")),
+                ("ImageBatchShort", tr("批量编辑")),
+            ] {
+                set(root, MENU_STATE, name, title)?;
+            }
         }
+        set(
+            root,
+            MENU_STATE,
+            "ImageMenuStyle",
+            if grouped { "grouped" } else { "direct" },
+        )?;
+        set(
+            root,
+            MENU_STATE,
+            "ImageMenuProvider",
+            if modern { "explorer" } else { "classic" },
+        )?;
+        set(
+            root,
+            MENU_STATE,
+            "ImageContextMenu",
+            if enabled { "on" } else { "off" },
+        )?;
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
         }
@@ -326,8 +422,8 @@ mod windows {
             );
         }
         let exe = r"C:\Program Files\AsakoView\asako-view.exe";
-        verbs(root, exe, true)?;
-        verbs(root, "other.exe", false)?;
+        verbs(root, exe, true, false)?;
+        verbs(root, "other.exe", false, false)?;
         for (key, _, flag) in image_keys() {
             assert!(!key.contains(".pdf"));
             assert_eq!(
@@ -335,7 +431,23 @@ mod windows {
                 format!(r#""{exe}" {flag} "%1""#)
             );
         }
-        verbs(root, exe, false)?;
+        verbs(root, exe, true, true)?;
+        verbs(root, "other.exe", false, false)?;
+        for (key, _, flag) in image_keys() {
+            let path = target(&key, flag, true);
+            assert_eq!(string(root, &key, ""), None);
+            assert_eq!(
+                string(root, &group_key(&key), "SubCommands").as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                string(root, &format!(r"{path}\command"), "").unwrap(),
+                format!(r#""{exe}" {flag} "%1""#)
+            );
+        }
+        verbs(root, exe, true, false)?;
+        assert!(image_keys().all(|(k, _, _)| string(root, &group_key(&k), "MUIVerb").is_none()));
+        verbs(root, exe, false, false)?;
         assert!(image_keys().all(|(k, _, _)| string(root, &k, "").is_none()));
         unsafe {
             RegCloseKey(root);
@@ -364,7 +476,7 @@ mod windows {
                 }
             }
             if read(MENU_STATE, "ImageContextMenu").as_deref() != Some("off") {
-                menu(true, false)?;
+                menu(true, preference("ImageMenuStyle", "grouped"), true)?;
             }
             if !formats.is_empty() {
                 register(&formats.into_iter().collect::<Vec<_>>())?;
@@ -377,7 +489,8 @@ mod windows {
             {
                 unregister()?;
             }
-            menu(false, false)?;
+            verbs(HKEY_CURRENT_USER, &exe, false, false)?;
+            explorer::remove(Path::new(&exe).parent().unwrap())?;
             autostart::remove_if_owned()?;
         }
         Ok(())
@@ -451,9 +564,16 @@ pub fn setup() -> anyhow::Result<bool> {
     Ok(true)
 }
 
+#[derive(Default, Clone, Copy)]
+struct ImageMenu {
+    enabled: bool,
+    grouped: bool,
+    modern: bool,
+}
+
 #[derive(Default)]
 pub struct Page {
-    image_menu: bool,
+    image_menu: ImageMenu,
     current: HashMap<Ext, Current>,
     selected: Option<HashSet<Ext>>,
     group: usize,
@@ -499,13 +619,12 @@ fn mark(selected: bool, t: Theme) -> Div {
 }
 impl WorkspaceWindow {
     #[cfg(windows)]
-    fn toggle_image_menu(&mut self, cx: &mut Cx) {
+    fn set_image_menu(&mut self, enable: bool, grouped: bool, cx: &mut Cx) {
         if self.associations.loading || app(cx).test {
             return;
         }
-        let enable = !self.associations.image_menu;
         self.associations.loading = true;
-        let job = cx.background_spawn(async move { windows::menu(enable, true) });
+        let job = cx.background_spawn(async move { windows::menu(enable, grouped, false) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -529,7 +648,7 @@ impl WorkspaceWindow {
             // 查询 shell 可能唤醒系统组件；全部扩展名不能在设置页绘制线程排队。
             let job = cx.background_spawn(async move {
                 (
-                    windows::menu_enabled(),
+                    windows::menu_status(),
                     all()
                         .map(|e| (e, windows::current(e)))
                         .collect::<HashMap<_, _>>(),
@@ -788,6 +907,28 @@ impl WorkspaceWindow {
                 .child(div().flex_1().child(tr("删除便携版前，请先在系统里为常用格式选好其他应用。撤销仅清理本程序的注册，不能恢复历史默认值。")))
                 .child(action)
         });
+        let menu = a.image_menu;
+        let mut modes = row()
+            .p(px(3.))
+            .gap_1()
+            .rounded_lg()
+            .bg(t.elevated)
+            .border_1()
+            .border_color(t.line);
+        for (grouped, label) in [(false, tr("直接显示")), (true, tr("收纳到子菜单"))] {
+            let active = menu.grouped == grouped;
+            let clickable = enabled && !active;
+            modes = modes.child(
+                button(clickable, label, active, cx)
+                    .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
+                    .when(clickable, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            #[cfg(windows)]
+                            this.set_image_menu(true, grouped, cx);
+                        }))
+                    }),
+            );
+        }
         col()
             .p_4()
             .gap_3()
@@ -804,30 +945,45 @@ impl WorkspaceWindow {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr("图片右键菜单")),
+                                    .child(tr("图片右键菜单"))
+                                    .when(menu.enabled && !menu.modern, |d| {
+                                        d.child(
+                                            div()
+                                                .ml_2()
+                                                .text_size(ui_size(12.))
+                                                .text_color(t.muted)
+                                                .child(tr("仅经典菜单")),
+                                        )
+                                    }),
                             )
-                            .child(
-                                div()
-                                    .text_size(ui_size(12.))
-                                    .text_color(t.muted)
-                                    .child(tr("通过AsakoView编辑 · 通过AsakoView批量编辑")),
-                            ),
+                            .child(div().text_size(ui_size(12.)).text_color(t.muted).child(
+                                if menu.grouped {
+                                    tr("AsakoView › 编辑 · 批量编辑")
+                                } else {
+                                    tr("通过AsakoView编辑 · 通过AsakoView批量编辑")
+                                },
+                            )),
                     )
+                    .when(menu.enabled, |d| d.child(modes))
                     .child(
                         button(
                             enabled,
-                            if a.image_menu {
+                            if menu.enabled {
                                 tr("移除菜单")
                             } else {
                                 tr("添加菜单")
                             },
-                            !a.image_menu,
+                            !menu.enabled,
                             cx,
                         )
                         .when(enabled, |b| {
                             b.on_click(cx.listener(|this, _, _, cx| {
                                 #[cfg(windows)]
-                                this.toggle_image_menu(cx);
+                                this.set_image_menu(
+                                    !this.associations.image_menu.enabled,
+                                    this.associations.image_menu.grouped,
+                                    cx,
+                                );
                             }))
                         }),
                     ),

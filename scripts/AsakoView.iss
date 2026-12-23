@@ -130,6 +130,8 @@ Name: "kindle"; Description: "Kindle  (.mobi / .azw / .azw3)"; GroupDescription:
 [Files]
 Source: "{#Source}\asakoview-maintenance.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\asako-view.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Source}\asakoview_shell.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; MinVersion: 10.0.22000
+Source: "{#Source}\Explorer\*"; DestDir: "{app}\Explorer"; Flags: ignoreversion recursesubdirs; MinVersion: 10.0.22000
 Source: "{#Source}\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\PDFium\*"; DestDir: "{app}\PDFium"; Flags: ignoreversion recursesubdirs
 

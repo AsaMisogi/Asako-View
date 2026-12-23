@@ -96,6 +96,10 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
    # 后续版本（生成完整包 + 与上一版基线的 BSDIFF 增量补丁 + 签名 update.json）
    .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc -BaseRelease 'target/packages/0.12.1'
    ```
+   **Windows 11 新右键菜单**：正式安装包另传 `-ShellCertificate <代码签名证书指纹>`。构建机需要 Windows 10/11 SDK，证书位于 `Cert:\CurrentUser\My`，应受目标 Windows 信任。脚本用 MakeAppx 和 SignTool 制作并验证 Edit / Batch 两个稀疏包，共用安装目录中的 `asakoview_shell.dll`。应用更新清单的签名密钥不用于此用途。
+
+   不传此参数时，仅附带开发用清单，适用于已开启开发者模式的本机。安装程序不会启用开发者模式或安装证书。若注册不可用，自动保留经典菜单。首次添加或更新扩展请运行完整安装包；便携 ZIP 和增量更新不包含扩展。
+
 3. 产物位于 `target/packages/X.Y.Z/`（含 `AsakoView-vX.Y.Z-win64.zip`、可选安装包、可选差分包及 `update.json`），核验后上传至对应 `vX.Y.Z` GitHub Release。
 
 </details>

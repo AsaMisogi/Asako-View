@@ -6,7 +6,7 @@
 
 ## 一、技术栈与 Workspace 结构
 
-AsakoView 使用 **Rust + GPUI + PDFium** 构建为原生 Windows 桌面应用（无内嵌浏览器内核），主程序输出为 `asako-view.exe`，内部 8 个 Cargo 包按职责正交解耦：
+AsakoView 使用 **Rust + GPUI + PDFium** 构建为原生 Windows 桌面应用（无内嵌浏览器内核），主程序输出为 `asako-view.exe`，内部 9 个 Cargo 包按职责正交解耦：
 
 ```text
 Asako-View/
@@ -17,6 +17,7 @@ Asako-View/
 │   ├── asakoview-text/         # 纯文本与 Markdown 引擎（零 GPUI 依赖）：多编码读写、行缓冲、Markdown 块解析、语法高亮与大纲
 │   ├── asakoview-office/       # Word（.docx）与 Excel（.xlsx）包读写、空白模板、旧格式导入与保存前校验（零 GPUI 依赖）
 │   ├── asakoview-image/        # 图像解码、PSD 合成图直读、多级分辨率层、动图时间索引、像素编辑与全分辨率导出（零 GPUI 依赖）
+│   ├── asakoview-shell/        # Windows 11 资源管理器图片菜单：COM 命令、选区筛选与子菜单枚举
 │   ├── asakoview-update/       # 更新清单验签、双线路下载、BSDIFF 差分还原与重启安装助手
 │   ├── asakoview-plugin/       # 开放插件引擎：plugin.toml/theme.toml 解析、Rhai 运行时、本机宿主 API 与协作取消
 │   └── asakoview-app/          # GPUI 原生桌面前端：多窗口/多栏、无边框窗口、双模式阅读编辑、图片浏览与编辑、设置中心与托盘

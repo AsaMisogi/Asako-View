@@ -6,7 +6,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string] $Thumbprint,
     [string] $BaseRelease,
     # 指定 ISCC 路径时额外生成每用户安装版；不改变仅制作便携包的已有调用。
-    [string] $Iscc
+    [string] $Iscc,
+    # 可选：受 Windows 信任的代码签名证书（与应用更新公钥分开）。
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
@@ -53,6 +55,12 @@ try {
     & $tool verify $candidate
     if ($LASTEXITCODE) { throw '清单签名或最终附件校验失败' }
     if ($Iscc) {
+        cargo build --locked --release -p asakoview-shell --target-dir $target
+        if ($LASTEXITCODE) { throw '编译资源管理器扩展失败' }
+        Copy-Item -LiteralPath "$target/release/asakoview_shell.dll" -Destination $staging
+        $shellArgs = @{ Source = $staging; Version = $version }
+        if ($ShellCertificate) { $shellArgs.ShellCertificate = $ShellCertificate }
+        & "$PSScriptRoot/build-explorer.ps1" @shellArgs
         & $Iscc /Q "/DVersion=$version" "/DOutput=$candidate" "/DSource=$staging" "$PSScriptRoot/AsakoView.iss"
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
     }

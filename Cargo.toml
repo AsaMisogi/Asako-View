@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/asakoview-core", "crates/asakoview-text", "crates/asakoview-office", "crates/asakoview-pdf", "crates/asakoview-plugin", "crates/asakoview-image", "crates/asakoview-update", "crates/asakoview-app"]
+members = ["crates/asakoview-core", "crates/asakoview-text", "crates/asakoview-office", "crates/asakoview-pdf", "crates/asakoview-plugin", "crates/asakoview-image", "crates/asakoview-update", "crates/asakoview-app", "crates/asakoview-shell"]
 resolver = "3"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 rust-version = "1.100.1"
 
