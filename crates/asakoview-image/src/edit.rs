@@ -3,7 +3,9 @@
 //! 也不需要为每次撤销保留几百 MB 的原图副本。
 mod draw;
 mod export;
-pub use export::{Encoding, Format, SourceStamp, export, suggested_name};
+pub use export::{
+    Encoding, Format, SourceStamp, export, overwrite, overwrite_format, proof, suggested_name,
+};
 
 use anyhow::{Result, ensure};
 use image::{Rgba, RgbaImage, imageops};

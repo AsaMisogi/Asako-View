@@ -5,14 +5,14 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Progress {
     pub(super) done: usize,
+    pub(super) current: usize,
     pub(super) total: usize,
     pub(super) cancel: bool,
 }
 
-struct Plan {
-    inputs: Vec<PathBuf>,
-    destination: PathBuf,
-    batch: bool,
+struct Job {
+    input: PathBuf,
+    target: batch::Target,
 }
 
 fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>>> + use<> {
@@ -43,7 +43,9 @@ impl WorkspaceWindow {
         cx.spawn_in(w, async move |this, cx| {
             let result = files.await;
             let _ = this.update_in(cx, |this, w, cx| match result {
-                Ok(Some(inputs)) => this.open_image_editor(inputs, true, w, cx),
+                Ok(Some(inputs)) => {
+                    this.open_image_editor(inputs, true, w, cx);
+                }
                 Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
                 _ => {}
             });
@@ -56,28 +58,64 @@ impl WorkspaceWindow {
         batch: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<TabId> {
         if self.closing.is_some() || app(cx).backup_busy {
-            return;
+            return None;
         }
         self.parked = false;
         self.frame.bare = false;
         self.leave_split(w, cx);
+        // 从系统菜单进入不扫描相邻文件，也不触发看图用的预读、动画和瓦片任务。
+        if batch {
+            let sample = paths.first()?.clone();
+            let id = self.create_picture(sample.clone(), true, w, cx);
+            self.attach(id, true, None, w, cx);
+            self.start_picture_edit(id, w, cx);
+            pic_mut(cx, id).editor.batch = Some(Batch::new(paths, &sample));
+            batch::replan(id, cx);
+            return Some(id);
+        }
         let mut seen = HashSet::new();
         paths.retain(|p| seen.insert(file_key(p)));
-        // 编辑任务有独立标签，不能用外部请求清空原先编辑器的步骤或替换导出队列。
-        for path in paths.iter().take(if batch { 1 } else { paths.len() }) {
-            let id = app(cx).next_id + 1;
-            self.add_picture(path.clone(), true, true, None, w, cx);
+        for path in paths {
+            let id = self.create_picture(path, true, w, cx);
+            self.attach(id, true, None, w, cx);
             self.start_picture_edit(id, w, cx);
-            if batch {
-                pic_mut(cx, id).editor.batch = paths.clone();
-            }
         }
-        cx.notify();
+        None
     }
 
-    /// 先选择输入，取消不会打断看图。保留当前图作样板，只有明确选中的原件才导出。
+    /// 只合并连续的经典菜单请求；已开始输出、切换模式或关闭的标签不能再接收文件。
+    pub(crate) fn extend_explorer_batch(id: TabId, path: &Path, cx: &mut App) -> bool {
+        let Some(p) = state(cx)
+            .sessions
+            .get_mut(&id)
+            .and_then(TabEntry::picture_mut)
+        else {
+            return false;
+        };
+        let e = &mut p.editor;
+        let Some(b) = e.batch.as_mut() else {
+            return false;
+        };
+        if e.progress.is_some()
+            || e.confirming
+            || b.finished
+            || b.options.overwrite
+            || !e.history.ops.is_empty()
+        {
+            return false;
+        }
+        let key = file_key(path);
+        if !b.items.iter().any(|i| file_key(&i.path) == key) {
+            b.items.push(batch::Item::new(path.to_owned()));
+            batch::replan(id, cx);
+            cx.notify(tab(cx, id).owner);
+        }
+        true
+    }
+
+    /// 单张转批量不丢弃样板编辑。列表内可继续追加，取消选择不影响原状态。
     pub(crate) fn choose_batch(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic(cx, id);
         let source = p.path.clone();
@@ -88,7 +126,10 @@ impl WorkspaceWindow {
             let _ = this.update_in(cx, |this, w, cx| {
                 if this.nav.reading() != Some(id)
                     || !tab(cx, id).picture().is_some_and(|p| {
-                        p.path == source && p.editor.revision() == revision && !p.editor.busy()
+                        p.path == source
+                            && p.editor.revision() == revision
+                            && !p.editor.busy()
+                            && !p.editor.locked()
                     })
                 {
                     return;
@@ -96,7 +137,35 @@ impl WorkspaceWindow {
                 match result {
                     Ok(Some(inputs)) => {
                         this.start_picture_edit(id, w, cx);
-                        pic_mut(cx, id).editor.batch = inputs;
+                        let e = &mut pic_mut(cx, id).editor;
+                        let mut reload = false;
+                        if let Some(b) = e.batch.as_mut() {
+                            if b.items.is_empty() {
+                                b.focus = Some(0);
+                                b.options.overwrite = false;
+                                reload = true;
+                            }
+                            let mut seen: HashSet<_> =
+                                b.items.iter().map(|i| file_key(&i.path)).collect();
+                            b.items.extend(
+                                inputs
+                                    .into_iter()
+                                    .filter(|p| seen.insert(file_key(p)))
+                                    .map(batch::Item::new),
+                            );
+                        } else {
+                            let mut b = Batch::new(inputs, &source);
+                            if let Some(index) = b.focus {
+                                b.items[index].stamp = e.preview.as_ref().map(|p| p.source);
+                                b.list.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+                            }
+                            e.batch = Some(b);
+                        }
+                        e.notice.clear();
+                        if reload {
+                            this.load_edit_preview(id, None, cx);
+                        }
+                        batch::replan(id, cx);
                         cx.notify();
                     }
                     Ok(None) => {}
@@ -107,70 +176,76 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    pub(super) fn choose_output(
-        &mut self,
-        id: TabId,
-        batch: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn choose_output(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic(cx, id);
         let e = &p.editor;
-        if e.busy() || e.preview.is_none() || self.modal == Modal::PictureText {
+        if e.busy() || self.modal != Modal::None || e.original() {
             return;
         }
         let revision = e.revision();
+        if let Some(b) = &e.batch {
+            if b.plan.is_some() || b.ready == 0 || b.finished {
+                return;
+            }
+            if b.options.overwrite {
+                let count = b.ready;
+                let message = trf!(
+                    "将原位替换 {} 张图片，不能撤销。仅保留静态像素，原始元数据会丢失。",
+                    count
+                );
+                let answer = w.prompt(
+                    gpui::PromptLevel::Warning,
+                    tr("确认覆盖原图？"),
+                    Some(&message),
+                    &[tr("取消"), tr("覆盖原图")],
+                    cx,
+                );
+                pic_mut(cx, id).editor.confirming = true;
+                cx.spawn(async move |_, cx| {
+                    let accepted = answer.await == Ok(1);
+                    cx.update(|cx| {
+                        let Some(e) = pending(cx, id, revision) else {
+                            return;
+                        };
+                        e.confirming = false;
+                        if accepted {
+                            Self::run_export(id, None, cx);
+                        }
+                        cx.notify(tab(cx, id).owner);
+                    });
+                })
+                .detach();
+            } else {
+                Self::run_export(id, None, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(preview) = &e.preview else { return };
+        let stamp = preview.source;
+        let input = p.path.clone();
         let format = e.format;
-        let dialog = if batch {
-            let inputs = e.batch.clone();
-            let files = inputs.is_empty().then(|| batch_files(cx));
-            cx.spawn_in(w, async move |_, cx| -> Result<Option<Plan>> {
-                let inputs = if let Some(files) = files {
-                    let Some(selected) = files.await? else {
-                        return Ok(None);
-                    };
-                    selected
-                } else {
-                    inputs
-                };
-                let folder = cx.update(|_, cx| {
-                    cx.prompt_for_paths(gpui::PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: Some(tr("选择存放图片副本的文件夹").into()),
-                    })
-                })?;
-                Ok(folder
-                    .await??
-                    .and_then(|mut folders| folders.pop())
-                    .map(|destination| Plan {
-                        inputs,
-                        destination,
-                        batch,
-                    }))
-            })
-        } else {
-            let dir = p.path.parent().unwrap_or_else(|| Path::new("."));
-            let name = engine::suggested_name(&p.path, format);
-            let save = cx.prompt_for_new_path(dir, Some(&name));
-            let inputs = vec![p.path.clone()];
-            cx.spawn_in(w, async move |_, _| -> Result<Option<Plan>> {
-                Ok(save.await??.map(|destination| Plan {
-                    inputs,
-                    destination,
-                    batch,
-                }))
-            })
-        };
+        let name = engine::suggested_name(&input, format);
+        let save = cx.prompt_for_new_path(input.parent().unwrap_or(Path::new(".")), Some(&name));
         cx.spawn_in(w, async move |this, cx| {
-            let result = dialog.await;
+            let result = save.await.map_err(anyhow::Error::from).and_then(|v| v);
             let _ = this.update_in(cx, |this, _, cx| {
                 let Some(e) = pending(cx, id, revision) else {
                     return;
                 };
                 match result {
-                    Ok(Some(plan)) if !e.busy() => this.run_export(id, plan, cx),
+                    Ok(Some(path)) if !e.busy() && e.batch.is_none() => Self::run_export(
+                        id,
+                        Some(Job {
+                            input,
+                            target: batch::Target {
+                                path,
+                                stamp,
+                                format,
+                            },
+                        }),
+                        cx,
+                    ),
                     Err(err) => {
                         e.notice = trf!("导出失败：{err:#}", [err]);
                         let message = e.notice.clone();
@@ -183,96 +258,137 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn run_export(&self, id: TabId, plan: Plan, cx: &mut Context<Self>) {
+    /// 冻结用户看见的文件名、原件版本和操作栈。副本在预览之后被抢占时宁可报错，
+    /// 不自动改写别的路径。单张和批量共用逐张调度，但覆盖没有可自由指定的写入路径。
+    fn run_export(id: TabId, single: Option<Job>, cx: &mut App) {
         let p = pic_mut(cx, id);
         let source = file_key(&p.path);
         let e = &mut p.editor;
-        let Some(preview) = &e.preview else { return };
-        let stamp = preview.source;
         let revision = e.revision;
         let ops = Arc::new(e.history.ops.clone());
-        let encoding = e.encoding();
-        let Plan {
-            inputs,
-            destination,
-            batch,
-        } = plan;
-        let total = inputs.len();
+        let quality = e.quality;
+        let lossless = e.lossless;
+        let batch = single.is_none();
+        let overwrite = e.batch.as_ref().is_some_and(|b| b.options.overwrite);
+        let jobs: Vec<_> = if let Some(job) = single {
+            vec![(0, Ok(job))]
+        } else {
+            e.batch
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.checked)
+                .map(|(row, i)| {
+                    (
+                        row,
+                        i.target.clone().map(|target| Job {
+                            input: i.path.clone(),
+                            target,
+                        }),
+                    )
+                })
+                .collect()
+        };
+        let total = jobs.len();
+        let Some(&(current, _)) = jobs.first() else {
+            return;
+        };
+        if let Some(b) = &e.batch {
+            b.list
+                .scroll_to_item(current, gpui::ScrollStrategy::Nearest);
+        }
         e.progress = Some(Progress {
             total,
+            current,
             ..Default::default()
         });
         e.notice.clear();
-        cx.notify();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |cx| {
             let mut successes = 0;
-            let mut failures = Vec::new();
+            let mut failed = 0;
             let mut last_output = None;
+            let mut error = String::new();
             let mut current_saved = false;
-            for (i, input) in inputs.into_iter().enumerate() {
-                let stop = cx.update(|cx| {
-                    let Some(editor) = pending(cx, id, revision) else {
-                        return true;
-                    };
-                    let Some(progress) = editor.progress.as_mut() else {
-                        return true;
-                    };
-                    progress.done = i;
-                    let stop = progress.cancel;
-                    // 长批次只唤醒持有此标签的窗口，不让其它阅读窗口逐张重绘。
-                    let owner = tab(cx, id).owner;
-                    cx.notify(owner);
-                    stop
-                });
-                if stop {
+            let mut jobs = jobs.into_iter().peekable();
+            while let Some((row, job)) = jobs.next() {
+                if cx.update(|cx| {
+                    pending(cx, id, revision)
+                        .and_then(|e| e.progress.as_ref())
+                        .is_none_or(|p| p.cancel)
+                }) {
                     break;
                 }
-                let is_current = file_key(&input) == source;
-                let name = input
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let out = destination.clone();
-                let edits = ops.clone();
-                let result = cx
-                    .background_spawn(async move {
-                        let _slot = raster::permit().await;
-                        engine::export(
-                            &input,
-                            &out,
-                            batch,
-                            is_current.then_some(stamp),
-                            &edits,
-                            encoding,
-                        )
-                    })
-                    .await;
-                match result {
+                let result = match job {
+                    Err(reason) => Err(reason),
+                    Ok(Job { input, target }) => {
+                        let edits = ops.clone();
+                        let is_current = file_key(&input) == source;
+                        let result = cx
+                            .background_spawn(async move {
+                                let _slot = raster::permit().await;
+                                let encoding = encoding(target.format, quality, lossless);
+                                if overwrite {
+                                    engine::overwrite(&input, target.stamp, &edits, encoding)
+                                } else {
+                                    engine::export(
+                                        &input,
+                                        &target.path,
+                                        false,
+                                        Some(target.stamp),
+                                        &edits,
+                                        encoding,
+                                    )
+                                }
+                            })
+                            .await
+                            .map_err(|err| format!("{err:#}"));
+                        current_saved |= is_current && result.is_ok();
+                        result
+                    }
+                };
+                let status = match result {
                     Ok(path) => {
-                        current_saved |= is_current;
                         last_output = Some(path);
                         successes += 1;
+                        Ok(())
                     }
-                    Err(err) => failures.push(format!("{name}：{err:#}")),
-                }
+                    Err(reason) => {
+                        failed += 1;
+                        error = reason.clone();
+                        Err(reason)
+                    }
+                };
+                cx.update(|cx| {
+                    let Some(e) = pending(cx, id, revision) else {
+                        return;
+                    };
+                    if let Some(p) = e.progress.as_mut() {
+                        p.done += 1;
+                        p.current = jobs.peek().map_or(usize::MAX, |(next, _)| *next);
+                    }
+                    if let Some(b) = e.batch.as_mut() {
+                        b.items[row].result = Some(status);
+                        b.written = successes;
+                        if let Some((next, _)) = jobs.peek() {
+                            b.list.scroll_to_item(*next, gpui::ScrollStrategy::Nearest);
+                        }
+                    }
+                    cx.notify(tab(cx, id).owner);
+                });
             }
             cx.update(|cx| {
                 let Some(e) = pending(cx, id, revision) else {
                     return;
                 };
                 e.progress = None;
-                if current_saved {
+                if current_saved || (batch && successes == total) || (overwrite && successes > 0) {
                     e.history.saved = Some(e.history.ops.len());
                 }
-                let stopped = successes + failures.len() < total;
-                let summary = if !batch {
-                    match &last_output {
-                        Some(path) => trf!("已导出：{}", path.display()),
-                        None => trf!("导出失败：{}", failures.join("；")),
-                    }
-                } else {
-                    let status = if stopped {
+                let summary = if let Some(b) = e.batch.as_mut() {
+                    b.finished = true;
+                    let status = if successes + failed < total {
                         tr("已停止")
                     } else {
                         tr("批量完成")
@@ -280,29 +396,22 @@ impl WorkspaceWindow {
                     trf!(
                         "{status} · {successes}/{total} 张已导出，{} 张失败",
                         [status, successes, total],
-                        failures.len()
+                        failed
                     )
+                } else if let Some(path) = last_output {
+                    trf!("已导出：{}", path.display())
+                } else {
+                    trf!("导出失败：{}", error)
                 };
                 e.notice = summary.clone();
-                if !failures.is_empty() && batch {
-                    e.notice.push_str(&format!("\n{}", failures.join("\n")));
-                }
-                // 标签可能已拆到别的窗口。只通知现在的所有者，不强制切回编辑页。
+                // 拆窗后仍交给当前标签所有者，而不是最初发起任务的窗口。
                 for handle in cx
                     .windows()
                     .into_iter()
                     .filter_map(|h| h.downcast::<Self>())
                 {
                     if handle.read(cx).is_ok_and(|v| v.nav.tabs.contains(&id)) {
-                        let _ = handle.update(cx, |this, w, cx| {
-                            if last_output
-                                .as_ref()
-                                .is_some_and(|path| file_key(path).parent() == source.parent())
-                            {
-                                this.refresh_folder(id, w, cx);
-                            }
-                            this.notify(summary, cx);
-                        });
+                        let _ = handle.update(cx, |this, _, cx| this.notify(summary, cx));
                         break;
                     }
                 }

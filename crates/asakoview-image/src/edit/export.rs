@@ -1,4 +1,4 @@
-//! 导出永远写新文件。即使其他窗口在编码期间抢先占用目标名，也不能覆盖任何原件。
+//! 导出副本与覆盖原件是两个入口。副本永不覆盖；原位替换只能指向经过检查的源文件。
 use super::*;
 use anyhow::Context;
 use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
@@ -86,20 +86,8 @@ pub fn export(
         format.extension()
     );
     ensure!(batch || !path.try_exists()?, "同名文件已存在，请换个文件名");
-    let initial = SourceStamp::read(source)?;
-    ensure!(
-        expected.is_none_or(|old| old == initial),
-        "原件在编辑过程中发生变化，请重新打开"
-    );
     let dir = path.parent().context("无效的输出目录")?;
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    let pixels = crate::decode(source)?;
-    ensure!(
-        initial == SourceStamp::read(source)?,
-        "读取期间原件有变，请重新打开"
-    );
-    encode(render(pixels, ops)?, encoding, staged.as_file_mut())?;
-    staged.as_file_mut().sync_all()?;
+    let mut staged = stage(source, dir, expected, ops, encoding)?;
 
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut target = path.clone();
@@ -114,6 +102,94 @@ pub fn export(
         }
     }
     unreachable!()
+}
+
+/// 不能仅凭扩展名把改过名的 PSD、动图或多页 TIFF 压平成一张图。
+/// 不替换符号链接；读取真实文件头时也不允许按后缀猜测格式。
+pub fn overwrite_format(path: &Path, expected: SourceStamp) -> Result<Format> {
+    ensure!(fs::symlink_metadata(path)?.is_file(), "不能覆盖链接或目录");
+    let actual = image::ImageReader::new(std::io::BufReader::new(File::open(path)?))
+        .with_guessed_format()?
+        .format();
+    let format = match actual {
+        Some(ImageFormat::Png) => Format::Png,
+        Some(ImageFormat::Jpeg) => Format::Jpeg,
+        Some(ImageFormat::WebP) => Format::WebP,
+        Some(ImageFormat::Bmp) => Format::Bmp,
+        _ => anyhow::bail!("仅可覆盖静态 PNG、JPEG、WebP、BMP，请改用副本"),
+    };
+    ensure!(format.accepts(path), "原图格式与扩展名不符，请改用副本");
+    ensure!(
+        crate::unchanged_still(path, expected)?,
+        "原件已变化或含动画，请改用副本"
+    );
+    Ok(format)
+}
+
+/// 覆盖必须传入预览时的版本，没有可由外部指定的目标路径。编码、同步、再次核对
+/// 原件都成功后才做同目录替换；任何前置步骤失败都由临时文件负责清理。
+pub fn overwrite(
+    source: &Path,
+    expected: SourceStamp,
+    ops: &[Op],
+    encoding: Encoding,
+) -> Result<PathBuf> {
+    ensure!(
+        overwrite_format(source, expected)? == encoding.format,
+        "不能改变原图格式"
+    );
+    let dir = source.parent().context("无效的输出目录")?;
+    let staged = stage(source, dir, Some(expected), ops, encoding)?;
+    ensure!(
+        SourceStamp::read(source)? == expected,
+        "编码期间原件有变，已取消覆盖"
+    );
+    staged
+        .persist(source)
+        .map_err(|e| e.error)
+        .context("原图未替换，请检查权限或占用")?;
+    Ok(source.to_owned())
+}
+
+/// 只有用户要求核对成片时才走全分辨率编码。回读与发布使用相同的编码器、
+/// 方向及质量设置；返回第一层快览和实际字节数，临时成片不发布、不占用目标名。
+pub fn proof(
+    source: &Path,
+    expected: SourceStamp,
+    ops: &[Op],
+    encoding: Encoding,
+) -> Result<(crate::Level, u64)> {
+    let file = stage(source, &std::env::temp_dir(), Some(expected), ops, encoding)?;
+    let bytes = file.as_file().metadata()?.len();
+    let mut preview = None;
+    crate::load(file.path(), |level| {
+        preview = Some(level);
+        false
+    })?;
+    Ok((preview.context("无法读取成片")?, bytes))
+}
+
+fn stage(
+    source: &Path,
+    dir: &Path,
+    expected: Option<SourceStamp>,
+    ops: &[Op],
+    encoding: Encoding,
+) -> Result<tempfile::NamedTempFile> {
+    let initial = SourceStamp::read(source)?;
+    ensure!(
+        expected.is_none_or(|old| old == initial),
+        "原件在编辑过程中发生变化，请重新打开"
+    );
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    let pixels = crate::decode(source)?;
+    ensure!(
+        initial == SourceStamp::read(source)?,
+        "读取期间原件有变，请重新打开"
+    );
+    encode(render(pixels, ops)?, encoding, staged.as_file_mut())?;
+    staged.as_file_mut().sync_all()?;
+    Ok(staged)
 }
 
 fn encode(src: RgbaImage, encoding: Encoding, file: &mut File) -> Result<()> {

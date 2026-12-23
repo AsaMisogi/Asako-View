@@ -263,7 +263,7 @@ fn deliver(
     dirs: Vec<PathBuf>,
     w: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
-) {
+) -> Option<TabId> {
     let id = w.window_handle().window_id();
     let entity = cx.entity_id();
     view.parked = false;
@@ -274,8 +274,7 @@ fn deliver(
         r.ordinary = Some(id);
     }
     if matches!(b.intent, Intent::Edit | Intent::Batch) {
-        view.open_image_editor(b.paths, b.intent == Intent::Batch, w, cx);
-        return;
+        return view.open_image_editor(b.paths, b.intent == Intent::Batch, w, cx);
     }
     for path in dirs {
         if let Some(&tab_id) = view.nav.tabs.iter().find(|&&i| {
@@ -326,6 +325,7 @@ fn deliver(
         view.settings_page = SettingsPage::System;
     }
     cx.notify();
+    None
 }
 
 pub fn start(
@@ -361,21 +361,21 @@ pub fn start(
             group: None,
             intent,
         };
-        let mut queued = std::collections::VecDeque::new();
+        let mut collecting: Option<(Instant, TabId)> = None;
         loop {
-            // Explorer 的 Document 动词为每个选中项各发一次请求，合成一次批量编辑。
-            if job.intent == Intent::Batch {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                while let Ok(next) = rx.try_recv() {
-                    if next.intent == Intent::Batch {
-                        job.paths.extend(next.paths);
-                    } else {
-                        queued.push_back(next);
-                    }
-                }
+            // 经典 Document 动词可能为多选逐张启动进程。首项立即开窗，只有连续
+            // 抵达的单文件请求才追加到该标签；现代菜单一次传齐，完全不走等待。
+            let single = job.intent == Intent::Batch && job.paths.len() == 1;
+            if single
+                && let Some((start, id)) = collecting
+                && start.elapsed() < Duration::from_millis(350)
+                && cx.update(|cx| WorkspaceWindow::extend_explorer_batch(id, &job.paths[0], cx))
+            {
+                let Ok(next) = rx.recv().await else { break };
+                job = next;
+                continue;
             }
+            collecting = None;
             let startup = initial.is_some();
             let mut parked = cx.update(|cx| {
                 cx.windows()
@@ -449,7 +449,10 @@ pub fn start(
                         }
                     },
                 };
-                let _ = h.update(cx, |v, w, cx| deliver(v, b, dirs, w, cx));
+                let opened = h.update(cx, |v, w, cx| deliver(v, b, dirs, w, cx));
+                if single && let Ok(Some(id)) = opened {
+                    collecting = Some((Instant::now(), id));
+                }
                 #[cfg(windows)]
                 if !minimized && let Ok(Some(hwnd)) = h.update(cx, |_, w, _| tray::native(w)) {
                     // ShowWindow 可同步触发窗口回调，必须在 GPUI update 借用之外。
@@ -466,10 +469,6 @@ pub fn start(
                         SetForegroundWindow(hwnd);
                     }
                 }
-            }
-            if let Some(next) = queued.pop_front() {
-                job = next;
-                continue;
             }
             let Ok(next) = rx.recv().await else {
                 break;

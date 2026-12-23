@@ -338,6 +338,7 @@ pub enum Modal {
     Workspaces,
     WorkspaceMenu,
     PictureText,
+    BatchName(picture::NameField),
     EncodingMenu(EncodingMode),
     FileMenu,
     ThemeMenu,

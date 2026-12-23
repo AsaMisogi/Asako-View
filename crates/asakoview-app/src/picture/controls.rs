@@ -144,7 +144,10 @@ impl WorkspaceWindow {
             cx.notify();
             return true;
         }
-        if !matches!(self.modal, Modal::None | Modal::PictureText) {
+        if !matches!(
+            self.modal,
+            Modal::None | Modal::PictureText | Modal::BatchName(_)
+        ) {
             return false;
         }
         let Some(id) = self.nav.reading() else {

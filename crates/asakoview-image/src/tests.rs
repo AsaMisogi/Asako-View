@@ -71,6 +71,7 @@ fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
         ))?;
     }
     drop(gif);
+    assert!(edit::overwrite_format(&path, edit::SourceStamp::read(&path)?).is_err());
     assert!(!unchanged_still(&path, edit::SourceStamp::read(&path)?)?);
     let mut frames = vec![];
     play(&path, |image, delay| {

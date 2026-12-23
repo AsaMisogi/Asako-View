@@ -6,7 +6,12 @@ use asakoview_image::edit::{self as engine, Dimensions, Encoding, Format, Op, Po
 use image::RgbaImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod batch;
 mod output;
+mod queue;
+mod queue_ui;
+use batch::Batch;
+pub(crate) use batch::NameField;
 mod stage;
 mod ui;
 use output::Progress;
@@ -36,9 +41,16 @@ impl Tool {
     }
 }
 
+/// 对照模式独占一张临时纹理；原图使用原尺寸，成片沿用编辑后尺寸。
+struct Comparison {
+    texture: Image,
+    bytes: Option<u64>,
+}
+
 struct Preview {
     source: SourceStamp,
     original_size: Dimensions,
+    rendered_output: bool,
     original: Arc<RgbaImage>,
     current: Arc<RgbaImage>,
     texture: Image,
@@ -59,6 +71,7 @@ fn reuse(source: SourceStamp, original_size: Dimensions, texture: Image) -> Opti
     Some(Preview {
         source,
         original_size,
+        rendered_output: false,
         original: current.clone(),
         current,
         texture,
@@ -81,10 +94,25 @@ fn preview(path: PathBuf) -> Result<Preview> {
     Ok(Preview {
         source,
         original_size: (level.width, level.height),
+        rendered_output: false,
         original: current.clone(),
         texture: raster::texture((*current).clone()),
         current,
     })
+}
+
+/// 冷启动只预取外部编辑命令的第一张图。与窗口创建、配置读取并行，仍使用
+/// 看图器的解码配额；标签接手同一个任务，不再读第二遍。普通看图不走此入口。
+struct FirstPreview(PathBuf, gpui::Task<Result<Preview>>);
+impl gpui::Global for FirstPreview {}
+
+pub(crate) fn prepare_edit(path: &Path, cx: &mut App) {
+    let source = path.to_owned();
+    let task = cx.background_spawn(async move {
+        let _slot = raster::permit().await;
+        preview(source)
+    });
+    cx.set_global(FirstPreview(path.to_owned(), task));
 }
 
 enum Step {
@@ -136,8 +164,10 @@ pub struct Editor {
     history: History,
     rendering: bool,
     progress: Option<Progress>,
-    // 从右键「批量处理」进入时先选输入；仅在本次编辑会话保留。
-    batch: Vec<PathBuf>,
+    confirming: bool,
+    batch: Option<Box<Batch>>,
+    // 对比只切换画布，不改变历史或实际输出。
+    comparison: Option<Comparison>,
     notice: String,
     stage: Stage,
     tool: Tool,
@@ -158,6 +188,11 @@ impl Editor {
     pub fn active(&self) -> bool {
         self.revision != 0
     }
+    /// 隐藏窗口测试也等实际后台预览和文件规划完成，不能靠固定延时猜测。
+    pub(crate) fn smoke_batch(&self) -> Option<(usize, usize)> {
+        let b = self.batch.as_ref()?;
+        (!self.busy() && b.plan.is_none()).then_some((b.count, b.items.len()))
+    }
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -165,9 +200,15 @@ impl Editor {
         self.history.dirty()
     }
     pub fn busy(&self) -> bool {
-        self.progress.is_some() || self.rendering
+        self.progress.is_some() || self.rendering || self.confirming
     }
     pub fn release(&mut self, w: Option<&mut Window>, cx: &mut App) {
+        if let Some(b) = self.batch.as_mut() {
+            b.dispose(cx);
+        }
+        if let Some(image) = self.comparison.take() {
+            cx.drop_image(image.texture, None);
+        }
         if let Some(preview) = self.preview.take() {
             cx.drop_image(preview.texture, w);
         }
@@ -175,6 +216,9 @@ impl Editor {
     }
     fn size(&self) -> Option<Dimensions> {
         let size = self.preview.as_ref()?.original_size;
+        if self.preview.as_ref()?.rendered_output {
+            return Some(size);
+        }
         Some(
             self.history
                 .ops
@@ -182,15 +226,22 @@ impl Editor {
                 .fold(size, |s, op| op.output_size(s)),
         )
     }
+    fn original(&self) -> bool {
+        self.comparison.as_ref().is_some_and(|c| c.bytes.is_none())
+    }
+    fn locked(&self) -> bool {
+        self.batch.as_ref().is_some_and(|b| b.locked())
+    }
     fn width(&self) -> f32 {
         [0.003, 0.007, 0.015][self.weight]
     }
-    fn encoding(&self) -> Encoding {
-        let lossy = self.format == Format::Jpeg || (self.format == Format::WebP && !self.lossless);
-        Encoding {
-            format: self.format,
-            quality: lossy.then_some(self.quality),
-        }
+}
+
+fn encoding(format: Format, quality: u8, lossless: bool) -> Encoding {
+    let lossy = format == Format::Jpeg || (format == Format::WebP && !lossless);
+    Encoding {
+        format,
+        quality: lossy.then_some(quality),
     }
 }
 
@@ -207,23 +258,59 @@ impl WorkspaceWindow {
         self.modal = Modal::None;
         self.drag = None;
         let candidate = raster::take_preview(pic_mut(cx, id));
-        let started = app(cx).test.then(Instant::now);
-        let transfer = candidate.is_some();
         // 纹理已交接，让浏览原图和瓦片先释放，再在后台核对原件。
         raster::clear(id, cx);
         let p = pic_mut(cx, id);
-        let path = p.path.clone();
-        let revision = next_revision();
         p.editor = Editor {
-            revision,
-            rendering: true,
             quality: 85,
             weight: 1,
             color: ui::COLORS[0],
             ..Default::default()
         };
+        self.load_edit_preview(id, candidate, cx);
+    }
+
+    /// 切换队列焦点只替换预览，在新图上按相同顺序重放操作。覆盖完成后读回的是
+    /// 实际结果，不能再次裁剪。修订号让已经离开该标签的任务安全丢弃结果。
+    fn load_edit_preview(
+        &self,
+        id: TabId,
+        candidate: Option<(SourceStamp, Dimensions, Image)>,
+        cx: &mut Context<Self>,
+    ) {
+        let started = app(cx).test.then(Instant::now);
+        let transfer = candidate.is_some();
+        let p = pic_mut(cx, id);
+        let e = &mut p.editor;
+        let focused = e.batch.as_ref().and_then(|b| b.current());
+        let path = focused.map_or(&p.path, |i| &i.path).clone();
+        let written = e.locked() && focused.is_some_and(|i| i.saved());
+        let ops = if written {
+            vec![]
+        } else {
+            e.history.ops.clone()
+        };
+        let revision = next_revision();
+        e.revision = revision;
+        e.rendering = true;
+        e.stage.reset();
+        let old = e.preview.take();
+        let before = e.comparison.take();
+        if let Some(old) = old {
+            cx.drop_image(old.texture, None);
+        }
+        if let Some(image) = before {
+            cx.drop_image(image.texture, None);
+        }
         cx.notify();
+        let first = cx
+            .try_global::<FirstPreview>()
+            .is_some_and(|p| p.0 == path)
+            .then(|| cx.remove_global::<FirstPreview>().1);
         let work = cx.background_spawn(async move {
+            if let Some(task) = first {
+                return (task.await, None);
+            }
             let mut stale = None;
             if let Some((stamp, size, image)) = candidate {
                 if asakoview_image::unchanged_still(&path, stamp).unwrap_or(false)
@@ -234,7 +321,16 @@ impl WorkspaceWindow {
                 stale = Some(image);
             }
             let _slot = raster::permit().await;
-            (preview(path), stale)
+            let result = preview(path).and_then(|mut p| {
+                p.rendered_output = written;
+                if !ops.is_empty() {
+                    let pixels = engine::render((*p.original).clone(), &ops)?;
+                    p.texture = raster::texture(pixels.clone());
+                    p.current = Arc::new(pixels);
+                }
+                Ok(p)
+            });
+            (result, stale)
         });
         cx.spawn(async move |_, cx| {
             let (result, stale) = work.await;
@@ -263,13 +359,35 @@ impl WorkspaceWindow {
                 };
                 e.rendering = false;
                 match result {
-                    Ok(preview) => e.preview = Some(preview),
+                    Ok(preview) => {
+                        if let Some(b) = e.batch.as_mut()
+                            && let Some(index) = b.focus
+                        {
+                            let item = &mut b.items[index];
+                            if !written
+                                && item.checked
+                                && *item.stamp.get_or_insert(preview.source) != preview.source
+                            {
+                                if item.target.is_ok() {
+                                    b.ready = b.ready.saturating_sub(1);
+                                }
+                                item.target = Err(tr("图片已被其他程序更改，请重新打开").into());
+                            }
+                        }
+                        e.preview = Some(preview);
+                    }
                     Err(err) => e.notice = trf!("无法编辑：{err:#}", [err]),
                 }
                 cx.refresh_windows();
             });
         })
         .detach();
+    }
+
+    fn finish_editor(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        std::mem::take(&mut pic_mut(cx, id).editor).release(Some(w), cx);
+        self.refresh_folder(id, w, cx);
+        cx.notify();
     }
 
     fn leave_editor(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
@@ -279,26 +397,26 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         if !e.dirty() {
-            std::mem::take(&mut pic_mut(cx, id).editor).release(Some(w), cx);
-            cx.notify();
+            self.finish_editor(id, w, cx);
             return;
         }
         let revision = e.revision;
         let answer = w.prompt(
             gpui::PromptLevel::Warning,
             tr("丢弃尚未导出的图片编辑？"),
-            Some(tr("原图不会改变。要保留修改，请先导出副本。")),
+            Some(if e.locked() {
+                tr("已覆盖的原图不会还原。")
+            } else {
+                tr("原图不会改变。要保留修改，请先导出副本。")
+            }),
             &[tr("继续编辑"), tr("丢弃编辑")],
             cx,
         );
         cx.spawn_in(w, async move |this, cx| {
             if answer.await == Ok(1) {
-                let _ = this.update_in(cx, |_, w, cx| {
-                    if let Some(e) = pending(cx, id, revision)
-                        && !e.busy()
-                    {
-                        std::mem::take(e).release(Some(w), cx);
-                        cx.refresh_windows();
+                let _ = this.update_in(cx, |this, w, cx| {
+                    if pending(cx, id, revision).is_some_and(|e| !e.busy()) {
+                        this.finish_editor(id, w, cx);
                     }
                 });
             }
@@ -311,7 +429,7 @@ impl WorkspaceWindow {
     fn preview_step(&mut self, id: TabId, step: Step, cx: &mut Context<Self>) {
         let e = &mut pic_mut(cx, id).editor;
         let Some(preview) = &e.preview else { return };
-        if e.busy() {
+        if e.busy() || e.comparison.is_some() || e.locked() {
             return;
         }
         let (base, ops) = match &step {
@@ -357,7 +475,11 @@ impl WorkspaceWindow {
                         e.history.commit(step);
                         e.revision = next_revision();
                         let old = std::mem::replace(&mut p.texture, image);
+                        let refresh = e.batch.as_ref().is_some_and(|b| b.finished);
                         cx.drop_image(old, None);
+                        if refresh {
+                            batch::replan(id, cx);
+                        }
                     }
                     Err(err) => e.notice = trf!("编辑失败：{err:#}", [err]),
                 }
@@ -394,7 +516,16 @@ impl WorkspaceWindow {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
-        if self.modal == Modal::PictureText {
+        if let Modal::BatchName(field) = self.modal {
+            if self.field.is_composing() {
+                return false;
+            }
+            match key {
+                "escape" => self.modal = Modal::None,
+                "enter" => self.apply_name(id, field, cx),
+                _ => return false,
+            }
+        } else if self.modal == Modal::PictureText {
             if self.field.is_composing() {
                 return false;
             }
@@ -413,8 +544,34 @@ impl WorkspaceWindow {
                 (true, "y" | "z") => self.preview_step(id, Step::Redo, cx),
                 (true, "s") => {
                     if !event.is_held {
-                        self.choose_output(id, false, w, cx);
+                        self.choose_output(id, w, cx);
                     }
+                }
+                (true, "a") if pic(cx, id).editor.batch.is_some() => {
+                    self.queue_action(id, queue::Command::Select(Some(true)), w, cx)
+                }
+                (false, "delete") if pic(cx, id).editor.batch.is_some() => {
+                    if !event.is_held {
+                        self.queue_action(id, queue::Command::Remove(None), w, cx);
+                    }
+                }
+                (false, "space") if pic(cx, id).editor.batch.is_some() => {
+                    if let Some(index) = pic(cx, id).editor.batch.as_ref().and_then(|b| b.focus)
+                        && !event.is_held
+                    {
+                        self.queue_action(id, queue::Command::Check(index, shift), w, cx);
+                    }
+                }
+                (false, "up" | "down") if pic(cx, id).editor.batch.is_some() => {
+                    let b = pic(cx, id).editor.batch.as_ref().unwrap();
+                    let next = b.focus.map_or(0, |i| {
+                        if key == "up" {
+                            i.saturating_sub(1)
+                        } else {
+                            (i + 1).min(b.items.len().saturating_sub(1))
+                        }
+                    });
+                    self.focus_item(id, next, cx);
                 }
                 (true, "0") => pic_mut(cx, id).editor.stage.reset(),
                 _ => return false,

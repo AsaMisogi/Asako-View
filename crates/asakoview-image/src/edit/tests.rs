@@ -96,7 +96,8 @@ fn output_codecs_round_trip_and_never_replace_files() -> Result<()> {
     let mut original = sample(64, 64);
     original[(0, 0)] = Rgba([128, 169, 237, 0]);
     original.save(&source)?;
-    let version = Some(SourceStamp::read(&source)?);
+    let stamp = SourceStamp::read(&source)?;
+    let version = Some(stamp);
     for (format, quality) in [
         (Format::Png, None),
         (Format::Tiff, None),
@@ -108,6 +109,9 @@ fn output_codecs_round_trip_and_never_replace_files() -> Result<()> {
         let encoding = Encoding { format, quality };
         let output = export(&source, tmp.path(), true, version, &[], encoding)?;
         let decoded = image::open(&output)?.into_rgba8();
+        let (level, bytes) = proof(&source, stamp, &[], encoding)?;
+        assert_eq!(level.pixels, decoded);
+        assert_eq!(bytes, std::fs::metadata(&output)?.len());
         assert_eq!(decoded.dimensions(), original.dimensions());
         if quality.is_none() {
             assert_eq!(decoded, original);
@@ -133,6 +137,33 @@ fn output_codecs_round_trip_and_never_replace_files() -> Result<()> {
         .is_err()
     );
     assert_eq!(tmp.path().read_dir()?.count(), 7);
+    Ok(())
+}
+
+#[test]
+fn explicit_overwrite_uses_original_format_and_snapshot_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("图.png");
+    sample(64, 40).save(&path)?;
+    let stamp = SourceStamp::read(&path)?;
+    let png = Encoding {
+        format: Format::Png,
+        quality: None,
+    };
+    let jpeg = Encoding {
+        format: Format::Jpeg,
+        quality: Some(85),
+    };
+    let ops = [Op::Crop([(0.25, 0.), (0.75, 0.5)])];
+    assert!(overwrite(&path, stamp, &ops, jpeg).is_err());
+    assert_eq!(crate::decode(&path)?, sample(64, 40));
+    assert_eq!(overwrite(&path, stamp, &ops, png)?, path);
+    assert_eq!(crate::decode(&path)?.dimensions(), (32, 20));
+    assert!(overwrite(&path, stamp, &ops, png).is_err());
+    assert_eq!(tmp.path().read_dir()?.count(), 1);
+    let disguised = tmp.path().join("错后缀.jpg");
+    std::fs::rename(path, &disguised)?;
+    assert!(overwrite_format(&disguised, SourceStamp::read(&disguised)?).is_err());
     Ok(())
 }
 

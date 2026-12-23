@@ -930,3 +930,57 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 批量编辑图片…	批次編輯圖片…	Batch edit images…	画像を一括編集…
 通过AsakoView编辑	透過AsakoView編輯	Edit with AsakoView	AsakoView で編集
 通过AsakoView批量编辑	透過AsakoView批次編輯	Batch edit with AsakoView	AsakoView で一括編集
+{} 步编辑 · 应用到 {} 张	{} 步編輯 · 套用至 {} 張	{} edits · {} images	{} 操作 · {} 枚に適用
+保留文件名和格式。仅可覆盖静态 PNG、JPEG、WebP、BMP，元数据会丢失。	保留檔名和格式。僅可覆寫靜態 PNG、JPEG、WebP、BMP，中繼資料會遺失。	Keeps names and formats. Still PNG, JPEG, WebP and BMP only. Metadata will be lost.	名前と形式を維持します。静止画の PNG、JPEG、WebP、BMP のみ対応し、メタデータは失われます。
+前缀	前綴	Prefix	接頭辞
+原图文件夹	原圖資料夾	Source folders	元のフォルダー
+原文件名	原檔名	Original name	元の名前
+可处理 {} 张 · {} 张有问题	可處理 {} 張 · {} 張有問題	{} ready · {} issues	{} 枚処理可能 · {} 枚に問題
+后缀	後綴	Suffix	接尾辞
+在预览上拖框裁剪，所有图片按比例应用。	在預覽上拖曳裁剪，所有圖片按比例套用。	Drag to crop the preview. All images use the same proportions.	プレビューをドラッグして切り抜くと、全画像に同じ比率で適用されます。
+定位文件	顯示檔案	Show file	場所を開く
+对比原图	對照原圖	Show original	元画像
+将原位替换 {} 张图片，不能撤销。仅保留静态像素，原始元数据会丢失。	將原位替換 {} 張圖片，無法復原。僅保留靜態像素，原始中繼資料會遺失。	Replace {} originals permanently? Only still pixels are kept. Original metadata will be lost.	元画像 {} 枚を上書きします。静止画の画素のみを残し、メタデータは失われます。元に戻せません。
+应用	套用	Apply	適用
+开始批量导出	開始批次匯出	Export batch	一括出力
+待处理文件	待處理檔案	Files	処理対象
+批量编辑…	批次編輯…	Batch edit…	一括編集…
+批量重命名	批次重新命名	File naming	一括リネーム
+文件名不能包含路径或特殊符号	檔名不能包含路徑或特殊符號	Remove paths and special characters from the name	パスや特殊記号は使えません
+文件名无效	檔名無效	Invalid filename	無効なファイル名
+文件名过长	檔名過長	Filename too long	ファイル名が長すぎます
+文件夹无效	資料夾無效	Invalid folder	無効なフォルダー
+无	無	None	なし
+样板 · 不导出	範本 · 不匯出	Sample · not exported	見本 · 出力対象外
+正在检查输出…	正在檢查輸出…	Checking destinations…	出力先を確認中…
+点左侧文件查看输出效果	按左側檔案查看輸出效果	Choose a file on the left to preview it	左でファイルを選ぶとプレビューします
+留空可清除	留空可清除	Leave empty to clear	空欄でクリア
+直接覆盖原图	直接覆寫原圖	Overwrite originals	元画像を上書き
+看效果	看效果	Show edits	編集結果
+确认覆盖原图？	確認覆寫原圖？	Overwrite originals?	元画像を上書きしますか？
+编号位数	編號位數	Digits	桁数
+编辑与裁剪	編輯與裁剪	Edit & crop	編集・切り抜き
+覆盖原图	覆寫原圖	Overwrite	上書き
+覆盖原图…	覆寫原圖…	Overwrite…	上書き…
+请输入 0 到 999999999 之间的整数	請輸入 0 到 999999999 之間的整數	Enter an integer from 0 to 999999999	0～999999999 の整数を入力してください
+起始编号	起始編號	Start at	開始番号
+输出位置	輸出位置	Destination	出力先
+输出设置	輸出設定	Output	出力設定
+连续编号	連續編號	Numbering	連番
+选择文件夹…	選擇資料夾…	Choose folder…	指定…
+重名自动加编号，不覆盖已有文件。	重名自動加編號，不覆寫已有檔案。	Duplicates are numbered. Existing files are kept.	重複時は番号を付け、既存のファイルを残します。
+重新预览	重新預覽	Refresh preview	再プレビュー
+请输入完整的文件夹路径	請輸入完整的資料夾路徑	Enter an absolute folder path	フォルダーのフルパスを入力してください
+文件夹不存在或不可访问	資料夾不存在或無法存取	Folder not found or inaccessible	フォルダーが存在しないか、アクセスできません
+不导出	不匯出	Excluded	出力しない
+仅从列表移除	僅從清單移除	Remove from list only	一覧からのみ削除
+仅从列表移除|Delete	僅從清單移除|Delete	Remove from list only|Delete	一覧からのみ削除|Delete
+全不选	全部取消	Clear all	全解除
+反选	反選	Invert	反転
+添加图片开始处理	新增圖片開始處理	Add images to begin	画像を追加してください
+移除勾选项	移除勾選項	Remove checked	選択項目を削除
+粘贴文件夹路径	貼上資料夾路徑	Paste folder path	フォルダーパスを貼り付け
+成片预览	成品預覽	Preview output	出力プレビュー
+返回编辑	返回編輯	Back to edits	編集に戻る
+已覆盖的原图不会还原。	已覆寫的原圖不會還原。	Overwritten originals will not be restored.	上書きした元画像は復元されません。
+勾选第一张，按住 Shift 点击最后一张可连续勾选或取消	勾選第一張，按住 Shift 點選最後一張可連續勾選或取消	Check or uncheck one file, then Shift-click the last file to apply it to the range	最初の項目のチェックを切り替え、Shift を押しながら最後をクリックすると範囲に適用されます

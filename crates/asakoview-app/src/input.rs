@@ -95,6 +95,7 @@ impl WorkspaceWindow {
                     | Modal::Search
                     | Modal::Note(_)
                     | Modal::PictureText
+                    | Modal::BatchName(_)
             )
     }
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {

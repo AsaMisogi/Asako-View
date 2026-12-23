@@ -5,6 +5,7 @@ use asakoview_core::config::{PicturePrefs, PictureSort};
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
 mod editor;
+pub(crate) use editor::{NameField, prepare_edit};
 mod folder;
 pub(crate) use folder::natural_cmp;
 mod controls;
@@ -128,6 +129,19 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = self.create_picture(path, recent, w, cx);
+        self.attach(id, activate, home, w, cx);
+        // 看图需要邻图；资源管理器直接进入编辑时等返回看图再扫描。
+        self.refresh_folder(id, w, cx);
+    }
+
+    fn create_picture(
+        &mut self,
+        path: PathBuf,
+        recent: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> TabId {
         let owner = cx.entity_id();
         let a = state(cx);
         a.next_id += 1;
@@ -159,9 +173,7 @@ impl WorkspaceWindow {
                 content: TabContent::Picture(session),
             },
         );
-        self.attach(id, activate, home, w, cx);
-        // 列目录和解码并行；几万张照片的目录也不会拖住当前文件。
-        self.refresh_folder(id, w, cx);
+        id
     }
 
     fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {

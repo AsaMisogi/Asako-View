@@ -380,9 +380,113 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             println!(
                                 "混合双栏、首次点击、无边框、收藏分组、拖入第三栏与脏标签保留通过"
                             );
-                            return Ok(true);
+                            let files = (0..4)
+                                .map(|i| fixture.join(format!("样片{i}.png")))
+                                .collect::<Vec<_>>();
+                            for file in &files {
+                                std::fs::write(file, include_bytes!("../../../assets/icon.png"))?;
+                            }
+                            root.update(cx, |v, cx| v.open_image_editor(files, true, w, cx));
+                            stage = 17;
                         }
                         _ => {}
+                    }
+                    return Ok(false);
+                }
+                if (17..=20).contains(&stage) {
+                    let id = root.read(cx).nav.reading().unwrap();
+                    let editor = &tab(cx, id).picture().unwrap().editor;
+                    let Some((count, total)) = editor.smoke_batch() else {
+                        return Ok(false);
+                    };
+                    let size = w.viewport_size();
+                    match stage {
+                        17 => {
+                            ensure!((count, total) == (4, 4));
+                            // 取消全部后，勾选第 2 行，Shift 点击第 3 行文字。
+                            // 焦点仍在第 1 行：导出范围与预览必须互相独立。
+                            click(w, cx, point(px(53.), px(150.)));
+                            draw(w, cx);
+                            click(w, cx, point(px(21.), px(275.)));
+                            draw(w, cx);
+                            let position = point(px(122.), px(343.));
+                            let modifiers = Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            };
+                            w.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    modifiers,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            w.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position,
+                                    modifiers,
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                            stage += 1;
+                        }
+                        18 => {
+                            ensure!(
+                                (count, total) == (2, 4),
+                                "Shift 连选结果错误：{count}/{total}"
+                            );
+                            // 用真实输入控件提交带双引号的目录，避免更改系统剪贴板。
+                            let out = fixture.join("批量 输出");
+                            std::fs::create_dir(&out)?;
+                            click(w, cx, point(size.width - px(112.), px(220.)));
+                            ensure!(
+                                root.read(cx).modal == Modal::BatchName(picture::NameField::Folder)
+                            );
+                            root.update(cx, |v, _| v.field.set(&format!("\"{}\"", out.display())));
+                            shortcut(w, cx, "enter");
+                            draw(w, cx);
+                            let center = point(size.width * 0.5, size.height * 0.5);
+                            let d = point(px(80.), px(60.));
+                            press(w, cx, center - d, MouseButton::Left, 1);
+                            drag_tab(w, cx, center + d);
+                            release(w, cx, center + d, 1);
+                            stage += 1;
+                        }
+                        19 => {
+                            ensure!(editor.dirty(), "批量裁剪未生效");
+                            shortcut(w, cx, "ctrl-s");
+                            stage += 1;
+                        }
+                        _ => {
+                            let out = fixture.join("批量 输出");
+                            ensure!(
+                                std::fs::read_dir(&out)?.count() == 2,
+                                "勾选范围与导出数量不符"
+                            );
+                            for i in [1, 2] {
+                                let image = asakoview_image::decode(
+                                    &out.join(format!("样片{i}-副本.png")),
+                                )?;
+                                ensure!(image.width() < 256 && image.height() < 256);
+                            }
+                            shortcut(w, cx, "delete");
+                            ensure!(
+                                tab(cx, id).picture().unwrap().editor.smoke_batch() == Some((0, 2))
+                            );
+                            ensure!(
+                                std::fs::read(fixture.join("样片1.png"))?
+                                    == include_bytes!("../../../assets/icon.png")
+                            );
+                            println!(
+                                "批量勾选、Shift 连选、路径输入、跨图裁剪、导出与安全移除通过"
+                            );
+                            return Ok(true);
+                        }
                     }
                     return Ok(false);
                 }

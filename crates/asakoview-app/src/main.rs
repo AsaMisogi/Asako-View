@@ -252,6 +252,12 @@ placement=["palette"]
         .with_assets(icons::Assets)
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
+            if !test
+                && matches!(intent, routing::Intent::Edit | routing::Intent::Batch)
+                && let Some(path) = paths.first()
+            {
+                picture::prepare_edit(path, cx);
+            }
             cx.set_global(AppState::new(test));
             if test {
                 // 冒烟断言使用固定语言，不受 CI 机器系统语言影响。

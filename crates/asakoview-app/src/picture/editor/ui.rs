@@ -13,7 +13,8 @@ pub(super) enum Action {
     Undo,
     Redo,
     Fit,
-    Export(bool),
+    Export,
+    Queue(queue::Command),
     ChooseBatch,
     Cancel,
     Rotate(bool),
@@ -28,6 +29,15 @@ pub(super) enum Action {
     Lossless,
 }
 
+impl Editor {
+    /// 对照时只读。成片已经按当前计划编码过，可以直接按同一计划开始导出。
+    fn blocked(&self, action: Action) -> bool {
+        if matches!(action, Action::Back | Action::Fit) {
+            return false;
+        }
+        self.locked() || self.comparison.is_some() && (self.original() || action != Action::Export)
+    }
+}
 impl WorkspaceWindow {
     fn edit_action(&mut self, id: TabId, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         let e = &mut pic_mut(cx, id).editor;
@@ -39,6 +49,13 @@ impl WorkspaceWindow {
             return;
         }
         if e.busy() {
+            return;
+        }
+        if let Action::Queue(cmd) = action {
+            self.queue_action(id, cmd, w, cx);
+            return;
+        }
+        if matches!(self.modal, Modal::BatchName(_)) || e.blocked(action) {
             return;
         }
         if self.modal == Modal::PictureText
@@ -65,7 +82,7 @@ impl WorkspaceWindow {
             Action::Back => self.leave_editor(id, w, cx),
             Action::Undo => self.preview_step(id, Step::Undo, cx),
             Action::Redo => self.preview_step(id, Step::Redo, cx),
-            Action::Export(batch) => self.choose_output(id, batch, w, cx),
+            Action::Export => self.choose_output(id, w, cx),
             Action::ChooseBatch => self.choose_batch(id, w, cx),
             Action::Fit => e.stage.reset(),
             Action::Tool(tool) => e.tool = tool,
@@ -82,6 +99,13 @@ impl WorkspaceWindow {
             }
             Action::Lossless => e.lossless = !e.lossless,
             _ => {}
+        }
+        if matches!(
+            action,
+            Action::Format(_) | Action::Quality(_) | Action::Lossless
+        ) {
+            pic_mut(cx, id).editor.notice.clear();
+            batch::replan(id, cx);
         }
         cx.notify();
     }
@@ -101,9 +125,12 @@ impl WorkspaceWindow {
             t,
             e,
             cx,
-            typing,
+            typing: typing || matches!(self.modal, Modal::BatchName(_)),
         };
         let button = |label, action| controls.button(label, action);
+        if let Some(b) = &e.batch {
+            return controls.batch_editor(self, b, w);
+        }
         let mut toolbar = row()
             .w_full()
             .flex_none()
@@ -176,17 +203,15 @@ impl WorkspaceWindow {
             }
             toolbar = toolbar
                 .child(
-                    button(tr("批量导出…"), Action::Export(true)).tooltip(|_, cx| {
+                    button(tr("批量编辑…"), Action::ChooseBatch).tooltip(|_, cx| {
                         cx.new(|_| Tip::text(tr("按相同比例对所选图片应用当前编辑").into()))
                             .into()
                     }),
                 )
-                .child(
-                    button(tr("导出副本…"), Action::Export(false)).tooltip(|_, cx| {
-                        cx.new(|_| Tip::action(tr("按原图分辨率导出，不覆盖原件|Ctrl+S")))
-                            .into()
-                    }),
-                );
+                .child(button(tr("导出副本…"), Action::Export).tooltip(|_, cx| {
+                    cx.new(|_| Tip::action(tr("按原图分辨率导出，不覆盖原件|Ctrl+S")))
+                        .into()
+                }));
         }
         let base = col().w_full().flex_1().min_h_0().child(toolbar);
         let Some(mut dims) = e.size() else {
@@ -262,15 +287,15 @@ impl WorkspaceWindow {
     }
 }
 
-struct Controls<'a, 'cx> {
-    id: TabId,
-    t: Theme,
-    e: &'a Editor,
-    cx: &'a Context<'cx, WorkspaceWindow>,
-    typing: bool,
+pub(super) struct Controls<'a, 'cx> {
+    pub(super) id: TabId,
+    pub(super) t: Theme,
+    pub(super) e: &'a Editor,
+    pub(super) cx: &'a Context<'cx, WorkspaceWindow>,
+    pub(super) typing: bool,
 }
 impl Controls<'_, '_> {
-    fn button(&self, label: &'static str, action: Action) -> Stateful<Div> {
+    pub(super) fn button(&self, label: &'static str, action: Action) -> Stateful<Div> {
         let Self {
             id,
             t,
@@ -283,11 +308,15 @@ impl Controls<'_, '_> {
             Action::Weight(n) => e.weight == n,
             Action::Format(f) => e.format == f,
             Action::Lossless => e.lossless,
+            Action::Queue(cmd) => cmd.selected(e),
             _ => false,
         };
         let enabled = if action == Action::Cancel {
             true
+        } else if let Action::Queue(cmd) = action {
+            cmd.enabled(e, typing)
         } else if e.busy()
+            || e.blocked(action)
             || (typing
                 && !matches!(
                     action,
@@ -297,7 +326,12 @@ impl Controls<'_, '_> {
             false
         } else {
             match action {
-                Action::Back => true,
+                Action::Back | Action::ChooseBatch => true,
+                Action::Export if e.batch.is_some() => e
+                    .batch
+                    .as_ref()
+                    .is_some_and(|b| b.plan.is_none() && b.ready > 0 && !b.finished),
+                Action::Format(_) | Action::Lossless if e.batch.is_some() => true,
                 Action::Undo => !e.history.ops.is_empty(),
                 Action::Redo => !e.history.redo.is_empty(),
                 Action::Quality(step) => {
@@ -310,7 +344,7 @@ impl Controls<'_, '_> {
                 _ => e.preview.is_some(),
             }
         };
-        let primary = action == Action::Export(!e.batch.is_empty()) || action == Action::Text(true);
+        let primary = action == Action::Export || action == Action::Text(true);
         let bg = if primary {
             t.accent
         } else if selected {
@@ -346,14 +380,14 @@ impl Controls<'_, '_> {
             })
             .child(label)
     }
-    fn pair<const N: usize>(&self, items: [(&'static str, Action); N]) -> Div {
+    pub(super) fn pair<const N: usize>(&self, items: [(&'static str, Action); N]) -> Div {
         row().gap(px(5.)).w_full().children(
             items
                 .into_iter()
                 .map(|(label, action)| self.button(label, action).flex_1()),
         )
     }
-    fn heading(&self, s: &'static str) -> Div {
+    pub(super) fn heading(&self, s: &'static str) -> Div {
         div()
             .mt_1()
             .text_size(ui_size(12.))
@@ -361,7 +395,7 @@ impl Controls<'_, '_> {
             .text_color(self.t.muted)
             .child(s)
     }
-    fn tools(&self) -> Div {
+    pub(super) fn tools(&self) -> Div {
         let Self { id, t, e, cx, .. } = *self;
         let mut colors = row().w_full().justify_between().py(px(2.));
         for (i, c) in COLORS.into_iter().enumerate() {
@@ -393,23 +427,6 @@ impl Controls<'_, '_> {
             .p_3()
             .gap(px(6.))
             .text_size(ui_size(12.))
-            .when(!e.batch.is_empty(), |b| {
-                b.child(
-                    row()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_color(t.accent)
-                                .child(trf!("批量处理 · {} 张", e.batch.len())),
-                        )
-                        .child(self.button(tr("重新选择…"), Action::ChooseBatch)),
-                )
-                .child(
-                    div()
-                        .text_color(t.muted)
-                        .child(tr("当前图作样板；只导出选中的文件。")),
-                )
-            })
             .child(self.heading(tr("变换")))
             .child(self.pair([
                 (tr("左转 90°"), Action::Rotate(false)),
@@ -439,7 +456,7 @@ impl Controls<'_, '_> {
             ]))
             .child(self.button(tr("添加内边框"), Action::Border).w_full())
     }
-    fn output(&self) -> Div {
+    pub(super) fn output(&self) -> Div {
         let Self { e, t, .. } = *self;
         let mut output = col()
             .w_full()
@@ -458,7 +475,27 @@ impl Controls<'_, '_> {
                 ("TIFF", Action::Format(Format::Tiff)),
                 ("BMP", Action::Format(Format::Bmp)),
             ]));
-        if e.format == Format::WebP {
+        output = output.child(self.quality(false));
+        let hint = if e.format == Format::Jpeg {
+            tr("JPEG 透明处填白 · 仅导出静态画面")
+        } else {
+            tr("仅导出静态画面 · 不包含原始元数据")
+        };
+        output.child(div().text_color(t.muted).child(hint))
+    }
+    pub(super) fn quality(&self, overwrite: bool) -> Div {
+        let e = self.e;
+        let mut output = col().gap_1();
+        let (jpeg, webp) = if overwrite {
+            let b = e.batch.as_ref().unwrap();
+            (b.has_jpeg, b.has_webp)
+        } else {
+            (e.format == Format::Jpeg, e.format == Format::WebP)
+        };
+        if webp {
+            if overwrite {
+                output = output.child(self.heading("WebP"));
+            }
             output = output.child(self.button(
                 if e.lossless {
                     tr("无损压缩  ✓")
@@ -468,7 +505,15 @@ impl Controls<'_, '_> {
                 Action::Lossless,
             ));
         }
-        if let Some(q) = e.encoding().quality {
+        if jpeg || webp && !e.lossless {
+            let q = e.quality;
+            if overwrite {
+                output = output.child(self.heading(match (jpeg, webp && !e.lossless) {
+                    (true, true) => "JPEG / WebP",
+                    (true, false) => "JPEG",
+                    _ => "WebP",
+                }));
+            }
             output = output.child(
                 row()
                     .w_full()
@@ -482,11 +527,6 @@ impl Controls<'_, '_> {
                     .child(self.button("+", Action::Quality(5))),
             );
         }
-        let hint = if e.format == Format::Jpeg {
-            tr("JPEG 透明处填白 · 仅导出静态画面")
-        } else {
-            tr("仅导出静态画面 · 不包含原始元数据")
-        };
-        output.child(div().text_color(t.muted).child(hint))
+        output
     }
 }

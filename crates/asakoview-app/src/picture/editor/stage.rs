@@ -96,7 +96,10 @@ impl Editor {
                     frame,
                     frame,
                     Default::default(),
-                    p.texture.clone(),
+                    self.comparison
+                        .as_ref()
+                        .map_or(&p.texture, |c| &c.texture)
+                        .clone(),
                     0,
                     false,
                 ) {
@@ -246,7 +249,12 @@ impl WorkspaceWindow {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     let editor = &mut pic_mut(cx, id).editor;
-                    if editor.busy() || !editor.stage.frame.contains(&e.position) {
+                    if editor.busy()
+                        || editor.comparison.is_some()
+                        || editor.locked()
+                        || matches!(this.modal, Modal::BatchName(_))
+                        || !editor.stage.frame.contains(&e.position)
+                    {
                         return;
                     }
                     let at = editor.stage.inverse(e.position);
@@ -301,7 +309,12 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     move |b, _, cx| {
                         let editor = &mut pic_mut(cx, id).editor;
-                        if let Some((w, h)) = editor.size() {
+                        let size = if editor.original() {
+                            editor.preview.as_ref().map(|p| p.original_size)
+                        } else {
+                            editor.size()
+                        };
+                        if let Some((w, h)) = size {
                             editor.stage.place(b, (w, h));
                         }
                     },
