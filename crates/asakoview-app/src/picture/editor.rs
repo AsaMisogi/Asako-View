@@ -14,6 +14,7 @@ use batch::Batch;
 pub(crate) use batch::NameField;
 mod stage;
 mod ui;
+pub(crate) use output::EditRequest;
 use output::Progress;
 use stage::Stage;
 
@@ -121,7 +122,7 @@ enum Step {
     Redo,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct History {
     ops: Vec<Op>,
     redo: Vec<Op>,
@@ -158,6 +159,8 @@ impl History {
 
 #[derive(Default)]
 pub struct Editor {
+    // 独立编辑的原图不属于阅读会话，退出时不要用它替换上次正在阅读的文档。
+    pub(crate) detached: bool,
     // 0 表示浏览中；后台任务通过唯一修订号识别已关闭、取消或重新进入的会话。
     revision: u64,
     preview: Option<Preview>,
@@ -185,6 +188,25 @@ fn next_revision() -> u64 {
 }
 
 impl Editor {
+    fn fresh() -> Self {
+        Self {
+            quality: 85,
+            weight: 1,
+            color: ui::COLORS[0],
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn mode_label(&self) -> Option<&'static str> {
+        self.active().then(|| {
+            if self.batch.is_some() {
+                tr("批量编辑")
+            } else {
+                tr("图片编辑")
+            }
+        })
+    }
+
     pub fn active(&self) -> bool {
         self.revision != 0
     }
@@ -251,7 +273,7 @@ fn pending(cx: &mut App, id: TabId, revision: u64) -> Option<&mut Editor> {
 }
 
 impl WorkspaceWindow {
-    pub(crate) fn start_picture_edit(&mut self, id: TabId, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_picture_edit(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         if pic(cx, id).editor.active() {
             return;
         }
@@ -260,14 +282,9 @@ impl WorkspaceWindow {
         let candidate = raster::take_preview(pic_mut(cx, id));
         // 纹理已交接，让浏览原图和瓦片先释放，再在后台核对原件。
         raster::clear(id, cx);
-        let p = pic_mut(cx, id);
-        p.editor = Editor {
-            quality: 85,
-            weight: 1,
-            color: ui::COLORS[0],
-            ..Default::default()
-        };
+        pic_mut(cx, id).editor = Editor::fresh();
         self.load_edit_preview(id, candidate, cx);
+        w.set_window_title(&tab(cx, id).window_title());
     }
 
     /// 切换队列焦点只替换预览，在新图上按相同顺序重放操作。覆盖完成后读回的是
@@ -386,6 +403,9 @@ impl WorkspaceWindow {
 
     fn finish_editor(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         std::mem::take(&mut pic_mut(cx, id).editor).release(Some(w), cx);
+        if self.nav.reading() == Some(id) {
+            w.set_window_title(&tab(cx, id).window_title());
+        }
         self.refresh_folder(id, w, cx);
         cx.notify();
     }

@@ -83,7 +83,7 @@ impl WorkspaceWindow {
             Action::Undo => self.preview_step(id, Step::Undo, cx),
             Action::Redo => self.preview_step(id, Step::Redo, cx),
             Action::Export => self.choose_output(id, w, cx),
-            Action::ChooseBatch => self.choose_batch(id, w, cx),
+            Action::ChooseBatch => self.choose_batch(id, pic(cx, id).path.clone(), w, cx),
             Action::Fit => e.stage.reset(),
             Action::Tool(tool) => e.tool = tool,
             Action::Weight(i) => e.weight = i,

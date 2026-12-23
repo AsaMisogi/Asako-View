@@ -173,7 +173,7 @@ fn resume(c: &AppConfig) -> Vec<Batch> {
     groups
 }
 fn batches(c: &AppConfig, req: Request) -> Vec<Batch> {
-    if req.group.is_some() || req.intent == Intent::Batch {
+    if req.group.is_some() {
         let name = req
             .group
             .or_else(|| req.paths.first().and_then(|p| owner(c, p)));
@@ -208,7 +208,7 @@ fn batches(c: &AppConfig, req: Request) -> Vec<Batch> {
 // 手动打开已有工作区只聚焦。首次打开优先上次标签；显式文件必须可见且不重复添加。
 fn prepare(c: &AppConfig, b: &mut Batch, already_open: bool) {
     let Some(name) = &b.name else { return };
-    if already_open || b.active.is_some() || matches!(b.intent, Intent::Edit | Intent::Batch) {
+    if already_open || b.active.is_some() {
         return;
     }
     let Some(g) = c.workspaces.iter().find(|g| g.name == *name) else {
@@ -252,7 +252,10 @@ fn find(b: &Batch, cx: &App) -> Option<Handle> {
             h.downcast::<WorkspaceWindow>()
                 .map(|win| (h.window_id(), win))
         })
-        .filter(|(_, h)| h.read(cx).is_ok_and(|view| view.closing.is_none()))
+        .filter(|(_, h)| {
+            h.read(cx)
+                .is_ok_and(|view| view.closing.is_none() && !view.has_image_editor(cx))
+        })
         .max_by_key(|(id, _)| (Some(*id) == r.ordinary, Some(*id) == app(cx).focused))
         .map(|(_, h)| h)
 }
@@ -263,7 +266,7 @@ fn deliver(
     dirs: Vec<PathBuf>,
     w: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
-) -> Option<TabId> {
+) {
     let id = w.window_handle().window_id();
     let entity = cx.entity_id();
     view.parked = false;
@@ -272,9 +275,6 @@ fn deliver(
         r.named.insert(id, (name, entity));
     } else if !b.separate || r.ordinary.is_none() {
         r.ordinary = Some(id);
-    }
-    if matches!(b.intent, Intent::Edit | Intent::Batch) {
-        return view.open_image_editor(b.paths, b.intent == Intent::Batch, w, cx);
     }
     for path in dirs {
         if let Some(&tab_id) = view.nav.tabs.iter().find(|&&i| {
@@ -325,7 +325,43 @@ fn deliver(
         view.settings_page = SettingsPage::System;
     }
     cx.notify();
-    None
+}
+
+/// 编辑请求绕过普通文件去重、工作区恢复和停放窗口复用。冷启动的首窗本身就是
+/// 刚创建的空窗，只有它可以直接接手；后续每次明确发起编辑都创建独立原生窗口。
+pub(crate) async fn open_editor(
+    initial: Option<Handle>,
+    request: picture::EditRequest,
+    cx: &mut gpui::AsyncApp,
+) -> Option<TabId> {
+    let h = match initial {
+        Some(h) => h,
+        None => match cx.update(|cx| open_window(None, None, false, cx)).await {
+            Ok(h) => h,
+            Err(e) => {
+                #[cfg(windows)]
+                instance::alert(&e);
+                #[cfg(not(windows))]
+                eprintln!("{e}");
+                return None;
+            }
+        },
+    };
+    let batch = h
+        .update(cx, |v, w, cx| v.open_image_editor(request, w, cx))
+        .ok()?;
+    present(h, cx);
+    batch
+}
+
+fn present(h: Handle, cx: &mut gpui::AsyncApp) {
+    // ShowWindow 会同步派发 WM_SIZE / WM_ACTIVATE，在 GPUI 的 update 借用结束后再调用。
+    #[cfg(windows)]
+    if let Ok(Some(hwnd)) = h.update(cx, |_, w, cx| {
+        (!app(cx).test).then(|| tray::native(w)).flatten()
+    }) {
+        tray::present(hwnd, true);
+    }
 }
 
 pub fn start(
@@ -356,26 +392,43 @@ pub fn start(
     .detach();
     cx.spawn(async move |cx| {
         let mut initial = Some(first);
-        let mut job = Request {
+        let mut first_request = Some(Request {
             paths: files,
             group: None,
             intent,
-        };
+        });
         let mut collecting: Option<(Instant, TabId)> = None;
         loop {
-            // 经典 Document 动词可能为多选逐张启动进程。首项立即开窗，只有连续
-            // 抵达的单文件请求才追加到该标签；现代菜单一次传齐，完全不走等待。
-            let single = job.intent == Intent::Batch && job.paths.len() == 1;
-            if single
-                && let Some((start, id)) = collecting
-                && start.elapsed() < Duration::from_millis(350)
-                && cx.update(|cx| WorkspaceWindow::extend_explorer_batch(id, &job.paths[0], cx))
-            {
-                let Ok(next) = rx.recv().await else { break };
-                job = next;
+            let job = match first_request.take() {
+                Some(first) => first,
+                None => match rx.recv().await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+            };
+            // 经典菜单多选可能逐张启动进程；首项不等待，后续只追加到原有且尚未操作的队列。
+            let previous = collecting.take();
+            if matches!(job.intent, Intent::Edit | Intent::Batch) {
+                let single = job.intent == Intent::Batch && job.paths.len() == 1;
+                if single
+                    && let Some((start, id)) = previous
+                    && start.elapsed() < Duration::from_millis(350)
+                    && cx.update(|cx| WorkspaceWindow::extend_explorer_batch(id, &job.paths[0], cx))
+                {
+                    collecting = previous;
+                    continue;
+                }
+                let request = if job.intent == Intent::Batch {
+                    picture::EditRequest::batch(job.paths)
+                } else {
+                    picture::EditRequest::Images(job.paths)
+                };
+                let opened = open_editor(initial.take(), request, cx).await;
+                if single && let Some(id) = opened {
+                    collecting = Some((Instant::now(), id));
+                }
                 continue;
             }
-            collecting = None;
             let startup = initial.is_some();
             let mut parked = cx.update(|cx| {
                 cx.windows()
@@ -406,34 +459,33 @@ pub fn start(
                     continue;
                 }
                 let minimized = startup && hidden;
-                let dirs =
-                    if matches!(b.intent, Intent::Open | Intent::Settings) && !b.paths.is_empty() {
-                        let paths = std::mem::take(&mut b.paths);
-                        let active = b.active;
-                        let (dirs, files, active) = cx
-                            .background_spawn(async move {
-                                let mut dirs = vec![];
-                                let mut files = vec![];
-                                let mut slot = active.map(|_| 0);
-                                for (i, p) in paths.into_iter().enumerate() {
-                                    if p.is_dir() {
-                                        dirs.push(p);
-                                    } else {
-                                        if active == Some(i) {
-                                            slot = Some(files.len());
-                                        }
-                                        files.push(p);
+                let dirs = if !b.paths.is_empty() {
+                    let paths = std::mem::take(&mut b.paths);
+                    let active = b.active;
+                    let (dirs, files, active) = cx
+                        .background_spawn(async move {
+                            let mut dirs = vec![];
+                            let mut files = vec![];
+                            let mut slot = active.map(|_| 0);
+                            for (i, p) in paths.into_iter().enumerate() {
+                                if p.is_dir() {
+                                    dirs.push(p);
+                                } else {
+                                    if active == Some(i) {
+                                        slot = Some(files.len());
                                     }
+                                    files.push(p);
                                 }
-                                (dirs, files, slot)
-                            })
-                            .await;
-                        b.active = active;
-                        b.paths = files;
-                        dirs
-                    } else {
-                        vec![]
-                    };
+                            }
+                            (dirs, files, slot)
+                        })
+                        .await;
+                    b.active = active;
+                    b.paths = files;
+                    dirs
+                } else {
+                    vec![]
+                };
                 let existing = initial
                     .take()
                     .or_else(|| cx.update(|cx| find(&b, cx)))
@@ -449,31 +501,11 @@ pub fn start(
                         }
                     },
                 };
-                let opened = h.update(cx, |v, w, cx| deliver(v, b, dirs, w, cx));
-                if single && let Ok(Some(id)) = opened {
-                    collecting = Some((Instant::now(), id));
-                }
-                #[cfg(windows)]
-                if !minimized && let Ok(Some(hwnd)) = h.update(cx, |_, w, _| tray::native(w)) {
-                    // ShowWindow 可同步触发窗口回调，必须在 GPUI update 借用之外。
-                    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-                    unsafe {
-                        ShowWindow(
-                            hwnd,
-                            if IsIconic(hwnd) != 0 {
-                                SW_RESTORE
-                            } else {
-                                SW_SHOW
-                            },
-                        );
-                        SetForegroundWindow(hwnd);
-                    }
+                let _ = h.update(cx, |v, w, cx| deliver(v, b, dirs, w, cx));
+                if !minimized {
+                    present(h, cx);
                 }
             }
-            let Ok(next) = rx.recv().await else {
-                break;
-            };
-            job = next;
         }
     })
     .detach();

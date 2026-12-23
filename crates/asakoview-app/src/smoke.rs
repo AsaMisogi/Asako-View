@@ -231,9 +231,40 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
             cx.background_executor()
                 .timer(Duration::from_millis(4))
                 .await;
-            let result = handle.update(cx, |_, w, cx| -> anyhow::Result<bool> {
+            // 批量检查在真正的新窗中继续派发事件；原窗的三栏布局和未保存标签必须还在。
+            let batch_window = if (17..=20).contains(&stage) {
+                cx.update(|cx| {
+                    cx.windows().into_iter().find_map(|h| {
+                        let win = h.downcast::<WorkspaceWindow>()?;
+                        (h != handle && win.read(cx).ok()?.has_image_editor(cx))
+                            .then(|| (h, win.entity(cx).unwrap()))
+                    })
+                })
+            } else {
+                None
+            };
+            let target = batch_window.as_ref().map_or(handle, |(h, _)| *h);
+            let result = target.update(cx, |_, w, cx| -> anyhow::Result<bool> {
                 use anyhow::ensure;
                 ensure!(start.elapsed().as_secs() < 30, "看图检查超时，阶段 {stage}");
+                let root = if (17..=20).contains(&stage) {
+                    let Some((_, other)) = &batch_window else {
+                        return Ok(false);
+                    };
+                    ensure!(
+                        root.read(cx)
+                            .split
+                            .as_ref()
+                            .is_some_and(|s| s.ids.len() == 3)
+                            && tab(cx, unsaved).dirty(&app(cx).notes)
+                            && !root.read(cx).has_image_editor(cx),
+                        "批量编辑影响了原窗口"
+                    );
+                    ensure!(other.read(cx).nav.tabs.len() == 1);
+                    other
+                } else {
+                    &root
+                };
                 let at = Instant::now();
                 draw(w, cx);
                 // 从主页选择器返回后的入口开始，使用独立子目录，避免依赖真实文件排列。
@@ -386,7 +417,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             for file in &files {
                                 std::fs::write(file, include_bytes!("../../../assets/icon.png"))?;
                             }
-                            root.update(cx, |v, cx| v.open_image_editor(files, true, w, cx));
+                            picture::EditRequest::batch(files).open(cx);
                             stage = 17;
                         }
                         _ => {}
@@ -644,6 +675,41 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         );
                         click(w, cx, point(px(45.), px(230.)));
                         ensure!(root.read(cx).modal == Modal::None, "空白点击应关闭菜单");
+                        Preference::EditImageWindow.apply(state(cx), None)?;
+                        shortcut(w, cx, "ctrl-e");
+                        stage = 21;
+                    }
+                    21 => {
+                        ensure!(
+                            !p.editor.active() && root.read(cx).nav.tabs == [id],
+                            "新窗编辑不应改动原标签"
+                        );
+                        let Some(other) = cx
+                            .windows()
+                            .into_iter()
+                            .filter(|&h| h != handle)
+                            .filter_map(|h| h.downcast::<WorkspaceWindow>())
+                            .find(|h| h.read(cx).is_ok_and(|v| v.has_image_editor(cx)))
+                        else {
+                            return Ok(false);
+                        };
+                        let v = other.read(cx)?;
+                        let edit_id = v.nav.reading().unwrap();
+                        let edited = tab(cx, edit_id).picture().unwrap();
+                        ensure!(edited.path == p.path && edited.editor.detached && edit_id != id);
+                        if edited.editor.busy() {
+                            return Ok(false);
+                        }
+                        let snapshot = v.session_snapshot(true, cx);
+                        state(cx).config.keep_open_files = true;
+                        state(cx).config.store_session(vec![fixture.clone()], 0);
+                        state(cx).record_windows(vec![snapshot], true);
+                        ensure!(
+                            app(cx).config.last_session.files == [fixture.clone()],
+                            "编辑窗口不应覆盖阅读恢复记录"
+                        );
+                        other.update(cx, |_, w, _| w.remove_window())?;
+                        println!("当前图片按偏好独立开窗、原图和阅读会话保留通过");
                         root.update(cx, |v, cx| v.show_directory(fixture.clone(), false, w, cx));
                         stage = 11;
                     }

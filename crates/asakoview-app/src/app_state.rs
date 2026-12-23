@@ -492,6 +492,22 @@ impl AppState {
     }
     /// 单独关窗只保存该组；退出和备份同时记录哪些组应当在下次启动时唤醒。
     pub fn record_windows(&mut self, mut windows: Vec<WindowSnapshot>, exiting: bool) {
+        // 编辑专窗不属于阅读会话。排除独立编辑标签后，若只剩编辑专窗，保留之前的
+        // 启动恢复记录；真正空的阅读窗口仍可按原逻辑清空上次记录。就地编辑保留原图。
+        windows.retain_mut(|v| {
+            let empty = v.tabs.is_empty();
+            v.tabs.retain(|id| {
+                !self
+                    .sessions
+                    .get(id)
+                    .and_then(TabEntry::picture)
+                    .is_some_and(|p| p.editor.detached)
+            });
+            empty || !v.tabs.is_empty()
+        });
+        if windows.is_empty() {
+            return;
+        }
         if exiting {
             self.config.focused_workspace = None;
             self.config.ordinary.resume_on_start = false;

@@ -5,7 +5,7 @@ use asakoview_core::config::{PicturePrefs, PictureSort};
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
 mod editor;
-pub(crate) use editor::{NameField, prepare_edit};
+pub(crate) use editor::{EditRequest, NameField, prepare_edit};
 mod folder;
 pub(crate) use folder::natural_cmp;
 mod controls;
@@ -199,7 +199,7 @@ impl WorkspaceWindow {
         if !changed {
             return;
         }
-        w.set_window_title(&format!("{}  —  AsakoView", tab(cx, id).title()));
+        w.set_window_title(&tab(cx, id).window_title());
         self.reveal = true;
         cx.notify();
     }
@@ -245,18 +245,19 @@ impl WorkspaceWindow {
                 self.copy_picture(id, usize::from(second), w, cx);
             }
             PictureEdit | PictureBatch => {
-                self.frame.bare = false;
-                // 双页右键按实际命中的图片编辑，不能总是把第一张拿去裁剪。
-                if let Modal::Bars(point) = old
-                    && p.camera
-                        .secondary
-                        .is_some_and(|bounds| bounds.contains(&point))
-                {
-                    self.seek_picture(id, p.index + 1, w, cx);
-                }
+                // 双页右键命中第二张时，独立窗口只取路径，不让原窗翻页、退出分栏或改变缩放。
+                let second = matches!(old, Modal::Bars(point)
+                    if p.camera.secondary.is_some_and(|bounds| bounds.contains(&point)));
+                let index = p.index + usize::from(second);
+                let source = p.files.get(index).unwrap_or(&p.path).clone();
                 if cmd == PictureBatch {
-                    self.choose_batch(id, w, cx);
+                    self.choose_batch(id, source, w, cx);
+                } else if self.preferences(cx).edit_image_in_new_window {
+                    EditRequest::Images(vec![source]).open(cx);
                 } else {
+                    if second {
+                        self.seek_picture(id, index, w, cx);
+                    }
                     self.start_picture_edit(id, w, cx);
                 }
             }

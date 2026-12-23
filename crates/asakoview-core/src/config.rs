@@ -239,6 +239,8 @@ pub struct WindowPrefs {
     pub reading_margin_pct: u8,
     pub bars_collapsed: bool,
     pub open_in_new_window: bool,
+    /// 只控制看图器里编辑当前图片的入口。资源管理器编辑与批量编辑总是另开窗口。
+    pub edit_image_in_new_window: bool,
     pub show_recent_on_home: bool,
     pub keep_open_files: bool,
     pub restore_last_session: bool,
@@ -324,6 +326,7 @@ impl Default for WindowPrefs {
             reading_margin_pct: 14,
             bars_collapsed: false,
             open_in_new_window: false,
+            edit_image_in_new_window: false,
             show_recent_on_home: true,
             keep_open_files: false,
             restore_last_session: true,

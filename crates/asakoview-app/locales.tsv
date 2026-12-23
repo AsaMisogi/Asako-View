@@ -318,6 +318,7 @@ Windows 图像扩展	Windows 影象擴充套件	Windows image extensions	Windows
 系统用户数据目录不可用	系統使用者資料目錄不可用	User data folder unavailable	ユーザーフォルダーが使えません
 标签页内打开	標籤頁內開啟	New tab	新規タブ
 新窗口独立打开	新視窗獨立開啟	New window	別ウィンドウ
+编辑当前图片时打开新窗口	編輯目前圖片時開啟新視窗	Edit the current image in a new window	現在の画像を新しいウィンドウで編集する
 新打开文档的默认方式	新開啟文件的預設方式	Open files in	ファイルの開き方
 自动在所属工作区打开文件	自動在所屬工作區開啟檔案	Open files in their workspace	所属ワークスペースで自動的に開く
 在收藏夹中设置工作区。关闭后，双击文件一律使用普通窗口。	在收藏夾中設定工作區。關閉後，雙擊檔案一律使用普通視窗。	Set up workspaces in Favorites. Turn off to always use a regular window on double-click.	お気に入りで設定できます。オフにするとダブルクリックしたファイルは通常ウィンドウで開きます。

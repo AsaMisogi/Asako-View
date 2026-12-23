@@ -18,6 +18,7 @@ pub enum SettingsPage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preference {
     OpenWindow(bool),
+    EditImageWindow,
     RouteWorkspaces,
     Language(asakoview_core::config::Language),
     Recent,
@@ -46,6 +47,7 @@ impl Preference {
             }
             Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
+            Self::EditImageWindow => c.edit_image_in_new_window = !c.edit_image_in_new_window,
             Self::WindowShadow => c.window_shadow = !c.window_shadow,
             Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
             Self::DoubleClickClose => c.double_click_close = !c.double_click_close,
@@ -162,10 +164,14 @@ mod tests {
     #[test]
     fn open_routes_and_clear_session_immediately() -> anyhow::Result<()> {
         let mut a = AppState::new(true);
+        assert!(!a.config.edit_image_in_new_window);
+        Preference::EditImageWindow.apply(&mut a, None)?;
+        assert!(a.config.edit_image_in_new_window);
         for mode in [false, true] {
             Preference::OpenWindow(mode).apply(&mut a, None)?;
             assert_eq!(separate(&a.config, false), mode);
             assert!(separate(&a.config, true));
+            assert!(a.config.edit_image_in_new_window);
         }
         a.config.keep_open_files = true;
         a.config.store_session(vec!["文档.pdf".into()], 0);
@@ -668,7 +674,7 @@ pub fn open_window(
                 let a = state(cx);
                 let e = a.sessions.get_mut(&id).unwrap();
                 e.transfer_to(owner, &a.config.ordinary);
-                w.set_window_title(&format!("{}  —  AsakoView", e.title()));
+                w.set_window_title(&e.window_title());
             }
             let weak = cx.weak_entity();
             let text_input = cx.new(|_| text_editor::EditorInput::new(weak, focus.clone()));
@@ -741,6 +747,17 @@ pub fn open_window(
         })
     })
 }
+impl TabEntry {
+    /// 标签继续显示原文件名；系统任务栏和 Alt+Tab 需能区分同一张图的阅读、编辑和批量窗口。
+    pub(crate) fn window_title(&self) -> String {
+        let title = self.title();
+        match self.picture().and_then(|p| p.editor.mode_label()) {
+            Some(mode) => format!("{mode} · {title}  —  AsakoView"),
+            None => format!("{title}  —  AsakoView"),
+        }
+    }
+}
+
 pub fn filename(path: &Path) -> String {
     path.file_stem()
         .unwrap_or_default()
@@ -818,7 +835,8 @@ impl WorkspaceWindow {
         let a = app(cx);
         if !explicit
             && !a.test
-            && (a.routing.name(w).is_some()
+            && (self.has_image_editor(cx)
+                || a.routing.name(w).is_some()
                 || paths.iter().any(|p| routing::owner(&a.config, p).is_some()))
         {
             a.routing.request(paths, None);
@@ -1231,7 +1249,7 @@ impl WorkspaceWindow {
         }
         self.reveal = true;
         self.list_page = None;
-        w.set_window_title(&format!("{}  —  AsakoView", tab(cx, id).title()));
+        w.set_window_title(&tab(cx, id).window_title());
         cx.notify();
     }
     pub fn remove(&mut self, id: TabId, moving: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -1563,7 +1581,9 @@ impl WorkspaceWindow {
         ) {
             self.frame.bare = false;
         }
-        if matches!(cmd, Tree | Side | Drawer(_) | PictureEdit | PictureBatch) {
+        if matches!(cmd, Tree | Side | Drawer(_))
+            || (cmd == PictureEdit && !self.preferences(cx).edit_image_in_new_window)
+        {
             self.leave_split(w, cx);
             self.frame.bare = false;
         }
@@ -2405,6 +2425,12 @@ impl Render for WorkspaceWindow {
                             }
                             if files.is_empty() && dirs.is_empty() {
                                 this.notify(tr("请拖入文件夹或支持的文档"), cx);
+                            }
+                            // 拖放包含目录时也要先分流，不能在编辑窗口插入文件树或普通标签。
+                            if this.has_image_editor(cx) && !app(cx).test && !dirs.is_empty() {
+                                files.extend(dirs);
+                                app(cx).routing.request(files, None);
+                                return;
                             }
                             let folders = !dirs.is_empty();
                             for dir in dirs {

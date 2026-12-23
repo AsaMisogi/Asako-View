@@ -37,52 +37,110 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
     }
 }
 
+/// 独立窗口只接收路径和编辑参数。预览纹理、任务、进度和撤销栈不在两扇窗口间共享。
+pub(crate) enum EditRequest {
+    Images(Vec<PathBuf>),
+    Batch(PathBuf, Box<Editor>),
+}
+
+impl EditRequest {
+    pub(crate) fn batch(inputs: Vec<PathBuf>) -> Self {
+        // 系统菜单、托盘和文件选择器均已验证至少有一张图片。
+        let source = inputs[0].clone();
+        Self::from_sample(inputs, source, None)
+    }
+
+    fn from_sample(inputs: Vec<PathBuf>, source: PathBuf, sample: Option<&Editor>) -> Self {
+        let mut b = Batch::new(inputs, &source);
+        let mut e = Editor::fresh();
+        if let Some(sample) = sample {
+            e.history = sample.history.clone();
+            e.format = sample.format;
+            e.quality = sample.quality;
+            e.lossless = sample.lossless;
+            e.color = sample.color;
+            e.weight = sample.weight;
+            if let Some(index) = b.focus {
+                b.items[index].stamp = sample.preview.as_ref().map(|p| p.source);
+            }
+        }
+        if let Some(index) = b.focus {
+            b.list.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
+        e.batch = Some(b);
+        Self::Batch(source, Box::new(e))
+    }
+
+    pub(crate) fn open(self, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            routing::open_editor(None, self, cx).await;
+        })
+        .detach();
+    }
+}
+
 impl WorkspaceWindow {
+    /// 包含就地编辑标签的窗口也暂不接收普通打开请求，避免切走正在修改的画布。
+    /// 编辑结束后自动恢复接收，不会因拆分标签或关窗留下过期的窗口标记。
+    pub(crate) fn has_image_editor(&self, cx: &App) -> bool {
+        self.nav.tabs.iter().any(|id| {
+            app(cx)
+                .sessions
+                .get(id)
+                .and_then(TabEntry::picture)
+                .is_some_and(|p| p.editor.active())
+        })
+    }
+
     pub fn prompt_batch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let files = batch_files(cx);
         cx.spawn_in(w, async move |this, cx| {
             let result = files.await;
-            let _ = this.update_in(cx, |this, w, cx| match result {
-                Ok(Some(inputs)) => {
-                    this.open_image_editor(inputs, true, w, cx);
-                }
+            let _ = this.update_in(cx, |this, _, cx| match result {
+                Ok(Some(inputs)) => EditRequest::batch(inputs).open(cx),
                 Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
                 _ => {}
             });
         })
         .detach();
     }
-    pub fn open_image_editor(
+
+    pub(crate) fn open_image_editor(
         &mut self,
-        mut paths: Vec<PathBuf>,
-        batch: bool,
+        request: EditRequest,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TabId> {
         if self.closing.is_some() || app(cx).backup_busy {
             return None;
         }
-        self.parked = false;
         self.frame.bare = false;
         self.leave_split(w, cx);
-        // 从系统菜单进入不扫描相邻文件，也不触发看图用的预读、动画和瓦片任务。
-        if batch {
-            let sample = paths.first()?.clone();
-            let id = self.create_picture(sample.clone(), true, w, cx);
-            self.attach(id, true, None, w, cx);
-            self.start_picture_edit(id, w, cx);
-            pic_mut(cx, id).editor.batch = Some(Batch::new(paths, &sample));
-            batch::replan(id, cx);
-            return Some(id);
-        }
-        let mut seen = HashSet::new();
-        paths.retain(|p| seen.insert(file_key(p)));
-        for path in paths {
+        // 系统菜单一次传入多张单图时，只在这扇新窗内开标签。批量始终只有一个队列。
+        let mut attach = |path, mut editor: Editor| {
             let id = self.create_picture(path, true, w, cx);
+            editor.detached = true;
+            pic_mut(cx, id).editor = editor;
+            self.load_edit_preview(id, None, cx);
             self.attach(id, true, None, w, cx);
-            self.start_picture_edit(id, w, cx);
+            id
+        };
+        match request {
+            EditRequest::Batch(source, editor) => {
+                let id = attach(source, *editor);
+                batch::replan(id, cx);
+                Some(id)
+            }
+            EditRequest::Images(paths) => {
+                let mut seen = HashSet::new();
+                for path in paths {
+                    if seen.insert(file_key(&path)) {
+                        attach(path, Editor::fresh());
+                    }
+                }
+                None
+            }
         }
-        None
     }
 
     /// 只合并连续的经典菜单请求；已开始输出、切换模式或关闭的标签不能再接收文件。
@@ -116,17 +174,23 @@ impl WorkspaceWindow {
     }
 
     /// 单张转批量不丢弃样板编辑。列表内可继续追加，取消选择不影响原状态。
-    pub(crate) fn choose_batch(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn choose_batch(
+        &mut self,
+        id: TabId,
+        source: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let p = pic(cx, id);
-        let source = p.path.clone();
+        let original = p.path.clone();
         let revision = p.editor.revision();
         let files = batch_files(cx);
         cx.spawn_in(w, async move |this, cx| {
             let result = files.await;
-            let _ = this.update_in(cx, |this, w, cx| {
+            let _ = this.update_in(cx, |this, _, cx| {
                 if this.nav.reading() != Some(id)
                     || !tab(cx, id).picture().is_some_and(|p| {
-                        p.path == source
+                        p.path == original
                             && p.editor.revision() == revision
                             && !p.editor.busy()
                             && !p.editor.locked()
@@ -136,31 +200,26 @@ impl WorkspaceWindow {
                 }
                 match result {
                     Ok(Some(inputs)) => {
-                        this.start_picture_edit(id, w, cx);
                         let e = &mut pic_mut(cx, id).editor;
-                        let mut reload = false;
-                        if let Some(b) = e.batch.as_mut() {
-                            if b.items.is_empty() {
-                                b.focus = Some(0);
-                                b.options.overwrite = false;
-                                reload = true;
-                            }
-                            let mut seen: HashSet<_> =
-                                b.items.iter().map(|i| file_key(&i.path)).collect();
-                            b.items.extend(
-                                inputs
-                                    .into_iter()
-                                    .filter(|p| seen.insert(file_key(p)))
-                                    .map(batch::Item::new),
-                            );
-                        } else {
-                            let mut b = Batch::new(inputs, &source);
-                            if let Some(index) = b.focus {
-                                b.items[index].stamp = e.preview.as_ref().map(|p| p.source);
-                                b.list.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
-                            }
-                            e.batch = Some(b);
+                        let Some(b) = e.batch.as_mut() else {
+                            let sample = e.active().then_some(&*e);
+                            let request = EditRequest::from_sample(inputs, source, sample);
+                            request.open(cx);
+                            return;
+                        };
+                        let reload = b.items.is_empty();
+                        if reload {
+                            b.focus = Some(0);
+                            b.options.overwrite = false;
                         }
+                        let mut seen: HashSet<_> =
+                            b.items.iter().map(|i| file_key(&i.path)).collect();
+                        b.items.extend(
+                            inputs
+                                .into_iter()
+                                .filter(|p| seen.insert(file_key(p)))
+                                .map(batch::Item::new),
+                        );
                         e.notice.clear();
                         if reload {
                             this.load_edit_preview(id, None, cx);

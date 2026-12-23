@@ -910,6 +910,12 @@ impl WorkspaceWindow {
                 section(t)
                     .child(setting(tr("新打开文档的默认方式")).px_2().child(choices))
                     .child(divider(t))
+                    .child(toggle(
+                        tr("编辑当前图片时打开新窗口"),
+                        EditImageWindow,
+                        c.edit_image_in_new_window,
+                    ))
+                    .child(divider(t))
                     .child(toggle(tr("双击关闭标签页"),DoubleClickClose,c.double_click_close))
                     .child(divider(t))
                     .child(toggle(

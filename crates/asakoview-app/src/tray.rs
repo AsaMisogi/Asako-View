@@ -282,6 +282,11 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     let Some(active) = windows.pop() else {
                         continue;
                     };
+                    if action == Action::Batch {
+                        // 只借用消息循环弹出原生选择器，不恢复或清空用户收在托盘的阅读窗口。
+                        let _ = active.update(cx, |this, w, cx| this.prompt_batch(w, cx));
+                        continue;
+                    }
                     if action == Action::Show
                         && active
                             .update(cx, |v, _, cx| {
@@ -294,7 +299,7 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     {
                         continue;
                     }
-                    if matches!(action, Action::Settings | Action::Batch | Action::Open) {
+                    if matches!(action, Action::Settings | Action::Open) {
                         windows.clear();
                     }
                     // 退出不等于「先恢复全部，再退出」。无修改时不要唤醒任何
@@ -310,29 +315,14 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     // 派发 WM_SIZE/WM_ACTIVATE，务必在 GPUI update 作用域外调用。
                     for h in windows.into_iter().chain([active]) {
                         if let Ok(Some(hwnd)) = h.update(cx, |_, w, _| native(w)) {
-                            unsafe {
-                                if h == active || IsWindowVisible(hwnd) == 0 {
-                                    ShowWindow(
-                                        hwnd,
-                                        if IsIconic(hwnd) != 0 {
-                                            SW_RESTORE
-                                        } else {
-                                            SW_SHOW
-                                        },
-                                    );
-                                }
-                                if h == active {
-                                    SetForegroundWindow(hwnd);
-                                }
-                            }
+                            present(hwnd, h == active);
                         }
                     }
-                    if matches!(action, Action::Open | Action::Batch | Action::Settings) {
+                    if matches!(action, Action::Open | Action::Settings) {
                         let _ = active.update(cx, |this, w, cx| {
                             this.parked = false;
                             match action {
                                 Action::Open => this.act(Cmd::Open, w, cx),
-                                Action::Batch => this.prompt_batch(w, cx),
                                 Action::Settings if this.modal != Modal::Settings => {
                                     this.act(Cmd::Settings, w, cx)
                                 }
@@ -352,6 +342,40 @@ pub fn native(w: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(w).ok()?.as_raw() {
         RawWindowHandle::Win32(win) => Some(win.hwnd.get() as HWND),
         _ => None,
+    }
+}
+
+/// Windows 可能用启动器的 SW_HIDE 覆盖进程第一次 ShowWindow 的参数，导致内容已更新
+/// 但窗口仍然隐藏。先恢复最小化，再核对原生可见性；不使用永久置顶或模拟按键抢焦点。
+pub fn present(hwnd: HWND, activate: bool) {
+    unsafe {
+        if !activate && IsWindowVisible(hwnd) != 0 {
+            return;
+        }
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if activate && SetForegroundWindow(hwnd) == 0 {
+            // 系统可能拒绝后台进程拿到键盘焦点。仍把请求的窗口显示在普通窗口前，
+            // 保留原输入焦点，避免用户在别的应用打字时把按键送到编辑器。
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
 }
 
