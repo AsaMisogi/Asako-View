@@ -12,11 +12,14 @@ pub enum SettingsPage {
     System,
     Mods,
     Associations,
+    Components,
     About,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preference {
     OpenWindow(bool),
+    RouteWorkspaces,
+    Language(asakoview_core::config::Language),
     Recent,
     KeepFiles,
     Restore,
@@ -32,6 +35,15 @@ impl Preference {
     fn apply(self, a: &mut AppState) -> anyhow::Result<()> {
         let c = &mut a.config;
         match self {
+            Self::Language(value) => {
+                c.language = value;
+                i18n::apply(value);
+                for (target, builtin) in a.mods.themes.iter_mut().zip(themes()) {
+                    target.name = builtin.name;
+                }
+                a.updates.note.clear();
+            }
+            Self::RouteWorkspaces => c.route_workspaces = !c.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
             Self::WindowShadow => c.window_shadow = !c.window_shadow,
             Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
@@ -54,7 +66,7 @@ impl Preference {
                     autostart::change(a, enabled, hidden)?;
                 }
                 #[cfg(not(windows))]
-                anyhow::bail!("仅在 Windows 上支持开机启动");
+                anyhow::bail!(tr("仅在 Windows 上支持开机启动"));
             }
         }
         a.save();
@@ -259,6 +271,7 @@ pub enum Cmd {
     Quit,
     Reveal(TabId),
     CopyPath(TabId),
+    Components,
     About,
     Associations,
     Update(updates::Action),
@@ -467,6 +480,7 @@ pub struct WorkspaceWindow {
     pub side: bool,
     pub drawer: usize,
     pub shelf: favorites::Shelf,
+    pub workspace_badge: bool,
     pub recent_target: PathBuf,
     pub split: Option<split::Split>,
     pub frame: frame::Frame,
@@ -475,7 +489,9 @@ pub struct WorkspaceWindow {
     pub pen: bool,
     pub pen_style: ink::Pen,
     pub settings_page: SettingsPage,
-    pub settings_scroll: [gpui::ScrollHandle; 6],
+    pub market: market::Panel,
+    pub retry_books: Vec<PathBuf>,
+    pub settings_scroll: [gpui::ScrollHandle; 7],
     pub associations: associations::Page,
     pub books_scroll: gpui::ScrollHandle,
     pub fonts_scroll: gpui::ScrollHandle,
@@ -495,6 +511,7 @@ pub struct WorkspaceWindow {
     pub list: UniformListScrollHandle,
     pub list_page: Option<(TabId, usize, usize)>,
     pub loading: usize,
+    pub pending: HashMap<PathBuf, usize>,
     pub opening: ebook::Opening,
     pub message: Option<String>,
     pub tab_scroll: gpui::ScrollHandle,
@@ -630,9 +647,7 @@ pub fn open_window(
                     state(cx).snapshot(&this.nav.tabs, this.nav.active);
                 }
                 // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
-                if app(cx).restoring == Some(entity) {
-                    state(cx).restoring = None;
-                }
+                state(cx).restoring.remove(&entity);
                 for id in this.nav.tabs.drain(..) {
                     if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
                         AppState::retire(id, true, None, cx);
@@ -664,6 +679,7 @@ pub fn open_window(
                 side: false,
                 drawer: 0,
                 shelf: Default::default(),
+                workspace_badge: false,
                 split: None,
                 frame: Default::default(),
                 clean: false,
@@ -677,6 +693,8 @@ pub fn open_window(
                 scroll_motion: None,
                 font_picker: None,
                 console: None,
+                market: Default::default(),
+                retry_books: vec![],
                 settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
                 pdf_drag: 0,
                 palette_exit: None,
@@ -695,6 +713,7 @@ pub fn open_window(
                 list: UniformListScrollHandle::new(),
                 list_page: None,
                 loading: 0,
+                pending: Default::default(),
                 opening: Default::default(),
                 message: state(cx).warning.take(),
                 tab_scroll: gpui::ScrollHandle::new(),
@@ -753,7 +772,7 @@ impl WorkspaceWindow {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("打开文档".into()),
+            prompt: Some(tr("打开文档").into()),
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -777,6 +796,17 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let a = app(cx);
+        if !explicit
+            && !a.test
+            && (a.routing.name(w).is_some()
+                || paths.iter().any(|p| routing::owner(&a.config, p).is_some()))
+        {
+            a.routing.request(paths, None);
+            self.modal = Modal::None;
+            cx.notify();
+            return;
+        }
         if !separate(&app(cx).config, explicit) {
             self.load_tabs(paths, None, w, cx);
             return;
@@ -790,7 +820,7 @@ impl WorkspaceWindow {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.notify(format!("无法新建独立窗口：{e}"), cx)
+                        this.notify(trf!("无法新建独立窗口：{e}", [e]), cx)
                     });
                 }
             })
@@ -821,7 +851,8 @@ impl WorkspaceWindow {
         if restore.is_none() {
             self.message = None;
         } else {
-            state(cx).restoring = Some(cx.entity_id());
+            let owner = cx.entity_id();
+            state(cx).restoring.insert(owner);
         }
         self.modal = Modal::None;
         self.font_picker = None;
@@ -829,6 +860,10 @@ impl WorkspaceWindow {
         let mut home = target.slot(self, cx);
         let batch = self.opening.new_batch(w, cx);
         self.loading += paths.len();
+        let keys: Vec<_> = paths.iter().map(|p| file_key(p)).collect();
+        for k in &keys {
+            *self.pending.entry(k.clone()).or_default() += 1;
+        }
         cx.notify();
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
@@ -857,7 +892,7 @@ impl WorkspaceWindow {
                             this.add_picture(path, activate, restore.is_none(), home.take(), w, cx);
                             restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         } else if restore.is_none() {
-                            this.message = Some("图片不存在或无法读取".into());
+                            this.message = Some(tr("图片不存在或无法读取").into());
                         }
                         cx.notify();
                     });
@@ -875,8 +910,7 @@ impl WorkspaceWindow {
                             }
                             anyhow::ensure!(
                                 DocumentKind::from_path(&path).is_some(),
-                                "暂不支持此格式：{}",
-                                path.display()
+                                trf!("暂不支持此格式：{}",path.display())
                             );
                             TextFile::load(Some(path)).map(Some)
                         })
@@ -891,8 +925,16 @@ impl WorkspaceWindow {
                         }
                         let file = app(cx).shared(&key).or(shared).or_else(|| match file {
                             Ok(f) => f.map(|f| std::rc::Rc::new(std::cell::RefCell::new(f))),
+                            Err(e) if e.is::<asakoview_office::MissingConverter>() => {
+                                if this.modal == Modal::None && this.closing.is_none() {
+                                    this.act(Cmd::Components,w,cx);
+                                    this.settings_scroll[SettingsPage::Components as usize].set_offset(point(px(0.),px(-1000.)));
+                                }
+                                this.notify(tr("仅旧格式需要本机 Office 转换器，也可先另存为 .docx 或 .xlsx。"),cx);
+                                None
+                            }
                             Err(e) => {
-                                this.message = Some(format!("无法打开文档：{e:#}"));
+                                this.message = Some(trf!("无法打开文档：{e:#}", [e]));
                                 None
                             }
                         });
@@ -922,6 +964,7 @@ impl WorkspaceWindow {
                     && kind == Some(DocumentKind::Epub)
                     && restore.is_none_or(|i| i == index);
                 let ticket = (batch, index);
+                let original = path.clone();
                 let result = if let Some(meta) = existing {
                     Ok(Some((None, meta)))
                 } else {
@@ -957,7 +1000,7 @@ impl WorkspaceWindow {
                         let engine = PdfEngine::new()?;
                         let meta = if kind == Some(DocumentKind::Epub) {
                             let dir = cache
-                                .ok_or_else(|| anyhow::anyhow!("无法创建电子书阅读副本"))?
+                                .ok_or_else(|| anyhow::anyhow!(tr("无法创建电子书阅读副本")))?
                                 .join("books");
                             if let Some(job) = prepared {
                                 job.await?;
@@ -992,6 +1035,17 @@ impl WorkspaceWindow {
                         this.opening.finish(ticket, None, w, cx);
                     }
                     match result {
+                        Err(e) if e.is::<ebook::MissingConverter>() => {
+                            if !this.retry_books.contains(&original) {
+                                this.retry_books.push(original);
+                            }
+                            if this.closing.is_none() && this.modal == Modal::None && !app(cx).test
+                            {
+                                this.act(Cmd::Components, w, cx);
+                            } else {
+                                this.message = Some(tr("请在设置 → 组件中安装电子书排版器").into());
+                            }
+                        }
                         Err(e) => this.message = Some(format!("{e:#}")),
                         Ok(None) => {}
                         Ok(Some((engine, meta))) => {
@@ -1047,9 +1101,20 @@ impl WorkspaceWindow {
                     drop(engine.close(id));
                 }
             }
-            if restore.is_some() {
-                let _ = cx.update(|_, cx| state(cx).restoring = None);
-            }
+            let _ = this.update_in(cx, |this, _, cx| {
+                for k in keys {
+                    if let Some(n) = this.pending.get_mut(&k) {
+                        *n -= 1;
+                        if *n == 0 {
+                            this.pending.remove(&k);
+                        }
+                    }
+                }
+                if restore.is_some() {
+                    let owner = cx.entity_id();
+                    state(cx).restoring.remove(&owner);
+                }
+            });
         })
         .detach();
     }
@@ -1353,6 +1418,14 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        if self.market.open && !matches!(cmd, Reload | Folder) {
+            self.market.open = false;
+            self.field = Default::default();
+            if cmd == Cancel {
+                cx.notify();
+                return;
+            }
+        }
         if self.font_picker.take().is_some() {
             self.field = Default::default();
             self.scroll_motion = None;
@@ -1424,6 +1497,7 @@ impl WorkspaceWindow {
             FileMenu
                 | Favorites
                 | ThemeMenu
+                | Components
                 | About
                 | Associations
                 | Settings
@@ -1448,6 +1522,7 @@ impl WorkspaceWindow {
             Settings
                 | Reading
                 | System
+                | Components
                 | About
                 | Associations
                 | Mods
@@ -1474,7 +1549,7 @@ impl WorkspaceWindow {
             SvgPreview => {
                 if let Some(id) = self.nav.reading() {
                     if tab(cx, id).dirty(&app(cx).notes) {
-                        self.notify("请先保存 SVG，再预览最新画面", cx);
+                        self.notify(tr("请先保存 SVG，再预览最新画面"), cx);
                     } else if let Some(path) = tab(cx, id).path() {
                         self.add_picture(path, true, false, None, w, cx);
                     }
@@ -1486,7 +1561,7 @@ impl WorkspaceWindow {
                     if let Some(url) = search_url(&selection) {
                         cx.open_url(&url);
                     } else {
-                        self.notify("请先选中文字", cx);
+                        self.notify(tr("请先选中文字"), cx);
                     }
                 }
             }
@@ -1503,6 +1578,11 @@ impl WorkspaceWindow {
                 if old != Modal::FileMenu {
                     self.modal = Modal::FileMenu;
                 }
+            }
+            Components => {
+                self.modal = Modal::Settings;
+                self.settings_page = SettingsPage::Components;
+                components::detect(cx);
             }
             About => {
                 self.modal = Modal::Settings;
@@ -1531,7 +1611,7 @@ impl WorkspaceWindow {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                             path.display().to_string(),
                         ));
-                        self.notify("已复制文件路径", cx);
+                        self.notify(tr("已复制文件路径"), cx);
                     }
                 }
             }
@@ -1583,7 +1663,7 @@ impl WorkspaceWindow {
                         w,
                         cx,
                     ),
-                    Err(e) => self.notify(format!("无法创建文档：{e:#}"), cx),
+                    Err(e) => self.notify(trf!("无法创建文档：{e:#}", [e]), cx),
                 }
             }
             Mode => self.toggle_mode(w, cx),
@@ -1599,7 +1679,7 @@ impl WorkspaceWindow {
                 if let Margin(n) = cmd
                     && old != Modal::Settings
                 {
-                    self.notify(format!("左右留白 {}%", n.min(35)), cx);
+                    self.notify(trf!("左右留白 {}%", n.min(35)), cx);
                 }
                 if old == Modal::Settings {
                     self.modal = old;
@@ -1617,7 +1697,7 @@ impl WorkspaceWindow {
                 {
                     cx.open_with_system(dir);
                 } else {
-                    self.notify("无法打开用户数据目录", cx);
+                    self.notify(tr("无法打开用户数据目录"), cx);
                 }
             }
             PickFont(role) => {
@@ -1753,7 +1833,7 @@ impl WorkspaceWindow {
             Prefer(pref) => {
                 self.modal = Modal::Settings;
                 if let Err(e) = pref.apply(state(cx)) {
-                    self.notify(format!("无法更新开机启动项：{e}"), cx);
+                    self.notify(trf!("无法更新开机启动项：{e}", [e]), cx);
                 } else {
                     cx.refresh_windows();
                 }
@@ -1947,7 +2027,7 @@ impl WorkspaceWindow {
                         {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(str));
                             edit(cx, id).selection.clear();
-                            self.notify("已复制选中文字", cx);
+                            self.notify(tr("已复制选中文字"), cx);
                         }
                         return;
                     }
@@ -2262,7 +2342,7 @@ impl Render for WorkspaceWindow {
                                 return;
                             }
                             if files.is_empty() && dirs.is_empty() {
-                                this.notify("请拖入文件夹或支持的文档", cx);
+                                this.notify(tr("请拖入文件夹或支持的文档"), cx);
                             }
                             let folders = !dirs.is_empty();
                             for dir in dirs {
@@ -2438,7 +2518,7 @@ impl Render for WorkspaceWindow {
                             .gap_2()
                             .text_color(t.accent)
                             .child(icon("open", 20.).text_color(t.accent))
-                            .child(format!("松开以打开 {} 个项目", self.pdf_drag)),
+                            .child(trf!("松开以打开 {} 个项目", self.pdf_drag)),
                     ),
             );
         }
@@ -2454,7 +2534,7 @@ impl Render for WorkspaceWindow {
                     .occlude()
                     .justify_center()
                     .bg(rgba(0x10141a59))
-                    .child(panel(t).px_5().py_3().child("正在处理用户数据备份…")),
+                    .child(panel(t).px_5().py_3().child(tr("正在处理用户数据备份…"))),
             )
         });
         self.ui.icons.get_mut().end(&mut frame);

@@ -4,6 +4,7 @@ use super::*;
 
 #[cfg(windows)]
 mod native {
+    use crate::tr;
     use anyhow::ensure;
     use std::{os::windows::ffi::OsStrExt, path::Path};
     use windows_sys::Win32::{
@@ -37,10 +38,10 @@ mod native {
         };
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE, size_of::<DROPFILES>() + names.len() * 2);
-            ensure!(!h.is_null(), "剪贴板内存不足");
+            ensure!(!h.is_null(), tr("剪贴板内存不足"));
             let payload = Payload(h as usize, CF_HDROP);
             let p = GlobalLock(h).cast::<DROPFILES>();
-            ensure!(!p.is_null(), "无法写入剪贴板内存");
+            ensure!(!p.is_null(), tr("无法写入剪贴板内存"));
             p.write(header);
             p.add(1)
                 .cast::<u16>()
@@ -66,7 +67,7 @@ mod native {
     pub fn prepare(width: u32, height: u32, bytes: &[u8], bgra: bool) -> anyhow::Result<Payload> {
         ensure!(
             bytes.len() == width as usize * height as usize * 4,
-            "图像数据不完整"
+            tr("图像数据不完整")
         );
         // 负高度表示从上往下，不必翻转一次整张图。V5 明确 alpha 掩码，
         // 让能读透明度的编辑器和由系统转换为普通 DIB 的老应用都能粘贴。
@@ -88,10 +89,10 @@ mod native {
         // SAFETY: HGLOBAL 分配包含一个固定头和连续的 32 位像素，锁仅在填充期间持有。
         unsafe {
             let handle = GlobalAlloc(GMEM_MOVEABLE, size_of::<BITMAPV5HEADER>() + bytes.len());
-            ensure!(!handle.is_null(), "剪贴板内存不足");
+            ensure!(!handle.is_null(), tr("剪贴板内存不足"));
             let dib = Payload(handle as usize, CF_DIBV5);
             let ptr = GlobalLock(handle).cast::<BITMAPV5HEADER>();
-            ensure!(!ptr.is_null(), "无法写入剪贴板内存");
+            ensure!(!ptr.is_null(), tr("无法写入剪贴板内存"));
             ptr.write(header);
             let dst = std::slice::from_raw_parts_mut(ptr.add(1).cast::<u8>(), bytes.len());
             if bgra {
@@ -113,10 +114,13 @@ mod native {
     pub fn publish(dib: Payload, owner: usize) -> anyhow::Result<()> {
         // 所有可能昂贵的工作都在 OpenClipboard 前完成，持有系统锁时不等待 UI 或解码。
         unsafe {
-            ensure!(OpenClipboard(owner as HWND) != 0, "剪贴板被占用，请重试");
+            ensure!(
+                OpenClipboard(owner as HWND) != 0,
+                tr("剪贴板被占用，请重试")
+            );
             let ok = EmptyClipboard() != 0 && !SetClipboardData(dib.1 as u32, dib.0 as _).is_null();
             CloseClipboard();
-            ensure!(ok, "系统未接受这张图片");
+            ensure!(ok, tr("系统未接受这张图片"));
             std::mem::forget(dib);
         }
         Ok(())
@@ -199,12 +203,12 @@ impl WorkspaceWindow {
                     })
                     && asakoview_image::timeline(&path, || true)?.is_some());
             if !as_pixels(&path, len, animated) {
-                return native::file(&path).map(|v| (v, "已复制图片原文件"));
+                return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
             }
             let pixels = if let Some(im) = native {
                 native::prepare(im.width(), im.height(), im.as_raw(), false)
             } else {
-                let im = frame.ok_or_else(|| anyhow::anyhow!("合成图尚未就绪，请稍后复制"))?;
+                let im = frame.ok_or_else(|| anyhow::anyhow!(tr("合成图尚未就绪，请稍后复制")))?;
                 let size = im.size(0);
                 native::prepare(
                     size.width.0 as u32,
@@ -213,7 +217,7 @@ impl WorkspaceWindow {
                     true,
                 )
             }?;
-            Ok((pixels, "已复制图片画面"))
+            Ok((pixels, tr("已复制图片画面")))
         });
         cx.spawn(async move |this, cx| {
             let dib = job.await;
@@ -235,6 +239,6 @@ impl WorkspaceWindow {
     }
     #[cfg(not(windows))]
     pub(super) fn copy_picture(&mut self, _: TabId, _: usize, _: &Window, cx: &mut Context<Self>) {
-        self.notify("图片剪贴板仅支持 Windows", cx);
+        self.notify(tr("图片剪贴板仅支持 Windows"), cx);
     }
 }

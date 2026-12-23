@@ -24,16 +24,20 @@ pub fn signature(live: bool, about: bool, cx: &Cx) -> Div {
                         .text_size(ui_size(15.))
                         .child(concat!("AsakoView v", env!("CARGO_PKG_VERSION"))),
                 )
-                .child("作者：朝禊ASOGI")
+                .child(tr("作者：朝禊ASOGI"))
         } else {
-            div().child(concat!(
-                "AsakoView v",
+            div().child(format!(
+                "AsakoView v{}{}",
                 env!("CARGO_PKG_VERSION"),
-                "  ·  作者 朝禊ASOGI"
+                tr("  ·  作者 朝禊ASOGI")
             ))
         });
     for (glyph, label, url) in [
-        ("bilibili", "B站空间", "https://space.bilibili.com/315312"),
+        (
+            "bilibili",
+            tr("B站空间"),
+            "https://space.bilibili.com/315312",
+        ),
         (
             "github",
             "GitHub",
@@ -162,7 +166,7 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.soft))
-                    .child("从最近列表移除")
+                    .child(tr("从最近列表移除"))
                     .on_click(cx.listener(|this, _, _, cx| this.forget_recent(false, cx))),
             )
             .child(
@@ -171,7 +175,7 @@ impl WorkspaceWindow {
                     .py_1()
                     .text_color(t.muted)
                     .text_size(ui_size(12.))
-                    .child("仅移除记录，不删除原文件"),
+                    .child(tr("仅移除记录，不删除原文件")),
             )
     }
 
@@ -192,7 +196,7 @@ impl WorkspaceWindow {
         let glyph = icons::path_icon(path);
         let kind = match glyph {
             "pdf" => "PDF",
-            "book" => "电子书",
+            "book" => tr("电子书"),
             _ if DocumentKind::from_path(path) == Some(DocumentKind::Word) => "Word",
             _ if DocumentKind::from_path(path) == Some(DocumentKind::Workbook) => "Excel",
             "markdown" => "MD",
@@ -306,12 +310,12 @@ impl WorkspaceWindow {
                     let pages = if known {
                         format!("{page} / {total}")
                     } else {
-                        format!("第 {page} 页")
+                        trf!("第 {page} 页", [page])
                     };
                     let badge = if known {
                         format!("{}%", (page * 100 / total).min(100))
                     } else {
-                        format!("缩放 {:.0}%", b.zoom * 100.)
+                        trf!("缩放 {:.0}%", b.zoom * 100.)
                     };
                     r.child(
                         col()
@@ -361,7 +365,7 @@ impl WorkspaceWindow {
                     .hover(move |s| s.bg(t.soft))
                     .active(move |s| s.bg(t.line))
                     .child(self.glyph(anim::IconId("recent", "tear", i), 16., false, t.accent, cx))
-                    .tooltip(|_, cx| cx.new(|_| Tip::text("在新窗口打开".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("在新窗口打开").into())).into())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
                         this.open_files(vec![separate.clone()], true, w, cx)
@@ -421,7 +425,7 @@ impl WorkspaceWindow {
                         .hover(move |s| s.bg(t.elevated))
                         .active(move |s| s.bg(t.line))
                         .child(self.paint_glyph(id, 15., pose, t.accent, t.accent))
-                        .child(format!("已打开 {} 个文档   ·   按 Esc 返回阅读", count))
+                        .child(trf!("已打开 {} 个文档   ·   按 Esc 返回阅读", count))
                         .child(self.paint_glyph(
                             anim::IconId("resume", "next", 0),
                             13.,
@@ -450,7 +454,7 @@ impl WorkspaceWindow {
                                     .line_height(ui_size(if short { 36. } else { 46. }))
                                     .child("AsakoView"),
                             )
-                            .child(div().text_color(t.muted).child("阅读与书写")),
+                            .child(div().text_color(t.muted).child(tr("阅读与书写"))),
                     ),
             )
             .child(
@@ -492,30 +496,30 @@ impl WorkspaceWindow {
                                         t.accent,
                                         cx,
                                     ))
-                                    .child(
+                                    .child(tr(
                                         "拖入文件或文件夹，支持图片、PDF、电子书、Office 和文本",
-                                    ),
+                                    )),
                             )
                             .child(
                                 row()
                                     .gap(px(12.))
                                     .child(self.shortcut(
                                         "open",
-                                        "打开文档",
+                                        tr("打开文档"),
                                         key("Ctrl+O"),
                                         Cmd::Open,
                                         cx,
                                     ))
                                     .child(self.shortcut(
                                         "tree",
-                                        "打开文件夹",
+                                        tr("打开文件夹"),
                                         "",
                                         Cmd::OpenDirectory,
                                         cx,
                                     ))
                                     .child(self.shortcut(
                                         "tear",
-                                        "在新窗口打开",
+                                        tr("在新窗口打开"),
                                         key("Ctrl+Shift+O"),
                                         Cmd::OpenSeparate,
                                         cx,
@@ -527,13 +531,19 @@ impl WorkspaceWindow {
                         row()
                             .justify_center()
                             .h(px(if short { 32. } else { 38. }))
-                            .child(self.shortcut("keys", "命令面板", "Ctrl+K", Cmd::Palette, cx))
+                            .child(self.shortcut(
+                                "keys",
+                                tr("命令面板"),
+                                "Ctrl+K",
+                                Cmd::Palette,
+                                cx,
+                            ))
                             .child(line(t))
-                            .child(self.shortcut("puzzle", "插件与 Mod", "", Cmd::Mods, cx))
+                            .child(self.shortcut("puzzle", tr("插件与 Mod"), "", Cmd::Mods, cx))
                             .child(line(t))
                             .child(self.shortcut(
                                 "settings",
-                                "阅读设置",
+                                tr("阅读设置"),
                                 "Ctrl+,",
                                 Cmd::Settings,
                                 cx,
@@ -544,7 +554,7 @@ impl WorkspaceWindow {
         // 窄窗或大字号用两行三列，各格式保留完整名称和文件后缀。
         let formats = [
             ("Markdown", "md", 0x765baa),
-            ("纯文本", "txt", 0x516677),
+            (tr("纯文本"), "txt", 0x516677),
             ("Word", "docx", 0x2d66b0),
             ("Excel", "xlsx", 0x247550),
             ("CSV", "csv", 0x208081),
@@ -561,7 +571,7 @@ impl WorkspaceWindow {
                         div()
                             .text_size(ui_size(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("新建文件"),
+                            .child(tr("新建文件")),
                     )
                     .child(div().h(px(1.)).bg(t.line).flex_1())
                     .child(
@@ -623,7 +633,7 @@ impl WorkspaceWindow {
                         div()
                             .text_size(ui_size(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("最近阅读"),
+                            .child(tr("最近阅读")),
                     )
                     .child(
                         mono(cx)
@@ -642,13 +652,15 @@ impl WorkspaceWindow {
                             .text_color(t.muted)
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.soft).text_color(t.accent))
-                            .child("清空最近列表")
+                            .child(tr("清空最近列表"))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 let answer = w.prompt(
                                     gpui::PromptLevel::Warning,
-                                    "清空最近列表？",
-                                    Some("仅清除列表记录，不删除原文件，也不影响阅读进度和收藏。"),
-                                    &["取消", "清空最近列表"],
+                                    tr("清空最近列表？"),
+                                    Some(tr(
+                                        "仅清除列表记录，不删除原文件，也不影响阅读进度和收藏。",
+                                    )),
+                                    &[tr("取消"), tr("清空最近列表")],
                                     cx,
                                 );
                                 cx.spawn(async move |view, cx| {

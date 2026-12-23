@@ -1,0 +1,880 @@
+# zh-Hans	zh-Hant	en	ja
+本地标注未保存，下次编辑时重试：{e:#}	本地標註未儲存，下次編輯時重試：{e:#}	Local notes not saved. Will retry after the next edit: {e:#}	注釈は未保存です。次の編集時に再試行します：{e:#}
+正在将标注写入文档，请稍候…	正在將標註寫入文件，請稍候…	Saving annotations. Please wait…	注釈を保存しています…
+本地标注读取失败，未覆盖原文件：{e}	本地標註讀取失敗，未覆蓋原檔案：{e}	Cannot read local notes. Original preserved: {e}	注釈を読み込めません。元のファイルは保持されています：{e}
+本地标注不可写	本地標註不可寫	Cannot write local annotations	注釈を書き込めません
+标注写入线程已退出	標註寫入執行緒已退出	Annotation writer stopped	注釈の保存処理が停止しました
+标注写入线程提前退出	標註寫入執行緒提前退出	Annotation writer exited early	注釈の保存処理が中断されました
+本地标注写入线程已停止	本地標註寫入執行緒已停止	Annotation writer is unavailable	注釈を保存できません
+备份期间暂停修改标注	備份期間暫停修改標註	Annotations are locked during backup	バックアップ中は注釈を編集できません
+标注已被删除	標註已被刪除	Annotation deleted	注釈は削除されました
+手绘笔迹  ·  {width} pt	手繪筆跡  ·  {width} pt	Ink · {width} pt	手書き · {width} pt
+没有待保存的备注	沒有待儲存的備註	No pending note	未保存のメモはありません
+数据目录不可用，标注仅保存在内存中，退出前请按 Ctrl+S 写入文档	資料目錄不可用，標註僅儲存在記憶體中，退出前請按 Ctrl+S 寫入文件	Data folder unavailable. Press Ctrl+S to save annotations before quitting.	データフォルダーが使えません。終了前に Ctrl+S で注釈を保存してください。
+琥珀金	琥珀金	Amber	琥珀
+青苔绿	青苔綠	Moss	苔色
+晴空蓝	晴空藍	Sky	空色
+珊瑚粉	珊瑚粉	Coral	珊瑚
+高亮 · {name}	高亮 · {name}	Highlight · {name}	ハイライト · {name}
+标注未保存：{e:#}	標註未儲存：{e:#}	Annotations not saved: {e:#}	注釈を保存できません：{e:#}
+添加本地备注…	新增本地備註…	Add a local note…	メモを追加…
+保存备注|Enter	儲存備註|Enter	Save note|Enter	メモを保存|Enter
+取消备注|Esc	取消備註|Esc	Cancel note|Esc	メモをキャンセル|Esc
+复制|Ctrl+C	複製|Ctrl+C	Copy|Ctrl+C	コピー|Ctrl+C
+用 Bing 搜索所选文字 ↗	用 Bing 搜尋所選文字 ↗	Search Bing for selection ↗	選択範囲を Bing で検索 ↗
+下划线	下劃線	Underline	下線
+删除线	刪除線	Strikethrough	取り消し線
+添加备注	新增備註	Add note	メモを追加
+划词 Mod	劃詞 Mod	Selection mods	選択範囲の Mod
+字数	字數	Characters	文字数
+高亮	高亮	Highlight	ハイライト
+备注	備註	Note	メモ
+墨迹	墨跡	Ink	手書き
+编辑备注	編輯備註	Edit note	メモを編集
+删除标注	刪除標註	Delete annotation	注釈を削除
+第 {} 页	第 {} 頁	Page {}	{} ページ
+{} - 标注.pdf	{} - 標註.pdf	{} - Annotated.pdf	{} - 注釈付き.pdf
+副本已存在，请在对话框中指定完整 PDF 文件名	副本已存在，請在對話方塊中指定完整 PDF 檔名	Copy exists. Enter the full PDF file name.	同名のコピーがあります。PDF の完全なファイル名を指定してください。
+副本扩展名应为 .pdf	副本副檔名應為 .pdf	Use .pdf for the copy	拡張子は .pdf を指定してください
+保存对话框：{e}	儲存對話方塊：{e}	Save dialog: {e}	保存ダイアログ：{e}
+正在保存这本书	正在儲存這本書	Saving this book	書籍を保存中
+正在写入并校验 PDF…	正在寫入並校驗 PDF…	Saving and verifying PDF…	PDF を保存・検証中…
+保存失败：{e:#}	儲存失敗：{e:#}	Save failed: {e:#}	保存失敗：{e:#}
+已另存带标注副本 · 原书未改动	已另存帶標註副本 · 原書未改動	Annotated copy saved · Original unchanged	注釈付きコピーを保存 · 原本は未変更
+标注已保存到阅读副本 · 原书未改动	標註已儲存到閱讀副本 · 原書未改動	Annotations saved to reading copy · Original unchanged	閲覧用コピーに注釈を保存 · 原本は未変更
+已保存到 PDF	已儲存到 PDF	Saved to PDF	PDF に保存しました
+PDF 已写入，本地状态保存失败：{e}	PDF 已寫入，本地狀態儲存失敗：{e}	PDF saved, but local data was not saved: {e}	PDF は保存済みですが、ローカル保存に失敗しました：{e}
+阅读设置未保存，下次更改时重试：{e:#}	閱讀設定未儲存，下次更改時重試：{e:#}	Settings not saved. Will retry after the next change: {e:#}	設定は未保存です。次の変更時に再試行します：{e:#}
+配置读取失败，已暂停写入：{e}	配置讀取失敗，已暫停寫入：{e}	Cannot read settings. Writes paused: {e}	設定を読み込めないため書き込みを停止しました：{e}
+无法读取系统数据目录：{e}	無法讀取系統資料目錄：{e}	Cannot read data folder: {e}	データフォルダーを読み込めません：{e}
+配置写入已暂停	配置寫入已暫停	Settings writes paused	設定の保存を一時停止中
+设置写入线程提前退出	設定寫入執行緒提前退出	Settings writer exited early	設定の保存処理が中断されました
+BGRA 长度不匹配	BGRA 長度不匹配	Invalid BGRA length	BGRA の長さが不正です
+内容已失效	內容已失效	Content expired	内容が無効になりました
+第 {} 页：{e:#}	第 {} 頁：{e:#}	Page {}: {e:#}	{} ページ：{e:#}
+图片	圖片	Images	画像
+电子书	電子書	E-books	電子書籍
+文本	文字	Text	テキスト
+代码与配置	程式碼與配置	Code & config	コードと設定
+未指定	未指定	Not set	未設定
+本地图片与多格式文档阅读器	本地圖片與多格式文件閱讀器	Local image and document viewer	画像・文書ビューアー
+AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · {} ファイル
+程序路径不能转换为 Windows 注册表字符串	程式路徑不能轉換為 Windows 登錄檔字串	App path cannot be registered	アプリのパスを登録できません
+正在注册…	正在註冊…	Registering…	登録中…
+已注册 {n} 种格式。需更改默认程序时，点击「系统默认应用」。	已註冊 {n} 種格式，請在 Windows 中確認預設應用。	Registered {n} formats. Confirm the default app in Windows.	{n} 形式を登録しました。Windows で既定のアプリを確認してください。
+注册未完成：{e}	註冊未完成：{e}	Registration failed: {e}	登録失敗：{e}
+正在撤销注册…	正在撤銷註冊…	Removing registration…	登録解除中…
+已撤销 AsakoView 注册。请在系统默认应用中确认打开方式。	已撤銷 AsakoView 註冊。請在系統預設應用中確認開啟方式。	Registration removed. Check Windows defaults.	登録を解除しました。Windows の既定のアプリを確認してください。
+未能完全撤销：{e}	未能完全撤銷：{e}	Could not remove all entries: {e}	一部の登録を解除できません：{e}
+正在读取…	正在讀取…	Loading…	読み込み中…
+默认使用 AsakoView   {assigned} / {n}	預設使用 AsakoView   {assigned} / {n}	Default app: AsakoView   {assigned} / {n}	既定：AsakoView   {assigned} / {n}
+常用	常用	Common	一般
+系统图像	系統影象	Windows codecs	拡張画像
+常用格式	常用格式	Common types	一般的な形式
+全选	全選	Select all	すべて選択
+清空	清空	Clear	クリア
+关联所选 ({})	關聯所選 ({})	Register ({})	選択を登録 ({})
+关联全部 ({n})	關聯全部 ({n})	Register all ({n})	全登録 ({n})
+本组扩展名	本組副檔名	Extensions	拡張子
+当前默认应用	當前預設應用	Default app	既定のアプリ
+需要 Windows 安装对应解码器。建议先试开样片，再关联这些格式。	需要 Windows 安裝對應解碼器。建議先試開樣片，再關聯這些格式。	Requires Windows codecs. Try a sample before setting these defaults.	Windows のコーデックが必要です。関連付ける前にサンプルを開いてください。
+完整排版通常需要 Calibre。扫描版和图片漫画可能没有文字层。	完整排版通常需要 Calibre。掃描版和圖片漫畫可能沒有文字層。	Most books require Calibre. Scans and comics may have no text layer.	通常は Calibre が必要です。スキャンや漫画にはテキスト層がない場合があります。
+取消撤销	取消撤銷	Cancel	キャンセル
+撤销注册	撤銷註冊	Unregister	登録解除
+确认全部撤销	確認全部撤銷	Unregister all	すべて解除
+删除便携版前，请先在系统里为常用格式选好其他应用。撤销仅清理本程序的注册，不能恢复历史默认值。	刪除便攜版前，請先在系統裡為常用格式選好其他應用。撤銷僅清理本程式的註冊，不能恢復歷史預設值。	Choose another default app before deleting this copy. Removing registration cannot restore earlier defaults.	削除前に別の既定アプリを選んでください。登録を解除しても元の設定には戻りません。
+刷新	重新整理	Refresh	更新
+系统默认应用 ↗	系統預設應用 ↗	Windows defaults ↗	既定のアプリ ↗
+勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。	勾選要註冊的格式，隨後在 Windows 中確認預設應用。未勾選的格式保持不變。	Select formats, then confirm in Windows. Unchecked formats stay unchanged.	形式を選び Windows で確認します。未選択の形式は変更しません。
+隔离模式禁止修改开机启动项	隔離模式禁止修改開機啟動項	Startup changes disabled in isolated mode	隔離モードでは自動起動を変更できません
+{}\n{} 本书的标注 · {} 个插件（{} 个文件）\n将替换设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。	{}\n{} 本書的標註 · {} 個外掛（{} 個檔案）\n將替換設定、標註和使用者外掛。匯入前會在 backups 目錄自動儲存回滾備份。外掛可執行本機命令，請確認來源可信。	{}\nAnnotations in {} books · {} plugins ({} files)\nReplaces settings, annotations and plugins. A recovery copy goes in backups. Plugins can run commands. Only import trusted files.	{}\n{} 冊の注釈 · プラグイン {} 件（{} ファイル）\n設定、注釈、プラグインを置き換え、復元用コピーを backups に保存します。プラグインはコマンドを実行できます。信頼できるファイルのみ読み込んでください。
+同名备份已存在，请指定完整文件名	同名備份已存在，請指定完整檔名	Backup exists. Enter the complete file name.	同じ名前のバックアップがあります。完全なファイル名を指定してください。
+请使用 .asakoviewbak 扩展名	請使用 .asakoviewbak 副檔名	Use the .asakoviewbak extension	拡張子は .asakoviewbak にしてください
+选择 AsakoView 备份	選擇 AsakoView 備份	Select AsakoView backup	バックアップを選択
+导入此备份并替换用户数据？	匯入此備份並替換使用者資料？	Replace user data with this backup?	このバックアップでユーザーデータを置き換えますか？
+取消	取消	Cancel	キャンセル
+导入备份	匯入備份	Import backup	復元
+无法准备备份：{e:#}	無法準備備份：{e:#}	Could not prepare backup: {e:#}	バックアップ準備失敗：{e:#}
+数据目录不可写或正在备份，请检查后重试	資料目錄不可寫或正在備份，請檢查後重試	Data folder busy or read-only. Check and retry.	データフォルダーが使用中または読み取り専用です。確認して再試行してください。
+请先等待文档保存、插件运行或扫描结束	請先等待文件儲存、外掛執行或掃描結束	Wait for saves, plugins and scans to finish	保存、プラグイン、スキャンの終了をお待ちください
+请等待当前文档操作完成	請等待當前文件操作完成	Wait for the current operation to finish	処理が終わるまでお待ちください
+请先完成其他窗口的操作或等待文档打开	請先完成其他視窗的操作或等待文件開啟	Finish actions in other windows or wait for documents to load	ほかのウィンドウの操作や読み込みを完了してください
+备份操作失败：{e:#}	備份操作失敗：{e:#}	Backup failed: {e:#}	バックアップ失敗：{e:#}
+已导入，回滚副本已存入 backups	已匯入，回滾副本已存入 backups	Imported. Recovery copy saved in backups	復元しました。復元前のコピーは backups にあります
+已导出备份	已匯出備份	Backup exported	バックアップを保存しました
+{title} · {} 本书的标注 · {} 个插件文件	{title} · {} 本書的標註 · {} 個外掛檔案	{title} · {} annotated books · {} plugin files	{title} · 注釈 {} 冊 · プラグイン {} ファイル
+无法访问本地应用目录	無法訪問本地應用目錄	Local app data unavailable	ローカルデータにアクセスできません
+已有不完整的组件目录，请检查后重试	已有不完整的元件目錄，請檢查後重試	An incomplete installation exists. Check the component folder.	不完全なインストールがあります。フォルダーを確認してください。
+下载、校验或安装失败，请重试或从官网下载	下載、校驗或安裝失敗，請重試或從官網下載	Download, verification or setup failed. Retry or use the official site.	ダウンロード、検証またはインストールに失敗しました。再試行するか公式サイトをご利用ください。
+未找到已安装的排版器	未找到已安裝的排版器	Installed converter not found	インストールした変換ツールが見つかりません
+请安装 Calibre	請安裝 Calibre	Install Calibre	Calibre をインストールしてください
+全本已排好	全本已排好	Full book ready	全ページの準備完了
+开篇试读 · 正在排版	開篇試讀 · 正在排版	Preview · Formatting book	試し読み · 組版中
+进入全本  ↵	進入全本  ↵	Read full book ↵	全ページを開く ↵
+转入后台	轉入後臺	Continue in background	バックグラウンドで続行
+需要电子书排版组件	需要電子書排版元件	E-book converter required	電子書籍の変換ツールが必要です
+请把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可执行文件的完整路径	請把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可執行檔案的完整路徑	Set ASAKOVIEW_EBOOK_CONVERT to the full path of ebook-convert	ASAKOVIEW_EBOOK_CONVERT に ebook-convert のフルパスを指定してください
+程序路径不可用	程式路徑不可用	App path unavailable	アプリのパスが無効です
+排版期间原书已变更，请重新打开	排版期間原書已變更，請重新開啟	Book changed during conversion. Reopen it.	変換中に原本が変更されました。開き直してください。
+未生成有效书页	未生成有效書頁	No valid pages generated	ページを生成できません
+保存阅读副本失败	儲存閱讀副本失敗	Could not save reading copy	閲覧用コピーを保存できません
+无法启动 Calibre 排版器	無法啟動 Calibre 排版器	Could not start Calibre	Calibre を起動できません
+请确认文件完整且未加密	請確認檔案完整且未加密	Check that the file is intact and unencrypted	破損や暗号化がないか確認してください
+电子书排版失败：{}	電子書排版失敗：{}	Book conversion failed: {}	電子書籍の変換失敗：{}
+转换保存编码	轉換儲存編碼	Save encoding	保存時の文字コード
+以编码重开	以編碼重開	Reopen as	再読み込み
+另存副本	另存副本	Save copy	コピーを保存
+只更改目标格式，按 Ctrl+S 写入原文件	只更改目標格式，按 Ctrl+S 寫入原檔案	Only sets the target encoding. Press Ctrl+S to write the file.	文字コードの設定のみ変更します。Ctrl+S で上書き保存します。
+请先将草稿保存到磁盘	請先將草稿儲存到磁碟	Save the draft to disk first	先に下書きを保存してください
+从磁盘重新解码，所有共享标签同步更新	從磁碟重新解碼，所有共享標籤同步更新	Reload from disk in all tabs sharing this file	このファイルを共有する全タブを再読み込みします
+选择编码后另存为副本，当前文档保持不变	選擇編碼後另存為副本，當前文件保持不變	Save a copy with this encoding. The current file stays unchanged.	選択した文字コードでコピーを保存します。元の文書は変更しません。
+换行符	換行符	Line endings	改行
+请等待保存完成后再重新打开	請等待儲存完成後再重新開啟	Wait for saving to finish before reopening	保存が終わってから開き直してください
+放弃未保存的改动并重新打开？	放棄未儲存的改動並重新開啟？	Discard unsaved changes and reopen?	変更を破棄して開き直しますか？
+所有打开此文件的标签都会重新读取磁盘，原有撤销记录将被清空。	所有開啟此檔案的標籤都會重新讀取磁碟，原有撤銷記錄將被清空。	All tabs sharing this file will reload. Undo history will be cleared.	このファイルを開いている全タブが再読み込みされ、取り消し履歴も消去されます。
+放弃改动并重开	放棄改動並重開	Discard and reopen	破棄して開き直す
+重新打开失败：{e:#}	重新開啟失敗：{e:#}	Reopen failed: {e:#}	再読み込み失敗：{e:#}
+文档已变化，未替换正文，请重新选择编码	文件已變化，未替換正文，請重新選擇編碼	Document changed. Select the encoding again.	文書が変更されました。文字コードを選び直してください。
+已按 {} 重新打开	已按 {} 重新開啟	Reopened with {}	{} で開き直しました
+分组名称需为 1–40 个字符	分組名稱需為 1–40 個字元	Use 1–40 characters for the group name	グループ名は 1～40 文字にしてください
+已有同名分组	已有同名分組	Group name already in use	同じ名前のグループがあります
+分组已改变，请重新选择	分組已改變，請重新選擇	Group changed. Select it again.	グループが変更されました。選び直してください。
+已添加 {count} 项到「{name}」	已新增 {count} 項到「{name}」	Added {count} to “{name}”	「{name}」に {count} 件追加しました
+已在本组，或格式暂不支持	已在本組，或格式暫不支援	Already in this group or unsupported	追加済みまたは非対応の形式です
+加入收藏	加入收藏	Add to favorites	お気に入りに追加
+找不到或无法访问此路径，收藏已保留	找不到或無法訪問此路徑，收藏已保留	Path unavailable. Favorite kept.	パスを開けません。お気に入りは保持されます。
+✓ 工作区	✓ 工作區	✓ Workspace	✓ ワークスペース
+设为工作区	設為工作區	Make workspace	ワークスペースにする
+为这组文件和文件夹保留独立窗口	為這組檔案和資料夾保留獨立視窗	Open this group in its own window	このグループを専用ウィンドウで開く
+双击组内文件会回到此窗口	雙擊組內檔案會回到此視窗	Double-click files to return here	ダブルクリックでこのウィンドウに戻ります
+自动分流已关闭	自動分流已關閉	Automatic routing is off	自動振り分けはオフです
+打开工作区	開啟工作區	Open workspace	ワークスペースを開く
+收藏当前	收藏當前	Add current	現在の項目
+收藏全部标签	收藏全部標籤	Add all tabs	全タブを追加
+添加文件	新增檔案	Add files	ファイル追加
+添加文件夹	新增資料夾	Add folder	フォルダー追加
+改名	改名	Rename	名前変更
+删除空组	刪除空組	Delete group	空のグループを削除
+移除	移除	Remove	削除
+这一组还没有收藏，添加文件或文件夹后就能在这里打开。	這一組還沒有收藏，新增檔案或資料夾後就能在這裡開啟。	Add a file or folder to open it here.	ファイルやフォルダーを追加すると、ここから開けます。
+输入分组名称，按 Enter 新建分组。	輸入分組名稱，按 Enter 新建分組。	Enter a group name and press Enter.	グループ名を入力し Enter を押してください。
+新的分组名称	新的分組名稱	New group name	新しい名前
+新分组名称	新分組名稱	Group name	グループ名
+保存名称	儲存名稱	Save name	保存
+新建分组	新建分組	New group	グループ作成
+收藏夹与工作区	收藏夾與工作區	Favorites & workspaces	お気に入りとワークスペース
+关闭收藏夹|Esc	關閉收藏夾|Esc	Close favorites|Esc	お気に入りを閉じる|Esc
+搜索失败，请重新打开文档	搜尋失敗，請重新開啟文件	Search failed. Reopen the document.	検索に失敗しました。文書を開き直してください。
+第 {} 页 · 第 {} 处	第 {} 頁 · 第 {} 處	Page {} · Match {}	{} ページ · {} 件目
+第 {} 行 · 第 {} 处	第 {} 行 · 第 {} 處	Line {} · Match {}	{} 行 · {} 件目
+查找中…	查詢中…	Finding…	検索中…
+无结果	無結果	No results	一致なし
+查找文档内容…	查詢文件內容…	Find in document…	文書内を検索…
+收起列表	收起列表	Hide list	一覧を閉じる
+结果列表	結果列表	Results	結果一覧
+上一个|Shift+Enter	上一個|Shift+Enter	Previous|Shift+Enter	前へ|Shift+Enter
+下一个|Enter	下一個|Enter	Next|Enter	次へ|Enter
+关闭搜索|Esc	關閉搜尋|Esc	Close search|Esc	検索を閉じる|Esc
+正在查找…	正在查詢…	Searching…	検索中…
+输入关键词查看匹配位置	輸入關鍵詞檢視匹配位置	Enter a search term to see matches	検索語を入力すると結果が表示されます
+未找到匹配内容	未找到匹配內容	No matches found	一致する箇所はありません
+第 {} 页 ━━━━━━━━━	第 {} 頁 ━━━━━━━━━	Page {} ━━━━━━━━━	{} ページ ━━━━━━━━━
+页	頁	page	ページ
+块	塊	block	ブロック
+行	行	line	行
+第 {} / {} {} · {:.0}%	第 {} / {} {} · {:.0}%	{} / {} {} · {:.0}%	{} / {} {} · {:.0}%
+界面默认字体	介面預設字型	Interface font	画面のフォント
+文档阅读字体	文件閱讀字型	Reading font	本文フォント
+文档标题字体	文件標題字型	Heading font	見出しフォント
+等宽 / 源码字体	等寬 / 原始碼字型	Code font	等幅フォント
+正在读取本机字体…	正在讀取本機字型…	Loading fonts…	フォントを読み込み中…
+{} 个字体族	{} 個字型族	{} font families	{} 書体
+没有找到匹配的字体，试试中文名或英文名。	沒有找到匹配的字型，試試中文名或英文名。	No matches. Try another font name.	一致なし。別のフォント名を試してください。
+{}  ·  Aa 朝禊 123	{}  ·  Aa 朝禊 123	{} · Aa 朝禊 123	{} · Aa 朝禊 123
+返回外观与字体|Esc	返回外觀與字型|Esc	Back to fonts|Esc	外観に戻る|Esc
+搜索中文或英文字体名	搜尋中文或英文字型名	Search fonts by name	フォント名で検索
+无法更改窗口状态	無法更改視窗狀態	Cannot change window state	ウィンドウの状態を変更できません
+无边框 · 左键移动窗口，滚轮整体缩放|F10	無邊框 · 左鍵移動視窗，滾輪整體縮放|F10	Borderless · Drag to move, scroll to zoom|F10	枠なし · ドラッグで移動、ホイールで拡大縮小|F10
+标注未保存：{e}	標註未儲存：{e}	Annotations not saved: {e}	注釈は未保存です：{e}
+琥珀	琥珀	Amber	琥珀
+青苔	青苔	Moss	苔
+晴空	晴空	Sky	空
+珊瑚	珊瑚	Coral	珊瑚
+细	細	Thin	細
+中	中	Medium	中
+粗	粗	Thick	太
+结束手绘|P	結束手繪|P	Finish drawing|P	手書きを終了|P
+页码超出范围	頁碼超出範圍	Page number out of range	ページが範囲外です
+文件列表过长	檔案列表過長	File list too long	ファイル数が多すぎます
+无法创建启动锁	無法建立啟動鎖	Cannot create startup lock	起動ロックを作成できません
+无法接收打开请求	無法接收開啟請求	Cannot receive open requests	ファイルを受け付けられません
+阅读器暂时没有响应	閱讀器暫時沒有響應	Reader not responding	応答がありません
+无法连接正在运行的阅读器	無法連線正在執行的閱讀器	Cannot reach the running reader	起動中のアプリに接続できません
+{error}\n请检查已打开的 AsakoView 窗口后再试。\0	{error}\n請檢查已開啟的 AsakoView 視窗後再試。\0	{error}\nCheck the open AsakoView windows and try again.\0	{error}\nAsakoView のウィンドウを確認して再試行してください。\0
+系统数据目录不可用	系統資料目錄不可用	Data folder unavailable	データフォルダーが使えません
+无法打开目录：{e}	無法開啟目錄：{e}	Cannot open folder: {e}	フォルダーを開けません：{e}
+请先打开文档	請先開啟文件	Open a document first	先に文書を開いてください
+Mod 执行失败：{e}	Mod 執行失敗：{e}	Mod failed: {e}	Mod 実行失敗：{e}
+PDF 正文只读	PDF 正文只讀	PDF content is read-only	PDF の本文は読み取り専用です
+不能从保存钩子重复保存	不能從儲存鉤子重複儲存	Save hooks cannot save recursively	保存フックから再保存できません
+找不到指定主题	找不到指定主題	Theme not found	テーマが見つかりません
+模式钩子不能递归切换	模式鉤子不能遞迴切換	Mode hooks cannot switch modes recursively	モード変更の再帰呼び出しはできません
+找不到内置命令	找不到內建命令	Built-in command not found	組み込みコマンドが見つかりません
+钩子不能递归触发自身	鉤子不能遞迴觸發自身	Hooks cannot call themselves	フックの再帰呼び出しはできません
+已复制	已複製	Copied	コピーしました
+行号超出范围	行號超出範圍	Line out of range	行番号が範囲外です
+请先在 PDF 纸面选中文字	請先在 PDF 紙面選中文字	Select text on a PDF page first	PDF 上でテキストを選択してください
+请先选中文字	請先選中文字	Select text first	テキストを選択してください
+已添加高亮与批注	已新增高亮與批註	Highlight and note added	ハイライトと注釈を追加しました
+不存在这个配置项	不存在這個配置項	Unknown setting	設定が存在しません
+配置超出有效范围	配置超出有效範圍	Value out of range	設定値が範囲外です
+国内优先	國內優先	Mirror first	ミラー優先
+仅国内镜像	僅國內映象	Mirror only	ミラーのみ
+仅 GitHub	僅 GitHub	GitHub only	GitHub のみ
+软件更新	軟體更新	Updates	アップデート
+启动时检查更新	啟動時檢查更新	Check at startup	起動時に確認
+下载源	下載源	Source	配信元
+国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。	國內優先使用 gh-proxy.org，失敗時切換到 GitHub。安裝前會驗證簽名。	Mirror first uses gh-proxy.org, then GitHub. Signatures are verified before installation.	ミラー優先は gh-proxy.org から GitHub に自動で切り替えます。インストール前に署名を確認します。
+开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。	開發版透過 GitHub 核對公開發行包，下載後不會覆蓋開發目錄。	This build checks public GitHub releases and downloads without replacing the app.	開発版は GitHub の公開リリースを確認し、上書きせずダウンロードします。
+已下载并校验	已下載並校驗	Downloaded and verified	ダウンロード・検証済み
+打开目录	開啟目錄	Open folder	フォルダーを開く
+重启安装	重啟安裝	Restart & install	再起動して更新
+可更新至 v{}	可更新至 v{}	Update to v{}	v{} に更新できます
+增量更新 · {}	增量更新 · {}	Patch · {}	差分更新 · {}
+完整包 · {}	完整包 · {}	Full · {}	完全版 · {}
+正在检查…	正在檢查…	Checking…	確認中…
+仅在确认后下载	僅在確認後下載	Download only with approval	確認後のみダウンロード
+检查更新	檢查更新	Check now	更新を確認
+发行记录	發行記錄	Releases	リリース
+本地阅读与编辑工具 · 图片、PDF、电子书、Markdown 和 Office 文档	本地閱讀與編輯工具 · 圖片、PDF、電子書、Markdown 和 Office 文件	Local reader and editor · Images, PDF, e-books, Markdown and Office	画像、PDF、電子書籍、Markdown、Office の閲覧と編集
+支持朝禊 ASOGI	支援朝禊 ASOGI	Support ASOGI	朝禊 ASOGI を応援
+如果 AsakoView 让你的阅读更轻松，欢迎用微信扫一扫，支持后续开发。	如果 AsakoView 讓你的閱讀更輕鬆，歡迎用微信掃一掃，支援後續開發。	Enjoy AsakoView? Scan with WeChat to support development.	AsakoView の開発を支援するには WeChat でスキャンしてください。
+微信赞赏  ·  自愿支持	微信讚賞  ·  自願支援	WeChat · Optional donation	WeChat · 任意の支援
+安装后继续打开：{}	安裝後繼續開啟：{}	Open after setup: {}	インストール後に開く：{}
+电子书排版器	電子書排版器	E-book converter	電子書籍の変換
+在本机生成分页副本，不上传原书。普通 JPEG 漫画和已有副本无需安装。	在本機生成分頁副本，不上傳原書。普通 JPEG 漫畫和已有副本無需安裝。	Books stay on this PC. JPEG comics and existing reading copies need no installation.	変換はこの PC 内で完結します。JPEG 漫画や変換済みの書籍には不要です。
+✓ 已就绪	✓ 已就緒	✓ Ready	✓ 使用可能
+继续打开	繼續開啟	Continue opening	開く
+正在下载并验证安装包，请稍候…	正在下載並驗證安裝包，請稍候…	Downloading and verifying installer…	ダウンロード・検証中…
+便携版 9.21.0 · 265 MB · 安装到当前用户目录，不改文件关联	便攜版 9.21.0 · 265 MB · 安裝到當前使用者目錄，不改檔案關聯	Portable 9.21.0 · 265 MB · Current user only. File associations stay unchanged.	ポータブル版 9.21.0 · 265 MB · 現在のユーザーのみ。関連付けは変更しません。
+下载并安装	下載並安裝	Download & install	ダウンロードしてインストール
+重新检测	重新檢測	Scan again	再検出
+官网下载	官網下載	Official site	公式サイト
+Windows 图像扩展	Windows 影象擴充套件	Windows image extensions	Windows 画像拡張機能
+在 Microsoft Store 查看兼容性和价格。安装后回到图片，按 F5 重试。	在 Microsoft Store 檢視相容性和價格。安裝後回到圖片，按 F5 重試。	Check compatibility and prices in Microsoft Store. Press F5 on the image after setup.	互換性と価格は Microsoft Store で確認してください。導入後は画像に戻り F5 で再試行します。
+打开商店	開啟商店	Open Store	ストアを開く
+外观	外觀	Style	外観
+外观与字体	外觀與字型	Fonts	外観と字体
+阅读	閱讀	Reading	閲覧
+阅读与编辑	閱讀與編輯	Reading	閲覧と編集
+系统	系統	System	システム
+系统与数据	系統與資料	System	システム
+插件	外掛	Plugins	拡張
+插件与 Mod	外掛與 Mod	Plugins	プラグイン
+关联	關聯	Files	関連付け
+文件关联	檔案關聯	File types	関連付け
+组件	元件	Add-ons	追加機能
+关于	關於	About	情報
+关闭设置|Esc	關閉設定|Esc	Close settings|Esc	設定を閉じる|Esc
+打开插件目录	開啟外掛目錄	Open plugin folder	プラグインフォルダー
+正在扫描…	正在掃描…	Scanning…	スキャン中…
+重新扫描	重新掃描	Rescan	再スキャン
+重置	重置	Reset	リセット
+选择字体	選擇字型	Choose font	フォント選択
+恢复默认	恢復預設	Default	既定値
+朝禊  ·  山色入窗来   Aa 123	朝禊  ·  山色入窗來   Aa 123	AsakoView · The hills beyond   Aa 123	朝禊 · 窓辺の山色   Aa 123
+界面主题	介面主題	Theme	テーマ
+界面字号缩放	介面字號縮放	Interface scale	表示倍率
+无边框窗口阴影	無邊框視窗陰影	Borderless window shadow	枠なしウィンドウの影
+减弱界面动效	減弱介面動效	Reduce motion	動きを減らす
+铺满	鋪滿	Full	全幅
+宽幅	寬幅	Wide	広め
+舒适	舒適	Comfort	標準
+专注	專注	Focus	集中
+左右留白	左右留白	Side margins	左右の余白
+每侧 {pct}% · 正文宽约 {width:.0} px	每側 {pct}% · 正文寬約 {width:.0} px	{pct}% per side · Text width ≈ {width:.0} px	片側 {pct}% · 本文幅 約 {width:.0} px
+适用于文本阅览和 PDF 提取文字　 Ctrl+Alt+[ / ] 微调	適用於文字閱覽和 PDF 提取文字　 Ctrl+Alt+[ / ] 微調	Reading view and PDF text · Adjust with Ctrl+Alt+[ / ]	閲覧と PDF 抽出テキスト · Ctrl+Alt+[ / ] で調整
+默认	預設	Default	既定
+始终隐藏	始終隱藏	Hide	非表示
+始终显示	始終顯示	Show	常に表示
+源码模式超出宽度自动换行　 Alt+Z	原始碼模式超出寬度自動換行　 Alt+Z	Wrap long lines in source view   Alt+Z	ソースを折り返す　 Alt+Z
+阅览模式显示行号	閱覽模式顯示行號	Show line numbers in reading view	閲覧時に行番号を表示
+默认阅读字号	預設閱讀字號	Reading font size	本文サイズ
+顶部工具栏	頂部工具欄	Top toolbar	上部ツールバー
+底部阅读栏	底部閱讀欄	Reading bar	下部バー
+翻页时自动显示底部栏	翻頁時自動顯示底部欄	Show reading bar on page turn	ページ移動時に下部バーを表示
+默认模式下短暂显示页码。纯净阅读或始终隐藏时不弹出。	預設模式下短暫顯示頁碼。純淨閱讀或始終隱藏時不彈出。	Briefly shows the page number unless in focus mode or set to Hide.	通常はページ番号を一時表示します。集中モードと非表示時は表示しません。
+夜间纸面	夜間紙面	Night pages	夜間表示
+文档滚轮行为反转（不含图片）	文件滾輪行為反轉（不含圖片）	Swap scroll and zoom (except images)	ホイール操作を入れ替える（画像以外）
+滚轮缩放，Ctrl + 滚轮滚动	滾輪縮放，Ctrl + 滾輪滾動	Wheel zooms · Ctrl + wheel scrolls	ホイールで拡大縮小、Ctrl 併用でスクロール
+滚轮滚动，Ctrl + 滚轮缩放	滾輪滾動，Ctrl + 滾輪縮放	Wheel scrolls · Ctrl + wheel zooms	ホイールでスクロール、Ctrl 併用で拡大縮小
+自由锚点缩放	自由錨點縮放	Zoom around pointer	ポインター中心で拡大
+默认窄页居中。开启后，窄页也会跟随指针左右移动。	預設窄頁居中。開啟後，窄頁也會跟隨指標左右移動。	Let narrow pages follow the pointer instead of staying centered.	狭いページを中央に固定せず、ポインターに追従させます。
+页间距	頁間距	Page gap	ページ間隔
+无缝	無縫	None	なし
+减小间距	減小間距	Decrease gap	間隔を狭く
+增大间距	增大間距	Increase gap	間隔を広く
+纹理缓存上限  ·  MB	紋理快取上限  ·  MB	Texture cache · MB	描画キャッシュ上限 · MB
+系统用户数据目录不可用	系統使用者資料目錄不可用	User data folder unavailable	ユーザーフォルダーが使えません
+标签页内打开	標籤頁內開啟	New tab	新規タブ
+新窗口独立打开	新視窗獨立開啟	New window	別ウィンドウ
+新打开文档的默认方式	新開啟文件的預設方式	Open files in	ファイルの開き方
+自动在所属工作区打开文件	自動在所屬工作區開啟檔案	Open files in their workspace	所属ワークスペースで自動的に開く
+在收藏夹中设置工作区。关闭后，双击文件一律使用普通窗口。	在收藏夾中設定工作區。關閉後，雙擊檔案一律使用普通視窗。	Set up workspaces in Favorites. Turn off to always use a regular window on double-click.	お気に入りで設定できます。オフにするとダブルクリックしたファイルは通常ウィンドウで開きます。
+启动时页面	啟動時頁面	Startup	起動時
+主页显示最近打开的文件列表	主頁顯示最近開啟的檔案列表	Show recent files on Home	ホームに最近のファイルを表示
+保留之前打开的文件	保留之前開啟的檔案	Remember open files	開いていたファイルを記憶
+启动时加载之前关闭时正在浏览的文件	啟動時載入之前關閉時正在瀏覽的檔案	Reopen files from the last session	終了時のファイルを開く
+定位到之前阅读的位置	定位到之前閱讀的位置	Restore reading position	前回の位置に戻る
+手动打开时也生效	手動開啟時也生效	Also applies when opening manually	手動で開く場合も有効
+系统托盘	系統托盤	System tray	通知領域
+最小化时隐藏到右下角系统托盘	最小化時隱藏到右下角系統托盤	Hide in tray when minimized	最小化時に通知領域に格納
+点击关闭按钮时最小化到托盘	點選關閉按鈕時最小化到托盤	Close to tray	閉じるときに通知領域に格納
+仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。	僅最後一個視窗關閉時駐留，按 Ctrl+Q 完全退出。	Only the last window stays in the tray. Press Ctrl+Q to quit.	最後のウィンドウだけが常駐します。Ctrl+Q で終了します。
+随 Windows 启动	隨 Windows 啟動	Windows startup	Windows 起動時
+开机自动启动 AsakoView	開機自動啟動 AsakoView	Launch AsakoView at sign-in	サインイン時に起動
+开机自启时最小化到托盘	開機自啟時最小化到托盤	Start in tray	通知領域で起動
+用户数据与备份	使用者資料與備份	Data & backup	データとバックアップ
+包含设置、阅读位置、标注与用户插件，不含文档原件。	包含設定、閱讀位置、標註與使用者外掛，不含文件原件。	Includes settings, positions, annotations and plugins, not original documents.	設定、閲覧位置、注釈、プラグインを含みます。文書本体は含みません。
+打开数据目录	開啟資料目錄	Data folder	データフォルダー
+导出备份…	匯出備份…	Export…	書き出す…
+导入备份…	匯入備份…	Import…	読み込む…
+本地插件	本地外掛	Local plugins	ローカルプラグイン
+已启用 {} / {}	已啟用 {} / {}	Enabled {} / {}	有効 {} / {}
+安全模式 · 本次启动未加载插件。正常启动即可恢复。	安全模式 · 本次啟動未載入外掛。正常啟動即可恢復。	Safe mode · Plugins disabled for this session. Restart normally to enable them.	セーフモード · 今回のみ無効です。通常起動で有効になります。
+开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。	開源外掛可自由擴充套件主題、指令碼與鉤子，能讀寫檔案、執行本機命令。請只啟用信任的外掛。啟動異常時，用 --safe-mode 跳過外掛。	Plugins can read and write files and run commands. Only enable trusted plugins. Use --safe-mode to skip them at startup.	プラグインはファイルの読み書きやコマンド実行が可能です。信頼するものだけを有効にしてください。--safe-mode で無効にして起動できます。
+主题	主題	Theme	テーマ
+脚本	指令碼	Script	スクリプト
+钩子	鉤子	Hook	フック
+收起 Console	收起 Console	Hide console	ログを閉じる
+Console 日志	Console 日誌	Console	ログ
+清空日志	清空日誌	Clear log	ログを消去
+停止运行	停止執行	Stop	停止
+●  运行中	●  執行中	● Running	● 実行中
+暂无输出	暫無輸出	No output	出力なし
+异常  ·  {}	異常  ·  {}	Error · {}	エラー · {}
+把包含 plugin.toml 的文件夹放进插件目录，再点重新扫描。	把包含 plugin.toml 的資料夾放進外掛目錄，再點重新掃描。	Place a folder containing plugin.toml in the plugin directory, then rescan.	plugin.toml が入ったフォルダーを配置し、再スキャンしてください。
+打开文件…	開啟檔案…	Open file…	ファイルを開く…
+收藏夹	收藏夾	Favorites	お気に入り
+打开文件夹…	開啟資料夾…	Open folder…	フォルダーを開く…
+在新窗口打开…	在新視窗開啟…	Open in new window…	別ウィンドウで開く…
+新建 Markdown	新建 Markdown	New Markdown	新規 Markdown
+新建其他格式…	新建其他格式…	New file…	他の形式を作成…
+最近打开	最近開啟	Recent files	最近のファイル
+编辑与批量导出…	編輯與批次匯出…	Edit & batch export…	編集と一括出力…
+保存	儲存	Save	保存
+另存为…	另存為…	Save as…	名前を付けて保存…
+编码与换行符…	編碼與換行符…	Encoding & line endings…	文字コードと改行…
+以指定编码另存为…	以指定編碼另存為…	Save with encoding…	文字コードを指定して保存…
+导出纯文本…	匯出純文字…	Export text…	テキストを書き出す…
+文件树	檔案樹	File tree	ファイルツリー
+打开文件所在目录	開啟檔案所在目錄	Show in Explorer	保存場所を開く
+导出用户数据备份…	匯出使用者資料備份…	Export backup…	バックアップを書き出す…
+导入用户数据备份…	匯入使用者資料備份…	Import backup…	バックアップを読み込む…
+阅读设置	閱讀設定	Reading settings	閲覧設定
+关于 AsakoView（朝禊ASOGI）	關於 AsakoView（朝禊ASOGI）	About AsakoView	AsakoView について
+关闭当前标签页	關閉當前標籤頁	Close current tab	現在のタブを閉じる
+退出 AsakoView	退出 AsakoView	Quit AsakoView	AsakoView を終了
+夜间纸面反色	夜間紙面反色	Invert page colors	ページを反転
+复制	複製	Copy	コピー
+在文档中查找所选文字	在文件中查詢所選文字	Find selection	選択範囲を検索
+荧光高亮	熒光高亮	Highlight	ハイライト
+添加下划线	新增下劃線	Underline	下線を引く
+添加删除线	新增刪除線	Strike through	取り消し線を引く
+添加便签批注…	新增便籤批註…	Add note…	メモを追加…
+退出无边框	退出無邊框	Exit borderless	枠なしを解除
+复制图片	複製圖片	Copy image	画像をコピー
+无边框	無邊框	Borderless	枠なし
+退出分栏	退出分欄	Exit split view	分割を解除
+左右分栏对照	左右分欄對照	Split side by side	左右に分割
+解除固定	解除固定	Unlock position	位置固定を解除
+固定窗口位置	固定視窗位置	Lock position	位置を固定
+取消置顶	取消置頂	Unpin window	最前面を解除
+窗口置顶	視窗置頂	Always on top	常に手前に表示
+查找…	查詢…	Find…	検索…
+剪切	剪下	Cut	切り取り
+粘贴	貼上	Paste	貼り付け
+关闭划词悬浮工具条	關閉劃詞懸浮工具條	Hide selection bar	選択ツールを隠す
+开启划词悬浮工具条	開啟劃詞懸浮工具條	Show selection bar	選択ツールを表示
+预览 SVG 图片	預覽 SVG 圖片	Preview SVG	SVG をプレビュー
+自动换行	自動換行	Word wrap	折り返し
+取消选择	取消選擇	Deselect	選択解除
+图片编辑	圖片編輯	Image editor	画像編集
+批量处理…	批次處理…	Batch edit…	一括処理…
+隐藏顶部工具栏	隱藏頂部工具欄	Hide toolbar	ツールバーを隠す
+显示顶部工具栏	顯示頂部工具欄	Show toolbar	ツールバーを表示
+隐藏底部阅读栏	隱藏底部閱讀欄	Hide reading bar	下部バーを隠す
+显示底部阅读栏	顯示底部閱讀欄	Show reading bar	下部バーを表示
+隐藏定位小窗	隱藏定位小窗	Hide minimap	ミニマップを隠す
+显示定位小窗	顯示定位小窗	Show minimap	ミニマップを表示
+切回常规滚动条	切回常規捲軸	Use scrollbar	スクロールバーに戻す
+显示右侧缩略图条	顯示右側縮圖條	Show thumbnails	サムネイルを表示
+退出纯净模式	退出純淨模式	Exit focus mode	集中モードを終了
+纯净阅读	純淨閱讀	Focus mode	集中モード
+视图与缩放	檢視與縮放	View & zoom	表示と倍率
+适应宽度	適應寬度	Fit width	幅に合わせる
+适应整页	適應整頁	Fit page	ページ全体
+实际大小 · 100%	實際大小 · 100%	Actual size · 100%	原寸 · 100%
+顺时针旋转	順時針旋轉	Rotate clockwise	右に回転
+快速跳页	快速跳頁	Go to page	ページ移動
+打开文档…	開啟文件…	Open document…	文書を開く…
+上一页|PageUp	上一頁|PageUp	Previous page|PageUp	前のページ|PageUp
+页码	頁碼	Page	ページ
+跳转页码|Ctrl+G	跳轉頁碼|Ctrl+G	Go to page|Ctrl+G	ページ指定|Ctrl+G
+下一页|PageDown	下一頁|PageDown	Next page|PageDown	次のページ|PageDown
+缩小|Ctrl+-	縮小|Ctrl+-	Zoom out|Ctrl+-	縮小|Ctrl+-
+缩放与页面工具	縮放與頁面工具	Zoom and page tools	倍率とページ操作
+选择缩放比例	選擇縮放比例	Zoom level	倍率を選択
+放大|Ctrl++	放大|Ctrl++	Zoom in|Ctrl++	拡大|Ctrl++
+适配宽度|Ctrl+1	適配寬度|Ctrl+1	Fit width|Ctrl+1	幅に合わせる|Ctrl+1
+适配整页|Ctrl+2	適配整頁|Ctrl+2	Fit page|Ctrl+2	ページ全体|Ctrl+2
+实际大小|Ctrl+0	實際大小|Ctrl+0	Actual size|Ctrl+0	原寸|Ctrl+0
+切换为卡片间距	切換為卡片間距	Add page gaps	ページに間隔を追加
+无缝拼接	無縫拼接	No page gaps	隙間なし
+收起底栏	收起底欄	Hide bar	下部バーを閉じる
+页面排布	頁面排布	Layout	レイアウト
+PDF / 电子书排布	PDF / 電子書排布	PDF / e-book layout	PDF・電子書籍
+单页视图	單頁檢視	Single page view	単ページ表示
+单页	單頁	Single	単ページ
+双页对开	雙頁對開	Facing pages	見開き表示
+双页	雙頁	Spread	見開き
+双页顺序	雙頁順序	Page order	ページ順
+左 1 右 2	左 1 右 2	1 left	左 1 右 2
+左 2 右 1	左 2 右 1	1 right	左 2 右 1
+翻阅方式	翻閱方式	Navigation	ページ移動
+连续滚动	連續滾動	Continuous	連続
+传统切页	傳統切頁	Paged	ページ単位
+缩放与适配	縮放與適配	Zoom & fit	表示倍率
+适配宽度	適配寬度	Fit width	幅に合わせる
+适配整页	適配整頁	Fit page	ページ全体
+实际大小 100%	實際大小 100%	Actual size 100%	原寸 100%
+顺时针旋转 90°	順時針旋轉 90°	Rotate 90° right	右に 90° 回転
+切换无边框	切換無邊框	Toggle borderless	枠なしを切り替え
+切换分栏对照	切換分欄對照	Toggle split view	分割表示を切り替え
+切换固定窗口位置	切換固定視窗位置	Toggle position lock	位置固定を切り替え
+切换窗口置顶	切換視窗置頂	Toggle always on top	最前面表示を切り替え
+新建 Markdown 草稿	新建 Markdown 草稿	New Markdown draft	Markdown 下書き
+新建纯文本	新建純文字	New text file	新規テキスト
+新建 Word 文档	新建 Word 文件	New Word document	新規 Word 文書
+新建 Excel 工作簿	新建 Excel 工作簿	New Excel workbook	新規 Excel ブック
+新建 CSV	新建 CSV	New CSV	新規 CSV
+新建 JSON	新建 JSON	New JSON	新規 JSON
+新建 HTML	新建 HTML	New HTML	新規 HTML
+新建 Python 脚本	新建 Python 指令碼	New Python script	新規 Python スクリプト
+新建主页	新建主頁	New home tab	新規ホーム
+放大界面字号	放大介面字號	Increase interface size	表示文字を拡大
+缩小界面字号	縮小介面字號	Decrease interface size	表示文字を縮小
+还原界面字号	還原介面字號	Reset interface size	表示文字をリセット
+打开文档	開啟文件	Open document	文書を開く
+在新独立窗口打开…	在新獨立視窗開啟…	Open in separate window…	独立ウィンドウで開く…
+返回阅读 · 主页	返回閱讀 · 主頁	Back to reading · Home	閲覧に戻る · ホーム
+回到主页	回到主頁	Go home	ホームに戻る
+启动与系统 备份 startup tray system backup	啟動與系統 備份 startup tray system backup	startup tray system backup	起動 トレイ システム バックアップ
+appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォント
+切换主题	切換主題	Change theme	テーマ変更
+收起 / 展开工具栏与底栏	收起 / 展開工具欄與底欄	Toggle toolbars	上下のバーを切り替え
+反转滚轮行为	反轉滾輪行為	Swap wheel behavior	ホイール操作を反転
+管理插件 / Mod	管理外掛 / Mod	Manage plugins / mods	プラグイン管理
+切换夜间纸面	切換夜間紙面	Toggle night pages	夜間表示を切り替え
+切换无缝拼接	切換無縫拼接	Toggle page gaps	ページ間隔を切り替え
+编辑图片与批量导出	編輯圖片與批次匯出	Edit images & batch export	画像編集と一括出力
+重新加载图片与文件夹	重新載入圖片與資料夾	Reload images and folder	画像とフォルダーを再読み込み
+双页顺序 · 左 1 右 2	雙頁順序 · 左 1 右 2	Page order · Left to right	ページ順 · 左から右
+双页顺序 · 左 2 右 1	雙頁順序 · 左 2 右 1	Page order · Right to left	ページ順 · 右から左
+保存文档	儲存文件	Save document	文書を保存
+以编码重新打开…	以編碼重新開啟…	Reopen with encoding…	文字コードを指定して開く…
+切换阅览模式显示行号	切換閱覽模式顯示行號	Toggle line numbers in reading view	閲覧時の行番号を切り替え
+切换源码自动换行	切換原始碼自動換行	Toggle word wrap in source view	ソース折り返しを切り替え
+放大字号	放大字號	Larger text	文字を拡大
+缩小字号	縮小字號	Smaller text	文字を縮小
+重置字号	重置字號	Reset text size	文字サイズを戻す
+保存到 PDF	儲存到 PDF	Save to PDF	PDF に保存
+另存带标注副本	另存帶標註副本	Save annotated copy	注釈付きコピーを保存
+手绘墨迹	手繪墨跡	Freehand ink	手書き
+实际大小	實際大小	Actual size	原寸
+移到独立窗口	移到獨立視窗	Move to new window	別ウィンドウに移動
+跳转页码	跳轉頁碼	Go to page	ページ指定
+全文搜索	全文搜尋	Find in document	全文検索
+切换缩略图导航	切換縮圖導航	Toggle thumbnail navigation	サムネイルナビを切り替え
+切换划词悬浮工具条	切換劃詞懸浮工具條	Toggle selection bar	選択ツールを切り替え
+切换侧边栏	切換側邊欄	Toggle sidebar	サイドバーを切り替え
+抓手平移	抓手平移	Pan	手のひら
+划词选择	劃詞選擇	Select text	テキスト選択
+主题 theme asakoview	主題 theme asakoview	theme asakoview	テーマ theme asakoview
+插件 mod	外掛 mod	plugin mod	プラグイン mod
+输入命令名称或关键词…	輸入命令名稱或關鍵詞…	Type a command or keyword…	コマンド名やキーワードを入力…
+没有匹配的命令	沒有匹配的命令	No matching commands	該当するコマンドなし
+↑ ↓  选择      Enter  执行	↑ ↓  選擇      Enter  執行	↑ ↓  Select      Enter  Run	↑ ↓  選択      Enter  実行
+与相邻标签并排	與相鄰標籤並排	Split with next tab	隣のタブと並べる
+与当前标签并排	與當前標籤並排	Split with current tab	現在のタブと並べる
+关闭	關閉	Close	閉じる
+关闭其他标签页	關閉其他標籤頁	Close other tabs	他のタブを閉じる
+关闭右侧标签页	關閉右側標籤頁	Close tabs to the right	右側のタブを閉じる
+合并到其他窗口	合併到其他視窗	Merge into other window	他のウィンドウに結合
+复制文件路径	複製檔案路徑	Copy file path	パスをコピー
+跳至	跳至	Go to	移動
+正在打开…	正在開啟…	Opening…	開いています…
+── 第 {} 页 / 共 {} 页 ──	── 第 {} 頁 / 共 {} 頁 ──	── Page {} / {} ──	── {} / {} ページ ──
+跳回原页	跳回原頁	Back to page	元のページへ
+复制本页	複製本頁	Copy page	ページをコピー
+已复制本页正文	已複製本頁正文	Page text copied	本文をコピーしました
+正在提取本页文字…	正在提取本頁文字…	Extracting page text…	テキストを抽出中…
+请指定 .txt 文件，不能覆盖 PDF	請指定 .txt 檔案，不能覆蓋 PDF	Choose a .txt file, not the PDF	PDF ではなく .txt を指定してください
+目标文件已在编辑器打开	目標檔案已在編輯器開啟	Target open in editor	出力先はエディターで使用中です
+正在后台导出全文…	正在後臺匯出全文…	Exporting text…	全文を書き出し中…
+已导出全文	已匯出全文	Text exported	全文を書き出しました
+导出失败：{e}	匯出失敗：{e}	Export failed: {e}	出力失敗：{e}
+剪贴板内存不足	剪貼簿記憶體不足	Clipboard out of memory	クリップボードのメモリ不足
+无法写入剪贴板内存	無法寫入剪貼簿記憶體	Cannot write to clipboard	クリップボードに書き込めません
+图像数据不完整	影象資料不完整	Incomplete image data	画像データが不完全です
+剪贴板被占用，请重试	剪貼簿被佔用，請重試	Clipboard busy. Retry.	クリップボードが使用中です。再試行してください。
+系统未接受这张图片	系統未接受這張圖片	Windows rejected this image	Windows が画像を受け付けませんでした
+已复制图片原文件	已複製圖片原檔案	Original image copied	元画像をコピーしました
+合成图尚未就绪，请稍后复制	合成圖尚未就緒，請稍後複製	Composite not ready. Retry shortly.	合成中です。しばらくしてからコピーしてください。
+已复制图片画面	已複製圖片畫面	Image copied	画像をコピーしました
+图片剪贴板仅支持 Windows	圖片剪貼簿僅支援 Windows	Image clipboard requires Windows	画像コピーは Windows 専用です
+未设置	未設定	None	未設定
+滚轮	滾輪	Wheel	ホイール
+时间	時間	Date	日時
+名称	名稱	Name	名前
+大小	大小	Size	サイズ
+类型	型別	Type	種類
+播放或暂停动图	播放或暫停動圖	Play or pause animation	アニメーションを再生・停止
+命令面板	命令面板	Command palette	コマンドパレット
+打开文件	開啟檔案	Open file	ファイルを開く
+在新窗口打开	在新視窗開啟	Open in new window	別ウィンドウで開く
+关闭标签页	關閉標籤頁	Close tab	タブを閉じる
+退出应用	退出應用	Quit	終了
+切换主页	切換主頁	Toggle home	ホーム切り替え
+切换标签页	切換標籤頁	Switch tabs	タブを切り替え
+编辑图片与导出	編輯圖片與匯出	Edit and export image	画像編集と出力
+切换分栏	切換分欄	Toggle split	分割表示を切り替え
+收起或展开工具栏与底栏	收起或展開工具欄與底欄	Toggle top and bottom bars	上下のバーを切り替え
+查找	查詢	Find	検索
+放大	放大	Zoom in	拡大
+缩小	縮小	Zoom out	縮小
+适应窗口	適應視窗	Fit window	全体表示
+系统快捷键不能用来翻页，请换一个	系統快捷鍵不能用來翻頁，請換一個	Pick a different key. System shortcuts cannot turn pages.	システムのショートカットは使用できません。別のキーを選んでください。
+{} 已用于「{usage}」，请换一个键	{} 已用於「{usage}」，請換一個鍵	{} is used for “{usage}”. Choose another key.	{} は「{usage}」で使用中です。別のキーを選んでください。
+降序 ↓	降序 ↓	Descending ↓	降順 ↓
+升序 ↑	升序 ↑	Ascending ↑	昇順 ↑
+图片浏览	圖片瀏覽	Image viewer	画像表示
+恢复看图默认值	恢復看圖預設值	Reset viewer	既定に戻す
+文件夹排序	資料夾排序	Folder sort	並べ替え
+时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。	時間按修改日期。點選按鍵再按新組合，退格清空，Esc 取消。	Date uses last modified. Click a shortcut to reassign. Backspace clears, Esc cancels.	日時は更新日時です。クリックしてキーを設定。Backspace で解除、Esc で中止。
+上一张	上一張	Previous image	前の画像
+下一张	下一張	Next image	次の画像
+请按键…	請按鍵…	Press keys…	キーを押す…
+切换图片	切換圖片	Switch images	画像切り替え
+缩放图片	縮放圖片	Zoom image	画像の拡大縮小
+打开文件|Ctrl+O	開啟檔案|Ctrl+O	Open file|Ctrl+O	ファイルを開く|Ctrl+O
+排序	排序	Sort	並べ替え
+重新读取文件夹与原图|F5	重新讀取資料夾與原圖|F5	Reload folder and original|F5	フォルダーと原本を再読み込み|F5
+右 → 左	右 → 左	Right → left	右 → 左
+左 → 右	左 → 右	Left → right	左 → 右
+顺时针旋转视图	順時針旋轉檢視	Rotate view clockwise	表示を右に回転
+放大时显示定位小窗	放大時顯示定位小窗	Show minimap when zoomed	拡大時にミニマップを表示
+编辑与导出	編輯與匯出	Edit & export	編集と出力
+编辑	編輯	Edit	編集
+阅读与编辑设置|Ctrl+,	閱讀與編輯設定|Ctrl+,	Reading and editing|Ctrl+,	閲覧と編集の設定|Ctrl+,
+放大|Ctrl+=	放大|Ctrl+=	Zoom in|Ctrl+=	拡大|Ctrl+=
+适应宽度|Ctrl+1	適應寬度|Ctrl+1	Fit width|Ctrl+1	幅に合わせる|Ctrl+1
+适应窗口|Ctrl+2	適應視窗|Ctrl+2	Fit window|Ctrl+2	全体表示|Ctrl+2
+选择要应用同一组编辑的图片	選擇要應用同一組編輯的圖片	Select images to apply these edits to	同じ編集を適用する画像を選択
+批量导出只接受支持的图片格式	批次匯出只接受支援的圖片格式	Only supported images can be batch exported	一括出力は対応画像のみです
+选择失败：{error:#}	選擇失敗：{error:#}	Selection failed: {error:#}	選択失敗：{error:#}
+选择存放图片副本的文件夹	選擇存放圖片副本的資料夾	Select a folder for the copies	コピーの保存先を選択
+导出失败：{err:#}	匯出失敗：{err:#}	Export failed: {err:#}	出力失敗：{err:#}
+已导出：{}	已匯出：{}	Exported: {}	出力しました：{}
+导出失败：{}	匯出失敗：{}	Export failed: {}	出力失敗：{}
+已停止	已停止	Stopped	停止しました
+批量完成	批次完成	Batch complete	一括処理完了
+{status} · {successes}/{total} 张已导出，{} 张失败	{status} · {successes}/{total} 張已匯出，{} 張失敗	{status} · {successes}/{total} exported, {} failed	{status} · {successes}/{total} 枚を出力、{} 枚失敗
+返回看图	返回看圖	Back to viewer	画像に戻る
+撤销	撤銷	Undo	元に戻す
+撤销|Ctrl+Z	撤銷|Ctrl+Z	Undo|Ctrl+Z	元に戻す|Ctrl+Z
+重做	重做	Redo	やり直す
+重做|Ctrl+Y	重做|Ctrl+Y	Redo|Ctrl+Y	やり直す|Ctrl+Y
+输入文字后按 Enter	輸入文字後按 Enter	Type text, then Enter	文字を入力し Enter
+放置文字	放置文字	Place text	文字を配置
+导出中  {} / {}	匯出中  {} / {}	Exporting {} / {}	出力中 {} / {}
+正在停止	正在停止	Stopping	停止中
+停止批量	停止批次	Stop batch	一括処理を停止
+正在准备预览…	正在準備預覽…	Preparing preview…	プレビュー準備中…
+{} 步编辑 · 尚未导出	{} 步編輯 · 尚未匯出	{} edits · Not exported	編集 {} 件 · 未出力
+原图不变	原圖不變	Original unchanged	元画像は未変更
+批量导出…	批次匯出…	Batch export…	一括出力…
+按相同比例对所选图片应用当前编辑	按相同比例對所選圖片應用當前編輯	Apply edits proportionally to selected images	選択した画像に同じ比率で編集を適用
+导出副本…	匯出副本…	Export copy…	コピーを出力…
+按原图分辨率导出，不覆盖原件|Ctrl+S	按原圖解析度匯出，不覆蓋原件|Ctrl+S	Export at original resolution, without overwriting|Ctrl+S	元の解像度で上書きせず出力|Ctrl+S
+正在准备编辑预览…	正在準備編輯預覽…	Preparing editor…	編集プレビューを準備中…
+滚轮缩放 · 中键平移	滾輪縮放 · 中鍵平移	Wheel to zoom · Middle button to pan	ホイールで拡大縮小 · 中ボタンで移動
+适应	適應	Fit	全体
+批量处理 · {} 张	批次處理 · {} 張	Batch · {} images	一括処理 · {} 枚
+重新选择…	重新選擇…	Reselect…	再選択…
+当前图作样板；只导出选中的文件。	當前圖作樣板；只匯出選中的檔案。	Current image is a template. Only selected files are exported.	現在の画像を見本に選択ファイルのみ出力します。
+变换	變換	Transform	変形
+左转 90°	左轉 90°	Left 90°	左 90°
+右转 90°	右轉 90°	Right 90°	右 90°
+水平翻转	水平翻轉	Flip H	左右反転
+垂直翻转	垂直翻轉	Flip V	上下反転
+画布工具	畫布工具	Tools	ツール
+裁剪	裁剪	Crop	切り抜き
+画笔	畫筆	Brush	ブラシ
+箭头	箭頭	Arrow	矢印
+马赛克	馬賽克	Pixelate	モザイク
+高斯模糊	高斯模糊	Blur	ぼかし
+文字	文字	Text	文字
+小	小	Small	小
+大	大	Large	大
+添加内边框	新增內邊框	Add inner border	内枠を追加
+导出格式	匯出格式	Format	出力形式
+无损压缩  ✓	無失真壓縮  ✓	Lossless ✓	可逆圧縮 ✓
+无损压缩	無失真壓縮	Lossless	可逆圧縮
+质量  {q}	質量  {q}	Quality  {q}	品質  {q}
+JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出靜態畫面	JPEG uses white for transparency · Still only	JPEG は透過部を白で補完 · 静止画のみ
+仅导出静态画面 · 不包含原始元数据	僅匯出靜態畫面 · 不包含原始後設資料	Still only · Metadata omitted	静止画のみ · メタデータなし
+拖框裁剪 · 松开应用	拖框裁剪 · 鬆開應用	Drag to crop · Release to apply	範囲をドラッグして離すと切り抜き
+按住左键绘制	按住左鍵繪製	Hold left button to draw	左ボタンを押して描画
+拖向箭头指示的位置	拖向箭頭指示的位置	Drag toward the arrow tip	矢印の先端までドラッグ
+拖框添加马赛克	拖框新增馬賽克	Drag to pixelate	ドラッグしてモザイク
+拖框添加高斯模糊	拖框新增高斯模糊	Drag to blur	ドラッグしてぼかす
+点击图片确定文字左上角	點選圖片確定文字左上角	Click to place the top left of the text	文字の左上位置をクリック
+图片已被其他程序更改，请重新打开	圖片已被其他程式更改，請重新開啟	Image changed externally. Reopen it.	画像が変更されました。開き直してください。
+没有可用的预览画面	沒有可用的預覽畫面	Preview unavailable	プレビューできません
+无法编辑：{err:#}	無法編輯：{err:#}	Cannot edit: {err:#}	編集できません：{err:#}
+丢弃尚未导出的图片编辑？	丟棄尚未匯出的圖片編輯？	Discard unexported image edits?	未出力の編集を破棄しますか？
+原图不会改变。要保留修改，请先导出副本。	原圖不會改變。要保留修改，請先匯出副本。	Original unchanged. Export a copy to keep edits.	原本は変わりません。編集を残すにはコピーを出力してください。
+继续编辑	繼續編輯	Keep editing	編集を続ける
+丢弃编辑	丟棄編輯	Discard edits	編集を破棄
+编辑失败：{err:#}	編輯失敗：{err:#}	Edit failed: {err:#}	編集失敗：{err:#}
+文件已不是可播放动图	檔案已不是可播放動圖	Animation no longer playable	アニメーションを再生できません
+动图帧数与索引不符	動圖幀數與索引不符	Frame count mismatch	フレーム数が一致しません
+动图播放失败：{error:#}	動圖播放失敗：{error:#}	Animation failed: {error:#}	再生失敗：{error:#}
+动图	動圖	Animation	アニメ
+左图	左圖	Left	左
+右图	右圖	Right	右
+{:>digits$} / {count} 帧	{:>digits$} / {count} 幀	{:>digits$} / {count} frames	{:>digits$} / {count} フレーム
+播放	播放	Play	再生
+暂停	暫停	Pause	一時停止
+正在打开图片…	正在開啟圖片…	Opening image…	画像を開いています…
+{}　·　F5 重试	{}　·　F5 重試	{} · F5 to retry	{} · F5 で再試行
+获取 Windows 图像扩展	獲取 Windows 影象擴充套件	Get Windows image extensions	Windows 画像拡張機能を入手
+文件夹里只有这一张	資料夾裡只有這一張	Only image in this folder	フォルダー内はこの画像のみです
+已显示全部图片	已顯示全部圖片	All images shown	すべて表示しました
+已到第一张	已到第一張	First image	最初の画像です
+已到最后一张	已到最後一張	Last image	最後の画像です
+第 {} / {} 页 · {:.0}%	第 {} / {} 頁 · {:.0}%	Page {} / {} · {:.0}%	{} / {} ページ · {:.0}%
+不保存	不儲存	Don’t save	保存しない
+还有未导出的图片编辑	還有未匯出的圖片編輯	Unexported image edits	未出力の画像編集
+未保存的更改	未儲存的更改	Unsaved changes	未保存の変更
+保存对「{name}」的修改？	儲存對「{name}」的修改？	Save changes to “{name}”?	「{name}」の変更を保存しますか？
+正在保存…	正在儲存…	Saving…	保存中…
+尚未导出的编辑将丢失。继续编辑后可导出副本。	尚未匯出的編輯將丟失。繼續編輯後可匯出副本。	Unexported edits will be lost. Keep editing to export a copy.	未出力の編集は失われます。編集に戻ってコピーを出力できます。
+如果不保存，上次保存后的修改将会丢失。	如果不儲存，上次儲存後的修改將會丟失。	Changes since the last save will be lost.	最後の保存以降の変更は失われます。
+请等本次保存结束再另存为	請等本次儲存結束再另存為	Wait for the current save to finish	保存が終わるまでお待ちください
+ - 副本	 - 副本	 - Copy	 - コピー
+同名文件已存在，请指定完整文件名	同名檔案已存在，請指定完整檔名	File exists. Enter the full file name.	同名のファイルがあります。完全なファイル名を指定してください。
+另存为失败：{e}	另存為失敗：{e}	Save as failed: {e}	別名保存失敗：{e}
+原标签已关闭	原標籤已關閉	Original tab closed	元のタブは閉じられました
+Word 请另存为 .docx，Excel 请另存为 .xlsx	Word 請另存為 .docx，Excel 請另存為 .xlsx	Use .docx for Word and .xlsx for Excel	Word は .docx、Excel は .xlsx で保存してください
+请选择受支持的文本扩展名，不能用纯文本覆盖其他文档	請選擇受支援的文字副檔名，不能用純文字覆蓋其他文件	Choose a text extension. Text cannot overwrite other document types.	対応するテキスト拡張子を選んでください。他形式の文書は上書きできません。
+另一个文档正在使用这个路径	另一個文件正在使用這個路徑	Path in use by another document	別の文書がこのパスを使用中です
+副本不能覆盖原文件，请选择其他路径	副本不能覆蓋原檔案，請選擇其他路徑	Choose a different path to keep the original	原本を保護するため別のパスを選んでください
+原文解码有损，请用 Ctrl+Shift+S 另存为 UTF-8 副本	原文解碼有損，請用 Ctrl+Shift+S 另存為 UTF-8 副本	Decoding was lossy. Use Ctrl+Shift+S to save a UTF-8 copy.	変換時に文字が失われました。Ctrl+Shift+S で UTF-8 コピーを保存してください。
+原标签已关闭，已取消退出	原標籤已關閉，已取消退出	Original tab closed. Quit canceled.	元のタブが閉じたため終了を中止しました
+已另存 {} 副本	已另存 {} 副本	Saved a {} copy	{} のコピーを保存しました
+已保存	已儲存	Saved	保存済み
+无法安装窗口快捷键桥：{}	無法安裝視窗快捷鍵橋：{}	Shortcut setup failed: {}	ショートカット設定失敗：{}
+无法接收前台键盘消息：{}	無法接收前臺鍵盤訊息：{}	Cannot receive keyboard events: {}	キー入力を受信できません：{}
+目录	目錄	Contents	目次
+缩略图	縮圖	Thumbnails	サムネイル
+标注	標註	Annotations	注釈
+还没有标注	還沒有標註	No annotations yet	注釈はありません
+高亮与批注将汇集在这里	高亮與批註將彙集在這裡	Highlights and notes will appear here	ここにハイライトや注釈が表示されます
+本书没有目录	本書沒有目錄	No table of contents	目次はありません
+可以使用缩略图快速翻页	可以使用縮圖快速翻頁	Navigate with thumbnails instead	サムネイルから移動できます
+跳到第 {} 页	跳到第 {} 頁	Go to page {}	{} ページへ
+文档大纲	文件大綱	Outline	アウトライン
+未找到章节或符号	未找到章節或符號	No headings or symbols	見出しやシンボルがありません
+再打开一个文档或图片标签，就能左右对照	再開啟一個文件或圖片標籤，就能左右對照	Open another document or image to compare side by side	別の文書か画像を開くと並べて表示できます
+松开置于第 {} 栏	鬆開置於第 {} 欄	Drop in column {}	{} 列目に配置
+无法合并，目标窗口已关闭或正忙	無法合併，目標視窗已關閉或正忙	Cannot merge. Target closed or busy.	結合先が閉じているか処理中です
+松开以移到独立窗口	鬆開以移到獨立視窗	Drop to move to a new window	離すと別ウィンドウに移動
+松开以合并到此窗口标签栏	鬆開以合併到此視窗標籤欄	Drop to merge with this window	離すとこのウィンドウに結合
+无法拆分窗口：{e}	無法拆分視窗：{e}	Cannot detach tab: {e}	タブを分離できません：{e}
+返回阅读|Alt+Home	返回閱讀|Alt+Home	Back to reading|Alt+Home	閲覧に戻る|Alt+Home
+回到主页|Alt+Home	回到主頁|Alt+Home	Go home|Alt+Home	ホームに戻る|Alt+Home
+关闭标签页|Ctrl+W	關閉標籤頁|Ctrl+W	Close tab|Ctrl+W	タブを閉じる|Ctrl+W
+文件	檔案	File	ファイル
+新建主页标签|Ctrl+T	新建主頁標籤|Ctrl+T	New home tab|Ctrl+T	新しいホームタブ|Ctrl+T
+收藏夹|Ctrl+D	收藏夾|Ctrl+D	Favorites & workspaces|Ctrl+D	お気に入りとワークスペース|Ctrl+D
+退出分栏|Ctrl+\\	退出分欄|Ctrl+\\	Exit split view|Ctrl+\\	分割を解除|Ctrl+\\
+分栏对照 · 可拖标签到正文两侧|Ctrl+\\	分欄對照 · 可拖標籤到正文兩側|Ctrl+\\	Split view · Drag tabs to either edge|Ctrl+\\	分割表示 · タブを左右の端へドラッグ|Ctrl+\\
+展开工具栏与底栏|Ctrl+Shift+B	展開工具欄與底欄|Ctrl+Shift+B	Show toolbars|Ctrl+Shift+B	上下のバーを表示|Ctrl+Shift+B
+收起工具栏与底栏|Ctrl+Shift+B	收起工具欄與底欄|Ctrl+Shift+B	Hide toolbars|Ctrl+Shift+B	上下のバーを隠す|Ctrl+Shift+B
+最小化	最小化	Minimize	最小化
+隐藏到托盘|Ctrl+Q 完全退出	隱藏到托盤|Ctrl+Q 完全退出	Hide in tray|Ctrl+Q to quit	通知領域に格納|Ctrl+Q で終了
+关闭窗口|Alt+F4	關閉視窗|Alt+F4	Close window|Alt+F4	ウィンドウを閉じる|Alt+F4
+还原	還原	Restore	元に戻す
+最大化	最大化	Maximize	最大化
+文档侧边栏	文件側邊欄	Document sidebar	サイドバー
+打开文档|Ctrl+O	開啟文件|Ctrl+O	Open document|Ctrl+O	文書を開く|Ctrl+O
+在新窗口打开|Ctrl+Shift+O	在新視窗開啟|Ctrl+Shift+O	Open in new window|Ctrl+Shift+O	別ウィンドウで開く|Ctrl+Shift+O
+保存标注到阅读副本|Ctrl+S	儲存標註到閱讀副本|Ctrl+S	Save annotations to reading copy|Ctrl+S	注釈を閲覧用コピーに保存|Ctrl+S
+写回保存到 PDF|Ctrl+S	寫回儲存到 PDF|Ctrl+S	Save to PDF|Ctrl+S	PDF に上書き保存|Ctrl+S
+划词选择|V	劃詞選擇|V	Select text|V	テキスト選択|V
+抓手平移|H	抓手平移|H	Pan|H	手のひら|H
+手绘墨迹|P	手繪墨跡|P	Draw|P	手書き|P
+添加批注	新增批註	Add comment	注釈を追加
+{hint} · 请先选中文字	{hint} · 請先選中文字	{hint} · Select text first	{hint} · テキストを選択してください
+纸面等比缩小 · 提取文字后可单独调字号|Ctrl+Alt+-	紙面等比縮小 · 提取文字後可單獨調字號|Ctrl+Alt+-	Zoom out · Adjust font size in text view|Ctrl+Alt+-	縮小 · 抽出テキストは文字サイズを変更できます|Ctrl+Alt+-
+纸面等比放大 · 提取文字后可单独调字号|Ctrl+Alt+=	紙面等比放大 · 提取文字後可單獨調字號|Ctrl+Alt+=	Zoom in · Adjust font size in text view|Ctrl+Alt+=	拡大 · 抽出テキストは文字サイズを変更できます|Ctrl+Alt+=
+关闭划词悬浮条	關閉劃詞懸浮條	Hide selection bar	選択ツールを隠す
+开启划词悬浮条	開啟劃詞懸浮條	Show selection bar	選択ツールを表示
+布局	佈局	Layout	配置
+页面布局	頁面佈局	Page layout	ページ配置
+页面布局、双页顺序与缩放	頁面佈局、雙頁順序與縮放	Layout, page order and zoom	配置、ページ順と倍率
+全文搜索|Ctrl+F	全文搜尋|Ctrl+F	Find in document|Ctrl+F	全文検索|Ctrl+F
+工具栏 Mod 命令	工具欄 Mod 命令	Toolbar mods	ツールバー Mod
+命令面板|Ctrl+K	命令面板|Ctrl+K	Command palette|Ctrl+K	コマンドパレット|Ctrl+K
+阅读设置|Ctrl+,	閱讀設定|Ctrl+,	Reading settings|Ctrl+,	閲覧設定|Ctrl+,
+纯净阅读|F11	純淨閱讀|F11	Focus mode|F11	集中モード|F11
+请在同一张未保护的工作表内编辑	請在同一張未保護的工作表內編輯	Edit within one unprotected sheet	保護されていない同一シート内で編集してください
+标签已关闭	標籤已關閉	Tab closed	タブは閉じられました
+页面	頁面	Page	ページ
+提取文字	提取文字	Text	抽出
+阅览	閱覽	Read	閲覧
+正文	正文	Body	本文
+表格	表格	Sheet	表
+数据	資料	Data	データ
+源码	原始碼	Source	ソース
+切换{reading} / {source}	切換{reading} / {source}	Switch {reading} / {source}	{reading} / {source} 切り替え
+主页	主頁	Home	ホーム
+JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文	JSON 未完成 · 第 {} 行，第 {} 列　正在顯示原文	Incomplete JSON · Line {}, column {} · Showing source	未完成の JSON · {} 行 {} 列 · 原文を表示中
+未命名.md	未命名.md	Untitled.md	無題.md
+未命名.{ext}	未命名.{ext}	Untitled.{ext}	無題.{ext}
+未命名 {number}.{ext}	未命名 {number}.{ext}	Untitled {number}.{ext}	無題 {number}.{ext}
+读取时文件发生变化，请重新打开	讀取時檔案發生變化，請重新開啟	File changed while reading. Reopen it.	読み込み中に変更されました。開き直してください。
+已保留原标签的编辑，新文件在另一标签打开	已保留原標籤的編輯，新檔案在另一標籤開啟	Edits kept in original tab. New file opened separately.	元のタブの編集を保持し、別タブで開きました
+ · 已保护	 · 已保護	 · Protected	 · 保護
+前几列	前幾列	Previous columns	前の列
+后几列	後幾列	Next columns	次の列
+〔图片 · {}〕	〔圖片 · {}〕	[Image · {}]	〔画像 · {}〕
+提示	提示	Tip	ヒント
+重要	重要	Important	重要
+注意	注意	Caution	注意
+警告	警告	Warning	警告
+笔记	筆記	Note	メモ
+复制代码	複製程式碼	Copy code	コードをコピー
+已复制代码	已複製程式碼	Code copied	コピーしました
+插图暂不可用	插圖暫不可用	Image unavailable	画像は利用できません
+插图　·　{alt}	插圖　·　{alt}	Image · {alt}	画像 · {alt}
+已复制选中文字	已複製選中文字	Selection copied	選択範囲をコピーしました
+无法编辑：请检查工作表保护和粘贴范围，不能跨表或超出当前行列	無法編輯：請檢查工作表保護和貼上範圍，不能跨表或超出當前行列	Cannot edit. Check sheet protection and paste within the current sheet’s bounds.	編集できません。シート保護と貼り付け範囲を確認してください。
+切换{} / {}	切換{} / {}	Switch {} / {}	{} / {} 切り替え
+在新标签预览 SVG	在新標籤預覽 SVG	Preview SVG in new tab	新規タブで SVG を表示
+保存|Ctrl+S	儲存|Ctrl+S	Save|Ctrl+S	保存|Ctrl+S
+切换常规滚动条	切換常規捲軸	Use standard scrollbar	通常スクロールバー
+切换文本缩略图条	切換文字縮圖條	Toggle text minimap	テキスト縮略表示
+Tab 换列 · Enter 换行	Tab 換列 · Enter 換行	Tab: next column · Enter: next row	Tab で次の列 · Enter で改行
+{} 字符 · {} 汉字	{} 字元 · {} 漢字	{} chars · {} Han	{} 文字 · 漢字 {} 字
+只读　{} / {}	只讀　{} / {}	Read only · {} / {}	読み取り専用　{} / {}
+PDF 文字层	PDF 文字層	PDF text	PDF テキスト
+混合	混合	Mixed	混在
+不换行	不換行	No wrap	折り返しなし
+解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。	解碼存在替換字元，原檔案已保護。請點選底欄編碼重新開啟，或另存副本。	Some characters were replaced. Original protected. Reopen using the encoding menu or save a copy.	一部の文字を置換したため原本を保護しています。文字コードを指定して開き直すか、別名で保存してください。
+宣纸 Paper	宣紙 Paper	Paper	和紙 Paper
+护眼纸感 Sepia	護眼紙感 Sepia	Sepia	セピア Sepia
+曜石暗色	曜石暗色	Obsidian	黒曜石
+深夜 OLED Midnight	深夜 OLED Midnight	Midnight	深夜 OLED Midnight
+显示 AsakoView	顯示 AsakoView	Show AsakoView	AsakoView を表示
+打开文档...	開啟文件...	Open document…	文書を開く…
+新建独立窗口	新建獨立視窗	New window	新しいウィンドウ
+托盘消息窗口创建失败：{}	托盤訊息視窗建立失敗：{}	Tray window failed: {}	通知領域ウィンドウの作成失敗：{}
+无法注册系统托盘图标	無法註冊系統托盤圖示	Cannot register tray icon	通知領域にアイコンを登録できません
+无法新建独立窗口：{e}	無法新建獨立視窗：{e}	Cannot open window: {e}	ウィンドウを開けません：{e}
+文件夹为空	資料夾為空	Empty folder	空のフォルダー
+无法读取：{e}	無法讀取：{e}	Cannot read: {e}	読み込めません：{e}
+文件树|Ctrl+Shift+E	檔案樹|Ctrl+Shift+E	File tree|Ctrl+Shift+E	ファイルツリー|Ctrl+Shift+E
+打开文件夹	開啟資料夾	Open folder	フォルダーを開く
+无法打开文件夹：{e}	無法開啟資料夾：{e}	Cannot open folder: {e}	フォルダーを開けません：{e}
+暂不支持此文件类型或链接	暫不支援此檔案型別或連結	Unsupported file or link	非対応のファイルまたはリンクです
+刷新文件树	重新整理檔案樹	Refresh file tree	ツリーを更新
+收起文件树	收起檔案樹	Collapse file tree	ツリーを閉じる
+在新标签页打开|Ctrl+单击	在新標籤頁開啟|Ctrl+單擊	Open in new tab|Ctrl+click	新規タブで開く|Ctrl+クリック
+Ctrl + 单击或 ＋  在新标签打开	Ctrl + 單擊或 ＋  在新標籤開啟	Ctrl + click or ＋ to open in a new tab	Ctrl + クリックまたは ＋ で新規タブ
+在左侧选一个文件开始阅读	在左側選一個檔案開始閱讀	Select a file on the left to start reading	左側のファイルを選択してください
+打开其他文件夹…	開啟其他資料夾…	Open another folder…	他のフォルダーを開く…
+已是最新版本	已是最新版本	Up to date	最新バージョンです
+检查未完成：{e:#}	檢查未完成：{e:#}	Check failed: {e:#}	更新を確認できません：{e:#}
+发现 v{version}，可在「设置 → 关于」更新	發現 v{version}，可在「設定 → 關於」更新	v{version} available in Settings → About	設定 → 情報で v{version} に更新できます
+已取消下载	已取消下載	Download canceled	ダウンロードを中止しました
+下载未完成：{e:#}	下載未完成：{e:#}	Download failed: {e:#}	ダウンロード失敗：{e:#}
+正在停止下载…	正在停止下載…	Stopping download…	ダウンロードを停止中…
+请等文件保存完成后再重启更新	請等檔案儲存完成後再重啟更新	Wait for saving to finish before restarting	保存が終わってから再起動してください
+更新助手启动失败：{e:#}	更新助手啟動失敗：{e:#}	Could not start updater: {e:#}	更新ツールを起動できません：{e:#}
+作者：朝禊ASOGI	作者：朝禊ASOGI	By 朝禊 ASOGI	作者：朝禊 ASOGI
+  ·  作者 朝禊ASOGI	  ·  作者 朝禊ASOGI	  ·  By 朝禊 ASOGI	  ·  作者 朝禊 ASOGI
+B站空间	B站空間	Bilibili	Bilibili
+从最近列表移除	從最近列表移除	Remove from recent files	履歴から削除
+仅移除记录，不删除原文件	僅移除記錄，不刪除原檔案	Only the entry will be removed, not the file	履歴のみ削除し、ファイルは残します
+第 {page} 页	第 {page} 頁	Page {page}	{page} ページ
+缩放 {:.0}%	縮放 {:.0}%	Zoom {:.0}%	倍率 {:.0}%
+已打开 {} 个文档   ·   按 Esc 返回阅读	已開啟 {} 個文件   ·   按 Esc 返回閱讀	{} documents open   ·   Esc to resume reading	{} 件の文書を開いています · Esc で閲覧に戻る
+阅读与书写	閱讀與書寫	Read & write	読む・書く
+拖入文件或文件夹，支持图片、PDF、电子书、Office 和文本	拖入檔案或資料夾，支援圖片、PDF、電子書、Office 和文字	Drop files or folders here · Images, PDF, e-books, Office and text	ファイルやフォルダーをドロップ · 画像、PDF、電子書籍、Office、テキスト
+纯文本	純文字	Plain text	テキスト
+新建文件	新建檔案	New file	新規作成
+最近阅读	最近閱讀	Recent files	最近のファイル
+清空最近列表	清空最近列表	Clear recent files	履歴を消去
+清空最近列表？	清空最近列表？	Clear recent files?	履歴を消去しますか？
+仅清除列表记录，不删除原文件，也不影响阅读进度和收藏。	僅清除列表記錄，不刪除原檔案，也不影響閱讀進度和收藏。	Only removes history. Files, reading positions and favorites are kept.	履歴のみ消去します。ファイル、閲覧位置、お気に入りは残ります。
+仅在 Windows 上支持开机启动	僅在 Windows 上支援開機啟動	Start at login requires Windows	自動起動は Windows 専用です
+图片不存在或无法读取	圖片不存在或無法讀取	Image not found or unreadable	画像が見つからないか、読み込めません
+暂不支持此格式：{}	暫不支援此格式：{}	Unsupported format: {}	非対応の形式：{}
+无法打开文档：{e:#}	無法開啟文件：{e:#}	Cannot open document: {e:#}	文書を開けません：{e:#}
+无法创建电子书阅读副本	無法建立電子書閱讀副本	Cannot create reading copy	閲覧用コピーを作成できません
+请在设置 → 组件中安装电子书排版器	請在設定 → 元件中安裝電子書排版器	Install the e-book converter in Settings → Add-ons	設定 → 追加機能で電子書籍の変換ツールをインストールしてください
+请先保存 SVG，再预览最新画面	請先儲存 SVG，再預覽最新畫面	Save the SVG before previewing	SVG を保存してからプレビューしてください
+已复制文件路径	已複製檔案路徑	File path copied	パスをコピーしました
+无法创建文档：{e:#}	無法建立文件：{e:#}	Cannot create document: {e:#}	文書を作成できません：{e:#}
+左右留白 {}%	左右留白 {}%	Side margins {}%	左右の余白 {}%
+无法打开用户数据目录	無法開啟使用者資料目錄	Cannot open data folder	データフォルダーを開けません
+无法更新开机启动项：{e}	無法更新開機啟動項：{e}	Cannot update startup settings: {e}	起動設定を更新できません：{e}
+请拖入文件夹或支持的文档	請拖入資料夾或支援的文件	Drop a folder or supported document	フォルダーまたは対応ファイルをドロップしてください
+松开以打开 {} 个项目	鬆開以開啟 {} 個專案	Drop to open {} items	離すと {} 件を開きます
+正在处理用户数据备份…	正在處理使用者資料備份…	Processing backup…	バックアップ処理中…
+界面语言	介面語言	Language	言語
+跟随系统	跟隨系統	System	システム
+我的收藏	我的收藏	My favorites	お気に入り
+暂未找到公开发行包	尚無公開發行版	No public release found	公開リリースが見つかりません
+仓库尚未公开或没有正式发行版	儲存庫尚未公開或沒有正式發行版	Repository private or no stable release yet	非公開または正式リリースがありません
+无法读取开机启动项：{e}	無法讀取啟動項目：{e}	Cannot read startup setting: {e}	起動設定を読み込めません：{e}
+插件市场	外掛市集	Marketplace	マーケット
+开发指南	開發指南	Developer guide	開発ガイド
+搜索名称、作者或粘贴 GitHub 仓库地址	搜尋名稱、作者或貼上 GitHub 儲存庫網址	Search by name, author or GitHub URL	名前・作者または GitHub URL を入力
+识别仓库	識別儲存庫	Inspect	確認
+探索发现	探索發現	Discover	見つける
+按名称筛选已加载的插件。点击探索发现，从 GitHub 获取社区插件。	依名稱篩選已載入的外掛。按探索發現，從 GitHub 取得社群外掛。	Filter loaded plugins, or click Discover to find community plugins on GitHub.	読み込み済みの一覧を検索。「見つける」で GitHub のプラグインを取得します。
+将 plugin.toml 和入口文件放在公开仓库根目录。添加 GitHub 主题 asakoview-plugin，收录后即可被发现。	將 plugin.toml 和進入點檔案放在公開儲存庫根目錄。新增 GitHub 主題 asakoview-plugin，收錄後即可被發現。	Put plugin.toml and entry files at the repository root. Add the asakoview-plugin topic for discovery.	公開リポジトリのルートに plugin.toml と本体を置き、asakoview-plugin トピックを追加します。
+打开开发指南	開啟開發指南	Read guide	ガイドを開く
+查看示例	檢視範例	Examples	サンプル
+已安装	已安裝	Installed	導入済み
+确认安装	確認安裝	Confirm install	インストールを確定
+安装	安裝	Install	インストール
+安装后默认停用。脚本启用后可读写文件、执行命令。请先核对来源。	安裝後預設停用。啟用後指令碼可讀寫檔案、執行命令。請先核對來源。	Off by default. Enabled scripts can read files and run commands. Verify the source.	初期状態は無効です。スクリプトはファイル操作やコマンド実行が可能です。配布元を確認してください。
+按 Enter 检查仓库的 plugin.toml	按 Enter 檢查儲存庫的 plugin.toml	Press Enter to check plugin.toml	Enter で plugin.toml を確認
+同名插件已存在	同名外掛已存在	Plugin already exists	同名のプラグインがあります
+请输入公开的 GitHub 仓库地址	請輸入公開的 GitHub 儲存庫網址	Enter a public GitHub repository URL	公開 GitHub URL を入力してください
+正在检查 GitHub 仓库…	正在檢查 GitHub 儲存庫…	Checking GitHub repositories…	GitHub を確認中…
+找到 {} 个社区插件 · 跳过 {} 个仓库	找到 {} 個社群外掛 · 略過 {} 個儲存庫	{} community plugins · {} repositories skipped	{} 件のプラグイン · {} 件スキップ
+无法读取目录或插件，请检查网络和仓库格式	無法讀取目錄或外掛，請檢查網路和儲存庫格式	Check network and plugin format	接続とプラグイン形式を確認してください
+正在下载并检查插件…	正在下載並檢查外掛…	Downloading and checking plugin…	ダウンロード・確認中…
+插件列表已改变，请重试	外掛清單已變更，請重試	Plugin list changed. Retry.	一覧が変更されました。再試行してください。
+已安装并停用，请在本地插件中手动启用	已安裝並停用，請在本機外掛中手動啟用	Installed. Enable it in Local plugins.	インストール済み。ローカル一覧から有効にしてください。
+插件安装失败	外掛安裝失敗	Installation failed	インストール失敗
+获取 Office	取得 Office	Get Office	Office を入手
+仅旧格式需要本机 Office 转换器，也可先另存为 .docx 或 .xlsx。	僅舊格式需要本機 Office 轉換器，也可先另存為 .docx 或 .xlsx。	Only legacy files require Office converters. You can also save them as .docx or .xlsx first.	旧形式には Office 変換ツールが必要です。.docx または .xlsx での保存も可能です。
+路径过长，请从官网下载并安装 Calibre	路徑過長，請從官網下載並安裝 Calibre	Path too long. Install Calibre from the official site.	パスが長すぎます。公式サイトから Calibre を導入してください。
+启动安全模式前，请先退出正在运行的阅读器（包括托盘）。	啟動安全模式前，請先結束執行中的閱讀器（含系統匣）。	Quit the running reader, including its tray icon, before starting in safe mode.	セーフモードの起動前に、通知領域を含めてアプリを終了してください。

@@ -121,7 +121,7 @@ impl Tree {
             serial: ticket(),
             request: 0,
             rows: vec![],
-            message: Some("正在读取…".into()),
+            message: Some(tr("正在读取…").into()),
             scroll: Default::default(),
             located: None,
         }
@@ -159,11 +159,11 @@ impl Tree {
         let rows = match result {
             Ok(rows) if !rows.is_empty() => rows,
             Ok(_) => {
-                self.message = Some("文件夹为空".into());
+                self.message = Some(tr("文件夹为空").into());
                 return;
             }
             Err(e) => {
-                self.message = Some(format!("无法读取：{e}"));
+                self.message = Some(trf!("无法读取：{e}", [e]));
                 return;
             }
         };
@@ -198,7 +198,7 @@ impl WorkspaceWindow {
     pub fn tree_button(&self, cx: &Cx) -> Stateful<Div> {
         self.button(
             "tree",
-            "文件树|Ctrl+Shift+E",
+            tr("文件树|Ctrl+Shift+E"),
             Cmd::Tree,
             self.side && !self.clean && self.tree_visible(cx),
             cx,
@@ -224,7 +224,7 @@ impl WorkspaceWindow {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("打开文件夹".into()),
+            prompt: Some(tr("打开文件夹").into()),
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -234,7 +234,7 @@ impl WorkspaceWindow {
                         this.show_directory(root, false, w, cx);
                     }
                 }
-                Err(e) => this.notify(format!("无法打开文件夹：{e}"), cx),
+                Err(e) => this.notify(trf!("无法打开文件夹：{e}", [e]), cx),
                 _ => {}
             });
         })
@@ -302,7 +302,7 @@ impl WorkspaceWindow {
             return;
         };
         if !item.supported {
-            self.notify("暂不支持此文件类型或链接", cx);
+            self.notify(tr("暂不支持此文件类型或链接"), cx);
             return;
         }
         let path = item.path.clone();
@@ -383,7 +383,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.chrome))
                     .child(icon("refresh", 15.))
-                    .tooltip(|_, cx| cx.new(|_| Tip::text("刷新文件树".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("刷新文件树").into())).into())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         reset(id, root.clone(), cx);
                         cx.notify();
@@ -392,7 +392,7 @@ impl WorkspaceWindow {
         if !self.nav.home {
             heading = heading.child(self.button_in(
                 anim::IconId("tree-close", "close", 0),
-                "收起文件树",
+                tr("收起文件树"),
                 Cmd::Tree,
                 false,
                 cx,
@@ -493,7 +493,9 @@ impl WorkspaceWindow {
                                                     })
                                                     .tooltip(|_, cx| {
                                                         cx.new(|_| {
-                                                            Tip::action("在新标签页打开|Ctrl+单击")
+                                                            Tip::action(tr(
+                                                                "在新标签页打开|Ctrl+单击",
+                                                            ))
                                                         })
                                                         .into()
                                                     })
@@ -522,7 +524,7 @@ impl WorkspaceWindow {
                 .py_2()
                 .text_size(ui_size(12.))
                 .text_color(t.muted)
-                .child("Ctrl + 单击或 ＋  在新标签打开"),
+                .child(tr("Ctrl + 单击或 ＋  在新标签打开")),
         );
         panel = panel.child(body);
         panel
@@ -552,7 +554,11 @@ impl WorkspaceWindow {
                             .truncate()
                             .child(title),
                     )
-                    .child(div().text_color(t.muted).child("在左侧选一个文件开始阅读"))
+                    .child(
+                        div()
+                            .text_color(t.muted)
+                            .child(tr("在左侧选一个文件开始阅读")),
+                    )
                     .child(
                         row()
                             .id("more-folders")
@@ -562,7 +568,7 @@ impl WorkspaceWindow {
                             .py_2()
                             .text_color(t.accent)
                             .hover(move |s| s.bg(t.soft))
-                            .child("打开其他文件夹…")
+                            .child(tr("打开其他文件夹…"))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.act(Cmd::OpenDirectory, w, cx)),
                             ),

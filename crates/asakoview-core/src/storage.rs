@@ -103,10 +103,10 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 
 // 在非 Windows 上导出的文件同样应可在 Windows 安全恢复。禁止盘符、ADS、
 // 设备名、尾随空格及点等 Windows 会重新解释的名字，且不接受混用路径分隔符。
-fn valid_component(s: &str) -> bool {
+pub fn valid_component(s: &str) -> bool {
     if s.is_empty()
         || s.ends_with(['.', ' '])
-        || s.contains(['\\', ':', '?', '*', '<', '>', '|', '"'])
+        || s.contains(['/', '\\', ':', '?', '*', '<', '>', '|', '"'])
         || s.chars().any(char::is_control)
     {
         return false;

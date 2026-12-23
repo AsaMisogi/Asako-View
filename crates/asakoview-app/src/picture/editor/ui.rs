@@ -113,15 +113,15 @@ impl WorkspaceWindow {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
-            .child(button("返回看图", Action::Back))
+            .child(button(tr("返回看图"), Action::Back))
             .child(line(t))
             .child(
-                button("撤销", Action::Undo)
-                    .tooltip(|_, cx| cx.new(|_| Tip::action("撤销|Ctrl+Z")).into()),
+                button(tr("撤销"), Action::Undo)
+                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("撤销|Ctrl+Z"))).into()),
             )
             .child(
-                button("重做", Action::Redo)
-                    .tooltip(|_, cx| cx.new(|_| Tip::action("重做|Ctrl+Y")).into()),
+                button(tr("重做"), Action::Redo)
+                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("重做|Ctrl+Y"))).into()),
             )
             .when(!typing, |b| b.child(div().flex_1()));
         // 输入框不能放在滚动工具栏底部：小窗点文字时可能根本看不到输入焦点。
@@ -137,22 +137,22 @@ impl WorkspaceWindow {
                         .bg(t.elevated)
                         .border_1()
                         .border_color(t.accent)
-                        .child(self.editor("输入文字后按 Enter", cx)),
+                        .child(self.editor(tr("输入文字后按 Enter"), cx)),
                 )
-                .child(button("取消", Action::Text(false)))
-                .child(button("放置文字", Action::Text(true)));
+                .child(button(tr("取消"), Action::Text(false)))
+                .child(button(tr("放置文字"), Action::Text(true)));
         } else if let Some(task) = &e.progress {
-            toolbar = toolbar.child(
-                mono(cx)
-                    .text_color(t.accent)
-                    .child(format!("导出中  {} / {}", task.done, task.total)),
-            );
+            toolbar = toolbar.child(mono(cx).text_color(t.accent).child(trf!(
+                "导出中  {} / {}",
+                task.done,
+                task.total
+            )));
             if task.total > 1 {
                 toolbar = toolbar.child(button(
                     if task.cancel {
-                        "正在停止"
+                        tr("正在停止")
                     } else {
-                        "停止批量"
+                        tr("停止批量")
                     },
                     Action::Cancel,
                 ));
@@ -160,11 +160,11 @@ impl WorkspaceWindow {
         } else {
             if !compact {
                 let status = if e.rendering {
-                    "正在准备预览…".into()
+                    tr("正在准备预览…").into()
                 } else if e.dirty() {
-                    format!("{} 步编辑 · 尚未导出", e.history.ops.len())
+                    trf!("{} 步编辑 · 尚未导出", e.history.ops.len())
                 } else {
-                    "原图不变".into()
+                    tr("原图不变").into()
                 };
                 toolbar = toolbar.child(
                     div()
@@ -175,19 +175,23 @@ impl WorkspaceWindow {
                 );
             }
             toolbar = toolbar
-                .child(button("批量导出…", Action::Export(true)).tooltip(|_, cx| {
-                    cx.new(|_| Tip::text("按相同比例对所选图片应用当前编辑".into()))
-                        .into()
-                }))
-                .child(button("导出副本…", Action::Export(false)).tooltip(|_, cx| {
-                    cx.new(|_| Tip::action("按原图分辨率导出，不覆盖原件|Ctrl+S"))
-                        .into()
-                }));
+                .child(
+                    button(tr("批量导出…"), Action::Export(true)).tooltip(|_, cx| {
+                        cx.new(|_| Tip::text(tr("按相同比例对所选图片应用当前编辑").into()))
+                            .into()
+                    }),
+                )
+                .child(
+                    button(tr("导出副本…"), Action::Export(false)).tooltip(|_, cx| {
+                        cx.new(|_| Tip::action(tr("按原图分辨率导出，不覆盖原件|Ctrl+S")))
+                            .into()
+                    }),
+                );
         }
         let base = col().w_full().flex_1().min_h_0().child(toolbar);
         let Some(mut dims) = e.size() else {
             let message = if e.rendering {
-                "正在准备编辑预览…".to_string()
+                tr("正在准备编辑预览…").to_string()
             } else {
                 e.notice.clone()
             };
@@ -223,10 +227,10 @@ impl WorkspaceWindow {
                     div()
                         .text_color(t.muted)
                         .text_size(ui_size(12.))
-                        .child("滚轮缩放 · 中键平移"),
+                        .child(tr("滚轮缩放 · 中键平移")),
                 )
             })
-            .child(button("适应", Action::Fit));
+            .child(button(tr("适应"), Action::Fit));
         let stage = col()
             .h_full()
             .min_w_0()
@@ -396,44 +400,44 @@ impl Controls<'_, '_> {
                         .child(
                             div()
                                 .text_color(t.accent)
-                                .child(format!("批量处理 · {} 张", e.batch.len())),
+                                .child(trf!("批量处理 · {} 张", e.batch.len())),
                         )
-                        .child(self.button("重新选择…", Action::ChooseBatch)),
+                        .child(self.button(tr("重新选择…"), Action::ChooseBatch)),
                 )
                 .child(
                     div()
                         .text_color(t.muted)
-                        .child("当前图作样板；只导出选中的文件。"),
+                        .child(tr("当前图作样板；只导出选中的文件。")),
                 )
             })
-            .child(self.heading("变换"))
+            .child(self.heading(tr("变换")))
             .child(self.pair([
-                ("左转 90°", Action::Rotate(false)),
-                ("右转 90°", Action::Rotate(true)),
+                (tr("左转 90°"), Action::Rotate(false)),
+                (tr("右转 90°"), Action::Rotate(true)),
             ]))
             .child(self.pair([
-                ("水平翻转", Action::Flip(true)),
-                ("垂直翻转", Action::Flip(false)),
+                (tr("水平翻转"), Action::Flip(true)),
+                (tr("垂直翻转"), Action::Flip(false)),
             ]))
-            .child(self.heading("画布工具"))
+            .child(self.heading(tr("画布工具")))
             .child(self.pair([
-                ("裁剪", Action::Tool(Tool::Crop)),
-                ("画笔", Action::Tool(Tool::Pen)),
-                ("箭头", Action::Tool(Tool::Arrow)),
+                (tr("裁剪"), Action::Tool(Tool::Crop)),
+                (tr("画笔"), Action::Tool(Tool::Pen)),
+                (tr("箭头"), Action::Tool(Tool::Arrow)),
             ]))
             .child(self.pair([
-                ("马赛克", Action::Tool(Tool::Mosaic)),
-                ("高斯模糊", Action::Tool(Tool::Gaussian)),
-                ("文字", Action::Tool(Tool::Text)),
+                (tr("马赛克"), Action::Tool(Tool::Mosaic)),
+                (tr("高斯模糊"), Action::Tool(Tool::Gaussian)),
+                (tr("文字"), Action::Tool(Tool::Text)),
             ]))
             .child(div().text_color(t.accent).child(e.tool.hint()))
             .child(colors)
             .child(self.pair([
-                ("小", Action::Weight(0)),
-                ("中", Action::Weight(1)),
-                ("大", Action::Weight(2)),
+                (tr("小"), Action::Weight(0)),
+                (tr("中"), Action::Weight(1)),
+                (tr("大"), Action::Weight(2)),
             ]))
-            .child(self.button("添加内边框", Action::Border).w_full())
+            .child(self.button(tr("添加内边框"), Action::Border).w_full())
     }
     fn output(&self) -> Div {
         let Self { e, t, .. } = *self;
@@ -444,7 +448,7 @@ impl Controls<'_, '_> {
             .border_t_1()
             .border_color(t.line)
             .pt_1()
-            .child(self.heading("导出格式"))
+            .child(self.heading(tr("导出格式")))
             .child(self.pair([
                 ("PNG", Action::Format(Format::Png)),
                 ("JPEG", Action::Format(Format::Jpeg)),
@@ -457,9 +461,9 @@ impl Controls<'_, '_> {
         if e.format == Format::WebP {
             output = output.child(self.button(
                 if e.lossless {
-                    "无损压缩  ✓"
+                    tr("无损压缩  ✓")
                 } else {
-                    "无损压缩"
+                    tr("无损压缩")
                 },
                 Action::Lossless,
             ));
@@ -473,15 +477,15 @@ impl Controls<'_, '_> {
                     .child(
                         mono(self.cx)
                             .text_size(ui_size(12.))
-                            .child(format!("质量  {q}")),
+                            .child(trf!("质量  {q}", [q])),
                     )
                     .child(self.button("+", Action::Quality(5))),
             );
         }
         let hint = if e.format == Format::Jpeg {
-            "JPEG 透明处填白 · 仅导出静态画面"
+            tr("JPEG 透明处填白 · 仅导出静态画面")
         } else {
-            "仅导出静态画面 · 不包含原始元数据"
+            tr("仅导出静态画面 · 不包含原始元数据")
         };
         output.child(div().text_color(t.muted).child(hint))
     }

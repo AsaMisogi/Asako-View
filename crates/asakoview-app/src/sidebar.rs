@@ -19,7 +19,10 @@ impl WorkspaceWindow {
             s.meta.pages.len(),
             app(cx).notes.list(&s.meta).len(),
         ];
-        for (i, name) in ["目录", "缩略图", "标注"].into_iter().enumerate() {
+        for (i, name) in [tr("目录"), tr("缩略图"), tr("标注")]
+            .into_iter()
+            .enumerate()
+        {
             // 页签保留固定语义编号，隐藏目录时缩略图仍是 Drawer(1)。
             if !Cmd::Drawer(i).supported(s.capabilities()) {
                 continue;
@@ -84,9 +87,9 @@ impl WorkspaceWindow {
         }
         if self.drawer == 2 || (!thumb && outline.is_empty()) {
             let (name, title, help) = if self.drawer == 2 {
-                ("note", "还没有标注", "高亮与批注将汇集在这里")
+                ("note", tr("还没有标注"), tr("高亮与批注将汇集在这里"))
             } else {
-                ("book", "本书没有目录", "可以使用缩略图快速翻页")
+                ("book", tr("本书没有目录"), tr("可以使用缩略图快速翻页"))
             };
             return panel.child(
                 col()
@@ -162,7 +165,7 @@ impl WorkspaceWindow {
                                     .hover(move |d| d.bg(t.chrome))
                                     .active(move |d| d.bg(t.soft))
                                     .tooltip(move |_, cx| {
-                                        cx.new(|_| Tip::text(format!("跳到第 {} 页", i + 1))).into()
+                                        cx.new(|_| Tip::text(trf!("跳到第 {} 页", i + 1))).into()
                                     })
                                     .child(frame)
                                     .child(
@@ -287,12 +290,17 @@ impl WorkspaceWindow {
                     .h(px(52.))
                     .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("文档大纲")
+                    .child(tr("文档大纲"))
                     .child(div().flex_1())
                     .child(mono(cx).text_color(t.muted).child(count.to_string())),
             );
         if count == 0 {
-            return panel.child(div().p_4().text_color(t.muted).child("未找到章节或符号"));
+            return panel.child(
+                div()
+                    .p_4()
+                    .text_color(t.muted)
+                    .child(tr("未找到章节或符号")),
+            );
         }
         panel = panel.child(
             uniform_list(

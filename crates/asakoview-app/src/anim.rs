@@ -328,6 +328,7 @@ impl Ui {
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
             }
             Some(SettingsPage::System) => {
+                update(Cmd::Prefer(Preference::RouteWorkspaces), c.route_workspaces);
                 update(Cmd::Prefer(Preference::Minimize), c.minimize_to_tray);
                 update(Cmd::Prefer(Preference::Close), c.close_to_tray);
                 update(Cmd::Prefer(Preference::Autostart), c.autostart);
@@ -340,7 +341,7 @@ impl Ui {
             Some(SettingsPage::About) => {
                 update(Cmd::Update(updates::Action::AutoCheck), c.check_updates)
             }
-            Some(SettingsPage::Associations) | None => {}
+            Some(SettingsPage::Components | SettingsPage::Associations) | None => {}
         }
         self.switches.truncate(index);
     }

@@ -291,7 +291,7 @@ impl WorkspaceWindow {
                         err => {
                             s.search.pending = false;
                             if let Ok(Err(_)) = err {
-                                s.error = Some("搜索失败，请重新打开文档".into());
+                                s.error = Some(tr("搜索失败，请重新打开文档").into());
                             } else if !first && jump == Some(true) {
                                 go = Some(s.search.hits.len() - 1);
                             }
@@ -331,7 +331,7 @@ fn hit_row(e: &TabEntry, i: usize) -> Option<(String, String)> {
     if let Some(s) = e.pdf() {
         let hit = s.search.hits.get(i)?;
         let start = s.search.hits.partition_point(|h| h.page < hit.page);
-        let position = format!("第 {} 页 · 第 {} 处", hit.page + 1, i - start + 1);
+        let position = trf!("第 {} 页 · 第 {} 处", hit.page + 1, i - start + 1);
         let snippet = s
             .search
             .excerpts
@@ -345,7 +345,7 @@ fn hit_row(e: &TabEntry, i: usize) -> Option<(String, String)> {
         let start = s.flow.hits.partition_point(|h| h.line < hit.line);
         let f = s.file.borrow();
         let text = f.display(s.mode).text();
-        let position = format!("第 {} 行 · 第 {} 处", hit.line + 1, i - start + 1);
+        let position = trf!("第 {} 行 · 第 {} 处", hit.line + 1, i - start + 1);
         Some((position, excerpt(text, hit.range.start)))
     }
 }
@@ -417,11 +417,11 @@ impl WorkspaceWindow {
         let count = if n > 0 {
             format!("{} / {}{}", index + 1, n, if pending { "…" } else { "" })
         } else if pending {
-            "查找中…".to_owned()
+            tr("查找中…").to_owned()
         } else if e.query().is_empty() {
             String::new()
         } else {
-            "无结果".to_owned()
+            tr("无结果").to_owned()
         };
         let focused = self.modal == Modal::Search;
         let window = w.viewport_size();
@@ -456,7 +456,7 @@ impl WorkspaceWindow {
         .w(px(width))
         .overflow_hidden();
         let field = if matches!(self.modal, Modal::Search | Modal::None) {
-            self.editor("查找文档内容…", cx)
+            self.editor(tr("查找文档内容…"), cx)
         } else {
             // 快捷跳页、命令面板等正在使用共用 IME 实体；此时只读地展示原词。
             div().flex_1().min_w_0().truncate().child(p.draft.clone())
@@ -489,28 +489,28 @@ impl WorkspaceWindow {
             .text_color(t.accent)
             .hover(move |d| d.bg(t.soft))
             .child(if p.expanded {
-                "收起列表"
+                tr("收起列表")
             } else {
-                "结果列表"
+                tr("结果列表")
             })
             .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FindList, w, cx)));
         let up = self.button_in(
             anim::IconId("search", "up", 0),
-            "上一个|Shift+Enter",
+            tr("上一个|Shift+Enter"),
             Cmd::NextHit(true),
             false,
             cx,
         );
         let down = self.button_in(
             anim::IconId("search", "down", 0),
-            "下一个|Enter",
+            tr("下一个|Enter"),
             Cmd::NextHit(false),
             false,
             cx,
         );
         let close = self.button_in(
             anim::IconId("search", "close", 0),
-            "关闭搜索|Esc",
+            tr("关闭搜索|Esc"),
             Cmd::Cancel,
             false,
             cx,
@@ -549,11 +549,11 @@ impl WorkspaceWindow {
                         .text_size(ui_size(13.))
                         .text_color(t.muted)
                         .child(if pending {
-                            "正在查找…"
+                            tr("正在查找…")
                         } else if e.query().is_empty() {
-                            "输入关键词查看匹配位置"
+                            tr("输入关键词查看匹配位置")
                         } else {
-                            "未找到匹配内容"
+                            tr("未找到匹配内容")
                         }),
                 );
             } else {

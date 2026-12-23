@@ -100,11 +100,12 @@ fn menu(hwnd: HWND) -> i32 {
         if m.is_null() {
             return 0;
         }
-        AppendMenuW(m, MF_STRING, 1, w!("显示 AsakoView"));
-        AppendMenuW(m, MF_STRING, 2, w!("打开文档..."));
-        AppendMenuW(m, MF_STRING, 3, w!("新建独立窗口"));
+        let wide = |label: &'static str| tr(label).encode_utf16().chain([0]).collect::<Vec<_>>();
+        AppendMenuW(m, MF_STRING, 1, wide("显示 AsakoView").as_ptr());
+        AppendMenuW(m, MF_STRING, 2, wide("打开文档...").as_ptr());
+        AppendMenuW(m, MF_STRING, 3, wide("新建独立窗口").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
-        AppendMenuW(m, MF_STRING, 4, w!("退出 AsakoView"));
+        AppendMenuW(m, MF_STRING, 4, wide("退出 AsakoView").as_ptr());
         let mut p = POINT::default();
         GetCursorPos(&mut p);
         SetForegroundWindow(hwnd);
@@ -235,7 +236,7 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
             !tray.0.data.hIcon.is_null()
                 && SetWindowSubclass(hwnd, Some(dispatch), 1, ptr) != 0
                 && Shell_NotifyIconW(NIM_ADD, &tray.0.data) != 0,
-            "无法注册系统托盘图标"
+            tr("无法注册系统托盘图标")
         );
         tray
     };

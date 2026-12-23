@@ -6,9 +6,9 @@
 - **[markdown-quote](markdown-quote/)（Markdown 摘录）**：提供「复制为 Markdown 引用」（附带文档名与页码）和「统计选中字数」两条常用命令，挂载在划词菜单与命令面板中。
 
 > [!NOTE]
-> 正式便携压缩包默认只包含主程序与 PDF 引擎，不包含这两个示例。如果你希望在日常使用的版本中启用它们，可以按下方步骤手动安装。
+> 安装版和便携版都可从 **设置 → 插件与 Mod → 插件市场** 离线安装这两个示例，再回本地列表手动启用。要发布自己的项目，见 [开发与市场收录指南](../docs/PLUGINS.md)。
 
-## 如何安装
+## 如何手动安装
 
 1. 打开 AsakoView，按 `Ctrl+,` 进入 **设置 → 插件与 Mod**，点击 **打开插件目录**（默认路径为 `%APPDATA%\AsakoView\plugins\`）。
 2. 将 `matcha-paper-theme` 或 `markdown-quote` 整个文件夹复制进去。

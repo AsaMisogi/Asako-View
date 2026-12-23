@@ -101,7 +101,8 @@ pub fn reload(cx: &mut App) {
         cx.update(|cx| {
             let a = state(cx);
             for p in &mut catalog.installed {
-                p.plugin.enabled = !a.config.disabled_plugins.contains(&p.plugin.manifest.id);
+                p.plugin.enabled =
+                    !p.plugin.pending && !a.config.disabled_plugins.contains(&p.plugin.manifest.id);
             }
             for r in a.mods.running.values() {
                 r.cancel.store(true, Ordering::Relaxed);
@@ -136,6 +137,16 @@ pub fn toggle(index: usize, cx: &mut App) {
     let a = state(cx);
     if let Some(item) = a.mods.catalog.installed.get_mut(index) {
         let p = &mut item.plugin;
+        if p.pending {
+            if let Err(e) =
+                std::fs::remove_file(p.directory.join(asakoview_plugin::manifest::PENDING))
+            {
+                a.settings_error = Some(e.to_string());
+                cx.refresh_windows();
+                return;
+            }
+            p.pending = false;
+        }
         p.enabled = !p.enabled;
         let disabled = &mut a.config.disabled_plugins;
         disabled.retain(|id| id != &p.manifest.id);
@@ -232,11 +243,11 @@ impl WorkspaceWindow {
     }
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
         let Some(path) = app(cx).data_dir.as_ref().map(|d| d.join("plugins")) else {
-            return self.notify("系统数据目录不可用", cx);
+            return self.notify(tr("系统数据目录不可用"), cx);
         };
         match std::fs::create_dir_all(&path) {
             Ok(()) => cx.open_with_system(&path),
-            Err(e) => self.notify(format!("无法打开目录：{e}"), cx),
+            Err(e) => self.notify(trf!("无法打开目录：{e}", [e]), cx),
         }
     }
     pub fn run_plugin(&mut self, i: usize, j: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -244,7 +255,7 @@ impl WorkspaceWindow {
             return;
         };
         let Some(id) = self.nav.reading() else {
-            return self.notify("请先打开文档", cx);
+            return self.notify(tr("请先打开文档"), cx);
         };
         self.launch(id, (i, script, entry), None, w, cx);
     }
@@ -396,7 +407,7 @@ impl WorkspaceWindow {
                 }
                 let actions = match result {
                     Ok(a) => a,
-                    Err(e) => return this.notify(format!("Mod 执行失败：{e}"), cx),
+                    Err(e) => return this.notify(trf!("Mod 执行失败：{e}", [e]), cx),
                 };
                 for action in actions {
                     if this.nav.reading() != Some(id)
@@ -446,7 +457,7 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::ReplaceSelection(_) | Action::InsertText(_) | Action::SetDocumentText(_) => {
-                ensure!(tab(cx, id).text().is_some(), "PDF 正文只读");
+                ensure!(tab(cx, id).text().is_some(), tr("PDF 正文只读"));
                 if !tab(cx, id).text().unwrap().editable() {
                     self.toggle_mode(w, cx);
                 }
@@ -463,7 +474,10 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::SaveDocument => {
-                ensure!(hook != Some(Hook::SaveDocument), "不能从保存钩子重复保存");
+                ensure!(
+                    hook != Some(Hook::SaveDocument),
+                    tr("不能从保存钩子重复保存")
+                );
                 self.act(
                     if tab(cx, id).text().is_some() {
                         Cmd::SaveText(false)
@@ -478,14 +492,14 @@ impl WorkspaceWindow {
             Action::SetTheme(name) => {
                 ensure!(
                     app(cx).mods.themes.iter().any(|t| t.id == name),
-                    "找不到指定主题"
+                    tr("找不到指定主题")
                 );
                 self.act(theme_command(&name, cx), w, cx);
                 return Ok(());
             }
             Action::SetViewMode(mode) => {
                 if (mode == "source") != (tab(cx, id).mode() == ViewMode::Source) {
-                    ensure!(hook != Some(Hook::ModeChange), "模式钩子不能递归切换");
+                    ensure!(hook != Some(Hook::ModeChange), tr("模式钩子不能递归切换"));
                     self.act(Cmd::Mode, w, cx);
                 }
                 return Ok(());
@@ -524,7 +538,7 @@ impl WorkspaceWindow {
                                         || *tag == key
                                         || format!("{c:?}").eq_ignore_ascii_case(&key))
                             })
-                            .context("找不到内置命令")?
+                            .context(tr("找不到内置命令"))?
                             .0
                     }
                 };
@@ -534,7 +548,7 @@ impl WorkspaceWindow {
                         (Some(Hook::ModeChange), Cmd::Mode)
                             | (Some(Hook::SaveDocument), Cmd::SaveText(_) | Cmd::SavePdf(_))
                     ),
-                    "钩子不能递归触发自身"
+                    tr("钩子不能递归触发自身")
                 );
                 self.act(command, w, cx);
                 return Ok(());
@@ -544,7 +558,7 @@ impl WorkspaceWindow {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
                 if msg.is_empty() {
-                    "已复制".into()
+                    tr("已复制").into()
                 } else {
                     msg
                 }
@@ -556,11 +570,11 @@ impl WorkspaceWindow {
                         .borrow()
                         .display(s.mode)
                         .line_start(page - 1)
-                        .context("行号超出范围")?;
+                        .context(tr("行号超出范围"))?;
                     s.locate(at);
                     cx.notify();
                 } else {
-                    ensure!(page <= tab(cx, id).page_count(), "页码超出范围");
+                    ensure!(page <= tab(cx, id).page_count(), tr("页码超出范围"));
                     self.act(Cmd::Jump(page - 1), w, cx);
                 }
                 msg
@@ -576,9 +590,9 @@ impl WorkspaceWindow {
                 let s = a.sessions[&id]
                     .pdf()
                     .filter(|s| !s.source.active)
-                    .context("请先在 PDF 纸面选中文字")?;
-                let (page, _) = s.selection.text.as_ref().context("请先选中文字")?;
-                let b = s.selection.lines.first().context("请先选中文字")?;
+                    .context(tr("请先在 PDF 纸面选中文字"))?;
+                let (page, _) = s.selection.text.as_ref().context(tr("请先选中文字"))?;
+                let b = s.selection.lines.first().context(tr("请先选中文字"))?;
                 let note = Annotation {
                     id: 0,
                     page: *page,
@@ -594,7 +608,7 @@ impl WorkspaceWindow {
                 edit(cx, id).selection.clear();
                 cx.refresh_windows();
                 if msg.is_empty() {
-                    "已添加高亮与批注".into()
+                    tr("已添加高亮与批注").into()
                 } else {
                     msg
                 }
@@ -636,7 +650,7 @@ fn apply_config(
     let mut config = serde_json::to_value(&a.config)?;
     let mut slot = &mut config;
     for field in key.split('.') {
-        slot = slot.get_mut(field).context("不存在这个配置项")?;
+        slot = slot.get_mut(field).context(tr("不存在这个配置项"))?;
     }
     *slot = value;
     let c: AppConfig = serde_json::from_value(config)?;
@@ -645,7 +659,7 @@ fn apply_config(
             && (9.0..=48.).contains(&c.content_font_size)
             && (0.0..=24.).contains(&c.page_gap)
             && (128..=1024).contains(&c.cache_limit_mb),
-        "配置超出有效范围"
+        tr("配置超出有效范围")
     );
     let old = std::mem::replace(&mut a.config, c);
     if old.fonts != a.config.fonts {

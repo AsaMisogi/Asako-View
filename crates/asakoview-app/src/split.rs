@@ -129,7 +129,7 @@ impl WorkspaceWindow {
                     .find(|&id| self.can_pair(id, cx))
             })
         else {
-            self.notify("再打开一个文档或图片标签，就能左右对照", cx);
+            self.notify(tr("再打开一个文档或图片标签，就能左右对照"), cx);
             return;
         };
         let mut ids = self
@@ -265,7 +265,7 @@ impl WorkspaceWindow {
                         .bg(t.elevated)
                         .text_color(t.accent)
                         .child(icon("pair", 16.))
-                        .child(format!("松开置于第 {} 栏", slot + 1)),
+                        .child(trf!("松开置于第 {} 栏", slot + 1)),
                 ),
         )
     }

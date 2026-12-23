@@ -114,8 +114,8 @@ impl WorkspaceWindow {
                         .bg(t.soft)
                         .text_color(t.accent)
                         .opacity(v)
-                        .child(hint("tear", "松开以移到独立窗口", 1. - blend))
-                        .child(hint("plus", "松开以合并到此窗口标签栏", blend)),
+                        .child(hint("tear", tr("松开以移到独立窗口"), 1. - blend))
+                        .child(hint("plus", tr("松开以合并到此窗口标签栏"), blend)),
                 )
             })
     }
@@ -123,7 +123,7 @@ impl WorkspaceWindow {
         let anchor = self.theme_anchor.clone();
         self.button(
             "theme",
-            "切换主题",
+            tr("切换主题"),
             Cmd::ThemeMenu,
             self.modal == Modal::ThemeMenu,
             cx,
@@ -159,7 +159,7 @@ impl WorkspaceWindow {
                 match result {
                     Ok(_) => this.remove(id, true, w, cx),
                     Err(e) => {
-                        this.message = Some(format!("无法拆分窗口：{e}"));
+                        this.message = Some(trf!("无法拆分窗口：{e}", [e]));
                         cx.notify();
                     }
                 }
@@ -378,22 +378,21 @@ impl WorkspaceWindow {
     }
     // 工具栏被 F11 或偏好隐藏时，把唯一的主页入口移到标题栏；拖拽索引共用同一原点。
     fn tabs_left(&self, cx: &App) -> f32 {
-        if self.header(cx) == 36. {
-            LEFT + 36.
-        } else {
-            LEFT
-        }
+        LEFT + if self.header(cx) == 36. { 36. } else { 0. }
+            + if self.workspace_badge { 90. } else { 0. }
     }
     fn home_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let hint = if self.nav.home && self.nav.active.is_some() {
-            "返回阅读|Alt+Home"
+            tr("返回阅读|Alt+Home")
         } else {
-            "回到主页|Alt+Home"
+            tr("回到主页|Alt+Home")
         };
         self.button("home", hint, Cmd::Desk, self.nav.home, cx)
     }
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
+        let group = app(cx).routing.name(w);
+        self.workspace_badge = group.is_some();
         let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330.)
             .min(TAB * self.nav.tabs.len() as f32);
         // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
@@ -525,9 +524,9 @@ impl WorkspaceWindow {
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
                                 Tip::action(if active {
-                                    "关闭标签页|Ctrl+W"
+                                    tr("关闭标签页|Ctrl+W")
                                 } else {
-                                    "关闭标签页"
+                                    tr("关闭标签页")
                                 })
                             })
                             .into()
@@ -607,12 +606,42 @@ impl WorkspaceWindow {
                         .hover(move |r| r.bg(t.elevated).shadow_sm())
                         .active(move |r| r.bg(t.line))
                         .child(logo(25.))
-                        .tooltip(|_, cx| cx.new(|_| Tip::text("文件".into())).into())
+                        .tooltip(|_, cx| cx.new(|_| Tip::text(tr("文件").into())).into())
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
                 ),
             )
             .when(self.header(cx) == 36., |b| {
                 b.child(row().w(px(36.)).child(self.home_button(cx)))
+            })
+            .when_some(group, |r, name| {
+                r.child(
+                    row()
+                        .id("workspace-badge")
+                        .w(px(90.))
+                        .flex_none()
+                        .px_1()
+                        .h(px(26.))
+                        .rounded_md()
+                        .bg(t.soft)
+                        .text_color(t.accent)
+                        .gap_1()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.line))
+                        .child(icon("pair", 14.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_size(12.))
+                                .child(name.to_owned()),
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            if let Some(name) = app(cx).routing.name(w) {
+                                this.shelf.select_workspace(name.to_owned());
+                            }
+                            this.act(Cmd::Favorites, w, cx);
+                        })),
+                )
             })
             .child(tabs)
             .child(
@@ -624,7 +653,7 @@ impl WorkspaceWindow {
                     .mx(px(5.))
                     .child(self.button_in(
                         anim::IconId("tab", "plus", 0),
-                        "新建主页标签|Ctrl+T",
+                        tr("新建主页标签|Ctrl+T"),
                         Cmd::NewHome,
                         false,
                         cx,
@@ -638,7 +667,7 @@ impl WorkspaceWindow {
             );
         bar = bar.child(self.button_in(
             anim::IconId("tab", "star", 0),
-            "收藏夹|Ctrl+D",
+            tr("收藏夹|Ctrl+D"),
             Cmd::Favorites,
             self.modal == Modal::Favorites,
             cx,
@@ -647,9 +676,9 @@ impl WorkspaceWindow {
             bar = bar.child(self.button_in(
                 anim::IconId("tab", "pair", 0),
                 if self.split.is_some() {
-                    "退出分栏|Ctrl+\\"
+                    tr("退出分栏|Ctrl+\\")
                 } else {
-                    "分栏对照 · 可拖标签到正文两侧|Ctrl+\\"
+                    tr("分栏对照 · 可拖标签到正文两侧|Ctrl+\\")
                 },
                 Cmd::Split(None),
                 self.split.is_some(),
@@ -661,9 +690,9 @@ impl WorkspaceWindow {
             self.button_in(
                 anim::IconId("tab", if collapsed { "expand" } else { "bars" }, 0),
                 if collapsed {
-                    "展开工具栏与底栏|Ctrl+Shift+B"
+                    tr("展开工具栏与底栏|Ctrl+Shift+B")
                 } else {
-                    "收起工具栏与底栏|Ctrl+Shift+B"
+                    tr("收起工具栏与底栏|Ctrl+Shift+B")
                 },
                 Cmd::BarsToggle,
                 collapsed,
@@ -695,12 +724,14 @@ impl WorkspaceWindow {
                     .active(move |s| s.bg(t.canvas))
                     .tooltip(move |_, cx| {
                         let hint = match name {
-                            "minus" => "最小化",
+                            "minus" => tr("最小化"),
                             #[cfg(windows)]
-                            "close" if tray::will_hide(cx, true) => "隐藏到托盘|Ctrl+Q 完全退出",
-                            "close" => "关闭窗口|Alt+F4",
-                            "restore" => "还原",
-                            _ => "最大化",
+                            "close" if tray::will_hide(cx, true) => {
+                                tr("隐藏到托盘|Ctrl+Q 完全退出")
+                            }
+                            "close" => tr("关闭窗口|Alt+F4"),
+                            "restore" => tr("还原"),
+                            _ => tr("最大化"),
                         };
                         cx.new(|_| Tip::action(hint)).into()
                     })
@@ -784,7 +815,7 @@ impl WorkspaceWindow {
             left = left
                 .child(tool(
                     "side",
-                    "文档侧边栏",
+                    tr("文档侧边栏"),
                     Side,
                     self.side && !self.clean && self.drawer != tree::DRAWER,
                     cx,
@@ -795,10 +826,10 @@ impl WorkspaceWindow {
                 .child(line(t));
         }
         left = left
-            .child(tool("open", "打开文档|Ctrl+O", Open, false, cx))
+            .child(tool("open", tr("打开文档|Ctrl+O"), Open, false, cx))
             .child(tool(
                 "tear",
-                "在新窗口打开|Ctrl+Shift+O",
+                tr("在新窗口打开|Ctrl+Shift+O"),
                 OpenSeparate,
                 false,
                 cx,
@@ -816,9 +847,9 @@ impl WorkspaceWindow {
                 left = left.child(tool(
                     "save",
                     if s.meta.kind == DocumentKind::Epub {
-                        "保存标注到阅读副本|Ctrl+S"
+                        tr("保存标注到阅读副本|Ctrl+S")
                     } else {
-                        "写回保存到 PDF|Ctrl+S"
+                        tr("写回保存到 PDF|Ctrl+S")
                     },
                     SavePdf(false),
                     false,
@@ -846,9 +877,14 @@ impl WorkspaceWindow {
                         .shadow_sm(),
                 );
             for (name, hint, cmd, active) in [
-                ("select", "划词选择|V", Hand(false), !self.hand && !self.pen),
-                ("hand", "抓手平移|H", Hand(true), self.hand),
-                ("ink", "手绘墨迹|P", Pen, self.pen),
+                (
+                    "select",
+                    tr("划词选择|V"),
+                    Hand(false),
+                    !self.hand && !self.pen,
+                ),
+                ("hand", tr("抓手平移|H"), Hand(true), self.hand),
+                ("ink", tr("手绘墨迹|P"), Pen, self.pen),
             ] {
                 if !cmd.supported(caps) {
                     continue;
@@ -870,9 +906,9 @@ impl WorkspaceWindow {
                 let selected = !doc(cx, id).selection.lines.is_empty();
                 let mut marks = row();
                 for (name, hint, op) in [
-                    ("highlight", "高亮", Highlight(annotation::Color::Amber)),
-                    ("underline", "下划线", Underline),
-                    ("note", "添加批注", Note(None)),
+                    ("highlight", tr("高亮"), Highlight(annotation::Color::Amber)),
+                    ("underline", tr("下划线"), Underline),
+                    ("note", tr("添加批注"), Note(None)),
                 ] {
                     if selected {
                         marks = marks.child(tool(name, hint, Mark(op), false, cx));
@@ -887,7 +923,7 @@ impl WorkspaceWindow {
                                 .hover(|s| s.opacity(1.))
                                 .child(icon(name, 16.).text_color(t.muted))
                                 .tooltip(move |_, cx| {
-                                    cx.new(|_| Tip::text(format!("{hint} · 请先选中文字")))
+                                    cx.new(|_| Tip::text(trf!("{hint} · 请先选中文字", [hint])))
                                         .into()
                                 }),
                         );
@@ -900,13 +936,13 @@ impl WorkspaceWindow {
                     group(t)
                         .child(self.text_chip("A−", Font(-1), false, cx).tooltip(|_, cx| {
                             cx.new(|_| {
-                                Tip::action("纸面等比缩小 · 提取文字后可单独调字号|Ctrl+Alt+-")
+                                Tip::action(tr("纸面等比缩小 · 提取文字后可单独调字号|Ctrl+Alt+-"))
                             })
                             .into()
                         }))
                         .child(self.text_chip("A+", Font(1), false, cx).tooltip(|_, cx| {
                             cx.new(|_| {
-                                Tip::action("纸面等比放大 · 提取文字后可单独调字号|Ctrl+Alt+=")
+                                Tip::action(tr("纸面等比放大 · 提取文字后可单独调字号|Ctrl+Alt+="))
                             })
                             .into()
                         })),
@@ -918,9 +954,9 @@ impl WorkspaceWindow {
                     group = group.child(tool(
                         "selbar",
                         if c.show_selection_bar {
-                            "关闭划词悬浮条"
+                            tr("关闭划词悬浮条")
                         } else {
-                            "开启划词悬浮条"
+                            tr("开启划词悬浮条")
                         },
                         SelectionBar,
                         c.show_selection_bar,
@@ -931,9 +967,9 @@ impl WorkspaceWindow {
                     group = group.child(tool(
                         "minimap",
                         if c.minimap_rail {
-                            "切回常规滚动条"
+                            tr("切回常规滚动条")
                         } else {
-                            "显示右侧缩略图条"
+                            tr("显示右侧缩略图条")
                         },
                         Minimap,
                         c.minimap_rail,
@@ -965,9 +1001,9 @@ impl WorkspaceWindow {
                         r.child(self.glyph(glyph, 16., active, t.muted, cx))
                     })
                     .child(div().text_size(ui_size(12.)).child(if narrow {
-                        "布局"
+                        tr("布局")
                     } else {
-                        "页面布局"
+                        tr("页面布局")
                     }))
                     .child(
                         mono(cx)
@@ -981,7 +1017,7 @@ impl WorkspaceWindow {
                             .inset_0(),
                     )
                     .tooltip(|_, cx| {
-                        cx.new(|_| Tip::text("页面布局、双页顺序与缩放".into()))
+                        cx.new(|_| Tip::text(tr("页面布局、双页顺序与缩放").into()))
                             .into()
                     })
                     .on_click(cx.listener(|this, _, w, cx| this.act(ViewMenu, w, cx)));
@@ -990,7 +1026,7 @@ impl WorkspaceWindow {
             if caps.text_search {
                 right = right.child(tool(
                     "search",
-                    "全文搜索|Ctrl+F",
+                    tr("全文搜索|Ctrl+F"),
                     Search,
                     self.find_open(cx),
                     cx,
@@ -1005,7 +1041,7 @@ impl WorkspaceWindow {
             {
                 right = right.child(tool(
                     "down",
-                    "工具栏 Mod 命令",
+                    tr("工具栏 Mod 命令"),
                     Extensions(asakoview_plugin::Placement::Toolbar),
                     false,
                     cx,
@@ -1015,7 +1051,7 @@ impl WorkspaceWindow {
         right = right
             .child(tool(
                 "keys",
-                "命令面板|Ctrl+K",
+                tr("命令面板|Ctrl+K"),
                 Palette,
                 self.modal == Modal::Palette,
                 cx,
@@ -1023,18 +1059,18 @@ impl WorkspaceWindow {
             .child(line(t))
             .child(self.theme_button(cx))
             .when(self.supports(Invert, cx), |r| {
-                r.child(tool("night", "夜间纸面", Invert, c.dark_invert, cx))
+                r.child(tool("night", tr("夜间纸面"), Invert, c.dark_invert, cx))
             })
             .child(tool(
                 "puzzle",
-                "插件与 Mod",
+                tr("插件与 Mod"),
                 Mods,
                 self.settings_page == SettingsPage::Mods && self.modal == Modal::Settings,
                 cx,
             ))
             .child(tool(
                 "settings",
-                "阅读设置|Ctrl+,",
+                tr("阅读设置|Ctrl+,"),
                 Settings,
                 self.modal == Modal::Settings && self.settings_page != SettingsPage::Mods,
                 cx,
@@ -1042,7 +1078,7 @@ impl WorkspaceWindow {
         if reading.is_some() {
             right = right.child(self.bare_button(cx)).child(tool(
                 "focus",
-                "纯净阅读|F11",
+                tr("纯净阅读|F11"),
                 Clean,
                 self.clean,
                 cx,

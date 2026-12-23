@@ -40,7 +40,7 @@ fn inspect(source: PathBuf) -> Result<(Job, String)> {
             )
         })
         .count();
-    let detail = format!(
+    let detail = trf!(
         "{}\n{} 本书的标注 · {} 个插件（{} 个文件）\n将替换设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。",
         source.display(),
         m.annotation_books,
@@ -52,12 +52,12 @@ fn inspect(source: PathBuf) -> Result<(Job, String)> {
 fn export_path(mut path: PathBuf) -> Result<Job> {
     if path.extension().is_none() {
         path.set_extension("asakoviewbak");
-        ensure!(!path.try_exists()?, "同名备份已存在，请指定完整文件名");
+        ensure!(!path.try_exists()?, tr("同名备份已存在，请指定完整文件名"));
     }
     ensure!(
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("asakoviewbak")),
-        "请使用 .asakoviewbak 扩展名"
+        tr("请使用 .asakoviewbak 扩展名")
     );
     Ok(Job::Export(path))
 }
@@ -78,6 +78,8 @@ impl AppState {
         config.autostart = self.config.autostart;
         config.autostart_minimized = self.config.autostart_minimized;
         self.config = config;
+        i18n::apply(self.config.language);
+        self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();
         for s in self.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
@@ -98,7 +100,7 @@ impl WorkspaceWindow {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("选择 AsakoView 备份".into()),
+                prompt: Some(tr("选择 AsakoView 备份").into()),
             });
             cx.spawn_in(w, async move |_, cx| -> Result<Option<Job>> {
                 let Some(path) = picker.await??.and_then(|mut f| f.pop()) else {
@@ -109,9 +111,9 @@ impl WorkspaceWindow {
                     .update(|w, cx| {
                         w.prompt(
                             gpui::PromptLevel::Warning,
-                            "导入此备份并替换用户数据？",
+                            tr("导入此备份并替换用户数据？"),
                             Some(&detail),
-                            &["取消", "导入备份"],
+                            &[tr("取消"), tr("导入备份")],
                             cx,
                         )
                     })?
@@ -131,7 +133,7 @@ impl WorkspaceWindow {
             let choice = dialog.await;
             let _ = this.update_in(cx, |this, w, cx| match choice {
                 Ok(Some(job)) => this.start_backup(job, w, cx),
-                Err(e) => this.notify(format!("无法准备备份：{e:#}"), cx),
+                Err(e) => this.notify(trf!("无法准备备份：{e:#}", [e]), cx),
                 Ok(None) => {}
             });
         })
@@ -140,10 +142,10 @@ impl WorkspaceWindow {
     fn start_backup(&mut self, job: Job, w: &mut Window, cx: &mut Context<Self>) {
         let a = app(cx);
         if !a.writable() {
-            return self.notify("数据目录不可写或正在备份，请检查后重试", cx);
+            return self.notify(tr("数据目录不可写或正在备份，请检查后重试"), cx);
         }
         if a.mods.loading || !a.mods.running.is_empty() || !a.writing.is_empty() || a.notes.busy() {
-            return self.notify("请先等待文档保存、插件运行或扫描结束", cx);
+            return self.notify(tr("请先等待文档保存、插件运行或扫描结束"), cx);
         }
         // 工作期间禁止其他窗口继续写。启动前捕获所有打开窗口的进度，保留活动项优先级。
         if self.loading > 0
@@ -151,7 +153,7 @@ impl WorkspaceWindow {
             || self.closing.is_some()
             || self.transferring.is_some()
         {
-            return self.notify("请等待当前文档操作完成", cx);
+            return self.notify(tr("请等待当前文档操作完成"), cx);
         }
         let mut tabs = self.nav.tabs.clone();
         for h in cx
@@ -167,7 +169,7 @@ impl WorkspaceWindow {
                     || v.transferring.is_some()
                     || matches!(v.modal, Modal::Note(_))
                 {
-                    return self.notify("请先完成其他窗口的操作或等待文档打开", cx);
+                    return self.notify(tr("请先完成其他窗口的操作或等待文档打开"), cx);
                 }
                 tabs.extend_from_slice(&v.nav.tabs);
             }
@@ -186,18 +188,20 @@ impl WorkspaceWindow {
             cx.update(|cx| {
                 let mut reload = false;
                 let msg = match result {
-                    Err(e) => format!("备份操作失败：{e:#}"),
+                    Err(e) => trf!("备份操作失败：{e:#}", [e]),
                     Ok((m, data)) => {
                         let title = if let Some(data) = data {
                             reload = true;
                             state(cx).apply_restore(data);
-                            "已导入，回滚副本已存入 backups"
+                            tr("已导入，回滚副本已存入 backups")
                         } else {
-                            "已导出备份"
+                            tr("已导出备份")
                         };
-                        format!(
+                        trf!(
                             "{title} · {} 本书的标注 · {} 个插件文件",
-                            m.annotation_books, m.plugin_files
+                            [title],
+                            m.annotation_books,
+                            m.plugin_files
                         )
                     }
                 };

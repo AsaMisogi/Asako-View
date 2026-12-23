@@ -118,7 +118,7 @@ impl WorkspaceWindow {
                 .notes
                 .commit(s, annotations::Annotate::Save, None, Some(stroke))
             {
-                self.notify(format!("标注未保存：{e}"), cx);
+                self.notify(trf!("标注未保存：{e}", [e]), cx);
             }
             cx.refresh_windows();
         }
@@ -152,8 +152,10 @@ impl WorkspaceWindow {
                     .active(move |s| s.bg(t.line))
                     .child(div().size(px(15.)).rounded_full().bg(ink))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| Tip::text(["琥珀", "青苔", "晴空", "珊瑚"][i].into()))
-                            .into()
+                        cx.new(|_| {
+                            Tip::text([tr("琥珀"), tr("青苔"), tr("晴空"), tr("珊瑚")][i].into())
+                        })
+                        .into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pen_style.color = color;
@@ -162,7 +164,7 @@ impl WorkspaceWindow {
             );
         }
         strip = strip.child(line(t));
-        for (i, (label, width)) in [("细", 1.2), ("中", 2.4), ("粗", 4.8)]
+        for (i, (label, width)) in [(tr("细"), 1.2), (tr("中"), 2.4), (tr("粗"), 4.8)]
             .into_iter()
             .enumerate()
         {
@@ -200,7 +202,7 @@ impl WorkspaceWindow {
         }
         strip.child(self.button_in(
             anim::IconId("ink-tools", "check", 0),
-            "结束手绘|P",
+            tr("结束手绘|P"),
             Cmd::Pen,
             false,
             cx,

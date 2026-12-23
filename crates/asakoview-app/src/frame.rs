@@ -484,7 +484,7 @@ impl WorkspaceWindow {
             *flag = !*flag;
             return;
         }
-        self.notify("无法更改窗口状态", cx);
+        self.notify(tr("无法更改窗口状态"), cx);
     }
     pub fn drag_window(&self, e: &gpui::MouseDownEvent, w: &Window) -> bool {
         if !self.frame.bare
@@ -504,7 +504,7 @@ impl WorkspaceWindow {
     pub fn bare_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
         self.button(
             "bare",
-            "无边框 · 左键移动窗口，滚轮整体缩放|F10",
+            tr("无边框 · 左键移动窗口，滚轮整体缩放|F10"),
             Cmd::Borderless,
             false,
             cx,

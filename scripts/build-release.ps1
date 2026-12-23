@@ -4,7 +4,9 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[\w.-]+/[\w.-]+$')][string] $Repository,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string] $Thumbprint,
-    [string] $BaseRelease
+    [string] $BaseRelease,
+    # 指定 ISCC 路径时额外生成每用户安装版；不改变仅制作便携包的已有调用。
+    [string] $Iscc
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
@@ -17,6 +19,8 @@ $oldKey, $oldRepo = $env:ASAKOVIEW_UPDATE_KEY, $env:ASAKOVIEW_UPDATE_REPO
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
     if (!(Test-Path -LiteralPath 'runtime/pdfium.dll' -PathType Leaf)) { throw '请先运行 scripts/fetch-pdfium.ps1' }
+    if (!(Test-Path -LiteralPath 'runtime/PDFium/LICENSE' -PathType Leaf)) { throw '请运行 scripts/fetch-pdfium.ps1 -Force 同步许可证' }
+    if ($Iscc) { $Iscc = (Resolve-Path -LiteralPath $Iscc).Path }
     $env:ASAKOVIEW_UPDATE_KEY = [Convert]::ToHexString($rsa.ExportRSAPublicKey())
     $env:ASAKOVIEW_UPDATE_REPO = $Repository
     $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
@@ -33,6 +37,7 @@ try {
     $tool = "$target/release/examples/release.exe"
     $staging = (New-Item -Type Directory -Path "$target/pack-$([guid]::NewGuid().ToString('N'))").FullName
     Copy-Item -LiteralPath "$target/release/asako-view.exe", 'runtime/pdfium.dll' -Destination $staging
+    Copy-Item -LiteralPath 'runtime/PDFium' -Destination $staging -Recurse
     $candidate = (New-Item -Type Directory -Path "$staging/candidate").FullName
     $options = @('pack', $staging, $candidate)
     if ($BaseRelease) { $options += $BaseRelease }
@@ -41,6 +46,10 @@ try {
     Write-UpdateManifest $rsa $candidate
     & $tool verify $candidate
     if ($LASTEXITCODE) { throw '清单签名或最终附件校验失败' }
+    if ($Iscc) {
+        & $Iscc /Q "/DVersion=$version" "/DOutput=$candidate" "/DSource=$staging" "$PSScriptRoot/AsakoView.iss"
+        if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
+    }
     $null = New-Item -Type Directory -Path 'target/packages' -Force
     [IO.Directory]::Move($candidate, (Join-Path $PWD.Path $output))
     Get-ChildItem -LiteralPath $output | Select-Object Name,Length

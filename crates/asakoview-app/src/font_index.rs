@@ -12,10 +12,10 @@ impl Role {
     pub const ALL: [Self; 4] = [Self::Ui, Self::Reading, Self::Heading, Self::Mono];
     pub fn title(self) -> &'static str {
         match self {
-            Self::Ui => "界面默认字体",
-            Self::Reading => "文档阅读字体",
-            Self::Heading => "文档标题字体",
-            Self::Mono => "等宽 / 源码字体",
+            Self::Ui => tr("界面默认字体"),
+            Self::Reading => tr("文档阅读字体"),
+            Self::Heading => tr("文档标题字体"),
+            Self::Mono => tr("等宽 / 源码字体"),
         }
     }
     pub fn resolved(self, c: &AppConfig) -> String {
@@ -190,20 +190,20 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let current = role.resolved(&app(cx).config);
         let mut body = col().flex_none().px(px(16.));
-        let mut count = "正在读取本机字体…".to_owned();
+        let mut count = tr("正在读取本机字体…").to_owned();
         if let Index::Ready(fonts) = &app(cx).font_index {
             let q = key(&self.field.value);
             let found = fonts
                 .iter()
                 .filter(|f| f.key.contains(&q))
                 .collect::<Vec<_>>();
-            count = format!("{} 个字体族", found.len());
+            count = trf!("{} 个字体族", found.len());
             if found.is_empty() {
                 body = body.child(
                     div()
                         .p_4()
                         .text_color(t.muted)
-                        .child("没有找到匹配的字体，试试中文名或英文名。"),
+                        .child(tr("没有找到匹配的字体，试试中文名或英文名。")),
                 );
             }
             let height = 42.;
@@ -234,7 +234,7 @@ impl WorkspaceWindow {
                                     .truncate()
                                     .font_family(name.clone())
                                     .text_size(ui_size(15.))
-                                    .child(format!("{}  ·  Aa 朝禊 123", f.label)),
+                                    .child(trf!("{}  ·  Aa 朝禊 123", f.label)),
                             )
                             .when(selected, |d| {
                                 d.child(icon("check", 16.).text_color(t.accent))
@@ -257,7 +257,7 @@ impl WorkspaceWindow {
                     .gap(px(10.))
                     .child(self.button_in(
                         anim::IconId("fonts", "prev", 0),
-                        "返回外观与字体|Esc",
+                        tr("返回外观与字体|Esc"),
                         Cmd::Cancel,
                         false,
                         cx,
@@ -279,7 +279,7 @@ impl WorkspaceWindow {
                     .h(px(38.))
                     .bg(t.elevated)
                     .child(icon("search", 16.).text_color(t.accent))
-                    .child(self.editor("搜索中文或英文字体名", cx)),
+                    .child(self.editor(tr("搜索中文或英文字体名"), cx)),
             )
             .child(self.scroll_box(scroll::Area::Fonts, body, cx))
     }

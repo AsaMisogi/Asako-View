@@ -84,7 +84,8 @@ impl Field {
 }
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
-        self.font_picker.is_some()
+        self.market_visible()
+            || self.font_picker.is_some()
             || matches!(
                 self.modal,
                 Modal::Favorites
@@ -266,6 +267,7 @@ impl WorkspaceWindow {
                 self.field.insert(None, "");
                 self.choice = 0;
             }
+            "enter" if self.market_visible() => self.explore(cx),
             "enter" if self.modal == Modal::Favorites => self.save_group(cx),
             "enter" if matches!(self.modal, Modal::Note(_)) => {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
@@ -277,7 +279,7 @@ impl WorkspaceWindow {
                 {
                     self.act(Cmd::Jump(page - 1), w, cx);
                 } else {
-                    self.message = Some("页码超出范围".into());
+                    self.message = Some(tr("页码超出范围").into());
                 }
             }
             "enter" if self.modal == Modal::Search => {

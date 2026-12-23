@@ -52,7 +52,7 @@ impl Writer {
                 let error = last
                     .as_ref()
                     .err()
-                    .map(|e| format!("阅读设置未保存，下次更改时重试：{e:#}"));
+                    .map(|e| trf!("阅读设置未保存，下次更改时重试：{e:#}", [e]));
                 if error != previous {
                     let _ = report.try_send(error.clone());
                     previous = error;
@@ -276,6 +276,7 @@ pub fn test_session() -> DocumentSession {
 
 pub struct AppState {
     pub updates: updates::State,
+    pub components: components::State,
     pub backup_busy: bool,
     pub font_index: font_index::Index,
     pub test: bool,
@@ -283,7 +284,8 @@ pub struct AppState {
     pub tab_dock: Option<tabbar::TabDockTarget>,
     pub shutting_down: bool,
     // 恢复过程只呈现已成功打开的项；尚未加载完不可覆盖完整的磁盘会话。
-    pub restoring: Option<gpui::EntityId>,
+    pub restoring: HashSet<gpui::EntityId>,
+    pub routing: routing::Router,
     #[cfg(windows)]
     pub tray: Option<tray::Tray>,
     pub mods: mods::Mods,
@@ -335,14 +337,14 @@ impl AppState {
                 Err(e) => (
                     AppConfig::default(),
                     None,
-                    Some(format!("配置读取失败，已暂停写入：{e}")),
+                    Some(trf!("配置读取失败，已暂停写入：{e}", [e])),
                 ),
             }
         } else {
             (
                 AppConfig::default(),
                 None,
-                root.err().map(|e| format!("无法读取系统数据目录：{e}")),
+                root.err().map(|e| trf!("无法读取系统数据目录：{e}", [e])),
             )
         };
         Self::normalize(&mut config);
@@ -350,6 +352,7 @@ impl AppState {
         Self {
             config,
             updates: Default::default(),
+            components: Default::default(),
             test,
             data_dir,
             backup_busy: false,
@@ -359,7 +362,8 @@ impl AppState {
             focused: None,
             tab_dock: None,
             shutting_down: false,
-            restoring: None,
+            restoring: Default::default(),
+            routing: Default::default(),
             #[cfg(windows)]
             tray: None,
             mods: Default::default(),
@@ -418,13 +422,13 @@ impl AppState {
             let side = notes();
             let w = writer
                 .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("配置写入已暂停"))?;
+                .ok_or_else(|| anyhow::anyhow!(tr("配置写入已暂停")))?;
             w.tx.take();
             w.thread
                 .take()
                 .unwrap()
                 .join()
-                .map_err(|_| anyhow::anyhow!("设置写入线程提前退出"))??;
+                .map_err(|_| anyhow::anyhow!(tr("设置写入线程提前退出")))??;
             side
         }
     }
@@ -461,7 +465,7 @@ impl AppState {
                 files.push(path);
             }
         }
-        if self.restoring.is_none() {
+        if self.restoring.is_empty() {
             self.config.store_session(files, index);
         }
         for &id in tabs
@@ -660,7 +664,7 @@ fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
         }
     }
     let pixels = image::RgbaImage::from_raw(r.width, r.height, r.bgra)
-        .ok_or_else(|| anyhow::anyhow!("BGRA 长度不匹配"))?;
+        .ok_or_else(|| anyhow::anyhow!(tr("BGRA 长度不匹配")))?;
     Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
@@ -844,7 +848,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
     let task = cx.background_spawn(async move {
         let raster = rx.recv().await??;
         if !token.is_current() {
-            anyhow::bail!("内容已失效");
+            anyhow::bail!(tr("内容已失效"));
         }
         let bytes = raster.bgra.len();
         Ok::<_, anyhow::Error>((convert(raster, key.1)?, bytes))
@@ -905,7 +909,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                     {
                         return Some(deadline);
                     }
-                    s.error = Some(format!("第 {} 页：{e:#}", key.0.page + 1));
+                    s.error = Some(trf!("第 {} 页：{e:#}", [e], key.0.page + 1));
                 }
             }
             for owner in owners {
@@ -1050,10 +1054,10 @@ mod tests {
         app.config
             .store_session(vec!["a.epub".into(), "b.pdf".into()], 1);
         let before = app.config.last_session.clone();
-        app.restoring = Some(1u64.into());
+        app.restoring.insert(1u64.into());
         app.snapshot(&[], None);
         assert_eq!(app.config.last_session, before);
-        app.restoring = None;
+        app.restoring.clear();
         app.snapshot(&[], None);
         assert!(app.config.last_session.files.is_empty());
     }

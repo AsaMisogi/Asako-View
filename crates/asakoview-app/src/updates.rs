@@ -64,8 +64,11 @@ fn check(cx: &mut Cx) {
             updates.checking = false;
             match result {
                 Ok(Some(offer)) => updates.offer = Some(offer),
-                Ok(None) => updates.note = "已是最新版本".into(),
-                Err(e) => updates.note = format!("检查未完成：{e:#}"),
+                Ok(None) => updates.note = tr("已是最新版本").into(),
+                Err(e) if e.to_string() == "暂未找到公开发行包" => {
+                    updates.note = tr("仓库尚未公开或没有正式发行版").into()
+                }
+                Err(e) => updates.note = trf!("检查未完成：{e:#}", [e]),
             }
             let v = updates.offer.as_ref().map(|o| o.version.clone());
             cx.refresh_windows();
@@ -73,7 +76,10 @@ fn check(cx: &mut Cx) {
         });
         if let Some(version) = version {
             let _ = this.update(cx, |this, cx| {
-                this.notify(format!("发现 v{version}，可在「设置 → 关于」更新"), cx)
+                this.notify(
+                    trf!("发现 v{version}，可在「设置 → 关于」更新", [version]),
+                    cx,
+                )
             });
         }
     })
@@ -125,8 +131,8 @@ fn download(full: bool, cx: &mut Cx) {
             u.transfer = None;
             match result {
                 Ok(ready) => u.ready = Some(ready),
-                Err(_) if cancelled => u.note = "已取消下载".into(),
-                Err(e) => u.note = format!("下载未完成：{e:#}"),
+                Err(_) if cancelled => u.note = tr("已取消下载").into(),
+                Err(e) => u.note = trf!("下载未完成：{e:#}", [e]),
             }
             cx.refresh_windows();
         });
@@ -154,7 +160,7 @@ impl WorkspaceWindow {
             Action::Cancel => {
                 if let Some(f) = &a.updates.cancel {
                     f.store(true, Ordering::Relaxed);
-                    a.updates.note = "正在停止下载…".into();
+                    a.updates.note = tr("正在停止下载…").into();
                 }
             }
             Action::Open => {
@@ -172,10 +178,10 @@ impl WorkspaceWindow {
     pub fn apply_update(&mut self, cx: &mut Cx) {
         let a = state(cx);
         if a.notes.busy() {
-            return self.notify(annotations::WRITING, cx);
+            return self.notify(tr(annotations::WRITING), cx);
         }
         if !a.writing.is_empty() || a.backup_busy {
-            self.notify("请等文件保存完成后再重启更新", cx);
+            self.notify(tr("请等文件保存完成后再重启更新"), cx);
             return;
         }
         let Some(ready) = &a.updates.ready else {
@@ -184,7 +190,7 @@ impl WorkspaceWindow {
         match ready.restart() {
             Ok(()) => cx.quit(),
             Err(e) => {
-                a.updates.note = format!("更新助手启动失败：{e:#}");
+                a.updates.note = trf!("更新助手启动失败：{e:#}", [e]);
                 cx.refresh_windows();
             }
         }

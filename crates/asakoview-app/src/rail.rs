@@ -305,7 +305,7 @@ impl WorkspaceWindow {
             .child(track);
         if dragging {
             let s = doc(cx, id);
-            let hint = format!(
+            let hint = trf!(
                 "第 {} / {} 页 · {:.0}%",
                 s.current_at(v) + 1,
                 s.meta.pages.len(),

@@ -415,10 +415,19 @@ impl WorkspaceWindow {
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
+        let mut system = false;
         for path in p.visible() {
             let a = &p.assets[path];
             if let Some(e) = &a.error {
                 errors.push(e.clone());
+                system |= path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        DocumentKind::SYSTEM_IMAGES
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(ext))
+                    });
             }
             if let Some((iw, ih)) = a.size {
                 parts.push((path.clone(), iw as f64, ih as f64));
@@ -538,13 +547,35 @@ impl WorkspaceWindow {
                 .size_full(),
             );
         if busy || !errors.is_empty() {
-            surface = surface.child(row().absolute().inset_0().justify_center().child(
-                panel(t).px_5().py_3().text_color(t.muted).child(if busy {
-                    "正在打开图片…".to_string()
-                } else {
-                    format!("{}　·　F5 重试", errors.join(" / "))
-                }),
-            ));
+            surface = surface.child(
+                row().absolute().inset_0().justify_center().child(
+                    panel(t)
+                        .px_5()
+                        .py_3()
+                        .text_color(t.muted)
+                        .child(if busy {
+                            tr("正在打开图片…").to_string()
+                        } else {
+                            trf!("{}　·　F5 重试", errors.join(" / "))
+                        })
+                        .when(system, |d| {
+                            d.child(
+                                row()
+                                    .id("image-codecs")
+                                    .cursor_pointer()
+                                    .pt_2()
+                                    .text_color(t.accent)
+                                    .child(tr("获取 Windows 图像扩展"))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.act(Cmd::Components, w, cx)
+                                    })),
+                            )
+                        }),
+                ),
+            );
         }
         let mut picture = col()
             .flex_1()

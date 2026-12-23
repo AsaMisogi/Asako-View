@@ -26,12 +26,12 @@ enum Tool {
 impl Tool {
     fn hint(self) -> &'static str {
         match self {
-            Self::Crop => "拖框裁剪 · 松开应用",
-            Self::Pen => "按住左键绘制",
-            Self::Arrow => "拖向箭头指示的位置",
-            Self::Mosaic => "拖框添加马赛克",
-            Self::Gaussian => "拖框添加高斯模糊",
-            Self::Text => "点击图片确定文字左上角",
+            Self::Crop => tr("拖框裁剪 · 松开应用"),
+            Self::Pen => tr("按住左键绘制"),
+            Self::Arrow => tr("拖向箭头指示的位置"),
+            Self::Mosaic => tr("拖框添加马赛克"),
+            Self::Gaussian => tr("拖框添加高斯模糊"),
+            Self::Text => tr("点击图片确定文字左上角"),
         }
     }
 }
@@ -74,9 +74,9 @@ fn preview(path: PathBuf) -> Result<Preview> {
     })?;
     ensure!(
         SourceStamp::read(&path)? == source,
-        "图片已被其他程序更改，请重新打开"
+        tr("图片已被其他程序更改，请重新打开")
     );
-    let level = first.context("没有可用的预览画面")?;
+    let level = first.context(tr("没有可用的预览画面"))?;
     let current = Arc::new(level.pixels);
     Ok(Preview {
         source,
@@ -264,7 +264,7 @@ impl WorkspaceWindow {
                 e.rendering = false;
                 match result {
                     Ok(preview) => e.preview = Some(preview),
-                    Err(err) => e.notice = format!("无法编辑：{err:#}"),
+                    Err(err) => e.notice = trf!("无法编辑：{err:#}", [err]),
                 }
                 cx.refresh_windows();
             });
@@ -286,9 +286,9 @@ impl WorkspaceWindow {
         let revision = e.revision;
         let answer = w.prompt(
             gpui::PromptLevel::Warning,
-            "丢弃尚未导出的图片编辑？",
-            Some("原图不会改变。要保留修改，请先导出副本。"),
-            &["继续编辑", "丢弃编辑"],
+            tr("丢弃尚未导出的图片编辑？"),
+            Some(tr("原图不会改变。要保留修改，请先导出副本。")),
+            &[tr("继续编辑"), tr("丢弃编辑")],
             cx,
         );
         cx.spawn_in(w, async move |this, cx| {
@@ -359,7 +359,7 @@ impl WorkspaceWindow {
                         let old = std::mem::replace(&mut p.texture, image);
                         cx.drop_image(old, None);
                     }
-                    Err(err) => e.notice = format!("编辑失败：{err:#}"),
+                    Err(err) => e.notice = trf!("编辑失败：{err:#}", [err]),
                 }
                 cx.refresh_windows();
             });

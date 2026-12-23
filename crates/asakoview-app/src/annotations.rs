@@ -74,7 +74,7 @@ impl Sidecar {
                 let error = mirror
                     .save(&path)
                     .err()
-                    .map(|e| format!("本地标注未保存，下次编辑时重试：{e:#}"));
+                    .map(|e| trf!("本地标注未保存，下次编辑时重试：{e:#}", [e]));
                 let mut state = signal.lock().unwrap();
                 if state.error != error {
                     if let Some(msg) = &error {
@@ -185,7 +185,7 @@ impl Notes {
                 ..Default::default()
             },
             Err(e) => Self {
-                error: Some(format!("本地标注读取失败，未覆盖原文件：{e}")),
+                error: Some(trf!("本地标注读取失败，未覆盖原文件：{e}", [e])),
                 ..Default::default()
             },
         }
@@ -198,16 +198,16 @@ impl Notes {
         self.paused = true;
         let writer = self.writer.take();
         move || {
-            let writer = writer.ok_or_else(|| anyhow::anyhow!("本地标注不可写"))?;
+            let writer = writer.ok_or_else(|| anyhow::anyhow!(tr("本地标注不可写")))?;
             let status = writer.status.clone();
             // 强制提交镜像：即使上一次写入因磁盘已满失败、期间没有新笔画，也不能导出陈旧标注。
             if let Some(tx) = &writer.tx {
                 tx.send(None)
-                    .map_err(|_| anyhow::anyhow!("标注写入线程已退出"))?;
+                    .map_err(|_| anyhow::anyhow!(tr("标注写入线程已退出")))?;
             }
             drop(writer);
             let s = status.lock().unwrap();
-            anyhow::ensure!(s.closed, "标注写入线程提前退出");
+            anyhow::ensure!(s.closed, tr("标注写入线程提前退出"));
             if let Some(e) = &s.error {
                 anyhow::bail!("{e}");
             }
@@ -249,7 +249,7 @@ impl Notes {
                 mark,
                 layer: self.notebook.layers[path].clone(),
             }))
-            .map_err(|_| anyhow::anyhow!("本地标注写入线程已停止"))?;
+            .map_err(|_| anyhow::anyhow!(tr("本地标注写入线程已停止")))?;
         }
         Ok(())
     }
@@ -272,7 +272,7 @@ impl Notes {
     ) -> anyhow::Result<()> {
         use Annotate::*;
         if self.paused {
-            anyhow::bail!("备份期间暂停修改标注");
+            anyhow::bail!(tr("备份期间暂停修改标注"));
         }
         if let Some(e) = &self.error {
             anyhow::bail!("{e}");
@@ -284,7 +284,7 @@ impl Notes {
                 .iter()
                 .find(|m| m.annotation.id == id)
                 .map(|m| m.annotation.clone())
-                .ok_or_else(|| anyhow::anyhow!("标注已被删除"))
+                .ok_or_else(|| anyhow::anyhow!(tr("标注已被删除")))
         };
         // 基线只在首次改动和成功写回时更新；撤销回原样时未写回圆点也会消失。
         let clean = self
@@ -301,7 +301,8 @@ impl Notes {
                 .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
             a.id = h.next;
             if let Mark::Ink { width, .. } = a.mark {
-                h.removed.insert(a.id, format!("手绘笔迹  ·  {width} pt"));
+                h.removed
+                    .insert(a.id, trf!("手绘笔迹  ·  {width} pt", [width]));
             }
             Some(Edit {
                 before: None,
@@ -346,7 +347,9 @@ impl Notes {
                             Color::Amber,
                             Mark::Note {
                                 position: (b.x, b.y),
-                                text: note.ok_or_else(|| anyhow::anyhow!("没有待保存的备注"))?.1,
+                                text: note
+                                    .ok_or_else(|| anyhow::anyhow!(tr("没有待保存的备注")))?
+                                    .1,
                             },
                         ),
                         _ => return Ok(()),
@@ -394,8 +397,9 @@ impl Notes {
         }
         // 没有数据目录时，首笔标注才提示一次。后续仍可编辑和显式写回。
         if self.writer.is_none() && self.notebook.layers.is_empty() {
-            self.memory_warning =
-                Some("数据目录不可用，标注仅保存在内存中，退出前请按 Ctrl+S 写入文档");
+            self.memory_warning = Some(tr(
+                "数据目录不可用，标注仅保存在内存中，退出前请按 Ctrl+S 写入文档",
+            ));
         }
         let layer = self.notebook.layers.entry(s.meta.path.clone()).or_default();
         layer.dirty = h.baseline.as_ref() != Some(items);
@@ -409,10 +413,10 @@ pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
     let mut tools = row();
     for (i, (color, name)) in [
-        (Color::Amber, "琥珀金"),
-        (Color::Sage, "青苔绿"),
-        (Color::Sky, "晴空蓝"),
-        (Color::Rose, "珊瑚粉"),
+        (Color::Amber, tr("琥珀金")),
+        (Color::Sage, tr("青苔绿")),
+        (Color::Sky, tr("晴空蓝")),
+        (Color::Rose, tr("珊瑚粉")),
     ]
     .into_iter()
     .enumerate()
@@ -431,7 +435,7 @@ pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
                 .hover(move |s| s.bg(t.canvas))
                 .active(move |s| s.bg(t.line))
                 .child(div().size(px(14.)).bg(fill).rounded_full())
-                .tooltip(move |_, cx| cx.new(|_| Tip::text(format!("高亮 · {name}"))).into())
+                .tooltip(move |_, cx| cx.new(|_| Tip::text(trf!("高亮 · {name}", [name]))).into())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.act(Cmd::Mark(Annotate::Highlight(color)), w, cx)
                 })),
@@ -652,7 +656,7 @@ impl WorkspaceWindow {
                 let s = a.sessions[&id].pdf().unwrap();
                 let result = a.notes.commit(s, action, note, None);
                 if let Err(e) = result {
-                    self.message = Some(format!("标注未保存：{e:#}"));
+                    self.message = Some(trf!("标注未保存：{e:#}", [e]));
                 } else {
                     edit(cx, id).selection.clear();
                 }
@@ -761,17 +765,17 @@ impl WorkspaceWindow {
             tools = tools
                 .gap_2()
                 .child(icon("note", 16.).text_color(t.accent))
-                .child(self.editor("添加本地备注…", cx))
+                .child(self.editor(tr("添加本地备注…"), cx))
                 .child(self.button_in(
                     anim::IconId("selection", "check", 0),
-                    "保存备注|Enter",
+                    tr("保存备注|Enter"),
                     Cmd::Mark(Save),
                     true,
                     cx,
                 ))
                 .child(self.button_in(
                     anim::IconId("selection", "close", 0),
-                    "取消备注|Esc",
+                    tr("取消备注|Esc"),
                     Cmd::Cancel,
                     false,
                     cx,
@@ -779,14 +783,14 @@ impl WorkspaceWindow {
         } else {
             tools = tools.child(self.button_in(
                 anim::IconId("selection", "copy", 0),
-                "复制|Ctrl+C",
+                tr("复制|Ctrl+C"),
                 Cmd::Copy,
                 false,
                 cx,
             ));
             tools = tools.child(self.button_in(
                 anim::IconId("selection", "web", 0),
-                "用 Bing 搜索所选文字 ↗",
+                tr("用 Bing 搜索所选文字 ↗"),
                 Cmd::WebSearch,
                 false,
                 cx,
@@ -797,21 +801,21 @@ impl WorkspaceWindow {
                     .child(line(t))
                     .child(self.button_in(
                         anim::IconId("selection", "underline", 0),
-                        "下划线",
+                        tr("下划线"),
                         Cmd::Mark(Underline),
                         false,
                         cx,
                     ))
                     .child(self.button_in(
                         anim::IconId("selection", "strike", 0),
-                        "删除线",
+                        tr("删除线"),
                         Cmd::Mark(Strike),
                         false,
                         cx,
                     ))
                     .child(self.button_in(
                         anim::IconId("selection", "note", 0),
-                        "添加备注",
+                        tr("添加备注"),
                         Cmd::Mark(Note(None)),
                         false,
                         cx,
@@ -822,7 +826,7 @@ impl WorkspaceWindow {
                 if extensions.len() > 2 {
                     tools = tools.child(self.button_in(
                         anim::IconId("selection", "puzzle", 0),
-                        "划词 Mod",
+                        tr("划词 Mod"),
                         Cmd::Extensions(asakoview_plugin::Placement::Selection),
                         false,
                         cx,
@@ -832,7 +836,7 @@ impl WorkspaceWindow {
                         let title = c.title.clone();
                         let label = match c.id.as_str() {
                             "quote" => "MD".into(),
-                            "count" => "字数".into(),
+                            "count" => tr("字数").into(),
                             _ => title.chars().take(2).collect::<String>(),
                         };
                         tools = tools.child(
@@ -871,11 +875,11 @@ impl WorkspaceWindow {
             let a = &item.annotation;
             let key = a.id;
             let (label, note) = match &a.mark {
-                Mark::Highlight(_) => ("高亮", None),
-                Mark::Underline(_) => ("下划线", None),
-                Mark::Strikeout(_) => ("删除线", None),
-                Mark::Note { text, .. } => ("备注", Some(text.clone())),
-                Mark::Ink { .. } => ("墨迹", None),
+                Mark::Highlight(_) => (tr("高亮"), None),
+                Mark::Underline(_) => (tr("下划线"), None),
+                Mark::Strikeout(_) => (tr("删除线"), None),
+                Mark::Note { text, .. } => (tr("备注"), Some(text.clone())),
+                Mark::Ink { .. } => (tr("墨迹"), None),
             };
             let tint = rgba(tint(a.color, 255));
             let actions = row()
@@ -884,7 +888,7 @@ impl WorkspaceWindow {
                 .when(note.is_some(), |r| {
                     r.child(self.button_in(
                         anim::IconId("marks", "ink", key as usize),
-                        "编辑备注",
+                        tr("编辑备注"),
                         Cmd::Mark(Annotate::Note(Some(key))),
                         false,
                         cx,
@@ -892,7 +896,7 @@ impl WorkspaceWindow {
                 })
                 .child(self.button_in(
                     anim::IconId("marks", "delete", key as usize),
-                    "删除标注",
+                    tr("删除标注"),
                     Cmd::Mark(Annotate::Delete(key)),
                     false,
                     cx,
@@ -907,7 +911,7 @@ impl WorkspaceWindow {
                         .rounded_full()
                         .px(px(8.))
                         .py(px(2.))
-                        .child(format!("第 {} 页", a.page + 1)),
+                        .child(trf!("第 {} 页", a.page + 1)),
                 )
                 .child(label)
                 .child(div().flex_1())
@@ -1013,7 +1017,7 @@ impl WorkspaceWindow {
         let path = &doc(cx, id).meta.path;
         let picker = cx.prompt_for_new_path(
             path.parent().unwrap_or(Path::new(".")),
-            Some(&format!("{} - 标注.pdf", filename(path))),
+            Some(&trf!("{} - 标注.pdf", filename(path))),
         );
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -1023,19 +1027,20 @@ impl WorkspaceWindow {
                         path.set_extension("pdf");
                         // 系统对话框仅确认了用户输入的名字，补扩展名后不能悄悄覆盖另一份文件。
                         if path.exists() {
-                            return this.notify("副本已存在，请在对话框中指定完整 PDF 文件名", cx);
+                            return this
+                                .notify(tr("副本已存在，请在对话框中指定完整 PDF 文件名"), cx);
                         }
                     }
                     if !path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                     {
-                        return this.notify("副本扩展名应为 .pdf", cx);
+                        return this.notify(tr("副本扩展名应为 .pdf"), cx);
                     }
                     this.write_pdf(id, Some(path), w, cx);
                 }
                 Ok(None) => {}
-                Err(e) => this.notify(format!("保存对话框：{e}"), cx),
+                Err(e) => this.notify(trf!("保存对话框：{e}", [e]), cx),
             });
         })
         .detach();
@@ -1056,7 +1061,7 @@ impl WorkspaceWindow {
             return self.notify(e, cx);
         }
         if !a.notes.saving.insert(meta.path.clone()) {
-            return self.notify("正在保存这本书", cx);
+            return self.notify(tr("正在保存这本书"), cx);
         }
         let marks = a.notes.list(&meta).to_vec();
         let mut layer = a.notes.layer(&meta.path).unwrap_or_default();
@@ -1068,7 +1073,7 @@ impl WorkspaceWindow {
             layer.clone(),
             marks.clone(),
         );
-        self.notify("正在写入并校验 PDF…", cx);
+        self.notify(tr("正在写入并校验 PDF…"), cx);
         let window = w.window_handle().downcast::<WorkspaceWindow>();
         cx.spawn(async move |this, cx| {
             let result = rx.recv().await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -1078,14 +1083,14 @@ impl WorkspaceWindow {
                 a.notes.saving.remove(&meta.path);
                 let written = !export && result.is_ok();
                 let msg = match result {
-                    Err(e) => format!("保存失败：{e:#}"),
-                    Ok(()) if export => "已另存带标注副本 · 原书未改动".into(),
+                    Err(e) => trf!("保存失败：{e:#}", [e]),
+                    Ok(()) if export => tr("已另存带标注副本 · 原书未改动").into(),
                     Ok(()) => match a.notes.saved(&meta, marks, layer) {
                         Ok(()) if meta.kind == DocumentKind::Epub => {
-                            "标注已保存到阅读副本 · 原书未改动".into()
+                            tr("标注已保存到阅读副本 · 原书未改动").into()
                         }
-                        Ok(()) => "已保存到 PDF".into(),
-                        Err(e) => format!("PDF 已写入，本地状态保存失败：{e}"),
+                        Ok(()) => tr("已保存到 PDF").into(),
+                        Err(e) => trf!("PDF 已写入，本地状态保存失败：{e}", [e]),
                     },
                 };
                 if written {

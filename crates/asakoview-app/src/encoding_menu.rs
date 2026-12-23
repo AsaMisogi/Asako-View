@@ -40,9 +40,9 @@ impl WorkspaceWindow {
             .p(px(3.))
             .rounded(px(10.));
         for (key, label) in [
-            (EncodingMode::Convert, "转换保存编码"),
-            (EncodingMode::Reopen, "以编码重开"),
-            (EncodingMode::Copy, "另存副本"),
+            (EncodingMode::Convert, tr("转换保存编码")),
+            (EncodingMode::Reopen, tr("以编码重开")),
+            (EncodingMode::Copy, tr("另存副本")),
         ] {
             tabs = tabs.child(
                 self.text_chip(label, Cmd::Encoding(key), key == mode, cx)
@@ -50,10 +50,10 @@ impl WorkspaceWindow {
             );
         }
         let info = match mode {
-            EncodingMode::Convert => "只更改目标格式，按 Ctrl+S 写入原文件",
-            EncodingMode::Reopen if f.path.is_none() => "请先将草稿保存到磁盘",
-            EncodingMode::Reopen => "从磁盘重新解码，所有共享标签同步更新",
-            EncodingMode::Copy => "选择编码后另存为副本，当前文档保持不变",
+            EncodingMode::Convert => tr("只更改目标格式，按 Ctrl+S 写入原文件"),
+            EncodingMode::Reopen if f.path.is_none() => tr("请先将草稿保存到磁盘"),
+            EncodingMode::Reopen => tr("从磁盘重新解码，所有共享标签同步更新"),
+            EncodingMode::Copy => tr("选择编码后另存为副本，当前文档保持不变"),
         };
         let mut list = col()
             .id("encoding-options")
@@ -102,7 +102,11 @@ impl WorkspaceWindow {
             .text_size(ui_size(13.))
             .child(tabs)
             .when(mode == EncodingMode::Convert, |d| {
-                let mut endings = row().px_2().gap_1().child("换行符").child(div().flex_1());
+                let mut endings = row()
+                    .px_2()
+                    .gap_1()
+                    .child(tr("换行符"))
+                    .child(div().flex_1());
                 for ending in [LineEnding::Lf, LineEnding::CrLf] {
                     let selected =
                         f.format.line_ending == ending && f.format.mixed_endings.is_empty();
@@ -170,7 +174,7 @@ impl WorkspaceWindow {
                 let f = file.borrow();
                 let Some(path) = f.path.clone() else { return };
                 if f.saving {
-                    return self.notify("请等待保存完成后再重新打开", cx);
+                    return self.notify(tr("请等待保存完成后再重新打开"), cx);
                 }
                 let revision = f.buf.revision();
                 let format = f.format.clone();
@@ -178,9 +182,11 @@ impl WorkspaceWindow {
                 let confirm = f.is_dirty().then(|| {
                     w.prompt(
                         gpui::PromptLevel::Warning,
-                        "放弃未保存的改动并重新打开？",
-                        Some("所有打开此文件的标签都会重新读取磁盘，原有撤销记录将被清空。"),
-                        &["取消", "放弃改动并重开"],
+                        tr("放弃未保存的改动并重新打开？"),
+                        Some(tr(
+                            "所有打开此文件的标签都会重新读取磁盘，原有撤销记录将被清空。",
+                        )),
+                        &[tr("取消"), tr("放弃改动并重开")],
                         cx,
                     )
                 });
@@ -200,7 +206,7 @@ impl WorkspaceWindow {
                     let _ = this.update(cx, |this, cx| {
                         let new = match result {
                             Ok(f) => f,
-                            Err(e) => return this.notify(format!("重新打开失败：{e:#}"), cx),
+                            Err(e) => return this.notify(trf!("重新打开失败：{e:#}", [e]), cx),
                         };
                         // 等待确认或后台解码时，共享窗口可能继续打字、保存或另存。
                         let f = file.borrow();
@@ -210,7 +216,7 @@ impl WorkspaceWindow {
                             || f.saved_format != saved
                             || f.path.as_ref() != Some(&path)
                         {
-                            return this.notify("文档已变化，未替换正文，请重新选择编码", cx);
+                            return this.notify(tr("文档已变化，未替换正文，请重新选择编码"), cx);
                         }
                         drop(f);
                         *file.borrow_mut() = new;
@@ -228,7 +234,7 @@ impl WorkspaceWindow {
                                 s.flow.reset(s.count(&file.borrow()), top);
                             }
                         }
-                        this.notify(format!("已按 {} 重新打开", encoding.short_label()), cx);
+                        this.notify(trf!("已按 {} 重新打开", encoding.short_label()), cx);
                         text_editor::notify_file(&file, cx);
                     });
                 })

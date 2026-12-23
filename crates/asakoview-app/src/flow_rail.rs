@@ -275,7 +275,7 @@ fn draw_rail(
                 let y = i as f32 * map.step - map.offset;
                 let hit = s.search.hits.binary_search_by_key(&i, |m| m.page).is_ok();
                 micro(
-                    &format!("第 {} 页 ━━━━━━━━━", i + 1),
+                    &trf!("第 {} 页 ━━━━━━━━━", i + 1),
                     y,
                     TokenKind::Heading,
                     hit,
@@ -450,16 +450,16 @@ impl WorkspaceWindow {
             let entry = tab(cx, id);
             let map = Map::measure(&entry.flow().unwrap().list, mini, pdf);
             let unit = if pdf {
-                "页"
+                tr("页")
             } else if entry
                 .text()
                 .is_some_and(|s| s.markdown(&s.file.borrow()).is_some())
             {
-                "块"
+                tr("块")
             } else {
-                "行"
+                tr("行")
             };
-            let title = format!(
+            let title = trf!(
                 "第 {} / {} {} · {:.0}%",
                 (map.first as usize + 1).min(map.count),
                 map.count,

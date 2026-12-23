@@ -1,5 +1,8 @@
 //! AsakoView 原生入口。窗口只存标签 id 与交互态；工作线程和纹理都不绑定 HWND。
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+#[macro_use]
+mod i18n;
+use i18n::tr;
 mod anim;
 mod annotations;
 mod app_state;
@@ -8,6 +11,7 @@ mod associations;
 mod autostart;
 mod backup;
 mod canvas;
+mod components;
 mod ebook;
 mod encoding_menu;
 mod updates;
@@ -21,12 +25,16 @@ mod frame;
 mod icons;
 mod ink;
 mod input;
+#[cfg(windows)]
+mod instance;
+mod market;
 mod mods;
 mod motion;
 mod overlays;
 mod pdf_source_view;
 mod picture;
 mod rail;
+mod routing;
 mod save;
 mod scroll;
 #[cfg(windows)]
@@ -111,6 +119,12 @@ fn main() -> anyhow::Result<()> {
     if asakoview_update::run_helper()? {
         return Ok(());
     }
+    i18n::apply(asakoview_core::config::Language::System);
+    // 安装器只调用白名单注册/卸载操作，不能启动窗口、加载插件或转交给另一个版本。
+    #[cfg(windows)]
+    if associations::setup()? {
+        return Ok(());
+    }
     let mut test = false;
     let mut text_test = false;
     let mut image_test = false;
@@ -134,6 +148,20 @@ fn main() -> anyhow::Result<()> {
             paths.push(PathBuf::from(arg));
         }
     }
+    let (sender, incoming) = async_channel::unbounded();
+    #[cfg(windows)]
+    let _instance = if test {
+        None
+    } else {
+        match instance::acquire(&paths, minimized, safe, sender) {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                instance::alert(&error);
+                return Err(error);
+            }
+        }
+    };
     if image_test {
         anyhow::ensure!(
             !text_test
@@ -210,6 +238,12 @@ placement=["palette"]
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx| {
             cx.set_global(AppState::new(test));
+            if test {
+                // 冒烟断言使用固定语言，不受 CI 机器系统语言影响。
+                i18n::apply(asakoview_core::config::Language::ZhHans);
+            } else {
+                i18n::apply(app(cx).config.language);
+            }
             if image_test {
                 // 复制文件可能保留原始 mtime；测试用文件名前缀保证大图始终排第一。
                 state(cx).config.pictures.sort = asakoview_core::config::PictureSort::Name;
@@ -230,7 +264,7 @@ placement=["palette"]
                 if let Err(e) = autostart::read(&mut state(cx).config) {
                     state(cx)
                         .warning
-                        .get_or_insert_with(|| format!("无法读取开机启动项：{e}"));
+                        .get_or_insert_with(|| trf!("无法读取开机启动项：{e}", [e]));
                 }
                 match tray::install(cx) {
                     Ok(tray) => state(cx).tray = Some(tray),
@@ -254,8 +288,17 @@ placement=["palette"]
             cx.spawn(async move |cx| match open.await {
                 Ok(handle) => {
                     let _ = handle.update(cx, |this, w, cx| {
-                        this.load_tabs(startup.files, restoring.then_some(startup.active), w, cx);
-                        if !test {
+                        if test {
+                            this.load_tabs(startup.files, None, w, cx);
+                        } else {
+                            routing::start(
+                                handle,
+                                startup.files,
+                                restoring.then_some(startup.active),
+                                minimized,
+                                incoming,
+                                cx,
+                            );
                             asakoview_update::started();
                             if !safe && app(cx).config.check_updates {
                                 updates::startup(cx);

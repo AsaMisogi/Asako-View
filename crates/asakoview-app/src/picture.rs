@@ -174,13 +174,13 @@ impl WorkspaceWindow {
         // 按实际可见的整组判断末张；重复顶到边界也要反馈，不能悄悄吞掉操作。
         if index == 0 || index + p.visible().len() == p.files.len() {
             let label = if p.files.len() == 1 {
-                "文件夹里只有这一张"
+                tr("文件夹里只有这一张")
             } else if index == 0 && p.visible().len() == p.files.len() {
-                "已显示全部图片"
+                tr("已显示全部图片")
             } else if index == 0 {
-                "已到第一张"
+                tr("已到第一张")
             } else {
-                "已到最后一张"
+                tr("已到最后一张")
             };
             self.notify(label, cx);
         }

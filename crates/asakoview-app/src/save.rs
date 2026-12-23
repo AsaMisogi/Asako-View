@@ -84,7 +84,7 @@ impl WorkspaceWindow {
         };
         // 另一窗可能在确认期间开始写回；每次推进都重新判断，侧车脏点不参与。
         if app(cx).notes.busy() && plan.target.exits_app(cx.windows().len()) {
-            return self.notify(annotations::WRITING, cx);
+            return self.notify(tr(annotations::WRITING), cx);
         }
         if let Some(id) = plan.next(&self.nav, app(cx)) {
             // 小幅无边框图片的窗口可能窄于保存确认框，先恢复普通窗口。
@@ -178,9 +178,9 @@ impl WorkspaceWindow {
             || image.is_some_and(|s| s.editor.busy());
         let mut actions = row().mt_5().gap_2();
         let labels = if image.is_some() {
-            ["丢弃编辑", "取消", "继续编辑"]
+            [tr("丢弃编辑"), tr("取消"), tr("继续编辑")]
         } else {
-            ["不保存", "取消", "保存"]
+            [tr("不保存"), tr("取消"), tr("保存")]
         };
         for (n, label) in labels.into_iter().enumerate() {
             if n == 1 {
@@ -233,9 +233,9 @@ impl WorkspaceWindow {
                                 .text_color(t.accent)
                                 .child(icon("save", 17.))
                                 .child(if image.is_some() {
-                                    "还有未导出的图片编辑"
+                                    tr("还有未导出的图片编辑")
                                 } else {
-                                    "未保存的更改"
+                                    tr("未保存的更改")
                                 }),
                         )
                         .child(
@@ -246,15 +246,15 @@ impl WorkspaceWindow {
                                 .child(if image.is_some() {
                                     name
                                 } else {
-                                    format!("保存对「{name}」的修改？")
+                                    trf!("保存对「{name}」的修改？", [name])
                                 }),
                         )
                         .child(div().text_color(t.muted).child(if busy {
-                            "正在保存…"
+                            tr("正在保存…")
                         } else if image.is_some() {
-                            "尚未导出的编辑将丢失。继续编辑后可导出副本。"
+                            tr("尚未导出的编辑将丢失。继续编辑后可导出副本。")
                         } else {
-                            "如果不保存，上次保存后的修改将会丢失。"
+                            tr("如果不保存，上次保存后的修改将会丢失。")
                         }))
                         .child(actions),
                 ),
@@ -289,7 +289,7 @@ impl WorkspaceWindow {
             if !copy {
                 file.borrow_mut().queued = true;
             } else {
-                self.save_error("请等本次保存结束再另存为", cx);
+                self.save_error(tr("请等本次保存结束再另存为"), cx);
             }
             return;
         }
@@ -311,7 +311,7 @@ impl WorkspaceWindow {
             name.push('x');
         }
         if export.is_some() {
-            name.insert_str(name.rfind('.').unwrap_or(name.len()), " - 副本");
+            name.insert_str(name.rfind('.').unwrap_or(name.len()), tr(" - 副本"));
         }
         let picker = cx.prompt_for_new_path(dir, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
@@ -327,7 +327,7 @@ impl WorkspaceWindow {
                         };
                         path.set_extension(ext);
                         if path.exists() {
-                            return this.save_error("同名文件已存在，请指定完整文件名", cx);
+                            return this.save_error(tr("同名文件已存在，请指定完整文件名"), cx);
                         }
                     }
                     this.write_text(id, file, path, export, w, cx)
@@ -336,7 +336,7 @@ impl WorkspaceWindow {
                     this.closing = None;
                     cx.notify();
                 }
-                Err(e) => this.save_error(format!("另存为失败：{e}"), cx),
+                Err(e) => this.save_error(trf!("另存为失败：{e}", [e]), cx),
             });
         })
         .detach();
@@ -357,7 +357,7 @@ impl WorkspaceWindow {
             .and_then(TabEntry::text)
             .is_some_and(|s| Rc::ptr_eq(&s.file, &file))
         {
-            return self.save_error("原标签已关闭", cx);
+            return self.save_error(tr("原标签已关闭"), cx);
         }
         let dest = DocumentKind::from_path(&path);
         if file.borrow().office.is_some() {
@@ -365,16 +365,16 @@ impl WorkspaceWindow {
                 || export.is_some()
                 || asakoview_office::OfficeFile::legacy(&path)
             {
-                return self.save_error("Word 请另存为 .docx，Excel 请另存为 .xlsx", cx);
+                return self.save_error(tr("Word 请另存为 .docx，Excel 请另存为 .xlsx"), cx);
             }
         } else if !dest.is_some_and(|k| k.capabilities().text_encoding) {
-            return self.save_error("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档", cx);
+            return self.save_error(tr("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档"), cx);
         }
         if app(cx).shared(&key).is_some_and(|s| !Rc::ptr_eq(&file, &s))
             || app(cx).writing.contains(&key)
             || file.borrow().saving
         {
-            return self.save_error("另一个文档正在使用这个路径", cx);
+            return self.save_error(tr("另一个文档正在使用这个路径"), cx);
         }
         let mut f = file.borrow_mut();
         let format = if let Some(encoding) = export {
@@ -387,7 +387,7 @@ impl WorkspaceWindow {
                             == Some(p)
                     }))
             {
-                return self.save_error("副本不能覆盖原文件，请选择其他路径", cx);
+                return self.save_error(tr("副本不能覆盖原文件，请选择其他路径"), cx);
             }
             FileFormat {
                 encoding,
@@ -396,7 +396,8 @@ impl WorkspaceWindow {
             }
         } else if f.format.lossy {
             if f.key == key {
-                return self.save_error("原文解码有损，请用 Ctrl+Shift+S 另存为 UTF-8 副本", cx);
+                return self
+                    .save_error(tr("原文解码有损，请用 Ctrl+Shift+S 另存为 UTF-8 副本"), cx);
             }
             FileFormat::default()
         } else {
@@ -467,7 +468,7 @@ impl WorkspaceWindow {
             let Some((owner, remaining)) = target else {
                 let _ = initiator.update(cx, |this, _, cx| {
                     if this.closing.as_ref().is_some_and(|p| p.ask == id) {
-                        this.save_error("原标签已关闭，已取消退出", cx);
+                        this.save_error(tr("原标签已关闭，已取消退出"), cx);
                     }
                 });
                 return;
@@ -490,7 +491,7 @@ impl WorkspaceWindow {
             let receiver = if waiting { initiator } else { owner };
             let _ = receiver.update(cx, |this, w, cx| {
                 if let Err(e) = result {
-                    return this.save_error(format!("保存失败：{e:#}"), cx);
+                    return this.save_error(trf!("保存失败：{e:#}", [e]), cx);
                 }
                 if retry {
                     if waiting && let Some(plan) = &mut this.closing {
@@ -499,9 +500,9 @@ impl WorkspaceWindow {
                     return this.save_text(remaining, false, w, cx);
                 }
                 if let Some(encoding) = export {
-                    this.notify(format!("已另存 {} 副本", encoding.short_label()), cx);
+                    this.notify(trf!("已另存 {} 副本", encoding.short_label()), cx);
                 } else {
-                    this.notify("已保存", cx);
+                    this.notify(tr("已保存"), cx);
                 }
                 if this.closing.as_ref().is_some_and(|p| p.ask == id) {
                     this.advance_close(w, cx);

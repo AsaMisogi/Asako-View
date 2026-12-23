@@ -1,6 +1,7 @@
 //! Windows 构建期资源嵌入脚本：把多分辨率 `assets/icon.ico` 与版本元数据写入可执行文件。
 
 fn main() {
+    translations();
     println!("cargo:rerun-if-changed=asakoview.rc");
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
     #[cfg(windows)]
@@ -9,4 +10,62 @@ fn main() {
             .manifest_optional()
             .expect("无法编译并嵌入 Windows 图标资源");
     }
+}
+
+/// 源文同时是键。静态文案直接返回字符串切片；带参数的每个译文都交给 Rust 的
+/// format! 检查参数和格式。宏从调用处接收具名变量，避免展开时丢失标识符作用域。
+fn translations() {
+    use std::{collections::HashSet, fmt::Write};
+    println!("cargo:rerun-if-changed=locales.tsv");
+    let mut seen = HashSet::new();
+    let mut plain = String::from("pub fn tr(key: &'static str) -> &'static str {match key {\n");
+    let mut dynamic = String::from("macro_rules! trf {\n");
+    for line in include_str!("locales.tsv").lines().skip(1) {
+        let cols: Vec<_> = line.split('\t').collect();
+        assert!(
+            cols.len() == 4 && cols.iter().all(|s| !s.trim().is_empty()),
+            "缺少译文：{line}"
+        );
+        let key = cols[0];
+        assert!(seen.insert(key), "重复文案：{key}");
+        if !key.contains('{') {
+            writeln!(plain, r#""{key}" => ["{}"][column()],"#, cols.join("\",\"")).unwrap();
+            continue;
+        }
+        let mut names = Vec::new();
+        for slot in key.split('{').skip(1) {
+            let field = slot.split('}').next().unwrap();
+            let name = field.split(':').next().unwrap();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+            if let Some(width) = field.strip_prefix(":>").and_then(|w| w.strip_suffix('$')) {
+                names.push(width);
+            }
+        }
+        write!(dynamic, "(\"{key}\"").unwrap();
+        if !names.is_empty() {
+            let vars = names
+                .iter()
+                .map(|n| format!("$SLOT{n}:ident"))
+                .collect::<Vec<_>>()
+                .join(",");
+            write!(dynamic, ", [{vars}]").unwrap();
+        }
+        dynamic.push_str(" $(, $arg:expr)* $(,)?) => {match crate::i18n::column() {\n");
+        for (i, value) in cols.iter().enumerate() {
+            let pat = if i == 3 { "_".into() } else { i.to_string() };
+            write!(dynamic, "{pat} => format!(\"{value}\" $(, $arg)*").unwrap();
+            for name in &names {
+                write!(dynamic, ", {name}=$SLOT{name}").unwrap();
+            }
+            dynamic.push_str("),\n");
+        }
+        dynamic.push_str("}};\n");
+    }
+    plain.push_str("_ => key }}\n");
+    dynamic.push_str("}\n");
+    let dest =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("translations.rs");
+    std::fs::write(dest, plain + &dynamic).unwrap();
 }

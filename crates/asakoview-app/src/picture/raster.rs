@@ -386,7 +386,7 @@ pub(super) fn receive(
         }
         Err(error) => {
             a.player = None;
-            a.error = Some(format!("动图播放失败：{error:#}"));
+            a.error = Some(trf!("动图播放失败：{error:#}", [error]));
         }
     }
     cx.notify(owner);

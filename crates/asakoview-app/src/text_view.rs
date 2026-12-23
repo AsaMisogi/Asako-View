@@ -481,7 +481,7 @@ impl Painter<'_> {
                 let a = &s.style;
                 let from = value.len();
                 if a.image.is_some() {
-                    value.push_str(&format!("〔图片 · {}〕", s.text));
+                    value.push_str(&trf!("〔图片 · {}〕", s.text));
                 } else if s.text.contains('\n') {
                     value.push_str(&s.text.replace('\n', " "));
                 } else {
@@ -672,11 +672,11 @@ impl Painter<'_> {
                 let (color, title) = match callout {
                     Some(c) => {
                         let (tone, caption) = match c.kind {
-                            CalloutKind::Tip => (0x489878, "提示"),
-                            CalloutKind::Important => (0x9573bf, "重要"),
-                            CalloutKind::Warning => (0xc68c2c, "注意"),
-                            CalloutKind::Caution => (0xc15c56, "警告"),
-                            CalloutKind::Note => (0x4c8aae, "笔记"),
+                            CalloutKind::Tip => (0x489878, tr("提示")),
+                            CalloutKind::Important => (0x9573bf, tr("重要")),
+                            CalloutKind::Warning => (0xc68c2c, tr("注意")),
+                            CalloutKind::Caution => (0xc15c56, tr("警告")),
+                            CalloutKind::Note => (0x4c8aae, tr("笔记")),
                         };
                         (
                             mix(rgb(tone), t.ink, 0.22),
@@ -895,7 +895,7 @@ impl Painter<'_> {
                                     .cursor_pointer()
                                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
                                     .child(icon("copy", 13.))
-                                    .child("复制代码")
+                                    .child(tr("复制代码"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
@@ -905,8 +905,8 @@ impl Painter<'_> {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
-                                            let _ =
-                                                view.update(cx, |v, cx| v.notify("已复制代码", cx));
+                                            let _ = view
+                                                .update(cx, |v, cx| v.notify(tr("已复制代码"), cx));
                                         }
                                     }),
                             ),
@@ -1001,9 +1001,9 @@ impl Painter<'_> {
                     .and_then(Path::parent)
                     .map(|p| p.join(url.replace("%20", " ")));
                 let label = if alt.trim().is_empty() {
-                    "插图暂不可用".to_string()
+                    tr("插图暂不可用").to_string()
                 } else {
-                    format!("插图　·　{alt}")
+                    trf!("插图　·　{alt}", [alt])
                 };
                 let d = col()
                     .rounded_lg()
@@ -1300,7 +1300,7 @@ impl WorkspaceWindow {
                     }
                     cx.write_to_clipboard(ClipboardItem::new_string(value));
                     if cmd == Copy {
-                        self.notify("已复制选中文字", cx);
+                        self.notify(tr("已复制选中文字"), cx);
                         return true;
                     }
                 }
@@ -1323,7 +1323,7 @@ impl WorkspaceWindow {
                     && tab(cx, id).text().is_some()
                 {
                     self.notify(
-                        "无法编辑：请检查工作表保护和粘贴范围，不能跨表或超出当前行列",
+                        tr("无法编辑：请检查工作表保护和粘贴范围，不能跨表或超出当前行列"),
                         cx,
                     );
                 }
@@ -1444,10 +1444,8 @@ impl WorkspaceWindow {
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
                 })
                 .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        Tip::shortcut(format!("切换{} / {}", labels[0], labels[1]), "Ctrl+E")
-                    })
-                    .into()
+                    cx.new(|_| Tip::shortcut(trf!("切换{} / {}", labels[0], labels[1]), "Ctrl+E"))
+                        .into()
                 })
                 .child(label);
             pill = pill.child(button);
@@ -1458,13 +1456,19 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let wide = w.viewport_size().width > px(840.);
         if self.supports(Cmd::SvgPreview, cx) {
-            left =
-                left.child(self.button("picture", "在新标签预览 SVG", Cmd::SvgPreview, false, cx));
+            left = left.child(self.button(
+                "picture",
+                tr("在新标签预览 SVG"),
+                Cmd::SvgPreview,
+                false,
+                cx,
+            ));
         }
         if tab(cx, id).pdf().is_some() {
-            left = left.child(self.text_chip("导出纯文本…", Cmd::ExportText, false, cx));
+            left = left.child(self.text_chip(tr("导出纯文本…"), Cmd::ExportText, false, cx));
         } else {
-            left = left.child(self.button("save", "保存|Ctrl+S", Cmd::SaveText(false), false, cx));
+            left =
+                left.child(self.button("save", tr("保存|Ctrl+S"), Cmd::SaveText(false), false, cx));
         }
         row()
             .flex_none()
@@ -1484,7 +1488,7 @@ impl WorkspaceWindow {
             .child(line(t))
             .child(self.button(
                 "search",
-                "全文搜索|Ctrl+F",
+                tr("全文搜索|Ctrl+F"),
                 Cmd::Search,
                 self.find_open(cx),
                 cx,
@@ -1499,7 +1503,7 @@ impl WorkspaceWindow {
                 |d| {
                     d.child(self.button(
                         "down",
-                        "工具栏 Mod 命令",
+                        tr("工具栏 Mod 命令"),
                         Cmd::Extensions(asakoview_plugin::Placement::Toolbar),
                         false,
                         cx,
@@ -1509,22 +1513,22 @@ impl WorkspaceWindow {
             .child(self.button(
                 "minimap",
                 if app(cx).config.minimap_rail {
-                    "切换常规滚动条"
+                    tr("切换常规滚动条")
                 } else {
-                    "切换文本缩略图条"
+                    tr("切换文本缩略图条")
                 },
                 Cmd::Minimap,
                 app(cx).config.minimap_rail,
                 cx,
             ))
-            .child(self.button("keys", "命令面板|Ctrl+K", Cmd::Palette, false, cx))
+            .child(self.button("keys", tr("命令面板|Ctrl+K"), Cmd::Palette, false, cx))
             .child(self.theme_button(cx))
             .when(wide, |d| {
-                d.child(self.button("puzzle", "插件与 Mod", Cmd::Mods, false, cx))
+                d.child(self.button("puzzle", tr("插件与 Mod"), Cmd::Mods, false, cx))
             })
-            .child(self.button("settings", "阅读设置|Ctrl+,", Cmd::Settings, false, cx))
+            .child(self.button("settings", tr("阅读设置|Ctrl+,"), Cmd::Settings, false, cx))
             .child(self.bare_button(cx))
-            .child(self.button("focus", "纯净阅读|F11", Cmd::Clean, self.clean, cx))
+            .child(self.button("focus", tr("纯净阅读|F11"), Cmd::Clean, self.clean, cx))
     }
     fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
         let t = theme(cx);
@@ -1540,19 +1544,19 @@ impl WorkspaceWindow {
             {
                 (
                     office::status(book, &file.buf, f.head).unwrap_or_default(),
-                    "Tab 换列 · Enter 换行".into(),
+                    tr("Tab 换列 · Enter 换行").into(),
                 )
             } else {
                 (
                     format!("{}:{} ", r + 1, col + 1),
-                    format!("{} 字符 · {} 汉字", st.chars, st.han),
+                    trf!("{} 字符 · {} 汉字", st.chars, st.han),
                 )
             }
         } else {
             let s = e.pdf().unwrap();
             (
-                format!("只读　{} / {}", s.source.current() + 1, s.meta.pages.len()),
-                "PDF 文字层".into(),
+                trf!("只读　{} / {}", s.source.current() + 1, s.meta.pages.len()),
+                tr("PDF 文字层").into(),
             )
         };
         let width = width / c.ui_font_scale;
@@ -1600,7 +1604,7 @@ impl WorkspaceWindow {
                                         if format.mixed_endings.is_empty() {
                                             format.line_ending.label()
                                         } else {
-                                            "混合"
+                                            tr("混合")
                                         },
                                         Cmd::Encoding(EncodingMode::Convert),
                                         false,
@@ -1617,9 +1621,9 @@ impl WorkspaceWindow {
                     .when(width > 540., |d| d.child(div().px_1().child(status)))
                     .child(self.text_chip(
                         if c.source_word_wrap {
-                            "自动换行"
+                            tr("自动换行")
                         } else {
-                            "不换行"
+                            tr("不换行")
                         },
                         Cmd::Wrap,
                         c.source_word_wrap,
@@ -1767,14 +1771,14 @@ impl WorkspaceWindow {
                     .p_1()
                     .child(self.button_in(
                         anim::IconId("selection", "copy", 0),
-                        "复制|Ctrl+C",
+                        tr("复制|Ctrl+C"),
                         Cmd::Copy,
                         false,
                         cx,
                     ))
                     .child(self.button_in(
                         anim::IconId("selection", "web", 0),
-                        "用 Bing 搜索所选文字 ↗",
+                        tr("用 Bing 搜索所选文字 ↗"),
                         Cmd::WebSearch,
                         false,
                         cx,
@@ -1812,7 +1816,9 @@ impl WorkspaceWindow {
                 page = page.child(office::controls(id, s, book, column, size, cx));
             }
             let hint = if f.format.lossy {
-                Some("解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。")
+                Some(tr(
+                    "解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。",
+                ))
             } else if reading && f.preview.pretty.is_some() {
                 // JSON 还在输入、暂缺引号或逗号时保持原有版面。离开编辑且仍无效才展示原文提示。
                 None

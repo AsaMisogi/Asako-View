@@ -20,7 +20,7 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
         files: true,
         directories: false,
         multiple: true,
-        prompt: Some("选择要应用同一组编辑的图片".into()),
+        prompt: Some(tr("选择要应用同一组编辑的图片").into()),
     });
     async move {
         let Some(inputs) = files.await?? else {
@@ -31,7 +31,7 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
                 && inputs
                     .iter()
                     .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
-            "批量导出只接受支持的图片格式"
+            tr("批量导出只接受支持的图片格式")
         );
         Ok(Some(inputs))
     }
@@ -61,7 +61,7 @@ impl WorkspaceWindow {
                         cx.notify();
                     }
                     Ok(None) => {}
-                    Err(error) => this.notify(format!("选择失败：{error:#}"), cx),
+                    Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
                 }
             });
         })
@@ -99,7 +99,7 @@ impl WorkspaceWindow {
                         files: false,
                         directories: true,
                         multiple: false,
-                        prompt: Some("选择存放图片副本的文件夹".into()),
+                        prompt: Some(tr("选择存放图片副本的文件夹").into()),
                     })
                 })?;
                 Ok(folder
@@ -133,7 +133,7 @@ impl WorkspaceWindow {
                 match result {
                     Ok(Some(plan)) if !e.busy() => this.run_export(id, plan, cx),
                     Err(err) => {
-                        e.notice = format!("导出失败：{err:#}");
+                        e.notice = trf!("导出失败：{err:#}", [err]);
                         let message = e.notice.clone();
                         this.notify(message, cx);
                     }
@@ -229,13 +229,18 @@ impl WorkspaceWindow {
                 let stopped = successes + failures.len() < total;
                 let summary = if !batch {
                     match &last_output {
-                        Some(path) => format!("已导出：{}", path.display()),
-                        None => format!("导出失败：{}", failures.join("；")),
+                        Some(path) => trf!("已导出：{}", path.display()),
+                        None => trf!("导出失败：{}", failures.join("；")),
                     }
                 } else {
-                    let status = if stopped { "已停止" } else { "批量完成" };
-                    format!(
+                    let status = if stopped {
+                        tr("已停止")
+                    } else {
+                        tr("批量完成")
+                    };
+                    trf!(
                         "{status} · {successes}/{total} 张已导出，{} 张失败",
+                        [status, successes, total],
                         failures.len()
                     )
                 };

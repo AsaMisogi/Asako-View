@@ -1,4 +1,5 @@
 /target/
+/PDFium/
 /fetch-*/
 /Calibre Portable/
 /calibre-portable-installer-*.exe

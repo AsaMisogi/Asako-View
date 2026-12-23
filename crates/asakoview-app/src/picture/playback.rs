@@ -179,9 +179,9 @@ fn run(
                 }
                 let (pixels, _) = stream
                     .as_mut()
-                    .context("文件已不是可播放动图")?
+                    .context(tr("文件已不是可播放动图"))?
                     .next()
-                    .context("动图帧数与索引不符")??;
+                    .context(tr("动图帧数与索引不符"))??;
                 next += 1;
                 if next <= target {
                     continue;

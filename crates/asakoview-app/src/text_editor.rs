@@ -1098,7 +1098,7 @@ impl WorkspaceWindow {
         drop(f);
         if let Some((range, value)) = change {
             if !replace(id, range, &value, false, cx) {
-                self.notify("请在同一张未保护的工作表内编辑", cx);
+                self.notify(tr("请在同一张未保护的工作表内编辑"), cx);
             }
             w.notify_text_input_changed(&self.focus);
         } else {

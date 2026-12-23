@@ -21,6 +21,7 @@ pub(super) fn set_target(next: Option<TabDockTarget>, cx: &mut App) {
 }
 
 pub fn window_closed(cx: &mut App, id: WindowId) {
+    state(cx).routing.closed(id);
     if app(cx)
         .tab_dock
         .is_some_and(|d| d.source_window == id || d.target_window == id)
@@ -228,7 +229,7 @@ impl WorkspaceWindow {
             state(cx).focused = Some(d.target_window);
             self.remove(id, true, w, cx);
         } else {
-            self.message = Some("无法合并，目标窗口已关闭或正忙".into());
+            self.message = Some(tr("无法合并，目标窗口已关闭或正忙").into());
             cx.notify();
         }
     }

@@ -105,7 +105,7 @@ impl OfficeFile {
                 .map(|d| PathBuf::from(&root).join(d).join(name))
             })
             .find(|p| p.is_absolute() && p.is_file())
-            .context("未找到 Microsoft Office 旧格式转换器，请先将文件另存为 .docx 或 .xlsx")?;
+            .context(MissingConverter)?;
         let dir = tempfile::tempdir()?;
         let output = dir
             .path()

@@ -196,3 +196,13 @@ impl OfficeFile {
         Ok(saved)
     }
 }
+
+/// 供桌面前端区分“缺少可选组件”和“文档内容有误”，避免根据本地化文本猜测错误种类。
+#[derive(Debug)]
+pub struct MissingConverter;
+impl std::fmt::Display for MissingConverter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未找到 Microsoft Office 旧格式转换器，请先将文件另存为 .docx 或 .xlsx")
+    }
+}
+impl std::error::Error for MissingConverter {}

@@ -64,11 +64,11 @@ impl WorkspaceWindow {
         let height = if stacked { 80. } else { 40. };
         let tracks = animated.into_iter().map(|(slot, player)| {
             let label = if p.visible().len() == 1 {
-                "动图"
+                tr("动图")
             } else if (slot == 0) != p.right_to_left() {
-                "左图"
+                tr("左图")
             } else {
-                "右图"
+                tr("右图")
             };
             row()
                 .w(px(span))
@@ -154,8 +154,16 @@ impl WorkspaceWindow {
         let count = player.timeline.count();
         let digits = count.ilog10() as usize + 1;
         let last = time(total);
-        let frames = format!("{:>digits$} / {count} 帧", player.current + 1);
-        let hint = if player.paused { "播放" } else { "暂停" };
+        let frames = trf!(
+            "{:>digits$} / {count} 帧",
+            [digits, count],
+            player.current + 1
+        );
+        let hint = if player.paused {
+            tr("播放")
+        } else {
+            tr("暂停")
+        };
         let show_time = width > 450. && last.len() <= 10;
         row()
             .w_full()
@@ -164,7 +172,7 @@ impl WorkspaceWindow {
             .gap(px(13.))
             .text_size(ui_size(12.))
             .whitespace_nowrap()
-            .when(width > 265. || label != "动图", |bar| {
+            .when(width > 265. || label != tr("动图"), |bar| {
                 bar.child(
                     div()
                         .text_color(t.muted)

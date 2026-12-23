@@ -243,9 +243,9 @@ impl WorkspaceWindow {
             .child(icon("book", 17.).text_color(t.accent))
             .child(div().flex_1().min_w_0().truncate().child(p.title.clone()))
             .child(div().text_color(t.muted).child(if ready {
-                "全本已排好"
+                tr("全本已排好")
             } else {
-                "开篇试读 · 正在排版"
+                tr("开篇试读 · 正在排版")
             }))
             .child(
                 row()
@@ -258,9 +258,9 @@ impl WorkspaceWindow {
                     .bg(t.soft)
                     .hover(|b| b.bg(t.accent).text_color(t.surface))
                     .child(if ready {
-                        "进入全本  ↵"
+                        tr("进入全本  ↵")
                     } else {
-                        "转入后台"
+                        tr("转入后台")
                     })
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.opening.dismiss(w, cx);

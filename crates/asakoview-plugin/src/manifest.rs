@@ -78,10 +78,14 @@ pub struct Manifest {
 }
 #[derive(Debug)]
 pub struct Plugin {
+    /// 市场安装后必须明确启用，即使设置尚未落盘也不能自动执行。
+    pub pending: bool,
     pub directory: PathBuf,
     pub manifest: Manifest,
     pub enabled: bool,
 }
+
+pub const PENDING: &str = ".asakoview-pending";
 
 /// 扫描一个根目录。不存在代表尚未安装；单个坏清单独立返回错误，不遮住其它插件。
 pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
@@ -111,8 +115,10 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
         result.push(
             (|| -> Result<Plugin> {
                 let manifest: Manifest = toml::from_str(&source?)?;
-                let enabled = !disabled.contains(&manifest.id);
+                let pending = directory.join(PENDING).try_exists()?;
+                let enabled = !pending && !disabled.contains(&manifest.id);
                 Ok(Plugin {
+                    pending,
                     directory,
                     manifest,
                     enabled,

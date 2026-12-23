@@ -19,20 +19,22 @@ pub(super) fn chord(m: &gpui::Modifiers, key: &str) -> String {
 }
 fn display(key: &str) -> String {
     match key {
-        "" => "未设置".into(),
+        "" => tr("未设置").into(),
         "left" => "←".into(),
         "right" => "→".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
-        _ => key.to_uppercase().replace("WHEEL", "滚轮"),
+        _ => key.to_uppercase().replace("WHEEL", tr("滚轮")),
     }
 }
-const SORTS: [(PictureSort, &str); 4] = [
-    (PictureSort::Modified, "时间"),
-    (PictureSort::Name, "名称"),
-    (PictureSort::Size, "大小"),
-    (PictureSort::Type, "类型"),
-];
+fn sorts() -> [(PictureSort, &'static str); 4] {
+    [
+        (PictureSort::Modified, tr("时间")),
+        (PictureSort::Name, tr("名称")),
+        (PictureSort::Size, tr("大小")),
+        (PictureSort::Type, tr("类型")),
+    ]
+}
 fn chip(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -63,33 +65,35 @@ fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
 /// 录制和派发共用冲突表；旧配置即使已有冲突，也不抢走窗口命令。
 fn reserved(key: &str) -> Option<&'static str> {
     Some(match key {
-        "f10" => "切换无边框",
-        "f11" | "ctrl+shift+f" => "纯净阅读",
-        "f5" => "重新加载图片与文件夹",
-        "space" => "播放或暂停动图",
-        "ctrl+k" => "命令面板",
-        "ctrl+n" => "新建 Markdown 草稿",
-        "ctrl+t" => "新建主页",
-        "ctrl+o" => "打开文件",
-        "ctrl+shift+o" => "在新窗口打开",
-        "ctrl+w" => "关闭标签页",
-        "ctrl+q" => "退出应用",
-        "ctrl+," | "ctrl+，" | "ctrl+comma" => "阅读设置",
-        "alt+home" => "切换主页",
-        "ctrl+tab" | "ctrl+shift+tab" => "切换标签页",
-        "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => "编辑图片与导出",
-        "ctrl+c" => "复制图片",
-        "ctrl+d" => "收藏夹",
-        "ctrl+\\" | "ctrl+backslash" => "切换分栏",
-        "ctrl+shift+b" => "收起或展开工具栏与底栏",
-        "ctrl+shift+e" => "文件树",
-        "ctrl+g" => "跳转页码",
-        "ctrl+f" => "查找",
-        "ctrl++" | "ctrl+=" | "ctrl+shift++" | "ctrl+shift+=" | "ctrl+plus" | "ctrl+add" => "放大",
-        "ctrl+-" | "ctrl+minus" | "ctrl+subtract" => "缩小",
-        "ctrl+0" => "实际大小",
-        "ctrl+1" => "适应宽度",
-        "ctrl+2" => "适应窗口",
+        "f10" => tr("切换无边框"),
+        "f11" | "ctrl+shift+f" => tr("纯净阅读"),
+        "f5" => tr("重新加载图片与文件夹"),
+        "space" => tr("播放或暂停动图"),
+        "ctrl+k" => tr("命令面板"),
+        "ctrl+n" => tr("新建 Markdown 草稿"),
+        "ctrl+t" => tr("新建主页"),
+        "ctrl+o" => tr("打开文件"),
+        "ctrl+shift+o" => tr("在新窗口打开"),
+        "ctrl+w" => tr("关闭标签页"),
+        "ctrl+q" => tr("退出应用"),
+        "ctrl+," | "ctrl+，" | "ctrl+comma" => tr("阅读设置"),
+        "alt+home" => tr("切换主页"),
+        "ctrl+tab" | "ctrl+shift+tab" => tr("切换标签页"),
+        "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => tr("编辑图片与导出"),
+        "ctrl+c" => tr("复制图片"),
+        "ctrl+d" => tr("收藏夹"),
+        "ctrl+\\" | "ctrl+backslash" => tr("切换分栏"),
+        "ctrl+shift+b" => tr("收起或展开工具栏与底栏"),
+        "ctrl+shift+e" => tr("文件树"),
+        "ctrl+g" => tr("跳转页码"),
+        "ctrl+f" => tr("查找"),
+        "ctrl++" | "ctrl+=" | "ctrl+shift++" | "ctrl+shift+=" | "ctrl+plus" | "ctrl+add" => {
+            tr("放大")
+        }
+        "ctrl+-" | "ctrl+minus" | "ctrl+subtract" => tr("缩小"),
+        "ctrl+0" => tr("实际大小"),
+        "ctrl+1" => tr("适应宽度"),
+        "ctrl+2" => tr("适应窗口"),
         _ => return None,
     })
 }
@@ -118,10 +122,10 @@ impl WorkspaceWindow {
             if name != "escape" {
                 let key = chord(&k.modifiers, name);
                 if k.modifiers.platform {
-                    self.notify("系统快捷键不能用来翻页，请换一个", cx);
+                    self.notify(tr("系统快捷键不能用来翻页，请换一个"), cx);
                 } else if let Some(usage) = reserved(&key) {
                     self.notify(
-                        format!("{} 已用于「{usage}」，请换一个键", display(&key)),
+                        trf!("{} 已用于「{usage}」，请换一个键", [usage], display(&key)),
                         cx,
                     );
                 } else {
@@ -182,7 +186,7 @@ impl WorkspaceWindow {
         let p = &app(cx).config.pictures;
         let t = theme(cx);
         let mut choices = row().gap(px(2.));
-        for (sort, name) in SORTS {
+        for (sort, name) in sorts() {
             choices = choices.child(
                 chip(format!("{prefix}-{name}"), name, p.sort == sort, t)
                     .on_click(cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.sort = sort))),
@@ -192,9 +196,9 @@ impl WorkspaceWindow {
             chip(
                 format!("{prefix}-reverse"),
                 if p.descending {
-                    "降序 ↓"
+                    tr("降序 ↓")
                 } else {
-                    "升序 ↑"
+                    tr("升序 ↑")
                 },
                 false,
                 t,
@@ -223,34 +227,33 @@ impl WorkspaceWindow {
                             .text_color(t.accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(icon("picture", 17.))
-                            .child("图片浏览"),
+                            .child(tr("图片浏览")),
                     )
-                    .child(chip("reset-picture", "恢复看图默认值", false, t).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.picture_binding = None;
-                            set_pref(cx, |p| *p = PicturePrefs::default());
-                        }),
-                    )),
+                    .child(
+                        chip("reset-picture", tr("恢复看图默认值"), false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.picture_binding = None;
+                                set_pref(cx, |p| *p = PicturePrefs::default());
+                            }),
+                        ),
+                    ),
             )
             .child(
                 row()
                     .justify_between()
-                    .child("文件夹排序")
+                    .child(tr("文件夹排序"))
                     .child(self.sort_choices("config-sort", cx)),
             )
-            .child(
-                div()
-                    .text_color(t.muted)
-                    .text_size(ui_size(12.))
-                    .child("时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。"),
-            );
+            .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
+                "时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。",
+            )));
         let mut bindings = row().justify_between();
-        for (i, label) in ["上一张", "下一张"].into_iter().enumerate() {
+        for (i, label) in [tr("上一张"), tr("下一张")].into_iter().enumerate() {
             let mut keys = row().gap_1().child(label);
             for slot in [i, i + 2] {
                 let active = self.picture_binding == Some(slot);
                 let name = if active {
-                    "请按键…".into()
+                    tr("请按键…").into()
                 } else {
                     display(&p.keys[slot])
                 };
@@ -274,7 +277,7 @@ impl WorkspaceWindow {
             bindings = bindings.child(keys);
         }
         card = card.child(bindings);
-        for (i, label) in ["切换图片", "缩放图片"].into_iter().enumerate() {
+        for (i, label) in [tr("切换图片"), tr("缩放图片")].into_iter().enumerate() {
             let mut buttons = row().gap_1();
             for key in ["wheel", "ctrl+wheel", "shift+wheel", "alt+wheel"] {
                 let active = if i == 0 {
@@ -321,7 +324,7 @@ impl WorkspaceWindow {
             .gap(px(3.))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .child(self.tree_button(cx))
-            .child(self.button("open", "打开文件|Ctrl+O", Cmd::Open, false, cx))
+            .child(self.button("open", tr("打开文件|Ctrl+O"), Cmd::Open, false, cx))
             .child(line(t));
         if width > 840. {
             tools = tools
@@ -329,19 +332,19 @@ impl WorkspaceWindow {
                     div()
                         .text_size(ui_size(12.))
                         .text_color(t.muted)
-                        .child("排序"),
+                        .child(tr("排序")),
                 )
                 .child(self.sort_choices("bar-sort", cx));
         } else if width > 420. {
             tools = tools.child(
-                chip("compact-sort", "排序", false, t)
+                chip("compact-sort", tr("排序"), false, t)
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Reading, w, cx))),
             );
         }
         if width > 930. {
             tools = tools.child(self.button(
                 "refresh",
-                "重新读取文件夹与原图|F5",
+                tr("重新读取文件夹与原图|F5"),
                 Cmd::PictureReload,
                 false,
                 cx,
@@ -349,8 +352,8 @@ impl WorkspaceWindow {
         }
         tools = tools.child(line(t));
         for (mode, label) in [
-            (PageLayoutMode::Single, "单页"),
-            (PageLayoutMode::Double, "双页"),
+            (PageLayoutMode::Single, tr("单页")),
+            (PageLayoutMode::Double, tr("双页")),
         ] {
             tools = tools.child(
                 chip(
@@ -367,7 +370,11 @@ impl WorkspaceWindow {
             tools = tools.child(
                 chip(
                     "pic-side",
-                    if rtl { "右 → 左" } else { "左 → 右" },
+                    if rtl {
+                        tr("右 → 左")
+                    } else {
+                        tr("左 → 右")
+                    },
                     false,
                     t,
                 )
@@ -385,10 +392,10 @@ impl WorkspaceWindow {
             );
         }
         tools = tools
-            .child(self.button("rotate", "顺时针旋转视图", Cmd::Rotate, false, cx))
+            .child(self.button("rotate", tr("顺时针旋转视图"), Cmd::Rotate, false, cx))
             .child(self.button(
                 "minimap",
-                "放大时显示定位小窗",
+                tr("放大时显示定位小窗"),
                 Cmd::Minimap,
                 p.prefs.minimap,
                 cx,
@@ -397,9 +404,9 @@ impl WorkspaceWindow {
             chip(
                 "pic-edit",
                 if width > 660. {
-                    "编辑与导出"
+                    tr("编辑与导出")
                 } else {
-                    "编辑"
+                    tr("编辑")
                 },
                 true,
                 t,
@@ -413,7 +420,7 @@ impl WorkspaceWindow {
         }
         tools.child(self.bare_button(cx)).child(self.button(
             "settings",
-            "阅读与编辑设置|Ctrl+,",
+            tr("阅读与编辑设置|Ctrl+,"),
             Cmd::Settings,
             false,
             cx,
@@ -486,9 +493,9 @@ impl WorkspaceWindow {
             .px(px(10.))
             .gap(px(3.))
             .child(if rtl {
-                self.button("prev", "下一张", Cmd::Next, false, cx)
+                self.button("prev", tr("下一张"), Cmd::Next, false, cx)
             } else {
-                self.button("prev", "上一张", Cmd::Prev, false, cx)
+                self.button("prev", tr("上一张"), Cmd::Prev, false, cx)
             })
             .child(
                 chip("pic-index", index, false, t)
@@ -496,9 +503,9 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Go, w, cx))),
             )
             .child(if rtl {
-                self.button("next", "上一张", Cmd::Prev, false, cx)
+                self.button("next", tr("上一张"), Cmd::Prev, false, cx)
             } else {
-                self.button("next", "下一张", Cmd::Next, false, cx)
+                self.button("next", tr("下一张"), Cmd::Next, false, cx)
             });
         let width = width / app(cx).config.ui_font_scale.max(1.);
         if width > 730.
@@ -519,7 +526,7 @@ impl WorkspaceWindow {
         bar = bar
             .child(div().flex_1())
             .when(width > 440., |b| {
-                b.child(self.button("minus", "缩小|Ctrl+-", Cmd::Scale(0.8), false, cx))
+                b.child(self.button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8), false, cx))
             })
             .when(width > 305., |b| {
                 b.child(
@@ -530,19 +537,19 @@ impl WorkspaceWindow {
                 )
             })
             .when(width > 440., |b| {
-                b.child(self.button("plus", "放大|Ctrl+=", Cmd::Scale(1.25), false, cx))
+                b.child(self.button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25), false, cx))
                     .child(line(t))
             })
             .when(width > 365., |b| {
-                b.child(self.button("width", "适应宽度|Ctrl+1", Cmd::Fit(true), false, cx))
+                b.child(self.button("width", tr("适应宽度|Ctrl+1"), Cmd::Fit(true), false, cx))
             })
             .when(width > 220., |b| {
-                b.child(self.button("fit", "适应窗口|Ctrl+2", Cmd::Fit(false), false, cx))
+                b.child(self.button("fit", tr("适应窗口|Ctrl+2"), Cmd::Fit(false), false, cx))
             })
             .when(width > 255., |b| {
                 b.child(self.button(
                     "actual",
-                    "实际大小|Ctrl+0",
+                    tr("实际大小|Ctrl+0"),
                     Cmd::Zoom(1.),
                     p.camera.zoom == 1.,
                     cx,

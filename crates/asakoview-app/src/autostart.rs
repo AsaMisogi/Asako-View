@@ -75,6 +75,10 @@ pub fn read(c: &mut AppConfig) -> io::Result<()> {
     Ok(())
 }
 
+pub fn remove() -> io::Result<()> {
+    write(None)
+}
+
 fn write(value: Option<&[u16]>) -> io::Result<()> {
     let mut key = null_mut();
     // SAFETY: 只申请当前用户本键的 KEY_SET_VALUE；关掉开关只删自己的值，绝不删键。
@@ -136,7 +140,7 @@ fn commit(
 }
 pub fn change(a: &mut AppState, enabled: bool, minimized: bool) -> io::Result<()> {
     if a.test || cfg!(test) {
-        return Err(io::Error::other("隔离模式禁止修改开机启动项"));
+        return Err(io::Error::other(tr("隔离模式禁止修改开机启动项")));
     }
     commit(&mut a.config, enabled, minimized, write)
 }

@@ -64,6 +64,29 @@ pub(crate) fn pack(
         archive.write_all(&data)?;
         files.push(Blob::read(&data));
     }
+    // PDFium 声明供首次解压使用。更新器仍只按白名单提取两个可执行文件；
+    // 不把归档中的任意路径变成更新时的写入目标。
+    let notices = root.join("PDFium");
+    if notices.is_dir() {
+        let mut paths = vec![notices.join("LICENSE")];
+        for entry in fs::read_dir(notices.join("licenses"))? {
+            let path = entry?.path();
+            ensure!(fs::symlink_metadata(&path)?.is_file(), "无效许可证文件");
+            paths.push(path);
+        }
+        paths.sort();
+        for path in paths {
+            let name = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            archive.start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )?;
+            archive.write_all(&fs::read(path)?)?;
+        }
+    }
     archive.finish()?;
     let full = Blob::read(&fs::read(&path)?);
     let mut m = Manifest {

@@ -31,11 +31,11 @@ pub fn tab_mut(cx: &mut App, id: TabId) -> &mut TabEntry {
 /// 界面文案按内容区分，书签和插件仍使用原有的 Reading / Source。
 pub fn mode_labels(kind: DocumentKind) -> [&'static str; 2] {
     match kind {
-        DocumentKind::Pdf => ["页面", "提取文字"],
-        DocumentKind::Epub => ["阅览", "提取文字"],
-        DocumentKind::Word => ["阅览", "正文"],
-        DocumentKind::Workbook => ["表格", "数据"],
-        _ => ["阅览", "源码"],
+        DocumentKind::Pdf => [tr("页面"), tr("提取文字")],
+        DocumentKind::Epub => [tr("阅览"), tr("提取文字")],
+        DocumentKind::Word => [tr("阅览"), tr("正文")],
+        DocumentKind::Workbook => [tr("表格"), tr("数据")],
+        _ => [tr("阅览"), tr("源码")],
     }
 }
 
@@ -50,7 +50,7 @@ impl TabEntry {
 
     pub fn mode_command(&self) -> String {
         let [reading, source] = self.mode_labels();
-        format!("切换{reading} / {source}")
+        trf!("切换{reading} / {source}", [reading, source])
     }
 
     pub fn transfer_to(&mut self, owner: gpui::EntityId) {
@@ -158,7 +158,7 @@ impl TabEntry {
             _ => self
                 .tree
                 .as_ref()
-                .map_or_else(|| "主页".into(), |t| t.title()),
+                .map_or_else(|| tr("主页").into(), |t| t.title()),
         }
     }
     pub fn capabilities(&self) -> DocumentCapabilities {
@@ -269,7 +269,7 @@ impl Preview {
             match serde_json::from_str::<serde_json::Value>(text) {
                 Ok(_) => Some(TextBuffer::new(&format_json(text))),
                 Err(e) => {
-                    invalid = Some(format!(
+                    invalid = Some(trf!(
                         "JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文",
                         e.line(),
                         e.column()
@@ -426,14 +426,14 @@ impl TextFile {
         path: Option<PathBuf>,
         encoding: Option<asakoview_text::TextEncoding>,
     ) -> anyhow::Result<Self> {
-        Self::open(path, encoding, "未命名.md".into())
+        Self::open(path, encoding, tr("未命名.md").into())
     }
     /// 草稿名仅用于识别语法、标签和另存为的建议名，不是磁盘路径。
     pub fn draft_name(ext: &str, number: usize) -> String {
         if number == 1 {
-            format!("未命名.{ext}")
+            trf!("未命名.{ext}", [ext])
         } else {
-            format!("未命名 {number}.{ext}")
+            trf!("未命名 {number}.{ext}", [number, ext])
         }
     }
     pub fn draft(name: String) -> anyhow::Result<Self> {
@@ -465,7 +465,7 @@ impl TextFile {
             let bytes = std::fs::read(p)?;
             anyhow::ensure!(
                 SourceStamp::read(p)? == before,
-                "读取时文件发生变化，请重新打开"
+                tr("读取时文件发生变化，请重新打开")
             );
             stamp = Some(before);
             if let Some(enc) = encoding {
@@ -777,7 +777,7 @@ impl WorkspaceWindow {
         } else {
             self.nav.tabs.push(id);
             if keep {
-                self.notify("已保留原标签的编辑，新文件在另一标签打开", cx);
+                self.notify(tr("已保留原标签的编辑，新文件在另一标签打开"), cx);
             }
         }
         if activate {

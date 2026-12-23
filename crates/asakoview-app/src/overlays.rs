@@ -1,6 +1,8 @@
 //! 阅读控件只覆盖画布，不参与连续布局。工具切换、菜单与键盘最终都调用同一条命令。
 use super::*;
 mod about;
+mod components_page;
+mod market_page;
 mod settings;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
@@ -161,12 +163,24 @@ impl WorkspaceWindow {
         use Cmd::*;
         let t = theme(cx);
         let mut m = Menu::new(self, t);
-        m.item("打开文件…", "open", Open, "Ctrl+O", cx);
-        m.item("收藏夹", "star", Favorites, "Ctrl+D", cx);
-        m.item("打开文件夹…", "tree", OpenDirectory, "", cx);
-        m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
-        m.item("新建 Markdown", "markdown", NewDraft("md"), "Ctrl+N", cx);
-        m.item("新建其他格式…", "home", NewHome, "Ctrl+T", cx);
+        m.item(tr("打开文件…"), "open", Open, "Ctrl+O", cx);
+        m.item(tr("收藏夹"), "star", Favorites, "Ctrl+D", cx);
+        m.item(tr("打开文件夹…"), "tree", OpenDirectory, "", cx);
+        m.item(
+            tr("在新窗口打开…"),
+            "tear",
+            OpenSeparate,
+            "Ctrl+Shift+O",
+            cx,
+        );
+        m.item(
+            tr("新建 Markdown"),
+            "markdown",
+            NewDraft("md"),
+            "Ctrl+N",
+            cx,
+        );
+        m.item(tr("新建其他格式…"), "home", NewHome, "Ctrl+T", cx);
         let recent = &app(cx).config.recent_files;
         if !recent.is_empty() {
             m.divider();
@@ -177,7 +191,7 @@ impl WorkspaceWindow {
                     .px(px(9.))
                     .text_size(ui_size(11.))
                     .text_color(t.muted)
-                    .child("最近打开")
+                    .child(tr("最近打开"))
                     .into_any_element(),
             );
             m.height += 24.;
@@ -202,41 +216,41 @@ impl WorkspaceWindow {
         }
         if let Some(id) = self.nav.reading() {
             m.divider();
-            m.item("编辑与批量导出…", "ink", PictureEdit, "Ctrl+E", cx);
+            m.item(tr("编辑与批量导出…"), "ink", PictureEdit, "Ctrl+E", cx);
             let save = if tab(cx, id).text().is_some() {
                 SaveText
             } else {
                 SavePdf
             };
-            m.item("保存", "save", save(false), "Ctrl+S", cx);
-            m.item("另存为…", "copy", save(true), "Ctrl+Shift+S", cx);
+            m.item(tr("保存"), "save", save(false), "Ctrl+S", cx);
+            m.item(tr("另存为…"), "copy", save(true), "Ctrl+Shift+S", cx);
             m.item(
-                "编码与换行符…",
+                tr("编码与换行符…"),
                 "keys",
                 Encoding(EncodingMode::Convert),
                 "",
                 cx,
             );
             m.item(
-                "以指定编码另存为…",
+                tr("以指定编码另存为…"),
                 "copy",
                 Encoding(EncodingMode::Copy),
                 "",
                 cx,
             );
-            m.item("导出纯文本…", "file", ExportText, "", cx);
+            m.item(tr("导出纯文本…"), "file", ExportText, "", cx);
             if tab(cx, id).path().is_some() {
-                m.item("文件树", "tree", Tree, "Ctrl+Shift+E", cx);
-                m.item("打开文件所在目录", "open", Reveal(id), "", cx);
+                m.item(tr("文件树"), "tree", Tree, "Ctrl+Shift+E", cx);
+                m.item(tr("打开文件所在目录"), "open", Reveal(id), "", cx);
             }
         }
         m.divider();
-        m.item("导出用户数据备份…", "up", Backup(false), "", cx);
-        m.item("导入用户数据备份…", "down", Backup(true), "", cx);
+        m.item(tr("导出用户数据备份…"), "up", Backup(false), "", cx);
+        m.item(tr("导入用户数据备份…"), "down", Backup(true), "", cx);
         m.divider();
-        m.item("阅读设置", "settings", Reading, "Ctrl+,", cx);
-        m.item("插件与 Mod", "puzzle", Mods, "", cx);
-        m.item("关于 AsakoView（朝禊ASOGI）", "book", About, "", cx);
+        m.item(tr("阅读设置"), "settings", Reading, "Ctrl+,", cx);
+        m.item(tr("插件与 Mod"), "puzzle", Mods, "", cx);
+        m.item(tr("关于 AsakoView（朝禊ASOGI）"), "book", About, "", cx);
         m.divider();
         if self.nav.reading().is_some()
             || self
@@ -244,9 +258,9 @@ impl WorkspaceWindow {
                 .active
                 .is_some_and(|id| matches!(tab(cx, id).content, TabContent::Home))
         {
-            m.item("关闭当前标签页", "close", Close, "Ctrl+W", cx);
+            m.item(tr("关闭当前标签页"), "close", Close, "Ctrl+W", cx);
         }
-        m.item("退出 AsakoView", "collapse", Quit, "Ctrl+Q", cx);
+        m.item(tr("退出 AsakoView"), "collapse", Quit, "Ctrl+Q", cx);
         let max = w.viewport_size().height - px(62.);
         panel(t)
             .absolute()
@@ -345,7 +359,7 @@ impl WorkspaceWindow {
                 self.nav.reading().is_some() && self.supports(Cmd::Invert, cx),
                 |d| {
                     d.child(divider(t).mt(px(5.))).child(
-                        setting("夜间纸面反色")
+                        setting(tr("夜间纸面反色"))
                             .px(px(10.))
                             .h(px(40.))
                             .child(self.switch(true, Cmd::Invert, c.dark_invert, cx)),
@@ -367,36 +381,36 @@ impl WorkspaceWindow {
             )
         });
         if selected {
-            m.item("复制", "copy", Copy, "Ctrl+C", cx);
-            m.item("在文档中查找所选文字", "search", FindSelection, "", cx);
+            m.item(tr("复制"), "copy", Copy, "Ctrl+C", cx);
+            m.item(tr("在文档中查找所选文字"), "search", FindSelection, "", cx);
             if self.supports(Mark(Underline), cx) {
                 m.divider();
                 let colors = m
-                    .entry("荧光高亮", "highlight", cx)
+                    .entry(tr("荧光高亮"), "highlight", cx)
                     .child(annotations::swatches(self, cx));
                 m.items.push(colors.into_any_element());
-                m.item("添加下划线", "underline", Mark(Underline), "", cx);
-                m.item("添加删除线", "strike", Mark(Strike), "", cx);
-                m.item("添加便签批注…", "note", Mark(Note(None)), "", cx);
+                m.item(tr("添加下划线"), "underline", Mark(Underline), "", cx);
+                m.item(tr("添加删除线"), "strike", Mark(Strike), "", cx);
+                m.item(tr("添加便签批注…"), "note", Mark(Note(None)), "", cx);
             }
             m.divider();
-            m.item("用 Bing 搜索所选文字 ↗", "web", WebSearch, "", cx);
+            m.item(tr("用 Bing 搜索所选文字 ↗"), "web", WebSearch, "", cx);
             m.divider();
         }
         if self.frame.bare {
-            m.item("退出无边框", "bare", Borderless, "Esc", cx);
+            m.item(tr("退出无边框"), "bare", Borderless, "Esc", cx);
         }
         if self.supports(PictureEdit, cx) && body {
-            m.item("复制图片", "copy", Copy, "Ctrl+C", cx);
+            m.item(tr("复制图片"), "copy", Copy, "Ctrl+C", cx);
         }
         if !self.frame.bare {
-            m.item("无边框", "bare", Borderless, "F10", cx);
+            m.item(tr("无边框"), "bare", Borderless, "F10", cx);
         }
         m.item(
             if self.split.is_some() {
-                "退出分栏"
+                tr("退出分栏")
             } else {
-                "左右分栏对照"
+                tr("左右分栏对照")
             },
             "pair",
             Split(None),
@@ -406,12 +420,12 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading() {
             m.item(tab(cx, id).mode_command(), "book", Mode, "Ctrl+E", cx);
         }
-        m.item("收藏夹", "star", Favorites, "Ctrl+D", cx);
+        m.item(tr("收藏夹"), "star", Favorites, "Ctrl+D", cx);
         m.item(
             if self.frame.locked {
-                "解除固定"
+                tr("解除固定")
             } else {
-                "固定窗口位置"
+                tr("固定窗口位置")
             },
             "pin",
             LockWindow,
@@ -420,9 +434,9 @@ impl WorkspaceWindow {
         );
         m.item(
             if self.frame.top {
-                "取消置顶"
+                tr("取消置顶")
             } else {
-                "窗口置顶"
+                tr("窗口置顶")
             },
             "top",
             Topmost,
@@ -437,29 +451,29 @@ impl WorkspaceWindow {
             && body
         {
             if !selected {
-                m.item("复制", "copy", Copy, "Ctrl+C", cx);
-                m.item("查找…", "search", Search, "Ctrl+F", cx);
+                m.item(tr("复制"), "copy", Copy, "Ctrl+C", cx);
+                m.item(tr("查找…"), "search", Search, "Ctrl+F", cx);
             }
-            m.item("剪切", "select", Cut, "Ctrl+X", cx);
-            m.item("粘贴", "note", Paste, "Ctrl+V", cx);
-            m.item("全选", "select", All, "Ctrl+A", cx);
+            m.item(tr("剪切"), "select", Cut, "Ctrl+X", cx);
+            m.item(tr("粘贴"), "note", Paste, "Ctrl+V", cx);
+            m.item(tr("全选"), "select", All, "Ctrl+A", cx);
             m.item(
                 if c.show_selection_bar {
-                    "关闭划词悬浮工具条"
+                    tr("关闭划词悬浮工具条")
                 } else {
-                    "开启划词悬浮工具条"
+                    tr("开启划词悬浮工具条")
                 },
                 "selbar",
                 SelectionBar,
                 "",
                 cx,
             );
-            m.item("预览 SVG 图片", "picture", SvgPreview, "", cx);
+            m.item(tr("预览 SVG 图片"), "picture", SvgPreview, "", cx);
             m.divider();
-            m.item("自动换行", "keys", Wrap, "Alt+Z", cx);
-            m.item("保存", "save", SaveText(false), "Ctrl+S", cx);
-            m.item("另存为…", "save", SaveText(true), "Ctrl+Shift+S", cx);
-            m.item("导出纯文本…", "save", ExportText, "", cx);
+            m.item(tr("自动换行"), "keys", Wrap, "Alt+Z", cx);
+            m.item(tr("保存"), "save", SaveText(false), "Ctrl+S", cx);
+            m.item(tr("另存为…"), "save", SaveText(true), "Ctrl+Shift+S", cx);
+            m.item(tr("导出纯文本…"), "save", ExportText, "", cx);
             for (i, j, command) in app(cx)
                 .mods
                 .catalog
@@ -468,7 +482,7 @@ impl WorkspaceWindow {
                 m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
             }
         } else if selected && body {
-            m.item("取消选择", "close", Deselect, "", cx);
+            m.item(tr("取消选择"), "close", Deselect, "", cx);
             for (i, j, command) in app(cx)
                 .mods
                 .catalog
@@ -478,15 +492,15 @@ impl WorkspaceWindow {
             }
         } else {
             if self.supports(PictureEdit, cx) && body {
-                m.item("图片编辑", "ink", PictureEdit, "Ctrl+E", cx);
-                m.item("批量处理…", "save", PictureBatch, "", cx);
+                m.item(tr("图片编辑"), "ink", PictureEdit, "Ctrl+E", cx);
+                m.item(tr("批量处理…"), "save", PictureBatch, "", cx);
                 m.divider();
             }
             m.item(
                 if c.toolbar.visible(self.clean && !self.nav.home) {
-                    "隐藏顶部工具栏"
+                    tr("隐藏顶部工具栏")
                 } else {
-                    "显示顶部工具栏"
+                    tr("显示顶部工具栏")
                 },
                 "keys",
                 Toolbar(c.toolbar.toggle(self.clean && !self.nav.home)),
@@ -505,9 +519,9 @@ impl WorkspaceWindow {
             {
                 m.item(
                     if c.hud.visible(self.clean) {
-                        "隐藏底部阅读栏"
+                        tr("隐藏底部阅读栏")
                     } else {
-                        "显示底部阅读栏"
+                        tr("显示底部阅读栏")
                     },
                     "seam",
                     Hud(c.hud.toggle(self.clean)),
@@ -523,14 +537,14 @@ impl WorkspaceWindow {
                         .is_some_and(|id| tab(cx, id).picture().is_some())
                     {
                         if c.pictures.minimap {
-                            "隐藏定位小窗"
+                            tr("隐藏定位小窗")
                         } else {
-                            "显示定位小窗"
+                            tr("显示定位小窗")
                         }
                     } else if c.minimap_rail {
-                        "切回常规滚动条"
+                        tr("切回常规滚动条")
                     } else {
-                        "显示右侧缩略图条"
+                        tr("显示右侧缩略图条")
                     },
                     "minimap",
                     Minimap,
@@ -539,9 +553,9 @@ impl WorkspaceWindow {
                 );
                 m.item(
                     if c.show_selection_bar {
-                        "关闭划词悬浮工具条"
+                        tr("关闭划词悬浮工具条")
                     } else {
-                        "开启划词悬浮工具条"
+                        tr("开启划词悬浮工具条")
                     },
                     "selbar",
                     SelectionBar,
@@ -550,9 +564,9 @@ impl WorkspaceWindow {
                 );
                 m.item(
                     if self.clean {
-                        "退出纯净模式"
+                        tr("退出纯净模式")
                     } else {
-                        "纯净阅读"
+                        tr("纯净阅读")
                     },
                     "focus",
                     Clean,
@@ -561,20 +575,26 @@ impl WorkspaceWindow {
                 );
                 m.divider();
                 if self.header(cx) > 36. {
-                    m.item("视图与缩放", "book", ViewMenu, "", cx);
+                    m.item(tr("视图与缩放"), "book", ViewMenu, "", cx);
                 }
-                m.item("适应宽度", "width", Fit(true), "Ctrl+1", cx);
-                m.item("适应整页", "fit", Fit(false), "Ctrl+2", cx);
-                m.item("实际大小 · 100%", "actual", Zoom(1.), "Ctrl+0", cx);
-                m.item("顺时针旋转", "rotate", Rotate, "", cx);
+                m.item(tr("适应宽度"), "width", Fit(true), "Ctrl+1", cx);
+                m.item(tr("适应整页"), "fit", Fit(false), "Ctrl+2", cx);
+                m.item(tr("实际大小 · 100%"), "actual", Zoom(1.), "Ctrl+0", cx);
+                m.item(tr("顺时针旋转"), "rotate", Rotate, "", cx);
                 m.divider();
-                m.item("查找…", "search", Search, "Ctrl+F", cx);
-                m.item("快速跳页", "book", Go, "Ctrl+G", cx);
+                m.item(tr("查找…"), "search", Search, "Ctrl+F", cx);
+                m.item(tr("快速跳页"), "book", Go, "Ctrl+G", cx);
             }
             m.divider();
-            m.item("打开文档…", "open", Open, "Ctrl+O", cx);
-            m.item("在新窗口打开…", "tear", OpenSeparate, "Ctrl+Shift+O", cx);
-            m.item("阅读设置", "settings", Settings, "Ctrl+,", cx);
+            m.item(tr("打开文档…"), "open", Open, "Ctrl+O", cx);
+            m.item(
+                tr("在新窗口打开…"),
+                "tear",
+                OpenSeparate,
+                "Ctrl+Shift+O",
+                cx,
+            );
+            m.item(tr("阅读设置"), "settings", Settings, "Ctrl+,", cx);
         }
         m.panel(p, w)
     }
@@ -848,7 +868,7 @@ impl WorkspaceWindow {
             pill = pill.child(
                 self.button_in(
                     anim::IconId("hud", "prev", 0),
-                    "上一页|PageUp",
+                    tr("上一页|PageUp"),
                     Prev,
                     false,
                     cx,
@@ -865,7 +885,7 @@ impl WorkspaceWindow {
                         .border_color(t.accent)
                         .opacity(self.ui.overlay.value())
                         .mt(px(6. * (1. - self.ui.overlay.value())))
-                        .child(self.editor("页码", cx)),
+                        .child(self.editor(tr("页码"), cx)),
                 );
             } else {
                 pill = pill.child(
@@ -883,7 +903,7 @@ impl WorkspaceWindow {
                         .font_family(mono_family(cx))
                         .text_size(ui_size(if narrow { 12. } else { 14. }))
                         .text_color(t.accent)
-                        .tooltip(|_, cx| cx.new(|_| Tip::action("跳转页码|Ctrl+G")).into()),
+                        .tooltip(|_, cx| cx.new(|_| Tip::action(tr("跳转页码|Ctrl+G"))).into()),
                 );
             }
             pill = pill.child(
@@ -897,7 +917,7 @@ impl WorkspaceWindow {
             pill = pill.child(
                 self.button_in(
                     anim::IconId("hud", "next", 0),
-                    "下一页|PageDown",
+                    tr("下一页|PageDown"),
                     Next,
                     false,
                     cx,
@@ -912,7 +932,7 @@ impl WorkspaceWindow {
             pill = pill.child(
                 self.button_in(
                     anim::IconId("hud", "minus", 0),
-                    "缩小|Ctrl+-",
+                    tr("缩小|Ctrl+-"),
                     Scale(0.8),
                     false,
                     cx,
@@ -935,9 +955,9 @@ impl WorkspaceWindow {
                     cx.new(|_| {
                         Tip::text(
                             if compact {
-                                "缩放与页面工具"
+                                tr("缩放与页面工具")
                             } else {
-                                "选择缩放比例"
+                                tr("选择缩放比例")
                             }
                             .into(),
                         )
@@ -950,7 +970,7 @@ impl WorkspaceWindow {
             pill = pill.child(
                 self.button_in(
                     anim::IconId("hud", "plus", 0),
-                    "放大|Ctrl++",
+                    tr("放大|Ctrl++"),
                     Scale(1.25),
                     false,
                     cx,
@@ -961,19 +981,19 @@ impl WorkspaceWindow {
         if !compact {
             pill = pill.child(line(t));
             for (glyph, hint, cmd) in [
-                ("width", "适配宽度|Ctrl+1", Fit(true)),
-                ("fit", "适配整页|Ctrl+2", Fit(false)),
-                ("actual", "实际大小|Ctrl+0", Zoom(1.)),
+                ("width", tr("适配宽度|Ctrl+1"), Fit(true)),
+                ("fit", tr("适配整页|Ctrl+2"), Fit(false)),
+                ("actual", tr("实际大小|Ctrl+0"), Zoom(1.)),
                 (
                     "seam",
                     if gap == 0. {
-                        "切换为卡片间距"
+                        tr("切换为卡片间距")
                     } else {
-                        "无缝拼接"
+                        tr("无缝拼接")
                     },
                     Seam,
                 ),
-                ("rotate", "顺时针旋转", Rotate),
+                ("rotate", tr("顺时针旋转"), Rotate),
             ] {
                 if cmd.supported(caps) {
                     pill = pill.child(self.button_in(
@@ -989,7 +1009,7 @@ impl WorkspaceWindow {
         pill = pill.child(sep()).child(
             self.button_in(
                 anim::IconId("hud", "collapse", 0),
-                "收起底栏",
+                tr("收起底栏"),
                 DismissHud,
                 false,
                 cx,
@@ -1016,38 +1036,46 @@ impl WorkspaceWindow {
         let choices = [
             (
                 if compact {
-                    "页面排布"
+                    tr("页面排布")
                 } else {
-                    "PDF / 电子书排布"
+                    tr("PDF / 电子书排布")
                 },
                 Layout(c.page_layout),
                 [
                     (
-                        if compact { "单页视图" } else { "单页" },
+                        if compact {
+                            tr("单页视图")
+                        } else {
+                            tr("单页")
+                        },
                         Layout(PageLayoutMode::Single),
                     ),
                     (
-                        if compact { "双页对开" } else { "双页" },
+                        if compact {
+                            tr("双页对开")
+                        } else {
+                            tr("双页")
+                        },
                         Layout(PageLayoutMode::Double),
                     ),
                 ],
                 smoke::DOUBLE,
             ),
             (
-                "双页顺序",
+                tr("双页顺序"),
                 Order(c.spread_order),
                 [
-                    ("左 1 右 2", Order(SpreadOrder::LeftToRight)),
-                    ("左 2 右 1", Order(SpreadOrder::RightToLeft)),
+                    (tr("左 1 右 2"), Order(SpreadOrder::LeftToRight)),
+                    (tr("左 2 右 1"), Order(SpreadOrder::RightToLeft)),
                 ],
                 smoke::RTL,
             ),
             (
-                "翻阅方式",
+                tr("翻阅方式"),
                 Scroll(c.scroll_mode),
                 [
-                    ("连续滚动", Scroll(ScrollMode::Continuous)),
-                    ("传统切页", Scroll(ScrollMode::Paged)),
+                    (tr("连续滚动"), Scroll(ScrollMode::Continuous)),
+                    (tr("传统切页"), Scroll(ScrollMode::Paged)),
                 ],
                 smoke::PAGED,
             ),
@@ -1109,10 +1137,15 @@ impl WorkspaceWindow {
             .max_h(dims.height - top - px(26.))
             .overflow_y_scroll();
         if caps.canvas_zoom {
-            body = body.child(caption(t, "缩放与适配").pl(px(8.)).h(px(22.)).flex_none());
+            body = body.child(
+                caption(t, tr("缩放与适配"))
+                    .pl(px(8.))
+                    .h(px(22.))
+                    .flex_none(),
+            );
             for (label, glyph, key, cmd, on, probe) in [
                 (
-                    "适配宽度",
+                    tr("适配宽度"),
                     "width",
                     "Ctrl+1",
                     Fit(true),
@@ -1120,7 +1153,7 @@ impl WorkspaceWindow {
                     Some(smoke::FIT_WIDTH),
                 ),
                 (
-                    "适配整页",
+                    tr("适配整页"),
                     "fit",
                     "Ctrl+2",
                     Fit(false),
@@ -1128,7 +1161,7 @@ impl WorkspaceWindow {
                     None,
                 ),
                 (
-                    "实际大小 100%",
+                    tr("实际大小 100%"),
                     "actual",
                     "Ctrl+0",
                     Zoom(1.),
@@ -1192,7 +1225,7 @@ impl WorkspaceWindow {
         }
         if caps.paginated {
             body = body.child(
-                setting("无缝拼接")
+                setting(tr("无缝拼接"))
                     .px(px(8.))
                     .flex_none()
                     .h(px(34.))
@@ -1211,7 +1244,7 @@ impl WorkspaceWindow {
                 .rounded(px(7.))
                 .hover(move |r| r.bg(t.chrome))
                 .child(self.glyph(glyph, 16., false, t.muted, cx))
-                .child("顺时针旋转 90°")
+                .child(tr("顺时针旋转 90°"))
                 .on_click(cx.listener(|this, _, w, cx| this.act(Rotate, w, cx)));
             body = body.child(self.icon_events(rotate, glyph, cx));
         }
@@ -1226,66 +1259,77 @@ impl WorkspaceWindow {
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
-            (Favorites, "收藏夹", "favorites", "Ctrl+D"),
-            (Borderless, "切换无边框", "borderless", "F10"),
-            (Split(None), "切换分栏对照", "split", "Ctrl+\\"),
-            (LockWindow, "切换固定窗口位置", "lock", ""),
-            (Topmost, "切换窗口置顶", "topmost", ""),
-            (SvgPreview, "预览 SVG 图片", "svg preview", ""),
-            (WebSearch, "用 Bing 搜索所选文字 ↗", "web search", ""),
+            (Favorites, tr("收藏夹"), "favorites", "Ctrl+D"),
+            (Borderless, tr("切换无边框"), "borderless", "F10"),
+            (Split(None), tr("切换分栏对照"), "split", "Ctrl+\\"),
+            (LockWindow, tr("切换固定窗口位置"), "lock", ""),
+            (Topmost, tr("切换窗口置顶"), "topmost", ""),
+            (SvgPreview, tr("预览 SVG 图片"), "svg preview", ""),
+            (WebSearch, tr("用 Bing 搜索所选文字 ↗"), "web search", ""),
             (
                 NewDraft("md"),
-                "新建 Markdown 草稿",
+                tr("新建 Markdown 草稿"),
                 "new markdown",
                 "Ctrl+N",
             ),
-            (NewDraft("txt"), "新建纯文本", "new txt", ""),
-            (NewDraft("docx"), "新建 Word 文档", "new word docx", ""),
-            (NewDraft("xlsx"), "新建 Excel 工作簿", "new excel xlsx", ""),
-            (NewDraft("csv"), "新建 CSV", "new csv", ""),
-            (NewDraft("json"), "新建 JSON", "new json", ""),
-            (NewDraft("html"), "新建 HTML", "new html", ""),
-            (NewDraft("py"), "新建 Python 脚本", "new python py", ""),
-            (NewHome, "新建主页", "new tab", "Ctrl+T"),
-            (UiFont(1), "放大界面字号", "ui font up", ""),
-            (UiFont(-1), "缩小界面字号", "ui font down", ""),
-            (UiFont(0), "还原界面字号", "ui font reset", ""),
-            (Open, "打开文档", "open file", "Ctrl+O"),
+            (NewDraft("txt"), tr("新建纯文本"), "new txt", ""),
+            (NewDraft("docx"), tr("新建 Word 文档"), "new word docx", ""),
+            (
+                NewDraft("xlsx"),
+                tr("新建 Excel 工作簿"),
+                "new excel xlsx",
+                "",
+            ),
+            (NewDraft("csv"), tr("新建 CSV"), "new csv", ""),
+            (NewDraft("json"), tr("新建 JSON"), "new json", ""),
+            (NewDraft("html"), tr("新建 HTML"), "new html", ""),
+            (NewDraft("py"), tr("新建 Python 脚本"), "new python py", ""),
+            (NewHome, tr("新建主页"), "new tab", "Ctrl+T"),
+            (UiFont(1), tr("放大界面字号"), "ui font up", ""),
+            (UiFont(-1), tr("缩小界面字号"), "ui font down", ""),
+            (UiFont(0), tr("还原界面字号"), "ui font reset", ""),
+            (Open, tr("打开文档"), "open file", "Ctrl+O"),
             (
                 OpenSeparate,
-                "在新独立窗口打开…",
+                tr("在新独立窗口打开…"),
                 "new window open",
                 "Ctrl+Shift+O",
             ),
             (
                 Desk,
                 if self.nav.home && self.nav.active.is_some() {
-                    "返回阅读 · 主页"
+                    tr("返回阅读 · 主页")
                 } else {
-                    "回到主页"
+                    tr("回到主页")
                 },
                 "home desk",
                 "Alt+Home",
             ),
             (
                 System,
-                "系统与数据",
-                "启动与系统 备份 startup tray system backup",
+                tr("系统与数据"),
+                tr("启动与系统 备份 startup tray system backup"),
                 "",
             ),
-            (Appearance, "外观与字体", "appearance fonts 字体", ""),
-            (ThemeMenu, "切换主题", "theme", ""),
+            (Components, tr("组件"), "calibre ebook codecs", ""),
+            (
+                Appearance,
+                tr("外观与字体"),
+                tr("appearance fonts 字体"),
+                "",
+            ),
+            (ThemeMenu, tr("切换主题"), "theme", ""),
             (
                 BarsToggle,
-                "收起 / 展开工具栏与底栏",
+                tr("收起 / 展开工具栏与底栏"),
                 "bars",
                 "Ctrl+Shift+B",
             ),
-            (Swap, "反转滚轮行为", "swap wheel zoom", ""),
-            (Mods, "管理插件 / Mod", "plugin manager", ""),
-            (Settings, "阅读设置", "settings preferences", "Ctrl+,"),
-            (Invert, "切换夜间纸面", "night invert", ""),
-            (Seam, "切换无缝拼接", "gap seamless", ""),
+            (Swap, tr("反转滚轮行为"), "swap wheel zoom", ""),
+            (Mods, tr("管理插件 / Mod"), "plugin manager", ""),
+            (Settings, tr("阅读设置"), "settings preferences", "Ctrl+,"),
+            (Invert, tr("切换夜间纸面"), "night invert", ""),
+            (Seam, tr("切换无缝拼接"), "gap seamless", ""),
         ];
         let mode;
         if let Some(id) = self.nav.reading() {
@@ -1293,90 +1337,105 @@ impl WorkspaceWindow {
             items.extend([
                 (
                     PictureEdit,
-                    "编辑图片与批量导出",
+                    tr("编辑图片与批量导出"),
                     "image edit webp crop",
                     "Ctrl+E",
                 ),
-                (PictureReload, "重新加载图片与文件夹", "image refresh", "F5"),
+                (
+                    PictureReload,
+                    tr("重新加载图片与文件夹"),
+                    "image refresh",
+                    "F5",
+                ),
                 (
                     Layout(PageLayoutMode::Single),
-                    "单页视图",
+                    tr("单页视图"),
                     "single page",
                     "",
                 ),
                 (
                     Layout(PageLayoutMode::Double),
-                    "双页对开",
+                    tr("双页对开"),
                     "double spread",
                     "",
                 ),
                 (
                     Order(SpreadOrder::LeftToRight),
-                    "双页顺序 · 左 1 右 2",
+                    tr("双页顺序 · 左 1 右 2"),
                     "ltr order",
                     "",
                 ),
                 (
                     Order(SpreadOrder::RightToLeft),
-                    "双页顺序 · 左 2 右 1",
+                    tr("双页顺序 · 左 2 右 1"),
                     "rtl order",
                     "",
                 ),
-                (Scroll(ScrollMode::Continuous), "连续滚动", "continuous", ""),
-                (Scroll(ScrollMode::Paged), "传统切页", "paged", ""),
+                (
+                    Scroll(ScrollMode::Continuous),
+                    tr("连续滚动"),
+                    "continuous",
+                    "",
+                ),
+                (Scroll(ScrollMode::Paged), tr("传统切页"), "paged", ""),
                 (Mode, mode.as_str(), "toggle_mode", "Ctrl+E"),
-                (SaveText(false), "保存文档", "save", "Ctrl+S"),
-                (SaveText(true), "另存为…", "save_as", "Ctrl+Shift+S"),
-                (ExportText, "导出纯文本…", "export_text", ""),
+                (SaveText(false), tr("保存文档"), "save", "Ctrl+S"),
+                (SaveText(true), tr("另存为…"), "save_as", "Ctrl+Shift+S"),
+                (ExportText, tr("导出纯文本…"), "export_text", ""),
                 (
                     Encoding(EncodingMode::Convert),
-                    "编码与换行符…",
+                    tr("编码与换行符…"),
                     "encoding utf gbk lf crlf",
                     "",
                 ),
                 (
                     Encoding(EncodingMode::Reopen),
-                    "以编码重新打开…",
+                    tr("以编码重新打开…"),
                     "reopen encoding",
                     "",
                 ),
                 (
                     Encoding(EncodingMode::Copy),
-                    "以指定编码另存为…",
+                    tr("以指定编码另存为…"),
                     "copy encoding",
                     "",
                 ),
                 (
                     LineNumbers,
-                    "切换阅览模式显示行号",
+                    tr("切换阅览模式显示行号"),
                     "reading line numbers",
                     "",
                 ),
-                (Wrap, "切换源码自动换行", "word_wrap", "Alt+Z"),
-                (Font(1), "放大字号", "font_up", "Ctrl+Alt+="),
-                (Font(-1), "缩小字号", "font_down", "Ctrl+Alt+-"),
-                (Font(0), "重置字号", "font_reset", "Ctrl+Alt+0"),
-                (SavePdf(false), "保存到 PDF", "save", "Ctrl+S"),
+                (Wrap, tr("切换源码自动换行"), "word_wrap", "Alt+Z"),
+                (Font(1), tr("放大字号"), "font_up", "Ctrl+Alt+="),
+                (Font(-1), tr("缩小字号"), "font_down", "Ctrl+Alt+-"),
+                (Font(0), tr("重置字号"), "font_reset", "Ctrl+Alt+0"),
+                (SavePdf(false), tr("保存到 PDF"), "save", "Ctrl+S"),
                 (
                     SavePdf(true),
-                    "另存带标注副本",
+                    tr("另存带标注副本"),
                     "save as export",
                     "Ctrl+Shift+S",
                 ),
-                (Pen, "手绘墨迹", "ink pen", "P"),
-                (Fit(true), "适配宽度", "fit width", "Ctrl+1"),
-                (Fit(false), "适配整页", "fit page", "Ctrl+2"),
-                (Zoom(1.), "实际大小", "actual size", "Ctrl+0"),
-                (Tear, "移到独立窗口", "tear off detach window", ""),
-                (Rotate, "顺时针旋转", "rotate", ""),
-                (Go, "跳转页码", "go to page", "Ctrl+G"),
-                (Search, "全文搜索", "search find", "Ctrl+F"),
-                (Minimap, "切换缩略图导航", "minimap rail scrollbar", ""),
-                (SelectionBar, "切换划词悬浮工具条", "selection toolbar", ""),
-                (Side, "切换侧边栏", "sidebar", ""),
-                (Clean, "纯净阅读", "focus", "F11"),
-                (Hand(true), "抓手平移", "hand", "H"),
-                (Hand(false), "划词选择", "select", "V"),
+                (Pen, tr("手绘墨迹"), "ink pen", "P"),
+                (Fit(true), tr("适配宽度"), "fit width", "Ctrl+1"),
+                (Fit(false), tr("适配整页"), "fit page", "Ctrl+2"),
+                (Zoom(1.), tr("实际大小"), "actual size", "Ctrl+0"),
+                (Tear, tr("移到独立窗口"), "tear off detach window", ""),
+                (Rotate, tr("顺时针旋转"), "rotate", ""),
+                (Go, tr("跳转页码"), "go to page", "Ctrl+G"),
+                (Search, tr("全文搜索"), "search find", "Ctrl+F"),
+                (Minimap, tr("切换缩略图导航"), "minimap rail scrollbar", ""),
+                (
+                    SelectionBar,
+                    tr("切换划词悬浮工具条"),
+                    "selection toolbar",
+                    "",
+                ),
+                (Side, tr("切换侧边栏"), "sidebar", ""),
+                (Clean, tr("纯净阅读"), "focus", "F11"),
+                (Hand(true), tr("抓手平移"), "hand", "H"),
+                (Hand(false), tr("划词选择"), "select", "V"),
             ]);
         }
         let mut items: Vec<Action> = items
@@ -1388,7 +1447,7 @@ impl WorkspaceWindow {
             items.push((
                 theme_command(&t.id, cx),
                 t.name.clone(),
-                "主题 theme asakoview",
+                tr("主题 theme asakoview"),
                 if i >= 4 { "Mod" } else { "" },
             ));
         }
@@ -1400,7 +1459,7 @@ impl WorkspaceWindow {
             .unwrap_or(asakoview_plugin::Placement::Palette);
         if self.nav.reading().is_some() {
             for (i, j, c) in app(cx).mods.catalog.commands(placement) {
-                items.push((Run(i, j), c.title.clone(), "插件 mod", "Mod"));
+                items.push((Run(i, j), c.title.clone(), tr("插件 mod"), "Mod"));
             }
         }
         let q = self.field.value.to_lowercase();
@@ -1425,7 +1484,7 @@ impl WorkspaceWindow {
                     .h(px(42.))
                     .child(icon("search", 17.).text_color(t.muted))
                     .child(if live {
-                        self.editor("输入命令名称或关键词…", cx)
+                        self.editor(tr("输入命令名称或关键词…"), cx)
                     } else {
                         div()
                             .flex_1()
@@ -1433,7 +1492,7 @@ impl WorkspaceWindow {
                             .truncate()
                             .when(snapshot.text.is_empty(), |r| r.text_color(t.muted))
                             .child(if snapshot.text.is_empty() {
-                                "输入命令名称或关键词…".to_owned()
+                                tr("输入命令名称或关键词…").to_owned()
                             } else {
                                 snapshot.text.clone()
                             })
@@ -1482,7 +1541,7 @@ impl WorkspaceWindow {
                     .p_4()
                     .text_center()
                     .text_color(t.muted)
-                    .child("没有匹配的命令"),
+                    .child(tr("没有匹配的命令")),
             );
         }
         list.child(
@@ -1493,7 +1552,7 @@ impl WorkspaceWindow {
                 .pb_1()
                 .text_color(t.muted)
                 .text_size(ui_size(12.))
-                .child("↑ ↓  选择      Enter  执行")
+                .child(tr("↑ ↓  选择      Enter  执行"))
                 .child(
                     mono(cx)
                         .text_size(ui_size(12.))
@@ -1647,11 +1706,11 @@ impl WorkspaceWindow {
                 }
                 if self.supports(Cmd::Split(None), cx) && self.can_pair(id, cx) {
                     let label = if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
-                        "退出分栏"
+                        tr("退出分栏")
                     } else if self.nav.reading() == Some(id) {
-                        "与相邻标签并排"
+                        tr("与相邻标签并排")
                     } else {
-                        "与当前标签并排"
+                        tr("与当前标签并排")
                     };
                     menu = menu.child(
                         row()
@@ -1670,10 +1729,15 @@ impl WorkspaceWindow {
                     );
                 }
                 let destination = self.merge_destination(id, w, cx);
-                for (i, name) in ["移到独立窗口", "关闭", "关闭其他标签页", "关闭右侧标签页"]
-                    .into_iter()
-                    .chain(destination.map(|_| "合并到其他窗口"))
-                    .enumerate()
+                for (i, name) in [
+                    tr("移到独立窗口"),
+                    tr("关闭"),
+                    tr("关闭其他标签页"),
+                    tr("关闭右侧标签页"),
+                ]
+                .into_iter()
+                .chain(destination.map(|_| tr("合并到其他窗口")))
+                .enumerate()
                 {
                     if i == 2 && self.nav.tabs.len() <= 1
                         || i == 3 && self.nav.tabs.last() == Some(&id)
@@ -1722,8 +1786,8 @@ impl WorkspaceWindow {
                 if path.is_some() {
                     menu = menu.child(divider(t));
                     for (i, (name, cmd)) in [
-                        ("打开文件所在目录", Cmd::Reveal(id)),
-                        ("复制文件路径", Cmd::CopyPath(id)),
+                        (tr("打开文件所在目录"), Cmd::Reveal(id)),
+                        (tr("复制文件路径"), Cmd::CopyPath(id)),
                     ]
                     .into_iter()
                     .enumerate()
@@ -1755,11 +1819,11 @@ impl WorkspaceWindow {
                 if compact {
                     let mut strip = row().justify_center();
                     for (name, label, cmd) in [
-                        ("width", "适配宽度|Ctrl+1", Cmd::Fit(true)),
-                        ("fit", "适配整页|Ctrl+2", Cmd::Fit(false)),
-                        ("actual", "实际大小|Ctrl+0", Cmd::Zoom(1.)),
-                        ("seam", "切换无缝拼接", Cmd::Seam),
-                        ("rotate", "顺时针旋转", Cmd::Rotate),
+                        ("width", tr("适配宽度|Ctrl+1"), Cmd::Fit(true)),
+                        ("fit", tr("适配整页|Ctrl+2"), Cmd::Fit(false)),
+                        ("actual", tr("实际大小|Ctrl+0"), Cmd::Zoom(1.)),
+                        ("seam", tr("切换无缝拼接"), Cmd::Seam),
+                        ("rotate", tr("顺时针旋转"), Cmd::Rotate),
                     ] {
                         if self.supports(cmd, cx) {
                             strip = strip.child(self.button_in(
@@ -1810,8 +1874,8 @@ impl WorkspaceWindow {
                                 panel(t).w(px(200.)).px_3().py_2().child(
                                     row()
                                         .gap_2()
-                                        .child("跳至")
-                                        .child(self.editor("页码", cx))
+                                        .child(tr("跳至"))
+                                        .child(self.editor(tr("页码"), cx))
                                         .child(
                                             mono(cx)
                                                 .text_color(t.muted)
@@ -1839,7 +1903,9 @@ impl WorkspaceWindow {
                 .reading()
                 .and_then(|id| tab(cx, id).pdf().and_then(|s| s.error.clone()))
         })
-        .or_else(|| (self.loading > 0 && !self.opening.visible()).then(|| "正在打开…".to_string()));
+        .or_else(|| {
+            (self.loading > 0 && !self.opening.visible()).then(|| tr("正在打开…").to_string())
+        });
         let show = self.ui.notice.enter(message.is_some(), 150, frame);
         if let Some(msg) = message {
             root = root.child(

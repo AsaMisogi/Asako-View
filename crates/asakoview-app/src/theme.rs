@@ -52,7 +52,7 @@ pub fn themes() -> [Swatch; 4] {
     [
         tokens(
             "paper",
-            "宣纸 Paper",
+            tr("宣纸 Paper"),
             [
                 0xece9e2, 0xf4f2ec, 0xfaf9f5, 0xffffff, 0xe2ddd2, 0x1e1d1a, 0x6a655d, 0x2b627a,
                 0xe3eef3,
@@ -60,7 +60,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "sepia",
-            "护眼纸感 Sepia",
+            tr("护眼纸感 Sepia"),
             [
                 0xe6dec8, 0xefe8d7, 0xf7f2e6, 0xfcf9f0, 0xd9cfb9, 0x2c241b, 0x6e614e, 0x8c5327,
                 0xefe2d1,
@@ -68,7 +68,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "obsidian",
-            "曜石暗色",
+            tr("曜石暗色"),
             [
                 0x131417, 0x191b20, 0x1f2229, 0x262a33, 0x2b2f3a, 0xecebe6, 0x9298a6, 0x5b9ec2,
                 0x213340,
@@ -76,7 +76,7 @@ pub fn themes() -> [Swatch; 4] {
         ),
         tokens(
             "midnight",
-            "深夜 OLED Midnight",
+            tr("深夜 OLED Midnight"),
             [
                 0x090a0c, 0x101115, 0x15171c, 0x1c1f26, 0x232731, 0xf0efea, 0x858b99, 0x6aaed4,
                 0x1b2b36,

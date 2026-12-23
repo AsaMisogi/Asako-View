@@ -250,7 +250,7 @@ impl Painter<'_> {
                             .text_color(t.accent)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(sheet.name.clone())
-                            .when(sheet.protected(), |d| d.child(" · 已保护")),
+                            .when(sheet.protected(), |d| d.child(tr(" · 已保护"))),
                     )
                 })
                 .child(
@@ -366,7 +366,7 @@ pub(super) fn controls(
         .border_color(t.line)
         .text_size(ui_size(12.))
         .text_color(t.muted);
-    for (back, label) in [(true, "前几列"), (false, "后几列")] {
+    for (back, label) in [(true, tr("前几列")), (false, tr("后几列"))] {
         if n >= active.cols.len() {
             break;
         }
@@ -427,7 +427,7 @@ pub(super) fn controls(
                     })
                     .hover(move |d| d.bg(t.soft))
                     .child(sheet.name.clone())
-                    .when(sheet.protected(), |d| d.child(" · 已保护"))
+                    .when(sheet.protected(), |d| d.child(tr(" · 已保护")))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let s = tab_mut(cx, id).text_mut().unwrap();
                         let pos = s.file.borrow().buf.line_start(start).unwrap();

@@ -16,13 +16,13 @@ fn group(kind: DocumentKind) -> &'static str {
     use DocumentKind::*;
     match kind {
         Pdf => "PDF",
-        Image => "图片",
-        Epub | Comic => "电子书",
+        Image => tr("图片"),
+        Epub | Comic => tr("电子书"),
         Word => "Word",
         Workbook => "Excel",
         Markdown => "Markdown",
-        PlainText => "文本",
-        Code => "代码与配置",
+        PlainText => tr("文本"),
+        Code => tr("代码与配置"),
     }
 }
 #[derive(Default)]
@@ -69,7 +69,7 @@ mod windows {
         } else {
             query(&key, ASSOCSTR_FRIENDLYAPPNAME)
                 .or(prog)
-                .unwrap_or_else(|| "未指定".into())
+                .unwrap_or_else(|| tr("未指定").into())
         };
         Current { app, ours }
     }
@@ -84,7 +84,11 @@ mod windows {
         let exe = exe.display().to_string();
         let icon = format!(r#""{exe}",0"#);
         put(caps, "ApplicationName", "AsakoView");
-        put(caps, "ApplicationDescription", "本地图片与多格式文档阅读器");
+        put(
+            caps,
+            "ApplicationDescription",
+            tr("本地图片与多格式文档阅读器"),
+        );
         put(caps, "ApplicationIcon", &icon);
         let command = format!(r#""{exe}" "%1""#);
         for ext in exts {
@@ -93,7 +97,7 @@ mod windows {
             put(
                 &class,
                 "",
-                &format!("AsakoView · {} 文件", ext.to_ascii_uppercase()),
+                &trf!("AsakoView · {} 文件", ext.to_ascii_uppercase()),
             );
             put(&format!(r"{class}\DefaultIcon"), "", &icon);
             put(&format!(r"{class}\shell\open\command"), "", &command);
@@ -199,11 +203,72 @@ mod windows {
         }
         Ok(())
     }
+    /// 安装升级保留用户已注册的格式，只更新本程序的命令，不改变 Windows 的默认选择。
+    pub(super) fn integration(selected: Option<&str>) -> anyhow::Result<()> {
+        let read = |key: &str, name: &str| -> Option<String> {
+            let mut buf = vec![0u16; 32768];
+            let mut bytes = (buf.len() * 2) as u32;
+            let result = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    wide(key).as_ptr(),
+                    wide(name).as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            (result == 0).then(|| {
+                String::from_utf16_lossy(&buf[..bytes as usize / 2])
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+        };
+        let caps = r"Software\AsakoView\Capabilities";
+        if let Some(value) = selected {
+            let mut formats = HashSet::new();
+            for ext in value.split(',').filter(|s| !s.is_empty()) {
+                formats.insert(
+                    all()
+                        .find(|&e| e == ext)
+                        .ok_or_else(|| anyhow::anyhow!("无效格式"))?,
+                );
+            }
+            for ext in all() {
+                if read(&format!(r"{caps}\FileAssociations"), &format!(".{ext}"))
+                    == Some(format!("AsakoView.{ext}"))
+                {
+                    formats.insert(ext);
+                }
+            }
+            if !formats.is_empty() {
+                register(&formats.into_iter().collect::<Vec<_>>())?;
+            }
+        } else {
+            // 同机可能还有另一份便携版。卸载旧安装时只撤销仍指向自身的集成。
+            let exe = std::env::current_exe()?.display().to_string();
+            if read(caps, "ApplicationIcon")
+                .is_some_and(|s| s.eq_ignore_ascii_case(&format!(r#""{exe}",0"#)))
+            {
+                unregister()?;
+            }
+            let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+            if read(run, "AsakoView").is_some_and(|s| {
+                [format!("\"{exe}\""), format!("\"{exe}\" --minimized")]
+                    .iter()
+                    .any(|cmd| cmd.eq_ignore_ascii_case(&s))
+            }) {
+                autostart::remove()?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn register(selected: &[Ext]) -> anyhow::Result<()> {
         let exe = std::env::current_exe()?;
         anyhow::ensure!(
             exe.to_str().is_some(),
-            "程序路径不能转换为 Windows 注册表字符串"
+            tr("程序路径不能转换为 Windows 注册表字符串")
         );
         for (key, name, data) in plan(&exe, selected) {
             let data = wide(data);
@@ -256,6 +321,26 @@ mod windows {
         );
     }
 }
+#[cfg(windows)]
+pub fn setup() -> anyhow::Result<bool> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(arg) = args.next() else {
+        return Ok(false);
+    };
+    if args.next().is_some() {
+        return Ok(false);
+    }
+    let value = arg.to_string_lossy();
+    if let Some(formats) = value.strip_prefix("--register-formats=") {
+        windows::integration(Some(formats))?;
+    } else if value == "--remove-integration" {
+        windows::integration(None)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[derive(Default)]
 pub struct Page {
     current: HashMap<Ext, Current>,
@@ -331,7 +416,7 @@ impl WorkspaceWindow {
             return;
         }
         self.associations.loading = true;
-        self.associations.message = "正在注册…".into();
+        self.associations.message = tr("正在注册…").into();
         #[cfg(windows)]
         {
             let n = exts.len();
@@ -342,10 +427,13 @@ impl WorkspaceWindow {
                     this.associations.loading = false;
                     this.associations.message = match result {
                         Ok(()) => {
-                            cx.open_url("ms-settings:defaultapps?registeredAppUser=AsakoView");
-                            format!("已注册 {n} 种格式，请在 Windows 中确认默认应用。")
+                            this.refresh_associations(cx);
+                            trf!(
+                                "已注册 {n} 种格式。需更改默认程序时，点击「系统默认应用」。",
+                                [n]
+                            )
                         }
-                        Err(e) => format!("注册未完成：{e}"),
+                        Err(e) => trf!("注册未完成：{e}", [e]),
                     };
                     cx.notify();
                 });
@@ -361,15 +449,15 @@ impl WorkspaceWindow {
         }
         self.associations.confirm_remove = false;
         self.associations.loading = true;
-        self.associations.message = "正在撤销注册…".into();
+        self.associations.message = tr("正在撤销注册…").into();
         let job = cx.background_spawn(async { windows::unregister() });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.associations.loading = false;
                 this.associations.message = match result {
-                    Ok(()) => "已撤销 AsakoView 注册。请在系统默认应用中确认打开方式。".into(),
-                    Err(e) => format!("未能完全撤销：{e}"),
+                    Ok(()) => tr("已撤销 AsakoView 注册。请在系统默认应用中确认打开方式。").into(),
+                    Err(e) => trf!("未能完全撤销：{e}", [e]),
                 };
                 this.refresh_associations(cx);
                 cx.notify();
@@ -386,23 +474,23 @@ impl WorkspaceWindow {
         let n = all().count();
         let assigned = a.current.values().filter(|v| v.ours).count();
         let current = if a.loading {
-            "正在读取…".into()
+            tr("正在读取…").into()
         } else {
-            format!("默认使用 AsakoView   {assigned} / {n}")
+            trf!("默认使用 AsakoView   {assigned} / {n}", [assigned, n])
         };
         let mut options = row().gap_1().flex_wrap().flex_none();
-        let groups = std::iter::once(("常用", COMMON)).chain(DocumentKind::EXTENSIONS.iter().map(
-            |&(k, e)| {
+        let groups = std::iter::once((tr("常用"), COMMON)).chain(
+            DocumentKind::EXTENSIONS.iter().map(|&(k, e)| {
                 (
                     if e == DocumentKind::SYSTEM_IMAGES {
-                        "系统图像"
+                        tr("系统图像")
                     } else {
                         group(k)
                     },
                     e,
                 )
-            },
-        ));
+            }),
+        );
         let mut extensions = COMMON;
         for (i, (title, list)) in groups.enumerate() {
             if i == a.group {
@@ -417,7 +505,10 @@ impl WorkspaceWindow {
             }));
         }
         let mut shortcuts = row().gap_1().flex_wrap().flex_none();
-        for (i, label) in ["常用格式", "全选", "清空"].into_iter().enumerate() {
+        for (i, label) in [tr("常用格式"), tr("全选"), tr("清空")]
+            .into_iter()
+            .enumerate()
+        {
             shortcuts = shortcuts.child(button(live, label, false, cx).when(live, |d| {
                 d.on_click(cx.listener(move |this, _, _, cx| {
                     this.associations.selected = Some(match i {
@@ -431,8 +522,8 @@ impl WorkspaceWindow {
         }
         shortcuts = shortcuts.child(div().flex_1());
         for (all_types, label) in [
-            (false, format!("关联所选 ({})", selected.len())),
-            (true, format!("关联全部 ({n})")),
+            (false, trf!("关联所选 ({})", selected.len())),
+            (true, trf!("关联全部 ({n})", [n])),
         ] {
             let active = enabled && (all_types || !selected.is_empty());
             shortcuts = shortcuts.child(
@@ -472,8 +563,8 @@ impl WorkspaceWindow {
                 .text_color(t.muted)
                 .text_size(ui_size(12.))
                 .child(mark(checked, t))
-                .child(div().w(px(119.)).child("本组扩展名"))
-                .child("当前默认应用")
+                .child(div().w(px(119.)).child(tr("本组扩展名")))
+                .child(tr("当前默认应用"))
                 .when(live, |r| {
                     r.cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -529,16 +620,20 @@ impl WorkspaceWindow {
         }
         // 分组来自统一格式表，提示不依赖分组排序。
         let hint = if extensions == DocumentKind::SYSTEM_IMAGES {
-            Some("需要 Windows 安装对应解码器。建议先试开样片，再关联这些格式。")
+            Some(tr(
+                "需要 Windows 安装对应解码器。建议先试开样片，再关联这些格式。",
+            ))
         } else if extensions.contains(&"epub") {
-            Some("完整排版通常需要 Calibre。扫描版和图片漫画可能没有文字层。")
+            Some(tr(
+                "完整排版通常需要 Calibre。扫描版和图片漫画可能没有文字层。",
+            ))
         } else {
             None
         };
         let label = if a.confirm_remove {
-            "取消撤销"
+            tr("取消撤销")
         } else {
-            "撤销注册"
+            tr("撤销注册")
         };
         let revoke = button(enabled, label, false, cx).when(enabled, |b| {
             b.on_click(cx.listener(|this, _, _, cx| {
@@ -547,14 +642,14 @@ impl WorkspaceWindow {
             }))
         });
         let confirm = a.confirm_remove.then(|| {
-            let action = button(enabled, "确认全部撤销", true, cx).when(enabled, |b| {
+            let action = button(enabled, tr("确认全部撤销"), true, cx).when(enabled, |b| {
                 b.on_click(cx.listener(|this, _, _, cx| {
                     #[cfg(windows)]
                     this.unregister_types(cx);
                 }))
             });
             row().p_2().rounded_md().bg(t.soft).gap_2()
-                .child(div().flex_1().child("删除便携版前，请先在系统里为常用格式选好其他应用。撤销仅清理本程序的注册，不能恢复历史默认值。"))
+                .child(div().flex_1().child(tr("删除便携版前，请先在系统里为常用格式选好其他应用。撤销仅清理本程序的注册，不能恢复历史默认值。")))
                 .child(action)
         });
         col()
@@ -568,18 +663,20 @@ impl WorkspaceWindow {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(current))
                     .child(div().flex_1())
                     .child(revoke)
-                    .child(button(enabled, "刷新", false, cx).when(enabled, |b| {
+                    .child(button(enabled, tr("刷新"), false, cx).when(enabled, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| this.refresh_associations(cx)))
                     }))
-                    .child(button(live, "系统默认应用 ↗", true, cx).when(live, |b| {
-                        b.on_click(|_, _, cx| cx.open_url("ms-settings:defaultapps"))
-                    })),
+                    .child(
+                        button(live, tr("系统默认应用 ↗"), true, cx).when(live, |b| {
+                            b.on_click(|_, _, cx| {
+                                cx.open_url("ms-settings:defaultapps?registeredAppUser=AsakoView")
+                            })
+                        }),
+                    ),
             )
-            .child(
-                div().text_size(ui_size(12.)).text_color(t.muted).child(
-                    "勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。",
-                ),
-            )
+            .child(div().text_size(ui_size(12.)).text_color(t.muted).child(tr(
+                "勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。",
+            )))
             .children(confirm)
             .child(shortcuts)
             .when(!a.message.is_empty(), |d| {

@@ -185,12 +185,17 @@ pub struct FontConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FavoriteGroup {
+    /// 旧收藏不会因升级自动接管外部打开请求。
+    #[serde(default)]
+    pub workspace: bool,
     pub name: String,
     pub paths: Vec<PathBuf>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub route_workspaces: bool,
+    pub language: Language,
     pub check_updates: bool,
     pub update_source: UpdateSource,
     pub pictures: PicturePrefs,
@@ -249,6 +254,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             check_updates: true,
+            route_workspaces: true,
+            language: Language::System,
             update_source: UpdateSource::Auto,
             fonts: FontConfig::default(),
             pictures: Default::default(),
@@ -283,6 +290,7 @@ impl Default for AppConfig {
             reduce_motion: false,
             window_shadow: true,
             favorites: vec![FavoriteGroup {
+                workspace: false,
                 name: "我的收藏".into(),
                 paths: vec![],
             }],
@@ -294,6 +302,16 @@ impl Default for AppConfig {
             disabled_plugins: vec![],
         }
     }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    System,
+    ZhHans,
+    ZhHant,
+    En,
+    Ja,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

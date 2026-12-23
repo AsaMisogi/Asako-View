@@ -12,9 +12,9 @@ impl WorkspaceWindow {
         let config = &app(cx).config;
         let mut options = row().p(px(3.)).gap_1().bg(t.chrome).rounded_md();
         for (source, label) in [
-            (UpdateSource::Auto, "国内优先"),
-            (UpdateSource::Mirror, "仅国内镜像"),
-            (UpdateSource::GitHub, "仅 GitHub"),
+            (UpdateSource::Auto, tr("国内优先")),
+            (UpdateSource::Mirror, tr("仅国内镜像")),
+            (UpdateSource::GitHub, tr("仅 GitHub")),
         ] {
             let selected = config.update_source == source;
             options = options.child(
@@ -42,33 +42,37 @@ impl WorkspaceWindow {
                     .h(px(34.))
                     .gap_2()
                     .child(icon("refresh", 16.).text_color(t.accent))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("软件更新"))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("软件更新")),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_color(t.muted)
                             .text_size(ui_size(12.))
-                            .child("启动时检查更新"),
+                            .child(tr("启动时检查更新")),
                     )
                     .child(self.switch(live, Cmd::Update(AutoCheck), config.check_updates, cx)),
             )
-            .child(row().justify_between().child("下载源").child(options))
+            .child(row().justify_between().child(tr("下载源")).child(options))
             .child(caption(
                 t,
                 if asakoview_update::SIGNED {
-                    "国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。"
+                    tr("国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。")
                 } else {
-                    "开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。"
+                    tr("开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。")
                 },
             ))
             .child(divider(t));
         let mut controls = row().gap_2().min_h(px(34.));
         if let Some(r) = &u.ready {
             controls = controls
-                .child(div().flex_1().child("已下载并校验"))
-                .child(button("打开目录", Open, false));
+                .child(div().flex_1().child(tr("已下载并校验")))
+                .child(button(tr("打开目录"), Open, false));
             if r.can_install {
-                controls = controls.child(button("重启安装", Restart, true));
+                controls = controls.child(button(tr("重启安装"), Restart, true));
             }
         } else if let Some((got, total)) = u.transfer {
             let progress = if total == 0 {
@@ -97,33 +101,30 @@ impl WorkspaceWindow {
                             ),
                         ),
                 )
-                .child(button("取消", Cancel, false));
+                .child(button(tr("取消"), Cancel, false));
         } else if let Some(o) = &u.offer {
             block = block.child(
                 div()
                     .text_color(t.accent)
-                    .child(format!("可更新至 v{}", o.version)),
+                    .child(trf!("可更新至 v{}", o.version)),
             );
             if let Some(n) = o.patch_size {
-                controls = controls.child(button(
-                    &format!("增量更新 · {}", mb(n)),
-                    Download(false),
-                    true,
-                ));
+                controls =
+                    controls.child(button(&trf!("增量更新 · {}", mb(n)), Download(false), true));
             }
             controls = controls.child(button(
-                &format!("完整包 · {}", mb(o.full_size)),
+                &trf!("完整包 · {}", mb(o.full_size)),
                 Download(true),
                 o.patch_size.is_none(),
             ));
         } else {
             controls = controls.child(div().flex_1().text_color(t.muted).child(if u.checking {
-                "正在检查…"
+                tr("正在检查…")
             } else {
-                "仅在确认后下载"
+                tr("仅在确认后下载")
             }));
             if !u.checking {
-                controls = controls.child(button("检查更新", Check, true));
+                controls = controls.child(button(tr("检查更新"), Check, true));
             }
         }
         if !u.busy() && u.ready.is_none() {
@@ -134,7 +135,7 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .px_2()
                     .h(px(32.))
-                    .child("发行记录")
+                    .child(tr("发行记录"))
                     .when(live, |r| {
                         r.on_click(|_, _, cx| cx.open_url(asakoview_update::RELEASES))
                     }),
@@ -151,14 +152,14 @@ impl WorkspaceWindow {
         }
         col().p(px(16.)).flex_none().gap_3()
             .child(section(t).py_4().gap_3().child(welcome::signature(live,true,cx))
-                .child(caption(t,"本地阅读与编辑工具 · 图片、PDF、电子书、Markdown 和 Office 文档"))
+                .child(caption(t,tr("本地阅读与编辑工具 · 图片、PDF、电子书、Markdown 和 Office 文档")))
                 .child(caption(t,"Rust  ·  GPUI  ·  PDFium     /     Windows x64")))
             .child(block)
             .child(section(t).py_3().child(row().gap_4()
                 .child(col().flex_1().min_w_0().gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(ui_size(15.)).child("支持朝禊 ASOGI"))
-                    .child(caption(t,"如果 AsakoView 让你的阅读更轻松，欢迎用微信扫一扫，支持后续开发。"))
-                    .child(div().text_color(t.muted).text_size(ui_size(12.)).child("微信赞赏  ·  自愿支持")))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(ui_size(15.)).child(tr("支持朝禊 ASOGI")))
+                    .child(caption(t,tr("如果 AsakoView 让你的阅读更轻松，欢迎用微信扫一扫，支持后续开发。")))
+                    .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr("微信赞赏  ·  自愿支持"))))
                 .child(div().flex_none().p(px(6.)).bg(rgb(0xffffff)).rounded(px(12.))
                     .child(gpui::img("wechat-appreciation.png").w(px(185.)).h(px(169.))
                         .object_fit(gpui::ObjectFit::Contain)))))

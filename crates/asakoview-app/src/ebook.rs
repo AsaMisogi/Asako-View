@@ -1,5 +1,6 @@
 //! 电子书只在打开边界转换。书签、最近文件、标注和插件都看原路径；
 //! PDFium 得到的却始终是版式副本，因此连 Ctrl+S 也绝不会改写 EPUB 容器。
+use crate::tr;
 mod comic;
 mod excerpt;
 mod kindle;
@@ -15,7 +16,16 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-fn converter() -> Result<PathBuf> {
+#[derive(Debug)]
+pub struct MissingConverter;
+impl std::fmt::Display for MissingConverter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("需要电子书排版组件"))
+    }
+}
+impl std::error::Error for MissingConverter {}
+
+pub fn converter() -> Result<PathBuf> {
     // 旧版允许用户自定工具位置；显式配置的新路径优先，旧名仅供已有安装读取。
     if let Some(path) =
         env::var_os("ASAKOVIEW_EBOOK_CONVERT").or_else(|| env::var_os("ASAKO_EBOOK_CONVERT"))
@@ -23,12 +33,12 @@ fn converter() -> Result<PathBuf> {
         let path = PathBuf::from(path);
         ensure!(
             path.is_absolute() && path.is_file(),
-            "请把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可执行文件的完整路径"
+            tr("请把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可执行文件的完整路径")
         );
         return Ok(path);
     }
     let exe = env::current_exe()?;
-    let bin = exe.parent().context("程序路径不可用")?;
+    let bin = exe.parent().context(tr("程序路径不可用"))?;
     let mut roots = vec![bin.to_owned(), bin.join("runtime")];
     if let Some(root) = bin
         .ancestors()
@@ -41,6 +51,9 @@ fn converter() -> Result<PathBuf> {
             root.join("runtime")
         });
     }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("AsakoView"));
+    }
     let name = format!("ebook-convert{}", env::consts::EXE_SUFFIX);
     let mut tools: Vec<_> = roots
         .iter()
@@ -51,9 +64,10 @@ fn converter() -> Result<PathBuf> {
     }
     #[cfg(not(windows))]
     tools.push(PathBuf::from("/usr/bin/ebook-convert"));
-    tools.into_iter().find(|p| p.is_file()).context(
-        "未找到电子书排版器。请运行 scripts\\fetch-calibre.ps1 或指定 ASAKOVIEW_EBOOK_CONVERT",
-    )
+    tools
+        .into_iter()
+        .find(|p| p.is_file())
+        .context(MissingConverter)
 }
 
 fn identity(source: &Path) -> Result<u64> {
@@ -107,13 +121,16 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
         }
         convert(&source, &output, stage.path())?;
     }
-    ensure!(identity(&source)? == key, "排版期间原书已变更，请重新打开");
-    ensure!(output.metadata()?.len() > 0, "未生成有效书页");
+    ensure!(
+        identity(&source)? == key,
+        tr("排版期间原书已变更，请重新打开")
+    );
+    ensure!(output.metadata()?.len() > 0, tr("未生成有效书页"));
     // 同一时间打开两次时用先完成的副本，不能覆写已打开、可能带标注的版本。
     if let Err(e) = tempfile::TempPath::try_from_path(output)?.persist_noclobber(&target)
         && !target.is_file()
     {
-        return Err(e).context("保存阅读副本失败");
+        return Err(e).context(tr("保存阅读副本失败"));
     }
     Ok(target)
 }
@@ -156,18 +173,18 @@ fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
             "36",
         ])
         .output()
-        .context("无法启动 Calibre 排版器")?;
+        .context(tr("无法启动 Calibre 排版器"))?;
     if !result.status.success() {
         let err = String::from_utf8_lossy(&result.stderr);
         let detail = err
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("请确认文件完整且未加密");
-        bail!(
+            .unwrap_or(tr("请确认文件完整且未加密"));
+        bail!(trf!(
             "电子书排版失败：{}",
             detail.chars().take(160).collect::<String>()
-        );
+        ));
     }
     Ok(())
 }

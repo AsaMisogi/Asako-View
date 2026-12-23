@@ -32,12 +32,19 @@ try {
     & curl.exe --fail --location --retry 3 --silent --show-error --output $archive "https://github.com/$repo/releases/download/$tag/$asset"
     if ($LASTEXITCODE) { throw "Download failed ($LASTEXITCODE)" }
 
-    # Only extract the DLL. Never unpack arbitrary archive paths over the app.
+    # 仅提取明确允许的二进制和声明文件，不把归档内的任意路径解压到运行目录。
     $entry = & tar.exe -tzf $archive | Where-Object { $_ -cmatch '^(\./)?bin/pdfium\.dll$' }
     if ($LASTEXITCODE -or @($entry).Count -ne 1 -or !$entry) { throw 'Invalid PDFium archive' }
     & tar.exe -xzf $archive -C $stage $entry
     $source = Join-Path $stage 'bin/pdfium.dll'
     if ($LASTEXITCODE -or !(Get-Item -LiteralPath $source).Length) { throw 'Missing PDFium DLL' }
+    $notices = & tar.exe -tzf $archive | Where-Object { $_ -cmatch '^(\./)?(LICENSE|licenses/[a-zA-Z0-9._-]+)$' }
+    if ($LASTEXITCODE -or @($notices).Count -lt 2) { throw 'Missing PDFium licenses' }
+    $dest = Join-Path $stage 'PDFium'
+    $null = New-Item -ItemType Directory -Path $dest
+    & tar.exe -xzf $archive -C $dest @notices
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$dest/LICENSE")) { throw 'Cannot read PDFium licenses' }
+    Copy-Item -LiteralPath $dest -Destination $runtime -Recurse -Force
     # Keep the old installation intact if download or extraction fails.
     if (Test-Path -LiteralPath $dll) {
         [IO.File]::Replace($source, $dll, [NullString]::Value)

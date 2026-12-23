@@ -10,7 +10,7 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 
 - **默认不自动下载安装**：常规启动 5 秒后会在后台静默检查一次是否有新版本（可在设置中关闭「启动时检查更新」，随时手动点击「检查更新」；`--safe-mode` 安全模式下不自动检查）。检查只拉取版本信息，**不会未经允许自动下载或替换程序**。
 - **自由选择下载线路**：支持 **国内优先**（优先通过公开加速代理下载，连接或校验失败自动切回 GitHub）、**仅国内镜像** 和 **仅 GitHub** 三种策略。
-- **签名增量更新**：对于正式便携版，如果新旧版本之间存在增量补丁，界面会优先提供体积极小的 **增量更新**（自动用本机旧文件重建新版，无需手动解压）；如果跨版本或原文件有过改动，则自动提供完整包。
+- **签名增量更新**：对于使用同一更新签名公钥的安装版和便携版，如果新旧版本之间存在增量补丁，界面会优先提供体积极小的 **增量更新**（自动用本机旧文件重建新版，无需手动解压）；如果跨版本或原文件有过改动，则自动提供完整包。
 - **一键重启安装**：下载并校验签名与哈希通过后，点击 **重启安装**。程序会先走统一的未保存内容检查（有未保存草稿或正在写回 PDF 标注时会先提醒你处理），随后由更新助手安全替换同目录下的 `asako-view.exe` 和 `pdfium.dll` 并自动拉起新版。你的设置、书签、收藏、电子书副本、插件以及可选 Calibre 都不会受影响。
 - **更新失败恢复**：更新助手替换前会自动把旧程序备份到同目录临时更新文件夹的 `previous` 中；如果替换异常或新版未能正常拉起窗口，助手会自动尝试恢复旧版并记录 `update-error.txt`，方便排查。
 
@@ -39,9 +39,13 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 
 ---
 
-## 三、从旧版换到 v0.11.0
+## 三、从旧版换到 v0.12.0
 
-如果你是从 v0.10 或更早版本升级而来：
+**推荐安装版**：先退出旧程序（包括托盘），运行 `AsakoView-v0.12.0-Setup-x64.exe`。默认安装到 `%LOCALAPPDATA%\Programs\AsakoView`。选择要注册的类型；安装器还会迁移原有的 AsakoView 注册。原来已经选用同一 AsakoView 格式标识的文件可继续双击打开。若要把其他应用的默认格式改给 AsakoView，再打开「系统默认应用」确认。卸载从 Windows 的「已安装的应用」进入，保留个人数据。
+
+**从便携版迁移**：先复制旧程序目录中另放的个人插件、可选组件或文档。确认新程序工作后再移除旧目录，不要用旧版「撤销注册」删除刚更新的关联。以前自行创建的快捷方式和开机启动命令请检查是否仍指向旧路径。
+
+**继续用便携版或从更早版本升级**：
 
 1. 新版 Windows 主程序文件名已统一为 **`asako-view.exe`**。请先完整退出旧版本（包括系统托盘），将新版便携包解压到新的干净文件夹后启动。
 2. 你的个人设置、阅读进度、收藏夹、本地标注与 `%APPDATA%\AsakoView\plugins\` 下的用户插件都会自动沿用；如果你以前把插件放在旧程序同级 `plugins\` 目录下，将其手动复制过来即可。
@@ -51,10 +55,22 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 ---
 
 <details>
-<summary><strong>维护者参考：便携包制作与签名发布流程</strong></summary>
+<summary><strong>维护者参考：安装包、便携包与签名发布流程</strong></summary>
 
 ### 仅本机使用的便携包
 在仓库根目录运行 `cargo build --locked --release -p asakoview-app`，将 `target/release/asako-view.exe` 与 `runtime/pdfium.dll`（连同对应版本 PDFium 许可证声明）放入独立目录即可便携运行。个人配置与可选 Calibre 不打入便携包。
+
+### 私密开发，公开发布
+
+可以在私密仓库阶段完成打包、签名、验签和本地更新演练（`.\scripts\test-update.ps1`）。正式客户端不带账户、令牌或私钥，默认读取 [最新 Release 的 update.json](https://github.com/AsaMisogi/Asako-View/releases/latest/download/update.json)。未公开、没有正式 Release 或缺少清单时，匿名客户端拿不到更新。不要把私有仓库令牌嵌进程序。
+
+**0.12.0 是本签名序列的首个完整基线**，旧的无签名版本需手动换一次。仓库公开后，在 `v0.12.0` 正式 Release 添加下列附件并设为 Latest（不要用草稿或预发布，不要改文件名）：
+
+- `AsakoView-v0.12.0-Setup-x64.exe`：给新用户安装。
+- `AsakoView-v0.12.0-win64.zip`：便携版，也是更新器的完整包。
+- `update.json`：签名清单，须与上述 ZIP 来自同一次构建。
+
+发布后，用无登录状态访问上面的链接；在安装版中选「仅 GitHub」检查更新。同版应提示已是最新。下次升版本时，沿用同一证书和仓库，把这一版附件目录作为 `-BaseRelease`。在本地保留历次签名产物；如有生成增量附件，将它与新版本的上述三件一起上传，再用上一版实际检查更新。
 
 ### 正式签名发布（Windows x64 / PowerShell 7.2+）
 1. 首次在发布机当前用户「个人」证书库准备独立的 RSA 3072 签名证书（用于校验 `update.json` 清单，不同于 Windows Authenticode），并离线妥善备份导出的 PFX 私钥：
@@ -64,15 +80,16 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
      -KeyUsage DigitalSignature -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(10)
    $cert.Thumbprint
    ```
-2. 执行 `.\scripts\fetch-pdfium.ps1` 确保 `runtime/pdfium.dll` 就绪，随后运行打包脚本：
+2. 执行 `.\scripts\fetch-pdfium.ps1` 确保 `runtime/pdfium.dll` 和 `runtime/PDFium` 许可证齐备。需要 EXE 安装版时使用 Inno Setup 7（含简中、繁中和日文语言文件），按实际位置指定 ISCC.exe；省略 `-Iscc` 则只打便携和更新包。
    ```powershell
-   $repo = '你的账户/公开仓库'
+   $repo = 'AsaMisogi/Asako-View'
+   $iscc = 'C:\Program Files\Inno Setup 7\ISCC.exe'
    $thumb = '证书40位指纹'
    # 首次基线完整包
-   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb
+   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc
    # 后续版本（生成完整包 + 与上一版基线的 BSDIFF 增量补丁 + 签名 update.json）
-   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -BaseRelease 'target/packages/0.11.0'
+   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc -BaseRelease 'target/packages/0.12.0'
    ```
-3. 产物位于 `target/packages/X.Y.Z/`（含 `AsakoView-vX.Y.Z-win64.zip`、可选差分包及 `update.json`），核验后上传至对应 `vX.Y.Z` GitHub Release。
+3. 产物位于 `target/packages/X.Y.Z/`（含 `AsakoView-vX.Y.Z-win64.zip`、可选安装包、可选差分包及 `update.json`），核验后上传至对应 `vX.Y.Z` GitHub Release。
 
 </details>

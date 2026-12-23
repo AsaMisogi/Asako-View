@@ -36,9 +36,10 @@ AsakoView 支持阅读常见的电子书与漫画压缩包，并且为首次打�
 ### 如何准备 Calibre（仅在阅读上述电子书时需要）
 如果你只需要看 PDF、图片、Markdown、文本、Word/Excel 或普通 JPEG 漫画 CBZ，**完全不需要安装 Calibre**。需要阅读 EPUB/MOBI 等电子书时，任选以下一种方式即可：
 
-1. **已安装桌面版 Calibre**：安装在系统默认位置时，AsakoView 会自动识别。
-2. **使用便携版脚本**：在源码目录运行 `.\scripts\fetch-calibre.ps1`，或自行下载 [Calibre 便携版](https://calibre-ebook.com/download_portable) 解压到程序旁的 `Calibre Portable` 目录。
-3. **自定义路径**：将系统环境变量 `ASAKOVIEW_EBOOK_CONVERT` 设为本机 `ebook-convert.exe` 的完整路径。
+1. **阅读器内安装（推荐）**：需要排版而本机缺少组件时会显示待打开的书名。点击「下载并安装」后，程序会下载 Calibre Portable 9.21.0（约 265 MB），核对文件摘要和发行者签名，安装至 `%LOCALAPPDATA%\AsakoView\Calibre Portable`。留在组件页即可继续打开原书，不更改文件关联。也可从 **设置 → 组件** 主动安装；如已离开，请重新打开原书。安装受阻可用官网下载，装好后点击「重新检测」。
+2. **已安装桌面版 Calibre**：安装在系统默认位置时，AsakoView 会自动识别。
+3. **使用便携版脚本**：在源码目录运行 `.\scripts\fetch-calibre.ps1`，或自行下载 [Calibre 便携版](https://calibre-ebook.com/download_portable) 解压到程序旁的 `Calibre Portable` 目录。
+4. **自定义路径**：将系统环境变量 `ASAKOVIEW_EBOOK_CONVERT` 设为本机 `ebook-convert.exe` 的完整路径。
 
 ---
 

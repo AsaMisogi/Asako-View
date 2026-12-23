@@ -217,14 +217,10 @@ impl Painter<'_> {
                 div()
                     .text_color(t.accent)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "── 第 {} 页 / 共 {} 页 ──",
-                        i + 1,
-                        s.meta.pages.len()
-                    )),
+                    .child(trf!("── 第 {} 页 / 共 {} 页 ──", i + 1, s.meta.pages.len())),
             )
             .child(div().flex_1());
-        for (label, copy) in [("跳回原页", false), ("复制本页", true)] {
+        for (label, copy) in [(tr("跳回原页"), false), (tr("复制本页"), true)] {
             let view = fmt.view.clone();
             header = header.child(
                 row()
@@ -245,7 +241,7 @@ impl Painter<'_> {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         data.formatted_text(),
                                     ));
-                                    v.notify("已复制本页正文", cx);
+                                    v.notify(tr("已复制本页正文"), cx);
                                 }
                             } else {
                                 doc(cx, id).source.flow.scroll(i);
@@ -279,7 +275,7 @@ impl Painter<'_> {
                     .h(px(if hint.is_some() { 186. } else { 470. }))
                     .justify_center()
                     .text_color(t.muted)
-                    .child(hint.unwrap_or("正在提取本页文字…").to_owned()),
+                    .child(hint.unwrap_or(tr("正在提取本页文字…")).to_owned()),
             );
         }
         row().w_full().justify_center().child(body)
@@ -302,13 +298,13 @@ impl WorkspaceWindow {
                 anyhow::ensure!(
                     path.extension()
                         .is_some_and(|s| s.eq_ignore_ascii_case("txt")),
-                    "请指定 .txt 文件，不能覆盖 PDF"
+                    tr("请指定 .txt 文件，不能覆盖 PDF")
                 );
                 anyhow::ensure!(
                     cx.update(|_, cx| app(cx).shared(&file_key(&path)).is_none())?,
-                    "目标文件已在编辑器打开"
+                    tr("目标文件已在编辑器打开")
                 );
-                let _ = this.update(cx, |this, cx| this.notify("正在后台导出全文…", cx));
+                let _ = this.update(cx, |this, cx| this.notify(tr("正在后台导出全文…"), cx));
                 cx.background_spawn(async move {
                     let mut out = String::new();
                     for i in 0..meta.pages.len() {
@@ -325,8 +321,8 @@ impl WorkspaceWindow {
             }
             .await;
             let _ = this.update(cx, |v, cx| match result {
-                Ok(true) => v.notify("已导出全文", cx),
-                Err(e) => v.notify(format!("导出失败：{e}"), cx),
+                Ok(true) => v.notify(tr("已导出全文"), cx),
+                Err(e) => v.notify(trf!("导出失败：{e}", [e]), cx),
                 _ => {}
             });
         })
