@@ -12,6 +12,9 @@ use windows_sys::{
     w,
 };
 
+// 安装向导只向目标目录的托盘发消息。0 探测能力（旧版不响应），1 仅请求
+// 正常退出，绝不绕过未保存内容检查；是否已退出由向导重新检查实际文件。
+const SETUP_EXIT: u32 = WM_APP + 42;
 const CALLBACK: u32 = WM_APP + 41;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
@@ -149,6 +152,13 @@ unsafe extern "system" fn dispatch(
     // SAFETY: 子类只在 UI 线程运行。Box 地址固定，在销毁 HWND 之后释放。
     unsafe {
         let receiver = &*(data as *const Receiver);
+        if msg == SETUP_EXIT {
+            return match wp {
+                0 => 1,
+                1 => receiver.tx.try_send(Action::Exit).is_ok() as isize,
+                _ => 0,
+            };
+        }
         if msg == CALLBACK {
             let tx = receiver.tx.clone();
             let event = lp as u32;

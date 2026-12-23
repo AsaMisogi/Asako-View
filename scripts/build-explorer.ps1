@@ -18,6 +18,9 @@ if ($ShellCertificate) {
         Sort-Object { [Version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
     if (!$sdk) { throw 'Install the Windows SDK to build the signed Explorer packages.' }
 }
+# 资源管理器的 COM 宿主可以比阅读器活得更久。新包指向同目录新文件，
+# 不抢写正在使用的 DLL；外部位置始终与 asako-view.exe 同级。
+Copy-Item -LiteralPath "$Source/asakoview_shell.dll" -Destination "$Source/asakoview_shell-$Version.dll"
 foreach ($action in 'Edit','Batch') {
     $clsid = if ($action -eq 'Edit') { '4A019FB3-53EC-4BCD-B036-B954B17767AD' } else { 'C34DC277-FFB8-4818-9DB8-EEFB798B5179' }
     $sub = (New-Item -Path "$Source/Explorer/$action" -ItemType Directory -Force).FullName

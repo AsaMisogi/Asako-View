@@ -39,15 +39,51 @@ fn owned(manager: &PackageManager, dir: &Path) -> Result<Vec<Package>> {
     Ok(found)
 }
 
+/// 内置更新只换阅读器和 PDFium，不能以当前 EXE 的版本推算安装包里的 DLL 名。
+/// 以安装清单为准，同时兼容早期未加版本号的右键组件。
+pub(super) fn available(dir: &Path) -> bool {
+    let Ok(xml) = std::fs::read_to_string(dir.join("Explorer/Edit/AppxManifest.xml")) else {
+        return false;
+    };
+    let Ok(doc) = roxmltree::Document::parse(&xml) else {
+        return false;
+    };
+    doc.descendants()
+        .find(|n| n.has_tag_name("Class"))
+        .and_then(|n| n.attribute("Path"))
+        .is_some_and(|name| {
+            name.starts_with("asakoview_shell")
+                && name.ends_with(".dll")
+                && !name.contains(['/', '\\'])
+                && dir.join(name).is_file()
+        })
+}
+
+#[test]
+fn shell_follows_the_installed_manifest_not_the_reader_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("Explorer/Edit"))?;
+    let xml = include_str!("../../../asakoview-shell/AppxManifest.xml.in");
+    for suffix in ["", "-0.18.1"] {
+        let manifest = xml.replace("-@VERSION@", suffix);
+        std::fs::write(dir.join("Explorer/Edit/AppxManifest.xml"), manifest)?;
+        assert!(!available(dir));
+        std::fs::write(dir.join(format!("asakoview_shell{suffix}.dll")), [])?;
+        assert!(available(dir));
+    }
+    Ok(())
+}
+
 pub(super) fn installed(dir: &Path) -> Result<bool> {
-    if !dir.join("asakoview_shell.dll").is_file() {
+    if !available(dir) {
         return Ok(false);
     }
     Ok(owned(&PackageManager::new()?, dir)?.len() == COMMANDS.len())
 }
 
 pub(super) fn remove(dir: &Path) -> Result<()> {
-    if !dir.join("asakoview_shell.dll").is_file() {
+    if !dir.join("Explorer").is_dir() {
         return Ok(());
     }
     let manager = PackageManager::new()?;

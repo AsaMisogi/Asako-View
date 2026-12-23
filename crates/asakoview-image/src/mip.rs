@@ -39,6 +39,14 @@ pub(super) fn publish(
 pub(super) fn half(src: &RgbaImage) -> RgbaImage {
     let (w, h) = src.dimensions();
     let mut dst = src.buffer_with_dimensions(w.div_ceil(2), h.div_ceil(2));
+    half_into(src, &mut dst);
+    dst
+}
+
+/// 大图的相邻条带共用同一批缓冲。每次覆盖所有输出像素，包括全透明区域。
+pub(super) fn half_into(src: &RgbaImage, dst: &mut RgbaImage) {
+    let (w, h) = src.dimensions();
+    debug_assert_eq!(dst.dimensions(), (w.div_ceil(2), h.div_ceil(2)));
     let stride = w as usize * 4;
     let row_size = dst.width() as usize * 4;
     let bytes = src.as_raw();
@@ -58,9 +66,10 @@ pub(super) fn half(src: &RgbaImage) -> RgbaImage {
                 let alpha = quad.map(|p| u32::from(p[3]));
                 let sum: u32 = alpha.iter().sum();
                 pixel[3] = ((sum + 2) / 4) as u8;
-                // 全透明块已由初始化补零，不透明块可用移位。边界部分必须先
+                // 全透明块必须清掉前一条带的颜色，不透明块可用移位。边界部分必须先
                 // 按 alpha 加权，否则透明像素中的隐藏底色会污染线稿、表情边缘。
                 if sum == 0 {
+                    *pixel = [0; 4];
                     continue;
                 }
                 for c in 0..3 {
@@ -74,7 +83,6 @@ pub(super) fn half(src: &RgbaImage) -> RgbaImage {
                 }
             }
         });
-    dst
 }
 
 #[cfg(test)]

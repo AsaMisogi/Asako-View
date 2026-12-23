@@ -33,7 +33,11 @@ WizardBackColor=#FFFFFF
 WizardBackColorDynamicDark=#222131
 Compression=lzma2/fast
 SolidCompression=yes
-CloseApplications=yes
+; 不把阅读器和右键宿主交给系统统一关闭，也不安排下次开机替换文件。
+CloseApplications=no
+AlwaysRestart=no
+RestartIfNeededByRun=no
+SetupMutex=Global\AsakoView.Setup
 RestartApplications=no
 ShowLanguageDialog=auto
 LanguageDetectionMethod=uilanguage
@@ -46,7 +50,7 @@ Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Messages]
 zhcn.WelcomeLabel1=安装 AsakoView
-zhcn.WelcomeLabel2=把文档、图片和电子书放在同一张书桌上。%n%n安装向导会为这台电脑安装 [name/ver]。你可以选择快捷方式、开机自启动和常用文件格式。%n%n请先保存正在编辑的文档，并从托盘退出旧版。原有的阅读进度、收藏和设置会保留。
+zhcn.WelcomeLabel2=把文档、图片和电子书放在同一张书桌上。%n%n安装向导会为这台电脑安装 [name/ver]。你可以选择快捷方式、开机自启动和常用文件格式。%n%n升级前请保存文档，按 Ctrl+Q 或从托盘退出旧版。阅读进度、收藏和设置会保留。
 zhcn.WizardSelectDir=安装位置
 zhcn.SelectDirDesc=选择 AsakoView 的程序目录
 zhcn.SelectDirLabel3=所有用户都可以从开始菜单打开 AsakoView。
@@ -79,6 +83,18 @@ ja.FinishedHeadingLabel=インストールが完了しました
 ja.FinishedLabel=スタートから AsakoView を開けます。Ctrl+, で自動起動、追加コンポーネント、プラグインを管理できます。
 
 [CustomMessages]
+zhcn.AskExit=AsakoView 正在运行。要让它正常退出吗？如有未保存的修改，阅读器会先请你确认。
+zhtw.AskExit=請先結束此目錄的 AsakoView。現在要求正常結束嗎？如有未儲存的內容，請在閱讀器中確認。
+en.AskExit=Ask this copy of AsakoView to quit? Review any unsaved changes in the reader.
+ja.AskExit=このフォルダーの AsakoView に終了を依頼しますか？未保存の変更は閲覧画面で確認してください。
+zhcn.ReaderBusy=请保存修改，按 Ctrl+Q 或从托盘退出 AsakoView，再点「重试」。只关窗口可能仍在后台运行。若已退出，请检查其他登录用户是否正在使用此程序，以及下方文件的写入权限。
+zhtw.ReaderBusy=請先儲存文件，按 Ctrl+Q 或從系統匣選擇「結束 AsakoView」，再按「重試」。只關閉視窗可能仍在背景執行。若已結束，請檢查寫入權限及其他使用者是否仍在使用此版本。
+en.ReaderBusy=Save your work, press Ctrl+Q or quit AsakoView from the system tray, then select Retry. Closing a window may leave the app running. If already closed, check write permissions and other signed-in users.
+ja.ReaderBusy=文書を保存し、Ctrl+Q または通知領域から AsakoView を終了して再試行してください。終了済みの場合は書き込み権限と他のユーザーの利用状況をご確認ください。
+zhcn.ComponentBusy=下方文件正被占用或无法写入。请关闭使用它的程序或右键菜单，检查写入权限后重试。不需要重启电脑。
+zhtw.ComponentBusy=以下檔案正在使用中或無法寫入。請關閉使用它的程式或右鍵選單，確認寫入權限後重試。無需重新啟動電腦。
+en.ComponentBusy=This file is in use or not writable. Close the application or context menu using it, check write access and retry. No PC restart is required.
+ja.ComponentBusy=このファイルは使用中か、書き込みできません。関連するアプリや右クリックメニューを閉じ、書き込み権限を確認して再試行してください。PC の再起動は不要です。
 zhcn.LaunchProgram=立即打开 %1
 zhcn.Desktop=创建桌面快捷方式
 zhtw.Desktop=建立桌面捷徑
@@ -130,7 +146,7 @@ Name: "kindle"; Description: "Kindle  (.mobi / .azw / .azw3)"; GroupDescription:
 [Files]
 Source: "{#Source}\asakoview-maintenance.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\asako-view.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Source}\asakoview_shell.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete; MinVersion: 10.0.22000
+Source: "{#Source}\asakoview_shell-{#Version}.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: InstallShell; MinVersion: 10.0.22000
 Source: "{#Source}\Explorer\*"; DestDir: "{app}\Explorer"; Flags: ignoreversion recursesubdirs; MinVersion: 10.0.22000
 Source: "{#Source}\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Source}\PDFium\*"; DestDir: "{app}\PDFium"; Flags: ignoreversion recursesubdirs
@@ -153,6 +169,8 @@ var
   LeftList, RightList: TNewCheckListBox;
   SplitAt: Integer;
   StartupChecked: Boolean;
+
+#include "installer-lifecycle.iss"
 
 { 以发起安装的用户为准，不沿用上次安装向导记住的旧勾选状态。
   显式传入 /TASKS、/MERGETASKS 或 /LOADINF 的无人值守安装优先。 }

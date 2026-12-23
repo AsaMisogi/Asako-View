@@ -176,6 +176,7 @@ impl Pyramid {
 
     /// 在解码线程内调用。每次读一条连续横带，向下归并到概览；条带高度
     /// 是最大降采样倍数的整数倍，最后一带之外没有独立舍入或重复边缘。
+    /// read 必须覆盖整带：下一次调用得到的缓冲可能仍有上一条带的像素。
     pub(super) fn build(
         display: &mut DisplaySource,
         size: (u32, u32),
@@ -218,18 +219,34 @@ impl Pyramid {
         };
         let mut overview = RgbaImage::new(w.div_ceil(scale), h.div_ceil(scale));
         let pitch = overview.width() as usize * 4;
+        // 绝大多数条带尺寸一致，整张图只申请一组逐级减半的工作缓冲。
+        // 最后一带单独缩短，不能用上一带的尾行填充奇数边。
+        let mut work: Vec<RgbaImage> = Vec::new();
         for top in (0..h).step_by(band as usize) {
-            let mut strip = RgbaImage::new(w, band.min(h - top));
-            read(top, &mut strip)?;
-            for layer in &mut data.levels {
-                let chunks = compress_strip(&strip);
+            let rows = band.min(h - top);
+            if work.is_empty() || rows != band {
+                work.clear();
+                for level in 0..=data.levels.len() {
+                    let step = 1 << level;
+                    work.push(RgbaImage::new(w.div_ceil(step), rows.div_ceil(step)));
+                }
+            }
+            read(top, &mut work[0])?;
+            for (level, layer) in data.levels.iter_mut().enumerate() {
+                let (larger, smaller) = work.split_at_mut(level + 1);
+                let src = &larger[level];
+                // 两个只读任务共享同一条带与既有的 Rayon 线程池，不复制像素。
+                let (chunks, ()) = rayon::join(
+                    || compress_strip(src),
+                    || mip::half_into(src, &mut smaller[0]),
+                );
                 for bytes in chunks {
                     layer.push(data.store.insert(bytes, memory)?);
                 }
-                strip = mip::half(&strip);
             }
             let pos = (top / scale) as usize * pitch;
-            overview.as_mut()[pos..pos + strip.as_raw().len()].copy_from_slice(strip.as_raw());
+            let row = work[data.levels.len()].as_raw();
+            overview.as_mut()[pos..pos + row.len()].copy_from_slice(row);
         }
         display.pyramid = Some(Arc::new(data));
         Ok(orient::apply(
@@ -295,14 +312,15 @@ fn compress_strip(strip: &RgbaImage) -> Vec<Vec<u8>> {
     let (w, h) = strip.dimensions();
     (0..w.div_ceil(BLOCK))
         .into_par_iter()
-        .map(|i| {
+        .map_init(Vec::new, |raw, i| {
             let x = i * BLOCK;
             let span = BLOCK.min(w - x) as usize * 4;
-            let mut raw = Vec::with_capacity(span * h as usize);
+            raw.clear();
+            raw.reserve(span * h as usize);
             for row in strip.as_raw().chunks_exact(w as usize * 4) {
                 raw.extend_from_slice(&row[x as usize * 4..][..span]);
             }
-            lz4_flex::block::compress(&raw)
+            lz4_flex::block::compress(raw)
         })
         .collect()
 }

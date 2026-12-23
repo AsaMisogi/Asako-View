@@ -30,6 +30,11 @@ pub(super) fn vector(
         ensure!(active(), "已切换图片");
         let h = out.height();
         let data = out.as_mut();
+        // 位图解码会覆盖整带；SVG 只绘制有内容的区域。复用条带时先清除
+        // 前一带，避免空白处残影及半透明像素重复混合。
+        if top != 0 {
+            data.fill(0);
+        }
         let mut canvas =
             tiny_skia::PixmapMut::from_bytes(data, w, h).context("无法分配 SVG 画布")?;
         resvg::render(
@@ -143,6 +148,24 @@ pub(super) fn system(
         source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
         Ok(image)
     }
+}
+
+#[test]
+fn transparent_svg_does_not_inherit_previous_band() -> Result<()> {
+    // 超过常规单边上限的窄图，无需大内存即可经历多次缓冲复用。
+    let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="100001"><rect width="2" height="4" fill="red"/></svg>"#;
+    let mut info = DisplaySource::default();
+    let overview = vector(&svg[..], false, Some(&mut info), &|| true)?;
+    let source = info.pyramid.unwrap();
+    let area = source.read_region(
+        1,
+        (0, 0, 2, 512),
+        image::metadata::Orientation::NoTransforms,
+    )?;
+    assert_eq!(area[(0, 0)].0, [255, 0, 0, 255]);
+    assert_eq!(area[(0, 256)].0, [0; 4]);
+    assert_eq!(overview[(0, 256 / source.overview_scale())].0, [0; 4]);
+    Ok(())
 }
 
 #[test]

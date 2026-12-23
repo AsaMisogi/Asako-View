@@ -358,7 +358,7 @@ mod windows {
         let exe = std::env::current_exe()?;
         let dir = exe.parent().unwrap();
         let modern = enabled
-            && dir.join("asakoview_shell.dll").is_file()
+            && explorer::available(dir)
             && ((!setup && explorer::installed(dir).unwrap_or(false))
                 || match explorer::install(dir) {
                     Ok(()) => true,

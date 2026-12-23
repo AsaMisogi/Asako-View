@@ -26,7 +26,7 @@
         <com:Extension Category="windows.comServer">
           <com:ComServer>
             <com:SurrogateServer DisplayName="AsakoView @ACTION@">
-              <com:Class Id="@CLSID@" Path="asakoview_shell.dll" ThreadingModel="STA" />
+              <com:Class Id="@CLSID@" Path="asakoview_shell-@VERSION@.dll" ThreadingModel="STA" />
             </com:SurrogateServer>
           </com:ComServer>
         </com:Extension>

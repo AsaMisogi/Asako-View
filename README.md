@@ -249,7 +249,7 @@ AsakoView 共可识别 **322 个扩展名**（及 `README`、`Makefile`、`Docke
 ### 普通用户直接使用
 在 [Releases](https://github.com/AsaMisogi/Asako-View/releases) 选择一种：
 
-- **安装版（推荐）**：运行 `AsakoView-vX.Y.Z-Setup-x64.exe`。默认安装到 `C:\Program Files\AsakoView`（系统盘的 64 位程序目录），按 Windows 提示确认管理员权限。可以勾选**桌面快捷方式**、**开机自启动**和要注册的格式。自启动只对当前用户生效，也可在「设置 → 系统与数据」调整是否最小化到托盘。日后可从 Windows「已安装的应用」卸载。注册指加入候选打开方式，切换其他应用的默认格式仍由 Windows 请你确认。
+- **安装版（推荐）**：运行 `AsakoView-vX.Y.Z-Setup-x64.exe`。默认安装到 `C:\Program Files\AsakoView`（系统盘的 64 位程序目录），按 Windows 提示确认管理员权限。可以勾选**桌面快捷方式**、**开机自启动**和要注册的格式。自启动只对当前用户生效，也可在「设置 → 系统与数据」调整是否最小化到托盘。升级无需重启电脑。若提示旧版仍在运行，保存后按 `Ctrl+Q` 或从托盘退出，再点「重试」。日后可从 Windows「已安装的应用」卸载。注册指加入候选打开方式，切换其他应用的默认格式仍由 Windows 请你确认。
 - **便携版**：将 `AsakoView-vX.Y.Z-win64.zip` 完整解压到可写文件夹，双击 **`asako-view.exe`**。两个版本共用当前 Windows 用户的配置，无需来回导入。
 
 <p align="center">
