@@ -35,6 +35,7 @@ type Tile = (u32, u32, u32);
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
     stamp: Option<SourceStamp>,
+    pub color: color::DisplayColor,
     pub error: Option<String>,
     pub(super) preview: Option<(u32, Image)>,
     pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
@@ -54,7 +55,7 @@ pub(super) fn texture(mut pixels: RgbaImage) -> Image {
     }
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
-use asakoview_image::rotate as rotated;
+
 impl Asset {
     fn needs_player(&self, path: &Path) -> bool {
         self.ready
@@ -86,7 +87,7 @@ impl Asset {
 }
 /// 先移出纹理，再清理浏览层；图集中的这一项从此由编辑器负责释放。
 pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), Image)> {
-    if p.rotation != 0 {
+    if p.orientation != Orientation::default() || p.prefs.color_target != ColorTarget::Original {
         return None;
     }
     let asset = p.assets.get_mut(&p.path)?;
@@ -107,13 +108,15 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
 }
 
 enum Output {
+    Color(color::DisplayColor),
     Preview((u32, u32), u32, Image, Option<SourceStamp>),
     Detail(u32, Arc<RgbaImage>),
     Finish(Result<bool, String>),
 }
 fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
-    let turns = p.rotation;
+    let target = p.prefs.color_target.clone();
+    let orientation = p.orientation;
     let visible = p.assets[&path].visible.clone();
     let keep = (app(cx).config.cache_limit_mb << 20) / 3;
     let key = path.clone();
@@ -143,9 +146,19 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
             let _slot = slot;
             let mut full = false;
             let mut first = true;
-            let result = asakoview_image::load_stamped_while(
+            let managed = target != ColorTarget::Original;
+            let result = asakoview_image::load_for_display(
                 &file,
                 || !tx.is_closed(),
+                managed,
+                |pixels, icc| {
+                    if managed {
+                        let color = color::DisplayColor::new(icc, &target);
+                        color.convert(pixels, &|| !tx.is_closed())?;
+                        let _ = tx.send_blocking(Output::Color(color));
+                    }
+                    Ok(())
+                },
                 |l, stamp| {
                     if tx.is_closed() {
                         return false;
@@ -155,8 +168,8 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                     if !first && !visible.load(Ordering::Relaxed) && cost > keep {
                         return false;
                     }
-                    let pixels = rotated(l.pixels, turns);
-                    let dims = if turns.is_multiple_of(2) {
+                    let pixels = orientation.apply(l.pixels);
+                    let dims = if orientation.turns.is_multiple_of(2) {
                         (l.width, l.height)
                     } else {
                         (l.height, l.width)
@@ -189,6 +202,7 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                 let show = a.visible.load(Ordering::Relaxed);
                 let mut stale = None;
                 match message {
+                    Output::Color(color) => a.color = color,
                     Output::Preview(size, scale, image, stamp) => {
                         // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
                         if a.preview.is_some()
@@ -288,14 +302,23 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
                 .is_none_or(|(w, h)| w as usize * h as usize * 4 <= keep)
         });
     let mut desired = paths.to_vec();
-    let mut edges = [
-        p.files.get(p.index + paths.len()),
-        p.index.checked_sub(1).map(|i| &p.files[i]),
-    ];
-    if !p.forward {
-        edges.reverse();
-    }
-    if prefetch {
+    let fast = p.slides.fast() && !p.window_hidden;
+    if prefetch && fast {
+        // 连播不必为上一张保留原图；在相同的两个预读名额内，准备下一组并处理首尾回环。
+        for offset in paths.len()..paths.len() + 2 {
+            let path = &p.files[(p.index + offset) % p.files.len()];
+            if !desired.contains(path) {
+                desired.push(path.clone());
+            }
+        }
+    } else if prefetch {
+        let mut edges = [
+            p.files.get(p.index + paths.len()),
+            p.index.checked_sub(1).and_then(|i| p.files.get(i)),
+        ];
+        if !p.forward {
+            edges.reverse();
+        }
         desired.extend(edges.into_iter().flatten().cloned());
     }
     let count = paths.len();
@@ -374,7 +397,9 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
             request(
                 id,
                 path.clone(),
-                if !show {
+                if fast {
+                    0
+                } else if !show {
                     30 + (i - count) as u64 * 25
                 } else if rapid {
                     8

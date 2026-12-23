@@ -95,6 +95,7 @@ impl WorkspaceWindow {
                     | Modal::Search
                     | Modal::Note(_)
                     | Modal::PictureText
+                    | Modal::PictureMenu(picture::Tool::Slides, _)
                     | Modal::Syntax(Some(_))
                     | Modal::BatchName(_)
             )
@@ -271,6 +272,9 @@ impl WorkspaceWindow {
                 self.choice = 0;
             }
             "enter" if self.market_visible() => self.explore(cx),
+            "enter" if matches!(self.modal, Modal::PictureMenu(picture::Tool::Slides, _)) => {
+                self.apply_slides(false, cx)
+            }
             "enter" if matches!(self.modal, Modal::Syntax(Some(_))) => self.apply_syntax_color(cx),
             "enter" if self.modal == Modal::Workspaces => self.save_workspace_name(cx),
             "enter" if self.modal == Modal::Favorites => self.save_group(cx),

@@ -83,7 +83,7 @@ impl WorkspaceWindow {
             return;
         };
         // 另一窗可能在确认期间开始写回；每次推进都重新判断，侧车脏点不参与。
-        if app(cx).notes.busy() && plan.target.exits_app(cx.windows().len()) {
+        if app(cx).notes.busy() && plan.target.exits_app(reader_count(cx)) {
             return self.notify(tr(annotations::WRITING), cx);
         }
         if let Some(id) = plan.next(&self.nav, app(cx)) {
@@ -102,7 +102,7 @@ impl WorkspaceWindow {
             Target::Quit => cx.quit(),
             Target::Update => self.apply_update(cx),
             Target::Window => {
-                let last = cx.windows().len() == 1;
+                let last = reader_count(cx) == 1;
                 let snapshot = self.session_snapshot(true, cx);
                 state(cx).record_windows(vec![snapshot], last);
                 #[cfg(windows)]
@@ -110,6 +110,7 @@ impl WorkspaceWindow {
                     // 关闭不同于最小化：先通过保存检查，再释放标签及进行中的异步加载。
                     self.load_epoch += 1;
                     self.pending.clear();
+                    self.retry_books.clear();
                     self.loading = 0;
                     self.opening.dismiss(w, cx);
                     self.modal = Modal::None;
@@ -122,6 +123,16 @@ impl WorkspaceWindow {
                     self.parked = true;
                     if tray::hide(w, cx, true) {
                         return;
+                    }
+                }
+                if last {
+                    // 设置不是驻留窗口；停用托盘后关闭最后一扇阅读窗仍应真正退出。
+                    for h in cx
+                        .windows()
+                        .into_iter()
+                        .filter_map(|h| h.downcast::<SettingsHost>())
+                    {
+                        let _ = h.update(cx, |_, w, _| w.remove_window());
                     }
                 }
                 w.remove_window()
@@ -450,7 +461,9 @@ impl WorkspaceWindow {
             };
             (path, format, result)
         });
-        let initiator = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
+        // 从独立设置窗口发起更新时，关闭计划归设置面板，文档仍归原阅读窗。
+        let initiator = cx.weak_entity();
+        let source = w.window_handle();
         cx.spawn(async move |_, cx| {
             let (path, format, result) = task.await;
             // 共享视图可能已拆窗，写入结果必须独立于发起窗口回收。
@@ -501,7 +514,7 @@ impl WorkspaceWindow {
             });
             let queued = std::mem::take(&mut file.borrow_mut().queued);
             let Some((owner, remaining)) = target else {
-                let _ = initiator.update(cx, |this, _, cx| {
+                let _ = initiator.update(cx, |this, cx| {
                     if this.closing.as_ref().is_some_and(|p| p.ask == id) {
                         this.save_error(tr("原标签已关闭，已取消退出"), cx);
                     }
@@ -519,12 +532,16 @@ impl WorkspaceWindow {
             }
             // 即使原标签已关闭，共享视图仍可接续排队的保存。进度和错误交还正在等待的窗口。
             let waiting = cx.update(|cx| {
-                initiator
-                    .read(cx)
-                    .is_ok_and(|v| v.closing.as_ref().is_some_and(|p| p.ask == id && p.busy))
+                initiator.upgrade().is_some_and(|v| {
+                    v.read(cx)
+                        .closing
+                        .as_ref()
+                        .is_some_and(|p| p.ask == id && p.busy)
+                })
             });
-            let receiver = if waiting { initiator } else { owner };
-            let _ = receiver.update(cx, |this, w, cx| {
+            let resume = move |this: &mut WorkspaceWindow,
+                               w: &mut Window,
+                               cx: &mut Context<WorkspaceWindow>| {
                 if let Err(e) = result {
                     return this.save_error(trf!("保存失败：{e:#}", [e]), cx);
                 }
@@ -542,7 +559,14 @@ impl WorkspaceWindow {
                 if this.closing.as_ref().is_some_and(|p| p.ask == id) {
                     this.advance_close(w, cx);
                 }
-            });
+            };
+            if waiting {
+                let _ = source.update(cx, |_, w, cx| {
+                    initiator.update(cx, |this, cx| resume(this, w, cx))
+                });
+            } else {
+                let _ = owner.update(cx, resume);
+            }
         })
         .detach();
         cx.notify();

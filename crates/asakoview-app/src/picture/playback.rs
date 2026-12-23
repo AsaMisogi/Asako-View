@@ -141,7 +141,8 @@ impl Player {
 /// 小动画可直接从缓存循环，长动画向前跳转时复用解码器；仅倒退未命中才重新合成。
 fn run(
     file: &Path,
-    turns: u8,
+    color: color::DisplayColor,
+    orientation: Orientation,
     timeline: Arc<Timeline>,
     commands: mpsc::Receiver<Request>,
     tx: &async_channel::Sender<Result<Frame>>,
@@ -177,7 +178,7 @@ fn run(
                     stream = asakoview_image::animation_frames(file)?;
                     next = 0;
                 }
-                let (pixels, _) = stream
+                let (mut pixels, _) = stream
                     .as_mut()
                     .context(tr("文件已不是可播放动图"))?
                     .next()
@@ -187,7 +188,8 @@ fn run(
                     continue;
                 }
                 let bytes = pixels.len();
-                let image = raster::texture(asakoview_image::rotate(pixels, turns));
+                color.convert(&mut pixels, &|| !tx.is_closed())?;
+                let image = raster::texture(orientation.apply(pixels));
                 if bytes <= CACHE_BYTES {
                     while budget < bytes || cache.len() >= 128 {
                         if let Some((_, _, old_bytes)) = cache.pop_front() {
@@ -226,7 +228,8 @@ fn run(
 }
 
 pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>) -> gpui::Task<()> {
-    let turns = pic(cx, id).rotation;
+    let color = pic(cx, id).assets[&path].color.clone();
+    let orientation = pic(cx, id).orientation;
     cx.spawn(async move |_, cx| {
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
@@ -244,7 +247,7 @@ pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>)
         let file = path.clone();
         // 阻塞等待播放指令不能占用 GPUI 的共享工作线程。切走/关标签即断开两端。
         std::thread::spawn(move || {
-            if let Err(err) = run(&file, turns, timeline, commands, &tx) {
+            if let Err(err) = run(&file, color, orientation, timeline, commands, &tx) {
                 let _ = tx.send_blocking(Err(err));
             }
         });
@@ -278,7 +281,19 @@ mod tests {
         let mut player = Player::new(timeline.clone(), send);
         let (tx, rx) = async_channel::bounded(1);
         player.seek(0.2); // 28 ms：按帧数均分会错误地落到第 1 帧。
-        let worker = std::thread::spawn(move || run(&path, 1, timeline, commands, &tx));
+        let worker = std::thread::spawn(move || {
+            run(
+                &path,
+                Default::default(),
+                Orientation {
+                    turns: 1,
+                    ..Default::default()
+                },
+                timeline,
+                commands,
+                &tx,
+            )
+        });
         let a = rx.recv_blocking()??;
         assert_eq!(a.index, 1);
         player.seek(1.);

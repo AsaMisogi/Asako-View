@@ -149,6 +149,28 @@ pub enum PictureGround {
     DarkTransparent,
 }
 
+/// 普通看图窗口的拖动分工。右键始终保留菜单，避免设置后丢失入口。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowGrip {
+    #[default]
+    Middle,
+    Left,
+    Off,
+}
+
+/// 仅控制看图显示，不写进图片、不参与导出。自定义 ICC 在后台读取。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorTarget {
+    #[default]
+    Original,
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    Profile(PathBuf),
+}
+
 /// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -156,6 +178,10 @@ pub struct PicturePrefs {
     pub ground: PictureGround,
     pub confined: bool,
     pub classic_bar: bool,
+    pub window_grip: WindowGrip,
+    pub keep_rotation_zoom: bool,
+    pub keep_file_zoom: bool,
+    pub color_target: ColorTarget,
     pub pinned_bar: bool,
     pub sort: PictureSort,
     pub descending: bool,
@@ -171,7 +197,11 @@ impl Default for PicturePrefs {
         Self {
             ground: PictureGround::default(),
             confined: false,
-            classic_bar: false,
+            classic_bar: true,
+            window_grip: WindowGrip::default(),
+            keep_rotation_zoom: true,
+            keep_file_zoom: false,
+            color_target: ColorTarget::default(),
             pinned_bar: false,
             sort: PictureSort::Modified,
             descending: false,

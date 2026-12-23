@@ -38,12 +38,14 @@ impl Default for Mods {
 /// 正文由 text_editor::replace 按 SharedFile 单独通知，主题和配置仍全局刷新。
 fn notify_consoles(cx: &mut App) {
     cx.defer(|cx| {
-        for h in cx
-            .windows()
-            .into_iter()
-            .filter_map(|h| h.downcast::<WorkspaceWindow>())
-        {
-            if let Ok(view) = h.entity(cx) {
+        for h in cx.windows() {
+            let view = if let Some(host) = h.downcast::<SettingsHost>() {
+                host.read(cx).ok().map(|v| v.panel.clone())
+            } else {
+                h.downcast::<WorkspaceWindow>()
+                    .and_then(|h| h.entity(cx).ok())
+            };
+            if let Some(view) = view {
                 let window = view.read(cx);
                 if window.modal == Modal::Settings && window.settings_page == SettingsPage::Mods {
                     cx.notify(view.entity_id());

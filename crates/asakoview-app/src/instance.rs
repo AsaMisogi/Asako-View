@@ -196,7 +196,7 @@ pub fn acquire(
                 AllowSetForegroundWindow(pid);
                 let body = COPYDATASTRUCT {
                     dwData: match intent {
-                        Intent::Open | Intent::Settings => OPEN,
+                        Intent::Open | Intent::Settings(_) => OPEN,
                         Intent::Edit => EDIT,
                         Intent::Batch => BATCH,
                     },

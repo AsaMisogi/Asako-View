@@ -83,7 +83,7 @@ fn open(path: &Path) -> Result<File> {
 /// 完整读取一张原图（动画取封面/首帧）。浏览和导出必须遵循相同的方向、
 /// 透明度规则，避免在竖拍照片的预览上框好选区后却裁到别处。
 pub fn decode(path: &Path) -> Result<RgbaImage> {
-    decode_while(path, &|| true)
+    decode_while(path, &|| true, None)
 }
 
 /// 只检查文件头，不按扩展名猜。给文档分流和实际解码共用，避免把改名后的图当脚本或文本。
@@ -110,7 +110,11 @@ fn system_header(head: &[u8]) -> bool {
             Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"heif")
         )
 }
-fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
+fn decode_while(
+    path: &Path,
+    active: &dyn Fn() -> bool,
+    profile: Option<&mut Option<Vec<u8>>>,
+) -> Result<RgbaImage> {
     let mut input = BufReader::with_capacity(
         64 << 10,
         Source {
@@ -166,6 +170,10 @@ fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
         decoder.total_bytes() <= MAX_BYTES,
         "高位深图片解码后超过 512 MiB"
     );
+    // 直接复用当前解码器，普通浏览、编辑和导出都不额外提取元数据。
+    if let Some(profile) = profile {
+        *profile = decoder.icc_profile().unwrap_or_else(|_| Some(Vec::new()));
+    }
     let orientation = decoder.orientation()?;
     ensure!(active(), "已切换图片");
     let image = DynamicImage::from_decoder(decoder).context("图片像素解码失败")?;
@@ -188,7 +196,7 @@ pub fn load_while(
     publish: impl FnMut(Level) -> bool,
 ) -> Result<()> {
     if active() {
-        let result = decode_while(path, &active);
+        let result = decode_while(path, &active, None);
         if active() {
             mip::publish(result?, active, publish);
         }
@@ -200,18 +208,36 @@ pub fn load_while(
 pub fn load_stamped_while(
     path: &Path,
     active: impl Fn() -> bool,
+    publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
+) -> Result<()> {
+    load_for_display(path, active, false, |_, _| Ok(()), publish)
+}
+
+/// 显示变换放在建立多级快览前，一次处理，避免各层使用不同的色彩解释。
+pub fn load_for_display(
+    path: &Path,
+    active: impl Fn() -> bool,
+    read_profile: bool,
+    convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
     mut publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
 ) -> Result<()> {
+    if !active() {
+        return Ok(());
+    }
     let before = edit::SourceStamp::read(path).ok();
-    let mut stamp = None;
-    let mut first = true;
-    load_while(path, &active, |level| {
-        if first {
-            first = false;
-            stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
-        }
-        publish(level, stamp)
-    })
+    let mut profile = None;
+    let result = decode_while(path, &active, read_profile.then_some(&mut profile));
+    if !active() {
+        return Ok(());
+    }
+    let mut pixels = result?;
+    convert(&mut pixels, profile.as_deref())?;
+    if !active() {
+        return Ok(());
+    }
+    let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
+    mip::publish(pixels, active, |level| publish(level, stamp));
+    Ok(())
 }
 
 /// 以文件头为准，超出播放尺寸限制或改过扩展名的动图也不能复用正在看的帧。

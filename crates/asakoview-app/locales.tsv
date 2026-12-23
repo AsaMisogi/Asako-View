@@ -1043,3 +1043,22 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 分段试读	分段試讀	Chunk preview	分割プレビュー
 仅显示当前分段，原文件已保护。点击顶部的分段按钮跳转或切换阅读方式。	僅顯示目前分段，原始檔已受保護。點擊上方的分段按鈕跳轉或切換閱讀方式。	Only the current block is shown. The original is protected. Use Chunk preview above to jump or switch readers.	現在の区間のみ表示中です。原本は保護されています。上部の分割プレビューから移動や表示の切り替えができます。
 选择图片…	選擇圖片…	Choose images…	画像を選択…
+选择 RGB 显示器配置文件	選擇 RGB 顯示器設定檔	Choose an RGB monitor profile	RGB モニタープロファイルを選択
+请选择有效的 RGB ICC / ICM 文件（不超过 8 MiB）	請選擇有效的 RGB ICC / ICM 檔案（不超過 8 MiB）	Choose a valid RGB ICC / ICM file (8 MiB max)	有効な RGB ICC / ICM ファイルを選んでください（最大 8 MiB）
+颜色管理 · 显示目标	色彩管理 · 顯示目標	Color management · Output profile	カラーマネジメント · 出力先
+原始颜色	原始色彩	Original colors	元の色
+仅影响看图。开启后按内嵌 RGB ICC 转换，无配置按 sRGB；请选与屏幕匹配的目标。	僅影響看圖。開啟後依內嵌 RGB ICC 轉換，無設定檔時視為 sRGB；請選與螢幕相符的目標。	Viewing only. Converts from embedded RGB ICC or assumes sRGB. Choose the profile that matches your monitor.	表示のみ。埋め込み RGB ICC（ない場合は sRGB）から変換します。画面に合う出力先を選んでください。
+ICC 不可用，已显示原始颜色	ICC 無法使用，已顯示原始色彩	ICC unavailable. Showing original colors.	ICC を使用できないため、元の色で表示します
+显示器 ICC…	顯示器 ICC…	Monitor ICC…	モニター ICC…
+另一键平移图片，按住 Alt 可临时切回平移。	另一鍵平移圖片，按住 Alt 可暫時切回平移。	The other button pans. Hold Alt to pan temporarily.	もう一方のボタンで画像を移動します。Alt で一時的に画像移動に切り替えます。
+左键	左鍵	Left	左ボタン
+中键	中鍵	Middle	中ボタン
+解锁底栏	解鎖底欄	Unlock bottom bar	下部バーの固定を解除
+切图与连续播放时保持缩放	切圖與連續播放時保持縮放	Keep zoom when switching images or playing a slideshow	画像切り替え・連続再生時に倍率を維持
+按住拖动窗口	按住拖動視窗	Drag window with	ウィンドウをドラッグ
+旋转时保持缩放	旋轉時保持縮放	Keep zoom on rotation	回転時に倍率を維持
+请输入 1 至 60 的整数	請輸入 1 至 60 的整數	Enter an integer from 1 to 60	1 ～ 60 の整数を入力してください
+请输入 1 至 3600 的整数	請輸入 1 至 3600 的整數	Enter an integer from 1 to 3600	1 ～ 3600 の整数を入力してください
+展开底栏	展開底欄	Expand bottom bar	下部バーを展開
+所选格式已全部默认使用 AsakoView	所選格式已全部預設使用 AsakoView	AsakoView is the default for all requested formats	選択したすべての形式で AsakoView が既定になりました
+仍需在 Windows 确认 {count} 种格式：{list}	仍需在 Windows 確認 {count} 種格式：{list}	Confirm {count} more formats in Windows: {list}	Windows での確認が必要な形式は残り {count} 件です：{list}

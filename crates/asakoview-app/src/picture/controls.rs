@@ -265,6 +265,50 @@ impl WorkspaceWindow {
                     ),
             ),
         );
+        for (title, pref, enabled) in [
+            (
+                tr("旋转时保持缩放"),
+                Preference::RotationZoom,
+                p.keep_rotation_zoom,
+            ),
+            (
+                tr("切图与连续播放时保持缩放"),
+                Preference::FileZoom,
+                p.keep_file_zoom,
+            ),
+        ] {
+            card = card.child(row().justify_between().child(title).child(self.switch(
+                live,
+                Cmd::Prefer(pref),
+                enabled,
+                cx,
+            )));
+        }
+        let mut grips = row().gap_1();
+        for (mode, label) in [
+            (WindowGrip::Middle, tr("中键")),
+            (WindowGrip::Left, tr("左键")),
+            (WindowGrip::Off, tr("关闭")),
+        ] {
+            grips = grips.child(
+                chip(format!("grip-{mode:?}"), label, mode == p.window_grip, t).on_click(
+                    cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.window_grip = mode)),
+                ),
+            );
+        }
+        card = card
+            .child(
+                row()
+                    .justify_between()
+                    .child(tr("按住拖动窗口"))
+                    .child(grips),
+            )
+            .child(
+                div()
+                    .text_size(ui_size(12.))
+                    .text_color(t.muted)
+                    .child(tr("另一键平移图片，按住 Alt 可临时切回平移。")),
+            );
         let mut bindings = row().justify_between();
         for (i, label) in [tr("上一张"), tr("下一张")].into_iter().enumerate() {
             let mut keys = row().gap_1().child(label);
@@ -325,7 +369,7 @@ impl WorkspaceWindow {
             }
             card = card.child(row().justify_between().child(label).child(buttons));
         }
-        card
+        card.child(self.color_controls(cx))
     }
     pub(crate) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
         let p = pic(cx, id);
@@ -382,7 +426,7 @@ impl WorkspaceWindow {
             ));
         }
         tools = tools.child(line(t));
-        if width > 620. {
+        if width > 720. {
             for (mode, label) in [
                 (PageLayoutMode::Single, tr("单页")),
                 (PageLayoutMode::Double, tr("双页")),
@@ -400,7 +444,7 @@ impl WorkspaceWindow {
                 );
             }
         }
-        if p.double() && width > 755. {
+        if p.double() && width > 830. {
             let rtl = p.prefs.order == SpreadOrder::RightToLeft;
             tools = tools.child(
                 chip(
@@ -435,6 +479,20 @@ impl WorkspaceWindow {
                 p.slides.playing,
                 cx,
             ))
+            .child(self.button(
+                "mirror-x",
+                tr("水平翻转"),
+                Action(Tool::FlipX),
+                p.orientation.mirror_x,
+                cx,
+            ))
+            .child(self.button(
+                "mirror-y",
+                tr("垂直翻转"),
+                Action(Tool::FlipY),
+                p.orientation.mirror_y,
+                cx,
+            ))
             .child(self.button("ground", tr("图片背景"), Action(Tool::Ground), false, cx))
             .child(self.button(
                 "pan-lock",
@@ -444,7 +502,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(self.button("details", tr("图片信息"), Action(Tool::Details), false, cx));
-        if width > 570. {
+        if width > 680. {
             tools = tools.child(self.button(
                 "minimap",
                 tr("放大时显示定位小窗"),
@@ -456,7 +514,7 @@ impl WorkspaceWindow {
         tools = tools.child(div().flex_1()).child(
             chip(
                 "pic-edit",
-                if width > 660. {
+                if width > 740. {
                     tr("编辑与导出")
                 } else {
                     tr("编辑")
@@ -468,7 +526,7 @@ impl WorkspaceWindow {
             .child(icon("ink", 15.))
             .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::PictureEdit, w, cx))),
         );
-        if width > 530. {
+        if width > 610. {
             tools = tools.child(line(t)).child(self.theme_button(cx));
         }
         tools.child(self.bare_button(cx)).child(self.button(
@@ -550,12 +608,13 @@ impl WorkspaceWindow {
         } else {
             format!("{} / {n}", p.index + 1)
         };
-        let mut bar = row()
-            .w_full()
+        // 两侧各占剩余宽度的一半。无论尺寸标签、缩放按钮是否可见，
+        // 中间翻页组的几何中心始终对准内容视口（不含文件树）。
+        let navigation = row()
             .flex_none()
-            .h(px(34.))
-            .px(px(10.))
-            .gap(px(3.))
+            .gap_1()
+            .bg(t.soft)
+            .rounded(px(14.))
             .child(if rtl {
                 self.button("prev", tr("下一张"), Cmd::Next, false, cx)
             } else {
@@ -572,55 +631,48 @@ impl WorkspaceWindow {
                 self.button("next", tr("下一张"), Cmd::Next, false, cx)
             });
         let width = width / prefs(cx).ui_font_scale.max(1.);
-        if width > 340. {
-            bar = bar
-                .child(line(t))
-                .child(self.button(
+        let mut left = row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .when(width > 330., |b| {
+                b.child(self.button(
                     "turn-left",
                     tr("逆时针旋转视图"),
                     Cmd::PictureTool(Tool::Left),
                     false,
                     cx,
                 ))
-                .child(self.button("rotate", tr("顺时针旋转视图"), Cmd::Rotate, false, cx));
-        }
-        if width > 730.
-            && let Some((iw, ih)) = p.assets[&p.path].size
+                .child(self.button(
+                    "rotate",
+                    tr("顺时针旋转视图"),
+                    Cmd::Rotate,
+                    false,
+                    cx,
+                ))
+            });
+        if width > 840.
+            && let Some((iw, ih)) = p.assets.get(&p.path).and_then(|a| a.size)
         {
-            bar = bar.child(line(t)).child(
+            left = left.child(line(t)).child(
                 mono(cx)
-                    .text_size(ui_size(13.))
+                    .text_size(ui_size(12.))
                     .text_color(t.muted)
                     .child(format!("{iw} × {ih}")),
             );
         }
-        let zoom = if p.camera.zoom > 0. {
-            format!("{:.1}%", p.zoom_percent())
-        } else {
-            "—".into()
-        };
-        bar = bar
-            .child(div().flex_1())
-            .when(width > 520., |b| {
-                b.child(self.button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8), false, cx))
+        left = left
+            .when(width > 410., |b| {
+                b.child(line(t)).child(self.button(
+                    "fit",
+                    tr("适应窗口|Ctrl+2"),
+                    Cmd::Fit(false),
+                    false,
+                    cx,
+                ))
             })
-            .when(width > 415., |b| {
-                b.child(
-                    chip("pic-percent", zoom, false, t)
-                        .w(px(78.))
-                        .font_family(mono_family(cx))
-                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
-                )
-            })
-            .when(width > 520., |b| {
-                b.child(self.button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25), false, cx))
-                    .child(line(t))
-            })
-            .when(width > 485., |b| {
+            .when(width > 495., |b| {
                 b.child(self.button("width", tr("适应宽度|Ctrl+1"), Cmd::Fit(true), false, cx))
-            })
-            .when(width > 315., |b| {
-                b.child(self.button("fit", tr("适应窗口|Ctrl+2"), Cmd::Fit(false), false, cx))
             })
             .when(width > 555., |b| {
                 b.child(self.button(
@@ -631,46 +683,60 @@ impl WorkspaceWindow {
                     cx,
                 ))
             });
-        if !classic {
-            // 不用始终可见的勾号表示开关：即使是低对比度主题也能直接看出是否锁定。
-            let pinned = p.prefs.pinned_bar;
-            let lock = row()
-                .id("picture-pin")
-                .w(px(30.))
-                .h(px(28.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .justify_center()
-                .hover(move |d| d.bg(t.soft))
-                .tooltip(|_, cx| cx.new(|_| Tip::action(tr("锁定底栏"))).into())
-                .child(
-                    row()
-                        .size(px(16.))
-                        .rounded(px(4.))
-                        .justify_center()
-                        .border_1()
-                        .border_color(if pinned { t.accent } else { t.muted })
-                        .when(pinned, |d| {
-                            d.bg(t.accent)
-                                .child(icon("check", 13.).text_color(t.elevated))
-                        }),
+        let zoom = if p.camera.zoom > 0. {
+            format!("{:.1}%", p.zoom_percent())
+        } else {
+            "—".into()
+        };
+        let steps = width >= if classic { 580. } else { 613. };
+        let mut right = row()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .gap(px(2.))
+            .when(steps, |b| {
+                b.child(self.button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8), false, cx))
+            })
+            .when(width > 490., |b| {
+                b.child(
+                    chip("pic-percent", zoom, false, t)
+                        .w(px(72.))
+                        .font_family(mono_family(cx))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
                 )
-                .on_click(
-                    cx.listener(|this, _, w, cx| this.act(Cmd::PictureTool(Tool::Pin), w, cx)),
-                );
-            bar = bar.child(lock).child(self.button(
-                "collapse",
-                tr("收起底栏"),
-                Cmd::DismissHud,
-                false,
+            })
+            .when(steps, |b| {
+                b.child(self.button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25), false, cx))
+            });
+        if !classic {
+            let pinned = p.prefs.pinned_bar;
+            right = right.child(self.button(
+                if pinned { "padlock" } else { "unlocked" },
+                if pinned {
+                    tr("解锁底栏")
+                } else {
+                    tr("锁定底栏")
+                },
+                Cmd::PictureTool(Tool::Pin),
+                pinned,
                 cx,
             ));
         }
+        right = right.child(self.button("collapse", tr("收起底栏"), Cmd::DismissHud, false, cx));
+        let bar = row()
+            .w_full()
+            .flex_none()
+            .h(px(34.))
+            .px(px(10.))
+            .child(left)
+            .child(navigation)
+            .child(right);
         col()
             .h(px(54.))
             .flex_none()
             .w_full()
-            .bg(t.surface)
+            .bg(t.elevated)
+            .when(classic, |b| b.border_t_1().border_color(t.line))
             .when(!classic, |b| {
                 b.w(px(span))
                     .bg(t.elevated)

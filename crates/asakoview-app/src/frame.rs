@@ -7,6 +7,7 @@ pub struct Frame {
     pub locked: bool,
     pub top: bool,
     applied: Option<bool>,
+    pub transparent: bool,
     paper: std::collections::HashMap<TabId, Paper>,
     // 流式文本没有固定纸张大小，记录进入时的逻辑宽高，滚轮缩放时按比例缩放字号。
     reference: (f32, f32),
@@ -137,6 +138,7 @@ mod native {
         wheel: Cell<bool>,
         fixed: Cell<bool>,
         grip: Cell<Option<POINT>>,
+        grip_mask: Cell<usize>,
         posted: Cell<bool>,
     }
 
@@ -277,7 +279,7 @@ mod native {
                         return 0;
                     }
                 }
-                WM_MOUSEMOVE if host.grip.get().is_some() && wp & 1 != 0 => {
+                WM_MOUSEMOVE if host.grip.get().is_some() && wp & host.grip_mask.get() != 0 => {
                     let p = host.grip.get().unwrap();
                     let dx = lp as i16 as i32 - p.x;
                     let dy = (lp >> 16) as i16 as i32 - p.y;
@@ -299,7 +301,7 @@ mod native {
                     }
                     return 0;
                 }
-                WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+                WM_LBUTTONUP | WM_MBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
                     host.grip.set(None)
                 }
                 _ => {}
@@ -338,10 +340,15 @@ mod native {
             }
         });
     }
-    pub fn drag(w: &Window, p: Point<Pixels>) {
+    pub fn drag(w: &Window, p: Point<Pixels>, button: MouseButton) {
         let Some(h) = hwnd(w) else { return };
-        // GPUI 收到 WM_LBUTTONDOWN 已经 SetCapture，保持捕获直到正常抬键。
+        // GPUI 按下时已捕获鼠标，只跟随发起拖动的键（MK_MBUTTON / MK_LBUTTON）。
         with_host(h, |host| {
+            host.grip_mask.set(if button == MouseButton::Middle {
+                0x10
+            } else {
+                1
+            });
             host.grip.set(Some(POINT {
                 x: (f32::from(p.x) * w.scale_factor()).round() as i32,
                 y: (f32::from(p.y) * w.scale_factor()).round() as i32,
@@ -438,6 +445,22 @@ impl WorkspaceWindow {
                 }
             }
         }
+        // 普通模式始终不透明。仅在进入/退出图片贴图时切换系统合成方式，
+        // 不逐帧修改 DWM，也不把棋盘或主题底色烘进图片。
+        let transparent = self.frame.bare
+            && self
+                .nav
+                .reading()
+                .is_some_and(|id| tab(cx, id).picture().is_some());
+        if self.frame.transparent != transparent {
+            self.frame.transparent = transparent;
+            use gpui::WindowBackgroundAppearance as Background;
+            w.set_background_appearance(if transparent {
+                Background::Transparent
+            } else {
+                Background::Opaque
+            });
+        }
         let desired = self.frame.bare.then_some(window_prefs(w, cx).window_shadow);
         if self.frame.bare && self.frame.applied.is_none() {
             let screen = w.viewport_size();
@@ -501,6 +524,14 @@ impl WorkspaceWindow {
         }
         self.notify(tr("无法更改窗口状态"), cx);
     }
+    pub fn drag_picture_window(&self, e: &gpui::MouseDownEvent, w: &Window) -> bool {
+        if self.frame.locked || self.modal != Modal::None || w.is_fullscreen() {
+            return false;
+        }
+        #[cfg(windows)]
+        native::drag(w, e.position, e.button);
+        true
+    }
     pub fn drag_window(&self, e: &gpui::MouseDownEvent, w: &Window) -> bool {
         if !self.frame.bare
             || self.frame.locked
@@ -513,7 +544,7 @@ impl WorkspaceWindow {
             return false;
         }
         #[cfg(windows)]
-        native::drag(w, e.position);
+        native::drag(w, e.position, e.button);
         true
     }
     pub fn bare_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {

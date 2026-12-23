@@ -4,6 +4,7 @@ use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, WindowControlArea};
 mod dock;
 pub use dock::{TabDockTarget, window_closed};
 const TAB: f32 = 226.;
+pub const SETTINGS_TITLE: f32 = 36.;
 const LEFT: f32 = 45.;
 const MODE: f32 = 34.;
 fn group(t: Theme) -> Div {
@@ -389,6 +390,90 @@ impl WorkspaceWindow {
         };
         self.button("home", hint, Cmd::Desk, self.nav.home, cx)
     }
+    /// 设置与正文共用窗口控件；标题区交给原生命中测试，保留拖动、双击和贴边布局。
+    pub fn settings_titlebar(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let t = theme(cx);
+        let bar = row()
+            .flex_none()
+            .w_full()
+            .h(px(SETTINGS_TITLE))
+            .bg(t.chrome)
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(row().w(px(LEFT)).justify_center().child(logo(25.)))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("设置")))
+                    .when_some(app(cx).routing.name(w), |r, name| {
+                        r.child(
+                            div()
+                                .ml_2()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.muted)
+                                .child(format!("·  {name}")),
+                        )
+                    }),
+            );
+        self.window_controls(bar, w, cx)
+    }
+
+    fn window_controls(&self, mut bar: Div, w: &Window, cx: &Context<Self>) -> Div {
+        let t = theme(cx);
+        let settings = self.settings_only;
+        for name in [
+            "minus",
+            if w.is_maximized() { "restore" } else { "max" },
+            "close",
+        ] {
+            bar = bar.child(
+                row()
+                    .id(gpui::SharedString::from(format!("win-{name}")))
+                    .h_full()
+                    .w(px(46.))
+                    .justify_center()
+                    .hover(move |s| {
+                        if name == "close" {
+                            s.bg(rgb(0xe99990)).text_color(rgb(0x451d1a))
+                        } else {
+                            s.bg(t.line)
+                        }
+                    })
+                    .active(move |s| s.bg(t.canvas))
+                    .tooltip(move |_, cx| {
+                        let hint = match name {
+                            "minus" => tr("最小化"),
+                            #[cfg(windows)]
+                            "close" if !settings && tray::will_hide(cx, true) => {
+                                tr("隐藏到托盘|Ctrl+Q 完全退出")
+                            }
+                            "close" => tr("关闭窗口|Alt+F4"),
+                            "restore" => tr("还原"),
+                            _ => tr("最大化"),
+                        };
+                        cx.new(|_| Tip::action(hint)).into()
+                    })
+                    .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
+                    .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        #[cfg(windows)]
+                        if !settings && name == "minus" && tray::hide(w, cx, false) {
+                            return;
+                        }
+                        match name {
+                            "minus" => w.minimize_window(),
+                            "close" if settings => w.remove_window(),
+                            "close" => this.close_plan(save::Target::Window, w, cx),
+                            _ if !this.frame.locked => w.zoom_window(),
+                            _ => {}
+                        }
+                    })),
+            );
+        }
+        bar
+    }
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let group = app(cx).routing.name(w);
@@ -766,54 +851,7 @@ impl WorkspaceWindow {
             })
             .mr(px(6.)),
         );
-        for name in [
-            "minus",
-            if w.is_maximized() { "restore" } else { "max" },
-            "close",
-        ] {
-            bar = bar.child(
-                row()
-                    .id(gpui::SharedString::from(format!("win-{name}")))
-                    .h_full()
-                    .w(px(46.))
-                    .justify_center()
-                    .hover(move |s| {
-                        if name == "close" {
-                            s.bg(rgb(0xe99990)).text_color(rgb(0x451d1a))
-                        } else {
-                            s.bg(t.line)
-                        }
-                    })
-                    .active(move |s| s.bg(t.canvas))
-                    .tooltip(move |_, cx| {
-                        let hint = match name {
-                            "minus" => tr("最小化"),
-                            #[cfg(windows)]
-                            "close" if tray::will_hide(cx, true) => {
-                                tr("隐藏到托盘|Ctrl+Q 完全退出")
-                            }
-                            "close" => tr("关闭窗口|Alt+F4"),
-                            "restore" => tr("还原"),
-                            _ => tr("最大化"),
-                        };
-                        cx.new(|_| Tip::action(hint)).into()
-                    })
-                    .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
-                    .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        #[cfg(windows)]
-                        if name == "minus" && tray::hide(w, cx, false) {
-                            return;
-                        }
-                        match name {
-                            "minus" => w.minimize_window(),
-                            "close" => this.close_plan(save::Target::Window, w, cx),
-                            _ if !this.frame.locked => w.zoom_window(),
-                            _ => {}
-                        }
-                    })),
-            );
-        }
+        bar = self.window_controls(bar, w, cx);
         if let Some(d) = app(cx).tab_dock
             && d.column.is_none()
             && d.target_window == w.window_handle().window_id()

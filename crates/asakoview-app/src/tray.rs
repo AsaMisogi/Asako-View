@@ -282,6 +282,14 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     let Some(active) = windows.pop() else {
                         continue;
                     };
+                    if action == Action::Settings {
+                        // 不恢复最后的阅读窗口，也不改变其中的菜单、编辑状态或焦点。
+                        let _ = active.update(cx, |_, w, cx| {
+                            let r = &app(cx).routing;
+                            r.open_settings(r.name(w).map(str::to_owned), SettingsPage::Reading);
+                        });
+                        continue;
+                    }
                     if action == Action::Batch {
                         // 只借用消息循环弹出原生选择器，不恢复或清空用户收在托盘的阅读窗口。
                         let _ = active.update(cx, |this, w, cx| this.prompt_batch(w, cx));
@@ -299,7 +307,7 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     {
                         continue;
                     }
-                    if matches!(action, Action::Settings | Action::Open) {
+                    if action == Action::Open {
                         windows.clear();
                     }
                     // 退出不等于「先恢复全部，再退出」。无修改时不要唤醒任何
@@ -318,16 +326,10 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                             present(hwnd, h == active);
                         }
                     }
-                    if matches!(action, Action::Open | Action::Settings) {
+                    if action == Action::Open {
                         let _ = active.update(cx, |this, w, cx| {
                             this.parked = false;
-                            match action {
-                                Action::Open => this.act(Cmd::Open, w, cx),
-                                Action::Settings if this.modal != Modal::Settings => {
-                                    this.act(Cmd::Settings, w, cx)
-                                }
-                                _ => {}
-                            }
+                            this.act(Cmd::Open, w, cx);
                         });
                     }
                 }
@@ -399,7 +401,7 @@ pub fn reveal(w: &Window) {
 
 pub fn will_hide(cx: &App, closing: bool) -> bool {
     let a = app(cx);
-    should_hide(&a.config, closing, cx.windows().len(), a.tray.is_some())
+    should_hide(&a.config, closing, reader_count(cx), a.tray.is_some())
 }
 
 pub fn hide(w: &Window, cx: &App, closing: bool) -> bool {

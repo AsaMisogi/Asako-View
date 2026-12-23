@@ -816,7 +816,7 @@ fn caption(t: Theme, label: &'static str) -> Div {
         .child(label)
 }
 impl WorkspaceWindow {
-    fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
+    pub(crate) fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
         let t = theme(cx);
         let v = self.ui.switch(cmd, on);
         row()
@@ -1580,6 +1580,15 @@ impl WorkspaceWindow {
         let rise = px(6. * (1. - alpha));
         let t = theme(cx);
         let dims = w.viewport_size();
+        if self.settings_only {
+            let body = size(
+                dims.width,
+                (dims.height - px(tabbar::SETTINGS_TITLE)).max(px(0.)),
+            );
+            return root
+                .child(self.settings_titlebar(w, cx))
+                .child(self.settings(body, dims.width, Paint::Live, cx));
+        }
         let sheets = &self.ui.sheets;
         let dark = matches!(
             self.modal,

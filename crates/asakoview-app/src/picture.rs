@@ -1,9 +1,10 @@
 //! 图片会话与 PDF 共享标签生命周期，但文件夹并不是一本固定页数的 PDF。
 //! 路径才是缓存、排序和重扫时的身份；下标仅用于定位，不能让旧解码结果串到新图。
 use super::*;
-use asakoview_core::config::{PicturePrefs, PictureSort};
+use asakoview_core::config::{ColorTarget, PicturePrefs, PictureSort, WindowGrip};
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
+mod color;
 mod editor;
 pub(crate) use editor::{EditRequest, NameField, prepare_edit};
 mod folder;
@@ -19,13 +20,57 @@ mod view;
 use view::Camera;
 pub use view::Grab;
 
+/// 先旋转，再按屏幕的水平、垂直轴镜像。每转 90° 交换两根镜像轴，
+/// 使「先翻转后旋转」和直觉一致。动图、预览和原图层共用同一个快照。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Orientation {
+    turns: u8,
+    mirror_x: bool,
+    mirror_y: bool,
+}
+#[test]
+fn rotate_after_mirror_uses_screen_axes() {
+    let pixels =
+        image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([(x + y * 3) as u8, 32, 255, 60]));
+    let mut orientation = Orientation {
+        mirror_x: true,
+        ..Default::default()
+    };
+    let flipped = image::imageops::flip_horizontal(&pixels);
+    orientation.turn(true);
+    assert_eq!(
+        orientation.apply(pixels.clone()),
+        image::imageops::rotate90(&flipped)
+    );
+    orientation.turn(false);
+    assert_eq!(orientation.apply(pixels), flipped);
+}
+
+impl Orientation {
+    fn turn(&mut self, clockwise: bool) {
+        self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
+        std::mem::swap(&mut self.mirror_x, &mut self.mirror_y);
+    }
+    fn apply(self, pixels: image::RgbaImage) -> image::RgbaImage {
+        let mut out = asakoview_image::rotate(pixels, self.turns);
+        if self.mirror_x {
+            image::imageops::flip_horizontal_in_place(&mut out);
+        }
+        if self.mirror_y {
+            image::imageops::flip_vertical_in_place(&mut out);
+        }
+        out
+    }
+}
+
 pub struct Picture {
     pub path: PathBuf,
     pub files: Arc<Vec<PathBuf>>,
     pub index: usize,
     pub editor: editor::Editor,
+    bar_folded: bool,
     camera: Camera,
-    rotation: u8,
+    orientation: Orientation,
     window_hidden: bool,
     prefs: PicturePrefs,
     scan: Option<gpui::Task<()>>,
@@ -55,6 +100,9 @@ impl Picture {
             return;
         }
         self.window_hidden = hidden;
+        if hidden {
+            self.slides.cancel();
+        }
         for player in self.assets.values_mut().filter_map(|a| a.player.as_mut()) {
             player.set_hidden(hidden);
         }
@@ -117,7 +165,7 @@ impl Picture {
         self.forward = index > self.index;
         self.index = index;
         self.path = self.files[index].clone();
-        self.camera.reset();
+        self.camera.change_image(self.prefs.keep_file_zoom);
         self.last_jump = Some(Instant::now());
     }
 }
@@ -169,8 +217,9 @@ impl WorkspaceWindow {
             path,
             index: 0,
             editor: Default::default(),
+            bar_folded: false,
             camera: Default::default(),
-            rotation: 0,
+            orientation: Orientation::default(),
             window_hidden: !w.is_visible() && !a.test,
             prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
             scan: None,
@@ -304,13 +353,22 @@ impl WorkspaceWindow {
             Fit(width) => pic_mut(cx, id).camera.fit(width),
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
             Scale(factor) => pic_mut(cx, id).camera.step(factor),
-            PictureTool(tool) if tool != Tool::Left => self.use_picture_tool(id, tool, w, cx),
-            Rotate | PictureTool(Tool::Left) => {
+            Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {
                 raster::clear(id, cx);
                 let p = pic_mut(cx, id);
-                p.rotation = (p.rotation + if cmd == Rotate { 1 } else { 3 }) % 4;
-                p.camera.reset();
+                match cmd {
+                    PictureTool(Tool::FlipX) => p.orientation.mirror_x ^= true,
+                    PictureTool(Tool::FlipY) => p.orientation.mirror_y ^= true,
+                    _ => p.orientation.turn(cmd == Rotate),
+                }
+                let rotating = matches!(cmd, Rotate | PictureTool(Tool::Left));
+                p.camera
+                    .change_image(!rotating || p.prefs.keep_rotation_zoom);
             }
+            DismissHud if p.prefs.classic_bar => {
+                pic_mut(cx, id).bar_folded = true;
+            }
+            PictureTool(tool) => self.use_picture_tool(id, tool, w, cx),
             _ => return false,
         }
         true

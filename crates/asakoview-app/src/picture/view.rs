@@ -82,6 +82,14 @@ impl Camera {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+    /// 新图尺寸可能尚未到达。只保留倍率，不沿用上一张的坐标，避免小图落在视野外。
+    pub(super) fn change_image(&mut self, keep: bool) {
+        let zoom = self.zoom;
+        self.reset();
+        if keep && zoom > 0. {
+            self.absolute(zoom);
+        }
+    }
     fn arrange(&mut self, extent: XY, screen: XY, dpi: f64) {
         let changed = self.extent != extent;
         if !changed && self.screen == screen && self.dpi == dpi {
@@ -300,12 +308,19 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn picture_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.drag_window(e, w) {
-            return;
-        }
         let Some(id) = self.nav.reading() else {
             return;
         };
+        let grip = pic(cx, id).prefs.window_grip;
+        let moving = matches!(
+            (grip, e.button),
+            (WindowGrip::Left, MouseButton::Left) | (WindowGrip::Middle, MouseButton::Middle)
+        );
+        // F10 保留原有左键拖窗，Alt 可临时改为平移画面。
+        if self.drag_window(e, w) || (moving && !e.modifiers.alt && self.drag_picture_window(e, w))
+        {
+            return;
+        }
         let c = &mut pic_mut(cx, id).camera;
         c.chase = None;
         if e.click_count == 2 {
@@ -466,9 +481,15 @@ impl WorkspaceWindow {
             let rescan = previous.sort != prefs.sort || previous.descending != prefs.descending;
             let reset = previous.layout != prefs.layout || previous.order != prefs.order;
             let prefs = prefs.clone();
+            if previous.color_target != prefs.color_target {
+                raster::clear(id, cx);
+            }
             let p = pic_mut(cx, id);
             if reset {
                 p.camera.reset();
+            }
+            if p.prefs.classic_bar != prefs.classic_bar {
+                p.bar_folded = false;
             }
             p.prefs = prefs;
             if rescan {
@@ -481,7 +502,8 @@ impl WorkspaceWindow {
         raster::sync(id, self.split.is_none(), cx);
         self.slide_tick(id, w, cx);
         let header = self.header(cx);
-        let hud = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
+        let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
+        let hud = classic && !pic(cx, id).bar_folded;
         let full = self.pane_width(id, w);
         let origin = self.pane_left(id);
         let sidebar = self.sidebar_width();
@@ -597,7 +619,7 @@ impl WorkspaceWindow {
             && (c.rect().w > sw as f64 + 1. || c.rect().h > sh as f64 + 1.)
             && sw > 400.
             && sh > 230.;
-        let ground = p.prefs.ground;
+        let ground = (!self.frame.bare).then_some(p.prefs.ground);
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
         let busy = layout.is_empty() && errors.is_empty();
         let mut body = col().flex_1().w_full().min_h_0();
@@ -631,7 +653,9 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     |_, _, _| (),
                     move |area, _, w, cx| {
-                        paint_ground(ground, area, w, t);
+                        if let Some(ground) = ground {
+                            paint_ground(ground, area, w, t);
+                        }
                         for (path, r) in layout {
                             raster::paint(id, &path, r, area, holding, w, cx);
                         }
@@ -639,6 +663,24 @@ impl WorkspaceWindow {
                 )
                 .size_full(),
             );
+        if let Some(message) = pic(cx, id)
+            .visible()
+            .iter()
+            .find_map(|k| pic(cx, id).assets.get(k)?.color.warning)
+        {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .top(px(10.))
+                    .left(px(10.))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(t.surface)
+                    .text_color(t.accent)
+                    .child(message),
+            );
+        }
         if busy || !errors.is_empty() {
             surface = surface.child(
                 row().absolute().inset_0().justify_center().child(
@@ -668,6 +710,42 @@ impl WorkspaceWindow {
                             )
                         }),
                 ),
+            );
+        }
+        if classic && !hud {
+            // 收起后不再占用布局高度。鼠标靠近底边只显露把手，只有点击才重新排版。
+            surface = surface.child(
+                row()
+                    .absolute()
+                    .bottom_0()
+                    .left(px((sw - 220.) * 0.5))
+                    .w(px(220.))
+                    .h(px(52.))
+                    .justify_center()
+                    .group("restore-image-hud")
+                    .child(
+                        row()
+                            .id("expand-image-hud")
+                            .w(px(68.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .justify_center()
+                            .shadow_md()
+                            .border_1()
+                            .border_color(t.line)
+                            .bg(t.elevated)
+                            .cursor_pointer()
+                            .opacity(0.)
+                            .group_hover("restore-image-hud", |s| s.opacity(1.))
+                            .hover(move |s| s.bg(t.soft))
+                            .child(icon("up", 17.).text_color(t.accent))
+                            .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                pic_mut(cx, id).bar_folded = false;
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if !self.frame.bare && sw > 180. && sh > 110. && pic(cx, id).files.len() > 1 {
@@ -750,6 +828,26 @@ mod tests {
         c.arrange((8471., 4320.), (900., 720.), 2.);
         assert_eq!(c.zoom, 1.);
         assert_eq!(c.center, (4235.5, 2160.));
+    }
+    #[test]
+    fn rotation_and_file_switch_have_independent_zoom_policies() {
+        let defaults = PicturePrefs::default();
+        assert!(defaults.classic_bar);
+        assert_eq!(defaults.window_grip, WindowGrip::Middle);
+        let mut c = Camera::default();
+        c.arrange((900., 500.), (600., 480.), 2.);
+        c.absolute(2.5);
+        c.change_image(defaults.keep_rotation_zoom);
+        c.arrange((500., 900.), (600., 480.), 2.);
+        assert_eq!((c.zoom, c.center), (2.5, (250., 450.)));
+        c.change_image(defaults.keep_file_zoom);
+        c.arrange((2400., 1200.), (600., 480.), 2.);
+        assert!(c.zoom < 1.);
+        c.absolute(3.25);
+        c.change_image(true);
+        c.change_image(true);
+        c.arrange((2800., 1200.), (600., 480.), 1.);
+        assert_eq!(c.zoom, 3.25);
     }
     #[test]
     fn cursor_anchor_and_actual_pixels() {

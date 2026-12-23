@@ -21,7 +21,11 @@ impl WorkspaceWindow {
         };
         let status = &app(cx).components;
         let mut book = section(t).py_4().gap_3();
-        if let Some(path) = self.retry_books.first() {
+        let next = self
+            .retry_books
+            .first()
+            .or_else(|| self.pending_reader(cx)?.read(cx).ok()?.retry_books.first());
+        if let Some(path) = next {
             book = book.child(
                 div()
                     .bg(t.soft)
@@ -64,7 +68,7 @@ impl WorkspaceWindow {
         match status {
             State::Available => {
                 controls = controls.child(div().text_color(t.accent).child(tr("✓ 已就绪")));
-                if !self.retry_books.is_empty() {
+                if next.is_some() {
                     controls = controls.child(primary(tr("继续打开")).when(live, |r| {
                         r.cursor_pointer()
                             .on_click(cx.listener(|this, _, w, cx| this.retry_books(w, cx)))

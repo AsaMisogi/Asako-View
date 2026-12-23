@@ -136,11 +136,7 @@ pub fn start(cx: &mut App) {
             .filter_map(|h| h.downcast::<WorkspaceWindow>())
         {
             let _ = h.update(cx, |v, w, cx| {
-                if !v.retry_books.is_empty()
-                    && v.modal == Modal::Settings
-                    && v.settings_page == SettingsPage::Components
-                    && v.closing.is_none()
-                {
+                if !v.retry_books.is_empty() && !v.parked && v.closing.is_none() {
                     v.retry_books(w, cx);
                 }
             });
@@ -150,7 +146,32 @@ pub fn start(cx: &mut App) {
 }
 
 impl WorkspaceWindow {
+    /// 排版器是全局组件；等待中的书始终留在各自阅读器，设置只代为触发重试。
+    pub fn pending_reader(&self, cx: &App) -> Option<gpui::WindowHandle<Self>> {
+        if !self.settings_only {
+            return None;
+        }
+        let r = &app(cx).routing;
+        cx.windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<Self>())
+            .find(|h| {
+                h.read(cx).is_ok_and(|v| {
+                    !v.parked
+                        && !v.retry_books.is_empty()
+                        && v.closing.is_none()
+                        && r.scope(v.entity_id) == r.scope(self.entity_id)
+                })
+            })
+    }
     pub fn retry_books(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_only {
+            if let Some(h) = self.pending_reader(cx) {
+                let _ = h.update(cx, |v, w, cx| v.retry_books(w, cx));
+            }
+            cx.notify();
+            return;
+        }
         let books = std::mem::take(&mut self.retry_books);
         self.load_tabs(books, None, w, cx);
     }

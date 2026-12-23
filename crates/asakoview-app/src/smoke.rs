@@ -611,8 +611,11 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 .is_some_and(|t| t.message == "已到第一张")
                         );
                         root.update(cx, |v, cx| {
-                            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx)
-                        });
+                            ensure!(prefs(cx).pictures.classic_bar, "首次看图应使用经典底栏");
+                            prefs_mut(cx).pictures.classic_bar = false;
+                            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx);
+                            Ok::<_, anyhow::Error>(())
+                        })?;
                         stage = 6;
                     }
                     6 if double && available => {

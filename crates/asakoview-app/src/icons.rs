@@ -54,6 +54,11 @@ parts! {
     GLYPH_DETAILS_MARK line "M12 11v5m0-9v.5";
     GLYPH_GROUND line "M4 4h16v16H4zM4 12h16M12 4v16";
     GLYPH_GROUND_MARK line "M5 5l6 6m2 2 6 6";
+    PADLOCK line "M6 10h12q2 0 2 2v7q0 2-2 2H6q-2 0-2-2v-7q0-2 2-2ZM12 14v3";
+    SHACKLE_CLOSED line "M7.5 10V7a4.5 4.5 0 0 1 9 0v3";
+    SHACKLE_OPEN line "M7.5 10V7a4.5 4.5 0 0 1 9 0";
+    MIRROR_AXIS line "M12 2v3m0 3v3m0 3v3m0 3v2";
+    MIRROR_SIDES line "M8 5 2 18h6ZM16 5l6 13h-6Z";
     GLYPH_PANLOCK line "M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5";
     GLYPH_PANLOCK_MARK line "M9 12h6m-3-3v6";
     GLYPH_SLIDES line "M3 5h18v14H3z";
@@ -277,6 +282,10 @@ catalog! {
         TurnLeft => "turn-left",
         Details => "details",
         Ground => "ground",
+        Padlock => "padlock",
+        Unlocked => "unlocked",
+        MirrorX => "mirror-x",
+        MirrorY => "mirror-y",
         PanLock => "pan-lock",
         Slides => "slides",
         Pause => "pause",
@@ -360,6 +369,22 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Ground => {
             draw(part(GLYPH_GROUND));
             draw(part(GLYPH_GROUND_MARK).wash(accent, light));
+        }
+        Glyph::Padlock | Glyph::Unlocked => {
+            draw(part(PADLOCK));
+            draw(
+                part(if name == "padlock" {
+                    SHACKLE_CLOSED
+                } else {
+                    SHACKLE_OPEN
+                })
+                .shift(0., -v),
+            );
+        }
+        Glyph::MirrorX | Glyph::MirrorY => {
+            let angle = if name == "mirror-x" { 0. } else { 90. };
+            draw(part(MIRROR_AXIS).turn(angle));
+            draw(part(MIRROR_SIDES).turn(angle).shift(0., -v));
         }
         Glyph::PanLock => {
             draw(part(GLYPH_PANLOCK));
@@ -898,6 +923,10 @@ mod tests {
             "turn-left",
             "details",
             "ground",
+            "padlock",
+            "unlocked",
+            "mirror-x",
+            "mirror-y",
             "pan-lock",
             "slides",
             "pause",

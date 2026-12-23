@@ -325,6 +325,11 @@ impl Ui {
                 update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion)
             }
             Some(SettingsPage::Reading) => {
+                update(
+                    Cmd::Prefer(Preference::RotationZoom),
+                    c.pictures.keep_rotation_zoom,
+                );
+                update(Cmd::Prefer(Preference::FileZoom), c.pictures.keep_file_zoom);
                 update(Cmd::Wrap, c.source_word_wrap);
                 update(Cmd::LineNumbers, c.reading_line_numbers);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);

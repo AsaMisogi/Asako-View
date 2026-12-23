@@ -5,7 +5,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions,
 };
 use input::Field;
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     Appearance,
     Reading,
@@ -32,6 +32,8 @@ pub enum Preference {
     StartHidden,
     ReduceMotion,
     WindowShadow,
+    RotationZoom,
+    FileZoom,
 }
 impl Preference {
     pub(crate) fn apply(self, a: &mut AppState, name: Option<&str>) -> anyhow::Result<()> {
@@ -48,6 +50,8 @@ impl Preference {
             Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
             Self::EditImageWindow => c.edit_image_in_new_window = !c.edit_image_in_new_window,
+            Self::RotationZoom => c.pictures.keep_rotation_zoom ^= true,
+            Self::FileZoom => c.pictures.keep_file_zoom ^= true,
             Self::WindowShadow => c.window_shadow = !c.window_shadow,
             Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
             Self::DoubleClickClose => c.double_click_close = !c.double_click_close,
@@ -488,6 +492,7 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    pub settings_only: bool,
     pub entity_id: gpui::EntityId,
     pub load_epoch: u64,
     pub parked: bool,
@@ -584,173 +589,288 @@ pub fn open_window(
         }),
         ..Default::default()
     };
-    cx.open_window(options, move |w, cx| {
-        cx.new(|cx| {
-            #[cfg(windows)]
-            if !app(cx).test {
-                shortcut::install(w, cx);
-                tray::apply_window_icon(w);
-                // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
-                let weak = cx.weak_entity();
-                w.on_window_should_close(cx, move |w, cx| {
-                    let _ = weak.update(cx, |this: &mut WorkspaceWindow, cx| {
-                        this.close_plan(save::Target::Window, w, cx)
-                    });
-                    false
-                });
+    cx.open_window(options, move |w, cx| build_view(w, cx, incoming, false))
+}
+
+/// 根类型隔离比在所有文件路由、标签拆分、会话恢复路径中逐一排除设置更可靠。
+pub struct SettingsHost {
+    pub panel: gpui::Entity<WorkspaceWindow>,
+}
+impl Render for SettingsHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.panel.clone()
+    }
+}
+
+pub fn reader_count(cx: &App) -> usize {
+    cx.windows()
+        .into_iter()
+        .filter(|h| h.downcast::<WorkspaceWindow>().is_some())
+        .count()
+}
+
+/// 在文件请求的同一队列上串行建窗，双击或连续按快捷键只会激活同一工作区的设置。
+pub async fn show_settings(group: Option<String>, page: SettingsPage, cx: &mut gpui::AsyncApp) {
+    let cmd = match page {
+        SettingsPage::Reading => Cmd::Reading,
+        SettingsPage::Appearance => Cmd::Appearance,
+        SettingsPage::System => Cmd::System,
+        SettingsPage::Mods => Cmd::Mods,
+        SettingsPage::Associations => Cmd::Associations,
+        SettingsPage::Components => Cmd::Components,
+        SettingsPage::About => Cmd::About,
+    };
+    let existing = cx.update(|cx| {
+        let r = &app(cx).routing;
+        cx.windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<SettingsHost>())
+            .find(|h| r.panels.get(&h.window_id()).map(|(n, _)| n) == group.as_ref())
+    });
+    if let Some(h) = existing {
+        let _ = h.update(cx, |host, w, cx| {
+            host.panel.update(cx, |v, cx| v.act(cmd, w, cx));
+            #[cfg(not(windows))]
+            w.activate_window();
+        });
+        #[cfg(windows)]
+        if let Ok(Some(hwnd)) = h.update(cx, |_, w, _| tray::native(w)) {
+            tray::present(hwnd, true);
+        }
+        return;
+    }
+    let result = cx
+        .update(|cx| {
+            let mut dims = size(px(760.), px(750.));
+            if let Some(d) = cx.primary_display() {
+                let screen = d.visible_bounds().size;
+                dims.width = dims.width.min(screen.width * 0.92);
+                dims.height = dims.height.min(screen.height * 0.88);
             }
-            if !app(cx).test {
-                cx.observe_window_visibility(w, |this: &mut WorkspaceWindow, _, w, cx| {
-                    #[cfg(windows)]
-                    let hidden = tray::hidden(w);
-                    #[cfg(not(windows))]
-                    let hidden = !w.is_visible();
-                    let owner = cx.entity_id();
-                    for id in &this.nav.tabs {
-                        if let Some(e) = state(cx).sessions.get_mut(id).filter(|e| e.owner == owner)
-                        {
-                            if let Some(p) = e.picture_mut() {
-                                p.set_window_hidden(hidden);
-                            } else if hidden && let Some(s) = e.pdf_mut() {
-                                s.plan.clear();
-                            }
+            let title = match &group {
+                Some(name) => format!("{} · {name}  —  AsakoView", tr("设置")),
+                None => format!("{}  —  AsakoView", tr("设置")),
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, dims, cx))),
+                window_min_size: Some(size(px(620.), px(420.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            cx.open_window(options, move |w, cx| {
+                let panel = build_view(w, cx, None, true);
+                if let Some(name) = group {
+                    state(cx)
+                        .routing
+                        .panels
+                        .insert(w.window_handle().window_id(), (name, panel.entity_id()));
+                }
+                panel.update(cx, |v, cx| v.act(cmd, w, cx));
+                cx.new(|_| SettingsHost { panel })
+            })
+        })
+        .await;
+    // 由开机自启或快捷方式隐藏启动时，Windows 可能吞掉首次 ShowWindow。
+    // 等待 GPUI 完成建窗再单独呈现设置，不能把阅读器也从托盘带回来。
+    #[cfg(windows)]
+    if let Ok(h) = &result
+        && let Ok(Some(hwnd)) = h.update(cx, |_, w, _| tray::native(w))
+    {
+        tray::present(hwnd, true);
+    }
+    if let Err(e) = result {
+        #[cfg(windows)]
+        instance::alert(&e);
+        #[cfg(not(windows))]
+        eprintln!("无法打开设置：{e}");
+    }
+}
+
+fn build_view(
+    w: &mut Window,
+    cx: &mut App,
+    incoming: Option<TabId>,
+    settings_only: bool,
+) -> gpui::Entity<WorkspaceWindow> {
+    cx.new(|cx| {
+        #[cfg(windows)]
+        if !app(cx).test {
+            tray::apply_window_icon(w);
+        }
+        #[cfg(windows)]
+        if !settings_only && !app(cx).test {
+            shortcut::install(w, cx);
+            // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
+            let weak = cx.weak_entity();
+            w.on_window_should_close(cx, move |w, cx| {
+                let _ = weak.update(cx, |this: &mut WorkspaceWindow, cx| {
+                    this.close_plan(save::Target::Window, w, cx)
+                });
+                false
+            });
+        }
+        if !settings_only && !app(cx).test {
+            cx.observe_window_visibility(w, |this: &mut WorkspaceWindow, _, w, cx| {
+                #[cfg(windows)]
+                let hidden = tray::hidden(w);
+                #[cfg(not(windows))]
+                let hidden = !w.is_visible();
+                let owner = cx.entity_id();
+                for id in &this.nav.tabs {
+                    if let Some(e) = state(cx).sessions.get_mut(id).filter(|e| e.owner == owner) {
+                        if let Some(p) = e.picture_mut() {
+                            p.set_window_hidden(hidden);
+                        } else if hidden && let Some(s) = e.pdf_mut() {
+                            s.plan.clear();
                         }
                     }
-                    #[cfg(windows)]
-                    if tray::minimized(w) {
-                        tray::hide(w, cx, false);
-                    }
-                    if !hidden {
-                        cx.notify();
-                    }
-                })
-                .detach();
-            }
-            let window_id = w.window_handle().window_id();
-            state(cx).focused = Some(window_id);
-            cx.observe_window_activation(w, move |this: &mut WorkspaceWindow, w, cx| {
-                if w.is_window_active() {
-                    state(cx).focused = Some(window_id);
-                    if this.modal == Modal::Settings
-                        && this.settings_page == SettingsPage::Associations
-                    {
-                        this.refresh_associations(cx);
-                    }
-                } else {
-                    this.finish_block(cx);
-                    this.space = false;
-                    this.space_tap = None;
-                    this.brake_flow(cx);
-                    this.ui.icons.get_mut().leave();
-                    this.cancel_tab_drag(cx);
-                    if matches!(
-                        this.drag,
-                        Some(
-                            Drag::Scroll(_)
-                                | Drag::Field(_)
-                                | Drag::FindScroll(..)
-                                | Drag::Picture(_)
-                                | Drag::Margin(_)
-                                | Drag::FlowPan(..)
-                                | Drag::FlowRail(_)
-                        )
-                    ) {
-                        this.drag = None;
-                    }
+                }
+                #[cfg(windows)]
+                if tray::minimized(w) {
+                    tray::hide(w, cx, false);
+                }
+                if !hidden {
                     cx.notify();
                 }
             })
             .detach();
-            let focus = cx.focus_handle();
-            w.focus(&focus, cx);
-            let entity = cx.entity_id();
-            cx.on_release(move |this: &mut WorkspaceWindow, cx| {
-                // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
-                state(cx).restoring.remove(&entity);
-                for id in this.nav.tabs.drain(..) {
-                    if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
-                        AppState::retire(id, true, None, cx);
-                    }
+        }
+        let window_id = w.window_handle().window_id();
+        if !settings_only {
+            state(cx).focused = Some(window_id);
+        }
+        cx.observe_window_activation(w, move |this: &mut WorkspaceWindow, w, cx| {
+            if w.is_window_active() {
+                if !this.settings_only {
+                    state(cx).focused = Some(window_id);
                 }
-            })
-            .detach();
-            let active = incoming.filter(|id| app(cx).sessions.contains_key(id));
-            if let Some(id) = active {
-                let owner = cx.entity_id();
-                let a = state(cx);
-                let e = a.sessions.get_mut(&id).unwrap();
-                e.transfer_to(owner, &a.config.ordinary);
-                w.set_window_title(&e.window_title());
-            }
-            let weak = cx.weak_entity();
-            let text_input = cx.new(|_| text_editor::EditorInput::new(weak, focus.clone()));
-            let mut nav = Navigation::new(active);
-            if active.is_some_and(|id| matches!(tab(cx, id).content, TabContent::Home)) {
-                nav.home = true;
-            }
-            WorkspaceWindow {
-                entity_id: entity,
-                load_epoch: 0,
-                parked: false,
-                nav,
-                closing: None,
-                text_input,
-
-                ui: anim::Ui::new(prefs(cx).minimap_rail),
-                probes: Default::default(),
-                focus,
-                side: false,
-                drawer: 0,
-                shelf: Default::default(),
-                spaces: Default::default(),
-                workspace_badge: false,
-                split: None,
-                frame: Default::default(),
-                clean: false,
-                hand: false,
-                pen: false,
-                pen_style: Default::default(),
-                settings_page: SettingsPage::Reading,
-                associations: Default::default(),
-                books_scroll: Default::default(),
-                fonts_scroll: Default::default(),
-                scroll_motion: None,
-                font_picker: None,
-                console: None,
-                market: Default::default(),
-                retry_books: vec![],
-                settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
-                pdf_drag: 0,
-                palette_exit: None,
-                find_width: 0.,
-                copying: false,
-                picture_binding: None,
-                recent_target: PathBuf::new(),
-                placement: None,
-                toast: None,
-                space: false,
-                space_tap: None,
-                modal: Modal::None,
-                field: Default::default(),
-                choice: 0,
-                drag: None,
-                list: UniformListScrollHandle::new(),
-                list_page: None,
-                loading: 0,
-                pending: Default::default(),
-                opening: Default::default(),
-                message: state(cx).warning.take(),
-                tab_scroll: gpui::ScrollHandle::new(),
-                reveal: true,
-                transferring: None,
-                hud_state: Default::default(),
-                last_hud_page: None,
-                hud_dismissed: false,
-                encoding_anchor: Default::default(),
-                theme_anchor: Default::default(),
-                view_anchor: Default::default(),
+                if this.modal == Modal::Settings && this.settings_page == SettingsPage::Associations
+                {
+                    this.refresh_associations(cx);
+                }
+            } else {
+                this.finish_block(cx);
+                this.space = false;
+                this.space_tap = None;
+                this.brake_flow(cx);
+                this.ui.icons.get_mut().leave();
+                this.cancel_tab_drag(cx);
+                if matches!(
+                    this.drag,
+                    Some(
+                        Drag::Scroll(_)
+                            | Drag::Field(_)
+                            | Drag::FindScroll(..)
+                            | Drag::Picture(_)
+                            | Drag::Margin(_)
+                            | Drag::FlowPan(..)
+                            | Drag::FlowRail(_)
+                    )
+                ) {
+                    this.drag = None;
+                }
+                cx.notify();
             }
         })
+        .detach();
+        let focus = cx.focus_handle();
+        w.focus(&focus, cx);
+        let entity = cx.entity_id();
+        cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+            // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
+            state(cx).restoring.remove(&entity);
+            for id in this.nav.tabs.drain(..) {
+                if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
+                    AppState::retire(id, true, None, cx);
+                }
+            }
+        })
+        .detach();
+        let active = incoming.filter(|id| app(cx).sessions.contains_key(id));
+        if let Some(id) = active {
+            let owner = cx.entity_id();
+            let a = state(cx);
+            let e = a.sessions.get_mut(&id).unwrap();
+            e.transfer_to(owner, &a.config.ordinary);
+            w.set_window_title(&e.window_title());
+        }
+        let weak = cx.weak_entity();
+        let text_input = cx.new(|_| text_editor::EditorInput::new(weak, focus.clone()));
+        let mut nav = Navigation::new(active);
+        if active.is_some_and(|id| matches!(tab(cx, id).content, TabContent::Home)) {
+            nav.home = true;
+        }
+        WorkspaceWindow {
+            settings_only,
+            entity_id: entity,
+            load_epoch: 0,
+            parked: false,
+            nav,
+            closing: None,
+            text_input,
+
+            ui: anim::Ui::new(prefs(cx).minimap_rail),
+            probes: Default::default(),
+            focus,
+            side: false,
+            drawer: 0,
+            shelf: Default::default(),
+            spaces: Default::default(),
+            workspace_badge: false,
+            split: None,
+            frame: Default::default(),
+            clean: false,
+            hand: false,
+            pen: false,
+            pen_style: Default::default(),
+            settings_page: SettingsPage::Reading,
+            associations: Default::default(),
+            books_scroll: Default::default(),
+            fonts_scroll: Default::default(),
+            scroll_motion: None,
+            font_picker: None,
+            console: None,
+            market: Default::default(),
+            retry_books: vec![],
+            settings_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
+            pdf_drag: 0,
+            palette_exit: None,
+            find_width: 0.,
+            copying: false,
+            picture_binding: None,
+            recent_target: PathBuf::new(),
+            placement: None,
+            toast: None,
+            space: false,
+            space_tap: None,
+            modal: Modal::None,
+            field: Default::default(),
+            choice: 0,
+            drag: None,
+            list: UniformListScrollHandle::new(),
+            list_page: None,
+            loading: 0,
+            pending: Default::default(),
+            opening: Default::default(),
+            message: if settings_only {
+                None
+            } else {
+                state(cx).warning.take()
+            },
+            tab_scroll: gpui::ScrollHandle::new(),
+            reveal: true,
+            transferring: None,
+            hud_state: Default::default(),
+            last_hud_page: None,
+            hud_dismissed: false,
+            encoding_anchor: Default::default(),
+            theme_anchor: Default::default(),
+            view_anchor: Default::default(),
+        }
     })
 }
 impl TabEntry {
@@ -1321,7 +1441,7 @@ impl WorkspaceWindow {
                 if home && !self.nav.home {
                     self.toggle_home(w, cx);
                 }
-            } else if cx.windows().len() > 1 || moving {
+            } else if reader_count(cx) > 1 || moving {
                 w.remove_window();
             } else {
                 self.clean = false;
@@ -1501,6 +1621,10 @@ impl WorkspaceWindow {
                 return;
             }
         }
+        if self.settings_only && cmd == Cancel {
+            w.remove_window();
+            return;
+        }
         if !self.supports(cmd, cx) {
             return;
         }
@@ -1576,6 +1700,27 @@ impl WorkspaceWindow {
                 | Desk
         ) {
             self.finish_block(cx);
+        }
+        if !self.settings_only {
+            let page = match cmd {
+                Reading | Settings => Some(SettingsPage::Reading),
+                Appearance => Some(SettingsPage::Appearance),
+                System => Some(SettingsPage::System),
+                Components => Some(SettingsPage::Components),
+                About => Some(SettingsPage::About),
+                Associations => Some(SettingsPage::Associations),
+                Mods => Some(SettingsPage::Mods),
+                _ => None,
+            };
+            if let Some(page) = page {
+                let r = &app(cx).routing;
+                if r.open_settings(r.name(w).map(str::to_owned), page) {
+                    self.modal = Modal::None;
+                    w.focus(&self.focus, cx);
+                    cx.notify();
+                    return;
+                }
+            }
         }
         let old = self.modal;
         if matches!(old, Modal::Settings | Modal::Palette) {
@@ -2225,6 +2370,18 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if self.settings_only {
+            // 不让阅读器的 Ctrl+O、Ctrl+T 等在设置中意外新建不可见标签。
+            if key == "escape" || (key == "w" && k.modifiers.control) {
+                self.act(Cancel, w, cx);
+            } else if self.typing() {
+                self.edit_key(key, k.modifiers.control, w, cx);
+            } else {
+                return;
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.brake_flow(cx);
         if key == "f3"
             && matches!(self.modal, Modal::None | Modal::Search)
@@ -2399,17 +2556,19 @@ impl Render for WorkspaceWindow {
         let now = Instant::now();
         let mut frame = anim::Frame::new(now, cx.reduce_motion() || prefs(cx).reduce_motion);
         self.scroll_frame(now, cx.reduce_motion() || prefs(cx).reduce_motion, w);
-        self.sync_frame(w, cx);
+        if !self.settings_only {
+            self.sync_frame(w, cx);
+            self.sync_tree(cx);
+            self.prepare_find(w, cx);
+        }
         self.animate_ui(&mut frame, cx);
-        self.sync_tree(cx);
-        self.prepare_find(w, cx);
         let mut root = col()
             .relative()
             .size_full()
             .font_family(ui_family(cx))
             .text_size(ui_size(13.))
             .text_color(t.ink)
-            .bg(t.canvas)
+            .when(!self.frame.transparent, |r| r.bg(t.canvas))
             .track_focus(&self.focus)
             .on_mouse_exit(cx.listener(|this, _, _, cx| {
                 this.ui.icons.get_mut().leave();
@@ -2423,228 +2582,231 @@ impl Render for WorkspaceWindow {
                     this.space = false;
                     cx.notify();
                 }
-            }))
-            .on_drag_move(
-                cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
-                    let n = e.drag(cx).paths().len();
-                    if this.pdf_drag != n {
-                        this.pdf_drag = n;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
-                this.pdf_drag = 0;
-                if this.closing.is_none() && !app(cx).backup_busy {
-                    let paths = p.paths().to_vec();
-                    // 拖过窗口时不做磁盘探测；松手后在后台识别带扩展名的文件夹和网络路径。
-                    let batch = this
-                        .nav
-                        .reading()
-                        .filter(|&id| tab(cx, id).picture().is_some_and(|p| p.editor.is_batch()));
-                    cx.spawn_in(w, async move |this, cx| {
-                        let (dirs, mut files, images) = cx
-                            .background_spawn(async move {
-                                let (dirs, files): (Vec<_>, Vec<_>) =
-                                    paths.into_iter().partition(|p| p.is_dir());
-                                // 批量窗口只消费图片。混合拖入的文档仍交给普通阅读窗口，
-                                // 包括误改后缀的图片在内，识别全部在后台完成。
-                                let (images, rest): (Vec<_>, Vec<_>) = if batch.is_some() {
-                                    files.into_iter().partition(|p| {
-                                        compat::detect(p) == Some(DocumentKind::Image)
-                                    })
-                                } else {
-                                    (vec![], files)
-                                };
-                                (dirs, rest, images)
-                            })
-                            .await;
+            }));
+        if !self.settings_only {
+            root = root
+                .on_drag_move(
+                    cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                        let n = e.drag(cx).paths().len();
+                        if this.pdf_drag != n {
+                            this.pdf_drag = n;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
+                    this.pdf_drag = 0;
+                    if this.closing.is_none() && !app(cx).backup_busy {
+                        let paths = p.paths().to_vec();
+                        // 拖过窗口时不做磁盘探测；松手后在后台识别带扩展名的文件夹和网络路径。
+                        let batch = this.nav.reading().filter(|&id| {
+                            tab(cx, id).picture().is_some_and(|p| p.editor.is_batch())
+                        });
+                        cx.spawn_in(w, async move |this, cx| {
+                            let (dirs, mut files, images) = cx
+                                .background_spawn(async move {
+                                    let (dirs, files): (Vec<_>, Vec<_>) =
+                                        paths.into_iter().partition(|p| p.is_dir());
+                                    // 批量窗口只消费图片。混合拖入的文档仍交给普通阅读窗口，
+                                    // 包括误改后缀的图片在内，识别全部在后台完成。
+                                    let (images, rest): (Vec<_>, Vec<_>) = if batch.is_some() {
+                                        files.into_iter().partition(|p| {
+                                            compat::detect(p) == Some(DocumentKind::Image)
+                                        })
+                                    } else {
+                                        (vec![], files)
+                                    };
+                                    (dirs, rest, images)
+                                })
+                                .await;
 
-                        let _ = this.update_in(cx, |this, w, cx| {
-                            if this.closing.is_some() || app(cx).backup_busy {
-                                return;
-                            }
-                            if let Some(id) = batch
-                                && this.nav.reading() == Some(id)
-                                && tab(cx, id).picture().is_some_and(|p| p.editor.is_batch())
-                            {
-                                this.append_batch(id, images, cx);
-                            } else {
-                                files.extend(images);
-                            }
-                            if files.is_empty() && dirs.is_empty() {
-                                return;
-                            }
-                            // 拖放包含目录时也要先分流，不能在编辑窗口插入文件树或普通标签。
-                            if this.has_image_editor(cx) && !app(cx).test && !dirs.is_empty() {
-                                files.extend(dirs);
-                                app(cx).routing.request(files, None);
-                                return;
-                            }
-                            let folders = !dirs.is_empty();
-                            for dir in dirs {
-                                this.show_directory(dir, false, w, cx);
-                            }
-                            if !files.is_empty() {
-                                if folders {
-                                    this.load_at(files, None, tree::OpenAt::New, w, cx)
+                            let _ = this.update_in(cx, |this, w, cx| {
+                                if this.closing.is_some() || app(cx).backup_busy {
+                                    return;
+                                }
+                                if let Some(id) = batch
+                                    && this.nav.reading() == Some(id)
+                                    && tab(cx, id).picture().is_some_and(|p| p.editor.is_batch())
+                                {
+                                    this.append_batch(id, images, cx);
                                 } else {
-                                    this.open_files(files, false, w, cx)
+                                    files.extend(images);
+                                }
+                                if files.is_empty() && dirs.is_empty() {
+                                    return;
+                                }
+                                // 拖放包含目录时也要先分流，不能在编辑窗口插入文件树或普通标签。
+                                if this.has_image_editor(cx) && !app(cx).test && !dirs.is_empty() {
+                                    files.extend(dirs);
+                                    app(cx).routing.request(files, None);
+                                    return;
+                                }
+                                let folders = !dirs.is_empty();
+                                for dir in dirs {
+                                    this.show_directory(dir, false, w, cx);
+                                }
+                                if !files.is_empty() {
+                                    if folders {
+                                        this.load_at(files, None, tree::OpenAt::New, w, cx)
+                                    } else {
+                                        this.open_files(files, false, w, cx)
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }))
+                .when(!self.frame.bare, |r| r.child(self.tabbar(w, cx)));
+            // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
+            if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
+                root = root.child(self.toolbar(w, cx));
+            }
+            if let Some(preview) = self.book_preview(cx) {
+                root = root.child(preview);
+            } else if self.split.is_some() {
+                root = root.child(self.split_body(w, cx, &mut frame));
+            } else if let Some(id) = self.nav.reading() {
+                if let Some(p) = tab(cx, id).picture() {
+                    if p.editor.active() {
+                        root = root.child(self.picture_editor(id, w, cx));
+                    } else {
+                        root = root.child(self.picture_body(id, w, cx));
+                        if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
+                            let p = tab(cx, id).picture().unwrap();
+                            let first = self.last_hud_page.is_none();
+                            if !p.slides.playing {
+                                self.track_hud_page(id, p.index, cx);
+                                if first {
+                                    self.pulse_hud(cx);
                                 }
                             }
-                        });
-                    })
-                    .detach();
-                }
-            }))
-            .when(!self.frame.bare, |r| r.child(self.tabbar(w, cx)));
-        // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
-        if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
-            root = root.child(self.toolbar(w, cx));
-        }
-        if let Some(preview) = self.book_preview(cx) {
-            root = root.child(preview);
-        } else if self.split.is_some() {
-            root = root.child(self.split_body(w, cx, &mut frame));
-        } else if let Some(id) = self.nav.reading() {
-            if let Some(p) = tab(cx, id).picture() {
-                if p.editor.active() {
-                    root = root.child(self.picture_editor(id, w, cx));
-                } else {
-                    root = root.child(self.picture_body(id, w, cx));
-                    if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
-                        let p = tab(cx, id).picture().unwrap();
-                        let first = self.last_hud_page.is_none();
-                        if !p.slides.playing {
-                            self.track_hud_page(id, p.index, cx);
-                            if first {
-                                self.pulse_hud(cx);
+                            let alpha = self.hud_opacity(&mut frame, cx);
+                            if alpha > 0. {
+                                let width =
+                                    f32::from(w.viewport_size().width) - self.sidebar_width();
+                                root = root.child(
+                                    self.floating_picture_hud(id, width, cx)
+                                        .opacity(alpha)
+                                        .bottom(px(10. + 10. * alpha)),
+                                );
                             }
                         }
-                        let alpha = self.hud_opacity(&mut frame, cx);
-                        if alpha > 0. {
-                            let width = f32::from(w.viewport_size().width) - self.sidebar_width();
-                            root = root.child(
-                                self.floating_picture_hud(id, width, cx)
-                                    .opacity(alpha)
-                                    .bottom(px(10. + 10. * alpha)),
-                            );
-                        }
+                    }
+                } else if tab(cx, id).flow().is_some() {
+                    if self.header(cx) > 36. {
+                        root = root.child(self.toolbar(w, cx));
+                    }
+                    root = root.child(self.flow_body(id, w, cx, &mut frame));
+                } else {
+                    let mut body = row().flex_1().min_h_0().w_full();
+                    let width = self.sidebar_width();
+                    // 先落实本帧两侧栏与工具栏尺寸，再且仅采样一次。paint 阶段不得重新
+                    // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
+                    let screen = w.viewport_size();
+                    let dims = (
+                        (f32::from(screen.width) - width - self.rail_width() - self.find_width)
+                            .max(1.) as f64,
+                        (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
+                        w.scale_factor() as f64,
+                    );
+                    let v = self.paper_frame(id, dims, now, cx);
+                    let s = doc(cx, id);
+                    if s.motion.is_some() {
+                        w.request_animation_frame();
+                    }
+                    // 用正在画的页而非滚轮的远端目标，避免大步滚动时提前跳号。
+                    let page = s.layout.spread_range(s.current_at(&v)).start;
+                    self.track_hud_page(id, page, cx);
+                    if self.header(cx) > 36. {
+                        root = root.child(self.toolbar(w, cx));
+                    }
+                    if width > 0. {
+                        // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
+                        body = body.child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .w(px(width))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(
+                                    (if self.drawer == tree::DRAWER {
+                                        self.tree_panel(id, cx)
+                                    } else {
+                                        self.sidebar(id, &v, cx)
+                                    })
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .opacity(self.ui.drawer.value()),
+                                ),
+                        );
+                    }
+                    let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
+                    root = root.child(
+                        body.child(self.reader(id, &v, cx))
+                            .when(!self.frame.bare, |d| d.child(rail))
+                            .child(self.find_space()),
+                    );
+                    let tools = self.selection_tools(id, &v, w, cx);
+                    let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
+                    if let Some(tools) = tools {
+                        let progress = if matches!(self.modal, Modal::Note(_)) {
+                            self.ui.overlay.value()
+                        } else {
+                            alpha
+                        };
+                        root = root.child(tools.opacity(progress).mt(px(5. * (1. - progress))));
+                    }
+                    let opacity = self.hud_opacity(&mut frame, cx);
+                    if opacity > 0. && self.supports(Cmd::ViewMenu, cx) {
+                        root = root.child(
+                            self.hud(id, &v, w, cx)
+                                .opacity(opacity)
+                                .bottom(px(10. + 10. * opacity)),
+                        );
+                    }
+                    if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
+                        root = root.child(badge);
+                    }
+                    if self.pen
+                        && !self.frame.bare
+                        && self.supports(Cmd::Pen, cx)
+                        && self.modal == Modal::None
+                        && !self.inline_ink(w, cx)
+                    {
+                        let alpha = self.ui.tool_pop.value();
+                        root = root.child(
+                            self.ink_tools(cx)
+                                .absolute()
+                                .top(px(self.header(cx) + 12. + 5. * (1. - alpha)))
+                                .left(px(self.sidebar_width() + 12.))
+                                .opacity(alpha)
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(t.line)
+                                .bg(t.elevated)
+                                .shadow_md(),
+                        );
                     }
                 }
-            } else if tab(cx, id).flow().is_some() {
-                if self.header(cx) > 36. {
-                    root = root.child(self.toolbar(w, cx));
-                }
-                root = root.child(self.flow_body(id, w, cx, &mut frame));
             } else {
-                let mut body = row().flex_1().min_h_0().w_full();
-                let width = self.sidebar_width();
-                // 先落实本帧两侧栏与工具栏尺寸，再且仅采样一次。paint 阶段不得重新
-                // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
-                let screen = w.viewport_size();
-                let dims = (
-                    (f32::from(screen.width) - width - self.rail_width() - self.find_width).max(1.)
-                        as f64,
-                    (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
-                    w.scale_factor() as f64,
-                );
-                let v = self.paper_frame(id, dims, now, cx);
-                let s = doc(cx, id);
-                if s.motion.is_some() {
-                    w.request_animation_frame();
-                }
-                // 用正在画的页而非滚轮的远端目标，避免大步滚动时提前跳号。
-                let page = s.layout.spread_range(s.current_at(&v)).start;
-                self.track_hud_page(id, page, cx);
-                if self.header(cx) > 36. {
-                    root = root.child(self.toolbar(w, cx));
-                }
-                if width > 0. {
-                    // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
-                    body = body.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .w(px(width))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(
-                                (if self.drawer == tree::DRAWER {
-                                    self.tree_panel(id, cx)
-                                } else {
-                                    self.sidebar(id, &v, cx)
-                                })
-                                .absolute()
-                                .right_0()
-                                .top_0()
-                                .opacity(self.ui.drawer.value()),
-                            ),
-                    );
-                }
-                let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
+                self.ui.selection = Default::default();
                 root = root.child(
-                    body.child(self.reader(id, &v, cx))
-                        .when(!self.frame.bare, |d| d.child(rail))
-                        .child(self.find_space()),
-                );
-                let tools = self.selection_tools(id, &v, w, cx);
-                let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
-                if let Some(tools) = tools {
-                    let progress = if matches!(self.modal, Modal::Note(_)) {
-                        self.ui.overlay.value()
+                    (if let Some(id) = self.folder_home(cx) {
+                        self.folder_body(id, cx)
                     } else {
-                        alpha
-                    };
-                    root = root.child(tools.opacity(progress).mt(px(5. * (1. - progress))));
-                }
-                let opacity = self.hud_opacity(&mut frame, cx);
-                if opacity > 0. && self.supports(Cmd::ViewMenu, cx) {
-                    root = root.child(
-                        self.hud(id, &v, w, cx)
-                            .opacity(opacity)
-                            .bottom(px(10. + 10. * opacity)),
-                    );
-                }
-                if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
-                    root = root.child(badge);
-                }
-                if self.pen
-                    && !self.frame.bare
-                    && self.supports(Cmd::Pen, cx)
-                    && self.modal == Modal::None
-                    && !self.inline_ink(w, cx)
-                {
-                    let alpha = self.ui.tool_pop.value();
-                    root = root.child(
-                        self.ink_tools(cx)
-                            .absolute()
-                            .top(px(self.header(cx) + 12. + 5. * (1. - alpha)))
-                            .left(px(self.sidebar_width() + 12.))
-                            .opacity(alpha)
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(t.line)
-                            .bg(t.elevated)
-                            .shadow_md(),
-                    );
-                }
+                        self.welcome(w, cx)
+                    })
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
+                );
             }
-        } else {
-            self.ui.selection = Default::default();
-            root = root.child(
-                (if let Some(id) = self.folder_home(cx) {
-                    self.folder_body(id, cx)
-                } else {
-                    self.welcome(w, cx)
-                })
-                .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
-            );
+            if let Some(panel) = self.find_panel(w, cx) {
+                root = root.child(panel);
+            }
+            root = root.children(self.drop_preview(w, cx));
         }
-        if let Some(panel) = self.find_panel(w, cx) {
-            root = root.child(panel);
-        }
-        let root = root.children(self.drop_preview(w, cx));
         let mut root = self.decorate(root, w, cx, &mut frame);
         // GPUI 的 Exited/Ended 会撤销 active_drag 并触发一次刷新，没有额外定时器。
         if !cx.has_active_drag() {

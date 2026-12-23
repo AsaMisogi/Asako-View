@@ -8,6 +8,8 @@ type Handle = WindowHandle<WorkspaceWindow>;
 #[derive(Default)]
 pub struct Router {
     named: HashMap<WindowId, (String, gpui::EntityId)>,
+    // 设置使用同一工作区的偏好，但不算已打开的阅读器，也不接收文件。
+    pub(super) panels: HashMap<WindowId, (String, gpui::EntityId)>,
     ordinary: Option<WindowId>,
     sender: Option<async_channel::Sender<Request>>,
 }
@@ -18,7 +20,7 @@ pub enum Intent {
     Open,
     Edit,
     Batch,
-    Settings,
+    Settings(SettingsPage),
 }
 #[derive(Default)]
 struct Request {
@@ -34,38 +36,52 @@ impl Router {
     }
     pub fn closed(&mut self, id: WindowId) {
         self.named.remove(&id);
+        self.panels.remove(&id);
         if self.ordinary == Some(id) {
             self.ordinary = None;
         }
     }
     pub fn rename(&mut self, old: &str, new: &str) {
-        for (name, _) in self.named.values_mut().filter(|(name, _)| name == old) {
+        for (name, _) in self
+            .named
+            .values_mut()
+            .chain(self.panels.values_mut())
+            .filter(|(name, _)| name == old)
+        {
             *name = new.to_owned();
         }
     }
     pub fn reconcile(&mut self, config: &AppConfig) {
+        self.panels
+            .retain(|_, (name, _)| config.workspaces.iter().any(|g| g.name == *name));
         self.named
             .retain(|_, (name, _)| config.workspaces.iter().any(|g| g.name == *name));
     }
     pub fn scope(&self, id: gpui::EntityId) -> Option<&str> {
         self.named
             .values()
+            .chain(self.panels.values())
             .find(|(_, entity)| *entity == id)
             .map(|(name, _)| name.as_str())
     }
     pub fn name(&self, w: &Window) -> Option<&str> {
         self.named
             .get(&w.window_handle().window_id())
+            .or_else(|| self.panels.get(&w.window_handle().window_id()))
             .map(|(name, _)| name.as_str())
     }
     pub fn settings(&self, name: String) {
-        if let Some(tx) = &self.sender {
-            let _ = tx.try_send(Request {
-                intent: Intent::Settings,
-                group: Some(name),
+        self.open_settings(Some(name), SettingsPage::System);
+    }
+    pub fn open_settings(&self, group: Option<String>, page: SettingsPage) -> bool {
+        self.sender.as_ref().is_some_and(|tx| {
+            tx.try_send(Request {
+                intent: Intent::Settings(page),
+                group,
                 paths: vec![],
-            });
-        }
+            })
+            .is_ok()
+        })
     }
     pub fn request(&self, paths: Vec<PathBuf>, group: Option<String>) {
         if let Some(tx) = &self.sender {
@@ -142,7 +158,6 @@ struct Batch {
     paths: Vec<PathBuf>,
     active: Option<usize>,
     separate: bool,
-    intent: Intent,
 }
 fn resume(c: &AppConfig) -> Vec<Batch> {
     let mut groups = vec![];
@@ -180,7 +195,6 @@ fn batches(c: &AppConfig, req: Request) -> Vec<Batch> {
         return vec![Batch {
             name,
             paths: req.paths,
-            intent: req.intent,
             ..Default::default()
         }];
     }
@@ -195,7 +209,6 @@ fn batches(c: &AppConfig, req: Request) -> Vec<Batch> {
                 name,
                 paths: vec![path],
                 separate,
-                intent: req.intent,
                 ..Default::default()
             });
         }
@@ -320,10 +333,6 @@ fn deliver(
         tree::OpenAt::Normal
     };
     view.load_at(b.paths, b.active, target, w, cx);
-    if b.intent == Intent::Settings {
-        view.modal = Modal::Settings;
-        view.settings_page = SettingsPage::System;
-    }
     cx.notify();
 }
 
@@ -406,6 +415,10 @@ pub fn start(
                     Err(_) => break,
                 },
             };
+            if let Intent::Settings(page) = job.intent {
+                show_settings(job.group, page, cx).await;
+                continue;
+            }
             // 经典菜单多选可能逐张启动进程；首项不等待，后续只追加到原有且尚未操作的队列。
             let previous = collecting.take();
             if matches!(job.intent, Intent::Edit | Intent::Batch) {

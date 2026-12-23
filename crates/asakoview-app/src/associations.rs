@@ -575,6 +575,8 @@ struct ImageMenu {
 pub struct Page {
     image_menu: ImageMenu,
     current: HashMap<Ext, Current>,
+    // 记录本次请求而非当前勾选项，用户在系统界面返回后可核对尚未生效的格式。
+    requested: Vec<Ext>,
     selected: Option<HashSet<Ext>>,
     group: usize,
     loading: bool,
@@ -675,6 +677,9 @@ impl WorkspaceWindow {
         #[cfg(windows)]
         {
             let n = exts.len();
+            self.associations.requested.clear();
+            let mut requested = exts.clone();
+            requested.sort_unstable();
             let job = cx.background_spawn(async move { windows::register(&exts) });
             cx.spawn(async move |this, cx| {
                 let result = job.await;
@@ -682,6 +687,7 @@ impl WorkspaceWindow {
                     this.associations.loading = false;
                     this.associations.message = match result {
                         Ok(()) => {
+                            this.associations.requested = requested;
                             this.refresh_associations(cx);
                             cx.open_url("ms-settings:defaultapps?registeredAppUser=AsakoView");
                             trf!("已注册 {n} 种格式，请在 Windows 中确认默认应用。", [n])
@@ -701,6 +707,7 @@ impl WorkspaceWindow {
             return;
         }
         self.associations.confirm_remove = false;
+        self.associations.requested.clear();
         self.associations.loading = true;
         self.associations.message = tr("正在撤销注册…").into();
         let job = cx.background_spawn(async { windows::unregister() });
@@ -730,6 +737,32 @@ impl WorkspaceWindow {
             tr("正在读取…").into()
         } else {
             trf!("默认使用 AsakoView   {assigned} / {n}", [assigned, n])
+        };
+        let pending: Vec<_> = a
+            .requested
+            .iter()
+            .copied()
+            .filter(|&e| !a.current.get(e).is_some_and(|c| c.ours))
+            .collect();
+        let check_result = if a.loading || a.requested.is_empty() {
+            None
+        } else if pending.is_empty() {
+            Some(tr("所选格式已全部默认使用 AsakoView").to_string())
+        } else {
+            let count = pending.len();
+            let mut list = pending
+                .iter()
+                .take(10)
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+            if count > 10 {
+                list.push_str(" …");
+            }
+            Some(trf!(
+                "仍需在 Windows 确认 {count} 种格式：{list}",
+                [count, list]
+            ))
         };
         let mut options = row().gap_1().flex_wrap().flex_none();
         let groups = std::iter::once((tr("常用"), COMMON)).chain(
@@ -1010,9 +1043,10 @@ impl WorkspaceWindow {
             )))
             .children(confirm)
             .child(shortcuts)
-            .when(!a.message.is_empty(), |d| {
-                d.child(div().text_color(t.accent).child(a.message.clone()))
-            })
+            .when_some(
+                check_result.or_else(|| (!a.message.is_empty()).then(|| a.message.clone())),
+                |d, msg| d.child(div().text_color(t.accent).child(msg)),
+            )
             .child(options)
             .children(hint.map(|text| {
                 div()

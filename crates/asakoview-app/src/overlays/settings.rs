@@ -20,7 +20,9 @@ impl WorkspaceWindow {
         let index = self.settings_page as usize;
         let sheets = &self.ui.sheets;
         // 七个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
-        let step = ((dims.width - px(80.)) / self.settings_scroll.len() as f32).max(px(0.));
+        let step = ((dims.width - px(if self.settings_only { 32. } else { 80. }))
+            / self.settings_scroll.len() as f32)
+            .max(px(0.));
         let compact = i18n::column() >= 2 || step < px(85. * prefs(cx).ui_font_scale);
         let mut tabs = row()
             .relative()
@@ -115,9 +117,8 @@ impl WorkspaceWindow {
             .border_b_1()
             .border_color(t.line)
             .bg(t.elevated)
-            .rounded_t(px(13.))
             .child(tabs)
-            .child(close);
+            .when(!self.settings_only, |r| r.rounded_t(px(13.)).child(close));
         let handle = &self.settings_scroll[index];
         let body = match self.settings_page {
             SettingsPage::Appearance => self.appearance(live, cx),
@@ -147,52 +148,56 @@ impl WorkspaceWindow {
         } else {
             viewport.child(content)
         };
-        let mut shell = sheet_panel(t, live)
-            .w(dims.width)
-            .h(dims.height)
-            .flex_none()
-            .bg(t.surface)
-            .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
-            .child(header)
-            .when(
-                matches!(
-                    self.settings_page,
-                    SettingsPage::Appearance | SettingsPage::Reading | SettingsPage::System
-                ),
-                |r| {
-                    let name = app(cx).routing.scope(self.entity_id);
-                    r.child(
-                        row()
-                            .flex_none()
-                            .px_4()
-                            .h(px(42.))
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(t.line)
-                            .text_size(ui_size(13.))
-                            .child(
-                                icon(if name.is_some() { "workspace" } else { "home" }, 16.)
-                                    .text_color(t.accent),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(t.accent)
-                                    .child(name.unwrap_or_else(|| tr("普通窗口")).to_owned()),
-                            )
-                            .child(action(
-                                live,
-                                tr("还原默认值"),
-                                Cmd::ResetPrefs(false),
-                                false,
-                                cx,
-                            )),
-                    )
-                },
-            )
-            .child(viewport);
+        let mut shell = if self.settings_only {
+            col()
+        } else {
+            sheet_panel(t, live)
+        }
+        .w(dims.width)
+        .h(dims.height)
+        .flex_none()
+        .bg(t.surface)
+        .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
+        .child(header)
+        .when(
+            matches!(
+                self.settings_page,
+                SettingsPage::Appearance | SettingsPage::Reading | SettingsPage::System
+            ),
+            |r| {
+                let name = app(cx).routing.scope(self.entity_id);
+                r.child(
+                    row()
+                        .flex_none()
+                        .px_4()
+                        .h(px(42.))
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(t.line)
+                        .text_size(ui_size(13.))
+                        .child(
+                            icon(if name.is_some() { "workspace" } else { "home" }, 16.)
+                                .text_color(t.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(t.accent)
+                                .child(name.unwrap_or_else(|| tr("普通窗口")).to_owned()),
+                        )
+                        .child(action(
+                            live,
+                            tr("还原默认值"),
+                            Cmd::ResetPrefs(false),
+                            false,
+                            cx,
+                        )),
+                )
+            },
+        )
+        .child(viewport);
         if self.settings_page == SettingsPage::Mods {
             let mut footer = row()
                 .flex_none()

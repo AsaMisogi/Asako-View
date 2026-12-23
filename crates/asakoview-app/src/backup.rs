@@ -157,7 +157,10 @@ impl WorkspaceWindow {
         {
             return self.notify(tr("请等待当前文档操作完成"), cx);
         }
-        let mut windows = vec![self.session_snapshot(true, cx)];
+        let mut windows = Vec::new();
+        if !self.settings_only {
+            windows.push(self.session_snapshot(true, cx));
+        }
         for h in cx
             .windows()
             .into_iter()
@@ -173,7 +176,10 @@ impl WorkspaceWindow {
                 {
                     return self.notify(tr("请先完成其他窗口的操作或等待文档打开"), cx);
                 }
-                windows.push(v.session_snapshot(false, cx));
+                windows.push(v.session_snapshot(
+                    self.settings_only && Some(h.window_id()) == app(cx).focused,
+                    cx,
+                ));
             }
         }
         let a = state(cx);

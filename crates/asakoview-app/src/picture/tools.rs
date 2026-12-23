@@ -13,14 +13,18 @@ pub enum Tool {
     Details,
     Slides,
     Left,
+    FlipX,
+    FlipY,
     Pin,
 }
 
 pub(crate) struct Slides {
     pub playing: bool,
     fps: bool,
-    rate: u32,
+    seconds: u32,
+    frames: u32,
     timer: Option<gpui::Task<()>>,
+    scheduled: Option<gpui::EntityId>,
     deadline: Option<Instant>,
 }
 impl Default for Slides {
@@ -28,8 +32,10 @@ impl Default for Slides {
         Self {
             playing: false,
             fps: false,
-            rate: 3,
+            seconds: 3,
+            frames: 24,
             timer: None,
+            scheduled: None,
             deadline: None,
         }
     }
@@ -39,17 +45,49 @@ impl Slides {
         self.playing = false;
         self.cancel();
     }
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         self.timer = None;
+        self.scheduled = None;
         self.deadline = None;
+    }
+    pub(super) fn fast(&self) -> bool {
+        self.playing && self.fps && self.frames >= 20
+    }
+    fn rate(&self) -> u32 {
+        if self.fps { self.frames } else { self.seconds }
+    }
+    fn valid_rate(&self, text: &str) -> Option<u32> {
+        text.trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=if self.fps { 60 } else { 3600 }).contains(n))
     }
     fn interval(&self) -> Duration {
         if self.fps {
-            Duration::from_secs_f64(1. / self.rate as f64)
+            Duration::from_secs_f64(1. / self.frames as f64)
         } else {
-            Duration::from_secs(self.rate as u64)
+            Duration::from_secs(self.seconds as u64)
         }
     }
+}
+
+#[test]
+fn slideshow_units_keep_independent_rates_and_limits() {
+    let mut s = Slides::default();
+    assert_eq!(s.interval(), Duration::from_secs(3));
+    assert_eq!(s.valid_rate(" 3600 "), Some(3600));
+    assert_eq!(s.valid_rate("3601"), None);
+    s.fps = true;
+    assert_eq!(s.rate(), 24);
+    for text in ["0", "61", "-1", "3.5", ""] {
+        assert_eq!(s.valid_rate(text), None);
+    }
+    for rate in [12, 24, 30, 45, 60] {
+        s.frames = s.valid_rate(&rate.to_string()).unwrap();
+        assert_eq!(s.interval(), Duration::from_secs_f64(1. / rate as f64));
+    }
+    s.fps = false;
+    assert_eq!(s.rate(), 3);
 }
 
 /// 仅在用户点开详情时读文件头。截断元数据输入和超长字段，避免 MakerNote 挤占 UI。
@@ -142,9 +180,13 @@ impl WorkspaceWindow {
                 set_pref(cx, |p| p.pinned_bar = !p.pinned_bar);
                 self.pulse_hud(cx);
             }
-            Tool::Left => unreachable!(),
+            Tool::Left | Tool::FlipX | Tool::FlipY => unreachable!(),
             _ => {
                 self.modal = Modal::PictureMenu(tool, w.mouse_position().x);
+                if tool == Tool::Slides {
+                    self.field.set(&pic(cx, id).slides.rate().to_string());
+                    w.focus(&self.focus, cx);
+                }
                 if tool == Tool::Details && pic(cx, id).details.is_none() {
                     let path = pic(cx, id).path.clone();
                     let job = cx.background_spawn(async move {
@@ -171,6 +213,39 @@ impl WorkspaceWindow {
             }
         }
     }
+    /// 按回车和点播放共用校验。两个单位各自记住上次的有效值，切换不互相覆盖。
+    pub(crate) fn apply_slides(&mut self, toggle: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.nav.reading() else {
+            return;
+        };
+        let p = pic_mut(cx, id);
+        if toggle && p.slides.playing {
+            p.slides.stop();
+        } else {
+            let Some(rate) = p.slides.valid_rate(&self.field.value) else {
+                let hint = if p.slides.fps {
+                    tr("请输入 1 至 60 的整数")
+                } else {
+                    tr("请输入 1 至 3600 的整数")
+                };
+                self.notify(hint, cx);
+                return;
+            };
+            if p.slides.fps {
+                p.slides.frames = rate;
+            } else {
+                p.slides.seconds = rate;
+            }
+            if p.files.len() < 2 {
+                self.notify(tr("文件夹里只有这一张"), cx);
+                return;
+            }
+            p.slides.cancel();
+            p.slides.playing = true;
+        }
+        self.modal = Modal::None;
+        cx.notify();
+    }
     /// 每次只安排一个下一帧。当前帧没画出来就等它，慢盘不积压任务、不跳图追时间。
     pub(in crate::picture) fn slide_tick(
         &mut self,
@@ -190,8 +265,14 @@ impl WorkspaceWindow {
             p.slides.cancel();
             return;
         }
-        if p.slides.timer.is_some()
-            || p.files.len() < 2
+        if let Some(owner) = p.slides.scheduled {
+            if owner == self.entity_id {
+                return;
+            }
+            // 标签拆到另一扇窗后，原来的帧回调无权再推进索引。
+            p.slides.cancel();
+        }
+        if p.files.len() < 2
             || !p.visible().iter().all(|k| {
                 p.assets
                     .get(k)
@@ -202,45 +283,69 @@ impl WorkspaceWindow {
         }
         let now = Instant::now();
         let interval = p.slides.interval();
+        let fast = p.slides.fast();
+        // 读图落后一整拍时重新对齐，不补跳、不追帧。低速看图则保证每张完整停留。
         let next = p
             .slides
             .deadline
             .map(|t| t + interval)
-            .filter(|&t| t > now)
-            .unwrap_or(now + interval);
-        p.slides.deadline = Some(next);
-        let timer = cx.spawn_in(w, async move |this, cx| {
-            cx.background_executor()
-                .timer(next.saturating_duration_since(Instant::now()))
-                .await;
-            let _ = this.update_in(cx, |this, w, cx| {
-                // 播放中的标签也可能变为非活动分栏。先解绑计时器，重新激活后才能继续。
-                if !this.nav.tabs.contains(&id) {
-                    return;
-                }
-                let p = pic_mut(cx, id);
-                p.slides.timer = None;
-                if this.nav.reading() != Some(id) {
-                    p.slides.deadline = None;
-                    return;
-                }
-                if !p.slides.playing
-                    || p.window_hidden
-                    || this.drag.is_some()
-                    || this.modal != Modal::None
-                    || p.editor.active()
-                {
-                    return;
-                }
-                let next = if p.index + p.visible().len() >= p.files.len() {
-                    0
+            .filter(|t| *t > now)
+            .unwrap_or_else(|| {
+                if fast && p.slides.deadline.is_some() {
+                    now
                 } else {
-                    p.index + p.visible().len()
-                };
-                this.seek_picture(id, next, w, cx);
+                    now + interval
+                }
             });
-        });
-        pic_mut(cx, id).slides.timer = Some(timer);
+        p.slides.deadline = Some(next);
+        p.slides.scheduled = Some(self.entity_id);
+        if fast {
+            cx.on_next_frame(w, move |this, w, cx| this.advance_slide(id, next, w, cx));
+        } else {
+            let timer = cx.spawn_in(w, async move |this, cx| {
+                cx.background_executor()
+                    .timer(next.saturating_duration_since(Instant::now()))
+                    .await;
+                let _ = this.update_in(cx, |this, w, cx| this.advance_slide(id, next, w, cx));
+            });
+            pic_mut(cx, id).slides.timer = Some(timer);
+        }
+    }
+    fn advance_slide(
+        &mut self,
+        id: TabId,
+        deadline: Instant,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.nav.tabs.contains(&id) {
+            return;
+        }
+        let p = pic_mut(cx, id);
+        if p.slides.scheduled != Some(self.entity_id) || p.slides.deadline != Some(deadline) {
+            return;
+        }
+        if self.nav.reading() != Some(id)
+            || p.window_hidden
+            || self.drag.is_some()
+            || self.modal != Modal::None
+            || p.editor.active()
+            || p.files.len() < 2
+        {
+            p.slides.cancel();
+            return;
+        }
+        // 利用系统垂直同步，未到时间只续订回调，不刷新整窗。留 1 ms 余量吸收帧间抖动。
+        if p.slides.fast() && Instant::now() + Duration::from_millis(1) < deadline {
+            cx.on_next_frame(w, move |this, w, cx| {
+                this.advance_slide(id, deadline, w, cx)
+            });
+            return;
+        }
+        p.slides.scheduled = None;
+        p.slides.timer = None;
+        let next = (p.index + p.visible().len()) % p.files.len();
+        self.seek_picture(id, next, w, cx);
     }
     pub(crate) fn picture_menu(
         &self,
@@ -358,27 +463,70 @@ impl WorkspaceWindow {
                 let mut units = row().gap_1();
                 for (fps, label) in [(false, tr("秒 / 张")), (true, "FPS")] {
                     units = units.child(chip(label, label, s.fps == fps, t).on_click(cx.listener(
-                        move |_, _, _, cx| {
+                        move |this, _, _, cx| {
                             let s = &mut pic_mut(cx, id).slides;
+                            if let Some(value) = s.valid_rate(&this.field.value) {
+                                if s.fps {
+                                    s.frames = value;
+                                } else {
+                                    s.seconds = value;
+                                }
+                            }
                             s.fps = fps;
-                            s.rate = s.rate.min(60);
+                            this.field.set(&s.rate().to_string());
                             cx.notify();
                         },
                     )));
                 }
-                let mut speed = row().justify_between();
-                for delta in [-5, -1, 0, 1, 5] {
+                let mut presets = row().gap_1();
+                for rate in if s.fps {
+                    [24, 30, 45, 60]
+                } else {
+                    [1, 3, 5, 10]
+                } {
+                    let label = rate.to_string();
+                    presets = presets.child(
+                        chip(
+                            format!("rate-{rate}"),
+                            label.clone(),
+                            label == self.field.value,
+                            t,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.field.set(&label);
+                            cx.notify();
+                        })),
+                    );
+                }
+                let mut speed = row().gap_2();
+                for delta in [-1, 0, 1] {
                     speed = if delta == 0 {
-                        speed.child(mono(cx).child(s.rate.to_string()))
+                        speed.child(
+                            row()
+                                .flex_1()
+                                .rounded_md()
+                                .px_2()
+                                .border_1()
+                                .border_color(t.accent)
+                                .child(self.editor(if s.fps { "1–60" } else { "1–3600" }, cx))
+                                .child(div().text_color(t.muted).child(if s.fps {
+                                    "FPS"
+                                } else {
+                                    tr("秒 / 张")
+                                })),
+                        )
                     } else {
-                        let label = format!("{delta:+}");
-                        speed.child(chip(label.clone(), label, false, t).on_click(cx.listener(
-                            move |_, _, _, cx| {
-                                let s = &mut pic_mut(cx, id).slides;
-                                s.rate = s
-                                    .rate
+                        let label = if delta < 0 { "−" } else { "+" };
+                        speed.child(chip(label, label, false, t).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let s = &pic(cx, id).slides;
+                                let n = s
+                                    .valid_rate(&this.field.value)
+                                    .unwrap_or(s.rate())
                                     .saturating_add_signed(delta)
                                     .clamp(1, if s.fps { 60 } else { 3600 });
+                                this.field.set(&n.to_string());
                                 cx.notify();
                             },
                         )))
@@ -394,6 +542,7 @@ impl WorkspaceWindow {
                 list = list
                     .child(row().justify_between().child(tr("循环播放")).child(units))
                     .child(speed)
+                    .child(presets)
                     .child(row().justify_between().child(tr("排序")).child(order))
                     .child(
                         chip(
@@ -406,16 +555,7 @@ impl WorkspaceWindow {
                             true,
                             t,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let p = pic_mut(cx, id);
-                            if p.files.len() < 2 {
-                                this.notify(tr("文件夹里只有这一张"), cx);
-                            } else {
-                                p.slides.playing = !p.slides.playing;
-                            }
-                            this.modal = Modal::None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_slides(true, cx))),
                     );
             }
             _ => {}

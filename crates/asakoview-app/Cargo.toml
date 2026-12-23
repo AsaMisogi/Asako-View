@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 asakoview-update = { path = "../asakoview-update" }
+moxcms = { version = "0.8.2", features = ["in_place"] }
 kamadak-exif = "0.6"
 time = "0.3"
 zune-jpeg = "0.5"
