@@ -38,6 +38,45 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
 }
 
 impl WorkspaceWindow {
+    pub fn prompt_batch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let files = batch_files(cx);
+        cx.spawn_in(w, async move |this, cx| {
+            let result = files.await;
+            let _ = this.update_in(cx, |this, w, cx| match result {
+                Ok(Some(inputs)) => this.open_image_editor(inputs, true, w, cx),
+                Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+    pub fn open_image_editor(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        batch: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing.is_some() || app(cx).backup_busy {
+            return;
+        }
+        self.parked = false;
+        self.frame.bare = false;
+        self.leave_split(w, cx);
+        let mut seen = HashSet::new();
+        paths.retain(|p| seen.insert(file_key(p)));
+        // 编辑任务有独立标签，不能用外部请求清空原先编辑器的步骤或替换导出队列。
+        for path in paths.iter().take(if batch { 1 } else { paths.len() }) {
+            let id = app(cx).next_id + 1;
+            self.add_picture(path.clone(), true, true, None, w, cx);
+            self.start_picture_edit(id, w, cx);
+            if batch {
+                pic_mut(cx, id).editor.batch = paths.clone();
+            }
+        }
+        cx.notify();
+    }
+
     /// 先选择输入，取消不会打断看图。保留当前图作样板，只有明确选中的原件才导出。
     pub(crate) fn choose_batch(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic(cx, id);

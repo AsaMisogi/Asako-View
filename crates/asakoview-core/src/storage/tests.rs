@@ -6,7 +6,10 @@ fn backup_roundtrip_and_automatic_snapshot() -> Result<()> {
     let root = dir.path();
     let archive = root.join("书房.asakoviewbak");
     let mut settings = AppConfig {
-        bars_collapsed: true,
+        ordinary: crate::config::WindowPrefs {
+            bars_collapsed: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     settings.fonts.ui_font = "黑体".into();

@@ -210,7 +210,7 @@ impl WorkspaceWindow {
             return root;
         }
         let message = toast.message.clone();
-        let t = theme(cx);
+        let t = colors(cx, self.preferences(cx));
         root.child(
             row()
                 .absolute()
@@ -290,7 +290,7 @@ impl WorkspaceWindow {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             selected_text: e.selection(),
-            theme_id: app(cx).config.theme_id.clone(),
+            theme_id: prefs(cx).theme_id.clone(),
             view_mode: if e.mode() == ViewMode::Source {
                 "source"
             } else {
@@ -647,26 +647,46 @@ fn apply_config(
 ) -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
     let a = state(cx);
-    let mut config = serde_json::to_value(&a.config)?;
+    let scope = a.routing.name(w).map(str::to_owned);
+    let mut scoped = serde_json::to_value(a.config.prefs(scope.as_deref()))?;
+    let local = scoped
+        .get(key.split('.').next().unwrap_or_default())
+        .is_some();
+    if !local {
+        scoped = serde_json::to_value(&a.config)?;
+    }
+    let mut config = scoped;
     let mut slot = &mut config;
     for field in key.split('.') {
         slot = slot.get_mut(field).context(tr("不存在这个配置项"))?;
     }
     *slot = value;
-    let c: AppConfig = serde_json::from_value(config)?;
+    let mut next = a.config.clone();
+    if local {
+        *next.prefs_mut(scope.as_deref()) = serde_json::from_value(config)?;
+    } else {
+        next = serde_json::from_value(config)?;
+    }
+    let c = next.prefs(scope.as_deref());
     ensure!(
         (0.85..=1.4).contains(&c.ui_font_scale)
             && (9.0..=48.).contains(&c.content_font_size)
             && (0.0..=24.).contains(&c.page_gap)
-            && (128..=1024).contains(&c.cache_limit_mb),
+            && (128..=1024).contains(&next.cache_limit_mb),
         tr("配置超出有效范围")
     );
-    let old = std::mem::replace(&mut a.config, c);
-    if old.fonts != a.config.fonts {
+    let previous = std::mem::replace(&mut a.config, next);
+    let old = previous.prefs(scope.as_deref());
+    if old.fonts != a.config.prefs(scope.as_deref()).fonts {
         a.invalidate_fonts();
     }
-    let c = &a.config;
-    for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+    let c = a.config.prefs(scope.as_deref());
+    for s in a
+        .sessions
+        .values_mut()
+        .filter(|e| a.routing.scope(e.owner) == scope.as_deref())
+        .filter_map(TabEntry::pdf_mut)
+    {
         if (old.page_layout, old.scroll_mode, old.spread_order)
             != (c.page_layout, c.scroll_mode, c.spread_order)
         {
@@ -680,10 +700,10 @@ fn apply_config(
         }
         s.free_anchor = c.free_zoom_anchor;
     }
-    let mb = c.cache_limit_mb;
-    let plugins = old.disabled_plugins != c.disabled_plugins;
+    let mb = a.config.cache_limit_mb;
+    let plugins = previous.disabled_plugins != a.config.disabled_plugins;
     a.save();
-    if old.cache_limit_mb != mb {
+    if previous.cache_limit_mb != mb {
         TextureCache::resize(mb, w, cx);
     }
     if plugins {

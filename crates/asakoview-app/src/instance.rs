@@ -18,7 +18,10 @@ use windows_sys::{
 
 const OPEN: usize = 0x41564f31; // AVO1，载荷仅允许绝对路径列表，不解释命令行开关。
 const LIMIT: usize = 1024 * 1024;
-type Sender = async_channel::Sender<Vec<PathBuf>>;
+use routing::Intent;
+const EDIT: usize = 0x41564531;
+const BATCH: usize = 0x41564231;
+type Sender = async_channel::Sender<(Intent, Vec<PathBuf>)>;
 
 pub struct Instance {
     lock: HANDLE,
@@ -71,8 +74,13 @@ unsafe extern "system" fn dispatch(
         return 0;
     };
     let n = body.cbData as usize;
-    if body.dwData != OPEN
-        || !(2..=LIMIT).contains(&n)
+    let intent = match body.dwData {
+        OPEN => Intent::Open,
+        EDIT => Intent::Edit,
+        BATCH => Intent::Batch,
+        _ => return 0,
+    };
+    if !(2..=LIMIT).contains(&n)
         || !n.is_multiple_of(2)
         || body.lpData.is_null()
         || !body.lpData.cast::<u16>().is_aligned()
@@ -81,7 +89,15 @@ unsafe extern "system" fn dispatch(
     }
     let words = unsafe { std::slice::from_raw_parts(body.lpData.cast::<u16>(), n / 2) };
     let tx = unsafe { &*(data as *const Sender) };
-    decode(words).is_some_and(|paths| tx.try_send(paths).is_ok()) as isize
+    decode(words)
+        .filter(|paths| {
+            intent == Intent::Open
+                || (!paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)))
+        })
+        .is_some_and(|paths| tx.try_send((intent, paths)).is_ok()) as isize
 }
 
 fn peer(hwnd: HWND, exe: &Path) -> Option<u32> {
@@ -104,6 +120,7 @@ fn peer(hwnd: HWND, exe: &Path) -> Option<u32> {
 
 pub fn acquire(
     paths: &[PathBuf],
+    intent: Intent,
     minimized: bool,
     safe: bool,
     tx: Sender,
@@ -178,7 +195,11 @@ pub fn acquire(
             {
                 AllowSetForegroundWindow(pid);
                 let body = COPYDATASTRUCT {
-                    dwData: OPEN,
+                    dwData: match intent {
+                        Intent::Open | Intent::Settings => OPEN,
+                        Intent::Edit => EDIT,
+                        Intent::Batch => BATCH,
+                    },
                     cbData: (words.len() * 2) as u32,
                     lpData: words.as_mut_ptr().cast(),
                 };

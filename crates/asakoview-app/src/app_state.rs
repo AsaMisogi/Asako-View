@@ -207,7 +207,7 @@ impl DocumentSession {
         self.failures.retain(|key, _| wanted.contains_key(key));
         self.wanted = wanted;
     }
-    pub fn new(meta: Arc<DocumentMetadata>, owner: gpui::EntityId, config: &AppConfig) -> Self {
+    pub fn new(meta: Arc<DocumentMetadata>, owner: gpui::EntityId, config: &WindowPrefs) -> Self {
         let mut layout = ContinuousLayout::new(&meta.pages, config.page_gap);
         let caps = meta.capabilities();
         if caps.spread_layout {
@@ -274,6 +274,27 @@ pub fn test_session() -> DocumentSession {
     s
 }
 
+pub struct WindowSnapshot {
+    name: Option<String>,
+    pub tabs: Vec<TabId>,
+    pub active: Option<TabId>,
+    pub focused: bool,
+    restoring: bool,
+}
+
+impl WorkspaceWindow {
+    pub fn session_snapshot(&self, focused: bool, cx: &App) -> WindowSnapshot {
+        let a = app(cx);
+        WindowSnapshot {
+            name: a.routing.scope(self.entity_id).map(str::to_owned),
+            tabs: self.nav.tabs.clone(),
+            active: self.nav.active,
+            focused,
+            restoring: a.restoring.contains(&self.entity_id),
+        }
+    }
+}
+
 pub struct AppState {
     pub updates: updates::State,
     pub components: components::State,
@@ -306,6 +327,15 @@ pub struct AppState {
 impl gpui::Global for AppState {}
 pub fn state(cx: &mut App) -> &mut AppState {
     cx.global_mut::<AppState>()
+}
+pub fn prefs<'a>(cx: &'a Context<WorkspaceWindow>) -> &'a WindowPrefs {
+    let a = app(cx);
+    a.config.prefs(a.routing.scope(cx.entity_id()))
+}
+pub fn prefs_mut<'a>(cx: &'a mut Context<WorkspaceWindow>) -> &'a mut WindowPrefs {
+    let id = cx.entity_id();
+    let a = state(cx);
+    a.config.prefs_mut(a.routing.scope(id))
 }
 pub fn app(cx: &App) -> &AppState {
     cx.global::<AppState>()
@@ -397,6 +427,13 @@ impl AppState {
     }
     pub fn normalize(config: &mut AppConfig) {
         config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
+        Self::normalize_prefs(&mut config.ordinary);
+        routing::migrate(config);
+        for group in &mut config.workspaces {
+            Self::normalize_prefs(&mut group.prefs);
+        }
+    }
+    pub fn normalize_prefs(config: &mut WindowPrefs) {
         config.page_gap = config.page_gap.clamp(0., 24.);
         config.ui_font_scale = if config.ui_font_scale.is_finite() {
             config.ui_font_scale.clamp(0.85, 1.4)
@@ -453,21 +490,67 @@ impl AppState {
         self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
         self.writer = Some(Writer::start(path));
     }
-    /// 同一文件可能在多窗出现。先记普通标签，最后让活动标签决定该书的续读位置。
-    pub fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
-        let mut index = 0;
-        let mut files = vec![];
-        for &id in tabs {
-            if let Some(path) = self.sessions.get(&id).and_then(TabEntry::path) {
-                if Some(id) == active {
-                    index = files.len();
-                }
-                files.push(path);
+    /// 单独关窗只保存该组；退出和备份同时记录哪些组应当在下次启动时唤醒。
+    pub fn record_windows(&mut self, mut windows: Vec<WindowSnapshot>, exiting: bool) {
+        if exiting {
+            self.config.focused_workspace = None;
+            self.config.ordinary.resume_on_start = false;
+            for group in &mut self.config.workspaces {
+                group.prefs.resume_on_start = false;
             }
         }
-        if self.restoring.is_empty() {
-            self.config.store_session(files, index);
+        windows.sort_by_key(|v| v.focused);
+        let mut groups: Vec<WindowSnapshot> = vec![];
+        let mut seen = HashSet::new();
+        for mut v in windows {
+            if exiting && v.focused {
+                self.config.focused_workspace.clone_from(&v.name);
+            }
+            v.tabs.retain(|id| seen.insert(*id));
+            if let Some(group) = groups.iter_mut().find(|g| g.name == v.name) {
+                group.tabs.extend(v.tabs);
+                group.active = v.active.or(group.active);
+                group.restoring |= v.restoring;
+                group.focused |= v.focused;
+            } else {
+                groups.push(v);
+            }
         }
+        groups.sort_by_key(|v| v.focused);
+        for v in groups {
+            let mut index = 0;
+            let mut files = vec![];
+            for &id in &v.tabs {
+                if let Some(path) = self.sessions.get(&id).and_then(TabEntry::session_path) {
+                    if Some(id) == v.active {
+                        index = files.len();
+                    }
+                    files.push(path);
+                }
+            }
+            let prefs = self.config.prefs_mut(v.name.as_deref());
+            if !v.restoring {
+                prefs.store_session(files, index);
+            }
+            prefs.resume_on_start = exiting && prefs.keep_open_files;
+            self.remember_tabs(&v.tabs, v.active);
+        }
+        self.save();
+    }
+    #[cfg(test)]
+    fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
+        self.record_windows(
+            vec![WindowSnapshot {
+                name: None,
+                tabs: tabs.to_vec(),
+                active,
+                focused: true,
+                restoring: !self.restoring.is_empty(),
+            }],
+            true,
+        );
+    }
+    fn remember_tabs(&mut self, tabs: &[TabId], active: Option<TabId>) {
         for &id in tabs
             .iter()
             .filter(|&&id| Some(id) != active)
@@ -479,32 +562,19 @@ impl AppState {
             }
             self.update_bookmark(id);
         }
-        self.save();
     }
-    /// Ctrl+Q、托盘退出及系统退出时 GPUI 还没有释放窗口；普通最后关窗则在
-    /// on_release 内取快照。两条路径不能相互覆盖，尤其不能用空列表覆盖已取的快照。
     pub fn shutdown(cx: &mut App) {
-        let mut tabs = vec![];
-        let mut active = None;
-        let mut any = false;
-        for h in cx.windows() {
-            if let Some(handle) = h.downcast::<WorkspaceWindow>()
-                && let Ok(window) = handle.read(cx)
-            {
-                any = true;
-                if active.is_none()
-                    || Some(h.window_id()) == app(cx).focused && window.nav.active.is_some()
-                {
-                    active = window.nav.active;
+        let windows: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|h| {
+                let view = h.downcast::<WorkspaceWindow>()?.read(cx).ok()?;
+                if view.parked {
+                    return None;
                 }
-                // 拆窗交接的一瞬间新旧视图都可能持有同一个标签引用。
-                for &id in &window.nav.tabs {
-                    if !tabs.contains(&id) {
-                        tabs.push(id);
-                    }
-                }
-            }
-        }
+                Some(view.session_snapshot(Some(h.window_id()) == app(cx).focused, cx))
+            })
+            .collect();
         let a = state(cx);
         a.shutting_down = true;
         for run in a.mods.running.values() {
@@ -512,8 +582,8 @@ impl AppState {
         }
         #[cfg(windows)]
         drop(a.tray.take());
-        if any {
-            a.snapshot(&tabs, active);
+        if !windows.is_empty() {
+            a.record_windows(windows, true);
         }
         // 关闭通道立即解除 350ms 写入合并等待，等原子替换完成再结束进程。
         drop(a.writer.take());
@@ -962,7 +1032,10 @@ mod tests {
         assert!(writer.status.recv_blocking()?.unwrap().contains("未保存"));
         std::fs::remove_dir(&path)?;
         tx.send(AppConfig {
-            content_font_size: 42.,
+            ordinary: WindowPrefs {
+                content_font_size: 42.,
+                ..Default::default()
+            },
             ..Default::default()
         })?;
         assert_eq!(writer.status.recv_blocking()?, None);
@@ -981,7 +1054,10 @@ mod tests {
         ] {
             assert_eq!(reading_size(size, delta), expected);
             let mut config = AppConfig {
-                content_font_size: expected,
+                ordinary: WindowPrefs {
+                    content_font_size: expected,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             AppState::normalize(&mut config);
@@ -1051,6 +1127,7 @@ mod tests {
     #[test]
     fn restoring_cannot_replace_pending_slots_with_an_empty_snapshot() {
         let mut app = AppState::new(true);
+        app.config.keep_open_files = true;
         app.config
             .store_session(vec!["a.epub".into(), "b.pdf".into()], 1);
         let before = app.config.last_session.clone();

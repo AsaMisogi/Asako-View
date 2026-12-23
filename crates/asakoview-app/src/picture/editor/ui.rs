@@ -247,7 +247,7 @@ impl WorkspaceWindow {
                     .child(e.notice.clone()),
             );
         }
-        let width = (257. * app(cx).config.ui_font_scale).clamp(240., 326.);
+        let width = (257. * prefs(cx).ui_font_scale).clamp(240., 326.);
         let rail = div()
             .id(("picture-tools", id))
             .flex_none()

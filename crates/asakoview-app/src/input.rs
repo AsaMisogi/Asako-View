@@ -89,6 +89,7 @@ impl WorkspaceWindow {
             || matches!(
                 self.modal,
                 Modal::Favorites
+                    | Modal::Workspaces
                     | Modal::Page
                     | Modal::Palette
                     | Modal::Search
@@ -158,7 +159,7 @@ impl WorkspaceWindow {
                         };
                         let line = w.text_system().shape_line(
                             display.into(),
-                            px(13. * app(cx).config.ui_font_scale),
+                            px(13. * window_prefs(w, cx).ui_font_scale),
                             &[run],
                             None,
                         );
@@ -268,6 +269,7 @@ impl WorkspaceWindow {
                 self.choice = 0;
             }
             "enter" if self.market_visible() => self.explore(cx),
+            "enter" if self.modal == Modal::Workspaces => self.save_workspace_name(cx),
             "enter" if self.modal == Modal::Favorites => self.save_group(cx),
             "enter" if matches!(self.modal, Modal::Note(_)) => {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)

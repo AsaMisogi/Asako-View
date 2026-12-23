@@ -18,6 +18,8 @@ enum Action {
     Show,
     Open,
     New,
+    Batch,
+    Settings,
     Exit,
 }
 
@@ -27,6 +29,8 @@ fn action(event: u32, item: i32) -> Option<Action> {
         (WM_RBUTTONUP, 2) => Some(Action::Open),
         (WM_RBUTTONUP, 3) => Some(Action::New),
         (WM_RBUTTONUP, 4) => Some(Action::Exit),
+        (WM_RBUTTONUP, 5) => Some(Action::Batch),
+        (WM_RBUTTONUP, 6) => Some(Action::Settings),
         _ => None,
     }
 }
@@ -104,6 +108,8 @@ fn menu(hwnd: HWND) -> i32 {
         AppendMenuW(m, MF_STRING, 1, wide("显示 AsakoView").as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide("打开文档...").as_ptr());
         AppendMenuW(m, MF_STRING, 3, wide("新建独立窗口").as_ptr());
+        AppendMenuW(m, MF_STRING, 5, wide("批量编辑图片…").as_ptr());
+        AppendMenuW(m, MF_STRING, 6, wide("设置").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, 4, wide("退出 AsakoView").as_ptr());
         let mut p = POINT::default();
@@ -244,11 +250,24 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
         while let Ok(action) = rx.recv().await {
             match action {
                 Action::New => {
+                    let parked = cx.update(|cx| {
+                        cx.windows()
+                            .into_iter()
+                            .filter_map(|h| h.downcast::<WorkspaceWindow>())
+                            .find(|h| h.read(cx).is_ok_and(|v| v.parked))
+                    });
+                    if let Some(h) = parked {
+                        let _ = h.update(cx, |v, w, _| {
+                            v.parked = false;
+                            reveal(w);
+                        });
+                        continue;
+                    }
                     if let Err(e) = cx.update(|cx| open_window(None, None, false, cx)).await {
                         eprintln!("无法新建独立窗口：{e}");
                     }
                 }
-                Action::Show | Action::Open | Action::Exit => {
+                Action::Show | Action::Open | Action::Exit | Action::Batch | Action::Settings => {
                     let mut windows = cx.update(|cx| {
                         let mut windows: Vec<_> = cx
                             .windows()
@@ -263,6 +282,21 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                     let Some(active) = windows.pop() else {
                         continue;
                     };
+                    if action == Action::Show
+                        && active
+                            .update(cx, |v, _, cx| {
+                                if v.parked {
+                                    app(cx).routing.request(vec![], None);
+                                }
+                                v.parked
+                            })
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if matches!(action, Action::Settings | Action::Batch | Action::Open) {
+                        windows.clear();
+                    }
                     // 退出不等于「先恢复全部，再退出」。无修改时不要唤醒任何
                     // 隐藏窗口的交换链。只有关闭计划确实需要交互时才显示承载询问的窗口。
                     if action == Action::Exit {
@@ -293,8 +327,18 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
                             }
                         }
                     }
-                    if action == Action::Open {
-                        let _ = active.update(cx, |this, w, cx| this.act(Cmd::Open, w, cx));
+                    if matches!(action, Action::Open | Action::Batch | Action::Settings) {
+                        let _ = active.update(cx, |this, w, cx| {
+                            this.parked = false;
+                            match action {
+                                Action::Open => this.act(Cmd::Open, w, cx),
+                                Action::Batch => this.prompt_batch(w, cx),
+                                Action::Settings if this.modal != Modal::Settings => {
+                                    this.act(Cmd::Settings, w, cx)
+                                }
+                                _ => {}
+                            }
+                        });
                     }
                 }
             }
@@ -370,9 +414,16 @@ mod tests {
         for event in [WM_LBUTTONUP, WM_LBUTTONDBLCLK] {
             assert_eq!(action(event, 0), Some(Action::Show));
         }
-        for (id, cmd) in [Action::Show, Action::Open, Action::New, Action::Exit]
-            .into_iter()
-            .enumerate()
+        for (id, cmd) in [
+            Action::Show,
+            Action::Open,
+            Action::New,
+            Action::Exit,
+            Action::Batch,
+            Action::Settings,
+        ]
+        .into_iter()
+        .enumerate()
         {
             assert_eq!(action(WM_RBUTTONUP, id as i32 + 1), Some(cmd));
         }

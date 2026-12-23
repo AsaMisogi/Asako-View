@@ -55,7 +55,7 @@ impl WorkspaceWindow {
         if p.right_to_left() {
             animated.reverse();
         }
-        let stacked = animated.len() > 1 && width < 780. * app(cx).config.ui_font_scale;
+        let stacked = animated.len() > 1 && width < 780. * prefs(cx).ui_font_scale;
         let span = if stacked {
             width
         } else {
@@ -103,7 +103,7 @@ impl WorkspaceWindow {
         let total = player.timeline.total();
         let position = player.position();
         let progress = (position.as_secs_f64() / total.as_secs_f64()) as f32;
-        let width = width / app(cx).config.ui_font_scale.max(1.);
+        let width = width / prefs(cx).ui_font_scale.max(1.);
         // 用本次实际排版的轨道坐标做命中，避开字体、DPI、文件树和左右图带来的偏移。
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let measure = bounds.clone();

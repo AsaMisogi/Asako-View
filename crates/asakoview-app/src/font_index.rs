@@ -18,7 +18,7 @@ impl Role {
             Self::Mono => tr("等宽 / 源码字体"),
         }
     }
-    pub fn resolved(self, c: &AppConfig) -> String {
+    pub fn resolved(self, c: &WindowPrefs) -> String {
         let f = &c.fonts;
         match self {
             Self::Ui => text_view::family(&f.ui_font, "Microsoft YaHei UI"),
@@ -170,8 +170,7 @@ impl AppState {
 }
 impl WorkspaceWindow {
     pub fn set_font(&mut self, role: Role, name: String, cx: &mut Context<Self>) {
-        let a = state(cx);
-        let f = &mut a.config.fonts;
+        let f = &mut prefs_mut(cx).fonts;
         let target = match role {
             Role::Ui => &mut f.ui_font,
             Role::Reading => &mut f.reading_font,
@@ -182,13 +181,14 @@ impl WorkspaceWindow {
         self.font_picker = None;
         self.field = Default::default();
         self.scroll_motion = None;
+        let a = state(cx);
         a.invalidate_fonts();
         a.save();
         cx.refresh_windows();
     }
     pub fn font_sheet(&self, role: Role, dims: gpui::Size<Pixels>, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let current = role.resolved(&app(cx).config);
+        let current = role.resolved(prefs(cx));
         let mut body = col().flex_none().px(px(16.));
         let mut count = tr("正在读取本机字体…").to_owned();
         if let Index::Ready(fonts) = &app(cx).font_index {

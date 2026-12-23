@@ -148,7 +148,7 @@ impl WorkspaceWindow {
     pub fn recent_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
         let dims = w.viewport_size();
-        let width = px(208. * app(cx).config.ui_font_scale.max(1.));
+        let width = px(208. * prefs(cx).ui_font_scale.max(1.));
         panel(t)
             .absolute()
             .left(p.x.min(dims.width - width - px(8.)).max(px(8.)))
@@ -389,10 +389,10 @@ impl WorkspaceWindow {
 
     pub fn welcome(&self, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let width = (f32::from(w.viewport_size().width) - 64.).min(744.);
         let progress = self.ui.desk.value();
-        let recent_enabled = c.show_recent_on_home && !c.recent_files.is_empty();
+        let recent_enabled = c.show_recent_on_home && !app(cx).config.recent_files.is_empty();
         let short = w.viewport_size().height < px(650.);
         let count = self
             .nav
@@ -639,7 +639,7 @@ impl WorkspaceWindow {
                         mono(cx)
                             .text_size(ui_size(12.))
                             .text_color(t.muted)
-                            .child(c.recent_files.len().to_string()),
+                            .child(app(cx).config.recent_files.len().to_string()),
                     )
                     .child(div().h(px(1.)).bg(t.line).flex_1())
                     .child(
@@ -674,13 +674,18 @@ impl WorkspaceWindow {
                             })),
                     ),
             );
-            let bookmarks: HashMap<_, _> = c.bookmarks.iter().map(|b| (&b.path, b)).collect();
+            let bookmarks: HashMap<_, _> = app(cx)
+                .config
+                .bookmarks
+                .iter()
+                .map(|b| (&b.path, b))
+                .collect();
             // 旧配置可能重复，保留原 iter().find 的首次命中，不复制路径。
             let mut text = HashMap::new();
-            for b in &c.text_bookmarks {
+            for b in &app(cx).config.text_bookmarks {
                 text.entry(&b.path).or_insert(b);
             }
-            for (i, path) in c.recent_files.iter().enumerate() {
+            for (i, path) in app(cx).config.recent_files.iter().enumerate() {
                 desk = desk.child(
                     self.recent(
                         i,

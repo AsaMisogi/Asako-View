@@ -20,7 +20,7 @@ impl WorkspaceWindow {
         };
         let f = s.file.borrow();
         let t = theme(cx);
-        let scale = app(cx).config.ui_font_scale.max(1.);
+        let scale = prefs(cx).ui_font_scale.max(1.);
         let dims = w.viewport_size();
         let width = px(340. * scale);
         let bottom = if self.hud_visible(cx) {

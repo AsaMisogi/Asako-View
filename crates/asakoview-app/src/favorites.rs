@@ -36,9 +36,6 @@ fn add(group: &mut FavoriteGroup, paths: Vec<PathBuf>) -> usize {
     group.paths.len() - before
 }
 impl Shelf {
-    pub fn select_workspace(&mut self, name: String) {
-        self.group = name;
-    }
     fn unchanged_name(&self, name: &str) -> bool {
         self.rename && self.group == name
     }
@@ -90,7 +87,6 @@ impl WorkspaceWindow {
                 return;
             };
             g.name = name.clone();
-            a.routing.rename(&self.shelf.group, &name);
         } else {
             a.config.favorites.push(FavoriteGroup {
                 name: name.clone(),
@@ -212,9 +208,6 @@ impl WorkspaceWindow {
                         r.bg(t.soft).text_color(t.accent)
                     })
                     .hover(move |r| r.bg(t.line))
-                    .when(g.workspace, |r| {
-                        r.child(icon("pair", 14.).text_color(t.accent))
-                    })
                     .child(
                         div()
                             .flex_1()
@@ -242,71 +235,6 @@ impl WorkspaceWindow {
                     self.folder_home(cx)
                         .and_then(|id| tab(cx, id).tree.as_ref().map(|t| t.root.clone()))
                 });
-            let is_space = group.workspace;
-            let mut workspace = row()
-                .flex_none()
-                .gap_1()
-                .pb_2()
-                .border_b_1()
-                .border_color(t.line)
-                .child(
-                    button(
-                        if is_space {
-                            tr("✓ 工作区")
-                        } else {
-                            tr("设为工作区")
-                        },
-                        is_space,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let a = state(cx);
-                        if let Some(g) = a
-                            .config
-                            .favorites
-                            .iter_mut()
-                            .find(|g| g.name == this.shelf.group)
-                        {
-                            g.workspace = !g.workspace;
-                            a.routing.reconcile(&a.config);
-                            a.save();
-                            cx.refresh_windows();
-                        }
-                    })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(ui_size(12.))
-                        .text_color(t.muted)
-                        .child(if !is_space {
-                            tr("为这组文件和文件夹保留独立窗口")
-                        } else if app(cx).config.route_workspaces {
-                            tr("双击组内文件会回到此窗口")
-                        } else {
-                            tr("自动分流已关闭")
-                        }),
-                );
-            if is_space {
-                workspace = workspace.child(button(tr("打开工作区"), true, t).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        let a = app(cx);
-                        if let Some(group) = a
-                            .config
-                            .favorites
-                            .iter()
-                            .find(|g| g.name == this.shelf.group && g.workspace)
-                        {
-                            a.routing
-                                .request(group.paths.clone(), Some(group.name.clone()));
-                            this.modal = Modal::None;
-                            cx.notify();
-                        }
-                    }),
-                ));
-            }
-            list = list.child(workspace);
             let mut actions = row().flex_none().gap_1().flex_wrap();
             if let Some(path) = current {
                 actions = actions.child(button(tr("收藏当前"), true, t).on_click(cx.listener(
@@ -350,7 +278,6 @@ impl WorkspaceWindow {
                         a.config
                             .favorites
                             .retain(|g| g.name != this.shelf.group || !g.paths.is_empty());
-                        a.routing.reconcile(&a.config);
                         let next = a
                             .config
                             .favorites
@@ -492,7 +419,7 @@ impl WorkspaceWindow {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(ui_size(17.))
-                            .child(tr("收藏夹与工作区")),
+                            .child(tr("收藏夹")),
                     )
                     .child(div().flex_1())
                     .child(self.button("close", tr("关闭收藏夹|Esc"), Cmd::Cancel, false, cx)),

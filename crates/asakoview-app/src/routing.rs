@@ -1,4 +1,4 @@
-//! 文件归属由收藏分组决定，不由「哪扇窗刚好在前台」决定。
+//! 文件归属由独立工作区决定，不由「哪扇窗刚好在前台」决定。
 //! 串行完成选窗/建窗，再交给原有后台加载器；并行双击不会同时判断“还没有普通窗口”。
 use super::*;
 use gpui::{WindowHandle, WindowId};
@@ -7,18 +7,31 @@ type Handle = WindowHandle<WorkspaceWindow>;
 
 #[derive(Default)]
 pub struct Router {
-    named: HashMap<WindowId, String>,
+    named: HashMap<WindowId, (String, gpui::EntityId)>,
     ordinary: Option<WindowId>,
     sender: Option<async_channel::Sender<Request>>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Intent {
+    #[default]
+    Open,
+    Edit,
+    Batch,
+    Settings,
+}
+#[derive(Default)]
 struct Request {
+    intent: Intent,
     paths: Vec<PathBuf>,
-    // 只有用户在收藏夹明确点击「打开工作区」时，才覆盖自动分流偏好。
+    // 只有用户明确点击「打开工作区」时，才覆盖自动分流偏好。
     group: Option<String>,
 }
 
 impl Router {
+    pub fn is_open(&self, name: &str) -> bool {
+        self.named.values().any(|(n, _)| n == name)
+    }
     pub fn closed(&mut self, id: WindowId) {
         self.named.remove(&id);
         if self.ordinary == Some(id) {
@@ -26,26 +39,41 @@ impl Router {
         }
     }
     pub fn rename(&mut self, old: &str, new: &str) {
-        for name in self.named.values_mut().filter(|name| *name == old) {
+        for (name, _) in self.named.values_mut().filter(|(name, _)| name == old) {
             *name = new.to_owned();
         }
     }
     pub fn reconcile(&mut self, config: &AppConfig) {
-        self.named.retain(|_, name| {
-            config
-                .favorites
-                .iter()
-                .any(|g| g.workspace && g.name == *name)
-        });
+        self.named
+            .retain(|_, (name, _)| config.workspaces.iter().any(|g| g.name == *name));
+    }
+    pub fn scope(&self, id: gpui::EntityId) -> Option<&str> {
+        self.named
+            .values()
+            .find(|(_, entity)| *entity == id)
+            .map(|(name, _)| name.as_str())
     }
     pub fn name(&self, w: &Window) -> Option<&str> {
         self.named
             .get(&w.window_handle().window_id())
-            .map(String::as_str)
+            .map(|(name, _)| name.as_str())
+    }
+    pub fn settings(&self, name: String) {
+        if let Some(tx) = &self.sender {
+            let _ = tx.try_send(Request {
+                intent: Intent::Settings,
+                group: Some(name),
+                paths: vec![],
+            });
+        }
     }
     pub fn request(&self, paths: Vec<PathBuf>, group: Option<String>) {
         if let Some(tx) = &self.sender {
-            let _ = tx.try_send(Request { paths, group });
+            let _ = tx.try_send(Request {
+                paths,
+                group,
+                ..Default::default()
+            });
         }
     }
 }
@@ -59,7 +87,7 @@ pub fn owner(c: &AppConfig, path: &Path) -> Option<String> {
     let key = file_key(path);
     let mut best = None;
     let mut depth = 0;
-    for g in c.favorites.iter().filter(|g| g.workspace) {
+    for g in &c.workspaces {
         for root in &g.paths {
             let root = file_key(root);
             if key.starts_with(&root) && root.components().count() > depth {
@@ -71,49 +99,145 @@ pub fn owner(c: &AppConfig, path: &Path) -> Option<String> {
     best
 }
 
+// 0.12 的收藏分组只迁移一次。复制路径，之后两边编辑互不影响。
+pub fn migrate(c: &mut AppConfig) {
+    let mut upgraded = false;
+    for group in &mut c.favorites {
+        if std::mem::take(&mut group.workspace)
+            && !c.workspaces.iter().any(|s| s.name == group.name)
+        {
+            let mut prefs = c.ordinary.clone();
+            prefs.keep_open_files = true;
+            prefs.restore_last_session = true;
+            prefs.resume_on_start = false;
+            prefs.last_session = Default::default();
+            c.workspaces.push(asakoview_core::config::Workspace {
+                name: group.name.clone(),
+                paths: group.paths.clone(),
+                prefs,
+            });
+            upgraded = true;
+        }
+    }
+    if upgraded && c.keep_open_files {
+        let previous = std::mem::take(&mut c.last_session);
+        for (index, path) in previous.files.into_iter().enumerate() {
+            let name = owner(c, &path);
+            if index == previous.active {
+                c.focused_workspace.clone_from(&name);
+            }
+            let prefs = c.prefs_mut(name.as_deref());
+            prefs.resume_on_start = true;
+            if index == previous.active {
+                prefs.last_session.active = prefs.last_session.files.len();
+            }
+            prefs.last_session.files.push(path);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Batch {
     name: Option<String>,
     paths: Vec<PathBuf>,
     active: Option<usize>,
     separate: bool,
+    intent: Intent,
 }
-
-fn batches(c: &AppConfig, req: Request, restore: Option<usize>) -> Vec<Batch> {
+fn resume(c: &AppConfig) -> Vec<Batch> {
+    let mut groups = vec![];
+    for (name, p) in std::iter::once((None, &c.ordinary)).chain(
+        c.workspaces
+            .iter()
+            .map(|g| (Some(g.name.clone()), &g.prefs)),
+    ) {
+        if !p.resume_on_start {
+            continue;
+        }
+        let saved = p.startup(vec![]);
+        if !saved.files.is_empty()
+            || (name.is_some() && p.keep_open_files && p.restore_last_session)
+        {
+            groups.push(Batch {
+                name,
+                paths: saved.files,
+                active: Some(saved.active),
+                ..Default::default()
+            });
+        }
+    }
+    groups.sort_by_key(|b| b.name == c.focused_workspace);
+    if groups.is_empty() {
+        groups.push(Batch::default());
+    }
+    groups
+}
+fn batches(c: &AppConfig, req: Request) -> Vec<Batch> {
+    if req.group.is_some() || req.intent == Intent::Batch {
+        let name = req
+            .group
+            .or_else(|| req.paths.first().and_then(|p| owner(c, p)));
+        return vec![Batch {
+            name,
+            paths: req.paths,
+            intent: req.intent,
+            ..Default::default()
+        }];
+    }
     let mut groups: Vec<Batch> = vec![];
-    let separate = req.group.is_none() && restore.is_none() && c.open_in_new_window;
-    for (i, path) in req.paths.into_iter().enumerate() {
-        let name = req.group.clone().or_else(|| owner(c, &path));
-        let pos = groups.iter().position(|b| !separate && b.name == name);
-        let batch = if let Some(pos) = pos {
-            &mut groups[pos]
+    for path in req.paths {
+        let name = owner(c, &path);
+        let separate = c.prefs(name.as_deref()).open_in_new_window;
+        if let Some(b) = groups.iter_mut().find(|b| !separate && b.name == name) {
+            b.paths.push(path);
         } else {
             groups.push(Batch {
                 name,
+                paths: vec![path],
                 separate,
+                intent: req.intent,
                 ..Default::default()
             });
-            groups.last_mut().unwrap()
-        };
-        if restore == Some(i) {
-            batch.active = Some(batch.paths.len());
         }
-        batch.paths.push(path);
     }
     if groups.is_empty() {
-        groups.push(Batch {
-            name: req.group,
-            ..Default::default()
-        });
-    }
-    // 恢复时最后激活原来正在读的那一组，组内仍用原下标，保留重复标签。
-    if restore.is_some() {
-        groups.sort_by_key(|g| g.active.is_some());
-        for g in &mut groups {
-            g.active.get_or_insert(0);
-        }
+        groups.push(Batch::default());
     }
     groups
+}
+// 手动打开已有工作区只聚焦。首次打开优先上次标签；显式文件必须可见且不重复添加。
+fn prepare(c: &AppConfig, b: &mut Batch, already_open: bool) {
+    let Some(name) = &b.name else { return };
+    if already_open || b.active.is_some() || matches!(b.intent, Intent::Edit | Intent::Batch) {
+        return;
+    }
+    let Some(g) = c.workspaces.iter().find(|g| g.name == *name) else {
+        return;
+    };
+    let saved = g.prefs.startup(vec![]);
+    if saved.files.is_empty() {
+        if b.paths.is_empty() {
+            b.paths.clone_from(&g.paths);
+        }
+        return;
+    }
+    if b.paths.iter().any(|p| DocumentKind::from_path(p).is_none()) {
+        return;
+    }
+    let requested = std::mem::replace(&mut b.paths, saved.files);
+    b.active = Some(saved.active);
+    for path in requested {
+        let key = file_key(&path);
+        let index = b
+            .paths
+            .iter()
+            .position(|p| file_key(p) == key)
+            .unwrap_or_else(|| {
+                b.paths.push(path);
+                b.paths.len() - 1
+            });
+        b.active = Some(index);
+    }
 }
 
 fn find(b: &Batch, cx: &App) -> Option<Handle> {
@@ -123,7 +247,7 @@ fn find(b: &Batch, cx: &App) -> Option<Handle> {
     let r = &app(cx).routing;
     cx.windows()
         .into_iter()
-        .filter(|h| r.named.get(&h.window_id()) == b.name.as_ref())
+        .filter(|h| r.named.get(&h.window_id()).map(|(n, _)| n) == b.name.as_ref())
         .filter_map(|h| {
             h.downcast::<WorkspaceWindow>()
                 .map(|win| (h.window_id(), win))
@@ -141,12 +265,17 @@ fn deliver(
     cx: &mut Context<WorkspaceWindow>,
 ) {
     let id = w.window_handle().window_id();
+    let entity = cx.entity_id();
+    view.parked = false;
     let r = &mut state(cx).routing;
     if let Some(name) = b.name {
-        r.named.insert(id, name.clone());
-        view.shelf.select_workspace(name);
+        r.named.insert(id, (name, entity));
     } else if !b.separate || r.ordinary.is_none() {
         r.ordinary = Some(id);
+    }
+    if matches!(b.intent, Intent::Edit | Intent::Batch) {
+        view.open_image_editor(b.paths, b.intent == Intent::Batch, w, cx);
+        return;
     }
     for path in dirs {
         if let Some(&tab_id) = view.nav.tabs.iter().find(|&&i| {
@@ -186,23 +315,40 @@ fn deliver(
             view.activate(tab_id, w, cx);
         }
     }
-    view.load_tabs(b.paths, b.active, w, cx);
+    let target = if view.folder_home(cx).is_some() {
+        tree::OpenAt::New
+    } else {
+        tree::OpenAt::Normal
+    };
+    view.load_at(b.paths, b.active, target, w, cx);
+    if b.intent == Intent::Settings {
+        view.modal = Modal::Settings;
+        view.settings_page = SettingsPage::System;
+    }
     cx.notify();
 }
 
 pub fn start(
     first: Handle,
     files: Vec<PathBuf>,
-    restore: Option<usize>,
+    intent: Intent,
     hidden: bool,
-    incoming: async_channel::Receiver<Vec<PathBuf>>,
+    incoming: async_channel::Receiver<(Intent, Vec<PathBuf>)>,
     cx: &mut App,
 ) {
     let (tx, rx) = async_channel::unbounded();
     state(cx).routing.sender = Some(tx.clone());
     cx.spawn(async move |_| {
-        while let Ok(paths) = incoming.recv().await {
-            if tx.send(Request { paths, group: None }).await.is_err() {
+        while let Ok((intent, paths)) = incoming.recv().await {
+            if tx
+                .send(Request {
+                    paths,
+                    group: None,
+                    intent,
+                })
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -213,26 +359,85 @@ pub fn start(
         let mut job = Request {
             paths: files,
             group: None,
+            intent,
         };
+        let mut queued = std::collections::VecDeque::new();
         loop {
+            // Explorer 的 Document 动词为每个选中项各发一次请求，合成一次批量编辑。
+            if job.intent == Intent::Batch {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                while let Ok(next) = rx.try_recv() {
+                    if next.intent == Intent::Batch {
+                        job.paths.extend(next.paths);
+                    } else {
+                        queued.push_back(next);
+                    }
+                }
+            }
             let startup = initial.is_some();
-            let groups =
-                cx.update(|cx| batches(&app(cx).config, job, if startup { restore } else { None }));
-            for mut b in groups {
-                let minimized = startup && hidden;
-                let dirs = if b.active.is_none() && !b.paths.is_empty() {
-                    let paths = std::mem::take(&mut b.paths);
-                    let (dirs, files) = cx
-                        .background_spawn(async move {
-                            paths.into_iter().partition::<Vec<_>, _>(|p| p.is_dir())
-                        })
-                        .await;
-                    b.paths = files;
-                    dirs
+            let mut parked = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<WorkspaceWindow>())
+                    .find(|h| h.read(cx).is_ok_and(|v| v.parked))
+            });
+            let wake = (startup || parked.is_some()) && job.group.is_none() && job.paths.is_empty();
+            let groups = cx.update(|cx| {
+                if wake {
+                    resume(&app(cx).config)
                 } else {
-                    vec![]
-                };
-                let existing = initial.take().or_else(|| cx.update(|cx| find(&b, cx)));
+                    batches(&app(cx).config, job)
+                }
+            });
+            for mut b in groups {
+                if !cx.update(|cx| {
+                    let a = app(cx);
+                    if let Some(name) = &b.name
+                        && !a.config.workspaces.iter().any(|g| g.name == *name)
+                    {
+                        return false;
+                    }
+                    let open = b.name.as_deref().is_some_and(|n| a.routing.is_open(n));
+                    prepare(&a.config, &mut b, open);
+                    true
+                }) {
+                    continue;
+                }
+                let minimized = startup && hidden;
+                let dirs =
+                    if matches!(b.intent, Intent::Open | Intent::Settings) && !b.paths.is_empty() {
+                        let paths = std::mem::take(&mut b.paths);
+                        let active = b.active;
+                        let (dirs, files, active) = cx
+                            .background_spawn(async move {
+                                let mut dirs = vec![];
+                                let mut files = vec![];
+                                let mut slot = active.map(|_| 0);
+                                for (i, p) in paths.into_iter().enumerate() {
+                                    if p.is_dir() {
+                                        dirs.push(p);
+                                    } else {
+                                        if active == Some(i) {
+                                            slot = Some(files.len());
+                                        }
+                                        files.push(p);
+                                    }
+                                }
+                                (dirs, files, slot)
+                            })
+                            .await;
+                        b.active = active;
+                        b.paths = files;
+                        dirs
+                    } else {
+                        vec![]
+                    };
+                let existing = initial
+                    .take()
+                    .or_else(|| cx.update(|cx| find(&b, cx)))
+                    .or_else(|| parked.take());
                 let h = match existing {
                     Some(h) => h,
                     None => match cx.update(|cx| open_window(None, None, minimized, cx)).await {
@@ -262,6 +467,10 @@ pub fn start(
                     }
                 }
             }
+            if let Some(next) = queued.pop_front() {
+                job = next;
+                continue;
+            }
             let Ok(next) = rx.recv().await else {
                 break;
             };
@@ -274,13 +483,13 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asakoview_core::config::FavoriteGroup;
+    use asakoview_core::config::Workspace;
     fn config() -> AppConfig {
         let mut c = AppConfig::default();
         for path in ["books", "books/math", "books/math/one.pdf"] {
-            c.favorites.push(FavoriteGroup {
+            c.workspaces.push(Workspace {
+                prefs: WindowPrefs::workspace(),
                 name: path.into(),
-                workspace: true,
                 paths: vec![path.into()],
             });
         }
@@ -302,18 +511,91 @@ mod tests {
         assert_eq!(owner(&c, Path::new("books/x.pdf")), None);
     }
     #[test]
-    fn restore_groups_without_losing_order_or_active_slot() {
+    fn only_active_workspaces_resume_and_explicit_file_wins() {
         let mut c = config();
-        c.open_in_new_window = true;
-        let req = || Request {
-            paths: ["books/a.pdf", "b.pdf", "books/c.pdf"]
-                .map(PathBuf::from)
-                .to_vec(),
-            group: None,
-        };
-        let groups = batches(&c, req(), Some(2));
+        c.keep_open_files = true;
+        c.ordinary.store_session(vec!["temp.pdf".into()], 0);
+        let p = &mut c.workspaces[0].prefs;
+        p.store_session(vec!["books/a.pdf".into(), "books/c.pdf".into()], 1);
+        assert_eq!(resume(&c).len(), 1);
+        c.workspaces[0].prefs.resume_on_start = true;
+        c.focused_workspace = Some("books".into());
+        let groups = resume(&c);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[1].active, Some(1));
-        assert_eq!(batches(&c, req(), None).len(), 3);
+        let mut b = batches(
+            &c,
+            Request {
+                paths: vec!["books/a.pdf".into()],
+                ..Default::default()
+            },
+        )
+        .remove(0);
+        prepare(&c, &mut b, false);
+        assert_eq!(b.active, Some(0));
+        assert_eq!(b.paths.len(), 2);
+        c.workspaces[0].prefs.keep_open_files = false;
+        let mut b = Batch {
+            name: Some("books".into()),
+            paths: vec!["books/new.pdf".into()],
+            ..Default::default()
+        };
+        prepare(&c, &mut b, false);
+        assert_eq!(b.paths.len(), 1);
+    }
+
+    #[test]
+    fn legacy_favorites_split_once_without_aliasing() {
+        let mut c = AppConfig::default();
+        c.favorites[0].workspace = true;
+        c.favorites[0].paths.push("reading".into());
+        c.keep_open_files = true;
+        c.store_session(vec!["temp.pdf".into(), "reading/book.pdf".into()], 1);
+        migrate(&mut c);
+        assert_eq!(c.focused_workspace.as_deref(), Some("我的收藏"));
+        assert_eq!(c.last_session.files, vec![PathBuf::from("temp.pdf")]);
+        assert_eq!(
+            c.workspaces[0].prefs.last_session.files,
+            vec![PathBuf::from("reading/book.pdf")]
+        );
+        c.favorites[0].paths.clear();
+        migrate(&mut c);
+        assert_eq!(c.workspaces.len(), 1);
+        assert_eq!(
+            owner(&c, Path::new("reading/new.pdf")).as_deref(),
+            Some("我的收藏")
+        );
+        c.workspaces.clear();
+        migrate(&mut c);
+        assert!(c.workspaces.is_empty());
+    }
+
+    #[test]
+    fn explicit_workspace_is_independent_of_auto_route_and_regular_window() {
+        let mut c = config();
+        c.route_workspaces = false;
+        c.open_in_new_window = true;
+        let mut b = batches(
+            &c,
+            Request {
+                group: Some("books".into()),
+                ..Default::default()
+            },
+        )
+        .remove(0);
+        assert!(!b.separate);
+        prepare(&c, &mut b, true);
+        assert!(b.paths.is_empty());
+        prepare(&c, &mut b, false);
+        assert_eq!(b.paths, vec![PathBuf::from("books")]);
+        let explicit = batches(
+            &c,
+            Request {
+                paths: vec!["books/a.pdf".into(), "books/b.pdf".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit.len(), 2);
+        assert_eq!(explicit[0].name, None);
     }
 }

@@ -119,8 +119,7 @@ impl WorkspaceWindow {
                 ("entries", self.drawer),
                 if thumb { pages } else { outline.len() },
                 cx.processor(move |_, range: Range<usize>, _, cx| {
-                    let night =
-                        doc(cx, id).capabilities().paper_invert && app(cx).config.dark_invert;
+                    let night = doc(cx, id).capabilities().paper_invert && prefs(cx).dark_invert;
                     // uniform_list 额外测量一个样本项；指定可见目标为样本，避免滚到末尾仍去请求首页。
                     if thumb && (range.len() > 1 || pages == 1) {
                         edit(cx, id).thumb_range =

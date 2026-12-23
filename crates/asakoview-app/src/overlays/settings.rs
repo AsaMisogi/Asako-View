@@ -21,7 +21,7 @@ impl WorkspaceWindow {
         let sheets = &self.ui.sheets;
         // 七个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
         let step = ((dims.width - px(80.)) / self.settings_scroll.len() as f32).max(px(0.));
-        let compact = i18n::column() >= 2 || step < px(85. * app(cx).config.ui_font_scale);
+        let compact = i18n::column() >= 2 || step < px(85. * prefs(cx).ui_font_scale);
         let mut tabs = row()
             .relative()
             .h(px(34.))
@@ -154,6 +154,44 @@ impl WorkspaceWindow {
             .bg(t.surface)
             .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
             .child(header)
+            .when(
+                matches!(
+                    self.settings_page,
+                    SettingsPage::Appearance | SettingsPage::Reading | SettingsPage::System
+                ),
+                |r| {
+                    let name = app(cx).routing.scope(self.entity_id);
+                    r.child(
+                        row()
+                            .flex_none()
+                            .px_4()
+                            .h(px(42.))
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(t.line)
+                            .text_size(ui_size(13.))
+                            .child(
+                                icon(if name.is_some() { "workspace" } else { "home" }, 16.)
+                                    .text_color(t.accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.accent)
+                                    .child(name.unwrap_or_else(|| tr("普通窗口")).to_owned()),
+                            )
+                            .child(action(
+                                live,
+                                tr("还原默认值"),
+                                Cmd::ResetPrefs(false),
+                                false,
+                                cx,
+                            )),
+                    )
+                },
+            )
             .child(viewport);
         if self.settings_page == SettingsPage::Mods {
             let mut footer = row()
@@ -232,7 +270,7 @@ impl WorkspaceWindow {
     fn stepper(&self, live: bool, cmd: fn(i8) -> Cmd, text: String, cx: &Cx) -> Div {
         let t = theme(cx);
         let control = |delta, label: &'static str| {
-            let size = app(cx).config.content_font_size;
+            let size = prefs(cx).content_font_size;
             let disabled = matches!(cmd(delta), Cmd::DefaultSize(_))
                 && delta != 0
                 && reading_size(size, delta) == size;
@@ -257,7 +295,7 @@ impl WorkspaceWindow {
     }
     fn appearance(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let all = &app(cx).mods.themes;
         let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
         for (i, entry) in all.iter().enumerate() {
@@ -424,7 +462,7 @@ impl WorkspaceWindow {
                 live,
                 label,
                 Cmd::Prefer(Preference::Language(lang)),
-                c.language == lang,
+                app(cx).config.language == lang,
                 cx,
             ));
         }
@@ -442,7 +480,7 @@ impl WorkspaceWindow {
                         .justify_between()
                         .flex_wrap()
                         .gap_1()
-                        .child(tr("界面语言"))
+                        .child(tr("界面语言（全局）"))
                         .child(languages),
                 ),
             )
@@ -498,16 +536,15 @@ impl WorkspaceWindow {
             return;
         }
         let value = (((p.x - b.left()) / b.size.width).clamp(0., 1.) * 35.).round() as u8;
-        let a = state(cx);
-        if a.config.reading_margin_pct != value {
-            a.config.reading_margin_pct = value;
-            a.save();
+        if prefs(cx).reading_margin_pct != value {
+            prefs_mut(cx).reading_margin_pct = value;
+            app(cx).save();
             cx.refresh_windows();
         }
     }
     fn margins(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let pct = c.reading_margin_pct;
         let width = text_view::column_width(
             viewport,
@@ -623,7 +660,7 @@ impl WorkspaceWindow {
     }
     fn reading_settings(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let gap = c.page_gap;
         let mut budget = row().gap_1();
         for mb in [128, 256, 512, 768, 1024] {
@@ -632,7 +669,7 @@ impl WorkspaceWindow {
                     live,
                     mb.to_string(),
                     Cmd::Budget(mb),
-                    mb == c.cache_limit_mb,
+                    mb == app(cx).config.cache_limit_mb,
                     cx,
                 )
                 .font_family(mono_family(cx))
@@ -791,13 +828,13 @@ impl WorkspaceWindow {
                         )
                         .child(divider(t))
                     })
-                    .child(setting(tr("纹理缓存上限  ·  MB")).child(budget)),
+                    .child(setting(tr("纹理缓存上限（全局）· MB")).child(budget)),
             )
     }
     fn system_settings(&self, live: bool, cx: &Cx) -> Div {
         use Preference::*;
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let data_path = app(cx).data_dir.as_ref().map_or_else(
             || tr("系统用户数据目录不可用").to_owned(),
             |p| p.display().to_string(),
@@ -873,15 +910,17 @@ impl WorkspaceWindow {
                 section(t)
                     .child(setting(tr("新打开文档的默认方式")).px_2().child(choices))
                     .child(divider(t))
+                    .child(toggle(tr("双击关闭标签页"),DoubleClickClose,c.double_click_close))
+                    .child(divider(t))
                     .child(toggle(
-                        tr("自动在所属工作区打开文件"),
+                        tr("自动在所属工作区打开文件（全局）"),
                         RouteWorkspaces,
-                        c.route_workspaces,
+                        app(cx).config.route_workspaces,
                     ))
                     .child(
                         caption(
                             t,
-                            tr("在收藏夹中设置工作区。关闭后，双击文件一律使用普通窗口。"),
+                            tr("点击顶栏工作区图标切换或管理。关闭自动分流后，双击文件使用普通窗口。"),
                         )
                         .px_2()
                         .pb_1(),
@@ -916,7 +955,7 @@ impl WorkspaceWindow {
                             Position,
                             tr("定位到之前阅读的位置"),
                             c.restore_reading_position,
-                            true,
+                            false,
                             true,
                         )
                         .child(
@@ -929,42 +968,42 @@ impl WorkspaceWindow {
             )
             .child(
                 section(t)
-                    .child(heading(tr("系统托盘")))
+                    .child(heading(tr("系统托盘（全局）")))
                     .child(toggle(
                         tr("最小化时隐藏到右下角系统托盘"),
                         Minimize,
-                        c.minimize_to_tray,
+                        app(cx).config.minimize_to_tray,
                     ))
                     .child(toggle(
-                        tr("点击关闭按钮时最小化到托盘"),
+                        tr("关闭最后一个窗口后驻留托盘"),
                         Close,
-                        c.close_to_tray,
+                        app(cx).config.close_to_tray,
                     ))
                     .child(
                         row()
                             .px_2()
                             .text_color(t.muted)
                             .text_size(ui_size(12.))
-                            .child(tr("仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。")),
+                            .child(tr("关闭时按上方设置记忆标签。最小化保留全部标签。Ctrl+Q 完全退出。")),
                     ),
             )
             .child(
                 section(t)
-                    .child(heading(tr("随 Windows 启动")))
-                    .child(toggle(tr("开机自动启动 AsakoView"), Autostart, c.autostart))
+                    .child(heading(tr("随 Windows 启动（全局）")))
+                    .child(toggle(tr("开机自动启动 AsakoView"), Autostart, app(cx).config.autostart))
                     .child(check(
                         StartHidden,
                         tr("开机自启时最小化到托盘"),
-                        c.autostart_minimized,
+                        app(cx).config.autostart_minimized,
                         true,
-                        c.autostart,
+                        app(cx).config.autostart,
                     )),
             )
             .child(
                 section(t)
                     .py(px(15.))
                     .gap(px(10.))
-                    .child(heading(tr("用户数据与备份")))
+                    .child(row().justify_between().child(heading(tr("用户数据与备份"))).child(action(live,tr("还原全局设置"),Cmd::ResetPrefs(true),false,cx)))
                     .child(
                         div()
                             .truncate()
@@ -995,6 +1034,66 @@ impl WorkspaceWindow {
                             ),
                     ),
             )
+    }
+    pub(crate) fn confirm_reset(&mut self, global: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let name = app(cx).routing.name(w).map(str::to_owned);
+        let prompt = w.prompt(
+            gpui::PromptLevel::Warning,
+            if global {
+                tr("还原全局设置？")
+            } else {
+                tr("还原当前窗口的偏好设置？")
+            },
+            Some(if global {
+                tr("重置语言、自动分流、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。")
+            } else {
+                tr("重置外观、阅读、看图和标签偏好。不删除收藏、文档、批注或阅读进度。")
+            }),
+            &[tr("取消"), tr("还原默认值")],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            if prompt.await != Ok(1) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, w, cx| {
+                if app(cx).backup_busy || name.as_deref() != app(cx).routing.name(w) {
+                    return;
+                }
+                let a = state(cx);
+                if global {
+                    let defaults = AppConfig::default();
+                    a.config.route_workspaces = defaults.route_workspaces;
+                    a.config.close_to_tray = defaults.close_to_tray;
+                    a.config.minimize_to_tray = defaults.minimize_to_tray;
+                    a.config.check_updates = defaults.check_updates;
+                    a.config.update_source = defaults.update_source;
+                    a.config.cache_limit_mb = defaults.cache_limit_mb;
+                    let _ = Preference::Language(defaults.language).apply(a, None);
+                    TextureCache::resize(defaults.cache_limit_mb, w, cx);
+                } else {
+                    a.config.prefs_mut(name.as_deref()).reset(name.is_some());
+                    a.invalidate_fonts();
+                    let c = a.config.prefs(name.as_deref());
+                    for entry in a
+                        .sessions
+                        .values_mut()
+                        .filter(|e| a.routing.scope(e.owner) == name.as_deref())
+                    {
+                        if let Some(s) = entry.pdf_mut() {
+                            s.free_anchor = c.free_zoom_anchor;
+                            s.arrange(c);
+                            s.gap(c.page_gap);
+                            s.invalidate_content();
+                        }
+                    }
+                    a.save();
+                }
+                this.notify(tr("已还原默认值"), cx);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
     }
     fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
         use asakoview_plugin::Hook::*;

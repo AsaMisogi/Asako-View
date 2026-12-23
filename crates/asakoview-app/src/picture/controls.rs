@@ -57,9 +57,8 @@ fn chip(
         .child(label.into())
 }
 fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
-    let a = state(cx);
-    update(&mut a.config.pictures);
-    a.save();
+    update(&mut prefs_mut(cx).pictures);
+    app(cx).save();
     cx.refresh_windows();
 }
 /// 录制和派发共用冲突表；旧配置即使已有冲突，也不抢走窗口命令。
@@ -183,7 +182,7 @@ impl WorkspaceWindow {
         true
     }
     fn sort_choices(&self, prefix: &'static str, cx: &Cx) -> Div {
-        let p = &app(cx).config.pictures;
+        let p = &prefs(cx).pictures;
         let t = theme(cx);
         let mut choices = row().gap(px(2.));
         for (sort, name) in sorts() {
@@ -207,7 +206,7 @@ impl WorkspaceWindow {
         )
     }
     pub fn picture_settings(&self, live: bool, cx: &Cx) -> Div {
-        let p = &app(cx).config.pictures;
+        let p = &prefs(cx).pictures;
         let t = theme(cx);
         let mut card = col()
             .flex_none()
@@ -312,7 +311,7 @@ impl WorkspaceWindow {
     pub(crate) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
         let p = pic(cx, id);
         let t = theme(cx);
-        let width = width / app(cx).config.ui_font_scale.max(1.);
+        let width = width / prefs(cx).ui_font_scale.max(1.);
         let mut tools = row()
             .flex_none()
             .w_full()
@@ -507,7 +506,7 @@ impl WorkspaceWindow {
             } else {
                 self.button("next", tr("下一张"), Cmd::Next, false, cx)
             });
-        let width = width / app(cx).config.ui_font_scale.max(1.);
+        let width = width / prefs(cx).ui_font_scale.max(1.);
         if width > 730.
             && let Some((iw, ih)) = p.assets[&p.path].size
         {

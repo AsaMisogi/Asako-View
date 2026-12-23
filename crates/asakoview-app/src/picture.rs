@@ -143,7 +143,7 @@ impl WorkspaceWindow {
             camera: Default::default(),
             rotation: 0,
             window_hidden: !w.is_visible() && !a.test,
-            prefs: a.config.pictures.clone(),
+            prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
             scan: None,
             assets: Default::default(),
             forward: true,
@@ -257,14 +257,13 @@ impl WorkspaceWindow {
             End => self.seek_picture(id, p.files.len() - 1, w, cx),
             Jump(i) => self.seek_picture(id, i, w, cx),
             Layout(_) | Order(_) | Minimap => {
-                let a = state(cx);
-                let prefs = &mut a.config.pictures;
+                let prefs = &mut prefs_mut(cx).pictures;
                 match cmd {
                     Layout(mode) => prefs.layout = mode,
                     Order(order) => prefs.order = order,
                     _ => prefs.minimap = !prefs.minimap,
                 }
-                a.save();
+                app(cx).save();
                 cx.refresh_windows();
             }
             Fit(width) => pic_mut(cx, id).camera.fit(width),

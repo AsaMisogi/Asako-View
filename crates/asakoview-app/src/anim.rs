@@ -136,7 +136,7 @@ impl Sheets {
     fn update(&mut self, modal: Modal, page: SettingsPage, f: &mut Frame) {
         let settings = modal == Modal::Settings;
         let palette = modal == Modal::Palette;
-        let dark = settings || palette || modal == Modal::Favorites;
+        let dark = settings || palette || matches!(modal, Modal::Favorites | Modal::Workspaces);
         self.shade
             .to(f32::from(dark), if dark { 160 } else { 140 }, f);
         self.settings.update(settings, f);
@@ -302,8 +302,13 @@ impl Ui {
             .map_or(f32::from(on), |(_, v)| v.value())
     }
     // 只在当前设置页保留槽位；首次挂载直接显示真实开关状态，不做假切换。
-    fn toggles(&mut self, page: Option<SettingsPage>, cx: &App, frame: &mut Frame) {
-        let c = &app(cx).config;
+    fn toggles(
+        &mut self,
+        page: Option<SettingsPage>,
+        cx: &Context<WorkspaceWindow>,
+        frame: &mut Frame,
+    ) {
+        let c = prefs(cx);
         let mut index = 0;
         let mut update = |cmd, on: bool| {
             let end = f32::from(on);
@@ -328,28 +333,39 @@ impl Ui {
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
             }
             Some(SettingsPage::System) => {
-                update(Cmd::Prefer(Preference::RouteWorkspaces), c.route_workspaces);
-                update(Cmd::Prefer(Preference::Minimize), c.minimize_to_tray);
-                update(Cmd::Prefer(Preference::Close), c.close_to_tray);
-                update(Cmd::Prefer(Preference::Autostart), c.autostart);
+                update(
+                    Cmd::Prefer(Preference::DoubleClickClose),
+                    c.double_click_close,
+                );
+                update(
+                    Cmd::Prefer(Preference::RouteWorkspaces),
+                    app(cx).config.route_workspaces,
+                );
+                update(
+                    Cmd::Prefer(Preference::Minimize),
+                    app(cx).config.minimize_to_tray,
+                );
+                update(Cmd::Prefer(Preference::Close), app(cx).config.close_to_tray);
+                update(Cmd::Prefer(Preference::Autostart), app(cx).config.autostart);
             }
             Some(SettingsPage::Mods) => {
                 for (i, item) in app(cx).mods.catalog.installed.iter().enumerate() {
                     update(Cmd::Toggle(i), item.plugin.enabled);
                 }
             }
-            Some(SettingsPage::About) => {
-                update(Cmd::Update(updates::Action::AutoCheck), c.check_updates)
-            }
+            Some(SettingsPage::About) => update(
+                Cmd::Update(updates::Action::AutoCheck),
+                app(cx).config.check_updates,
+            ),
             Some(SettingsPage::Components | SettingsPage::Associations) | None => {}
         }
         self.switches.truncate(index);
     }
 }
 impl WorkspaceWindow {
-    pub fn animate_ui(&mut self, frame: &mut Frame, cx: &App) {
+    pub fn animate_ui(&mut self, frame: &mut Frame, cx: &Context<WorkspaceWindow>) {
         let reading = self.nav.reading().is_some();
-        let mini = f32::from(app(cx).config.minimap_rail && self.supports(Cmd::Minimap, cx));
+        let mini = f32::from(prefs(cx).minimap_rail && self.supports(Cmd::Minimap, cx));
         let has_select = self.supports(Cmd::Hand(false), cx);
         let ui = &mut self.ui;
         let side = f32::from(self.side && !self.clean);

@@ -265,7 +265,7 @@ impl WorkspaceWindow {
         if count == 0. {
             return;
         }
-        let instant = precise || cx.reduce_motion() || app(cx).config.reduce_motion;
+        let instant = precise || cx.reduce_motion() || prefs(cx).reduce_motion;
         let p = pic_mut(cx, id);
         if key == p.prefs.wheel {
             let now = Instant::now();
@@ -384,7 +384,7 @@ impl WorkspaceWindow {
 
     pub fn picture_body(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = theme(cx);
-        let prefs = &app(cx).config.pictures;
+        let prefs = &prefs(cx).pictures;
         let previous = &pic(cx, id).prefs;
         if previous != prefs {
             let rescan = previous.sort != prefs.sort || previous.descending != prefs.descending;

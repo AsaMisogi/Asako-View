@@ -22,6 +22,7 @@ pub enum Preference {
     Language(asakoview_core::config::Language),
     Recent,
     KeepFiles,
+    DoubleClickClose,
     Restore,
     Position,
     Minimize,
@@ -32,21 +33,22 @@ pub enum Preference {
     WindowShadow,
 }
 impl Preference {
-    fn apply(self, a: &mut AppState) -> anyhow::Result<()> {
-        let c = &mut a.config;
+    pub(crate) fn apply(self, a: &mut AppState, name: Option<&str>) -> anyhow::Result<()> {
+        let c = a.config.prefs_mut(name);
         match self {
             Self::Language(value) => {
-                c.language = value;
+                a.config.language = value;
                 i18n::apply(value);
                 for (target, builtin) in a.mods.themes.iter_mut().zip(themes()) {
                     target.name = builtin.name;
                 }
                 a.updates.note.clear();
             }
-            Self::RouteWorkspaces => c.route_workspaces = !c.route_workspaces,
+            Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
             Self::WindowShadow => c.window_shadow = !c.window_shadow,
             Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
+            Self::DoubleClickClose => c.double_click_close = !c.double_click_close,
             Self::Recent => c.show_recent_on_home = !c.show_recent_on_home,
             Self::KeepFiles => {
                 c.keep_open_files = !c.keep_open_files;
@@ -56,13 +58,13 @@ impl Preference {
             }
             Self::Restore => c.restore_last_session = !c.restore_last_session,
             Self::Position => c.restore_reading_position = !c.restore_reading_position,
-            Self::Minimize => c.minimize_to_tray = !c.minimize_to_tray,
-            Self::Close => c.close_to_tray = !c.close_to_tray,
+            Self::Minimize => a.config.minimize_to_tray = !a.config.minimize_to_tray,
+            Self::Close => a.config.close_to_tray = !a.config.close_to_tray,
             Self::Autostart | Self::StartHidden => {
                 #[cfg(windows)]
                 {
-                    let enabled = c.autostart ^ (self == Self::Autostart);
-                    let hidden = c.autostart_minimized ^ (self == Self::StartHidden);
+                    let enabled = a.config.autostart ^ (self == Self::Autostart);
+                    let hidden = a.config.autostart_minimized ^ (self == Self::StartHidden);
                     autostart::change(a, enabled, hidden)?;
                 }
                 #[cfg(not(windows))]
@@ -161,18 +163,19 @@ mod tests {
     fn open_routes_and_clear_session_immediately() -> anyhow::Result<()> {
         let mut a = AppState::new(true);
         for mode in [false, true] {
-            Preference::OpenWindow(mode).apply(&mut a)?;
+            Preference::OpenWindow(mode).apply(&mut a, None)?;
             assert_eq!(separate(&a.config, false), mode);
             assert!(separate(&a.config, true));
         }
+        a.config.keep_open_files = true;
         a.config.store_session(vec!["文档.pdf".into()], 0);
-        Preference::Recent.apply(&mut a)?;
-        Preference::Position.apply(&mut a)?;
+        Preference::Recent.apply(&mut a, None)?;
+        Preference::Position.apply(&mut a, None)?;
         assert!(!a.config.show_recent_on_home && !a.config.restore_reading_position);
         assert_eq!(a.config.startup(vec![]).files.len(), 1);
-        Preference::KeepFiles.apply(&mut a)?;
+        Preference::KeepFiles.apply(&mut a, None)?;
         assert!(a.config.last_session.files.is_empty());
-        Preference::KeepFiles.apply(&mut a)?;
+        Preference::KeepFiles.apply(&mut a, None)?;
         assert!(a.config.startup(vec![]).files.is_empty());
         Ok(())
     }
@@ -181,6 +184,8 @@ mod tests {
 pub enum Cmd {
     Split(Option<TabId>),
     Favorites,
+    Workspaces,
+    WorkspaceMenu,
     Borderless,
     LockWindow,
     Topmost,
@@ -215,6 +220,7 @@ pub enum Cmd {
     OpenSeparate,
     System,
     Prefer(Preference),
+    ResetPrefs(bool),
     Close,
     NextTab(bool),
     Tear,
@@ -329,6 +335,8 @@ impl Cmd {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
     Favorites,
+    Workspaces,
+    WorkspaceMenu,
     PictureText,
     EncodingMenu(EncodingMode),
     FileMenu,
@@ -467,6 +475,9 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    pub entity_id: gpui::EntityId,
+    pub load_epoch: u64,
+    pub parked: bool,
     /// 展开结果列表时为正文预留的右侧空间；窄窗浮层不挤压正文。
     pub find_width: f32,
     pub copying: bool,
@@ -480,6 +491,7 @@ pub struct WorkspaceWindow {
     pub side: bool,
     pub drawer: usize,
     pub shelf: favorites::Shelf,
+    pub spaces: workspaces::Manager,
     pub workspace_badge: bool,
     pub recent_target: PathBuf,
     pub split: Option<split::Split>,
@@ -568,9 +580,6 @@ pub fn open_window(
                 // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
                 let weak = cx.weak_entity();
                 w.on_window_should_close(cx, move |w, cx| {
-                    if tray::hide(w, cx, true) {
-                        return false;
-                    }
                     let _ = weak.update(cx, |this: &mut WorkspaceWindow, cx| {
                         this.close_plan(save::Target::Window, w, cx)
                     });
@@ -643,9 +652,6 @@ pub fn open_window(
             w.focus(&focus, cx);
             let entity = cx.entity_id();
             cx.on_release(move |this: &mut WorkspaceWindow, cx| {
-                if !app(cx).shutting_down && cx.windows().is_empty() {
-                    state(cx).snapshot(&this.nav.tabs, this.nav.active);
-                }
                 // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
                 state(cx).restoring.remove(&entity);
                 for id in this.nav.tabs.drain(..) {
@@ -658,8 +664,9 @@ pub fn open_window(
             let active = incoming.filter(|id| app(cx).sessions.contains_key(id));
             if let Some(id) = active {
                 let owner = cx.entity_id();
-                let e = tab_mut(cx, id);
-                e.transfer_to(owner);
+                let a = state(cx);
+                let e = a.sessions.get_mut(&id).unwrap();
+                e.transfer_to(owner, &a.config.ordinary);
                 w.set_window_title(&format!("{}  —  AsakoView", e.title()));
             }
             let weak = cx.weak_entity();
@@ -669,16 +676,20 @@ pub fn open_window(
                 nav.home = true;
             }
             WorkspaceWindow {
+                entity_id: entity,
+                load_epoch: 0,
+                parked: false,
                 nav,
                 closing: None,
                 text_input,
 
-                ui: anim::Ui::new(app(cx).config.minimap_rail),
+                ui: anim::Ui::new(prefs(cx).minimap_rail),
                 probes: Default::default(),
                 focus,
                 side: false,
                 drawer: 0,
                 shelf: Default::default(),
+                spaces: Default::default(),
                 workspace_badge: false,
                 split: None,
                 frame: Default::default(),
@@ -737,16 +748,23 @@ pub fn filename(path: &Path) -> String {
 }
 
 impl WorkspaceWindow {
+    pub fn preferences<'a>(&self, cx: &'a App) -> &'a WindowPrefs {
+        let a = app(cx);
+        a.config.prefs(a.routing.scope(self.entity_id))
+    }
     pub fn hud_visible(&self, cx: &App) -> bool {
-        let c = &app(cx).config;
+        let c = self.preferences(cx);
         !self.frame.bare && self.split.is_none() && !c.bars_collapsed && c.hud.visible(self.clean)
     }
     pub fn header(&self, cx: &App) -> f32 {
         if self.frame.bare {
             return 0.;
         }
-        if !app(cx).config.bars_collapsed
-            && app(cx).config.toolbar.visible(self.clean && !self.nav.home)
+        if !self.preferences(cx).bars_collapsed
+            && self
+                .preferences(cx)
+                .toolbar
+                .visible(self.clean && !self.nav.home)
         {
             78.
         } else {
@@ -859,6 +877,7 @@ impl WorkspaceWindow {
         // 文件读取可能耗时；只消耗启动这次打开时所在的主页，不占用用户随后新建的主页。
         let mut home = target.slot(self, cx);
         let batch = self.opening.new_batch(w, cx);
+        let epoch = self.load_epoch;
         self.loading += paths.len();
         let keys: Vec<_> = paths.iter().map(|p| file_key(p)).collect();
         for k in &keys {
@@ -871,6 +890,7 @@ impl WorkspaceWindow {
             let mut anchor = None;
             let mut ahead = None;
             while let Some((index, path)) = paths.next() {
+                if this.read_with(cx, |v,_| v.load_epoch!=epoch).unwrap_or(true) {break;}
                 let prepared = ahead.take();
                 let kind = DocumentKind::from_path(&path);
                 if kind == Some(DocumentKind::Image) {
@@ -881,7 +901,8 @@ impl WorkspaceWindow {
                         })
                         .await;
                     let _ = this.update_in(cx, |this, w, cx| {
-                        this.loading -= 1;
+                        if epoch!=this.load_epoch {return;}
+                    this.loading -= 1;
                         if !target.valid(this, cx) {
                             return;
                         }
@@ -919,7 +940,8 @@ impl WorkspaceWindow {
                         Ok(None)
                     };
                     let _ = this.update_in(cx, |this, w, cx| {
-                        this.loading -= 1;
+                        if epoch!=this.load_epoch {return;}
+                    this.loading -= 1;
                         if !target.valid(this, cx) {
                             return;
                         }
@@ -976,7 +998,7 @@ impl WorkspaceWindow {
                     if preview {
                         // 不等试读完成才开始排版，两个任务并行；缓存命中不会闪出试读层。
                         let _ = this.update_in(cx, |this, w, cx| {
-                            this.peek_book(ticket, path.clone(), w, cx);
+                            if this.load_epoch==epoch {this.peek_book(ticket, path.clone(), w, cx);}
                         });
                     }
                     // 连开书籍最多预排下一本，不为整个目录同时启动几十个转换器。
@@ -1024,6 +1046,7 @@ impl WorkspaceWindow {
                     .and_then(Option::as_ref)
                     .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
+                    if epoch!=this.load_epoch {return;}
                     this.loading -= 1;
                     if !target.valid(this, cx) {
                         if preview {
@@ -1079,7 +1102,7 @@ impl WorkspaceWindow {
                             let activate = focus
                                 && (restore.is_none_or(|i| i == index)
                                     || this.nav.active.is_none());
-                            let mut session = DocumentSession::new(meta, owner, &a.config);
+                            let mut session = DocumentSession::new(meta, owner, a.config.prefs(a.routing.scope(owner)));
                             session.visible = activate;
                             a.sessions.insert(
                                 id,
@@ -1102,6 +1125,7 @@ impl WorkspaceWindow {
                 }
             }
             let _ = this.update_in(cx, |this, _, cx| {
+                if epoch!=this.load_epoch {return;}
                 for k in keys {
                     if let Some(n) = this.pending.get_mut(&k) {
                         *n -= 1;
@@ -1174,7 +1198,7 @@ impl WorkspaceWindow {
             s.visible = true;
             if s.dimensions.0 == 0. {
                 s.dimensions = (dims.0.into(), dims.1.into(), w.scale_factor().into());
-                if a.config.restore_reading_position
+                if a.config.prefs(a.routing.name(w)).restore_reading_position
                     && let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path)
                 {
                     if b.restore(&mut s.layout, &mut s.view) {
@@ -1201,7 +1225,9 @@ impl WorkspaceWindow {
                 }
             }
         }
-        self.modal = Modal::None;
+        if self.modal != Modal::Settings {
+            self.modal = Modal::None;
+        }
         self.reveal = true;
         self.list_page = None;
         w.set_window_title(&format!("{}  —  AsakoView", tab(cx, id).title()));
@@ -1496,6 +1522,7 @@ impl WorkspaceWindow {
             cmd,
             FileMenu
                 | Favorites
+                | Workspaces
                 | ThemeMenu
                 | Components
                 | About
@@ -1527,6 +1554,7 @@ impl WorkspaceWindow {
                 | Associations
                 | Mods
                 | Favorites
+                | Workspaces
                 | Palette
                 | Presets
                 | ThemeMenu
@@ -1539,6 +1567,16 @@ impl WorkspaceWindow {
             self.frame.bare = false;
         }
         match cmd {
+            WorkspaceMenu => {
+                if old != Modal::WorkspaceMenu {
+                    self.modal = Modal::WorkspaceMenu;
+                }
+            }
+            Workspaces => {
+                if old != Modal::Workspaces {
+                    self.show_workspaces(w, cx);
+                }
+            }
             Favorites => {
                 if old != Modal::Favorites {
                     self.show_shelf(w, cx);
@@ -1616,9 +1654,9 @@ impl WorkspaceWindow {
                 }
             }
             BarsToggle => {
-                let a = state(cx);
-                a.config.bars_collapsed = !a.config.bars_collapsed;
-                a.save();
+                let c = prefs_mut(cx);
+                c.bars_collapsed = !c.bars_collapsed;
+                app(cx).save();
                 if self.hud_visible(cx) {
                     self.pulse_hud(cx);
                 }
@@ -1669,13 +1707,13 @@ impl WorkspaceWindow {
             Mode => self.toggle_mode(w, cx),
             Encoding(mode) => self.modal = Modal::EncodingMenu(mode),
             LineNumbers | Margin(_) | Wrap => {
-                let a = state(cx);
+                let c = prefs_mut(cx);
                 match cmd {
-                    Margin(n) => a.config.reading_margin_pct = n.min(35),
-                    LineNumbers => a.config.reading_line_numbers = !a.config.reading_line_numbers,
-                    _ => a.config.source_word_wrap = !a.config.source_word_wrap,
+                    Margin(n) => c.reading_margin_pct = n.min(35),
+                    LineNumbers => c.reading_line_numbers = !c.reading_line_numbers,
+                    _ => c.source_word_wrap = !c.source_word_wrap,
                 }
-                a.save();
+                app(cx).save();
                 if let Margin(n) = cmd
                     && old != Modal::Settings
                 {
@@ -1714,23 +1752,22 @@ impl WorkspaceWindow {
             }
             DefaultSize(delta) => {
                 self.modal = Modal::Settings;
-                let a = state(cx);
-                a.config.content_font_size = reading_size(a.config.content_font_size, delta);
-                a.save();
+                let c = prefs_mut(cx);
+                c.content_font_size = reading_size(c.content_font_size, delta);
+                app(cx).save();
                 cx.refresh_windows();
             }
             UiFont(delta) => {
                 if old == Modal::Settings {
                     self.modal = old;
                 }
-                let a = state(cx);
-                a.config.ui_font_scale = if delta == 0 {
+                let c = prefs_mut(cx);
+                c.ui_font_scale = if delta == 0 {
                     1.
                 } else {
-                    ((a.config.ui_font_scale * 100.).round() + delta as f32 * 5.).clamp(85., 140.)
-                        / 100.
+                    ((c.ui_font_scale * 100.).round() + delta as f32 * 5.).clamp(85., 140.) / 100.
                 };
-                a.save();
+                app(cx).save();
                 cx.refresh_windows();
             }
             Font(delta) => self.font_step(delta, w, cx),
@@ -1830,9 +1867,14 @@ impl WorkspaceWindow {
                     SettingsPage::System
                 };
             }
+            ResetPrefs(global) => {
+                self.modal = Modal::Settings;
+                self.confirm_reset(global, w, cx);
+            }
             Prefer(pref) => {
                 self.modal = Modal::Settings;
-                if let Err(e) = pref.apply(state(cx)) {
+                let name = app(cx).routing.name(w).map(str::to_string);
+                if let Err(e) = pref.apply(state(cx), name.as_deref()) {
                     self.notify(trf!("无法更新开机启动项：{e}", [e]), cx);
                 } else {
                     cx.refresh_windows();
@@ -1927,7 +1969,8 @@ impl WorkspaceWindow {
             Layout(_) | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar | FreeAnchor
             | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Invert | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
-                let c = &mut a.config;
+                let scope = a.routing.name(w);
+                let c = a.config.prefs_mut(scope);
                 match cmd {
                     Toolbar(mode) => c.toolbar = mode,
                     Hud(mode) => c.hud = mode,
@@ -1940,7 +1983,12 @@ impl WorkspaceWindow {
                             _ => unreachable!(),
                         }
                         // 活动和后台标签都从各自的当前页重排，切回时不再套用旧的行号。
-                        for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+                        for s in a
+                            .sessions
+                            .values_mut()
+                            .filter(|e| a.routing.scope(e.owner) == scope)
+                            .filter_map(TabEntry::pdf_mut)
+                        {
                             if s.capabilities().paginated {
                                 s.arrange(c);
                             }
@@ -1955,7 +2003,12 @@ impl WorkspaceWindow {
                         } else {
                             12.
                         };
-                        for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+                        for s in a
+                            .sessions
+                            .values_mut()
+                            .filter(|e| a.routing.scope(e.owner) == scope)
+                            .filter_map(TabEntry::pdf_mut)
+                        {
                             if s.capabilities().paginated {
                                 s.gap(c.page_gap);
                             }
@@ -1963,7 +2016,12 @@ impl WorkspaceWindow {
                     }
                     FreeAnchor => {
                         c.free_zoom_anchor = !c.free_zoom_anchor;
-                        for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+                        for s in a
+                            .sessions
+                            .values_mut()
+                            .filter(|e| a.routing.scope(e.owner) == scope)
+                            .filter_map(TabEntry::pdf_mut)
+                        {
                             s.freeze();
                             s.free_anchor = c.free_zoom_anchor;
                             if !s.free_anchor && s.dimensions.0 > 0. {
@@ -1981,12 +2039,17 @@ impl WorkspaceWindow {
                     SelectionBar => c.show_selection_bar = !c.show_selection_bar,
                     Swap => c.swap_wheel_zoom = !c.swap_wheel_zoom,
                     Budget(mb) => {
-                        c.cache_limit_mb = mb;
+                        a.config.cache_limit_mb = mb;
                         TextureCache::resize(mb, w, cx);
                     }
                     Invert => {
                         c.dark_invert = !c.dark_invert;
-                        for s in a.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
+                        for s in a
+                            .sessions
+                            .values_mut()
+                            .filter(|e| a.routing.scope(e.owner) == scope)
+                            .filter_map(TabEntry::pdf_mut)
+                        {
                             s.invalidate_content();
                         }
                     }
@@ -2149,11 +2212,9 @@ impl WorkspaceWindow {
                 "-" | "minus" | "subtract" => Font(-1),
                 "0" => Font(0),
                 "[" | "bracketleft" | "【" => {
-                    Margin(app(cx).config.reading_margin_pct.saturating_sub(1))
+                    Margin(prefs(cx).reading_margin_pct.saturating_sub(1))
                 }
-                "]" | "bracketright" | "】" => {
-                    Margin((app(cx).config.reading_margin_pct + 1).min(35))
-                }
+                "]" | "bracketright" | "】" => Margin((prefs(cx).reading_margin_pct + 1).min(35)),
                 _ => return,
             }
         } else if k.modifiers.alt && key == "z" {
@@ -2281,11 +2342,11 @@ impl Render for WorkspaceWindow {
             state(cx).notes.memory_warning = None;
             self.notify(warning, cx);
         }
-        w.set_rem_size(px(16. * app(cx).config.ui_font_scale));
+        w.set_rem_size(px(16. * prefs(cx).ui_font_scale));
         let t = theme(cx);
         let now = Instant::now();
-        let mut frame = anim::Frame::new(now, cx.reduce_motion() || app(cx).config.reduce_motion);
-        self.scroll_frame(now, cx.reduce_motion() || app(cx).config.reduce_motion, w);
+        let mut frame = anim::Frame::new(now, cx.reduce_motion() || prefs(cx).reduce_motion);
+        self.scroll_frame(now, cx.reduce_motion() || prefs(cx).reduce_motion, w);
         self.sync_frame(w, cx);
         self.animate_ui(&mut frame, cx);
         self.sync_tree(cx);

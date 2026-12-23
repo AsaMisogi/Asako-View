@@ -213,7 +213,7 @@ impl DocumentSession {
         self.constrain();
         self.advance();
     }
-    pub fn arrange(&mut self, c: &AppConfig) {
+    pub fn arrange(&mut self, c: &WindowPrefs) {
         self.reflow(|s, i| {
             let caps = s.capabilities();
             if caps.spread_layout {
@@ -513,15 +513,15 @@ fn paint(
     let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
         return;
     };
-    let night = s.capabilities().paper_invert && app(cx).config.dark_invert;
-    let gap = app(cx).config.page_gap;
+    let night = s.capabilities().paper_invert && window_prefs(w, cx).dark_invert;
+    let gap = window_prefs(w, cx).page_gap;
     let highlights = s.highlights(v, &app(cx).notes);
     dispatch(cx);
     let test = app(cx).test;
     let paper = if night {
         rgb(0x1d2025)
     } else {
-        theme(cx).surface
+        colors(cx, window_prefs(w, cx)).surface
     };
     let a = state(cx);
     let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
@@ -645,7 +645,7 @@ fn paint(
             band,
             gpui::Rgba {
                 a: 0.8,
-                ..theme(cx).accent
+                ..colors(cx, window_prefs(w, cx)).accent
             },
         ));
     }
@@ -657,7 +657,7 @@ impl WorkspaceWindow {
         let progress = doc(cx, id).capabilities().paginated
             && !self.clean
             && !self.frame.bare
-            && app(cx).config.toolbar != BarPolicy::Hidden;
+            && prefs(cx).toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
         } else if self.hand
@@ -687,9 +687,9 @@ impl WorkspaceWindow {
                     // GPUI 先完成全窗 prepaint；第一栏 paint 时其余栏需求已经齐全。
                     {
                         let eye = display.clone();
-                        move |_, _, cx| {
+                        move |_, w, cx| {
                             let night = doc(cx, id).capabilities().paper_invert
-                                && app(cx).config.dark_invert;
+                                && window_prefs(w, cx).dark_invert;
                             let s = edit(cx, id);
                             let layers = s.layers(&eye, night);
                             s.plan = s.demand(&eye, &layers, night);
@@ -744,7 +744,7 @@ impl WorkspaceWindow {
         }
         let zooming = doc(cx, id).capabilities().canvas_zoom
             && !e.modifiers.shift
-            && (e.modifiers.control ^ app(cx).config.swap_wheel_zoom);
+            && (e.modifiers.control ^ prefs(cx).swap_wheel_zoom);
         let cursor = self.local(e.position, cx);
         let s = edit(cx, id);
         let now = Instant::now();
@@ -1012,7 +1012,7 @@ mod tests {
     fn spread_fit_hit_highlight_and_last_page_follow_the_same_paper() {
         let mut s = test_session();
         s.jump(41);
-        let mut c = AppConfig {
+        let mut c = WindowPrefs {
             page_layout: PageLayoutMode::Double,
             scroll_mode: ScrollMode::Paged,
             ..Default::default()
@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn changing_order_keeps_the_enlarged_page_and_its_reading_line() {
         let mut s = test_session();
-        let mut c = AppConfig {
+        let mut c = WindowPrefs {
             page_layout: PageLayoutMode::Double,
             scroll_mode: ScrollMode::Paged,
             ..Default::default()

@@ -60,7 +60,7 @@ impl WorkspaceWindow {
         cx: &App,
         frame: &mut anim::Frame,
     ) -> Div {
-        let t = theme(cx);
+        let t = colors(cx, self.preferences(cx));
         let tab = tab(cx, d.id);
         let v = self.ui.detach.to(f32::from(d.detach), 125, frame);
         let target = app(cx).tab_dock.filter(|target| target.tab_id == d.id);
@@ -101,7 +101,7 @@ impl WorkspaceWindow {
                         .inset_0()
                         .justify_center()
                         .gap(px(6.))
-                        .text_size(px((12. * app(cx).config.ui_font_scale).min(16.)))
+                        .text_size(px((12. * self.preferences(cx).ui_font_scale).min(16.)))
                         .opacity(opacity)
                         .child(icon(glyph, 15.).text_color(t.accent))
                         .child(text)
@@ -379,7 +379,7 @@ impl WorkspaceWindow {
     // 工具栏被 F11 或偏好隐藏时，把唯一的主页入口移到标题栏；拖拽索引共用同一原点。
     fn tabs_left(&self, cx: &App) -> f32 {
         LEFT + if self.header(cx) == 36. { 36. } else { 0. }
-            + if self.workspace_badge { 90. } else { 0. }
+            + if self.workspace_badge { 120. } else { 48. }
     }
     fn home_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let hint = if self.nav.home && self.nav.active.is_some() {
@@ -394,6 +394,7 @@ impl WorkspaceWindow {
         let group = app(cx).routing.name(w);
         self.workspace_badge = group.is_some();
         let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330.)
+            .max(0.)
             .min(TAB * self.nav.tabs.len() as f32);
         // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
         if self.reveal || px(width) < self.tab_scroll.bounds().size.width {
@@ -545,6 +546,14 @@ impl WorkspaceWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                        if e.click_count == 2
+                            && prefs(cx).double_click_close
+                            && this.nav.active == Some(id)
+                        {
+                            cx.stop_propagation();
+                            this.remove(id, false, w, cx);
+                            return;
+                        }
                         let Some(original) = this.nav.tabs.iter().position(|&i| i == id) else {
                             return;
                         };
@@ -613,36 +622,45 @@ impl WorkspaceWindow {
             .when(self.header(cx) == 36., |b| {
                 b.child(row().w(px(36.)).child(self.home_button(cx)))
             })
-            .when_some(group, |r, name| {
-                r.child(
-                    row()
-                        .id("workspace-badge")
-                        .w(px(90.))
-                        .flex_none()
-                        .px_1()
-                        .h(px(26.))
-                        .rounded_md()
-                        .bg(t.soft)
-                        .text_color(t.accent)
-                        .gap_1()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(t.line))
-                        .child(icon("pair", 14.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(ui_size(12.))
-                                .child(name.to_owned()),
-                        )
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if let Some(name) = app(cx).routing.name(w) {
-                                this.shelf.select_workspace(name.to_owned());
-                            }
-                            this.act(Cmd::Favorites, w, cx);
-                        })),
-                )
-            })
+            .child(
+                row()
+                    .w(px(if group.is_some() { 120. } else { 48. }))
+                    .flex_none()
+                    .child(
+                        row()
+                            .id("workspace-badge")
+                            .h(px(28.))
+                            .max_w_full()
+                            .px_1()
+                            .rounded_md()
+                            .gap_1()
+                            .cursor_pointer()
+                            .text_color(t.muted)
+                            .when(group.is_some() || self.modal == Modal::WorkspaceMenu, |r| {
+                                r.bg(t.soft).text_color(t.accent)
+                            })
+                            .hover(move |r| r.bg(t.line).text_color(t.accent))
+                            .child(icon("workspace", 17.))
+                            .when_some(group, |r, name| {
+                                r.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_size(12.))
+                                        .child(name.to_owned()),
+                                )
+                            })
+                            .child(icon("down", 11.))
+                            .when(self.modal != Modal::WorkspaceMenu, |r| {
+                                r.tooltip(|_, cx| {
+                                    cx.new(|_| Tip::text(tr("切换工作区").into())).into()
+                                })
+                            })
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.act(Cmd::WorkspaceMenu, w, cx)),
+                            ),
+                    ),
+            )
             .child(tabs)
             .child(
                 div()
@@ -685,7 +703,7 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        let collapsed = app(cx).config.bars_collapsed;
+        let collapsed = prefs(cx).bars_collapsed;
         bar = bar.child(
             self.button_in(
                 anim::IconId("tab", if collapsed { "expand" } else { "bars" }, 0),
@@ -739,7 +757,7 @@ impl WorkspaceWindow {
                     .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         #[cfg(windows)]
-                        if matches!(name, "minus" | "close") && tray::hide(w, cx, name == "close") {
+                        if name == "minus" && tray::hide(w, cx, false) {
                             return;
                         }
                         match name {
@@ -797,7 +815,7 @@ impl WorkspaceWindow {
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
         use Cmd::*;
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         // 最小窗口缩短组间空白和图标槽，保留工具与实际倍率；笔盒仍可浮在画布上。
         let narrow = w.viewport_size().width < px(790.);
         let slot = if narrow { 26. } else { 30. };

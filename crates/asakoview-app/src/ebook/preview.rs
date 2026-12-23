@@ -278,8 +278,8 @@ impl WorkspaceWindow {
             ),
             Content::Text(list, lines) => {
                 let lines = lines.clone();
-                let font = text_view::family(&app(cx).config.fonts.reading_font, "Microsoft YaHei");
-                let em = app(cx).config.content_font_size;
+                let font = text_view::family(&prefs(cx).fonts.reading_font, "Microsoft YaHei");
+                let em = prefs(cx).content_font_size;
                 body.items_center().child(
                     col()
                         .flex_1()

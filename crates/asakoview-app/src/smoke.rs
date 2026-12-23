@@ -2772,6 +2772,7 @@ impl Check {
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Prefer(Preference::Position), w, cx);
                     this.act(Cmd::Prefer(Preference::OpenWindow(true)), w, cx);
+                    state(cx).config.keep_open_files = true;
                     state(cx)
                         .config
                         .store_session(vec![missing, path, other], 1);
@@ -2788,9 +2789,9 @@ impl Check {
                         && s.layout.rotation(0) == Rotation::R0,
                     "关闭位置恢复、失效路径跳过或活动项定位失败"
                 );
-                let tabs = root.nav.tabs.clone();
                 let path = s.meta.path.clone();
-                state(cx).snapshot(&tabs, Some(id));
+                let snapshot = root.session_snapshot(true, cx);
+                state(cx).record_windows(vec![snapshot], true);
                 let session = &app(cx).config.last_session;
                 ensure!(
                     session.active == 2

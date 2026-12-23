@@ -1157,7 +1157,7 @@ fn paint_numbers(
     let buf = file.display(s.mode);
     let geometry = s.flow.geometry.clone();
     let mut prev = None;
-    let mono = mono_family(cx).into();
+    let mono = text_view::family(&window_prefs(w, cx).fonts.mono_font, "Consolas").into();
     for h in geometry.borrow().iter() {
         let row = buf.line_of(h.start);
         if prev == Some(row) {
@@ -1247,9 +1247,9 @@ impl WorkspaceWindow {
             self.act(cmd, w, cx);
             return;
         }
-        let a = state(cx);
-        a.config.content_font_size = reading_size(a.config.content_font_size, delta);
-        a.save();
+        let c = prefs_mut(cx);
+        c.content_font_size = reading_size(c.content_font_size, delta);
+        app(cx).save();
         self.zoom_feedback(id, cx);
         cx.refresh_windows();
     }
@@ -1408,7 +1408,7 @@ impl WorkspaceWindow {
             .justify_center()
             .flex_none()
             .rounded(px(8.))
-            .text_size(px(12. * app(cx).config.ui_font_scale))
+            .text_size(px(12. * prefs(cx).ui_font_scale))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if on { t.accent } else { t.ink })
             .cursor_pointer()
@@ -1512,13 +1512,13 @@ impl WorkspaceWindow {
             )
             .child(self.button(
                 "minimap",
-                if app(cx).config.minimap_rail {
+                if prefs(cx).minimap_rail {
                     tr("切换常规滚动条")
                 } else {
                     tr("切换文本缩略图条")
                 },
                 Cmd::Minimap,
-                app(cx).config.minimap_rail,
+                prefs(cx).minimap_rail,
                 cx,
             ))
             .child(self.button("keys", tr("命令面板|Ctrl+K"), Cmd::Palette, false, cx))
@@ -1534,7 +1534,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let e = tab(cx, id);
         let f = e.flow().unwrap();
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let (status, extra) = if let Some(s) = e.text() {
             let file = s.file.borrow();
             let st = &file.preview.stats;
@@ -1660,14 +1660,14 @@ impl WorkspaceWindow {
         if pdf {
             pdf_source_view::prepare(id, cx);
         }
-        let base = app(cx).config.content_font_size;
+        let base = prefs(cx).content_font_size;
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         let size = if self.frame.bare {
             (base * flow.zoom as f32 * self.flow_scale(w)).clamp(5., 160.)
         } else {
             flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame)
         };
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let reading = !pdf && tab(cx, id).mode() == ViewMode::Reading;
         let grid = reading
             && tab(cx, id)
@@ -1741,7 +1741,7 @@ impl WorkspaceWindow {
                 || flow.range().is_empty()
                 || flow.marked.is_some()
                 || flow.motion.running()
-                || !app(cx).config.show_selection_bar
+                || !prefs(cx).show_selection_bar
             {
                 return None;
             }
@@ -1898,7 +1898,7 @@ impl WorkspaceWindow {
                         if input_ready {
                             w.handle_input(&focus, ElementInputHandler::new(b, input), cx);
                         }
-                        let wrap = app(cx).config.source_word_wrap;
+                        let wrap = window_prefs(w, cx).source_word_wrap;
                         // 先画、再看插入点是否真的出界。刚换行时新项还没量过，
                         // bounds_for_item 返回 None 并不等于它在屏幕之外。
                         let entry = tab_mut(cx, id);
@@ -2000,7 +2000,7 @@ impl WorkspaceWindow {
                     .text_color(t.surface)
                     .child(format!(
                         "{} px　{:.0}%",
-                        app(cx).config.content_font_size,
+                        prefs(cx).content_font_size,
                         flow.zoom * 100.
                     )),
             );

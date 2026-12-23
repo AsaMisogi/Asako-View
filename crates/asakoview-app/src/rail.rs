@@ -165,7 +165,7 @@ impl WorkspaceWindow {
     fn grab_rail(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
         let mini = doc(cx, id).capabilities().thumbnails
-            && (app(cx).config.minimap_rail || self.ui.rail.value() > 0.);
+            && (prefs(cx).minimap_rail || self.ui.rail.value() > 0.);
         let y = self.local(e.position, cx).1;
         let s = edit(cx, id);
         s.brake(Instant::now());
@@ -211,7 +211,7 @@ impl WorkspaceWindow {
     ) -> Div {
         let t = theme(cx);
         let mini = doc(cx, id).capabilities().thumbnails
-            && (app(cx).config.minimap_rail || self.ui.rail.value() > 0.);
+            && (prefs(cx).minimap_rail || self.ui.rail.value() > 0.);
         let dragging = matches!(self.drag, Some(Drag::Rail(_)));
         let s = edit(cx, id);
         let map = Map::new(s, v, mini);
@@ -335,7 +335,13 @@ impl WorkspaceWindow {
     }
 }
 
-fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div {
+fn micro_page(
+    id: TabId,
+    page: usize,
+    map: &Map,
+    t: Theme,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Div {
     let y = (page as f64 * map.step - map.offset) as f32;
     let s = doc(cx, id);
     let dim = s.layout.size(page);
@@ -353,7 +359,7 @@ fn micro_page(id: TabId, page: usize, map: &Map, t: Theme, cx: &mut App) -> Div 
     let key = canvas::thumbnail(
         s,
         page,
-        s.capabilities().paper_invert && app(cx).config.dark_invert,
+        s.capabilities().paper_invert && prefs(cx).dark_invert,
     );
     let cached = state(cx).cache.lru.get(&key).cloned();
     let active = y < (map.top + map.extent) as f32 && y + map.step as f32 > map.top as f32;
@@ -545,7 +551,7 @@ mod tests {
     fn minimap_preserves_both_targets_in_a_spread() {
         let mut s = test_session();
         for mode in [ScrollMode::Continuous, ScrollMode::Paged] {
-            s.arrange(&AppConfig {
+            s.arrange(&WindowPrefs {
                 page_layout: PageLayoutMode::Double,
                 scroll_mode: mode,
                 spread_order: SpreadOrder::RightToLeft,

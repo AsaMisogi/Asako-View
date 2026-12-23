@@ -1055,7 +1055,7 @@ impl WorkspaceWindow {
                 let up = matches!(key, "up" | "pageup");
                 let step = if key.starts_with("page") {
                     (f32::from(w.viewport_size().height)
-                        / (app(cx).config.content_font_size * flow.zoom as f32 * 1.7))
+                        / (prefs(cx).content_font_size * flow.zoom as f32 * 1.7))
                         .max(1.) as usize
                 } else {
                     1

@@ -84,8 +84,15 @@ pub fn themes() -> [Swatch; 4] {
         ),
     ]
 }
-pub fn theme(cx: &App) -> Theme {
-    let id = &app(cx).config.theme_id;
+pub fn theme(cx: &Context<WorkspaceWindow>) -> Theme {
+    colors(cx, prefs(cx))
+}
+pub fn window_prefs<'a>(w: &Window, cx: &'a App) -> &'a WindowPrefs {
+    let a = app(cx);
+    a.config.prefs(a.routing.name(w))
+}
+pub fn colors(cx: &App, prefs: &WindowPrefs) -> Theme {
+    let id = &prefs.theme_id;
     let list = &app(cx).mods.themes;
     list.iter().find(|t| &t.id == id).unwrap_or(&list[0]).colors
 }
@@ -99,13 +106,13 @@ pub fn col() -> Div {
 pub fn ui_size(base: f32) -> gpui::Rems {
     gpui::rems(base / 16.)
 }
-pub fn mono_family(cx: &App) -> String {
-    text_view::family(&app(cx).config.fonts.mono_font, "Consolas")
+pub fn mono_family(cx: &Context<WorkspaceWindow>) -> String {
+    text_view::family(&prefs(cx).fonts.mono_font, "Consolas")
 }
-pub fn ui_family(cx: &App) -> String {
-    text_view::family(&app(cx).config.fonts.ui_font, "Microsoft YaHei UI")
+pub fn ui_family(cx: &Context<WorkspaceWindow>) -> String {
+    text_view::family(&prefs(cx).fonts.ui_font, "Microsoft YaHei UI")
 }
-pub fn mono(cx: &App) -> Div {
+pub fn mono(cx: &Context<WorkspaceWindow>) -> Div {
     div().font_family(mono_family(cx)).text_size(ui_size(14.))
 }
 pub fn line(t: Theme) -> Div {
@@ -170,8 +177,9 @@ fn only_actions_split_shortcuts() {
 }
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = window_prefs(w, cx);
+        let t = colors(cx, c);
         row()
             .max_w(px(360.))
             .gap_2()
@@ -181,11 +189,12 @@ impl Render for Tip {
             .px_2()
             .py_1()
             .text_size(ui_size(12.))
-            .font_family(ui_family(cx))
+            .font_family(text_view::family(&c.fonts.ui_font, "Microsoft YaHei UI"))
             .child(div().min_w_0().child(self.label.clone()))
             .when_some(self.key, |r, key| {
                 r.child(
-                    mono(cx)
+                    div()
+                        .font_family(text_view::family(&c.fonts.mono_font, "Consolas"))
                         .flex_none()
                         .text_size(ui_size(12.))
                         .border_1()
@@ -236,7 +245,7 @@ impl WorkspaceWindow {
     }
     pub fn glyph(&self, id: IconId, n: f32, on: bool, color: Rgba, cx: &App) -> Div {
         let pose = self.ui.icons.borrow_mut().pose(id, on);
-        self.paint_glyph(id, n, pose, color, theme(cx).accent)
+        self.paint_glyph(id, n, pose, color, colors(cx, self.preferences(cx)).accent)
     }
     pub fn paint_glyph(
         &self,

@@ -213,7 +213,11 @@ impl WorkspaceWindow {
             let index = d.insert_index.min(target.nav.tabs.len());
             target.nav.tabs.insert(index, id);
             let owner = cx.entity_id();
-            tab_mut(cx, id).transfer_to(owner);
+            let a = state(cx);
+            a.sessions
+                .get_mut(&id)
+                .unwrap()
+                .transfer_to(owner, a.config.prefs(a.routing.scope(owner)));
             if let Some(slot) = d.column {
                 target.insert_column(id, slot, other, cx);
             } else {

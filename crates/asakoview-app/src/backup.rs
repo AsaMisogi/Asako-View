@@ -82,10 +82,12 @@ impl AppState {
         self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();
-        for s in self.sessions.values_mut().filter_map(TabEntry::pdf_mut) {
-            s.free_anchor = self.config.free_zoom_anchor;
-            s.arrange(&self.config);
-            s.gap(self.config.page_gap);
+        for entry in self.sessions.values_mut() {
+            let c = self.config.prefs(self.routing.scope(entry.owner));
+            let Some(s) = entry.pdf_mut() else { continue };
+            s.free_anchor = c.free_zoom_anchor;
+            s.arrange(c);
+            s.gap(c.page_gap);
             s.invalidate_content();
         }
     }
@@ -155,7 +157,7 @@ impl WorkspaceWindow {
         {
             return self.notify(tr("请等待当前文档操作完成"), cx);
         }
-        let mut tabs = self.nav.tabs.clone();
+        let mut windows = vec![self.session_snapshot(true, cx)];
         for h in cx
             .windows()
             .into_iter()
@@ -171,11 +173,11 @@ impl WorkspaceWindow {
                 {
                     return self.notify(tr("请先完成其他窗口的操作或等待文档打开"), cx);
                 }
-                tabs.extend_from_slice(&v.nav.tabs);
+                windows.push(v.session_snapshot(false, cx));
             }
         }
         let a = state(cx);
-        a.snapshot(&tabs, self.nav.active);
+        a.record_windows(windows, true);
         let drain = a.pause_writers();
         cx.refresh_windows();
         let work = cx.background_spawn(async move {

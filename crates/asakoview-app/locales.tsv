@@ -879,3 +879,49 @@ B站空间	B站空間	Bilibili	Bilibili
 路径过长，请从官网下载并安装 Calibre	路徑過長，請從官網下載並安裝 Calibre	Path too long. Install Calibre from the official site.	パスが長すぎます。公式サイトから Calibre を導入してください。
 启动安全模式前，请先退出正在运行的阅读器（包括托盘）。	啟動安全模式前，請先結束執行中的閱讀器（含系統匣）。	Quit the running reader, including its tray icon, before starting in safe mode.	セーフモードの起動前に、通知領域を含めてアプリを終了してください。
 未获更新授权或安装文件验证失败，阅读器保持打开	未取得更新授權或安裝檔驗證失敗，閱讀器仍保持開啟	Update not approved or files failed verification. The reader is still open.	更新が許可されなかったか、ファイルの検証に失敗しました。アプリは終了していません。
+偏好设置	偏好設定	Preferences	環境設定
+关闭工作区管理|Esc	關閉工作區管理|Esc	Close workspaces|Esc	ワークスペース管理を閉じる|Esc
+关闭时按上方设置记忆标签。最小化保留全部标签。Ctrl+Q 完全退出。	關閉時依上方設定記憶分頁。最小化保留所有分頁。Ctrl+Q 完全結束。	Close follows session settings. Minimize keeps all tabs. Ctrl+Q quits.	閉じるときは上の設定に従います。最小化は全タブを保持。Ctrl+Q で終了。
+关闭最后一个窗口后驻留托盘	關閉最後一個視窗後常駐系統匣	Stay in tray after the last window closes	最後のウィンドウを閉じても通知領域に常駐
+切换到工作区	切換到工作區	Switch to workspace	切り替え
+切换工作区	切換工作區	Switch workspace	ワークスペースを切り替え
+删除工作区	刪除工作區	Delete workspace	削除
+加入全部标签	加入所有分頁	Add all tabs	全タブを追加
+双击关闭标签页	按兩下關閉分頁	Double-click to close a tab	ダブルクリックでタブを閉じる
+另存为工作区文件…	另存為工作區檔案…	Save workspace as…	名前を付けて保存…
+图片右键菜单	圖片右鍵選單	Image context menu	画像の右クリックメニュー
+导入工作区文件	匯入工作區檔案	Import workspace	ワークスペースを読み込む
+工作区	工作區	Workspaces	ワークスペース
+工作区名称	工作區名稱	Workspace name	ワークスペース名
+工作区名称需为 1–40 个字符	工作區名稱需為 1–40 個字元	Use 1–40 characters for the workspace name	名前は 1～40 文字で入力してください
+已保存工作区文件	已儲存工作區檔案	Workspace saved	ワークスペースを保存しました
+已有同名工作区	已有同名工作區	A workspace with that name already exists	同名のワークスペースがあります
+已还原默认值	已還原預設值	Defaults restored	既定値に戻しました
+文件已存在，请换一个名称	檔案已存在，請換一個名稱	File exists. Choose another name.	ファイルが存在します。別の名前を指定してください
+新建工作区	新增工作區	New workspace	新規作成
+普通窗口	一般視窗	Regular window	通常ウィンドウ
+每个工作区都有独立的窗口、标签和偏好。	每個工作區都有獨立的視窗、分頁和偏好。	Each workspace has its own window, tabs and preferences.	ワークスペースごとにウィンドウ、タブ、設定を管理します。
+添加到工作区	加入工作區	Add to workspace	ワークスペースに追加
+添加文件或文件夹，或把当前窗口的标签加入这里。	加入檔案、資料夾或目前視窗的分頁。	Add files, folders or tabs from this window.	ファイル、フォルダー、またはこのウィンドウのタブを追加します。
+添加菜单	新增選單	Add menu	メニューを追加
+点击顶栏工作区图标切换或管理。关闭自动分流后，双击文件使用普通窗口。	點選頂端工作區圖示切換或管理。關閉自動分流後，按兩下檔案使用一般視窗。	Use the workspace icon to switch or manage. Turn off to open files in a regular window.	上部のアイコンから切り替え・管理できます。オフにすると通常ウィンドウで開きます。
+确认删除工作区	確認刪除工作區	Confirm deletion	削除を確定
+移除菜单	移除選單	Remove menu	メニューを削除
+管理工作区	管理工作區	Manage workspaces	ワークスペースを管理
+系统托盘（全局）	系統匣（全域）	System tray (global)	通知領域（共通）
+自动在所属工作区打开文件（全局）	自動在所屬工作區開啟檔案（全域）	Open files in their workspace (global)	所属ワークスペースで開く（共通）
+输入名称新建工作区，或导入工作区文件。	輸入名稱新增工作區，或匯入工作區檔案。	Enter a name to create a workspace or import one.	名前を入力して作成するか、ファイルを読み込みます。
+还原全局设置	還原全域設定	Reset global settings	共通設定をリセット
+还原全局设置？	還原全域設定？	Reset global settings?	共通設定をリセットしますか？
+还原当前窗口的偏好设置？	還原目前視窗的偏好設定？	Reset preferences for this window?	このウィンドウの設定をリセットしますか？
+还原默认值	還原預設值	Restore defaults	既定値に戻す
+通过AsakoView编辑 · 通过AsakoView批量编辑	透過AsakoView編輯 · 透過AsakoView批次編輯	Edit with AsakoView · Batch edit with AsakoView	AsakoView で編集・一括編集
+重置外观、阅读、看图和标签偏好。不删除收藏、文档、批注或阅读进度。	重設外觀、閱讀、看圖和分頁偏好。保留收藏、文件、註記和閱讀進度。	Reset appearance, reading, image and tab preferences. Keep favorites, documents, annotations and progress.	外観、閲覧、画像、タブ設定を戻します。お気に入り、文書、注釈、読書位置は保持します。
+重置语言、自动分流、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。	重設語言、自動分流、系統匣、快取與更新偏好。不改變 Windows 整合或個人資料。	Reset language, routing, tray, cache and update preferences. Keep Windows integration and personal data.	言語、自動振り分け、通知領域、キャッシュ、更新設定を戻します。Windows 連携と個人データは保持します。
+随 Windows 启动（全局）	隨 Windows 啟動（全域）	Windows startup (global)	Windows 起動時（共通）
+界面语言（全局）	介面語言（全域）	Language (global)	言語（共通）
+纹理缓存上限（全局）· MB	紋理快取上限（全域）· MB	Texture cache (global) · MB	描画キャッシュ（共通）· MB
+设置	設定	Settings	設定
+批量编辑图片…	批次編輯圖片…	Batch edit images…	画像を一括編集…
+通过AsakoView编辑	透過AsakoView編輯	Edit with AsakoView	AsakoView で編集
+通过AsakoView批量编辑	透過AsakoView批次編輯	Batch edit with AsakoView	AsakoView で一括編集

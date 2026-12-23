@@ -93,8 +93,8 @@ impl<'a> Menu<'a> {
                 anim::IconId("menu", glyph, id),
                 16.,
                 match glyph {
-                    "minimap" => app(cx).config.minimap_rail,
-                    "selbar" => app(cx).config.show_selection_bar,
+                    "minimap" => prefs(cx).minimap_rail,
+                    "selbar" => prefs(cx).show_selection_bar,
                     "focus" => self.owner.clean,
                     _ => false,
                 },
@@ -164,6 +164,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let mut m = Menu::new(self, t);
         m.item(tr("打开文件…"), "open", Open, "Ctrl+O", cx);
+        m.item(tr("管理工作区"), "workspace", Workspaces, "", cx);
         m.item(tr("收藏夹"), "star", Favorites, "Ctrl+D", cx);
         m.item(tr("打开文件夹…"), "tree", OpenDirectory, "", cx);
         m.item(
@@ -266,7 +267,7 @@ impl WorkspaceWindow {
             .absolute()
             .left(px(8.))
             .top(px(36.))
-            .w(px(310. * app(cx).config.ui_font_scale.max(1.)))
+            .w(px(310. * prefs(cx).ui_font_scale.max(1.)))
             .p(px(6.))
             .child(
                 col()
@@ -278,7 +279,7 @@ impl WorkspaceWindow {
     }
     fn theme_menu(&self, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let a = self.theme_anchor.get();
         let dims = w.viewport_size();
         let width = px(264. * c.ui_font_scale.max(1.));
@@ -370,7 +371,7 @@ impl WorkspaceWindow {
     fn context_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
         use annotations::Annotate::*;
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let mut m = Menu::new(self, theme(cx));
         let body = p.y >= px(self.header(cx));
         let selected = self.nav.reading().is_some_and(|id| {
@@ -420,6 +421,7 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading() {
             m.item(tab(cx, id).mode_command(), "book", Mode, "Ctrl+E", cx);
         }
+        m.item(tr("管理工作区"), "workspace", Workspaces, "", cx);
         m.item(tr("收藏夹"), "star", Favorites, "Ctrl+D", cx);
         m.item(
             if self.frame.locked {
@@ -617,7 +619,7 @@ impl WorkspaceWindow {
     pub fn track_hud_page(&mut self, id: TabId, page: usize, cx: &Context<Self>) {
         // 即使被遮住也记录基线，避免关闭设置时补弹一次旧翻页。
         let prev = self.last_hud_page.replace((id, page));
-        let c = &app(cx).config;
+        let c = prefs(cx);
         if prev.is_some_and(|(old, p)| old == id && p != page)
             && c.show_hud_on_page_change
             && self.hud_visible(cx)
@@ -629,7 +631,7 @@ impl WorkspaceWindow {
     }
     pub fn pulse_hud(&mut self, cx: &Context<Self>) {
         self.hud_dismissed = false;
-        if !self.hud_visible(cx) || app(cx).config.hud != BarPolicy::Default || self.clean {
+        if !self.hud_visible(cx) || prefs(cx).hud != BarPolicy::Default || self.clean {
             return;
         }
         self.pulse_until(None, 1850, cx);
@@ -696,9 +698,13 @@ impl WorkspaceWindow {
         if alpha == 0. {
             return None;
         }
-        let t = theme(cx);
+        let t = colors(cx, self.preferences(cx));
         Some(
-            mono(cx)
+            div()
+                .font_family(text_view::family(
+                    &self.preferences(cx).fonts.mono_font,
+                    "Consolas",
+                ))
                 .absolute()
                 .bottom(px(20.))
                 .right(px(self.rail_width() + self.find_width + 20.))
@@ -738,12 +744,13 @@ impl WorkspaceWindow {
         self.set_near(near, cx);
     }
     pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
-        let mode = app(cx).config.hud;
+        let mode = self.preferences(cx).hud;
+        let collapsed = self.preferences(cx).bars_collapsed;
         let blocked = self.blocks_hud() || self.hud_dismissed;
         let h = &mut self.hud_state;
         // 显式隐藏时立即释放输入框，避免和独立 Ctrl+G 同时响应；
         // 临时遮挡则从当前透明度继续退场，常显策略也可被单次收起。
-        if self.frame.bare || app(cx).config.bars_collapsed || !mode.visible(self.clean) {
+        if self.frame.bare || collapsed || !mode.visible(self.clean) {
             h.alpha = Default::default();
             return 0.;
         }
@@ -852,7 +859,7 @@ impl WorkspaceWindow {
         let narrow = s.dimensions.0 < 365.;
         let slot = if narrow { 24. } else { 30. };
         let sep = || line(t).mx(px(if narrow { 2. } else { 6. }));
-        let gap = app(cx).config.page_gap;
+        let gap = prefs(cx).page_gap;
         let compact = self.compact_hud(w);
         let mut pill = row()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
@@ -1031,7 +1038,7 @@ impl WorkspaceWindow {
     fn reading_choices(&self, live: bool, compact: bool, cx: &Cx) -> Div {
         use Cmd::*;
         let t = theme(cx);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let mut rows = col().flex_none();
         let choices = [
             (
@@ -1125,7 +1132,7 @@ impl WorkspaceWindow {
         use Cmd::*;
         let t = theme(cx);
         let s = doc(cx, id);
-        let c = &app(cx).config;
+        let c = prefs(cx);
         let caps = s.capabilities();
         let anchor = self.view_anchor.get();
         let dims = w.viewport_size();
@@ -1259,6 +1266,7 @@ impl WorkspaceWindow {
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
+            (Workspaces, tr("管理工作区"), "workspace", ""),
             (Favorites, tr("收藏夹"), "favorites", "Ctrl+D"),
             (Borderless, tr("切换无边框"), "borderless", "F10"),
             (Split(None), tr("切换分栏对照"), "split", "Ctrl+\\"),
@@ -1568,7 +1576,7 @@ impl WorkspaceWindow {
         let sheets = &self.ui.sheets;
         let dark = matches!(
             self.modal,
-            Modal::Settings | Modal::Palette | Modal::Favorites
+            Modal::Settings | Modal::Palette | Modal::Favorites | Modal::Workspaces
         );
         let settings_live = self.modal == Modal::Settings;
         let palette_live = self.modal == Modal::Palette;
@@ -1592,6 +1600,7 @@ impl WorkspaceWindow {
                     | Modal::EncodingMenu(_)
                     | Modal::ThemeMenu
                     | Modal::FileMenu
+                    | Modal::WorkspaceMenu
             )
         {
             // 关闭菜单是窗口动作，不应走 Deselect：图片、空白页和扫描件无选区，
@@ -1660,6 +1669,10 @@ impl WorkspaceWindow {
             }
             Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::WorkspaceMenu => {
+                root = root.child(self.workspace_menu(w, cx).opacity(alpha).mt(rise))
+            }
+            Modal::Workspaces => root = root.child(self.workspace_panel(w, cx)),
             Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
             Modal::Recent(p) => {
                 root = root.child(self.recent_menu(p, w, cx).opacity(alpha).mt(rise))
@@ -1668,7 +1681,7 @@ impl WorkspaceWindow {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
             Modal::Tab(id, x, y) => {
-                let width = px(192. * app(cx).config.ui_font_scale.max(1.));
+                let width = px(192. * prefs(cx).ui_font_scale.max(1.));
                 let mut menu = panel(t)
                     .absolute()
                     .left(px(x).min(dims.width - width - px(8.)))
@@ -1830,7 +1843,7 @@ impl WorkspaceWindow {
                                 anim::IconId("presets", name, 0),
                                 label,
                                 cmd,
-                                cmd == Cmd::Seam && app(cx).config.page_gap == 0.,
+                                cmd == Cmd::Seam && prefs(cx).page_gap == 0.,
                                 cx,
                             ));
                         }

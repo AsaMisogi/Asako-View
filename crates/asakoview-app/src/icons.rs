@@ -56,6 +56,8 @@ parts! {
     TOP_ARROW line "M12 21V8M6 14L12 8L18 14";
     WEB line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z";
     MERIDIAN line "M3 12h18M12 3C6 8 6 16 12 21C18 16 18 8 12 3Z";
+    WORKSPACE line "M3 10 12 5l9 5-9 5z";
+    WORKSPACE_BASE line "M3 15l9 5 9-5";
     PAIR line "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z";
     PAIR_DIVIDER line "M12 4V20";
     FAVORITE_BG fill "M12 4l2.5 5 5.5 1-4 4 1 5-5-2.7L7 19l1-5-4-4 5.5-1Z";
@@ -290,7 +292,7 @@ catalog! {
         Book => "book",
         File => "file",
         Picture => "picture",
-        Bare => "bare", Pin => "pin", Top => "top", Web => "web", Pair => "pair",Star => "star",
+        Bare => "bare", Pin => "pin", Top => "top", Web => "web", Workspace => "workspace", Pair => "pair",Star => "star",
         Tree => "tree",
     Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
@@ -329,6 +331,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Web => {
             draw(part(WEB));
             draw(part(MERIDIAN).turn(25. * v));
+        }
+        Glyph::Workspace => {
+            draw(part(WORKSPACE).shift(0., -v));
+            draw(part(WORKSPACE_BASE).shift(0., v));
         }
         Glyph::Pair => {
             draw(part(PAIR));
@@ -633,8 +639,8 @@ impl StaticIcon {
     }
 }
 impl gpui::RenderOnce for StaticIcon {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.text_color(theme(cx).ink)
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.text_color(colors(cx, window_prefs(w, cx)).ink)
     }
 }
 pub fn paint(
@@ -756,6 +762,7 @@ mod tests {
     fn complete_catalog_only_addresses_static_masks() {
         let names = [
             "bare",
+            "workspace",
             "pair",
             "star",
             "pin",

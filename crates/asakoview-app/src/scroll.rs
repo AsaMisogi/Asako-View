@@ -108,7 +108,7 @@ impl WorkspaceWindow {
         if dy == 0. {
             return;
         }
-        let instant = delta.precise() || cx.reduce_motion() || app(cx).config.reduce_motion;
+        let instant = delta.precise() || cx.reduce_motion() || prefs(cx).reduce_motion;
         let previous = self
             .scroll_motion
             .as_ref()

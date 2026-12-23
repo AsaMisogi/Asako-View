@@ -306,7 +306,9 @@ impl WorkspaceWindow {
                         }
                     },
                     move |_, _, w, cx| {
-                        pic(cx, id).editor.paint(w, theme(cx), typing);
+                        pic(cx, id)
+                            .editor
+                            .paint(w, colors(cx, window_prefs(w, cx)), typing);
                     },
                 )
                 .size_full(),

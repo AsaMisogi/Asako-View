@@ -53,11 +53,16 @@ impl TabEntry {
         trf!("切换{reading} / {source}", [reading, source])
     }
 
-    pub fn transfer_to(&mut self, owner: gpui::EntityId) {
+    pub fn transfer_to(&mut self, owner: gpui::EntityId, prefs: &WindowPrefs) {
         self.owner = owner;
         if let Some(s) = self.pdf_mut() {
             s.owner = owner;
             s.visible = true;
+            s.free_anchor = prefs.free_zoom_anchor;
+            if s.capabilities().paginated {
+                s.arrange(prefs);
+                s.gap(prefs.page_gap);
+            }
         }
     }
     pub fn dirty(&self, notes: &annotations::Notes) -> bool {
@@ -136,6 +141,10 @@ impl TabEntry {
             TabContent::Pdf(s) if s.source.active => Some(&mut s.source.flow),
             _ => None,
         }
+    }
+    pub fn session_path(&self) -> Option<PathBuf> {
+        self.path()
+            .or_else(|| self.tree.as_ref().map(|tree| tree.root.clone()))
     }
     pub fn path(&self) -> Option<PathBuf> {
         match &self.content {
@@ -560,7 +569,7 @@ pub struct TextSession {
     pub inline: Option<InlineEdit>,
 }
 impl TextSession {
-    pub fn new(file: SharedFile, c: &AppConfig) -> Self {
+    pub fn new(file: SharedFile, c: &AppConfig, restore: bool) -> Self {
         let mut s = Self {
             find: None,
             first_col: 0,
@@ -570,7 +579,7 @@ impl TextSession {
             inline: None,
         };
         let f = s.file.borrow();
-        if c.restore_reading_position
+        if restore
             && let Some(mark) = c
                 .text_bookmarks
                 .iter()
@@ -718,7 +727,13 @@ impl WorkspaceWindow {
         if recent && let Some(path) = file.borrow().path.clone() {
             a.recent(path);
         }
-        let mut s = TextSession::new(file, &a.config);
+        let mut s = TextSession::new(
+            file,
+            &a.config,
+            a.config
+                .prefs(a.routing.scope(owner))
+                .restore_reading_position,
+        );
         if draft {
             let file = s.file.clone();
             if file.borrow().office.is_some() {
@@ -834,7 +849,7 @@ mod tests {
         f.buf = TextBuffer::new(raw);
         f.preview = Preview::build(raw, SyntaxLang::Markdown, false, 0);
         let file = Rc::new(RefCell::new(f));
-        let mut s = TextSession::new(file.clone(), &AppConfig::default());
+        let mut s = TextSession::new(file.clone(), &AppConfig::default(), true);
         s.flow.move_to(2, false);
         s.bind_inline(&file.borrow());
         let mut f = file.borrow_mut();

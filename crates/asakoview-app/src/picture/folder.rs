@@ -73,7 +73,7 @@ fn scan(path: &Path, prefs: &PicturePrefs) -> std::io::Result<Vec<PathBuf>> {
 impl WorkspaceWindow {
     pub(crate) fn refresh_folder(&mut self, id: TabId, _: &mut Window, cx: &mut Context<Self>) {
         let path = pic(cx, id).path.clone();
-        let prefs = app(cx).config.pictures.clone();
+        let prefs = prefs(cx).pictures.clone();
         let job = cx.background_spawn(async move { scan(&path, &prefs) });
         let task = cx.spawn(async move |_, cx| {
             let result = job.await;

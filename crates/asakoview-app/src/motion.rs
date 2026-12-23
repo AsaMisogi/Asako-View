@@ -587,7 +587,7 @@ mod tests {
     fn spread_refits_on_resize_until_manual_zoom() {
         for mode in [ScrollMode::Continuous, ScrollMode::Paged] {
             let mut s = test_session();
-            s.arrange(&AppConfig {
+            s.arrange(&WindowPrefs {
                 page_layout: PageLayoutMode::Double,
                 scroll_mode: mode,
                 ..Default::default()
@@ -613,7 +613,7 @@ mod tests {
         let t = Instant::now();
         for (mode, step) in [(PageLayoutMode::Single, 1), (PageLayoutMode::Double, 2)] {
             let mut s = test_session();
-            s.arrange(&AppConfig {
+            s.arrange(&WindowPrefs {
                 page_layout: mode,
                 scroll_mode: ScrollMode::Paged,
                 ..Default::default()

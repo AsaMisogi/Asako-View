@@ -101,7 +101,31 @@ impl WorkspaceWindow {
         match plan.target {
             Target::Quit => cx.quit(),
             Target::Update => self.apply_update(cx),
-            Target::Window => w.remove_window(),
+            Target::Window => {
+                let last = cx.windows().len() == 1;
+                let snapshot = self.session_snapshot(true, cx);
+                state(cx).record_windows(vec![snapshot], last);
+                #[cfg(windows)]
+                if tray::will_hide(cx, true) {
+                    // 关闭不同于最小化：先通过保存检查，再释放标签及进行中的异步加载。
+                    self.load_epoch += 1;
+                    self.pending.clear();
+                    self.loading = 0;
+                    self.opening.dismiss(w, cx);
+                    self.modal = Modal::None;
+                    self.font_picker = None;
+                    for id in self.nav.tabs.clone() {
+                        self.remove_confirmed(id, false, w, cx);
+                    }
+                    state(cx).restoring.remove(&self.entity_id);
+                    state(cx).routing.closed(w.window_handle().window_id());
+                    self.parked = true;
+                    if tray::hide(w, cx, true) {
+                        return;
+                    }
+                }
+                w.remove_window()
+            }
             Target::Tabs(ids) => {
                 for id in ids {
                     self.remove_confirmed(id, false, w, cx);
@@ -522,7 +546,7 @@ mod tests {
         TabEntry {
             owner: owner.into(),
             tree: None,
-            content: TabContent::Text(TextSession::new(file.clone(), &AppConfig::default())),
+            content: TabContent::Text(TextSession::new(file.clone(), &AppConfig::default(), true)),
         }
     }
     #[test]

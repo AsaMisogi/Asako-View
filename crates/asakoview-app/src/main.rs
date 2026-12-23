@@ -55,10 +55,11 @@ use text_session::*;
 mod tray;
 mod welcome;
 mod window;
+mod workspaces;
 
 use app_state::*;
 use asakoview_core::{
-    config::{AppConfig, BarPolicy, Bookmark},
+    config::{AppConfig, BarPolicy, Bookmark, WindowPrefs},
     tile::*,
     viewport::*,
     *,
@@ -130,9 +131,14 @@ fn main() -> anyhow::Result<()> {
     let mut image_test = false;
     let mut safe = false;
     let mut minimized = false;
+    let mut intent = routing::Intent::Open;
     let mut paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
-        if arg == "--smoke-image" {
+        if arg == "--edit-image" {
+            intent = routing::Intent::Edit;
+        } else if arg == "--batch-edit" {
+            intent = routing::Intent::Batch;
+        } else if arg == "--smoke-image" {
             test = true;
             image_test = true;
         } else if arg == "--smoke-text" {
@@ -148,12 +154,21 @@ fn main() -> anyhow::Result<()> {
             paths.push(PathBuf::from(arg));
         }
     }
+    if intent != routing::Intent::Open {
+        anyhow::ensure!(
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+            tr("批量导出只接受支持的图片格式")
+        );
+    }
     let (sender, incoming) = async_channel::unbounded();
     #[cfg(windows)]
     let _instance = if test {
         None
     } else {
-        match instance::acquire(&paths, minimized, safe, sender) {
+        match instance::acquire(&paths, intent, minimized, safe, sender) {
             Ok(Some(owner)) => Some(owner),
             Ok(None) => return Ok(()),
             Err(error) => {
@@ -280,25 +295,14 @@ placement=["palette"]
                 }
             }
             mods::reload(cx);
-            let from_session = paths.is_empty();
-            let startup = app(cx).config.startup(paths);
-            // 命令行打开不改变批处理顺序，空主页不占用恢复保护。
-            let restoring = from_session && !startup.files.is_empty();
             let open = open_window(None, None, minimized && cfg!(windows), cx);
             cx.spawn(async move |cx| match open.await {
                 Ok(handle) => {
                     let _ = handle.update(cx, |this, w, cx| {
                         if test {
-                            this.load_tabs(startup.files, None, w, cx);
+                            this.load_tabs(paths, None, w, cx);
                         } else {
-                            routing::start(
-                                handle,
-                                startup.files,
-                                restoring.then_some(startup.active),
-                                minimized,
-                                incoming,
-                                cx,
-                            );
+                            routing::start(handle, paths, intent, minimized, incoming, cx);
                             asakoview_update::started();
                             if !safe && app(cx).config.check_updates {
                                 updates::startup(cx);

@@ -184,9 +184,17 @@ pub struct FontConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    pub paths: Vec<PathBuf>,
+    #[serde(default = "WindowPrefs::workspace")]
+    pub prefs: WindowPrefs,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FavoriteGroup {
     /// 旧收藏不会因升级自动接管外部打开请求。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace: bool,
     pub name: String,
     pub paths: Vec<PathBuf>,
@@ -194,10 +202,32 @@ pub struct FavoriteGroup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    // 保留普通窗口原来的顶层 TOML 键，升级不改用户已经明确保存的偏好。
+    #[serde(flatten)]
+    pub ordinary: WindowPrefs,
+    pub favorites: Vec<FavoriteGroup>,
+    pub workspaces: Vec<Workspace>,
+    pub focused_workspace: Option<String>,
     pub route_workspaces: bool,
     pub language: Language,
     pub check_updates: bool,
     pub update_source: UpdateSource,
+    pub text_bookmarks: Vec<crate::TextBookmark>,
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+    pub autostart_minimized: bool,
+    pub cache_limit_mb: usize,
+    pub recent_files: Vec<PathBuf>,
+    pub bookmarks: Vec<Bookmark>,
+    pub disabled_plugins: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPrefs {
+    pub double_click_close: bool,
+    pub resume_on_start: bool,
     pub pictures: PicturePrefs,
     pub fonts: FontConfig,
     pub ui_font_scale: f32,
@@ -208,11 +238,6 @@ pub struct AppConfig {
     #[serde(deserialize_with = "read_margin")]
     pub reading_margin_pct: u8,
     pub bars_collapsed: bool,
-    pub text_bookmarks: Vec<crate::TextBookmark>,
-    pub minimize_to_tray: bool,
-    pub close_to_tray: bool,
-    pub autostart: bool,
-    pub autostart_minimized: bool,
     pub open_in_new_window: bool,
     pub show_recent_on_home: bool,
     pub keep_open_files: bool,
@@ -238,13 +263,8 @@ pub struct AppConfig {
     /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
     pub reduce_motion: bool,
     pub window_shadow: bool,
-    pub favorites: Vec<FavoriteGroup>,
     pub toolbar: BarPolicy,
     pub hud: BarPolicy,
-    pub cache_limit_mb: usize,
-    pub recent_files: Vec<PathBuf>,
-    pub bookmarks: Vec<Bookmark>,
-    pub disabled_plugins: Vec<String>,
 }
 fn read_margin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     Ok(i64::deserialize(d)?.clamp(0, 35) as u8)
@@ -253,10 +273,48 @@ fn read_margin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            ordinary: WindowPrefs::default(),
+            focused_workspace: None,
             check_updates: true,
             route_workspaces: true,
             language: Language::System,
             update_source: UpdateSource::Auto,
+            text_bookmarks: vec![],
+            minimize_to_tray: false,
+            close_to_tray: false,
+            autostart: false,
+            autostart_minimized: false,
+            workspaces: vec![],
+            favorites: vec![FavoriteGroup {
+                workspace: false,
+                name: "我的收藏".into(),
+                paths: vec![],
+            }],
+            cache_limit_mb: 256,
+            recent_files: vec![],
+            bookmarks: vec![],
+            disabled_plugins: vec![],
+        }
+    }
+}
+
+impl std::ops::Deref for AppConfig {
+    type Target = WindowPrefs;
+    fn deref(&self) -> &WindowPrefs {
+        &self.ordinary
+    }
+}
+impl std::ops::DerefMut for AppConfig {
+    fn deref_mut(&mut self) -> &mut WindowPrefs {
+        &mut self.ordinary
+    }
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            double_click_close: true,
+            resume_on_start: true,
             fonts: FontConfig::default(),
             pictures: Default::default(),
             ui_font_scale: 1.,
@@ -265,14 +323,9 @@ impl Default for AppConfig {
             reading_line_numbers: false,
             reading_margin_pct: 14,
             bars_collapsed: false,
-            text_bookmarks: vec![],
-            minimize_to_tray: false,
-            close_to_tray: false,
-            autostart: false,
-            autostart_minimized: false,
             open_in_new_window: false,
             show_recent_on_home: true,
-            keep_open_files: true,
+            keep_open_files: false,
             restore_last_session: true,
             restore_reading_position: true,
             last_session: LastSession::default(),
@@ -289,17 +342,8 @@ impl Default for AppConfig {
             dark_invert: false,
             reduce_motion: false,
             window_shadow: true,
-            favorites: vec![FavoriteGroup {
-                workspace: false,
-                name: "我的收藏".into(),
-                paths: vec![],
-            }],
             toolbar: BarPolicy::Default,
             hud: BarPolicy::Default,
-            cache_limit_mb: 256,
-            recent_files: vec![],
-            bookmarks: vec![],
-            disabled_plugins: vec![],
         }
     }
 }
@@ -322,7 +366,71 @@ pub enum UpdateSource {
     GitHub,
 }
 
-impl AppConfig {
+#[derive(Serialize, Deserialize)]
+struct WorkspaceFile {
+    asakoview_workspace: u32,
+    workspace: Workspace,
+}
+impl Workspace {
+    pub fn save_as(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("asakoworkspace")),
+            "Expected .asakoworkspace"
+        );
+        let mut workspace = self.clone();
+        workspace.prefs.resume_on_start = false;
+        atomic_toml(
+            &WorkspaceFile {
+                asakoview_workspace: 1,
+                workspace,
+            },
+            path,
+        )
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        anyhow::ensure!(
+            fs::metadata(path)?.len() <= 8 * 1024 * 1024,
+            "Workspace too large"
+        );
+        let mut file: WorkspaceFile = toml::from_str(&fs::read_to_string(path)?)?;
+        let g = &mut file.workspace;
+        g.name = g.name.trim().to_owned();
+        anyhow::ensure!(
+            file.asakoview_workspace == 1
+                && !g.name.is_empty()
+                && g.name.chars().count() <= 40
+                && !g.name.chars().any(char::is_control)
+                && g.paths
+                    .iter()
+                    .chain(&g.prefs.last_session.files)
+                    .all(|p| p.is_absolute()),
+            "Invalid AsakoView workspace"
+        );
+        g.prefs.resume_on_start = false;
+        Ok(file.workspace)
+    }
+}
+impl WindowPrefs {
+    pub fn workspace() -> Self {
+        Self {
+            keep_open_files: true,
+            resume_on_start: false,
+            ..Self::default()
+        }
+    }
+    pub fn reset(&mut self, workspace: bool) {
+        let mut defaults = if workspace {
+            Self::workspace()
+        } else {
+            Self::default()
+        };
+        if defaults.keep_open_files {
+            defaults.last_session = std::mem::take(&mut self.last_session);
+            defaults.resume_on_start = self.resume_on_start;
+        }
+        *self = defaults;
+    }
     pub fn store_session(&mut self, files: Vec<PathBuf>, active: usize) {
         self.last_session = if self.keep_open_files {
             LastSession {
@@ -342,6 +450,18 @@ impl AppConfig {
             active: files.len().saturating_sub(1),
             files,
         }
+    }
+}
+impl AppConfig {
+    pub fn prefs(&self, name: Option<&str>) -> &WindowPrefs {
+        name.and_then(|n| self.workspaces.iter().find(|g| g.name == n))
+            .map(|g| &g.prefs)
+            .unwrap_or(&self.ordinary)
+    }
+    pub fn prefs_mut(&mut self, name: Option<&str>) -> &mut WindowPrefs {
+        name.and_then(|n| self.workspaces.iter_mut().find(|g| g.name == n))
+            .map(|g| &mut g.prefs)
+            .unwrap_or(&mut self.ordinary)
     }
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
@@ -369,6 +489,43 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_export_roundtrip_keeps_only_one_profile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = AppConfig::default();
+        let mut g = Workspace {
+            name: "读书".to_owned(),
+            paths: vec![dir.path().join("a.pdf")],
+            prefs: WindowPrefs::workspace(),
+        };
+        assert!(!c.keep_open_files && g.prefs.keep_open_files && c.double_click_close);
+        g.prefs.store_session(g.paths.clone(), 0);
+        g.prefs.theme_id = "night".into();
+        g.prefs.resume_on_start = true;
+        c.workspaces.push(g.clone());
+        let file = dir.path().join("读书.asakoworkspace");
+        g.save_as(&file)?;
+        let stored = Workspace::load(&file)?;
+        assert!(!stored.prefs.resume_on_start);
+        g.prefs.resume_on_start = false;
+        assert_eq!(stored, g);
+        let text = fs::read_to_string(&file)?;
+        assert!(!text.contains("favorites") && !text.contains("autostart"));
+        fs::write(
+            &file,
+            text.replace("asakoview_workspace = 1", "asakoview_workspace = 2"),
+        )?;
+        assert!(Workspace::load(&file).is_err());
+        c.content_font_size = 22.;
+        c.prefs_mut(Some("读书")).reset(true);
+        assert_eq!(c.content_font_size, 22.);
+        assert_eq!(c.workspaces[0].prefs.theme_id, "paper");
+        assert_eq!(c.workspaces[0].prefs.last_session.files, g.paths);
+        c.ordinary.reset(false);
+        assert!(!c.keep_open_files);
+        assert!(c.workspaces[0].prefs.keep_open_files);
+        Ok(())
+    }
     #[test]
     fn old_settings_and_motion_roundtrip() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -418,7 +575,7 @@ mod tests {
         let mut c: AppConfig = toml::from_str("[[bookmarks]]\npath='旧书.pdf'\npage=3\nzoom=2.25")?;
         assert!(
             c.show_recent_on_home
-                && c.keep_open_files
+                && !c.keep_open_files
                 && c.restore_last_session
                 && c.restore_reading_position
         );
@@ -435,6 +592,7 @@ mod tests {
             (b.rotation, b.page_offset_x, b.page_offset_y),
             (Rotation::R0, None, None)
         );
+        c.keep_open_files = true;
         let files = vec!["乙".into(), "甲".into(), "乙".into()];
         c.store_session(files.clone(), 1);
         assert_eq!(
@@ -540,7 +698,8 @@ mod tests {
         c.open_in_new_window = true;
         c.show_recent_on_home = false;
         c.restore_reading_position = false;
-        c.store_session(c.recent_files.clone(), 0);
+        c.keep_open_files = true;
+        c.ordinary.store_session(c.recent_files.clone(), 0);
         c.disabled_plugins.push("quote".into());
         c.save(&path)?;
         c.page_gap = 9.5;

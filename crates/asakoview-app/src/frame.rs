@@ -433,7 +433,7 @@ impl WorkspaceWindow {
                 }
             }
         }
-        let desired = self.frame.bare.then_some(app(cx).config.window_shadow);
+        let desired = self.frame.bare.then_some(window_prefs(w, cx).window_shadow);
         if self.frame.bare && self.frame.applied.is_none() {
             let screen = w.viewport_size();
             self.frame.reference = (screen.width.into(), screen.height.into());

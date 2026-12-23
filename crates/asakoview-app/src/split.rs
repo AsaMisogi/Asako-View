@@ -239,7 +239,7 @@ impl WorkspaceWindow {
         let n = ids.len() + usize::from(from.is_none());
         let slot = slot - usize::from(from.is_some_and(|i| i < slot));
         let width = f32::from(w.viewport_size().width) / n as f32;
-        let t = theme(cx);
+        let t = colors(cx, self.preferences(cx));
         Some(
             row()
                 .absolute()

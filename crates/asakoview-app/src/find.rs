@@ -357,7 +357,7 @@ impl WorkspaceWindow {
             return div();
         };
         let active = e.results().0 == i;
-        let height = 58. * app(cx).config.ui_font_scale.max(1.);
+        let height = 58. * prefs(cx).ui_font_scale.max(1.);
         div().h(px(height)).w_full().px(px(7.)).py(px(2.)).child(
             col()
                 .id(("search-match", i))

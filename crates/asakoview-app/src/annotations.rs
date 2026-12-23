@@ -683,7 +683,7 @@ impl WorkspaceWindow {
         }
         let editing = matches!(self.modal, Modal::Note(Some(_)));
         if (!note
-            && (!app(cx).config.show_selection_bar
+            && (!prefs(cx).show_selection_bar
                 || self.modal != Modal::None
                 || s.selection.lines.is_empty()))
             || self.drag.is_some()

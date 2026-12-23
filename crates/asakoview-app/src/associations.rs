@@ -203,28 +203,149 @@ mod windows {
         }
         Ok(())
     }
+    const MENU_STATE: &str = r"Software\AsakoView";
+    fn image_keys() -> impl Iterator<Item = (String, &'static str, &'static str)> {
+        DocumentKind::EXTENSIONS
+            .iter()
+            .filter(|(kind, _)| *kind == DocumentKind::Image)
+            .flat_map(|(_, exts)| exts.iter())
+            .flat_map(|ext| {
+                [
+                    ("Edit", "通过AsakoView编辑", "--edit-image"),
+                    ("BatchEdit", "通过AsakoView批量编辑", "--batch-edit"),
+                ]
+                .into_iter()
+                .map(move |(verb, label, flag)| {
+                    (
+                        format!(
+                            r"Software\Classes\SystemFileAssociations\.{ext}\shell\AsakoView.{verb}"
+                        ),
+                        label,
+                        flag,
+                    )
+                })
+            })
+    }
+    fn string(root: HKEY, key: &str, name: &str) -> Option<String> {
+        let mut buf = vec![0u16; 32768];
+        let mut bytes = (buf.len() * 2) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                root,
+                wide(key).as_ptr(),
+                wide(name).as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        (result == 0).then(|| {
+            String::from_utf16_lossy(&buf[..bytes as usize / 2])
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+    }
+    fn set(root: HKEY, key: &str, name: &str, value: &str) -> anyhow::Result<()> {
+        let data = wide(value);
+        let rc = unsafe {
+            RegSetKeyValueW(
+                root,
+                wide(key).as_ptr(),
+                wide(name).as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+        }
+        Ok(())
+    }
+    fn verbs(root: HKEY, exe: &str, enabled: bool) -> anyhow::Result<()> {
+        for (key, label, flag) in image_keys() {
+            let command = format!(r#""{exe}" {flag} "%1""#);
+            let sub = format!(r"{key}\command");
+            if enabled {
+                set(root, &sub, "", &command)?;
+                set(root, &key, "Icon", &format!(r#""{exe}",0"#))?;
+                set(root, &key, "MultiSelectModel", "Document")?;
+                set(root, &key, "", tr(label))?;
+            } else if string(root, &sub, "").is_some_and(|v| v.eq_ignore_ascii_case(&command)) {
+                let rc = unsafe { RegDeleteTreeW(root, wide(&key).as_ptr()) };
+                if rc != 0 {
+                    return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn menu_enabled() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        image_keys().all(|(key, _, flag)| {
+            string(HKEY_CURRENT_USER, &format!(r"{key}\command"), "").is_some_and(|v| {
+                v.eq_ignore_ascii_case(&format!(r#""{}" {flag} "%1""#, exe.display()))
+            })
+        })
+    }
+    pub(super) fn menu(enabled: bool, remember: bool) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        verbs(
+            HKEY_CURRENT_USER,
+            exe.to_str()
+                .ok_or_else(|| anyhow::anyhow!(tr("程序路径不能转换为 Windows 注册表字符串")))?,
+            enabled,
+        )?;
+        if remember {
+            set(
+                HKEY_CURRENT_USER,
+                MENU_STATE,
+                "ImageContextMenu",
+                if enabled { "on" } else { "off" },
+            )?;
+        }
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+        }
+        Ok(())
+    }
+    #[test]
+    fn shell_verbs_quote_paths_and_remove_only_our_copy() -> anyhow::Result<()> {
+        let temp = wide(format!(
+            r"Software\AsakoView-Menu-Test-{}",
+            std::process::id()
+        ));
+        let mut root = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                RegCreateKeyW(HKEY_CURRENT_USER, temp.as_ptr(), &mut root),
+                0
+            );
+        }
+        let exe = r"C:\Program Files\AsakoView\asako-view.exe";
+        verbs(root, exe, true)?;
+        verbs(root, "other.exe", false)?;
+        for (key, _, flag) in image_keys() {
+            assert!(!key.contains(".pdf"));
+            assert_eq!(
+                string(root, &format!(r"{key}\command"), "").unwrap(),
+                format!(r#""{exe}" {flag} "%1""#)
+            );
+        }
+        verbs(root, exe, false)?;
+        assert!(image_keys().all(|(k, _, _)| string(root, &k, "").is_none()));
+        unsafe {
+            RegCloseKey(root);
+            RegDeleteTreeW(HKEY_CURRENT_USER, temp.as_ptr());
+        }
+        Ok(())
+    }
     /// 安装升级保留用户已注册的格式，只更新本程序的命令，不改变 Windows 的默认选择。
     pub(super) fn integration(selected: Option<&str>) -> anyhow::Result<()> {
-        let read = |key: &str, name: &str| -> Option<String> {
-            let mut buf = vec![0u16; 32768];
-            let mut bytes = (buf.len() * 2) as u32;
-            let result = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    wide(key).as_ptr(),
-                    wide(name).as_ptr(),
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr().cast(),
-                    &mut bytes,
-                )
-            };
-            (result == 0).then(|| {
-                String::from_utf16_lossy(&buf[..bytes as usize / 2])
-                    .trim_end_matches('\0')
-                    .to_owned()
-            })
-        };
+        let read = |key: &str, name: &str| string(HKEY_CURRENT_USER, key, name);
         let caps = r"Software\AsakoView\Capabilities";
         if let Some(value) = selected {
             let mut formats = HashSet::new();
@@ -242,6 +363,9 @@ mod windows {
                     formats.insert(ext);
                 }
             }
+            if read(MENU_STATE, "ImageContextMenu").as_deref() != Some("off") {
+                menu(true, false)?;
+            }
             if !formats.is_empty() {
                 register(&formats.into_iter().collect::<Vec<_>>())?;
             }
@@ -253,6 +377,7 @@ mod windows {
             {
                 unregister()?;
             }
+            menu(false, false)?;
             autostart::remove_if_owned()?;
         }
         Ok(())
@@ -264,21 +389,7 @@ mod windows {
             tr("程序路径不能转换为 Windows 注册表字符串")
         );
         for (key, name, data) in plan(&exe, selected) {
-            let data = wide(data);
-            // SAFETY: 仅写入当前用户的 AsakoView 专属项，数据长度包括结尾 NUL。
-            let rc = unsafe {
-                RegSetKeyValueW(
-                    HKEY_CURRENT_USER,
-                    wide(key).as_ptr(),
-                    wide(name).as_ptr(),
-                    REG_SZ,
-                    data.as_ptr().cast(),
-                    (data.len() * 2) as u32,
-                )
-            };
-            if rc != 0 {
-                return Err(std::io::Error::from_raw_os_error(rc as i32).into());
-            }
+            set(HKEY_CURRENT_USER, &key, &name, &data)?;
         }
         unsafe {
             SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
@@ -342,6 +453,7 @@ pub fn setup() -> anyhow::Result<bool> {
 
 #[derive(Default)]
 pub struct Page {
+    image_menu: bool,
     current: HashMap<Ext, Current>,
     selected: Option<HashSet<Ext>>,
     group: usize,
@@ -386,6 +498,27 @@ fn mark(selected: bool, t: Theme) -> Div {
         })
 }
 impl WorkspaceWindow {
+    #[cfg(windows)]
+    fn toggle_image_menu(&mut self, cx: &mut Cx) {
+        if self.associations.loading || app(cx).test {
+            return;
+        }
+        let enable = !self.associations.image_menu;
+        self.associations.loading = true;
+        let job = cx.background_spawn(async move { windows::menu(enable, true) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.associations.loading = false;
+                if let Err(e) = result {
+                    this.notify(e.to_string(), cx);
+                }
+                this.refresh_associations(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn refresh_associations(&mut self, cx: &mut Cx) {
         if self.associations.loading || app(cx).test {
             return;
@@ -395,14 +528,18 @@ impl WorkspaceWindow {
         {
             // 查询 shell 可能唤醒系统组件；全部扩展名不能在设置页绘制线程排队。
             let job = cx.background_spawn(async move {
-                all()
-                    .map(|e| (e, windows::current(e)))
-                    .collect::<HashMap<_, _>>()
+                (
+                    windows::menu_enabled(),
+                    all()
+                        .map(|e| (e, windows::current(e)))
+                        .collect::<HashMap<_, _>>(),
+                )
             });
             cx.spawn(async move |this, cx| {
-                let current = job.await;
+                let (menu, current) = job.await;
                 let _ = this.update(cx, |this, cx| {
                     this.associations.loading = false;
+                    this.associations.image_menu = menu;
                     this.associations.current = current;
                     cx.notify();
                 });
@@ -655,6 +792,47 @@ impl WorkspaceWindow {
             .p_4()
             .gap_3()
             .flex_none()
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tr("图片右键菜单")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_size(12.))
+                                    .text_color(t.muted)
+                                    .child(tr("通过AsakoView编辑 · 通过AsakoView批量编辑")),
+                            ),
+                    )
+                    .child(
+                        button(
+                            enabled,
+                            if a.image_menu {
+                                tr("移除菜单")
+                            } else {
+                                tr("添加菜单")
+                            },
+                            !a.image_menu,
+                            cx,
+                        )
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| {
+                                #[cfg(windows)]
+                                this.toggle_image_menu(cx);
+                            }))
+                        }),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(t.line))
             .child(
                 row()
                     .flex_wrap()
