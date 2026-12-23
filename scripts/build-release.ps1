@@ -39,6 +39,12 @@ try {
     Copy-Item -LiteralPath "$target/release/asako-view.exe", 'runtime/pdfium.dll' -Destination $staging
     Copy-Item -LiteralPath 'runtime/PDFium' -Destination $staging -Recurse
     $candidate = (New-Item -Type Directory -Path "$staging/candidate").FullName
+    if ($Iscc) {
+        # 仅安装版附带助手。它与客户端使用同一更新公钥，但不会随便携 ZIP 分发。
+        cargo build --locked --release -p asakoview-update --bin asakoview-maintenance --target-dir $target
+        if ($LASTEXITCODE) { throw '编译系统安装版更新助手失败' }
+        Copy-Item -LiteralPath "$target/release/asakoview-maintenance.exe" -Destination $staging
+    }
     $options = @('pack', $staging, $candidate)
     if ($BaseRelease) { $options += $BaseRelease }
     & $tool @options

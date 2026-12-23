@@ -190,7 +190,11 @@ impl WorkspaceWindow {
         match ready.restart() {
             Ok(()) => cx.quit(),
             Err(e) => {
-                a.updates.note = trf!("更新助手启动失败：{e:#}", [e]);
+                a.updates.note = if e.is::<asakoview_update::ApprovalFailed>() {
+                    tr("未获更新授权或安装文件验证失败，阅读器保持打开").into()
+                } else {
+                    trf!("更新助手启动失败：{e:#}", [e])
+                };
                 cx.refresh_windows();
             }
         }

@@ -1,4 +1,4 @@
-//! 替换时运行的是本次客户端复制出来的助手，不是镜像提供的脚本。
+//! 便携版从当前客户端复制更新助手；系统安装版调用预装助手。两者都不执行镜像脚本。
 //! 所有路径从助手自己的位置推导，不接受命令行指定目标目录或文件名。
 use crate::{SIGNED, VERSION, package::*};
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +15,22 @@ const BACKUP: &str = "previous";
 const HELPER: &str = "apply.exe";
 const ARG: &str = "--asakoview-update-helper";
 const ACK: &str = "ASAKOVIEW_UPDATE_RECEIPT";
+#[cfg(windows)]
+pub(crate) mod machine;
+pub(crate) const MAINTENANCE: &str = "asakoview-maintenance.exe";
+
+/// 只有安装包部署此文件。便携版仍在自身目录内更新，不需要管理员权限。
+pub(crate) fn installed(dir: &Path) -> bool {
+    cfg!(windows)
+        && SIGNED
+        && fs::symlink_metadata(dir.join(MAINTENANCE)).is_ok_and(|m| m.is_file())
+}
+
+pub(crate) fn downloads() -> Result<PathBuf> {
+    let data = PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到本地下载目录")?);
+    ensure!(data.is_absolute(), "本地应用目录无效");
+    Ok(data.join("AsakoView").join("updates"))
+}
 
 pub fn root() -> Result<PathBuf> {
     Ok(env::current_exe()?
@@ -23,7 +39,7 @@ pub fn root() -> Result<PathBuf> {
         .to_owned())
 }
 
-pub fn portable(dir: &Path) -> bool {
+pub fn replaceable(dir: &Path) -> bool {
     SIGNED
         && cfg!(all(windows, target_arch = "x86_64"))
         && env::current_exe().is_ok_and(|p| p == dir.join(EXE))
@@ -33,6 +49,16 @@ pub fn portable(dir: &Path) -> bool {
             .iter()
             .all(|f| fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file()))
 }
+
+/// 预检或 Windows 授权被拒绝时，错误由前端按界面语言展示，不能退出旧进程。
+#[derive(Debug)]
+pub struct ApprovalFailed;
+impl std::fmt::Display for ApprovalFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未获更新授权或安装文件验证失败，阅读器保持打开")
+    }
+}
+impl std::error::Error for ApprovalFailed {}
 
 #[derive(Debug)]
 pub struct Ready {
@@ -46,9 +72,13 @@ impl Ready {
         let root = root()?;
         let stage = self.path.parent().context("缺少更新目录")?;
         ensure!(
-            self.can_install && portable(&root),
-            "仅正式便携版支持原位更新"
+            self.can_install && replaceable(&root),
+            "仅正式版支持原位更新"
         );
+        #[cfg(windows)]
+        if installed(&root) {
+            return machine::request(&root, stage);
+        }
         ensure!(
             stage.parent() == Some(&root)
                 && stage.join(NEW) == self.path
@@ -98,7 +128,15 @@ pub fn started() {
         && stage_name(&name)
         && let Ok(root) = root()
     {
-        let _ = fs::File::create_new(root.join(name).join("started"));
+        // 安装版由原用户回执，不能为此给 Program Files 增加普通用户写权限。
+        let base = if installed(&root) {
+            downloads().ok()
+        } else {
+            Some(root)
+        };
+        if let Some(base) = base {
+            let _ = fs::File::create_new(base.join(name).join("started"));
+        }
     }
 }
 
@@ -162,11 +200,12 @@ pub fn run_helper() -> Result<bool> {
 
 fn staged_manifest(stage: &Path) -> Result<Manifest> {
     let key = option_env!("ASAKOVIEW_UPDATE_KEY").context("仅支持正式版更新")?;
-    ensure!(
-        fs::metadata(stage.join(MANIFEST))?.len() <= 64 * 1024,
-        "更新清单异常"
-    );
-    let m = manifest(&fs::read(stage.join(MANIFEST))?, Some(key))?;
+    use std::io::Read;
+    let file = fs::File::open(stage.join(MANIFEST))?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 64 * 1024, "更新清单异常");
+    let m = manifest(&bytes, Some(key))?;
     ensure!(version(&m.version)? > version(VERSION)?, "目标版本过旧");
     ensure!(
         fs::symlink_metadata(stage.join(NEW))?.is_dir(),

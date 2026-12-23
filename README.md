@@ -238,11 +238,12 @@ AsakoView 共可识别 **321 个扩展名**（及 `README`、`Makefile`、`Docke
 ### 普通用户直接使用
 在 [Releases](https://github.com/AsaMisogi/Asako-View/releases) 选择一种：
 
-- **安装版（推荐）**：运行 `AsakoView-vX.Y.Z-Setup-x64.exe`。默认安装到 `%LOCALAPPDATA%\Programs\AsakoView`，不需要管理员权限。可选择要注册的格式、是否创建桌面快捷方式，日后可从 Windows「已安装的应用」卸载。注册指加入候选打开方式，切换其他应用的默认格式仍由 Windows 请你确认。
+- **安装版（推荐）**：运行 `AsakoView-vX.Y.Z-Setup-x64.exe`。默认安装到 `C:\Program Files\AsakoView`（系统盘的 64 位程序目录），按 Windows 提示确认管理员权限。可以勾选**桌面快捷方式**、**开机自启动**和要注册的格式。自启动只对当前用户生效，也可在「设置 → 系统与数据」调整是否最小化到托盘。日后可从 Windows「已安装的应用」卸载。注册指加入候选打开方式，切换其他应用的默认格式仍由 Windows 请你确认。
 - **便携版**：将 `AsakoView-vX.Y.Z-win64.zip` 完整解压到可写文件夹，双击 **`asako-view.exe`**。两个版本共用当前 Windows 用户的配置，无需来回导入。
 
 <p align="center">
-  <img src="docs/media/24-setup.png" alt="Windows 安装向导：选择快捷方式和文件格式" width="66%" />
+  <img src="docs/media/25-setup-welcome.png" alt="AsakoView 安装向导欢迎页" width="48%" />
+  <img src="docs/media/24-setup.png" alt="选择桌面快捷方式、开机自启动和文件格式" width="48%" />
 </p>
 
 > **关于可选组件与隐私的坦诚说明**

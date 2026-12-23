@@ -878,3 +878,4 @@ B站空间	B站空間	Bilibili	Bilibili
 仅旧格式需要本机 Office 转换器，也可先另存为 .docx 或 .xlsx。	僅舊格式需要本機 Office 轉換器，也可先另存為 .docx 或 .xlsx。	Only legacy files require Office converters. You can also save them as .docx or .xlsx first.	旧形式には Office 変換ツールが必要です。.docx または .xlsx での保存も可能です。
 路径过长，请从官网下载并安装 Calibre	路徑過長，請從官網下載並安裝 Calibre	Path too long. Install Calibre from the official site.	パスが長すぎます。公式サイトから Calibre を導入してください。
 启动安全模式前，请先退出正在运行的阅读器（包括托盘）。	啟動安全模式前，請先結束執行中的閱讀器（含系統匣）。	Quit the running reader, including its tray icon, before starting in safe mode.	セーフモードの起動前に、通知領域を含めてアプリを終了してください。
+未获更新授权或安装文件验证失败，阅读器保持打开	未取得更新授權或安裝檔驗證失敗，閱讀器仍保持開啟	Update not approved or files failed verification. The reader is still open.	更新が許可されなかったか、ファイルの検証に失敗しました。アプリは終了していません。

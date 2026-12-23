@@ -10,6 +10,11 @@ use std::{fs::File, path::Path};
 
 fn main() -> Result<()> {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    // 安装向导原稿独立渲染；无需重生成已发布的多尺寸图标。
+    if std::env::args().nth(1).as_deref() == Some("--wizard") {
+        asakoview_image::decode(&assets.join("setup.svg"))?.save(assets.join("setup.png"))?;
+        return Ok(());
+    }
     let master = asakoview_image::decode(&assets.join("icon.svg"))?;
     let small = asakoview_image::decode(&assets.join("icon-small.svg"))?;
     let mut frames = Vec::new();

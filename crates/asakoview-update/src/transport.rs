@@ -222,31 +222,39 @@ pub fn download(
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<Ready> {
     let root = install::root()?;
-    let portable = install::portable(&root);
-    let base = if portable {
-        root.clone()
-    } else {
-        let data = std::env::var_os("LOCALAPPDATA").context("找不到本地下载目录")?;
-        let folder = std::path::PathBuf::from(data)
-            .join("AsakoView")
-            .join("updates");
-        fs::create_dir_all(&folder)?;
-        folder
-    };
-    prepare(offer, full, &root, &base, portable, |name, blob, dest| {
-        let url = format!("{RELEASES}/download/v{}/{name}", offer.manifest.version);
-        offer.source.try_routes(|prefix| {
-            if !progress(0, blob.size) {
+    let can_install = install::replaceable(&root);
+    let base = staging_base(&root, can_install)?;
+    prepare(
+        offer,
+        full,
+        &root,
+        &base,
+        can_install,
+        |name, blob, dest| {
+            let url = format!("{RELEASES}/download/v{}/{name}", offer.manifest.version);
+            offer.source.try_routes(|prefix| {
+                if !progress(0, blob.size) {
+                    return Err(Cancelled.into());
+                }
+                let mut body = get(&format!("{prefix}{url}"), false, false)?;
+                receive(body.as_reader(), dest, blob, &mut progress)
+            })?;
+            if !progress(blob.size, blob.size) {
                 return Err(Cancelled.into());
             }
-            let mut body = get(&format!("{prefix}{url}"), false, false)?;
-            receive(body.as_reader(), dest, blob, &mut progress)
-        })?;
-        if !progress(blob.size, blob.size) {
-            return Err(Cancelled.into());
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
+}
+
+/// 受保护的安装版先在个人目录重建完整文件，下载和差分计算都不需要提权。
+fn staging_base(root: &Path, can_install: bool) -> Result<std::path::PathBuf> {
+    if can_install && !install::installed(root) {
+        return Ok(root.to_owned());
+    }
+    let dir = install::downloads()?;
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 fn prepare(
@@ -254,7 +262,7 @@ fn prepare(
     full: bool,
     root: &Path,
     base: &Path,
-    portable: bool,
+    can_install: bool,
     fetch: impl FnOnce(&str, &Blob, &Path) -> Result<()>,
 ) -> Result<Ready> {
     let m = &offer.manifest;
@@ -267,40 +275,44 @@ fn prepare(
     let dir = tempfile::Builder::new()
         .prefix(".asakoview-update-")
         .tempdir_in(base)
-        .context("更新目录不可写，请将便携版移至可写文件夹")?;
+        .context("无法创建临时更新目录，请检查可用空间与写入权限")?;
     let path = dir.path().join(install::NEW);
     fs::create_dir(&path)?;
     let archive = dir.path().join(name.clone());
     fetch(&name, blob, &archive)?;
     stage(&archive, m, delta, root, &path)?;
-    if portable {
+    if can_install {
         fs::write(dir.path().join(MANIFEST), &offer.signed)?;
         fs::remove_file(archive)?;
     } else if !use_patch {
         fs::rename(archive, path.join(name))?;
     }
     let _ = dir.keep();
-    Ok(Ready {
-        path,
-        can_install: portable,
-    })
+    Ok(Ready { path, can_install })
 }
 
 /// 离线验收只把网络输入换为本地发行附件；公钥、签名、差分、文件校验与重启走正式路径。
 #[cfg(feature = "publisher")]
 pub fn offline_patch(release: &Path) -> Result<Ready> {
     let root = install::root()?;
-    ensure!(install::portable(&root), "未在隔离便携目录");
+    ensure!(install::replaceable(&root), "未在可更新的隔离目录");
     let signed = fs::read(release.join(MANIFEST))?;
     let key = option_env!("ASAKOVIEW_UPDATE_KEY").context("缺少测试公钥")?;
     let m = manifest(&signed, Some(key))?;
     let offer = offer(m, signed, Source::Auto, &root, VERSION)?.context("目标并非新版")?;
     ensure!(offer.patch_size.is_some(), "差分补丁不可用");
-    prepare(&offer, false, &root, &root, true, |name, blob, dest| {
-        receive(File::open(release.join(name))?, dest, blob, &mut |_, _| {
-            true
-        })
-    })
+    prepare(
+        &offer,
+        false,
+        &root,
+        &staging_base(&root, true)?,
+        true,
+        |name, blob, dest| {
+            receive(File::open(release.join(name))?, dest, blob, &mut |_, _| {
+                true
+            })
+        },
+    )
 }
 
 #[cfg(test)]

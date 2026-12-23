@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="656" height="1256" viewBox="0 0 328 628">
+  <title>AsakoView · 在书页间看见夜空</title>
+  <!-- 安装向导侧栏采用 Inno 的 164:314 比例。独立于文字和语言，浅暗主题共用。 -->
+  <defs>
+    <linearGradient id="sky" x1="0" x2=".28" y2="1">
+      <stop stop-color="#211f39"/><stop offset=".39" stop-color="#373461"/>
+      <stop offset=".65" stop-color="#796ba9"/><stop offset=".89" stop-color="#f0afbf"/><stop offset="1" stop-color="#ffe4bc"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#e5ceff" stop-opacity=".38"/><stop offset="1" stop-color="#d3bfff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mist" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#d6adca"/><stop offset="1" stop-color="#ffe2c9"/>
+    </linearGradient>
+    <linearGradient id="lake" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#c29dc6"/><stop offset=".37" stop-color="#5a5586"/><stop offset="1" stop-color="#23223e"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#edfff7"/><stop offset=".6" stop-color="#a1f5e3"/><stop offset="1" stop-color="#62cbbd"/></linearGradient>
+    <linearGradient id="iris" x1="1" y1="0" x2=".3" y2="1"><stop stop-color="#fff6fc"/><stop offset=".65" stop-color="#dfc2ff"/><stop offset="1" stop-color="#ac8ee9"/></linearGradient>
+    <path id="star" d="M0-12Q2-2 10 0Q2 2 0 12Q-2 2-10 0Q-2-2 0-12"/>
+    <path id="leaf" d="M-4 0Q-22-31-70-46V-113Q-4-91-4-46Z"/>
+  </defs>
+  <rect width="328" height="476" fill="url(#sky)"/>
+  <circle cx="164" cy="227" r="172" fill="url(#halo)"/>
+  <g fill="#fffaf3">
+    <use href="#star" transform="translate(74 93) scale(.48)"/>
+    <use href="#star" transform="translate(249 139) scale(.7)"/>
+    <use href="#star" transform="translate(215 61) scale(.36)"/>
+    <use href="#star" transform="translate(47 285) scale(.43)"/>
+    <use href="#star" transform="translate(276 334) scale(.34)"/>
+    <use href="#star" transform="translate(99 350) scale(.47)"/>
+    <path opacity=".65" d="M34 49h2v2h-2zM83 144h3v3h-3zM124 79h2v2h-2zM34 164h2v2h-2zM171 105h3v3h-3zM306 122h2v2h-2zM284 51h2v2h-2zM197 159h2v2h-2zM259 230h3v3h-3zM191 327h2v2h-2zM53 363h2v2h-2zM287 287h2v2h-2zM140 371h2v2h-2z"/>
+  </g>
+  <g fill="none" stroke="#f1e2ff" opacity=".24">
+    <circle cx="164" cy="242" r="110"/>
+    <path d="M-14 338Q48 325 128 272M206 175Q289 106 359 90M80 376Q181 357 294 226"/>
+  </g>
+  <g transform="translate(164 307)">
+    <path fill="#53b3ab" d="M-5 1Q-31-17-91-22V-87L-5-49Z"/>
+    <path fill="#987cdd" d="M5 1Q31-17 91-22V-87L5-49Z"/>
+    <use href="#leaf" fill="url(#mint)"/><use href="#leaf" transform="scale(-1 1)" fill="url(#iris)"/>
+    <use href="#star" transform="translate(0 -111) scale(2.3)" fill="#fff3ed"/>
+  </g>
+  <circle fill="#ffdfc5" cx="164" cy="457" r="39"/>
+  <path fill="url(#mist)" d="M0 384L64 412L79 409L139 446L195 457L244 432L254 435L328 398V478H0Z"/>
+  <path fill="#9181b5" d="M0 411L47 426L63 424L123 455L179 462L248 446L265 433L292 433L328 415V478H0Z"/>
+  <path fill="#665c91" d="M0 432L69 449L113 470L226 465L285 444L328 442V479H0Z"/>
+  <path fill="url(#lake)" d="M0 470H328V628H0Z"/>
+  <path stroke="#ffe5db" stroke-width="2" stroke-linecap="round" opacity=".86" d="M115 472H214M139 477H195M121 482H175M156 488H187M137 496H172M168 502H189M153 512H175M136 526H159M164 539H171"/>
+  <path fill="#423e6c" d="M0 459L44 470L81 479L110 483H44L0 488ZM328 460L272 473L247 483L212 493H328Z"/>
+  <path fill="#2d2b50" d="M0 475L48 497L96 512L135 518H41L0 529ZM328 482L252 510L212 538L178 546H328Z"/>
+  <path fill="#211f3b" d="M0 503L64 531L140 567L192 577L259 545L328 516V628H0Z"/>
+  <path fill="#19192f" d="M0 555Q71 567 164 610Q235 571 328 559V628H0Z"/>
+</svg>

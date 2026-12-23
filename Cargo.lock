@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "rhai",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -309,9 +309,10 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "hex",
  "qbsdiff",
  "ring",

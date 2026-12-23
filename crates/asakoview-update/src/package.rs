@@ -114,7 +114,12 @@ pub fn read_file(root: &Path, name: &str, expected: &Blob) -> Result<Vec<u8>> {
         info.is_file() && info.len() == expected.size,
         "{name} 已变更"
     );
-    let data = fs::read(path)?;
+    // 安装助手会从普通用户目录读取文件。限制同一文件句柄的实际读取量，
+    // 只交付验证过的内存内容，不能验完再按原路径重新复制。
+    let mut data = Vec::with_capacity(expected.size as usize);
+    File::open(path)?
+        .take(expected.size + 1)
+        .read_to_end(&mut data)?;
     expected
         .verify(&data)
         .with_context(|| format!("{name} 校验失败"))?;

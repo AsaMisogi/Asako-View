@@ -253,14 +253,7 @@ mod windows {
             {
                 unregister()?;
             }
-            let run = r"Software\Microsoft\Windows\CurrentVersion\Run";
-            if read(run, "AsakoView").is_some_and(|s| {
-                [format!("\"{exe}\""), format!("\"{exe}\" --minimized")]
-                    .iter()
-                    .any(|cmd| cmd.eq_ignore_ascii_case(&s))
-            }) {
-                autostart::remove()?;
-            }
+            autostart::remove_if_owned()?;
         }
         Ok(())
     }
@@ -327,13 +320,19 @@ pub fn setup() -> anyhow::Result<bool> {
     let Some(arg) = args.next() else {
         return Ok(false);
     };
-    if args.next().is_some() {
-        return Ok(false);
-    }
     let value = arg.to_string_lossy();
     if let Some(formats) = value.strip_prefix("--register-formats=") {
+        // 老安装器不带第二参数；除非用户明确选择，保留已有自启设置。
+        let startup = args.next();
+        anyhow::ensure!(args.next().is_none(), "无效的安装参数");
+        match startup.as_deref().and_then(|s| s.to_str()) {
+            Some("--autostart=on") => autostart::setup(true)?,
+            Some("--autostart=off") => autostart::setup(false)?,
+            None if startup.is_none() => {}
+            _ => anyhow::bail!("无效的自启动选项"),
+        }
         windows::integration(Some(formats))?;
-    } else if value == "--remove-integration" {
+    } else if value == "--remove-integration" && args.next().is_none() {
         windows::integration(None)?;
     } else {
         return Ok(false);
