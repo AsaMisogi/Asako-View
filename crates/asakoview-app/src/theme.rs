@@ -5,6 +5,7 @@ use gpui::{Rgba, Stateful};
 pub use icons::{icon, logo};
 #[derive(Clone, Copy)]
 pub struct Theme {
+    pub syntax: [u32; 8],
     pub canvas: Rgba,
     pub chrome: Rgba,
     pub surface: Rgba,
@@ -36,6 +37,7 @@ pub fn tokens(id: &str, name: &str, colors: [u32; 9]) -> Swatch {
         id: id.into(),
         name: name.into(),
         colors: Theme {
+            syntax: [0; 8],
             canvas,
             chrome,
             surface,
@@ -94,7 +96,11 @@ pub fn window_prefs<'a>(w: &Window, cx: &'a App) -> &'a WindowPrefs {
 pub fn colors(cx: &App, prefs: &WindowPrefs) -> Theme {
     let id = &prefs.theme_id;
     let list = &app(cx).mods.themes;
-    list.iter().find(|t| &t.id == id).unwrap_or(&list[0]).colors
+    let mut theme = list.iter().find(|t| &t.id == id).unwrap_or(&list[0]).colors;
+    if let Some(palette) = prefs.syntax_colors.get(id) {
+        theme.syntax = *palette;
+    }
+    theme
 }
 pub fn row() -> Div {
     div().flex().items_center()

@@ -712,7 +712,7 @@ impl WorkspaceWindow {
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
             (f32::from(p.x) - self.active_left() - self.sidebar_width()) as f64,
-            (f32::from(p.y) - self.header(cx)) as f64,
+            (f32::from(p.y) - self.active_top(cx)) as f64,
         )
     }
     fn pinch(&mut self, e: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {

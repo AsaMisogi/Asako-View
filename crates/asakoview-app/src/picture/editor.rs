@@ -207,6 +207,9 @@ impl Editor {
         })
     }
 
+    pub(crate) fn is_batch(&self) -> bool {
+        self.batch.is_some()
+    }
     pub fn active(&self) -> bool {
         self.revision != 0
     }
@@ -279,6 +282,7 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         self.drag = None;
+        pic_mut(cx, id).slides.stop();
         let candidate = raster::take_preview(pic_mut(cx, id));
         // 纹理已交接，让浏览原图和瓦片先释放，再在后台核对原件。
         raster::clear(id, cx);
@@ -301,6 +305,11 @@ impl WorkspaceWindow {
         let e = &mut p.editor;
         let focused = e.batch.as_ref().and_then(|b| b.current());
         let path = focused.map_or(&p.path, |i| &i.path).clone();
+        // 仅托盘空队列没有样板。加入第一张后它成为「返回看图」的目标。
+        if p.path.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+            p.path = path.clone();
+            p.files = Arc::new(vec![path.clone()]);
+        }
         let written = e.locked() && focused.is_some_and(|i| i.saved());
         let ops = if written {
             vec![]
@@ -309,7 +318,7 @@ impl WorkspaceWindow {
         };
         let revision = next_revision();
         e.revision = revision;
-        e.rendering = true;
+        e.rendering = !path.as_os_str().is_empty();
         e.stage.reset();
         let old = e.preview.take();
         let before = e.comparison.take();
@@ -320,6 +329,9 @@ impl WorkspaceWindow {
             cx.drop_image(image.texture, None);
         }
         cx.notify();
+        if path.as_os_str().is_empty() {
+            return;
+        }
         let first = cx
             .try_global::<FirstPreview>()
             .is_some_and(|p| p.0 == path)
@@ -402,6 +414,10 @@ impl WorkspaceWindow {
     }
 
     fn finish_editor(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        if pic(cx, id).path.as_os_str().is_empty() {
+            self.close_plan(save::Target::Tabs(vec![id]), w, cx);
+            return;
+        }
         std::mem::take(&mut pic_mut(cx, id).editor).release(Some(w), cx);
         if self.nav.reading() == Some(id) {
             w.set_window_title(&tab(cx, id).window_title());

@@ -1,4 +1,5 @@
 # zh-Hans	zh-Hant	en	ja
+已注册 {n} 种格式，请在 Windows 中确认默认应用。	已註冊 {n} 種格式，請在 Windows 中確認預設應用程式。	Registered {n} file types. Confirm defaults in Windows.	{n} 種類を登録しました。Windows で既定のアプリを確認してください。
 本地标注未保存，下次编辑时重试：{e:#}	本地標註未儲存，下次編輯時重試：{e:#}	Local notes not saved. Will retry after the next edit: {e:#}	注釈は未保存です。次の編集時に再試行します：{e:#}
 正在将标注写入文档，请稍候…	正在將標註寫入文件，請稍候…	Saving annotations. Please wait…	注釈を保存しています…
 本地标注读取失败，未覆盖原文件：{e}	本地標註讀取失敗，未覆蓋原檔案：{e}	Cannot read local notes. Original preserved: {e}	注釈を読み込めません。元のファイルは保持されています：{e}
@@ -985,3 +986,60 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 返回编辑	返回編輯	Back to edits	編集に戻る
 已覆盖的原图不会还原。	已覆寫的原圖不會還原。	Overwritten originals will not be restored.	上書きした元画像は復元されません。
 勾选第一张，按住 Shift 点击最后一张可连续勾选或取消	勾選第一張，按住 Shift 點選最後一張可連續勾選或取消	Check or uncheck one file, then Shift-click the last file to apply it to the range	最初の項目のチェックを切り替え、Shift を押しながら最後をクリックすると範囲に適用されます
+兼容试读	相容試讀	Try another viewer	互換表示
+有损试读	有損試讀	Partial preview	簡易プレビュー
+尝试重新打开	嘗試重新開啟	Reopen as	別の形式で開く
+内容可能不完整或有乱码。只可另存副本，不能覆盖原件。	內容可能不完整或有亂碼。只可另存副本，不能覆蓋原件。	Text may be incomplete or garbled. Save a copy instead of replacing the original.	不完全な内容や文字化けの可能性があります。コピーのみ保存できます。
+格式未适配，显示可能不准确。可换一种方式读取。	格式未適配，顯示可能不準確。可換一種方式讀取。	This format may display incorrectly. Try a different viewer.	未対応の形式です。正しく表示されない場合は別の形式で開いてください。
+显示所有文件	顯示所有檔案	Show all files	すべてのファイルを表示
+限制移动范围	限制移動範圍	Constrain panning	移動範囲を制限
+图片底栏	圖片底欄	Image controls	画像の下部バー
+逆时针旋转视图	逆時針旋轉檢視	Rotate view counterclockwise	左に回転
+图片信息	圖片資訊	Image details	画像情報
+悬浮	懸浮	Floating	フローティング
+连续播放	連續播放	Slideshow	スライドショー
+图片背景	圖片背景	Image background	画像の背景
+经典	經典	Classic	クラシック
+锁定底栏	鎖定底欄	Pin controls	下部バーを固定
+透明底	透明底	Transparency grid	透明グリッド
+暗色透明底	暗色透明底	Dark transparency grid	透明グリッド（暗）
+停止播放	停止播放	Stop slideshow	再生を停止
+开始播放	開始播放	Start slideshow	再生を開始
+原始尺寸	原始尺寸	Original dimensions	元のサイズ
+修改时间	修改時間	Modified	更新日時
+复制详细信息	複製詳細資訊	Copy details	詳細をコピー
+路径	路徑	Path	パス
+主题色	主題色	Theme	テーマ色
+像素格式	像素格式	Pixel format	ピクセル形式
+创建时间	建立時間	Created	作成日時
+实际格式	實際格式	Detected format	検出した形式
+纯白	純白	White	白
+纯黑	純黑	Black	黒
+秒 / 张	秒 / 張	Sec / image	秒 / 枚
+循环播放	循環播放	Loop	ループ
+请先完成当前操作	請先完成目前操作	Finish the current action first	現在の操作を完了してください
+拖入图片开始批量编辑	拖入圖片開始批次編輯	Drop images here to start editing	画像をドロップして一括編集
+命名预览	命名預覽	Name preview	ファイル名のプレビュー
+文件名	檔案名稱	File name	ファイル名
+同步滚动与移动	同步捲動與移動	Link scrolling and panning	スクロールと移動を同期
+上下分栏	上下分欄	Stack panes	上下に分割
+左右分栏	左右分欄	Arrange side by side	左右に分割
+十六进制	十六進位	Hex	16 進数
+分段文本	分段文字	Text blocks	テキスト分割
+注释	註解	Comments	コメント
+数字与常量	數字與常數	Numbers and constants	数値と定数
+自动识别	自動辨識	Auto detect	自動判別
+字符串	字串	Strings	文字列
+普通标识符	一般識別碼	Identifiers	識別子
+代码语言与配色	程式語言與配色	Language and syntax colors	言語と配色
+函数与键	函式與鍵	Functions and keys	関数とキー
+运算符	運算子	Operators	演算子
+恢复默认配色	還原預設配色	Reset colors	配色をリセット
+类型与链接	型別與連結	Types and links	型とリンク
+当前主题	目前主題	Current theme	現在のテーマ
+关键字	關鍵字	Keywords	キーワード
+请输入六位色值，例如 #38704E	請輸入六位色碼，例如 #38704E	Enter a six-digit color such as #38704E	#38704E などの 6 桁の色を入力してください
+语法	語法	Syntax	構文
+分段试读	分段試讀	Chunk preview	分割プレビュー
+仅显示当前分段，原文件已保护。点击顶部的分段按钮跳转或切换阅读方式。	僅顯示目前分段，原始檔已受保護。點擊上方的分段按鈕跳轉或切換閱讀方式。	Only the current block is shown. The original is protected. Use Chunk preview above to jump or switch readers.	現在の区間のみ表示中です。原本は保護されています。上部の分割プレビューから移動や表示の切り替えができます。
+选择图片…	選擇圖片…	Choose images…	画像を選択…

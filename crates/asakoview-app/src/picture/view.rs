@@ -2,6 +2,56 @@
 //! 定位框都从同一份屏幕快照投影，避免高 DPI 下的 100% 变成 150%。
 use super::*;
 use raster::Rect;
+/// 两种棋盘各只生成一块可重复贴图，避免高分屏每帧创建成千上万个小矩形。
+fn paint_ground(
+    ground: asakoview_core::config::PictureGround,
+    area: Bounds<Pixels>,
+    w: &mut Window,
+    t: Theme,
+) {
+    use asakoview_core::config::PictureGround::*;
+    use std::sync::OnceLock;
+    static LIGHT: OnceLock<Image> = OnceLock::new();
+    static DARK: OnceLock<Image> = OnceLock::new();
+    let (tile, lo, hi) = match ground {
+        Transparent => (&LIGHT, 222, 242),
+        DarkTransparent => (&DARK, 38, 53),
+        _ => {
+            w.paint_quad(gpui::fill(
+                area,
+                match ground {
+                    White => rgb(0xffffff),
+                    Black => rgb(0),
+                    _ => t.canvas,
+                },
+            ));
+            return;
+        }
+    };
+    // 图集在高 DPI 下会线性采样，直接平铺会把边界外的透明像素混进来。
+    // 四周多存一个相邻格像素，只展示中间 256 × 256 区域，消除亮缝。
+    let texture = tile.get_or_init(|| {
+        raster::texture(image::RgbaImage::from_fn(258, 258, |x, y| {
+            let g = if (x.div_ceil(16) + y.div_ceil(16)) % 2 == 0 {
+                lo
+            } else {
+                hi
+            };
+            image::Rgba([g, g, g, 255])
+        }))
+    });
+    let mut origin = area.origin;
+    while origin.y < area.bottom() {
+        origin.x = area.origin.x;
+        while origin.x < area.right() {
+            let b = Bounds::new(origin, size(px(256.), px(256.)));
+            let padded = Bounds::new(origin - point(px(1.), px(1.)), size(px(258.), px(258.)));
+            let _ = w.paint_image(b, padded, Default::default(), texture.clone(), 0, false);
+            origin.x += px(256.);
+        }
+        origin.y += px(256.);
+    }
+}
 type XY = (f64, f64);
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Fit {
@@ -24,6 +74,7 @@ pub(super) struct Camera {
     origin: XY,
     pub(super) secondary: Option<Bounds<Pixels>>,
     dpi: f64,
+    confined: bool,
     mode: Fit,
     chase: Option<Chase>,
 }
@@ -69,6 +120,10 @@ impl Camera {
         self.constrain();
     }
     fn constrain(&mut self) {
+        // 适宽仍从图顶开始；手动平移、锚点缩放进入自由模式后可把图边移至窗口中央。
+        if !self.confined && self.mode == Fit::Free {
+            return;
+        }
         let mid = self.mid();
         let k = self.factor();
         let clamp = |v: f64, span: f64, half: f64| {
@@ -162,6 +217,26 @@ impl Camera {
         }
     }
 }
+impl Picture {
+    /// 两张分辨率不同的图按图内相对坐标对齐，不把窗口像素误当成原图像素。
+    pub(crate) fn linked_view(&self) -> Option<(f64, f64, f64)> {
+        let c = &self.camera;
+        (c.zoom > 0. && c.extent.0 > 0. && c.extent.1 > 0.)
+            .then(|| (c.center.0 / c.extent.0, c.center.1 / c.extent.1, c.zoom))
+    }
+    pub(crate) fn linked_move(&mut self, dx: f64, dy: f64, scale: f64) {
+        let c = &mut self.camera;
+        if c.zoom <= 0. {
+            return;
+        }
+        c.chase = None;
+        c.mode = Fit::Free;
+        c.zoom = (c.zoom * scale).clamp(0.001, 64.);
+        c.center.0 += dx * c.extent.0;
+        c.center.1 += dy * c.extent.1;
+        c.constrain();
+    }
+}
 /// 捕获在窗口上；光标移出小地图或进度条仍能持续追踪到释放。
 #[derive(Clone, Copy)]
 pub enum Grab {
@@ -220,6 +295,7 @@ impl WorkspaceWindow {
         }
         let c = &mut pic_mut(cx, id).camera;
         c.chase = None;
+        c.mode = Fit::Free;
         c.constrain();
         cx.notify();
     }
@@ -403,15 +479,16 @@ impl WorkspaceWindow {
         let hidden = !app(cx).test && !w.is_visible();
         pic_mut(cx, id).set_window_hidden(hidden);
         raster::sync(id, self.split.is_none(), cx);
+        self.slide_tick(id, w, cx);
         let header = self.header(cx);
-        let hud = self.hud_visible(cx);
+        let hud = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let full = self.pane_width(id, w);
         let origin = self.pane_left(id);
         let sidebar = self.sidebar_width();
         let sw = (full - sidebar).max(1.);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
-        let top = header + track_h;
-        let sh = (f32::from(w.viewport_size().height) - top - if hud { 54. } else { 0. }).max(1.);
+        let top = self.pane_top(id, cx) + track_h;
+        let sh = (self.pane_height(id, w, cx) - track_h - if hud { 54. } else { 0. }).max(1.);
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
@@ -438,12 +515,17 @@ impl WorkspaceWindow {
         }
         let height = parts.iter().map(|s| s.2).fold(0f64, f64::max);
         let width = parts.iter().map(|s| s.1).sum();
+        let expected = p.visible().len();
         let c = &mut p.camera;
         // 手势用全窗口坐标，而相机和图块使用画布局部坐标。记录同一帧的原点，
         // 文件树展开、动图播放条入场和 DPI 变化时仍能保持光标对应的图像像素。
         c.origin = ((origin + sidebar) as f64, top as f64);
         c.secondary = None;
         let mut layout = vec![];
+        c.confined = p.prefs.confined;
+        if c.confined {
+            c.constrain();
+        }
         if self.frame.bare && height > 0. {
             // 贴图模式直接使用客户区，舍去普通浏览相机的 8px 安全边和临时平移。
             // 双页等高排版；末端对齐整窗，不将像素取整误差留作一条底色。
@@ -464,7 +546,7 @@ impl WorkspaceWindow {
                 };
                 if path != p.path {
                     c.secondary = Some(Bounds::new(
-                        point(px(origin + left as f32), px(0.)),
+                        point(px(origin + left as f32), px(top)),
                         size(px(b.w as f32), px(sh)),
                     ));
                 }
@@ -499,13 +581,23 @@ impl WorkspaceWindow {
                 layout.push((path, b));
             }
         }
-        let show_map = self.split.is_none()
+        // 双页作为一帧提交；等第二半幅到齐再换，避免先居中一幅又跳到双页。
+        let waiting = layout.len() < expected && errors.is_empty();
+        let holding = waiting && !p.last_frame.is_empty();
+        if holding {
+            layout.clone_from(&p.last_frame);
+        } else if !waiting {
+            p.last_frame.clone_from(&layout);
+        }
+        let show_map = !holding
+            && self.split.is_none()
             && !self.frame.bare
             && !layout.is_empty()
             && p.prefs.minimap
             && (c.rect().w > sw as f64 + 1. || c.rect().h > sh as f64 + 1.)
             && sw > 400.
             && sh > 230.;
+        let ground = p.prefs.ground;
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
         let busy = layout.is_empty() && errors.is_empty();
         let mut body = col().flex_1().w_full().min_h_0();
@@ -539,8 +631,9 @@ impl WorkspaceWindow {
                 gpui::canvas(
                     |_, _, _| (),
                     move |area, _, w, cx| {
+                        paint_ground(ground, area, w, t);
                         for (path, r) in layout {
-                            raster::paint(id, &path, r, area, false, w, cx);
+                            raster::paint(id, &path, r, area, holding, w, cx);
                         }
                     },
                 )
@@ -577,6 +670,44 @@ impl WorkspaceWindow {
                 ),
             );
         }
+        if !self.frame.bare && sw > 180. && sh > 110. && pic(cx, id).files.len() > 1 {
+            let rtl = pic(cx, id).right_to_left();
+            for left in [true, false] {
+                let forward = left == rtl;
+                let key = if left { "edge-left" } else { "edge-right" };
+                surface = surface.child(
+                    row()
+                        .absolute()
+                        .top(gpui::relative(0.25))
+                        .h(gpui::relative(0.5))
+                        .when(left, |b| b.left_0())
+                        .when(!left, |b| b.right_0())
+                        .w(px(56.))
+                        .justify_center()
+                        .group(key)
+                        .child(
+                            row()
+                                .id((key, id))
+                                .size(px(34.))
+                                .rounded_full()
+                                .justify_center()
+                                .bg(rgba(0x111820a8))
+                                .opacity(0.)
+                                .group_hover(key, |s| s.opacity(1.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x111820de)))
+                                .child(
+                                    icon(if left { "prev" } else { "next" }, 19.)
+                                        .text_color(rgb(0xffffff)),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.act(if forward { Cmd::Next } else { Cmd::Prev }, w, cx)
+                                })),
+                        ),
+                );
+            }
+        }
         let mut picture = col()
             .flex_1()
             .min_w_0()
@@ -584,7 +715,7 @@ impl WorkspaceWindow {
             .children(timeline)
             .child(surface.children(map));
         if hud {
-            picture = picture.child(self.picture_hud(id, sw, cx));
+            picture = picture.child(self.picture_hud(id, sw, 0., cx));
         }
         body.child(
             row()
@@ -600,6 +731,18 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn free_pan_and_return_to_bounds() {
+        let mut c = Camera::default();
+        c.arrange((600., 400.), (1000., 800.), 1.);
+        c.absolute(1.);
+        c.center = (-100., 900.);
+        c.constrain();
+        assert_eq!(c.center, (-100., 900.));
+        c.confined = true;
+        c.constrain();
+        assert_eq!(c.center, (300., 200.));
+    }
     #[test]
     fn actual_before_decode_survives_first_layout() {
         let mut c = Camera::default();

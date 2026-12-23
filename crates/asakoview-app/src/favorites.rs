@@ -132,10 +132,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |this, cx| match result {
-                Ok(Some(mut paths)) => {
-                    if !dir {
-                        paths.retain(|p| DocumentKind::from_path(p).is_some());
-                    }
+                Ok(Some(paths)) => {
                     this.collect_paths(&name, paths, cx);
                 }
                 Err(e) => this.notify(e.to_string(), cx),

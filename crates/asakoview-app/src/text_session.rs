@@ -150,7 +150,7 @@ impl TabEntry {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().path.clone(),
             TabContent::Pdf(s) => Some(s.meta.path.clone()),
-            TabContent::Picture(s) => Some(s.path.clone()),
+            TabContent::Picture(s) => (!s.path.as_os_str().is_empty()).then(|| s.path.clone()),
             _ => None,
         }
     }
@@ -158,6 +158,7 @@ impl TabEntry {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().title(),
             TabContent::Pdf(s) => filename(&s.meta.path),
+            TabContent::Picture(s) if s.path.as_os_str().is_empty() => tr("批量编辑").into(),
             TabContent::Picture(s) => s
                 .path
                 .file_name()
@@ -213,6 +214,8 @@ pub struct TextFile {
     pub stamp: Option<SourceStamp>,
     pub path: Option<PathBuf>,
     pub kind: DocumentKind,
+    pub block: Option<compat::Block>,
+    pub manual_lang: Option<SyntaxLang>,
     pub lang: SyntaxLang,
     pub format: FileFormat,
     /// 保存点同时包含内容修订和写盘格式；仅转换编码也必须参与关闭保护。
@@ -271,8 +274,19 @@ impl Preview {
         }
         self.outline = entries;
     }
+    #[cfg(test)]
     pub fn build(text: &str, lang: SyntaxLang, json: bool, revision: u64) -> Self {
-        let mut md = (lang == SyntaxLang::Markdown).then(|| MarkdownDoc::for_editor(text));
+        Self::build_as(text, lang, json, revision, lang == SyntaxLang::Markdown)
+    }
+    /// 语言选择只影响词法分析，不能把纯文本的阅读视图切换成另一种文档结构。
+    pub fn build_as(
+        text: &str,
+        lang: SyntaxLang,
+        json: bool,
+        revision: u64,
+        markdown: bool,
+    ) -> Self {
+        let mut md = markdown.then(|| MarkdownDoc::for_editor(text));
         let mut invalid = None;
         let pretty = if json {
             match serde_json::from_str::<serde_json::Value>(text) {
@@ -435,7 +449,7 @@ impl TextFile {
         path: Option<PathBuf>,
         encoding: Option<asakoview_text::TextEncoding>,
     ) -> anyhow::Result<Self> {
-        Self::open(path, encoding, tr("未命名.md").into())
+        Self::open(path, encoding, tr("未命名.md").into(), false, None)
     }
     /// 草稿名仅用于识别语法、标签和另存为的建议名，不是磁盘路径。
     pub fn draft_name(ext: &str, number: usize) -> String {
@@ -446,16 +460,26 @@ impl TextFile {
         }
     }
     pub fn draft(name: String) -> anyhow::Result<Self> {
-        Self::open(None, None, name)
+        Self::open(None, None, name, false, None)
+    }
+    pub fn try_text(path: PathBuf, page: Option<u64>) -> anyhow::Result<Self> {
+        Self::open(Some(path), None, String::new(), true, page)
     }
     fn open(
         path: Option<PathBuf>,
         encoding: Option<asakoview_text::TextEncoding>,
         draft_name: String,
+        trial: bool,
+        page: Option<u64>,
     ) -> anyhow::Result<Self> {
         let p = path.as_deref().unwrap_or(Path::new(&draft_name));
-        let lang = SyntaxLang::from_path(p);
-        let kind = DocumentKind::from_path(p).unwrap_or(DocumentKind::PlainText);
+
+        let mut block = None;
+        let mut kind = if trial {
+            DocumentKind::PlainText
+        } else {
+            DocumentKind::from_path(p).unwrap_or(DocumentKind::PlainText)
+        };
         let mut office = None;
         let mut stamp = None;
         let decoded = if matches!(kind, DocumentKind::Word | DocumentKind::Workbook) {
@@ -471,24 +495,31 @@ impl TextFile {
             }
         } else if path.is_some() {
             let before = SourceStamp::read(p)?;
-            let bytes = std::fs::read(p)?;
+            let (decoded, chunk) = compat::read_text(p, encoding, page)?;
             anyhow::ensure!(
                 SourceStamp::read(p)? == before,
                 tr("读取时文件发生变化，请重新打开")
             );
             stamp = Some(before);
-            if let Some(enc) = encoding {
-                asakoview_text::decode_with(&bytes, enc)?
-            } else {
-                asakoview_text::decode(&bytes)?
+            block = chunk;
+            if block.is_some() {
+                kind = DocumentKind::PlainText;
             }
+            decoded
         } else {
             asakoview_text::decode(b"")?
         };
-        let json = p
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("json"));
-        let mut preview = Preview::build(&decoded.text, lang, json, 0);
+        let lang = if office.is_some() || block.is_some_and(|b| b.binary) {
+            SyntaxLang::Plain
+        } else {
+            SyntaxLang::detect(p, &decoded.text)
+        };
+        let json = !trial
+            && block.is_none()
+            && p.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+        let mut preview =
+            Preview::build_as(&decoded.text, lang, json, 0, kind == DocumentKind::Markdown);
         // Office 的提取结果仍需规范化；纯文本解码器已经处理过换行。
         let (buf, format) = if office.is_some() {
             (TextBuffer::new(&decoded.text), decoded.format)
@@ -505,6 +536,8 @@ impl TextFile {
             draft_name,
             kind,
             lang,
+            block,
+            manual_lang: None,
             saved_format: format.clone(),
             format,
             buf,
@@ -580,6 +613,7 @@ impl TextSession {
         };
         let f = s.file.borrow();
         if restore
+            && f.block.is_none()
             && let Some(mark) = c
                 .text_bookmarks
                 .iter()
@@ -637,6 +671,9 @@ impl TextSession {
         let Some(path) = f.path.clone() else {
             return false;
         };
+        if f.block.is_some() {
+            return false;
+        }
         let byte_offset = self.top(&f);
         let mark = TextBookmark {
             path,

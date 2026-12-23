@@ -8,6 +8,9 @@ mod editor;
 pub(crate) use editor::{EditRequest, NameField, prepare_edit};
 mod folder;
 pub(crate) use folder::natural_cmp;
+mod tools;
+use tools::Slides;
+pub use tools::Tool;
 mod controls;
 mod playback;
 mod raster;
@@ -27,6 +30,11 @@ pub struct Picture {
     prefs: PicturePrefs,
     scan: Option<gpui::Task<()>>,
     assets: HashMap<PathBuf, raster::Asset>,
+    // 上一次完整绘制的布局和有限的最近快览。它们只用于显示，不作为复制、编辑的来源。
+    last_frame: Vec<(PathBuf, raster::Rect)>,
+    recent_previews: std::collections::VecDeque<PathBuf>,
+    pub(super) slides: Slides,
+    details: Option<(PathBuf, Vec<(String, String)>)>,
     forward: bool,
     // 触控板/高精度滚轮一次可能只送来很小一部分行程。
     wheel: f64,
@@ -64,6 +72,11 @@ impl Picture {
                 .is_some_and(raster::Asset::native_tiles),
         )
     }
+    pub fn failed(&self) -> bool {
+        self.assets
+            .get(&self.path)
+            .is_some_and(|a| a.error.is_some())
+    }
     pub fn zoom_percent(&self) -> f64 {
         self.camera.zoom * 100.
     }
@@ -100,6 +113,7 @@ impl Picture {
         if index == self.index || index >= self.files.len() {
             return;
         }
+        self.details = None;
         self.forward = index > self.index;
         self.index = index;
         self.path = self.files[index].clone();
@@ -110,6 +124,7 @@ impl Picture {
 
 pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
     // 失去可见性就撤回预读和原图。拆窗仅转移 owner，不会走这个分支。
+    pic_mut(cx, id).slides.stop();
     raster::clear(id, cx);
     if close
         && let Some(mut entry) = state(cx).sessions.remove(&id)
@@ -160,6 +175,10 @@ impl WorkspaceWindow {
             prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
             scan: None,
             assets: Default::default(),
+            last_frame: vec![],
+            recent_previews: Default::default(),
+            slides: Default::default(),
+            details: None,
             forward: true,
             wheel: 0.,
             last_wheel: None,
@@ -184,7 +203,10 @@ impl WorkspaceWindow {
         let changed = p.index != index;
         p.jump(index);
         // 按实际可见的整组判断末张；重复顶到边界也要反馈，不能悄悄吞掉操作。
-        if index == 0 || index + p.visible().len() == p.files.len() {
+        if !p.slides.playing
+            && !matches!(self.drag, Some(Drag::Picture(Grab::Strip(..))))
+            && (index == 0 || index + p.visible().len() == p.files.len())
+        {
             let label = if p.files.len() == 1 {
                 tr("文件夹里只有这一张")
             } else if index == 0 && p.visible().len() == p.files.len() {
@@ -282,10 +304,11 @@ impl WorkspaceWindow {
             Fit(width) => pic_mut(cx, id).camera.fit(width),
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
             Scale(factor) => pic_mut(cx, id).camera.step(factor),
-            Rotate => {
+            PictureTool(tool) if tool != Tool::Left => self.use_picture_tool(id, tool, w, cx),
+            Rotate | PictureTool(Tool::Left) => {
                 raster::clear(id, cx);
                 let p = pic_mut(cx, id);
-                p.rotation = (p.rotation + 1) % 4;
+                p.rotation = (p.rotation + if cmd == Rotate { 1 } else { 3 }) % 4;
                 p.camera.reset();
             }
             _ => return false,

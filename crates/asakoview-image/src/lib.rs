@@ -86,6 +86,30 @@ pub fn decode(path: &Path) -> Result<RgbaImage> {
     decode_while(path, &|| true)
 }
 
+/// 只检查文件头，不按扩展名猜。给文档分流和实际解码共用，避免把改名后的图当脚本或文本。
+pub fn is_picture_header(head: &[u8]) -> bool {
+    // 两字节魔数也可能只是 “BMI” 等普通单词，试读前再核对格式的固定字段。
+    let recognized = match image::guess_format(head) {
+        Ok(ImageFormat::Bmp) => head.get(6..10) == Some(&[0, 0, 0, 0]),
+        Ok(ImageFormat::Pnm) => head.get(2).is_some_and(u8::is_ascii_whitespace),
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    head.starts_with(b"8BPS") || recognized || svg_header(head) || system_header(head)
+}
+fn svg_header(head: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(&head[..head.len().min(2048)]);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    (text.starts_with("<svg") || text.starts_with("<?xml") || text.starts_with("<!--"))
+        && text.contains("<svg")
+}
+fn system_header(head: &[u8]) -> bool {
+    head.get(4..8) == Some(b"ftyp")
+        && matches!(
+            head.get(8..12),
+            Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"heif")
+        )
+}
 fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
     let mut input = BufReader::with_capacity(
         64 << 10,
@@ -103,13 +127,27 @@ fn decode_while(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
         input.get_ref().file.metadata()?.len() <= MAX_BYTES,
         "图片文件超过 512 MiB"
     );
+    let head = input.fill_buf()?;
+    if svg_header(head) {
+        return extra::vector(input, false);
+    }
+    #[cfg(windows)]
+    if system_header(head) {
+        return extra::system(path, active);
+    }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_ascii_lowercase();
-        if matches!(ext.as_str(), "svg" | "svgz") {
+        if matches!(ext.as_str(), "svg" | "svgz") && image::guess_format(head).is_err() {
             return extra::vector(input, ext == "svgz");
         }
         #[cfg(windows)]
-        if asakoview_core::DocumentKind::SYSTEM_IMAGES.contains(&ext.as_str()) {
+        // 相机 RAW 常以 TIFF 为容器；不能把有专用解码器的 RAW 降成内嵌缩略图。
+        if asakoview_core::DocumentKind::SYSTEM_IMAGES.contains(&ext.as_str())
+            && matches!(
+                image::guess_format(head),
+                Err(_) | Ok(ImageFormat::Tiff | ImageFormat::Avif)
+            )
+        {
             return extra::system(path, active);
         }
     }

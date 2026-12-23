@@ -382,7 +382,12 @@ impl WorkspaceWindow {
         }
         let (w, h) = self.frame.reference;
         let n = self.split.as_ref().map_or(1, |s| s.ids.len());
-        (w as f64 / h.max(1.) as f64) / n as f64
+        (w as f64 / h.max(1.) as f64)
+            * if self.split.as_ref().is_some_and(|s| s.stacked) {
+                n as f64
+            } else {
+                1. / n as f64
+            }
     }
 
     pub fn paper_frame(
@@ -441,7 +446,17 @@ impl WorkspaceWindow {
         let geom = self.nav.reading().filter(|_| self.frame.bare).map(|id| {
             let ratio = self.split.as_ref().map_or_else(
                 || self.content_ratio(id, cx),
-                |s| s.ids.iter().map(|&i| self.content_ratio(i, cx)).sum(),
+                |s| {
+                    if s.stacked {
+                        s.ids
+                            .iter()
+                            .map(|&i| self.content_ratio(i, cx).recip())
+                            .sum::<f64>()
+                            .recip()
+                    } else {
+                        s.ids.iter().map(|&i| self.content_ratio(i, cx)).sum()
+                    }
+                },
             );
             (
                 ratio,

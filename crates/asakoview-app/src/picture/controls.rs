@@ -27,7 +27,7 @@ fn display(key: &str) -> String {
         _ => key.to_uppercase().replace("WHEEL", tr("滚轮")),
     }
 }
-fn sorts() -> [(PictureSort, &'static str); 4] {
+pub(super) fn sorts() -> [(PictureSort, &'static str); 4] {
     [
         (PictureSort::Modified, tr("时间")),
         (PictureSort::Name, tr("名称")),
@@ -35,7 +35,7 @@ fn sorts() -> [(PictureSort, &'static str); 4] {
         (PictureSort::Type, tr("类型")),
     ]
 }
-fn chip(
+pub(super) fn chip(
     key: impl Into<String>,
     label: impl Into<String>,
     selected: bool,
@@ -56,7 +56,7 @@ fn chip(
         .active(move |s| s.bg(t.line))
         .child(label.into())
 }
-fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
+pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
     update(&mut prefs_mut(cx).pictures);
     app(cx).save();
     cx.refresh_windows();
@@ -249,6 +249,22 @@ impl WorkspaceWindow {
             .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
                 "时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。",
             )));
+        card = card.child(
+            row().justify_between().child(tr("图片底栏")).child(
+                row()
+                    .gap_1()
+                    .child(
+                        chip("picture-floating", tr("悬浮"), !p.classic_bar, t).on_click(
+                            cx.listener(|_, _, _, cx| set_pref(cx, |p| p.classic_bar = false)),
+                        ),
+                    )
+                    .child(
+                        chip("picture-classic", tr("经典"), p.classic_bar, t).on_click(
+                            cx.listener(|_, _, _, cx| set_pref(cx, |p| p.classic_bar = true)),
+                        ),
+                    ),
+            ),
+        );
         let mut bindings = row().justify_between();
         for (i, label) in [tr("上一张"), tr("下一张")].into_iter().enumerate() {
             let mut keys = row().gap_1().child(label);
@@ -328,21 +344,34 @@ impl WorkspaceWindow {
             .child(self.tree_button(cx))
             .child(self.button("open", tr("打开文件|Ctrl+O"), Cmd::Open, false, cx))
             .child(line(t));
-        if width > 840. {
-            tools = tools
-                .child(
-                    div()
-                        .text_size(ui_size(12.))
-                        .text_color(t.muted)
-                        .child(tr("排序")),
-                )
-                .child(self.sort_choices("bar-sort", cx));
-        } else if width > 420. {
-            tools = tools.child(
-                chip("compact-sort", tr("排序"), false, t)
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Reading, w, cx))),
-            );
-        }
+        use Cmd::PictureTool as Action;
+        let label = sorts()
+            .into_iter()
+            .find(|(v, _)| v == &p.prefs.sort)
+            .unwrap()
+            .1;
+        tools = tools
+            .child(
+                chip("bar-sort", label, false, t)
+                    .gap_1()
+                    .child(icon("down", 13.))
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Action(Tool::Sort), w, cx))),
+            )
+            .child(self.button(
+                if p.prefs.descending {
+                    "sort-desc"
+                } else {
+                    "sort-asc"
+                },
+                if p.prefs.descending {
+                    tr("降序 ↓")
+                } else {
+                    tr("升序 ↑")
+                },
+                Action(Tool::Reverse),
+                false,
+                cx,
+            ));
         if width > 930. {
             tools = tools.child(self.button(
                 "refresh",
@@ -353,21 +382,25 @@ impl WorkspaceWindow {
             ));
         }
         tools = tools.child(line(t));
-        for (mode, label) in [
-            (PageLayoutMode::Single, tr("单页")),
-            (PageLayoutMode::Double, tr("双页")),
-        ] {
-            tools = tools.child(
-                chip(
-                    format!("pic-view-{label}"),
-                    label,
-                    p.prefs.layout == mode,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Layout(mode), w, cx))),
-            );
+        if width > 620. {
+            for (mode, label) in [
+                (PageLayoutMode::Single, tr("单页")),
+                (PageLayoutMode::Double, tr("双页")),
+            ] {
+                tools = tools.child(
+                    chip(
+                        format!("pic-view-{label}"),
+                        label,
+                        p.prefs.layout == mode,
+                        t,
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.act(Cmd::Layout(mode), w, cx)),
+                    ),
+                );
+            }
         }
-        if p.double() && width > 550. {
+        if p.double() && width > 755. {
             let rtl = p.prefs.order == SpreadOrder::RightToLeft;
             tools = tools.child(
                 chip(
@@ -394,14 +427,32 @@ impl WorkspaceWindow {
             );
         }
         tools = tools
-            .child(self.button("rotate", tr("顺时针旋转视图"), Cmd::Rotate, false, cx))
+            .child(line(t))
             .child(self.button(
+                if p.slides.playing { "pause" } else { "slides" },
+                tr("连续播放"),
+                Action(Tool::Slides),
+                p.slides.playing,
+                cx,
+            ))
+            .child(self.button("ground", tr("图片背景"), Action(Tool::Ground), false, cx))
+            .child(self.button(
+                "pan-lock",
+                tr("限制移动范围"),
+                Action(Tool::Confine),
+                p.prefs.confined,
+                cx,
+            ))
+            .child(self.button("details", tr("图片信息"), Action(Tool::Details), false, cx));
+        if width > 570. {
+            tools = tools.child(self.button(
                 "minimap",
                 tr("放大时显示定位小窗"),
                 Cmd::Minimap,
                 p.prefs.minimap,
                 cx,
             ));
+        }
         tools = tools.child(div().flex_1()).child(
             chip(
                 "pic-edit",
@@ -429,13 +480,24 @@ impl WorkspaceWindow {
         ))
     }
 
-    pub(super) fn picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+    pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+        let span = (width - 18.).clamp(200., 628.);
+        row()
+            .absolute()
+            .left(px(self.sidebar_width()))
+            .right_0()
+            .justify_center()
+            .child(self.picture_hud(id, span, (width - span) / 2., cx))
+    }
+    pub(super) fn picture_hud(&self, id: TabId, width: f32, offset: f32, cx: &Cx) -> Div {
         let p = pic(cx, id);
         let t = theme(cx);
+        let span = width;
+        let classic = p.prefs.classic_bar;
         let n = p.files.len();
         let r = p.index as f32 / (n - 1).max(1) as f32;
         let rtl = p.right_to_left();
-        let left = self.sidebar_width();
+        let left = self.sidebar_width() + offset;
         let margin = 18.;
         let travel = (width - 2. * margin).max(1.);
         let strip = div()
@@ -510,6 +572,18 @@ impl WorkspaceWindow {
                 self.button("next", tr("下一张"), Cmd::Next, false, cx)
             });
         let width = width / prefs(cx).ui_font_scale.max(1.);
+        if width > 340. {
+            bar = bar
+                .child(line(t))
+                .child(self.button(
+                    "turn-left",
+                    tr("逆时针旋转视图"),
+                    Cmd::PictureTool(Tool::Left),
+                    false,
+                    cx,
+                ))
+                .child(self.button("rotate", tr("顺时针旋转视图"), Cmd::Rotate, false, cx));
+        }
         if width > 730.
             && let Some((iw, ih)) = p.assets[&p.path].size
         {
@@ -527,10 +601,10 @@ impl WorkspaceWindow {
         };
         bar = bar
             .child(div().flex_1())
-            .when(width > 440., |b| {
+            .when(width > 520., |b| {
                 b.child(self.button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8), false, cx))
             })
-            .when(width > 305., |b| {
+            .when(width > 415., |b| {
                 b.child(
                     chip("pic-percent", zoom, false, t)
                         .w(px(78.))
@@ -538,17 +612,17 @@ impl WorkspaceWindow {
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Zoom(1.), w, cx))),
                 )
             })
-            .when(width > 440., |b| {
+            .when(width > 520., |b| {
                 b.child(self.button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25), false, cx))
                     .child(line(t))
             })
-            .when(width > 365., |b| {
+            .when(width > 485., |b| {
                 b.child(self.button("width", tr("适应宽度|Ctrl+1"), Cmd::Fit(true), false, cx))
             })
-            .when(width > 220., |b| {
+            .when(width > 315., |b| {
                 b.child(self.button("fit", tr("适应窗口|Ctrl+2"), Cmd::Fit(false), false, cx))
             })
-            .when(width > 255., |b| {
+            .when(width > 555., |b| {
                 b.child(self.button(
                     "actual",
                     tr("实际大小|Ctrl+0"),
@@ -557,11 +631,56 @@ impl WorkspaceWindow {
                     cx,
                 ))
             });
+        if !classic {
+            // 不用始终可见的勾号表示开关：即使是低对比度主题也能直接看出是否锁定。
+            let pinned = p.prefs.pinned_bar;
+            let lock = row()
+                .id("picture-pin")
+                .w(px(30.))
+                .h(px(28.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .justify_center()
+                .hover(move |d| d.bg(t.soft))
+                .tooltip(|_, cx| cx.new(|_| Tip::action(tr("锁定底栏"))).into())
+                .child(
+                    row()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .justify_center()
+                        .border_1()
+                        .border_color(if pinned { t.accent } else { t.muted })
+                        .when(pinned, |d| {
+                            d.bg(t.accent)
+                                .child(icon("check", 13.).text_color(t.elevated))
+                        }),
+                )
+                .on_click(
+                    cx.listener(|this, _, w, cx| this.act(Cmd::PictureTool(Tool::Pin), w, cx)),
+                );
+            bar = bar.child(lock).child(self.button(
+                "collapse",
+                tr("收起底栏"),
+                Cmd::DismissHud,
+                false,
+                cx,
+            ));
+        }
         col()
             .h(px(54.))
             .flex_none()
             .w_full()
             .bg(t.surface)
+            .when(!classic, |b| {
+                b.w(px(span))
+                    .bg(t.elevated)
+                    .rounded(px(20.))
+                    .border_1()
+                    .border_color(t.line)
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            })
             .child(strip)
             .child(bar)
     }

@@ -11,6 +11,7 @@ mod associations;
 mod autostart;
 mod backup;
 mod canvas;
+mod compat;
 mod components;
 mod ebook;
 mod encoding_menu;

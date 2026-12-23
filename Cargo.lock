@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -213,12 +213,14 @@ dependencies = [
  "gpui_platform",
  "icu_segmenter",
  "image",
+ "kamadak-exif",
  "percent-encoding",
  "quick-xml",
  "raw-window-handle",
  "roxmltree",
  "serde_json",
  "tempfile",
+ "time",
  "toml 0.9.12+spec-1.1.0",
  "unicode-segmentation",
  "ureq",
@@ -232,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -246,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -263,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -274,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -285,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -298,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-shell"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "asakoview-core",
  "windows 0.62.2",
@@ -307,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -319,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2693,6 +2695,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kamadak-exif"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8772c92c0f41c4a672cbdee6728253e5ae8fcc1c5eb5c6c676579565684bbf68"
+dependencies = [
+ "mutate_once",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3047,6 +3058,12 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "mutate_once"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "naga"

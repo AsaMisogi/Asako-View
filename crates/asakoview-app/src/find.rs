@@ -439,7 +439,7 @@ impl WorkspaceWindow {
         let mut panel = if dock {
             col()
                 .absolute()
-                .top(px(self.header(cx)))
+                .top(px(self.active_top(cx)))
                 .bottom_0()
                 .right_0()
                 .occlude()
@@ -450,7 +450,7 @@ impl WorkspaceWindow {
             panel(t)
                 .absolute()
                 .right(px(inset + rail + 10.))
-                .top(px(self.header(cx) + 10.))
+                .top(px(self.active_top(cx) + 10.))
                 .when(p.expanded, |d| d.bottom(px(14.)))
         }
         .w(px(width))

@@ -747,6 +747,12 @@ impl WorkspaceWindow {
         let mode = self.preferences(cx).hud;
         let collapsed = self.preferences(cx).bars_collapsed;
         let blocked = self.blocks_hud() || self.hud_dismissed;
+        let pinned = self
+            .nav
+            .reading()
+            .is_some_and(|id| tab(cx, id).picture().is_some())
+            && (self.preferences(cx).pictures.pinned_bar
+                || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
         let h = &mut self.hud_state;
         // 显式隐藏时立即释放输入框，避免和独立 Ctrl+G 同时响应；
         // 临时遮挡则从当前透明度继续退场，常显策略也可被单次收起。
@@ -755,7 +761,8 @@ impl WorkspaceWindow {
             return 0.;
         }
         let show = !blocked
-            && (mode == BarPolicy::Shown
+            && (pinned
+                || mode == BarPolicy::Shown
                 || h.near
                 || (h.badge.is_none() && h.until.is_some())
                 || matches!(self.modal, Modal::Page | Modal::Presets));
@@ -1598,6 +1605,9 @@ impl WorkspaceWindow {
                     | Modal::Presets
                     | Modal::ViewMenu
                     | Modal::EncodingMenu(_)
+                    | Modal::Syntax(_)
+                    | Modal::Trial
+                    | Modal::PictureMenu(..)
                     | Modal::ThemeMenu
                     | Modal::FileMenu
                     | Modal::WorkspaceMenu
@@ -1668,6 +1678,23 @@ impl WorkspaceWindow {
                 root = root.child(self.encoding_menu(mode, w, cx).opacity(alpha).mt(rise))
             }
             Modal::FileMenu => root = root.child(self.file_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::Syntax(editing) => {
+                root = root.child(self.syntax_menu(editing, w, cx).opacity(alpha).mt(rise))
+            }
+            Modal::Trial => root = root.child(self.trial_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::PictureMenu(tool, x) => {
+                if let Some(id) = self
+                    .nav
+                    .reading()
+                    .filter(|&i| tab(cx, i).picture().is_some())
+                {
+                    root = root.child(
+                        self.picture_menu(id, tool, x, w, cx)
+                            .opacity(alpha)
+                            .mt(rise),
+                    );
+                }
+            }
             Modal::ThemeMenu => root = root.child(self.theme_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::WorkspaceMenu => {
                 root = root.child(self.workspace_menu(w, cx).opacity(alpha).mt(rise))

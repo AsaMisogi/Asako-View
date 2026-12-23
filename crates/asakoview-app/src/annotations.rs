@@ -691,7 +691,7 @@ impl WorkspaceWindow {
             return None;
         }
         let left = self.active_left() + self.sidebar_width() + 8.;
-        let top = self.header(cx) + 6.;
+        let top = self.active_top(cx) + 6.;
         let extensions: Vec<_> = app(cx)
             .mods
             .catalog
@@ -731,8 +731,8 @@ impl WorkspaceWindow {
                     ((x.max(0.) + (x + b.width * z).min(vw)) / 2.) as f32
                         + self.active_left()
                         + self.sidebar_width(),
-                    y as f32 + self.header(cx),
-                    (y + b.height * z) as f32 + self.header(cx),
+                    y as f32 + self.active_top(cx),
+                    (y + b.height * z) as f32 + self.active_top(cx),
                 ))
             });
             // 右键可以从已滚出屏幕的选区写备注，编辑框仍须可见。

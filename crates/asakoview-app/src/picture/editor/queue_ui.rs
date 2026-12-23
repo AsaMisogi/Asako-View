@@ -42,32 +42,7 @@ impl Controls<'_, '_> {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line);
-        if let Modal::BatchName(field) = view.modal
-            && field != NameField::Folder
-        {
-            let label = match field {
-                NameField::Prefix => tr("前缀"),
-                NameField::Suffix => tr("后缀"),
-                NameField::Start => tr("起始编号"),
-                NameField::Folder => unreachable!(),
-            };
-            bar = bar
-                .child(label)
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .bg(t.elevated)
-                        .border_1()
-                        .border_color(t.accent)
-                        .child(view.editor(tr("留空可清除"), cx)),
-                )
-                .child(self.name_button(field, false))
-                .child(self.name_button(field, true));
-        } else if view.modal == Modal::PictureText {
+        if view.modal == Modal::PictureText {
             bar = bar
                 .child(
                     row()
@@ -459,7 +434,7 @@ impl Controls<'_, '_> {
                         .p_3()
                         .text_color(t.muted)
                         .text_size(ui_size(12.))
-                        .child(tr("添加图片开始处理")),
+                        .child(tr("拖入图片开始批量编辑")),
                 )
             })
             .child(list)
@@ -486,7 +461,11 @@ impl Controls<'_, '_> {
     fn center(&self, view: &WorkspaceWindow, b: &Batch, compact: bool) -> Div {
         let Self { id, t, cx, e, .. } = *self;
         let current = b.current();
-        let title = current.map_or_else(|| tr("样板 · 不导出").to_string(), |i| name(&i.path));
+        let title = if b.items.is_empty() && e.preview.is_none() {
+            tr("批量编辑").into()
+        } else {
+            current.map_or_else(|| tr("样板 · 不导出").to_string(), |i| name(&i.path))
+        };
         let mut top = row().h(px(52.)).px_3().flex_none().gap_2().child(
             div()
                 .truncate()
@@ -566,6 +545,18 @@ impl Controls<'_, '_> {
                         )
                     })
                     .child(self.button(tr("适应"), Action::Fit)),
+            );
+        } else if b.items.is_empty() && !e.rendering && e.notice.is_empty() {
+            center = center.child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_color(t.muted)
+                    .child(icon("picture", 34.).text_color(t.accent))
+                    .child(tr("拖入图片开始批量编辑"))
+                    .child(self.button(tr("选择图片…"), Action::ChooseBatch)),
             );
         } else {
             center = center.child(
@@ -690,9 +681,35 @@ impl Controls<'_, '_> {
         for (field, label) in [
             (NameField::Start, tr("起始编号")),
             (NameField::Prefix, tr("前缀")),
+            (NameField::Base, tr("文件名")),
             (NameField::Suffix, tr("后缀")),
         ] {
-            if field == NameField::Start && !o.sequence {
+            if (field == NameField::Start && !o.sequence)
+                || (field == NameField::Base && o.sequence)
+            {
+                continue;
+            }
+            if view.modal == Modal::BatchName(field) {
+                panel = panel
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(t.elevated)
+                            .border_1()
+                            .border_color(t.accent)
+                            .child(label)
+                            .child(view.editor(tr("留空可清除"), cx)),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap_1()
+                            .child(self.name_button(field, false))
+                            .child(self.name_button(field, true)),
+                    );
                 continue;
             }
             let value = o.text(field);
@@ -707,17 +724,15 @@ impl Controls<'_, '_> {
                 .border_1()
                 .border_color(t.line)
                 .child(div().text_color(t.muted).child(label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(if value.is_empty() {
-                            tr("无").to_string()
-                        } else {
-                            value
-                        }),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(
+                    if field == NameField::Base && value.is_empty() {
+                        tr("原文件名").into()
+                    } else if value.is_empty() {
+                        tr("无").to_string()
+                    } else {
+                        value
+                    },
+                ))
                 .child(icon("ink", 13.).text_color(t.accent));
             if enabled {
                 line =
@@ -737,6 +752,53 @@ impl Controls<'_, '_> {
                     .child(mono(cx).child(format!("{:0width$}", o.start, width = o.digits))),
             );
         }
+        // 正在输入时只在内存组合示例，不逐键访问磁盘；应用后显示校重后的实际计划。
+        let preview_item = b
+            .current()
+            .filter(|i| i.checked)
+            .or_else(|| b.items.iter().find(|i| i.checked));
+        let example = if let Modal::BatchName(field) = view.modal
+            && field != NameField::Folder
+        {
+            let mut draft = o.clone();
+            let source = preview_item.map_or(Path::new("IMG_001"), |i| i.path.as_path());
+            let index = b
+                .items
+                .iter()
+                .take_while(|i| i.path != source)
+                .filter(|i| i.checked)
+                .count();
+            draft
+                .set(field, &view.field.value)
+                .and_then(|_| draft.stem(source, index))
+                .map(|stem| format!("{stem}.{}", self.e.format.extension()))
+                .unwrap_or_else(|err| err.to_string())
+        } else if let Some(i) = preview_item {
+            i.target
+                .as_ref()
+                .map(|v| name(&v.path))
+                .unwrap_or_else(|s| {
+                    if s.is_empty() {
+                        "…".into()
+                    } else {
+                        s.clone()
+                    }
+                })
+        } else {
+            o.stem(Path::new("IMG_001"), 0)
+                .map(|s| format!("{s}.{}", self.e.format.extension()))
+                .unwrap_or_else(|err| err.to_string())
+        };
+        panel = panel.child(
+            col()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(t.soft)
+                .child(div().text_color(t.accent).child(tr("命名预览")))
+                .child(detail("naming-preview", example, t)),
+        );
         panel
             .child(
                 div()

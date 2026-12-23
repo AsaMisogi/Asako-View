@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameField {
+    Base,
     Prefix,
     Suffix,
     Start,
@@ -14,6 +15,7 @@ pub enum NameField {
 pub(super) struct Options {
     pub folder: Option<PathBuf>,
     pub overwrite: bool,
+    pub base: String,
     pub prefix: String,
     pub suffix: String,
     pub sequence: bool,
@@ -25,6 +27,7 @@ impl Default for Options {
         Self {
             folder: None,
             overwrite: false,
+            base: String::new(),
             prefix: String::new(),
             suffix: "-副本".into(),
             sequence: false,
@@ -37,6 +40,7 @@ impl Default for Options {
 impl Options {
     pub fn text(&self, field: NameField) -> String {
         match field {
+            NameField::Base => self.base.clone(),
             NameField::Prefix => self.prefix.clone(),
             NameField::Suffix => self.suffix.clone(),
             NameField::Start => self.start.to_string(),
@@ -70,6 +74,7 @@ impl Options {
         );
         match field {
             NameField::Folder => unreachable!(),
+            NameField::Base => self.base = value.to_owned(),
             NameField::Prefix => self.prefix = value.to_owned(),
             NameField::Suffix => self.suffix = value.to_owned(),
             NameField::Start => {
@@ -83,13 +88,15 @@ impl Options {
         Ok(())
     }
 
-    fn stem(&self, path: &Path, index: usize) -> Result<String> {
+    pub(super) fn stem(&self, path: &Path, index: usize) -> Result<String> {
         let base = if self.sequence {
             format!(
                 "{:0width$}",
                 u64::from(self.start) + index as u64,
                 width = self.digits
             )
+        } else if !self.base.is_empty() {
+            self.base.clone()
         } else {
             path.file_stem()
                 .and_then(|s| s.to_str())
@@ -402,6 +409,30 @@ pub(super) fn replan(id: TabId, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_stem_preserves_sources_and_resolves_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::default();
+        opts.set(NameField::Base, "夏日")?;
+        opts.set(NameField::Prefix, "集_")?;
+        opts.set(NameField::Suffix, "")?;
+        let mut names = HashMap::new();
+        for (i, out) in ["集_夏日.png", "集_夏日 (2).png"].iter().enumerate() {
+            assert_eq!(
+                opts.destination(
+                    &dir.path().join(format!("{i}.jpg")),
+                    i,
+                    Format::Png,
+                    &mut names
+                )?,
+                dir.path().join(out)
+            );
+        }
+        assert!(opts.set(NameField::Base, "../a").is_err());
+        opts.set(NameField::Base, "")?;
+        assert_eq!(opts.stem(Path::new("01.jpg"), 0)?, "集_01");
+        Ok(())
+    }
     #[test]
     fn paths_match_preview_and_do_not_collide() -> Result<()> {
         let dir = tempfile::tempdir()?;

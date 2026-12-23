@@ -2,17 +2,123 @@
 use super::*;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 const GAP: f32 = 6.;
+/// 每帧只从活动栏采样一次。横向按内容宽度、纵向按可滚动进度传递增量，
+/// 保留手动对齐时的起点；跟随者不发事件，避免两栏互相追赶。
+#[derive(Clone, Copy)]
+struct Position {
+    x: f64,
+    y: f64,
+    zoom: f64,
+    page: Option<usize>,
+    picture: bool,
+}
+impl Position {
+    fn read(id: TabId, cx: &App) -> Option<Self> {
+        let e = tab(cx, id);
+        if let Some(p) = e.picture() {
+            let (x, y, zoom) = p.linked_view()?;
+            return Some(Self {
+                x,
+                y,
+                zoom,
+                page: None,
+                picture: true,
+            });
+        }
+        if let Some(f) = e.flow() {
+            return Some(Self {
+                x: f.x as f64 / f.metrics.0.max(1.) as f64,
+                y: flow_rail::linked_position(f),
+                zoom: 1.,
+                page: None,
+                picture: false,
+            });
+        }
+        let s = e.pdf()?;
+        let v = s.displayed();
+        let b = s.extent(v.zoom());
+        let (min, span) = motion::limits(b.height, s.dimensions.1);
+        Some(Self {
+            x: (v.scroll_x - b.x) / b.width.max(1.),
+            y: (v.scroll_y - b.y - min) / span.max(1.),
+            zoom: v.zoom(),
+            page: s.paged,
+            picture: false,
+        })
+    }
+}
 pub struct Split {
     pub ids: Vec<TabId>,
     weights: Vec<f32>,
+    pub stacked: bool,
+    pub linked: bool,
+    anchor: Option<(TabId, Position)>,
+    // 主轴坐标相对正文，分隔条和拖放预览共用，不包含标题栏。
+    header: f32,
     // 已应用最小宽度及像素对齐的本帧几何，供命中、绘制和插槽预览共用。
     rects: Vec<(f32, f32)>,
 }
 impl Split {
+    pub fn reset_sync(&mut self) {
+        self.anchor = None;
+    }
+    fn synchronize(&mut self, active: TabId, w: &Window, cx: &mut App) {
+        let Some(pos) = Position::read(active, cx) else {
+            self.anchor = None;
+            return;
+        };
+        let Some((id, last)) = self.anchor.replace((active, pos)) else {
+            return;
+        };
+        if id != active || last.picture != pos.picture {
+            return;
+        }
+        let (dx, dy) = (pos.x - last.x, pos.y - last.y);
+        let scale = pos.zoom / last.zoom;
+        let pages = pos
+            .page
+            .zip(last.page)
+            .map_or(0, |(a, b)| a as isize - b as isize);
+        if dx.abs() + dy.abs() < 1e-9 && (scale - 1.).abs() < 1e-9 && pages == 0 {
+            return;
+        }
+        for &other in &self.ids {
+            if other == active {
+                continue;
+            }
+            let e = tab_mut(cx, other);
+            if let Some(p) = e.picture_mut() {
+                p.linked_move(dx, dy, if pos.picture { scale } else { 1. });
+            } else if let Some(f) = e.flow_mut() {
+                if dy != 0. || pages != 0 {
+                    let page_step = pages as f64 / f.list.item_count().max(1) as f64;
+                    flow_rail::linked_move(f, dy + page_step);
+                }
+                if dx != 0. {
+                    f.pan_x(px(dx as f32 * f.metrics.0));
+                }
+            } else if let Some(s) = e.pdf_mut() {
+                s.freeze();
+                if pages != 0 {
+                    s.jump(s.current().saturating_add_signed(pages));
+                }
+                let b = s.extent(s.view.zoom());
+                let (_, span) = motion::limits(b.height, s.dimensions.1);
+                s.pixels((dx * b.width, dy * span));
+                s.advance();
+            }
+        }
+        // 列表的最终高度在绘制时才可知，最后一帧也要有机会同步修正。
+        w.request_animation_frame();
+    }
     fn new(ids: Vec<TabId>) -> Self {
         let n = ids.len();
         Self {
             ids,
+            stacked: false,
+            linked: false,
+            anchor: None,
+            header: 0.,
             weights: vec![1.; n],
             rects: Vec::with_capacity(n),
         }
@@ -25,7 +131,7 @@ impl Split {
         let min = if aspects.is_some() {
             0.
         } else {
-            240f32.min(space / n as f32)
+            (if self.stacked { 120f32 } else { 240f32 }).min(space / n as f32)
         };
         let mut total = weights.iter().sum::<f32>();
         self.rects.clear();
@@ -57,13 +163,23 @@ impl Split {
             .copied()
             .unwrap_or_default()
     }
+    pub fn resize_at(&mut self, i: usize, pos: Point<Pixels>) {
+        self.resize(
+            i,
+            if self.stacked {
+                f32::from(pos.y) - self.header
+            } else {
+                pos.x.into()
+            },
+        );
+    }
     pub fn resize(&mut self, i: usize, x: f32) {
         if i + 1 >= self.rects.len() {
             return;
         }
         let (left, w) = self.rects[i];
         let sum = w + self.rects[i + 1].1;
-        let min = 240f32.min(sum * 0.5);
+        let min = (if self.stacked { 120f32 } else { 240f32 }).min(sum * 0.5);
         let a = (x - left - GAP * 0.5).clamp(min, (sum - min).max(min));
         for (weight, &(_, w)) in self.weights.iter_mut().zip(&self.rects) {
             *weight = w;
@@ -88,10 +204,37 @@ impl WorkspaceWindow {
     pub fn pane_width(&self, id: TabId, w: &Window) -> f32 {
         self.split
             .as_ref()
+            .filter(|s| !s.stacked)
             .map_or_else(|| f32::from(w.viewport_size().width), |s| s.bounds(id).1)
     }
     pub fn pane_left(&self, id: TabId) -> f32 {
-        self.split.as_ref().map_or(0., |s| s.bounds(id).0)
+        self.split
+            .as_ref()
+            .filter(|s| !s.stacked)
+            .map_or(0., |s| s.bounds(id).0)
+    }
+    pub fn pane_top(&self, id: TabId, cx: &App) -> f32 {
+        self.header(cx)
+            + self
+                .split
+                .as_ref()
+                .filter(|s| s.stacked)
+                .map_or(0., |s| s.bounds(id).0)
+    }
+    pub fn active_top(&self, cx: &App) -> f32 {
+        self.nav
+            .reading()
+            .map_or(self.header(cx), |id| self.pane_top(id, cx))
+    }
+    pub fn pane_height(&self, id: TabId, w: &Window, cx: &App) -> f32 {
+        self.split
+            .as_ref()
+            .filter(|s| s.stacked)
+            .map_or_else(
+                || f32::from(w.viewport_size().height) - self.header(cx),
+                |s| s.bounds(id).1,
+            )
+            .max(1.)
     }
     pub fn active_left(&self) -> f32 {
         self.nav.reading().map_or(0., |id| self.pane_left(id))
@@ -141,7 +284,17 @@ impl WorkspaceWindow {
     }
     fn show_columns(&mut self, ids: Vec<TabId>, focus: TabId, w: &mut Window, cx: &mut Cx) {
         let mut split = Split::new(ids);
-        split.layout(w.viewport_size().width.into(), None);
+        if let Some(old) = &self.split {
+            split.stacked = old.stacked;
+            split.linked = old.linked;
+        }
+        split.header = self.header(cx);
+        let span = if split.stacked {
+            f32::from(w.viewport_size().height) - split.header
+        } else {
+            w.viewport_size().width.into()
+        };
+        split.layout(span, None);
         // 未显示过的 PDF 必须先走正常激活路径以恢复阅读位置。
         let unopened: Vec<_> = split
             .ids
@@ -195,7 +348,11 @@ impl WorkspaceWindow {
             return None;
         }
         let ids = self.base_columns(id, cx)?;
-        let x = f32::from(p.x);
+        let x = if self.split.as_ref().is_some_and(|s| s.stacked) {
+            f32::from(p.y) - self.header(cx)
+        } else {
+            f32::from(p.x)
+        };
         let width = f32::from(dims.width);
         for (i, &t) in ids.iter().enumerate() {
             let (left, span) = self.split.as_ref().map_or((0., width), |s| s.bounds(t));
@@ -238,14 +395,23 @@ impl WorkspaceWindow {
         let from = ids.iter().position(|&t| t == d.tab_id);
         let n = ids.len() + usize::from(from.is_none());
         let slot = slot - usize::from(from.is_some_and(|i| i < slot));
-        let width = f32::from(w.viewport_size().width) / n as f32;
+        let stacked = self.split.as_ref().is_some_and(|s| s.stacked);
+        let height = (f32::from(w.viewport_size().height) - self.header(cx)) / n as f32;
+        let width = f32::from(w.viewport_size().width) / if stacked { 1. } else { n as f32 };
         let t = colors(cx, self.preferences(cx));
         Some(
             row()
                 .absolute()
-                .top(px(self.header(cx) + 5.))
-                .bottom(px(5.))
-                .left(px(slot as f32 * width + 5.))
+                .when(stacked, |d| {
+                    d.top(px(self.header(cx) + slot as f32 * height + 5.))
+                        .left(px(5.))
+                        .h(px((height - 10.).max(1.)))
+                })
+                .when(!stacked, |d| {
+                    d.top(px(self.header(cx) + 5.))
+                        .bottom(px(5.))
+                        .left(px(slot as f32 * width + 5.))
+                })
                 .w(px((width - 10.).max(1.)))
                 .justify_center()
                 .rounded(px(10.))
@@ -272,18 +438,31 @@ impl WorkspaceWindow {
     pub fn split_body(&mut self, w: &mut Window, cx: &mut Cx, frame: &mut anim::Frame) -> Div {
         let t = theme(cx);
         let ids = self.split.as_ref().unwrap().ids.clone();
+        let stacked = self.split.as_ref().unwrap().stacked;
         let ratios = self.frame.bare.then(|| {
             ids.iter()
-                .map(|&id| self.content_ratio(id, cx) as f32)
+                .map(|&id| {
+                    let r = self.content_ratio(id, cx) as f32;
+                    if stacked { r.recip() } else { r }
+                })
                 .collect::<Vec<_>>()
         });
-        self.split
-            .as_mut()
-            .unwrap()
-            .layout(w.viewport_size().width.into(), ratios.as_deref());
-        let active = self.nav.reading().unwrap();
-        let mut root = col().w_full().flex_1().min_h_0();
         let header = self.header(cx);
+        let span = if stacked {
+            f32::from(w.viewport_size().height) - header
+        } else {
+            w.viewport_size().width.into()
+        };
+        let active = self.nav.reading().unwrap();
+        let split = self.split.as_mut().unwrap();
+        split.header = header;
+        split.layout(span, ratios.as_deref());
+        if split.linked && !self.frame.bare {
+            split.synchronize(active, w, cx);
+        } else {
+            split.anchor = None;
+        }
+        let mut root = col().w_full().flex_1().min_h_0();
         if header > 36. {
             root = root.child(if tab(cx, active).picture().is_some() {
                 self.picture_toolbar(active, w.viewport_size().width.into(), cx)
@@ -291,10 +470,14 @@ impl WorkspaceWindow {
                 self.toolbar(w, cx)
             });
         }
-        let mut body = row().w_full().flex_1().min_h_0();
+        let mut body = (if stacked { col() } else { row() })
+            .w_full()
+            .flex_1()
+            .min_h_0();
         let mut tools = None;
         for (index, &id) in ids.iter().enumerate() {
             let width = self.pane_width(id, w);
+            let height = self.pane_height(id, w, cx);
             let content = if tab(cx, id).picture().is_some() {
                 self.picture_body(id, w, cx)
             } else if tab(cx, id).flow().is_some() {
@@ -306,11 +489,7 @@ impl WorkspaceWindow {
                 s.rail_range = 0..0;
                 let v = self.paper_frame(
                     id,
-                    (
-                        width as f64,
-                        (f32::from(w.viewport_size().height) - header).max(1.) as f64,
-                        w.scale_factor() as f64,
-                    ),
+                    (width as f64, height as f64, w.scale_factor() as f64),
                     frame.now,
                     cx,
                 );
@@ -354,7 +533,7 @@ impl WorkspaceWindow {
                 .relative()
                 .flex_none()
                 .w(px(width))
-                .h_full()
+                .h(px(height))
                 .overflow_hidden()
                 .child(focus)
                 .child(content)
@@ -375,10 +554,13 @@ impl WorkspaceWindow {
                     div()
                         .id(("split-resize", index))
                         .flex_none()
-                        .w(px(GAP))
-                        .h_full()
+                        .when(stacked, |d| {
+                            d.w_full().h(px(GAP)).cursor(CursorStyle::ResizeUpDown)
+                        })
+                        .when(!stacked, |d| {
+                            d.w(px(GAP)).h_full().cursor(CursorStyle::ResizeLeftRight)
+                        })
                         .bg(t.line)
-                        .cursor(CursorStyle::ResizeLeftRight)
                         .hover(move |d| d.bg(t.accent))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -407,6 +589,13 @@ impl WorkspaceWindow {
             && self.closing.is_none()
         {
             self.activate(id, w, cx);
+            // 捕获阶段先换主栏，再由正文处理同一次滚轮/拖动。记录移动前的位置，
+            // 否则无动画滚动的第一格会被误当成切栏时的新起点。
+            if let Some(split) = &mut self.split
+                && split.linked
+            {
+                split.anchor = Position::read(id, cx).map(|pos| (id, pos));
+            }
         }
     }
 }

@@ -683,10 +683,8 @@ impl WorkspaceWindow {
                     this.associations.message = match result {
                         Ok(()) => {
                             this.refresh_associations(cx);
-                            trf!(
-                                "已注册 {n} 种格式。需更改默认程序时，点击「系统默认应用」。",
-                                [n]
-                            )
+                            cx.open_url("ms-settings:defaultapps?registeredAppUser=AsakoView");
+                            trf!("已注册 {n} 种格式，请在 Windows 中确认默认应用。", [n])
                         }
                         Err(e) => trf!("注册未完成：{e}", [e]),
                     };

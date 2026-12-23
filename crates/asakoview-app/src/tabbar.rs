@@ -210,7 +210,7 @@ impl WorkspaceWindow {
                         match drag {
                             Drag::Split(index) => {
                                 if let Some(split) = &mut this.split {
-                                    split.resize(index, e.position.x.into());
+                                    split.resize_at(index, e.position);
                                 }
                             }
                             Drag::Field(anchor) => this.drag_field(anchor, p, w),
@@ -393,7 +393,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let group = app(cx).routing.name(w);
         self.workspace_badge = group.is_some();
-        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330.)
+        let trial = self.trial_label(cx);
+        let reserve =
+            if trial.is_some() { 100. } else { 0. } + if self.split.is_some() { 60. } else { 0. };
+        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330. - reserve)
             .max(0.)
             .min(TAB * self.nav.tabs.len() as f32);
         // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
@@ -690,6 +693,48 @@ impl WorkspaceWindow {
             self.modal == Modal::Favorites,
             cx,
         ));
+        if let Some(label) = trial {
+            bar = bar.child(
+                row()
+                    .id("trial-open")
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_md()
+                    .gap_1()
+                    .bg(t.soft)
+                    .text_color(t.accent)
+                    .cursor_pointer()
+                    .text_size(ui_size(12.))
+                    .child(label)
+                    .child(icon("down", 13.))
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("尝试重新打开").into())).into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal = Modal::Trial;
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some(s) = &self.split {
+            bar = bar
+                .child(self.button_in(
+                    anim::IconId("tab", "sync-scroll", 0),
+                    tr("同步滚动与移动"),
+                    Cmd::LinkPanes,
+                    s.linked,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("tab", "rows", 0),
+                    if s.stacked {
+                        tr("左右分栏")
+                    } else {
+                        tr("上下分栏")
+                    },
+                    Cmd::StackPanes,
+                    s.stacked,
+                    cx,
+                ));
+        }
         if self.supports(Cmd::Split(None), cx) {
             bar = bar.child(self.button_in(
                 anim::IconId("tab", "pair", 0),

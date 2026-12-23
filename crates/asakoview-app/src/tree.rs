@@ -20,11 +20,15 @@ pub enum OpenAt {
     Normal,
     New,
     Replace(TabId, u64),
+    TryText,
+    Block(TabId, u64),
+    As(TabId, DocumentKind),
 }
 impl OpenAt {
     // 连续点了几行，先前较慢的 PDF / 电子书不能抢回焦点，也不能替换新的文档。
     pub fn valid(self, view: &WorkspaceWindow, cx: &App) -> bool {
         match self {
+            Self::As(id, _) | Self::Block(id, _) => view.nav.reading() == Some(id),
             Self::Replace(id, serial) => {
                 view.nav.tabs.contains(&id)
                     && tab(cx, id)
@@ -37,9 +41,9 @@ impl OpenAt {
     }
     pub fn slot(self, view: &WorkspaceWindow, cx: &App) -> Option<TabId> {
         match self {
-            Self::Normal => view.current_home(cx),
+            Self::Normal | Self::TryText => view.current_home(cx),
             Self::New => None,
-            Self::Replace(id, _) => Some(id),
+            Self::Replace(id, _) | Self::As(id, _) | Self::Block(id, _) => Some(id),
         }
     }
 }
@@ -50,6 +54,7 @@ struct Entry {
     label: String,
     depth: usize,
     dir: bool,
+    link: bool,
     supported: bool,
     // None 表示折叠，Some 是展开时的请求编号；收起会使在途结果失效。
     expanded: Option<u64>,
@@ -58,6 +63,9 @@ pub struct Tree {
     pub(crate) root: PathBuf,
     serial: u64,
     request: u64,
+    // 虚拟列表只遍历可见下标；筛选不丢弃展开状态，也不在滚动时重扫目录。
+    show_all: bool,
+    visible: Vec<usize>,
     rows: Vec<Entry>,
     message: Option<String>,
     scroll: gpui::UniformListScrollHandle,
@@ -98,6 +106,7 @@ fn children(root: &Path, depth: usize) -> std::io::Result<Vec<Entry>> {
                 label,
                 depth,
                 dir,
+                link,
                 supported,
                 expanded: None,
             },
@@ -120,6 +129,8 @@ impl Tree {
             root,
             serial: ticket(),
             request: 0,
+            visible: vec![],
+            show_all: false,
             rows: vec![],
             message: Some(tr("正在读取…").into()),
             scroll: Default::default(),
@@ -129,11 +140,23 @@ impl Tree {
     pub(crate) fn index_of(&self, path: &Path) -> Option<usize> {
         self.rows.iter().position(|entry| entry.path == path)
     }
+    fn filter_rows(&mut self) {
+        self.visible = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (self.show_all || e.supported).then_some(i))
+            .collect();
+        self.located = None;
+    }
     fn locate(&mut self, path: &Path) {
         if self.located.as_deref() == Some(path) || self.rows.is_empty() {
             return;
         }
-        if let Some(index) = self.index_of(path) {
+        if let Some(index) = self
+            .index_of(path)
+            .and_then(|i| self.visible.binary_search(&i).ok())
+        {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
         self.located = Some(path.to_owned());
@@ -146,6 +169,7 @@ impl Tree {
             .take_while(|e| e.depth > depth)
             .count();
         self.rows.drain(at + 1..at + 1 + len);
+        self.filter_rows();
     }
     fn publish(&mut self, token: u64, result: std::io::Result<Vec<Entry>>) {
         let at = if token == self.serial {
@@ -168,6 +192,7 @@ impl Tree {
             }
         };
         self.rows.splice(at..at, rows);
+        self.filter_rows();
     }
 }
 fn request(id: TabId, path: PathBuf, depth: usize, token: u64, cx: &mut Cx) {
@@ -189,7 +214,8 @@ fn request(id: TabId, path: PathBuf, depth: usize, token: u64, cx: &mut Cx) {
     .detach();
 }
 fn reset(id: TabId, root: PathBuf, cx: &mut Cx) {
-    let tree = Tree::new(root.clone());
+    let mut tree = Tree::new(root.clone());
+    tree.show_all = tab(cx, id).tree.as_ref().is_some_and(|t| t.show_all);
     let token = tree.serial;
     tab_mut(cx, id).tree = Some(Box::new(tree));
     request(id, root, 0, token, cx);
@@ -301,7 +327,7 @@ impl WorkspaceWindow {
         let Some(item) = tree.rows.get_mut(index) else {
             return;
         };
-        if !item.supported {
+        if item.link {
             self.notify(tr("暂不支持此文件类型或链接"), cx);
             return;
         }
@@ -376,6 +402,25 @@ impl WorkspaceWindow {
             )
             .child(
                 row()
+                    .id("tree-all")
+                    .size(px(24.))
+                    .rounded_md()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(tree.show_all, |r| r.bg(t.soft).text_color(t.accent))
+                    .hover(move |s| s.bg(t.chrome))
+                    .child(icon("eye", 16.))
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("显示所有文件").into())).into())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(tree) = tab_mut(cx, id).tree.as_mut() {
+                            tree.show_all = !tree.show_all;
+                            tree.filter_rows();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                row()
                     .id("tree-refresh")
                     .size(px(24.))
                     .rounded_md()
@@ -416,11 +461,12 @@ impl WorkspaceWindow {
         }
         let list = uniform_list(
             ("file-tree", id),
-            tree.rows.len(),
+            tree.visible.len(),
             cx.processor(move |_, range: Range<usize>, _, cx| {
                 let tree = tab(cx, id).tree.as_ref().unwrap();
                 range
                     .filter_map(|i| {
+                        let i = *tree.visible.get(i)?;
                         let item = tree.rows.get(i)?;
                         let active = tree.located.as_ref() == Some(&item.path);
                         let label = item.label.clone();
@@ -467,7 +513,7 @@ impl WorkspaceWindow {
                                         t.muted
                                     }))
                                     .child(div().flex_1().min_w_0().truncate().child(label))
-                                    .when(supported, |r| {
+                                    .when(!item.link, |r| {
                                         r.cursor_pointer()
                                             .on_click(cx.listener(
                                                 move |this, e: &gpui::ClickEvent, w, cx| {
@@ -594,6 +640,10 @@ mod tests {
             t.rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
             ["章节", "图2.png", "图10.png", "文件.zzz"]
         );
+        assert_eq!(t.visible, [0, 1, 2]);
+        t.show_all = true;
+        t.filter_rows();
+        assert_eq!(t.visible, [0, 1, 2, 3]);
         assert!(!t.rows[3].supported);
         let token = ticket();
         t.rows[0].expanded = Some(token);

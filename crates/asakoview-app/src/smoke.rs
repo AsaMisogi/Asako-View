@@ -616,21 +616,48 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         stage = 6;
                     }
                     6 if double && available => {
-                        let y = screen.height - px(46.);
-                        press(w, cx, point(px(18.), y), MouseButton::Left, 1);
-                        let pos = point(screen.width - px(18.), y);
+                        // 浮条按正文居中，进入底边后等待淡入完成，不用旧版固定栏的整窗坐标。
+                        hover(w, cx, point(screen.width * 0.5, screen.height - px(32.)));
+                        stage = 60;
+                    }
+                    60 if available => {
+                        let y = screen.height - px(65.);
+                        let start = point(screen.width * 0.5 - px(290.), y);
+                        let pos = point(screen.width * 0.5 + px(298.), y);
+                        press(w, cx, start, MouseButton::Left, 1);
+                        if !matches!(
+                            root.read(cx).drag,
+                            Some(Drag::Picture(picture::Grab::Strip(..)))
+                        ) {
+                            release(w, cx, start, 1);
+                            return Ok(false);
+                        }
                         drag_tab(w, cx, pos);
                         release(w, cx, pos, 1);
                         stage = 7;
                     }
                     7 if available => {
                         ensure!(p.index + 1 == p.files.len(), "拖条应抵达末张");
+                        // 拖动期间不弹边界提示，按键继续向后则保留原有反馈。
+                        shortcut(w, cx, "right");
                         ensure!(
                             root.read(cx)
                                 .toast
                                 .as_ref()
                                 .is_some_and(|t| t.message == "已到最后一张")
                         );
+                        root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = true);
+                        draw(w, cx);
+                        let y = screen.height - px(46.);
+                        press(w, cx, point(px(18.), y), MouseButton::Left, 1);
+                        let pos = point(screen.width - px(18.), y);
+                        drag_tab(w, cx, pos);
+                        release(w, cx, pos, 1);
+                        ensure!(
+                            tab(cx, id).picture().unwrap().index + 1 == tab(cx, id).page_count(),
+                            "经典底栏应抵达末张"
+                        );
+                        root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = false);
                         shortcut(w, cx, "ctrl-e");
                         stage = 8;
                     }
@@ -862,7 +889,13 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
             .tab_scroll
             .set_offset(point(px(-226. * scrolled as f32), px(0.)));
         main.update(cx, |_, w, cx| draw(w, cx))?;
-        let end = main.update(cx, |_, other, _| on_bar(w, other, 295., 5.))?;
+        // 工作区按钮和主页入口都能改变起点。以实际绘制的标签裁剪区为基准，
+        // 独立验证滚动一格后首个完整标签的右边界，不复用被测的插槽算法。
+        let left = dst.read(cx).tab_scroll.bounds().left();
+        let expected_line = left + px(226.);
+        let end = main.update(cx, |_, other, _| {
+            on_bar(w, other, f32::from(expected_line) + 24., 5.)
+        })?;
         let away = point(px(175.), px(300.));
         draw(w, cx);
         press(w, cx, start, MouseButton::Left, 1);
@@ -882,8 +915,8 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
         ensure!(
             mark.size.width == px(3.)
                 && mark.size.height > px(20.)
-                && (mark.center().x - px(271.)).abs() <= px(1.),
-            "插入线缺失：{mark:?}"
+                && (mark.center().x - expected_line).abs() <= px(1.),
+            "插入线尺寸或位置错误：{mark:?}，应位于 {expected_line:?}"
         );
         draw(w, cx);
         if tab(cx, id).dirty(&app(cx).notes) {
@@ -933,7 +966,9 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
         });
         let view = tab(cx, id).pdf().map(|s| (s.current(), s.view.clone()));
         press(w, cx, start, MouseButton::Left, 1);
-        let first = main.update(cx, |_, other, _| on_bar(w, other, 90., 5.))?;
+        let first = main.update(cx, |_, other, _| {
+            on_bar(w, other, f32::from(left) + 45., 5.)
+        })?;
         drag_tab(w, cx, first);
         ensure!(app(cx).tab_dock.is_some_and(|d| d.insert_index == scrolled));
         // 最后一次移动在可见首位，松键在相邻插槽：只信松键坐标。

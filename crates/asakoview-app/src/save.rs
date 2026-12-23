@@ -391,7 +391,11 @@ impl WorkspaceWindow {
             {
                 return self.save_error(tr("Word 请另存为 .docx，Excel 请另存为 .xlsx"), cx);
             }
-        } else if !dest.is_some_and(|k| k.capabilities().text_encoding) {
+        } else if !(dest.is_some_and(|k| k.capabilities().text_encoding)
+            || dest.is_none()
+                && file.borrow().kind == DocumentKind::PlainText
+                && (file.borrow().key == key || !path.exists()))
+        {
             return self.save_error(tr("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档"), cx);
         }
         if app(cx).shared(&key).is_some_and(|s| !Rc::ptr_eq(&file, &s))
@@ -460,21 +464,28 @@ impl WorkspaceWindow {
                     f.office = office.clone();
                     f.stamp = *stamp;
                     f.buf.saved_snapshot(revision);
+                    let old_lang = f.lang;
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
-                    f.lang = SyntaxLang::from_path(&path);
-                    f.kind = DocumentKind::from_path(&path).unwrap();
+                    f.lang = f
+                        .manual_lang
+                        .unwrap_or_else(|| SyntaxLang::detect(&path, f.buf.text()));
+                    f.kind = DocumentKind::from_path(&path).unwrap_or(DocumentKind::PlainText);
+                    if changed {
+                        f.block = None;
+                    }
                     f.path = Some(path.clone());
                     // 只提交实际写出的格式；写入期间的后续选择不能被旧任务回滚。
                     if f.format.lossy {
                         f.format = format.clone();
                     }
                     f.saved_format = format;
+                    let recolor = f.lang != old_lang;
                     drop(f);
                     if changed {
                         state(cx).recent(path);
                     }
-                    if changed || office.is_some() {
+                    if changed || recolor || office.is_some() {
                         text_editor::rebuild(&file, cx);
                     }
                 }

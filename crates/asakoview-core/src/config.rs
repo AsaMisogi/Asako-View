@@ -137,10 +137,26 @@ pub enum PictureSort {
     Type,
 }
 
+/// 棋盘格用于辨认透明像素；只改变画布，不参与图片合成和导出。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureGround {
+    White,
+    Black,
+    Theme,
+    #[default]
+    Transparent,
+    DarkTransparent,
+}
+
 /// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PicturePrefs {
+    pub ground: PictureGround,
+    pub confined: bool,
+    pub classic_bar: bool,
+    pub pinned_bar: bool,
     pub sort: PictureSort,
     pub descending: bool,
     pub layout: PageLayoutMode,
@@ -153,6 +169,10 @@ pub struct PicturePrefs {
 impl Default for PicturePrefs {
     fn default() -> Self {
         Self {
+            ground: PictureGround::default(),
+            confined: false,
+            classic_bar: false,
+            pinned_bar: false,
             sort: PictureSort::Modified,
             descending: false,
             layout: PageLayoutMode::Single,
@@ -232,6 +252,9 @@ pub struct WindowPrefs {
     pub fonts: FontConfig,
     pub ui_font_scale: f32,
     pub content_font_size: f32,
+    /// 按主题保存八类语法色，0 表示沿用主题，非零值为 RGB + 1（纯黑也是合法自选色）。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub syntax_colors: std::collections::BTreeMap<String, [u32; 8]>,
     pub source_word_wrap: bool,
     pub reading_line_numbers: bool,
     /// 每侧占流式视口的百分比；实际排版还要保护最小正文宽度。
@@ -321,6 +344,7 @@ impl Default for WindowPrefs {
             pictures: Default::default(),
             ui_font_scale: 1.,
             content_font_size: 16.,
+            syntax_colors: Default::default(),
             source_word_wrap: true,
             reading_line_numbers: false,
             reading_margin_pct: 14,

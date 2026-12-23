@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 asakoview-update = { path = "../asakoview-update" }
+kamadak-exif = "0.6"
+time = "0.3"
 zune-jpeg = "0.5"
 zune-core = "0.5"
 asakoview-image = { path = "../asakoview-image" }

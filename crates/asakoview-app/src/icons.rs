@@ -48,6 +48,28 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    GLYPH_TURNLEFT line "M3.8 10A8.4 8.4 0 1 1 6 18";
+    GLYPH_TURNLEFT_MARK line "M3.8 4.5V10h5.5";
+    GLYPH_DETAILS line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z";
+    GLYPH_DETAILS_MARK line "M12 11v5m0-9v.5";
+    GLYPH_GROUND line "M4 4h16v16H4zM4 12h16M12 4v16";
+    GLYPH_GROUND_MARK line "M5 5l6 6m2 2 6 6";
+    GLYPH_PANLOCK line "M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5";
+    GLYPH_PANLOCK_MARK line "M9 12h6m-3-3v6";
+    GLYPH_SLIDES line "M3 5h18v14H3z";
+    GLYPH_SLIDES_MARK line "M10 9l5 3-5 3z";
+    GLYPH_PAUSE line "M8 5v14";
+    GLYPH_PAUSE_MARK line "M16 5v14";
+    GLYPH_SYNCSCROLL line "M10 14a4 4 0 0 0 6 0l4-4a4.24 4.24 0 0 0-6-6l-2 2";
+    GLYPH_SYNCSCROLL_MARK line "M14 10a4 4 0 0 0-6 0l-4 4a4.24 4.24 0 0 0 6 6l2-2";
+    GLYPH_ROWS line "M3 4h18v16H3z";
+    GLYPH_ROWS_MARK line "M3 12h18";
+    GLYPH_EYE line "M2 12q10-15 20 0Q12 27 2 12Z";
+    GLYPH_EYE_MARK line "M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z";
+    GLYPH_SORTASC line "M3 6h4M3 12h7M3 18h10";
+    GLYPH_SORTASC_MARK line "M17 19V5m-4 4 4-4 4 4";
+    GLYPH_SORTDESC line "M3 6h10M3 12h7M3 18h4";
+    GLYPH_SORTDESC_MARK line "M17 5v14m-4-4 4 4 4-4";
     BARE line "M3 5H21V19H3Z";
     BARE_R line "M8 15L16 9M11 9H16V13M13 15H8V11";
     PIN line "M8 3H16M9 3L8 11L5 15H19L16 11L15 3";
@@ -252,6 +274,17 @@ macro_rules! catalog {
     };
 }
 catalog! {
+        TurnLeft => "turn-left",
+        Details => "details",
+        Ground => "ground",
+        PanLock => "pan-lock",
+        Slides => "slides",
+        Pause => "pause",
+        SyncScroll => "sync-scroll",
+        Rows => "rows",
+        Eye => "eye",
+        SortAsc => "sort-asc",
+        SortDesc => "sort-desc",
         Settings => "settings",
         Side => "side",
         Minimap => "minimap",
@@ -316,6 +349,50 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::TurnLeft => {
+            draw(part(GLYPH_TURNLEFT).turn(-24. * h));
+            draw(part(GLYPH_TURNLEFT_MARK).turn(-24. * h));
+        }
+        Glyph::Details => {
+            draw(part(GLYPH_DETAILS));
+            draw(part(GLYPH_DETAILS_MARK).shift(0., -v));
+        }
+        Glyph::Ground => {
+            draw(part(GLYPH_GROUND));
+            draw(part(GLYPH_GROUND_MARK).wash(accent, light));
+        }
+        Glyph::PanLock => {
+            draw(part(GLYPH_PANLOCK));
+            draw(part(GLYPH_PANLOCK_MARK).turn(90. * h));
+        }
+        Glyph::Slides => {
+            draw(part(GLYPH_SLIDES));
+            draw(part(GLYPH_SLIDES_MARK).shift(v, 0.));
+        }
+        Glyph::Pause => {
+            draw(part(GLYPH_PAUSE));
+            draw(part(GLYPH_PAUSE_MARK).shift(v, 0.));
+        }
+        Glyph::SyncScroll => {
+            draw(part(GLYPH_SYNCSCROLL));
+            draw(part(GLYPH_SYNCSCROLL_MARK).shift(-v, v));
+        }
+        Glyph::Rows => {
+            draw(part(GLYPH_ROWS));
+            draw(part(GLYPH_ROWS_MARK).shift(0., v));
+        }
+        Glyph::Eye => {
+            draw(part(GLYPH_EYE));
+            draw(part(GLYPH_EYE_MARK).shift(v, 0.));
+        }
+        Glyph::SortAsc => {
+            draw(part(GLYPH_SORTASC));
+            draw(part(GLYPH_SORTASC_MARK).shift(0., -v));
+        }
+        Glyph::SortDesc => {
+            draw(part(GLYPH_SORTDESC));
+            draw(part(GLYPH_SORTDESC_MARK).shift(0., v));
+        }
         Glyph::Bare => {
             draw(part(BARE));
             draw(part(BARE_R).stretch(1. + 0.2 * v, 1. + 0.2 * v));
@@ -818,6 +895,17 @@ mod tests {
             "save",
             "puzzle",
             "refresh",
+            "turn-left",
+            "details",
+            "ground",
+            "pan-lock",
+            "slides",
+            "pause",
+            "sync-scroll",
+            "rows",
+            "eye",
+            "sort-asc",
+            "sort-desc",
             "copy",
         ];
         let assets = Assets;

@@ -153,6 +153,30 @@ impl Grab {
         }
     }
 }
+/// 分栏与导航轨使用相同的逻辑进度，不按离屏尚未测量的行高估算全书像素。
+pub(crate) fn linked_position(f: &text_editor::Flow) -> f64 {
+    Map::measure(&f.list, false, false).progress as f64
+}
+pub(crate) fn linked_move(f: &mut text_editor::Flow, dy: f64) {
+    let map = Map::measure(&f.list, false, false);
+    let y = (map.progress + dy as f32).clamp(0., 1.);
+    f.brake();
+    f.reveal = false;
+    if y >= 1. {
+        f.list.scroll_to_end();
+        return;
+    }
+    let pos = y * (map.count as f32 - map.visible);
+    let i = pos as usize;
+    let height = f.list.bounds_for_item(i).map(|b| b.size.height);
+    if height.is_none() && pos.fract() > 0. {
+        f.fraction = Some((i, pos.fract()));
+    }
+    f.list.scroll_to(ListOffset {
+        item_ix: i,
+        offset_in_item: height.unwrap_or_default() * pos.fract(),
+    });
+}
 pub fn progress(id: TabId, b: Bounds<Pixels>, t: Theme, w: &mut Window, cx: &mut App) {
     let f = tab_mut(cx, id).flow_mut().unwrap();
     // 跳到尚未测量的长段/页：先定位项，再以真实高度兑现项内比例。

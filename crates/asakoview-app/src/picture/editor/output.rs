@@ -92,17 +92,9 @@ impl WorkspaceWindow {
         })
     }
 
-    pub fn prompt_batch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let files = batch_files(cx);
-        cx.spawn_in(w, async move |this, cx| {
-            let result = files.await;
-            let _ = this.update_in(cx, |this, _, cx| match result {
-                Ok(Some(inputs)) => EditRequest::batch(inputs).open(cx),
-                Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
-                _ => {}
-            });
-        })
-        .detach();
+    pub fn prompt_batch(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // 托盘没有样板：不创建临时图片，也不把空路径写进最近记录。
+        EditRequest::from_sample(vec![], PathBuf::new(), None).open(cx);
     }
 
     pub(crate) fn open_image_editor(
@@ -117,8 +109,9 @@ impl WorkspaceWindow {
         self.frame.bare = false;
         self.leave_split(w, cx);
         // 系统菜单一次传入多张单图时，只在这扇新窗内开标签。批量始终只有一个队列。
-        let mut attach = |path, mut editor: Editor| {
-            let id = self.create_picture(path, true, w, cx);
+        let mut attach = |path: PathBuf, mut editor: Editor| {
+            let has_source = !path.as_os_str().is_empty();
+            let id = self.create_picture(path, has_source, w, cx);
             editor.detached = true;
             pic_mut(cx, id).editor = editor;
             self.load_edit_preview(id, None, cx);
@@ -173,6 +166,40 @@ impl WorkspaceWindow {
         true
     }
 
+    /// 「添加文件」与拖放共用去重、预览与安全策略。不能在导出过程中改变任务清单。
+    pub(crate) fn append_batch(&mut self, id: TabId, inputs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.nav.reading() != Some(id) || inputs.is_empty() {
+            return;
+        }
+        let p = pic_mut(cx, id);
+        let e = &mut p.editor;
+        if e.busy() || e.locked() || self.modal != Modal::None || e.comparison.is_some() {
+            self.notify(tr("请先完成当前操作"), cx);
+            return;
+        }
+        let Some(b) = e.batch.as_mut() else { return };
+        let mut seen: HashSet<_> = b.items.iter().map(|i| file_key(&i.path)).collect();
+        let reload = b.items.is_empty();
+        let old = b.items.len();
+        b.items.extend(
+            inputs
+                .into_iter()
+                .filter(|p| seen.insert(file_key(p)))
+                .map(batch::Item::new),
+        );
+        if old == b.items.len() {
+            return;
+        }
+        b.options.overwrite = false;
+        e.notice.clear();
+        if reload {
+            b.focus = Some(0);
+            self.load_edit_preview(id, None, cx);
+        }
+        batch::replan(id, cx);
+        cx.notify();
+    }
+
     /// 单张转批量不丢弃样板编辑。列表内可继续追加，取消选择不影响原状态。
     pub(crate) fn choose_batch(
         &mut self,
@@ -182,6 +209,11 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let p = pic(cx, id);
+        if p.editor.batch.is_none() {
+            let sample = p.editor.active().then_some(&p.editor);
+            EditRequest::from_sample(vec![], source, sample).open(cx);
+            return;
+        }
         let original = p.path.clone();
         let revision = p.editor.revision();
         let files = batch_files(cx);
@@ -199,34 +231,7 @@ impl WorkspaceWindow {
                     return;
                 }
                 match result {
-                    Ok(Some(inputs)) => {
-                        let e = &mut pic_mut(cx, id).editor;
-                        let Some(b) = e.batch.as_mut() else {
-                            let sample = e.active().then_some(&*e);
-                            let request = EditRequest::from_sample(inputs, source, sample);
-                            request.open(cx);
-                            return;
-                        };
-                        let reload = b.items.is_empty();
-                        if reload {
-                            b.focus = Some(0);
-                            b.options.overwrite = false;
-                        }
-                        let mut seen: HashSet<_> =
-                            b.items.iter().map(|i| file_key(&i.path)).collect();
-                        b.items.extend(
-                            inputs
-                                .into_iter()
-                                .filter(|p| seen.insert(file_key(p)))
-                                .map(batch::Item::new),
-                        );
-                        e.notice.clear();
-                        if reload {
-                            this.load_edit_preview(id, None, cx);
-                        }
-                        batch::replan(id, cx);
-                        cx.notify();
-                    }
+                    Ok(Some(inputs)) => this.append_batch(id, inputs, cx),
                     Ok(None) => {}
                     Err(error) => this.notify(trf!("选择失败：{error:#}", [error]), cx),
                 }

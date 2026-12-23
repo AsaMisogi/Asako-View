@@ -60,11 +60,12 @@ impl Asset {
         self.ready
             && self.playing.is_none()
             && self.size.is_some_and(asakoview_image::can_animate)
-            && path.extension().is_some_and(|e| {
-                ["gif", "webp", "png", "apng"]
-                    .iter()
-                    .any(|ext| e.eq_ignore_ascii_case(ext))
-            })
+            && (DocumentKind::from_path(path) != Some(DocumentKind::Image)
+                || path.extension().is_some_and(|e| {
+                    ["gif", "webp", "png", "apng"]
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                }))
     }
     pub(super) fn native_tiles(&self) -> bool {
         self.tiles.keys().any(|k| k.0 == 1)
@@ -96,6 +97,10 @@ pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), 
 }
 
 pub(super) fn clear(id: TabId, cx: &mut App) {
+    let p = pic_mut(cx, id);
+    p.last_frame.clear();
+    p.recent_previews.clear();
+    p.details = None;
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
     }
@@ -229,7 +234,41 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
     a.loading = Some(task);
 }
 
-/// 只保留当前跨页和两侧各一张。对快速拖条加极短合并窗，已命中的快览不等待。
+/// 热区保留当前跨页和两侧邻图，冷区只留快览。预算按实际像素计，不让大相册无限增长。
+/// 上一帧尚在屏幕上时始终保留，避免新帧解码期间图集被回收、画面闪白。
+fn keep_previews(id: TabId, active: &[PathBuf], cx: &mut App) -> Vec<PathBuf> {
+    let budget = ((app(cx).config.cache_limit_mb << 20) / 6).min(64 << 20);
+    let p = pic_mut(cx, id);
+    let mut recent = std::mem::take(&mut p.recent_previews);
+    for (path, _) in &p.last_frame {
+        recent.retain(|k| k != path);
+        recent.push_front(path.clone());
+    }
+    let mut used = 0;
+    recent.retain(|path| {
+        let Some((scale, _)) = p.assets.get(path).and_then(|a| a.preview.as_ref()) else {
+            return false;
+        };
+        let Some((w, h)) = p.assets[path].size else {
+            return false;
+        };
+        let cost = w.div_ceil(*scale) as usize * h.div_ceil(*scale) as usize * 4;
+        if used + cost > budget && !p.last_frame.iter().any(|(k, _)| k == path) {
+            return false;
+        }
+        used += cost;
+        true
+    });
+    recent.truncate(24);
+    let cold = recent
+        .iter()
+        .filter(|k| !active.contains(k))
+        .cloned()
+        .collect();
+    p.recent_previews = recent;
+    cold
+}
+
 pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
     let paths = p.visible();
@@ -260,6 +299,31 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
         desired.extend(edges.into_iter().flatten().cloned());
     }
     let count = paths.len();
+    let hot = desired.len();
+    let rapid = p
+        .last_jump
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
+    // 已稳定显示时避免每一帧都遍历、复制冷缓存路径（尤其动图、平滑缩放）。
+    if settled
+        && p.last_frame.len() == count
+        && paths
+            .iter()
+            .all(|path| p.last_frame.iter().any(|(k, _)| k == path))
+        && desired.iter().enumerate().all(|(i, path)| {
+            p.assets.get(path).is_some_and(|a| {
+                a.visible.load(Ordering::Relaxed) == (i < count)
+                    && (i >= count || !a.needs_player(path))
+                    && (a.loading.is_some() || a.preview.is_some() || a.error.is_some())
+            })
+        })
+        && p.assets.len() <= desired.len() + p.recent_previews.len()
+    {
+        return;
+    }
+    if p.assets.len() > count || !p.last_frame.is_empty() {
+        desired.extend(keep_previews(id, &desired, cx));
+    }
+    let p = pic(cx, id);
     // 缩放与播放时绝大多数帧的工作集没变，不要每帧搬动整个 HashMap。
     if settled
         && desired.len() == p.assets.len()
@@ -273,15 +337,17 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
     {
         return;
     }
-    let rapid = p
-        .last_jump
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
     for (i, path) in desired.into_iter().enumerate() {
         let mut a = old.remove(&path).unwrap_or_default();
         let show = i < count;
         let was = a.visible.swap(show, Ordering::Relaxed);
-        if !show && was {
+        if i >= hot {
+            // 快速往返命中后可立即绘制，只有真正变成当前图才重新请求细节层。
+            a.loading = None;
+            a.waiting = false;
+            a.discard(cx, false);
+        } else if !show && was {
             a.playing = None;
             a.player = None;
             if a.preview.is_none()
@@ -309,9 +375,9 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
                 id,
                 path.clone(),
                 if !show {
-                    180 + i as u64 * 45
+                    30 + (i - count) as u64 * 25
                 } else if rapid {
-                    24
+                    8
                 } else {
                     0
                 },

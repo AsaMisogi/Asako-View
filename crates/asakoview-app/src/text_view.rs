@@ -1062,7 +1062,10 @@ impl Painter<'_> {
         let f = s.file.borrow();
         let fmt = self.fmt;
         let b = f.display(s.mode);
-        let prose = s.mode == ViewMode::Reading && f.kind != DocumentKind::Code;
+        let prose = s.mode == ViewMode::Reading
+            && f.kind != DocumentKind::Code
+            && !f.block.is_some_and(|b| b.binary)
+            && (f.kind != DocumentKind::PlainText || f.lang == SyntaxLang::Plain);
         let width = fmt.width;
         let mut body = col()
             .flex_none()
@@ -1455,6 +1458,36 @@ impl WorkspaceWindow {
     pub fn flow_toolbar(&self, id: TabId, mut left: Div, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let wide = w.viewport_size().width > px(840.);
+        if let Some(s) = tab(cx, id).text()
+            && s.file.borrow().office.is_none()
+        {
+            let lang = s.file.borrow().lang;
+            let label = if wide {
+                syntax_theme::label(lang)
+            } else {
+                tr("语法")
+            };
+            left = left.child(
+                row()
+                    .id("syntax-picker")
+                    .h(px(28.))
+                    .px_2()
+                    .gap_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.soft))
+                    .text_size(ui_size(12.))
+                    .child(label)
+                    .child(icon("down", 13.))
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("代码语言与配色").into())).into())
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.finish_block(cx);
+                        this.modal = Modal::Syntax(None);
+                        w.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            );
+        }
         if self.supports(Cmd::SvgPreview, cx) {
             left = left.child(self.button(
                 "picture",
@@ -1815,7 +1848,11 @@ impl WorkspaceWindow {
             if grid && let Some(book) = &f.office {
                 page = page.child(office::controls(id, s, book, column, size, cx));
             }
-            let hint = if f.format.lossy {
+            let hint = if f.block.is_some() {
+                Some(tr(
+                    "仅显示当前分段，原文件已保护。点击顶部的分段按钮跳转或切换阅读方式。",
+                ))
+            } else if f.format.lossy {
                 Some(tr(
                     "解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。",
                 ))

@@ -250,20 +250,25 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
             .timer(Duration::from_millis(105))
             .await;
         let Some(file) = weak.upgrade() else { return };
-        let (text, lang, json, revision) = {
+        let (text, lang, json, revision, markdown) = {
             let f = file.borrow();
             (
                 f.buf.text().to_owned(),
                 f.lang,
-                f.title().to_ascii_lowercase().ends_with(".json"),
+                f.block.is_none()
+                    && f.kind == DocumentKind::Code
+                    && f.title().to_ascii_lowercase().ends_with(".json"),
                 f.buf.revision(),
+                f.kind == DocumentKind::Markdown,
             )
         };
         let preview = cx
-            .background_spawn(async move { Preview::build(&text, lang, json, revision) })
+            .background_spawn(
+                async move { Preview::build_as(&text, lang, json, revision, markdown) },
+            )
             .await;
         cx.update(|cx| {
-            if file.borrow().buf.revision() != revision {
+            if file.borrow().buf.revision() != revision || file.borrow().lang != lang {
                 return;
             }
             let mut f = file.borrow_mut();
@@ -943,7 +948,7 @@ impl WorkspaceWindow {
             return false;
         };
         if !s.editable() {
-            let h = w.viewport_size().height - px(self.header(cx));
+            let h = px(self.pane_height(id, w, cx));
             match key {
                 "down" => flow.list.scroll_by(px(44.)),
                 "up" => flow.list.scroll_by(px(-44.)),
@@ -1054,7 +1059,7 @@ impl WorkspaceWindow {
             "up" | "down" | "pageup" | "pagedown" => {
                 let up = matches!(key, "up" | "pageup");
                 let step = if key.starts_with("page") {
-                    (f32::from(w.viewport_size().height)
+                    (self.pane_height(id, w, cx)
                         / (prefs(cx).content_font_size * flow.zoom as f32 * 1.7))
                         .max(1.) as usize
                 } else {
@@ -1084,7 +1089,9 @@ impl WorkspaceWindow {
                                             0.5 + step as f32
                                         }),
                                 );
-                            if p.y < px(self.header(cx)) || p.y > w.viewport_size().height {
+                            if p.y < px(self.active_top(cx))
+                                || p.y > px(self.active_top(cx) + self.pane_height(id, w, cx))
+                            {
                                 return None;
                             }
                             flow.nearest(p).map(|p| p.0)

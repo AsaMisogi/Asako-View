@@ -58,6 +58,77 @@ impl SyntaxLang {
             _ => Self::Plain,
         }
     }
+    /// 扩展名优先。只对未识别的文本检查开头 4 KiB，用高辨识度特征避免把普通文章染成代码。
+    pub fn detect(path: &Path, text: &str) -> Self {
+        let declared = Self::from_path(path);
+        if declared != Self::Plain {
+            return declared;
+        }
+        let sample = text[..text.floor_char_boundary(text.len().min(4096))].trim_start();
+        let first = sample.lines().next().unwrap_or_default();
+        if first.starts_with("#!") {
+            if first.contains("python") {
+                return Self::Python;
+            }
+            if first.contains("node") || first.contains("deno") {
+                return Self::Js;
+            }
+            if first.contains("sh") {
+                return Self::Shell;
+            }
+        }
+        if (sample.starts_with('{') && sample[1..].trim_start().starts_with('"'))
+            || sample.starts_with("[{")
+        {
+            return Self::Json;
+        }
+        let lower = first.to_ascii_lowercase();
+        if lower.starts_with("<!doctype html")
+            || lower.starts_with("<html")
+            || lower.starts_with("<?xml")
+            || lower.starts_with("<svg")
+        {
+            return Self::Html;
+        }
+        if ["select ", "create table ", "insert into ", "update "]
+            .iter()
+            .any(|s| lower.starts_with(s))
+        {
+            return Self::Sql;
+        }
+        for line in sample.lines().take(20).map(str::trim) {
+            if line.starts_with("#include ") {
+                return Self::C;
+            }
+            if line.starts_with("package main") {
+                return Self::Go;
+            }
+            if line.starts_with("fn ")
+                || line.starts_with("pub fn ")
+                || line.starts_with("use std::")
+            {
+                return Self::Rust;
+            }
+            if (line.starts_with("def ") || line.starts_with("class ")) && line.ends_with(':')
+                || line.starts_with("from ") && line.contains(" import ")
+            {
+                return Self::Python;
+            }
+            if line.starts_with("interface ") || line.starts_with("export type ") {
+                return Self::Ts;
+            }
+            if line.starts_with("function ")
+                || line.starts_with("const ") && line.contains(" = ")
+                || line.starts_with("console.log(")
+            {
+                return Self::Js;
+            }
+            if line.starts_with("public class ") {
+                return Self::Java;
+            }
+        }
+        Self::Plain
+    }
     pub fn from_label(label: &str) -> Self {
         match label.to_ascii_lowercase().as_str() {
             "rust" => Self::Rust,
@@ -561,5 +632,18 @@ mod tests {
         ] {
             assert_eq!(highlight_line(lang, s)[0].kind, Keyword);
         }
+    }
+}
+
+#[test]
+fn language_detection_keeps_explicit_language_and_plain_prose() {
+    for (name, source, lang) in [
+        ("file.abc", "#!/usr/bin/env python3", SyntaxLang::Python),
+        ("file.sh", "#!/usr/bin/env python3", SyntaxLang::Shell),
+        ("note", "{\"msg\": \"你好\"}", SyntaxLang::Json),
+        ("text.txt", "普通的笔记", SyntaxLang::Plain),
+        ("main", "fn main() {}", SyntaxLang::Rust),
+    ] {
+        assert_eq!(SyntaxLang::detect(Path::new(name), source), lang);
     }
 }

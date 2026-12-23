@@ -53,7 +53,7 @@ impl Flow {
         self.jump = None;
         self.fraction = None;
     }
-    fn pan_x(&mut self, dx: Pixels) {
+    pub(crate) fn pan_x(&mut self, dx: Pixels) {
         if self.metrics.2 || dx == px(0.) {
             return;
         }

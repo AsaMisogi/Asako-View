@@ -56,7 +56,6 @@ zhcn.SelectTasksDesc=选择快捷方式、启动偏好和常用文件格式
 zhcn.SelectTasksLabel2=勾选后会将 AsakoView 加入「打开方式」。不会更改 Windows 的默认应用。
 zhcn.FinishedHeadingLabel=AsakoView 已安装
 zhcn.FinishedLabel=你可以从开始菜单打开 AsakoView。%n%n按 Ctrl+, 打开设置，随时调整启动方式、管理可选组件或安装插件。
-zhcn.LaunchProgram=立即打开 %1
 zhtw.WelcomeLabel1=安裝 AsakoView
 zhtw.WelcomeLabel2=在同一個視窗閱讀文件、圖片與電子書。%n%n即將安裝 [name/ver]。你可以選擇捷徑、開機自動啟動及常用檔案格式。%n%n請先儲存文件並從系統匣結束舊版。閱讀進度、收藏與設定都會保留。
 zhtw.WizardSelectTasks=啟動與檔案關聯
@@ -80,6 +79,7 @@ ja.FinishedHeadingLabel=インストールが完了しました
 ja.FinishedLabel=スタートから AsakoView を開けます。Ctrl+, で自動起動、追加コンポーネント、プラグインを管理できます。
 
 [CustomMessages]
+zhcn.LaunchProgram=立即打开 %1
 zhcn.Desktop=创建桌面快捷方式
 zhtw.Desktop=建立桌面捷徑
 en.Desktop=Create a desktop shortcut
@@ -141,7 +141,7 @@ Name: "{autodesktop}\AsakoView"; Filename: "{app}\asako-view.exe"; WorkingDir: "
 
 [Run]
 Filename: "{app}\asako-view.exe"; Description: "{cm:LaunchProgram,AsakoView}"; Flags: nowait postinstall skipifsilent
-Filename: "ms-settings:defaultapps?registeredAppUser=AsakoView"; Description: "{cm:Defaults}"; Flags: shellexec nowait postinstall skipifsilent unchecked; Check: Registered
+Filename: "ms-settings:defaultapps?registeredAppUser=AsakoView"; Description: "{cm:Defaults}"; Flags: shellexec nowait postinstall skipifsilent; Check: Registered
 
 [UninstallRun]
 Filename: "{app}\asako-view.exe"; Parameters: "--remove-integration"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "AsakoViewRemoveIntegration"

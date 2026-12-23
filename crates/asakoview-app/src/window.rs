@@ -188,6 +188,8 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    StackPanes,
+    LinkPanes,
     Split(Option<TabId>),
     Favorites,
     Workspaces,
@@ -201,6 +203,7 @@ pub enum Cmd {
     PictureBatch,
     Tree,
     OpenDirectory,
+    PictureTool(picture::Tool),
     PictureReload,
     NewDraft(&'static str),
     NewHome,
@@ -343,6 +346,9 @@ pub enum Modal {
     Favorites,
     Workspaces,
     WorkspaceMenu,
+    Syntax(Option<usize>),
+    Trial,
+    PictureMenu(picture::Tool, Pixels),
     PictureText,
     BatchName(picture::NameField),
     EncodingMenu(EncodingMode),
@@ -752,6 +758,7 @@ impl TabEntry {
     pub(crate) fn window_title(&self) -> String {
         let title = self.title();
         match self.picture().and_then(|p| p.editor.mode_label()) {
+            Some(mode) if mode == title => format!("{title}  —  AsakoView"),
             Some(mode) => format!("{mode} · {title}  —  AsakoView"),
             None => format!("{title}  —  AsakoView"),
         }
@@ -911,7 +918,11 @@ impl WorkspaceWindow {
             while let Some((index, path)) = paths.next() {
                 if this.read_with(cx, |v,_| v.load_epoch!=epoch).unwrap_or(true) {break;}
                 let prepared = ahead.take();
-                let kind = DocumentKind::from_path(&path);
+                let forced=match target {tree::OpenAt::As(_,module)=>Some(module),tree::OpenAt::TryText|tree::OpenAt::Block(..)=>Some(DocumentKind::PlainText),_=>None};
+                let kind=if forced.is_some(){forced}else{
+                    let probe=path.clone();
+                    cx.background_spawn(async move {compat::detect(&probe)}).await
+                };
                 if kind == Some(DocumentKind::Image) {
                     let path = cx
                         .background_spawn(async move {
@@ -940,7 +951,9 @@ impl WorkspaceWindow {
                 }
                 if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub)) {
                     let key = file_key(&path);
-                    let Ok(shared) = cx.update(|_, cx| app(cx).shared(&key)) else {
+                    let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
+                    let share=|cx:&App|app(cx).shared(&key).filter(|s|s.borrow().block.is_none() && block.is_none());
+                    let Ok(shared) = cx.update(|_, cx| share(cx)) else {
                         break;
                     };
                     let file = if shared.is_none() {
@@ -948,11 +961,15 @@ impl WorkspaceWindow {
                             if restore.is_some() && !path.is_file() {
                                 return Ok(None);
                             }
-                            anyhow::ensure!(
-                                DocumentKind::from_path(&path).is_some(),
-                                trf!("暂不支持此格式：{}",path.display())
-                            );
-                            TextFile::load(Some(path)).map(Some)
+                            if kind.is_none() || forced.is_some(){
+                                TextFile::try_text(path,block).map(Some)
+                            }else{
+                                // 错误扩展名的 Office/漫画容器也允许检查原始内容。
+                                TextFile::load(Some(path.clone())).or_else(|err| {
+                                    if err.is::<asakoview_office::MissingConverter>() || restore.is_some() || !path.is_file(){Err(err)}
+                                    else {TextFile::try_text(path,None)}
+                                }).map(Some)
+                            }
                         })
                         .await
                     } else {
@@ -964,7 +981,7 @@ impl WorkspaceWindow {
                         if !target.valid(this, cx) {
                             return;
                         }
-                        let file = app(cx).shared(&key).or(shared).or_else(|| match file {
+                        let file = share(cx).or(shared).or_else(|| match file {
                             Ok(f) => f.map(|f| std::rc::Rc::new(std::cell::RefCell::new(f))),
                             Err(e) if e.is::<asakoview_office::MissingConverter>() => {
                                 if this.modal == Modal::None && this.closing.is_none() {
@@ -1088,7 +1105,11 @@ impl WorkspaceWindow {
                                 this.message = Some(tr("请在设置 → 组件中安装电子书排版器").into());
                             }
                         }
-                        Err(e) => this.message = Some(format!("{e:#}")),
+                        Err(e) => {
+                            if forced.is_none() && restore.is_none(){
+                                this.load_at(vec![original.clone()],None,tree::OpenAt::TryText,w,cx);
+                            } else {this.message = Some(format!("{e:#}"));}
+                        }
                         Ok(None) => {}
                         Ok(Some((engine, meta))) => {
                             let owner = cx.entity_id();
@@ -1210,7 +1231,7 @@ impl WorkspaceWindow {
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (
             self.pane_width(id, w) - self.sidebar_width() - self.rail_width(),
-            f32::from(w.viewport_size().height) - self.header(cx),
+            self.pane_height(id, w, cx),
         );
         let a = state(cx);
         if let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
@@ -1365,7 +1386,7 @@ impl WorkspaceWindow {
         let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
         if matches!(
             cmd,
-            Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureReload
+            Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureReload | Cmd::PictureTool(_)
         ) {
             return picture.is_some_and(|p| !p.editor.active());
         }
@@ -1966,6 +1987,16 @@ impl WorkspaceWindow {
                     self.modal = Modal::ViewMenu;
                 }
             }
+            StackPanes | LinkPanes => {
+                if let Some(s) = self.split.as_mut() {
+                    if cmd == StackPanes {
+                        s.stacked = !s.stacked;
+                    } else {
+                        s.linked = !s.linked;
+                    }
+                    s.reset_sync();
+                }
+            }
             DismissHud => self.dismiss_hud(),
             Presets => {
                 if old != Modal::Presets {
@@ -2395,12 +2426,7 @@ impl Render for WorkspaceWindow {
             }))
             .on_drag_move(
                 cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
-                    let n = e
-                        .drag(cx)
-                        .paths()
-                        .iter()
-                        .filter(|p| DocumentKind::from_path(p).is_some() || p.extension().is_none())
-                        .count();
+                    let n = e.drag(cx).paths().len();
                     if this.pdf_drag != n {
                         this.pdf_drag = n;
                         cx.notify();
@@ -2412,19 +2438,42 @@ impl Render for WorkspaceWindow {
                 if this.closing.is_none() && !app(cx).backup_busy {
                     let paths = p.paths().to_vec();
                     // 拖过窗口时不做磁盘探测；松手后在后台识别带扩展名的文件夹和网络路径。
+                    let batch = this
+                        .nav
+                        .reading()
+                        .filter(|&id| tab(cx, id).picture().is_some_and(|p| p.editor.is_batch()));
                     cx.spawn_in(w, async move |this, cx| {
-                        let (dirs, mut files): (Vec<_>, Vec<_>) = cx
-                            .background_spawn(
-                                async move { paths.into_iter().partition(|p| p.is_dir()) },
-                            )
+                        let (dirs, mut files, images) = cx
+                            .background_spawn(async move {
+                                let (dirs, files): (Vec<_>, Vec<_>) =
+                                    paths.into_iter().partition(|p| p.is_dir());
+                                // 批量窗口只消费图片。混合拖入的文档仍交给普通阅读窗口，
+                                // 包括误改后缀的图片在内，识别全部在后台完成。
+                                let (images, rest): (Vec<_>, Vec<_>) = if batch.is_some() {
+                                    files.into_iter().partition(|p| {
+                                        compat::detect(p) == Some(DocumentKind::Image)
+                                    })
+                                } else {
+                                    (vec![], files)
+                                };
+                                (dirs, rest, images)
+                            })
                             .await;
-                        files.retain(|p| DocumentKind::from_path(p).is_some());
+
                         let _ = this.update_in(cx, |this, w, cx| {
                             if this.closing.is_some() || app(cx).backup_busy {
                                 return;
                             }
+                            if let Some(id) = batch
+                                && this.nav.reading() == Some(id)
+                                && tab(cx, id).picture().is_some_and(|p| p.editor.is_batch())
+                            {
+                                this.append_batch(id, images, cx);
+                            } else {
+                                files.extend(images);
+                            }
                             if files.is_empty() && dirs.is_empty() {
-                                this.notify(tr("请拖入文件夹或支持的文档"), cx);
+                                return;
                             }
                             // 拖放包含目录时也要先分流，不能在编辑窗口插入文件树或普通标签。
                             if this.has_image_editor(cx) && !app(cx).test && !dirs.is_empty() {
@@ -2463,6 +2512,25 @@ impl Render for WorkspaceWindow {
                     root = root.child(self.picture_editor(id, w, cx));
                 } else {
                     root = root.child(self.picture_body(id, w, cx));
+                    if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
+                        let p = tab(cx, id).picture().unwrap();
+                        let first = self.last_hud_page.is_none();
+                        if !p.slides.playing {
+                            self.track_hud_page(id, p.index, cx);
+                            if first {
+                                self.pulse_hud(cx);
+                            }
+                        }
+                        let alpha = self.hud_opacity(&mut frame, cx);
+                        if alpha > 0. {
+                            let width = f32::from(w.viewport_size().width) - self.sidebar_width();
+                            root = root.child(
+                                self.floating_picture_hud(id, width, cx)
+                                    .opacity(alpha)
+                                    .bottom(px(10. + 10. * alpha)),
+                            );
+                        }
+                    }
                 }
             } else if tab(cx, id).flow().is_some() {
                 if self.header(cx) > 36. {
