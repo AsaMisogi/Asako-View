@@ -592,6 +592,23 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 "原图拖动 60 帧场景 · P50 {:.2} ms / P95 {:.2} ms",
                                 times[29], times[56]
                             );
+                            let picture = tab(cx, id).picture().unwrap();
+                            let tile = picture.smoke_tile().unwrap().clone();
+                            let next = picture.files[1].clone();
+                            root.update(cx, |v, cx| {
+                                v.add_picture(next, true, false, None, w, cx);
+                                let other = v.nav.reading().unwrap();
+                                v.remove_confirmed(other, false, w, cx);
+                            });
+                            let picture = tab(cx, id).picture().unwrap();
+                            ensure!(
+                                picture.zoom_percent() == 100.
+                                    && picture
+                                        .smoke_tile()
+                                        .is_some_and(|img| Arc::ptr_eq(img, &tile)),
+                                "切回后原图块或缩放丢失"
+                            );
+                            println!("新标签往返复用同一块 100% 图片纹理");
                             shortcut(w, cx, "ctrl-c");
                             ensure!(root.read(cx).copying, "图片复制快捷键没有启动");
                             stage = 40;
@@ -1461,6 +1478,19 @@ impl Check {
                 println!(
                     "6400% 首批合成 {visible} 块，含动画 {:.1} ms",
                     self.since.elapsed().as_secs_f64() * 1000.
+                );
+                self.root.update(cx, |v, cx| {
+                    let other = *v.nav.tabs.iter().find(|&&i| i != id).unwrap();
+                    v.activate(other, w, cx);
+                    v.activate(id, w, cx);
+                });
+                ensure!(
+                    state(cx)
+                        .cache
+                        .lru
+                        .get(&key)
+                        .is_some_and(|i| Arc::ptr_eq(i, &image)),
+                    "切换 PDF 标签不应清除已渲染的高清纹理"
                 );
                 self.transfer = Some((id, meta, view, key, image));
                 shortcut(w, cx, "alt-home");

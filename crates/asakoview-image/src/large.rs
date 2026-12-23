@@ -166,6 +166,11 @@ fn dimensions(w: u32, h: u32, o: Orientation) -> (u32, u32) {
 }
 
 impl Pyramid {
+    /// 标签缓存只计入常驻的压缩块，不按整幅原图展开后的大小估算。
+    pub fn resident_bytes(&self) -> usize {
+        self.store.used
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         dimensions(self.width, self.height, self.orientation)
     }

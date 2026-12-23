@@ -263,13 +263,24 @@ pub fn load_while(
 pub fn load_stamped_while(
     path: &Path,
     active: impl Fn() -> bool,
-    publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
+    mut publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
 ) -> Result<()> {
-    load_for_display(path, active, false, |_, _| Ok(()), publish)
+    load_for_display(
+        path,
+        active,
+        false,
+        |_, _| Ok(()),
+        |level, stamp| {
+            // 此入口的版本戳还代表可以复用整图进入编辑，分块快览不满足这个条件。
+            let editable = stamp.filter(|_| level.pyramid.is_none());
+            publish(level, editable)
+        },
+    )
 }
 
 /// 整图或概览在建立快览层之前做显示变换。分块源保留原始 RGBA，
 /// 由调用方沿用相同的 ICC 管线，仅转换当前需要的局部。
+/// 返回的版本戳仅用来判断磁盘原件是否变化；分块快览不能交给整图编辑器。
 pub fn load_for_display(
     path: &Path,
     active: impl Fn() -> bool,
@@ -300,8 +311,6 @@ pub fn load_for_display(
             (level.width, level.height) = source.dimensions();
             level.scale *= source.overview_scale();
             level.pyramid = Some(source.clone());
-            // 没有可交给整图编辑器的完整位图。不能把快览当作原件操作。
-            return publish(level, None);
         }
         publish(level, stamp)
     });

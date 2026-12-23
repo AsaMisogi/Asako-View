@@ -277,6 +277,18 @@ fn wide_image_keeps_native_pixels_but_is_not_an_editable_preview() -> Result<()>
                 true
             },
         )?;
+        let original = edit::SourceStamp::read(&path)?;
+        load_for_display(
+            &path,
+            || true,
+            false,
+            |_, _| Ok(()),
+            |level, stamp| {
+                assert!(level.pyramid.is_some());
+                assert_eq!(stamp, Some(original), "浏览切换需要核对分块源版本");
+                false
+            },
+        )?;
         let p = pyramid.context("应交付分块源")?;
         let region = p.read_region(
             1,

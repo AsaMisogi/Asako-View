@@ -98,6 +98,7 @@ impl TextureCache {
     }
     pub fn resize(mb: usize, w: &mut Window, cx: &mut App) {
         state(cx).cache.dirty = true;
+        picture::trim_parked(mb, cx);
         let removed = state(cx).cache.lru.set_budget(mb << 20);
         release(removed, Some(w), cx);
     }
@@ -699,7 +700,7 @@ impl AppState {
         let removed = a.cache.lru.remove_where(|k| k.0.document == document);
         release(removed, None, cx);
     }
-    /// 离开文档就释放专属贴图；若另一扇窗口还在看它，共享纹理必须继续存活。
+    /// 标签切走只撤销请求，已有页面由全局 LRU 按预算回收；最后一个引用关闭再主动清理。
     /// 拆窗不经过此处，保留在途请求及其代次。
     pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
         if app(cx)
@@ -745,22 +746,16 @@ impl AppState {
         if close {
             a.sessions.remove(&id);
         }
-        if !a
-            .sessions
-            .values()
-            .filter_map(TabEntry::pdf)
-            .any(|s| s.meta.id == document && s.visible)
-        {
-            let images = a.cache.lru.remove_where(|k| k.0.document == document);
-            if !a
+        if close
+            && !a
                 .sessions
                 .values()
                 .filter_map(TabEntry::pdf)
                 .any(|s| s.meta.id == document)
-            {
-                a.notes.close(document);
-                drop(a.engine.as_ref().unwrap().close(document));
-            }
+        {
+            let images = a.cache.lru.remove_where(|k| k.0.document == document);
+            a.notes.close(document);
+            drop(a.engine.as_ref().unwrap().close(document));
             release(images, w, cx);
         }
     }

@@ -14,6 +14,7 @@ use tools::Slides;
 pub use tools::Tool;
 mod controls;
 mod playback;
+pub(super) use raster::parked::{resume, trim_parked};
 mod raster;
 mod timeline;
 mod view;
@@ -111,6 +112,8 @@ pub struct Picture {
     bar_folded: bool,
     camera: Camera,
     orientation: Orientation,
+    // 最小化是窗口状态，切换标签是会话状态。恢复窗口不能唤醒后台动图。
+    parked_at: Option<Instant>,
     window_hidden: bool,
     prefs: PicturePrefs,
     scan: Option<gpui::Task<()>>,
@@ -178,6 +181,7 @@ fn wrap_both_ways_including_odd_spreads() {
 impl Picture {
     /// 也记住播放器尚未创建时的可见性，避免后台完成索引后在隐藏窗口启动。
     pub fn set_window_hidden(&mut self, hidden: bool) {
+        let hidden = hidden || self.parked_at.is_some();
         if self.window_hidden == hidden {
             return;
         }
@@ -194,13 +198,7 @@ impl Picture {
             .visible()
             .iter()
             .all(|path| self.assets.get(path).is_some_and(|a| a.size.is_some()));
-        (
-            available,
-            self.double(),
-            self.assets
-                .get(&self.path)
-                .is_some_and(raster::Asset::native_tiles),
-        )
+        (available, self.double(), self.smoke_tile().is_some())
     }
     pub fn failed(&self) -> bool {
         self.assets
@@ -247,11 +245,13 @@ impl Picture {
 }
 
 pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
-    // 失去可见性就撤回预读和原图。拆窗仅转移 owner，不会走这个分支。
     pic_mut(cx, id).slides.stop();
+    if !close {
+        raster::parked::park(id, cx);
+        return;
+    }
     raster::clear(id, cx);
-    if close
-        && let Some(mut entry) = state(cx).sessions.remove(&id)
+    if let Some(mut entry) = state(cx).sessions.remove(&id)
         && let Some(p) = entry.picture_mut()
     {
         p.editor.release(w, cx);
@@ -299,6 +299,7 @@ impl WorkspaceWindow {
             bar_folded: false,
             camera: Default::default(),
             orientation: Orientation::default(),
+            parked_at: None,
             window_hidden: !w.is_visible() && !a.test,
             prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
             scan: None,

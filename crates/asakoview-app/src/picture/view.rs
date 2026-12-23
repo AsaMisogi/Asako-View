@@ -515,6 +515,10 @@ impl WorkspaceWindow {
         }
         // 标签可拆到另一扇窗口；用新宿主的可见性接力。
         let hidden = !app(cx).test && !w.is_visible();
+        // 新增分栏不一定切换焦点，也需要从后台缓存接回画面。
+        if pic(cx, id).parked_at.is_some() {
+            super::resume(id, cx);
+        }
         pic_mut(cx, id).set_window_hidden(hidden);
         raster::sync(id, self.split.is_none(), cx);
         self.slide_tick(id, w, cx);

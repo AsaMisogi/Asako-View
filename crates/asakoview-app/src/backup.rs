@@ -220,6 +220,7 @@ impl WorkspaceWindow {
                     a.cache.dirty = true;
                     let removed = a.cache.lru.set_budget(a.config.cache_limit_mb << 20);
                     release(removed, None, cx);
+                    picture::trim_parked(app(cx).config.cache_limit_mb, cx);
                     state(cx).mods.catalog = Default::default();
                     mods::reload(cx);
                 }

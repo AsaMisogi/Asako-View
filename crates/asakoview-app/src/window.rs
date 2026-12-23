@@ -1311,6 +1311,8 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        // 先把即将显示的标签移出回收队列，避免 A、B 往返时互相挤掉对方。
+        picture::resume(id, cx);
         if self.split.as_ref().is_some_and(|s| !s.ids.contains(&id)) {
             self.leave_split(w, cx);
         }

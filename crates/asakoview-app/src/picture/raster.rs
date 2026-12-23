@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub(super) mod parked;
+
 // 限制所有窗口同时运行的重型解码数。等待者是可撤销的异步任务，
 // 正在运行的解码即使被切走，也要到真正归还像素内存后才允许下一张开始。
 static SLOTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
@@ -45,7 +47,11 @@ pub(super) struct Asset {
     pub(super) preview: Option<(u32, Image)>,
     pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
     tiles: HashMap<Tile, Image>,
+    // 仅记录最后一次绘制的投影；切走且预算不足时才计算哪些图块能回收。
+    viewport: Option<(Grid, Bounds<Pixels>)>,
     cutting: bool,
+    // 后台已回收解码源，但原来的屏幕仍可完整绘制；只有视口出现缺块才重新请求。
+    frame_only: bool,
     ready: bool,
     loading: Option<gpui::Task<()>>,
     waiting: bool,
@@ -64,6 +70,17 @@ fn bgra_texture(pixels: RgbaImage) -> Image {
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
+impl Picture {
+    /// 真窗口回归用纹理身份判断是否重新上传，而非只看画布上是否存在像素。
+    pub(crate) fn smoke_tile(&self) -> Option<&Image> {
+        self.assets
+            .get(&self.path)?
+            .tiles
+            .iter()
+            .find_map(|(key, image)| (key.0 == 1).then_some(image))
+    }
+}
+
 impl Asset {
     fn needs_player(&self, path: &Path) -> bool {
         self.ready
@@ -76,14 +93,15 @@ impl Asset {
                         .any(|ext| e.eq_ignore_ascii_case(ext))
                 }))
     }
-    pub(super) fn native_tiles(&self) -> bool {
-        self.tiles.keys().any(|k| k.0 == 1)
-    }
     fn discard(&mut self, cx: &mut App, all: bool) {
         self.pyramid = None;
         self.levels.clear();
         self.playing = None;
-        self.player = None;
+        if self.player.take().is_some() {
+            self.stamp = None;
+        }
+        self.frame_only = false;
+        self.viewport = None;
         self.cutting = false;
         for (_, image) in self.tiles.drain() {
             cx.drop_image(image, None);
@@ -100,7 +118,7 @@ pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), 
         return None;
     }
     let asset = p.assets.get_mut(&p.path)?;
-    if asset.player.is_some() || asset.error.is_some() {
+    if asset.tiled || asset.player.is_some() || asset.error.is_some() {
         return None;
     }
     Some((asset.stamp?, asset.size?, asset.preview.take()?.1))
@@ -217,11 +235,13 @@ fn request(
                     return;
                 };
                 let owner = e.owner;
-                let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(&path)) else {
+                let Some(p) = e.picture_mut() else { return };
+                let parked = p.parked_at.is_some();
+                let Some(a) = p.assets.get_mut(&path) else {
                     return;
                 };
                 let show = a.visible.load(Ordering::Relaxed);
-                let mut stale = None;
+                let mut stale = Vec::new();
                 match message {
                     Output::Color(color) => a.color = color,
                     Output::Preview(size, scale, image, stamp, pyramid) => {
@@ -233,7 +253,10 @@ fn request(
                             && let Some((_, old)) = a.preview.take()
                         {
                             a.levels.clear();
-                            stale = Some(old);
+                            a.cutting = false;
+                            a.viewport = None;
+                            stale.push(old);
+                            stale.extend(a.tiles.drain().map(|(_, tile)| tile));
                         }
                         a.size = Some(size);
                         if a.preview.is_none() {
@@ -254,10 +277,13 @@ fn request(
                         }
                     }
                 }
-                if let Some(old) = stale {
-                    cx.drop_image(old, None);
+                for image in stale {
+                    cx.drop_image(image, None);
                 }
-                if show {
+                if parked && done {
+                    // 切走时已在解码的当前图可完成一次，但也要计入后台总预算。
+                    trim_parked(app(cx).config.cache_limit_mb, cx);
+                } else if show && !parked {
                     cx.notify(owner);
                 }
             });
@@ -312,7 +338,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
     let settled = paths.iter().all(|k| {
         p.assets
             .get(k)
-            .is_some_and(|a| a.ready || a.error.is_some())
+            .is_some_and(|a| a.ready || a.frame_only || a.error.is_some())
     });
     // 双栏的两个工作集共用解码槽。当前原图已吃掉大半预算时，也不要再为
     // 尚未翻到的两张大图各解码一次再扔掉原图。普通相册仍提前准备前后邻图。
@@ -396,7 +422,9 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
             a.discard(cx, false);
         } else if !show && was {
             a.playing = None;
-            a.player = None;
+            if a.player.take().is_some() {
+                a.stamp = None;
+            }
             if a.preview.is_none()
                 || a.size
                     .is_some_and(|(w, h)| w as usize * h as usize * 4 > keep)
@@ -413,6 +441,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
         let restart = show && !was && a.waiting;
         let load = a.error.is_none()
             && !a.ready
+            && !a.frame_only
             && (show || (settled && a.preview.is_none()))
             && (a.loading.is_none() || restart);
         let play = show && a.needs_player(&path);
@@ -458,6 +487,13 @@ pub(super) fn attach_player(
     let Some(p) = e.picture_mut() else {
         return false;
     };
+    if p.parked_at.is_some() {
+        // 时间轴在切走后才解析完成，不另外启动休眠线程；回到前台再接续。
+        if let Some(a) = p.assets.get_mut(path) {
+            a.playing = None;
+        }
+        return false;
+    }
     player.set_hidden(p.window_hidden);
     let Some(a) = p.assets.get_mut(path) else {
         return false;
@@ -465,7 +501,6 @@ pub(super) fn attach_player(
     if !a.visible.load(Ordering::Relaxed) {
         return false;
     }
-    a.stamp = None;
     a.player = Some(player);
     // 确认存在时间轴后马上释放静态封面的高分辨率层；动图使用整帧纹理。
     a.levels.clear();
@@ -536,6 +571,7 @@ fn draw(w: &mut Window, b: Bounds<Pixels>, img: &Image) {
     }
 }
 /// 所有层共用原图坐标系。取整只用于求覆盖范围，实际绘制时保留浮点位置。
+#[derive(Clone, Copy)]
 struct Grid {
     scale: u32,
     size: (u32, u32),
@@ -656,8 +692,11 @@ pub(super) fn paint(
     w: &mut Window,
     cx: &mut App,
 ) {
-    let p = pic(cx, id);
-    let Some(a) = p.assets.get(path) else { return };
+    let capacity = (app(cx).config.cache_limit_mb << 20) / 4 / ((SIDE + 4) as usize).pow(2) / 4;
+    let p = pic_mut(cx, id);
+    let Some(a) = p.assets.get_mut(path) else {
+        return;
+    };
     let Some((preview_scale, preview)) = &a.preview else {
         return;
     };
@@ -673,7 +712,8 @@ pub(super) fn paint(
     while scale > 1 && ratio * scale as f64 > 1.00001 {
         scale /= 2;
     }
-    if a.pyramid.is_none() {
+    // 后台可能只留下上一次的可见块。细节源重新就绪前仍按原倍率画这些块。
+    if a.pyramid.is_none() && a.tiles.is_empty() && !a.frame_only {
         scale = a
             .levels
             .iter()
@@ -683,6 +723,7 @@ pub(super) fn paint(
             .unwrap_or(*preview_scale);
     }
     let grid = Grid::new(scale, size, rect);
+    a.viewport = Some((grid, area));
     let mut need = Vec::new();
     let mut visible = 0;
     if scale == *preview_scale {
@@ -719,10 +760,13 @@ pub(super) fn paint(
             });
         }
     }
+    if a.frame_only && !need.is_empty() {
+        a.frame_only = false;
+        w.request_animation_frame();
+    }
     if a.cutting || a.error.is_some() || !a.ready {
         return;
     }
-    let capacity = (app(cx).config.cache_limit_mb << 20) / 4 / ((SIDE + 4) as usize).pow(2) / 4;
     let large = a.pyramid.is_some();
     let budget = if large {
         capacity.clamp(44, 84).max(visible + 12)
@@ -821,7 +865,8 @@ pub(super) fn paint(
                 return;
             };
             let owner = e.owner;
-            let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(&path)) else {
+            let Some(p) = e.picture_mut() else { return };
+            let Some(a) = p.assets.get_mut(&path) else {
                 return;
             };
             // 切图、旋转、色彩模式变化都可能在后台工作结束前替换相同路径的源。
@@ -835,7 +880,7 @@ pub(super) fn paint(
             };
             if same {
                 a.cutting = false;
-                if a.visible.load(Ordering::Relaxed) {
+                if p.parked_at.is_none() && a.visible.load(Ordering::Relaxed) {
                     match result {
                         Ok(tiles) => a.tiles.extend(tiles),
                         Err(err) => a.error = Some(format!("{err:#}")),

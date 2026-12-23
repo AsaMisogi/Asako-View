@@ -137,6 +137,8 @@ impl Player {
     }
 }
 
+pub(super) const CACHE_BYTES: usize = 24 << 20;
+
 /// 缓存近期已合成帧，限制像素字节和条目数，避免几十分钟的录屏挤掉文档缓存。
 /// 小动画可直接从缓存循环，长动画向前跳转时复用解码器；仅倒退未命中才重新合成。
 fn run(
@@ -151,7 +153,6 @@ fn run(
     let mut stream = None;
     let mut next = 0;
     let mut cache: VecDeque<(usize, Image, usize)> = VecDeque::new();
-    const CACHE_BYTES: usize = 24 << 20;
     let mut budget = CACHE_BYTES;
     let mut request = Request {
         rev: 0,
@@ -245,7 +246,7 @@ pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>)
             return;
         }
         let file = path.clone();
-        // 阻塞等待播放指令不能占用 GPUI 的共享工作线程。切走/关标签即断开两端。
+        // 阻塞等待播放指令不能占用 GPUI 的共享工作线程。切走时休眠，关闭或回收时断开两端。
         std::thread::spawn(move || {
             if let Err(err) = run(&file, color, orientation, timeline, commands, &tx) {
                 let _ = tx.send_blocking(Err(err));
