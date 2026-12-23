@@ -15,7 +15,7 @@ pub fn ease_out_back(t: f32) -> f32 {
 /// 合并同一窗口内的请求。即便抽屉、开关与弹窗同时运动，也只注册一次回调。
 pub struct Frame {
     pub now: Instant,
-    reduced: bool,
+    pub reduced: bool,
     pending: bool,
 }
 impl Frame {

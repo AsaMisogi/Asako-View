@@ -97,12 +97,18 @@ impl TextureCache {
         }
     }
     pub fn resize(mb: usize, w: &mut Window, cx: &mut App) {
+        state(cx).cache.dirty = true;
         let removed = state(cx).cache.lru.set_budget(mb << 20);
         release(removed, Some(w), cx);
     }
 }
 pub(super) fn release(images: Vec<Image>, mut window: Option<&mut Window>, cx: &mut App) {
-    state(cx).cache.drops += images.len();
+    // 纹理失效时即使页面和倍率都没变，也必须重查缺口。
+    if !images.is_empty() {
+        let cache = &mut state(cx).cache;
+        cache.dirty = true;
+        cache.drops += images.len();
+    }
     for img in images {
         cx.drop_image(img, window.as_deref_mut());
     }
@@ -169,7 +175,7 @@ pub struct DocumentSession {
     pub error: Option<String>,
     pub motion: Option<motion::Motion>,
     pub input: motion::Kinetics,
-    bookmark_task: Option<gpui::Task<()>>,
+    bookmark_task: Option<(Instant, gpui::Task<()>)>,
     pub free_anchor: bool,
     // 仅冒烟检查记录实际送入场景的键；不保存或重放旧屏幕坐标。
     pub painted: Vec<Key>,
@@ -181,7 +187,12 @@ impl DocumentSession {
 
     /// 明确导航（含搜索跳转）允许再次尝试先前放弃的页，不影响在途任务和短期退避。
     pub fn advance(&mut self) {
+        let before = self.failures.len();
         self.failures.retain(|_, retry| retry.next.is_some());
+        if self.failures.len() != before {
+            // 主动重试可能恰好跳到同一页，同一倍率的计划也要重新派工。
+            self.plan.clear();
+        }
     }
     pub fn pending(&self, key: &Key) -> Option<&PaintTicket> {
         self.issued.get(key)
@@ -605,19 +616,37 @@ impl AppState {
         drop(a.writer.take());
         a.notes.shutdown();
     }
-    /// 连续输入每个标签只挂一个计时器；醒来再读最新位置、查书签、克隆配置。
-    /// 不依赖触控板发 Ended。切换/关闭直接 remember，退出仍取完整 snapshot。
+    /// 输入时只移动截止时间，不在滚轮事件里克隆整份配置（包含历史记录）。
+    /// 一次手势只挂一个计时器，停手 150ms 后存最新位置；不停滚动时每秒留一次
+    /// 快照。关闭、离开、导入和退出仍会在各自的同步边界直接保存。
     pub fn remember_soon(id: TabId, cx: &mut App) {
-        if doc(cx, id).bookmark_task.is_some() {
+        let now = Instant::now();
+        let due = now + Duration::from_millis(150);
+        if let Some((next, _)) = &mut edit(cx, id).bookmark_task {
+            *next = due;
             return;
         }
         let task = cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
-            cx.update(|cx| state(cx).remember(id));
+            let limit = now + Duration::from_secs(1);
+            let mut next = due;
+            loop {
+                cx.background_executor()
+                    .timer(next.saturating_duration_since(Instant::now()))
+                    .await;
+                let later = cx.update(|cx| {
+                    let s = app(cx).sessions.get(&id)?.pdf()?;
+                    let deadline = s.bookmark_task.as_ref()?.0.min(limit);
+                    if deadline > Instant::now() {
+                        return Some(deadline);
+                    }
+                    state(cx).remember(id);
+                    None
+                });
+                let Some(deadline) = later else { break };
+                next = deadline;
+            }
         });
-        edit(cx, id).bookmark_task = Some(task);
+        edit(cx, id).bookmark_task = Some((due, task));
     }
     pub fn remember(&mut self, id: TabId) {
         if let Some(s) = self.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
@@ -698,6 +727,7 @@ impl AppState {
         if entry.pdf().is_some_and(|s| s.visible) && !a.shutting_down {
             a.remember(id);
         }
+        a.cache.dirty = true;
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         s.visible = false;
         if s.search.pending {
@@ -960,6 +990,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                 }
             }
             if !generation.is_current() || ticket.withdrawn() {
+                a.cache.dirty = true;
                 a.cache.stale += 1;
                 for owner in owners {
                     cx.notify(owner);
@@ -986,6 +1017,7 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                 }
                 Err(e) => {
                     if !s.wanted.contains_key(&key) {
+                        a.cache.dirty = true;
                         for owner in owners {
                             cx.notify(owner);
                         }
@@ -1015,7 +1047,9 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
                         .get(&key)
                         .is_some_and(|f| f.next == Some(deadline))
                 {
-                    cx.notify(s.owner);
+                    let owner = s.owner;
+                    state(cx).cache.dirty = true;
+                    cx.notify(owner);
                 }
             });
         }
@@ -1164,10 +1198,12 @@ mod tests {
         assert_eq!(retry.fail(now), None);
         let mut s = test_session();
         let key = canvas::thumbnail(&s, 0, false);
+        s.plan.push((key, Priority::Thumbnail));
         s.failures.insert(key, retry);
         s.reconcile(HashMap::from([(key, Priority::Thumbnail)]));
         assert!(s.failures.contains_key(&key));
         s.advance();
         assert!(!s.failures.contains_key(&key));
+        assert!(s.plan.is_empty(), "同页重试不能沿用已失败的绘制计划");
     }
 }

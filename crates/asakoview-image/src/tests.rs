@@ -112,23 +112,110 @@ fn psd_skips_layers_and_decodes_planes_and_negative_alpha_flag() -> Result<()> {
     let mut raw = psd_header(4, 1, 1);
     raw.extend([0; 6]); // 无图层，未压缩。额外通道不应被看作 alpha。
     raw.extend([1, 2, 3, 0]);
-    assert_eq!(psd::composite(Cursor::new(raw))?[(0, 0)].0, [1, 2, 3, 255]);
+    assert_eq!(
+        psd::composite(Cursor::new(raw), None)?[(0, 0)].0,
+        [1, 2, 3, 255]
+    );
 
     let mut data = psd_header(4, 2, 1);
     data.extend([0, 0, 0, 8, 0, 0, 0, 4, 255, 255, 0, 0]); // 层数 -1
     data.extend([0, 1]); // PackBits
     data.extend([0, 2, 0, 3, 0, 2, 0, 3]); // 各通道压缩字节数
     data.extend([255, 255, 1, 127, 8, 255, 127, 1, 128, 255]);
-    let image = psd::composite(Cursor::new(&data))?;
+    let image = psd::composite(Cursor::new(&data), None)?;
     assert_eq!(image[(0, 0)].0, [255, 0, 0, 128]);
     assert_eq!(image[(1, 0)].0, [255, 8, 127, 255]);
     let mut truncated = data.clone();
     truncated.pop();
-    assert!(psd::composite(Cursor::new(truncated)).is_err());
+    assert!(psd::composite(Cursor::new(truncated), None).is_err());
     // 首行声明两个像素，实际要求写三个，必须在本行失败。
     let first_row = data.len() - 10;
     data[first_row] = 254;
-    assert!(psd::composite(Cursor::new(data)).is_err());
+    assert!(psd::composite(Cursor::new(data), None).is_err());
+    Ok(())
+}
+
+fn psb_header(channels: u16, w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = psd_header(channels, w, h);
+    bytes[5] = 2;
+    bytes
+}
+
+#[test]
+fn psb_uses_long_layer_lengths_and_32bit_rle_counts() -> Result<()> {
+    let mut data = psb_header(5, 2, 1);
+    data.extend(10u64.to_be_bytes());
+    data.extend(2u64.to_be_bytes());
+    data.extend((-1i16).to_be_bytes());
+    data.extend(1u16.to_be_bytes());
+    for len in [2u32, 3, 2, 3, 2] {
+        data.extend(len.to_be_bytes());
+    }
+    data.extend([255, 255, 1, 127, 8, 255, 127, 1, 128, 255, 255, 0]);
+    let image = psd::composite(Cursor::new(&data), None)?;
+    assert_eq!(image[(0, 0)].0, [255, 0, 0, 128]);
+    assert_eq!(image[(1, 0)].0, [255, 8, 127, 255]);
+    data[54..58].fill(255);
+    assert!(psd::composite(Cursor::new(&data), None).is_err());
+    data[34..42].fill(255);
+    assert!(psd::composite(Cursor::new(&data), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn psb_wide_rows_and_big_endian_gray_are_not_truncated() -> Result<()> {
+    let mut data = psb_header(1, 65536, 1);
+    data[25] = 1;
+    data.extend([0; 8]);
+    data.extend(1u16.to_be_bytes());
+    data.extend((512u32 * 129).to_be_bytes());
+    for _ in 0..512 {
+        data.push(127);
+        data.extend(0u8..128);
+    }
+    let im = psd::composite(Cursor::new(&data), None)?;
+    assert_eq!(im[(65535, 0)].0, [127, 127, 127, 255]);
+    let mut raw = psb_header(1, 1, 2);
+    raw[25] = 1;
+    raw[23] = 16;
+    raw.extend([0; 10]);
+    raw.extend([0x20, 0x80, 0xff, 0xff]);
+    let im = psd::composite(Cursor::new(&raw), None)?;
+    assert_eq!(im[(0, 0)].0, [32, 32, 32, 255]);
+    assert_eq!(im[(0, 1)].0, [255; 4]);
+    raw.pop();
+    assert!(psd::composite(Cursor::new(raw), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn psb_embedded_profile_and_display_only_sampling() -> Result<()> {
+    let mut raw = psb_header(3, 1, 1);
+    raw[30..34].copy_from_slice(&16u32.to_be_bytes());
+    raw.extend(b"8BIM");
+    raw.extend(1039u16.to_be_bytes());
+    raw.extend([0, 0, 0, 0, 0, 3, 1, 2, 3, 0]);
+    raw.extend([0; 10]);
+    raw.extend([11, 22, 33]);
+    let mut info = DisplaySource {
+        read_profile: true,
+        ..Default::default()
+    };
+    let im = psd::composite(Cursor::new(raw), Some(&mut info))?;
+    assert_eq!(info.profile, Some(vec![1, 2, 3]));
+    assert_eq!(im[(0, 0)].0, [11, 22, 33, 255]);
+    let mut huge = psb_header(1, 20000, 20000);
+    huge[25] = 1;
+    huge.extend([0; 10]);
+    // 即使数据截断，完整解码入口与浏览入口也必须分别报告超限和截断。
+    assert!(
+        psd::composite(Cursor::new(&huge), None)
+            .unwrap_err()
+            .to_string()
+            .contains("512")
+    );
+    assert!(psd::composite(Cursor::new(&huge), Some(&mut info)).is_err());
+    assert_eq!(info.sampled, Some((20000, 20000, 8)));
     Ok(())
 }
 

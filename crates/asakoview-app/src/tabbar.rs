@@ -228,13 +228,16 @@ impl WorkspaceWindow {
                             Drag::Pan(start) => {
                                 if let Some(id) = this.nav.reading() {
                                     let s = edit(cx, id);
+                                    let now = Instant::now();
                                     s.direct(
                                         (
                                             f32::from(start.x - p.x) as f64,
                                             f32::from(start.y - p.y) as f64,
                                         ),
-                                        Instant::now(),
+                                        now,
                                     );
+                                    this.pan_samples
+                                        .push(now, (s.view.scroll_x, s.view.scroll_y));
                                     // 拖动中只改视口；抬手（含甩动尾程）再提交一次书签。
                                     this.drag = Some(Drag::Pan(p));
                                 }
@@ -423,16 +426,21 @@ impl WorkspaceWindow {
     fn window_controls(&self, mut bar: Div, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let settings = self.settings_only;
+        let width = f32::from(w.viewport_size().width);
         for name in [
             "minus",
             if w.is_maximized() { "restore" } else { "max" },
             "close",
         ] {
+            // 极窄的竖图退出后至少留出放大与关闭，避免窗口只能靠快捷键找回。
+            if width < 130. && name == "minus" {
+                continue;
+            }
             bar = bar.child(
                 row()
                     .id(gpui::SharedString::from(format!("win-{name}")))
                     .h_full()
-                    .w(px(46.))
+                    .w(px(if width < 330. { 32. } else { 46. }))
                     .justify_center()
                     .hover(move |s| {
                         if name == "close" {
@@ -474,8 +482,110 @@ impl WorkspaceWindow {
         }
         bar
     }
+    /// 小于工作台最小宽度时，原有标签区有可能只剩十几个像素。
+    /// 显示当前文件名和未保存状态，保留拖窗、切换标签和系统窗口按钮。
+    fn compact_title(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let t = theme(cx);
+        let width = f32::from(w.viewport_size().width);
+        let mut bar = row().flex_none().w_full().h(px(36.)).bg(t.chrome);
+        if width >= 200. {
+            bar = bar.child(
+                row()
+                    .id("compact-file")
+                    .w(px(40.))
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(logo(23.))
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
+            );
+        }
+        let mut name = row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .window_control_area(WindowControlArea::Drag);
+        if let Some(id) = self.nav.active {
+            let s = tab(cx, id);
+            name = name.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui_size(12.))
+                    .child(s.title()),
+            );
+            if s.dirty(&app(cx).notes) {
+                name = name.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx));
+            }
+        }
+        bar = bar.child(name);
+        if self.nav.tabs.len() > 1 && width >= 300. {
+            for (icon, back) in [("prev", true), ("next", false)] {
+                bar = bar.child(self.button_in(
+                    anim::IconId("tab", icon, 0),
+                    tr("切换标签页"),
+                    Cmd::NextTab(back),
+                    false,
+                    cx,
+                ));
+            }
+        }
+        self.window_controls(bar, w, cx)
+    }
+
+    /// 只在退出贴图后仍小于正常下限时做水平滚动。GPUI 原生支持滚轮映射到
+    /// 唯一的可滚轴，箭头让没有滚轮的用户也能到达两端，不缩小点击目标。
+    pub(crate) fn fit_tools(&self, tools: Div, cx: &Context<Self>) -> Div {
+        let Some(scroll) = &self.frame.tool_scroll else {
+            return tools;
+        };
+        let t = theme(cx);
+        let arrow = |forward: bool| {
+            let handle = scroll.clone();
+            let glyph = if forward { "next" } else { "prev" };
+            row()
+                .id(("scroll-tools", usize::from(forward)))
+                .w(px(26.))
+                .h_full()
+                .flex_none()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(t.accent)
+                .hover(move |r| r.bg(t.soft))
+                .child(icon(glyph, 15.))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    let step = (handle.bounds().size.width - px(46.)).max(px(30.));
+                    let dx = if forward { -step } else { step };
+                    let x = (handle.offset().x + dx).clamp(-handle.max_offset().x, px(0.));
+                    handle.set_offset(point(x, px(0.)));
+                    cx.notify();
+                }))
+        };
+        row()
+            .flex_none()
+            .w_full()
+            .h(px(42.))
+            .bg(t.surface)
+            .child(arrow(false))
+            .child(
+                row()
+                    .id("narrow-tools")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .track_scroll(scroll)
+                    // 由内容决定滚动范围。翻译、字号和扩展按钮都会改变实际宽度。
+                    .child(tools.w(gpui::auto()).min_w(px(660.))),
+            )
+            .child(arrow(true))
+    }
+
     pub fn tabbar(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
+        if w.viewport_size().width < px(580.) {
+            self.reveal = true;
+            return self.compact_title(w, cx);
+        }
         let group = app(cx).routing.name(w);
         self.workspace_badge = group.is_some();
         let trial = self.trial_label(cx);
@@ -896,6 +1006,9 @@ impl WorkspaceWindow {
     }
 
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+        self.fit_tools(self.document_tools(w, cx), cx)
+    }
+    fn document_tools(&self, w: &Window, cx: &Context<Self>) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let c = prefs(cx);

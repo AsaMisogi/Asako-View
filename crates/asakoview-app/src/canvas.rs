@@ -331,7 +331,7 @@ impl DocumentSession {
             x * x + y * y
         };
         let mut ordered = visible.to_vec();
-        ordered.sort_by(|(a, ra), (b, rb)| {
+        ordered.sort_unstable_by(|(a, ra), (b, rb)| {
             matches!(a.0.layer, Layer::Detail(_))
                 .cmp(&matches!(b.0.layer, Layer::Detail(_)))
                 .then_with(|| distance(ra).total_cmp(&distance(rb)))
@@ -346,9 +346,11 @@ impl DocumentSession {
                 (k, p)
             })
             .collect();
-        if *v != self.view {
+        // 抓手帧和实际输入仅相差一次采样，不为它再算一套缩放落点。
+        let landing_needed = self.motion.is_some() && *v != self.view;
+        if landing_needed {
             let mut landing = self.layers(&self.view, night);
-            landing.sort_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
+            landing.sort_unstable_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
             keys.extend(landing.into_iter().map(|(k, _)| (k, Priority::Landing)));
         }
         // 高速移动时预热两端，先走前进方向。反滚时工单重新排序，无需换代。
@@ -373,7 +375,7 @@ impl DocumentSession {
                     keys.push((Key(key, night), Priority::Prefetch));
                 }
             }
-            if *v == self.view {
+            if !landing_needed {
                 break;
             }
         }
@@ -692,7 +694,13 @@ impl WorkspaceWindow {
                                 && window_prefs(w, cx).dark_invert;
                             let s = edit(cx, id);
                             let layers = s.layers(&eye, night);
-                            s.plan = s.demand(&eye, &layers, night);
+                            // 平移时页面坐标每帧变化，所需贴图却常常相同。比较包括优先级和
+                            // 顺序，保证翻页、变焦、预取方向变化时仍会及时调整后台队列。
+                            let plan = s.demand(&eye, &layers, night);
+                            if plan == s.plan {
+                                return layers;
+                            }
+                            s.plan = plan;
                             s.base_edges.clear();
                             for (key, _) in &layers {
                                 if let Layer::Base { long_edge } = key.0.layer {
@@ -820,6 +828,7 @@ impl WorkspaceWindow {
             || e.button == MouseButton::Middle
         {
             s.track(now);
+            self.pan_samples = Default::default();
             self.drag = Some(Drag::Pan(e.position));
             return;
         }

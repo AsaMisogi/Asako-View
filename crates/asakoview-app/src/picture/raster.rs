@@ -35,6 +35,7 @@ type Tile = (u32, u32, u32);
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
     stamp: Option<SourceStamp>,
+    pub sampled: bool,
     pub color: color::DisplayColor,
     pub error: Option<String>,
     pub(super) preview: Option<(u32, Image)>,
@@ -53,6 +54,9 @@ pub(super) fn texture(mut pixels: RgbaImage) -> Image {
     for p in pixels.as_mut().as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
+    bgra_texture(pixels)
+}
+fn bgra_texture(pixels: RgbaImage) -> Image {
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
@@ -109,11 +113,17 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
 
 enum Output {
     Color(color::DisplayColor),
-    Preview((u32, u32), u32, Image, Option<SourceStamp>),
+    Preview((u32, u32), u32, Image, Option<SourceStamp>, bool),
     Detail(u32, Arc<RgbaImage>),
     Finish(Result<bool, String>),
 }
-fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindow>) {
+fn request(
+    id: TabId,
+    path: PathBuf,
+    delay: u64,
+    preview_only: bool,
+    cx: &mut Context<WorkspaceWindow>,
+) {
     let p = pic(cx, id);
     let target = p.prefs.color_target.clone();
     let orientation = p.orientation;
@@ -165,7 +175,7 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                     }
                     let cost = l.width as usize * l.height as usize * 4;
                     // 预读只保留预算内的小图，超大图只保留快览；用户切到它时可原地升级。
-                    if !first && !visible.load(Ordering::Relaxed) && cost > keep {
+                    if !first && !visible.load(Ordering::Relaxed) && (preview_only || cost > keep) {
                         return false;
                     }
                     let pixels = orientation.apply(l.pixels);
@@ -174,9 +184,9 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                     } else {
                         (l.height, l.width)
                     };
-                    full = l.scale == 1;
+                    full = l.scale == l.source_scale;
                     let out = if first {
-                        Output::Preview(dims, l.scale, texture(pixels), stamp)
+                        Output::Preview(dims, l.scale, texture(pixels), stamp, l.source_scale > 1)
                     } else {
                         Output::Detail(l.scale, Arc::new(pixels))
                     };
@@ -203,10 +213,11 @@ fn request(id: TabId, path: PathBuf, delay: u64, cx: &mut Context<WorkspaceWindo
                 let mut stale = None;
                 match message {
                     Output::Color(color) => a.color = color,
-                    Output::Preview(size, scale, image, stamp) => {
+                    Output::Preview(size, scale, image, stamp, sampled) => {
+                        a.sampled = sampled;
                         // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
                         if a.preview.is_some()
-                            && a.stamp != stamp
+                            && (a.stamp != stamp || stamp.is_none())
                             && let Some((_, old)) = a.preview.take()
                         {
                             a.levels.clear();
@@ -301,48 +312,49 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
                 .and_then(|a| a.size)
                 .is_none_or(|(w, h)| w as usize * h as usize * 4 <= keep)
         });
-    let mut desired = paths.to_vec();
     let fast = p.slides.fast() && !p.window_hidden;
-    if prefetch && fast {
-        // 连播不必为上一张保留原图；在相同的两个预读名额内，准备下一组并处理首尾回环。
-        for offset in paths.len()..paths.len() + 2 {
-            let path = &p.files[(p.index + offset) % p.files.len()];
-            if !desired.contains(path) {
-                desired.push(path.clone());
-            }
+    let count = paths.len();
+    let len = p.files.len();
+    // 预读跨越首尾。窄相册中两个方向可能指向同一路径，不重复派工。
+    // 静止、缩放和拖动过程中只比较借用路径，工作集变化后才复制路径。
+    let mut edges = [None, None];
+    if prefetch && count < len {
+        let next = (p.index + count) % len;
+        let other = if fast {
+            (next + 1) % len
+        } else {
+            (p.index + len - 1) % len
+        };
+        edges[0] = Some(&p.files[next]);
+        if len > count + 1 {
+            edges[1] = Some(&p.files[other]);
         }
-    } else if prefetch {
-        let mut edges = [
-            p.files.get(p.index + paths.len()),
-            p.index.checked_sub(1).and_then(|i| p.files.get(i)),
-        ];
-        if !p.forward {
+        if !fast && !p.forward {
             edges.reverse();
         }
-        desired.extend(edges.into_iter().flatten().cloned());
     }
-    let count = paths.len();
-    let hot = desired.len();
-    let rapid = p
-        .last_jump
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
-    // 已稳定显示时避免每一帧都遍历、复制冷缓存路径（尤其动图、平滑缩放）。
+    let desired = paths.iter().chain(edges.into_iter().flatten());
+    let hot = count + edges.into_iter().flatten().count();
     if settled
         && p.last_frame.len() == count
         && paths
             .iter()
             .all(|path| p.last_frame.iter().any(|(k, _)| k == path))
-        && desired.iter().enumerate().all(|(i, path)| {
+        && desired.clone().enumerate().all(|(i, path)| {
             p.assets.get(path).is_some_and(|a| {
                 a.visible.load(Ordering::Relaxed) == (i < count)
                     && (i >= count || !a.needs_player(path))
                     && (a.loading.is_some() || a.preview.is_some() || a.error.is_some())
             })
         })
-        && p.assets.len() <= desired.len() + p.recent_previews.len()
+        && p.assets.len() <= hot + p.recent_previews.len()
     {
         return;
     }
+    let rapid = p
+        .last_jump
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
+    let mut desired = desired.cloned().collect::<Vec<_>>();
     if p.assets.len() > count || !p.last_frame.is_empty() {
         desired.extend(keep_previews(id, &desired, cx));
     }
@@ -400,12 +412,14 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
                 if fast {
                     0
                 } else if !show {
-                    30 + (i - count) as u64 * 25
+                    // 优先读前进方向；反方向错开重型解码，只预热切图需要的快览。
+                    if i == count { 30 } else { 150 }
                 } else if rapid {
                     8
                 } else {
                     0
                 },
+                !fast && i > count,
                 cx,
             );
         }
@@ -544,14 +558,14 @@ pub(super) fn paint(
     let range = |pos: f64, step: f64, pixels: u32, edge: Pixels| {
         let first = ((-pos / step).floor() as u32 / SIDE) * SIDE;
         let end = (((f32::from(edge) as f64 - pos) / step).ceil() as u32).min(pixels);
-        (first..end).step_by(SIDE as usize)
+        first..end
     };
-    let mut visible = HashSet::new();
+    let xs = range(rect.x, dx, sw, area.size.width);
+    let ys = range(rect.y, dy, sh, area.size.height);
     let mut need = vec![];
-    for y in range(rect.y, dy, sh, area.size.height) {
-        for x in range(rect.x, dx, sw, area.size.width) {
+    for y in ys.clone().step_by(SIDE as usize) {
+        for x in xs.clone().step_by(SIDE as usize) {
             let key = (*scale, x, y);
-            visible.insert(key);
             let project = |x, y, b, h| {
                 Rect {
                     x: rect.x + x as f64 * dx,
@@ -575,21 +589,42 @@ pub(super) fn paint(
             });
         }
     }
-    let source = source.clone();
     let budget = (app(cx).config.cache_limit_mb << 20) / 4 / (SIDE as usize * SIDE as usize * 4);
+    // 已在图集中的区域是平移、缩放时最常走的路径：无需每帧分配可见键集合。
+    if need.is_empty() && a.tiles.len() <= budget {
+        return;
+    }
+    let source = source.clone();
+    let scale = *scale;
     let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
-    if a.tiles.len() > budget.max(visible.len()) {
-        let mut drop = vec![];
-        a.tiles.retain(|k, v| {
-            if visible.contains(k) {
-                true
-            } else {
-                drop.push(v.clone());
-                false
-            }
+    if a.tiles.len() > budget {
+        // 只回收超额部分，优先旧倍率，再按离视口的距离淘汰；保留刚移出屏幕的
+        // 邻块供反向拖动直接复用。即使预算很低也不逐出仍在绘制的可见图块。
+        let cx2 = xs.start.min(sw) + xs.end;
+        let cy2 = ys.start.min(sh) + ys.end;
+        let mut cold = a
+            .tiles
+            .keys()
+            .copied()
+            .filter(|&(s, x, y)| s != scale || !xs.contains(&x) || !ys.contains(&y))
+            .collect::<Vec<_>>();
+        cold.sort_unstable_by_key(|&(s, x, y)| {
+            (
+                s != scale,
+                (2 * x + SIDE).abs_diff(cx2) + (2 * y + SIDE).abs_diff(cy2),
+            )
         });
-        for img in drop {
-            cx.drop_image(img, Some(w));
+        let excess = a.tiles.len() - budget;
+        for key in cold.into_iter().rev().take(excess) {
+            if let Some(img) = pic_mut(cx, id)
+                .assets
+                .get_mut(path)
+                .unwrap()
+                .tiles
+                .remove(&key)
+            {
+                cx.drop_image(img, Some(w));
+            }
         }
     }
     let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
@@ -605,8 +640,19 @@ pub(super) fn paint(
             .take(6)
             .map(|key @ (_, x, y)| {
                 let (l, t, b, h) = tile_bounds(x, y, sw, sh);
-                let pixels = image::imageops::crop_imm(source.as_ref(), l, t, b, h).to_image();
-                (key, texture(pixels))
+                // 按行读取，裁剪与 RGBA → BGRA 合成一次遍历，避免整块二次读写。
+                let mut pixels = RgbaImage::new(b, h);
+                let pitch = sw as usize * 4;
+                let begin = (t as usize * sw as usize + l as usize) * 4;
+                for (i, row) in pixels.as_mut().chunks_exact_mut(b as usize * 4).enumerate() {
+                    let pos = begin + i * pitch;
+                    let end = pos + row.len();
+                    let src = source.as_raw()[pos..end].as_chunks::<4>().0;
+                    for (dst, &[r, g, b, a]) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                        *dst = [b, g, r, a];
+                    }
+                }
+                (key, bgra_texture(pixels))
             })
             .collect::<Vec<_>>();
         (source, tiles)

@@ -91,8 +91,8 @@ impl DocumentKind {
             Self::Image,
             &[
                 "png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff",
-                "ico", "psd", "tga", "qoi", "pnm", "ppm", "pgm", "pbm", "dds", "hdr", "pam", "ff",
-                "farbfeld", "jif", "jfi", "mpo", "svgz",
+                "ico", "psd", "psb", "tga", "qoi", "pnm", "ppm", "pgm", "pbm", "dds", "hdr", "pam",
+                "ff", "farbfeld", "jif", "jfi", "mpo", "svgz",
             ],
         ),
         (Self::Image, Self::SYSTEM_IMAGES),
@@ -643,6 +643,7 @@ mod tests {
         for (file, kind) in [
             ("示例.PDF", Pdf),
             ("图片.JpG", Image),
+            ("大画布.PSB", Image),
             ("分层.PSD", Image),
             ("红楼梦.ePub", Epub),
             ("book.azw3", Epub),

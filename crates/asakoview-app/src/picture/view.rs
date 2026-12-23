@@ -207,6 +207,9 @@ impl Camera {
         }
     }
     fn rect(&self) -> Rect {
+        self.rect_at(self.center)
+    }
+    fn rect_at(&self, center: XY) -> Rect {
         let (x, y) = self.mid();
         let f = self.factor();
         // 100% 逐像素对齐，避免奇数尺寸的视口把一根细线模糊成两根。
@@ -218,8 +221,8 @@ impl Camera {
             }
         };
         Rect {
-            x: align(x - self.center.0 * f),
-            y: align(y - self.center.1 * f),
+            x: align(x - center.0 * f),
+            y: align(y - center.1 * f),
             w: self.extent.0 * f,
             h: self.extent.1 * f,
         }
@@ -305,6 +308,9 @@ impl WorkspaceWindow {
         c.chase = None;
         c.mode = Fit::Free;
         c.constrain();
+        if matches!(grab, Grab::Pan(..)) {
+            self.pan_samples.push(Instant::now(), c.center);
+        }
         cx.notify();
     }
     fn picture_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -331,6 +337,7 @@ impl WorkspaceWindow {
                 c.anchored(1., (x - c.origin.0, y - c.origin.1));
             }
         } else {
+            self.pan_samples = Default::default();
             self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center)));
         }
         cx.notify();
@@ -473,7 +480,13 @@ impl WorkspaceWindow {
             )
     }
 
-    pub fn picture_body(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn picture_body(
+        &mut self,
+        id: TabId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        frame: &mut anim::Frame,
+    ) -> Div {
         let t = theme(cx);
         let prefs = &prefs(cx).pictures;
         let previous = &pic(cx, id).prefs;
@@ -503,14 +516,28 @@ impl WorkspaceWindow {
         self.slide_tick(id, w, cx);
         let header = self.header(cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
-        let hud = classic && !pic(cx, id).bar_folded;
+        let p = pic_mut(cx, id);
+        let folded = p.bar_folded;
+        let open = if classic {
+            p.bar_open
+                .to(f32::from(!folded), if folded { 165 } else { 195 }, frame)
+        } else {
+            0.
+        };
+        if !classic || !folded {
+            p.handle_near = false;
+            p.handle_alpha = Default::default();
+        }
+        let handle = p.handle_alpha.to(f32::from(p.handle_near), 135, frame);
+        // 布局、相机和可点击区域共享同一进度，避免工具栏收完以后画面又跳一次。
+        let bar_height = 54. * open;
         let full = self.pane_width(id, w);
         let origin = self.pane_left(id);
         let sidebar = self.sidebar_width();
         let sw = (full - sidebar).max(1.);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
         let top = self.pane_top(id, cx) + track_h;
-        let sh = (self.pane_height(id, w, cx) - track_h - if hud { 54. } else { 0. }).max(1.);
+        let sh = (self.pane_height(id, w, cx) - track_h - bar_height).max(1.);
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
@@ -551,6 +578,15 @@ impl WorkspaceWindow {
         if self.frame.bare && height > 0. {
             // 贴图模式直接使用客户区，舍去普通浏览相机的 8px 安全边和临时平移。
             // 双页等高排版；末端对齐整窗，不将像素取整误差留作一条底色。
+            // 记录贴图真实显示倍率而非进入前的旧相机。恢复工具栏只改变可见范围，
+            // 不再把图片缩回适页大小。双页以最高一页为正常浏览的倍率基准。
+            c.mode = Fit::Free;
+            c.chase = None;
+            c.dpi = w.scale_factor() as f64;
+            c.zoom = sh as f64 * c.dpi / height;
+            c.extent = (width, height);
+            c.center = (width * 0.5, height * 0.5);
+            c.screen = (sw as f64, sh as f64);
             let ratio: f64 = parts.iter().map(|(_, iw, ih)| iw / ih).sum();
             let mut left = 0.;
             let count = parts.len();
@@ -581,11 +617,22 @@ impl WorkspaceWindow {
                 (sw as f64, sh as f64),
                 w.scale_factor() as f64,
             );
-            c.sample(Instant::now());
+            c.sample(frame.now);
             if c.chase.is_some() {
                 w.request_animation_frame();
             }
-            let mut r = c.rect();
+            // 联动分栏必须在同一帧对齐，保持直接映射；小地图和画布共用布局。
+            let center = if !frame.reduced
+                && self.split.is_none()
+                && matches!(self.drag, Some(Drag::Picture(Grab::Pan(..))))
+                && let Some(center) = self.pan_samples.at(frame.now)
+            {
+                w.request_animation_frame();
+                center
+            } else {
+                c.center
+            };
+            let mut r = c.rect_at(center);
             for (path, iw, ih) in parts {
                 let b = Rect {
                     x: r.x,
@@ -663,11 +710,12 @@ impl WorkspaceWindow {
                 )
                 .size_full(),
             );
-        if let Some(message) = pic(cx, id)
-            .visible()
-            .iter()
-            .find_map(|k| pic(cx, id).assets.get(k)?.color.warning)
-        {
+        if let Some(message) = pic(cx, id).visible().iter().find_map(|k| {
+            let a = pic(cx, id).assets.get(k)?;
+            a.color
+                .warning
+                .or_else(|| a.sampled.then(|| tr("超大画布 · 缩略预览")))
+        }) {
             surface = surface.child(
                 div()
                     .absolute()
@@ -712,7 +760,7 @@ impl WorkspaceWindow {
                 ),
             );
         }
-        if classic && !hud {
+        if classic && folded && open < 0.2 {
             // 收起后不再占用布局高度。鼠标靠近底边只显露把手，只有点击才重新排版。
             surface = surface.child(
                 row()
@@ -722,30 +770,37 @@ impl WorkspaceWindow {
                     .w(px(220.))
                     .h(px(52.))
                     .justify_center()
-                    .group("restore-image-hud")
-                    .child(
-                        row()
-                            .id("expand-image-hud")
-                            .w(px(68.))
-                            .h(px(26.))
-                            .rounded_full()
-                            .justify_center()
-                            .shadow_md()
-                            .border_1()
-                            .border_color(t.line)
-                            .bg(t.elevated)
-                            .cursor_pointer()
-                            .opacity(0.)
-                            .group_hover("restore-image-hud", |s| s.opacity(1.))
-                            .hover(move |s| s.bg(t.soft))
-                            .child(icon("up", 17.).text_color(t.accent))
-                            .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                pic_mut(cx, id).bar_folded = false;
-                                cx.notify();
-                            })),
-                    ),
+                    .id("restore-image-hud")
+                    .on_hover(cx.listener(move |_, near: &bool, _, cx| {
+                        pic_mut(cx, id).handle_near = *near;
+                        cx.notify();
+                    }))
+                    .when(handle > 0., |r| {
+                        r.child(
+                            row()
+                                .id("expand-image-hud")
+                                .w(px(68.))
+                                .h(px(26.))
+                                .rounded_full()
+                                .justify_center()
+                                .shadow_md()
+                                .border_1()
+                                .border_color(t.line)
+                                .bg(t.elevated)
+                                .cursor_pointer()
+                                .relative()
+                                .top(px((1. - handle) * 7.))
+                                .opacity(handle)
+                                .hover(move |s| s.bg(t.soft))
+                                .child(icon("up", 17.).text_color(t.accent))
+                                .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    pic_mut(cx, id).bar_folded = false;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         if !self.frame.bare && sw > 180. && sh > 110. && pic(cx, id).files.len() > 1 {
@@ -792,8 +847,15 @@ impl WorkspaceWindow {
             .h_full()
             .children(timeline)
             .child(surface.children(map));
-        if hud {
-            picture = picture.child(self.picture_hud(id, sw, 0., cx));
+        if bar_height > 0. {
+            picture = picture.child(
+                col()
+                    .h(px(bar_height))
+                    .w_full()
+                    .flex_none()
+                    .overflow_hidden()
+                    .child(self.picture_hud(id, sw, 0., cx).opacity(open)),
+            );
         }
         body.child(
             row()

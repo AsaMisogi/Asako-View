@@ -1,11 +1,11 @@
-//! PSD 只读兼容合成图，不加载编辑器专用图层、路径和智能对象。
+//! PSD / PSB 只读兼容合成图，不加载编辑器专用图层、路径和智能对象。
 //! 最大样本的图层块超过 500 MB，直接 seek 到尾部像素，比解出每层后自行合成
 //! 更快，也能保留 Photoshop 已经计算好的混合效果。
-use super::{MAX_BYTES, check_size};
+use super::{DisplaySource, MAX_BYTES};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use rayon::prelude::*;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     let mut raw = [0; N];
@@ -13,94 +13,178 @@ fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     Ok(raw)
 }
 
-pub(super) fn composite(mut input: impl Read + Seek) -> Result<RgbaImage> {
+/// PSB 不是把每个长度都加宽：资源区仍用 32 位，图层长度变为 64 位，
+/// 合成图的 PackBits 行表从 16 位变为 32 位。像素平面仍按相同顺序排列。
+fn layer_length(input: &mut impl Read, psb: bool) -> Result<u64> {
+    Ok(if psb {
+        u64::from_be_bytes(read(input)?)
+    } else {
+        u32::from_be_bytes(read(input)?).into()
+    })
+}
+
+/// 只遍历资源头，不将缩略图、历史或 XMP 读到内存。资源损坏不妨碍跳至合成图。
+fn embedded_profile(input: &mut (impl Read + Seek), end: u64) -> Result<Option<Vec<u8>>> {
+    while input.stream_position()? < end {
+        let sig: [u8; 4] = read(input)?;
+        ensure!(&sig == b"8BIM", "图像资源标识不正确");
+        let id = u16::from_be_bytes(read(input)?);
+        let [name]: [u8; 1] = read(input)?;
+        input.seek_relative(i64::from(name) + i64::from(name % 2 == 0))?;
+        let len = u32::from_be_bytes(read(input)?) as u64;
+        ensure!(input.stream_position()? + len <= end, "图像资源长度无效");
+        if id == 1039 {
+            ensure!(len <= 8 << 20, "ICC 过大");
+            let mut profile = vec![0; len as usize];
+            input.read_exact(&mut profile)?;
+            return Ok(Some(profile));
+        }
+        input.seek_relative((len + len % 2) as i64)?;
+    }
+    Ok(None)
+}
+
+pub(super) fn composite(
+    mut input: impl Read + Seek,
+    mut display: Option<&mut DisplaySource>,
+) -> Result<RgbaImage> {
     let header: [u8; 26] = read(&mut input)?;
-    ensure!(
-        &header[..6] == b"8BPS\x00\x01",
-        "仅支持标准 PSD，不支持 PSB"
-    );
+    ensure!(&header[..4] == b"8BPS", "不是 Photoshop 文件");
+    let psb = match u16::from_be_bytes([header[4], header[5]]) {
+        1 => false,
+        2 => true,
+        _ => bail!("未知的 Photoshop 文件版本"),
+    };
     let channels = usize::from(u16::from_be_bytes([header[12], header[13]]));
     let h = u32::from_be_bytes(header[14..18].try_into().unwrap());
     let w = u32::from_be_bytes(header[18..22].try_into().unwrap());
-    check_size(w, h)?;
-    ensure!(&header[22..24] == b"\x00\x08", "PSD 仅支持每通道 8 位");
+    let edge = if psb { 300_000 } else { super::MAX_EDGE };
+    ensure!(
+        (1..=edge).contains(&w) && (1..=edge).contains(&h),
+        "PSD / PSB 尺寸无效：{w} × {h}"
+    );
+    let bytes = match u16::from_be_bytes([header[22], header[23]]) {
+        8 => 1,
+        16 => 2,
+        _ => bail!("PSD / PSB 仅支持每通道 8 或 16 位"),
+    };
     let colors = match u16::from_be_bytes([header[24], header[25]]) {
         1 => 1,
         3 => 3,
-        _ => bail!("PSD 仅支持 RGB 和灰度合成图"),
+        _ => bail!("PSD / PSB 仅支持 RGB 或灰度合成图"),
     };
-    ensure!((colors..=56).contains(&channels), "PSD 通道数量无效");
-    for _ in 0..2 {
-        // 颜色模式数据、图像资源。
-        let size = u32::from_be_bytes(read(&mut input)?);
-        input.seek_relative(i64::from(size))?;
+    ensure!((colors..=56).contains(&channels), "PSD / PSB 通道数量无效");
+
+    // 对超过完整解码预算的画布，只在看图入口提取等比预览。原图尺寸继续用于
+    // 画面投影和信息栏；不允许编辑、复制或导出把降采样结果冒充原件。
+    let mut step = 1u32;
+    if u64::from(w) * u64::from(h) > MAX_BYTES / 4 {
+        let info = display
+            .as_deref_mut()
+            .context("合成图超过 512 MiB，仅支持缩略浏览")?;
+        while u64::from(w.div_ceil(step)) * u64::from(h.div_ceil(step)) > 24_000_000 {
+            step *= 2;
+        }
+        info.sampled = Some((w, h, step));
     }
-    let layer_size = u32::from_be_bytes(read(&mut input)?);
+    let mode = u32::from_be_bytes(read(&mut input)?);
+    input.seek_relative(i64::from(mode))?;
+    let resources = u32::from_be_bytes(read(&mut input)?);
+    let end = input.stream_position()? + u64::from(resources);
+    if let Some(info) = display.filter(|i| i.read_profile) {
+        info.profile = embedded_profile(&mut input, end).unwrap_or_else(|_| Some(vec![]));
+    }
+    input.seek(SeekFrom::Start(end))?;
+    let layers = layer_length(&mut input, psb)?;
+    let start = input.stream_position()?;
+    let last = start.checked_add(layers).context("图层长度溢出")?;
     let mut alpha = false;
-    if layer_size >= 6 {
-        // 负的层数表示首个附加通道是全图透明度；正数时附加通道可能只是
-        // 蒙版或专色，直接当 alpha 会使主体消失。其余层描述一律跳过。
-        let length = u32::from_be_bytes(read(&mut input)?);
-        let count = i16::from_be_bytes(read(&mut input)?);
-        alpha = channels > colors && length >= 2 && count < 0;
-        input.seek_relative(i64::from(layer_size - 6))?;
-    } else {
-        input.seek_relative(i64::from(layer_size))?;
+    if channels > colors && layers >= if psb { 10 } else { 6 } {
+        let length = layer_length(&mut input, psb)?;
+        // 负层数意味着首个附加通道存全图透明度。正层数后的通道可能只是蒙版或专色。
+        alpha = length >= 2 && i16::from_be_bytes(read(&mut input)?) < 0;
     }
+    ensure!(last <= i64::MAX as u64, "PSD / PSB 图层越界");
+    input.seek(SeekFrom::Start(last))?;
     let compression =
-        u16::from_be_bytes(read(&mut input).context("PSD 缺少合成图，请开启最大兼容性后重新保存")?);
-    ensure!(compression <= 1, "仅支持未压缩或 RLE 压缩的 PSD 合成图");
+        u16::from_be_bytes(read(&mut input).context("缺少合成图，请开启最大兼容性后重新保存")?);
+    ensure!(
+        compression <= 1,
+        "仅支持未压缩或 RLE 压缩的 PSD / PSB 合成图"
+    );
     let width = w as usize;
     let height = h as usize;
     let planes = colors + usize::from(alpha);
-    // PSD 存储顺序为 R 的所有行 → G 的所有行 → B 的所有行 → 附加通道。
-    // RLE 的行大小表包含全部通道；仅为可见通道建立前缀和，不读尾部蒙版。
+    let stride = width * bytes;
     let mut offsets = Vec::with_capacity(planes * height + 1);
-    offsets.push(0usize);
+    offsets.push(0u64);
     if compression == 1 {
         for _ in 0..planes * height {
-            let size = usize::from(u16::from_be_bytes(read(&mut input)?));
-            let end = offsets
-                .last()
-                .unwrap()
-                .checked_add(size)
-                .context("PSD 行长度溢出")?;
-            offsets.push(end);
+            let size = if psb {
+                u32::from_be_bytes(read(&mut input)?) as u64
+            } else {
+                u16::from_be_bytes(read(&mut input)?) as u64
+            };
+            // 单行损坏不能撑爆读取缓冲区；允许字面量细分、尾部空操作与对齐。
+            ensure!(
+                size > 0 && size <= (stride * 2 + 1024) as u64,
+                "PackBits 行长度无效"
+            );
+            offsets.push(offsets.last().unwrap() + size);
         }
-        input.seek_relative(((channels - planes) * height * 2) as i64)?;
+        input.seek_relative(((channels - planes) * height * if psb { 4 } else { 2 }) as i64)?;
     } else {
-        offsets.extend((1..=planes * height).map(|n| n * width));
+        offsets.extend((1..=planes * height).map(|n| n as u64 * stride as u64));
     }
-    let len = *offsets.last().unwrap();
-    ensure!(len as u64 <= MAX_BYTES, "PSD 合成数据超过 512 MiB");
-    let mut data = vec![0; len];
-    input
-        .read_exact(&mut data)
-        .context("PSD 合成图数据不完整")?;
-    let mut out = RgbaImage::new(w, h);
-    // 一行的通道在同一任务内展开，工作线程复用暂存区。避免分配整张图片大小
-    // 的各色平面，也避免多个线程同时写同一条 RGBA 缓存行。
-    out.par_chunks_mut(width * 4)
-        .enumerate()
-        .try_for_each_init(
-            || vec![0u8; width * planes],
-            |row, (y, rgba)| -> Result<()> {
-                for (channel, buffer) in row.chunks_exact_mut(width).enumerate() {
-                    let n = channel * height + y;
-                    let src = &data[offsets[n]..offsets[n + 1]];
+    let origin = input.stream_position()?;
+    // 在分配画布前验证实际文件长度；跳过未使用的额外通道。
+    ensure!(
+        input.seek(SeekFrom::End(0))? >= origin + offsets.last().unwrap(),
+        "PSD / PSB 合成图数据不完整"
+    );
+    let mut out = RgbaImage::new(w.div_ceil(step), h.div_ceil(step));
+    let step = step as usize;
+    let row_size = out.width() as usize * 4;
+    // 各通道按条带顺序读取，代替整份压缩流 + RGBA 双份驻留。分段期间 Source
+    // 会检查切图取消；小图一次读完，条带内按行并行解码，不跨线程共享 seek 指针。
+    let rows = ((8 << 20) / (stride * planes * step)).max(1);
+    let mut blocks = vec![Vec::new(); planes];
+    for (band, dst) in out.as_mut().chunks_mut(row_size * rows).enumerate() {
+        let first = band * rows * step;
+        let end = first + (dst.len() / row_size - 1) * step + 1;
+        for (ch, block) in blocks.iter_mut().enumerate() {
+            let base = ch * height;
+            let begin = offsets[base + first];
+            let len = offsets[base + end] - begin;
+            // 极窄图的异常行表也不能导致单个条带一次分配数百 MiB。
+            ensure!(len <= 32 << 20, "PSD / PSB 行数据异常");
+            block.resize(len as usize, 0);
+            input.seek(SeekFrom::Start(origin + begin))?;
+            input.read_exact(block)?;
+        }
+        dst.par_chunks_mut(row_size).enumerate().try_for_each_init(
+            || vec![0u8; stride * planes],
+            |row, (line, rgba)| -> Result<()> {
+                for (channel, buf) in row.chunks_exact_mut(stride).enumerate() {
+                    let base = channel * height + first;
+                    let i = base + line * step;
+                    let range = |n: usize| (offsets[n] - offsets[base]) as usize;
+                    let src = &blocks[channel][range(i)..range(i + 1)];
                     if compression == 0 {
-                        buffer.copy_from_slice(src);
+                        buf.copy_from_slice(src);
                     } else {
-                        unpack(src, buffer)?;
+                        unpack(src, buf)?;
                     }
                 }
                 for (x, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    // 16 位样本为大端，显示管线是 RGBA8，保留高八位。
+                    let i = x * step * bytes;
                     let mut rgb = if colors == 3 {
-                        [row[x], row[width + x], row[2 * width + x]]
+                        [row[i], row[stride + i], row[2 * stride + i]]
                     } else {
-                        [row[x]; 3]
+                        [row[i]; 3]
                     };
-                    let a = if alpha { row[colors * width + x] } else { 255 };
+                    let a = if alpha { row[colors * stride + i] } else { 255 };
                     // Photoshop 的兼容合成图半透明处已叠白底。还原直通色，
                     // 否则缩放、导出或放在暗色画布上时会出现一圈白边。
                     if a > 0 && a < 255 {
@@ -115,13 +199,14 @@ pub(super) fn composite(mut input: impl Read + Seek) -> Result<RgbaImage> {
                 Ok(())
             },
         )?;
+    }
     Ok(out)
 }
 
 /// PackBits 每行独立解码。严格检查源、目标两端长度，异常不能越过下一行，
 /// 也不能让上一次复用的工作缓冲残留在输出中。
 fn unpack(mut src: &[u8], mut dst: &mut [u8]) -> Result<()> {
-    const INVALID: &str = "PSD 的 RLE 行数据损坏";
+    const INVALID: &str = "PSD / PSB 的 RLE 行数据损坏";
     while let Some((&tag, rest)) = src.split_first() {
         src = rest;
         match tag {

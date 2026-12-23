@@ -529,13 +529,14 @@ impl WorkspaceWindow {
         if width > 610. {
             tools = tools.child(line(t)).child(self.theme_button(cx));
         }
-        tools.child(self.bare_button(cx)).child(self.button(
+        let tools = tools.child(self.bare_button(cx)).child(self.button(
             "settings",
             tr("阅读与编辑设置|Ctrl+,"),
             Cmd::Settings,
             false,
             cx,
-        ))
+        ));
+        self.fit_tools(tools, cx)
     }
 
     pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {

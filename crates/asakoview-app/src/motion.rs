@@ -9,6 +9,44 @@ const FLING_TAU: f64 = 0.068;
 const SNAP: f64 = 0.25;
 type XY = (f64, f64);
 
+/// 125Hz 鼠标约每 8ms 送一个点，60Hz 屏幕每帧会收到 2 或 3 个点。
+/// 直接显示最后一点时，匀速拖动也会周期性多走半步。只对连续同向的抓手
+/// 移动，在相邻的两个真实位置之间按帧时刻取样，最多回看 8ms，不预测未来。
+/// 只影响画面；命中、松手、书签、甩动速度仍以原始输入为准。
+#[derive(Default)]
+pub struct PanSamples {
+    last: Option<(Instant, XY)>,
+    delta: XY,
+    span: f64,
+}
+impl PanSamples {
+    pub fn push(&mut self, now: Instant, point: XY) {
+        let Some((then, old)) = self.last.replace((now, point)) else {
+            return;
+        };
+        let d = (point.0 - old.0, point.1 - old.1);
+        let dt = now.saturating_duration_since(then).as_secs_f64();
+        // 低速点动、长停顿和换向直接跟手。合并的消息不可用作速度样本。
+        self.span = if (0.001..=0.012).contains(&dt) && d.0 * self.delta.0 + d.1 * self.delta.1 > 0.
+        {
+            dt
+        } else {
+            0.
+        };
+        self.delta = d;
+    }
+
+    pub fn at(&self, now: Instant) -> Option<XY> {
+        let (last, (x, y)) = self.last?;
+        let back = self.span.min(0.008) - now.saturating_duration_since(last).as_secs_f64();
+        if back <= 0. {
+            return None;
+        }
+        let f = back / self.span;
+        Some((x - self.delta.0 * f, y - self.delta.1 * f))
+    }
+}
+
 /// GPUI 在 Windows 已把 WM_MOUSEWHEEL 乘以「每格滚动行数」；Shift 和横轮则是字符数。
 /// 只读系统参数，还原物理格数，保留高精度滚轮的小数格与同一事件合并的多格。
 pub fn notches(lines: f32, horizontal: bool) -> f64 {
@@ -581,6 +619,29 @@ mod tests {
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-7, "{a} != {b}");
+    }
+
+    #[test]
+    fn pan_samples_125hz_at_60hz_and_stops_without_overshoot() {
+        let start = Instant::now();
+        let mut pan = PanSamples::default();
+        let mut event = 0;
+        for frame in 1..=60 {
+            let t = frame as f64 / 60.;
+            while event as f64 * 0.008 <= t {
+                let x = event as f64;
+                pan.push(start + ms(event * 8), (x, -2. * x));
+                event += 1;
+            }
+            let (x, y) = pan.at(start + Duration::from_secs_f64(t)).unwrap();
+            assert!((x - (t / 0.008 - 1.)).abs() < 0.000001);
+            close(y, -2. * x);
+        }
+        assert!(pan.at(start + ms(1009)).is_none());
+        pan.push(start + ms(1016), (10., 3.));
+        assert!(pan.at(start + ms(1016)).is_none());
+        pan.push(start + ms(1024), (11., 3.));
+        assert!(pan.at(start + ms(1024)).is_none());
     }
 
     #[test]

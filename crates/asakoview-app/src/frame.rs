@@ -8,17 +8,12 @@ pub struct Frame {
     pub top: bool,
     applied: Option<bool>,
     pub transparent: bool,
-    paper: std::collections::HashMap<TabId, Paper>,
+    // 贴图可以小于正常工作台的最小尺寸。退出时仅压缩界面，不改用户偏好或窗口。
+    pub tiny: bool,
+    pub tool_scroll: Option<gpui::ScrollHandle>,
     // 流式文本没有固定纸张大小，记录进入时的逻辑宽高，滚轮缩放时按比例缩放字号。
     reference: (f32, f32),
     geometry: Option<(f64, bool, bool)>,
-}
-// 无边框纸面临时看整页。还原时仍尊重进入前的自由缩放和精确页内位置。
-struct Paper {
-    page: usize,
-    view: ViewportState,
-    dims: (f64, f64, f64),
-    fitted: Option<bool>,
 }
 #[cfg(windows)]
 pub use crate::tray::native as hwnd;
@@ -130,7 +125,6 @@ mod native {
     const REFIT: u32 = WM_APP + 42;
     #[derive(Default)]
     struct Host {
-        saved: Cell<Option<WINDOWPLACEMENT>>,
         aspect: Cell<Option<f64>>,
         // 以进入时的可用空间或上次滚轮调整后的边长为基准。若每次都
         // 在上一张的实际外框内取内接矩形，横竖图交替几次就会越翻越小。
@@ -232,23 +226,13 @@ mod native {
                         if IsIconic(h) != 0 {
                             return 0;
                         }
-                        if host.saved.get().is_none() {
-                            let mut placement = WINDOWPLACEMENT {
-                                length: size_of::<WINDOWPLACEMENT>() as u32,
-                                ..Default::default()
-                            };
-                            if GetWindowPlacement(h, &mut placement) == 0 {
-                                return 0;
-                            }
-                            host.saved.set(Some(placement));
-                            if IsZoomed(h) != 0 {
-                                ShowWindow(h, SW_RESTORE);
-                            }
+                        if host.envelope.get().is_none() && IsZoomed(h) != 0 {
+                            ShowWindow(h, SW_RESTORE);
                         }
                         fit(h, ratio, None, host);
-                    } else if let Some(saved) = host.saved.take() {
+                    } else {
+                        // 退出保留用户移动后的位置与滚轮调整后的客户区，不回滚 WINDOWPLACEMENT。
                         host.envelope.set(None);
-                        SetWindowPlacement(h, &saved);
                     }
                     return 0;
                 }
@@ -410,12 +394,8 @@ impl WorkspaceWindow {
             return s.frame(now);
         }
         let page = s.current();
-        self.frame.paper.entry(id).or_insert_with(|| Paper {
-            page,
-            view: s.view.clone(),
-            dims: s.dimensions,
-            fitted: s.fitted,
-        });
+        // 无边框里已经按纸面实时重算了比例，退出后作为手动缩放继续使用。
+        s.fitted = None;
         s.stop_input();
         s.dimensions = dims;
         s.focus_page(page);
@@ -432,18 +412,14 @@ impl WorkspaceWindow {
         s.view.clone()
     }
     pub fn sync_frame(&mut self, w: &Window, cx: &mut App) {
-        if !self.frame.bare {
-            for (id, old) in self.frame.paper.drain() {
-                if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
-                    let page = s.current();
-                    s.dimensions = old.dims;
-                    s.view = old.view;
-                    s.fitted = old.fitted;
-                    if page != old.page {
-                        s.jump(page);
-                    }
-                }
-            }
+        let size = w.viewport_size();
+        self.frame.tiny = size.width < px(260.) || size.height < px(180.);
+        if !self.frame.bare && !self.frame.tiny && size.width < px(660.) {
+            self.frame
+                .tool_scroll
+                .get_or_insert_with(gpui::ScrollHandle::new);
+        } else {
+            self.frame.tool_scroll = None;
         }
         // 普通模式始终不透明。仅在进入/退出图片贴图时切换系统合成方式，
         // 不逐帧修改 DWM，也不把棋盘或主题底色烘进图片。

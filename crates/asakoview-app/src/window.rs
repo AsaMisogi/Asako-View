@@ -538,6 +538,7 @@ pub struct WorkspaceWindow {
     pub field: Field,
     pub choice: usize,
     pub drag: Option<Drag>,
+    pub pan_samples: motion::PanSamples,
     pub list: UniformListScrollHandle,
     pub list_page: Option<(TabId, usize, usize)>,
     pub loading: usize,
@@ -733,6 +734,7 @@ fn build_view(
                 if tray::minimized(w) {
                     tray::hide(w, cx, false);
                 }
+                state(cx).cache.dirty = true;
                 if !hidden {
                     cx.notify();
                 }
@@ -851,6 +853,7 @@ fn build_view(
             field: Default::default(),
             choice: 0,
             drag: None,
+            pan_samples: Default::default(),
             list: UniformListScrollHandle::new(),
             list_page: None,
             loading: 0,
@@ -899,13 +902,18 @@ impl WorkspaceWindow {
     }
     pub fn hud_visible(&self, cx: &App) -> bool {
         let c = self.preferences(cx);
-        !self.frame.bare && self.split.is_none() && !c.bars_collapsed && c.hud.visible(self.clean)
+        !self.frame.bare
+            && !self.frame.tiny
+            && self.split.is_none()
+            && !c.bars_collapsed
+            && c.hud.visible(self.clean)
     }
     pub fn header(&self, cx: &App) -> f32 {
         if self.frame.bare {
             return 0.;
         }
-        if !self.preferences(cx).bars_collapsed
+        if !self.frame.tiny
+            && !self.preferences(cx).bars_collapsed
             && self
                 .preferences(cx)
                 .toolbar
@@ -1494,6 +1502,7 @@ impl WorkspaceWindow {
                 if book.search.pending {
                     book.search = Default::default();
                 }
+                state(cx).cache.dirty = true;
                 state(cx).remember(id);
             }
             w.set_window_title("AsakoView");
@@ -2671,7 +2680,7 @@ impl Render for WorkspaceWindow {
                     if p.editor.active() {
                         root = root.child(self.picture_editor(id, w, cx));
                     } else {
-                        root = root.child(self.picture_body(id, w, cx));
+                        root = root.child(self.picture_body(id, w, cx, &mut frame));
                         if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
                             let p = tab(cx, id).picture().unwrap();
                             let first = self.last_hud_page.is_none();
@@ -2710,7 +2719,16 @@ impl Render for WorkspaceWindow {
                         (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
                         w.scale_factor() as f64,
                     );
-                    let v = self.paper_frame(id, dims, now, cx);
+                    let mut v = self.paper_frame(id, dims, now, cx);
+                    if matches!(self.drag, Some(Drag::Pan(_)))
+                        && !frame.reduced
+                        && let Some((x, y)) = self.pan_samples.at(now)
+                    {
+                        v.scroll_x = x;
+                        v.scroll_y = y;
+                        // 指针若停在这里仍需一帧精确落到原位，之后不再唤醒。
+                        w.request_animation_frame();
+                    }
                     let s = doc(cx, id);
                     if s.motion.is_some() {
                         w.request_animation_frame();

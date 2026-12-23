@@ -479,7 +479,7 @@ impl WorkspaceWindow {
             let width = self.pane_width(id, w);
             let height = self.pane_height(id, w, cx);
             let content = if tab(cx, id).picture().is_some() {
-                self.picture_body(id, w, cx)
+                self.picture_body(id, w, cx, frame)
             } else if tab(cx, id).flow().is_some() {
                 self.flow_body(id, w, cx, frame)
             } else {

@@ -86,6 +86,7 @@ pub struct Flow {
     pub blink_start: Instant,
     pub blink_timer: Option<gpui::Task<()>>,
     pub metrics: (f32, f32, bool),
+    pub bare_zoom: Option<f64>,
     pub display_size: Option<anim::Tween>,
     pub jump: Option<(usize, anim::Tween)>,
 }
@@ -112,6 +113,7 @@ impl Default for Flow {
             blink_start: Instant::now(),
             blink_timer: None,
             metrics: Default::default(),
+            bare_zoom: None,
             display_size: None,
             jump: None,
         }

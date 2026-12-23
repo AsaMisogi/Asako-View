@@ -28,6 +28,8 @@ use std::{
 pub struct Level {
     pub width: u32,
     pub height: u32,
+    /// 可用的最细级别。仅超大 Photoshop 画布的浏览预览会大于 1。
+    pub source_scale: u32,
     pub scale: u32,
     /// RGBA8（直通 alpha）。只有 GPU 上传时才转 BGRA 或预乘。
     pub pixels: RgbaImage,
@@ -110,10 +112,16 @@ fn system_header(head: &[u8]) -> bool {
             Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"heif")
         )
 }
+#[derive(Default)]
+struct DisplaySource {
+    read_profile: bool,
+    profile: Option<Vec<u8>>,
+    sampled: Option<(u32, u32, u32)>,
+}
 fn decode_while(
     path: &Path,
     active: &dyn Fn() -> bool,
-    profile: Option<&mut Option<Vec<u8>>>,
+    display: Option<&mut DisplaySource>,
 ) -> Result<RgbaImage> {
     let mut input = BufReader::with_capacity(
         64 << 10,
@@ -123,7 +131,7 @@ fn decode_while(
         },
     );
     if input.fill_buf()?.starts_with(b"8BPS") {
-        return psd::composite(input);
+        return psd::composite(input, display);
     }
     // 部分编解码器（例如 JPEG）会先读完整压缩流。PSD 则可以跳过全部图层，
     // 只检查实际需要的合成图大小，不因容器超过此限制而拒绝。
@@ -171,8 +179,8 @@ fn decode_while(
         "高位深图片解码后超过 512 MiB"
     );
     // 直接复用当前解码器，普通浏览、编辑和导出都不额外提取元数据。
-    if let Some(profile) = profile {
-        *profile = decoder.icc_profile().unwrap_or_else(|_| Some(Vec::new()));
+    if let Some(info) = display.filter(|i| i.read_profile) {
+        info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(Vec::new()));
     }
     let orientation = decoder.orientation()?;
     ensure!(active(), "已切换图片");
@@ -225,18 +233,30 @@ pub fn load_for_display(
         return Ok(());
     }
     let before = edit::SourceStamp::read(path).ok();
-    let mut profile = None;
-    let result = decode_while(path, &active, read_profile.then_some(&mut profile));
+    let mut info = DisplaySource {
+        read_profile,
+        ..Default::default()
+    };
+    let result = decode_while(path, &active, Some(&mut info));
     if !active() {
         return Ok(());
     }
     let mut pixels = result?;
-    convert(&mut pixels, profile.as_deref())?;
+    convert(&mut pixels, info.profile.as_deref())?;
     if !active() {
         return Ok(());
     }
     let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
-    mip::publish(pixels, active, |level| publish(level, stamp));
+    mip::publish(pixels, active, |mut level| {
+        if let Some((w, h, scale)) = info.sampled {
+            level.width = w;
+            level.height = h;
+            level.scale *= scale;
+            level.source_scale = scale;
+            return publish(level, None);
+        }
+        publish(level, stamp)
+    });
     Ok(())
 }
 

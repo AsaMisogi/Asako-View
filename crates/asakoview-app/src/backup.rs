@@ -217,6 +217,7 @@ impl WorkspaceWindow {
                 AppState::observe_writers(cx);
                 if reload {
                     let a = state(cx);
+                    a.cache.dirty = true;
                     let removed = a.cache.lru.set_budget(a.config.cache_limit_mb << 20);
                     release(removed, None, cx);
                     state(cx).mods.catalog = Default::default();

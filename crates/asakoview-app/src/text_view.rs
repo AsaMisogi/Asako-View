@@ -1226,6 +1226,7 @@ impl WorkspaceWindow {
                 s.jump(i);
             } else {
                 let i = s.current();
+                s.plan.clear();
                 s.source.active = true;
                 s.source.flow.reset(s.meta.pages.len(), i);
                 if self.drawer != tree::DRAWER {
@@ -1235,6 +1236,7 @@ impl WorkspaceWindow {
         }
         self.last_hud_page = None;
         self.hud_state = Default::default();
+        state(cx).cache.dirty = true;
         self.hook(id, asakoview_plugin::Hook::ModeChange, w, cx);
         state(cx).remember(id);
         cx.notify();
@@ -1696,8 +1698,14 @@ impl WorkspaceWindow {
         let base = prefs(cx).content_font_size;
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         let size = if self.frame.bare {
-            (base * flow.zoom as f32 * self.flow_scale(w)).clamp(5., 160.)
+            let zoom = flow.zoom * f64::from(self.flow_scale(w));
+            flow.bare_zoom = Some(zoom);
+            (base * zoom as f32).clamp(5., 160.)
         } else {
+            if let Some(zoom) = flow.bare_zoom.take() {
+                flow.zoom = zoom;
+                flow.display_size = None;
+            }
             flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame)
         };
         let c = prefs(cx);

@@ -116,6 +116,7 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
 #[cfg(windows)]
 #[derive(Default)]
 struct NativeDrag {
+    last_zoom: f64,
     normal: (i32, i32, i32, i32),
     bare: (i32, i32, i32, i32),
 }
@@ -190,17 +191,18 @@ impl NativeDrag {
                         && (b.2 as f64 - b.3 as f64 * ratio).abs() <= ratio.max(1.),
                     "滚轮未等比缩放 {b:?}"
                 );
+                self.bare = b;
                 shortcut(w, cx, "escape");
                 draw(w, cx);
             }
             53 => {
                 ensure!(
-                    self.normal == b,
-                    "未恢复之前的几何 {:?} → {b:?}",
-                    self.normal
+                    self.bare == b,
+                    "退出贴图不应改变窗口 {:?} → {b:?}",
+                    self.bare
                 );
                 println!(
-                    "原生客户区 {:?} → {:?}，拖动 (+34,+21)、滚轮等比缩放、Esc 还原通过",
+                    "原生客户区 {:?} → {:?}，拖动 (+34,+21)、滚轮等比缩放、Esc 保持位置与尺寸通过",
                     self.normal, self.bare
                 );
                 *stage = 1;
@@ -554,6 +556,15 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     #[cfg(windows)]
                     50..=53 if available => {
+                        if stage == 52 {
+                            native_test.last_zoom = p.zoom_percent();
+                        }
+                        if stage == 53 {
+                            ensure!(
+                                (native_test.last_zoom - p.zoom_percent()).abs() < 0.001,
+                                "退出贴图后倍率改变"
+                            );
+                        }
                         native_test.check(&mut stage, w, cx, p.aspect().unwrap())?;
                     }
                     1 if available => {
@@ -604,11 +615,16 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     5 if available => {
                         ensure!(p.index == 0, "Ctrl+滚轮应切回第一张");
+                        let last = p.files.len() - 1;
+                        shortcut(w, cx, "left");
                         ensure!(
-                            root.read(cx)
-                                .toast
-                                .as_ref()
-                                .is_some_and(|t| t.message == "已到第一张")
+                            tab(cx, id).picture().unwrap().index == last,
+                            "首张向左应循环到末张"
+                        );
+                        shortcut(w, cx, "right");
+                        ensure!(
+                            tab(cx, id).picture().unwrap().index == 0,
+                            "末张向右应循环到首张"
                         );
                         root.update(cx, |v, cx| {
                             ensure!(prefs(cx).pictures.classic_bar, "首次看图应使用经典底栏");
@@ -641,13 +657,17 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     7 if available => {
                         ensure!(p.index + 1 == p.files.len(), "拖条应抵达末张");
-                        // 拖动期间不弹边界提示，按键继续向后则保留原有反馈。
+                        // 双页拖到末张后循环到第一组，再向前应显示完整末组或落单末张。
+                        let last = (p.files.len() - 1) / 2 * 2;
                         shortcut(w, cx, "right");
                         ensure!(
-                            root.read(cx)
-                                .toast
-                                .as_ref()
-                                .is_some_and(|t| t.message == "已到最后一张")
+                            tab(cx, id).picture().unwrap().index == 0,
+                            "双页未循环至第一组"
+                        );
+                        shortcut(w, cx, "left");
+                        ensure!(
+                            tab(cx, id).picture().unwrap().index == last,
+                            "双页未循环至末组"
                         );
                         root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = true);
                         draw(w, cx);
@@ -1486,8 +1506,13 @@ impl Check {
                 println!("Alt+Home、Esc、主页按钮、命令面板与 6400% 视口保持 OK");
                 let button = MouseButton::Left;
                 let before = self.root.read(cx).nav.tabs.clone();
-                press(w, cx, point(px(300.), px(19.)), button, 1);
-                for (x, started) in [(303., false), (120., true)] {
+                // 标题栏新增工作区按钮后，固定 x=300 会按到第一个标签的关闭键。
+                // 此处两个标签完整可见，按实际标签栏的四分点命中各自中心。
+                let bar = self.root.read(cx).tab_scroll.bounds();
+                let first = f32::from(bar.left() + bar.size.width * 0.25);
+                let second = f32::from(bar.left() + bar.size.width * 0.75);
+                press(w, cx, point(px(second), px(19.)), button, 1);
+                for (x, started) in [(second + 3., false), (first, true)] {
                     w.dispatch_event(
                         PlatformInput::MouseMove(MouseMoveEvent {
                             position: point(px(x), px(19.)),
@@ -1502,7 +1527,7 @@ impl Check {
                     );
                 }
                 shortcut(w, cx, "escape");
-                release(w, cx, point(px(120.), px(19.)), 1);
+                release(w, cx, point(px(first), px(19.)), 1);
                 ensure!(
                     self.root.read(cx).drag.is_none() && self.root.read(cx).nav.tabs == before,
                     "取消拖动未恢复顺序"
@@ -1514,14 +1539,14 @@ impl Check {
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         button,
-                        position: point(px(300.), px(19.)),
+                        position: point(px(second), px(19.)),
                         click_count: 1,
                         ..Default::default()
                     }),
                     cx,
                 );
                 let original = self.root.read(cx).nav.tabs.clone();
-                for (x, slot) in [(120., 0), (300., 1)] {
+                for (x, slot) in [(first, 0), (second, 1)] {
                     w.dispatch_event(
                         PlatformInput::MouseMove(MouseMoveEvent {
                             position: point(px(x), px(19.)),

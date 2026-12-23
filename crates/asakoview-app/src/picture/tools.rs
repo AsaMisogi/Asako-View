@@ -124,7 +124,18 @@ fn metadata(path: &Path) -> Vec<(String, String)> {
     if file.take(4 << 20).read_to_end(&mut bytes).is_err() {
         return rows;
     }
-    if let Ok(kind) = image::guess_format(&bytes) {
+    if bytes.len() >= 26 && bytes.starts_with(b"8BPS") {
+        let height = u32::from_be_bytes(bytes[14..18].try_into().unwrap());
+        let width = u32::from_be_bytes(bytes[18..22].try_into().unwrap());
+        let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
+        let mode = if bytes[25] == 3 { "RGB" } else { "Gray" };
+        rows.push((
+            tr("实际格式").into(),
+            if bytes[5] == 2 { "PSB" } else { "PSD" }.into(),
+        ));
+        rows.push((tr("原始尺寸").into(), format!("{width} × {height} px")));
+        rows.push((tr("像素格式").into(), format!("{mode} · {depth} bit")));
+    } else if let Ok(kind) = image::guess_format(&bytes) {
         rows.push((tr("实际格式").into(), format!("{kind:?}")));
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), kind);
         let mut limits = image::Limits::default();
@@ -344,7 +355,7 @@ impl WorkspaceWindow {
         }
         p.slides.scheduled = None;
         p.slides.timer = None;
-        let next = (p.index + p.visible().len()) % p.files.len();
+        let next = p.neighbour(true, 1);
         self.seek_picture(id, next, w, cx);
     }
     pub(crate) fn picture_menu(

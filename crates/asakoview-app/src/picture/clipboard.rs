@@ -1,5 +1,5 @@
 //! 普通图片按资源管理器的文件语义复制，保留动画、原编码和元数据。
-//! PSD 和大静态图只交给剪贴板合成像素，不泄露隐藏图层、不额外解码一次原件。
+//! PSD / PSB 和大静态图只交给剪贴板合成像素，不泄露隐藏图层、不额外解码一次原件。
 use super::*;
 
 #[cfg(windows)]
@@ -142,12 +142,13 @@ mod native {
 }
 fn as_pixels(path: &Path, len: u64, animated: bool) -> bool {
     path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("psd") || e.eq_ignore_ascii_case("psb"))
         || (!animated && len >= 64 << 20)
 }
 #[test]
 fn source_or_pixels() {
     for (name, mb, animated, pixels) in [
+        ("a.PsB", 1, false, true),
         ("a.PSD", 1, false, true),
         ("a.tiff", 64, false, true),
         ("图.png", 31, false, false),
@@ -182,6 +183,10 @@ impl WorkspaceWindow {
             || path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("apng"));
+        if asset.is_some_and(|a| a.sampled) {
+            self.notify(tr("超大画布仅供预览，不能复制原尺寸像素"), cx);
+            return;
+        }
         let native = asset
             .into_iter()
             .flat_map(|a| a.levels.iter())

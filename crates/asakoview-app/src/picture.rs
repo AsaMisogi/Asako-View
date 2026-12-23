@@ -68,6 +68,10 @@ pub struct Picture {
     pub files: Arc<Vec<PathBuf>>,
     pub index: usize,
     pub editor: editor::Editor,
+    // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
+    bar_open: anim::Tween,
+    handle_near: bool,
+    handle_alpha: anim::Tween,
     bar_folded: bool,
     camera: Camera,
     orientation: Orientation,
@@ -92,6 +96,48 @@ fn pic(cx: &App, id: TabId) -> &Picture {
 }
 fn pic_mut(cx: &mut App, id: TabId) -> &mut Picture {
     tab_mut(cx, id).picture_mut().expect("图片会话")
+}
+/// 按“组”循环，而不是把双页简单地加二取模：奇数张时最后一组只有一张。
+/// 进度条或跳转允许落在任意一张；下一步先保留当前位置，跨过首尾才回到标准分组。
+fn cycle(index: usize, len: usize, step: usize, forward: bool, count: usize) -> usize {
+    let groups = len.div_ceil(step);
+    if groups <= 1 {
+        return 0;
+    }
+    if forward {
+        let remaining = (len - 1 - index) / step;
+        if count <= remaining {
+            index + count * step
+        } else {
+            (count - remaining - 1) % groups * step
+        }
+    } else {
+        let remaining = index.div_ceil(step);
+        if count <= remaining {
+            index.saturating_sub(count * step)
+        } else {
+            (groups - 1 - (count - remaining - 1) % groups) * step
+        }
+    }
+}
+#[test]
+fn wrap_both_ways_including_odd_spreads() {
+    for (len, step, last) in [
+        (1, 1, 0),
+        (1, 2, 0),
+        (2, 2, 0),
+        (5, 1, 4),
+        (5, 2, 4),
+        (6, 2, 4),
+    ] {
+        assert_eq!(cycle(last, len, step, true, 1), 0);
+        assert_eq!(cycle(0, len, step, false, 1), last);
+        assert_eq!(cycle(0, len, step, true, len.div_ceil(step)), 0);
+    }
+    assert_eq!(cycle(3, 5, 2, true, 1), 0);
+    assert_eq!(cycle(1, 5, 2, false, 1), 0);
+    assert_eq!(cycle(4, 5, 2, true, 2), 2);
+    assert_eq!(cycle(0, 5, 2, false, 2), 2);
 }
 impl Picture {
     /// 也记住播放器尚未创建时的可见性，避免后台完成索引后在隐藏窗口启动。
@@ -147,22 +193,16 @@ impl Picture {
     }
     fn neighbour(&self, forward: bool, count: usize) -> usize {
         let step = if self.double() { 2 } else { 1 };
-        let end = self.files.len() - 1;
-        let distance = count.min(end) * step;
-        if forward {
-            // 最后一组已显示到末张时，不再向前错一张。键盘与合并滚轮共用。
-            let last = self.index + (end - self.index) / step * step;
-            (self.index + distance).min(last)
-        } else {
-            self.index.saturating_sub(distance)
-        }
+        cycle(self.index, self.files.len(), step, forward, count)
     }
     fn jump(&mut self, index: usize) {
-        if index == self.index || index >= self.files.len() {
-            return;
-        }
         self.details = None;
-        self.forward = index > self.index;
+        // 首尾相邻。跨过边界后应继续沿翻页方向预热，而不是立刻反向读回旧图。
+        self.forward = if index == self.neighbour(true, 1) {
+            true
+        } else {
+            index > self.index && index != self.neighbour(false, 1)
+        };
         self.index = index;
         self.path = self.files[index].clone();
         self.camera.change_image(self.prefs.keep_file_zoom);
@@ -217,6 +257,9 @@ impl WorkspaceWindow {
             path,
             index: 0,
             editor: Default::default(),
+            bar_open: anim::Tween::at(1.),
+            handle_near: false,
+            handle_alpha: Default::default(),
             bar_folded: false,
             camera: Default::default(),
             orientation: Orientation::default(),
@@ -246,30 +289,10 @@ impl WorkspaceWindow {
 
     fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic_mut(cx, id);
-        if index >= p.files.len() {
+        if index == p.index || index >= p.files.len() {
             return;
         }
-        let changed = p.index != index;
         p.jump(index);
-        // 按实际可见的整组判断末张；重复顶到边界也要反馈，不能悄悄吞掉操作。
-        if !p.slides.playing
-            && !matches!(self.drag, Some(Drag::Picture(Grab::Strip(..))))
-            && (index == 0 || index + p.visible().len() == p.files.len())
-        {
-            let label = if p.files.len() == 1 {
-                tr("文件夹里只有这一张")
-            } else if index == 0 && p.visible().len() == p.files.len() {
-                tr("已显示全部图片")
-            } else if index == 0 {
-                tr("已到第一张")
-            } else {
-                tr("已到最后一张")
-            };
-            self.notify(label, cx);
-        }
-        if !changed {
-            return;
-        }
         w.set_window_title(&tab(cx, id).window_title());
         self.reveal = true;
         cx.notify();
@@ -323,6 +346,9 @@ impl WorkspaceWindow {
                 let source = p.files.get(index).unwrap_or(&p.path).clone();
                 if cmd == PictureBatch {
                     self.choose_batch(id, source, w, cx);
+                } else if p.assets.get(&source).is_some_and(|a| a.sampled) {
+                    // 已知只能缩略浏览时留在当前图，不打开注定不能保存的空编辑器。
+                    self.notify(tr("超大画布仅供预览，不能编辑或导出"), cx);
                 } else if self.preferences(cx).edit_image_in_new_window {
                     EditRequest::Images(vec![source]).open(cx);
                 } else {

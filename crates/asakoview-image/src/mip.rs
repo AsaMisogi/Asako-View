@@ -26,6 +26,7 @@ pub(super) fn publish(
                 width,
                 height,
                 scale,
+                source_scale: 1,
                 pixels,
             })
         {
