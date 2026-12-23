@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -218,6 +218,7 @@ dependencies = [
  "percent-encoding",
  "quick-xml",
  "raw-window-handle",
+ "rayon",
  "roxmltree",
  "serde_json",
  "tempfile",
@@ -235,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -249,13 +250,16 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "asakoview-core",
+ "bytemuck",
  "flate2",
  "image",
+ "lz4_flex",
+ "memmap2",
  "rayon",
  "resvg",
  "tempfile",
@@ -266,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -277,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -288,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -301,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-shell"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "asakoview-core",
  "windows 0.62.2",
@@ -310,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -322,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -2904,6 +2908,12 @@ dependencies = [
  "lyon_geom",
  "num-traits",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "mac-notification-sys"

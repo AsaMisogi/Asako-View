@@ -75,23 +75,17 @@ pub(super) fn composite(
     };
     ensure!((colors..=56).contains(&channels), "PSD / PSB 通道数量无效");
 
-    // 对超过完整解码预算的画布，只在看图入口提取等比预览。原图尺寸继续用于
-    // 画面投影和信息栏；不允许编辑、复制或导出把降采样结果冒充原件。
-    let mut step = 1u32;
-    if u64::from(w) * u64::from(h) > MAX_BYTES / 4 {
-        let info = display
-            .as_deref_mut()
-            .context("合成图超过 512 MiB，仅支持缩略浏览")?;
-        while u64::from(w.div_ceil(step)) * u64::from(h.div_ceil(step)) > 24_000_000 {
-            step *= 2;
-        }
-        info.sampled = Some((w, h, step));
-    }
+    // 浏览不再用丢行丢列换内存。整图编辑仍要求一张可独立分配的位图。
+    let tiled = u64::from(w) * u64::from(h) > MAX_BYTES / 4;
+    ensure!(
+        !tiled || display.is_some(),
+        "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
+    );
     let mode = u32::from_be_bytes(read(&mut input)?);
     input.seek_relative(i64::from(mode))?;
     let resources = u32::from_be_bytes(read(&mut input)?);
     let end = input.stream_position()? + u64::from(resources);
-    if let Some(info) = display.filter(|i| i.read_profile) {
+    if let Some(info) = display.as_deref_mut().filter(|i| i.read_profile) {
         info.profile = embedded_profile(&mut input, end).unwrap_or_else(|_| Some(vec![]));
     }
     input.seek(SeekFrom::Start(end))?;
@@ -142,64 +136,74 @@ pub(super) fn composite(
         input.seek(SeekFrom::End(0))? >= origin + offsets.last().unwrap(),
         "PSD / PSB 合成图数据不完整"
     );
-    let mut out = RgbaImage::new(w.div_ceil(step), h.div_ceil(step));
-    let step = step as usize;
-    let row_size = out.width() as usize * 4;
-    // 各通道按条带顺序读取，代替整份压缩流 + RGBA 双份驻留。分段期间 Source
-    // 会检查切图取消；小图一次读完，条带内按行并行解码，不跨线程共享 seek 指针。
-    let rows = ((8 << 20) / (stride * planes * step)).max(1);
+    let row_size = width * 4;
+    // 每次只读本条带所需的各色平面；同一份合成规则同时供普通文件和超大画布使用。
+    let rows = ((8 << 20) / (stride * planes)).max(1);
     let mut blocks = vec![Vec::new(); planes];
-    for (band, dst) in out.as_mut().chunks_mut(row_size * rows).enumerate() {
-        let first = band * rows * step;
-        let end = first + (dst.len() / row_size - 1) * step + 1;
-        for (ch, block) in blocks.iter_mut().enumerate() {
-            let base = ch * height;
-            let begin = offsets[base + first];
-            let len = offsets[base + end] - begin;
-            // 极窄图的异常行表也不能导致单个条带一次分配数百 MiB。
-            ensure!(len <= 32 << 20, "PSD / PSB 行数据异常");
-            block.resize(len as usize, 0);
-            input.seek(SeekFrom::Start(origin + begin))?;
-            input.read_exact(block)?;
+    let mut decode = |top: u32, out: &mut RgbaImage| -> Result<()> {
+        for (band, dst) in out.as_mut().chunks_mut(row_size * rows).enumerate() {
+            let first = top as usize + band * rows;
+            let end = first + dst.len() / row_size;
+            for (ch, block) in blocks.iter_mut().enumerate() {
+                let base = ch * height;
+                let begin = offsets[base + first];
+                let len = offsets[base + end] - begin;
+                // 极窄图的异常行表也不能导致单个条带一次分配数百 MiB。
+                ensure!(len <= 32 << 20, "PSD / PSB 行数据异常");
+                block.resize(len as usize, 0);
+                input.seek(SeekFrom::Start(origin + begin))?;
+                input.read_exact(block)?;
+            }
+            dst.par_chunks_mut(row_size).enumerate().try_for_each_init(
+                || vec![0u8; stride * planes],
+                |row, (line, rgba)| -> Result<()> {
+                    for (channel, buf) in row.chunks_exact_mut(stride).enumerate() {
+                        let base = channel * height + first;
+                        let i = base + line;
+                        let range = |n: usize| (offsets[n] - offsets[base]) as usize;
+                        let src = &blocks[channel][range(i)..range(i + 1)];
+                        if compression == 0 {
+                            buf.copy_from_slice(src);
+                        } else {
+                            unpack(src, buf)?;
+                        }
+                    }
+                    for (x, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        // 16 位样本为大端，显示管线是 RGBA8，保留高八位。
+                        let i = x * bytes;
+                        let mut rgb = if colors == 3 {
+                            [row[i], row[stride + i], row[2 * stride + i]]
+                        } else {
+                            [row[i]; 3]
+                        };
+                        let a = if alpha { row[colors * stride + i] } else { 255 };
+                        // Photoshop 的兼容合成图半透明处已叠白底。还原直通色，
+                        // 否则缩放、导出或放在暗色画布上时会出现一圈白边。
+                        if a > 0 && a < 255 {
+                            let opacity = u32::from(a);
+                            rgb = rgb.map(|c| {
+                                let premultiplied = u32::from(c.saturating_sub(255 - a));
+                                ((premultiplied * 255 + opacity / 2) / opacity) as u8
+                            });
+                        }
+                        pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        dst.par_chunks_mut(row_size).enumerate().try_for_each_init(
-            || vec![0u8; stride * planes],
-            |row, (line, rgba)| -> Result<()> {
-                for (channel, buf) in row.chunks_exact_mut(stride).enumerate() {
-                    let base = channel * height + first;
-                    let i = base + line * step;
-                    let range = |n: usize| (offsets[n] - offsets[base]) as usize;
-                    let src = &blocks[channel][range(i)..range(i + 1)];
-                    if compression == 0 {
-                        buf.copy_from_slice(src);
-                    } else {
-                        unpack(src, buf)?;
-                    }
-                }
-                for (x, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    // 16 位样本为大端，显示管线是 RGBA8，保留高八位。
-                    let i = x * step * bytes;
-                    let mut rgb = if colors == 3 {
-                        [row[i], row[stride + i], row[2 * stride + i]]
-                    } else {
-                        [row[i]; 3]
-                    };
-                    let a = if alpha { row[colors * stride + i] } else { 255 };
-                    // Photoshop 的兼容合成图半透明处已叠白底。还原直通色，
-                    // 否则缩放、导出或放在暗色画布上时会出现一圈白边。
-                    if a > 0 && a < 255 {
-                        let opacity = u32::from(a);
-                        rgb = rgb.map(|c| {
-                            let premultiplied = u32::from(c.saturating_sub(255 - a));
-                            ((premultiplied * 255 + opacity / 2) / opacity) as u8
-                        });
-                    }
-                    pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
-                }
-                Ok(())
-            },
-        )?;
+        Ok(())
+    };
+    if tiled {
+        return super::Pyramid::build(
+            display.unwrap(),
+            (w, h),
+            image::metadata::Orientation::NoTransforms,
+            decode,
+        );
     }
+    let mut out = RgbaImage::new(w, h);
+    decode(0, &mut out)?;
     Ok(out)
 }
 

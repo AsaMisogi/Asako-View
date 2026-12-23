@@ -46,10 +46,46 @@ fn rotate_after_mirror_uses_screen_axes() {
     assert_eq!(orientation.apply(pixels), flipped);
 }
 
+#[test]
+fn region_and_canvas_follow_the_same_screen_axes() {
+    let pixels = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    for turns in 0..4 {
+        for mirror_x in [false, true] {
+            for mirror_y in [false, true] {
+                let view = Orientation {
+                    turns,
+                    mirror_x,
+                    mirror_y,
+                };
+                let mut img = image::DynamicImage::ImageRgba8(pixels.clone());
+                img.apply_orientation(view.as_exif());
+                assert_eq!(view.apply(pixels.clone()), img.into_rgba8());
+            }
+        }
+    }
+}
+
 impl Orientation {
     fn turn(&mut self, clockwise: bool) {
         self.turns = (self.turns + if clockwise { 1 } else { 3 }) % 4;
         std::mem::swap(&mut self.mirror_x, &mut self.mirror_y);
+    }
+    /// 分块源需要在裁剪前反向推导矩形。垂直镜像等价于旋转半圈再水平镜像。
+    fn as_exif(self) -> image::metadata::Orientation {
+        use image::metadata::Orientation::*;
+        match (
+            (self.turns + 2 * u8::from(self.mirror_y)) % 4,
+            self.mirror_x ^ self.mirror_y,
+        ) {
+            (0, false) => NoTransforms,
+            (1, false) => Rotate90,
+            (2, false) => Rotate180,
+            (_, false) => Rotate270,
+            (0, true) => FlipHorizontal,
+            (1, true) => Rotate90FlipH,
+            (2, true) => FlipVertical,
+            (_, true) => Rotate270FlipH,
+        }
     }
     fn apply(self, pixels: image::RgbaImage) -> image::RgbaImage {
         let mut out = asakoview_image::rotate(pixels, self.turns);
@@ -346,9 +382,9 @@ impl WorkspaceWindow {
                 let source = p.files.get(index).unwrap_or(&p.path).clone();
                 if cmd == PictureBatch {
                     self.choose_batch(id, source, w, cx);
-                } else if p.assets.get(&source).is_some_and(|a| a.sampled) {
-                    // 已知只能缩略浏览时留在当前图，不打开注定不能保存的空编辑器。
-                    self.notify(tr("超大画布仅供预览，不能编辑或导出"), cx);
+                } else if p.assets.get(&source).is_some_and(|a| a.tiled) {
+                    // 分块图可按原尺寸浏览，但编辑导出仍需完整连续位图。
+                    self.notify(tr("超大画布支持原图浏览，暂不支持编辑或导出"), cx);
                 } else if self.preferences(cx).edit_image_in_new_window {
                     EditRequest::Images(vec![source]).open(cx);
                 } else {

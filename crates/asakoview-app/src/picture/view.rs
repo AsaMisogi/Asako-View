@@ -168,6 +168,10 @@ impl Camera {
     pub fn step(&mut self, f: f64) {
         self.wheel(f, self.mid(), false);
     }
+    /// 缩放跟随期间优先解出光标所指区域，而不是永远围绕视口中心预读。
+    pub(super) fn zoom_target(&self) -> Option<(f64, XY)> {
+        self.chase.as_ref().map(|m| (m.target, m.cursor))
+    }
     fn wheel(&mut self, f: f64, cursor: XY, instant: bool) {
         if self.zoom <= 0. || !f.is_finite() || f <= 0. {
             return;
@@ -712,9 +716,7 @@ impl WorkspaceWindow {
             );
         if let Some(message) = pic(cx, id).visible().iter().find_map(|k| {
             let a = pic(cx, id).assets.get(k)?;
-            a.color
-                .warning
-                .or_else(|| a.sampled.then(|| tr("超大画布 · 缩略预览")))
+            a.color.warning
         }) {
             surface = surface.child(
                 div()

@@ -1,7 +1,12 @@
 //! 低频格式走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
 use super::*;
 
-pub(super) fn vector(input: impl Read, gzip: bool) -> Result<RgbaImage> {
+pub(super) fn vector(
+    input: impl Read,
+    gzip: bool,
+    display: Option<&mut DisplaySource>,
+    active: &dyn Fn() -> bool,
+) -> Result<RgbaImage> {
     use resvg::{tiny_skia, usvg};
     let input: Box<dyn Read + '_> = if gzip {
         Box::new(flate2::read::GzDecoder::new(input))
@@ -21,28 +26,51 @@ pub(super) fn vector(input: impl Read, gzip: bool) -> Result<RgbaImage> {
     let tree = usvg::Tree::from_str(&xml, &options).context("无法解析 SVG")?;
     let size = tree.size().to_int_size();
     let (w, h) = (size.width(), size.height());
-    check_size(w, h)?;
-    let mut canvas = tiny_skia::Pixmap::new(w, h).context("无法分配 SVG 画布")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::identity(),
-        &mut canvas.as_mut(),
-    );
-    let mut data = canvas.take();
-    // tiny-skia 返回预乘像素，交给图片引擎前还原半透明边缘。
-    for p in data.as_chunks_mut::<4>().0 {
-        let a = p[3] as u16;
-        if a != 0 && a != 255 {
-            for c in &mut p[..3] {
-                *c = ((*c as u16 * 255 + a / 2) / a) as u8;
+    let render = |top: u32, out: &mut RgbaImage| -> Result<()> {
+        ensure!(active(), "已切换图片");
+        let h = out.height();
+        let data = out.as_mut();
+        let mut canvas =
+            tiny_skia::PixmapMut::from_bytes(data, w, h).context("无法分配 SVG 画布")?;
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_translate(0., -(top as f32)),
+            &mut canvas,
+        );
+        // tiny-skia 返回预乘像素，交给图片引擎前还原半透明边缘。
+        for p in data.as_chunks_mut::<4>().0 {
+            let a = p[3] as u16;
+            if a != 0 && a != 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u16 * 255 + a / 2) / a) as u8;
+                }
             }
         }
+        Ok(())
+    };
+    if let Some(info) = display
+        && check_size(w, h).is_err()
+    {
+        return Pyramid::build(
+            info,
+            (w, h),
+            image::metadata::Orientation::NoTransforms,
+            render,
+        );
     }
-    RgbaImage::from_raw(w, h, data).context("SVG 像素长度不符")
+    check_size(w, h)?;
+    let mut image = RgbaImage::new(w, h);
+    render(0, &mut image)?;
+    Ok(image)
 }
 
 #[cfg(windows)]
-pub(super) fn system(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage> {
+pub(super) fn system(
+    path: &Path,
+    active: &dyn Fn() -> bool,
+    display: Option<&mut DisplaySource>,
+    tiled: Option<image::metadata::Orientation>,
+) -> Result<RgbaImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         Win32::{
@@ -84,9 +112,33 @@ pub(super) fn system(path: &Path, active: &dyn Fn() -> bool) -> Result<RgbaImage
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        check_size(w, h)?;
         ensure!(active(), "已切换图片");
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
+        if let Some(info) = display
+            && (u64::from(w) * u64::from(h) > MAX_BYTES / 4
+                || w.max(h) > MAX_EDGE
+                || tiled.is_some())
+        {
+            // 内置解码器判定为超限时，即便降至 RGBA8 后已经能放入内存，
+            // 仍要走分块路径：原件高位深解码或整文件读取不能交给普通编辑器。
+            let orientation = tiled.unwrap_or(image::metadata::Orientation::NoTransforms);
+            // WIC 对象只由创建它的后台线程使用。严格从上往下读，PNG 等顺序
+            // 解码器不用为每个横向小块重新从文件头扫描；转换成 RGBA 后才分派并行工作。
+            return Pyramid::build(info, (w, h), orientation, |y, strip| {
+                ensure!(active(), "已切换图片");
+                let rect = WICRect {
+                    X: 0,
+                    Y: y as i32,
+                    Width: w as i32,
+                    Height: strip.height() as i32,
+                };
+                source
+                    .CopyPixels(&rect, w * 4, strip.as_mut())
+                    .context("无法读取大图像素")?;
+                Ok(())
+            });
+        }
+        check_size(w, h)?;
         let mut image = RgbaImage::new(w, h);
         source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
         Ok(image)
@@ -99,10 +151,10 @@ fn svg_and_compressed_svg_match() -> Result<()> {
     let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="8" height="8" fill="red" opacity=".5"/></svg>"#;
     let mut z = flate2::write::GzEncoder::new(Vec::new(), Default::default());
     z.write_all(svg)?;
-    let plain = vector(&svg[..], false)?;
+    let plain = vector(&svg[..], false, None, &|| true)?;
     assert_eq!(plain.dimensions(), (16, 8));
     assert_eq!(plain[(0, 0)].0, [255, 0, 0, 128]);
-    assert_eq!(plain, vector(&z.finish()?[..], true)?);
+    assert_eq!(plain, vector(&z.finish()?[..], true, None, &|| true)?);
     Ok(())
 }
 #[cfg(windows)]
@@ -112,6 +164,13 @@ fn system_decoder_returns_rgba_on_worker() -> Result<()> {
     let file = dir.path().join("中文 样本.png");
     let original = RgbaImage::from_pixel(3, 8, image::Rgba([1, 2, 3, 123]));
     original.save(&file)?;
-    assert_eq!(original, system(&file, &|| true)?);
+    assert_eq!(original, system(&file, &|| true, None, None)?);
+    let mut info = DisplaySource::default();
+    let o = image::metadata::Orientation::NoTransforms;
+    system(&file, &|| true, Some(&mut info), Some(o))?;
+    assert_eq!(
+        original,
+        info.pyramid.unwrap().read_region(1, (0, 0, 3, 8), o)?
+    );
     Ok(())
 }

@@ -26,7 +26,7 @@ pub(super) fn publish(
                 width,
                 height,
                 scale,
-                source_scale: 1,
+                pyramid: None,
                 pixels,
             })
         {
@@ -36,7 +36,7 @@ pub(super) fn publish(
     }
 }
 
-fn half(src: &RgbaImage) -> RgbaImage {
+pub(super) fn half(src: &RgbaImage) -> RgbaImage {
     let (w, h) = src.dimensions();
     let mut dst = src.buffer_with_dimensions(w.div_ceil(2), h.div_ceil(2));
     let stride = w as usize * 4;

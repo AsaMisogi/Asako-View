@@ -189,7 +189,7 @@ fn psb_wide_rows_and_big_endian_gray_are_not_truncated() -> Result<()> {
 }
 
 #[test]
-fn psb_embedded_profile_and_display_only_sampling() -> Result<()> {
+fn psb_embedded_profile_and_truncated_large_canvas() -> Result<()> {
     let mut raw = psb_header(3, 1, 1);
     raw[30..34].copy_from_slice(&16u32.to_be_bytes());
     raw.extend(b"8BIM");
@@ -215,7 +215,7 @@ fn psb_embedded_profile_and_display_only_sampling() -> Result<()> {
             .contains("512")
     );
     assert!(psd::composite(Cursor::new(&huge), Some(&mut info)).is_err());
-    assert_eq!(info.sampled, Some((20000, 20000, 8)));
+    assert!(info.pyramid.is_none());
     Ok(())
 }
 
@@ -253,5 +253,77 @@ fn cancelled_read_does_not_report_an_error_or_publish_pixels() -> Result<()> {
         |_| panic!("过期图片不能发给新画布"),
     )?;
     assert!(calls.get() > 2);
+    Ok(())
+}
+
+/// 只超出常规单边限制的长条图足以驱动真实分块入口，日常测试不需分配 1 GiB。
+/// PNG 走系统条带，PPM 走内置连续解码；伪装扩展名不应改变二者的路由。
+#[test]
+fn wide_image_keeps_native_pixels_but_is_not_an_editable_preview() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = RgbImage::from_fn(100003, 3, |x, y| Rgb([x as u8, (x / 3) as u8, y as u8]));
+    let path = dir.path().join("宽图.bin");
+    for format in [ImageFormat::Png, ImageFormat::Pnm] {
+        source.save_with_format(&path, format)?;
+        let mut pyramid = None;
+        load_stamped_while(
+            &path,
+            || true,
+            |l, stamp| {
+                assert!(stamp.is_none());
+                assert_eq!((l.width, l.height), source.dimensions());
+                assert_eq!(l.pixels.width(), l.width.div_ceil(l.scale));
+                pyramid = l.pyramid;
+                true
+            },
+        )?;
+        let p = pyramid.context("应交付分块源")?;
+        let region = p.read_region(
+            1,
+            (99690, 1, 313, 2),
+            image::metadata::Orientation::NoTransforms,
+        )?;
+        for (x, y, pixel) in region.enumerate_pixels() {
+            let [r, g, b] = source[(x + 99690, y + 1)].0;
+            assert_eq!(pixel.0, [r, g, b, 255]);
+        }
+    }
+    Ok(())
+}
+
+/// 用本机原件测试浏览入口，仅读取，不将大型样本或其内容写入仓库。
+#[test]
+#[ignore = "需在 ASAKOVIEW_LARGE_SAMPLES 中指定大画布文件列表"]
+fn large_samples() -> Result<()> {
+    use std::time::Instant;
+    for path in std::env::split_paths(&std::env::var_os("ASAKOVIEW_LARGE_SAMPLES").unwrap()) {
+        let start = Instant::now();
+        let mut stored = None;
+        load_for_display(
+            &path,
+            || true,
+            true,
+            |_, _| Ok(()),
+            |l, _| {
+                stored = l.pyramid;
+                false
+            },
+        )?;
+        let p = stored.context("未进入原图分块路径")?;
+        let (w, h) = p.dimensions();
+        eprintln!("{:?} {w}x{h} {:?}", path.extension(), start.elapsed());
+        let begin = Instant::now();
+        for j in 0..24 {
+            let x = (w - 772) * j / 23;
+            let y = (h - 772) * j / 23;
+            let tile = p.read_region(
+                1,
+                (x, y, 772, 772),
+                image::metadata::Orientation::NoTransforms,
+            )?;
+            assert_eq!(tile.dimensions(), (772, 772));
+        }
+        eprintln!("24 tiles: {:?}", begin.elapsed());
+    }
     Ok(())
 }

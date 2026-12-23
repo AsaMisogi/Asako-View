@@ -1062,6 +1062,4 @@ ICC 不可用，已显示原始颜色	ICC 無法使用，已顯示原始色彩	I
 展开底栏	展開底欄	Expand bottom bar	下部バーを展開
 所选格式已全部默认使用 AsakoView	所選格式已全部預設使用 AsakoView	AsakoView is the default for all requested formats	選択したすべての形式で AsakoView が既定になりました
 仍需在 Windows 确认 {count} 种格式：{list}	仍需在 Windows 確認 {count} 種格式：{list}	Confirm {count} more formats in Windows: {list}	Windows での確認が必要な形式は残り {count} 件です：{list}
-超大画布 · 缩略预览	超大畫布 · 縮圖預覽	Large canvas · Reduced preview	大きなキャンバス · 縮小プレビュー
-超大画布仅供预览，不能复制原尺寸像素	超大畫布僅供預覽，不能複製原尺寸像素	Large canvas preview only. Full-size pixels cannot be copied.	大きなキャンバスはプレビューのみです。原寸でコピーできません
-超大画布仅供预览，不能编辑或导出	超大畫布僅供預覽，不能編輯或匯出	This large canvas is preview-only. Editing and export are unavailable.	大きなキャンバスはプレビュー専用です。編集・書き出しはできません
+超大画布支持原图浏览，暂不支持编辑或导出	超大畫布支援原圖瀏覽，暫不支援編輯或匯出	Large canvases support full-resolution viewing, but not editing or export.	大きなキャンバスは原寸表示できますが、編集や書き出しには未対応です

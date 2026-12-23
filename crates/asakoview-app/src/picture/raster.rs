@@ -1,8 +1,10 @@
 //! 只把快览和可见细节交给图集。高分辨率原图用 Arc 在后台按需切片，
 //! 从不在滚轮帧复制整图，也不让一张大图在转成图块的瞬间吃两份原图内存。
 use super::*;
+use asakoview_image::Pyramid;
 use asakoview_image::edit::SourceStamp;
 use image::RgbaImage;
+use rayon::prelude::*;
 use std::sync::{
     LazyLock,
     atomic::{AtomicBool, Ordering},
@@ -35,7 +37,9 @@ type Tile = (u32, u32, u32);
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
     stamp: Option<SourceStamp>,
-    pub sampled: bool,
+    // 保留快览而释放细节时也要记得这是分块图，不能把快览传给整图编辑器。
+    pub tiled: bool,
+    pyramid: Option<Arc<Pyramid>>,
     pub color: color::DisplayColor,
     pub error: Option<String>,
     pub(super) preview: Option<(u32, Image)>,
@@ -76,6 +80,7 @@ impl Asset {
         self.tiles.keys().any(|k| k.0 == 1)
     }
     fn discard(&mut self, cx: &mut App, all: bool) {
+        self.pyramid = None;
         self.levels.clear();
         self.playing = None;
         self.player = None;
@@ -113,7 +118,13 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
 
 enum Output {
     Color(color::DisplayColor),
-    Preview((u32, u32), u32, Image, Option<SourceStamp>, bool),
+    Preview(
+        (u32, u32),
+        u32,
+        Image,
+        Option<SourceStamp>,
+        Option<Arc<Pyramid>>,
+    ),
     Detail(u32, Arc<RgbaImage>),
     Finish(Result<bool, String>),
 }
@@ -184,9 +195,9 @@ fn request(
                     } else {
                         (l.height, l.width)
                     };
-                    full = l.scale == l.source_scale;
+                    full = l.scale == l.pyramid.as_ref().map_or(1, |p| p.overview_scale());
                     let out = if first {
-                        Output::Preview(dims, l.scale, texture(pixels), stamp, l.source_scale > 1)
+                        Output::Preview(dims, l.scale, texture(pixels), stamp, l.pyramid)
                     } else {
                         Output::Detail(l.scale, Arc::new(pixels))
                     };
@@ -213,8 +224,9 @@ fn request(
                 let mut stale = None;
                 match message {
                     Output::Color(color) => a.color = color,
-                    Output::Preview(size, scale, image, stamp, sampled) => {
-                        a.sampled = sampled;
+                    Output::Preview(size, scale, image, stamp, pyramid) => {
+                        a.tiled = pyramid.is_some();
+                        a.pyramid = pyramid.filter(|_| show);
                         // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
                         if a.preview.is_some()
                             && (a.stamp != stamp || stamp.is_none())
@@ -237,7 +249,7 @@ fn request(
                     Output::Finish(result) => {
                         a.loading = None;
                         match result {
-                            Ok(full) => a.ready = full,
+                            Ok(full) => a.ready = full && (!a.tiled || a.pyramid.is_some()),
                             Err(error) => a.error = Some(error),
                         }
                     }
@@ -523,6 +535,118 @@ fn draw(w: &mut Window, b: Bounds<Pixels>, img: &Image) {
         eprintln!("图片图集上传失败：{error}");
     }
 }
+/// 所有层共用原图坐标系。取整只用于求覆盖范围，实际绘制时保留浮点位置。
+struct Grid {
+    scale: u32,
+    size: (u32, u32),
+    rect: Rect,
+}
+impl Grid {
+    fn new(scale: u32, (w, h): (u32, u32), rect: Rect) -> Self {
+        Self {
+            scale,
+            size: (w.div_ceil(scale), h.div_ceil(scale)),
+            rect,
+        }
+    }
+    fn project(&self, (x, y, b, h): (u32, u32, u32, u32), o: Point<Pixels>) -> Bounds<Pixels> {
+        let dx = self.rect.w / self.size.0 as f64;
+        let dy = self.rect.h / self.size.1 as f64;
+        Rect {
+            x: self.rect.x + x as f64 * dx,
+            y: self.rect.y + y as f64 * dy,
+            w: b as f64 * dx,
+            h: h as f64 * dy,
+        }
+        .bounds(o)
+    }
+    /// margin 为视口外的预热圈数；平移时先取紧邻块而不是从左上开始扫描。
+    fn keys(&self, area: Bounds<Pixels>, margin: u32) -> impl Iterator<Item = Tile> {
+        let range = |pos: f64, span: f64, pixels: u32, edge: Pixels| {
+            let step = span / pixels as f64;
+            let first = (-pos / step).floor() as u32 / SIDE * SIDE;
+            let end = ((f32::from(edge) as f64 - pos) / step).ceil() as u32;
+            first.saturating_sub(margin * SIDE)..end.saturating_add(margin * SIDE).min(pixels)
+        };
+        let xs = range(self.rect.x, self.rect.w, self.size.0, area.size.width);
+        let ys = range(self.rect.y, self.rect.h, self.size.1, area.size.height);
+        let s = self.scale;
+        ys.step_by(SIDE as usize)
+            .flat_map(move |y| xs.clone().step_by(SIDE as usize).map(move |x| (s, x, y)))
+    }
+}
+
+fn distance((s, x, y): Tile, center: (f64, f64)) -> u64 {
+    let dx = (x + SIDE / 2) as f64 * s as f64 - center.0;
+    let dy = (y + SIDE / 2) as f64 * s as f64 - center.1;
+    (dx * dx + dy * dy) as u64
+}
+
+/// 预取与绘制分开：只准备视口即将覆盖的区域，不把预取结果直接画到窗口。
+/// 从固定顺序取前 limit 块，静止时不会在预算边缘反复生成和淘汰同一块。
+struct Lookahead {
+    area: Bounds<Pixels>,
+    original: (u32, u32),
+    focus: (f64, f64),
+    ratio: f64,
+    target: f64,
+}
+impl Lookahead {
+    fn plan(&self, grid: &Grid, preview: u32, limit: usize) -> Vec<Tile> {
+        let scale = grid.scale;
+        let mut keys = Vec::new();
+        let by_focus = |k: &Tile| distance(*k, self.focus);
+        let mut layer = |s, rect, cap: usize| {
+            let base = keys.len();
+            keys.extend(Grid::new(s, self.original, rect).keys(self.area, 0));
+            keys[base..].sort_unstable_by_key(by_focus);
+            keys.truncate(base + cap);
+        };
+        if scale * 2 < preview {
+            // 父块覆盖面积大，保留它们可让反向滚轮直接切回，而非退到快览。
+            layer(scale * 2, grid.rect, limit / 3);
+        }
+        if scale > 1 && self.ratio.max(self.target) * scale as f64 >= 0.68 {
+            layer(
+                scale / 2,
+                grid.rect,
+                if scale == preview {
+                    limit
+                } else {
+                    limit * 2 / 3
+                },
+            );
+        }
+        if scale == preview && scale > 2 {
+            // 适页时预热「1:1」按钮会打开的中心区域。不要枚举整幅原图的块。
+            let r = grid.rect;
+            let factor = 1. / self.ratio;
+            let x = f32::from(self.area.size.width) as f64 / 2.;
+            let y = f32::from(self.area.size.height) as f64 / 2.;
+            layer(
+                1,
+                Rect {
+                    x: x + (r.x - x) * factor,
+                    y: y + (r.y - y) * factor,
+                    w: r.w * factor,
+                    h: r.h * factor,
+                },
+                limit,
+            );
+        }
+        if scale < preview {
+            let current = grid
+                .keys(self.area, 0)
+                .collect::<std::collections::HashSet<_>>();
+            let start = keys.len();
+            keys.extend(grid.keys(self.area, 1).filter(|k| !current.contains(k)));
+            keys[start..].sort_unstable_by_key(by_focus);
+        }
+        keys.truncate(limit);
+        keys
+    }
+}
+
 pub(super) fn paint(
     id: TabId,
     path: &Path,
@@ -532,88 +656,119 @@ pub(super) fn paint(
     w: &mut Window,
     cx: &mut App,
 ) {
-    let Some(a) = pic(cx, id).assets.get(path) else {
-        return;
-    };
-    let Some((scale, preview)) = &a.preview else {
+    let p = pic(cx, id);
+    let Some(a) = p.assets.get(path) else { return };
+    let Some((preview_scale, preview)) = &a.preview else {
         return;
     };
     let base = rect.bounds(area.origin);
-    let (ow, _) = a.size.unwrap();
-    let ratio = rect.w / ow as f64 * w.scale_factor() as f64;
-    let choice = a
-        .levels
-        .iter()
-        .filter(|(s, _)| ratio * (*s as f64) <= 1.00001)
-        .max_by_key(|(s, _)| *s)
-        .or_else(|| a.levels.iter().min_by_key(|(s, _)| *s));
-    if mini || a.player.is_some() || ratio * (*scale as f64) <= 1.00001 || choice.is_none() {
+    if mini || a.player.is_some() {
         draw(w, base, preview);
         return;
     }
-    let (scale, source) = choice.unwrap();
-    let (sw, sh) = source.dimensions();
-    let dx = rect.w / sw as f64;
-    let dy = rect.h / sh as f64;
-    let range = |pos: f64, step: f64, pixels: u32, edge: Pixels| {
-        let first = ((-pos / step).floor() as u32 / SIDE) * SIDE;
-        let end = (((f32::from(edge) as f64 - pos) / step).ceil() as u32).min(pixels);
-        first..end
-    };
-    let xs = range(rect.x, dx, sw, area.size.width);
-    let ys = range(rect.y, dy, sh, area.size.height);
-    let mut need = vec![];
-    for y in ys.clone().step_by(SIDE as usize) {
-        for x in xs.clone().step_by(SIDE as usize) {
-            let key = (*scale, x, y);
-            let project = |x, y, b, h| {
-                Rect {
-                    x: rect.x + x as f64 * dx,
-                    y: rect.y + y as f64 * dy,
-                    w: b as f64 * dx,
-                    h: h as f64 * dy,
+    let size = a.size.unwrap();
+    let ratio = (rect.w / size.0 as f64).max(rect.h / size.1 as f64) * w.scale_factor() as f64;
+    // 选择不必放大的最省一级。在 50% 以上一律使用原图；分块源不受概览倍率限制。
+    let mut scale = *preview_scale;
+    while scale > 1 && ratio * scale as f64 > 1.00001 {
+        scale /= 2;
+    }
+    if a.pyramid.is_none() {
+        scale = a
+            .levels
+            .iter()
+            .map(|(s, _)| *s)
+            .filter(|s| *s >= scale)
+            .min()
+            .unwrap_or(*preview_scale);
+    }
+    let grid = Grid::new(scale, size, rect);
+    let mut need = Vec::new();
+    let mut visible = 0;
+    if scale == *preview_scale {
+        draw(w, base, preview);
+        if a.pyramid.is_none() {
+            return;
+        }
+    } else {
+        for key @ (_, x, y) in grid.keys(area, 0) {
+            visible += 1;
+            let clip = grid.project(
+                (x, y, SIDE.min(grid.size.0 - x), SIDE.min(grid.size.1 - y)),
+                area.origin,
+            );
+            let mut k = key;
+            // 切层时沿同一条树枝向上找最近已就绪的父块，避免退回最小整图。
+            // 每个屏幕区域只画一次；在透明背景上也不会出现叠色或双影。
+            let (bounds, img) = loop {
+                if let Some(img) = a.tiles.get(&k) {
+                    let level = Grid::new(k.0, size, rect);
+                    let padded = tile_bounds(k.1, k.2, level.size.0, level.size.1);
+                    break (level.project(padded, area.origin), img);
                 }
-                .bounds(area.origin)
+                if k == key {
+                    need.push(key)
+                }
+                if k.0 * 2 >= *preview_scale {
+                    break (base, preview);
+                }
+                k = (k.0 * 2, k.1 / 2 / SIDE * SIDE, k.2 / 2 / SIDE * SIDE);
             };
-            let clip = project(x, y, SIDE.min(sw - x), SIDE.min(sh - y));
-            let (b, img) = if let Some(img) = a.tiles.get(&key) {
-                let (x, y, b, h) = tile_bounds(x, y, sw, sh);
-                (project(x, y, b, h), img)
-            } else {
-                need.push(key);
-                (base, preview)
-            };
-            // 透明图也只能画一层，否则快览会透过细节形成重影。
             w.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
-                draw(w, b, img)
+                draw(w, bounds, img)
             });
         }
     }
-    let budget = (app(cx).config.cache_limit_mb << 20) / 4 / (SIDE as usize * SIDE as usize * 4);
-    // 已在图集中的区域是平移、缩放时最常走的路径：无需每帧分配可见键集合。
-    if need.is_empty() && a.tiles.len() <= budget {
+    if a.cutting || a.error.is_some() || !a.ready {
         return;
     }
-    let source = source.clone();
-    let scale = *scale;
-    let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
+    let capacity = (app(cx).config.cache_limit_mb << 20) / 4 / ((SIDE + 4) as usize).pow(2) / 4;
+    let large = a.pyramid.is_some();
+    let budget = if large {
+        capacity.clamp(44, 84).max(visible + 12)
+    } else {
+        capacity.max(visible)
+    };
+    if !large && need.is_empty() && a.tiles.len() <= budget {
+        return;
+    }
+    let middle = (
+        f32::from(area.size.width) as f64 * 0.5,
+        f32::from(area.size.height) as f64 * 0.5,
+    );
+    let (target, cursor) = p.camera.zoom_target().unwrap_or((ratio, middle));
+    let focus = (
+        (cursor.0 - rect.x) * size.0 as f64 / rect.w,
+        (cursor.1 - rect.y) * size.1 as f64 / rect.h,
+    );
+    let by_focus = |k: &Tile| distance(*k, focus);
+    need.sort_unstable_by_key(by_focus);
+    let warm = if large {
+        Lookahead {
+            area,
+            original: size,
+            focus,
+            ratio,
+            target,
+        }
+        .plan(&grid, *preview_scale, budget - visible)
+    } else {
+        Vec::new()
+    };
+    need.extend(warm.iter().filter(|k| !a.tiles.contains_key(k)).copied());
+    let orientation = p.orientation;
     if a.tiles.len() > budget {
-        // 只回收超额部分，优先旧倍率，再按离视口的距离淘汰；保留刚移出屏幕的
-        // 邻块供反向拖动直接复用。即使预算很低也不逐出仍在绘制的可见图块。
-        let cx2 = xs.start.min(sw) + xs.end;
-        let cy2 = ys.start.min(sh) + ys.end;
+        let mut keep = warm.into_iter().collect::<std::collections::HashSet<_>>();
+        if scale < *preview_scale {
+            keep.extend(grid.keys(area, 0));
+        }
         let mut cold = a
             .tiles
             .keys()
+            .filter(|k| !keep.contains(k))
             .copied()
-            .filter(|&(s, x, y)| s != scale || !xs.contains(&x) || !ys.contains(&y))
             .collect::<Vec<_>>();
-        cold.sort_unstable_by_key(|&(s, x, y)| {
-            (
-                s != scale,
-                (2 * x + SIDE).abs_diff(cx2) + (2 * y + SIDE).abs_diff(cy2),
-            )
-        });
+        cold.sort_unstable_by_key(|k| (k.0.abs_diff(scale), by_focus(k)));
         let excess = a.tiles.len() - budget;
         for key in cold.into_iter().rev().take(excess) {
             if let Some(img) = pic_mut(cx, id)
@@ -627,38 +782,40 @@ pub(super) fn paint(
             }
         }
     }
-    let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
-    if need.is_empty() || a.cutting {
+    if need.is_empty() {
         return;
     }
+    let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
     a.cutting = true;
     let path = path.to_owned();
-    // 一批限制上传量；下次 paint 再按最新视野取缺口，不排队计算已经移走的区域。
+    // 一次只发一小批；完成后从最新视口重新规划，不积压过时的拖拽任务。
+    need.truncate(6);
+    let levels = a.levels.clone();
+    let pyramid = a.pyramid.clone();
+    let color = a.color.clone();
     let job = cx.background_spawn(async move {
-        let tiles = need
-            .into_iter()
-            .take(6)
-            .map(|key @ (_, x, y)| {
-                let (l, t, b, h) = tile_bounds(x, y, sw, sh);
-                // 按行读取，裁剪与 RGBA → BGRA 合成一次遍历，避免整块二次读写。
-                let mut pixels = RgbaImage::new(b, h);
-                let pitch = sw as usize * 4;
-                let begin = (t as usize * sw as usize + l as usize) * 4;
-                for (i, row) in pixels.as_mut().chunks_exact_mut(b as usize * 4).enumerate() {
-                    let pos = begin + i * pitch;
-                    let end = pos + row.len();
-                    let src = source.as_raw()[pos..end].as_chunks::<4>().0;
-                    for (dst, &[r, g, b, a]) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                        *dst = [b, g, r, a];
-                    }
-                }
-                (key, bgra_texture(pixels))
+        let result = need
+            .into_par_iter()
+            .map(|key @ (s, x, y)| -> anyhow::Result<_> {
+                let bounds = tile_bounds(x, y, size.0.div_ceil(s), size.1.div_ceil(s));
+                let image = if let Some((_, source)) = levels.iter().find(|(scale, _)| *scale == s)
+                {
+                    cut(source, bounds)
+                } else {
+                    let source = pyramid
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("大图细节层不可用"))?;
+                    let mut pixels = source.read_region(s, bounds, orientation.as_exif())?;
+                    color.convert(&mut pixels, &|| true)?;
+                    texture(pixels)
+                };
+                Ok((key, image))
             })
-            .collect::<Vec<_>>();
-        (source, tiles)
+            .collect::<anyhow::Result<Vec<_>>>();
+        (levels, pyramid, result)
     });
     cx.spawn(async move |cx| {
-        let (source, tiles) = job.await;
+        let (levels, pyramid, result) = job.await;
         cx.update(|cx| {
             let Some(e) = state(cx).sessions.get_mut(&id) else {
                 return;
@@ -667,14 +824,43 @@ pub(super) fn paint(
             let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(&path)) else {
                 return;
             };
-            if a.levels.iter().any(|(_, s)| Arc::ptr_eq(s, &source)) {
+            // 切图、旋转、色彩模式变化都可能在后台工作结束前替换相同路径的源。
+            let same = match (&pyramid, &a.pyramid) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (None, None) => levels
+                    .first()
+                    .zip(a.levels.first())
+                    .is_some_and(|(l, r)| Arc::ptr_eq(&l.1, &r.1)),
+                _ => false,
+            };
+            if same {
                 a.cutting = false;
                 if a.visible.load(Ordering::Relaxed) {
-                    a.tiles.extend(tiles);
+                    match result {
+                        Ok(tiles) => a.tiles.extend(tiles),
+                        Err(err) => a.error = Some(format!("{err:#}")),
+                    }
                     cx.notify(owner);
                 }
             }
         });
     })
     .detach();
+}
+
+fn cut(source: &RgbaImage, (l, t, b, h): (u32, u32, u32, u32)) -> Image {
+    let sw = source.width();
+    // 按行读取，裁剪与 RGBA → BGRA 合成一次遍历，避免整块二次读写。
+    let mut pixels = RgbaImage::new(b, h);
+    let pitch = sw as usize * 4;
+    let begin = (t as usize * sw as usize + l as usize) * 4;
+    for (i, row) in pixels.as_mut().chunks_exact_mut(b as usize * 4).enumerate() {
+        let pos = begin + i * pitch;
+        let end = pos + row.len();
+        let src = source.as_raw()[pos..end].as_chunks::<4>().0;
+        for (dst, &[r, g, b, a]) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            *dst = [b, g, r, a];
+        }
+    }
+    bgra_texture(pixels)
 }

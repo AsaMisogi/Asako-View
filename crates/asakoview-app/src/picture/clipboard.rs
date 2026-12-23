@@ -183,10 +183,9 @@ impl WorkspaceWindow {
             || path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("apng"));
-        if asset.is_some_and(|a| a.sampled) {
-            self.notify(tr("超大画布仅供预览，不能复制原尺寸像素"), cx);
-            return;
-        }
+        // 分块大图没有可直接交给剪贴板的整张位图。传递原文件，既不把
+        // 缩小的概览当原图复制，也不为一次 Ctrl+C 申请近 GiB 的连续内存。
+        let tiled = asset.is_some_and(|a| a.tiled);
         let native = asset
             .into_iter()
             .flat_map(|a| a.levels.iter())
@@ -198,6 +197,9 @@ impl WorkspaceWindow {
             .map(|(_, im)| im.clone());
         self.copying = true;
         let job = cx.background_spawn(async move {
+            if tiled {
+                return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
+            }
             let len = std::fs::metadata(&path)?.len();
             // 大 WebP / PNG 在首次解码结束前可能还没有播放器。只在这个边界
             // 情况扫描容器的帧头；不能把播放器尚未就绪误判为静图。

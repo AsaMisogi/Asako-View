@@ -2,6 +2,8 @@
 //! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
 pub mod edit;
 mod extra;
+mod large;
+pub use large::Pyramid;
 mod mip;
 mod orient;
 mod psd;
@@ -28,8 +30,8 @@ use std::{
 pub struct Level {
     pub width: u32,
     pub height: u32,
-    /// 可用的最细级别。仅超大 Photoshop 画布的浏览预览会大于 1。
-    pub source_scale: u32,
+    /// 有分块源时，pixels 只是该级概览。100% 画面必须通过源取回真实像素。
+    pub pyramid: Option<std::sync::Arc<Pyramid>>,
     pub scale: u32,
     /// RGBA8（直通 alpha）。只有 GPU 上传时才转 BGRA 或预乘。
     pub pixels: RgbaImage,
@@ -116,12 +118,12 @@ fn system_header(head: &[u8]) -> bool {
 struct DisplaySource {
     read_profile: bool,
     profile: Option<Vec<u8>>,
-    sampled: Option<(u32, u32, u32)>,
+    pyramid: Option<std::sync::Arc<Pyramid>>,
 }
 fn decode_while(
     path: &Path,
     active: &dyn Fn() -> bool,
-    display: Option<&mut DisplaySource>,
+    mut display: Option<&mut DisplaySource>,
 ) -> Result<RgbaImage> {
     let mut input = BufReader::with_capacity(
         64 << 10,
@@ -133,24 +135,30 @@ fn decode_while(
     if input.fill_buf()?.starts_with(b"8BPS") {
         return psd::composite(input, display);
     }
-    // 部分编解码器（例如 JPEG）会先读完整压缩流。PSD 则可以跳过全部图层，
-    // 只检查实际需要的合成图大小，不因容器超过此限制而拒绝。
+    let encoded = input.get_ref().file.metadata()?.len();
     ensure!(
-        input.get_ref().file.metadata()?.len() <= MAX_BYTES,
+        display.is_some() || encoded <= MAX_BYTES,
         "图片文件超过 512 MiB"
     );
     let head = input.fill_buf()?;
     if svg_header(head) {
-        return extra::vector(input, false);
+        return extra::vector(input, false, display, active);
     }
     #[cfg(windows)]
-    if system_header(head) {
-        return extra::system(path, active);
+    // JPEG 解码器构造时会保留完整压缩流。超长 JPEG 直接交给 WIC，
+    // 其余格式不按文件字节数分流（例如 32 位 BMP、无压缩 TIFF 和 PNM）。
+    if system_header(head) || (encoded > MAX_BYTES && head.starts_with(&[0xff, 0xd8, 0xff])) {
+        return extra::system(
+            path,
+            active,
+            display,
+            (encoded > MAX_BYTES).then_some(image::metadata::Orientation::NoTransforms),
+        );
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_ascii_lowercase();
         if matches!(ext.as_str(), "svg" | "svgz") && image::guess_format(head).is_err() {
-            return extra::vector(input, ext == "svgz");
+            return extra::vector(input, ext == "svgz", display, active);
         }
         #[cfg(windows)]
         // 相机 RAW 常以 TIFF 为容器；不能把有专用解码器的 RAW 降成内嵌缩略图。
@@ -160,7 +168,12 @@ fn decode_while(
                 Err(_) | Ok(ImageFormat::Tiff | ImageFormat::Avif)
             )
         {
-            return extra::system(path, active);
+            return extra::system(
+                path,
+                active,
+                display,
+                (encoded > MAX_BYTES).then_some(image::metadata::Orientation::NoTransforms),
+            );
         }
     }
     let mut reader = ImageReader::new(input).with_guessed_format()?;
@@ -170,9 +183,43 @@ fn decode_while(
         // TGA 没有可靠的文件头；其它格式始终让实际内容优先于后缀。
         reader.set_format(format);
     }
-    reader.limits(limits());
+    #[cfg(windows)]
+    let format = reader.format();
+    let mut decode_limits = limits();
+    if display.is_some() {
+        decode_limits.max_image_width = Some(300_000);
+        decode_limits.max_image_height = Some(300_000);
+    }
+    reader.limits(decode_limits);
     let mut decoder = reader.into_decoder().context("图片头损坏或格式暂不支持")?;
     let (w, h) = decoder.dimensions();
+    if let Some(info) = display.as_deref_mut()
+        && (u64::from(w) * u64::from(h) > MAX_BYTES / 4
+            || encoded > MAX_BYTES
+            || decoder.total_bytes() > MAX_BYTES
+            || w.max(h) > MAX_EDGE)
+    {
+        let orientation = decoder.orientation()?;
+        if info.read_profile {
+            info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(vec![]));
+        }
+        #[cfg(windows)]
+        if matches!(
+            format,
+            Some(
+                ImageFormat::Jpeg
+                    | ImageFormat::Png
+                    | ImageFormat::Bmp
+                    | ImageFormat::Tiff
+                    | ImageFormat::Gif
+            )
+        ) {
+            // 只有存在可靠系统解码器的格式才走 WIC。内置 WebP 等不能依赖可选扩展。
+            drop(decoder);
+            return extra::system(path, active, Some(info), Some(orientation));
+        }
+        return large::contiguous(decoder, info, orientation, active);
+    }
     check_size(w, h)?;
     ensure!(
         decoder.total_bytes() <= MAX_BYTES,
@@ -221,7 +268,8 @@ pub fn load_stamped_while(
     load_for_display(path, active, false, |_, _| Ok(()), publish)
 }
 
-/// 显示变换放在建立多级快览前，一次处理，避免各层使用不同的色彩解释。
+/// 整图或概览在建立快览层之前做显示变换。分块源保留原始 RGBA，
+/// 由调用方沿用相同的 ICC 管线，仅转换当前需要的局部。
 pub fn load_for_display(
     path: &Path,
     active: impl Fn() -> bool,
@@ -248,11 +296,11 @@ pub fn load_for_display(
     }
     let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
     mip::publish(pixels, active, |mut level| {
-        if let Some((w, h, scale)) = info.sampled {
-            level.width = w;
-            level.height = h;
-            level.scale *= scale;
-            level.source_scale = scale;
+        if let Some(source) = &info.pyramid {
+            (level.width, level.height) = source.dimensions();
+            level.scale *= source.overview_scale();
+            level.pyramid = Some(source.clone());
+            // 没有可交给整图编辑器的完整位图。不能把快览当作原件操作。
             return publish(level, None);
         }
         publish(level, stamp)
