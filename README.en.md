@@ -193,7 +193,7 @@ Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (
 
 - **Plugins & Themes**: Discover public `asakoview-plugin` GitHub repositories in **Settings → Plugins → Marketplace**, install zero-code `theme.toml` themes or Rhai script plugins (disabled by default until reviewed), inspect the built-in Console log, or start with `--safe-mode`.
 - **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (322 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click.
-- **Signed Updates & `.asakoviewbak` Backups**: Optional background update check (never auto-installs without your approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with automatic rollback, and one-click backup/restore of your settings, annotations, and plugins.
+- **Signed Updates & `.asakoviewbak` Backups**: Automatic background update check on startup with clear Home & Titlebar reminder buttons that jump straight to Settings → About (optional, never auto-installs without your approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with automatic rollback, and one-click backup/restore of your settings, annotations, and plugins.
 
 </details>
 
@@ -226,7 +226,7 @@ Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/r
 
 > **Privacy & Optional Components**
 > - All document reading, editing, and annotation runs **100% locally**. User data stays in `%APPDATA%\AsakoView\`.
-> - By default, the app performs one silent version check 5 seconds after launch (can be turned off in **Settings → About**; it never auto-downloads or auto-installs). Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
+> - By default, the app performs one silent version check 2 seconds after launch and displays a clear update button on the Home screen and Titlebar when a new version is available (can be turned off in **Settings → About**; it never auto-downloads or auto-installs). Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
 
 ### Essential Shortcuts
 

@@ -29,25 +29,35 @@ impl State {
     pub fn busy(&self) -> bool {
         self.checking || self.restarting || self.transfer.is_some()
     }
+
+    /// 返回当前可升级的新版本号（发现新版本或已下载待安装时均为 `Some`）。
+    pub fn available_version(&self) -> Option<&str> {
+        self.offer.as_ref().map(|o| o.version.as_str())
+    }
 }
 pub fn startup(cx: &mut Cx) {
-    // 先给启动文件的首屏让路。延迟内后台静默清理已完成的历史更新暂存目录，并按配置检查新版本。
+    // 先给启动文件的首屏让路；2 秒后后台静默清理历史暂存目录，并按配置自动检查一次新版本。
+    // 直接通过 AsyncApp 触发检查，避免用户在 2 秒内切换或关闭首个窗口导致本次检查被跳过。
     cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(Duration::from_secs(5)).await;
+        cx.background_executor().timer(Duration::from_secs(2)).await;
         cx.background_spawn(async move {
             asakoview_update::cleanup_old_stages();
         })
         .detach();
-        let _ = this.update(cx, |_, cx| {
+        cx.update(|cx| {
             let a = app(cx);
             if a.config.check_updates && a.updates.note.is_empty() && a.updates.offer.is_none() {
-                check(cx);
+                check_app(Some(this), cx);
             }
         });
     })
     .detach();
 }
 fn check(cx: &mut Cx) {
+    let weak = cx.entity().downgrade();
+    check_app(Some(weak), cx);
+}
+fn check_app(notify_target: Option<gpui::WeakEntity<WorkspaceWindow>>, cx: &mut App) {
     let a = state(cx);
     if a.test || a.updates.busy() || a.updates.ready.is_some() {
         return;
@@ -62,7 +72,7 @@ fn check(cx: &mut Cx) {
         ..Default::default()
     };
     let job = cx.background_spawn(async move { asakoview_update::check(source) });
-    cx.spawn(async move |this, cx| {
+    cx.spawn(async move |cx| {
         let result = job.await;
         let version = cx.update(|cx| {
             let updates = &mut state(cx).updates;
@@ -76,10 +86,11 @@ fn check(cx: &mut Cx) {
                 Err(e) => updates.note = trf!("检查未完成：{e:#}", [e]),
             }
             let v = updates.offer.as_ref().map(|o| o.version.clone());
+            // 刷新所有窗口，使标题栏和首页的更新提醒按钮立即显现。
             cx.refresh_windows();
             v
         });
-        if let Some(version) = version {
+        if let (Some(version), Some(this)) = (version, notify_target) {
             let _ = this.update(cx, |this, cx| {
                 this.notify(
                     trf!("发现 v{version}，可在「设置 → 关于」更新", [version]),
@@ -222,5 +233,17 @@ impl WorkspaceWindow {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    #[test]
+    fn available_version_is_none_by_default() {
+        let state = State::default();
+        assert_eq!(state.available_version(), None);
+        assert!(!state.busy());
     }
 }

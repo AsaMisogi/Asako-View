@@ -402,6 +402,11 @@ impl WorkspaceWindow {
             .count();
         let keys = width > 630. * c.ui_font_scale;
         let key = |s| if keys { s } else { "" };
+        let update = app(cx)
+            .updates
+            .available_version()
+            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()));
+        let has_update = update.is_some();
         let mut desk = col()
             .w(px(width))
             .flex_none()
@@ -457,10 +462,47 @@ impl WorkspaceWindow {
                             .child(div().text_color(t.muted).child(tr("阅读与书写"))),
                     ),
             )
+            .when_some(update, |d, (version, ready)| {
+                // 首页更新提醒按钮：发现新版本或已下载待安装时明确提示，点击直达「设置 → 关于」。
+                let label = if ready {
+                    trf!("新版本 v{version} 已就绪 · 点击前往安装", [version])
+                } else {
+                    trf!("发现新版本 v{version} · 点击前往更新", [version])
+                };
+                d.child(
+                    row()
+                        .id("home-update")
+                        .cursor_pointer()
+                        .justify_center()
+                        .gap(px(8.))
+                        .mt(px(if short { 8. } else { 18. }))
+                        .h(px(if short { 30. } else { 36. }))
+                        .px(px(14.))
+                        .rounded(px(10.))
+                        .text_size(ui_size(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(t.soft)
+                        .border_1()
+                        .border_color(mix(t.accent, t.line, 0.45))
+                        .text_color(t.accent)
+                        .hover(move |s| s.bg(t.elevated).border_color(t.accent))
+                        .active(move |s| s.bg(t.line))
+                        .child(div().size(px(7.)).rounded_full().bg(t.accent))
+                        .child(label)
+                        .child(icon("next", 13.))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+                )
+            })
             .child(
                 col()
                     .id("drop")
-                    .mt(px(if short { 12. } else { 30. }))
+                    .mt(px(if short {
+                        10.
+                    } else if has_update {
+                        16.
+                    } else {
+                        30.
+                    }))
                     .bg(t.surface)
                     .p(px(7.))
                     .gap(px(6.))

@@ -533,6 +533,40 @@ impl WorkspaceWindow {
                 ));
             }
         }
+        // 窄窗口紧凑标题栏下同样保留醒目的更新提醒图标按钮，点击直达设置更新页。
+        if let Some((version, ready)) = app(cx)
+            .updates
+            .available_version()
+            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()))
+        {
+            let tip = if ready {
+                trf!("新版本 v{version} 已就绪，点击前往更新", [version])
+            } else {
+                trf!("发现新版本 v{version}，点击前往更新", [version])
+            };
+            bar = bar.child(
+                row()
+                    .id("update-available-compact")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(7.))
+                    .mr(px(4.))
+                    .rounded_full()
+                    .gap(px(4.))
+                    .bg(t.soft)
+                    .border_1()
+                    .border_color(mix(t.accent, t.line, 0.45))
+                    .text_color(t.accent)
+                    .hover(move |r| r.bg(t.elevated).border_color(t.accent))
+                    .active(move |r| r.bg(t.line))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().size(px(6.)).rounded_full().bg(t.accent))
+                    .child(icon("refresh", 13.))
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+            );
+        }
         self.window_controls(bar, w, cx)
     }
 
@@ -593,8 +627,13 @@ impl WorkspaceWindow {
         let group = app(cx).routing.name(w);
         self.workspace_badge = group.is_some();
         let trial = self.trial_label(cx);
-        let reserve =
-            if trial.is_some() { 100. } else { 0. } + if self.split.is_some() { 60. } else { 0. };
+        let update = app(cx)
+            .updates
+            .available_version()
+            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()));
+        let reserve = if trial.is_some() { 100. } else { 0. }
+            + if self.split.is_some() { 60. } else { 0. }
+            + if update.is_some() { 116. } else { 0. };
         let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330. - reserve)
             .max(0.)
             .min(TAB * self.nav.tabs.len() as f32);
@@ -885,6 +924,43 @@ impl WorkspaceWindow {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             );
+        // 检测到新版本（或已下载待安装）时在标题栏展示明确提醒按钮，一键跳转「设置 → 关于」。
+        if let Some((version, ready)) = update {
+            let label = if ready {
+                tr("重启更新").to_owned()
+            } else {
+                trf!("更新 v{version}", [version])
+            };
+            let tip = if ready {
+                trf!("新版本 v{version} 已就绪，点击前往更新", [version])
+            } else {
+                trf!("发现新版本 v{version}，点击前往更新", [version])
+            };
+            bar = bar.child(
+                row()
+                    .id("update-available")
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .mr(px(4.))
+                    .rounded_full()
+                    .gap(px(5.))
+                    .bg(t.soft)
+                    .border_1()
+                    .border_color(mix(t.accent, t.line, 0.45))
+                    .text_color(t.accent)
+                    .hover(move |r| r.bg(t.elevated).border_color(t.accent))
+                    .active(move |r| r.bg(t.line))
+                    .cursor_pointer()
+                    .text_size(ui_size(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().size(px(6.)).rounded_full().bg(t.accent))
+                    .child(label)
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+            );
+        }
         bar = bar.child(self.button_in(
             anim::IconId("tab", "star", 0),
             tr("收藏夹|Ctrl+D"),

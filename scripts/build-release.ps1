@@ -1,4 +1,4 @@
-#Requires -Version 7.2
+﻿#Requires -Version 7.2
 # 只在本机打包和签名，不上传、不改 Git，也不覆盖开发版 EXE。用法见 docs/UPDATE.md。
 [CmdletBinding()]
 param(
@@ -65,7 +65,17 @@ try {
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
     }
     $null = New-Item -Type Directory -Path 'target/packages' -Force
-    [IO.Directory]::Move($candidate, (Join-Path $PWD.Path $output))
+    $dest = Join-Path $PWD.Path $output
+    # Windows 杀软或索引服务常在 Inno Setup 刚写出安装包时短暂占用句柄，重试几次避免偶发失败。
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            [IO.Directory]::Move($candidate, $dest)
+            break
+        } catch {
+            if ($attempt -eq 12) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
     Get-ChildItem -LiteralPath $output | Select-Object Name,Length
     Write-Host "已本地生成 $Repository 的 v$version 候选：$output，尚未上传。"
 } finally {

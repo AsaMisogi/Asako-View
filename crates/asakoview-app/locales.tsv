@@ -1078,3 +1078,9 @@ Windows-1252 · 西欧	Windows-1252 · 西歐	Windows-1252 · Western European	W
 电子书排版超时，请确认文件完整且未损坏	電子書排版逾時，請確認檔案完整且未損壞	E-book layout timed out. Check that the file is complete and not corrupted.	電子書籍の組版がタイムアウトしました。ファイルが破損していないか確認してください。
 备份文件超过 512 MiB 上限	備份檔案超過 512 MiB 上限	Backup file exceeds the 512 MiB limit	バックアップファイルが 512 MiB の上限を超えています
 仅支持打开 http 或 https 链接	僅支援開啟 http 或 https 連結	Only http and https links are supported	http または https リンクのみ開けます
+更新 v{version}	更新 v{version}	Update v{version}	更新 v{version}
+重启更新	重啟更新	Restart to update	再起動して更新
+发现新版本 v{version}，点击前往更新	發現新版本 v{version}，點擊前往更新	New version v{version} available. Click to update	新しいバージョン v{version} が利用可能です。クリックして更新
+新版本 v{version} 已就绪，点击前往更新	新版本 v{version} 已就緒，點擊前往更新	Version v{version} is ready. Click to install	バージョン v{version} の準備ができました。クリックして更新
+发现新版本 v{version} · 点击前往更新	發現新版本 v{version} · 點擊前往更新	New version v{version} available · Click to update	新しいバージョン v{version} が利用可能 · クリックして更新
+新版本 v{version} 已就绪 · 点击前往安装	新版本 v{version} 已就緒 · 點擊前往安裝	Version v{version} is ready · Click to install	バージョン v{version} の準備完了 · クリックしてインストール
