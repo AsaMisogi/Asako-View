@@ -1237,6 +1237,15 @@ impl WorkspaceWindow {
                 .child(divider(t).my(px(6.)))
                 .child(self.reading_choices(true, true, cx).px(px(8.)));
         }
+        if caps.spread_layout && c.page_layout == PageLayoutMode::Double {
+            body = body.child(
+                setting(tr("首页独立成页"))
+                    .px(px(8.))
+                    .flex_none()
+                    .h(px(34.))
+                    .child(self.switch(true, CoverPage, c.double_cover_page, cx)),
+            );
+        }
         if caps.paginated {
             body = body.child(
                 setting(tr("无缝拼接"))
@@ -1384,6 +1393,12 @@ impl WorkspaceWindow {
                     Order(SpreadOrder::RightToLeft),
                     tr("双页顺序 · 左 2 右 1"),
                     "rtl order",
+                    "",
+                ),
+                (
+                    CoverPage,
+                    tr("双页首页独立成页"),
+                    "double cover page first",
                     "",
                 ),
                 (

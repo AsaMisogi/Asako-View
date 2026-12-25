@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 每行的页数。双页从第一页配对，不额外插入封面空白。
+/// 每行的页数。开启首页独立时，双页模式会将第 1 页单独成行（封面），从第 2 页起两两配对。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageLayoutMode {
@@ -308,6 +308,9 @@ pub struct WindowPrefs {
     pub show_hud_on_page_change: bool,
     #[serde(default)]
     pub page_layout: PageLayoutMode,
+    /// 双页模式下是否将首页（封面）单独作为第一行显示，使后续跨页左右对齐。
+    #[serde(default)]
+    pub double_cover_page: bool,
     #[serde(default)]
     pub spread_order: SpreadOrder,
     #[serde(default)]
@@ -392,6 +395,7 @@ impl Default for WindowPrefs {
             show_selection_bar: true,
             show_hud_on_page_change: true,
             page_layout: Default::default(),
+            double_cover_page: false,
             spread_order: Default::default(),
             scroll_mode: Default::default(),
             page_gap: 0.,

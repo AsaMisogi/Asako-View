@@ -148,12 +148,7 @@ fn decode_while(
     // JPEG 解码器构造时会保留完整压缩流。超长 JPEG 直接交给 WIC，
     // 其余格式不按文件字节数分流（例如 32 位 BMP、无压缩 TIFF 和 PNM）。
     if system_header(head) || (encoded > MAX_BYTES && head.starts_with(&[0xff, 0xd8, 0xff])) {
-        return extra::system(
-            path,
-            active,
-            display,
-            (encoded > MAX_BYTES).then_some(image::metadata::Orientation::NoTransforms),
-        );
+        return extra::system(path, active, display, encoded > MAX_BYTES, None);
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_ascii_lowercase();
@@ -168,12 +163,7 @@ fn decode_while(
                 Err(_) | Ok(ImageFormat::Tiff | ImageFormat::Avif)
             )
         {
-            return extra::system(
-                path,
-                active,
-                display,
-                (encoded > MAX_BYTES).then_some(image::metadata::Orientation::NoTransforms),
-            );
+            return extra::system(path, active, display, encoded > MAX_BYTES, None);
         }
     }
     let mut reader = ImageReader::new(input).with_guessed_format()?;
@@ -216,7 +206,7 @@ fn decode_while(
         ) {
             // 只有存在可靠系统解码器的格式才走 WIC。内置 WebP 等不能依赖可选扩展。
             drop(decoder);
-            return extra::system(path, active, Some(info), Some(orientation));
+            return extra::system(path, active, Some(info), true, Some(orientation));
         }
         return large::contiguous(decoder, info, orientation, active);
     }
@@ -259,7 +249,20 @@ pub fn load_while(
     Ok(())
 }
 
+/// 仅需单层预览时调用（编辑预览、缩略图、反向预读），每降采样一级立刻释放上一级大缓冲。
+pub fn load_preview_while(path: &Path, active: impl Fn() -> bool) -> Result<Option<Level>> {
+    if !active() {
+        return Ok(None);
+    }
+    let result = decode_while(path, &active, None);
+    if !active() {
+        return Ok(None);
+    }
+    Ok(mip::into_preview(result?, active))
+}
+
 /// 浏览快览仅在原件读前、读后版本一致时可交给编辑器。元数据失败不阻塞浏览。
+#[cfg(test)]
 pub fn load_stamped_while(
     path: &Path,
     active: impl Fn() -> bool,
@@ -276,6 +279,42 @@ pub fn load_stamped_while(
             publish(level, editable)
         },
     )
+}
+
+/// 反向预读等只需要单层快览的展示入口：支持色彩管理与分块源，但不在内存中保留全部中间层。
+pub fn load_preview_for_display(
+    path: &Path,
+    active: impl Fn() -> bool,
+    read_profile: bool,
+    convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
+) -> Result<Option<(Level, Option<edit::SourceStamp>)>> {
+    if !active() {
+        return Ok(None);
+    }
+    let before = edit::SourceStamp::read(path).ok();
+    let mut info = DisplaySource {
+        read_profile,
+        ..Default::default()
+    };
+    let result = decode_while(path, &active, Some(&mut info));
+    if !active() {
+        return Ok(None);
+    }
+    let mut pixels = result?;
+    convert(&mut pixels, info.profile.as_deref())?;
+    if !active() {
+        return Ok(None);
+    }
+    let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
+    let Some(mut level) = mip::into_preview(pixels, active) else {
+        return Ok(None);
+    };
+    if let Some(source) = &info.pyramid {
+        (level.width, level.height) = source.dimensions();
+        level.scale *= source.overview_scale();
+        level.pyramid = Some(source.clone());
+    }
+    Ok(Some((level, stamp)))
 }
 
 /// 整图或概览在建立快览层之前做显示变换。分块源保留原始 RGBA，
@@ -343,8 +382,8 @@ pub fn can_animate((w, h): (u32, u32)) -> bool {
         && u64::from(w) * u64::from(h) <= 16_000_000
 }
 
-/// 顺序交付一轮动画（含首帧）。不 sleep，不收集整段帧，交给调用方同步播放、
-/// 暂停或取消；静态 GIF 交付一帧，静态 PNG/WebP 不重复解码。
+/// 顺序交付一轮动画（含首帧），仅用于测试核验。
+#[cfg(test)]
 pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -> Result<()> {
     if let Some(frames) = animation_frames(path)? {
         for frame in frames {

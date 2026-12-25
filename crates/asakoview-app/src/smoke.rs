@@ -3665,7 +3665,7 @@ impl TextCheck {
                 }
                 ensure!(source.current() == self.page && source.pages.len() <= 13);
                 if !source.pages[&self.page].lines.is_empty() {
-                    let expected = source.pages[&self.page].formatted_text();
+                    let expected = source.pages[&self.page].formatted_text().to_owned();
                     shortcut(w, cx, "ctrl-a");
                     ensure!(tab(cx, id).selection() == expected, "页眉或行号混入选择");
                 }

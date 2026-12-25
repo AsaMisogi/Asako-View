@@ -39,7 +39,12 @@ impl Store {
                 tempfile::tempfile().context("无法创建大图临时缓存")?,
             ));
         }
-        let file = self.file.as_mut().unwrap().get_mut().unwrap();
+        let file = self
+            .file
+            .as_mut()
+            .unwrap()
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
         file.write_all(&bytes)
             .context("大图临时缓存写入失败，请检查剩余磁盘空间")?;
         let pos = self.end;
@@ -52,7 +57,12 @@ impl Store {
             Chunk::Disk(offset, len) => {
                 // 锁只保护文件游标，解压和色彩变换可并行。
                 input.resize(*len, 0);
-                let mut file = self.file.as_ref().unwrap().lock().unwrap();
+                let mut file = self
+                    .file
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 file.seek(SeekFrom::Start(*offset))?;
                 file.read_exact(input)?;
                 input.as_slice()
@@ -75,7 +85,7 @@ pub(super) fn contiguous(
     orientation: Orientation,
     active: &dyn Fn() -> bool,
 ) -> Result<RgbaImage> {
-    use image::{ColorType, ImageBuffer, Luma, LumaA, Rgb, Rgba, buffer::ConvertBuffer};
+    use image::{ColorType, ImageBuffer, Rgb, Rgba, buffer::ConvertBuffer};
     let (w, h) = decoder.dimensions();
     let kind = decoder.color_type();
     let len = decoder.total_bytes();
@@ -103,20 +113,81 @@ pub(super) fn contiguous(
                     .convert()
             }};
         }
-        *strip = match kind {
+        let dst = strip.as_mut().as_chunks_mut::<4>().0;
+        // 高频格式直接原地写入复用的 strip 缓冲，避免每条带重复分配最多 32 MiB 新画布。
+        match kind {
             ColorType::Rgba8 => {
                 strip.as_mut().copy_from_slice(rows);
                 return Ok(());
             }
-            ColorType::Rgb8 => rgba!(Rgb<u8>),
-            ColorType::L8 => rgba!(Luma<u8>),
-            ColorType::La8 => rgba!(LumaA<u8>),
-            ColorType::Rgba16 => rgba!(Rgba<u16>),
-            ColorType::Rgb16 => rgba!(Rgb<u16>),
-            ColorType::L16 => rgba!(Luma<u16>),
-            ColorType::La16 => rgba!(LumaA<u16>),
-            ColorType::Rgb32F => rgba!(Rgb<f32>),
-            ColorType::Rgba32F => rgba!(Rgba<f32>),
+            ColorType::Rgb8 => {
+                for (src, out) in rows.as_chunks::<3>().0.iter().zip(dst) {
+                    *out = [src[0], src[1], src[2], 255];
+                }
+                return Ok(());
+            }
+            ColorType::L8 => {
+                for (&g, out) in rows.iter().zip(dst) {
+                    *out = [g, g, g, 255];
+                }
+                return Ok(());
+            }
+            ColorType::La8 => {
+                for (src, out) in rows.as_chunks::<2>().0.iter().zip(dst) {
+                    *out = [src[0], src[0], src[0], src[1]];
+                }
+                return Ok(());
+            }
+            ColorType::Rgba16 => {
+                let s: &[u16] = bytemuck::try_cast_slice(rows)
+                    .ok()
+                    .context("像素行未对齐")?;
+                for (src, out) in s.as_chunks::<4>().0.iter().zip(dst) {
+                    *out = [
+                        (src[0] >> 8) as u8,
+                        (src[1] >> 8) as u8,
+                        (src[2] >> 8) as u8,
+                        (src[3] >> 8) as u8,
+                    ];
+                }
+                return Ok(());
+            }
+            ColorType::Rgb16 => {
+                let s: &[u16] = bytemuck::try_cast_slice(rows)
+                    .ok()
+                    .context("像素行未对齐")?;
+                for (src, out) in s.as_chunks::<3>().0.iter().zip(dst) {
+                    *out = [
+                        (src[0] >> 8) as u8,
+                        (src[1] >> 8) as u8,
+                        (src[2] >> 8) as u8,
+                        255,
+                    ];
+                }
+                return Ok(());
+            }
+            ColorType::L16 => {
+                let s: &[u16] = bytemuck::try_cast_slice(rows)
+                    .ok()
+                    .context("像素行未对齐")?;
+                for (&g, out) in s.iter().zip(dst) {
+                    let v = (g >> 8) as u8;
+                    *out = [v, v, v, 255];
+                }
+                return Ok(());
+            }
+            ColorType::La16 => {
+                let s: &[u16] = bytemuck::try_cast_slice(rows)
+                    .ok()
+                    .context("像素行未对齐")?;
+                for (src, out) in s.as_chunks::<2>().0.iter().zip(dst) {
+                    let v = (src[0] >> 8) as u8;
+                    *out = [v, v, v, (src[1] >> 8) as u8];
+                }
+                return Ok(());
+            }
+            ColorType::Rgb32F => *strip = rgba!(Rgb<f32>),
+            ColorType::Rgba32F => *strip = rgba!(Rgba<f32>),
             _ => anyhow::bail!("暂不支持此像素格式"),
         };
         Ok(())
@@ -308,8 +379,8 @@ impl Pyramid {
                 }
             }
         }
-        let out = orient::apply(DynamicImage::ImageRgba8(out), self.orientation);
-        Ok(orient::apply(DynamicImage::ImageRgba8(out), view))
+        let combined = orient::compose(self.orientation, view);
+        Ok(orient::apply(DynamicImage::ImageRgba8(out), combined))
     }
 }
 

@@ -189,8 +189,22 @@ impl OfficeFile {
             !same || stamp(target)? == self.stamp,
             "保存期间原文件发生变化，已停止覆盖"
         );
-        temp.persist(target)
-            .context("替换失败，请检查文件是否被 Office 占用")?;
+        let mut temp = temp.into_temp_path();
+        // Windows 下杀毒软件或预览窗格可能短暂锁定目标文件，原子替换时做短退避重试。
+        for attempt in 0..5 {
+            match temp.persist(target) {
+                Ok(()) => break,
+                Err(err)
+                    if attempt < 4 && matches!(err.error.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    temp = err.path;
+                    std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1) as u64));
+                }
+                Err(err) => {
+                    return Err(err).context("替换失败，请检查文件是否被 Office 占用");
+                }
+            }
+        }
         saved.stamp = stamp(target)?;
         saved.source = target.into();
         Ok(saved)

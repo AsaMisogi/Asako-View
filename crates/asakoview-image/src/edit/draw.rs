@@ -103,19 +103,29 @@ pub(super) fn line(
     Ok(())
 }
 
-/// 使用本机字体而不捆绑字体文件。只有第一次落文字才读字体集合，批量导出复用。
-fn font() -> Result<&'static FontArc> {
-    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let root = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from)?
-            .join("Fonts");
-        ["msyh.ttc", "simhei.ttf", "simsun.ttc", "arial.ttf"]
-            .into_iter()
-            .find_map(|name| FontArc::try_from_vec(std::fs::read(root.join(name)).ok()?).ok())
-    })
-    .as_ref()
-    .context("未找到可用的系统字体")
+/// 使用本机字体而不捆绑字体文件，按主字体与符号/生僻字回退链加载一次后复用。
+fn fonts() -> Result<&'static [FontArc]> {
+    static FONTS: OnceLock<Vec<FontArc>> = OnceLock::new();
+    let list = FONTS.get_or_init(|| {
+        let Some(root) =
+            std::env::var_os("WINDIR").map(|d| std::path::PathBuf::from(d).join("Fonts"))
+        else {
+            return Vec::new();
+        };
+        [
+            "msyh.ttc",
+            "simhei.ttf",
+            "simsun.ttc",
+            "seguisym.ttf",
+            "seguiemj.ttf",
+            "arial.ttf",
+        ]
+        .into_iter()
+        .filter_map(|name| FontArc::try_from_vec(std::fs::read(root.join(name)).ok()?).ok())
+        .collect()
+    });
+    ensure!(!list.is_empty(), "未找到可用的系统字体");
+    Ok(list)
 }
 
 pub(super) fn text(
@@ -125,15 +135,40 @@ pub(super) fn text(
     rgb: u32,
     height: f32,
 ) -> Result<()> {
-    let font = font()?.as_scaled(height.min(4096.));
+    let list = fonts()?;
+    let px = height.min(4096.);
+    let primary = list[0].as_scaled(px);
+    let line_height = (primary.ascent() - primary.descent() + primary.line_gap()).max(px);
     let (w, h) = img.dimensions();
-    let mut cursor = point(x * w as f32, y * h as f32 + font.ascent());
+    let start_x = x * w as f32;
+    let mut cursor = point(start_x, y * h as f32 + primary.ascent());
     for ch in value.chars() {
-        if cursor.x >= w as f32 {
-            break;
+        if ch == '\r' {
+            continue;
         }
+        if ch == '\n' {
+            cursor.x = start_x;
+            cursor.y += line_height;
+            if cursor.y - primary.ascent() >= h as f32 {
+                break;
+            }
+            continue;
+        }
+        if ch == '\t' {
+            cursor.x += primary.h_advance(primary.glyph_id(' ')) * 4.;
+            continue;
+        }
+        if cursor.x >= w as f32 {
+            continue;
+        }
+        let chosen = list
+            .iter()
+            .map(|f| f.as_scaled(px))
+            .find(|f| f.glyph_id(ch).0 != 0);
+        let Some(font) = chosen else {
+            anyhow::bail!("当前字体不包含字符「{ch}」");
+        };
         let mut glyph = font.scaled_glyph(ch);
-        ensure!(glyph.id.0 != 0, "当前字体不包含字符「{ch}」");
         glyph.position = cursor;
         cursor.x += font.h_advance(glyph.id);
         if let Some(outline) = font.outline_glyph(glyph) {

@@ -140,6 +140,50 @@ pub fn started() {
     }
 }
 
+/// 后台清理已完成的历史 `.asakoview-update-*` 暂存目录，避免每次升级永久残留 50–120 MiB。
+/// 保留带 `update-error.txt` 的故障目录和当前未结束的本次更新目录；被旧助手短暂占用时静默跳过，下次启动再清。
+pub fn cleanup_old_stages() {
+    let current = env::var(ACK).ok();
+    let mut bases = Vec::new();
+    if let Ok(dir) = root() {
+        bases.push(dir);
+    }
+    if let Ok(dl) = downloads()
+        && !bases.contains(&dl)
+    {
+        bases.push(dl);
+    }
+    for base in bases {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !stage_name(&name) || current.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || path.join("update-error.txt").exists() {
+                continue;
+            }
+            let finished = path.join("started").is_file();
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+            if finished || stale {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn wait_parent(pid: u32) -> Result<()> {
     use windows_sys::Win32::{
@@ -261,6 +305,21 @@ fn apply(stage: &Path, pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Windows 下父进程刚退出时，内核映像锁或杀软扫描可能短暂返回共享/拒绝访问错误，
+/// 对覆盖与回滚的原子 rename 做短退避重试，避免偶发失败导致程序残缺。
+fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
+    for attempt in 0..20 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 19 && matches!(err.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 /// 每个文件通过同盘 rename 原子替换。两文件不是一次文件系统事务：先备齐两份，
 /// DLL 成功后再换入口，失败只恢复已经替换过的文件，断电时仍有独立备份可用。
 fn replace(
@@ -287,7 +346,7 @@ fn replace(
     let mut done = Vec::new();
     let result = (|| {
         for name in changed {
-            fs::rename(stage.join(NEW).join(name), dir.join(name))?;
+            rename_retry(&stage.join(NEW).join(name), &dir.join(name))?;
             done.push(name);
         }
         launch()
@@ -296,7 +355,7 @@ fn replace(
         for name in done.into_iter().rev() {
             let recovery = stage.join(name);
             fs::copy(backup.join(name), &recovery)?;
-            fs::rename(recovery, dir.join(name)).context("请用 previous 中的文件恢复旧版")?;
+            rename_retry(&recovery, &dir.join(name)).context("请用 previous 中的文件恢复旧版")?;
         }
     }
     result

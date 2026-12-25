@@ -323,6 +323,9 @@ impl Notes {
                     let old = get(id)?;
                     let mut new = old.clone();
                     if let Mark::Note { text: body, .. } = &mut new.mark {
+                        if *body == text {
+                            return Ok(());
+                        }
                         *body = text;
                     }
                     Some(Edit {
@@ -997,10 +1000,15 @@ impl Notes {
         snapshot: Vec<LocalMark>,
         mut layer: NativeLayer,
     ) -> anyhow::Result<()> {
-        layer.dirty = self.list(meta) != snapshot;
-        if let Some(old) = self.notebook.layers.get(&meta.path) {
-            layer.pages.extend(&old.pages);
-        }
+        let current = self.list(meta);
+        layer.dirty = current != snapshot;
+        // 成功写回磁盘后，收缩 layer.pages 为「本次实际写回的标注页 ∪ 写回期间新产生的标注页」，
+        // 避免历史曾标注后删除的空页永久滞留，拖慢后续打开与写回校验。
+        layer.pages = snapshot
+            .iter()
+            .chain(current.iter())
+            .map(|m| m.annotation.page)
+            .collect();
         self.notebook.layers.insert(meta.path.clone(), layer);
         if let Some(h) = self.histories.get_mut(&meta.id) {
             h.baseline = Some(snapshot);
@@ -1093,9 +1101,8 @@ impl WorkspaceWindow {
                         Err(e) => trf!("PDF 已写入，本地状态保存失败：{e}", [e]),
                     },
                 };
-                if written {
-                    AppState::written(meta.id, cx);
-                }
+                // 本地矢量层负责实时显示标注、后端阅读句柄已同步 stamp 与 layer；
+                // 原地写回不改变纸面底图，无需全量驱逐该书 GPU 纹理引起整屏闪白重载。
                 cx.refresh_windows();
                 (msg, written)
             });

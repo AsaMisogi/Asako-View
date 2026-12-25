@@ -691,9 +691,12 @@ impl EntityInputHandler for EditorInput {
     }
 }
 pub fn word(text: &str, byte: usize) -> Range<usize> {
-    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    static SEGMENTER: std::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+        std::sync::LazyLock::new(|| {
+            icu_segmenter::WordSegmenter::new_dictionary(Default::default())
+        });
     let mut start = 0;
-    for end in segmenter.segment_str(text) {
+    for end in SEGMENTER.segment_str(text) {
         if end > byte {
             return start..end;
         }

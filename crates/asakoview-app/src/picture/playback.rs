@@ -21,6 +21,10 @@ pub(super) struct Frame {
     rev: u64,
     index: usize,
     pub pixels: Image,
+    /// 当前帧驻留在播放缓存中时，主线程不随切帧立即驱逐其 GPU 图集纹理，避免每轮循环重传。
+    pub cached: bool,
+    /// 播放缓存淘汰的旧帧，交由主线程统一释放 GPU 纹理。
+    pub evicted: Vec<Image>,
 }
 
 pub(super) struct Player {
@@ -166,12 +170,17 @@ fn run(
             request = new;
         }
         let Some(target) = request.target else {
+            // 暂停或后台休眠阻塞前立即释放解码游标，避免 Windows 长期锁住文件句柄妨碍删除/重命名。
+            stream = None;
             let Ok(new) = commands.recv() else { break };
             request = new;
             continue;
         };
+        let mut cached = false;
+        let mut evicted = Vec::new();
         let pixels =
             if let Some((_, frame, _)) = cache.iter().find(|(index, _, _)| *index == target) {
+                cached = true;
                 frame.clone()
             } else {
                 if stream.is_none() || target < next {
@@ -193,14 +202,20 @@ fn run(
                 let image = raster::texture(orientation.apply(pixels));
                 if bytes <= CACHE_BYTES {
                     while budget < bytes || cache.len() >= 128 {
-                        if let Some((_, _, old_bytes)) = cache.pop_front() {
+                        if let Some((_, old_img, old_bytes)) = cache.pop_front() {
                             budget += old_bytes;
+                            evicted.push(old_img);
                         } else {
                             break;
                         }
                     }
                     cache.push_back((target, image.clone(), bytes));
                     budget -= bytes;
+                    cached = true;
+                    // 整段动图全部命中缓存后立即释放文件句柄，后续循环零磁盘占用。
+                    if cache.len() == timeline.count() {
+                        stream = None;
+                    }
                 }
                 image
             };
@@ -218,6 +233,8 @@ fn run(
             rev: request.rev,
             index: target,
             pixels,
+            cached,
+            evicted,
         };
         if tx.send_blocking(Ok(frame)).is_err() {
             break;

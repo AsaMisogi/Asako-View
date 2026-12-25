@@ -554,7 +554,7 @@ impl WorkspaceWindow {
         let span = width;
         let classic = p.prefs.classic_bar;
         let n = p.files.len();
-        let r = p.index as f32 / (n - 1).max(1) as f32;
+        let r = p.index as f32 / n.saturating_sub(1).max(1) as f32;
         let rtl = p.right_to_left();
         let left = self.sidebar_width() + offset;
         let margin = 18.;

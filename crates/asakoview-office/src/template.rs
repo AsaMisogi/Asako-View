@@ -16,6 +16,11 @@ fn relationships(kind: &str, target: &str) -> String {
 impl OfficeFile {
     /// 最小的标准 OPC 部件集，不携带作者信息、宏、外部链接和用户的 Office 模板。
     pub fn blank(workbook: bool) -> Result<(Self, String)> {
+        Self::blank_named(workbook, "工作表1")
+    }
+
+    /// 允许调用方按当前界面语言指定空白工作簿的默认工作表名。
+    pub fn blank_named(workbook: bool, sheet_name: &str) -> Result<(Self, String)> {
         let dir = tempfile::tempdir()?;
         let (name, main, kind) = if workbook {
             ("blank.xlsx", "xl/workbook.xml", "spreadsheetml.sheet")
@@ -49,10 +54,16 @@ impl OfficeFile {
         )?;
         add("_rels/.rels", &relationships("officeDocument", main))?;
         if workbook {
+            let safe_name = escape(if sheet_name.is_empty() {
+                "Sheet1"
+            } else {
+                sheet_name
+            })
+            .replace('"', "&quot;");
             add(
                 main,
                 &format!(
-                    r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><sheets><sheet name="工作表1" sheetId="1" r:id="rId1"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>"#
+                    r#"<workbook xmlns="{MAIN}" xmlns:r="{REL}"><sheets><sheet name="{safe_name}" sheetId="1" r:id="rId1"/></sheets><calcPr fullCalcOnLoad="1"/></workbook>"#
                 ),
             )?;
             add(

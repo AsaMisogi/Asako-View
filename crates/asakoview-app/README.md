@@ -28,7 +28,7 @@ cargo build --release -p asakoview-app
 ## 维护界面和系统集成
 
 - 新界面文案在 `locales.tsv` 同一行提供简中、繁中、英文、日文，静态文本用 `tr("…")`，动态文本用 `trf!("…{name}", [name])`。构建脚本按四列生成映射并检查占位符。用户数据和外部插件清单不要拿来做翻译键。
-- `instance.rs` 负责 Windows 启动交接，`routing.rs` 负责按收藏路径选窗。`components.rs` 和 `market.rs` 分别管理可选排版器和插件；市场安装的插件在首次明确启用前始终保留停用标识。
+- `instance.rs` 负责 Windows 启动交接，`routing.rs` 负责按独立工作区路径选窗。`components.rs` 和 `market.rs` 分别管理可选排版器和插件；市场安装的插件在首次明确启用前始终保留停用标识。
 - 安装器与应用共用 `associations.rs` 的类型白名单和注册命令。制作有签名更新清单的便携版与安装版见 [发布说明](../../docs/UPDATE.md)。
 
 ## 常用开发检查

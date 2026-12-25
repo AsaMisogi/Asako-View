@@ -360,8 +360,8 @@ impl Frame<'_> {
 impl Block {
     fn shift(&mut self, delta: isize) {
         let shift = |r: &mut Range<usize>| {
-            r.start = r.start.checked_add_signed(delta).unwrap();
-            r.end = r.end.checked_add_signed(delta).unwrap();
+            r.start = r.start.saturating_add_signed(delta);
+            r.end = r.end.saturating_add_signed(delta);
         };
         let inline = |s: &mut Inline| shift(&mut s.source_range);
         shift(&mut self.source_range);
@@ -397,6 +397,12 @@ impl MarkdownDoc {
         old: Range<usize>,
         inserted: usize,
     ) -> (Range<usize>, usize) {
+        if self.blocks.is_empty() {
+            let full = Self::for_editor(text);
+            let count = full.blocks.len();
+            self.blocks = full.blocks;
+            return (0..0, count);
+        }
         let index = |n| {
             self.blocks
                 .partition_point(|b| b.source_range.start <= n)
@@ -405,13 +411,25 @@ impl MarkdownDoc {
         let first = index(old.start).saturating_sub(1);
         let end = (index(old.end) + 2).min(self.blocks.len());
         let delta = inserted as isize - old.len() as isize;
-        let from = self.blocks[first].source_range.start;
-        let to = self.blocks[end - 1]
-            .source_range
-            .end
-            .checked_add_signed(delta)
-            .unwrap();
-        let mut part = Self::for_editor(&text[from..to]).blocks;
+        let slice = if first < end {
+            let from = self.blocks[first].source_range.start;
+            self.blocks[end - 1]
+                .source_range
+                .end
+                .checked_add_signed(delta)
+                .filter(|&to| from <= to)
+                .and_then(|to| text.get(from..to).map(|s| (from, s)))
+        } else {
+            None
+        };
+        let Some((from, slice)) = slice else {
+            let old_len = self.blocks.len();
+            let full = Self::for_editor(text);
+            let count = full.blocks.len();
+            self.blocks = full.blocks;
+            return (0..old_len, count);
+        };
+        let mut part = Self::for_editor(slice).blocks;
         let count = part.len();
         for b in &mut part {
             b.shift(from as isize);

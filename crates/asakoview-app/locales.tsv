@@ -70,7 +70,7 @@ AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · 
 正在读取…	正在讀取…	Loading…	読み込み中…
 默认使用 AsakoView   {assigned} / {n}	預設使用 AsakoView   {assigned} / {n}	Default app: AsakoView   {assigned} / {n}	既定：AsakoView   {assigned} / {n}
 常用	常用	Common	一般
-系统图像	系統影象	Windows codecs	拡張画像
+系统图像	系統影像	Windows codecs	拡張画像
 常用格式	常用格式	Common types	一般的な形式
 全选	全選	Select all	すべて選択
 清空	清空	Clear	クリア
@@ -112,7 +112,7 @@ AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · 
 全本已排好	全本已排好	Full book ready	全ページの準備完了
 开篇试读 · 正在排版	開篇試讀 · 正在排版	Preview · Formatting book	試し読み · 組版中
 进入全本  ↵	進入全本  ↵	Read full book ↵	全ページを開く ↵
-转入后台	轉入後臺	Continue in background	バックグラウンドで続行
+转入后台	轉入背景	Continue in background	バックグラウンドで続行
 需要电子书排版组件	需要電子書排版元件	E-book converter required	電子書籍の変換ツールが必要です
 请把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可执行文件的完整路径	請把 ASAKOVIEW_EBOOK_CONVERT 指向 ebook-convert 可執行檔案的完整路徑	Set ASAKOVIEW_EBOOK_CONVERT to the full path of ebook-convert	ASAKOVIEW_EBOOK_CONVERT に ebook-convert のフルパスを指定してください
 程序路径不可用	程式路徑不可用	App path unavailable	アプリのパスが無効です
@@ -216,7 +216,7 @@ AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · 
 无法打开目录：{e}	無法開啟目錄：{e}	Cannot open folder: {e}	フォルダーを開けません：{e}
 请先打开文档	請先開啟文件	Open a document first	先に文書を開いてください
 Mod 执行失败：{e}	Mod 執行失敗：{e}	Mod failed: {e}	Mod 実行失敗：{e}
-PDF 正文只读	PDF 正文只讀	PDF content is read-only	PDF の本文は読み取り専用です
+PDF 正文只读	PDF 正文唯讀	PDF content is read-only	PDF の本文は読み取り専用です
 不能从保存钩子重复保存	不能從儲存鉤子重複儲存	Save hooks cannot save recursively	保存フックから再保存できません
 找不到指定主题	找不到指定主題	Theme not found	テーマが見つかりません
 模式钩子不能递归切换	模式鉤子不能遞迴切換	Mode hooks cannot switch modes recursively	モード変更の再帰呼び出しはできません
@@ -230,7 +230,7 @@ PDF 正文只读	PDF 正文只讀	PDF content is read-only	PDF の本文は読�
 不存在这个配置项	不存在這個配置項	Unknown setting	設定が存在しません
 配置超出有效范围	配置超出有效範圍	Value out of range	設定値が範囲外です
 国内优先	國內優先	Mirror first	ミラー優先
-仅国内镜像	僅國內映象	Mirror only	ミラーのみ
+仅国内镜像	僅國內鏡像	Mirror only	ミラーのみ
 仅 GitHub	僅 GitHub	GitHub only	GitHub のみ
 软件更新	軟體更新	Updates	アップデート
 启动时检查更新	啟動時檢查更新	Check at startup	起動時に確認
@@ -261,16 +261,16 @@ PDF 正文只读	PDF 正文只讀	PDF content is read-only	PDF の本文は読�
 下载并安装	下載並安裝	Download & install	ダウンロードしてインストール
 重新检测	重新檢測	Scan again	再検出
 官网下载	官網下載	Official site	公式サイト
-Windows 图像扩展	Windows 影象擴充套件	Windows image extensions	Windows 画像拡張機能
+Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows 画像拡張機能
 在 Microsoft Store 查看兼容性和价格。安装后回到图片，按 F5 重试。	在 Microsoft Store 檢視相容性和價格。安裝後回到圖片，按 F5 重試。	Check compatibility and prices in Microsoft Store. Press F5 on the image after setup.	互換性と価格は Microsoft Store で確認してください。導入後は画像に戻り F5 で再試行します。
 打开商店	開啟商店	Open Store	ストアを開く
 外观	外觀	Style	外観
-外观与字体	外觀與字型	Fonts	外観と字体
+外观与字体	外觀與字型	Fonts	外観とフォント
 阅读	閱讀	Reading	閲覧
 阅读与编辑	閱讀與編輯	Reading	閲覧と編集
 系统	系統	System	システム
 系统与数据	系統與資料	System	システム
-插件	外掛	Plugins	拡張
+插件	外掛	Plugins	プラグイン
 插件与 Mod	外掛與 Mod	Plugins	プラグイン
 关联	關聯	Files	関連付け
 文件关联	檔案關聯	File types	関連付け
@@ -329,8 +329,8 @@ Windows 图像扩展	Windows 影象擴充套件	Windows image extensions	Windows
 启动时加载之前关闭时正在浏览的文件	啟動時載入之前關閉時正在瀏覽的檔案	Reopen files from the last session	終了時のファイルを開く
 定位到之前阅读的位置	定位到之前閱讀的位置	Restore reading position	前回の位置に戻る
 手动打开时也生效	手動開啟時也生效	Also applies when opening manually	手動で開く場合も有効
-系统托盘	系統托盤	System tray	通知領域
-最小化时隐藏到右下角系统托盘	最小化時隱藏到右下角系統托盤	Hide in tray when minimized	最小化時に通知領域に格納
+系统托盘	系統匣	System tray	通知領域
+最小化时隐藏到右下角系统托盘	最小化時隱藏到右下角系統匣	Hide in tray when minimized	最小化時に通知領域に格納
 点击关闭按钮时最小化到托盘	點選關閉按鈕時最小化到托盤	Close to tray	閉じるときに通知領域に格納
 仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。	僅最後一個視窗關閉時駐留，按 Ctrl+Q 完全退出。	Only the last window stays in the tray. Press Ctrl+Q to quit.	最後のウィンドウだけが常駐します。Ctrl+Q で終了します。
 随 Windows 启动	隨 Windows 啟動	Windows startup	Windows 起動時
@@ -344,7 +344,7 @@ Windows 图像扩展	Windows 影象擴充套件	Windows image extensions	Windows
 本地插件	本地外掛	Local plugins	ローカルプラグイン
 已启用 {} / {}	已啟用 {} / {}	Enabled {} / {}	有効 {} / {}
 安全模式 · 本次启动未加载插件。正常启动即可恢复。	安全模式 · 本次啟動未載入外掛。正常啟動即可恢復。	Safe mode · Plugins disabled for this session. Restart normally to enable them.	セーフモード · 今回のみ無効です。通常起動で有効になります。
-开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。	開源外掛可自由擴充套件主題、指令碼與鉤子，能讀寫檔案、執行本機命令。請只啟用信任的外掛。啟動異常時，用 --safe-mode 跳過外掛。	Plugins can read and write files and run commands. Only enable trusted plugins. Use --safe-mode to skip them at startup.	プラグインはファイルの読み書きやコマンド実行が可能です。信頼するものだけを有効にしてください。--safe-mode で無効にして起動できます。
+开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。	開源外掛可自由擴充主題、指令碼與鉤子，能讀寫檔案、執行本機命令。請只啟用信任的外掛。啟動異常時，用 --safe-mode 跳過外掛。	Plugins can read and write files and run commands. Only enable trusted plugins. Use --safe-mode to skip them at startup.	プラグインはファイルの読み書きやコマンド実行が可能です。信頼するものだけを有効にしてください。--safe-mode で無効にして起動できます。
 主题	主題	Theme	テーマ
 脚本	指令碼	Script	スクリプト
 钩子	鉤子	Hook	フック
@@ -380,9 +380,9 @@ Console 日志	Console 日誌	Console	ログ
 夜间纸面反色	夜間紙面反色	Invert page colors	ページを反転
 复制	複製	Copy	コピー
 在文档中查找所选文字	在文件中查詢所選文字	Find selection	選択範囲を検索
-荧光高亮	熒光高亮	Highlight	ハイライト
-添加下划线	新增下劃線	Underline	下線を引く
-添加删除线	新增刪除線	Strike through	取り消し線を引く
+荧光高亮	螢光高亮	Highlight	ハイライト
+添加下划线	新增底線	Underline	下線を引く
+添加删除线	新增刪除線	Strikethrough	取り消し線を引く
 添加便签批注…	新增便籤批註…	Add note…	メモを追加…
 退出无边框	退出無邊框	Exit borderless	枠なしを解除
 复制图片	複製圖片	Copy image	画像をコピー
@@ -523,12 +523,12 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 正在提取本页文字…	正在提取本頁文字…	Extracting page text…	テキストを抽出中…
 请指定 .txt 文件，不能覆盖 PDF	請指定 .txt 檔案，不能覆蓋 PDF	Choose a .txt file, not the PDF	PDF ではなく .txt を指定してください
 目标文件已在编辑器打开	目標檔案已在編輯器開啟	Target open in editor	出力先はエディターで使用中です
-正在后台导出全文…	正在後臺匯出全文…	Exporting text…	全文を書き出し中…
+正在后台导出全文…	正在背景匯出全文…	Exporting text…	全文を書き出し中…
 已导出全文	已匯出全文	Text exported	全文を書き出しました
 导出失败：{e}	匯出失敗：{e}	Export failed: {e}	出力失敗：{e}
 剪贴板内存不足	剪貼簿記憶體不足	Clipboard out of memory	クリップボードのメモリ不足
 无法写入剪贴板内存	無法寫入剪貼簿記憶體	Cannot write to clipboard	クリップボードに書き込めません
-图像数据不完整	影象資料不完整	Incomplete image data	画像データが不完全です
+图像数据不完整	影像資料不完整	Incomplete image data	画像データが不完全です
 剪贴板被占用，请重试	剪貼簿被佔用，請重試	Clipboard busy. Retry.	クリップボードが使用中です。再試行してください。
 系统未接受这张图片	系統未接受這張圖片	Windows rejected this image	Windows が画像を受け付けませんでした
 已复制图片原文件	已複製圖片原檔案	Original image copied	元画像をコピーしました
@@ -540,7 +540,7 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 时间	時間	Date	日時
 名称	名稱	Name	名前
 大小	大小	Size	サイズ
-类型	型別	Type	種類
+类型	類型	Type	種類
 播放或暂停动图	播放或暫停動圖	Play or pause animation	アニメーションを再生・停止
 命令面板	命令面板	Command palette	コマンドパレット
 打开文件	開啟檔案	Open file	ファイルを開く
@@ -633,7 +633,7 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 导出格式	匯出格式	Format	出力形式
 无损压缩  ✓	無失真壓縮  ✓	Lossless ✓	可逆圧縮 ✓
 无损压缩	無失真壓縮	Lossless	可逆圧縮
-质量  {q}	質量  {q}	Quality  {q}	品質  {q}
+质量  {q}	品質  {q}	Quality  {q}	品質  {q}
 JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出靜態畫面	JPEG uses white for transparency · Still only	JPEG は透過部を白で補完 · 静止画のみ
 仅导出静态画面 · 不包含原始元数据	僅匯出靜態畫面 · 不包含原始後設資料	Still only · Metadata omitted	静止画のみ · メタデータなし
 拖框裁剪 · 松开应用	拖框裁剪 · 鬆開應用	Drag to crop · Release to apply	範囲をドラッグして離すと切り抜き
@@ -661,7 +661,7 @@ JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出�
 暂停	暫停	Pause	一時停止
 正在打开图片…	正在開啟圖片…	Opening image…	画像を開いています…
 {}　·　F5 重试	{}　·　F5 重試	{} · F5 to retry	{} · F5 で再試行
-获取 Windows 图像扩展	獲取 Windows 影象擴充套件	Get Windows image extensions	Windows 画像拡張機能を入手
+获取 Windows 图像扩展	取得 Windows 影像擴充套件	Get Windows image extensions	Windows 画像拡張機能を入手
 文件夹里只有这一张	資料夾裡只有這一張	Only image in this folder	フォルダー内はこの画像のみです
 已显示全部图片	已顯示全部圖片	All images shown	すべて表示しました
 已到第一张	已到第一張	First image	最初の画像です
@@ -688,7 +688,7 @@ Word 请另存为 .docx，Excel 请另存为 .xlsx	Word 請另存為 .docx，Exc
 已另存 {} 副本	已另存 {} 副本	Saved a {} copy	{} のコピーを保存しました
 已保存	已儲存	Saved	保存済み
 无法安装窗口快捷键桥：{}	無法安裝視窗快捷鍵橋：{}	Shortcut setup failed: {}	ショートカット設定失敗：{}
-无法接收前台键盘消息：{}	無法接收前臺鍵盤訊息：{}	Cannot receive keyboard events: {}	キー入力を受信できません：{}
+无法接收前台键盘消息：{}	無法接收前景鍵盤訊息：{}	Cannot receive keyboard events: {}	キー入力を受信できません：{}
 目录	目錄	Contents	目次
 缩略图	縮圖	Thumbnails	サムネイル
 标注	標註	Annotations	注釈
@@ -781,7 +781,7 @@ JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文	JSON 未完成 ·
 切换文本缩略图条	切換文字縮圖條	Toggle text minimap	テキスト縮略表示
 Tab 换列 · Enter 换行	Tab 換列 · Enter 換行	Tab: next column · Enter: next row	Tab で次の列 · Enter で改行
 {} 字符 · {} 汉字	{} 字元 · {} 漢字	{} chars · {} Han	{} 文字 · 漢字 {} 字
-只读　{} / {}	只讀　{} / {}	Read only · {} / {}	読み取り専用　{} / {}
+只读　{} / {}	唯讀　{} / {}	Read only · {} / {}	読み取り専用　{} / {}
 PDF 文字层	PDF 文字層	PDF text	PDF テキスト
 混合	混合	Mixed	混在
 不换行	不換行	No wrap	折り返しなし
@@ -794,14 +794,14 @@ PDF 文字层	PDF 文字層	PDF text	PDF テキスト
 打开文档...	開啟文件...	Open document…	文書を開く…
 新建独立窗口	新建獨立視窗	New window	新しいウィンドウ
 托盘消息窗口创建失败：{}	托盤訊息視窗建立失敗：{}	Tray window failed: {}	通知領域ウィンドウの作成失敗：{}
-无法注册系统托盘图标	無法註冊系統托盤圖示	Cannot register tray icon	通知領域にアイコンを登録できません
+无法注册系统托盘图标	無法註冊系統匣圖示	Cannot register tray icon	通知領域にアイコンを登録できません
 无法新建独立窗口：{e}	無法新建獨立視窗：{e}	Cannot open window: {e}	ウィンドウを開けません：{e}
 文件夹为空	資料夾為空	Empty folder	空のフォルダー
 无法读取：{e}	無法讀取：{e}	Cannot read: {e}	読み込めません：{e}
 文件树|Ctrl+Shift+E	檔案樹|Ctrl+Shift+E	File tree|Ctrl+Shift+E	ファイルツリー|Ctrl+Shift+E
 打开文件夹	開啟資料夾	Open folder	フォルダーを開く
 无法打开文件夹：{e}	無法開啟資料夾：{e}	Cannot open folder: {e}	フォルダーを開けません：{e}
-暂不支持此文件类型或链接	暫不支援此檔案型別或連結	Unsupported file or link	非対応のファイルまたはリンクです
+暂不支持此文件类型或链接	暫不支援此檔案類型或連結	Unsupported file or link	非対応のファイルまたはリンクです
 刷新文件树	重新整理檔案樹	Refresh file tree	ツリーを更新
 收起文件树	收起檔案樹	Collapse file tree	ツリーを閉じる
 在新标签页打开|Ctrl+单击	在新標籤頁開啟|Ctrl+單擊	Open in new tab|Ctrl+click	新規タブで開く|Ctrl+クリック
@@ -845,7 +845,7 @@ B站空间	B站空間	Bilibili	Bilibili
 无法打开用户数据目录	無法開啟使用者資料目錄	Cannot open data folder	データフォルダーを開けません
 无法更新开机启动项：{e}	無法更新開機啟動項：{e}	Cannot update startup settings: {e}	起動設定を更新できません：{e}
 请拖入文件夹或支持的文档	請拖入資料夾或支援的文件	Drop a folder or supported document	フォルダーまたは対応ファイルをドロップしてください
-松开以打开 {} 个项目	鬆開以開啟 {} 個專案	Drop to open {} items	離すと {} 件を開きます
+松开以打开 {} 个项目	鬆開以開啟 {} 個項目	Drop to open {} items	離すと {} 件を開きます
 正在处理用户数据备份…	正在處理使用者資料備份…	Processing backup…	バックアップ処理中…
 界面语言	介面語言	Language	言語
 跟随系统	跟隨系統	System	システム
@@ -1063,3 +1063,18 @@ ICC 不可用，已显示原始颜色	ICC 無法使用，已顯示原始色彩	I
 所选格式已全部默认使用 AsakoView	所選格式已全部預設使用 AsakoView	AsakoView is the default for all requested formats	選択したすべての形式で AsakoView が既定になりました
 仍需在 Windows 确认 {count} 种格式：{list}	仍需在 Windows 確認 {count} 種格式：{list}	Confirm {count} more formats in Windows: {list}	Windows での確認が必要な形式は残り {count} 件です：{list}
 超大画布支持原图浏览，暂不支持编辑或导出	超大畫布支援原圖瀏覽，暫不支援編輯或匯出	Large canvases support full-resolution viewing, but not editing or export.	大きなキャンバスは原寸表示できますが、編集や書き出しには未対応です
+首页独立成页	首頁獨立成頁	Separate cover page	表紙を単独表示
+双页首页独立成页	雙頁首頁獨立成頁	Double-page: separate cover page	見開きで表紙を単独表示
+点击重试	按一下重試	Retry	再試行
+本页没有可提取的文字，可切换到阅览模式查看原页。	本頁沒有可擷取的文字，可切換到閱覽模式檢視原頁。	No extractable text on this page. Switch to view mode to read the original page.	このページには抽出可能なテキストがありません。閲覧モードで元のページを確認してください。
+大图细节层不可用	大圖細節層不可用	Full-resolution tile layer unavailable	高解像度タイル層を利用できません
+-副本	-副本	-copy	-コピー
+工作表1	工作表1	Sheet1	シート1
+Big5 · 繁体中文	Big5 · 繁體中文	Big5 · Traditional Chinese	Big5 · 繁体字中国語
+Shift-JIS · 日文	Shift-JIS · 日文	Shift-JIS · Japanese	Shift-JIS · 日本語
+EUC-KR · 韩文	EUC-KR · 韓文	EUC-KR · Korean	EUC-KR · 韓国語
+Windows-1252 · 西欧	Windows-1252 · 西歐	Windows-1252 · Western European	Windows-1252 · 西ヨーロッパ
+正在准备更新并等待授权…	正在準備更新並等待授權…	Preparing update and waiting for approval…	更新を準備し、承認を待っています…
+电子书排版超时，请确认文件完整且未损坏	電子書排版逾時，請確認檔案完整且未損壞	E-book layout timed out. Check that the file is complete and not corrupted.	電子書籍の組版がタイムアウトしました。ファイルが破損していないか確認してください。
+备份文件超过 512 MiB 上限	備份檔案超過 512 MiB 上限	Backup file exceeds the 512 MiB limit	バックアップファイルが 512 MiB の上限を超えています
+仅支持打开 http 或 https 链接	僅支援開啟 http 或 https 連結	Only http and https links are supported	http または https リンクのみ開けます

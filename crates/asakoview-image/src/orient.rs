@@ -3,11 +3,63 @@
 use image::{DynamicImage, GenericImageView, RgbaImage, metadata::Orientation};
 use rayon::prelude::*;
 
+/// 将 Orientation 编码为二面体群 D4 标准形式：(顺时针 90° 次数, 是否先水平翻转)。
+fn to_d4(o: Orientation) -> (u8, bool) {
+    use Orientation::*;
+    match o {
+        NoTransforms => (0, false),
+        Rotate90 => (1, false),
+        Rotate180 => (2, false),
+        Rotate270 => (3, false),
+        FlipHorizontal => (0, true),
+        Rotate270FlipH => (1, true),
+        FlipVertical => (2, true),
+        Rotate90FlipH => (3, true),
+    }
+}
+
+fn from_d4(rot: u8, flip: bool) -> Orientation {
+    use Orientation::*;
+    match (rot % 4, flip) {
+        (0, false) => NoTransforms,
+        (1, false) => Rotate90,
+        (2, false) => Rotate180,
+        (3, false) => Rotate270,
+        (0, true) => FlipHorizontal,
+        (1, true) => Rotate270FlipH,
+        (2, true) => FlipVertical,
+        (3, true) => Rotate90FlipH,
+        _ => unreachable!(),
+    }
+}
+
+/// 合成两次方向变换：等价于先执行 `first` 再执行 `second`，避免分块读取时做两次整块转置与分配。
+pub(super) fn compose(first: Orientation, second: Orientation) -> Orientation {
+    let (r1, f1) = to_d4(first);
+    let (r2, f2) = to_d4(second);
+    if f2 {
+        from_d4((r2 + 4 - r1) % 4, !f1)
+    } else {
+        from_d4((r2 + r1) % 4, f1)
+    }
+}
+
 pub(super) fn apply(mut image: DynamicImage, orientation: Orientation) -> RgbaImage {
     match orientation {
+        Orientation::NoTransforms => image.into_rgba8(),
         Orientation::Rotate90 => rotate(image.into_rgba8(), 1),
         Orientation::Rotate180 => rotate(image.into_rgba8(), 2),
         Orientation::Rotate270 => rotate(image.into_rgba8(), 3),
+        Orientation::Rotate90FlipH => {
+            let mut img = image.into_rgba8();
+            image::imageops::flip_horizontal_in_place(&mut img);
+            rotate(img, 3)
+        }
+        Orientation::Rotate270FlipH => {
+            let mut img = image.into_rgba8();
+            image::imageops::flip_horizontal_in_place(&mut img);
+            rotate(img, 1)
+        }
         _ => {
             image.apply_orientation(orientation);
             image.into_rgba8()
@@ -75,6 +127,34 @@ mod tests {
             assert_eq!(rotate(image.clone(), 2), imageops::rotate180(&image));
             assert_eq!(rotate(image.clone(), 3), imageops::rotate270(&image));
             assert_eq!(rotate(image.clone(), 4), image);
+        }
+    }
+
+    #[test]
+    fn compose_matches_sequential_apply_for_all_d4_pairs() {
+        use Orientation::*;
+        let all = [
+            NoTransforms,
+            Rotate90,
+            Rotate180,
+            Rotate270,
+            FlipHorizontal,
+            FlipVertical,
+            Rotate90FlipH,
+            Rotate270FlipH,
+        ];
+        let image = RgbaImage::from_fn(3, 5, |x, y| {
+            Rgba([(x * 50 + 1) as u8, (y * 40 + 2) as u8, 7, 255])
+        });
+        for a in all {
+            for b in all {
+                let seq = apply(
+                    DynamicImage::ImageRgba8(apply(DynamicImage::ImageRgba8(image.clone()), a)),
+                    b,
+                );
+                let direct = apply(DynamicImage::ImageRgba8(image.clone()), compose(a, b));
+                assert_eq!(seq, direct, "mismatch for {a:?} then {b:?}");
+            }
         }
     }
 }

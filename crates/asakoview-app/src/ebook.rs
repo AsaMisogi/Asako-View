@@ -70,9 +70,37 @@ pub fn converter() -> Result<PathBuf> {
         .context(MissingConverter)
 }
 
-fn identity(source: &Path) -> Result<u64> {
+/// 使用跨编译器版本稳定的 FNV-1a 64 位哈希作为阅读副本文件名，
+/// 避免升级 Rust 工具链后 DefaultHasher 算法变化导致历史标注与阅读副本失联。
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn stable_identity(source: &Path) -> Result<u64> {
     let info = fs::metadata(source)?;
-    // 仅用作缓存键，不读取整本书。排版参数变化时递增版本，避免套用旧版式。
+    let mtime = info
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a_bytes(h, &2u32.to_le_bytes());
+    h = fnv1a_bytes(h, source.to_string_lossy().as_bytes());
+    h = fnv1a_bytes(h, &info.len().to_le_bytes());
+    h = fnv1a_bytes(h, &mtime.as_secs().to_le_bytes());
+    h = fnv1a_bytes(h, &mtime.subsec_nanos().to_le_bytes());
+    Ok(h)
+}
+
+fn identity(source: &Path) -> Result<u64> {
+    stable_identity(source)
+}
+
+fn legacy_identity(source: &Path) -> Result<u64> {
+    let info = fs::metadata(source)?;
     let mut key = DefaultHasher::new();
     (1u32, source, info.len(), info.modified()?).hash(&mut key);
     Ok(key.finish())
@@ -80,7 +108,14 @@ fn identity(source: &Path) -> Result<u64> {
 
 pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
     let source = std::path::absolute(path)?;
-    let key = identity(&source)?;
+    // 兼容旧版 DefaultHasher 生成的已存在副本（可能已带有用户标注），新书统一使用稳定哈希。
+    if let Ok(old_key) = legacy_identity(&source) {
+        let old_target = cache.join(format!("{old_key:016x}.pdf"));
+        if old_target.is_file() {
+            return Ok(old_target);
+        }
+    }
+    let key = stable_identity(&source)?;
     let target = cache.join(format!("{key:016x}.pdf"));
     if target.is_file() {
         return Ok(target);
@@ -90,7 +125,7 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
     type Job = (u64, Weak<Mutex<()>>);
     static RUNNING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
     let guard = {
-        let mut running = RUNNING.lock().unwrap();
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         running.retain(|(_, job)| job.strong_count() != 0);
         if let Some(lock) = running
             .iter()
@@ -122,7 +157,7 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
         convert(&source, &output, stage.path())?;
     }
     ensure!(
-        identity(&source)? == key,
+        stable_identity(&source)? == key,
         tr("排版期间原书已变更，请重新打开")
     );
     ensure!(output.metadata()?.len() > 0, tr("未生成有效书页"));
@@ -147,7 +182,7 @@ fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let result = cmd
+    let mut result = cmd
         .current_dir(stage)
         .env("CALIBRE_CONFIG_DIRECTORY", stage.join("settings"))
         .arg(source)
@@ -172,10 +207,37 @@ fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
             "--pdf-page-margin-bottom",
             "36",
         ])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .context(tr("无法启动 Calibre 排版器"))?;
-    if !result.status.success() {
-        let err = String::from_utf8_lossy(&result.stderr);
+    let err_reader = result.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = result.try_wait()? {
+            break status;
+        }
+        // 为外部排版进程设置 180 秒上限，防止损坏电子书让 ebook-convert 永久卡死占锁。
+        if start.elapsed() > std::time::Duration::from_secs(180) {
+            let _ = result.kill();
+            let _ = result.wait();
+            if let Some(h) = err_reader {
+                let _ = h.join();
+            }
+            bail!(tr("电子书排版超时，请确认文件完整且未损坏"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    };
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
         let detail = err
             .lines()
             .rev()

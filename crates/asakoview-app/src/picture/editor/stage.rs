@@ -220,6 +220,8 @@ impl WorkspaceWindow {
         let editor = &pic(cx, id).editor;
         let cursor = if editor.stage.pan.is_some() {
             CursorStyle::ClosedHand
+        } else if self.space {
+            CursorStyle::OpenHand
         } else {
             CursorStyle::Crosshair
         };
@@ -231,7 +233,7 @@ impl WorkspaceWindow {
             if editor.stage.pan.is_none() && editor.stage.points.is_empty() {
                 return;
             }
-            if e.button == MouseButton::Middle {
+            if e.button == MouseButton::Middle || editor.stage.pan.is_some() {
                 editor.stage.pan = None;
             } else if let Some(op) = editor.finish_drag(e.position) {
                 this.preview_step(id, Step::Append(op), cx);
@@ -247,7 +249,14 @@ impl WorkspaceWindow {
             .cursor(cursor)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    // 按住空格 + 左键拖拽可直接平移编辑画布，方便触控板和无中键鼠标用户。
+                    if this.space && !matches!(this.modal, Modal::PictureText | Modal::BatchName(_))
+                    {
+                        pic_mut(cx, id).editor.stage.pan = Some(e.position);
+                        cx.notify();
+                        return;
+                    }
                     let editor = &mut pic_mut(cx, id).editor;
                     if editor.busy()
                         || editor.comparison.is_some()
@@ -264,6 +273,7 @@ impl WorkspaceWindow {
                             this.field = Default::default();
                         }
                         this.modal = Modal::PictureText;
+                        w.focus(&this.focus, cx);
                     } else {
                         editor.stage.points = vec![at];
                     }
@@ -290,7 +300,10 @@ impl WorkspaceWindow {
                 let editor = &mut pic_mut(cx, id).editor;
                 let stage = &mut editor.stage;
                 if let Some(previous) = stage.pan
-                    && e.pressed_button == Some(MouseButton::Middle)
+                    && matches!(
+                        e.pressed_button,
+                        Some(MouseButton::Middle | MouseButton::Left)
+                    )
                 {
                     stage.offset += e.position - previous;
                     stage.pan = Some(e.position);

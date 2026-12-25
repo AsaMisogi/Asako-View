@@ -8,7 +8,7 @@ use asakoview_core::{
 use async_channel::Sender;
 use pdfium_render::prelude::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env, fmt,
     path::PathBuf,
     sync::{
@@ -124,7 +124,7 @@ enum Job {
     ),
     Close(DocumentId, Tx<()>),
     Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
-    Text(DocumentId, usize, Tx<PageText>),
+    Text(DocumentId, usize, bool, Tx<PageText>),
     Search {
         doc: DocumentId,
         query: String,
@@ -217,6 +217,10 @@ impl PdfEngine {
     ) -> Reply<Raster> {
         self.submit(priority, |tx| Job::Paint(key, generation, ticket, tx))
     }
+    /// 低优先级文本提取（专供后台全文导出），不抢占前台翻页渲染且不污染热页缓存。
+    pub fn page_text_low(&self, id: DocumentId, page: usize) -> Reply<PageText> {
+        self.submit(Priority::Search, |tx| Job::Text(id, page, false, tx))
+    }
     fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
         let (tx, rx) = async_channel::bounded(1);
         if self.0.send((p, build(tx.clone()))).is_err() {
@@ -242,7 +246,7 @@ impl DocumentBackend for PdfEngine {
         self.render_tracked(key, priority, viewport_gen, PaintTicket::new(priority, 0))
     }
     fn page_text(&self, id: DocumentId, page: usize) -> Reply<PageText> {
-        self.submit(Priority::Text, |tx| Job::Text(id, page, tx))
+        self.submit(Priority::Text, |tx| Job::Text(id, page, true, tx))
     }
     fn search(&self, id: DocumentId, query: String) -> Reply<Vec<SearchMatch>> {
         self.submit(Priority::Search, |reply| Job::Search {
@@ -255,10 +259,13 @@ impl DocumentBackend for PdfEngine {
     }
 }
 
-/// 字段按声明顺序析构：先释放页再关文档。连续瓦片复用当前页的解析、图像解码缓存；
-/// 搜索借用临时页，避免把正在看的热页挤掉。
+/// 字段按声明顺序析构：先释放热页缓存再关文档。
+/// 保留最近 4 页小 LRU（覆盖双页对开与跨页滚动），避免交错渲染时反复 LoadPage/ClosePage；
+/// 搜索与后台导出借用临时页，避免把正在看的热页挤掉。
+const HOT_PAGES: usize = 4;
+
 struct Book<'a> {
-    hot: Option<(usize, PdfPage<'a>)>,
+    hot: VecDeque<(usize, PdfPage<'a>)>,
     doc: PdfDocument<'a>,
     path: PathBuf,
     layer: Option<NativeLayer>,
@@ -323,7 +330,7 @@ impl<'a> Book<'a> {
         };
         Ok((
             Self {
-                hot: None,
+                hot: VecDeque::with_capacity(HOT_PAGES),
                 doc,
                 path,
                 layer,
@@ -333,24 +340,40 @@ impl<'a> Book<'a> {
         ))
     }
     fn page(&mut self, i: usize) -> Result<&PdfPage<'a>> {
-        if self.hot.as_ref().map(|v| v.0) != Some(i) {
-            let mut page = self.doc.pages().get(i.try_into()?)?;
-            if let Some(layer) = &self.layer
-                && layer.pages.contains(&i)
+        if let Some(pos) = self.hot.iter().position(|(idx, _)| *idx == i) {
+            if pos + 1 < self.hot.len()
+                && let Some(entry) = self.hot.remove(pos)
             {
-                // 仅删除阅读句柄中的镜像，避免本地矢量层与瓦片各画一次。绝不保存该句柄。
-                let prefix = layer.prefix();
-                let list = page.annotations_mut();
-                for j in list.as_range().rev() {
-                    let a = list.get(j)?;
-                    if a.name().is_some_and(|name| name.starts_with(&prefix)) {
-                        list.delete_annotation(a)?;
-                    }
+                self.hot.push_back(entry);
+            }
+            return Ok(&self.hot.back().unwrap().1);
+        }
+        let mut page = self.doc.pages().get(i.try_into()?)?;
+        if let Some(layer) = &self.layer
+            && layer.pages.contains(&i)
+        {
+            // 仅删除阅读句柄中的镜像，避免本地矢量层与瓦片各画一次。绝不保存该句柄。
+            let prefix = layer.prefix();
+            let list = page.annotations_mut();
+            for j in list.as_range().rev() {
+                let a = list.get(j)?;
+                if a.name().is_some_and(|name| name.starts_with(&prefix)) {
+                    list.delete_annotation(a)?;
                 }
             }
-            self.hot = Some((i, page));
         }
-        Ok(&self.hot.as_ref().unwrap().1)
+        if self.hot.len() >= HOT_PAGES {
+            self.hot.pop_front();
+        }
+        self.hot.push_back((i, page));
+        Ok(&self.hot.back().unwrap().1)
+    }
+    fn extract_transient(&self, i: usize) -> Result<PageText> {
+        if let Some((_, page)) = self.hot.iter().find(|(idx, _)| *idx == i) {
+            return text::extract(page);
+        }
+        let page = self.doc.pages().get(i.try_into()?)?;
+        text::extract(&page)
     }
     fn search_step(
         &self,
@@ -359,9 +382,7 @@ impl<'a> Book<'a> {
         batch: &mut SearchBatch,
         preview: bool,
     ) -> Result<bool> {
-        if let Some((n, page)) = &self.hot
-            && *n == index
-        {
+        if let Some((_, page)) = self.hot.iter().find(|(n, _)| *n == index) {
             text::search_page(page, index, query, batch, preview)?;
         } else {
             let page = self.doc.pages().get(index.try_into()?)?;
@@ -374,6 +395,7 @@ impl<'a> Book<'a> {
 fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
     let mut books: HashMap<DocumentId, Book> = HashMap::new();
     let mut queue = PriorityQueue::default();
+    let mut scratch = Vec::new();
     loop {
         // 每个原生调用之间接收新请求。没有任务时阻塞休眠，不轮询占用 CPU。
         for (p, job) in rx.try_iter() {
@@ -387,7 +409,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 let _ = reply.try_send(Err(Cancelled.into()));
                 false
             }
-            Job::Text(_, _, reply) if reply.is_closed() => false,
+            Job::Text(_, _, _, reply) if reply.is_closed() => false,
             Job::Search { reply, .. } if reply.closed() => false,
             _ => true,
         });
@@ -419,6 +441,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     )?;
                     if copy.is_none() {
                         b.stamp = saved;
+                        b.layer = Some(layer);
                     }
                     Ok(())
                 })();
@@ -459,7 +482,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     if !generation.is_current() {
                         return Err(Cancelled.into());
                     }
-                    renderer::render(page, key.rotation, key.layer)
+                    renderer::render(page, key.rotation, key.layer, &mut scratch)
                 })();
                 // 同步 PDFium 调用不能从外部杀掉；渲染期间失效的像素不回传、不进入图集。
                 let _ = reply.try_send(if generation.is_current() {
@@ -468,14 +491,16 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     Err(Cancelled.into())
                 });
             }
-            Job::Text(id, i, reply) => {
+            Job::Text(id, i, cache_hot, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.try_send(
-                        books
-                            .get_mut(&id)
-                            .context("文档已关闭")
-                            .and_then(|b| text::extract(b.page(i)?)),
-                    );
+                    let _ =
+                        reply.try_send(books.get_mut(&id).context("文档已关闭").and_then(|b| {
+                            if cache_hot {
+                                text::extract(b.page(i)?)
+                            } else {
+                                b.extract_transient(i)
+                            }
+                        }));
                 }
             }
             Job::Search {

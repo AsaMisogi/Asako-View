@@ -101,10 +101,15 @@ impl Split {
                 s.freeze();
                 if pages != 0 {
                     s.jump(s.current().saturating_add_signed(pages));
+                    if dx != 0. {
+                        let b = s.extent(s.view.zoom());
+                        s.pixels((dx * b.width, 0.));
+                    }
+                } else {
+                    let b = s.extent(s.view.zoom());
+                    let (_, span) = motion::limits(b.height, s.dimensions.1);
+                    s.pixels((dx * b.width, dy * span));
                 }
-                let b = s.extent(s.view.zoom());
-                let (_, span) = motion::limits(b.height, s.dimensions.1);
-                s.pixels((dx * b.width, dy * span));
                 s.advance();
             }
         }
@@ -133,7 +138,7 @@ impl Split {
         } else {
             (if self.stacked { 120f32 } else { 240f32 }).min(space / n as f32)
         };
-        let mut total = weights.iter().sum::<f32>();
+        let mut total = weights.iter().sum::<f32>().max(1e-6);
         self.rects.clear();
         let mut left = 0.;
         for (i, &weight) in weights.iter().enumerate() {
@@ -141,7 +146,7 @@ impl Split {
             let w = if after == 0. {
                 space.max(0.)
             } else {
-                let share = space * weight / total;
+                let share = space * weight / total.max(1e-6);
                 let ideal = if aspects.is_some() {
                     share
                 } else {

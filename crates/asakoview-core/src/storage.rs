@@ -387,6 +387,8 @@ fn install(root: &Path, stage: &Path) -> Result<()> {
             let dest = root.join(name);
             let restore = if existed {
                 fs::rename(old.join(name), dest)
+            } else if dest.is_dir() {
+                fs::remove_dir_all(dest)
             } else if dest.exists() {
                 fs::remove_file(dest)
             } else {

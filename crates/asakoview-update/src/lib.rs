@@ -8,7 +8,7 @@ pub mod publish;
 
 #[cfg(windows)]
 pub use install::machine::maintenance;
-pub use install::{ApprovalFailed, Ready, run_helper, started};
+pub use install::{ApprovalFailed, Ready, cleanup_old_stages, run_helper, started};
 pub use transport::{Offer, Source, check, download};
 
 /// 普通开发构建没有发布者公钥，只允许查看公开发布和下载，不自替换。

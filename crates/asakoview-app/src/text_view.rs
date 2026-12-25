@@ -995,11 +995,12 @@ impl Painter<'_> {
                     }))
             }
             BlockKind::Image { url, alt, .. } => {
+                let decoded = percent_encoding::percent_decode_str(url).decode_utf8_lossy();
                 let path = file
                     .path
                     .as_deref()
                     .and_then(Path::parent)
-                    .map(|p| p.join(url.replace("%20", " ")));
+                    .map(|p| p.join(decoded.as_ref()));
                 let label = if alt.trim().is_empty() {
                     tr("插图暂不可用").to_string()
                 } else {

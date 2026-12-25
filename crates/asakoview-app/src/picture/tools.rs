@@ -90,8 +90,49 @@ fn slideshow_units_keep_independent_rates_and_limits() {
     assert_eq!(s.rate(), 3);
 }
 
+#[cfg(windows)]
+fn local_offset() -> Option<time::UtcOffset> {
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let (mut sys, mut loc) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    unsafe {
+        GetSystemTime(&mut sys);
+        GetLocalTime(&mut loc);
+    }
+    let to_dt = |t: windows_sys::Win32::Foundation::SYSTEMTIME| -> Option<time::PrimitiveDateTime> {
+        let month = time::Month::try_from(t.wMonth as u8).ok()?;
+        let date = time::Date::from_calendar_date(t.wYear as i32, month, t.wDay as u8).ok()?;
+        let tm = time::Time::from_hms(t.wHour as u8, t.wMinute as u8, t.wSecond as u8).ok()?;
+        Some(time::PrimitiveDateTime::new(date, tm))
+    };
+    let diff = (to_dt(loc)? - to_dt(sys)?).whole_seconds();
+    let mins = ((diff + if diff >= 0 { 30 } else { -30 }) / 60) as i32;
+    time::UtcOffset::from_whole_seconds(mins * 60).ok()
+}
+
+fn format_time(t: std::time::SystemTime) -> String {
+    let utc = time::OffsetDateTime::from(t);
+    #[cfg(windows)]
+    if let Some(offset) = local_offset() {
+        let dt = utc.to_offset(offset);
+        return format!(
+            "{} {:02}:{:02}:{:02}",
+            dt.date(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        );
+    }
+    format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        utc.date(),
+        utc.hour(),
+        utc.minute(),
+        utc.second()
+    )
+}
+
 /// 仅在用户点开详情时读文件头。截断元数据输入和超长字段，避免 MakerNote 挤占 UI。
-fn metadata(path: &Path) -> Vec<(String, String)> {
+fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, String)> {
     let mut rows = vec![(tr("路径").into(), path.display().to_string())];
     let Ok(file) = std::fs::File::open(path) else {
         return rows;
@@ -106,35 +147,37 @@ fn metadata(path: &Path) -> Vec<(String, String)> {
             (tr("修改时间"), m.modified()),
         ] {
             if let Ok(time) = time {
-                let date = time::OffsetDateTime::from(time);
-                rows.push((
-                    name.into(),
-                    format!(
-                        "{} {:02}:{:02}:{:02} UTC",
-                        date.date(),
-                        date.hour(),
-                        date.minute(),
-                        date.second()
-                    ),
-                ));
+                rows.push((name.into(), format_time(time)));
             }
         }
     }
     let mut bytes = Vec::new();
-    if file.take(4 << 20).read_to_end(&mut bytes).is_err() {
+    if file.take(512 << 10).read_to_end(&mut bytes).is_err() {
         return rows;
     }
+    let mut has_size = false;
     if bytes.len() >= 26 && bytes.starts_with(b"8BPS") {
         let height = u32::from_be_bytes(bytes[14..18].try_into().unwrap());
         let width = u32::from_be_bytes(bytes[18..22].try_into().unwrap());
         let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
-        let mode = if bytes[25] == 3 { "RGB" } else { "Gray" };
+        let mode = match u16::from_be_bytes([bytes[24], bytes[25]]) {
+            0 => "Bitmap",
+            1 => "Gray",
+            2 => "Indexed",
+            3 => "RGB",
+            4 => "CMYK",
+            7 => "Multichannel",
+            8 => "Duotone",
+            9 => "Lab",
+            _ => "Unknown",
+        };
         rows.push((
             tr("实际格式").into(),
             if bytes[5] == 2 { "PSB" } else { "PSD" }.into(),
         ));
         rows.push((tr("原始尺寸").into(), format!("{width} × {height} px")));
         rows.push((tr("像素格式").into(), format!("{mode} · {depth} bit")));
+        has_size = true;
     } else if let Ok(kind) = image::guess_format(&bytes) {
         rows.push((tr("实际格式").into(), format!("{kind:?}")));
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), kind);
@@ -151,7 +194,13 @@ fn metadata(path: &Path) -> Vec<(String, String)> {
                 tr("像素格式").into(),
                 format!("{:?}", decoder.original_color_type()),
             ));
+            has_size = true;
         }
+    } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        rows.push((tr("实际格式").into(), ext.to_ascii_uppercase()));
+    }
+    if !has_size && let Some((w, h)) = decoded_size {
+        rows.push((tr("原始尺寸").into(), format!("{w} × {h} px")));
     }
     if let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)) {
         for f in exif
@@ -199,9 +248,11 @@ impl WorkspaceWindow {
                     w.focus(&self.focus, cx);
                 }
                 if tool == Tool::Details && pic(cx, id).details.is_none() {
-                    let path = pic(cx, id).path.clone();
+                    let p = pic(cx, id);
+                    let path = p.path.clone();
+                    let decoded_size = p.assets.get(&path).and_then(|a| a.size);
                     let job = cx.background_spawn(async move {
-                        let rows = metadata(&path);
+                        let rows = metadata(&path, decoded_size);
                         (path, rows)
                     });
                     cx.spawn(async move |_, cx| {

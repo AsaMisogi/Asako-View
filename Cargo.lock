@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -220,6 +220,7 @@ dependencies = [
  "raw-window-handle",
  "rayon",
  "roxmltree",
+ "serde",
  "serde_json",
  "tempfile",
  "time",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -250,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -270,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "roxmltree",
@@ -281,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -292,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -305,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-shell"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "asakoview-core",
  "windows 0.62.2",
@@ -314,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -326,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "0.18.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "embed-resource",

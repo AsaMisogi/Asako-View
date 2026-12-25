@@ -24,6 +24,7 @@ encoding_rs.workspace = true
 async-channel.workspace = true
 asakoview-text = { path = "../asakoview-text" }
 asakoview-office = { path = "../asakoview-office" }
+serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }

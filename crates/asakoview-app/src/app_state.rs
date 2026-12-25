@@ -224,6 +224,7 @@ impl DocumentSession {
         let caps = meta.capabilities();
         if caps.spread_layout {
             layout.arrange(config.page_layout, config.spread_order);
+            layout.set_cover_page(config.double_cover_page);
         }
         let paged = (caps.paginated && config.scroll_mode == ScrollMode::Paged).then_some(0);
         Self {
@@ -669,36 +670,24 @@ impl AppState {
             return false;
         }
         let current = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
-        if let Some(b) = self
+        if let Some(pos) = self
             .config
             .bookmarks
-            .iter_mut()
-            .find(|b| b.path == current.path)
+            .iter()
+            .position(|b| b.path == current.path)
         {
-            if *b == current {
+            if self.config.bookmarks[pos] == current {
                 return false;
             }
-            *b = current;
-        } else {
-            self.config.bookmarks.push(current);
+            self.config.bookmarks.remove(pos);
+        }
+        self.config.bookmarks.push(current);
+        const MAX_BOOKMARKS: usize = 1000;
+        if self.config.bookmarks.len() > MAX_BOOKMARKS {
+            let excess = self.config.bookmarks.len() - MAX_BOOKMARKS;
+            self.config.bookmarks.drain(..excess);
         }
         true
-    }
-    /// 同一 DocumentId 的所有窗口共享像素版本。原书写回成功时在同一次主线程更新中
-    /// 废止每条会话时间线并清空该书 LRU，保证相邻倍率检索永远看不到旧版本。
-    /// 旋转、夜读已由 Key 区分，不必清空其他窗口仍在显示的变体；重开有新 DocumentId。
-    pub fn written(document: DocumentId, cx: &mut App) {
-        let a = state(cx);
-        for s in a
-            .sessions
-            .values_mut()
-            .filter_map(TabEntry::pdf_mut)
-            .filter(|s| s.meta.id == document)
-        {
-            s.invalidate_content();
-        }
-        let removed = a.cache.lru.remove_where(|k| k.0.document == document);
-        release(removed, None, cx);
     }
     /// 标签切走只撤销请求，已有页面由全局 LRU 按预算回收；最后一个引用关闭再主动清理。
     /// 拆窗不经过此处，保留在途请求及其代次。
@@ -761,17 +750,27 @@ impl AppState {
     }
 }
 
+/// 编译期构建夜读暖灰反色查找表，避免每张瓦片光栅化完成后在栈上重复计算 768 次。
+const fn night_lut(low: u8, high: u8) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        out[i] = high - ((high - low) as usize * i / 255) as u8;
+        i += 1;
+    }
+    out
+}
+const NIGHT_B: [u8; 256] = night_lut(37, 193);
+const NIGHT_G: [u8; 256] = night_lut(32, 215);
+const NIGHT_R: [u8; 256] = night_lut(29, 224);
+
 /// BGRA 直接交给 GPUI，不交换红蓝。夜读以暖灰替换高亮白纸，并压低墨色的峰值亮度。
 fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     if night {
-        let table = |low: u8, high: u8| {
-            std::array::from_fn::<_, 256, _>(|i| high - ((high - low) as usize * i / 255) as u8)
-        };
-        let (b, g, red) = (table(37, 193), table(32, 215), table(29, 224));
         for p in r.bgra.as_chunks_mut::<4>().0 {
-            p[0] = b[p[0] as usize];
-            p[1] = g[p[1] as usize];
-            p[2] = red[p[2] as usize];
+            p[0] = NIGHT_B[p[0] as usize];
+            p[1] = NIGHT_G[p[1] as usize];
+            p[2] = NIGHT_R[p[2] as usize];
         }
     }
     let pixels = image::RgbaImage::from_raw(r.width, r.height, r.bgra)
@@ -878,7 +877,8 @@ pub fn dispatch(cx: &mut App) {
             continue;
         }
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
-        if a.cache.lru.get(&key).is_some() {
+        // 使用 contains 只查存在性不刷新 LRU，避免高优底图反被后遍历的低优预取推向淘汰端。
+        if a.cache.lru.contains(&key) {
             s.failures.remove(&key);
         } else if s
             .failures

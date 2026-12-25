@@ -15,6 +15,13 @@ struct Job {
     target: batch::Target,
 }
 
+pub(super) fn is_editable_picture(path: &Path) -> bool {
+    DocumentKind::from_path(path) == Some(DocumentKind::Image)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
 fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>>> + use<> {
     let files = cx.prompt_for_paths(gpui::PathPromptOptions {
         files: true,
@@ -27,10 +34,7 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
             return Ok(None);
         };
         ensure!(
-            !inputs.is_empty()
-                && inputs
-                    .iter()
-                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
+            !inputs.is_empty() && inputs.iter().all(|p| is_editable_picture(p)),
             tr("批量导出只接受支持的图片格式")
         );
         Ok(Some(inputs))
@@ -289,11 +293,20 @@ impl WorkspaceWindow {
         let stamp = preview.source;
         let input = p.path.clone();
         let format = e.format;
-        let name = engine::suggested_name(&input, format);
+        let name = engine::suggested_name_with_suffix(&input, format, tr("-副本"));
+        // 打开系统保存框期间锁定编辑操作，防止重复弹窗或修改修订号后静默丢弃保存。
+        pic_mut(cx, id).editor.confirming = true;
         let save = cx.prompt_for_new_path(input.parent().unwrap_or(Path::new(".")), Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let result = save.await.map_err(anyhow::Error::from).and_then(|v| v);
             let _ = this.update_in(cx, |this, _, cx| {
+                if let Some(p) = state(cx)
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(TabEntry::picture_mut)
+                {
+                    p.editor.confirming = false;
+                }
                 let Some(e) = pending(cx, id, revision) else {
                     return;
                 };
@@ -317,6 +330,7 @@ impl WorkspaceWindow {
                     }
                     _ => {}
                 }
+                cx.notify();
             });
         })
         .detach();

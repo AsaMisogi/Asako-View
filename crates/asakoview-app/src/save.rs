@@ -480,9 +480,12 @@ impl WorkspaceWindow {
                     let old_lang = f.lang;
                     let changed = f.path.as_ref() != Some(&path);
                     f.key = key;
-                    f.lang = f
-                        .manual_lang
-                        .unwrap_or_else(|| SyntaxLang::detect(&path, f.buf.text()));
+                    f.lang = if f.office.is_some() {
+                        SyntaxLang::Plain
+                    } else {
+                        f.manual_lang
+                            .unwrap_or_else(|| SyntaxLang::detect(&path, f.buf.text()))
+                    };
                     f.kind = DocumentKind::from_path(&path).unwrap_or(DocumentKind::PlainText);
                     if changed {
                         f.block = None;

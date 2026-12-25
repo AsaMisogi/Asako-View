@@ -77,6 +77,48 @@ fn name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+/// Windows 下精确区分真正的符号链接/目录联接与 OneDrive/云盘等良性重解析点，
+/// 避免把带 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 的同步文件夹误判为链接而禁用。
+#[cfg(windows)]
+fn is_windows_link(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const INVALID_HANDLE: isize = -1;
+    #[repr(C)]
+    struct FindData {
+        attrs: u32,
+        _creation: [u32; 2],
+        _access: [u32; 2],
+        _write: [u32; 2],
+        _size_hi: u32,
+        _size_lo: u32,
+        reparse_tag: u32,
+        _reserved1: u32,
+        _name: [u16; 260],
+        _alt: [u16; 14],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstFileW(name: *const u16, data: *mut FindData) -> isize;
+        fn FindClose(handle: isize) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data: FindData = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE {
+        return false;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    data.attrs & 0x400 != 0
+        && matches!(
+            data.reparse_tag,
+            IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+        )
+}
+
 fn children(root: &Path, depth: usize) -> std::io::Result<Vec<Entry>> {
     let mut rows = vec![];
     for entry in std::fs::read_dir(root)?.flatten() {
@@ -85,15 +127,16 @@ fn children(root: &Path, depth: usize) -> std::io::Result<Vec<Entry>> {
         };
         let path = entry.path();
         let dir = kind.is_dir();
-        // 不沿目录联接或符号链接离开用户选择的树根。
+        // 仅拦截真正的符号链接和目录联接，放行 OneDrive/网盘等云同步重解析点目录。
         #[cfg(windows)]
         let link = {
             use std::os::windows::fs::MetadataExt;
             kind.is_symlink()
-                || dir
+                || (dir
                     && entry
                         .metadata()
                         .is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+                    && is_windows_link(&path))
         };
         #[cfg(not(windows))]
         let link = kind.is_symlink();
@@ -138,7 +181,10 @@ impl Tree {
         }
     }
     pub(crate) fn index_of(&self, path: &Path) -> Option<usize> {
-        self.rows.iter().position(|entry| entry.path == path)
+        let key = file_key(path);
+        self.rows
+            .iter()
+            .position(|entry| file_key(&entry.path) == key)
     }
     fn filter_rows(&mut self) {
         self.visible = self

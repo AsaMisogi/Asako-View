@@ -344,11 +344,15 @@ impl WorkspaceWindow {
                             s.release(now);
                             state(cx).remember(id);
                         }
-                        if let Drag::Ink(id) = drag
-                            && this.nav.reading() == Some(id)
-                        {
-                            this.extend_ink(id, e.position, cx);
-                            this.finish_ink(id, cx);
+                        if let Drag::Ink(id) = drag {
+                            if this.nav.reading() == Some(id) {
+                                this.extend_ink(id, e.position, cx);
+                                this.finish_ink(id, cx);
+                            } else if let Some(s) =
+                                state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
+                            {
+                                s.draft = None;
+                            }
                         }
                         if let Drag::Tab(d) = drag {
                             dock::set_target(None, cx);

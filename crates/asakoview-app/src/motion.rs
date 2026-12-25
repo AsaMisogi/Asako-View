@@ -49,23 +49,55 @@ impl PanSamples {
 
 /// GPUI 在 Windows 已把 WM_MOUSEWHEEL 乘以「每格滚动行数」；Shift 和横轮则是字符数。
 /// 只读系统参数，还原物理格数，保留高精度滚轮的小数格与同一事件合并的多格。
+/// 使用 1 秒短 TTL 线程局部缓存减少高频滚轮的 Win32 系统调用，并兼容
+/// 「一次滚动一个屏幕」（`WHEEL_PAGESCROLL = u32::MAX`），避免除以 u32::MAX 导致滚轮失灵。
 pub fn notches(lines: f32, horizontal: bool) -> f64 {
     if lines == 0. {
         return 0.;
     }
     #[cfg(windows)]
     {
+        use std::cell::Cell;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let action = if horizontal {
-            SPI_GETWHEELSCROLLCHARS
-        } else {
-            SPI_GETWHEELSCROLLLINES
-        };
-        let mut count = 0u32;
-        // SAFETY: 两个 GET 操作都只写入一个 UINT，不发送设置变更。
-        if unsafe { SystemParametersInfoW(action, 0, (&raw mut count).cast(), 0) } != 0 && count > 0
-        {
+        thread_local! {
+            static CACHE: Cell<(Instant, u32, u32)> = Cell::new((
+                Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now),
+                0,
+                0,
+            ));
+        }
+        let now = Instant::now();
+        let count = CACHE.with(|slot| {
+            let (at, mut v_lines, mut h_chars) = slot.get();
+            if now.saturating_duration_since(at) >= Duration::from_secs(1) {
+                let mut v = 0u32;
+                let mut h = 0u32;
+                // SAFETY: 两个 GET 操作都只写入一个 UINT，不发送设置变更。
+                if unsafe {
+                    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut v).cast(), 0)
+                } != 0
+                {
+                    v_lines = v;
+                }
+                if unsafe {
+                    SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, (&raw mut h).cast(), 0)
+                } != 0
+                {
+                    h_chars = h;
+                }
+                slot.set((now, v_lines, h_chars));
+            }
+            if horizontal { h_chars } else { v_lines }
+        });
+        // Windows 选择「一次滚动一个屏幕」时返回 WHEEL_PAGESCROLL (u32::MAX)；
+        // 此时 GPUI 按每格 1 页或标准行数换算，切不可除以 u32::MAX。
+        if count > 0 && count != u32::MAX {
             return lines as f64 / count as f64;
+        }
+        if count == u32::MAX {
+            return (lines as f64 / 3.).clamp(-6., 6.);
         }
     }
     let _ = horizontal;
@@ -169,7 +201,7 @@ impl Kinetics {
         while self
             .trail
             .front()
-            .is_some_and(|(t, _)| time.duration_since(*t).as_millis() > 80)
+            .is_some_and(|(t, _)| time.saturating_duration_since(*t).as_millis() > 80)
         {
             self.trail.pop_front();
         }
@@ -185,13 +217,13 @@ impl Kinetics {
     fn release(&mut self, now: Instant) -> Option<XY> {
         let samples = std::mem::take(&mut self.trail);
         let &(t, end) = samples.back()?;
-        if now.duration_since(t).as_millis() > 45 {
+        if now.saturating_duration_since(t).as_millis() > 45 {
             return None;
         }
         let &(start, p) = samples
             .iter()
-            .find(|(t, _)| now.duration_since(*t).as_millis() <= 80)?;
-        let dt = now.duration_since(start).as_secs_f64();
+            .find(|(t, _)| now.saturating_duration_since(*t).as_millis() <= 80)?;
+        let dt = now.saturating_duration_since(start).as_secs_f64();
         if dt == 0. {
             return None;
         }
@@ -320,7 +352,7 @@ impl DocumentSession {
         let (w, h, _) = dims;
         let (old_w, old_h, _) = self.dimensions;
         self.dimensions = dims;
-        if (w, h) == (old_w, old_h) {
+        if (w, h) == (old_w, old_h) || w <= 48. || h <= 48. {
             return;
         }
         // 对开或切页时，侧栏伸缩也会改变可用纸宽。两端同时重投影，不重启滚动时钟；
@@ -338,7 +370,9 @@ impl DocumentSession {
                 let row = self.layout.row_of(page);
                 let old = self.layout.row_bounds(row, v.zoom());
                 let anchor = (v.scroll_y - old.y + old_h * 0.35) / v.zoom();
-                let z = self.layout.fit_zoom(page, w - 32., h - 24., width);
+                let z = self
+                    .layout
+                    .fit_zoom(page, (w - 32.).max(1.), (h - 24.).max(1.), width);
                 let offset = v.scroll_y - old.y;
                 v.zoom_at(&self.layout, (0., 0.), z);
                 let new = self.layout.row_bounds(row, v.zoom());

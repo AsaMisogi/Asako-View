@@ -75,13 +75,18 @@ impl WorkspaceWindow {
         let outline = &s.meta.outline;
         let current = s.current_at(v);
         let spread = s.layout.spread_range(current);
-        let chapter = outline
-            .iter()
-            .enumerate()
-            .filter_map(|(i, item)| item.page.filter(|p| *p <= current).map(|p| (p, i)))
-            .max()
-            .map(|(_, i)| i);
         let thumb = self.drawer == 1;
+        // 仅在目录页签下计算当前高亮章节，避免在缩略图/标注页签每帧全扫数千项大纲。
+        let chapter = (self.drawer == 0)
+            .then(|| {
+                outline
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| item.page.filter(|p| *p <= current).map(|p| (p, i)))
+                    .max()
+                    .map(|(_, i)| i)
+            })
+            .flatten();
         if self.drawer == 2 && !app(cx).notes.list(&s.meta).is_empty() {
             return panel.child(self.marks_panel(id, cx));
         }
@@ -325,12 +330,18 @@ impl WorkspaceWindow {
                                 } else {
                                     let s = doc(cx, id);
                                     let o = &s.meta.outline[i];
-                                    (
-                                        o.title.clone(),
-                                        o.depth,
-                                        o.page,
-                                        o.page == Some(s.source.current()),
-                                    )
+                                    let cur_page = s.source.current();
+                                    let active = s
+                                        .meta
+                                        .outline
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, item)| {
+                                            item.page.filter(|p| *p <= cur_page).map(|p| (p, idx))
+                                        })
+                                        .max()
+                                        .map(|(_, idx)| idx);
+                                    (o.title.clone(), o.depth, o.page, active == Some(i))
                                 };
                             div().h(px(35.)).px_2().child(
                                 row()

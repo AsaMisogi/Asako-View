@@ -92,8 +92,22 @@ pub(crate) fn search_page(
     Ok(())
 }
 
-/// PDFium 可以跨中文字符间的排版空格或软换行匹配。先走连续文本，
-/// 计数不一致时再压紧排版空白；仅改变列表文摘，不影响原始高亮坐标。
+/// PDFium 可以跨中文字符间的排版空格或软换行匹配，并执行 Unicode 大小写无关搜索。
+/// 先走连续文本，计数不一致时再压紧排版空白；仅改变列表文摘，不影响原始高亮坐标。
+fn fold_with_map(text: &str) -> (String, Vec<usize>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len());
+    for (byte_pos, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            let start = folded.len();
+            folded.push(lc);
+            map.resize(folded.len(), byte_pos);
+            let _ = start;
+        }
+    }
+    (folded, map)
+}
+
 fn excerpts(text: &str, query: &str, count: usize, output: &mut Vec<String>) {
     let start = output.len();
     for compact in [false, true] {
@@ -110,22 +124,41 @@ fn excerpts(text: &str, query: &str, count: usize, output: &mut Vec<String>) {
         if query.is_empty() {
             break;
         }
-        for (at, _) in text
-            .to_ascii_lowercase()
-            .match_indices(&query.to_ascii_lowercase())
-            .take(count + 1)
-        {
-            let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
-            let right = text[at..]
-                .char_indices()
-                .nth(35)
-                .map_or(text.len(), |p| at + p.0);
-            output.push(
-                text[left..right]
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
+        let folded_query = query.to_lowercase();
+        if text.is_ascii() && query.is_ascii() {
+            for (at, _) in text
+                .to_ascii_lowercase()
+                .match_indices(&folded_query)
+                .take(count + 1)
+            {
+                let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
+                let right = text[at..]
+                    .char_indices()
+                    .nth(35)
+                    .map_or(text.len(), |p| at + p.0);
+                output.push(
+                    text[left..right]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        } else {
+            let (folded_text, byte_map) = fold_with_map(text);
+            for (folded_at, _) in folded_text.match_indices(&folded_query).take(count + 1) {
+                let at = byte_map.get(folded_at).copied().unwrap_or(0);
+                let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
+                let right = text[at..]
+                    .char_indices()
+                    .nth(35)
+                    .map_or(text.len(), |p| at + p.0);
+                output.push(
+                    text[left..right]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
         }
         if output.len() == start + count {
             return;
@@ -141,4 +174,12 @@ fn cross_line_preview_does_not_shift_later_pages() {
     excerpts("有\r\n戏 剧", "戏剧", 1, &mut result);
     excerpts("字形缺失", "戏剧", 2, &mut result);
     assert_eq!(result, ["前一页", "有戏剧", "", ""]);
+}
+
+#[test]
+fn unicode_case_insensitive_excerpts_preserve_context() {
+    let mut result = vec![];
+    excerpts("Hallo Über Welt", "über", 1, &mut result);
+    excerpts("Café Paris", "CAFÉ", 1, &mut result);
+    assert_eq!(result, ["Hallo Über Welt", "Café Paris"]);
 }

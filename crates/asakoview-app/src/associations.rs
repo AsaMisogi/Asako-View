@@ -492,6 +492,10 @@ mod windows {
             verbs(HKEY_CURRENT_USER, &exe, false, false)?;
             explorer::remove(Path::new(&exe).parent().unwrap())?;
             autostart::remove_if_owned()?;
+            // 清理本程序写入的右键菜单状态键值，避免卸载后残留孤立注册表项。
+            if read(caps, "ApplicationIcon").is_none() {
+                let _ = remove_key(HKEY_CURRENT_USER, MENU_STATE);
+            }
         }
         Ok(())
     }
@@ -538,6 +542,14 @@ mod windows {
         );
     }
 }
+#[cfg(windows)]
+pub fn refresh_menu_titles() {
+    let status = windows::menu_status();
+    if status.enabled {
+        let _ = windows::menu(true, status.grouped, false);
+    }
+}
+
 #[cfg(windows)]
 pub fn setup() -> anyhow::Result<bool> {
     let mut args = std::env::args_os().skip(1);

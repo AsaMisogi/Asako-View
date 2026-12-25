@@ -72,7 +72,15 @@ fn gif(input: &mut (impl Read + Seek), table: &mut Timeline) -> Result<()> {
     palette(input, screen[10])?;
     let mut delay = 0;
     loop {
-        match read::<1>(input)?[0] {
+        let marker = match read::<1>(input) {
+            Ok([b]) => b,
+            // 网络上大量 GIF 缺少末尾 0x3b 结束字节但前面帧完整；已解析多帧时视为正常结束。
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && table.count() > 1 => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match marker {
             0x3b => return Ok(()),
             0x21 => {
                 if read::<1>(input)?[0] == 0xf9 {

@@ -81,6 +81,28 @@ fn value(n: Node, shared: &[String]) -> Result<String> {
     Ok(v.replace('\n', "⏎").replace('\t', "⇥").replace('\r', ""))
 }
 
+/// 规范化 OOXML 关系表中的相对或绝对 Target 路径，兼容 `/xl/...`、`xl/...` 与 `../`。
+fn resolve_rel(base: &str, target: &str) -> String {
+    let raw = if let Some(abs) = target.strip_prefix('/') {
+        abs.to_owned()
+    } else if target.starts_with("xl/") {
+        target.to_owned()
+    } else {
+        format!("{base}/{target}")
+    };
+    let mut parts = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 pub fn read(zip: &mut Package) -> Result<(Layout, String)> {
     let raw = xml(zip, "xl/workbook.xml")?;
     let book = Document::parse(&raw)?;
@@ -95,11 +117,7 @@ pub fn read(zip: &mut Package) -> Result<(Layout, String)> {
             let t = n.attribute("Target").context("工作表链接不完整")?;
             paths.insert(
                 n.attribute("Id").context("缺少工作表标识")?,
-                if let Some(t) = t.strip_prefix('/') {
-                    t.to_string()
-                } else {
-                    format!("xl/{t}")
-                },
+                resolve_rel("xl", t),
             );
         }
     }
@@ -124,13 +142,30 @@ pub fn read(zip: &mut Package) -> Result<(Layout, String)> {
         let mut cols = BTreeSet::from_iter(1..=if single { 26 } else { 6 });
         let mut rows = BTreeSet::from_iter(1..=if single { 256 } else { 24 });
         let mut cells = HashMap::new();
-        for n in data.descendants().filter(|n| tag(*n, "c")) {
-            let (r, c) = coord(n.attribute("r").context("缺少单元格坐标")?)?;
-            let v = value(n, &shared)?;
-            cols.insert(c);
-            rows.insert(r);
-            if !v.is_empty() {
-                cells.insert((r, c), v);
+        // ECMA-376 允许 <row> 与 <c> 省略可选的 r 属性（pandas/openpyxl 等库常省略），
+        // 省略时按前一有效行号/列号递增推导。
+        let mut prev_row = 0usize;
+        for row_node in data.children().filter(|n| tag(*n, "row")) {
+            let r = match row_node.attribute("r") {
+                Some(s) => s.parse::<usize>()?,
+                None => prev_row + 1,
+            };
+            ensure!((1..=1048576).contains(&r), "工作表行号超出范围");
+            prev_row = r;
+            let mut prev_col = 0usize;
+            for c_node in row_node.children().filter(|n| tag(*n, "c")) {
+                let (cr, c) = match c_node.attribute("r") {
+                    Some(s) => coord(s)?,
+                    None => (r, prev_col + 1),
+                };
+                ensure!(c <= 16384, "单元格超出工作表范围");
+                prev_col = c;
+                let v = value(c_node, &shared)?;
+                cols.insert(c);
+                rows.insert(cr);
+                if !v.is_empty() {
+                    cells.insert((cr, c), v);
+                }
             }
         }
         // 小范围补齐空行列；绝不为孤立的 XFD1048576 分配整张物理表。
@@ -263,11 +298,14 @@ pub fn update(zip: &mut Package, sheets: &[Sheet], text: &str) -> Result<Parts> 
         );
         let data = child(root, "sheetData").context("缺少工作表数据")?;
         let mut rows = BTreeMap::new();
+        let mut prev_row = 0usize;
         for row in data.children().filter(|n| tag(*n, "row")) {
-            rows.insert(
-                row.attribute("r").context("缺少行号")?.parse::<usize>()?,
-                row,
-            );
+            let r = match row.attribute("r") {
+                Some(s) => s.parse::<usize>()?,
+                None => prev_row + 1,
+            };
+            prev_row = r;
+            rows.insert(r, row);
         }
         let mut edits = vec![];
         let mut new_rows = vec![];
@@ -275,8 +313,13 @@ pub fn update(zip: &mut Package, sheets: &[Sheet], text: &str) -> Result<Parts> 
             let row = rows.get(&r).copied();
             let mut cells = BTreeMap::new();
             if let Some(row) = row {
+                let mut prev_col = 0usize;
                 for n in row.children().filter(|n| tag(*n, "c")) {
-                    let (nr, c) = coord(n.attribute("r").context("缺少单元格坐标")?)?;
+                    let (nr, c) = match n.attribute("r") {
+                        Some(s) => coord(s)?,
+                        None => (r, prev_col + 1),
+                    };
+                    prev_col = c;
                     ensure!(nr == r, "单元格行号不一致");
                     cells.insert(c, n);
                 }

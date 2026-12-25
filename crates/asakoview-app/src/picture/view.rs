@@ -287,7 +287,7 @@ impl WorkspaceWindow {
             Grab::Strip(tab, l, width) if tab == id => {
                 let r = ((x as f32 - l) / width.max(1.)).clamp(0., 1.);
                 let r = controls::strip_fraction(r, pic(cx, id).right_to_left());
-                let i = (r * (pic(cx, id).files.len() - 1) as f32).round() as usize;
+                let i = (r * pic(cx, id).files.len().saturating_sub(1) as f32).round() as usize;
                 self.seek_picture(id, i, w, cx);
                 return;
             }
@@ -571,7 +571,13 @@ impl WorkspaceWindow {
             parts.reverse();
         }
         let height = parts.iter().map(|s| s.2).fold(0f64, f64::max);
-        let width = parts.iter().map(|s| s.1).sum();
+        // 双页模式统一按最高页等高排版，与无边框贴图和纵横比计算保持一致，
+        // 避免两张纵横比相近但分辨率悬殊的图片并排时小图缩成一小块。
+        let width: f64 = if parts.len() > 1 && height > 0. {
+            parts.iter().map(|s| s.1 * height / s.2.max(1.)).sum()
+        } else {
+            parts.iter().map(|s| s.1).sum()
+        };
         let expected = p.visible().len();
         let c = &mut p.camera;
         // 手势用全窗口坐标，而相机和图块使用画布局部坐标。记录同一帧的原点，
@@ -612,7 +618,7 @@ impl WorkspaceWindow {
                 };
                 if path != p.path {
                     c.secondary = Some(Bounds::new(
-                        point(px(origin + left as f32), px(top)),
+                        point(px(origin + sidebar + left as f32), px(top)),
                         size(px(b.w as f32), px(sh)),
                     ));
                 }
@@ -641,12 +647,18 @@ impl WorkspaceWindow {
                 c.center
             };
             let mut r = c.rect_at(center);
+            let equal_height = parts.len() > 1 && height > 0.;
             for (path, iw, ih) in parts {
+                let (dw, dh) = if equal_height {
+                    (iw * height / ih.max(1.), height)
+                } else {
+                    (iw, ih)
+                };
                 let b = Rect {
                     x: r.x,
-                    y: r.y + (height - ih) * c.factor() / 2.,
-                    w: iw * c.factor(),
-                    h: ih * c.factor(),
+                    y: r.y + (height - dh) * c.factor() / 2.,
+                    w: dw * c.factor(),
+                    h: dh * c.factor(),
                 };
                 r.x += b.w;
                 if path != p.path {

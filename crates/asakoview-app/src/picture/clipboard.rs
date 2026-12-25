@@ -195,6 +195,8 @@ impl WorkspaceWindow {
             .and_then(|a| a.preview.as_ref())
             .filter(|(scale, _)| *scale == 1)
             .map(|(_, im)| im.clone());
+        let orientation = p.orientation;
+        let frame_only = asset.is_some_and(|a| a.frame_only);
         self.copying = true;
         let job = cx.background_spawn(async move {
             if tiled {
@@ -214,8 +216,7 @@ impl WorkspaceWindow {
             }
             let pixels = if let Some(im) = native {
                 native::prepare(im.width(), im.height(), im.as_raw(), false)
-            } else {
-                let im = frame.ok_or_else(|| anyhow::anyhow!(tr("合成图尚未就绪，请稍后复制")))?;
+            } else if let Some(im) = frame {
                 let size = im.size(0);
                 native::prepare(
                     size.width.0 as u32,
@@ -223,6 +224,12 @@ impl WorkspaceWindow {
                     im.as_bytes(0).unwrap(),
                     true,
                 )
+            } else if frame_only {
+                // 后台回收了解码源后，按需从磁盘重解原图合成图，避免永久提示未就绪。
+                let decoded = orientation.apply(asakoview_image::decode(&path)?);
+                native::prepare(decoded.width(), decoded.height(), decoded.as_raw(), false)
+            } else {
+                anyhow::bail!(tr("合成图尚未就绪，请稍后复制"));
             }?;
             Ok((pixels, tr("已复制图片画面")))
         });

@@ -205,6 +205,9 @@ impl Picture {
             .get(&self.path)
             .is_some_and(|a| a.error.is_some())
     }
+    pub fn clear_details(&mut self) {
+        self.details = None;
+    }
     pub fn zoom_percent(&self) -> f64 {
         self.camera.zoom * 100.
     }
@@ -417,13 +420,34 @@ impl WorkspaceWindow {
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
             Scale(factor) => pic_mut(cx, id).camera.step(factor),
             Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {
-                raster::clear(id, cx);
-                let p = pic_mut(cx, id);
-                match cmd {
-                    PictureTool(Tool::FlipX) => p.orientation.mirror_x ^= true,
-                    PictureTool(Tool::FlipY) => p.orientation.mirror_y ^= true,
-                    _ => p.orientation.turn(cmd == Rotate),
+                let delta = match cmd {
+                    PictureTool(Tool::FlipX) => Orientation {
+                        turns: 0,
+                        mirror_x: true,
+                        mirror_y: false,
+                    },
+                    PictureTool(Tool::FlipY) => Orientation {
+                        turns: 0,
+                        mirror_x: false,
+                        mirror_y: true,
+                    },
+                    _ => Orientation {
+                        turns: if cmd == Rotate { 1 } else { 3 },
+                        mirror_x: false,
+                        mirror_y: false,
+                    },
+                };
+                {
+                    let p = pic_mut(cx, id);
+                    match cmd {
+                        PictureTool(Tool::FlipX) => p.orientation.mirror_x ^= true,
+                        PictureTool(Tool::FlipY) => p.orientation.mirror_y ^= true,
+                        _ => p.orientation.turn(cmd == Rotate),
+                    }
                 }
+                // 超大画布（Pyramid）原生支持按动态方向切块，原地旋转概览并保留金字塔，无需重新解码原件。
+                raster::reorient(id, delta, cx);
+                let p = pic_mut(cx, id);
                 let rotating = matches!(cmd, Rotate | PictureTool(Tool::Left));
                 p.camera
                     .change_image(!rotating || p.prefs.keep_rotation_zoom);

@@ -3,8 +3,9 @@
 #![cfg(windows)]
 use asakoview_core::DocumentKind;
 use std::{
-    cell::Cell,
     ffi::{OsString, c_void},
+    fs,
+    io::Write,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     process::Command,
@@ -25,6 +26,49 @@ use windows::{
 const EDIT: GUID = GUID::from_u128(0x4a019fb3_53ec_4bcd_b036_b954b17767ad);
 const BATCH: GUID = GUID::from_u128(0xc34dc277_ffb8_4818_9db8_eefb798b5179);
 const GROUP: GUID = GUID::from_u128(0x07e00278_99e6_4a19_8ee1_6da0eeb7df68);
+static BATCH_LIST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultUILanguage() -> u16;
+}
+
+/// 缺失注册表标题键时，按 Windows 用户界面语言回退，避免非中文系统出现简体中文菜单。
+fn fallback_titles() -> (&'static str, &'static str, &'static str, &'static str) {
+    let lang = unsafe { GetUserDefaultUILanguage() };
+    let primary = lang & 0x3ff;
+    if primary == 0x04 {
+        if matches!(lang, 0x0404 | 0x0c04 | 0x1404) {
+            (
+                "編輯",
+                "批次編輯",
+                "透過 AsakoView 編輯",
+                "透過 AsakoView 批次編輯",
+            )
+        } else {
+            (
+                "编辑",
+                "批量编辑",
+                "通过AsakoView编辑",
+                "通过AsakoView批量编辑",
+            )
+        }
+    } else if primary == 0x11 {
+        (
+            "編集",
+            "一括編集",
+            "AsakoView で編集",
+            "AsakoView で一括編集",
+        )
+    } else {
+        (
+            "Edit",
+            "Batch edit",
+            "Edit with AsakoView",
+            "Batch edit with AsakoView",
+        )
+    }
+}
 
 fn grouped() -> bool {
     setting(w!("ImageMenuStyle")).as_deref() == Some("grouped")
@@ -70,13 +114,52 @@ fn executable() -> Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buf[..len])).with_file_name("asako-view.exe"))
 }
 
+fn is_supported_image(path: &std::path::Path) -> bool {
+    path.is_absolute()
+        && (DocumentKind::from_path(path) == Some(DocumentKind::Image)
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg")))
+}
+
+/// 仅用于 GetState() 菜单可见性判定：流式校验且遇非图片立即短路，避免数千张图片右键时
+/// 构造并丢弃完整 Vec<PathBuf>。
+fn all_selected_images(items: &IShellItemArray) -> bool {
+    let Ok(count) = (unsafe { items.GetCount() }) else {
+        return false;
+    };
+    if count == 0 {
+        return false;
+    }
+    for index in 0..count {
+        let Ok(item) = (unsafe { items.GetItemAt(index) }) else {
+            return false;
+        };
+        if unsafe { item.GetAttributes(SFGAO_FOLDER) }.is_ok_and(|a| a.0 != 0) {
+            return false;
+        }
+        let Ok(s) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+            return false;
+        };
+        let path = unsafe {
+            let p = PathBuf::from(OsString::from_wide(s.as_wide()));
+            CoTaskMemFree(Some(s.0.cast()));
+            p
+        };
+        if !is_supported_image(&path) {
+            return false;
+        }
+    }
+    true
+}
+
 fn selected(items: &IShellItemArray) -> Result<Vec<PathBuf>> {
     // The shell owns the selection. GetDisplayName allocates each returned string.
     let count = unsafe { items.GetCount()? };
     if count == 0 {
         return Err(E_INVALIDARG.into());
     }
-    let mut paths = Vec::new();
+    let mut paths = Vec::with_capacity(count as usize);
     for index in 0..count {
         let item = unsafe { items.GetItemAt(index)? };
         if unsafe { item.GetAttributes(SFGAO_FOLDER)? }.0 != 0 {
@@ -88,12 +171,26 @@ fn selected(items: &IShellItemArray) -> Result<Vec<PathBuf>> {
             CoTaskMemFree(Some(s.0.cast()));
             path
         };
-        if !path.is_absolute() || DocumentKind::from_path(&path) != Some(DocumentKind::Image) {
+        if !is_supported_image(&path) {
             return Err(E_INVALIDARG.into());
         }
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// 当批量选中的图片路径总长度超过 16 KiB 时，写入临时 UTF-8 路径清单，
+/// 避免触发 Windows CreateProcessW 32,767 字符命令行硬上限导致启动失败。
+fn write_batch_list(files: &[PathBuf]) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let seq = BATCH_LIST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("asakoview-batch-{pid}-{seq}.txt"));
+    let mut file = fs::File::create(&path)?;
+    for p in files {
+        writeln!(file, "{}", p.to_string_lossy())?;
+    }
+    Ok(path)
 }
 
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
@@ -134,20 +231,17 @@ impl Verb {
 }
 impl IExplorerCommand_Impl for Verb_Impl {
     fn GetTitle(&self, _: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let (edit_short, batch_short, edit_full, batch_full) = fallback_titles();
         let title = match self.action {
             Action::Submenu => "AsakoView".to_owned(),
             Action::Edit if self.child => {
-                setting(w!("ImageEditShort")).unwrap_or_else(|| "编辑".into())
+                setting(w!("ImageEditShort")).unwrap_or_else(|| edit_short.into())
             }
             Action::Batch if self.child => {
-                setting(w!("ImageBatchShort")).unwrap_or_else(|| "批量编辑".into())
+                setting(w!("ImageBatchShort")).unwrap_or_else(|| batch_short.into())
             }
-            Action::Edit => {
-                setting(w!("ImageEditTitle")).unwrap_or_else(|| "通过AsakoView编辑".into())
-            }
-            Action::Batch => {
-                setting(w!("ImageBatchTitle")).unwrap_or_else(|| "通过AsakoView批量编辑".into())
-            }
+            Action::Edit => setting(w!("ImageEditTitle")).unwrap_or_else(|| edit_full.into()),
+            Action::Batch => setting(w!("ImageBatchTitle")).unwrap_or_else(|| batch_full.into()),
         };
         unsafe { SHStrDupW(&HSTRING::from(title)) }
     }
@@ -166,11 +260,10 @@ impl IExplorerCommand_Impl for Verb_Impl {
         })
     }
     fn GetState(&self, items: Ref<IShellItemArray>, _: BOOL) -> Result<u32> {
-        let grouped = grouped();
         let visible = setting(w!("ImageContextMenu")).as_deref() == Some("on")
             && setting(w!("ImageMenuProvider")).as_deref() == Some("explorer")
-            && (self.child || grouped == (self.action == Action::Submenu))
-            && items.as_ref().is_some_and(|v| selected(v).is_ok());
+            && (self.child || grouped() == (self.action == Action::Submenu))
+            && items.as_ref().is_some_and(all_selected_images);
         Ok(if visible {
             ECS_ENABLED.0 as u32
         } else {
@@ -184,13 +277,19 @@ impl IExplorerCommand_Impl for Verb_Impl {
             Action::Submenu => return Err(E_NOTIMPL.into()),
         };
         let files = selected(items.ok()?)?;
-        Command::new(executable()?)
-            .arg(flag)
-            .args(files)
-            .spawn()
-            .map_err(|e| {
+        let approx_chars: usize = files.iter().map(|p| p.as_os_str().len() + 3).sum();
+        let mut cmd = Command::new(executable()?);
+        if self.action == Action::Batch && approx_chars > 16_384 {
+            let list = write_batch_list(&files).map_err(|e| {
                 windows_core::Error::from(HRESULT::from_win32(e.raw_os_error().unwrap_or(1) as u32))
             })?;
+            cmd.arg("--batch-edit-list").arg(list);
+        } else {
+            cmd.arg(flag).args(files);
+        }
+        cmd.spawn().map_err(|e| {
+            windows_core::Error::from(HRESULT::from_win32(e.raw_os_error().unwrap_or(1) as u32))
+        })?;
         Ok(())
     }
     fn GetFlags(&self) -> Result<u32> {
@@ -210,14 +309,14 @@ impl IExplorerCommand_Impl for Verb_Impl {
 
 #[implement(IEnumExplorerCommand)]
 struct Children {
-    cursor: Cell<usize>,
+    cursor: AtomicUsize,
     _lease: Lease,
 }
 impl Children {
     const ITEMS: [Action; 2] = [Action::Edit, Action::Batch];
     fn at(index: usize) -> IEnumExplorerCommand {
         Self {
-            cursor: Cell::new(index),
+            cursor: AtomicUsize::new(index.min(Self::ITEMS.len())),
             _lease: Lease::new(),
         }
         .into()
@@ -228,32 +327,43 @@ impl IEnumExplorerCommand_Impl for Children_Impl {
         if out.is_null() || (fetched.is_null() && count != 1) {
             return E_POINTER;
         }
-        let start = self.cursor.get();
-        let remaining = &Children::ITEMS[start..];
-        let n = remaining.len().min(count as usize);
+        let mut start = 0;
+        let mut n = 0;
+        let _ = self
+            .cursor
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                start = cur.min(Children::ITEMS.len());
+                n = (Children::ITEMS.len() - start).min(count as usize);
+                Some(start + n)
+            });
         // COM supplies space for count uninitialized interface pointers. Transfer one reference each.
         unsafe {
-            for (i, &action) in remaining[..n].iter().enumerate() {
+            for (i, &action) in Children::ITEMS[start..start + n].iter().enumerate() {
                 out.add(i).write(Some(Verb::make(action, true)));
             }
             if !fetched.is_null() {
                 fetched.write(n as u32);
             }
         }
-        self.cursor.set(start + n);
         if n == count as usize { S_OK } else { S_FALSE }
     }
     fn Skip(&self, count: u32) -> Result<()> {
-        self.cursor
-            .set((self.cursor.get() + count as usize).min(Children::ITEMS.len()));
+        let _ = self
+            .cursor
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(
+                    cur.saturating_add(count as usize)
+                        .min(Children::ITEMS.len()),
+                )
+            });
         Ok(())
     }
     fn Reset(&self) -> Result<()> {
-        self.cursor.set(0);
+        self.cursor.store(0, Ordering::Release);
         Ok(())
     }
     fn Clone(&self) -> Result<IEnumExplorerCommand> {
-        Ok(Children::at(self.cursor.get()))
+        Ok(Children::at(self.cursor.load(Ordering::Acquire)))
     }
 }
 
@@ -288,7 +398,9 @@ impl IClassFactory_Impl for Factory_Impl {
         if lock.as_bool() {
             OBJECTS.fetch_add(1, Ordering::Relaxed);
         } else {
-            OBJECTS.fetch_sub(1, Ordering::Release);
+            let _ = OBJECTS.try_update(Ordering::Release, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
         }
         Ok(())
     }

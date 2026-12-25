@@ -79,7 +79,7 @@ impl WorkspaceWindow {
                     .when(app(cx).test && encoding == TextEncoding::Utf16Be, |d| {
                         d.relative().child(self.probe(smoke::UTF16))
                     })
-                    .child(encoding.label())
+                    .child(tr(encoding.label()))
                     .child(div().flex_1())
                     .when(selected, |d| d.child(icon("check", 14.)))
                     .when(disabled, |d| d.opacity(0.45))

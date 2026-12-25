@@ -5,6 +5,7 @@ mod draw;
 mod export;
 pub use export::{
     Encoding, Format, SourceStamp, export, overwrite, overwrite_format, proof, suggested_name,
+    suggested_name_with_suffix,
 };
 
 use anyhow::{Result, ensure};

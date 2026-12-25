@@ -105,7 +105,9 @@ impl WorkspaceWindow {
     }
     pub fn finish_ink(&mut self, id: TabId, cx: &mut Context<Self>) {
         let a = state(cx);
-        let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
+        let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
+            return;
+        };
         if let Some(mut stroke) = s.draft.take() {
             // 单点也写为一段极短的圆头线，兼容忽略单点 InkList 的阅读器。
             if let Mark::Ink { strokes, .. } = &mut stroke.mark
@@ -243,6 +245,11 @@ pub fn paint(
             line_join: LineJoin::Round,
             ..Default::default()
         };
+        let pad = style.line_width * 0.5 + 2.;
+        let view_min_x = area.origin.x - px(pad);
+        let view_min_y = area.origin.y - px(pad);
+        let view_max_x = area.origin.x + area.size.width + px(pad);
+        let view_max_y = area.origin.y + area.size.height + px(pad);
         w.with_content_mask(
             Some(ContentMask {
                 bounds: canvas::bounds(r, area.origin),
@@ -252,6 +259,26 @@ pub fn paint(
                     let Some(&first) = stroke.first() else {
                         continue;
                     };
+                    // 快速视口包围盒裁剪：高倍放大时跳过完全在当前视口外的笔迹，免去无效曲线三角化。
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for &xy in stroke {
+                        let p = to_point(xy);
+                        let (px_x, px_y) = (f32::from(p.x), f32::from(p.y));
+                        min_x = min_x.min(px_x);
+                        min_y = min_y.min(px_y);
+                        max_x = max_x.max(px_x);
+                        max_y = max_y.max(px_y);
+                    }
+                    if max_x < f32::from(view_min_x)
+                        || min_x > f32::from(view_max_x)
+                        || max_y < f32::from(view_min_y)
+                        || min_y > f32::from(view_max_y)
+                    {
+                        continue;
+                    }
                     let mut path = PathBuilder::stroke(px(style.line_width))
                         .with_style(PathStyle::Stroke(style));
                     let mut prev = to_point(first);

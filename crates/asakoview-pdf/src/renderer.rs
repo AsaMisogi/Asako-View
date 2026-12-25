@@ -7,46 +7,62 @@ use asakoview_core::{
 };
 use pdfium_render::prelude::*;
 
-pub(crate) fn render(page: &PdfPage<'_>, rotation: Rotation, layer: Layer) -> Result<Raster> {
+pub(crate) fn render(
+    page: &PdfPage<'_>,
+    rotation: Rotation,
+    layer: Layer,
+    scratch: &mut Vec<u8>,
+) -> Result<Raster> {
     let size = rotation.size(PageMetrics {
         width: f64::from(page.width().value),
         height: f64::from(page.height().value),
     });
     let region = layer.region(size).context("渲染区域在页面外或大小为零")?;
     // 负原点可能改变 PDFium 对跨缝字形的栅格取整（回归样张的第 512~517 列）。
-    // 向左、上各借一小段上下文，再原地收紧行距，不开第二张大图。
-    // 最坏临时缓冲 528² × 4 B，交付与缓存仍是 512² × 4 B。
+    // 向左、上各借一小段上下文，复用工作线程 scratch 缓冲渲染后再单次拷贝成精确输出，
+    // 避免原先 shrink_to_fit() 对每个高清瓦片触发第二次 ~1 MiB 堆分配与全量搬移。
     const BLEED: u32 = 16;
     let left = region.x.min(BLEED);
     let top = region.y.min(BLEED);
-    let mut output = paint(
-        page,
-        rotation,
-        Region {
-            x: region.x - left,
-            y: region.y - top,
-            width: region.width + left,
-            height: region.height + top,
-            ..region
-        },
-    )?;
-    if left != 0 || top != 0 {
-        let stride = region.width as usize * 4;
-        for row in 0..region.height {
-            let start = (((row + top) * output.width + left) * 4) as usize;
-            output
-                .bgra
-                .copy_within(start..start + stride, row as usize * stride);
-        }
-        output.bgra.truncate(stride * region.height as usize);
-        output.bgra.shrink_to_fit();
-        output.width = region.width;
-        output.height = region.height;
+    if left == 0 && top == 0 {
+        let mut bgra = vec![255; (region.width * region.height * 4) as usize];
+        paint_into(page, rotation, region, &mut bgra)?;
+        return Ok(Raster {
+            width: region.width,
+            height: region.height,
+            bgra,
+        });
     }
-    Ok(output)
+    let padded = Region {
+        x: region.x - left,
+        y: region.y - top,
+        width: region.width + left,
+        height: region.height + top,
+        ..region
+    };
+    let needed = (padded.width * padded.height * 4) as usize;
+    scratch.resize(needed, 255);
+    scratch.fill(255);
+    paint_into(page, rotation, padded, scratch)?;
+    let stride = region.width as usize * 4;
+    let mut bgra = Vec::with_capacity(stride * region.height as usize);
+    for row in 0..region.height {
+        let start = (((row + top) * padded.width + left) * 4) as usize;
+        bgra.extend_from_slice(&scratch[start..start + stride]);
+    }
+    Ok(Raster {
+        width: region.width,
+        height: region.height,
+        bgra,
+    })
 }
 
-fn paint(page: &PdfPage<'_>, rotation: Rotation, region: Region) -> Result<Raster> {
+fn paint_into(
+    page: &PdfPage<'_>,
+    rotation: Rotation,
+    region: Region,
+    bgra: &mut [u8],
+) -> Result<()> {
     let Region {
         scale,
         x,
@@ -67,26 +83,20 @@ fn paint(page: &PdfPage<'_>, rotation: Rotation, region: Region) -> Result<Raste
         Rotation::R270 => PdfMatrix::new(0., -s, s, 0., -x, w - y),
     };
     // 使用固定输出尺寸。set_target_size 会自动再缩放一次；仅 clip 也不会限制分配大小。
-    // 0.9.8 的默认值会交换红蓝，必须显式关闭。白底一次性初始化，避免二次清屏。
+    // 0.9.8 的默认值会交换红蓝，必须显式关闭。开启 render_form_data 以正常显示电子发票、
+    // 合同与交互式表格中已填写的 AcroForm 表单内容。
     let (bw, bh) = (width as Pixels, height as Pixels);
     let config = PdfRenderConfig::new()
         .set_fixed_size(bw, bh)
         .set_format(PdfBitmapFormat::BGRA)
         .set_reverse_byte_order(false)
         .clear_before_rendering(false)
-        .render_form_data(false)
+        .render_form_data(true)
         .render_annotations(true)
         .clip(0, 0, bw, bh)
         .reset_matrix(matrix)?;
-    let mut bgra = vec![255; (width * height * 4) as usize];
-    {
-        // 直接借用最终缓冲；先释放位图句柄再把 Vec 移交 GPUI。无 as_image 或通道复制。
-        let mut bitmap = PdfBitmap::from_bytes(bw, bh, PdfBitmapFormat::BGRA, &mut bgra)?;
-        page.render_into_bitmap_with_config(&mut bitmap, &config)?;
-    }
-    Ok(Raster {
-        width,
-        height,
-        bgra,
-    })
+    // 直接借用目标缓冲；先释放位图句柄再移交 Vec。无 as_image 或通道复制。
+    let mut bitmap = PdfBitmap::from_bytes(bw, bh, PdfBitmapFormat::BGRA, bgra)?;
+    page.render_into_bitmap_with_config(&mut bitmap, &config)?;
+    Ok(())
 }

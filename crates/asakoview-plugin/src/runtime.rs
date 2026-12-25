@@ -117,7 +117,7 @@ pub struct LogEntry {
 struct Logs(Mutex<VecDeque<LogEntry>>);
 impl Logs {
     fn push(&self, level: LogLevel, message: String) {
-        let mut q = self.0.lock().unwrap();
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // 只淘汰过期的显示记录，避免循环 print 占满宿主内存，不限制脚本或返回动作数。
         if q.len() >= 1024 {
             q.pop_front();
@@ -141,16 +141,17 @@ struct ScriptInner {
 #[derive(Clone)]
 pub struct Script(Arc<ScriptInner>);
 impl Script {
-    fn engine(&self) -> Engine {
+    fn engine(&self, cancel: Arc<AtomicBool>) -> Engine {
         let mut engine = Engine::new();
         engine
             .set_max_operations(0)
             .set_max_string_size(0)
             .set_max_array_size(0)
             .set_max_map_size(0)
-            .set_max_expr_depths(0, 0)
+            // 保留安全表达式嵌套深度上限，防止恶意/异常脚本触发原生栈溢出击穿 catch_unwind。
+            .set_max_expr_depths(64, 64)
             .set_module_resolver(FileModuleResolver::new_with_path(&self.0.directory));
-        host::register(&mut engine);
+        host::register(&mut engine, cancel);
         engine
     }
 
@@ -184,7 +185,7 @@ impl Script {
             logs: Arc::default(),
         }));
         if enabled {
-            script.ast(&script.engine())?;
+            script.ast(&script.engine(Arc::default()))?;
         }
         Ok(script)
     }
@@ -200,17 +201,30 @@ impl Script {
     }
 
     pub fn logs(&self) -> Vec<LogEntry> {
-        self.0.logs.0.lock().unwrap().iter().cloned().collect()
+        self.0
+            .logs
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
     pub fn drain_logs(&self) -> Vec<LogEntry> {
-        self.0.logs.0.lock().unwrap().drain(..).collect()
+        self.0
+            .logs
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 
     pub fn run(&self, entry: &str, ctx: Context) -> Result<Vec<Action>> {
         self.run_cancellable(entry, ctx, Arc::default())
     }
-    /// 在宿主后台线程调用。用户将 cancel 设为 true 后，下一个 Rhai 进度点
-    /// 抛出终止异常；协作式取消不会强杀已交给操作系统的外部进程。
+    /// 在宿主后台线程调用。用户将 cancel 设为 true 后，下一个 Rhai 进度点或外部命令轮询点
+    /// 抛出终止异常，同时终止仍在运行的子进程。
     pub fn run_cancellable(
         &self,
         entry: &str,
@@ -219,7 +233,7 @@ impl Script {
     ) -> Result<Vec<Action>> {
         isolate(|| {
             ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
-            let mut engine = self.engine();
+            let mut engine = self.engine(cancel.clone());
             let ast = self.ast(&engine)?;
             let print = self.0.logs.clone();
             let debug = print.clone();

@@ -112,6 +112,11 @@ impl WorkspaceWindow {
             a.save();
             cx.refresh_windows();
         }
+        let name = if name == "我的收藏" {
+            tr("我的收藏")
+        } else {
+            name
+        };
         self.notify(
             if count > 0 {
                 trf!("已添加 {count} 项到「{name}」", [count, name])

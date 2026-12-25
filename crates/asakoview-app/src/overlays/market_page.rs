@@ -253,9 +253,19 @@ impl WorkspaceWindow {
                 std::io::Write::write_all(&mut f, include_bytes!("../../../../docs/PLUGINS.md"))
             });
         match result {
-            Ok(()) => self.load_tabs(vec![path], None, w, cx),
+            Ok(()) => {
+                if self.settings_only {
+                    app(cx).routing.request(vec![path], None);
+                } else {
+                    self.load_tabs(vec![path], None, w, cx);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.load_tabs(vec![path], None, w, cx)
+                if self.settings_only {
+                    app(cx).routing.request(vec![path], None);
+                } else {
+                    self.load_tabs(vec![path], None, w, cx);
+                }
             }
             Err(e) => self.notify(e.to_string(), cx),
         }

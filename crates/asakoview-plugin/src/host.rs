@@ -4,40 +4,91 @@ use rhai::{
     Array, Dynamic, Engine, EvalAltResult, INT, Map,
     serde::{from_dynamic, to_dynamic},
 };
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 type Native<T> = Result<T, Box<EvalAltResult>>;
 fn error(e: impl std::fmt::Display) -> Box<EvalAltResult> {
     e.to_string().into()
 }
 
-fn output(mut command: Command) -> Native<Map> {
+fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(error("脚本已取消"));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW：不弹出额外控制台。
     }
-    let out = command.output().map_err(error)?;
+    // 关闭标准输入防止子进程无限期等待 stdin；独立线程排空管道避免缓冲区满死锁，
+    // 主线程轮询 try_wait 以响应取消并及时终止挂起子进程。
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    let out_reader = child.stdout.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(error)? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = out_reader {
+                let _ = h.join();
+            }
+            if let Some(h) = err_reader {
+                let _ = h.join();
+            }
+            return Err(error("脚本已取消"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     Ok([
-        ("success".into(), out.status.success().into()),
-        (
-            "code".into(),
-            INT::from(out.status.code().unwrap_or(-1)).into(),
-        ),
+        ("success".into(), status.success().into()),
+        ("code".into(), INT::from(status.code().unwrap_or(-1)).into()),
         (
             "stdout".into(),
-            String::from_utf8_lossy(&out.stdout).into_owned().into(),
+            String::from_utf8_lossy(&stdout).into_owned().into(),
         ),
         (
             "stderr".into(),
-            String::from_utf8_lossy(&out.stderr).into_owned().into(),
+            String::from_utf8_lossy(&stderr).into_owned().into(),
         ),
     ]
     .into_iter()
     .collect())
 }
 
-fn exec(program: &str, args: Array) -> Native<Map> {
+fn exec(program: &str, args: Array, cancel: &AtomicBool) -> Native<Map> {
     let mut cmd = Command::new(program);
     // 不经 shell、不拼接参数。含空格或引号的文件名仍然是单个实参。
     for arg in args {
@@ -46,10 +97,10 @@ fn exec(program: &str, args: Array) -> Native<Map> {
                 .map_err(|_| error("exec 参数必须是字符串"))?,
         );
     }
-    output(cmd)
+    output(cmd, cancel)
 }
 
-fn shell(line: &str) -> Native<Map> {
+fn shell(line: &str, cancel: &AtomicBool) -> Native<Map> {
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;
@@ -63,7 +114,7 @@ fn shell(line: &str) -> Native<Map> {
         cmd.args(["-c", line]);
         cmd
     };
-    output(cmd)
+    output(cmd, cancel)
 }
 
 fn list(path: &str) -> Native<Array> {
@@ -110,7 +161,7 @@ fn han_count(s: &str) -> INT {
         .count() as INT
 }
 
-pub(crate) fn register(engine: &mut Engine) {
+pub(crate) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
     engine.register_fn("fs_read", |path: &str| {
         fs::read_to_string(path).map_err(error)
     });
@@ -136,8 +187,11 @@ pub(crate) fn register(engine: &mut Engine) {
     engine.register_fn("path_join", |base: &str, part: &str| {
         Path::new(base).join(part).to_string_lossy().into_owned()
     });
-    engine.register_fn("exec", exec);
-    engine.register_fn("shell", shell);
+    let exec_cancel = cancel.clone();
+    engine.register_fn("exec", move |program: &str, args: Array| {
+        exec(program, args, &exec_cancel)
+    });
+    engine.register_fn("shell", move |line: &str| shell(line, &cancel));
     engine.register_fn("env_get", |name: &str| {
         std::env::var(name).unwrap_or_default()
     });

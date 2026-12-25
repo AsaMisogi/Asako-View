@@ -43,7 +43,7 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
         .assets
         .iter()
         .filter(|(_, a)| a.preview.is_some() && a.loading.is_none())
-        .map(|(path, a)| (path.clone(), a.stamp, Arc::downgrade(&a.visible)))
+        .map(|(path, a)| (path.clone(), a.file_stamp, Arc::downgrade(&a.visible)))
         .collect::<Vec<_>>();
     if checks.is_empty() {
         return;
@@ -63,7 +63,7 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
                 let owner = e.owner;
                 let Some(p) = e.picture_mut() else { return };
                 let Some(a) = p.assets.get(&path) else { return };
-                if a.stamp != stamp || !token.ptr_eq(&Arc::downgrade(&a.visible)) {
+                if a.file_stamp != stamp || !token.ptr_eq(&Arc::downgrade(&a.visible)) {
                     return;
                 }
                 let mut old = p.assets.remove(&path).unwrap();
@@ -126,7 +126,7 @@ impl Asset {
         });
     }
 
-    fn release_source(&mut self) {
+    fn release_source(&mut self, cx: &mut App) {
         self.loading = None;
         self.waiting = false;
         self.cutting = false;
@@ -135,6 +135,7 @@ impl Asset {
         if self.player.take().is_some() {
             self.playing = None;
             self.stamp = None;
+            self.drop_anim_cache(cx);
         }
         self.ready = self.preview.as_ref().is_some_and(|(s, _)| *s == 1);
         self.frame_only = !self.ready && self.preview.is_some();
@@ -186,14 +187,16 @@ pub(crate) fn trim_parked(mb: usize, cx: &mut App) {
             continue;
         }
         frames -= cost;
-        for a in pic_mut(cx, id).assets.values_mut() {
+        let mut assets = std::mem::take(&mut pic_mut(cx, id).assets);
+        for a in assets.values_mut() {
             let cost = a.source_bytes();
             // 仅允许刚切走的一组完成在途解码，快速掠过多个标签时让路给前台。
             if cost > sources || (i != 0 && a.loading.is_some()) {
-                a.release_source();
+                a.release_source(cx);
             } else {
                 sources -= cost;
             }
         }
+        pic_mut(cx, id).assets = assets;
     }
 }

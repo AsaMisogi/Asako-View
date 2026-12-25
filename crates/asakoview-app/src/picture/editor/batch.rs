@@ -29,7 +29,7 @@ impl Default for Options {
             overwrite: false,
             base: String::new(),
             prefix: String::new(),
-            suffix: "-副本".into(),
+            suffix: tr("-副本").into(),
             sequence: false,
             start: 1,
             digits: 3,

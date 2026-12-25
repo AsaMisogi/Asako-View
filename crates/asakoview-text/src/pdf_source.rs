@@ -11,6 +11,8 @@ pub struct PdfSourcePage {
     pub raw_text: String,
     pub lines: Vec<PdfSourceLine>,
     pub empty_hint: Option<&'static str>,
+    /// 预计算好的排版纯文本，避免选区/点击/搜索/复制时反复重新拼接分配。
+    formatted: String,
 }
 #[derive(Debug)]
 pub struct PdfSourceLine {
@@ -90,24 +92,25 @@ impl PdfSourcePage {
         let empty_hint = lines
             .is_empty()
             .then_some("本页没有可提取的文字，可切换到阅览模式查看原页。");
+        let mut formatted = String::new();
+        for line in &lines {
+            if line.number > 1 {
+                formatted.push_str(if line.paragraph_start { "\n\n" } else { "\n" });
+            }
+            formatted.push_str(&line.text);
+        }
         Self {
             page,
             header: format!("第 {} 页", page + 1),
             raw_text: source.text(),
             lines,
             empty_hint,
+            formatted,
         }
     }
 
-    pub fn formatted_text(&self) -> String {
-        let mut out = String::new();
-        for line in &self.lines {
-            if line.number > 1 {
-                out.push_str(if line.paragraph_start { "\n\n" } else { "\n" });
-            }
-            out.push_str(&line.text);
-        }
-        out
+    pub fn formatted_text(&self) -> &str {
+        &self.formatted
     }
 }
 

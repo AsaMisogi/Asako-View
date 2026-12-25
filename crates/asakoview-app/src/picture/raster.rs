@@ -38,20 +38,25 @@ type Tile = (u32, u32, u32);
 #[derive(Default)]
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
+    /// 可安全交接给整图编辑器的静态版本戳（动图激活后会清空）。
     stamp: Option<SourceStamp>,
+    /// 磁盘原件版本戳（用于切回后台标签时校验文件是否变动，不受动图暂停/释放影响）。
+    file_stamp: Option<SourceStamp>,
     // 保留快览而释放细节时也要记得这是分块图，不能把快览传给整图编辑器。
     pub tiled: bool,
     pyramid: Option<Arc<Pyramid>>,
     pub color: color::DisplayColor,
     pub error: Option<String>,
     pub(super) preview: Option<(u32, Image)>,
+    preview_cached: bool,
+    anim_retained: Vec<Image>,
     pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
     tiles: HashMap<Tile, Image>,
     // 仅记录最后一次绘制的投影；切走且预算不足时才计算哪些图块能回收。
     viewport: Option<(Grid, Bounds<Pixels>)>,
     cutting: bool,
     // 后台已回收解码源，但原来的屏幕仍可完整绘制；只有视口出现缺块才重新请求。
-    frame_only: bool,
+    pub(super) frame_only: bool,
     ready: bool,
     loading: Option<gpui::Task<()>>,
     waiting: bool,
@@ -65,6 +70,24 @@ pub(super) fn texture(mut pixels: RgbaImage) -> Image {
         p.swap(0, 2);
     }
     bgra_texture(pixels)
+}
+/// 直接由只读 RGBA 缓冲单趟拷贝并交换红蓝通道，省掉编辑预览步骤的二次整图克隆。
+pub(super) fn texture_from_rgba(pixels: &RgbaImage) -> Image {
+    let (w, h) = pixels.dimensions();
+    let src = pixels.as_raw();
+    let mut dst = vec![0u8; src.len()];
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+    bgra_texture(RgbaImage::from_raw(w, h, dst).expect("BGRA 缓冲尺寸匹配"))
 }
 fn bgra_texture(pixels: RgbaImage) -> Image {
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
@@ -93,6 +116,15 @@ impl Asset {
                         .any(|ext| e.eq_ignore_ascii_case(ext))
                 }))
     }
+    fn drop_anim_cache(&mut self, cx: &mut App) {
+        let current = self.preview.as_ref().map(|(_, im)| im.id);
+        for image in self.anim_retained.drain(..) {
+            if Some(image.id) != current {
+                cx.drop_image(image, None);
+            }
+        }
+        self.preview_cached = false;
+    }
     fn discard(&mut self, cx: &mut App, all: bool) {
         self.pyramid = None;
         self.levels.clear();
@@ -100,6 +132,7 @@ impl Asset {
         if self.player.take().is_some() {
             self.stamp = None;
         }
+        self.drop_anim_cache(cx);
         self.frame_only = false;
         self.viewport = None;
         self.cutting = false;
@@ -131,6 +164,62 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
     p.details = None;
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
+    }
+}
+
+/// 视图旋转或翻转时优先原地变换已有分块金字塔的概览图并清空旧图块，
+/// 无需重读磁盘和重建整棵超大画布金字塔。
+pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
+    let visible: Vec<PathBuf> = pic(cx, id).visible().to_vec();
+    let keep_any = pic(cx, id).assets.iter().any(|(path, a)| {
+        visible.contains(path) && a.pyramid.is_some() && a.player.is_none() && a.loading.is_none()
+    });
+    if !keep_any {
+        clear(id, cx);
+        return;
+    }
+    let p = pic_mut(cx, id);
+    p.last_frame.clear();
+    p.recent_previews.clear();
+    p.details = None;
+    let old = std::mem::take(&mut p.assets);
+    let mut kept = HashMap::new();
+    let mut dropped = Vec::new();
+    for (path, mut a) in old {
+        if visible.contains(&path)
+            && a.pyramid.is_some()
+            && a.player.is_none()
+            && a.loading.is_none()
+            && let Some((scale, old_preview)) = a.preview.take()
+            && let Some(bytes) = old_preview.as_bytes(0)
+        {
+            let dim = old_preview.size(0);
+            if let Some(img) =
+                RgbaImage::from_raw(dim.width.0 as u32, dim.height.0 as u32, bytes.to_vec())
+            {
+                let rotated = delta.apply(img);
+                a.preview = Some((scale, bgra_texture(rotated)));
+                if let Some((w, h)) = a.size
+                    && !delta.turns.is_multiple_of(2)
+                {
+                    a.size = Some((h, w));
+                }
+                for (_, tile) in a.tiles.drain() {
+                    dropped.push(tile);
+                }
+                dropped.push(old_preview);
+                a.viewport = None;
+                a.cutting = false;
+                kept.insert(path, a);
+                continue;
+            }
+            a.preview = Some((scale, old_preview));
+        }
+        a.discard(cx, true);
+    }
+    pic_mut(cx, id).assets = kept;
+    for img in dropped {
+        cx.drop_image(img, None);
     }
 }
 
@@ -186,43 +275,81 @@ fn request(
             let mut full = false;
             let mut first = true;
             let managed = target != ColorTarget::Original;
-            let result = asakoview_image::load_for_display(
-                &file,
-                || !tx.is_closed(),
-                managed,
-                |pixels, icc| {
-                    if managed {
-                        let color = color::DisplayColor::new(icc, &target);
-                        color.convert(pixels, &|| !tx.is_closed())?;
-                        let _ = tx.send_blocking(Output::Color(color));
+            let result = if preview_only && !visible.load(Ordering::Relaxed) {
+                // 反向预读只需要最小快览层，走逐级释放中间层的低峰值接口。
+                asakoview_image::load_preview_for_display(
+                    &file,
+                    || !tx.is_closed(),
+                    managed,
+                    |pixels, icc| {
+                        if managed {
+                            let color = color::DisplayColor::new(icc, &target);
+                            color.convert(pixels, &|| !tx.is_closed())?;
+                            let _ = tx.send_blocking(Output::Color(color));
+                        }
+                        Ok(())
+                    },
+                )
+                .map(|maybe| {
+                    if let Some((l, stamp)) = maybe {
+                        let pixels = orientation.apply(l.pixels);
+                        let dims = if orientation.turns.is_multiple_of(2) {
+                            (l.width, l.height)
+                        } else {
+                            (l.height, l.width)
+                        };
+                        full = l.scale == l.pyramid.as_ref().map_or(1, |p| p.overview_scale());
+                        let _ = tx.send_blocking(Output::Preview(
+                            dims,
+                            l.scale,
+                            texture(pixels),
+                            stamp,
+                            l.pyramid,
+                        ));
                     }
-                    Ok(())
-                },
-                |l, stamp| {
-                    if tx.is_closed() {
-                        return false;
-                    }
-                    let cost = l.width as usize * l.height as usize * 4;
-                    // 预读只保留预算内的小图，超大图只保留快览；用户切到它时可原地升级。
-                    if !first && !visible.load(Ordering::Relaxed) && (preview_only || cost > keep) {
-                        return false;
-                    }
-                    let pixels = orientation.apply(l.pixels);
-                    let dims = if orientation.turns.is_multiple_of(2) {
-                        (l.width, l.height)
-                    } else {
-                        (l.height, l.width)
-                    };
-                    full = l.scale == l.pyramid.as_ref().map_or(1, |p| p.overview_scale());
-                    let out = if first {
-                        Output::Preview(dims, l.scale, texture(pixels), stamp, l.pyramid)
-                    } else {
-                        Output::Detail(l.scale, Arc::new(pixels))
-                    };
-                    first = false;
-                    tx.send_blocking(out).is_ok()
-                },
-            );
+                })
+            } else {
+                asakoview_image::load_for_display(
+                    &file,
+                    || !tx.is_closed(),
+                    managed,
+                    |pixels, icc| {
+                        if managed {
+                            let color = color::DisplayColor::new(icc, &target);
+                            color.convert(pixels, &|| !tx.is_closed())?;
+                            let _ = tx.send_blocking(Output::Color(color));
+                        }
+                        Ok(())
+                    },
+                    |l, stamp| {
+                        if tx.is_closed() {
+                            return false;
+                        }
+                        let cost = l.width as usize * l.height as usize * 4;
+                        // 预读只保留预算内的小图，超大图只保留快览；用户切到它时可原地升级。
+                        if !first
+                            && !visible.load(Ordering::Relaxed)
+                            && (preview_only || cost > keep)
+                        {
+                            return false;
+                        }
+                        let pixels = orientation.apply(l.pixels);
+                        let dims = if orientation.turns.is_multiple_of(2) {
+                            (l.width, l.height)
+                        } else {
+                            (l.height, l.width)
+                        };
+                        full = l.scale == l.pyramid.as_ref().map_or(1, |p| p.overview_scale());
+                        let out = if first {
+                            Output::Preview(dims, l.scale, texture(pixels), stamp, l.pyramid)
+                        } else {
+                            Output::Detail(l.scale, Arc::new(pixels))
+                        };
+                        first = false;
+                        tx.send_blocking(out).is_ok()
+                    },
+                )
+            };
             let _ = tx.send_blocking(Output::Finish(
                 result.map(|_| full).map_err(|e| format!("{e:#}")),
             ));
@@ -261,6 +388,7 @@ fn request(
                         a.size = Some(size);
                         if a.preview.is_none() {
                             a.stamp = stamp;
+                            a.file_stamp = stamp;
                             a.preview = Some((scale, image));
                         }
                     }
@@ -424,11 +552,17 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
             a.playing = None;
             if a.player.take().is_some() {
                 a.stamp = None;
+                a.drop_anim_cache(cx);
             }
-            if a.preview.is_none()
-                || a.size
-                    .is_some_and(|(w, h)| w as usize * h as usize * 4 > keep)
-            {
+            // 分块大图按常驻压缩块体积计费，不按虚拟展开体积误杀刚看过的金字塔。
+            let resident = a.pyramid.as_ref().map_or_else(
+                || {
+                    a.size
+                        .map_or(usize::MAX, |(w, h)| w as usize * h as usize * 4)
+                },
+                |pyr| pyr.resident_bytes(),
+            );
+            if a.preview.is_none() || resident > keep {
                 a.discard(cx, false);
                 a.loading = None;
             } else {
@@ -527,19 +661,53 @@ pub(super) fn receive(
     let Some(player) = a.player.as_mut() else {
         return;
     };
+    let mut to_drop = Vec::new();
     match message {
-        Ok(frame) => {
-            if !player.receive(&frame) {
-                return;
+        Ok(mut frame) => {
+            let evicted_list = std::mem::take(&mut frame.evicted);
+            for evicted in evicted_list {
+                a.anim_retained.retain(|im| im.id != evicted.id);
+                if a.preview
+                    .as_ref()
+                    .is_none_or(|(_, cur)| cur.id != evicted.id)
+                {
+                    to_drop.push(evicted);
+                }
             }
-            if let Some((_, old)) = a.preview.replace((1, frame.pixels)) {
-                cx.drop_image(old, None);
+            let accepted = player.receive(&frame);
+            if accepted {
+                if frame.cached && !a.anim_retained.iter().any(|im| im.id == frame.pixels.id) {
+                    a.anim_retained.push(frame.pixels.clone());
+                }
+                let prev_cached = a.preview_cached;
+                a.preview_cached = frame.cached;
+                if let Some((_, old)) = a.preview.replace((1, frame.pixels))
+                    && !prev_cached
+                    && !a.anim_retained.iter().any(|im| im.id == old.id)
+                {
+                    to_drop.push(old);
+                }
+            } else {
+                for img in to_drop {
+                    cx.drop_image(img, None);
+                }
+                return;
             }
         }
         Err(error) => {
             a.player = None;
+            let current = a.preview.as_ref().map(|(_, im)| im.id);
+            for img in a.anim_retained.drain(..) {
+                if Some(img.id) != current {
+                    to_drop.push(img);
+                }
+            }
+            a.preview_cached = false;
             a.error = Some(trf!("动图播放失败：{error:#}", [error]));
         }
+    }
+    for img in to_drop {
+        cx.drop_image(img, None);
     }
     cx.notify(owner);
 }
@@ -769,7 +937,7 @@ pub(super) fn paint(
     }
     let large = a.pyramid.is_some();
     let budget = if large {
-        capacity.clamp(44, 84).max(visible + 12)
+        capacity.min(84).max(visible + 6)
     } else {
         capacity.max(visible)
     };
@@ -848,7 +1016,7 @@ pub(super) fn paint(
                 } else {
                     let source = pyramid
                         .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("大图细节层不可用"))?;
+                        .ok_or_else(|| anyhow::anyhow!(tr("大图细节层不可用")))?;
                     let mut pixels = source.read_region(s, bounds, orientation.as_exif())?;
                     color.convert(&mut pixels, &|| true)?;
                     texture(pixels)

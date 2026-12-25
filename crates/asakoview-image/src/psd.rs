@@ -25,15 +25,19 @@ fn layer_length(input: &mut impl Read, psb: bool) -> Result<u64> {
 
 /// 只遍历资源头，不将缩略图、历史或 XMP 读到内存。资源损坏不妨碍跳至合成图。
 fn embedded_profile(input: &mut (impl Read + Seek), end: u64) -> Result<Option<Vec<u8>>> {
-    while input.stream_position()? < end {
+    while input.stream_position()? + 12 <= end {
         let sig: [u8; 4] = read(input)?;
-        ensure!(&sig == b"8BIM", "图像资源标识不正确");
+        // 兼容 Photoshop 规范允许的合法资源签名（含 ImageReady/PhotoDeluxe 扩展段），
+        // 避免误判损坏并向界面抛出虚假的「ICC 不可用」警告。
+        if !matches!(&sig, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+            return Ok(None);
+        }
         let id = u16::from_be_bytes(read(input)?);
         let [name]: [u8; 1] = read(input)?;
         input.seek_relative(i64::from(name) + i64::from(name % 2 == 0))?;
         let len = u32::from_be_bytes(read(input)?) as u64;
         ensure!(input.stream_position()? + len <= end, "图像资源长度无效");
-        if id == 1039 {
+        if &sig == b"8BIM" && id == 1039 {
             ensure!(len <= 8 << 20, "ICC 过大");
             let mut profile = vec![0; len as usize];
             input.read_exact(&mut profile)?;
@@ -75,8 +79,8 @@ pub(super) fn composite(
     };
     ensure!((colors..=56).contains(&channels), "PSD / PSB 通道数量无效");
 
-    // 浏览不再用丢行丢列换内存。整图编辑仍要求一张可独立分配的位图。
-    let tiled = u64::from(w) * u64::from(h) > MAX_BYTES / 4;
+    // 浏览不再用丢行丢列换内存。整图编辑仍要求一张可独立分配且单边不超限的位图。
+    let tiled = u64::from(w) * u64::from(h) > MAX_BYTES / 4 || w.max(h) > super::MAX_EDGE;
     ensure!(
         !tiled || display.is_some(),
         "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"

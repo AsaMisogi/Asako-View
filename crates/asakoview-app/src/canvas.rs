@@ -164,7 +164,13 @@ impl DocumentSession {
     }
     fn fit_scale(&mut self, page: usize, width: bool) {
         let (w, h, _) = self.dimensions;
-        let z = self.layout.fit_zoom(page, w - 32., h - 24., width);
+        // 最小化或极窄窗口过渡帧跳过重算，避免把倍率砸死到 MIN_ZOOM (10%)。
+        if w <= 48. || h <= 48. {
+            return;
+        }
+        let z = self
+            .layout
+            .fit_zoom(page, (w - 32.).max(1.), (h - 24.).max(1.), width);
         self.view.zoom_at(&self.layout, (0., 0.), z);
     }
     pub fn fit(&mut self, width: bool) {
@@ -218,6 +224,7 @@ impl DocumentSession {
             let caps = s.capabilities();
             if caps.spread_layout {
                 s.layout.arrange(c.page_layout, c.spread_order);
+                s.layout.set_cover_page(c.double_cover_page);
             }
             s.paged = (caps.paginated && c.scroll_mode == ScrollMode::Paged).then_some(i);
         });
@@ -231,6 +238,7 @@ impl DocumentSession {
     }
     pub fn rotate(&mut self) {
         self.layout_revision = self.layout_revision.wrapping_add(1);
+        self.freeze();
         use Rotation::*;
         self.fitted = None;
         let i = self.current();
@@ -956,11 +964,15 @@ fn text_unit(text: &PageText, index: usize, line: bool) -> Range<usize> {
     let range = span(-1)..span(1) + 1;
     if !line {
         // ICU 的词边界是 UTF-8 字节偏移，PDF 的序号是 Unicode 字符，不能直接当下标。
+        // 词典分词器静态复用，避免每次双击选词重新加载词典。
+        static SEGMENTER: std::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+            std::sync::LazyLock::new(|| {
+                icu_segmenter::WordSegmenter::new_dictionary(Default::default())
+            });
         let row = text.selection(range.clone()).unwrap();
-        let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
         let mut prev = 0;
         let mut start = range.start;
-        for end in segmenter.segment_str(&row) {
+        for end in SEGMENTER.segment_str(&row) {
             let stop = start + row[prev..end].chars().count();
             if index < stop {
                 return start..stop;

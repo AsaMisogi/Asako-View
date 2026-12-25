@@ -121,7 +121,14 @@ fn main() -> anyhow::Result<()> {
     if asakoview_update::run_helper()? {
         return Ok(());
     }
-    i18n::apply(asakoview_core::config::Language::System);
+    // 优先读取用户已保存的语言设置，避免安装器升级注册关联与右键菜单时将自选语言重置回系统语言。
+    let saved_lang = asakoview_core::storage::data_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("settings.toml")).ok())
+        .and_then(|s| toml::from_str::<asakoview_core::config::AppConfig>(&s).ok())
+        .map(|c| c.language)
+        .unwrap_or(asakoview_core::config::Language::System);
+    i18n::apply(saved_lang);
     // 安装器只调用白名单注册/卸载操作，不能启动窗口、加载插件或转交给另一个版本。
     #[cfg(windows)]
     if associations::setup()? {
@@ -134,11 +141,27 @@ fn main() -> anyhow::Result<()> {
     let mut minimized = false;
     let mut intent = routing::Intent::Open;
     let mut paths = Vec::new();
-    for arg in std::env::args_os().skip(1) {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if arg == "--edit-image" {
             intent = routing::Intent::Edit;
         } else if arg == "--batch-edit" {
             intent = routing::Intent::Batch;
+        } else if arg == "--batch-edit-list" {
+            // 配合 Windows 11 右键扩展突破 CreateProcessW 32K 命令行限制，读完即删临时清单。
+            intent = routing::Intent::Batch;
+            if let Some(list_path) = args.next() {
+                let list_path = PathBuf::from(list_path);
+                if let Ok(content) = std::fs::read_to_string(&list_path) {
+                    for line in content.lines() {
+                        let line = line.trim();
+                        if !line.is_empty() {
+                            paths.push(PathBuf::from(line));
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&list_path);
+            }
         } else if arg == "--smoke-image" {
             test = true;
             image_test = true;
@@ -156,13 +179,19 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if intent != routing::Intent::Open {
-        anyhow::ensure!(
-            !paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)),
-            tr("批量导出只接受支持的图片格式")
-        );
+        let valid = !paths.is_empty()
+            && paths.iter().all(|p| {
+                DocumentKind::from_path(p) == Some(DocumentKind::Image)
+                    || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            });
+        if !valid {
+            let err = anyhow::anyhow!(tr("批量导出只接受支持的图片格式"));
+            #[cfg(windows)]
+            if !test {
+                instance::alert(&err);
+            }
+            return Err(err);
+        }
     }
     let (sender, incoming) = async_channel::unbounded();
     #[cfg(windows)]

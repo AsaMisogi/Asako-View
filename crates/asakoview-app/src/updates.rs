@@ -18,6 +18,7 @@ pub enum Action {
 #[derive(Default)]
 pub struct State {
     pub checking: bool,
+    pub restarting: bool,
     pub offer: Option<Offer>,
     pub ready: Option<Ready>,
     pub note: String,
@@ -26,13 +27,17 @@ pub struct State {
 }
 impl State {
     pub fn busy(&self) -> bool {
-        self.checking || self.transfer.is_some()
+        self.checking || self.restarting || self.transfer.is_some()
     }
 }
 pub fn startup(cx: &mut Cx) {
-    // 先给启动文件的首屏让路。延迟内手动检查、改设置或关闭窗口均不重复请求。
+    // 先给启动文件的首屏让路。延迟内后台静默清理已完成的历史更新暂存目录，并按配置检查新版本。
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(Duration::from_secs(5)).await;
+        cx.background_spawn(async move {
+            asakoview_update::cleanup_old_stages();
+        })
+        .detach();
         let _ = this.update(cx, |_, cx| {
             let a = app(cx);
             if a.config.check_updates && a.updates.note.is_empty() && a.updates.offer.is_none() {
@@ -184,19 +189,38 @@ impl WorkspaceWindow {
             self.notify(tr("请等文件保存完成后再重启更新"), cx);
             return;
         }
-        let Some(ready) = &a.updates.ready else {
+        if a.updates.restarting {
+            return;
+        }
+        let Some(ready) = a.updates.ready.as_ref().map(|r| Ready {
+            path: r.path.clone(),
+            can_install: r.can_install,
+        }) else {
             return;
         };
-        match ready.restart() {
-            Ok(()) => cx.quit(),
-            Err(e) => {
-                a.updates.note = if e.is::<asakoview_update::ApprovalFailed>() {
-                    tr("未获更新授权或安装文件验证失败，阅读器保持打开").into()
-                } else {
-                    trf!("更新助手启动失败：{e:#}", [e])
-                };
-                cx.refresh_windows();
-            }
-        }
+        a.updates.restarting = true;
+        a.updates.note = tr("正在准备更新并等待授权…").into();
+        cx.refresh_windows();
+        // 将 UAC 等待和大文件复制移入后台线程，避免 GPUI 主线程界面假死。
+        let job = cx.background_spawn(async move { ready.restart() });
+        cx.spawn(async move |_, cx| {
+            let result = job.await;
+            cx.update(|cx| {
+                let a = state(cx);
+                a.updates.restarting = false;
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(e) => {
+                        a.updates.note = if e.is::<asakoview_update::ApprovalFailed>() {
+                            tr("未获更新授权或安装文件验证失败，阅读器保持打开").into()
+                        } else {
+                            trf!("更新助手启动失败：{e:#}", [e])
+                        };
+                        cx.refresh_windows();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }

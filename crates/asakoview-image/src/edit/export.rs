@@ -58,8 +58,13 @@ impl SourceStamp {
 }
 
 pub fn suggested_name(source: &Path, format: Format) -> String {
+    suggested_name_with_suffix(source, format, "-副本")
+}
+
+/// 允许应用层按当前界面语言传入本地化的副本后缀（如 `-副本` / `-copy` / `-コピー`）。
+pub fn suggested_name_with_suffix(source: &Path, format: Format, suffix: &str) -> String {
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    format!("{stem}-副本.{}", format.extension())
+    format!("{stem}{suffix}.{}", format.extension())
 }
 
 /// 批量调用传入目标目录，自动避开重名；单张调用传入用户选择的完整路径。
@@ -105,12 +110,18 @@ pub fn export(
 }
 
 /// 不能仅凭扩展名把改过名的 PSD、动图或多页 TIFF 压平成一张图。
-/// 不替换符号链接；读取真实文件头时也不允许按后缀猜测格式。
+/// 不替换符号链接；复用同一个文件句柄完成元数据、格式头与动图时间轴核验，减少批量检查 I/O。
 pub fn overwrite_format(path: &Path, expected: SourceStamp) -> Result<Format> {
-    ensure!(fs::symlink_metadata(path)?.is_file(), "不能覆盖链接或目录");
-    let actual = image::ImageReader::new(std::io::BufReader::new(File::open(path)?))
-        .with_guessed_format()?
-        .format();
+    let link_meta = fs::symlink_metadata(path)?;
+    ensure!(link_meta.is_file(), "不能覆盖链接或目录");
+    ensure!(
+        SourceStamp(link_meta.len(), link_meta.modified()?) == expected,
+        "原件已变化或含动画，请改用副本"
+    );
+    let file = File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
+    let head = std::io::BufRead::fill_buf(&mut reader)?;
+    let actual = image::guess_format(head).ok();
     let format = match actual {
         Some(ImageFormat::Png) => Format::Png,
         Some(ImageFormat::Jpeg) => Format::Jpeg,
@@ -119,8 +130,15 @@ pub fn overwrite_format(path: &Path, expected: SourceStamp) -> Result<Format> {
         _ => anyhow::bail!("仅可覆盖静态 PNG、JPEG、WebP、BMP，请改用副本"),
     };
     ensure!(format.accepts(path), "原图格式与扩展名不符，请改用副本");
+    if matches!(actual, Some(ImageFormat::Png | ImageFormat::WebP)) {
+        drop(reader);
+        ensure!(
+            crate::timeline(path, || true)?.is_none(),
+            "原件已变化或含动画，请改用副本"
+        );
+    }
     ensure!(
-        crate::unchanged_still(path, expected)?,
+        SourceStamp::read(path)? == expected,
         "原件已变化或含动画，请改用副本"
     );
     Ok(format)
@@ -151,22 +169,33 @@ pub fn overwrite(
     Ok(source.to_owned())
 }
 
-/// 只有用户要求核对成片时才走全分辨率编码。回读与发布使用相同的编码器、
-/// 方向及质量设置；返回第一层快览和实际字节数，临时成片不发布、不占用目标名。
+/// 只有用户要求核对成片时才走全分辨率编码。直接在内存完成编码与回读，
+/// 无需写入 `%TEMP%` 或执行 `sync_all()`；返回单层快览和实际字节数，临时成片不占用目标名。
 pub fn proof(
     source: &Path,
     expected: SourceStamp,
     ops: &[Op],
     encoding: Encoding,
 ) -> Result<(crate::Level, u64)> {
-    let file = stage(source, &std::env::temp_dir(), Some(expected), ops, encoding)?;
-    let bytes = file.as_file().metadata()?.len();
-    let mut preview = None;
-    crate::load(file.path(), |level| {
-        preview = Some(level);
-        false
-    })?;
-    Ok((preview.context("无法读取成片")?, bytes))
+    let initial = SourceStamp::read(source)?;
+    ensure!(initial == expected, "原件在编辑过程中发生变化，请重新打开");
+    let pixels = crate::decode(source)?;
+    ensure!(
+        initial == SourceStamp::read(source)?,
+        "读取期间原件有变，请重新打开"
+    );
+    let mut encoded = Vec::new();
+    encode(
+        render(pixels, ops)?,
+        encoding,
+        std::io::Cursor::new(&mut encoded),
+    )?;
+    let bytes = encoded.len() as u64;
+    let decoded = image::load_from_memory(&encoded)
+        .context("无法读取成片")?
+        .into_rgba8();
+    let level = crate::mip::into_preview(decoded, || true).context("无法读取成片")?;
+    Ok((level, bytes))
 }
 
 fn stage(
@@ -192,9 +221,9 @@ fn stage(
     Ok(staged)
 }
 
-fn encode(src: RgbaImage, encoding: Encoding, file: &mut File) -> Result<()> {
+fn encode(src: RgbaImage, encoding: Encoding, writer: impl Write + std::io::Seek) -> Result<()> {
     let (w, h) = src.dimensions();
-    let mut out = BufWriter::new(file);
+    let mut out = BufWriter::new(writer);
     let quality = encoding.quality.map(|v| v.clamp(1, 100));
     match encoding.format {
         Format::WebP => {

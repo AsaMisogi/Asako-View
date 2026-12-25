@@ -60,6 +60,7 @@ pub struct ContinuousLayout {
     single_width: f64,
     pair_width: f64,
     columns: usize,
+    cover_page: bool,
     order: SpreadOrder,
     gap: f64,
 }
@@ -75,6 +76,7 @@ impl ContinuousLayout {
             single_width: 0.,
             pair_width: 0.,
             columns: 1,
+            cover_page: false,
             order: SpreadOrder::default(),
             gap: gap.max(0.),
         };
@@ -90,24 +92,64 @@ impl ContinuousLayout {
             self.rebuild();
         }
     }
+    /// 控制双页模式下首页（封面）是否单独成行。单页模式不受影响。
+    pub fn set_cover_page(&mut self, cover: bool) {
+        if self.cover_page != cover {
+            self.cover_page = cover;
+            if self.columns == 2 {
+                self.rebuild();
+            }
+        }
+    }
+    pub fn cover_page(&self) -> bool {
+        self.cover_page
+    }
+    /// 是否正在启用双页封面独立行（第 0 行仅放第 0 页，其余两两配对）。
+    fn cover_active(&self) -> bool {
+        self.columns == 2 && self.cover_page && !self.pages.is_empty()
+    }
+    fn row_range(&self, row: usize) -> Range<usize> {
+        let len = self.pages.len();
+        if self.cover_active() {
+            if row == 0 {
+                0..1.min(len)
+            } else {
+                let first = (row - 1) * 2 + 1;
+                first.min(len)..(first + 2).min(len)
+            }
+        } else {
+            let first = row * self.columns;
+            first.min(len)..(first + self.columns).min(len)
+        }
+    }
     pub fn rtl(&self) -> bool {
         self.columns == 2 && self.order == SpreadOrder::RightToLeft
     }
     pub fn row_of(&self, page: usize) -> usize {
-        page / self.columns
+        if self.cover_active() {
+            if page == 0 { 0 } else { 1 + (page - 1) / 2 }
+        } else {
+            page / self.columns
+        }
     }
     pub fn row_count(&self) -> usize {
-        self.pages.len().div_ceil(self.columns)
+        let len = self.pages.len();
+        if len == 0 {
+            0
+        } else if self.cover_active() {
+            1 + (len - 1).div_ceil(2)
+        } else {
+            len.div_ceil(self.columns)
+        }
     }
     pub fn spread_range(&self, page: usize) -> Range<usize> {
-        let first = self.row_of(page) * self.columns;
-        first..(first + self.columns).min(self.pages.len())
+        self.row_range(self.row_of(page))
     }
     fn measure(&self, row: usize) -> PageMetrics {
-        let first = row * self.columns;
-        let mut p = self.size(first);
-        if self.columns == 2 && first + 1 < self.len() {
-            let q = self.size(first + 1);
+        let pages = self.row_range(row);
+        let mut p = self.size(pages.start);
+        if pages.len() == 2 {
+            let q = self.size(pages.start + 1);
             p.width += q.width;
             p.height = p.height.max(q.height);
         }
@@ -120,7 +162,7 @@ impl ContinuousLayout {
         self.pair_width = 0.;
         for row in 0..self.row_count() {
             let p = self.measure(row);
-            if self.spread_range(row * self.columns).len() == 2 {
+            if self.row_range(row).len() == 2 {
                 self.pair_width = self.pair_width.max(p.width);
             } else {
                 self.single_width = self.single_width.max(p.width);
@@ -153,7 +195,7 @@ impl ContinuousLayout {
     }
     /// 装订缝采用逻辑像素，既不乘倍率，也不为落单的末页预留空槽。
     fn gutter(&self, row: usize) -> f64 {
-        if self.spread_range(row * self.columns).len() == 2 {
+        if self.row_range(row).len() == 2 {
             self.gap.min(12.)
         } else {
             0.
@@ -183,9 +225,15 @@ impl ContinuousLayout {
     }
     /// 先扣掉固定缝宽，再分配给两张纸；直接除以 1 倍行宽会在高倍时误放大装订缝。
     pub fn fit_zoom(&self, page: usize, width: f64, height: f64, width_only: bool) -> f64 {
+        if self.pages.is_empty() || page >= self.pages.len() {
+            return 1.;
+        }
         let row = self.row_of(page);
         let p = self.measure(row);
-        let z = (width - self.gutter(row)) / p.width;
+        if p.width <= 0. || p.height <= 0. || width <= 0. || (!width_only && height <= 0.) {
+            return 1.;
+        }
+        let z = (width - self.gutter(row)).max(1.) / p.width;
         if width_only {
             z
         } else {
@@ -199,7 +247,13 @@ impl ContinuousLayout {
         let pages = self.spread_range(i);
         let right = pages.len() == 2 && (i == pages.start) == self.rtl();
         let dx = if right {
-            self.size(i ^ 1).width * z + self.gutter(row)
+            // 双页开启首页独立后，同对页码为 (1,2)/(3,4)，不能用 i ^ 1 推导另一页。
+            let other = if i == pages.start {
+                pages.start + 1
+            } else {
+                pages.start
+            };
+            self.size(other).width * z + self.gutter(row)
         } else {
             0.
         };
@@ -221,7 +275,8 @@ impl ContinuousLayout {
         let mut dx = x - self.bounds(old).width / 2.;
         let g = self.gutter(row);
         let fixed = if g > 0. {
-            let left = self.size(row * 2 + usize::from(self.rtl())).width;
+            let pages = self.row_range(row);
+            let left = self.size(pages.start + usize::from(self.rtl())).width;
             let seam = (left - self.measure(row).width / 2.) * old;
             (dx - seam).clamp(-g / 2., g / 2.)
         } else {
@@ -249,13 +304,19 @@ impl ContinuousLayout {
     }
     pub fn visible(&self, y: f64, height: f64, z: f64) -> Range<usize> {
         // 以整行返回候选页；不等高的两张纸由实际矩形继续裁切/命中。
-        let to_page = |row: usize| (row * self.columns).min(self.len());
-        let first = to_page(self.first_after(y, z));
+        let row_start = |row: usize| {
+            if row >= self.row_count() {
+                self.len()
+            } else {
+                self.row_range(row).start
+            }
+        };
+        let first = row_start(self.first_after(y, z));
         if height <= 0. {
             return first..first;
         }
         let end = self.partition(|i| self.top(i, z) < y + height);
-        first..to_page(end)
+        first..row_start(end)
     }
     // 光标落在页间空隙时保留它到下一页的像素距离，不把装订间距随书页放大。
     fn rescale_y(&self, y: f64, old: f64, new: f64) -> f64 {
@@ -424,5 +485,39 @@ mod tests {
         }
         v.wheel(&l, (0., 0.), (0., -10.), false, true, false);
         assert_eq!(v.scroll_x, 10.);
+    }
+
+    #[test]
+    fn double_cover_page_layout_and_anchors() {
+        let mut l = ContinuousLayout::new(&[PAGE; 5], 12.);
+        l.arrange(PageLayoutMode::Double, SpreadOrder::LeftToRight);
+        l.set_cover_page(true);
+        assert_eq!(l.row_count(), 3);
+        assert_eq!(l.spread_range(0), 0..1);
+        assert_eq!(l.spread_range(1), 1..3);
+        assert_eq!(l.spread_range(2), 1..3);
+        assert_eq!(l.spread_range(3), 3..5);
+        assert_eq!(l.visible(0., 800., 1.), 0..1);
+        assert_eq!(l.visible(812., 800., 1.), 1..3);
+        assert_eq!(l.visible(0., 1620., 1.), 0..3);
+        for order in [SpreadOrder::LeftToRight, SpreadOrder::RightToLeft] {
+            l.arrange(PageLayoutMode::Double, order);
+            let (p1, p2) = (l.page_rect(1, 2.), l.page_rect(2, 2.));
+            let (left, right) = if l.rtl() { (p2, p1) } else { (p1, p2) };
+            assert_eq!(left.x + left.width + 12., right.x);
+            for i in 0..5 {
+                let mut v = ViewportState::default();
+                let r0 = l.page_rect(i, 1.);
+                v.scroll_x = r0.x;
+                v.scroll_y = r0.y;
+                for z in [0.25, 4., 1.] {
+                    v.zoom_at(&l, (40., 60.), z);
+                    let r = l.page_rect(i, z);
+                    assert!((v.scroll_x + 40. - r.x - 40. * z).abs() < 1e-7);
+                    assert!((v.scroll_y + 60. - r.y - 60. * z).abs() < 1e-7);
+                }
+            }
+        }
+        assert_eq!(l.fit_zoom(0, -10., -10., false), 1.);
     }
 }

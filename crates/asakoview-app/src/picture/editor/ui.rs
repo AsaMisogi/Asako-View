@@ -30,12 +30,18 @@ pub(super) enum Action {
 }
 
 impl Editor {
-    /// 对照时只读。成片已经按当前计划编码过，可以直接按同一计划开始导出。
+    /// 对照原图时只读；成片预览模式下支持直接导出或实时调节质量/无损并重算体积与画面。
     fn blocked(&self, action: Action) -> bool {
         if matches!(action, Action::Back | Action::Fit) {
             return false;
         }
-        self.locked() || self.comparison.is_some() && (self.original() || action != Action::Export)
+        self.locked()
+            || self.comparison.is_some()
+                && (self.original()
+                    || !matches!(
+                        action,
+                        Action::Export | Action::Quality(_) | Action::Lossless
+                    ))
     }
 }
 impl WorkspaceWindow {
@@ -100,12 +106,23 @@ impl WorkspaceWindow {
             Action::Lossless => e.lossless = !e.lossless,
             _ => {}
         }
-        if matches!(
-            action,
-            Action::Format(_) | Action::Quality(_) | Action::Lossless
-        ) {
-            pic_mut(cx, id).editor.notice.clear();
-            batch::replan(id, cx);
+        match action {
+            Action::Format(_) => {
+                pic_mut(cx, id).editor.notice.clear();
+                batch::replan(id, cx);
+            }
+            // 质量与无损开关不影响目标路径与格式合法性，无需重扫全量文件；若处于成片预览则实时重算成片。
+            Action::Quality(_) | Action::Lossless => {
+                let e = &mut pic_mut(cx, id).editor;
+                e.notice.clear();
+                if e.comparison.as_ref().is_some_and(|c| c.bytes.is_some()) {
+                    if let Some(old) = e.comparison.take() {
+                        cx.drop_image(old.texture, Some(w));
+                    }
+                    self.compare_preview(id, true, cx);
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }

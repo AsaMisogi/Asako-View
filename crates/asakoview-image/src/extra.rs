@@ -1,5 +1,16 @@
 //! 低频格式走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
 use super::*;
+use std::sync::{Arc, OnceLock};
+
+/// 全局缓存 SVG 系统字体库：首次遇到 `<text>` 时扫描一次，避免每张 SVG 重复耗时数百毫秒全盘扫字体。
+fn svg_fonts() -> &'static Arc<resvg::usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+}
 
 pub(super) fn vector(
     input: impl Read,
@@ -21,7 +32,7 @@ pub(super) fn vector(
     // 预览不应根据文档提供的 href 读取本机路径或网络共享。仅允许内嵌数据。
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     if xml.contains("<text") {
-        options.fontdb_mut().load_system_fonts();
+        options.fontdb = Arc::clone(svg_fonts());
     }
     let tree = usvg::Tree::from_str(&xml, &options).context("无法解析 SVG")?;
     let size = tree.size().to_int_size();
@@ -70,11 +81,84 @@ pub(super) fn vector(
 }
 
 #[cfg(windows)]
+unsafe fn wic_orientation(
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+) -> image::metadata::Orientation {
+    use windows::{Win32::System::Com::StructuredStorage::PROPVARIANT, core::w};
+    let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return image::metadata::Orientation::NoTransforms;
+    };
+    for query in [
+        w!("System.Photo.Orientation"),
+        w!("/app1/ifd/{ushort=274}"),
+        w!("/ifd/{ushort=274}"),
+    ] {
+        let mut prop = PROPVARIANT::default();
+        if unsafe { reader.GetMetadataByName(query, &mut prop) }.is_ok() {
+            let value = u16::try_from(&prop).ok().or_else(|| {
+                u32::try_from(&prop)
+                    .ok()
+                    .and_then(|v| u16::try_from(v).ok())
+            });
+            if let Some(code) = value
+                && (1..=8).contains(&code)
+                && let Some(o) = image::metadata::Orientation::from_exif(code as u8)
+            {
+                return o;
+            }
+        }
+    }
+    image::metadata::Orientation::NoTransforms
+}
+
+#[cfg(windows)]
+unsafe fn wic_icc_profile(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode,
+) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::WICColorContextProfile;
+    let mut count = 0u32;
+    if unsafe { frame.GetColorContexts(&mut [], &mut count) }.is_err() || count == 0 {
+        return None;
+    }
+    let count = (count as usize).min(16);
+    let mut contexts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Ok(ctx) = (unsafe { factory.CreateColorContext() }) else {
+            return None;
+        };
+        contexts.push(Some(ctx));
+    }
+    let mut actual = 0u32;
+    if unsafe { frame.GetColorContexts(&mut contexts, &mut actual) }.is_err() {
+        return None;
+    }
+    for ctx in contexts.into_iter().take(actual as usize).flatten() {
+        if unsafe { ctx.GetType() }.ok() != Some(WICColorContextProfile) {
+            continue;
+        }
+        let mut len = 0u32;
+        if unsafe { ctx.GetProfileBytes(&mut [], &mut len) }.is_err() || len == 0 || len > (8 << 20)
+        {
+            continue;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let mut read = 0u32;
+        if unsafe { ctx.GetProfileBytes(&mut buf, &mut read) }.is_ok() && read > 0 {
+            buf.truncate(read as usize);
+            return Some(buf);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
 pub(super) fn system(
     path: &Path,
     active: &dyn Fn() -> bool,
     display: Option<&mut DisplaySource>,
-    tiled: Option<image::metadata::Orientation>,
+    force_tiled: bool,
+    known_orientation: Option<image::metadata::Orientation>,
 ) -> Result<RgbaImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
@@ -118,15 +202,20 @@ pub(super) fn system(
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
         ensure!(active(), "已切换图片");
+        let orientation = known_orientation.unwrap_or_else(|| wic_orientation(&frame));
+        let mut display = display;
+        if let Some(info) = display.as_deref_mut()
+            && info.read_profile
+            && info.profile.is_none()
+        {
+            info.profile = wic_icc_profile(&factory, &frame);
+        }
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
         if let Some(info) = display
-            && (u64::from(w) * u64::from(h) > MAX_BYTES / 4
-                || w.max(h) > MAX_EDGE
-                || tiled.is_some())
+            && (u64::from(w) * u64::from(h) > MAX_BYTES / 4 || w.max(h) > MAX_EDGE || force_tiled)
         {
             // 内置解码器判定为超限时，即便降至 RGBA8 后已经能放入内存，
             // 仍要走分块路径：原件高位深解码或整文件读取不能交给普通编辑器。
-            let orientation = tiled.unwrap_or(image::metadata::Orientation::NoTransforms);
             // WIC 对象只由创建它的后台线程使用。严格从上往下读，PNG 等顺序
             // 解码器不用为每个横向小块重新从文件头扫描；转换成 RGBA 后才分派并行工作。
             return Pyramid::build(info, (w, h), orientation, |y, strip| {
@@ -146,7 +235,7 @@ pub(super) fn system(
         check_size(w, h)?;
         let mut image = RgbaImage::new(w, h);
         source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
-        Ok(image)
+        Ok(orient::apply(DynamicImage::ImageRgba8(image), orientation))
     }
 }
 
@@ -187,10 +276,10 @@ fn system_decoder_returns_rgba_on_worker() -> Result<()> {
     let file = dir.path().join("中文 样本.png");
     let original = RgbaImage::from_pixel(3, 8, image::Rgba([1, 2, 3, 123]));
     original.save(&file)?;
-    assert_eq!(original, system(&file, &|| true, None, None)?);
+    assert_eq!(original, system(&file, &|| true, None, false, None)?);
     let mut info = DisplaySource::default();
     let o = image::metadata::Orientation::NoTransforms;
-    system(&file, &|| true, Some(&mut info), Some(o))?;
+    system(&file, &|| true, Some(&mut info), true, Some(o))?;
     assert_eq!(
         original,
         info.pyramid.unwrap().read_region(1, (0, 0, 3, 8), o)?

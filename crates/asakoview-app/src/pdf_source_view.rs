@@ -36,9 +36,13 @@ impl PdfSource {
             .range(r.start / PAGE..=r.end / PAGE)
             .filter_map(|(&page, data)| {
                 let text = data.formatted_text();
-                let from = r.start.saturating_sub(page * PAGE);
-                let to = (r.end - page * PAGE).min(text.len());
-                text.get(from..to).map(str::to_string)
+                let base = page * PAGE;
+                let from = text.floor_char_boundary(r.start.saturating_sub(base).min(text.len()));
+                let to = text.ceil_char_boundary(r.end.saturating_sub(base).min(text.len()));
+                (from < to)
+                    .then(|| text.get(from..to))
+                    .flatten()
+                    .map(str::to_string)
             })
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -54,7 +58,7 @@ impl PdfSource {
         let s = data.formatted_text();
         let at = s.floor_char_boundary(pos % PAGE);
         let range = if count == 2 {
-            text_editor::word(&s, at)
+            text_editor::word(s, at)
         } else {
             s[..at].rfind('\n').map_or(0, |i| i + 1)..s[at..].find('\n').map_or(s.len(), |i| i + at)
         };
@@ -137,7 +141,7 @@ pub fn prepare(id: TabId, cx: &mut App) {
                 continue;
             }
             for mut hit in
-                asakoview_text::TextBuffer::new(&data.formatted_text()).search(&s.search.query)
+                asakoview_text::TextBuffer::search_text(data.formatted_text(), &s.search.query)
             {
                 hit.range.start += page * PAGE;
                 hit.range.end += page * PAGE;
@@ -189,12 +193,14 @@ pub fn prepare(id: TabId, cx: &mut App) {
     }
     fetch(id, top, cx);
     fetch(id, top + 1, cx);
+    fetch(id, top + 2, cx);
+    fetch(id, top + 3, cx);
     fetch(
         id,
         if backwards {
             top.saturating_sub(1)
         } else {
-            top + 2
+            top + 4
         },
         cx,
     );
@@ -239,7 +245,7 @@ impl Painter<'_> {
                             if copy {
                                 if let Some(data) = doc(cx, id).source.pages.get(&i) {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        data.formatted_text(),
+                                        data.formatted_text().to_owned(),
                                     ));
                                     v.notify(tr("已复制本页正文"), cx);
                                 }
@@ -254,10 +260,9 @@ impl Painter<'_> {
         body = body.child(header);
         let source = &s.source;
         let data = source.pages.get(&i);
-        let hint = data
-            .and_then(|p| p.empty_hint)
-            .or_else(|| source.errors.get(&i).map(String::as_str));
-        if let Some(page) = data.filter(|_| hint.is_none()) {
+        let empty = data.and_then(|p| p.empty_hint).is_some();
+        let error = source.errors.get(&i).map(String::as_str);
+        if let Some(page) = data.filter(|_| !empty && error.is_none()) {
             let mut at = i * PAGE;
             body = body.child(col().children(page.lines.iter().map(|l| {
                 if l.number > 1 {
@@ -269,13 +274,55 @@ impl Painter<'_> {
                     .when(l.paragraph_start, |d| d.mt_2())
                     .child(self.numbered(&l.text, start, l.number, None, width))
             })));
+        } else if let Some(err_msg) = error {
+            let view = fmt.view.clone();
+            body = body.child(
+                col()
+                    .h(px(186.))
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .text_color(t.muted)
+                    .child(err_msg.to_owned())
+                    .child(
+                        row()
+                            .id(("pdf-src-retry", i))
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(t.chrome)
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(t.soft))
+                            .child(tr("点击重试"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |_, cx| {
+                                    if let Some(s) =
+                                        state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
+                                    {
+                                        s.source.errors.remove(&i);
+                                    }
+                                    fetch(id, i, cx);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
         } else {
             body = body.child(
                 row()
-                    .h(px(if hint.is_some() { 186. } else { 470. }))
+                    .h(px(if empty { 186. } else { 470. }))
                     .justify_center()
                     .text_color(t.muted)
-                    .child(hint.unwrap_or(tr("正在提取本页文字…")).to_owned()),
+                    .child(
+                        if empty {
+                            tr("本页没有可提取的文字，可切换到阅览模式查看原页。")
+                        } else {
+                            tr("正在提取本页文字…")
+                        }
+                        .to_owned(),
+                    ),
             );
         }
         row().w_full().justify_center().child(body)
@@ -308,11 +355,11 @@ impl WorkspaceWindow {
                 cx.background_spawn(async move {
                     let mut out = String::new();
                     for i in 0..meta.pages.len() {
-                        let text = engine.page_text(meta.id, i).recv().await??;
+                        let text = engine.page_text_low(meta.id, i).recv().await??;
                         if i > 0 {
                             out.push_str("\n\n");
                         }
-                        out.push_str(&PdfSourcePage::new(i, &text).formatted_text());
+                        out.push_str(PdfSourcePage::new(i, &text).formatted_text());
                     }
                     asakoview_text::save_atomic(&path, &out, &Default::default())
                 })

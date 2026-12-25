@@ -294,6 +294,10 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
             entries: LruCache::unbounded(),
         }
     }
+    /// 仅判断键是否存在，不改变 LRU 热度顺序，避免高优任务反被低优预取推向淘汰端。
+    pub fn contains(&self, key: &K) -> bool {
+        self.entries.contains(key)
+    }
     /// 仅读取键，不刷新 LRU；只有确实参与合成的旧级瓦片才应提升热度。
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)

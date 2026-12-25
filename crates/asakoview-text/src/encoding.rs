@@ -221,7 +221,7 @@ pub fn encode(text: &str, format: &FileFormat) -> Result<Vec<u8>> {
         Utf16Le | Utf16Be => {
             // encoding_rs 的 UTF-16 编码器实际输出 UTF-8。显式写 BOM 和代理对的两个码元。
             let little = format.encoding == Utf16Le;
-            let mut out = Vec::with_capacity(2 + raw.len());
+            let mut out = Vec::with_capacity(2 + raw.len().saturating_mul(2));
             for unit in std::iter::once(0xfeff).chain(raw.encode_utf16()) {
                 out.extend(if little {
                     unit.to_le_bytes()
@@ -290,13 +290,27 @@ pub fn save_checked(
     }
     f.as_file().sync_all()?;
     // Windows 关闭写句柄后修改时间才稳定。取临时文件的版本，避免把替换后的外部编辑误记为自己的。
-    let temp = f.into_temp_path();
+    let mut temp = f.into_temp_path();
     let saved = SourceStamp::read(&temp)?;
     if let Some(stamp) = expected {
         stamp.check(path)?;
     }
-    temp.persist(path)?;
+    // Windows 下杀毒软件或搜索索引器可能短暂占用目标文件，对原子替换做短退避重试。
+    for attempt in 0..5 {
+        match temp.persist(path) {
+            Ok(()) => return Ok(saved),
+            Err(err) if attempt < 4 && is_transient_lock(&err.error) => {
+                temp = err.path;
+                std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1) as u64));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     Ok(saved)
+}
+
+fn is_transient_lock(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(test)]

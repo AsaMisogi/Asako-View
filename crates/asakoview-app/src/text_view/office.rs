@@ -5,8 +5,11 @@ use asakoview_office::{OfficeFile, Paragraph, Sheet, column};
 use asakoview_text::TextBuffer;
 
 fn position(b: &TextBuffer, n: usize) -> (usize, usize) {
-    let i = b.line_of(n);
-    let j = b.text()[b.line_start(i).unwrap()..n].matches('\t').count();
+    let text = b.text();
+    let end = text.floor_char_boundary(n.min(text.len()));
+    let i = b.line_of(end);
+    let start = b.line_start(i).unwrap_or(0).min(end);
+    let j = text[start..end].matches('\t').count();
     (i, j)
 }
 fn cell(b: &TextBuffer, i: usize, col: usize) -> Option<Range<usize>> {

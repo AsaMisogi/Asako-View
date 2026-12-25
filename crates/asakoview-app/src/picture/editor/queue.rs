@@ -93,7 +93,7 @@ impl WorkspaceWindow {
         self.load_edit_preview(id, None, cx);
     }
 
-    fn compare_preview(&self, id: TabId, proof: bool, cx: &mut Context<Self>) {
+    pub(super) fn compare_preview(&self, id: TabId, proof: bool, cx: &mut Context<Self>) {
         let e = &mut pic_mut(cx, id).editor;
         let Some(p) = &e.preview else { return };
         let revision = e.revision;
@@ -247,9 +247,7 @@ impl WorkspaceWindow {
                                     b.options.folder = paths.pop();
                                     b.options.overwrite = false;
                                 } else {
-                                    if !paths.iter().all(|p| {
-                                        DocumentKind::from_path(p) == Some(DocumentKind::Image)
-                                    }) {
+                                    if !paths.iter().all(|p| output::is_editable_picture(p)) {
                                         this.notify(tr("批量导出只接受支持的图片格式"), cx);
                                         return;
                                     }
@@ -330,12 +328,10 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
                     return Some(thumbnail(&loaded));
                 }
                 let _slot = raster::permit().await;
-                let mut small = None;
-                let _ = asakoview_image::load(&work, |level| {
-                    small = Some(thumbnail(&level.pixels));
-                    false
-                });
-                small
+                asakoview_image::load_preview_while(&work, || true)
+                    .ok()
+                    .flatten()
+                    .map(|level| thumbnail(&level.pixels))
             })
             .await;
         cx.update(|cx| {

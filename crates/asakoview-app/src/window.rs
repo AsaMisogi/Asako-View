@@ -45,7 +45,17 @@ impl Preference {
                 for (target, builtin) in a.mods.themes.iter_mut().zip(themes()) {
                     target.name = builtin.name;
                 }
+                // 清空已缓存的图片详情标签，确保切换语言后重开信息面板立刻展示新语言字段名。
+                for entry in a.sessions.values_mut() {
+                    if let Some(p) = entry.picture_mut() {
+                        p.clear_details();
+                    }
+                }
                 a.updates.note.clear();
+                #[cfg(windows)]
+                if !a.test {
+                    associations::refresh_menu_titles();
+                }
             }
             Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
@@ -274,6 +284,7 @@ pub enum Cmd {
     DismissHud,
     ViewMenu,
     Layout(PageLayoutMode),
+    CoverPage,
     Order(SpreadOrder),
     Scroll(ScrollMode),
     /// 两轴都按屏幕方向传入，只有横向翻页时才按阅读顺序反转。
@@ -338,7 +349,7 @@ impl Cmd {
                 c.paginated
             }
             Arrow { .. } => c.canvas_zoom || c.paginated,
-            Layout(_) | Order(_) => c.spread_layout,
+            Layout(_) | Order(_) | CoverPage => c.spread_layout,
             Rotate => c.rotate,
             Invert => c.paper_invert,
             _ => true,
@@ -1260,9 +1271,7 @@ impl WorkspaceWindow {
                                 meta
                             };
                             if restore.is_none() {
-                                a.config.recent_files.retain(|p| p != &meta.path);
-                                a.config.recent_files.insert(0, meta.path.clone());
-                                a.save();
+                                a.recent(meta.path.clone());
                             }
                             a.next_id = id;
                             // 用原始下标选择活动项，丢失文件不会把后面的标签错位。
@@ -1574,6 +1583,7 @@ impl WorkspaceWindow {
             && matches!(
                 cmd,
                 Cmd::Layout(_)
+                    | Cmd::CoverPage
                     | Cmd::Order(_)
                     | Cmd::Scroll(_)
                     | Cmd::AutoHud
@@ -2174,8 +2184,9 @@ impl WorkspaceWindow {
                 self.modal = old;
                 self.toggle_find(cx);
             }
-            Layout(_) | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar | FreeAnchor
-            | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Invert | Toolbar(_) | Hud(_) => {
+            Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
+            | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | Invert | Toolbar(_)
+            | Hud(_) => {
                 let a = state(cx);
                 let scope = a.routing.name(w);
                 let c = a.config.prefs_mut(scope);
@@ -2183,9 +2194,10 @@ impl WorkspaceWindow {
                     Toolbar(mode) => c.toolbar = mode,
                     Hud(mode) => c.hud = mode,
                     AutoHud => c.show_hud_on_page_change = !c.show_hud_on_page_change,
-                    Layout(_) | Order(_) | Scroll(_) => {
+                    Layout(_) | CoverPage | Order(_) | Scroll(_) => {
                         match cmd {
                             Layout(mode) => c.page_layout = mode,
+                            CoverPage => c.double_cover_page = !c.double_cover_page,
                             Order(order) => c.spread_order = order,
                             Scroll(mode) => c.scroll_mode = mode,
                             _ => unreachable!(),
@@ -2272,7 +2284,7 @@ impl WorkspaceWindow {
                 }
                 if old == Modal::Settings
                     || (old == Modal::ViewMenu
-                        && matches!(cmd, Layout(_) | Order(_) | Scroll(_) | Seam))
+                        && matches!(cmd, Layout(_) | CoverPage | Order(_) | Scroll(_) | Seam))
                 {
                     self.modal = old;
                 }
@@ -2763,12 +2775,21 @@ impl Render for WorkspaceWindow {
                                 ),
                         );
                     }
-                    let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
-                    root = root.child(
-                        body.child(self.reader(id, &v, cx))
-                            .when(!self.frame.bare, |d| d.child(rail))
-                            .child(self.find_space()),
-                    );
+                    // 无边框模式不展示导航轨，跳过构建并清空 rail_range/thumb_range，避免后台空拉不可见缩略图。
+                    if self.frame.bare {
+                        let s = edit(cx, id);
+                        s.rail_range = 0..0;
+                        s.thumb_range = 0..0;
+                        root = root
+                            .child(body.child(self.reader(id, &v, cx)).child(self.find_space()));
+                    } else {
+                        let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
+                        root = root.child(
+                            body.child(self.reader(id, &v, cx))
+                                .child(rail)
+                                .child(self.find_space()),
+                        );
+                    }
                     let tools = self.selection_tools(id, &v, w, cx);
                     let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
                     if let Some(tools) = tools {

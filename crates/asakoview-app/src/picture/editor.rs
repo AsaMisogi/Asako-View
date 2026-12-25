@@ -81,23 +81,20 @@ fn reuse(source: SourceStamp, original_size: Dimensions, texture: Image) -> Opti
 
 fn preview(path: PathBuf) -> Result<Preview> {
     let source = SourceStamp::read(&path)?;
-    let mut first = None;
-    asakoview_image::load(&path, |layer| {
-        first = Some(layer);
-        false
-    })?;
+    let level =
+        asakoview_image::load_preview_while(&path, || true)?.context(tr("没有可用的预览画面"))?;
     ensure!(
         SourceStamp::read(&path)? == source,
         tr("图片已被其他程序更改，请重新打开")
     );
-    let level = first.context(tr("没有可用的预览画面"))?;
+    let texture = raster::texture_from_rgba(&level.pixels);
     let current = Arc::new(level.pixels);
     Ok(Preview {
         source,
         original_size: (level.width, level.height),
         rendered_output: false,
         original: current.clone(),
-        texture: raster::texture((*current).clone()),
+        texture,
         current,
     })
 }
@@ -491,7 +488,7 @@ impl WorkspaceWindow {
         let revision = e.revision;
         let work = cx.background_spawn(async move {
             let pixels = engine::render((*base).clone(), &ops)?;
-            let image = raster::texture(pixels.clone());
+            let image = raster::texture_from_rgba(&pixels);
             Ok::<_, anyhow::Error>((Arc::new(pixels), image))
         });
         cx.spawn(async move |_, cx| {

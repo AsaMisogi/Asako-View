@@ -1,0 +1,289 @@
+<div align="center">
+  <img src="assets/icon.svg" alt="AsakoView Icon" width="92" height="92" />
+  <h1>AsakoView</h1>
+  <p>
+    <a href="README.md">简体中文</a> ·
+    <strong>English</strong> ·
+    <a href="README.ja.md">日本語</a>
+  </p>
+  <p><strong>A fast, quiet, native Windows workbench for reading and lightweight editing across formats</strong></p>
+  <p>
+    Built natively with <strong>Rust + GPUI + PDFium</strong>. Read and annotate PDFs and e-books, browse massive images and animations, batch-edit photos, write Markdown and code, and lightly edit Word and Excel — all inside one cohesive window.
+  </p>
+  <p>
+    Windows x64 Native ·
+    Author: <strong>朝禊ASOGI</strong> ·
+    <a href="https://space.bilibili.com/315312">Bilibili</a> ·
+    <a href="https://github.com/AsaMisogi/Asako-View">GitHub Repository</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="docs/media/01-hero-split.png" alt="AsakoView split-view workspace: PDF reading and annotations on the left, live Markdown notes on the right" width="100%" />
+</p>
+
+---
+
+## Why AsakoView?
+
+- **One window for daily reading and light editing**: Manage PDFs, images & animations, Markdown, plain text, code, JSON, Word, Excel, e-books, and comics in unified tabs instead of juggling half a dozen apps.
+- **Native speed, smooth even on huge files**: No embedded browser engine. Hundreds of PDF pages are rasterized on demand; smooth zooming up to **6400%** keeps fine text razor-sharp, and multi-hundred-megapixel canvases stream lossless tiles for only what is visible.
+- **Flexible split view, read side by side**: Drag any tab to the left or right edge of the viewport to compare side by side, add more panes, switch to top/bottom stacking, enable synchronized scrolling, tear off independent windows, or press `F10` for a frameless floating content window.
+- **Non-destructive by default**: Single-image editing exports copies; batch editing defaults to copies and asks for explicit confirmation before overwriting originals. In-place saves for text, Office, and PDF verify disk versions first and write via atomic temp-file replacement. All settings and annotations are stored separately from the application binaries.
+- **Calm, uncluttered, and customizable**: Hovering over tabs never pops up intrusive file paths over your content. Four warm built-in themes, four independently searchable font roles, custom themes, and open Rhai script plugins are supported out of the box.
+
+---
+
+## Feature Highlights
+
+### 1. Multi-Pane Split View, Cross-Window Docking & Borderless Mode
+
+Drag any tab to the **left or right edge of the document area** and drop it to open a split view — read a textbook or paper on the left, take Markdown notes on the right, and dock a reference image as a third pane. Whichever pane you click or scroll becomes active for toolbar actions and shortcuts. Drag dividers to resize and double-click to equalize widths. Press `Ctrl+\` to split with the adjacent tab, drag a tab downward to tear it into a new window, or drag it back onto another window's tab bar to merge without reloading.
+
+To compare two versions, align each pane where you want to start and toggle **Sync scroll & pan** in the title bar. Scrolling or panning one pane moves the others proportionally regardless of file format. Next to it, **Top/bottom split** works great for wide images, spreadsheets, and landscape pages.
+
+<p align="center">
+  <img src="docs/media/demo-split-dock.gif" alt="Drag a tab to the viewport edge to split panes, resize the divider, and double-click to equalize" width="90%" />
+</p>
+
+Want a reference image or page pinned neatly on screen? Press **`F10`** for a **borderless content window** — only the document or image remains. Left-drag moves the window, the scroll wheel scales proportionally around the cursor, and transparent pixels reveal what is behind the window. Hold `Alt` to pan or interact with the content, right-click to toggle **Lock window position** and **Always on top**, and press `Esc` to exit while preserving window size, position, and zoom. Also includes **`F11`** distraction-free mode and **`Ctrl+Shift+B`** to collapse/expand toolbars.
+
+<p align="center">
+  <img src="docs/media/15-borderless.png" alt="F10 borderless content window with lock position and always-on-top context menu" width="92%" />
+</p>
+
+---
+
+### 2. Desk Home, File Tree, Live Search & Productivity Tools
+
+Click **`+`** (`Ctrl+T`) or press `Alt+Home` to visit the Desk Home: drag and drop any file or folder to open, or click a card to create a blank **Markdown, Plain Text, Word, Excel, CSV, or JSON** draft (start typing immediately; choose a save location on your first `Ctrl+S`). The shelf below tracks your recent reading progress and lets you remove single entries or clear history without touching files on disk.
+
+<p align="center">
+  <img src="docs/media/02-home-welcome.png" alt="AsakoView Desk Home with six blank draft cards and recent reading shelf" width="96%" />
+</p>
+
+Press **`Ctrl+Shift+E`** while reading to open the **File Tree** (supports OneDrive and cloud-synced folders; single-click replaces the current tab, `Ctrl+Click` or `+` opens a new tab while keeping unsaved edits). Toggle **Show all files** to browse unfamiliar or extensionless files. Press **`Ctrl+F`** for live search with an expandable **Results list** showing surrounding context. Right-click selected text to find in document or open a Bing lookup in your system browser.
+
+<p align="center">
+  <img src="docs/media/12-tree-find.png" alt="Directory file tree on the left with live in-document search and results list on the right" width="96%" />
+</p>
+
+<details>
+<summary><strong>More: Favorites, Independent Workspaces & Ctrl+K Command Palette</strong></summary>
+
+<br />
+
+Click the **Workspace switcher ▾** in the top-left corner to jump between dedicated workspaces (e.g. Study, Work, Reference). Open **Manage workspaces** to create workspaces, add files/folders, or import/export `.asakoworkspace` files.
+
+- **Session & settings isolation**: Ordinary windows do not auto-remember tabs by default, whereas each workspace remembers its own tabs and preferences (theme, fonts, reading/image options). Global preferences (language, auto-routing, tray behavior) are managed cleanly in **System & Data**.
+- **Favorites**: Press `Ctrl+D` to organize frequently used files and folders independently from workspaces.
+- **Command Palette (`Ctrl+K`)**: Search commands, themes, plugins, or quick drafts by keywords in Chinese or English.
+
+<p align="center">
+  <img src="docs/media/14-palette.png" alt="Ctrl+K global command palette searching commands and shortcuts" width="92%" />
+</p>
+
+</details>
+
+---
+
+### 3. PDF Reading, Full Annotations & Text Extraction
+
+Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 1:1 Windows Precision Touchpad scrolling and pinch-to-zoom). AcroForm fields (invoices, forms, contracts) render faithfully out of the box.
+
+<p align="center">
+  <img src="docs/media/demo-pdf-zoom.gif" alt="Smooth PDF page scrolling and cursor-anchored zoom demonstration" width="90%" />
+</p>
+
+- **Complete annotation toolkit**: Select text to add **4-color highlights (Amber / Sage / Sky / Rose), underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (4 colors × 3 stroke widths, works on scanned PDFs too), with full `Ctrl+Z` / `Ctrl+Y` undo/redo.
+- **Sidebar & dual navigation rail**: Browse table of contents, page thumbnails, and annotations on the left; switch the right rail between a slim scrollbar and a thumbnail minimap with orange search ticks and colored annotation markers.
+- **Safe write-back & text extraction**: Annotations save continuously to a local notebook without modifying the source PDF; press `Ctrl+S` to write back atomically (with zero flicker) or `Ctrl+Shift+S` to save an annotated copy. Press `Ctrl+E` to inspect extracted page text and export `.txt` in the background.
+
+<p align="center">
+  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF annotations panel, 4-color highlights, underlines, strikethroughs, ink, notes, and thumbnail rail" width="96%" />
+</p>
+
+The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Under dark themes, toggle **Night paper invert** for comfortable late-night reading.
+
+<p align="center">
+  <img src="docs/media/04-pdf-double-night.png" alt="Obsidian dark theme with night paper invert, double-page spread, and page layout menu" width="96%" />
+</p>
+
+---
+
+### 4. Folder Image Viewer, Animation Timeline & Batch Editing
+
+Drop any image to browse the entire folder smoothly in a **single tab**: sort by modified time, name, size, or type (ascending/descending), switch to equal-height double-page spread, zoom around the cursor with a **corner minimap navigator**, and customize navigation keys and scroll wheel bindings. Massive images (including 500 MB+ PSD/PSB and multi-hundred-megapixel PNG/JPG) stream lossless tiles on demand, retain their pyramid across rotations, and render at true 100% (`Ctrl+0`) detail. Windows WIC decoding preserves EXIF orientation and embedded ICC color profiles.
+
+- **Viewing controls**: Free panning even at fit zoom (toggle **Confine pan** or press `Ctrl+2` to re-center). Five canvas backgrounds (light/dark checkerboard, black, white, theme). **Image info** displays local timestamps, format, dimensions, and EXIF metadata.
+- **Slideshow & color management**: Classic collapsible bottom bar (or lockable floating bar in settings), wrap-around navigation, customizable slideshow interval or target FPS (24/30/45/60 FPS synced to display refresh), plus display RGB ICC color management (Original, sRGB, Display P3, Adobe RGB, or custom monitor ICC).
+
+<p align="center">
+  <img src="docs/media/07-image-viewer.png" alt="Image viewer with multi-criteria sort bar, folder progress strip, and zoom minimap" width="96%" />
+</p>
+
+Multi-frame **GIF, animated WebP, and APNG** files automatically reveal an **animation timeline** beneath the toolbar (frame counter, time scrubber, `Space` play/pause) cleanly separated from the folder navigation strip. Pausing, hiding, or finishing full-frame caching releases the OS file handle immediately and pauses background work to save battery.
+
+<p align="center">
+  <img src="docs/media/08-image-animation.png" alt="Animated image playback with top frame timeline and bottom folder progress bar" width="96%" />
+</p>
+
+Right-click images in Windows File Explorer to choose **Edit with AsakoView** or **Batch edit with AsakoView** (configurable in **Settings → File types** as direct top-level items, a submenu, or disabled).
+
+- **Single-image editor (`Ctrl+E`)**: Crop, rotate, flip, draw with pen/arrows, apply mosaic/Gaussian blur, place multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
+- **Batch editor**: Opens in an independent window. Check files (`Shift+Click` range select), inspect per-image crops, preview encoded output and file size with real-time quality/lossless adjustment, configure folders, prefixes/suffixes, and sequential numbering, and track per-file progress. Defaults to non-destructive copies; in-place overwrite requires explicit re-confirmation.
+
+<p align="center">
+  <img src="docs/media/26-image-batch.png" alt="Batch image editor with file selection, crop preview, naming, and output settings" width="96%" />
+</p>
+
+---
+
+### 5. Markdown, Plain Text & Code: Live Preview, Syntax Highlighting & 9 Encodings
+
+In Markdown **Live View**, click any heading, paragraph, table, or code block to **edit in place** with gentle syntax reveal — check off task list items directly, move across blocks with arrow keys, or press **`Ctrl+E`** to switch to full multi-line source mode.
+
+<p align="center">
+  <img src="docs/media/demo-markdown-live.gif" alt="Markdown live view in-place editing, task checkboxes, and Ctrl+E source toggle" width="90%" />
+</p>
+
+Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with one-click copy, local images (with full URL percent-decoding), adjustable `0%–35%` reading margins (`Ctrl+Alt+[` / `]`), source word wrap (`Alt+Z`), and external-modification checks before saving.
+
+<p align="center">
+  <img src="docs/media/05-markdown-dual.png" alt="Markdown live view and source mode side by side" width="96%" />
+</p>
+
+- **Unknown & huge files**: Header sniffing automatically detects images, PDFs, and text even without extensions, with a **Compatibility trial** switcher. Binary files display hex + ASCII columns; massive files (>64 MiB) read cleanly in 64 KiB chunks with automatic UTF-8 / GB18030 detection and read-only overwrite protection.
+- **Code, JSON & 9 encodings**: Multi-language syntax highlighting with 8 customizable per-theme color slots, zero-DOM-overhead JSON validation & pretty-printing, structure outline, and instant encoding/line-ending switching (**UTF-8, UTF-8 BOM, UTF-16 LE/BE, GB18030/GBK, Big5, Shift-JIS, EUC-KR, Windows-1252**, **LF / CRLF**) to fix garbled text or transcode safely.
+
+<p align="center">
+  <img src="docs/media/06-code-encoding.png" alt="Code and JSON syntax highlighting, minimap rail, and 9-encoding selector menu" width="96%" />
+</p>
+
+---
+
+### 6. E-books, Direct Comic Rendering & Office Light Editing
+
+- **E-books & Comics**: Opening EPUB, FB2, MOBI, AZW, or AZW3 immediately shows an **opening excerpt** while paginating the full book in the background (powered by optional local Calibre, installable on demand from **Settings → Add-ons**). Standard JPEG **CBZ** comics paginate directly at original quality without external tools. Full books share the complete PDF zoom, double-page, outline, search, and annotation engine while leaving original e-books untouched.
+
+<p align="center">
+  <img src="docs/media/10-ebook-comic.png" alt="EPUB e-book paginated with outline on the left, CBZ comic in double-page spread on the right" width="96%" />
+</p>
+
+- **Word & Excel without Microsoft Office**: Open, lightly edit, and safely save `.docx` documents and multi-sheet `.xlsx` workbooks (sheet tabs, `Tab`/`Enter` grid navigation, multi-cell paste, formulas, and conflict checking while preserving untouched archive parts). Legacy `.doc` / `.xls` files can be imported when local Office converters are present.
+
+<p align="center">
+  <img src="docs/media/11-office-word-excel.png" alt="Side-by-side Word light editing and Excel multi-sheet grid with formulas" width="96%" />
+</p>
+
+---
+
+### 7. Four Built-in Themes, Bilingual Font Search, Plugins & System Integration
+
+Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (OLED)** themes, customize 4 font roles with bilingual font search, adjust `85%–140%` global UI scaling, toggle **Reduce motion**, and switch between **简体中文, 繁體中文, English, and 日本語** live in Settings (`Ctrl+,`).
+
+<p align="center">
+  <img src="docs/media/16-themes-4grid.png" alt="Four built-in themes: Paper, Sepia, Obsidian, and Midnight" width="96%" />
+</p>
+
+<details>
+<summary><strong>More: Plugin Marketplace, Windows File Associations, Updates & Backups</strong></summary>
+
+<br />
+
+- **Plugins & Themes**: Discover public `asakoview-plugin` GitHub repositories in **Settings → Plugins → Marketplace**, install zero-code `theme.toml` themes or Rhai script plugins (disabled by default until reviewed), inspect the built-in Console log, or start with `--safe-mode`.
+- **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (322 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click.
+- **Signed Updates & `.asakoviewbak` Backups**: Optional background update check (never auto-installs without your approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with automatic rollback, and one-click backup/restore of your settings, annotations, and plugins.
+
+</details>
+
+---
+
+## Supported Formats Overview
+
+AsakoView recognizes **322 file extensions** (plus 37 common extensionless filenames like `README`, `Makefile`, and `Dockerfile`) across 8 categories:
+
+| Category | Common Formats | Notes |
+| :--- | :--- | :--- |
+| **PDF** | `.pdf` | Built-in PDFium engine with zooming, spreads, AcroForm rendering, search, annotations, and atomic write-back |
+| **Built-in Images & Animations** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | Works out of the box; PSD/PSB read 8/16-bit RGB & grayscale composites; `.svg` opens in source mode with one-click image preview |
+| **Windows System Codecs** | `.heic` `.heif` `.avif` `.jxl` `.jp2` `.jxr` and Camera RAW (`.dng` `.arw` `.cr2` `.cr3` `.nef` `.orf` `.raf` `.rw2`, etc.) | Uses installed Windows WIC codecs with EXIF orientation and ICC profile support |
+| **E-books & Comics** | `.cbz` `.epub` `.mobi` `.azw` `.azw3` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` | Standard JPEG `.cbz` paginates directly; reflowable e-books use optional local Calibre |
+| **Markdown** | `.md` `.mdx` `.markdown` | Live in-place view + full source editor |
+| **Word / Excel** | `.docx` `.xlsx` (plus `.doc` `.xls` via local converter) | Office-free reading & light editing while preserving untouched package parts |
+| **Plain Text** | `.txt` `.log` `.csv` `.tsv` `.srt` `.ass` `.lrc` `.tex` `.diff` | 9 encodings, line endings, and smooth chunked reading for huge files |
+| **Code & Config** | `.rs` `.py` `.js` `.ts` `.c` `.cpp` `.go` `.java` `.html` `.css` `.json` `.toml` `.yaml` `.xml` `.sql` `.sh` `.ps1` | Syntax highlighting, JSON formatting, and document outline |
+
+---
+
+## Quick Start (Windows x64)
+
+### Download & Run
+Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/releases):
+
+- **Installer (Recommended)**: Run `AsakoView-vX.Y.Z-Setup-x64.exe` (installs to `C:\Program Files\AsakoView` by default). Choose desktop shortcut, start on sign-in, and file formats to register. Upgrades require no PC reboot, and your reading progress, annotations, and settings are always preserved.
+- **Portable ZIP**: Extract `AsakoView-vX.Y.Z-win64.zip` to any writable folder and run **`asako-view.exe`**. Both editions share the same per-user data directory (`%APPDATA%\AsakoView\`).
+
+> **Privacy & Optional Components**
+> - All document reading, editing, and annotation runs **100% locally**. User data stays in `%APPDATA%\AsakoView\`.
+> - By default, the app performs one silent version check 5 seconds after launch (can be turned off in **Settings → About**; it never auto-downloads or auto-installs). Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
+
+### Essential Shortcuts
+
+| Shortcut / Action | Description |
+| :--- | :--- |
+| `Ctrl + \` / Drag tab to edge | Split view / dock multiple panes |
+| `F10` / `Esc` | Toggle borderless content window / close overlays or exit borderless |
+| `F11` / `Ctrl + Shift + B` | Immersive mode / toggle toolbars |
+| `Ctrl + E` | Toggle View / Source (or Extracted Text); enter Image Editor while viewing images |
+| `Ctrl + O` / `Ctrl + Shift + O` | Open file / open in a new window |
+| `Ctrl + N` / `Ctrl + T` / `Alt + Home` | New Markdown draft / new Desk Home tab / jump to Desk Home |
+| `Ctrl + Shift + E` / `Ctrl + D` | Toggle File Tree / open Favorites |
+| `Ctrl + F` / `F3` / `Shift + F3` | Live find / next match / previous match |
+| `Ctrl + G` | Jump to PDF page or image index |
+| `Ctrl + S` / `Ctrl + Shift + S` | Save document or annotations / Save as |
+| `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (Text, PDF annotations, Image Editor) |
+| `Ctrl + =` / `-` / `0` / `1` / `2` | Zoom in / out / 100% actual size / fit width / fit page |
+| `V` / `H` / `P` | PDF select text / hand pan / freehand ink |
+| `Ctrl + K` / `Ctrl + ,` / `Ctrl + Q` | Command palette / Settings / Quit app completely |
+
+<details>
+<summary><strong>For Developers: Build from Source</strong></summary>
+
+<br />
+
+Requires Windows x64 and the Rust toolchain specified in `rust-toolchain.toml`:
+
+```powershell
+# 1. Fetch prebuilt non-V8 pdfium.dll into runtime/pdfium.dll
+.\scripts\fetch-pdfium.ps1
+
+# Optional: Fetch portable Calibre (only needed for reflowable e-books)
+.\scripts\fetch-calibre.ps1
+
+# 2. Build Release binary
+cargo build --release -p asakoview-app
+
+# 3. Launch (accepts one or more file paths, --minimized, --safe-mode)
+.\target\release\asako-view.exe
+```
+
+</details>
+
+---
+
+## Documentation (Chinese)
+
+- **User Guides**:
+  [Image Engine & Formats](docs/IMAGE_ENGINE.md) ·
+  [Image Editing & Batch Export](docs/IMAGE_EDIT.md) ·
+  [E-books & Comics](docs/EBOOK.md) ·
+  [In-Document Search](docs/SEARCH.md) ·
+  [Updates, Backups & Migration](docs/UPDATE.md)
+- **Extensions & Design**:
+  [Plugins & Custom Themes](docs/PLUGINS.md) ·
+  [Sample Plugins](plugins/README.md) ·
+  [Design System](docs/DESIGN_SYSTEM.md)
+- **Architecture & Releases**:
+  [Architecture Overview](docs/ARCHITECTURE.md) ·
+  [Changelog](CHANGELOG.md)

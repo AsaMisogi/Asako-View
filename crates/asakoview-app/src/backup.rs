@@ -22,6 +22,11 @@ enum Job {
     Import(tempfile::NamedTempFile),
 }
 fn inspect(source: PathBuf) -> Result<(Job, String)> {
+    // 先校验源文件体积上限，避免误选超大文件时直接拷贝撑爆系统临时盘。
+    ensure!(
+        std::fs::metadata(&source)?.len() <= 512 * 1024 * 1024,
+        tr("备份文件超过 512 MiB 上限")
+    );
     // 确认后导入刚才验过的副本，避免共享盘上的同名文件在弹窗期间被替换。
     let file = tempfile::Builder::new()
         .suffix(".asakoviewbak")
@@ -79,6 +84,9 @@ impl AppState {
         config.autostart_minimized = self.config.autostart_minimized;
         self.config = config;
         i18n::apply(self.config.language);
+        for (target, builtin) in self.mods.themes.iter_mut().zip(themes()) {
+            target.name = builtin.name;
+        }
         self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();

@@ -329,7 +329,7 @@ impl WorkspaceWindow {
                 .source
                 .pages
                 .get(&page)
-                .map(|p| p.formatted_text())
+                .map(|p| p.formatted_text().to_owned())
                 .or_else(|| {
                     s.selection
                         .text
@@ -453,6 +453,11 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::OpenUrl(url) => {
+                // 仅放行 http/https 链接，避免插件脚本通过 file:// 或自定义协议意外执行本机程序。
+                ensure!(
+                    url.starts_with("http://") || url.starts_with("https://"),
+                    tr("仅支持打开 http 或 https 链接")
+                );
                 if !app(cx).test {
                     cx.open_url(&url);
                 }

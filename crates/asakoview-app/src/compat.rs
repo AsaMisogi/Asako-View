@@ -80,9 +80,18 @@ pub fn read_text(
         } else {
             asakoview_text::decode(&bytes)
         };
+        // 压缩单行 JSON 经常在 256 KiB ~ 4 MiB 之间；放宽 JSON 的单行限制，以便正常进入美化阅览与编辑。
+        let max_line = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            4 << 20
+        } else {
+            256 << 10
+        };
         match decoded {
             Ok(doc)
-                if !doc.text.split('\n').any(|s| s.len() > 256 << 10)
+                if !doc.text.split('\n').any(|s| s.len() > max_line)
                     && doc.text.lines().take(1_000_001).count() <= 1_000_000 =>
             {
                 return Ok((doc, None));
@@ -125,13 +134,25 @@ pub fn read_text(
             format: Default::default(),
         }
     } else {
-        let enc = encoding.unwrap_or({
+        let enc = encoding.unwrap_or_else(|| {
             if utf16_be {
                 asakoview_text::TextEncoding::Utf16Be
             } else if utf16 {
                 asakoview_text::TextEncoding::Utf16Le
             } else {
-                asakoview_text::TextEncoding::Utf8
+                // 跳过段首跨界续字节与段尾至多 3 字节未闭合序列来判断是否为合法 UTF-8，
+                // 若非 UTF-8 则自动改用 GB18030，避免超大中文文本乱码。
+                let start = if offset == 0 {
+                    0
+                } else {
+                    continuation(&bytes, asakoview_text::TextEncoding::Utf8)
+                };
+                let end = bytes.len().saturating_sub(3).max(start);
+                if std::str::from_utf8(&bytes[start..end]).is_ok() {
+                    asakoview_text::TextEncoding::Utf8
+                } else {
+                    asakoview_text::TextEncoding::Gb18030
+                }
             }
         });
         let begin = if offset == 0 {

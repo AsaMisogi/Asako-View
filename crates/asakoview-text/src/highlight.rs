@@ -172,6 +172,40 @@ pub struct HighlightState {
     fence: Option<char>,
 }
 
+/// 区分 Rust 的字符字面量（`'a'`、`'\n'`、`'\x7f'`、`'\u{...}'`）与生命周期标注（`'a`、`'_`），
+/// 避免同行出现多个生命周期（如 `fn f<'a, 'b>`）时把中间片段误判为字符串。
+fn is_rust_char_literal(s: &str) -> bool {
+    let mut chars = s.chars();
+    if chars.next() != Some('\'') {
+        return false;
+    }
+    match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('x') => {
+                chars.next().is_some() && chars.next().is_some() && chars.next() == Some('\'')
+            }
+            Some('u') => {
+                if chars.next() != Some('{') {
+                    return false;
+                }
+                for (hex, c) in chars.by_ref().enumerate() {
+                    if c == '}' {
+                        return hex > 0 && chars.next() == Some('\'');
+                    }
+                    if !c.is_ascii_hexdigit() || hex >= 6 {
+                        return false;
+                    }
+                }
+                false
+            }
+            Some(_) => chars.next() == Some('\''),
+            None => false,
+        },
+        Some(c) if c != '\'' && c != '\n' && c != '\r' => chars.next() == Some('\''),
+        _ => false,
+    }
+}
+
 pub fn highlight_line(lang: SyntaxLang, line: &str) -> Vec<Token> {
     HighlightState::default().line(lang, line)
 }
@@ -212,7 +246,7 @@ impl HighlightState {
                 self.until = Some(end);
                 (K::Comment, skip)
             } else if matches!(ch, '"' | '\'' | '`')
-                && !(lang == Rust && ch == '\'' && !s[1..].contains('\''))
+                && !(lang == Rust && ch == '\'' && !is_rust_char_literal(s))
             {
                 let len = quoted_len(s, ch);
                 (

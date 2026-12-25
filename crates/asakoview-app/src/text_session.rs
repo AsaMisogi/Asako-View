@@ -289,7 +289,8 @@ impl Preview {
         let mut md = markdown.then(|| MarkdownDoc::for_editor(text));
         let mut invalid = None;
         let pretty = if json {
-            match serde_json::from_str::<serde_json::Value>(text) {
+            // 使用零分配的 IgnoredAny 校验 JSON 语法，避免大 JSON 额外构建完整 Value DOM 树。
+            match serde_json::from_str::<serde::de::IgnoredAny>(text) {
                 Ok(_) => Some(TextBuffer::new(&format_json(text))),
                 Err(e) => {
                     invalid = Some(trf!(
@@ -365,7 +366,7 @@ impl Preview {
 }
 // 格式化只更改字符串外部空白，避免 Value 重排键、合并重复键或舍入长数字。
 fn format_json(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + s.len() / 4);
     let mut depth = 0usize;
     let mut quoted = false;
     let mut escaped = false;
@@ -392,7 +393,9 @@ fn format_json(s: &str) -> String {
         }
         if (opening != closing) || prev == ',' {
             out.push('\n');
-            out.push_str(&"  ".repeat(depth));
+            for _ in 0..depth {
+                out.push_str("  ");
+            }
         }
         if ch == '"' {
             quoted = true;
@@ -484,7 +487,10 @@ impl TextFile {
         let mut stamp = None;
         let decoded = if matches!(kind, DocumentKind::Word | DocumentKind::Workbook) {
             let (layout, text) = if path.is_none() {
-                asakoview_office::OfficeFile::blank(kind == DocumentKind::Workbook)?
+                asakoview_office::OfficeFile::blank_named(
+                    kind == DocumentKind::Workbook,
+                    tr("工作表1"),
+                )?
             } else {
                 asakoview_office::OfficeFile::load(p)?
             };
@@ -681,13 +687,22 @@ impl TextSession {
             scroll_ratio: byte_offset as f64 / f.display(self.mode).text().len().max(1) as f64,
             view_mode: self.mode,
         };
-        if let Some(prev) = c.text_bookmarks.iter_mut().find(|b| b.path == mark.path) {
-            if *prev == mark {
+        let key = file_key(&mark.path);
+        if let Some(pos) = c
+            .text_bookmarks
+            .iter()
+            .position(|b| file_key(&b.path) == key)
+        {
+            if c.text_bookmarks[pos] == mark {
                 return false;
             }
-            *prev = mark;
-        } else {
-            c.text_bookmarks.push(mark);
+            c.text_bookmarks.remove(pos);
+        }
+        c.text_bookmarks.push(mark);
+        const MAX_TEXT_BOOKMARKS: usize = 1000;
+        if c.text_bookmarks.len() > MAX_TEXT_BOOKMARKS {
+            let excess = c.text_bookmarks.len() - MAX_TEXT_BOOKMARKS;
+            c.text_bookmarks.drain(..excess);
         }
         true
     }
@@ -840,8 +855,13 @@ impl WorkspaceWindow {
 }
 impl AppState {
     pub fn recent(&mut self, path: PathBuf) {
-        self.config.recent_files.retain(|p| p != &path);
+        let key = file_key(&path);
+        self.config.recent_files.retain(|p| file_key(p) != key);
         self.config.recent_files.insert(0, path);
+        const MAX_RECENT: usize = 100;
+        if self.config.recent_files.len() > MAX_RECENT {
+            self.config.recent_files.truncate(MAX_RECENT);
+        }
         self.save();
     }
     pub fn shared(&self, key: &Path) -> Option<SharedFile> {

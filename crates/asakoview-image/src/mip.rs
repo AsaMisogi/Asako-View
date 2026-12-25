@@ -36,6 +36,27 @@ pub(super) fn publish(
     }
 }
 
+/// 仅需最小预览层时原地逐级降采样并立即释放上一级大缓冲，避免编辑预览、缩略图、
+/// 成片核对和反向预读在内存中同时保留 1.33× 原图体积。
+pub(super) fn into_preview(mut pixels: RgbaImage, active: impl Fn() -> bool) -> Option<Level> {
+    let (width, height) = pixels.dimensions();
+    let mut scale = 1;
+    while width.max(height).div_ceil(scale) > 2300 {
+        if !active() {
+            return None;
+        }
+        pixels = half(&pixels);
+        scale *= 2;
+    }
+    active().then_some(Level {
+        width,
+        height,
+        scale,
+        pyramid: None,
+        pixels,
+    })
+}
+
 pub(super) fn half(src: &RgbaImage) -> RgbaImage {
     let (w, h) = src.dimensions();
     let mut dst = src.buffer_with_dimensions(w.div_ceil(2), h.div_ceil(2));
