@@ -24,7 +24,11 @@
   </p>
 </div>
 
-> I have always loved Xodo PDF's silky zooming and panning, Honeyview's clean speed, Typora's out-of-the-box simplicity, and Obsidian's dual-view reading and extensibility... Yet over time each has grown its own drawbacks — slow startups, cluttered complexity, or increasing commercialization that no longer fits how I work. So I built a better reader tailored to my own workflow. And since it is already built, sharing it openly helps both myself and anyone facing the same frustrations.
+> I have long loved Xodo PDF's silky zooming and panning, Honeyview's clean speed, Typora's out-of-the-box simplicity, and Obsidian's dual-view reading and extensibility... I used all of them for a very long time, yet each now has its own quirks — slow startups, cluttered complexity, or commercial features — and juggling separate apps isn't convenient anymore, gradually drifting away from how I actually work.
+>
+> So recently, taking the strengths of these favorite everyday tools and addressing their weak spots for my own needs, I built a better file viewer for myself.
+>
+> And since it's already built, I figured I might as well share it publicly — hope it helps everyone with the same needs.
 
 - **Official Website**: [https://view.asogi.fun](https://view.asogi.fun)
 - **Baidu Netdisk Mirror** (permanent link): [https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv) (Access Code: `avvv`)
