@@ -244,20 +244,27 @@ fn valid_id(id: &str) -> bool {
 impl Catalog {
     /// 安装前与完整扫描使用相同的去重规则。未启用的主题也占用 ID，否则启用顺序会改变颜色。
     pub fn check_conflict(&self, item: &Installed) -> Result<()> {
+        self.check_conflict_except(item, None)
+    }
+
+    /// 原位更新只豁免要替换的那一项。不能先从目录中拿走旧插件再检查，
+    /// 否则校验失败、文件被占用等情况都会意外改变正在运行的目录。
+    pub fn check_conflict_except(&self, item: &Installed, replacing: Option<usize>) -> Result<()> {
+        let mut others = self
+            .installed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| (Some(i) != replacing).then_some(entry));
         ensure!(
-            !self
-                .installed
-                .iter()
+            !others
+                .clone()
                 .any(|other| other.plugin.manifest.id == item.plugin.manifest.id),
             "重复的插件 ID"
         );
         if let Some(t) = item.theme() {
             ensure!(
                 !["paper", "sepia", "obsidian", "midnight"].contains(&t.id.as_str())
-                    && !self
-                        .installed
-                        .iter()
-                        .any(|other| other.theme().is_some_and(|x| x.id == t.id)),
+                    && !others.any(|other| other.theme().is_some_and(|x| x.id == t.id)),
                 "重复的主题 ID"
             );
         }

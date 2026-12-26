@@ -1,7 +1,11 @@
 //! 安装分为后台“暂存并验证”和主线程“核对当前目录并改名”两步。
-//! 只写入新目录；手动选择的文件夹、ZIP、程序旁的插件和单独的页面数据都不是删除目标。
+//! 仅在确认更新后才整包替换旧目录；手动选择的文件夹、ZIP、程序旁的插件和
+//! 单独的页面/脚本数据都不是删除目标。
 use super::*;
-use asakoview_plugin::{Catalog, Installed, manifest::PENDING};
+use asakoview_plugin::{
+    Catalog, Installed,
+    manifest::{PENDING, SOURCE, installation_origin},
+};
 use std::{
     fs,
     io::{Cursor, Read, Seek, Write},
@@ -58,7 +62,7 @@ fn check_path(name: &str) -> Result<()> {
             && !name
                 .split('/')
                 .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case(PENDING)),
+                .is_some_and(|s| s.eq_ignore_ascii_case(PENDING) || s.eq_ignore_ascii_case(SOURCE)),
         tr("插件路径无效或重复")
     );
     Ok(())
@@ -174,6 +178,33 @@ fn manifest_bytes(dir: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_manifest(dir: &Path) -> Result<Manifest> {
+    Ok(toml::from_str(std::str::from_utf8(&manifest_bytes(dir)?)?)?)
+}
+
+/// 有人会把下载的新版 ZIP 放进旧插件目录。如果直接替换该目录，清理旧版时
+/// 也会删除用户选择的原件。用真实路径判断归属，放在其它包内或 plugins 根下的 ZIP 不受影响。
+fn check_source(path: &Path, user: &Path, id: &str) -> Result<()> {
+    let plugins = user.join("plugins");
+    if !plugins.try_exists()? {
+        return Ok(());
+    }
+    let root = plugins.canonicalize()?;
+    let source = path.canonicalize()?;
+    if let Ok(relative) = source.strip_prefix(&root)
+        && let Some(first) = relative.iter().next()
+    {
+        let package = root.join(first);
+        if package.is_dir() && package.join(MANIFEST).try_exists()? {
+            ensure!(
+                read_manifest(&package)?.id != id,
+                tr("请将更新包移到已安装的插件目录外")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed)> {
     fs::create_dir_all(user)?;
     plain(user)?;
@@ -203,7 +234,7 @@ pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed
         }
         Source::Market(item) => {
             let url = format!("https://codeload.github.com/{}/zip/HEAD", item.repo);
-            extract(Cursor::new(fetch(&client(), &url, MAX)?), &dir, false)?;
+            extract(Cursor::new(fetch(&client(30), &url, MAX)?), &dir, false)?;
         }
     }
     let bytes = manifest_bytes(&dir)?;
@@ -213,23 +244,30 @@ pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed
         files.iter().all(|p| dir.join(p).is_file()),
         tr("未找到插件入口")
     );
-    let origin = if let Source::Market(item) = source {
-        // 展示和下载可能跨越一次推送。此时不能用旧的确认信息安装已改变的插件。
-        ensure!(
-            actual.id == item.id
-                && actual.version == item.version
-                && actual.script == item.script
-                && actual.views == item.views
-                && actual.name == item.name
-                && actual.author == item.author
-                && actual.description == item.description,
-            tr("插件列表已改变，请重试")
-        );
-        item.url()
-    } else {
-        "local".into()
-    };
-    fs::File::create_new(dir.join(PENDING))?.write_all(origin.as_bytes())?;
+    match &source {
+        Source::Market(item) => {
+            // 展示和下载可能跨越一次推送。此时不能用旧的确认信息安装已改变的插件。
+            ensure!(
+                actual.id == item.id
+                    && actual.version == item.version
+                    && actual.script == item.script
+                    && actual.views == item.views
+                    && actual.name == item.name
+                    && actual.author == item.author
+                    && actual.description == item.description,
+                tr("插件列表已改变，请重试")
+            );
+            // 地址和授权分别持久化；启用只移除 PENDING，不丢失来源。
+            fs::File::create_new(dir.join(SOURCE))?.write_all(item.url().as_bytes())?;
+        }
+        Source::Folder(path) | Source::Zip(path) => {
+            check_source(path, user, &actual.id)?;
+            // 本地分支既不继承旧来源，也不接受包内伪造的来源。按实际文件系统
+            // 再核对一次，覆盖 Windows 把不同 Unicode 拼写当作同一路径的情况。
+            ensure!(!dir.join(SOURCE).try_exists()?, tr("插件路径无效或重复"));
+        }
+    }
+    fs::File::create_new(dir.join(PENDING))?;
     let mut catalog = Catalog::discover(&[stage.path().to_owned()], &[]);
     if let Some(error) = catalog.errors.first() {
         anyhow::bail!("{}", error.message);
@@ -242,20 +280,30 @@ pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed
     Ok((stage, item))
 }
 
-/// 目录可能在下载期间被其他窗口更新。最终发布以前同时核对插件和主题 ID，
-/// 避免“安装成功，重扫却因重名而消失”。待启用包只需追加，不重载其它插件。
-pub(super) fn publish(mut item: Installed, user: &Path, catalog: &mut Catalog) -> Result<String> {
-    let id = item.plugin.manifest.id.clone();
+/// 插件目录在 Windows 下不区分大小写。新装和升级都不能抢占其它包的 ID 或主题。
+fn check_conflicts(item: &Installed, catalog: &Catalog, replacing: Option<usize>) -> Result<()> {
     ensure!(
         !catalog
             .installed
             .iter()
-            .any(|p| p.plugin.manifest.id.eq_ignore_ascii_case(&id)),
+            .enumerate()
+            .any(|(i, p)| Some(i) != replacing
+                && p.plugin
+                    .manifest
+                    .id
+                    .eq_ignore_ascii_case(&item.plugin.manifest.id)),
         tr("同名插件已存在")
     );
     catalog
-        .check_conflict(&item)
-        .context(tr("同名主题已存在"))?;
+        .check_conflict_except(item, replacing)
+        .context(tr("同名主题已存在"))
+}
+
+/// 目录可能在下载期间被其他窗口更新。最终发布以前同时核对插件和主题 ID，
+/// 避免“安装成功，重扫却因重名而消失”。待启用包只需追加，不重载其它插件。
+pub(super) fn publish(mut item: Installed, user: &Path, catalog: &mut Catalog) -> Result<String> {
+    let id = item.plugin.manifest.id.clone();
+    check_conflicts(&item, catalog, None)?;
     let plugins = user.join("plugins");
     plain(user)?;
     fs::create_dir_all(&plugins)?;
@@ -268,10 +316,98 @@ pub(super) fn publish(mut item: Installed, user: &Path, catalog: &mut Catalog) -
     Ok(id)
 }
 
+/// 只允许动用户插件根目录的直接子目录。使用扫描出的实际目录，而不是按 ID 猜路径。
+fn installed_manifest(user: &Path, dir: &Path) -> Result<Manifest> {
+    let plugins = user.join("plugins");
+    ensure!(
+        dir.parent() == Some(&plugins) && dir.file_name().is_some(),
+        tr("插件列表已改变，请重试")
+    );
+    plain(user)?;
+    plain(&plugins)?;
+    plain(dir)?;
+    read_manifest(dir)
+}
+
+/// 旧版先同卷改名到扫描树外，保留原目录名，方便异常退出后恢复。两个改名之间
+/// 不复制文件、不运行插件。切换失败先回滚；若回滚也失败，绝不能在析构时删除原件。
+fn swap_folder(
+    user: &Path,
+    dest: &Path,
+    promote: impl FnOnce() -> std::io::Result<()>,
+) -> Result<TempDir> {
+    let mut backup = tempfile::Builder::new()
+        .prefix("asakoview-plugin-backup-")
+        .tempdir_in(user)?;
+    let previous = backup.path().join(dest.file_name().context(MANIFEST)?);
+    fs::rename(dest, &previous)?;
+    backup.disable_cleanup(true);
+    if let Err(error) = promote() {
+        if let Err(restore) = fs::rename(&previous, dest) {
+            anyhow::bail!(
+                "{} {} · {error} · {restore}",
+                tr("无法恢复旧版，原件保留在"),
+                previous.display()
+            );
+        }
+        backup.disable_cleanup(false);
+        return Err(error.into());
+    }
+    Ok(backup)
+}
+
+/// 用户确认之后、在主线程同一回调内完成最终核对及发布。只有目标条目被替换，
+/// 不重新扫描、不合并新旧文件。返回旧条目供宿主撤销授权，备份目录在后台清理。
+pub(super) fn replace(
+    mut item: Installed,
+    user: &Path,
+    catalog: &mut Catalog,
+    index: usize,
+) -> Result<(Installed, TempDir)> {
+    let changed = tr("插件列表已改变，请重试");
+    let old = &catalog.installed.get(index).context(changed)?.plugin;
+    let new = &item.plugin;
+    ensure!(
+        old.manifest.id == new.manifest.id
+            && newer(&old.manifest.version, &new.manifest.version)
+            && new.pending
+            && !new.enabled,
+        changed
+    );
+    check_conflicts(&item, catalog, Some(index))?;
+    let dest = old.directory.clone();
+    ensure!(
+        installed_manifest(user, &dest)? == old.manifest
+            && dest.join(PENDING).try_exists()? == old.pending
+            && installation_origin(&dest, old.pending) == old.origin,
+        changed
+    );
+    // 暂存可能跨过一次确认对话，重查边界和停用标记。即使 API 1 也不能在下一次
+    // 启动时绕过用户授权。这里只读取两份小清单，不在 UI 线程重新解压、复制整个包。
+    let stage = new.directory.parent().context(changed)?;
+    ensure!(
+        stage.parent() == Some(user) && stage != user.join("plugins"),
+        changed
+    );
+    plain(stage)?;
+    plain(&new.directory)?;
+    ensure!(
+        read_manifest(&new.directory)? == new.manifest
+            && plain(&new.directory.join(PENDING))?.is_file()
+            && installation_origin(&new.directory, true) == new.origin,
+        changed
+    );
+    let mut backup = swap_folder(user, &dest, || fs::rename(&new.directory, &dest))?;
+    item.relocate_pending(dest);
+    let previous = std::mem::replace(&mut catalog.installed[index], item);
+    backup.disable_cleanup(false);
+    Ok((previous, backup))
+}
+
 /// 记录用户第一次点击的实际目录。不是根据 ID 猜目录名：手工放入的目录常带版本后缀。
 #[derive(PartialEq)]
 pub(super) struct Removal {
-    index: usize,
+    pub(super) index: usize,
     pub(super) id: String,
     generation: usize,
     version: String,
@@ -293,14 +429,8 @@ impl Removal {
     /// 最终删除只针对移入随机临时目录的那一份。改名失败则插件仍原样保留；
     /// 改名后同名重装也不会被尚未完成的清理任务误删。
     pub(super) fn detach(&self, user: &Path) -> Result<TempDir> {
-        let plugins = user.join("plugins");
         let changed = tr("插件列表已改变，请重试");
-        ensure!(self.directory.parent() == Some(&plugins), changed);
-        plain(user)?;
-        plain(&plugins)?;
-        plain(&self.directory)?;
-        let manifest: Manifest =
-            toml::from_str(std::str::from_utf8(&manifest_bytes(&self.directory)?)?)?;
+        let manifest = installed_manifest(user, &self.directory)?;
         ensure!(
             manifest.id == self.id && manifest.version == self.version,
             changed

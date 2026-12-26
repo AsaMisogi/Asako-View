@@ -1,13 +1,23 @@
 //! 本地导入和市场下载共用安装事务。搜索词只在本地过滤；清单不是信任凭据，
 //! 安装时重新核对实际内容，禁用标识随目录一起发布，绝不运行安装脚本。
 mod package;
+mod upgrade;
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use asakoview_plugin::manifest::Manifest;
 use package::{Removal, Source};
+pub use upgrade::{UpdateStatus, Upgrade, newer};
 const TOPIC: &str = "https://github.com/topics/asakoview-plugin";
 const MAX: u64 = 16 << 20;
 const OFFICIAL: &str = "AsaMisogi/Asako-View";
+
+/// 兼容清单作者写入的 v1.2、V1.2；按钮和译文自带 v 前缀，非数字版本名保留原文。
+pub fn version_text(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.strip_prefix(['v', 'V'])
+        .filter(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(raw)
+}
 
 #[derive(Clone)]
 pub struct Item {
@@ -87,6 +97,9 @@ pub struct Panel {
     pub confirm: Option<usize>,
     pub guide: bool,
     pub import_open: bool,
+    selection: Option<Removal>,
+    pub upgrade: Option<Upgrade>,
+    checks: upgrade::Checks,
     pub installing: Option<usize>,
     pub completed: Option<String>,
     pub removing: Option<String>,
@@ -95,15 +108,31 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub fn import_target(&self) -> Option<usize> {
+        self.selection.as_ref().map(|target| target.index)
+    }
+
+    pub(crate) fn awaiting_confirmation(&self) -> bool {
+        self.confirm.is_some() || self.removing.is_some() || self.upgrade.is_some()
+    }
+
+    pub(crate) fn dismiss_choices(&mut self) -> bool {
+        let visible = self.import_open || self.awaiting_confirmation();
+        self.import_open = false;
+        self.selection = None;
+        self.removal = None;
+        self.confirm = None;
+        self.removing = None;
+        self.upgrade = None;
+        visible
+    }
+
     /// 底栏同一时刻只显示一个操作。新任务不沿用上一次的成功标记或危险操作确认。
     fn begin(&mut self, note: &str) {
         self.busy = true;
         self.failed = false;
-        self.confirm = None;
-        self.removing = None;
-        self.removal = None;
+        self.dismiss_choices();
         self.completed = None;
-        self.import_open = false;
         self.note = note.into();
     }
 
@@ -184,12 +213,12 @@ fn candidates(html: &str) -> Vec<String> {
     repos
 }
 
-fn client() -> ureq::Agent {
+fn client(timeout: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(concat!("AsakoView/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .max_redirects(3)
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(timeout)))
         .timeout_connect(Some(Duration::from_secs(6)))
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -278,13 +307,18 @@ pub fn examples() -> Vec<Item> {
     .collect()
 }
 
-fn inspect(agent: &ureq::Agent, repo: &str) -> Result<Item> {
+fn metadata(agent: &ureq::Agent, repo: &str) -> Result<(Item, Vec<String>)> {
     let url = format!("https://raw.githubusercontent.com/{repo}/HEAD");
-    let (item, files) = parse(
+    parse(
         repo,
         &fetch(agent, &format!("{url}/plugin.toml"), 65536)?,
         false,
-    )?;
+    )
+}
+
+fn inspect(agent: &ureq::Agent, repo: &str) -> Result<Item> {
+    let url = format!("https://raw.githubusercontent.com/{repo}/HEAD");
+    let (item, files) = metadata(agent, repo)?;
     for file in files {
         let path = file
             .split('/')
@@ -304,7 +338,7 @@ fn inspect(agent: &ureq::Agent, repo: &str) -> Result<Item> {
 }
 
 fn discover(direct: Option<String>) -> Result<(Vec<Item>, usize)> {
-    let agent = client();
+    let agent = client(30);
     if let Some(repo) = direct {
         return Ok((vec![inspect(&agent, &repo)?], 0));
     }
@@ -388,8 +422,7 @@ impl WorkspaceWindow {
                         }
                         let n = items.len();
                         for item in items {
-                            v.market.items.retain(|x| x.sample || x.repo != item.repo);
-                            v.market.items.push(item);
+                            v.market.record(item);
                         }
                         // 请求在途时用户可能已经切到别的输入框，不能清空新的文字。
                         if specific {
@@ -423,7 +456,18 @@ impl WorkspaceWindow {
         let Some(item) = self.market.items.get(i) else {
             return;
         };
+        if let Some(index) = app(cx)
+            .mods
+            .catalog
+            .installed
+            .iter()
+            .position(|p| p.plugin.manifest.id == item.id)
+        {
+            self.offer_market(index, item.clone(), cx);
+            return;
+        }
         if self.market.confirm != Some(i) {
+            self.market.upgrade = None;
             self.market.confirm = Some(i);
             self.market.completed = None;
             self.market.removing = None;
@@ -439,7 +483,7 @@ impl WorkspaceWindow {
             tr("正在下载并检查插件…")
         });
         self.market.installing = Some(i);
-        self.install(Source::Market(item), cx);
+        self.install(Source::Market(item), upgrade::Intent::New, cx);
     }
 
     pub fn import_plugin(&mut self, folder: bool, cx: &mut Context<Self>) {
@@ -451,6 +495,7 @@ impl WorkspaceWindow {
         } else {
             tr("选择插件 ZIP")
         };
+        let selection = self.market.selection.take();
         self.market.begin("");
         let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: !folder,
@@ -464,63 +509,14 @@ impl WorkspaceWindow {
                 match result {
                     Ok(Some(mut files)) if !files.is_empty() => {
                         let path = files.pop().unwrap();
-                        v.market.note = tr("正在检查本地插件…").into();
-                        v.install(
-                            if folder {
-                                Source::Folder(path)
-                            } else {
-                                Source::Zip(path)
-                            },
-                            cx,
-                        );
+                        v.market.selection = selection;
+                        v.import_path(path, folder, cx);
                     }
                     Ok(_) => v.market.finish(String::new(), false),
                     Err(e) => v.market.finish(e.to_string(), true),
                 }
                 cx.notify();
             });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn install(&mut self, source: Source, cx: &mut Context<Self>) {
-        let user = match plugin_root(app(cx)) {
-            Ok(path) => path.to_owned(),
-            Err(e) => {
-                self.market.finish(e.to_string(), true);
-                cx.notify();
-                return;
-            }
-        };
-        let root = user.clone();
-        let task = cx.background_spawn(async move { package::prepare(source, &root) });
-        cx.spawn(async move |this, cx| {
-            // 同名冲突、窗口已关闭等情况也在后台清理暂存树，不让大量小文件阻塞绘制。
-            let mut stage = None;
-            let ready = task.await.map(|(guard, item)| {
-                stage = Some(guard);
-                item
-            });
-            let _ = this.update(cx, |v, cx| {
-                let result = ready.and_then(|item| {
-                    ensure!(plugin_root(app(cx))? == user, tr("插件列表已改变，请重试"));
-                    package::publish(item, &user, &mut state(cx).mods.catalog)
-                });
-                match result {
-                    Ok(id) => {
-                        v.market.completed = Some(id);
-                        v.market
-                            .finish(tr("已安装并停用，请在本地插件中手动启用").into(), false);
-                        cx.refresh_windows();
-                    }
-                    Err(e) => v
-                        .market
-                        .finish(format!("{} · {e}", tr("插件安装失败")), true),
-                }
-                cx.notify();
-            });
-            cx.background_spawn(async move { drop(stage) }).await;
         })
         .detach();
         cx.notify();
@@ -560,6 +556,7 @@ impl WorkspaceWindow {
                 .market
                 .finish(format!("{} · {e}", tr("插件卸载失败")), true),
             Ok(trash) => {
+                self.market.checks.forget(&snapshot.id);
                 mods::forget(index, cx);
                 let task = cx.background_spawn(async move {
                     let path = trash.path().to_owned();

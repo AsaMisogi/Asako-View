@@ -2662,12 +2662,12 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        // 插件安装与卸载只接受明确点击；确认期间的回车不能穿透到搜索框发起网络请求。
+        // 安装、更新与卸载只接受明确点击；选择本地包或确认期间的回车不能穿透到市场搜索框。
         if key == "enter"
             && self.modal == Modal::Settings
             && self.settings_page == SettingsPage::Mods
             && !self.field.is_composing()
-            && (e.is_held || self.market.confirm.is_some() || self.market.removing.is_some())
+            && (e.is_held || self.market.import_open || self.market.awaiting_confirmation())
         {
             if !e.is_held {
                 self.act(Cancel, w, cx);

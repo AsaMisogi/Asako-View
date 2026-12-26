@@ -1244,3 +1244,27 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 用内置阅读器打开	使用內建閱讀器開啟	Open in built-in reader	内蔵リーダーで開く
 恢复默认打开方式	還原預設開啟方式	Reset file handling	既定に戻す
 优先用此视图打开	優先用此檢視開啟	Prefer for these files	このビューを優先
+检查全部更新	檢查全部更新	Check all	すべて確認
+更新	更新	Update	更新
+导入更新	匯入更新	Import update	更新を取り込む
+确认更新	確認更新	Update	更新する
+检查失败	檢查失敗	Check failed	確認失敗
+本地版本较新	本機版本較新	Newer locally	ローカル版が最新
+改用此来源	改用此來源	Switch source	配布元を変更
+选择新版插件文件夹或 ZIP	選擇新版外掛資料夾或 ZIP	Choose the new plugin folder or ZIP	新版のフォルダーまたは ZIP を選択
+已安装 v{}	已安裝 v{}	Installed v{}	導入済み v{}
+请将更新包移到已安装的插件目录外	請將更新包移到已安裝的外掛目錄外	Move the package outside the installed plugin folder	更新パッケージを導入済みフォルダーの外に移動してください
+无法恢复旧版，原件保留在	無法還原舊版，原件保留在	Could not restore the previous version. Backup:	旧版に戻せませんでした。バックアップ先：
+插件 ID 不符，请选择此插件的新版包	外掛 ID 不符，請選擇此外掛的新版包	Plugin ID mismatch. Choose an update for this plugin.	プラグイン ID が一致しません。このプラグインの新版を選択してください。
+无法比较版本，请检查 plugin.toml 中的版本号	無法比較版本，請檢查 plugin.toml 中的版本號	Cannot compare versions. Check the version in plugin.toml.	バージョンを比較できません。plugin.toml をご確認ください。
+将更换来源并替换整个插件目录。新版可访问原插件数据，请核对来源后重新启用。	將更換來源並取代整個外掛目錄。新版可存取原外掛資料，請核對來源後重新啟用。	Replaces the folder and changes the source. The new plugin can access existing data. Verify it before enabling.	配布元を変更し、フォルダーを置き換えます。新版は既存データを利用できます。配布元を確認して再度有効にしてください。
+将替换整个插件目录，保留独立数据。请先保存工作，更新后需重新启用。	將取代整個外掛目錄，保留獨立資料。請先儲存工作，更新後需重新啟用。	Save first. The plugin folder will be replaced, keeping separate data. Re-enable after updating.	先に作業を保存してください。フォルダーを置き換え、別のデータは保持します。更新後に再度有効にしてください。
+正在更新插件…	正在更新外掛…	Updating plugin…	プラグインを更新中…
+插件更新失败	外掛更新失敗	Update failed	更新失敗
+已更新至 v{}，请重新启用	已更新至 v{}，請重新啟用	Updated to v{}. Enable to use.	v{} に更新しました。再度有効にしてください。
+已取消检查	已取消檢查	Check canceled	確認を中止しました
+已检查 {} 个 · {} 个可更新	已檢查 {} 個 · {} 個可更新	Checked {} · {} updates	{} 件確認 · {} 件更新可能
+{} 个检查失败	{} 個檢查失敗	{} failed	{} 件失敗
+{} 个需导入新版包	{} 個需匯入新版包	{} need a local package	{} 件は手動で取り込み
+{} 个外部目录	{} 個外部目錄	{} external	{} 件は外部フォルダー
+尚未安装插件	尚未安裝外掛	No plugins installed	プラグインがありません

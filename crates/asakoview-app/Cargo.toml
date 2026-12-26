@@ -20,6 +20,7 @@ asakoview-image = { path = "../asakoview-image" }
 quick-xml = "0.41"
 roxmltree = "0.21"
 percent-encoding = "2"
+semver = "1"
 encoding_rs.workspace = true
 async-channel.workspace = true
 asakoview-text = { path = "../asakoview-text" }

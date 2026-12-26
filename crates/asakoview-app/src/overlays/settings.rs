@@ -1314,11 +1314,14 @@ impl WorkspaceWindow {
                                 )
                                 .children(badges),
                         )
-                        .child(
-                            caption()
-                                .truncate()
-                                .child(format!("v{}   ·   {}", m.version, m.author)),
-                        ),
+                        .child(caption().truncate().child({
+                            let version = market::version_text(&m.version);
+                            if m.author.is_empty() {
+                                format!("v{version}")
+                            } else {
+                                format!("v{version}   ·   {}", m.author)
+                            }
+                        })),
                 );
             if let Some(theme) = item.theme() {
                 for index in [0, 6, 7] {
@@ -1342,7 +1345,11 @@ impl WorkspaceWindow {
                         p.enabled,
                         cx,
                     )))
-                    .child(m.description.clone())
+                    .when(!m.description.is_empty(), |d| {
+                        d.child(m.description.clone())
+                    })
+                    // 操作行紧随简介，不让多个视图、命令和控制台把更新入口推到屏外。
+                    .child(self.plugin_source(i, live, cx))
                     .when(m.api == 2 || script.is_some(), |d| {
                         let mut permissions = vec![];
                         if !m.views.is_empty() {
@@ -1532,8 +1539,7 @@ impl WorkspaceWindow {
                             }
                             d.child(output)
                         })
-                    })
-                    .child(self.plugin_source(i, live, cx)),
+                    }),
             );
         }
         for err in &catalog.errors {

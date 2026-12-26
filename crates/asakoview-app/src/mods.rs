@@ -220,8 +220,14 @@ fn reconcile(cx: &mut App) {
 /// 已把插件移出扫描目录才调用。卸载待启用包不能借道 toggle：
 /// 否则旧版脚本可能在删除前被短暂启用。清理授权和格式接管后再刷新窗口。
 pub fn forget(index: usize, cx: &mut App) {
+    let item = state(cx).mods.catalog.installed.remove(index);
+    retire(item, cx);
+}
+
+/// 升级与卸载都只撤销旧实例的授权和任务。新包已占用原来的索引，但仍为待启用，
+/// 不能调用 toggle，也不能按索引删除它。其它插件的视图、控制台和脚本缓存保持原样。
+pub fn retire(item: asakoview_plugin::Installed, cx: &mut App) {
     let a = state(cx);
-    let item = a.mods.catalog.installed.remove(index);
     let manifest = &item.plugin.manifest;
     for task in a.mods.running.values().filter(|r| r.plugin == manifest.id) {
         task.cancel.store(true, Ordering::Relaxed);
@@ -239,9 +245,7 @@ pub fn toggle(index: usize, cx: &mut App) {
     if let Some(item) = a.mods.catalog.installed.get_mut(index) {
         let p = &mut item.plugin;
         if p.pending {
-            if let Err(e) =
-                std::fs::remove_file(p.directory.join(asakoview_plugin::manifest::PENDING))
-            {
+            if let Err(e) = p.clear_pending() {
                 a.settings_error = Some(e.to_string());
                 cx.refresh_windows();
                 return;

@@ -21,7 +21,7 @@ pub fn prepare(root: &Path) -> Result<()> {
         dir.join("plugin.toml"),
         r#"api=2
 id="probe"
-version="1"
+version="1.9.0"
 name="Probe"
 capabilities=["reader"]
 launcher="command:start"
@@ -221,6 +221,125 @@ fn sample_ready(v: &WorkspaceWindow, cx: &App, index: usize) -> Result<bool> {
     Ok(pic.strip_frame().1)
 }
 
+/// 接着安装/卸载回归，在同一隔离窗口操作真实目录。只跳过系统文件选择器：
+/// 从识别清单、用户确认到发布、重新扫描都走和设置页相同的入口。每帧最多发起一次任务，
+/// 外层等 busy/loading 结束才进入下一步，避免用固定延时猜测文件系统操作是否完成。
+fn upgrade_step(stage: u8, v: &mut WorkspaceWindow, cx: &mut Cx) -> Result<()> {
+    use market::UpdateStatus;
+    let a = app(cx);
+    let root = a.data_dir.as_ref().unwrap();
+    let installed = &a.mods.catalog.installed;
+    let probe = &installed[0].plugin;
+    let input = root.join("探针新版");
+    let data = root.join("plugin-data").join(data_key("probe"));
+    let orbit = root.join("plugins/旧版模型查看器");
+    ensure!(!v.market.failed, "{}", v.market.note);
+    ensure!(probe.manifest.id == "probe");
+    match stage {
+        14 => {
+            // 1.10.0 按字符串会排在 1.9.0 之前。新版保留全部入口，便于后续可选的联网回归。
+            fs::create_dir(&input)?;
+            for entry in fs::read_dir(&probe.directory)? {
+                let entry = entry?;
+                fs::copy(entry.path(), input.join(entry.file_name()))?;
+            }
+            let file = input.join("plugin.toml");
+            fs::write(&file, fs::read_to_string(&file)?.replace("1.9.0", "1.10.0"))?;
+            fs::write(probe.directory.join("old.txt"), "只存在于旧版")?;
+            fs::create_dir_all(&data)?;
+            fs::write(data.join("notes"), "用户收藏")?;
+            mods::toggle(0, cx);
+            v.import_path(input, true, cx);
+        }
+        15 => {
+            ensure!(v.market.upgrade.is_some(), "{}", v.market.note);
+            ensure!(probe.enabled && probe.manifest.version == "1.9.0");
+            ensure!(probe.directory.join("old.txt").is_file());
+            ensure!(a.config.extension_grants.contains(&grant(&probe.manifest)));
+            v.confirm_upgrade(cx);
+        }
+        16 => {
+            ensure!(installed.len() == 1 && probe.directory == root.join("plugins/probe"));
+            ensure!(probe.pending && !probe.enabled && probe.manifest.version == "1.10.0");
+            ensure!(!probe.directory.join("old.txt").exists());
+            ensure!(a.config.extension_grants.is_empty() && a.mods.running.is_empty());
+            ensure!(!installed[0].script().unwrap().activated());
+            ensure!(
+                v.commands(cx)
+                    .iter()
+                    .all(|(cmd, ..)| *cmd != Cmd::Run(0, 0))
+            );
+            ensure!(fs::read_to_string(data.join("notes"))? == "用户收藏");
+            // 同版本换了文件也不能覆盖，尤其不能以原来的授权直接执行。
+            fs::write(input.join("same.txt"), "同版不同内容")?;
+            mods::toggle(0, cx);
+            v.import_path(input, true, cx);
+        }
+        17 => {
+            ensure!(v.market.upgrade.is_none() && v.market.completed.as_deref() == Some("probe"));
+            ensure!(
+                v.market.note.contains(tr("已是最新版本")),
+                "{}",
+                v.market.note
+            );
+            ensure!(installed.len() == 1 && probe.enabled && !probe.pending);
+            ensure!(!probe.directory.join("same.txt").exists() && input.join("same.txt").is_file());
+            // 模拟旧版市场安装：来源仅记在待启用标记内，文件夹名也不等于插件 ID。
+            let sample = v.market.items.iter().find(|i| i.id == "orbit").unwrap();
+            fs::create_dir(&orbit)?;
+            let mut manifest =
+                include_str!("../../../../plugins/orbit/plugin.toml").parse::<toml::Table>()?;
+            manifest.insert("version".into(), "0.9.0".into());
+            fs::write(orbit.join("plugin.toml"), toml::to_string(&manifest)?)?;
+            fs::write(orbit.join("index.html"), "旧版")?;
+            fs::write(
+                orbit.join(asakoview_plugin::manifest::PENDING),
+                sample.url(),
+            )?;
+            mods::reload(cx);
+        }
+        18 => {
+            ensure!(installed.len() == 2 && installed[1].plugin.directory == orbit);
+            ensure!(probe.enabled && probe.manifest.version == "1.10.0");
+            v.check_plugins(None, cx);
+        }
+        19 => {
+            let sample = v.market.items.iter().find(|i| i.id == "orbit").unwrap();
+            ensure!(matches!(v.market.update_status(0, cx), UpdateStatus::Local));
+            ensure!(
+                matches!(v.market.update_status(1, cx), UpdateStatus::Available(version) if version == sample.version)
+            );
+            v.update_plugin(1, cx);
+        }
+        20 => {
+            ensure!(v.market.upgrade.is_some(), "{}", v.market.note);
+            ensure!(fs::read_to_string(orbit.join("index.html"))? == "旧版");
+            v.confirm_upgrade(cx);
+        }
+        21 => {
+            let item = &installed[1].plugin;
+            let sample = v.market.items.iter().find(|i| i.id == "orbit").unwrap();
+            ensure!(
+                installed.len() == 2 && item.directory == orbit && item.pending && !item.enabled
+            );
+            ensure!(item.manifest.version == sample.version && probe.enabled);
+            ensure!(
+                fs::read_to_string(orbit.join("index.html"))?
+                    == include_str!("../../../../plugins/orbit/index.html")
+            );
+            mods::toggle(1, cx);
+            mods::reload(cx);
+        }
+        22 => {
+            // 删除 pending 后仍须知道从哪里检查更新，不应变成纯本地插件。
+            ensure!(installed.len() == 2 && probe.enabled && installed[1].plugin.enabled);
+            v.check_plugins(Some(1), cx);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
     let handle = w.window_handle();
     let root = cx.entity();
@@ -230,7 +349,7 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
         loop {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             let result=handle.update(cx,|_,w,cx|->Result<bool>{
-                let timeout = if stage < 14 { 35 } else { 105 };
+                let timeout = if stage < 24 { 35 } else { 105 };
                 ensure!(start.elapsed()<Duration::from_secs(timeout),"等待阶段 {stage} 超时");
                 w.refresh();
                 w.draw(cx).clear(cx);
@@ -383,16 +502,24 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(a.config.extension_home.is_none() && a.config.extension_grants.is_empty() && a.config.extension_overrides.is_empty());
                         ensure!(v.extensions.mounts.is_empty() && v.main_surface(cx).is_none());
                         eprintln!("扩展通过：惰性加载、图标栏、脚本往返、跨视图共享、子标签、沉浸模式、原生图集与翻页、Orbit、Draft 图层、格式接管、安装与卸载恢复");
+                    }
+                    14..=22=>{
+                        if v.market.busy {return Ok(false);}
+                        root.update(cx,|v,cx|upgrade_step(stage,v,cx))?;
+                    }
+                    23=>{
+                        if v.market.busy {return Ok(false);}
+                        ensure!(!v.market.failed && matches!(v.market.update_status(1,cx),market::UpdateStatus::Current),"{}",v.market.note);
+                        eprintln!("插件更新通过：同 ID 原位升级、撤销旧授权、保留数据、拒绝同版覆盖、市场全查和升级、启用后重扫单查");
                         if std::env::var_os("ASAKOVIEW_GALLERY_SAMPLE").is_none_or(|s|s.is_empty()) {
                             return Ok(true);
                         }
-                        mods::toggle(0,cx);
                         root.update(cx,|v,cx|v.act(Cmd::Run(0,2),w,cx));
                     }
-                    14..=17=>{
+                    24..=27=>{
                         // 起始第 2 页 → 重复的第 3 页 → 本地末页 → 循环至本地首页。
-                        if !sample_ready(v,cx,(stage-13)%4)? {return Ok(false);}
-                        if stage==17 {
+                        if !sample_ready(v,cx,usize::from((stage-23)%4))? {return Ok(false);}
+                        if stage==27 {
                             root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
                             ensure!(root.read(cx).nav.tabs.is_empty());
                             eprintln!("网络图集通过：HTTPS 原生显示、起始页、重复页、混排循环、标题和路径隔离");
