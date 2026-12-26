@@ -195,9 +195,11 @@ pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed
             extract(file, &dir, true)?;
         }
         Source::Market(item) if item.sample => {
-            let (manifest, file, content) = sample(&item.id);
+            let (manifest, files) = sample(&item.id);
             fs::write(dir.join(MANIFEST), manifest)?;
-            fs::write(dir.join(file), content)?;
+            for (file, content) in files {
+                fs::write(dir.join(file), content)?;
+            }
         }
         Source::Market(item) => {
             let url = format!("https://codeload.github.com/{}/zip/HEAD", item.repo);

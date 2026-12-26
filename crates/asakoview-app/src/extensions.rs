@@ -120,6 +120,7 @@ pub enum Slot {
 pub struct Request {
     serial: usize,
     id: String,
+    pub progress: bool,
     pub view: String,
     pub data: Value,
     pub path: Option<String>,
@@ -128,6 +129,9 @@ pub struct Request {
 #[derive(Default)]
 pub struct Surfaces {
     pub side: Option<String>,
+    /// 本帧留给左右侧栏的逻辑像素。只用于可重排的原生主页和看图器，
+    /// 扩展自己的画布、分屏、编辑器等沿用各自的布局，避免两次扣除。
+    pub insets: (f32, f32),
     pub bar: bar::Bar,
     // F10 只对当前扩展页有效，不把无边框状态带给下一本书。
     pub immersive: Option<Slot>,
@@ -141,7 +145,7 @@ struct Mount {
     host: Option<webhost::WebHost>,
     ready: bool,
     error: Option<String>,
-    tasks: Vec<Weak<AtomicBool>>,
+    tasks: Vec<(String, Weak<AtomicBool>)>,
     #[cfg(windows)]
     context: Option<bridge::Stamp>,
     #[cfg(windows)]
@@ -158,7 +162,7 @@ impl Drop for Mount {
 }
 impl Mount {
     fn cancel_tasks(&mut self) {
-        for task in self.tasks.drain(..).filter_map(|weak| weak.upgrade()) {
+        for task in self.tasks.drain(..).filter_map(|(_, weak)| weak.upgrade()) {
             task.store(true, Ordering::Relaxed);
         }
     }
@@ -174,8 +178,8 @@ impl Surfaces {
     }
     pub fn track(&mut self, req: &Request, cancel: &Arc<AtomicBool>) {
         if let Some(m) = self.mounts.values_mut().find(|m| m.serial == req.serial) {
-            m.tasks.retain(|t| t.strong_count() > 0);
-            m.tasks.push(Arc::downgrade(cancel));
+            m.tasks.retain(|(_, t)| t.strong_count() > 0);
+            m.tasks.push((req.id.clone(), Arc::downgrade(cancel)));
         }
     }
     pub fn reply(&self, req: &Request, result: Result<Value, String>) {
@@ -188,9 +192,32 @@ impl Surfaces {
             m.respond(&req.id, result);
         }
     }
+    pub fn report(&self, req: &Request, received: u64, total: Option<u64>) {
+        #[cfg(windows)]
+        if let Some(host) = self
+            .mounts
+            .values()
+            .find(|m| m.serial == req.serial && m.ready)
+            .and_then(|m| m.host.as_ref())
+        {
+            let msg = json!({"type":"progress","id":req.id,"received":received,"total":total});
+            let _ = host.post(&msg.to_string());
+        }
+    }
 }
 
 impl WorkspaceWindow {
+    // 回包可以发给仍存活的后台页面，但旧页面已不可见时，不再让慢响应抢开新标签。
+    pub(crate) fn request_visible(&self, req: &Request, cx: &App) -> bool {
+        #[cfg(windows)]
+        return self
+            .extensions
+            .mounts
+            .iter()
+            .any(|(slot, m)| m.serial == req.serial && self.active_surface(*slot, cx));
+        #[cfg(not(windows))]
+        false
+    }
     /// 只在真正的空白书桌显示默认扩展。启动恢复文件、打开文件夹、试读均优先。
     pub fn main_surface<'a>(&self, cx: &'a App) -> Option<(Slot, &'a str)> {
         if !self.nav.home || self.settings_only || self.opening.visible() {
@@ -328,10 +355,31 @@ impl WorkspaceWindow {
             self.extensions.side = None;
         }
         // 不用 remove_confirmed：删插件不应导致最后一个窗口消失，也不触碰其它未保存标签。
-        let stale: Vec<_>=self.nav.tabs.iter().copied().filter(|&id|{
-            matches!(&tab(cx,id).content,TabContent::Extension(p) if catalog.view(&p.key).is_none_or(|(_,_,v)|v.location!=Location::Tab))
-        }).collect();
+        let stale: Vec<_> = self
+            .nav
+            .tabs
+            .iter()
+            .copied()
+            .filter(|&id| {
+                match &tab(cx, id).content {
+                    TabContent::Extension(p) => catalog
+                        .view(&p.key)
+                        .is_none_or(|(_, _, v)| v.location != Location::Tab),
+                    // 远程页的授权随发起脚本撤销，不能让卸载前的凭据继续下载下一页。
+                    TabContent::Picture(p) => p.gallery_owner().is_some_and(|owner| {
+                        !catalog
+                            .installed
+                            .iter()
+                            .any(|item| item.plugin.enabled && item.plugin.manifest.id == owner)
+                    }),
+                    _ => false,
+                }
+            })
+            .collect();
         for id in stale {
+            if tab(cx, id).picture().is_some() {
+                picture::release_online(id, cx);
+            }
             tab_mut(cx, id).content = TabContent::Home;
             if self.nav.active == Some(id) {
                 w.set_window_title(&tab(cx, id).window_title());
@@ -358,6 +406,7 @@ impl WorkspaceWindow {
             && !matches!(&self.drag,Some(Drag::Tab(d)) if d.started)
     }
     pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
+        self.extensions.insets = (0., 0.);
         let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
         if !self.immersive_view(cx) {
             self.extensions.immersive = None;
@@ -387,13 +436,27 @@ impl WorkspaceWindow {
             keep
         });
         let size = w.viewport_size();
-        // 原生文档仍按原有方式叠加侧栏；当中间也是扩展时，两个子 HWND
-        // 必须严格分栏，窄窗不能出现负宽度、越界命中区域或不可点击的关闭按钮。
+        // 扩展画布和侧栏各有 HWND；主页、原生看图也按同一条分界线排版。
+        // 太窄时保留原来的可关闭抽屉，不把主页按钮、文件树或底栏挤成负宽。
         let panel = side
             .as_deref()
             .and_then(|k| app(cx).mods.catalog.view(k))
             .map(|(_, _, v)| v);
         let left = panel.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left));
+        let min_content = if self.nav.home {
+            496. * prefs(cx).ui_font_scale.max(1.)
+        } else {
+            self.sidebar_width() + 300.
+        };
+        let dock = panel.is_some()
+            && main.is_none()
+            && self.split.is_none()
+            && (self.nav.home
+                || self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).picture().is_some_and(|p| !p.editor.active())))
+            && size.width >= px(min_content + 240.);
         let width = panel.map_or(px(0.), |v| {
             let desired = v.width.map_or_else(
                 || (size.width * 0.38).clamp(px(272.), px(408.)),
@@ -401,10 +464,19 @@ impl WorkspaceWindow {
             );
             desired.min(if main.is_some() {
                 size.width * 0.72
+            } else if dock {
+                size.width - px(min_content)
             } else {
                 size.width
             })
         });
+        if dock {
+            self.extensions.insets = if left {
+                (width.into(), 0.)
+            } else {
+                (0., width.into())
+            };
+        }
         let bounds =
             |left, top, width| Bounds::new(point(left, top), gpui::size(width, size.height - top));
         let page = main.map(|(slot, key)| {

@@ -1676,15 +1676,23 @@ impl WorkspaceWindow {
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
         let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
-        if cmd == Cmd::PictureExternal {
-            return picture.is_some_and(|p| !p.editor.active())
-                && app(cx).config.external_image_editor.is_some();
-        }
-        if matches!(
-            cmd,
-            Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureReload | Cmd::PictureTool(_)
-        ) {
-            return picture.is_some_and(|p| !p.editor.active());
+        // 菜单、命令面板与快捷键共用此处。混排也按整组只读处理，避免双页时
+        // 由本地页打开的命令对另一侧的网络图片执行文件操作。
+        let viewing = picture.filter(|p| !p.editor.active());
+        match cmd {
+            Cmd::PictureExternal => {
+                return viewing.is_some_and(|p| !p.online())
+                    && app(cx).config.external_image_editor.is_some();
+            }
+            Cmd::PictureEdit
+            | Cmd::PictureBatch
+            | Cmd::PictureTool(
+                picture::Tool::Sort | picture::Tool::Reverse | picture::Tool::Details,
+            ) => {
+                return viewing.is_some_and(|p| !p.online());
+            }
+            Cmd::PictureReload | Cmd::PictureTool(_) => return viewing.is_some(),
+            _ => {}
         }
         if cmd == Cmd::SvgPreview {
             return self.nav.reading().is_some_and(|id| {

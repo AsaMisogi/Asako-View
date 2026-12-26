@@ -2,7 +2,7 @@
 
 想把阅读器用成图纸工作台？在 **Ctrl+, → 插件与 Mod → 插件市场** 安装 **Draft**，点「定位插件」后启用。打开示例相机，点「图层」隐藏镜头，再按 **F10** 只看画布，按 **Esc** 返回。也可以把它设为主页，或直接拖入文本 DXF。想转动三维模型，试试同样能离线安装的 **Orbit** 和 OBJ 文件。
 
-这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。本文的 `dock`、`width`、`share`、`new_view`、`set_title`、图集与分块脚本接口从 **AsakoView 1.3** 起可用，清单仍写 `api = 2`。
+这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。`dock`、`width`、`share`、`new_view`、`set_title`、本地图集与分块脚本接口从 **AsakoView 1.3** 起可用。**1.3.2** 起，Rhai 可用 `https_request` 调用外部 API，并把网络图片直接交给 `open_gallery`。清单仍写 `api = 2`。
 
 ## 1. 使用、安装与退出
 
@@ -118,6 +118,42 @@ fn count(ctx) {
 
 页面在首次可见时才创建，需要 Windows WebView2 Runtime。使用本地 HTML、CSS 和 JS，可按需选用 Canvas、WebGL、WebAssembly。页面来源为包目录的虚拟 HTTPS 主机；不支持跳转外站、弹窗、嵌套框架或浏览器下载。跨域请求仍受浏览器限制。要做网络书库，可用页面展示目录、按需载入内容；需要本机缓存或不支持跨域的服务时再添加可信脚本。
 
+### 实时显示外部数据（1.3.2+）
+
+最快的起点是插件市场里的 **[Pulse · 发布动态](../plugins/pulse/)**。安装并启用，点侧栏图标 →「连接 GitHub」。把 `main.rhai` 中的 API 和字段映射换成自己的，再改 `pulse.js` 的列表渲染即可。首次请求取完整内容，后续发送 ETag；收到 304 时不重画列表。
+
+- **服务允许浏览器跨域访问**：页面可直接用 `fetch`，或用 `EventSource`、`WebSocket` 接收服务端实时推送。监听 `asako:active`，页面不可见时暂停定时器、断开不需要的连接，恢复时再同步。服务端是否支持推送由该服务决定。
+- **需要登录、自定义请求头或本机下载**：在清单的 `[[views]]` 指定 `handler`，用 Rhai 固定目标站点、检查输入、调用第 8 节的 HTTPS 接口。页面只接收脚本选择返回的字段，不能直接调用任意本机函数。在线阅读可直接返回 `open_gallery`，不必逐张传 Base64。
+
+SDK 由宿主提供，不用导入任何包。收到 `init` 后，或在用户点击按钮时调用：
+
+```js
+// 配合 Pulse 的 releases(ctx)；这里只展示一次交互。完整的缓存与重试在示例中。
+let current;
+async function refresh() {
+  if (!window.asako.active) return;
+  current?.abort();
+  const request = current = new AbortController();
+  const output = document.querySelector("output");
+  try {
+    const data = await window.asako.invoke("", {signal: request.signal, timeoutMs: 15000});
+    if (current === request) output.textContent = data.status === 200
+      ? (data.items[0]?.version ?? "暂无版本") : "HTTP " + data.status;
+  } catch (error) {
+    if (!request.signal.aborted) output.textContent = error.message;
+  }
+}
+window.addEventListener("asako:active", () => {
+  if (!window.asako.active) current?.abort();
+});
+```
+
+`invoke(data, options?)` 把 data 传给 `ctx.message`，Promise 返回 `reply.data`（无 reply 为 null）。每页最多 8 个在途调用。超时默认 35 秒；下载大文件时可传 `{timeoutMs: 125000, signal, onProgress({received, total}) { … }}`。进度单位为字节，长度未知时 total 为 null，传输中约每 100 毫秒至多一次；最终以 Promise 完成为准。多个下载需逐项控制时，每次调用处理一个文件。
+
+中止或超时会立即停止等待并通知后台协作取消；正阻塞的网络操作需等到下一次检查或超时，已发送给服务端的操作不能撤回。手写消息时，invoke 可传 `progress:true` 接收 `{type:"progress",id,received,total}`，发送 `{type:"cancel",id}` 停止同一页面的指定调用。不要复用请求 ID。
+
+### 底层消息协议
+
 在入口脚本里同步注册 window.chrome.webview 的 message 监听器，通过 event.data 接收对象；发送时用 window.chrome.webview.postMessage(对象)，不要先 JSON.stringify。
 
 - **init**：页面就绪后收到，含 api、view、theme、language（zh-CN / zh-TW / en / ja）、colors（下节九个色值）、immersive（F10）、file（文件标签为 {name}，其他为 null）、peer（下文）、document（有 reader 且前台有原生文档时为 {id,title,kind,page,count,mode,zoomPercent,selectionVersion}，否则为 null）。页码从 1 开始。通过 new_view 创建时另有 launch。
@@ -178,11 +214,11 @@ soft = "#deedda"      # 柔和强调浅底
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `ctx.doc_title` | `String` | 当前文档标题或文件名 |
-| `ctx.doc_path` | `String` | 文档完整路径（未保存草稿为空字符串） |
+| `ctx.doc_path` | `String` | 文档完整路径；未保存草稿、在线图集（包括混排中的本地页）为空字符串 |
 | `ctx.doc_kind` | `String` | 文档类型（`"pdf"` / `"presentation"` / `"ebook"` / `"image"` / `"markdown"` / `"code"` / `"text"` / `"word"` / `"excel"`） |
 | `ctx.view_mode` | `String` | 当前视图模式（`"reading"` / `"source"`） |
-| `ctx.page_number` | `i64` | 当前页码（从 1 开始；图片为当前目录中的序号；纯文本/Office 固定为 1） |
-| `ctx.page_count` | `i64` | 总页数（图片为已发现的同目录图片总数；纯文本/Office 固定为 1） |
+| `ctx.page_number` | `i64` | 当前页码（从 1 开始；图片为当前目录或图集中的序号；纯文本/Office 固定为 1） |
+| `ctx.page_count` | `i64` | 总页数（图片为已发现的同目录图片数或图集页数；纯文本/Office 固定为 1） |
 | `ctx.selected_text` | `String` | 选中文字（selection / document） |
 | `ctx.document_text` | `String` | 仅 document；文本/代码/Markdown 为全文；PDF/电子书为当前页文字；Word 为按段分行的正文；Excel 为可见工作表拼接缓冲；图片为空 |
 | `ctx.zoom_percent` | `f64` | 当前缩放百分比（如 `100.0`） |
@@ -202,6 +238,8 @@ soft = "#deedda"      # 柔和强调浅底
 | **环境与时间** | `env_get(name)`、`now_unix()`、`now_iso()` | 读取环境变量、Unix 时间戳与 UTC ISO-8601 时间 |
 | **结构化数据** | `json_parse(s)`、`json_stringify(v)`、`toml_parse(s)`、`toml_stringify(v)` | JSON 与 TOML 相互转换 |
 | **HTTPS** | `https_get(url)`、`https_download(url, path)` | 前者读 UTF-8（8 MiB / 30 秒）；后者下载二进制并返回字节数（128 MiB / 120 秒，父目录须存在，不覆盖）。仅 HTTPS，至多 3 次重定向，要求最终响应 200。 |
+| **外部 API** | `https_request(options)`、`https_download(options, path)` | 自定方法、请求头、请求体和代理。前者返回 `#{status, headers, body, redirect_url}`；后者流式保存二进制，返回字节数。 |
+| **登录会话** | `https_session_cookie(name, url)`、`https_session_clear(name)` | 获取指定 HTTPS 地址匹配的 Cookie 文本，或清除插件自己的命名会话。需要 API 2 数据目录。 |
 | **中文计数** | `han_count(s)`、`non_blank_count(s)` | 统计汉字数与非空白字符数 |
 
 ### 脚本可返回的宿主动作
@@ -216,7 +254,7 @@ soft = "#deedda"      # 柔和强调浅底
 | `"goto_page"` | `page`（≥1，可选 `toast`） | PDF 跳转到指定页，文本跳转到指定行 |
 | `"add_note"` | `note`（可选 `color`: `amber`/`sage`/`sky`/`rose`、`toast`） | 为当前 PDF/电子书划词选区添加高亮与批注（仅在有纸面选区时生效） |
 | `"open_file"` | `path` | 在 AsakoView 中打开指定文件 |
-| `"open_gallery"` | `paths`，可选 `page` | 用原生看图器打开 1–10,000 张本地图片的绝对路径列表。可跨文件夹，保留顺序和重复项，从第 page 张开始（默认 1），不混入目录里的其它图片。 |
+| `"open_gallery"` | `paths`，可选 `page`；在线图集还可传 `title`、`headers`、`proxy` | 用原生看图器按指定顺序打开 1–10,000 张图片。可混排本地绝对路径和 HTTPS 图片，保留重复项，从第 `page` 张开始（默认 1），不混入目录里的其它图片。 |
 | `"open_url"` | `url` | 调用系统默认浏览器打开网址 |
 | `"replace_selection"` | `text` | 替换当前可编辑文本文档中的选区内容 |
 | `"insert_text"` | `text` | 在当前文本光标处插入文字 |
@@ -229,13 +267,90 @@ soft = "#deedda"      # 柔和强调浅底
 | `"open_view"` | `id` | 打开本包声明的视图 |
 | `"reply"` | `data` | 把可序列化的结果交回原来发起 invoke 的页面 |
 
-例如，在线书库先用脚本把允许下载的图片存到自己的数据目录，再把书页交给原生阅读器。以下函数假定两页已在本机，直接复用双页显示、缩放和图片缓存，页面无需一次收到整本书的 Base64。
+## 8. 把线上漫画交给原生看图器
+
+**已有图片地址时，只需返回 `open_gallery`。** 不必先下载整章，也不用把图片转为 Base64 传给页面。下面从第二页开始阅读，封面是插件包里的本地文件，后两页是网络图片。示例中的 `.example` 地址请换成你有权访问的服务。
 
 ```rust
 fn read_chapter(ctx) {
-    if ctx.plugin_data_dir == "" { throw "数据目录不可用"; }
-    let cover = path_join(ctx.plugin_data_dir, "cover.jpg");
-    let first = path_join(ctx.plugin_data_dir, "01.jpg");
-    #{ action: "open_gallery", paths: [cover, first], page: 1 }
+    #{
+        action: "open_gallery", title: "第七话", page: 2,
+        headers: #{Referer: "https://books.example/"},
+        paths: [
+            path_join(ctx.plugin_dir, "cover.jpg"),
+            "https://cdn.books.example/image?id=71",
+            #{
+                url: "https://cdn.books.example/72.webp",
+                headers: #{Referer: "https://books.example/chapter/7"}
+            }
+        ]
+    }
 }
 ```
+
+- **页清单**：纯本地仍用 `paths: [cover, first]`。网络页可用完整 HTTPS 字符串或 `#{url, headers}`，支持签名查询参数和无后缀地址。`title` 为可选标签标题（1–256 个字符，不能全为空白或含控制字符）；省略时显示「在线图集」。
+- **请求头**：图集公共 `headers` 只发给网络页，可设 `Referer`、`Origin`、`User-Agent`、`Accept`。单页同名头覆盖公共值，不区分大小写。`Cookie`、`Authorization` **只能逐页指定**。值须为非空、无控制字符的 ASCII 字符串，公共头和单页头各自的值合计最多 16 KiB。最多跟随 3 次 HTTPS 重定向，一旦主机或端口改变，就丢弃全部自定义头，跳回原站也不会恢复。
+- **按需加载**：每张网络图片限 32 MiB、45 秒（含重定向），需返回 HTTP 200 和实际的 JPEG、PNG、WebP 或 GIF 图片。临时缓存仅供本次阅读；在线图集不随会话恢复。签名过期时，插件应重新获取地址并传入上次读到的 `page`。需要离线保存时，仍可用 `https_download` 下载到自建目录，再打开本地清单。
+
+### 先用 `https_request` 取章节目录
+
+假设章节 API 返回 `{"images":["https://cdn.books.example/71.jpg", "https://cdn.books.example/72.jpg"]}`。下面的 Rhai 命令也可以作为视图的 `handler`，由页面发 `invoke` 调用。只从响应中选取预期站点的图片，避免把外部返回值当作本地路径、请求头或宿主动作。
+
+```rust
+fn fetch_chapter(ctx) {
+    let response = https_request(#{
+        url: "https://books.example/api/chapter",
+        method: "POST", timeout_ms: 12000,
+        headers: #{Accept: "application/json"},
+        json: #{chapter: 7}
+    });
+    if response.status != 200 {
+        throw "章节请求失败：HTTP " + response.status.to_string();
+    }
+    let data = json_parse(response.body);
+    let pages = [];
+    for url in data.images {
+        if type_of(url) != "string" || !url.starts_with("https://cdn.books.example/") {
+            throw "图片地址不属于预期站点";
+        }
+        pages.push(url);
+    }
+    #{ action: "open_gallery", title: "第七话", paths: pages }
+}
+```
+
+| `https_request` 选项 | 规则 |
+| --- | --- |
+| `url` | 必填。与在线图片一样，须为不含账号和密码的完整 HTTPS 地址，最多 16 KiB。 |
+| `method` | GET（默认）、HEAD、POST、PUT、PATCH、DELETE，不区分大小写。 |
+| `json`、`form` 或 `body` | 最多填一项。`json` 序列化为 JSON；`form: #{q: "雪", page: 2}` 把字符串、数字或布尔值编码成表单。前两者自动补上相应的 Content-Type（application/json、application/x-www-form-urlencoded）。`body` 直接发送 UTF-8 字符串。编码后最多 1 MiB，GET、HEAD 不接受请求体。 |
+| `headers` | 字符串键值表，共 16 KiB 以内，同名头不分大小写、不可重复。支持 Accept、Accept-Language、Authorization、Cookie、Content-Type、If-Match、If-None-Match、If-Modified-Since、If-Unmodified-Since、Cache-Control、User-Agent、Referer、Origin、API-Key、Client-ID 和常用 X-* 自定义头；不允许改写主机、代理、转发或请求方法。 |
+| `timeout_ms` | 1–30,000 的整数，默认 30,000 毫秒。连接、等待响应和单次读写也有独立超时。 |
+| `session` | 可选会话名，如 `"account"`。只在显式指定时收存并发送匹配的 Cookie，不能同时手填 Cookie 头。 |
+| `proxy` | 默认先读代理环境变量，再读 Windows 手动代理设置，不执行 PAC 脚本。这项策略只用于插件。`"direct"` 表示直连；也可填不含凭据、路径、查询参数的 HTTP(S) CONNECT 代理地址，如 `"http://127.0.0.1:7890"`。覆盖仅影响这次请求；要让图片走同一代理，请在 `open_gallery` 顶层也传入 `proxy`。目标地址始终必须是 HTTPS。 |
+
+**先检查 `response.status`，再处理 `response.body`。** 3xx、4xx、5xx 也返回状态码。正文为 UTF-8 字符串（最多 8 MiB），HEAD、204、304 的正文为空字符串。网络错误、无效参数、超限和非 UTF-8 正文会抛出异常，可用 `try/catch` 处理。
+
+- `response.headers` 用小写键，重复头取第一项，省略非可打印文本及 Cookie、Set-Cookie、Authorization、Proxy-Authorization。
+- 不自动重定向。`response.redirect_url` 把单个有效 Location 解析成完整 HTTPS 地址；缺失、重复或无效时为空字符串。请核对目标再发新请求，尤其不要向另一站点转发凭据。
+- **带请求头下载文件**：`https_download(#{url: src, headers: #{Referer: "https://books.example/"}}, path)` 复用上述选项，不支持 HEAD，`timeout_ms` 上限和默认值均为 120,000。与旧版字符串传参不同，这种写法不自动重定向；两者都要求最终状态 200、父目录已存在、文件尚不存在，限 128 MiB。
+
+这些网络函数只供可信 Rhai 脚本调用。同一插件复用连接，在线图集有独立连接池，两者都不借用浏览器登录状态。向需要认证的服务发请求前，先确认目标站点；不要把凭据、带签名的链接写进标题、日志、插件包或返回页面的 `reply`。
+
+### 需要登录才能阅读时
+
+在登录请求和后续 `https_request`、`https_download` 的选项中传入同一个 `session: "account"`。宿主按站点的 Set-Cookie 更新会话。不同插件、会话名、主机和端口之间不共享 Cookie；即使服务端指定了父域，也不会把 API 站点的 Cookie 自动发给图片子域。
+
+`open_gallery` 不自动读取会话。需要给某页附加登录状态时，按**该页的实际地址**取出匹配的 Cookie；没有匹配项时返回空字符串。下面的辅助函数可在上面的循环中替换 `pages.push(url)` 为 `pages.push(private_page(url))`：
+
+```rust
+fn private_page(url) {
+    let cookies = https_session_cookie("account", url);
+    if cookies == "" { return url; }
+    #{ url: url, headers: #{Cookie: cookies} }
+}
+```
+
+- 名称区分大小写，限 1–32 个英文字母、数字、`_` 或 `-`。每个插件激活期间最多使用 32 个会话；每个会话最多 32 个来源、128 个 Cookie。单条 Set-Cookie 超过 4 KiB 会被忽略，发出的 Cookie 文本最多 16 KiB。
+- 会话型 Cookie 只留在内存中；持久 Cookie 在当前 Windows 用户下用 DPAPI 加密，存于插件数据目录，每个会话最多 1 MiB。这个目录在卸载时会保留。换用户、移动数据或文件损坏导致无法解密时，先 `https_session_clear("account")` 再登录。
+- **退出登录**：按服务要求先调用登出 API，再执行 `https_session_clear("account")`，清除该会话的全部站点数据。清除前发出的请求不会重新写回旧 Cookie。已交给图集的单页头是快照，请同时关闭这些图集。

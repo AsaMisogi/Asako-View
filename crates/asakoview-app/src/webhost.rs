@@ -245,6 +245,14 @@ fn return_focus(hwnd: HWND) {
 fn visibility(controller: &ICoreWebView2Controller, visible: bool) -> Result<()> {
     unsafe {
         controller.SetIsVisible(visible)?;
+        // 只在子窗口真正显示或收起时通知 SDK。遮罩和切签不一定改变顶层窗口焦点。
+        controller
+            .CoreWebView2()?
+            .PostWebMessageAsJson(if visible {
+                w!(r#"{"type":"asako:visibility","active":true}"#)
+            } else {
+                w!(r#"{"type":"asako:visibility","active":false}"#)
+            })?;
         // 低内存目标只是提示；不挂起脚本，切回标签时不用重建 DOM、重跑下载。
         if let Ok(web) = controller.CoreWebView2()?.cast::<ICoreWebView2_19>() {
             let _ = web.SetMemoryUsageTargetLevel(if visible {
@@ -319,7 +327,29 @@ impl State {
                 )?;
             restrict(&web)?;
             self.connect(&web, ctrl)?;
-            web.Navigate(&HSTRING::from(&self.entry))?;
+            // 注册是异步操作，确认完成才导航。入口 HTML 的第一段脚本就能使用 SDK；
+            // 不等待同步回调、不依赖远程 CDN，旧的 chrome.webview 消息接口照常可用。
+            let weak = Rc::downgrade(self);
+            web.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(include_str!("extensions/sdk.js")),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |result, _| {
+                        if let Some(state) = weak.upgrade() {
+                            state.check(|| {
+                                result?;
+                                let controller =
+                                    state.controller.get().context("WebView2: controller")?;
+                                controller
+                                    .0
+                                    .CoreWebView2()?
+                                    .Navigate(&HSTRING::from(&state.entry))?;
+                                Ok(())
+                            });
+                        }
+                        Ok(())
+                    },
+                )),
+            )?;
         }
         Ok(())
     }

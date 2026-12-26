@@ -115,6 +115,7 @@ fn installed_samples_survive_reload_disabled_and_cannot_overwrite() -> Result<()
     }
     let c = Catalog::discover(&[root.path().join("plugins")], &[]);
     assert_eq!(c.installed.len(), examples().len());
+    assert!(root.path().join("plugins/pulse/pulse.js").is_file());
     assert!(
         c.installed
             .iter()
@@ -145,7 +146,8 @@ fn publishing_keeps_live_scripts_and_rejects_theme_conflicts_before_commit() -> 
     item.plugin.enabled = true;
     let expected = item.plugin.directory.display().to_string();
     item.script().unwrap().run("probe", Default::default())?;
-    let (manifest, file, theme) = sample("matcha-paper-theme");
+    let (manifest, files) = sample("matcha-paper-theme");
+    let (file, theme) = files[0];
     fs::write(source.join(file), theme)?;
     for id in ["first", "conflict"] {
         fs::write(

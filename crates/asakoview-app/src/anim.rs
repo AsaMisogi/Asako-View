@@ -379,15 +379,22 @@ impl Ui {
 }
 impl WorkspaceWindow {
     pub fn animate_ui(&mut self, frame: &mut Frame, cx: &Context<WorkspaceWindow>) {
-        let reading = self.nav.reading().is_some();
+        let active = self.nav.reading();
+        let reading = active.is_some();
         let mini = f32::from(prefs(cx).minimap_rail && self.supports(Cmd::Minimap, cx));
         let has_select = self.supports(Cmd::Hand(false), cx);
         let ui = &mut self.ui;
         let side = f32::from(self.side && !self.clean);
 
         // 主页不再画正文，保留返回时的可用宽度，避免切回时重跑两侧入场。
-        if reading {
-            ui.drawer.to(side, 175, frame);
+        if let Some(id) = active {
+            // 在线图集没有本地文件树。直接让出整块画布，不显示空侧栏；
+            // 保留 self.side，切回本地标签时恢复原有开关。
+            if tab(cx, id).picture().is_some_and(|p| p.online()) {
+                ui.drawer = Tween::at(0.);
+            } else {
+                ui.drawer.to(side, 175, frame);
+            }
             ui.rail.to(mini, 170, frame);
         } else {
             ui.drawer = Tween::at(side);

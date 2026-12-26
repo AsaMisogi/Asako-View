@@ -10,7 +10,9 @@ mod external;
 pub(crate) use editor::{EditRequest, NameField, prepare_edit};
 pub(crate) use external::edit_keys;
 mod folder;
+mod gallery;
 pub(crate) use folder::natural_cmp;
+pub(crate) use gallery::release_online;
 mod tools;
 use tools::Slides;
 pub use tools::Tool;
@@ -107,6 +109,8 @@ pub struct Picture {
     pub files: Arc<Vec<PathBuf>>,
     // 插件交付的是有顺序的快照，可能跨目录甚至包含重复页，不参与目录重排。
     gallery: bool,
+    // 只有含 HTTPS 页的图集才创建网络会话。普通照片、目录、离线插件不创建连接池。
+    network: Option<Box<gallery::Session>>,
     pub index: usize,
     pub editor: editor::Editor,
     // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
@@ -347,6 +351,7 @@ impl WorkspaceWindow {
         let session = Picture {
             files: Arc::new(vec![path.clone()]),
             gallery: false,
+            network: None,
             path,
             index: 0,
             editor: Default::default(),
@@ -433,6 +438,10 @@ impl WorkspaceWindow {
                 self.copy_picture(id, usize::from(second), w, cx);
             }
             PictureEdit | PictureBatch | PictureExternal => {
+                if p.online() {
+                    self.notify(tr("在线图集为只读"), cx);
+                    return true;
+                }
                 // 双页右键命中第二张时，独立窗口只取路径，不让原窗翻页、退出分栏或改变缩放。
                 let second = matches!(old, Modal::Bars(point)
                     if p.camera.secondary.is_some_and(|bounds| bounds.contains(&point)));
@@ -455,6 +464,7 @@ impl WorkspaceWindow {
                 }
             }
             PictureReload => {
+                pic_mut(cx, id).retry_online();
                 raster::clear(id, cx);
                 self.refresh_folder(id, w, cx);
             }

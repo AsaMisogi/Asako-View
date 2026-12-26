@@ -1,4 +1,4 @@
-//! 可信 Rhai 后端的 HTTPS GET。每次脚本调用独立持有延迟创建的连接池，不借浏览器
+//! 可信 Rhai 后端的 HTTPS GET。每个插件独立持有延迟创建的连接池，不借浏览器
 //! 的登录状态，也不将网络接口注入 HTML 页面。没有网络请求就不读取代理或初始化 TLS。
 use anyhow::{Context as _, Result, ensure};
 use rhai::{Engine, INT};
@@ -15,12 +15,147 @@ use ureq::{
     Agent, Body,
     http::{Uri, uri::Scheme},
 };
+use url::Url;
 
 const TEXT_LIMIT: u64 = 8 << 20;
 const FILE_LIMIT: u64 = 128 << 20;
 
-fn client() -> Agent {
-    Agent::config_builder()
+/// 路由只作用于本次 API 请求或本章图片，绝不修改连接池或进程的默认代理。
+/// direct 与省略不同：前者明确直连，后者沿用宿主为插件选择的默认设置。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub(crate) enum Route {
+    #[default]
+    Default,
+    Direct,
+    Proxy(ureq::Proxy),
+}
+
+impl Route {
+    pub(crate) fn parse(value: Option<rhai::Dynamic>) -> Result<Self> {
+        let Some(value) = value else {
+            return Ok(Self::Default);
+        };
+        const INVALID: &str = "proxy 应为 direct 或无凭据的 HTTP(S) 代理地址";
+        let raw = value.into_immutable_string().ok().context(INVALID)?;
+        if raw == "direct" {
+            return Ok(Self::Direct);
+        }
+        // URL 解析前先拒绝路径、用户信息和空端口，防止解析器将非法配置“修正”为别的地址。
+        let (scheme, authority) = raw
+            .strip_suffix('/')
+            .unwrap_or(&raw)
+            .split_once("://")
+            .context(INVALID)?;
+        ensure!(
+            raw.len() <= 16 << 10
+                && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !authority.is_empty()
+                && !authority.contains(['/', '\\', '@', '?', '#'])
+                && !authority.ends_with(':'),
+            INVALID
+        );
+        let url = Url::parse(&raw).ok().context(INVALID)?;
+        ensure!(url.has_host() && url.port() != Some(0), INVALID);
+        Ok(Self::Proxy(
+            ureq::Proxy::new(url.as_str()).ok().context(INVALID)?,
+        ))
+    }
+}
+
+/// API 和在线图片允许携带显式凭据。解析前拒绝 URL 解析器会自动修补的歧义输入，
+/// 避免给另一台主机发出请求。仅重定向时传入 base，允许站点给出相对 Location。
+pub(crate) fn address(raw: &str, base: Option<&Url>) -> Result<Url> {
+    const INVALID: &str = "HTTPS 地址无效";
+    ensure!(
+        !raw.is_empty()
+            && raw.len() <= 16 << 10
+            && !raw.contains('\\')
+            && !raw.chars().any(char::is_control)
+            && raw.trim() == raw,
+        INVALID
+    );
+    let absolute = raw
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    ensure!(absolute || base.is_some(), "需要完整的 HTTPS 地址");
+    ensure!(
+        !raw.starts_with("///") && !(absolute && raw[8..].starts_with('/')),
+        INVALID
+    );
+    let mut url = Url::options()
+        .base_url(base)
+        .parse(raw)
+        .ok()
+        .context(INVALID)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "仅接受不含账号的 HTTPS 地址"
+    );
+    url.set_fragment(None);
+    Ok(url)
+}
+
+// 仅读取用户手动配置的代理，不启用全局 feature 改变更新器或插件市场的网络行为。
+// 环境变量优先；按协议分别指定代理时，HTTPS 只认 https= 项，不猜用 HTTP 项。
+#[cfg(windows)]
+fn system_proxy() -> Option<ureq::Proxy> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let settings = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    if settings.get_value::<u32, _>("ProxyEnable").ok()? != 1 {
+        return None;
+    }
+    let server: String = settings.get_value("ProxyServer").ok()?;
+    let bypass: String = settings.get_value("ProxyOverride").unwrap_or_default();
+    manual_proxy(&server, &bypass)
+}
+#[cfg(windows)]
+fn manual_proxy(server: &str, bypass: &str) -> Option<ureq::Proxy> {
+    let authority = if server.contains('=') {
+        server
+            .split(';')
+            .filter_map(|item| item.split_once('='))
+            .find(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("https"))?
+            .1
+            .trim()
+    } else {
+        server.trim()
+    };
+    let uri = if authority.contains("://") {
+        authority.to_string()
+    } else {
+        format!("http://{authority}")
+    };
+    let Route::Proxy(proxy) = Route::parse(Some(uri.into())).ok()? else {
+        return None;
+    };
+    let mut config = ureq::Proxy::builder(proxy.protocol())
+        .host(proxy.host())
+        .port(proxy.port());
+    for item in bypass.split(';').filter(|s| !s.trim().is_empty()) {
+        let item = item.trim();
+        if item.eq_ignore_ascii_case("<local>") {
+            config = config
+                .no_proxy("localhost")
+                .no_proxy("127.0.0.1")
+                .no_proxy("::1");
+        } else {
+            config = config.no_proxy(item);
+        }
+    }
+    config.build().ok()
+}
+
+pub(crate) fn client() -> Agent {
+    let builder = Agent::config_builder();
+    #[cfg(windows)]
+    let builder = builder.proxy(ureq::Proxy::try_from_env().or_else(system_proxy));
+    builder
         .user_agent(concat!("AsakoView/", env!("CARGO_PKG_VERSION")))
         // 除初始地址外，重定向的每一跳也由传输层检查，禁止降级到明文 HTTP。
         .https_only(true)
@@ -40,7 +175,7 @@ fn client() -> Agent {
         .new_agent()
 }
 
-fn check(cancel: &AtomicBool) -> Result<()> {
+pub(super) fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
     Ok(())
 }
@@ -75,47 +210,88 @@ fn request(agent: &OnceLock<Agent>, url: &str, seconds: u64, cancel: &AtomicBool
 
 /// Content-Length 只用于提前拒绝和终点核对，未知长度也按实际接收字节数限制。
 /// 在阻塞读取前后分别检查取消；下载文件从不把整个响应放进内存。
-fn transfer(body: Body, mut output: impl Write, limit: u64, cancel: &AtomicBool) -> Result<u64> {
+fn transfer(body: Body, output: impl Write, limit: u64, cancel: &AtomicBool) -> Result<u64> {
+    transfer_while(body, output, limit, || check(cancel))
+}
+
+/// 图集用页面是否仍在显示来判断取消，脚本用调用令牌。二者共用实际字节上限和截断检查。
+pub(crate) fn transfer_while(
+    body: Body,
+    output: impl Write,
+    limit: u64,
+    active: impl Fn() -> Result<()>,
+) -> Result<u64> {
+    stream(body, output, limit, active, None)
+}
+
+fn stream(
+    body: Body,
+    mut output: impl Write,
+    limit: u64,
+    active: impl Fn() -> Result<()>,
+    progress: Option<&crate::DownloadProgress>,
+) -> Result<u64> {
     let expected = body.content_length();
     ensure!(expected.is_none_or(|n| n <= limit), "响应超过 {limit} 字节");
     let mut reader = body.into_reader();
     let mut buf = [0; 32 << 10];
     let mut total = 0;
+    let mut last = std::time::Instant::now();
     loop {
-        check(cancel)?;
+        active()?;
         let n = reader.read(&mut buf)?;
-        check(cancel)?;
+        active()?;
         if n == 0 {
             break;
         }
         total += n as u64;
         ensure!(total <= limit, "响应超过 {limit} 字节");
         output.write_all(&buf[..n])?;
+        // 限速到每秒十次；小文件只回报提交后的最终值。未知长度以 null 传给页面。
+        if let Some(report) = progress
+            && last.elapsed() >= Duration::from_millis(100)
+            && expected != Some(total)
+        {
+            report(total, expected);
+            last = std::time::Instant::now();
+        }
     }
     ensure!(expected.is_none_or(|n| n == total), "响应不完整");
     Ok(total)
 }
 
-fn text(body: Body, cancel: &AtomicBool) -> Result<String> {
+pub(super) fn text(body: Body, cancel: &AtomicBool) -> Result<String> {
     let mut bytes = Vec::new();
     transfer(body, &mut bytes, TEXT_LIMIT, cancel)?;
     String::from_utf8(bytes).context("响应不是 UTF-8 文本")
 }
 
-fn save(body: Body, target: &Path, cancel: &AtomicBool) -> Result<INT> {
+pub(super) fn save(
+    body: Body,
+    target: &Path,
+    cancel: &AtomicBool,
+    progress: Option<&crate::DownloadProgress>,
+) -> Result<INT> {
     let dir = target.parent().context("无效的下载路径")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let size = transfer(body, &mut tmp, FILE_LIMIT, cancel)?;
+    let size = stream(body, &mut tmp, FILE_LIMIT, || check(cancel), progress)?;
     tmp.as_file().sync_all()?;
     check(cancel)?;
     // 同目录提交且不覆盖，避免下载期间恰好出现同名文件。任何错误都由临时文件
     // 自身清理，不通过目标路径删除，从而不碰其他程序写入的文件。
     tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    if let Some(report) = progress {
+        report(size, Some(size));
+    }
     Ok(size as INT)
 }
 
-pub(super) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
-    let agent = Arc::new(OnceLock::new());
+pub(super) fn register(
+    engine: &mut Engine,
+    cancel: Arc<AtomicBool>,
+    agent: Arc<OnceLock<Agent>>,
+    progress: Option<crate::DownloadProgress>,
+) {
     let pool = agent.clone();
     let token = cancel.clone();
     engine.register_fn("https_get", move |url: &str| {
@@ -128,7 +304,12 @@ pub(super) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
         let download = || {
             check(&cancel)?;
             ensure!(!target.try_exists()?, "下载目标已存在");
-            save(request(&agent, url, 120, &cancel)?, target, &cancel)
+            save(
+                request(&agent, url, 120, &cancel)?,
+                target,
+                &cancel,
+                progress.as_ref(),
+            )
         };
         download().map_err(super::error)
     });
@@ -155,7 +336,7 @@ mod tests {
         assert!(request(&agent, "https://example.invalid", 1, &cancel).is_err());
         assert!(agent.get().is_none());
         let mut engine = Engine::new();
-        super::register(&mut engine, Arc::default());
+        super::register(&mut engine, Arc::default(), Arc::default(), None);
         let error = engine
             .eval::<String>(r#"https_get("http://example.invalid")"#)
             .unwrap_err();
@@ -214,16 +395,24 @@ mod tests {
         }
         for stop in [Stop(None), Stop(Some(cancel.clone()))] {
             let body = Body::builder().reader(io::Cursor::new([1, 2]).chain(stop));
-            assert!(save(body, &target, &cancel).is_err());
+            assert!(save(body, &target, &cancel, None).is_err());
             assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         }
         cancel.store(false, Ordering::Relaxed);
         let data = [0, 255, 128];
-        assert_eq!(save(Body::builder().data(data), &target, &cancel)?, 3);
+        assert_eq!(save(Body::builder().data(data), &target, &cancel, None)?, 3);
         // 即使调用前的存在性检查已经通过，最终的提交也不能覆盖同名文件。
-        assert!(save(Body::builder().data([3]), &target, &cancel).is_err());
+        assert!(save(Body::builder().data([3]), &target, &cancel, None).is_err());
         assert_eq!(fs::read(&target)?, data);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_proxy_for_https_only() {
+        let p = manual_proxy("http=wrong:80;https=localhost:7890", "*.internal;<local>").unwrap();
+        assert_eq!((p.host(), p.port()), ("localhost", 7890));
+        assert!(p.is_no_proxy(&"https://test.internal/".parse().unwrap()));
+        assert!(manual_proxy("http=wrong:80", "").is_none());
     }
 }

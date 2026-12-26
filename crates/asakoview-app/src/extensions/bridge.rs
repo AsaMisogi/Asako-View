@@ -199,7 +199,7 @@ impl Mount {
     }
 }
 impl WorkspaceWindow {
-    fn active_surface(&self, slot: Slot, cx: &App) -> bool {
+    pub(super) fn active_surface(&self, slot: Slot, cx: &App) -> bool {
         let Some(m) = self.extensions.mounts.get(&slot) else {
             return false;
         };
@@ -311,6 +311,19 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Cx,
     ) -> Result<()> {
+        // 取消只可命中本页发出的请求，即使正在切签或宿主已打开遮罩也允许停止。
+        if msg["type"] == "cancel" {
+            if !id.is_empty() {
+                for (key, token) in &self.extensions.mounts[&slot].tasks {
+                    if key == id
+                        && let Some(task) = token.upgrade()
+                    {
+                        task.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            return Ok(());
+        }
         ensure!(
             !app(cx).blocked() && self.closing.is_none() && !app(cx).safe_mode,
             "busy"
@@ -361,13 +374,14 @@ impl WorkspaceWindow {
             }
             "invoke" => {
                 ensure!(
-                    m.tasks.iter().filter(|t| t.strong_count() > 0).count() < 8,
+                    m.tasks.iter().filter(|(_, t)| t.strong_count() > 0).count() < 8,
                     "busy"
                 );
                 let entry = view.handler.clone().context("no_handler")?;
                 let req = Request {
                     serial,
                     id: id.to_owned(),
+                    progress: msg["progress"] == true,
                     view: view.id.clone(),
                     data: msg["data"].clone(),
                     path: file.map(|p| p.display().to_string()),

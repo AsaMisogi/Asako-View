@@ -168,9 +168,13 @@ impl WorkspaceWindow {
         }
         match key.as_str() {
             "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => {
-                // 只委托看图的 Ctrl+E；Ctrl+S、显式的内置编辑入口仍可随时使用。
                 if !e.is_held {
-                    self.act(external::edit_command(&key, &app(cx).config), w, cx);
+                    if p.online() {
+                        self.notify(tr("在线图集为只读"), cx);
+                    } else {
+                        // 本地看图只委托 Ctrl+E；Ctrl+S 仍然进入内置编辑器。
+                        self.act(external::edit_command(&key, &app(cx).config), w, cx);
+                    }
                 }
             }
             "f5" if !e.is_held => self.act(Cmd::PictureReload, w, cx),
@@ -378,6 +382,7 @@ impl WorkspaceWindow {
     }
     pub(crate) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
         let p = pic(cx, id);
+        let online = p.online();
         let t = theme(cx);
         let width = width / prefs(cx).ui_font_scale.max(1.);
         let mut tools = row()
@@ -390,48 +395,73 @@ impl WorkspaceWindow {
             .px(px(10.))
             .gap(px(3.))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
-            .child(self.tree_button(cx))
+            .when(!online, |b| b.child(self.tree_button(cx)))
             .child(self.button("open", tr("打开文件|Ctrl+O"), Cmd::Open, false, cx))
             .child(line(t));
         use Cmd::PictureTool as Action;
-        let label = sorts()
-            .into_iter()
-            .find(|(v, _)| v == &p.prefs.sort)
-            .unwrap()
-            .1;
-        tools = tools
-            .child(
-                chip("bar-sort", label, false, t)
-                    .gap_1()
-                    .child(icon("down", 13.))
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Action(Tool::Sort), w, cx))),
-            )
-            .child(self.button(
-                if p.prefs.descending {
-                    "sort-desc"
-                } else {
-                    "sort-asc"
-                },
-                if p.prefs.descending {
-                    tr("降序 ↓")
-                } else {
-                    tr("升序 ↑")
-                },
-                Action(Tool::Reverse),
-                false,
-                cx,
-            ));
-        if width > 930. {
+        // 在线图集顺序由扩展给定。用原本的排序区标识只读状态，窄窗也保留重试入口。
+        if online {
+            if width > 520. {
+                tools = tools.child(
+                    row()
+                        .gap_1()
+                        .px_1()
+                        .text_size(ui_size(12.))
+                        .text_color(t.muted)
+                        .child(icon("web", 15.))
+                        .child(if width > 900. {
+                            tr("在线图集 · 只读")
+                        } else {
+                            tr("只读")
+                        }),
+                );
+            }
+        } else {
+            let label = sorts()
+                .into_iter()
+                .find(|(v, _)| v == &p.prefs.sort)
+                .unwrap()
+                .1;
+            tools = tools
+                .child(
+                    chip("bar-sort", label, false, t)
+                        .gap_1()
+                        .child(icon("down", 13.))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.act(Action(Tool::Sort), w, cx)),
+                        ),
+                )
+                .child(self.button(
+                    if p.prefs.descending {
+                        "sort-desc"
+                    } else {
+                        "sort-asc"
+                    },
+                    if p.prefs.descending {
+                        tr("降序 ↓")
+                    } else {
+                        tr("升序 ↑")
+                    },
+                    Action(Tool::Reverse),
+                    false,
+                    cx,
+                ));
+        }
+        if online || width > 930. {
             tools = tools.child(self.button(
                 "refresh",
-                tr("重新读取文件夹与原图|F5"),
+                if online {
+                    tr("重新加载当前页|F5")
+                } else {
+                    tr("重新读取文件夹与原图|F5")
+                },
                 Cmd::PictureReload,
                 false,
                 cx,
             ));
         }
-        tools = tools.child(line(t));
         if width > 720. {
+            tools = tools.child(line(t));
             for (mode, label) in [
                 (PageLayoutMode::Single, tr("单页")),
                 (PageLayoutMode::Double, tr("双页")),
@@ -505,8 +535,16 @@ impl WorkspaceWindow {
                 Action(Tool::Confine),
                 p.prefs.confined,
                 cx,
-            ))
-            .child(self.button("details", tr("图片信息"), Action(Tool::Details), false, cx));
+            ));
+        if !online {
+            tools = tools.child(self.button(
+                "details",
+                tr("图片信息"),
+                Action(Tool::Details),
+                false,
+                cx,
+            ));
+        }
         if width > 680. {
             tools = tools.child(self.button(
                 "minimap",
@@ -516,21 +554,24 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        tools = tools.child(div().flex_1()).child(
-            chip(
-                "pic-edit",
-                if width > 740. {
-                    tr("编辑与导出")
-                } else {
-                    tr("编辑")
-                },
-                true,
-                t,
-            )
-            .gap_1()
-            .child(icon("ink", 15.))
-            .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::PictureEdit, w, cx))),
-        );
+        tools = tools.child(div().flex_1());
+        if !online {
+            tools = tools.child(
+                chip(
+                    "pic-edit",
+                    if width > 740. {
+                        tr("编辑与导出")
+                    } else {
+                        tr("编辑")
+                    },
+                    true,
+                    t,
+                )
+                .gap_1()
+                .child(icon("ink", 15.))
+                .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::PictureEdit, w, cx))),
+            );
+        }
         if width > 610. {
             tools = tools.child(line(t)).child(self.theme_button(cx));
         }
@@ -545,11 +586,13 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
+        let (left, right) = self.extensions.insets;
+        let width = width - left - right;
         let span = (width - 18.).clamp(200., 628.);
         row()
             .absolute()
-            .left(px(self.sidebar_width()))
-            .right_0()
+            .left(px(self.sidebar_width() + left))
+            .right(px(right))
             .justify_center()
             .child(self.picture_hud(id, span, (width - span) / 2., cx))
     }
@@ -561,7 +604,7 @@ impl WorkspaceWindow {
         let n = p.files.len();
         let r = p.index as f32 / n.saturating_sub(1).max(1) as f32;
         let rtl = p.right_to_left();
-        let left = self.sidebar_width() + offset;
+        let left = self.sidebar_width() + self.extensions.insets.0 + offset;
         let margin = 18.;
         let travel = (width - 2. * margin).max(1.);
         let strip = div()

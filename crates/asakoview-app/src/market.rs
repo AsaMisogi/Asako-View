@@ -55,28 +55,23 @@ impl Item {
     }
 }
 
-fn sample(id: &str) -> (&'static str, &'static str, &'static str) {
+type SampleFiles = &'static [(&'static str, &'static str)];
+fn sample(id: &str) -> (&'static str, SampleFiles) {
+    // 内置示例与开发目录直接共用源码。安装多文件示例时也要把页面依赖一起交给暂存区。
+    macro_rules! bundle {
+        ($id:literal, $($file:literal),+) => {
+            (
+                include_str!(concat!("../../../plugins/", $id, "/plugin.toml")),
+                &[$(($file, include_str!(concat!("../../../plugins/", $id, "/", $file)))),+],
+            )
+        }
+    }
     match id {
-        "draft" => (
-            include_str!("../../../plugins/draft/plugin.toml"),
-            "index.html",
-            include_str!("../../../plugins/draft/index.html"),
-        ),
-        "orbit" => (
-            include_str!("../../../plugins/orbit/plugin.toml"),
-            "index.html",
-            include_str!("../../../plugins/orbit/index.html"),
-        ),
-        "markdown-quote" => (
-            include_str!("../../../plugins/markdown-quote/plugin.toml"),
-            "main.rhai",
-            include_str!("../../../plugins/markdown-quote/main.rhai"),
-        ),
-        "matcha-paper-theme" => (
-            include_str!("../../../plugins/matcha-paper-theme/plugin.toml"),
-            "theme.toml",
-            include_str!("../../../plugins/matcha-paper-theme/theme.toml"),
-        ),
+        "draft" => bundle!("draft", "index.html"),
+        "orbit" => bundle!("orbit", "index.html"),
+        "pulse" => bundle!("pulse", "index.html", "main.rhai", "pulse.js", "README.md"),
+        "markdown-quote" => bundle!("markdown-quote", "main.rhai"),
+        "matcha-paper-theme" => bundle!("matcha-paper-theme", "theme.toml"),
         _ => unreachable!(),
     }
 }
@@ -267,14 +262,20 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
 }
 
 pub fn examples() -> Vec<Item> {
-    ["draft", "orbit", "matcha-paper-theme", "markdown-quote"]
-        .into_iter()
-        .map(|id| {
-            parse(OFFICIAL, sample(id).0.as_bytes(), true)
-                .expect("内置示例清单")
-                .0
-        })
-        .collect()
+    [
+        "draft",
+        "orbit",
+        "pulse",
+        "matcha-paper-theme",
+        "markdown-quote",
+    ]
+    .into_iter()
+    .map(|id| {
+        parse(OFFICIAL, sample(id).0.as_bytes(), true)
+            .expect("内置示例清单")
+            .0
+    })
+    .collect()
 }
 
 fn inspect(agent: &ureq::Agent, repo: &str) -> Result<Item> {

@@ -1,4 +1,4 @@
-//! 共享的是只读 AST 和每个插件的日志，不共享活动调用的引擎状态。
+//! 每个插件复用只读 AST、日志和惰性 HTTPS 连接池，不共享活动调用的引擎状态。
 //! 每次调用独立绑定目录、模块缓存与取消令牌，两个窗口并发运行时互不取消。
 use super::{Command, host};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -42,6 +42,7 @@ pub enum Action {
     OpenFile(String),
     /// 顺序由脚本决定，起始页与 goto_page 一样从 1 开始。
     OpenGallery(Vec<String>, usize),
+    OpenOnlineGallery(crate::OnlineGallery),
     OpenUrl(String),
     ReplaceSelection(String),
     InsertText(String),
@@ -105,16 +106,7 @@ impl Action {
                         .filter(|n| (1..=items.len()).contains(n))
                         .context("起始页应在图库页码范围内")?,
                 };
-                let paths = items
-                    .into_iter()
-                    .map(|v| {
-                        v.into_string()
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                            .context("图片路径应为非空字符串")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Self::OpenGallery(paths, page)
+                crate::gallery::parse(items, page, m)?
             }
             "open_url" => Self::OpenUrl(required("url")?),
             "replace_selection" => Self::ReplaceSelection(text()?),
@@ -198,12 +190,20 @@ struct ScriptInner {
     entries: Vec<String>,
     directory: PathBuf,
     ast: OnceLock<std::result::Result<AST, String>>,
+    // 请求参数、认证头和取消状态只属于单次调用；停用插件后不再复用旧连接。
+    api_pool: Arc<OnceLock<ureq::Agent>>,
+    sessions: host::session::Sessions,
     logs: Arc<Logs>,
 }
 #[derive(Clone)]
 pub struct Script(Arc<ScriptInner>);
 impl Script {
-    fn engine(&self, cancel: Arc<AtomicBool>) -> Engine {
+    fn engine(
+        &self,
+        cancel: Arc<AtomicBool>,
+        root: String,
+        progress: Option<crate::DownloadProgress>,
+    ) -> Engine {
         let mut engine = Engine::new();
         engine
             .set_max_operations(0)
@@ -213,7 +213,16 @@ impl Script {
             // 保留安全表达式嵌套深度上限，防止恶意/异常脚本触发原生栈溢出击穿 catch_unwind。
             .set_max_expr_depths(64, 64)
             .set_module_resolver(FileModuleResolver::new_with_path(&self.0.directory));
-        host::register(&mut engine, cancel);
+        host::register(
+            &mut engine,
+            cancel,
+            self.0.api_pool.clone(),
+            host::Network {
+                root,
+                progress,
+                sessions: self.0.sessions.clone(),
+            },
+        );
         engine
     }
 
@@ -251,6 +260,8 @@ impl Script {
             entries,
             directory,
             ast: OnceLock::new(),
+            api_pool: Arc::default(),
+            sessions: Default::default(),
             logs: Arc::default(),
         }))
     }
@@ -277,6 +288,8 @@ impl Script {
                 entry: old.entry.clone(),
                 entries: old.entries.clone(),
                 ast: OnceLock::new(),
+                api_pool: Arc::default(),
+                sessions: Default::default(),
                 logs: old.logs.clone(),
             });
         }
@@ -292,7 +305,10 @@ impl Script {
             None,
             commands.iter().map(|c| c.entry.clone()).collect(),
         );
-        script.ast(&script.engine(Arc::default()), Some(src))?;
+        script.ast(
+            &script.engine(Arc::default(), String::new(), None),
+            Some(src),
+        )?;
         Ok(script)
     }
 
@@ -320,12 +336,22 @@ impl Script {
     pub fn run_cancellable(
         &self,
         entry: &str,
+        ctx: Context,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Action>> {
+        self.run_observed(entry, ctx, cancel, None)
+    }
+
+    pub fn run_observed(
+        &self,
+        entry: &str,
         mut ctx: Context,
         cancel: Arc<AtomicBool>,
+        progress: Option<crate::DownloadProgress>,
     ) -> Result<Vec<Action>> {
         isolate(|| {
             ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
-            let mut engine = self.engine(cancel.clone());
+            let mut engine = self.engine(cancel.clone(), ctx.plugin_data_dir.clone(), progress);
             let ast = self.ast(&engine, None)?;
             // 任务可能刚等完首次编译或等到同一插件的其他窗口完成编译。
             // 取消只属于本次调用，不应当被 OnceLock 当成编译错误永久缓存。

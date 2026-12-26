@@ -292,13 +292,19 @@ fn run(
 
 pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>) -> gpui::Task<()> {
     let color = pic(cx, id).assets[&path].color.clone();
+    let backing = pic(cx, id).assets[&path].remote.clone();
     let orientation = pic(cx, id).orientation;
     cx.spawn(async move |_, cx| {
         let (tx, rx) = async_channel::bounded(1);
-        let file = path.clone();
+        let file = backing
+            .as_ref()
+            .map_or_else(|| path.clone(), |page| page.file.to_path_buf());
+        let source = file.clone();
         let live = tx.clone();
         let index = cx
-            .background_spawn(async move { asakoview_image::timeline(&file, || !live.is_closed()) })
+            .background_spawn(
+                async move { asakoview_image::timeline(&source, || !live.is_closed()) },
+            )
             .await;
         let Ok(Some(index)) = index else { return };
         let timeline = Arc::new(index);
@@ -308,9 +314,10 @@ pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>)
         if !cx.update(|cx| raster::attach_player(cx, id, &path, player)) {
             return;
         }
-        let file = path.clone();
         // 阻塞等待播放指令不能占用 GPUI 的共享工作线程。切走时休眠，关闭或回收时断开两端。
         std::thread::spawn(move || {
+            // 临时文件的寿命必须覆盖播放器线程，而不只是前台任务。
+            let _pin = backing;
             if let Err(err) = run(&file, color, orientation, timeline, commands, &demand, &tx) {
                 let _ = tx.send_blocking(Err(err));
             }

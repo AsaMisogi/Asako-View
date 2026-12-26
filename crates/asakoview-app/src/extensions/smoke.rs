@@ -1,5 +1,13 @@
-//! 真实隐藏窗口 + 隔离插件根目录；不从用户插件目录加载任何代码，不访问网络。
+//! 真实隐藏窗口 + 隔离插件根目录；不从用户插件目录加载任何代码，默认不访问网络。
 //! 以侧栏命令作为往返完成信号，而不是简单断言 WebView 创建成功。
+//! 单次联网复测（PowerShell，示例只用公开小图；不要传账号、令牌或私人地址）：
+//! ```powershell
+//! $saved = $env:ASAKOVIEW_GALLERY_SAMPLE
+//! try {
+//!   $env:ASAKOVIEW_GALLERY_SAMPLE = 'https://raw.githubusercontent.com/AsaMisogi/Asako-View/v1.3.1/assets/icon.png?sample=gallery'
+//!   cargo run --offline --locked -p asakoview-app -- --smoke-extensions
+//! } finally { $env:ASAKOVIEW_GALLERY_SAMPLE = $saved }
+//! ```
 use super::*;
 use crate::smoke::{FOLD, LAUNCH, click, hover};
 use anyhow::{Result, ensure};
@@ -27,6 +35,11 @@ placement=["palette"]
 id="gallery"
 title="Gallery"
 entry="gallery"
+placement=["palette"]
+[[commands]]
+id="online"
+title="Online"
+entry="online"
 placement=["palette"]
 [[views]]
 id="work"
@@ -63,12 +76,27 @@ width=280
         dir.join("main.rhai"),
         r#"
 fn start(ctx) { if ctx.doc_path != "" {throw "expected home";} #{action:"open_view",id:"work"} }
-fn echo(ctx) { #{action:"reply",data:ctx.message+"!"} }
+fn echo(ctx) {
+    let url = env_get("ASAKOVIEW_GALLERY_SAMPLE");
+    if url != "" && ctx.message=="probe" {
+        fs_mkdir(ctx.plugin_data_dir);
+        let file = path_join(ctx.plugin_data_dir, "sample.png");
+        let size = https_download(#{url:url,session:"probe"},file);
+        return #{action:"reply",data:size};
+    }
+    #{action:"reply",data:ctx.message+"!"}
+}
 fn gallery(ctx) {
     if ctx.plugin_data_dir == "" { throw "missing data path"; }
     let a = path_join(ctx.data_dir, "A.png");
     let b = path_join(ctx.data_dir, "B.png");
     #{action:"open_gallery", paths:[b,a,b], page:2}
+}
+fn online(ctx) {
+    let url = env_get("ASAKOVIEW_GALLERY_SAMPLE");
+    let a = path_join(ctx.data_dir, "A.png");
+    let b = path_join(ctx.data_dir, "B.png");
+    #{action:"open_gallery", title:"网络样本", paths:[a,url,url,b], page:2}
 }
 "#,
     )?;
@@ -77,11 +105,13 @@ fn gallery(ctx) {
         r#"<meta charset="utf-8"><script>
 const app=window.chrome.webview;
 let opened=false;
-app.addEventListener("message",({data:m})=>{
+app.addEventListener("message",async ({data:m})=>{
   if(m.type==="init" && m.launch?.part===42) app.postMessage({type:"set_title",title:"零件 42"});
   if(m.type==="init" && m.file) app.postMessage({type:"read",id:"a",offset:1,length:2});
-  if(m.id==="a" && m.data.base64==="/wI=") app.postMessage({type:"invoke",id:"b",data:"ok"});
-  if(m.id==="b" && m.data==="ok!") {
+  if(m.id==="a" && m.data.base64==="/wI=" && await window.asako.invoke("ok")==="ok!") {
+    let bytes=0;
+    const result=await window.asako.invoke("probe",{onProgress:p=>{bytes=p.received}});
+    if(result!=="probe!" && (bytes===0 || result!==bytes)) return;
     app.postMessage({type:"share",data:{part:42}});
     app.postMessage({type:"open_view",view:"side"});
   }
@@ -158,6 +188,39 @@ done.observe(document.body,{subtree:true,childList:true});
     fs::write(root.join("模型.MESH"), [0, 255, 2, 3])?;
     Ok(())
 }
+
+/// 不把地址拼到 Rhai 源文件或报错里。逐页检查实际画面与原图均已就绪，不能只看
+/// 指示器；重复 URL 仍然占两个位置，且远程页不能作为文件暴露给其它扩展或会话恢复。
+fn sample_ready(v: &WorkspaceWindow, cx: &App, index: usize) -> Result<bool> {
+    let Some(id) = v.nav.reading() else {
+        ensure!(!app(cx).mods.running.is_empty(), "网络图集命令未打开阅读器");
+        return Ok(false);
+    };
+    let tab = tab(cx, id);
+    let Some(pic) = tab.picture() else {
+        anyhow::bail!("网络图集未使用原生看图器");
+    };
+    ensure!(
+        pic.online() && pic.files.len() == 4 && pic.index == index,
+        "图集页序错误"
+    );
+    ensure!(!pic.failed(), "图集第 {} 页下载或解码失败", index + 1);
+    ensure!(tab.path().is_none() && tab.session_path().is_none());
+    ensure!(
+        !v.supports(Cmd::PictureEdit, cx)
+            && v.supports(Cmd::Copy, cx)
+            && v.supports(Cmd::PictureReload, cx)
+    );
+    if matches!(index, 1 | 2) {
+        ensure!(pic.remote());
+        ensure!(pic.gallery_title() == Some("网络样本") && tab.title().contains("网络样本"));
+    } else {
+        let name = if index == 0 { "A.png" } else { "B.png" };
+        ensure!(!pic.remote() && pic.path.ends_with(name), "图集本地页错位");
+    }
+    Ok(pic.strip_frame().1)
+}
+
 pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
     let handle = w.window_handle();
     let root = cx.entity();
@@ -167,7 +230,8 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
         loop {
             cx.background_executor().timer(Duration::from_millis(16)).await;
             let result=handle.update(cx,|_,w,cx|->Result<bool>{
-                ensure!(start.elapsed()<Duration::from_secs(35),"等待阶段 {stage} 超时");
+                let timeout = if stage < 14 { 35 } else { 105 };
+                ensure!(start.elapsed()<Duration::from_secs(timeout),"等待阶段 {stage} 超时");
                 w.refresh();
                 w.draw(cx).clear(cx);
                 if app(cx).mods.loading {return Ok(false);}
@@ -319,7 +383,22 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(a.config.extension_home.is_none() && a.config.extension_grants.is_empty() && a.config.extension_overrides.is_empty());
                         ensure!(v.extensions.mounts.is_empty() && v.main_surface(cx).is_none());
                         eprintln!("扩展通过：惰性加载、图标栏、脚本往返、跨视图共享、子标签、沉浸模式、原生图集与翻页、Orbit、Draft 图层、格式接管、安装与卸载恢复");
-                        return Ok(true);
+                        if std::env::var_os("ASAKOVIEW_GALLERY_SAMPLE").is_none_or(|s|s.is_empty()) {
+                            return Ok(true);
+                        }
+                        mods::toggle(0,cx);
+                        root.update(cx,|v,cx|v.act(Cmd::Run(0,2),w,cx));
+                    }
+                    14..=17=>{
+                        // 起始第 2 页 → 重复的第 3 页 → 本地末页 → 循环至本地首页。
+                        if !sample_ready(v,cx,(stage-13)%4)? {return Ok(false);}
+                        if stage==17 {
+                            root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
+                            ensure!(root.read(cx).nav.tabs.is_empty());
+                            eprintln!("网络图集通过：HTTPS 原生显示、起始页、重复页、混排循环、标题和路径隔离");
+                            return Ok(true);
+                        }
+                        root.update(cx,|v,cx|v.act(Cmd::Next,w,cx));
                     }
                     _=>unreachable!()
                 }

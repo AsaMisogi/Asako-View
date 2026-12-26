@@ -299,7 +299,12 @@ impl WorkspaceWindow {
                 p.slides.seconds = rate;
             }
             if p.files.len() < 2 {
-                self.notify(tr("文件夹里只有这一张"), cx);
+                let hint = if p.gallery {
+                    tr("图集里只有这一张")
+                } else {
+                    tr("文件夹里只有这一张")
+                };
+                self.notify(hint, cx);
                 return;
             }
             p.slides.cancel();

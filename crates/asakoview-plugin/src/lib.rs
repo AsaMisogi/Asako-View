@@ -1,12 +1,16 @@
 //! 发现阶段只读取清单和小型主题；脚本、页面及重型引擎在第一次使用时才加载。
+mod gallery;
 mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
+pub use gallery::{GalleryClient, GalleryPage, OnlineGallery, RemoteImage};
 pub use host::read_chunk;
 use manifest::Plugin;
 pub use manifest::{Command, Dock, Hook, Hooks, Location, Placement, Snapshot, View};
 pub use runtime::{Action, Context, LogEntry, LogLevel, Script};
+/// 已写入字节数和已知总量。网络线程只报告数值，不跨线程调用 UI。
+pub type DownloadProgress = std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},

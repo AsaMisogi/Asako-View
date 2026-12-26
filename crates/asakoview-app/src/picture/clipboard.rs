@@ -179,6 +179,9 @@ impl WorkspaceWindow {
             return;
         };
         let asset = p.assets.get(&path);
+        // 临时下载只供本标签的解码器使用。复制已显示的画面，不把占位键、
+        // 带签名地址或随时可能被回收的临时路径塞进系统的文件剪贴板。
+        let remote = p.is_remote(&path);
         let animated = asset.is_some_and(|a| a.player.is_some())
             || path
                 .extension()
@@ -191,28 +194,31 @@ impl WorkspaceWindow {
             .flat_map(|a| a.levels.iter())
             .find(|(s, _)| *s == 1)
             .map(|(_, a)| a.clone());
+        let frame_only = asset.is_some_and(|a| a.frame_only);
         let frame = asset
             .and_then(|a| a.preview.as_ref())
-            .filter(|(scale, _)| *scale == 1)
+            // 在线超大图不能交付临时路径，也不为复制强行展开所有分块；可复制已显示的快览。
+            .filter(|(scale, _)| *scale == 1 || (remote && (tiled || frame_only)))
             .map(|(_, im)| im.clone());
         let orientation = p.orientation;
-        let frame_only = asset.is_some_and(|a| a.frame_only);
         self.copying = true;
         let job = cx.background_spawn(async move {
-            if tiled {
-                return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
-            }
-            let len = std::fs::metadata(&path)?.len();
-            // 大 WebP / PNG 在首次解码结束前可能还没有播放器。只在这个边界
-            // 情况扫描容器的帧头；不能把播放器尚未就绪误判为静图。
-            let animated = animated
-                || (len >= 64 << 20
-                    && path.extension().is_some_and(|e| {
-                        e.eq_ignore_ascii_case("webp") || e.eq_ignore_ascii_case("png")
-                    })
-                    && asakoview_image::timeline(&path, || true)?.is_some());
-            if !as_pixels(&path, len, animated) {
-                return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
+            if !remote {
+                if tiled {
+                    return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
+                }
+                let len = std::fs::metadata(&path)?.len();
+                // 大 WebP / PNG 在首次解码结束前可能还没有播放器。只在这个边界
+                // 情况扫描容器的帧头；不能把播放器尚未就绪误判为静图。
+                let animated = animated
+                    || (len >= 64 << 20
+                        && path.extension().is_some_and(|e| {
+                            e.eq_ignore_ascii_case("webp") || e.eq_ignore_ascii_case("png")
+                        })
+                        && asakoview_image::timeline(&path, || true)?.is_some());
+                if !as_pixels(&path, len, animated) {
+                    return native::file(&path).map(|v| (v, tr("已复制图片原文件")));
+                }
             }
             let pixels = if let Some(im) = native {
                 native::prepare(im.width(), im.height(), im.as_raw(), false)
@@ -224,7 +230,7 @@ impl WorkspaceWindow {
                     im.as_bytes(0).unwrap(),
                     true,
                 )
-            } else if frame_only {
+            } else if frame_only && !remote {
                 // 后台回收了解码源后，按需从磁盘重解原图合成图，避免永久提示未就绪。
                 let decoded = orientation.apply(asakoview_image::decode(&path)?);
                 native::prepare(decoded.width(), decoded.height(), decoded.as_raw(), false)

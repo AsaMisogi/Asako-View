@@ -1,7 +1,11 @@
 //! 可信插件的本机接口，权限与当前用户一致。没有把 UI 句柄借给脚本；
 //! 读写文件和运行进程在调用脚本的后台线程上同步进行。错误作为 Rhai 异常交给 try/catch。
+#[path = "api.rs"]
+mod api;
 #[path = "https.rs"]
-mod https;
+pub(super) mod https;
+#[path = "session.rs"]
+pub(super) mod session;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use rhai::{
     Array, Dynamic, Engine, EvalAltResult, INT, Map,
@@ -199,8 +203,27 @@ fn han_count(s: &str) -> INT {
         .count() as INT
 }
 
-pub(crate) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
-    https::register(engine, cancel.clone());
+/// 一个引擎只处理一次调用。共享连接和同一包的会话，不跨调用共用进度通道。
+#[derive(Clone, Default)]
+pub(crate) struct Network {
+    pub sessions: session::Sessions,
+    pub root: String,
+    pub progress: Option<crate::DownloadProgress>,
+}
+
+pub(crate) fn register(
+    engine: &mut Engine,
+    cancel: Arc<AtomicBool>,
+    pool: Arc<std::sync::OnceLock<ureq::Agent>>,
+    network: Network,
+) {
+    https::register(
+        engine,
+        cancel.clone(),
+        pool.clone(),
+        network.progress.clone(),
+    );
+    api::register(engine, cancel.clone(), pool, network);
     engine.register_fn("fs_read_chunk", fs_read_chunk);
     engine.register_fn("fs_read", |path: &str| {
         fs::read_to_string(path).map_err(error)

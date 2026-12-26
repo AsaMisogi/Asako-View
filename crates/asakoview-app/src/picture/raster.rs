@@ -40,6 +40,8 @@ type Tile = (u32, u32, u32);
 #[derive(Default)]
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
+    // 仅热区握住下载文件；离开热区后，由章节 LRU 决定文件的去留。
+    pub(super) remote: Option<Arc<gallery::Page>>,
     /// 可安全交接给整图编辑器的静态版本戳（动图激活后会清空）。
     stamp: Option<SourceStamp>,
     /// 磁盘原件版本戳（用于切回后台标签时校验文件是否变动，不受动图暂停/释放影响）。
@@ -269,6 +271,7 @@ fn request(
     let target = p.prefs.color_target.clone();
     let orientation = p.orientation;
     let visible = p.assets[&path].visible.clone();
+    let online = p.network.as_ref().and_then(|s| s.request(&path));
     let keep = (app(cx).config.cache_limit_mb << 20) / 3;
     let key = path.clone();
     let task = cx.spawn(async move |_, cx| {
@@ -277,6 +280,55 @@ fn request(
                 .timer(Duration::from_millis(delay))
                 .await;
         }
+        // 网络等待与大图解码用两套名额。邻图开始下载后切到前台，原地升档而不重发。
+        let remote = if let Some(req) = online {
+            let cached = cx.update(|cx| {
+                let p = state(cx).sessions.get_mut(&id)?.picture_mut()?;
+                let a = p.assets.get_mut(&path)?;
+                if !Arc::ptr_eq(&a.visible, &visible) {
+                    return None;
+                }
+                a.waiting = false;
+                Some(
+                    a.remote
+                        .clone()
+                        .or_else(|| p.network.as_mut()?.cached(&path)),
+                )
+            });
+            let Some(cached) = cached else { return };
+            let result = match cached {
+                Some(page) => Ok(page),
+                None => req.load(cx).await,
+            };
+            let page = cx.update(|cx| {
+                let e = state(cx).sessions.get_mut(&id)?;
+                let owner = e.owner;
+                let p = e.picture_mut()?;
+                let a = p.assets.get_mut(&path)?;
+                if !Arc::ptr_eq(&a.visible, &visible) {
+                    return None;
+                }
+                match result {
+                    Ok(page) => {
+                        a.remote = Some(page.clone());
+                        p.network.as_mut()?.remember(&path, page.clone());
+                        Some(page)
+                    }
+                    Err(err) => {
+                        a.loading = None;
+                        a.error = Some(err);
+                        if visible.load(Ordering::Relaxed) && p.parked_at.is_none() {
+                            cx.notify(owner);
+                        }
+                        None
+                    }
+                }
+            });
+            let Some(page) = page else { return };
+            Some(page)
+        } else {
+            None
+        };
         let slot = permit().await;
         let live = cx.update(|cx| {
             let a = state(cx)
@@ -300,7 +352,7 @@ fn request(
             let managed = target != ColorTarget::Original;
             let prefetch = !visible.load(Ordering::Relaxed);
             let result = asakoview_image::display(
-                &file,
+                remote.as_ref().map_or(file.as_path(), |page| &*page.file),
                 || !tx.is_closed(),
                 asakoview_image::DisplayOptions {
                     read_profile: managed,
@@ -494,7 +546,23 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 预读跨越首尾。窄相册中两个方向可能指向同一路径，不重复派工。
     // 静止、缩放和拖动过程中只比较借用路径，工作集变化后才复制路径。
     let mut edges = [None, None];
-    if prefetch && count < len {
+    if prefetch && p.online() {
+        // 章节只预读相邻页。打开第一页不应顺便下载结尾，双页优先备齐下一跨页。
+        let next = p.index + count;
+        let back = p.index.checked_sub(1).map(|i| &p.files[i]);
+        let ahead = p.files.get(next);
+        edges = if count == 2 || fast {
+            if p.forward || fast {
+                [ahead, p.files.get(next + 1)]
+            } else {
+                [back, p.index.checked_sub(2).map(|i| &p.files[i])]
+            }
+        } else if p.forward {
+            [ahead, back]
+        } else {
+            [back, ahead]
+        };
+    } else if prefetch && count < len {
         let next = (p.index + count) % len;
         let other = if fast {
             (next + 1) % len
@@ -568,6 +636,11 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             a.loading = None;
             a.waiting = false;
             a.discard(cx, false);
+            if pic(cx, id).is_remote(&path) {
+                // 即使快览恰好为原尺寸，也不能让动图播放器把占位键当作本机文件。
+                a.remote = None;
+                a.ready = false;
+            }
         } else if !show && was {
             if let Some(img) = a.clear_reduction() {
                 cx.drop_image(img, None);
@@ -585,7 +658,10 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                 },
                 |pyr| pyr.resident_bytes(),
             );
-            if a.preview.is_none() || resident > keep {
+            // 刚到一半的当前页降为邻页，让同一请求完成，避免短距离往返重复下载。
+            let downloading =
+                a.preview.is_none() && pic(cx, id).is_remote(&path) && a.loading.is_some();
+            if !downloading && (a.preview.is_none() || resident > keep) {
                 a.discard(cx, false);
                 a.loading = None;
             } else {
@@ -600,7 +676,8 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
         }
         let quick = a.strip.can_preview();
-        let previewing = scrubbing && quick;
+        // 远端没有本地 EXIF 可以探测，优先复用已显示的预览；手指停下才下载目标页。
+        let previewing = scrubbing && (quick || pic(cx, id).is_remote(&path));
         if previewing && a.waiting {
             a.loading = None;
             a.waiting = false;

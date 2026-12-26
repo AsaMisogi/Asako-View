@@ -10,10 +10,17 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
     p.parked_at = Some(Instant::now());
     p.set_window_hidden(true);
     p.recent_previews.clear();
+    if let Some(s) = &mut p.network {
+        s.forget_cold();
+    }
     let mut removed = Vec::new();
     // 只保留当前页（或双页），不让后台标签各自养着一整个相册的预读任务。
-    for (path, a) in std::mem::take(&mut p.assets) {
+    for (path, mut a) in std::mem::take(&mut p.assets) {
         if p.visible().contains(&path) && a.error.is_none() {
+            if p.is_remote(&path) && a.remote.is_none() {
+                a.loading = None;
+                a.waiting = false;
+            }
             p.assets.insert(path, a);
         } else {
             removed.push(a);
@@ -42,7 +49,7 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
     let checks = p
         .assets
         .iter()
-        .filter(|(_, a)| a.preview.is_some() && a.loading.is_none())
+        .filter(|(path, a)| !p.is_remote(path) && a.preview.is_some() && a.loading.is_none())
         .map(|(path, a)| (path.clone(), a.file_stamp, Arc::downgrade(&a.visible)))
         .collect::<Vec<_>>();
     if checks.is_empty() {

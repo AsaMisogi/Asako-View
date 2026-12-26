@@ -540,17 +540,38 @@ impl WorkspaceWindow {
             },
         );
         notify_consoles(cx);
+        // 没订阅进度的调用不建通道。慢帧只需要最新数字，不让网络线程排队等 UI。
+        let channel = request
+            .as_ref()
+            .is_some_and(|r| r.progress)
+            .then(|| async_channel::bounded(1));
+        let (progress, events) = if let Some((tx, rx)) = channel {
+            let progress: asakoview_plugin::DownloadProgress = Arc::new(move |received, total| {
+                let _ = tx.force_send((received, total));
+            });
+            (Some(progress), Some(rx))
+        } else {
+            (None, None)
+        };
         let task = cx.background_spawn(async move {
             if let Some(rx) = page_text
                 && let Ok(Ok(text)) = rx.recv().await
             {
                 ctx.document_text = text.text();
             }
-            script.run_cancellable(&entry, ctx, cancel)
+            script.run_observed(&entry, ctx, cancel, progress)
         });
         // 退出、拆窗、重载或选择变化后，后台回调不能改写另一份文档。
         let handle = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
         cx.spawn(async move |_, cx| {
+            if let (Some(req), Some(rx)) = (&request, events) {
+                // 由本次 Rhai 引擎持有发送端。引擎释放时通道关闭，最后一条进度先于 reply。
+                while let Ok((received, total)) = rx.recv().await {
+                    let _ = handle.update(cx, |this, _, _| {
+                        this.extensions.report(req, received, total)
+                    });
+                }
+            }
             let result = task.await;
             let apply = cx.update(|cx| {
                 notify_consoles(cx);
@@ -599,6 +620,22 @@ impl WorkspaceWindow {
                     }
                 };
                 let mut reply = serde_json::Value::Null;
+                if let Some(req) = &request
+                    && !this.request_visible(req, cx)
+                    && actions.iter().any(|a| {
+                        matches!(
+                            a,
+                            Action::OpenFile(_)
+                                | Action::OpenView(_)
+                                | Action::OpenGallery(..)
+                                | Action::OpenOnlineGallery(_)
+                                | Action::OpenUrl(_)
+                        )
+                    })
+                {
+                    this.extensions.reply(req, Err("inactive".into()));
+                    return;
+                }
                 let generation = app(cx).mods.generation;
                 for action in actions {
                     // 每个动作都重新检查。第一条可能关闭标签或切换目录，下一条不能借用新的焦点。
@@ -623,6 +660,7 @@ impl WorkspaceWindow {
                                 | Action::OpenView(_)
                                 | Action::OpenFile(_)
                                 | Action::OpenGallery(..)
+                                | Action::OpenOnlineGallery(..)
                                 | Action::OpenUrl(_)
                                 | Action::Copy(..)
                         )
@@ -680,6 +718,9 @@ impl WorkspaceWindow {
             }
             Action::OpenGallery(paths, page) => {
                 return self.open_gallery(paths, page, w, cx);
+            }
+            Action::OpenOnlineGallery(gallery) => {
+                return self.open_online_gallery(plugin_id, gallery, w, cx);
             }
             Action::OpenUrl(url) => {
                 // 仅放行 http/https 链接，避免插件脚本通过 file:// 或自定义协议意外执行本机程序。

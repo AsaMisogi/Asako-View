@@ -563,9 +563,11 @@ impl WorkspaceWindow {
         // 布局、相机和可点击区域共享同一进度，避免工具栏收完以后画面又跳一次。
         let bar_height = 54. * open;
         let full = self.pane_width(id, w);
-        let origin = self.pane_left(id);
+        // 顶部工具栏仍然通栏；其下的相机、时间轴、底栏与鼠标命中共用扣除侧栏后的尺寸。
+        let (left_inset, right_inset) = self.extensions.insets;
+        let origin = self.pane_left(id) + left_inset;
         let sidebar = self.sidebar_width();
-        let sw = (full - sidebar).max(1.);
+        let sw = (full - sidebar - left_inset - right_inset).max(1.);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
         let top = self.pane_top(id, cx) + track_h;
         let sh = (self.pane_height(id, w, cx) - track_h - bar_height).max(1.);
@@ -573,9 +575,18 @@ impl WorkspaceWindow {
         let mut parts = vec![];
         let mut errors = vec![];
         let mut system = false;
-        for path in p.visible() {
+        for (offset, path) in p.visible().iter().enumerate() {
             let a = &p.assets[path];
             if let Some(e) = &a.error {
+                if p.is_remote(path) {
+                    // 服务器错误可能含跳转目标或签名参数，只给出页码和安全的失败原因。
+                    errors.push(format!(
+                        "{} · {}",
+                        trf!("第 {} 页", p.index + offset + 1),
+                        tr("网络图片加载失败，请检查网络或链接是否过期。")
+                    ));
+                    continue;
+                }
                 errors.push(format!(
                     "{} · {}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
@@ -774,6 +785,37 @@ impl WorkspaceWindow {
                     .child(message),
             );
         }
+        // 双页只到了一半，或还在展示上一帧时也应能分辨正在加载哪一页。
+        // 仅慢请求显示角标，翻过缓存页、快速拖动时不闪烁，也不常驻刷新计时器。
+        let p = pic(cx, id);
+        if waiting && !busy && p.online() && !scrubbing {
+            if p.last_jump
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
+            {
+                w.request_animation_frame();
+            } else {
+                let missing = p
+                    .visible()
+                    .iter()
+                    .position(|path| p.assets[path].preview.is_none())
+                    .unwrap_or_default();
+                surface = surface.child(
+                    row()
+                        .absolute()
+                        .top(px(12.))
+                        .right(px(12.))
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(t.surface)
+                        .text_color(t.muted)
+                        .child(trf!("第 {} 页", p.index + missing + 1))
+                        .child(" · ")
+                        .child(tr("正在加载网络图片…")),
+                );
+            }
+        }
+        let retry = p.online() && !errors.is_empty();
         if busy || !errors.is_empty() {
             surface = surface.child(
                 row().absolute().inset_0().justify_center().child(
@@ -782,9 +824,33 @@ impl WorkspaceWindow {
                         .py_3()
                         .text_color(t.muted)
                         .child(if busy {
-                            tr("正在打开图片…").to_string()
+                            if p.online() {
+                                tr("正在加载网络图片…").to_string()
+                            } else {
+                                tr("正在打开图片…").to_string()
+                            }
                         } else {
                             trf!("{}　·　F5 重试", errors.join(" / "))
+                        })
+                        .when(retry, |d| {
+                            d.child(
+                                row()
+                                    .id(("retry-gallery", id))
+                                    .pt_2()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.accent)
+                                    .child(tr("点击重试"))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        pic_mut(cx, id).retry_online();
+                                        raster::clear(id, cx);
+                                        cx.notify();
+                                        w.request_animation_frame();
+                                    })),
+                            )
                         })
                         .when(system, |d| {
                             d.child(
@@ -907,6 +973,8 @@ impl WorkspaceWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .pl(px(left_inset))
+                .pr(px(right_inset))
                 .when(sidebar > 0., |b| b.child(self.tree_panel(id, cx)))
                 .child(picture),
         )

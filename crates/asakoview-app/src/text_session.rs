@@ -149,6 +149,10 @@ impl TabEntry {
         }
     }
     pub fn session_path(&self) -> Option<PathBuf> {
+        // 混排图集即使当前在本地页也不能被恢复成单张照片或意外还原浏览器的工作目录。
+        if self.picture().is_some_and(|p| p.online()) {
+            return None;
+        }
         self.path()
             .or_else(|| self.tree.as_ref().map(|tree| tree.root.clone()))
     }
@@ -157,7 +161,9 @@ impl TabEntry {
             TabContent::Extension(page) => page.path.clone(),
             TabContent::Text(s) => s.file.borrow().path.clone(),
             TabContent::Pdf(s) => Some(s.meta.path.clone()),
-            TabContent::Picture(s) => (!s.path.as_os_str().is_empty()).then(|| s.path.clone()),
+            TabContent::Picture(s) => {
+                (!s.online() && !s.path.as_os_str().is_empty()).then(|| s.path.clone())
+            }
             _ => None,
         }
     }
@@ -166,6 +172,9 @@ impl TabEntry {
             TabContent::Extension(page) => page.title.clone(),
             TabContent::Text(s) => s.file.borrow().title(),
             TabContent::Pdf(s) => filename(&s.meta.path),
+            TabContent::Picture(s) if s.online() => {
+                s.gallery_title().unwrap_or_default().to_owned()
+            }
             TabContent::Picture(s) if s.path.as_os_str().is_empty() => tr("批量编辑").into(),
             TabContent::Picture(s) => s
                 .path

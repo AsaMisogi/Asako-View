@@ -262,6 +262,9 @@ impl WorkspaceWindow {
         }
         if let Some(id) = self.nav.reading() {
             m.divider();
+            if tab(cx, id).picture().is_some_and(|p| p.online()) {
+                m.item(tr("重新加载当前页"), "refresh", PictureReload, "F5", cx);
+            }
             let (builtin, external) = picture::edit_keys(cx);
             m.item(tr("编辑与批量导出…"), "ink", PictureEdit, builtin, cx);
             m.item(
@@ -482,6 +485,7 @@ impl WorkspaceWindow {
         let c = prefs(cx);
         let mut m = Menu::new(self, theme(cx));
         let body = p.y >= px(self.header(cx));
+        let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
         let selected = self.nav.reading().is_some_and(|id| {
             let e = tab(cx, id);
             e.flow().map_or_else(
@@ -531,8 +535,11 @@ impl WorkspaceWindow {
         if self.frame.bare {
             m.item(tr("退出无边框"), "bare", Borderless, "Esc", cx);
         }
-        if self.supports(PictureEdit, cx) && body {
+        if body && let Some(pic) = picture {
             m.item(tr("复制图片"), "copy", Copy, "Ctrl+C", cx);
+            if pic.online() {
+                m.item(tr("重新加载当前页"), "refresh", PictureReload, "F5", cx);
+            }
         }
         if !self.frame.bare {
             m.item(tr("无边框"), "bare", Borderless, "F10", cx);
@@ -648,10 +655,7 @@ impl WorkspaceWindow {
                 cx,
             );
             if self.supports(ViewMenu, cx)
-                || self
-                    .nav
-                    .reading()
-                    .is_some_and(|id| tab(cx, id).picture().is_some())
+                || picture.is_some()
                 || self
                     .nav
                     .reading()
@@ -671,11 +675,7 @@ impl WorkspaceWindow {
             }
             if self.nav.reading().is_some() {
                 m.item(
-                    if self
-                        .nav
-                        .reading()
-                        .is_some_and(|id| tab(cx, id).picture().is_some())
-                    {
+                    if picture.is_some() {
                         if c.pictures.minimap {
                             tr("隐藏定位小窗")
                         } else {
@@ -1608,7 +1608,11 @@ impl WorkspaceWindow {
                 ),
                 (
                     PictureReload,
-                    tr("重新加载图片与文件夹"),
+                    if tab(cx, id).picture().is_some_and(|p| p.online()) {
+                        tr("重新加载当前页")
+                    } else {
+                        tr("重新加载图片与文件夹")
+                    },
                     "image refresh",
                     "F5",
                 ),
@@ -1981,10 +1985,8 @@ impl WorkspaceWindow {
             }
             Modal::Trial => root = root.child(self.trial_menu(w, cx).opacity(alpha).mt(rise)),
             Modal::PictureMenu(tool, x) => {
-                if let Some(id) = self
-                    .nav
-                    .reading()
-                    .filter(|&i| tab(cx, i).picture().is_some())
+                if let Some(id) = self.nav.reading()
+                    && self.supports(Cmd::PictureTool(tool), cx)
                 {
                     root = root.child(
                         self.picture_menu(id, tool, x, w, cx)

@@ -503,6 +503,14 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 切换无缝拼接	切換無縫拼接	Toggle page gaps	ページ間隔を切り替え
 编辑图片与批量导出	編輯圖片與批次匯出	Edit images & batch export	画像編集と一括出力
 重新加载图片与文件夹	重新載入圖片與資料夾	Reload images and folder	画像とフォルダーを再読み込み
+在线图集	線上圖集	Online gallery	オンラインギャラリー
+只读	唯讀	Read-only	読み取り専用
+在线图集 · 只读	線上圖集 · 唯讀	Online gallery · Read-only	オンラインギャラリー · 読み取り専用
+在线图集为只读	線上圖集為唯讀	Online galleries are read-only	オンラインギャラリーは読み取り専用です
+正在加载网络图片…	正在載入網路圖片…	Loading online image…	オンライン画像を読み込んでいます…
+网络图片加载失败，请检查网络或链接是否过期。	網路圖片載入失敗，請檢查網路連線或連結是否已過期。	Couldn’t load the image. Check your connection or see if the link has expired.	画像を読み込めませんでした。ネットワーク接続とリンクの有効期限を確認してください。
+重新加载当前页	重新載入目前頁面	Reload current page	現在のページを再読み込み
+重新加载当前页|F5	重新載入目前頁面|F5	Reload current page|F5	現在のページを再読み込み|F5
 双页顺序 · 左 1 右 2	雙頁順序 · 左 1 右 2	Page order · Left to right	ページ順 · 左から右
 双页顺序 · 左 2 右 1	雙頁順序 · 左 2 右 1	Page order · Right to left	ページ順 · 右から左
 保存文档	儲存文件	Save document	文書を保存
@@ -686,6 +694,7 @@ JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出�
 {}　·　F5 重试	{}　·　F5 重試	{} · F5 to retry	{} · F5 で再試行
 获取 Windows 图像扩展	取得 Windows 影像擴充套件	Get Windows image extensions	Windows 画像拡張機能を入手
 文件夹里只有这一张	資料夾裡只有這一張	Only image in this folder	フォルダー内はこの画像のみです
+图集里只有这一张	圖集裡只有這一張	Only image in this gallery	ギャラリー内の画像はこの 1 枚だけです
 已显示全部图片	已顯示全部圖片	All images shown	すべて表示しました
 已到第一张	已到第一張	First image	最初の画像です
 已到最后一张	已到最後一張	Last image	最後の画像です
