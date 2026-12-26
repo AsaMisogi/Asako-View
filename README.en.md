@@ -312,3 +312,13 @@ You can also double-click [启动AsakoView.bat](启动AsakoView.bat) or drag fil
   [Architecture Overview](docs/ARCHITECTURE.md) ·
   [Changelog](CHANGELOG.md) ·
   [MIT License](LICENSE)
+
+---
+
+## Support
+
+AsakoView is free, MIT open-source, and ad-free forever. If it helps your daily workflow, feel free to buy the author a coffee via WeChat:
+
+<p align="center">
+  <img src="docs/media/wechat-sponsor.jpg" alt="WeChat Sponsor QR Code · 朝禊ASOGI" width="220" />
+</p>

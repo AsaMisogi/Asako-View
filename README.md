@@ -351,3 +351,13 @@ cargo build --release -p asakoview-app
   [项目架构与技术说明](docs/ARCHITECTURE.md) ·
   [更新日志（CHANGELOG）](CHANGELOG.md) ·
   [开源协议（MIT License）](LICENSE)
+
+---
+
+## 赞赏支持
+
+AsakoView 永久免费开源、零广告。如果这个工具正好帮到了你，欢迎微信扫码请作者喝杯咖啡：
+
+<p align="center">
+  <img src="docs/media/wechat-sponsor.jpg" alt="微信赞赏码 · 朝禊ASOGI" width="220" />
+</p>

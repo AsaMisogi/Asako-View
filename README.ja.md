@@ -312,3 +312,13 @@ cargo build --release -p asakoview-app
   [アーキテクチャ解説](docs/ARCHITECTURE.md) ·
   [変更履歴（CHANGELOG）](CHANGELOG.md) ·
   [MIT ライセンス](LICENSE)
+
+---
+
+## 支援・投げ銭
+
+AsakoView は永久無料・広告ゼロのオープンソースです。もしお役に立てたら、WeChat の QR コードからコーヒー 1 杯分の応援をいただけると励みになります：
+
+<p align="center">
+  <img src="docs/media/wechat-sponsor.jpg" alt="WeChat 支援 QR コード · 朝禊ASOGI" width="220" />
+</p>
