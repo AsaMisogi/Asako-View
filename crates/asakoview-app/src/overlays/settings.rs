@@ -305,10 +305,11 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let c = prefs(cx);
         let all = &app(cx).mods.themes;
+        let current = active_theme(cx, c);
         let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
         for (i, entry) in all.iter().enumerate() {
             let swatch = entry.colors;
-            let selected = c.theme_id == entry.id;
+            let selected = current.id == entry.id;
             let title = entry.name.clone();
             let cmd = theme_command(&entry.id, cx);
             // 双语主题在卡面优先使用完整中文名；上方标题和悬停仍给出原名。
@@ -474,10 +475,6 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        let current = all
-            .iter()
-            .find(|entry| entry.id == c.theme_id)
-            .unwrap_or(&all[0]);
         col()
             .flex_none()
             .p(px(16.))
@@ -506,11 +503,20 @@ impl WorkspaceWindow {
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(ui_size(12.))
                                     .text_color(t.muted)
                                     .truncate()
                                     .child(current.name.clone()),
-                            ),
+                            )
+                            .child(div().flex_none().child(tr("跟随系统主题")))
+                            .child(self.switch(
+                                live,
+                                Cmd::FollowSystemTheme,
+                                c.follow_system_theme,
+                                cx,
+                            )),
                     )
                     .child(cards),
             )
@@ -839,6 +845,62 @@ impl WorkspaceWindow {
                     .child(setting(tr("纹理缓存上限（全局）· MB")).child(budget)),
             )
     }
+    fn external_image_settings(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let editor = app(cx).config.external_image_editor.as_ref();
+        let external = editor.is_some_and(|e| e.ctrl_e);
+        let mut choices = row().p(px(3.)).rounded(px(9.)).bg(t.chrome);
+        for (on, label) in [(false, tr("内置编辑器")), (true, tr("外部编辑器"))] {
+            let enabled = !on || editor.is_some();
+            let selected = on == external;
+            choices = choices.child(
+                action(
+                    live && enabled,
+                    label,
+                    Cmd::Prefer(Preference::ExternalImageShortcut(on)),
+                    selected,
+                    cx,
+                )
+                .when(selected, |b| b.bg(t.elevated).shadow_sm())
+                .when(!enabled, |b| b.opacity(0.5)),
+            );
+        }
+        section(t)
+            .child(setting(tr("外部图片编辑器（全局）")).px_2().child(action(
+                live,
+                tr("选择程序…"),
+                Cmd::PickImageEditor,
+                true,
+                cx,
+            )))
+            .when_some(editor, |d, editor| {
+                let path = editor.executable.display().to_string();
+                d.child(
+                    row()
+                        .gap_2()
+                        .px_2()
+                        .pb_2()
+                        .child(
+                            div()
+                                .id("image-editor-path")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_size(12.))
+                                .text_color(t.muted)
+                                .child(path.clone())
+                                .when(live, |r| {
+                                    r.tooltip(move |_, cx| {
+                                        cx.new(|_| Tip::text(path.clone())).into()
+                                    })
+                                }),
+                        )
+                        .child(action(live, tr("移除"), Cmd::ClearImageEditor, false, cx)),
+                )
+            })
+            .child(divider(t))
+            .child(setting(tr("看图时按 Ctrl+E")).px_2().child(choices))
+    }
     fn system_settings(&self, live: bool, cx: &Cx) -> Div {
         use Preference::*;
         let t = theme(cx);
@@ -940,6 +1002,7 @@ impl WorkspaceWindow {
                         .pb_1(),
                     ),
             )
+            .child(self.external_image_settings(live, cx))
             .child(
                 section(t)
                     .child(heading(tr("启动时页面")))
@@ -1148,10 +1211,38 @@ impl WorkspaceWindow {
         list = list.child(
             caption(
                 t,
-                if app(cx).safe_mode{tr("安全模式 · 本次启动未加载插件。正常启动即可恢复。")}else{tr("开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。")},
+                if app(cx).safe_mode{tr("安全模式 · 本次启动未加载插件。正常启动即可恢复。")}else{tr("只启用信任的扩展。交互视图可联网，本机脚本能读写文件、执行命令。启动异常时用 --safe-mode 跳过扩展。")},
             )
             .p(px(12.)).rounded(px(9.)).bg(t.soft).text_color(t.ink).mb_3(),
         );
+        {
+            use config::ExtensionBar::*;
+            let mut choices = row().flex_wrap().gap_1().mt_1();
+            for (label, mode) in [
+                (tr("无扩展时隐藏"), WhenAvailable),
+                (tr("保持显示"), Always),
+                (tr("保持隐藏"), Hidden),
+                (tr("隐藏，鼠标靠近时显示"), Hover),
+            ] {
+                let active = app(cx).config.extension_bar == mode;
+                choices = choices.child(
+                    action(live, label, Cmd::ExtensionBar(mode), active, cx)
+                        .text_size(ui_size(12.))
+                        .when(!active, |b| b.text_color(t.muted)),
+                );
+            }
+            list = list.child(
+                section(t)
+                    .mb_3()
+                    .child(
+                        div()
+                            .px_2()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("扩展图标栏")),
+                    )
+                    .child(choices),
+            );
+        }
         let card = || {
             col()
                 .flex_none()
@@ -1168,7 +1259,11 @@ impl WorkspaceWindow {
             let p = &item.plugin;
             let m = &p.manifest;
             let script = item.script();
-            let glyph = if script.is_some() { "puzzle" } else { "theme" };
+            let glyph = if script.is_some() || !m.views.is_empty() {
+                "puzzle"
+            } else {
+                "theme"
+            };
             let hooks = [Load, OpenDocument, SaveDocument, Selection, ModeChange]
                 .into_iter()
                 .any(|h| m.hooks.entry(h).is_some());
@@ -1198,7 +1293,15 @@ impl WorkspaceWindow {
                         .bg(t.soft)
                         .rounded(px(10.))
                         .justify_center()
-                        .child(icon(glyph, 19.).text_color(t.accent)),
+                        .child(if let Some(d) = &m.icon {
+                            gpui::svg()
+                                .data(&extensions::bar::icon_mask(d))
+                                .size(px(19.))
+                                .text_color(t.accent)
+                                .into_any_element()
+                        } else {
+                            icon(glyph, 19.).text_color(t.accent).into_any_element()
+                        }),
                 )
                 .child(
                     col()
@@ -1237,6 +1340,110 @@ impl WorkspaceWindow {
                 card()
                     .child(head.child(self.switch(live, Cmd::Toggle(i), p.enabled, cx)))
                     .child(m.description.clone())
+                    .when(m.api == 2, |d| {
+                        let mut permissions = vec![];
+                        if !m.views.is_empty() {
+                            permissions.push(tr("交互视图 · 可联网"));
+                        }
+                        if m.capabilities.iter().any(|s| s == "reader") {
+                            permissions.push(tr("读取选区与控制阅读器"));
+                        }
+                        if script.is_some() {
+                            permissions.push(tr("本机脚本 · 完整用户权限"));
+                        }
+                        d.child(
+                            caption()
+                                .text_color(t.accent)
+                                .child(permissions.join("   /   ")),
+                        )
+                    })
+                    .children(m.views.iter().enumerate().map(|(j, v)| {
+                        let key = format!("{}/{}", m.id, v.id);
+                        let selected = app(cx).config.extension_home.as_ref() == Some(&key);
+                        let side = v.location == asakoview_plugin::Location::Sidebar;
+                        let preferred = v.extensions.iter().all(|ext| {
+                            app(cx)
+                                .config
+                                .extension_overrides
+                                .get(&ext.to_ascii_lowercase())
+                                == Some(&key)
+                        });
+                        let kind = if side {
+                            tr("侧边栏")
+                        } else {
+                            tr("交互视图")
+                        };
+                        let details = if v.extensions.is_empty() {
+                            kind.to_owned()
+                        } else {
+                            format!("{kind}   ·   .{}", v.extensions.join("   ."))
+                        };
+                        col()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(t.line)
+                            .pt_2()
+                            .child(div().truncate().child(v.title.clone()))
+                            .child(caption().child(details))
+                            .when(p.enabled, |d| {
+                                d.child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .when(!v.extensions.is_empty(), |r| {
+                                            r.child(
+                                                action(
+                                                    live,
+                                                    if preferred {
+                                                        tr("恢复默认打开方式")
+                                                    } else {
+                                                        tr("优先用此视图打开")
+                                                    },
+                                                    Cmd::ViewDefault(i, j),
+                                                    preferred,
+                                                    cx,
+                                                )
+                                                .id(gpui::SharedString::from(format!(
+                                                    "default-{key}"
+                                                )))
+                                                .text_size(ui_size(12.)),
+                                            )
+                                        })
+                                        .when(p.enabled && !side, |r| {
+                                            r.child(
+                                                action(
+                                                    live,
+                                                    if selected {
+                                                        tr("恢复原生主页")
+                                                    } else {
+                                                        tr("设为主页")
+                                                    },
+                                                    Cmd::ViewHome(i, j),
+                                                    selected,
+                                                    cx,
+                                                )
+                                                .id(gpui::SharedString::from(format!("home-{key}")))
+                                                .text_size(ui_size(12.)),
+                                            )
+                                        })
+                                        .when(p.enabled, |r| {
+                                            r.child(
+                                                action(
+                                                    live,
+                                                    tr("打开视图"),
+                                                    Cmd::OpenView(i, j),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .id(gpui::SharedString::from(format!("open-{key}")))
+                                                .bg(t.soft)
+                                                .text_color(t.accent)
+                                                .text_size(ui_size(12.)),
+                                            )
+                                        }),
+                                )
+                            })
+                    }))
                     .when_some(script, |d, script| {
                         let active = mods
                             .running

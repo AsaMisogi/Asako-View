@@ -28,7 +28,9 @@ fn translations() {
     let mut seen = HashSet::new();
     let mut plain = String::from("pub fn tr(key: &'static str) -> &'static str {match key {\n");
     let mut dynamic = String::from("macro_rules! trf {\n");
-    for line in include_str!("locales.tsv").lines().skip(1) {
+    // Cargo 可只重跑已编译的构建脚本。执行时读取词表，增量构建也能看到刚新增的文案。
+    let table = std::fs::read_to_string("locales.tsv").expect("无法读取翻译词表");
+    for line in table.lines().skip(1) {
         let cols: Vec<_> = line.split('\t').collect();
         assert!(
             cols.len() == 4 && cols.iter().all(|s| !s.trim().is_empty()),

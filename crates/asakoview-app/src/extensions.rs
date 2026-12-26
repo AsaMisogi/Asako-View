@@ -1,0 +1,497 @@
+//! 扩展表面：同一套生命周期服务于主页、标签页、文件渲染器和侧栏。
+//! 标签只保存可迁移的数据；WebView、请求和取消令牌归窗口所有，不混入阅读器会话。
+use super::*;
+use asakoview_plugin::{Location, manifest::Manifest};
+use serde_json::{Value, json};
+use std::sync::{
+    Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub mod bar;
+#[cfg(windows)]
+mod bridge;
+pub mod smoke;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+
+/// 许可不是脚本沙箱。更换版本、增加本机脚本或扩大可读文件范围都需重新启用。
+pub fn grant(m: &Manifest) -> String {
+    let formats: Vec<_> = m.views.iter().flat_map(|v| &v.extensions).collect();
+    json!([
+        m.id,
+        m.version,
+        m.scripted(),
+        !m.views.is_empty(),
+        m.capabilities,
+        formats
+    ])
+    .to_string()
+}
+fn key(i: usize, j: usize, cx: &App) -> Option<String> {
+    let p = &app(cx).mods.catalog.installed.get(i)?.plugin;
+    if !p.enabled {
+        return None;
+    }
+    Some(format!("{}/{}", p.manifest.id, p.manifest.views.get(j)?.id))
+}
+pub fn preferred<'a>(path: &Path, cx: &'a App) -> Option<&'a str> {
+    let a = app(cx);
+    if a.safe_mode || a.config.extension_overrides.is_empty() {
+        return None;
+    }
+    a.config
+        .extension_overrides
+        .get(&path.extension()?.to_str()?.to_ascii_lowercase())
+        .map(String::as_str)
+}
+pub fn choose_default(i: usize, j: usize, cx: &mut App) {
+    let Some(key) = key(i, j, cx) else {
+        return;
+    };
+    let a = state(cx);
+    let view = &a.mods.catalog.installed[i].plugin.manifest.views[j];
+    let prefs = &mut a.config.extension_overrides;
+    let reset = view
+        .extensions
+        .iter()
+        .all(|ext| prefs.get(&ext.to_ascii_lowercase()) == Some(&key));
+    for ext in &view.extensions {
+        let ext = ext.to_ascii_lowercase();
+        if reset {
+            prefs.remove(&ext);
+        } else {
+            prefs.insert(ext, key.clone());
+        }
+    }
+    a.save();
+    cx.refresh_windows();
+}
+pub fn renderer(path: &Path, cx: &App) -> Option<String> {
+    if let Some(key) = preferred(path, cx)
+        && app(cx).mods.catalog.view(key).is_some()
+    {
+        return Some(key.into());
+    }
+    let (i, j) = app(cx).mods.catalog.renderer(path.extension()?.to_str()?)?;
+    key(i, j, cx)
+}
+pub fn choose_home(i: usize, j: usize, cx: &mut App) {
+    let Some(key) = key(i, j, cx) else { return };
+    if app(cx)
+        .mods
+        .catalog
+        .view(&key)
+        .is_none_or(|(_, _, v)| v.location != Location::Tab)
+    {
+        return;
+    }
+    let a = state(cx);
+    a.config.extension_home = (a.config.extension_home.as_ref() != Some(&key)).then_some(key);
+    a.save();
+    cx.refresh_windows();
+}
+
+pub struct Page {
+    pub key: String,
+    pub title: String,
+    pub path: Option<PathBuf>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Home,
+    Tab(TabId),
+    Side,
+}
+
+/// 不能按页面名路由回复。同一模型可同时打开多次，关掉后还可能马上打开同名页面。
+pub struct Request {
+    serial: usize,
+    id: String,
+    pub view: String,
+    pub data: Value,
+    pub path: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Surfaces {
+    pub side: Option<String>,
+    pub bar: bar::Bar,
+    mounts: HashMap<Slot, Mount>,
+    next: usize,
+}
+struct Mount {
+    key: String,
+    serial: usize,
+    #[cfg(windows)]
+    host: Option<webhost::WebHost>,
+    ready: bool,
+    error: Option<String>,
+    tasks: Vec<Weak<AtomicBool>>,
+    #[cfg(windows)]
+    context: Option<bridge::Stamp>,
+    #[cfg(windows)]
+    reading: bool,
+}
+impl Drop for Mount {
+    fn drop(&mut self) {
+        self.cancel_tasks();
+    }
+}
+impl Mount {
+    fn cancel_tasks(&mut self) {
+        for task in self.tasks.drain(..).filter_map(|weak| weak.upgrade()) {
+            task.store(true, Ordering::Relaxed);
+        }
+    }
+}
+impl Surfaces {
+    pub fn detach(&mut self, id: TabId) {
+        self.mounts.remove(&Slot::Tab(id));
+    }
+    pub fn live(&self, req: &Request) -> bool {
+        self.mounts
+            .values()
+            .any(|m| m.serial == req.serial && m.ready)
+    }
+    pub fn track(&mut self, req: &Request, cancel: &Arc<AtomicBool>) {
+        if let Some(m) = self.mounts.values_mut().find(|m| m.serial == req.serial) {
+            m.tasks.retain(|t| t.strong_count() > 0);
+            m.tasks.push(Arc::downgrade(cancel));
+        }
+    }
+    pub fn reply(&self, req: &Request, result: Result<Value, String>) {
+        #[cfg(windows)]
+        if let Some(m) = self
+            .mounts
+            .values()
+            .find(|m| m.serial == req.serial && m.ready)
+        {
+            m.respond(&req.id, result);
+        }
+    }
+}
+
+impl WorkspaceWindow {
+    /// 只在真正的空白书桌显示默认扩展。启动恢复文件、打开文件夹、试读均优先。
+    pub fn main_surface<'a>(&self, cx: &'a App) -> Option<(Slot, &'a str)> {
+        if !self.nav.home || self.settings_only || self.opening.visible() {
+            return None;
+        }
+        if let Some(id) = self.nav.active
+            && let TabContent::Extension(page) = &tab(cx, id).content
+        {
+            return Some((Slot::Tab(id), &page.key));
+        }
+        let key = app(cx).config.extension_home.as_deref()?;
+        if self.folder_home(cx).is_some()
+            || self.loading > 0
+            || app(cx).safe_mode
+            || app(cx).mods.catalog.view(key).is_none()
+        {
+            return None;
+        }
+        Some((Slot::Home, key))
+    }
+
+    pub fn add_view(
+        &mut self,
+        key: String,
+        path: Option<PathBuf>,
+        activate: bool,
+        destination: Option<tree::Destination>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some((_, _, view)) = app(cx).mods.catalog.view(&key) else {
+            return;
+        };
+        let title = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| view.title.clone());
+        let owner = cx.entity_id();
+        let a = state(cx);
+        a.next_id += 1;
+        let id = a.next_id;
+        a.sessions.insert(
+            id,
+            TabEntry {
+                owner,
+                tree: None,
+                content: TabContent::Extension(Page { key, title, path }),
+            },
+        );
+        self.attach(id, activate, destination, w, cx);
+    }
+    pub fn open_view(&mut self, i: usize, j: usize, w: &mut Window, cx: &mut Cx) {
+        let Some(key) = key(i, j, cx) else {
+            return;
+        };
+        if self.settings_only {
+            // 独立设置窗口没有阅读标签。把操作交给同工作区的阅读窗口，避免“打开”到不可见的后台。
+            self.modal = Modal::Settings;
+            let scope = app(cx).routing.scope(self.entity_id).map(str::to_owned);
+            cx.defer(move |cx| {
+                let target = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|h| h.downcast::<WorkspaceWindow>())
+                    .filter(|h| {
+                        h.read(cx)
+                            .is_ok_and(|v| !v.parked && !v.has_image_editor(cx))
+                    })
+                    .max_by_key(|h| {
+                        h.read(cx)
+                            .is_ok_and(|v| app(cx).routing.scope(v.entity_id) == scope.as_deref())
+                    });
+                if let Some(h) = target {
+                    let _ = h.update(cx, |v, w, cx| {
+                        if let Some((i, j, _)) = app(cx).mods.catalog.view(&key) {
+                            v.act(Cmd::OpenView(i, j), w, cx);
+                            w.activate_window();
+                        }
+                    });
+                } else {
+                    let task = open_window(None, None, false, cx);
+                    cx.spawn(async move |cx| {
+                        if let Ok(h) = task.await {
+                            let _ = h.update(cx, |v, w, cx| {
+                                if let Some((i, j, _)) = app(cx).mods.catalog.view(&key) {
+                                    v.act(Cmd::OpenView(i, j), w, cx);
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            });
+            return;
+        }
+        let view = &app(cx).mods.catalog.installed[i].plugin.manifest.views[j];
+        if view.location == Location::Sidebar {
+            self.extensions.side=(self.extensions.side.as_ref()!=Some(&key)).then_some(key);
+            self.frame.bare=false;
+            self.clean=false;
+        } else if let Some(&existing)=self.nav.tabs.iter().find(|&&id|matches!(&tab(cx,id).content,TabContent::Extension(p) if p.key==key && p.path.is_none())) {
+            self.activate(existing,w,cx);
+        } else {
+            self.add_view(key,None,true,None,w,cx);
+        }
+        cx.notify();
+    }
+
+    pub fn reconcile_views(&mut self, rescan: bool, w: &mut Window, cx: &mut Cx) {
+        let catalog = &app(cx).mods.catalog;
+        if rescan {
+            self.extensions.mounts.clear();
+        }
+        self.extensions
+            .mounts
+            .retain(|_, m| catalog.view(&m.key).is_some());
+        if self.extensions.side.as_deref().is_some_and(|key| {
+            catalog
+                .view(key)
+                .is_none_or(|(_, _, v)| v.location != Location::Sidebar)
+        }) {
+            self.extensions.side = None;
+        }
+        // 不用 remove_confirmed：删插件不应导致最后一个窗口消失，也不触碰其它未保存标签。
+        let stale: Vec<_>=self.nav.tabs.iter().copied().filter(|&id|{
+            matches!(&tab(cx,id).content,TabContent::Extension(p) if catalog.view(&p.key).is_none_or(|(_,_,v)|v.location!=Location::Tab))
+        }).collect();
+        for id in stale {
+            tab_mut(cx, id).content = TabContent::Home;
+            if self.nav.active == Some(id) {
+                w.set_window_title(&tab(cx, id).window_title());
+            }
+        }
+        self.refresh_tree_formats(cx);
+        cx.notify();
+    }
+
+    /// GPUI 的顶栏永远由宿主管理，插件无法盖住关闭、文件菜单和恢复入口。
+    /// 最小化与弹窗仅隐藏已创建的子窗口；关签、停用、重扫、撤换首页则真正销毁。
+    fn surfaces_visible(&self, cx: &App) -> bool {
+        self.modal == Modal::None
+            && self.closing.is_none()
+            && !self.parked
+            && !app(cx).blocked()
+            && self.pdf_drag == 0
+            && !matches!(&self.drag,Some(Drag::Tab(d)) if d.started)
+    }
+    pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
+        let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
+        if main.is_none() && self.extensions.side.is_none() && self.extensions.mounts.is_empty() {
+            return (None, None);
+        }
+        let side = self
+            .extensions
+            .side
+            .clone()
+            .filter(|_| !self.frame.bare && !self.clean && !self.opening.visible());
+        let visible = self.surfaces_visible(cx);
+        self.extensions.mounts.retain(|slot, m| {
+            let keep = match slot {
+                Slot::Tab(id) => self.nav.tabs.contains(id),
+                Slot::Home => app(cx).config.extension_home.as_ref() == Some(&m.key),
+                Slot::Side => self.extensions.side.as_ref() == Some(&m.key),
+            };
+            #[cfg(windows)]
+            if let Some(host) = &m.host
+                && (!keep
+                    || !visible
+                    || !(main.as_ref().is_some_and(|(s, _)| s == slot)
+                        || (*slot == Slot::Side && side.is_some())))
+            {
+                host.place(w, None);
+            }
+            keep
+        });
+        let size = w.viewport_size();
+        let width = if side.is_some() {
+            (size.width * 0.38).clamp(px(272.), px(408.))
+        } else {
+            px(0.)
+        };
+        let bounds =
+            |left, top, width| Bounds::new(point(left, top), gpui::size(width, size.height - top));
+        let page = main.map(|(slot, key)| {
+            let b = bounds(px(0.), px(36.), size.width - width);
+            self.surface(slot, key, b, visible, w, cx)
+        });
+        let drawer = side.and_then(|key| {
+            let t = theme(cx);
+            let title = app(cx).mods.catalog.view(&key)?.2.title.clone();
+            let top = px(self.header(cx));
+            let b = bounds(size.width - width, top + px(38.), width);
+            let view = self.surface(Slot::Side, key, b, visible, w, cx);
+            Some(
+                col()
+                    .absolute()
+                    .top(top)
+                    .right_0()
+                    .bottom_0()
+                    .w(width)
+                    .occlude()
+                    .bg(t.surface)
+                    .shadow_md()
+                    .child(
+                        row()
+                            .h(px(38.))
+                            .flex_none()
+                            .px_2()
+                            .gap_2()
+                            .child(icon("puzzle", 16.).text_color(t.accent))
+                            .child(div().min_w_0().flex_1().truncate().child(title))
+                            .child(
+                                row()
+                                    .id("extension-close")
+                                    .size(px(26.))
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .hover(move |r| r.bg(t.line))
+                                    .child(icon("close", 14.))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extensions.side = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(view),
+            )
+        });
+        (page, drawer)
+    }
+
+    fn surface(
+        &mut self,
+        slot: Slot,
+        key: String,
+        bounds: Bounds<Pixels>,
+        visible: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> Div {
+        if !self.extensions.mounts.contains_key(&slot) && visible {
+            self.extensions.next += 1;
+            let serial = self.extensions.next;
+            let mut mount = Mount {
+                key,
+                serial,
+                ready: false,
+                error: None,
+                tasks: vec![],
+                #[cfg(windows)]
+                host: None,
+                #[cfg(windows)]
+                context: None,
+                #[cfg(windows)]
+                reading: false,
+            };
+            #[cfg(windows)]
+            if let Err(e) = mount.start(slot, w, cx) {
+                mount.error = Some(e.to_string());
+            }
+            #[cfg(not(windows))]
+            {
+                mount.error = Some("WebView2".into());
+            }
+            self.extensions.mounts.insert(slot, mount);
+        }
+        #[cfg(windows)]
+        if visible {
+            self.update_context(slot, cx);
+            if let Some(host) = self
+                .extensions
+                .mounts
+                .get(&slot)
+                .and_then(|m| m.host.as_ref())
+            {
+                host.place(w, Some(bounds));
+            }
+        }
+        let t = theme(cx);
+        let mut body = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(t.canvas)
+            .text_color(t.muted);
+        if let Some(m) = self.extensions.mounts.get(&slot) {
+            if let Some(err) = &m.error {
+                body = body
+                    .child(icon("puzzle", 28.).text_color(t.accent))
+                    .child(tr("无法加载扩展视图"))
+                    .child(div().max_w_full().px_4().line_clamp(3).child(err.clone()))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .id(("retry-view", m.serial))
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(t.soft)
+                                    .text_color(t.accent)
+                                    .child(tr("重试"))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.extensions.mounts.remove(&slot);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.button("settings", tr("插件与 Mod"), Cmd::Mods, false, cx)),
+                    );
+            } else if !m.ready {
+                body = body.child(tr("正在加载视图…"));
+            }
+        }
+        body
+    }
+}

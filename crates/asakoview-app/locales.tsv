@@ -11,6 +11,11 @@
 标注已被删除	標註已被刪除	Annotation deleted	注釈は削除されました
 手绘笔迹  ·  {width} pt	手繪筆跡  ·  {width} pt	Ink · {width} pt	手書き · {width} pt
 没有待保存的备注	沒有待儲存的備註	No pending note	未保存のメモはありません
+请先完成备注输入	請先完成備註輸入	Finish entering the note first	メモの入力を完了してください
+本次打开后没有可撤销的标注	本次開啟後沒有可復原的標註	No annotation changes to undo since opening this document	この文書を開いてから元に戻せる注釈の変更はありません
+没有可重做的标注	沒有可重做的標註	No annotation changes to redo	やり直せる注釈の変更はありません
+撤销标注	復原標註	Undo annotation	注釈を元に戻す
+重做标注	重做標註	Redo annotation	注釈をやり直す
 数据目录不可用，标注仅保存在内存中，退出前请按 Ctrl+S 写入文档	資料目錄不可用，標註僅儲存在記憶體中，退出前請按 Ctrl+S 寫入文件	Data folder unavailable. Press Ctrl+S to save annotations before quitting.	データフォルダーが使えません。終了前に Ctrl+S で注釈を保存してください。
 琥珀金	琥珀金	Amber	琥珀
 青苔绿	青苔綠	Moss	苔色
@@ -320,6 +325,22 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 标签页内打开	標籤頁內開啟	New tab	新規タブ
 新窗口独立打开	新視窗獨立開啟	New window	別ウィンドウ
 编辑当前图片时打开新窗口	編輯目前圖片時開啟新視窗	Edit the current image in a new window	現在の画像を新しいウィンドウで編集する
+外部图片编辑器（全局）	外部圖片編輯器（全域）	External image editor (global)	外部画像エディター（共通）
+选择程序…	選擇程式…	Choose app…	アプリを選択…
+看图时按 Ctrl+E	看圖時按 Ctrl+E	Ctrl+E for images	画像表示中の Ctrl+E
+内置编辑器	內建編輯器	Built-in editor	内蔵エディター
+外部编辑器	外部編輯器	External editor	外部エディター
+外部编辑器…	外部編輯器…	External editor…	外部エディター…
+用外部编辑器打开原图	用外部編輯器開啟原圖	Open original in external editor	外部エディターで元画像を開く
+用外部编辑器打开原图 · {}	用外部編輯器開啟原圖 · {}	Open original in external editor · {}	外部エディターで元画像を開く · {}
+选择外部编辑器并打开原图	選擇外部編輯器並開啟原圖	Choose an external editor and open the original	外部エディターを選んで元画像を開く
+选择图片编辑器（.exe）	選擇圖片編輯器（.exe）	Choose an image editor (.exe)	画像エディターを選択（.exe）
+请在系统设置中选择有效的外部编辑器（.exe）	請在系統設定中選擇有效的外部編輯器（.exe）	Select a valid editor (.exe) in Settings → System	設定の「システム」で有効なエディター（.exe）を選択してください
+只在外部编辑器中打开原图？	只在外部編輯器中開啟原圖？	Open only the original in the external editor?	外部エディターで元画像のみを開きますか？
+这里的编辑尚未导出，不会传给外部程序。若要保留修改，请先导出副本。	這裡的編輯尚未匯出，不會傳給外部程式。若要保留修改，請先匯出副本。	Unexported edits won’t be sent to the external app. Export a copy first to keep your changes.	未出力の編集は外部アプリに渡されません。変更を残すには先にコピーを出力してください。
+打开原图	開啟原圖	Open original	元画像を開く
+已交给外部编辑器 · 返回看图后按 F5 刷新	已交給外部編輯器 · 返回看圖後按 F5 重新整理	Sent to editor · Press F5 in the viewer to refresh	外部アプリに渡しました · 画像表示に戻り F5 で再読み込み
+无法启动外部编辑器：{e}	無法啟動外部編輯器：{e}	Could not launch editor: {e}	外部エディターを起動できません：{e}
 新打开文档的默认方式	新開啟文件的預設方式	Open files in	ファイルの開き方
 自动在所属工作区打开文件	自動在所屬工作區開啟檔案	Open files in their workspace	所属ワークスペースで自動的に開く
 在收藏夹中设置工作区。关闭后，双击文件一律使用普通窗口。	在收藏夾中設定工作區。關閉後，雙擊檔案一律使用普通視窗。	Set up workspaces in Favorites. Turn off to always use a regular window on double-click.	お気に入りで設定できます。オフにするとダブルクリックしたファイルは通常ウィンドウで開きます。
@@ -343,7 +364,7 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 本地插件	本地外掛	Local plugins	ローカルプラグイン
 已启用 {} / {}	已啟用 {} / {}	Enabled {} / {}	有効 {} / {}
 安全模式 · 本次启动未加载插件。正常启动即可恢复。	安全模式 · 本次啟動未載入外掛。正常啟動即可恢復。	Safe mode · Plugins disabled for this session. Restart normally to enable them.	セーフモード · 今回のみ無効です。通常起動で有効になります。
-开源插件可自由扩展主题、脚本与钩子，能读写文件、运行本机命令。请只启用信任的插件。启动异常时，用 --safe-mode 跳过插件。	開源外掛可自由擴充主題、指令碼與鉤子，能讀寫檔案、執行本機命令。請只啟用信任的外掛。啟動異常時，用 --safe-mode 跳過外掛。	Plugins can read and write files and run commands. Only enable trusted plugins. Use --safe-mode to skip them at startup.	プラグインはファイルの読み書きやコマンド実行が可能です。信頼するものだけを有効にしてください。--safe-mode で無効にして起動できます。
+只启用信任的扩展。交互视图可联网，本机脚本能读写文件、执行命令。启动异常时用 --safe-mode 跳过扩展。	只啟用信任的擴充。互動檢視可連線，本機指令碼能讀寫檔案、執行命令。啟動異常時用 --safe-mode 跳過擴充。	Enable only trusted extensions. Views can use the network. Native scripts can access files and run commands. Use --safe-mode to skip extensions.	信頼できる拡張のみ有効にしてください。ビューは通信でき、スクリプトはファイルの読み書きやコマンド実行が可能です。--safe-mode で拡張を無効にできます。
 主题	主題	Theme	テーマ
 脚本	指令碼	Script	スクリプト
 钩子	鉤子	Hook	フック
@@ -856,6 +877,8 @@ B站空间	B站空間	Bilibili	Bilibili
 正在处理用户数据备份…	正在處理使用者資料備份…	Processing backup…	バックアップ処理中…
 界面语言	介面語言	Language	言語
 跟随系统	跟隨系統	System	システム
+跟随系统主题	跟隨系統主題	Follow system theme	システムのテーマに合わせる
+恢复手动主题	恢復手動主題	Restore manual theme	手動で選んだテーマに戻す
 我的收藏	我的收藏	My favorites	お気に入り
 暂未找到公开发行包	尚無公開發行版	No public release found	公開リリースが見つかりません
 无法读取开机启动项：{e}	無法讀取啟動項目：{e}	Cannot read startup setting: {e}	起動設定を読み込めません：{e}
@@ -865,7 +888,7 @@ B站空间	B站空間	Bilibili	Bilibili
 识别仓库	識別儲存庫	Inspect	確認
 探索发现	探索發現	Discover	見つける
 按名称筛选已加载的插件。点击探索发现，从 GitHub 获取社区插件。	依名稱篩選已載入的外掛。按探索發現，從 GitHub 取得社群外掛。	Filter loaded plugins, or click Discover to find community plugins on GitHub.	読み込み済みの一覧を検索。「見つける」で GitHub のプラグインを取得します。
-将 plugin.toml 和入口文件放在公开仓库根目录。添加 GitHub 主题 asakoview-plugin，收录后即可被发现。	將 plugin.toml 和進入點檔案放在公開儲存庫根目錄。新增 GitHub 主題 asakoview-plugin，收錄後即可被發現。	Put plugin.toml and entry files at the repository root. Add the asakoview-plugin topic for discovery.	公開リポジトリのルートに plugin.toml と本体を置き、asakoview-plugin トピックを追加します。
+把 plugin.toml 放在 GitHub 公开仓库根目录，提交所有入口文件。先用仓库地址识别，再添加主题 asakoview-plugin 供市场发现。	將 plugin.toml 放在 GitHub 公開儲存庫根目錄，提交所有進入點檔案。先以儲存庫網址驗證，再新增主題 asakoview-plugin。	Put plugin.toml at the root of a public GitHub repository and commit all entry files. Check the repository URL, then add the asakoview-plugin topic for discovery.	GitHub 公開リポジトリのルートに plugin.toml を置き、全エントリをコミットします。URL で確認後、asakoview-plugin トピックを追加します。
 打开开发指南	開啟開發指南	Read guide	ガイドを開く
 查看示例	檢視範例	Examples	サンプル
 已安装	已安裝	Installed	導入済み
@@ -1159,3 +1182,28 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 无法读取 Office 文档，请检查格式、签名或加密状态。	無法讀取 Office 文件，請檢查格式、簽章或加密狀態。	Cannot read the Office document. Check its format, signature or encryption.	Office 文書を読み込めません。形式、署名、暗号化の状態を確認してください。
 原阅读器无法读取此文件。	原閱讀器無法讀取此檔案。	The original viewer cannot read this file.	元のビューアーで読み込めません。
 复制原始诊断	複製原始診斷	Copy diagnostic details	診断情報をコピー
+交互视图	互動檢視	Interactive view	インタラクティブビュー
+侧边栏	側邊欄	Sidebar	サイドバー
+交互视图 · 可联网	互動檢視 · 可連線	View · Network access	ビュー · 通信可
+读取选区与控制阅读器	讀取選取內容與控制閱讀器	Read selection and control reader	選択内容の読み取りとリーダー操作
+本机脚本 · 完整用户权限	本機指令碼 · 完整使用者權限	Native script · Full user access	ローカルスクリプト · 全ユーザー権限
+恢复原生主页	還原內建首頁	Restore home	ホームを戻す
+设为主页	設為首頁	Set as home	ホームに設定
+打开视图	開啟檢視	Open view	開く
+扩展命令与视图	擴充命令與檢視	Extension commands and views	拡張コマンドとビュー
+文件不存在或无法读取	檔案不存在或無法讀取	File missing or unreadable	ファイルがないか、読み取れません
+找不到扩展视图	找不到擴充檢視	Extension view not found	拡張ビューが見つかりません
+无法加载扩展视图	無法載入擴充檢視	Could not load the extension view	拡張ビューを読み込めません
+正在加载视图…	正在載入檢視…	Loading view…	ビューを読み込み中…
+扩展图标栏	擴充圖示列	Extension bar	拡張アイコンバー
+无扩展时隐藏	無擴充時隱藏	Hide when empty	空のとき隠す
+保持显示	保持顯示	Always show	常に表示
+保持隐藏	保持隱藏	Always hide	常に隠す
+隐藏，鼠标靠近时显示	隱藏，滑鼠靠近時顯示	Show on hover	マウスを近づけると表示
+展开 / 收起扩展栏	展開 / 收合擴充列	Toggle extension bar	拡張バーを開閉
+收起扩展栏 · 右键管理	收合擴充列 · 右鍵管理	Collapse extensions · Right-click to manage	拡張を折りたたむ · 右クリックで管理
+展开扩展栏 · 右键管理	展開擴充列 · 右鍵管理	Expand extensions · Right-click to manage	拡張を展開 · 右クリックで管理
+更多扩展	更多擴充	More extensions	その他の拡張
+用内置阅读器打开	使用內建閱讀器開啟	Open in built-in reader	内蔵リーダーで開く
+恢复默认打开方式	還原預設開啟方式	Reset file handling	既定に戻す
+优先用此视图打开	優先用此檢視開啟	Prefer for these files	このビューを優先

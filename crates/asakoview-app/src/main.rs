@@ -18,6 +18,7 @@ mod ebook;
 mod encoding_menu;
 mod updates;
 use encoding_menu::EncodingMode;
+mod extensions;
 mod favorites;
 mod find;
 mod flow_rail;
@@ -56,6 +57,8 @@ use save::ClosePlan;
 use text_session::*;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod webhost;
 mod welcome;
 mod window;
 mod workspaces;
@@ -132,6 +135,7 @@ fn main() -> anyhow::Result<()> {
     }
     let mut test = false;
     let mut text_test = false;
+    let mut extensions_test = false;
     let mut image_test = false;
     let mut deck_test = false;
     let mut safe = false;
@@ -144,7 +148,13 @@ fn main() -> anyhow::Result<()> {
         std::env::args_os().skip(1).any(|arg| {
             matches!(
                 arg.to_str(),
-                Some("--smoke" | "--smoke-image" | "--smoke-text" | "--smoke-presentation")
+                Some(
+                    "--smoke-extensions"
+                        | "--smoke"
+                        | "--smoke-image"
+                        | "--smoke-text"
+                        | "--smoke-presentation"
+                )
             )
         })
     };
@@ -176,6 +186,9 @@ fn main() -> anyhow::Result<()> {
                     return Err(e);
                 }
             }
+        } else if arg == "--smoke-extensions" {
+            test = true;
+            extensions_test = true;
         } else if arg == "--smoke-presentation" {
             test = true;
             deck_test = true;
@@ -225,7 +238,12 @@ fn main() -> anyhow::Result<()> {
             }
         }
     };
-    if deck_test {
+    if extensions_test {
+        anyhow::ensure!(
+            !deck_test && !image_test && !text_test && paths.is_empty(),
+            "--smoke-extensions"
+        );
+    } else if deck_test {
         anyhow::ensure!(
             !image_test
                 && !text_test
@@ -260,7 +278,9 @@ fn main() -> anyhow::Result<()> {
             std::fs::copy(&*path, &file)?;
             *path = file;
         }
-        if image_test {
+        if extensions_test {
+            extensions::smoke::prepare(dir.path())?;
+        } else if image_test {
             // 同目录的其余测试图由真实扫描通道发现，不另建标签。
             paths.truncate(1);
         } else if text_test {
@@ -325,6 +345,7 @@ placement=["palette"]
             }
             cx.on_window_closed(tabbar::window_closed).detach();
             state(cx).safe_mode = safe;
+            state(cx).extensions_test = extensions_test;
             if let Some(path) = writer_path {
                 state(cx).smoke_writer(path);
             }
@@ -368,7 +389,9 @@ placement=["palette"]
                                 updates::startup(cx);
                             }
                         }
-                        if deck_test {
+                        if extensions_test {
+                            extensions::smoke::run(w, cx, done);
+                        } else if deck_test {
                             smoke::deck_run(w, cx, done);
                         } else if image_test {
                             smoke::image_run(w, cx, done);
@@ -387,7 +410,8 @@ placement=["palette"]
             .detach();
         });
     anyhow::ensure!(!test || ok.get(), "未完成隐藏真书验证");
-    if !text_test
+    if !extensions_test
+        && !text_test
         && !image_test
         && !deck_test
         && let Some(path) = smoke_settings

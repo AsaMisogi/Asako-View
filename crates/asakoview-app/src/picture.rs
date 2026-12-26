@@ -6,7 +6,9 @@ use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
 mod color;
 mod editor;
+mod external;
 pub(crate) use editor::{EditRequest, NameField, prepare_edit};
+pub(crate) use external::edit_keys;
 mod folder;
 pub(crate) use folder::natural_cmp;
 mod tools;
@@ -383,13 +385,15 @@ impl WorkspaceWindow {
                 let second = matches!(old, Modal::Bars(point) if p.camera.secondary.is_some_and(|b| b.contains(&point)));
                 self.copy_picture(id, usize::from(second), w, cx);
             }
-            PictureEdit | PictureBatch => {
+            PictureEdit | PictureBatch | PictureExternal => {
                 // 双页右键命中第二张时，独立窗口只取路径，不让原窗翻页、退出分栏或改变缩放。
                 let second = matches!(old, Modal::Bars(point)
                     if p.camera.secondary.is_some_and(|bounds| bounds.contains(&point)));
                 let index = p.index + usize::from(second);
                 let source = p.files.get(index).unwrap_or(&p.path).clone();
-                if cmd == PictureBatch {
+                if cmd == PictureExternal {
+                    self.open_external_image(id, source, w, cx);
+                } else if cmd == PictureBatch {
                     self.choose_batch(id, source, w, cx);
                 } else if p.assets.get(&source).is_some_and(|a| a.tiled) {
                     // 分块图可按原尺寸浏览，但编辑导出仍需完整连续位图。

@@ -26,6 +26,8 @@ pub struct Context {
     pub theme_id: String,
     pub plugin_dir: String,
     pub data_dir: String,
+    pub view_id: String,
+    pub message: serde_json::Value,
 }
 
 #[derive(Debug, PartialEq)]
@@ -45,6 +47,8 @@ pub enum Action {
     SetConfig(String, serde_json::Value),
     RunCommand(String),
     Log(String),
+    OpenView(String),
+    Reply(serde_json::Value),
 }
 impl Action {
     fn parse(value: Dynamic) -> Result<Self> {
@@ -95,6 +99,10 @@ impl Action {
                 rhai::serde::from_dynamic(m.get("value").context("缺少 value")?)?,
             ),
             "run_command" => Self::RunCommand(required("command").or_else(|_| required("id"))?),
+            "open_view" => Self::OpenView(required("id")?),
+            "reply" => Self::Reply(rhai::serde::from_dynamic(
+                m.get("data").context("缺少 data")?,
+            )?),
             "log" => Self::Log(required("message")?),
             name => bail!("未知的 Mod 动作：{name}"),
         })
@@ -132,7 +140,7 @@ pub(crate) fn isolate<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 struct ScriptInner {
-    source: String,
+    entry: Option<PathBuf>,
     entries: Vec<String>,
     directory: PathBuf,
     ast: OnceLock<std::result::Result<AST, String>>,
@@ -155,9 +163,21 @@ impl Script {
         engine
     }
 
-    fn ast(&self, engine: &Engine) -> Result<&AST> {
+    fn ast(&self, engine: &Engine, inline: Option<&str>) -> Result<&AST> {
         let compiled = self.0.ast.get_or_init(|| {
-            let ast = engine.compile(&self.0.source).map_err(|e| e.to_string())?;
+            // 首次调用前再校验一次路径，防止扫描后入口被替换为目录外的链接。
+            // 编译成功后只保留 AST，不再同时驻留源码。
+            let source;
+            let text = match inline {
+                Some(text) => text,
+                None => {
+                    let entry = self.0.entry.as_ref().ok_or("脚本入口不存在")?;
+                    let file = super::asset(&self.0.directory, entry).map_err(|e| e.to_string())?;
+                    source = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                    &source
+                }
+            };
+            let ast = engine.compile(text).map_err(|e| e.to_string())?;
             for entry in &self.0.entries {
                 if !ast
                     .iter_functions()
@@ -171,33 +191,45 @@ impl Script {
         compiled.as_ref().map_err(|msg| anyhow::anyhow!("{msg}"))
     }
 
-    pub(crate) fn new(
-        source: String,
-        entries: Vec<String>,
-        directory: PathBuf,
-        enabled: bool,
-    ) -> Result<Self> {
-        let script = Self(Arc::new(ScriptInner {
-            source,
+    fn new(directory: PathBuf, entry: Option<PathBuf>, entries: Vec<String>) -> Self {
+        Self(Arc::new(ScriptInner {
+            entry,
             entries,
             directory,
             ast: OnceLock::new(),
             logs: Arc::default(),
-        }));
-        if enabled {
-            script.ast(&script.engine(Arc::default()))?;
+        }))
+    }
+    pub(crate) fn lazy(directory: PathBuf, entry: PathBuf, entries: Vec<String>) -> Self {
+        Self::new(directory, Some(entry), entries)
+    }
+    /// 关闭插件时立刻断开目录对编译结果的引用。在途任务持有旧实例，
+    /// 退出后自行释放；保留控制台记录，重新启用时再读取脚本。
+    pub(crate) fn unload(&mut self) {
+        let old = &self.0;
+        if old.entry.is_some() && (self.activated() || Arc::strong_count(old) > 1) {
+            self.0 = Arc::new(ScriptInner {
+                directory: old.directory.clone(),
+                entry: old.entry.clone(),
+                entries: old.entries.clone(),
+                ast: OnceLock::new(),
+                logs: old.logs.clone(),
+            });
         }
-        Ok(script)
+    }
+    pub fn activated(&self) -> bool {
+        self.0.ast.get().is_some()
     }
 
     /// 无清单的独立脚本。目录插件应通过 Catalog 加载，以便模块按其所在目录解析。
     pub fn compile(src: &str, commands: &[Command]) -> Result<Self> {
-        Self::new(
-            src.into(),
-            commands.iter().map(|c| c.entry.clone()).collect(),
+        let script = Self::new(
             std::env::current_dir()?,
-            true,
-        )
+            None,
+            commands.iter().map(|c| c.entry.clone()).collect(),
+        );
+        script.ast(&script.engine(Arc::default()), Some(src))?;
+        Ok(script)
     }
 
     pub fn logs(&self) -> Vec<LogEntry> {
@@ -234,7 +266,7 @@ impl Script {
         isolate(|| {
             ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
             let mut engine = self.engine(cancel.clone());
-            let ast = self.ast(&engine)?;
+            let ast = self.ast(&engine, None)?;
             let print = self.0.logs.clone();
             let debug = print.clone();
             engine

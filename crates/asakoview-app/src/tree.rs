@@ -22,6 +22,8 @@ pub enum OpenAt {
     Normal,
     /// 仅在用户点击「以文本打开」时使用，不是读取失败后的自动回退。
     ExplicitText,
+    /// 用户要求用内置引擎重新打开这一次，不修改后缀偏好。
+    Native,
     Folders(Vec<PathBuf>),
     New(TabId),
     Replace(TabId, u64),
@@ -53,7 +55,7 @@ impl OpenAt {
     pub fn slot(&self, view: &WorkspaceWindow, cx: &App) -> Option<TabId> {
         match *self {
             // 菜单或外部打开只复用空白主页。目录主页只有点树内文件才会原位交接。
-            Self::Normal | Self::ExplicitText | Self::Folders(_) => view
+            Self::Normal | Self::Native | Self::ExplicitText | Self::Folders(_) => view
                 .current_home(cx)
                 .filter(|&id| tab(cx, id).tree.is_none()),
             Self::New(_) => None,
@@ -62,7 +64,7 @@ impl OpenAt {
     }
     fn source(&self) -> Option<TabId> {
         match *self {
-            Self::Normal | Self::ExplicitText | Self::Folders(_) => None,
+            Self::Normal | Self::Native | Self::ExplicitText | Self::Folders(_) => None,
             Self::New(id) | Self::Replace(id, _) | Self::As(id, _) | Self::Block(id, _) => Some(id),
         }
     }
@@ -162,6 +164,7 @@ pub struct Tree {
     pub(crate) serial: u64,
     request: u64,
     show_all: bool,
+    formats: Vec<String>,
     branches: HashMap<PathBuf, Branch>,
     // 虚拟列表只保留筛选后的索引和层级，目录内容是可供多签共享的只读数据。
     rows: Vec<Row>,
@@ -280,6 +283,7 @@ impl Tree {
             serial: ticket(),
             request: 0,
             show_all: false,
+            formats: Vec::new(),
             rows: vec![],
             message: None,
             scroll: Default::default(),
@@ -299,6 +303,7 @@ impl Tree {
         let mut tree = Tree::new(self.root.clone());
         tree.anchor.clone_from(&self.anchor);
         tree.show_all = self.show_all;
+        tree.formats.clone_from(&self.formats);
         tree.restore_top = self.top();
         for (key, branch) in &self.branches {
             let read = match branch.read {
@@ -352,7 +357,17 @@ impl Tree {
         let entries = branch.entries.clone();
         let ready = matches!(branch.read, Read::Ready);
         for entry in entries.iter() {
-            if self.show_all || entry.supported {
+            if self.show_all
+                || entry.supported
+                || (!entry.link
+                    && entry
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            self.formats.iter().any(|e| e.eq_ignore_ascii_case(ext))
+                        }))
+            {
                 self.rows.push(Row {
                     entry: entry.clone(),
                     depth,
@@ -565,7 +580,10 @@ fn request(id: TabId, jobs: Vec<Load>, cx: &mut App) {
     if jobs.is_empty() {
         return;
     }
-    let serial = tab(cx, id).tree.as_ref().unwrap().serial;
+    let formats = registered_formats(cx);
+    let tree = tab_mut(cx, id).tree.as_mut().unwrap();
+    tree.formats = formats;
+    let serial = tree.serial;
     for job in jobs {
         let work = cx.background_spawn(async move {
             let entries = children(&job.path);
@@ -585,7 +603,28 @@ fn request(id: TabId, jobs: Vec<Load>, cx: &mut App) {
         .detach();
     }
 }
+fn registered_formats(cx: &App) -> Vec<String> {
+    app(cx)
+        .mods
+        .catalog
+        .views()
+        .flat_map(|(_, _, v)| v.extensions.iter().cloned())
+        .collect()
+}
 impl WorkspaceWindow {
+    /// 目录已在内存中，注册表变化只重新筛选，不必重新遍历磁盘。
+    pub fn refresh_tree_formats(&self, cx: &mut App) {
+        let formats = registered_formats(cx);
+        for &id in &self.nav.tabs {
+            if let Some(tree) = tab_mut(cx, id).tree.as_mut()
+                && tree.formats != formats
+            {
+                tree.formats.clone_from(&formats);
+                let jobs = tree.rebuild();
+                request(id, jobs, cx);
+            }
+        }
+    }
     pub fn tree_button(&self, cx: &Cx) -> Stateful<Div> {
         self.button(
             "tree",
@@ -1019,7 +1058,8 @@ impl WorkspaceWindow {
                         } else {
                             icons::path_icon(&item.path)
                         };
-                        let supported = item.supported;
+                        let supported = item.supported
+                            || (!item.link && extensions::renderer(&item.path, cx).is_some());
                         Some(
                             div().h(px(ROW_HEIGHT)).px(px(6.)).child(
                                 row()

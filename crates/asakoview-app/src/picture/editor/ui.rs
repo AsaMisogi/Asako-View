@@ -139,7 +139,8 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let e = &pic(cx, id).editor;
         let typing = self.modal == Modal::PictureText;
-        let compact = f32::from(w.viewport_size().width) < 900.;
+        let width = f32::from(w.viewport_size().width) / prefs(cx).ui_font_scale.max(1.);
+        let compact = width < 980.;
         let controls = Controls {
             id,
             t,
@@ -221,7 +222,10 @@ impl WorkspaceWindow {
                         .child(status),
                 );
             }
+            // 即使内置预览无法解码，仍可把原件交给外部工具。小窗只保留图标，
+            // 不挤掉返回、撤销和导出。批量与文本输入时不提供单图交接。
             toolbar = toolbar
+                .child(self.external_image_button(id, width < 760., cx))
                 .child(
                     button(tr("批量编辑…"), Action::ChooseBatch).tooltip(|_, cx| {
                         cx.new(|_| Tip::text(tr("按相同比例对所选图片应用当前编辑").into()))

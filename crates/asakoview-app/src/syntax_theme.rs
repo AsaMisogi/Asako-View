@@ -118,8 +118,8 @@ impl WorkspaceWindow {
             self.notify(tr("请输入六位色值，例如 #38704E"), cx);
             return;
         };
-        let p = prefs_mut(cx);
-        p.syntax_colors.entry(p.theme_id.clone()).or_default()[slot] = rgb + 1;
+        let id = active_theme(cx, prefs(cx)).id.clone();
+        prefs_mut(cx).syntax_colors.entry(id).or_default()[slot] = rgb + 1;
         self.modal = Modal::Syntax(None);
         app(cx).save();
         cx.refresh_windows();
@@ -262,8 +262,8 @@ impl WorkspaceWindow {
                                 .text_color(t.accent)
                                 .child(tr("恢复默认配色"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let p = prefs_mut(cx);
-                                    p.syntax_colors.remove(&p.theme_id);
+                                    let id = active_theme(cx, prefs(cx)).id.clone();
+                                    prefs_mut(cx).syntax_colors.remove(&id);
                                     this.modal = Modal::Syntax(None);
                                     app(cx).save();
                                     cx.refresh_windows();

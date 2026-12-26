@@ -321,6 +321,7 @@ impl Ui {
         };
         match page {
             Some(SettingsPage::Appearance) => {
+                update(Cmd::FollowSystemTheme, c.follow_system_theme);
                 update(Cmd::Prefer(Preference::WindowShadow), c.window_shadow);
                 update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion)
             }

@@ -1,10 +1,15 @@
 //! 目录扫描、Rhai 编译/执行在后台。发布目录快照时一次替换主题与命令，
 //! 跨窗口统一刷新；旧命令回到 UI 时必须仍属于同一代、同一标签与同一选区。
 use super::*;
-use asakoview_core::annotation::{Annotation, Color, Mark};
+use asakoview_core::annotation::Color;
 use asakoview_plugin::Hook;
-use asakoview_plugin::{Action, Catalog};
+use asakoview_plugin::{Action, Catalog, Snapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
+pub enum Trigger {
+    Command(Snapshot),
+    Hook(Hook),
+    View(extensions::Request),
+}
 pub struct Running {
     pub plugin: String,
     pub cancel: Arc<AtomicBool>,
@@ -14,11 +19,14 @@ pub struct Mods {
     serial: usize,
     pending: Vec<(TabId, Hook)>,
     pub catalog: Catalog,
+    pub launchers: Vec<extensions::bar::Launcher>,
     pub themes: Vec<Swatch>,
     // 命令可跨帧存活，保留只增不改的 ID 表，绝不以本轮扫描的位置代表主题。
     pub theme_ids: Vec<String>,
     pub generation: usize,
     pub loading: bool,
+    /// 仅陌生格式在第一次扫描期间等候注册表发布，不拖延 PDF、图片等原生路径。
+    pub discovery: Option<async_channel::Receiver<()>>,
 }
 impl Default for Mods {
     fn default() -> Self {
@@ -27,10 +35,12 @@ impl Default for Mods {
             serial: 0,
             pending: vec![],
             catalog: Catalog::default(),
+            launchers: Vec::new(),
             themes: themes().into(),
             theme_ids: themes().map(|t| t.id).into(),
             generation: 0,
             loading: false,
+            discovery: None,
         }
     }
 }
@@ -74,6 +84,19 @@ fn roots(user: Option<PathBuf>) -> Vec<PathBuf> {
 fn sync(a: &mut AppState) {
     let mods = &mut a.mods;
     mods.generation += 1;
+    mods.launchers = extensions::bar::launchers(&mods.catalog);
+    a.config.extension_overrides.retain(|ext, key| {
+        mods.catalog
+            .view(key)
+            .is_some_and(|(_, _, v)| v.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+    });
+    if a.config.extension_home.as_deref().is_some_and(|key| {
+        mods.catalog
+            .view(key)
+            .is_none_or(|(_, _, v)| v.location != asakoview_plugin::Location::Tab)
+    }) {
+        a.config.extension_home = None;
+    }
     mods.themes = themes().into();
     mods.themes.extend(
         mods.catalog
@@ -95,25 +118,57 @@ pub fn reload(cx: &mut App) {
         return;
     }
     a.mods.loading = true;
+    let (done, wait) = async_channel::bounded(1);
+    a.mods.discovery = Some(wait);
     let user = a.data_dir.clone();
     let disabled = a.config.disabled_plugins.clone();
-    let task = cx.background_spawn(async move { Catalog::discover(&roots(user), &disabled) });
+    let isolated = a.test && a.extensions_test;
+    let task = cx.background_spawn(async move {
+        let dirs = if isolated {
+            user.map(|p| p.join("plugins")).into_iter().collect()
+        } else {
+            roots(user)
+        };
+        Catalog::discover(&dirs, &disabled)
+    });
     cx.spawn(async move |cx| {
         let mut catalog = task.await;
         cx.update(|cx| {
             let a = state(cx);
             for p in &mut catalog.installed {
-                p.plugin.enabled =
-                    !p.plugin.pending && !a.config.disabled_plugins.contains(&p.plugin.manifest.id);
+                let plugin = &mut p.plugin;
+                plugin.enabled = !plugin.pending
+                    && !a.config.disabled_plugins.contains(&plugin.manifest.id)
+                    && (plugin.manifest.api == 1
+                        || a.config
+                            .extension_grants
+                            .contains(&extensions::grant(&plugin.manifest)));
             }
             for r in a.mods.running.values() {
                 r.cancel.store(true, Ordering::Relaxed);
             }
             a.mods.catalog = catalog;
             a.mods.loading = false;
+            a.mods.discovery = None;
+            drop(done);
+            let old_overrides = a.config.extension_overrides.len();
+            let old_grants = a.config.extension_grants.len();
+            // 移除包或更换权限后，旧授权不应在下一次安装同名插件时自动恢复。
+            let mut grants = HashSet::new();
+            for p in &a.mods.catalog.installed {
+                if p.plugin.manifest.api == 2 && p.plugin.enabled {
+                    grants.insert(extensions::grant(&p.plugin.manifest));
+                }
+            }
+            a.config.extension_grants.retain(|g| grants.contains(g));
+            let old_home = a.config.extension_home.clone();
             let old_theme = a.config.theme_id.clone();
             sync(a);
-            if old_theme != a.config.theme_id {
+            if old_theme != a.config.theme_id
+                || old_home != a.config.extension_home
+                || old_overrides != a.config.extension_overrides.len()
+                || old_grants != a.config.extension_grants.len()
+            {
                 a.save();
             }
             let pending = std::mem::take(&mut a.mods.pending);
@@ -123,6 +178,7 @@ pub fn reload(cx: &mut App) {
                 .filter_map(|h| h.downcast::<WorkspaceWindow>())
             {
                 let _ = h.update(cx, |v, w, cx| {
+                    v.reconcile_views(true, w, cx);
                     for &(id, hook) in &pending {
                         if v.nav.tabs.contains(&id) {
                             v.hook(id, hook, w, cx);
@@ -150,6 +206,13 @@ pub fn toggle(index: usize, cx: &mut App) {
             p.pending = false;
         }
         p.enabled = !p.enabled;
+        if p.manifest.api == 2 {
+            let grant = extensions::grant(&p.manifest);
+            a.config.extension_grants.retain(|g| g != &grant);
+            if p.enabled {
+                a.config.extension_grants.push(grant);
+            }
+        }
         let disabled = &mut a.config.disabled_plugins;
         disabled.retain(|id| id != &p.manifest.id);
         if !p.enabled {
@@ -161,11 +224,24 @@ pub fn toggle(index: usize, cx: &mut App) {
             {
                 r.cancel.store(true, Ordering::Relaxed);
             }
-            disabled.push(p.manifest.id.clone());
+            if p.manifest.api == 1 {
+                disabled.push(p.manifest.id.clone());
+            }
+            item.unload();
         }
         sync(a);
         a.save();
-        cx.refresh_windows();
+        // 开关可能位于独立设置窗，也可能在当前工作窗内；退出当前更新后再统一清理。
+        cx.defer(|cx| {
+            for h in cx
+                .windows()
+                .into_iter()
+                .filter_map(|h| h.downcast::<WorkspaceWindow>())
+            {
+                let _ = h.update(cx, |v, w, cx| v.reconcile_views(false, w, cx));
+            }
+            cx.refresh_windows();
+        });
     }
 }
 pub struct Toast {
@@ -256,10 +332,19 @@ impl WorkspaceWindow {
         let Some((script, entry)) = app(cx).mods.catalog.script(i, j) else {
             return;
         };
-        let Some(id) = self.nav.reading() else {
+        let id = self.nav.reading();
+        let m = &app(cx).mods.catalog.installed[i].plugin.manifest;
+        let cmd = &m.commands[j];
+        if id.is_none() && m.requires_document(cmd) {
             return self.notify(tr("请先打开文档"), cx);
-        };
-        self.launch(id, (i, script, entry), None, w, cx);
+        }
+        self.launch(
+            id,
+            (i, script, entry),
+            Trigger::Command(cmd.context.unwrap_or_else(|| m.snapshot())),
+            w,
+            cx,
+        );
     }
     pub fn hook(&mut self, id: TabId, hook: Hook, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).blocked() || app(cx).safe_mode || !app(cx).sessions.contains_key(&id) {
@@ -271,14 +356,14 @@ impl WorkspaceWindow {
         }
         let scripts = app(cx).mods.catalog.hooks(hook).collect::<Vec<_>>();
         for (i, script, entry) in scripts {
-            self.launch(id, (i, script, entry), Some(hook), w, cx);
+            self.launch(Some(id), (i, script, entry), Trigger::Hook(hook), w, cx);
         }
     }
-    fn launch(
+    pub fn launch(
         &mut self,
-        id: TabId,
+        id: Option<TabId>,
         (i, script, entry): (usize, asakoview_plugin::Script, String),
-        hook: Option<Hook>,
+        trigger: Trigger,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -286,22 +371,9 @@ impl WorkspaceWindow {
             return;
         }
         let generation = app(cx).mods.generation;
-        let e = tab(cx, id);
-        let token = selection_token(e);
+        let m = &app(cx).mods.catalog.installed[i].plugin.manifest;
         let mut ctx = asakoview_plugin::Context {
-            doc_title: e.title(),
-            doc_path: e
-                .path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            selected_text: e.selection(),
-            theme_id: prefs(cx).theme_id.clone(),
-            view_mode: if e.mode() == ViewMode::Source {
-                "source"
-            } else {
-                "reading"
-            }
-            .into(),
+            theme_id: active_theme(cx, prefs(cx)).id.clone(),
             data_dir: app(cx)
                 .data_dir
                 .as_ref()
@@ -309,72 +381,116 @@ impl WorkspaceWindow {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        if let Some(s) = e.pdf() {
-            ctx.doc_kind = if s.meta.kind == DocumentKind::Presentation {
-                "presentation"
-            } else if s.meta.kind == DocumentKind::Epub {
-                "ebook"
-            } else {
-                "pdf"
-            }
-            .into();
-            if let Some(title) = s.meta.title.as_ref().filter(|t| !t.trim().is_empty()) {
-                ctx.doc_title = title.clone();
-            }
-            let page = if s.source.active {
-                s.source.current()
-            } else {
-                s.selection.start.map_or_else(|| s.current(), |p| p.0)
-            };
-            ctx.page_number = page + 1;
-            ctx.page_count = s.meta.pages.len();
-            ctx.zoom_percent = e.flow().map_or(s.view.zoom(), |f| f.zoom) * 100.;
-            // PDF 的上下文只提供当前页，禁止钩子在打开时读取整本书。
-            ctx.document_text = s
-                .source
-                .pages
-                .get(&page)
-                .map(|p| p.formatted_text().to_owned())
-                .or_else(|| {
-                    s.selection
-                        .text
-                        .as_ref()
-                        .filter(|p| p.0 == page)
-                        .map(|p| p.1.text())
-                })
-                .unwrap_or_default();
-        } else if let Some(s) = e.picture() {
-            ctx.doc_kind = "image".into();
-            ctx.page_count = s.files.len();
-            ctx.page_number = s.index + 1;
-            ctx.zoom_percent = s.zoom_percent();
-        } else if let Some(s) = e.text() {
-            let f = s.file.borrow();
-            ctx.doc_kind = match f.kind {
-                DocumentKind::Markdown => "markdown",
-                DocumentKind::Code => "code",
-                DocumentKind::Word => "word",
-                DocumentKind::Workbook => "excel",
-                _ => "text",
-            }
-            .into();
-            ctx.document_text = f.buf.text().into();
-            ctx.zoom_percent = s.flow.zoom * 100.;
-            ctx.page_count = 1;
-            ctx.page_number = 1;
-        }
-        let page_text = if e.pdf().is_some() && ctx.document_text.is_empty() {
-            app(cx)
-                .engine
-                .as_ref()
-                .map(|engine| engine.page_text(doc(cx, id).meta.id, ctx.page_number - 1))
-        } else {
-            None
+        let snapshot = match &trigger {
+            Trigger::Command(snapshot) => *snapshot,
+            _ => m.snapshot(),
         };
+        let (hook, request) = match trigger {
+            Trigger::View(mut request) => {
+                ctx.message = request.data.take();
+                ctx.view_id = request.view.clone();
+                ctx.doc_path = request.path.clone().unwrap_or_default();
+                (None, Some(request))
+            }
+            Trigger::Hook(h) => (Some(h), None),
+            _ => (None, None),
+        };
+        let token = id.map(|id| selection_token(tab(cx, id)));
+        if let Some(id) = id {
+            let e = tab(cx, id);
+            ctx.doc_title = e.title();
+            ctx.doc_path = e
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if snapshot != Snapshot::Metadata {
+                ctx.selected_text = e.selection();
+            }
+            ctx.view_mode = if e.mode() == ViewMode::Source {
+                "source"
+            } else {
+                "reading"
+            }
+            .into();
+            if let Some(s) = e.pdf() {
+                ctx.doc_kind = if s.meta.kind == DocumentKind::Presentation {
+                    "presentation"
+                } else if s.meta.kind == DocumentKind::Epub {
+                    "ebook"
+                } else {
+                    "pdf"
+                }
+                .into();
+                if let Some(title) = s.meta.title.as_ref().filter(|t| !t.trim().is_empty()) {
+                    ctx.doc_title = title.clone();
+                }
+                let page = if s.source.active {
+                    s.source.current()
+                } else {
+                    s.selection.start.map_or_else(|| s.current(), |p| p.0)
+                };
+                ctx.page_number = page + 1;
+                ctx.page_count = s.meta.pages.len();
+                ctx.zoom_percent = e.flow().map_or(s.view.zoom(), |f| f.zoom) * 100.;
+                // PDF 的上下文只提供当前页，禁止钩子在打开时读取整本书。
+                if snapshot == Snapshot::Document {
+                    ctx.document_text = s
+                        .source
+                        .pages
+                        .get(&page)
+                        .map(|p| p.formatted_text().to_owned())
+                        .or_else(|| {
+                            s.selection
+                                .text
+                                .as_ref()
+                                .filter(|p| p.0 == page)
+                                .map(|p| p.1.text())
+                        })
+                        .unwrap_or_default();
+                }
+            } else if let Some(s) = e.picture() {
+                ctx.doc_kind = "image".into();
+                ctx.page_count = s.files.len();
+                ctx.page_number = s.index + 1;
+                ctx.zoom_percent = s.zoom_percent();
+            } else if let Some(s) = e.text() {
+                let f = s.file.borrow();
+                ctx.doc_kind = match f.kind {
+                    DocumentKind::Markdown => "markdown",
+                    DocumentKind::Code => "code",
+                    DocumentKind::Word => "word",
+                    DocumentKind::Workbook => "excel",
+                    _ => "text",
+                }
+                .into();
+                if snapshot == Snapshot::Document {
+                    ctx.document_text = f.buf.text().into();
+                }
+                ctx.zoom_percent = s.flow.zoom * 100.;
+                ctx.page_count = 1;
+                ctx.page_number = 1;
+            }
+        }
+        let page_text = id.and_then(|id| {
+            let pdf = tab(cx, id).pdf()?;
+            if snapshot != Snapshot::Document || !ctx.document_text.is_empty() {
+                return None;
+            }
+            Some(
+                app(cx)
+                    .engine
+                    .as_ref()?
+                    .page_text(pdf.meta.id, ctx.page_number - 1),
+            )
+        });
+        let plugin_id = m.id.clone();
         let mods = &mut state(cx).mods;
         mods.serial += 1;
         let serial = mods.serial;
         let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(req) = &request {
+            self.extensions.track(req, &cancel);
+        }
         mods.running.insert(
             serial,
             Running {
@@ -404,27 +520,64 @@ impl WorkspaceWindow {
                     && run.is_some_and(|r| !r.cancel.load(Ordering::Relaxed))
             });
             if !apply {
+                // 例如管理器里切换了另一个插件：原页面仍在等待，需显式结束这次请求。
+                if let Some(req) = &request {
+                    let _ = handle.update(cx, |this, _, _| {
+                        this.extensions.reply(req, Err("cancelled".into()))
+                    });
+                }
                 return;
             }
             let _ = handle.update(cx, |this, w, cx| {
-                let Some(e) = app(cx).sessions.get(&id) else {
+                if request
+                    .as_ref()
+                    .is_some_and(|req| !this.extensions.live(req))
+                {
                     return;
-                };
-                if e.owner != cx.entity_id() || selection_token(e) != token {
+                }
+                let unchanged = id.is_none_or(|id| {
+                    app(cx).sessions.get(&id).is_some_and(|e| {
+                        e.owner == cx.entity_id() && Some(selection_token(e)) == token
+                    })
+                });
+                if !unchanged {
+                    if let Some(req) = &request {
+                        this.extensions.reply(req, Err("stale_context".into()));
+                    }
                     return;
                 }
                 let actions = match result {
                     Ok(a) => a,
-                    Err(e) => return this.notify(trf!("Mod 执行失败：{e}", [e]), cx),
+                    Err(e) => {
+                        if let Some(req) = &request {
+                            this.extensions.reply(req, Err(e.to_string()));
+                            return;
+                        }
+                        return this.notify(trf!("Mod 执行失败：{e}", [e]), cx);
+                    }
                 };
+                let mut reply = serde_json::Value::Null;
                 for action in actions {
-                    if this.nav.reading() != Some(id)
+                    // 每个动作都重新检查。第一条可能关闭标签或切换目录，下一条不能借用新的焦点。
+                    if app(cx).mods.generation != generation {
+                        break;
+                    }
+                    if let Action::Reply(data) = action {
+                        reply = data;
+                        continue;
+                    }
+                    let current = id.filter(|&id| {
+                        this.nav.reading() == Some(id) && app(cx).sessions.contains_key(&id)
+                    });
+                    if id.is_some()
+                        && current.is_none()
                         && !matches!(
                             action,
                             Action::Toast(_)
                                 | Action::Log(_)
                                 | Action::SetConfig(..)
                                 | Action::SetTheme(_)
+                                | Action::OpenView(_)
                                 | Action::OpenFile(_)
                                 | Action::OpenUrl(_)
                                 | Action::Copy(..)
@@ -432,10 +585,17 @@ impl WorkspaceWindow {
                     {
                         continue;
                     }
-                    if let Err(err) = this.apply_action(id, action, hook, w, cx) {
+                    if let Err(err) = this.apply_action(current, &plugin_id, action, hook, w, cx) {
+                        if let Some(req) = &request {
+                            this.extensions.reply(req, Err(err.to_string()));
+                            return;
+                        }
                         this.notify(format!("Mod：{err}"), cx);
                         break;
                     }
+                }
+                if let Some(req) = &request {
+                    this.extensions.reply(req, Ok(reply));
                 }
             });
         })
@@ -443,7 +603,8 @@ impl WorkspaceWindow {
     }
     fn apply_action(
         &mut self,
-        id: TabId,
+        id: Option<TabId>,
+        plugin_id: &str,
         action: Action,
         hook: Option<Hook>,
         w: &mut Window,
@@ -453,7 +614,19 @@ impl WorkspaceWindow {
         if app(cx).blocked() {
             return Ok(());
         }
+        let document = || id.context(tr("请先打开文档"));
         let msg = match action {
+            Action::OpenView(view) => {
+                let key = format!("{plugin_id}/{view}");
+                let (i, j, _) = app(cx)
+                    .mods
+                    .catalog
+                    .view(&key)
+                    .context(tr("找不到扩展视图"))?;
+                self.open_view(i, j, w, cx);
+                return Ok(());
+            }
+            Action::Reply(_) => return Ok(()),
             Action::Toast(msg) => msg,
             // 运行时将 Log/print/debug 统一记录在 Installed::script().logs()。
             Action::Log(_) => return Ok(()),
@@ -473,6 +646,7 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::ReplaceSelection(_) | Action::InsertText(_) | Action::SetDocumentText(_) => {
+                let id = document()?;
                 ensure!(tab(cx, id).text().is_some(), tr("PDF 正文只读"));
                 if !tab(cx, id).text().unwrap().editable() {
                     self.toggle_mode(w, cx);
@@ -490,6 +664,7 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::SaveDocument => {
+                let id = document()?;
                 ensure!(
                     hook != Some(Hook::SaveDocument),
                     tr("不能从保存钩子重复保存")
@@ -514,6 +689,7 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::SetViewMode(mode) => {
+                let id = document()?;
                 if (mode == "source") != (tab(cx, id).mode() == ViewMode::Source) {
                     ensure!(hook != Some(Hook::ModeChange), tr("模式钩子不能递归切换"));
                     self.act(Cmd::Mode, w, cx);
@@ -527,6 +703,7 @@ impl WorkspaceWindow {
             Action::RunCommand(key) => {
                 let command = match key.as_str() {
                     "save" | "save_document" => {
+                        let id = document()?;
                         if tab(cx, id).text().is_some() {
                             Cmd::SaveText(false)
                         } else {
@@ -549,7 +726,7 @@ impl WorkspaceWindow {
                         self.commands(cx)
                             .into_iter()
                             .find(|(c, label, tag, _)| {
-                                !matches!(c, Cmd::Run(..))
+                                !matches!(c, Cmd::Run(..) | Cmd::OpenView(..))
                                     && (label == &key
                                         || *tag == key
                                         || format!("{c:?}").eq_ignore_ascii_case(&key))
@@ -558,6 +735,11 @@ impl WorkspaceWindow {
                             .0
                     }
                 };
+                // 从主页启动时没有绑定文档，不能把迟到的撤销、关闭等命令用到新标签。
+                if id.is_none() && !matches!(command, Cmd::Open | Cmd::Settings | Cmd::NewDraft(_))
+                {
+                    document()?;
+                }
                 ensure!(
                     !matches!(
                         (hook, command),
@@ -581,6 +763,7 @@ impl WorkspaceWindow {
                 }
             }
             Action::Goto(page, msg) => {
+                let id = document()?;
                 if let Some(s) = tab_mut(cx, id).text_mut() {
                     let at = s
                         .file
@@ -597,6 +780,7 @@ impl WorkspaceWindow {
                 msg
             }
             Action::AddNote(text, color, msg) => {
+                let id = document()?;
                 let color = match color.as_str() {
                     "rose" => Color::Rose,
                     "sage" => Color::Sage,
@@ -608,20 +792,13 @@ impl WorkspaceWindow {
                     .pdf()
                     .filter(|s| !s.source.active && s.capabilities().canvas_annotations)
                     .context(tr("请先在 PDF 纸面选中文字"))?;
-                let (page, _) = s.selection.text.as_ref().context(tr("请先选中文字"))?;
-                let b = s.selection.lines.first().context(tr("请先选中文字"))?;
-                let note = Annotation {
-                    id: 0,
-                    page: *page,
-                    color,
-                    mark: Mark::Note {
-                        position: (b.x, b.y),
-                        text,
-                    },
-                };
-                use annotations::Annotate::*;
-                a.notes.commit(s, Highlight(color), None, None)?;
-                a.notes.commit(s, Save, None, Some(note))?;
+                // 一次命令只入栈一次；撤销和本地落盘都不会留下半套标注。
+                a.notes.commit(
+                    s,
+                    annotations::Annotate::HighlightNote(color),
+                    Some((None, text)),
+                    None,
+                )?;
                 edit(cx, id).selection.clear();
                 cx.refresh_windows();
                 if msg.is_empty() {
@@ -664,6 +841,18 @@ fn apply_config(
 ) -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
     let a = state(cx);
+    ensure!(
+        !matches!(
+            key.split('.').next(),
+            Some(
+                "extension_grants"
+                    | "extension_home"
+                    | "extension_overrides"
+                    | "external_image_editor"
+            )
+        ),
+        tr("不存在这个配置项")
+    );
     let scope = a.routing.name(w).map(str::to_owned);
     let mut scoped = serde_json::to_value(a.config.prefs(scope.as_deref()))?;
     let local = scoped

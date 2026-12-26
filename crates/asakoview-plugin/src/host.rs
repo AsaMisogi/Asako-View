@@ -1,5 +1,7 @@
 //! 可信插件的本机接口，权限与当前用户一致。没有把 UI 句柄借给脚本；
 //! 读写文件和运行进程在调用脚本的后台线程上同步进行。错误作为 Rhai 异常交给 try/catch。
+#[path = "https.rs"]
+mod https;
 use rhai::{
     Array, Dynamic, Engine, EvalAltResult, INT, Map,
     serde::{from_dynamic, to_dynamic},
@@ -173,6 +175,7 @@ fn han_count(s: &str) -> INT {
 }
 
 pub(crate) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
+    https::register(engine, cancel.clone());
     engine.register_fn("fs_read", |path: &str| {
         fs::read_to_string(path).map_err(error)
     });

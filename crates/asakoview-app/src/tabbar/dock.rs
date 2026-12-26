@@ -35,13 +35,14 @@ fn insertion(
     width: Pixels,
     left: f32,
     offset: Pixels,
+    span: f32,
     count: usize,
 ) -> Option<usize> {
     if p.x < px(-8.) || p.x > width + px(8.) || !(px(-12.)..=px(64.)).contains(&p.y) {
         return None;
     }
     // 以标签中点为分界；最左、最右和空栏也有合法插槽。
-    let slot = ((f32::from(p.x - offset) - left) / TAB).round();
+    let slot = ((f32::from(p.x - offset) - left) / span).round();
     Some((slot as usize).min(count))
 }
 
@@ -118,6 +119,7 @@ pub(super) fn hit(
                 width,
                 target.tabs_left(cx),
                 target.tab_scroll.offset().x,
+                target.last_tab_span(),
                 target.nav.tabs.len(),
             );
             if bar.is_none()
@@ -244,7 +246,7 @@ mod tests {
     use super::*;
     #[test]
     fn tab_slots_round_at_midpoints_and_respect_scrolled_hidden_toolbar() {
-        let slot = |x, y, n| insertion(point(px(x), px(y)), px(880.), LEFT + 36., px(-TAB), n);
+        let slot = |x, y, n| insertion(point(px(x), px(y)), px(880.), LEFT + 36., px(-TAB), TAB, n);
         assert_eq!(slot(81., 18., 5), Some(1));
         assert_eq!(slot(193., 18., 5), Some(1));
         assert_eq!(slot(194., 18., 5), Some(2));
@@ -259,6 +261,18 @@ mod tests {
         let screen = point(150., 30.) + point(-1200., 72.) * 1.5;
         let p = local(screen, point(-1920., 108.), 1.25);
         assert_eq!(p, point(px(216.), px(24.)));
-        assert_eq!(insertion(p, px(900.), LEFT, px(0.), 4), Some(1));
+        assert_eq!(insertion(p, px(900.), LEFT, px(0.), TAB, 4), Some(1));
+        // 窄窗当前只显示一格，已经横滚一格；右半侧插入点在第三格前面。
+        assert_eq!(
+            insertion(
+                point(px(LEFT + 90.), px(10.)),
+                px(660.),
+                LEFT,
+                px(-139.),
+                139.,
+                4
+            ),
+            Some(2)
+        );
     }
 }

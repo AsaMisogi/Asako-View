@@ -217,7 +217,15 @@ impl WorkspaceWindow {
         }
         if let Some(id) = self.nav.reading() {
             m.divider();
-            m.item(tr("编辑与批量导出…"), "ink", PictureEdit, "Ctrl+E", cx);
+            let (builtin, external) = picture::edit_keys(cx);
+            m.item(tr("编辑与批量导出…"), "ink", PictureEdit, builtin, cx);
+            m.item(
+                tr("用外部编辑器打开原图"),
+                "tear",
+                PictureExternal,
+                external,
+                cx,
+            );
             let save = if tab(cx, id).text().is_some() {
                 SaveText
             } else {
@@ -271,14 +279,36 @@ impl WorkspaceWindow {
         m.item(tr("导入用户数据备份…"), "down", Backup(true), "", cx);
         m.divider();
         m.item(tr("阅读设置"), "settings", Reading, "Ctrl+,", cx);
+        if self.nav.active.is_some_and(
+            |id| matches!(&tab(cx,id).content,TabContent::Extension(p) if p.path.is_some()),
+        ) {
+            m.item(tr("用内置阅读器打开"), "book", UseNative, "", cx);
+        }
+        if !app(cx).mods.launchers.is_empty() {
+            m.item(tr("展开 / 收起扩展栏"), "puzzle", FoldExtensions, "", cx);
+        }
+        let catalog = &app(cx).mods.catalog;
+        if catalog.views().next().is_some()
+            || catalog
+                .commands(asakoview_plugin::Placement::Toolbar)
+                .any(|(i, _, c)| {
+                    self.nav.reading().is_some()
+                        || !catalog.installed[i].plugin.manifest.requires_document(c)
+                })
+        {
+            m.item(
+                tr("扩展命令与视图"),
+                "puzzle",
+                Extensions(asakoview_plugin::Placement::Toolbar),
+                "",
+                cx,
+            );
+        }
         m.item(tr("插件与 Mod"), "puzzle", Mods, "", cx);
         m.item(tr("关于 AsakoView（朝禊ASOGI）"), "book", About, "", cx);
         m.divider();
         if self.nav.reading().is_some()
-            || self
-                .nav
-                .active
-                .is_some_and(|id| matches!(tab(cx, id).content, TabContent::Home))
+            || self.nav.active.is_some_and(|id| tab(cx, id).is_surface())
         {
             m.item(tr("关闭当前标签页"), "close", Close, "Ctrl+W", cx);
         }
@@ -314,13 +344,25 @@ impl WorkspaceWindow {
         } else {
             dims.width - width - px(14.)
         };
+        let current = active_theme(cx, c);
         let mut list = col()
             .id("theme-options")
             .max_h(dims.height - top - px(82.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .child(
+                setting(tr("跟随系统主题"))
+                    .px(px(10.))
+                    .flex_none()
+                    .h(px(38.))
+                    .child(
+                        self.switch(true, Cmd::FollowSystemTheme, c.follow_system_theme, cx)
+                            .when(app(cx).test, |r| r.child(self.probe(smoke::SYSTEM_THEME))),
+                    ),
+            )
+            .child(divider(t).mb(px(4.)));
         for (i, swatch) in app(cx).mods.themes.iter().enumerate() {
             let cmd = theme_command(&swatch.id, cx);
-            let selected = c.theme_id == swatch.id;
+            let selected = current.id == swatch.id;
             let colors = swatch.colors;
             let dots = [colors.canvas, colors.surface, colors.accent].map(|color| {
                 div()
@@ -419,6 +461,28 @@ impl WorkspaceWindow {
             m.item(tr("用 Bing 搜索所选文字 ↗"), "web", WebSearch, "", cx);
             m.divider();
         }
+        if body
+            && let Some(s) = self.nav.reading().and_then(|id| tab(cx, id).pdf())
+            && !s.source.active
+        {
+            let undo = app(cx).notes.can_history(s.meta.id, false);
+            let redo = app(cx).notes.can_history(s.meta.id, true);
+            if undo {
+                m.item(
+                    tr("撤销标注"),
+                    "turn-left",
+                    Mark(annotations::Annotate::Undo),
+                    "Ctrl+Z",
+                    cx,
+                );
+            }
+            if redo {
+                m.item(tr("重做标注"), "rotate", Mark(Redo), "Ctrl+Y", cx);
+            }
+            if undo || redo {
+                m.divider();
+            }
+        }
         if self.frame.bare {
             m.item(tr("退出无边框"), "bare", Borderless, "Esc", cx);
         }
@@ -515,7 +579,15 @@ impl WorkspaceWindow {
             }
         } else {
             if self.supports(PictureEdit, cx) && body {
-                m.item(tr("图片编辑"), "ink", PictureEdit, "Ctrl+E", cx);
+                let (builtin, external) = picture::edit_keys(cx);
+                m.item(tr("图片编辑"), "ink", PictureEdit, builtin, cx);
+                m.item(
+                    tr("用外部编辑器打开原图"),
+                    "tear",
+                    PictureExternal,
+                    external,
+                    cx,
+                );
                 m.item(tr("批量处理…"), "save", PictureBatch, "", cx);
                 m.divider();
             }
@@ -1375,6 +1447,16 @@ impl WorkspaceWindow {
             ),
             (ThemeMenu, tr("切换主题"), "theme", ""),
             (
+                FollowSystemTheme,
+                if self.preferences(cx).follow_system_theme {
+                    tr("恢复手动主题")
+                } else {
+                    tr("跟随系统主题")
+                },
+                "theme system auto",
+                "",
+            ),
+            (
                 BarsToggle,
                 tr("收起 / 展开工具栏与底栏"),
                 "bars",
@@ -1382,6 +1464,7 @@ impl WorkspaceWindow {
             ),
             (Swap, tr("反转滚轮行为"), "swap wheel zoom", ""),
             (Mods, tr("管理插件 / Mod"), "plugin manager", ""),
+            (FoldExtensions, tr("展开 / 收起扩展栏"), "extension bar", ""),
             (Settings, tr("阅读设置"), "settings preferences", "Ctrl+,"),
             (Invert, tr("切换夜间纸面"), "night invert", ""),
             (Seam, tr("切换无缝拼接"), "gap seamless", ""),
@@ -1389,12 +1472,19 @@ impl WorkspaceWindow {
         let mode;
         if let Some(id) = self.nav.reading() {
             mode = tab(cx, id).mode_command();
+            let (builtin, external) = picture::edit_keys(cx);
             items.extend([
                 (
                     PictureEdit,
                     tr("编辑图片与批量导出"),
                     "image edit webp crop",
-                    "Ctrl+E",
+                    builtin,
+                ),
+                (
+                    PictureExternal,
+                    tr("用外部编辑器打开原图"),
+                    "external image editor",
+                    external,
                 ),
                 (
                     PictureReload,
@@ -1487,6 +1577,18 @@ impl WorkspaceWindow {
                     "Ctrl+Shift+S",
                 ),
                 (Pen, tr("手绘墨迹"), "ink pen", "P"),
+                (
+                    Mark(annotations::Annotate::Undo),
+                    tr("撤销标注"),
+                    "undo",
+                    "Ctrl+Z",
+                ),
+                (
+                    Mark(annotations::Annotate::Redo),
+                    tr("重做标注"),
+                    "redo",
+                    "Ctrl+Y",
+                ),
                 (Fit(true), tr("适配宽度"), "fit width", "Ctrl+1"),
                 (Fit(false), tr("适配整页"), "fit page", "Ctrl+2"),
                 (Zoom(1.), tr("实际大小"), "actual size", "Ctrl+0"),
@@ -1526,9 +1628,22 @@ impl WorkspaceWindow {
         let placement = self
             .placement
             .unwrap_or(asakoview_plugin::Placement::Palette);
-        if self.nav.reading().is_some() {
-            for (i, j, c) in app(cx).mods.catalog.commands(placement) {
+        let catalog = &app(cx).mods.catalog;
+        for (i, j, c) in catalog.commands(placement) {
+            if self.nav.reading().is_some()
+                || !catalog.installed[i].plugin.manifest.requires_document(c)
+            {
                 items.push((Run(i, j), c.title.clone(), tr("插件 mod"), "Mod"));
+            }
+        }
+        if placement != asakoview_plugin::Placement::Selection {
+            for (i, j, view) in catalog.views() {
+                let key = if view.location == asakoview_plugin::Location::Sidebar {
+                    tr("侧边栏")
+                } else {
+                    tr("交互视图")
+                };
+                items.push((OpenView(i, j), view.title.clone(), tr("插件 mod"), key));
             }
         }
         let q = self.field.value.to_lowercase();

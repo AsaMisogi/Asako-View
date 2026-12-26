@@ -292,7 +292,8 @@ struct Book<'a> {
     hot: VecDeque<(usize, PdfPage<'a>, bool)>,
     doc: PdfDocument<'a>,
     path: PathBuf,
-    layer: Option<NativeLayer>,
+    // 此层属于 doc 持有的底图文件，而不是路径当前指向的版本。只有重开句柄才可更新。
+    original_layer: Option<NativeLayer>,
     stamp: save::Stamp,
 }
 impl<'a> Book<'a> {
@@ -357,7 +358,7 @@ impl<'a> Book<'a> {
                 hot: VecDeque::with_capacity(HOT_PAGES),
                 doc,
                 path,
-                layer,
+                original_layer: layer,
                 stamp,
             },
             info,
@@ -374,7 +375,7 @@ impl<'a> Book<'a> {
             return Ok((page, *forms));
         }
         let mut page = self.doc.pages().get(i.try_into()?)?;
-        if let Some(layer) = &self.layer
+        if let Some(layer) = &self.original_layer
             && layer.pages.contains(&i)
         {
             // 仅删除阅读句柄中的镜像，避免本地矢量层与瓦片各画一次。绝不保存该句柄。
@@ -489,8 +490,9 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                         &marks,
                     )?;
                     if copy.is_none() {
+                        // 原子替换后只推进下次写回的版本戳。doc 仍读取旧文件；若改用
+                        // 最新页索引，先删除再保存两次会让未访问过的页重新露出旧标注。
                         b.stamp = saved;
-                        b.layer = Some(layer);
                     }
                     Ok(())
                 })();

@@ -68,6 +68,51 @@ fn fixture(path: &Path, version: u32, settings: &str, notes: &str, extra: &[&str
 }
 
 #[test]
+fn backup_cannot_install_launch_permissions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let archive = root.join("transfer.asakoviewbak");
+    let input = r#"
+        theme_id = "sepia"
+        future_setting = "保留"
+        extension_grants = ["demo"]
+        extension_home = "demo:home"
+        [extension_overrides]
+        png = "demo:view"
+        [external_image_editor]
+        executable = 'C:\foreign.exe'
+        ctrl_e = true
+    "#;
+    fixture(&archive, 1, input, "[books]\n", &[])?;
+    let path = root.join(SETTINGS);
+    for editor in [
+        None,
+        Some(crate::config::ExternalImageEditor {
+            executable: r"C:\本机程序\editor.exe".into(),
+            ctrl_e: false,
+        }),
+    ] {
+        AppConfig {
+            external_image_editor: editor.clone(),
+            ..Default::default()
+        }
+        .save(&path)?;
+        let result = import_into(root, &archive)?;
+        // 不调用 UI 层的恢复/写回逻辑，模拟刚换完文件就退出，然后冷启动。
+        let disk = AppConfig::load(&path)?;
+        assert_eq!(disk, result.config);
+        assert_eq!(disk.theme_id, "sepia");
+        assert_eq!(disk.external_image_editor, editor);
+        assert!(disk.extension_grants.is_empty());
+        assert!(disk.extension_home.is_none());
+        assert!(disk.extension_overrides.is_empty());
+        let settings: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(settings["future_setting"].as_str(), Some("保留"));
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_invalid_before_snapshot() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

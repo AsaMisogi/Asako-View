@@ -161,7 +161,7 @@ impl AppState {
             let flow = match &mut entry.content {
                 TabContent::Text(s) => &mut s.flow,
                 TabContent::Pdf(s) => &mut s.source.flow,
-                TabContent::Home | TabContent::Picture(_) => continue,
+                TabContent::Home | TabContent::Extension(_) | TabContent::Picture(_) => continue,
             };
             flow.metrics = Default::default();
             flow.geometry.borrow_mut().clear();

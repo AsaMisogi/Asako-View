@@ -375,6 +375,9 @@ fn import_into(root: &Path, source: &Path) -> Result<ImportResult> {
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let rollback_path = backups.join(format!("pre-import-{ts}.asakoviewbak"));
     export_from(root, &rollback_path, true).context("无法保存回滚快照，未执行导入")?;
+    // 回滚快照也完成了本机配置的路径和内容校验。仍持有全局写锁，在安装前处理
+    // 授权，避免另一进程或意外退出后的首次启动读到备份带来的可执行程序和许可。
+    let config = localize_settings(root, stage.path(), config)?;
     install(root, stage.path())
         .with_context(|| format!("导入失败，可从 {} 恢复", rollback_path.display()))?;
     Ok(ImportResult {
@@ -383,6 +386,33 @@ fn import_into(root: &Path, source: &Path) -> Result<ImportResult> {
         notebook,
         rollback_path,
     })
+}
+
+fn localize_settings(root: &Path, stage: &Path, config: AppConfig) -> Result<AppConfig> {
+    let editor = AppConfig::load(&root.join(SETTINGS))?.external_image_editor;
+    if editor == config.external_image_editor
+        && config.extension_grants.is_empty()
+        && config.extension_home.is_none()
+        && config.extension_overrides.is_empty()
+    {
+        return Ok(config);
+    }
+    // 备份能恢复扩展代码，但恢复前后的插件即便同名也可能已换过内容，必须重新授权。
+    // 只改这几个字段，保留其他版本写入的未知选项；外部编辑器沿用本机用户的选择。
+    let path = stage.join(SETTINGS);
+    let mut settings: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+    settings.remove("extension_grants");
+    settings.remove("extension_home");
+    settings.remove("extension_overrides");
+    settings.remove("external_image_editor");
+    if let Some(editor) = editor {
+        settings.insert(
+            "external_image_editor".into(),
+            toml::Value::try_from(editor)?,
+        );
+    }
+    crate::config::atomic_toml(&settings, &path)?;
+    AppConfig::load(&path)
 }
 
 // 文件用同卷 rename 原子替换；Windows 不能覆盖非空目录，因此最后切换插件树。

@@ -167,7 +167,12 @@ impl WorkspaceWindow {
             return true;
         }
         match key.as_str() {
-            "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => self.act(Cmd::PictureEdit, w, cx),
+            "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => {
+                // 只委托看图的 Ctrl+E；Ctrl+S、显式的内置编辑入口仍可随时使用。
+                if !e.is_held {
+                    self.act(external::edit_command(&key, &app(cx).config), w, cx);
+                }
+            }
             "f5" if !e.is_held => self.act(Cmd::PictureReload, w, cx),
             "space" => {
                 let Some(slot) = p.first_animation() else {

@@ -324,6 +324,7 @@ pub struct AppState {
     pub draining_notes: bool,
     pub font_index: font_index::Index,
     pub test: bool,
+    pub extensions_test: bool,
     pub focused: Option<gpui::WindowId>,
     pub tab_dock: Option<tabbar::TabDockTarget>,
     pub shutting_down: bool,
@@ -335,6 +336,8 @@ pub struct AppState {
     pub mods: mods::Mods,
     pub notes: annotations::Notes,
     pub config: AppConfig,
+    /// GPUI 窗口的系统外观只缓存在内存；设置与备份保存用户偏好，不保存今天的明暗。
+    pub system_appearance: gpui::WindowAppearance,
     writer: Option<Writer>,
     pub(crate) settings_base: Arc<std::sync::Mutex<AppConfig>>,
     pub warning: Option<String>,
@@ -417,10 +420,12 @@ impl AppState {
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
+            system_appearance: Default::default(),
             settings_base,
             updates: Default::default(),
             components: Default::default(),
             test,
+            extensions_test: false,
             data_dir,
             backup_busy: false,
             draining_notes: false,

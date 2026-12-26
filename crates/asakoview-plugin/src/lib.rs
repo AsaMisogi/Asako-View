@@ -1,10 +1,10 @@
-//! 发现和编译只在后台做；前台只持有当前目录快照，切换开关无需重新读盘。
+//! 发现阶段只读取清单和小型主题；脚本、页面及重型引擎在第一次使用时才加载。
 mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
 use manifest::Plugin;
-pub use manifest::{Command, Hook, Hooks, Placement};
+pub use manifest::{Command, Hook, Hooks, Location, Placement, Snapshot, View};
 pub use runtime::{Action, Context, LogEntry, LogLevel, Script};
 use std::{
     collections::HashSet,
@@ -50,28 +50,23 @@ impl Theme {
     }
 }
 
-pub enum Kind {
-    Theme(Theme),
-    Script(Script),
-}
+/// 贡献彼此独立；同一个插件可以同时提供主题、脚本和多个视图。
 pub struct Installed {
     pub plugin: Plugin,
-    pub kind: Kind,
-    // 保留旧版 Kind 的两种穷举分支。混合包以脚本身份注册，同时向主题目录提供配色。
-    companion_theme: Option<Theme>,
+    theme: Option<Theme>,
+    script: Option<Script>,
 }
 impl Installed {
-    pub fn theme(&self) -> Option<&Theme> {
-        match &self.kind {
-            Kind::Theme(t) => Some(t),
-            Kind::Script(_) => self.companion_theme.as_ref(),
+    pub fn unload(&mut self) {
+        if let Some(script) = &mut self.script {
+            script.unload();
         }
     }
+    pub fn theme(&self) -> Option<&Theme> {
+        self.theme.as_ref()
+    }
     pub fn script(&self) -> Option<&Script> {
-        match &self.kind {
-            Kind::Script(s) => Some(s),
-            Kind::Theme(_) => None,
-        }
+        self.script.as_ref()
     }
 }
 pub struct Fault {
@@ -84,7 +79,7 @@ pub struct Catalog {
     pub errors: Vec<Fault>,
 }
 /// 清单的入口仅允许本包内的相对路径，拒绝绝对路径和经链接逃出目录的文件。
-fn asset(root: &Path, path: &Path) -> Result<String> {
+fn asset(root: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(
         path.components()
             .all(|c| matches!(c, std::path::Component::Normal(_))),
@@ -98,58 +93,138 @@ fn asset(root: &Path, path: &Path) -> Result<String> {
         file.starts_with(root.canonicalize()?) && file.is_file(),
         "入口不是插件内的文件"
     );
-    Ok(fs::read_to_string(file)?)
+    Ok(file)
 }
-fn load(plugin: Plugin) -> Result<Installed> {
-    let m = &plugin.manifest;
+/// 市场检查和本地发现共用结构校验，避免一个能被识别的包因字段错误无法安装。
+pub fn validate(m: &manifest::Manifest) -> Result<()> {
     ensure!(
         !m.id.trim().is_empty() && !m.name.trim().is_empty(),
         "缺少名称或 ID"
     );
-    let mut companion_theme = m
-        .theme
-        .as_ref()
-        .map(|p| Theme::parse(&asset(&plugin.directory, p)?))
-        .transpose()?;
-    let kind = if m.entry.is_none() && m.commands.is_empty() && m.hooks.entries().next().is_none() {
-        Kind::Theme(
-            companion_theme
-                .take()
-                .context("未声明主题、脚本、命令或钩子")?,
-        )
-    } else {
-        let mut ids = HashSet::new();
-        for c in &m.commands {
+    ensure!(matches!(m.api, 1 | 2), "不支持的插件 API 版本 {}", m.api);
+    ensure!(m.api == 2 || m.views.is_empty(), "视图需声明 api = 2");
+    if m.api == 2 {
+        ensure!(
+            valid_id(&m.id) && !m.version.trim().is_empty(),
+            "无效的扩展 ID 或版本"
+        );
+        ensure!(
+            m.capabilities.iter().all(|s| s == "reader"),
+            "未知的页面权限"
+        );
+    }
+    let mut ids = HashSet::new();
+    let mut suffixes = HashSet::new();
+    for v in &m.views {
+        ensure!(
+            valid_id(&v.id)
+                && ids.insert(&v.id)
+                && !v.title.trim().is_empty()
+                && v.page
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+                && (v.location == Location::Tab || v.extensions.is_empty()),
+            "无效或重复的视图 {}",
+            v.id
+        );
+        for ext in &v.extensions {
             ensure!(
-                !c.id.is_empty()
-                    && ids.insert(&c.id)
-                    && !c.title.is_empty()
-                    && !c.entry.trim().is_empty()
-                    && !c.placement.is_empty(),
-                "无效或重复的命令 {}",
-                c.id
+                ext.len() <= 32
+                    && !ext.is_empty()
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
+                    && suffixes.insert(ext.to_ascii_lowercase()),
+                "无效或重复的后缀 {ext}"
             );
         }
-        let source = asset(
-            &plugin.directory,
-            m.entry.as_deref().unwrap_or(Path::new("main.rhai")),
-        )?;
-        // 已禁用脚本仅登记源码、延迟到启用后首次调用再编译，避免启动期无谓初始化 Rhai。
+    }
+    ensure!(
+        m.theme.is_some() || !m.views.is_empty() || m.scripted(),
+        "未声明任何扩展内容"
+    );
+    if m.scripted() {
+        ids.clear();
+        for cmd in &m.commands {
+            ensure!(
+                !cmd.id.is_empty()
+                    && ids.insert(&cmd.id)
+                    && !cmd.title.trim().is_empty()
+                    && !cmd.entry.trim().is_empty()
+                    && !cmd.placement.is_empty(),
+                "无效或重复的命令 {}",
+                cmd.id
+            );
+        }
+    }
+    if let Some(icon) = &m.icon {
+        ensure!(
+            !icon.is_empty()
+                && icon.len() <= 2048
+                && icon.starts_with(['m', 'M'])
+                && icon
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b"mMlLhHvVcCsSqQtTaAzZeE., +-".contains(&b)),
+            "icon 需要 24×24 SVG 路径数据"
+        );
+    }
+    if let Some(target) = &m.launcher {
+        ensure!(
+            m.views
+                .iter()
+                .any(|v| Some(v.id.as_str()) == target.strip_prefix("view:"))
+                || m.commands
+                    .iter()
+                    .any(|c| Some(c.id.as_str()) == target.strip_prefix("command:"))
+                || (target == "theme" && m.theme.is_some()),
+            "扩展栏入口不存在: {target}"
+        );
+    }
+    Ok(())
+}
+
+fn load(plugin: Plugin) -> Result<Installed> {
+    let m = &plugin.manifest;
+    validate(m)?;
+    for v in &m.views {
+        asset(&plugin.directory, &v.page)?;
+    }
+    let theme = m
+        .theme
+        .as_ref()
+        .map(|path| Theme::parse(&fs::read_to_string(asset(&plugin.directory, path)?)?))
+        .transpose()?;
+    let script = if m.scripted() {
+        let entry = m.entry.as_deref().unwrap_or(Path::new("main.rhai"));
+        asset(&plugin.directory, entry)?;
         let entries = m
             .commands
             .iter()
-            .map(|c| c.entry.as_str())
-            .chain(m.hooks.entries())
-            .map(str::to_owned)
+            .map(|c| c.entry.clone())
+            .chain(m.hooks.entries().map(str::to_owned))
+            .chain(m.views.iter().filter_map(|v| v.handler.clone()))
             .collect();
-        let script = Script::new(source, entries, plugin.directory.clone(), plugin.enabled)?;
-        Kind::Script(script)
+        Some(Script::lazy(
+            plugin.directory.clone(),
+            entry.to_owned(),
+            entries,
+        ))
+    } else {
+        None
     };
     Ok(Installed {
         plugin,
-        kind,
-        companion_theme,
+        theme,
+        script,
     })
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 96
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 impl Catalog {
     pub fn discover(roots: &[PathBuf], disabled: &[String]) -> Self {
@@ -207,6 +282,31 @@ impl Catalog {
         }
         catalog
     }
+    pub fn views(&self) -> impl Iterator<Item = (usize, usize, &View)> {
+        self.installed
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.plugin.enabled)
+            .flat_map(|(i, item)| {
+                item.plugin
+                    .manifest
+                    .views
+                    .iter()
+                    .enumerate()
+                    .map(move |(j, v)| (i, j, v))
+            })
+    }
+    /// 不能让重扫后的索引指向另一插件。跨帧存储使用稳定的插件 ID / 视图 ID。
+    pub fn view(&self, key: &str) -> Option<(usize, usize, &View)> {
+        let (plugin, view) = key.split_once('/')?;
+        self.views()
+            .find(|(i, _, v)| self.installed[*i].plugin.manifest.id == plugin && v.id == view)
+    }
+    pub fn renderer(&self, ext: &str) -> Option<(usize, usize)> {
+        self.views()
+            .find(|(_, _, v)| v.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+            .map(|(i, j, _)| (i, j))
+    }
     pub fn themes(&self) -> impl Iterator<Item = &Theme> {
         self.installed
             .iter()
@@ -242,7 +342,7 @@ impl Catalog {
     pub fn script(&self, i: usize, j: usize) -> Option<(Script, String)> {
         let p = self.installed.get(i)?;
         if p.plugin.enabled
-            && let Kind::Script(script) = &p.kind
+            && let Some(script) = p.script()
         {
             Some((
                 script.clone(),
@@ -257,6 +357,93 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_catalog_defers_scripts_until_first_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for n in 0..100 {
+            let root = dir.path().join(format!("p{n:03}"));
+            fs::create_dir(&root)?;
+            fs::write(
+                root.join("plugin.toml"),
+                format!(
+                    r#"api=2
+id="p{n}"
+name="Plugin {n}"
+version="1"
+launcher="view:main"
+[[views]]
+id="main"
+title="Main"
+page="index.html"
+handler="answer"
+extensions=["obj{n}"]
+"#
+                ),
+            )?;
+            fs::write(root.join("index.html"), "<!doctype html>")?;
+            // 非 UTF-8 文件在扫描时不应被读取和编译。
+            fs::write(root.join("main.rhai"), [0xff])?;
+        }
+        let now = std::time::Instant::now();
+        let mut catalog = Catalog::discover(&[dir.path().into()], &[]);
+        eprintln!("100 个本地插件目录，扫描耗时 {:?}", now.elapsed());
+        assert_eq!(catalog.installed.len(), 100);
+        assert!(catalog.errors.is_empty() && catalog.views().next().is_none());
+        let item = &mut catalog.installed[0];
+        item.plugin.enabled = true;
+        assert_eq!(catalog.renderer("OBJ0"), Some((0, 0)));
+        assert_eq!(catalog.renderer("obj1"), None);
+        assert!(
+            catalog
+                .installed
+                .iter()
+                .all(|p| !p.script().unwrap().activated())
+        );
+        let item = &mut catalog.installed[0];
+        fs::write(
+            item.plugin.directory.join("main.rhai"),
+            "fn answer(ctx) { #{action: \"reply\",data:42} }",
+        )?;
+        item.script().unwrap().run("answer", Context::default())?;
+        assert!(item.script().unwrap().activated());
+        item.unload();
+        assert!(!item.script().unwrap().activated());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_api_contracts_are_rejected() -> Result<()> {
+        let good = r#"api=2
+id="mesh"
+version="1"
+name="Mesh"
+launcher="view:main"
+capabilities=["reader"]
+[[views]]
+id="main"
+title="Main"
+page="index.html"
+extensions=["obj"]
+"#;
+        validate(&toml::from_str(good)?)?;
+        for (from, to) in [
+            ("api=2", "api=3"),
+            ("view:main", "view:missing"),
+            ("mesh", "../escape"),
+            ("reader", "readre"),
+            ("index.html", "start.cmd"),
+            ("extensions=", "location='sidebar'\nextensions="),
+            ("[\"obj\"]", "[\"obj\",\"OBJ\"]"),
+            ("obj", "*.obj"),
+        ] {
+            assert!(
+                validate(&toml::from_str(&good.replace(from, to))?).is_err(),
+                "{to}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn samples_and_faults() -> Result<()> {
         // 仓库中用户另装的 Mod 不应改变示例契约测试的结果。
@@ -288,7 +475,12 @@ mod tests {
         for err in &catalog.errors {
             println!("{}", err.message)
         }
-        assert_eq!(catalog.errors.len(), 2);
+        assert_eq!(catalog.errors.len(), 1);
+        // 坏脚本也只在首次触发时报告，不让一个未用的入口拖慢整个目录。
+        let i = catalog.commands(Placement::Toolbar).next().unwrap().0;
+        let script = catalog.installed[i].script().unwrap();
+        assert!(!script.activated());
+        assert!(script.run("run", Context::default()).is_err());
         assert_eq!(catalog.commands(Placement::Selection).count(), 2);
         fs::write(
             bad_script.join("main.rhai"),

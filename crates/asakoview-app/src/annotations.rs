@@ -20,19 +20,13 @@ struct Change {
     generation: u64,
     book: PathBuf,
     layer: NativeLayer,
-    // None 表示仅更新 PDF 写回基线；Some((id,None)) 表示删除。
-    mark: Option<(u64, Option<LocalMark>)>,
+    // None 仅更新写回基线。复合操作整批入队，避免写者只落盘一半。
+    edit: Option<Edit<Vec<LocalMark>>>,
 }
 impl Change {
     fn apply(self, mirror: &mut Notebook) {
-        if let Some((id, mark)) = self.mark {
-            let items = mirror.books.entry(self.book.clone()).or_default();
-            items.retain(|m| m.annotation.id != id);
-            if let Some(mark) = mark {
-                let key = (mark.annotation.page, id);
-                let at = items.partition_point(|m| (m.annotation.page, m.annotation.id) < key);
-                items.insert(at, mark);
-            }
+        if let Some(edit) = self.edit {
+            edit.apply(mirror.books.entry(self.book.clone()).or_default());
         }
         mirror.layers.insert(self.book, self.layer);
     }
@@ -164,6 +158,7 @@ pub fn observe_writes(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Annotate {
     Highlight(Color),
+    HighlightNote(Color),
     Underline,
     Strike,
     Note(Option<u64>),
@@ -175,9 +170,8 @@ pub enum Annotate {
 }
 #[derive(Default)]
 struct History {
-    stack: UndoRedoStack,
-    // 删除后仍可撤销恢复摘录，但删除的数据不再随标注文件落盘。
-    removed: HashMap<u64, String>,
+    // 摘录和正文一起进栈；撤销后另起分支时，丢弃的重做记录不会留下孤立摘录。
+    stack: UndoRedoStack<Vec<LocalMark>>,
     next: u64,
     baseline: Option<Vec<LocalMark>>,
 }
@@ -304,22 +298,13 @@ impl Notes {
             self.write_error = status.lock().unwrap().error.clone();
         }
     }
-    fn enqueue(&mut self, path: &Path, id: Option<u64>) -> anyhow::Result<()> {
+    fn enqueue(&mut self, path: &Path, edit: Option<Edit<Vec<LocalMark>>>) -> anyhow::Result<()> {
         self.queued += 1;
         if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
-            let mark = id.map(|id| {
-                (
-                    id,
-                    self.notebook.books[path]
-                        .iter()
-                        .find(|m| m.annotation.id == id)
-                        .cloned(),
-                )
-            });
             tx.send(Some(Change {
                 generation: self.queued,
                 book: path.to_owned(),
-                mark,
+                edit,
                 layer: self.notebook.layers[path].clone(),
             }))
             .map_err(|_| anyhow::anyhow!(tr("本地标注写入线程已停止")))?;
@@ -328,6 +313,15 @@ impl Notes {
     }
     pub fn close(&mut self, id: DocumentId) {
         self.histories.remove(&id);
+    }
+    pub fn can_history(&self, id: DocumentId, redo: bool) -> bool {
+        self.histories.get(&id).is_some_and(|h| {
+            if redo {
+                h.stack.can_redo()
+            } else {
+                h.stack.can_undo()
+            }
+        })
     }
     pub fn list(&self, meta: &DocumentMetadata) -> &[LocalMark] {
         if meta.kind == DocumentKind::Presentation {
@@ -360,7 +354,7 @@ impl Notes {
             items
                 .iter()
                 .find(|m| m.annotation.id == id)
-                .map(|m| m.annotation.clone())
+                .cloned()
                 .ok_or_else(|| anyhow::anyhow!(tr("标注已被删除")))
         };
         // 基线只在首次改动和成功写回时更新；撤销回原样时未写回圆点也会消失。
@@ -375,21 +369,25 @@ impl Notes {
         let edit = if let Some(mut a) = insert {
             h.next = next_id(h.next, items);
             a.id = h.next;
-            if let Mark::Ink { width, .. } = a.mark {
-                h.removed
-                    .insert(a.id, trf!("手绘笔迹  ·  {width} pt", [width]));
-            }
+            let excerpt = if let Mark::Ink { width, .. } = a.mark {
+                trf!("手绘笔迹  ·  {width} pt", [width])
+            } else {
+                String::new()
+            };
             Some(Edit {
-                before: None,
-                after: Some(a),
+                before: vec![],
+                after: vec![LocalMark {
+                    annotation: a,
+                    excerpt,
+                }],
             })
         } else {
             match action {
                 Undo => h.stack.undo(),
                 Redo => h.stack.redo(),
                 Delete(id) => Some(Edit {
-                    before: Some(get(id)?),
-                    after: None,
+                    before: vec![get(id)?],
+                    after: vec![],
                 }),
                 Save if matches!(note, Some((Some(_), _))) => {
                     let Some((Some(id), text)) = note else {
@@ -397,80 +395,88 @@ impl Notes {
                     };
                     let old = get(id)?;
                     let mut new = old.clone();
-                    if let Mark::Note { text: body, .. } = &mut new.mark {
+                    if let Mark::Note { text: body, .. } = &mut new.annotation.mark {
                         if *body == text {
                             return Ok(());
                         }
                         *body = text;
                     }
                     Some(Edit {
-                        before: Some(old),
-                        after: Some(new),
+                        before: vec![old],
+                        after: vec![new],
                     })
                 }
                 _ => {
                     let sel = &s.selection;
-                    let Some((page, text)) = &sel.text else {
-                        return Ok(());
-                    };
+                    let (page, text) = sel
+                        .text
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!(tr("请先选中文字")))?;
                     let lines = &sel.lines;
-                    let Some(b) = lines.first() else {
-                        return Ok(());
+                    let b = lines
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!(tr("请先选中文字")))?;
+                    let mut note = note;
+                    let mut body = || -> anyhow::Result<_> {
+                        Ok(Mark::Note {
+                            position: (b.x, b.y),
+                            text: note
+                                .take()
+                                .ok_or_else(|| anyhow::anyhow!(tr("没有待保存的备注")))?
+                                .1,
+                        })
                     };
                     let (color, mark) = match action {
-                        Highlight(c) => (c, Mark::Highlight(lines.clone())),
+                        Highlight(c) | HighlightNote(c) => (c, Mark::Highlight(lines.clone())),
                         Underline => (Color::Sky, Mark::Underline(lines.clone())),
                         Strike => (Color::Rose, Mark::Strikeout(lines.clone())),
-                        Save => (
-                            Color::Amber,
-                            Mark::Note {
-                                position: (b.x, b.y),
-                                text: note
-                                    .ok_or_else(|| anyhow::anyhow!(tr("没有待保存的备注")))?
-                                    .1,
-                            },
-                        ),
+                        Save => (Color::Amber, body()?),
                         _ => return Ok(()),
                     };
                     h.next = next_id(h.next, items);
-                    let excerpt = text.chars[sel.range.clone()]
+                    let excerpt = text
+                        .chars
+                        .get(sel.range.clone())
+                        .ok_or_else(|| anyhow::anyhow!(tr("请先选中文字")))?
                         .iter()
                         .map(|c| c.ch)
                         .filter(|c| !c.is_control())
                         .take(100)
                         .collect();
-                    h.removed.insert(h.next, excerpt);
-                    Some(Edit {
-                        before: None,
-                        after: Some(Annotation {
+                    let mut after = vec![LocalMark {
+                        annotation: Annotation {
                             id: h.next,
                             page: *page,
                             color,
                             mark,
-                        }),
+                        },
+                        excerpt,
+                    }];
+                    if matches!(action, HighlightNote(_)) {
+                        h.next = next_id(h.next, items);
+                        after.push(LocalMark {
+                            annotation: Annotation {
+                                id: h.next,
+                                page: *page,
+                                color,
+                                mark: body()?,
+                            },
+                            excerpt: String::new(),
+                        });
+                    }
+                    Some(Edit {
+                        before: vec![],
+                        after,
                     })
                 }
             }
         };
         let Some(edit) = edit else { return Ok(()) };
         self.revision = self.revision.wrapping_add(1);
-        let changed = edit.after.as_ref().or(edit.before.as_ref()).map(|a| a.id);
         if !matches!(action, Undo | Redo) {
             h.stack.record(edit.clone());
         }
-        if let Some(before) = edit.before
-            && let Some(i) = items.iter().position(|m| m.annotation.id == before.id)
-        {
-            h.removed.insert(before.id, items.remove(i).excerpt);
-        }
-        if let Some(annotation) = edit.after {
-            let excerpt = h.removed.remove(&annotation.id).unwrap_or_default();
-            items.push(LocalMark {
-                annotation,
-                excerpt,
-            });
-            items.sort_by_key(|m| (m.annotation.page, m.annotation.id));
-        }
+        edit.apply(items);
         // 没有数据目录时，首笔标注才提示一次。后续仍可编辑和显式写回。
         if self.writer.is_none() && self.notebook.layers.is_empty() {
             self.memory_warning = Some(tr(
@@ -479,8 +485,14 @@ impl Notes {
         }
         let layer = self.notebook.layers.entry(s.meta.path.clone()).or_default();
         layer.dirty = h.baseline.as_ref() != Some(items);
-        layer.pages.extend(items.iter().map(|m| m.annotation.page));
-        self.enqueue(&s.meta.path, changed)
+        // 已删除的页也要交给写回线程清理原生对象；直到保存成功才收缩页集。
+        layer.pages.extend(
+            edit.before
+                .iter()
+                .chain(&edit.after)
+                .map(|m| m.annotation.page),
+        );
+        self.enqueue(&s.meta.path, Some(edit))
     }
 }
 
@@ -644,13 +656,32 @@ impl WorkspaceWindow {
         }
         pins
     }
-    pub fn annotate(
-        &mut self,
-        action: Annotate,
-        previous: Modal,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn commit_note(&mut self, key: Option<u64>, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.nav.reading() else {
+            return false;
+        };
+        let body = self.field.value.trim();
+        if body.is_empty() || self.field.is_composing() {
+            self.notify(tr("请先完成备注输入"), cx);
+            return false;
+        }
+        let a = state(cx);
+        let Some(s) = a.sessions[&id].pdf() else {
+            return false;
+        };
+        if let Err(e) = a
+            .notes
+            .commit(s, Annotate::Save, Some((key, body.into())), None)
+        {
+            self.notify(trf!("标注未保存：{e:#}", [e]), cx);
+            return false;
+        }
+        self.modal = Modal::None;
+        edit(cx, id).selection.clear();
+        cx.refresh_windows();
+        true
+    }
+    pub fn annotate(&mut self, action: Annotate, w: &mut Window, cx: &mut Context<Self>) {
         use Annotate::*;
         let Some(id) = self.nav.reading() else { return };
         let s = doc(cx, id);
@@ -717,20 +748,21 @@ impl WorkspaceWindow {
                 // 页码变化交给显示帧统一决定是否唤醒底栏。
             }
             _ => {
-                let note = if let Modal::Note(key) = previous {
-                    let body = self.field.value.trim().to_owned();
-                    if action == Save && body.is_empty() {
-                        self.modal = previous;
-                        cx.notify();
-                        return;
-                    }
-                    Some((key, body))
-                } else {
-                    None
-                };
+                if matches!(action, Undo | Redo)
+                    && !app(cx).notes.can_history(s.meta.id, action == Redo)
+                {
+                    return self.notify(
+                        if action == Undo {
+                            tr("本次打开后没有可撤销的标注")
+                        } else {
+                            tr("没有可重做的标注")
+                        },
+                        cx,
+                    );
+                }
                 let a = state(cx);
                 let s = a.sessions[&id].pdf().unwrap();
-                let result = a.notes.commit(s, action, note, None);
+                let result = a.notes.commit(s, action, None, None);
                 if let Err(e) = result {
                     self.message = Some(trf!("标注未保存：{e:#}", [e]));
                 } else {
@@ -1203,7 +1235,7 @@ impl WorkspaceWindow {
                         Err(e) => trf!("PDF 已写入，本地状态保存失败：{e}", [e]),
                     },
                 };
-                // 本地矢量层负责实时显示标注、后端阅读句柄已同步 stamp 与 layer；
+                // 本地矢量层负责实时显示标注，后端同步版本戳但沿用旧句柄的隐藏层；
                 // 原地写回不改变纸面底图，无需全量驱逐该书 GPU 纹理引起整屏闪白重载。
                 cx.refresh_windows();
                 (msg, written)
@@ -1292,6 +1324,94 @@ mod persistence {
         assert_eq!(notes.list(&s.meta).len(), 7);
         Ok(())
     }
+
+    #[test]
+    fn save_while_editing_keeps_each_documents_undo_point() -> anyhow::Result<()> {
+        let mut notes = Notes::default();
+        let first = test_session();
+        let mut second = test_session();
+        let meta = Arc::make_mut(&mut second.meta);
+        meta.id = DocumentId(2);
+        meta.path = "second.pdf".into();
+        add(&mut notes, &first)?;
+        let snapshot = notes.list(&first.meta).to_vec();
+        let layer = notes.layer(&first.meta.path).unwrap();
+        add(&mut notes, &second)?;
+        add(&mut notes, &first)?;
+        // 写回期间新画的笔迹不在送给 PDFium 的快照里。收到完成通知后应仍可撤销。
+        notes.saved(&first.meta, snapshot.clone(), layer)?;
+        assert!(notes.dirty(&first.meta.path));
+        notes.commit(&first, Annotate::Undo, None, None)?;
+        assert!(!notes.dirty(&first.meta.path));
+        assert_eq!(notes.list(&first.meta), snapshot);
+        assert_eq!(notes.list(&second.meta).len(), 1);
+        notes.commit(&second, Annotate::Undo, None, None)?;
+        assert!(!notes.dirty(&second.meta.path));
+        notes.commit(&first, Annotate::Undo, None, None)?;
+        assert!(notes.dirty(&first.meta.path) && notes.list(&first.meta).is_empty());
+        notes.commit(&first, Annotate::Redo, None, None)?;
+        assert_eq!(notes.list(&first.meta), snapshot);
+        assert!(!notes.dirty(&first.meta.path));
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_and_note_undo_as_one_across_windows() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notes::load(path.clone());
+        let mut s = test_session();
+        let line = TextRect {
+            x: 5.,
+            y: 10.,
+            width: 12.,
+            height: 12.,
+        };
+        s.selection.lines.push(line);
+        s.selection.range = 0..1;
+        s.selection.text = Some((
+            2,
+            PageText {
+                chars: vec![CharBox {
+                    ch: '月',
+                    bounds: Some(line),
+                }],
+            },
+        ));
+        notes.commit(
+            &s,
+            Annotate::HighlightNote(Color::Sky),
+            Some((None, "月色".into())),
+            None,
+        )?;
+        let pair = notes.list(&s.meta).to_vec();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].excerpt, "月");
+        let key = pair[1].annotation.id;
+        let mut peer = test_session();
+        peer.owner = 2u64.into();
+        notes.commit(
+            &peer,
+            Annotate::Save,
+            Some((Some(key), "新备注".into())),
+            None,
+        )?;
+        notes.commit(&peer, Annotate::Delete(key), None, None)?;
+        for _ in 0..2 {
+            notes.commit(&s, Annotate::Undo, None, None)?;
+        }
+        assert_eq!(notes.list(&s.meta), pair);
+        notes.commit(&peer, Annotate::Undo, None, None)?;
+        assert!(notes.list(&s.meta).is_empty() && !notes.can_history(s.meta.id, false));
+        notes.commit(&s, Annotate::Redo, None, None)?;
+        assert_eq!(notes.list(&s.meta), pair);
+        add(&mut notes, &peer)?;
+        assert!(!notes.can_history(s.meta.id, true));
+        notes.shutdown();
+        assert_eq!(Notebook::load(&path)?, notes.notebook);
+        Ok(())
+    }
+
     #[test]
     fn failed_replace_reports_error_without_discarding_ink() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

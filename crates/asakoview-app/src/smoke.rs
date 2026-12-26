@@ -36,7 +36,11 @@ pub const TREE_LOCATE: usize = 27;
 pub const BATCH_RETRY: usize = 28;
 pub const SPEAKER: usize = 29;
 pub const NOTES: usize = 30;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 31]>;
+pub const SYSTEM_THEME: usize = 31;
+pub const EXTERNAL_EDITOR: usize = 32;
+pub const LAUNCH: usize = 33;
+pub const FOLD: usize = 34;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 35]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -523,18 +527,27 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 root.read(cx).split.is_none()
                                     && tab(cx, unsaved).dirty(&app(cx).notes)
                             );
-                            // 从非活动标签拖入左右边缘，当前布局须保持到松键。
+                            // 退出贴图后宽度取决于图片比例和 DPI；窄窗下第 3 个标签可能尚在
+                            // 滚动区域外。先滚到目标，再按本帧实际命中范围拖动，不能假定固定横坐标。
                             let width = w.viewport_size().width;
-                            for (x, right, n) in [(340., false, 2), (565., true, 3)] {
-                                let start = point(px(x), px(18.));
+                            for (index, right, n) in [(1, false, 2), (2, true, 3)] {
+                                let bar = root.read(cx).tab_scroll.clone();
+                                let from = root.read(cx).nav.tabs[index];
+                                bar.scroll_to_item(index);
+                                draw(w, cx);
+                                let bounds = bar.bounds_for_item(index)
+                                    .ok_or_else(|| anyhow::anyhow!("缺少第 {n} 个标签"))?;
+                                let start = bounds.center() + bar.offset();
+                                ensure!(bar.bounds().contains(&start), "标签仍在视口外：{start:?}");
                                 let end =
                                     point(if right { width - px(30.) } else { px(30.) }, px(260.));
                                 hover(w, cx, start);
                                 press(w, cx, start, MouseButton::Left, 1);
                                 drag_tab(w, cx, end);
                                 draw(w, cx);
+                                let slot = if right { n - 1 } else { 0 };
                                 ensure!(
-                                    app(cx).tab_dock.is_some_and(|d| d.column.is_some()),
+                                    app(cx).tab_dock.is_some_and(|d| d.tab_id == from && d.column == Some(slot)),
                                     "缺少第 {n} 栏预览"
                                 );
                                 release(w, cx, end, 1);
@@ -543,7 +556,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                     root.read(cx)
                                         .split
                                         .as_ref()
-                                        .is_some_and(|s| s.ids.len() == n),
+                                        .is_some_and(|s| s.ids.len() == n && s.ids[slot] == from),
                                     "第 {n} 栏未落地"
                                 );
                             }
@@ -860,6 +873,23 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         stage = 8;
                     }
                     8 if p.editor.active() && !p.editor.busy() => {
+                        // 临时目录下明确不存在的 EXE：跑到真实错误处理，不启动用户机器上的程序。
+                        let missing = p.path.with_file_name("不存在的 外编.exe");
+                        ensure!(!missing.exists());
+                        state(cx).config.external_image_editor = Some(config::ExternalImageEditor {
+                            executable: missing,
+                            ctrl_e: false,
+                        });
+                        root.update(cx, |v, _| v.toast = None);
+                        draw(w, cx);
+                        let button = root.read(cx).probes[EXTERNAL_EDITOR].get();
+                        ensure!(button.size.width > px(0.) && button.right() <= screen.width);
+                        click(w, cx, button.center());
+                        stage = 81;
+                    }
+                    81 if root.read(cx).toast.is_some() => {
+                        ensure!(root.read(cx).toast.as_ref().unwrap().message.contains("无法启动外部编辑器"));
+                        ensure!(p.editor.active() && !p.editor.dirty(), "失败不应丢失原编辑会话");
                         let center = point((screen.width - px(260.)) * 0.5, screen.height * 0.5);
                         let d = point(px(24.), px(28.));
                         press(w, cx, center - d, MouseButton::Left, 1);
@@ -903,6 +933,16 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         );
                         click(w, cx, point(px(45.), px(230.)));
                         ensure!(root.read(cx).modal == Modal::None, "空白点击应关闭菜单");
+                        root.update(cx, |v, _| v.toast = None);
+                        Preference::ExternalImageShortcut(true).apply(state(cx), None)?;
+                        shortcut(w, cx, "ctrl-e");
+                        stage = 82;
+                    }
+                    82 if root.read(cx).toast.is_some() => {
+                        ensure!(!p.editor.active(), "委托 Ctrl+E 时不应进入内置编辑器");
+                        ensure!(root.read(cx).toast.as_ref().unwrap().message.contains("无法启动外部编辑器"));
+                        println!("单图外部编辑按钮、Ctrl+E 委托及程序失效反馈通过");
+                        state(cx).config.external_image_editor = None;
                         Preference::EditImageWindow.apply(state(cx), None)?;
                         shortcut(w, cx, "ctrl-e");
                         stage = 21;
@@ -1113,11 +1153,11 @@ fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: u
     );
 }
 /// 通过真实 prepaint 热区派发按下与抬起，不能用直接调用命令替代菜单命中测试。
-fn click(w: &mut Window, cx: &mut App, p: Point<Pixels>) {
+pub(crate) fn click(w: &mut Window, cx: &mut App, p: Point<Pixels>) {
     press(w, cx, p, MouseButton::Left, 1);
     release(w, cx, p, 1);
 }
-fn hover(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
+pub(crate) fn hover(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
     w.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
@@ -1414,9 +1454,31 @@ impl Check {
         let sepia = self.root.read(cx).probes[SEPIA].get().center();
         click(w, cx, sepia);
         ensure!(
-            app(cx).config.theme_id == "sepia" && self.root.read(cx).modal == Modal::None,
+            app(cx).config.theme_id == "sepia"
+                && !app(cx).config.follow_system_theme
+                && self.root.read(cx).modal == Modal::None,
             "主题直选未生效"
         );
+        frame(w, cx);
+        click(w, cx, p);
+        frame(w, cx);
+        let follow = self.root.read(cx).probes[SYSTEM_THEME].get().center();
+        click(w, cx, follow);
+        ensure!(app(cx).config.follow_system_theme, "未启用跟随系统主题");
+        // 仅替换测试进程的 GPUI 外观快照，不改系统主题或用户配置。
+        let initial = app(cx).system_appearance;
+        for (appearance, expected) in [
+            (gpui::WindowAppearance::Dark, "obsidian"),
+            (gpui::WindowAppearance::Light, "paper"),
+        ] {
+            state(cx).system_appearance = appearance;
+            frame(w, cx);
+            ensure!(active_theme(cx, &app(cx).config).id == expected);
+        }
+        state(cx).system_appearance = initial;
+        self.root
+            .update(cx, |v, cx| v.act(Cmd::FollowSystemTheme, w, cx));
+        ensure!(active_theme(cx, &app(cx).config).id == "sepia");
         self.root
             .update(cx, |v, cx| v.act(theme_command("paper", cx), w, cx));
         frame(w, cx);
@@ -2322,6 +2384,40 @@ impl Check {
                 shortcut(w, cx, "ctrl-y");
                 ensure!(app(cx).notes.dirty(&path), "重做后未显示未保存");
                 check_dot(&self.root, w, cx, true)?;
+                // 先画一笔，不发送抬键就按撤销；迟到的抬键不能重新提交，
+                // Ctrl+Shift+Z 必须恢复这笔而不是继续撤掉前一笔。
+                press(w, cx, position, MouseButton::Left, 1);
+                ensure!(doc(cx, id).draft.is_some(), "没有开始第二笔");
+                shortcut(w, cx, "ctrl-z");
+                release(w, cx, position, 1);
+                let meta = doc(cx, id).meta.clone();
+                ensure!(
+                    doc(cx, id).draft.is_none() && app(cx).notes.list(&meta).len() == 1,
+                    "未抬笔撤销不应波及上一笔或重交草稿"
+                );
+                shortcut(w, cx, "ctrl-shift-z");
+                ensure!(app(cx).notes.list(&meta).len() == 2, "Ctrl+Shift+Z 未重做");
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::Undo(false), w, cx));
+                ensure!(
+                    app(cx).notes.list(&meta).len() == 1,
+                    "通用撤销命令未路由到 PDF"
+                );
+                // Windows 可能在窗口外抬键；回到窗口时只有一个没有按键的移动事件。
+                press(w, cx, position, MouseButton::Left, 1);
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                ensure!(
+                    doc(cx, id).draft.is_none() && app(cx).notes.list(&meta).len() == 2,
+                    "丢失抬键后笔迹未提交"
+                );
+                shortcut(w, cx, "ctrl-z");
+                ensure!(app(cx).notes.list(&meta).len() == 1);
                 w.dispatch_event(
                     PlatformInput::KeyDown(gpui::KeyDownEvent {
                         keystroke: gpui::Keystroke::parse("ctrl-s").unwrap(),
@@ -2363,6 +2459,14 @@ impl Check {
                         == Some(app(cx).notes.list(&s.meta)),
                     "本地笔迹回读不一致"
                 );
+                let meta = s.meta.clone();
+                shortcut(w, cx, "ctrl-z");
+                ensure!(
+                    app(cx).notes.list(&meta).is_empty() && app(cx).notes.dirty(&meta.path),
+                    "写回后撤销失效"
+                );
+                shortcut(w, cx, "ctrl-y");
+                ensure!(!app(cx).notes.dirty(&meta.path), "重做未回到保存点");
                 println!(
                     "墨迹预览、撤销重做、本地回读、热重载与抹茶主题 OK；Ctrl+S 临时副本原子写回 {:.1} ms",
                     self.since.elapsed().as_secs_f64() * 1000.

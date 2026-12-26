@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -207,6 +207,7 @@ dependencies = [
  "asakoview-text",
  "asakoview-update",
  "async-channel",
+ "base64",
  "embed-resource",
  "encoding_rs",
  "gpui",
@@ -228,6 +229,7 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "webview2-com",
  "windows 0.62.2",
  "windows-sys 0.61.2",
  "zip",
@@ -237,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -251,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -271,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -291,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -302,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rhai",
@@ -311,11 +313,12 @@ dependencies = [
  "tempfile",
  "time",
  "toml 0.9.12+spec-1.1.0",
+ "ureq",
 ]
 
 [[package]]
 name = "asakoview-shell"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "asakoview-core",
  "windows 0.62.2",
@@ -324,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -336,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -5782,6 +5785,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c071456adef4aca59bf6a583c46b90ff5eb0b4f758fc347cea81290288f37ce1"
 dependencies = [
  "libwebp-sys",
+]
+
+[[package]]
+name = "webview2-com"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f89fca7a704cee10dcb3654c1dbb8941d1783132f1917358af75bec37a7d7e6"
+dependencies = [
+ "webview2-com-macros",
+ "webview2-com-sys",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "webview2-com-macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67a921c1b6914c367b2b823cd4cde6f96beec77d30a939c8199bb377cf9b9b54"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "webview2-com-sys"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb"
+dependencies = [
+ "thiserror",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

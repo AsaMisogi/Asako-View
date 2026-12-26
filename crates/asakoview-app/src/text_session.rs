@@ -17,6 +17,8 @@ pub struct TabEntry {
 #[allow(clippy::large_enum_variant)]
 pub enum TabContent {
     Home,
+    /// 视图与原生标签共用激活、拖动和关闭逻辑，但绝不能进入 PDF/文本命令通道。
+    Extension(extensions::Page),
     Picture(picture::Picture),
     Pdf(DocumentSession),
     Text(TextSession),
@@ -41,6 +43,9 @@ pub fn mode_labels(kind: DocumentKind) -> [&'static str; 2] {
 }
 
 impl TabEntry {
+    pub fn is_surface(&self) -> bool {
+        matches!(self.content, TabContent::Home | TabContent::Extension(_))
+    }
     pub fn mode_labels(&self) -> [&'static str; 2] {
         mode_labels(match &self.content {
             TabContent::Pdf(s) => s.meta.kind,
@@ -71,7 +76,7 @@ impl TabEntry {
             TabContent::Text(s) => s.file.borrow().is_dirty(),
             TabContent::Pdf(s) => s.capabilities().save_back && notes.dirty(&s.meta.path),
             TabContent::Picture(s) => s.editor.dirty(),
-            TabContent::Home => false,
+            TabContent::Home | TabContent::Extension(_) => false,
         }
     }
     pub fn picture(&self) -> Option<&picture::Picture> {
@@ -149,6 +154,7 @@ impl TabEntry {
     }
     pub fn path(&self) -> Option<PathBuf> {
         match &self.content {
+            TabContent::Extension(page) => page.path.clone(),
             TabContent::Text(s) => s.file.borrow().path.clone(),
             TabContent::Pdf(s) => Some(s.meta.path.clone()),
             TabContent::Picture(s) => (!s.path.as_os_str().is_empty()).then(|| s.path.clone()),
@@ -157,6 +163,7 @@ impl TabEntry {
     }
     pub fn title(&self) -> String {
         match &self.content {
+            TabContent::Extension(page) => page.title.clone(),
             TabContent::Text(s) => s.file.borrow().title(),
             TabContent::Pdf(s) => filename(&s.meta.path),
             TabContent::Picture(s) if s.path.as_os_str().is_empty() => tr("批量编辑").into(),
@@ -917,7 +924,9 @@ impl WorkspaceWindow {
         if activate {
             self.activate(id, w, cx);
         }
-        self.hook(id, asakoview_plugin::Hook::OpenDocument, w, cx);
+        if !tab(cx, id).is_surface() {
+            self.hook(id, asakoview_plugin::Hook::OpenDocument, w, cx);
+        }
     }
 }
 impl AppState {

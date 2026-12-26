@@ -266,7 +266,28 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
         .recv_blocking()??;
     let reopened = engine.open(path.clone()).recv_blocking()??;
     assert_eq!(paint(reopened.id)?.bgra, image.bgra);
-    for id in [doc.id, saved.id, local.id, reopened.id] {
+
+    // 在侧栏删去另一页最后一条标注，再保存两次，期间那页从未进入热页缓存。
+    // 第二次写回时页索引已收缩，但仍打开的阅读句柄指向替换前的文件。
+    let cold = engine
+        .open_layer(path.clone(), Some(layer.clone()))
+        .recv_blocking()??;
+    engine
+        .save_annotations(cold.id, None, layer.clone(), vec![])
+        .recv_blocking()??;
+    layer.pages.clear();
+    engine
+        .save_annotations(cold.id, None, layer, vec![])
+        .recv_blocking()??;
+    let cleared = engine.open(path).recv_blocking()??;
+    let clean = paint(cleared.id)?;
+    assert_eq!(changed(&clean, 45, 450), 0, "磁盘仍有已删除标注");
+    assert_eq!(
+        changed(&paint(cold.id)?, 45, 450),
+        0,
+        "旧底图不应复现已删除标注"
+    );
+    for id in [doc.id, saved.id, local.id, reopened.id, cold.id, cleared.id] {
         engine.close(id).recv_blocking()??;
     }
     Ok(())

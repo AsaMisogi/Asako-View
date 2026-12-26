@@ -187,29 +187,56 @@ impl std::fmt::Display for MergeConflict {
 }
 impl std::error::Error for MergeConflict {}
 
-/// 只记录本次操作改变的标注。新增时 before=None，删除时 after=None。
+/// 只记录本次操作改变的对象。默认是单条标注（新增前或删除后为 None）；
+/// 阅读器以 Vec<LocalMark> 同时保留摘录，并让一次“高亮 + 批注”成为一个撤销单位。
 #[derive(Clone, Debug, PartialEq)]
-pub struct Edit {
-    pub before: Option<Annotation>,
-    pub after: Option<Annotation>,
+pub struct Edit<T = Option<Annotation>> {
+    pub before: T,
+    pub after: T,
+}
+
+impl Edit<Vec<LocalMark>> {
+    /// 界面和本地写者使用完全相同的增量。先移除旧对象，再按页码和 ID
+    /// 插入新对象；即使是修改同一条备注，也不在每次提交时重排整本书。
+    pub fn apply(&self, items: &mut Vec<LocalMark>) {
+        for old in &self.before {
+            if let Some(i) = items
+                .iter()
+                .position(|m| m.annotation.id == old.annotation.id)
+            {
+                items.remove(i);
+            }
+        }
+        let key = |m: &LocalMark| (m.annotation.page, m.annotation.id);
+        for new in &self.after {
+            let at = items.partition_point(|m| key(m) < key(new));
+            items.insert(at, new.clone());
+        }
+    }
 }
 
 /// 每个文档一个历史栈。undo/redo 返回要应用的编辑，调用方按 id 覆盖或删除，
 /// 避免拖动画笔时每一步都复制整本书。
 #[derive(Default, Debug)]
-pub struct UndoRedoStack {
-    past: Vec<Edit>,
-    future: Vec<Edit>,
+pub struct UndoRedoStack<T = Option<Annotation>> {
+    past: Vec<Edit<T>>,
+    future: Vec<Edit<T>>,
 }
-impl UndoRedoStack {
-    pub fn record(&mut self, edit: Edit) {
+impl<T: PartialEq + Clone> UndoRedoStack<T> {
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+    pub fn record(&mut self, edit: Edit<T>) {
         if edit.before == edit.after {
             return;
         }
         self.past.push(edit);
         self.future.clear();
     }
-    pub fn undo(&mut self) -> Option<Edit> {
+    pub fn undo(&mut self) -> Option<Edit<T>> {
         let edit = self.past.pop()?;
         let reverse = Edit {
             before: edit.after.clone(),
@@ -218,7 +245,7 @@ impl UndoRedoStack {
         self.future.push(edit);
         Some(reverse)
     }
-    pub fn redo(&mut self) -> Option<Edit> {
+    pub fn redo(&mut self) -> Option<Edit<T>> {
         let edit = self.future.pop()?;
         self.past.push(edit.clone());
         Some(edit)

@@ -46,7 +46,7 @@
 - **One window for daily reading and light editing**: Manage PDFs, PPT / PPTX presentations, images & animations, Markdown, plain text, code, JSON, Word, Excel, e-books, and comics in unified tabs instead of juggling half a dozen apps.
 - **Native speed, smooth even on huge files**: No embedded browser engine. Hundreds of PDF pages are rasterized on demand; smooth zooming up to **6400%** keeps fine text razor-sharp, and multi-hundred-megapixel canvases stream lossless tiles for only what is visible.
 - **Flexible split view, read side by side**: Drag any tab to the left or right edge of the viewport to compare side by side, add more panes, switch to top/bottom stacking, enable synchronized scrolling, tear off independent windows, or press `F10` for a frameless floating content window.
-- **Non-destructive by default**: Single-image editing exports copies; batch editing defaults to copies and asks for explicit confirmation before overwriting originals. In-place saves for text, Office, and PDF verify disk versions first and write via atomic temp-file replacement. All settings and annotations are stored separately from the application binaries.
+- **Non-destructive by default**: The built-in single-image editor exports copies; batch editing defaults to copies and asks for explicit confirmation before overwriting originals. In-place saves for text, Office, and PDF verify disk versions first and write via atomic temp-file replacement. All settings and annotations are stored separately from the application binaries.
 - **Calm, uncluttered, and customizable**: Hovering over tabs never pops up intrusive file paths over your content. Four warm built-in themes, four independently searchable font roles, custom themes, and open Rhai script plugins are supported out of the box.
 
 ---
@@ -112,7 +112,8 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
   <img src="docs/media/demo-pdf-zoom.gif" alt="Smooth PDF page scrolling and cursor-anchored zoom demonstration" width="90%" />
 </p>
 
-- **Complete annotation toolkit**: Select text to add **4-color highlights (Amber / Sage / Sky / Rose), underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (4 colors × 3 stroke widths, works on scanned PDFs too), with full `Ctrl+Z` / `Ctrl+Y` undo/redo.
+- **Complete annotation toolkit**: Select text to add **4-color highlights (Amber / Sage / Sky / Rose), underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (4 colors × 3 stroke widths, works on scanned PDFs too).
+- **Undo and redo**: On a PDF page, press `Ctrl+Z` to undo or `Ctrl+Y` / `Ctrl+Shift+Z` to redo. Each PDF keeps its own history while open, even after saving. Press `Ctrl+S` again to apply an undo to the file on disk.
 - **Sidebar & dual navigation rail**: Browse table of contents, page thumbnails, and annotations on the left; switch the right rail between a slim scrollbar and a thumbnail minimap with orange search ticks and colored annotation markers.
 - **Safe write-back & text extraction**: Annotations save continuously to a local notebook without modifying the source PDF; press `Ctrl+S` to write back atomically (with zero flicker) or `Ctrl+Shift+S` to save an annotated copy. Press `Ctrl+E` to inspect extracted page text and export `.txt` in the background.
 
@@ -120,7 +121,7 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
   <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF annotations panel, 4-color highlights, underlines, strikethroughs, ink, notes, and thumbnail rail" width="96%" />
 </p>
 
-The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Under dark themes, toggle **Night paper invert** for comfortable late-night reading.
+The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Turn on **Night pages** to invert PDF page colors independently of the app theme.
 
 <p align="center">
   <img src="docs/media/04-pdf-double-night.png" alt="Obsidian dark theme with night paper invert, double-page spread, and page layout menu" width="96%" />
@@ -147,7 +148,8 @@ Multi-frame **GIF, animated WebP, and APNG** files automatically reveal an **ani
 
 Right-click images in Windows File Explorer to choose **Edit with AsakoView** or **Batch edit with AsakoView** (configurable in **Settings → File types** as direct top-level items, a submenu, or disabled).
 
-- **Single-image editor (`Ctrl+E`)**: Crop, rotate, flip, draw with pen/arrows, apply mosaic/Gaussian blur, place multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
+- **Single-image editor (`Ctrl+E` by default)**: Crop, rotate, flip, draw with pen/arrows, apply mosaic/Gaussian blur, place multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
+- **External editor**: Choose an app's `.exe` under **Settings → System → External image editor (global)**. Click its button in the single-image editor to open the original file, without any unexported edits. To go straight to that app, set **Ctrl+E for images** to **External editor**. In the viewer, `Ctrl+S` still opens the built-in editor.
 - **Batch editor**: Opens in an independent window. Check files (`Shift+Click` range select), inspect per-image crops, preview encoded output and file size with real-time quality/lossless adjustment, configure folders, prefixes/suffixes, and sequential numbering, track per-file progress, and retry only failed or unfinished items in one click. Defaults to non-destructive copies; in-place overwrite requires explicit re-confirmation.
 
 <p align="center">
@@ -198,7 +200,9 @@ Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with 
 
 ### 7. Four Built-in Themes, Bilingual Font Search, Plugins & System Integration
 
-Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (OLED)** themes, customize 4 font roles with bilingual font search, adjust `85%–140%` global UI scaling, toggle **Reduce motion**, and switch between **简体中文, 繁體中文, English, and 日本語** live in Settings (`Ctrl+,`).
+New profiles follow Windows app mode by default, switching between **Paper** (light) and **Obsidian** (dark) without a restart. Upgrades keep your previous theme. Enable **Follow system theme** in the theme menu or **Settings → Appearance & fonts** separately for ordinary windows and each workspace. Picking a theme manually, including **Sepia** or **Midnight (OLED)**, turns off automatic switching.
+
+In Settings (`Ctrl+,`), customize four font roles with bilingual font search, adjust `85%–140%` global UI scaling, toggle **Reduce motion**, and switch between **简体中文, 繁體中文, English, and 日本語**.
 
 <p align="center">
   <img src="docs/media/16-themes-4grid.png" alt="Four built-in themes: Paper, Sepia, Obsidian, and Midnight" width="96%" />
@@ -209,7 +213,8 @@ Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (
 
 <br />
 
-- **Plugins & Themes**: Discover public `asakoview-plugin` GitHub repositories in **Settings → Plugins → Marketplace**, install zero-code `theme.toml` themes or Rhai script plugins, inspect the built-in Console log, or start with `--safe-mode`. Marketplace plugins start disabled; manually copied plugins may run when scanned. Scripts run with your Windows account's permissions and can read or change files and run commands — enable only plugins you trust.
+- **Extension bar and views**: Try one of three offline examples in **Settings → Plugins → Marketplace**. Enable **Orbit** and click the cube to inspect an OBJ model in a tab or set it as Home. Click the puzzle icon to fold the bar, right-click to manage it, or choose always visible, hidden, hover or hide when empty. Interactive views load WebView2 on demand; native reading, themes and scripts do not require it.
+- **[Plugin development and discovery](docs/PLUGINS.md)**: Paste a public GitHub repository or discover projects tagged `asakoview-plugin`. Marketplace installs and new API 2 plugins start disabled. Views can access the network. Rhai scripts run with your Windows account's permissions, including file and process access. Only enable trusted plugins; use `--safe-mode` to skip them at startup.
 - **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (331 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click. Note: Windows 11 modern context menu items require the Explorer extension from the installer (otherwise Explorer falls back to the classic menu).
 - **Signed Updates & `.asakoviewbak` Backups**: Automatic background update check on startup with clear Home & Titlebar **View update** buttons that jump straight to Settings → About (optional, never auto-downloads or installs without approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with rollback support, and one-click backup/restore of your settings, annotations, and plugins.
 
@@ -254,7 +259,7 @@ Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/r
 | `Ctrl + \` / Drag tab to edge | Split view / dock multiple panes |
 | `F10` / `Esc` | Toggle borderless content window / close overlays or exit borderless |
 | `F11` / `Ctrl + Shift + B` | Immersive mode / toggle toolbars |
-| `Ctrl + E` | Toggle View / Source (or Extracted Text); enter Image Editor while viewing images |
+| `Ctrl + E` | Toggle View / Source (or Extracted Text); for images, open the built-in editor by default or your chosen external editor |
 | `Ctrl + O` / `Ctrl + Shift + O` | Open file / open in a new window |
 | `Ctrl + N` / `Ctrl + T` / `Alt + Home` | New Markdown draft / new Desk Home tab / jump to Desk Home |
 | `Ctrl + Shift + E` / `Ctrl + D` | Toggle File Tree / open Favorites |

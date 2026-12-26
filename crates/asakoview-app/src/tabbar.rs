@@ -4,6 +4,10 @@ use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, WindowControlArea};
 mod dock;
 pub use dock::{TabDockTarget, window_closed};
 const TAB: f32 = 226.;
+// 狭窄时一格正好占满滚动视口。绘制、拖拽、跨窗命中必须用同一个步长。
+fn tab_span(width: f32) -> f32 {
+    width.clamp(104., TAB)
+}
 pub const SETTINGS_TITLE: f32 = 36.;
 const LEFT: f32 = 45.;
 const MODE: f32 = 34.;
@@ -186,6 +190,8 @@ impl WorkspaceWindow {
                 w.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
                     if phase.capture() {
                         let _ = brake.update(cx, |this, cx| {
+                            // 前一次抬键可能发生在别的窗口；新一次按下不能覆盖未入栈的笔迹。
+                            this.finish_ink(cx);
                             if this.cancel_tab_drag(cx) {
                                 cx.notify();
                             }
@@ -203,6 +209,8 @@ impl WorkspaceWindow {
                             cx.notify();
                         }
                         if e.pressed_button.is_none() {
+                            // 捕获丢失后鼠标回到窗口时不补画悬空的最后一段。
+                            this.finish_ink(cx);
                             this.hud_pointer(e.position, w, cx);
                             return;
                         }
@@ -264,7 +272,7 @@ impl WorkspaceWindow {
                                 {
                                     let to = ((f32::from(p.x - this.tab_scroll.offset().x)
                                         - this.tabs_left(cx))
-                                        / TAB)
+                                        / this.last_tab_span())
                                         as usize;
                                     let to = to.min(this.nav.tabs.len() - 1);
                                     if from != to {
@@ -286,6 +294,13 @@ impl WorkspaceWindow {
                     let _ = entity.update(cx, |this, cx| {
                         if this.ui.icons.get_mut().release() {
                             cx.notify();
+                        }
+                        if let Some(Drag::Ink(id)) = this.drag {
+                            if e.button == MouseButton::Left && this.nav.reading() == Some(id) {
+                                this.extend_ink(id, e.position, cx);
+                            }
+                            this.finish_ink(cx);
+                            return;
                         }
                         let Some(drag) = this.drag.take() else {
                             return;
@@ -344,16 +359,6 @@ impl WorkspaceWindow {
                             s.release(now);
                             state(cx).remember(id);
                         }
-                        if let Drag::Ink(id) = drag {
-                            if this.nav.reading() == Some(id) {
-                                this.extend_ink(id, e.position, cx);
-                                this.finish_ink(id, cx);
-                            } else if let Some(s) =
-                                state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
-                            {
-                                s.draft = None;
-                            }
-                        }
                         if let Drag::Tab(d) = drag {
                             dock::set_target(None, cx);
                             if d.started && e.button == MouseButton::Left && outside(e.position, w)
@@ -385,6 +390,9 @@ impl WorkspaceWindow {
         .size_0()
     }
     // 工具栏被 F11 或偏好隐藏时，把唯一的主页入口移到标题栏；拖拽索引共用同一原点。
+    fn last_tab_span(&self) -> f32 {
+        tab_span(f32::from(self.tab_scroll.bounds().size.width))
+    }
     fn tabs_left(&self, cx: &App) -> f32 {
         LEFT + if self.header(cx) == 36. { 36. } else { 0. }
             + if self.workspace_badge { 120. } else { 48. }
@@ -488,7 +496,7 @@ impl WorkspaceWindow {
     }
     /// 小于工作台最小宽度时，原有标签区有可能只剩十几个像素。
     /// 显示当前文件名和未保存状态，保留拖窗、切换标签和系统窗口按钮。
-    fn compact_title(&self, w: &Window, cx: &Context<Self>) -> Div {
+    fn compact_title(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let width = f32::from(w.viewport_size().width);
         let mut bar = row().flex_none().w_full().h(px(36.)).bg(t.chrome);
@@ -533,6 +541,9 @@ impl WorkspaceWindow {
                 ));
             }
         }
+        // 给文件名与窗口控件留足空间后，紧凑模式也可快速召回扩展。
+        let (extensions, _) = self.extension_bar(width - 396., cx);
+        bar = bar.children(extensions);
         // 紧凑栏通过提示显示版本及实际动作。
         if let Some((_, tip)) = app(cx).updates.reminder() {
             bar = bar.child(
@@ -622,11 +633,30 @@ impl WorkspaceWindow {
         let reserve = if trial.is_some() { 100. } else { 0. }
             + if self.split.is_some() { 60. } else { 0. }
             + if update.is_some() { 116. } else { 0. };
-        let width = (f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330. - reserve)
+        // 从可拖动留白开始让位，窄窗仍保留标签和窗口控制键。
+        let available = f32::from(w.viewport_size().width) - self.tabs_left(cx) - 330. - reserve;
+        // 无标签时直接使用留白。有标签时优先保证一格可读；若再窄就用紧凑标题，
+        // 而不是保留一截看不到修改点和关闭键的文件名。
+        let occupied = !self.nav.tabs.is_empty();
+        if occupied && available < 104. {
+            self.reveal = true;
+            return self.compact_title(w, cx);
+        }
+        let budget = if occupied {
+            (available - 136.).max((available - 104.).min(98.))
+        } else {
+            available
+        };
+        let (extension_bar, bar_width) = self.extension_bar(budget, cx);
+        let width = (available - bar_width)
             .max(0.)
             .min(TAB * self.nav.tabs.len() as f32);
         // 缩窄窗口时也让活动标签的右端（修改标记和关闭键）留在可见区域。
-        if self.reveal || px(width) < self.tab_scroll.bounds().size.width {
+        let span = tab_span(width);
+        if self.reveal
+            || span != self.last_tab_span()
+            || px(width) < self.tab_scroll.bounds().size.width
+        {
             self.reveal = false;
             if let Some(i) = self
                 .nav
@@ -635,7 +665,7 @@ impl WorkspaceWindow {
                 .position(|&id| Some(id) == self.nav.active)
             {
                 let x = f32::from(self.tab_scroll.offset().x);
-                let offset = x.min(width - (i + 1) as f32 * TAB).max(-(i as f32) * TAB);
+                let offset = x.min(width - (i + 1) as f32 * span).max(-(i as f32) * span);
                 self.tab_scroll.set_offset(point(px(offset), px(0.)));
             }
         }
@@ -655,15 +685,15 @@ impl WorkspaceWindow {
             }));
         for &id in &self.nav.tabs {
             let s = tab(cx, id);
-            let active = self.nav.reading() == Some(id)
-                || self.nav.active == Some(id) && matches!(s.content, TabContent::Home);
+            let active =
+                self.nav.reading() == Some(id) || self.nav.active == Some(id) && s.is_surface();
             let glyph = s.icon();
             if matches!(self.drag,Some(Drag::Tab(d)) if d.id==id && d.started) {
                 tabs = tabs.child(
                     row()
                         .flex_none()
                         .relative()
-                        .w(px(TAB))
+                        .w(px(span))
                         .h_full()
                         .child(
                             div()
@@ -694,7 +724,7 @@ impl WorkspaceWindow {
                 .group("tab")
                 .relative()
                 .flex_none()
-                .w(px(TAB))
+                .w(px(span))
                 .mt(px(4.))
                 .h(px(32.))
                 .px(px(9.))
@@ -787,7 +817,7 @@ impl WorkspaceWindow {
                             return;
                         };
                         let left = this.tabs_left(cx)
-                            + original as f32 * TAB
+                            + original as f32 * this.last_tab_span()
                             + f32::from(this.tab_scroll.offset().x);
                         // 先保留当前正文。否则一按下第三个标签，原有两栏已经被切走，
                         // 无法再把它拖入原来的布局。普通单击在抬键时完成切换。
@@ -938,7 +968,7 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(|this, _, w, cx| this.view_update(w, cx))),
             );
         }
-        bar = bar.child(self.button_in(
+        bar = bar.children(extension_bar).child(self.button_in(
             anim::IconId("tab", "star", 0),
             tr("收藏夹|Ctrl+D"),
             Cmd::Favorites,
@@ -1026,7 +1056,7 @@ impl WorkspaceWindow {
             // 放在滚动裁剪区外；空栏也有槽，末端、滚出视口的插槽贴住可见边缘。
             let left = self.tabs_left(cx);
             let x = left
-                + (d.insert_index as f32 * TAB + f32::from(self.tab_scroll.offset().x))
+                + (d.insert_index as f32 * span + f32::from(self.tab_scroll.offset().x))
                     .clamp(0., width.max(0.));
             bar = bar.child(
                 div()

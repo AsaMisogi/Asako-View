@@ -16,10 +16,47 @@ pub enum Placement {
 }
 #[derive(Debug, Deserialize)]
 pub struct Command {
+    /// v1 默认读取全文并要求文档；v2 显式选择所需上下文，独立命令无需伪造文档。
+    pub context: Option<Snapshot>,
+    pub requires_document: Option<bool>,
     pub id: String,
     pub title: String,
     pub entry: String,
     pub placement: Vec<Placement>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Snapshot {
+    Metadata,
+    Selection,
+    Document,
+}
+
+#[derive(Debug, Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Location {
+    #[default]
+    Tab,
+    Sidebar,
+}
+
+/// 视图只登记一个本地入口。宿主决定何时创建画面，只有用户能选择默认主页。
+#[derive(Debug, Deserialize)]
+pub struct View {
+    pub id: String,
+    pub title: String,
+    pub page: PathBuf,
+    #[serde(default)]
+    pub location: Location,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// 可选的可信 Rhai 后端。网页不能指定任意脚本函数名。
+    pub handler: Option<String>,
+}
+
+fn legacy() -> u8 {
+    1
 }
 
 /// 值是插件入口脚本中的函数名；不声明即不订阅。一次事件按插件发现顺序分发。
@@ -60,6 +97,14 @@ impl Hooks {
 }
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
+    #[serde(default = "legacy")]
+    pub api: u8,
+    /// 扩展栏每包装一个主按钮。图标只接受 24 × 24 坐标系的 SVG 路径，不接受外部资源。
+    pub icon: Option<String>,
+    pub launcher: Option<String>,
+    #[serde(default)]
+    pub views: Vec<View>,
+    pub context: Option<Snapshot>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -76,6 +121,25 @@ pub struct Manifest {
     #[serde(default)]
     pub hooks: Hooks,
 }
+impl Manifest {
+    pub fn scripted(&self) -> bool {
+        self.entry.is_some()
+            || !self.commands.is_empty()
+            || self.hooks.entries().next().is_some()
+            || self.views.iter().any(|v| v.handler.is_some())
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        self.context.unwrap_or(if self.api == 1 {
+            Snapshot::Document
+        } else {
+            Snapshot::Metadata
+        })
+    }
+    pub fn requires_document(&self, command: &Command) -> bool {
+        command.requires_document.unwrap_or(self.api == 1)
+    }
+}
+
 #[derive(Debug)]
 pub struct Plugin {
     /// 市场安装后必须明确启用，即使设置尚未落盘也不能自动执行。
@@ -116,7 +180,7 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
             (|| -> Result<Plugin> {
                 let manifest: Manifest = toml::from_str(&source?)?;
                 let pending = directory.join(PENDING).try_exists()?;
-                let enabled = !pending && !disabled.contains(&manifest.id);
+                let enabled = manifest.api == 1 && !pending && !disabled.contains(&manifest.id);
                 Ok(Plugin {
                     pending,
                     directory,

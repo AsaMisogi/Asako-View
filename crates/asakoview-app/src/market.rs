@@ -23,6 +23,7 @@ pub struct Item {
     pub author: String,
     pub version: String,
     pub script: bool,
+    pub views: bool,
     sample: bool,
 }
 
@@ -56,6 +57,11 @@ impl Item {
 
 fn sample(id: &str) -> (&'static str, &'static str, &'static str) {
     match id {
+        "orbit" => (
+            include_str!("../../../plugins/orbit/plugin.toml"),
+            "index.html",
+            include_str!("../../../plugins/orbit/index.html"),
+        ),
         "markdown-quote" => (
             include_str!("../../../plugins/markdown-quote/plugin.toml"),
             "main.rhai",
@@ -165,6 +171,7 @@ fn valid_path(path: &str) -> bool {
 
 fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
     let m: Manifest = toml::from_str(std::str::from_utf8(data)?)?;
+    asakoview_plugin::validate(&m)?;
     ensure!(
         storage::valid_component(&m.id)
             && !m.id.contains('/')
@@ -178,18 +185,9 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
             && m.description.len() <= 4096,
         "plugin.toml"
     );
-    let script = m.entry.is_some()
-        || !m.commands.is_empty()
-        || [
-            asakoview_plugin::Hook::Load,
-            asakoview_plugin::Hook::OpenDocument,
-            asakoview_plugin::Hook::SaveDocument,
-            asakoview_plugin::Hook::Selection,
-            asakoview_plugin::Hook::ModeChange,
-        ]
-        .iter()
-        .any(|h| m.hooks.entry(*h).is_some());
-    let mut files = vec![];
+    let script = m.scripted();
+    let views = !m.views.is_empty();
+    let mut files: Vec<PathBuf> = m.views.iter().map(|v| v.page.clone()).collect();
     if let Some(p) = m.theme {
         files.push(p);
     }
@@ -213,6 +211,7 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
             description: m.description,
             author: m.author,
             script,
+            views,
             sample,
         },
         files,
@@ -220,7 +219,7 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
 }
 
 pub fn examples() -> Vec<Item> {
-    ["matcha-paper-theme", "markdown-quote"]
+    ["matcha-paper-theme", "markdown-quote", "orbit"]
         .into_iter()
         .map(|id| {
             parse(OFFICIAL, sample(id).0.as_bytes(), true)
@@ -351,6 +350,7 @@ fn prepare(item: &Item, user: &Path) -> Result<tempfile::TempDir> {
         actual.id == item.id
             && actual.version == item.version
             && actual.script == item.script
+            && actual.views == item.views
             && actual.name == item.name
             && actual.author == item.author,
         "plugin.toml"
@@ -547,7 +547,7 @@ mod tests {
             assert!(publish(prepare(&item, root.path())?, root.path(), &item).is_err());
         }
         let c = Catalog::discover(&[root.path().join("plugins")], &[]);
-        assert_eq!(c.installed.len(), 2);
+        assert_eq!(c.installed.len(), examples().len());
         assert!(
             c.installed
                 .iter()

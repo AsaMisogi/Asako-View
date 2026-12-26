@@ -277,6 +277,25 @@ pub struct FavoriteGroup {
     pub name: String,
     pub paths: Vec<PathBuf>,
 }
+
+/// 程序路径是本机选择，不随工作区文件分发。清除程序时也一并撤回快捷键委托。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalImageEditor {
+    pub executable: PathBuf,
+    #[serde(default)]
+    pub ctrl_e: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionBar {
+    Always,
+    Hidden,
+    Hover,
+    #[default]
+    WhenAvailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -288,6 +307,7 @@ pub struct AppConfig {
     pub workspaces: Vec<Workspace>,
     pub focused_workspace: Option<String>,
     pub route_workspaces: bool,
+    pub external_image_editor: Option<ExternalImageEditor>,
     pub language: Language,
     pub check_updates: bool,
     pub update_source: UpdateSource,
@@ -300,6 +320,13 @@ pub struct AppConfig {
     pub recent_files: Vec<PathBuf>,
     pub bookmarks: Vec<Bookmark>,
     pub disabled_plugins: Vec<String>,
+    /// v2 需要显式启用。许可绑定清单版本与权限，不能靠覆盖清单静默新增本机能力。
+    pub extension_grants: Vec<String>,
+    /// 仅保存用户亲自选定的插件/视图，不改变原生首页的任何偏好。
+    pub extension_home: Option<String>,
+    /// 只有用户主动设置时，扩展才优先于 PDF/图片等内置格式或另一个同后缀扩展。
+    pub extension_overrides: std::collections::BTreeMap<String, String>,
+    pub extension_bar: ExtensionBar,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,7 +372,12 @@ pub struct WindowPrefs {
     #[serde(default)]
     pub scroll_mode: ScrollMode,
     pub page_gap: f64,
+    /// 只保存手动选择。系统变色时不改这里，关掉跟随后还能恢复原来的主题。
     pub theme_id: String,
+    /// 全新配置用 Default 的 true；旧 TOML 缺少此字段时按 bool::default() 读取，
+    /// 保留升级前普通窗口、各工作区分别选定的内置或扩展主题。
+    #[serde(default)]
+    pub follow_system_theme: bool,
     pub dark_invert: bool,
     /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
     pub reduce_motion: bool,
@@ -364,6 +396,7 @@ impl Default for AppConfig {
             focused_workspace: None,
             check_updates: true,
             route_workspaces: true,
+            external_image_editor: None,
             language: Language::System,
             update_source: UpdateSource::Auto,
             text_bookmarks: vec![],
@@ -382,6 +415,10 @@ impl Default for AppConfig {
             recent_files: vec![],
             bookmarks: vec![],
             disabled_plugins: vec![],
+            extension_grants: vec![],
+            extension_home: None,
+            extension_overrides: Default::default(),
+            extension_bar: Default::default(),
         }
     }
 }
@@ -430,6 +467,7 @@ impl Default for WindowPrefs {
             scroll_mode: Default::default(),
             page_gap: 0.,
             theme_id: "paper".into(),
+            follow_system_theme: true,
             dark_invert: false,
             reduce_motion: false,
             window_shadow: true,
@@ -603,7 +641,7 @@ fn merge_settings(
     if base == local {
         return;
     }
-    if field != "last_session"
+    if !matches!(field, "last_session" | "external_image_editor")
         && let (Value::Object(b), Value::Object(l), Value::Object(d)) = (base, local, &mut *disk)
     {
         for key in b.keys().filter(|k| !l.contains_key(*k)) {
@@ -641,7 +679,7 @@ fn merge_settings(
         let key = match field {
             "bookmarks" | "text_bookmarks" => Some("path"),
             "workspaces" | "favorites" => Some("name"),
-            "paths" | "disabled_plugins" => None,
+            "paths" | "disabled_plugins" | "extension_grants" => None,
             _ => {
                 *d = l.clone();
                 return;
@@ -688,6 +726,29 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_theme_defaults_only_for_new_profiles() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        assert!(AppConfig::load(&path)?.follow_system_theme);
+        assert!(WindowPrefs::workspace().follow_system_theme);
+        std::fs::write(
+            &path,
+            "theme_id='paper'\n[[workspaces]]\nname='W'\npaths=[]\n[workspaces.prefs]\ntheme_id='matcha-paper'",
+        )?;
+        let mut c = AppConfig::load(&path)?;
+        assert!(!c.follow_system_theme);
+        assert!(!c.prefs(Some("W")).follow_system_theme);
+        c.follow_system_theme = true;
+        c.save(&path)?;
+        let restored = AppConfig::load(&path)?;
+        assert!(restored.follow_system_theme);
+        let other = restored.prefs(Some("W"));
+        assert!(!other.follow_system_theme);
+        assert_eq!(other.theme_id, "matcha-paper");
+        Ok(())
+    }
+
     #[test]
     fn workspace_export_roundtrip_keeps_only_one_profile() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

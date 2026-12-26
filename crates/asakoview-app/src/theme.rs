@@ -1,7 +1,7 @@
 //! 颜色顺序与 DESIGN_SYSTEM 表格逐行对齐。排版、图标线宽、提示和点击热区在这里统一。
 use super::*;
 use anim::IconId;
-use gpui::{Rgba, Stateful};
+use gpui::{Rgba, Stateful, WindowAppearance};
 pub use icons::{icon, logo};
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -93,14 +93,71 @@ pub fn window_prefs<'a>(w: &Window, cx: &'a App) -> &'a WindowPrefs {
     let a = app(cx);
     a.config.prefs(a.routing.name(w))
 }
+/// Windows 已由 GPUI 监听 WM_SETTINGCHANGE。每个窗口用自己的初始外观启动，
+/// 后续随系统通知更新，避免绘制每个图标时都去查询 Windows UISettings。
+pub fn observe_system_theme(w: &mut Window, cx: &mut Context<WorkspaceWindow>) {
+    state(cx).system_appearance = w.appearance();
+    cx.observe_window_appearance(w, |_, w, cx| {
+        state(cx).system_appearance = w.appearance();
+        // 同一轮系统广播会送达各个窗口，只重绘跟随系统的窗口和设置页。
+        if prefs(cx).follow_system_theme {
+            cx.notify();
+        }
+    })
+    .detach();
+}
+
+/// 始终解析到可用的具体主题：语法色、扩展上下文与预览都与当前画面一致。
+/// 系统主题不占用扩展的 ID，也不与独立的 PDF 纸面反色开关联动。
+pub fn active_theme<'a>(cx: &'a App, prefs: &WindowPrefs) -> &'a Swatch {
+    resolve_theme(app(cx), prefs)
+}
+fn resolve_theme<'a>(a: &'a AppState, prefs: &WindowPrefs) -> &'a Swatch {
+    let id = if prefs.follow_system_theme {
+        match a.system_appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => "obsidian",
+            WindowAppearance::Light | WindowAppearance::VibrantLight => "paper",
+        }
+    } else {
+        &prefs.theme_id
+    };
+    let list = &a.mods.themes;
+    list.iter().find(|t| t.id == id).unwrap_or(&list[0])
+}
 pub fn colors(cx: &App, prefs: &WindowPrefs) -> Theme {
-    let id = &prefs.theme_id;
-    let list = &app(cx).mods.themes;
-    let mut theme = list.iter().find(|t| &t.id == id).unwrap_or(&list[0]).colors;
-    if let Some(palette) = prefs.syntax_colors.get(id) {
+    let swatch = active_theme(cx, prefs);
+    let mut theme = swatch.colors;
+    if let Some(palette) = prefs.syntax_colors.get(&swatch.id) {
         theme.syntax = *palette;
     }
     theme
+}
+
+#[test]
+fn following_system_preserves_manual_theme_and_inversion() {
+    use WindowAppearance::*;
+    let mut a = AppState::new(true);
+    a.mods.themes.push(tokens("user-theme", "测试", [0; 9]));
+    a.config.theme_id = "user-theme".into();
+    a.config.dark_invert = true;
+    let mut pinned = WindowPrefs::workspace();
+    pinned.theme_id = "midnight".into();
+    pinned.follow_system_theme = false;
+    for (appearance, expected) in [
+        (Light, "paper"),
+        (Dark, "obsidian"),
+        (VibrantDark, "obsidian"),
+        (VibrantLight, "paper"),
+    ] {
+        a.system_appearance = appearance;
+        assert_eq!(resolve_theme(&a, &a.config).id, expected);
+        assert_eq!(resolve_theme(&a, &pinned).id, "midnight");
+    }
+    a.config.follow_system_theme = false;
+    assert_eq!(resolve_theme(&a, &a.config).id, "user-theme");
+    assert!(a.config.dark_invert);
+    a.mods.themes.pop();
+    assert_eq!(resolve_theme(&a, &a.config).id, "paper");
 }
 pub fn row() -> Div {
     div().flex().items_center()

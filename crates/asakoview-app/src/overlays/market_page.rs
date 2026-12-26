@@ -101,7 +101,7 @@ impl WorkspaceWindow {
             ));
         if m.guide {
             list=list.child(section(t).gap_2().py_3()
-                .child(tr("将 plugin.toml 和入口文件放在公开仓库根目录。添加 GitHub 主题 asakoview-plugin，收录后即可被发现。"))
+                .child(tr("把 plugin.toml 放在 GitHub 公开仓库根目录，提交所有入口文件。先用仓库地址识别，再添加主题 asakoview-plugin 供市场发现。"))
                 .child(row().gap_2()
                     .child(button(tr("打开开发指南"),live,true,t).when(live,|b|b.on_click(cx.listener(|v,_,w,cx|{
                         v.open_guide(w,cx);
@@ -147,8 +147,15 @@ impl WorkspaceWindow {
                     row()
                         .gap_2()
                         .child(
-                            icon(if item.script { "puzzle" } else { "theme" }, 18.)
-                                .text_color(t.accent),
+                            icon(
+                                if item.script || item.views {
+                                    "puzzle"
+                                } else {
+                                    "theme"
+                                },
+                                18.,
+                            )
+                            .text_color(t.accent),
                         )
                         .child(
                             div()
@@ -168,6 +175,8 @@ impl WorkspaceWindow {
                             t,
                             if item.script {
                                 tr("脚本")
+                            } else if item.views {
+                                tr("交互视图")
                             } else {
                                 tr("主题")
                             },

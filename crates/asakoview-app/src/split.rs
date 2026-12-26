@@ -203,7 +203,7 @@ impl Split {
 
 fn is_document(id: TabId, cx: &App) -> bool {
     let e = tab(cx, id);
-    !matches!(e.content, TabContent::Home) && e.picture().is_none_or(|p| !p.editor.active())
+    !e.is_surface() && e.picture().is_none_or(|p| !p.editor.active())
 }
 impl WorkspaceWindow {
     pub fn pane_width(&self, id: TabId, w: &Window) -> f32 {

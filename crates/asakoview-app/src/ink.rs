@@ -103,7 +103,13 @@ impl WorkspaceWindow {
             self.drag = None;
         }
     }
-    pub fn finish_ink(&mut self, id: TabId, cx: &mut Context<Self>) {
+    /// 抬笔、失去捕获、执行命令都收束同一个草稿。先解绑拖动，再取走笔迹；
+    /// 异步捕获通知和迟到的 MouseUp 即使都到达，也只会提交一次。
+    pub fn finish_ink(&mut self, cx: &mut Context<Self>) {
+        let Some(Drag::Ink(id)) = self.drag else {
+            return;
+        };
+        self.drag = None;
         let a = state(cx);
         let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
             return;

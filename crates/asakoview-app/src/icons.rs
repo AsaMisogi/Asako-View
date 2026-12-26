@@ -842,6 +842,7 @@ impl TabEntry {
         match &self.content {
             TabContent::Home if self.tree.is_some() => "open",
             TabContent::Home => "home",
+            TabContent::Extension(_) => "puzzle",
             TabContent::Picture(_) => "picture",
             TabContent::Pdf(s) => format(s.meta.kind),
             TabContent::Text(s) => format(s.file.borrow().kind),

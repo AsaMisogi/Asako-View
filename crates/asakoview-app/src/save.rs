@@ -106,6 +106,8 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        // 系统关闭、托盘退出也可能早于最后一个 MouseUp。
+        self.finish_ink(cx);
         self.cancel_tab_drag(cx);
         self.closing = Some(ClosePlan {
             pictures: vec![],

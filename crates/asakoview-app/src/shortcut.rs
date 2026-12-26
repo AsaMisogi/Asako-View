@@ -128,7 +128,13 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
                     Event::Settings if w.is_window_active() && this.modal != Modal::Settings => {
                         this.act(Cmd::Settings, w, cx);
                     }
-                    Event::CaptureLost if this.cancel_tab_drag(cx) => cx.notify(),
+                    Event::CaptureLost => {
+                        // 没收到 MouseUp 的笔迹仍要能保存、撤销；不能只处理标签拖动。
+                        this.finish_ink(cx);
+                        if this.cancel_tab_drag(cx) {
+                            cx.notify();
+                        }
+                    }
                     _ => {}
                 })
                 .is_err()
