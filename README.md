@@ -11,6 +11,11 @@
     基于 <strong>Rust + GPUI + PDFium</strong> 原生构建，在同一个窗口里阅读与标注 PDF 和电子书、直接浏览 PPT / PPTX 演示文稿、连看大图与动图、批量处理图片、编写 Markdown 和代码，以及轻编辑 Word 与 Excel。
   </p>
   <p>
+    <a href="https://view.asogi.fun"><strong>官方网站（view.asogi.fun）</strong></a> ·
+    <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">百度网盘下载（提取码：avvv）</a>
+  </p>
+  <p>
     Windows x64 原生应用 ·
     <a href="LICENSE">MIT License</a> ·
     作者：<strong>朝禊ASOGI</strong> ·
@@ -18,6 +23,11 @@
     <a href="https://github.com/AsaMisogi/Asako-View">GitHub 仓库</a>
   </p>
 </div>
+
+> 一直以来我都很喜欢xodo PDF的丝滑缩放和移动、honeyview的简洁快速、typora的开箱即用、obsidian的双视图阅读与扩展……但他们如今都多多少少有些问题，要不就是启动过慢，要么是过于繁琐，要么是商业化的内容或功能较多，已经逐渐不契合我的使用习惯，因此我结合自己的情况，做了一个更好的阅读器给自己用，当然，既然做都做了，那么利人利己，就公开发出来吧，希望也能帮到跟我有同样问题的大家。
+
+- **官网主页**：[https://view.asogi.fun](https://view.asogi.fun)
+- **百度网盘分流**（固定地址）：[https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv)（提取码：`avvv`）
 
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView 多栏对照主界面：左侧 PDF 标注阅读与右侧 Markdown 实时阅览笔记" width="100%" />

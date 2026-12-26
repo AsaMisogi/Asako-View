@@ -11,6 +11,11 @@
     <strong>Rust + GPUI + PDFium</strong> でネイティブ構築。ひとつのウィンドウの中で、PDF・電子書籍の閲覧と注釈、PPT / PPTX プレゼンテーションのオフライン閲覧、超高解像度画像やアニメーションの連続閲覧・一括編集、Markdown やコードの執筆、Word・Excel の軽編集までシームレスにこなせます。
   </p>
   <p>
+    <a href="https://view.asogi.fun"><strong>公式サイト（view.asogi.fun）</strong></a> ·
+    <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk（抽出コード：avvv）</a>
+  </p>
+  <p>
     Windows x64 ネイティブ ·
     <a href="LICENSE">MIT License</a> ·
     作者：<strong>朝禊ASOGI</strong> ·
@@ -18,6 +23,11 @@
     <a href="https://github.com/AsaMisogi/Asako-View">GitHub リポジトリ</a>
   </p>
 </div>
+
+> これまでずっと、Xodo PDF の滑らかなズームと移動、Honeyview の軽快さとシンプルさ、Typora のすぐ使える手軽さ、Obsidian のデュアルビュー閲覧と拡張性が大好きでした。しかし今ではどれも、起動が遅すぎたり、煩雑になりすぎたり、商用的な要素が増えすぎたりと、自分の使い方には少しずつ合わなくなってきました。そこで自分の使い方に合う、より良いリーダーを自作しました。せっかく作ったのなら、自分にもみんなにも役立つように公開しようと思いリリースします。同じ悩みを抱えている方の助けになれば嬉しいです。
+
+- **公式サイト**：[https://view.asogi.fun](https://view.asogi.fun)
+- **Baidu Netdisk ミラー**（固定リンク）：[https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv)（抽出コード：`avvv`）
 
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView の分割表示メイン画面：左に PDF 注釈閲覧、右に Markdown ライブプレビューノート" width="100%" />

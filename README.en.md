@@ -11,6 +11,11 @@
     Built natively with <strong>Rust + GPUI + PDFium</strong>. Read and annotate PDFs and e-books, view PPT / PPTX presentations offline, browse massive images and animations, batch-edit photos, write Markdown and code, and lightly edit Word and Excel — all inside one cohesive window.
   </p>
   <p>
+    <a href="https://view.asogi.fun"><strong>Official Website (view.asogi.fun)</strong></a> ·
+    <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk Mirror (Code: avvv)</a>
+  </p>
+  <p>
     Windows x64 Native ·
     <a href="LICENSE">MIT License</a> ·
     Author: <strong>朝禊ASOGI</strong> ·
@@ -18,6 +23,11 @@
     <a href="https://github.com/AsaMisogi/Asako-View">GitHub Repository</a>
   </p>
 </div>
+
+> I have always loved Xodo PDF's silky zooming and panning, Honeyview's clean speed, Typora's out-of-the-box simplicity, and Obsidian's dual-view reading and extensibility... Yet over time each has grown its own drawbacks — slow startups, cluttered complexity, or increasing commercialization that no longer fits how I work. So I built a better reader tailored to my own workflow. And since it is already built, sharing it openly helps both myself and anyone facing the same frustrations.
+
+- **Official Website**: [https://view.asogi.fun](https://view.asogi.fun)
+- **Baidu Netdisk Mirror** (permanent link): [https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv) (Access Code: `avvv`)
 
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView split-view workspace: PDF reading and annotations on the left, live Markdown notes on the right" width="100%" />
