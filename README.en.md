@@ -12,6 +12,7 @@
   </p>
   <p>
     <a href="https://view.asogi.fun"><strong>Official Website (view.asogi.fun)</strong></a> ·
+    <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>Video Demo (Bilibili)</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk Mirror (Code: avvv)</a>
   </p>
@@ -31,6 +32,7 @@
 > And since it's already built, I figured I might as well share it publicly — hope it helps everyone with the same needs.
 
 - **Official Website**: [https://view.asogi.fun](https://view.asogi.fun)
+- **Video Demo (Bilibili)**: [https://www.bilibili.com/video/BV1qNSEzxESa/](https://www.bilibili.com/video/BV1qNSEzxESa/)
 - **Baidu Netdisk Mirror** (permanent link): [https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv) (Access Code: `avvv`)
 
 <p align="center">

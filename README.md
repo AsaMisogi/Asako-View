@@ -12,6 +12,7 @@
   </p>
   <p>
     <a href="https://view.asogi.fun"><strong>官方网站（view.asogi.fun）</strong></a> ·
+    <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>B 站视频演示</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">百度网盘下载（提取码：avvv）</a>
   </p>
@@ -31,6 +32,7 @@
 > 然后想着既然做都做了，干脆就发出来吧，希望能帮到跟我有同样需求的大家。
 
 - **官网主页**：[https://view.asogi.fun](https://view.asogi.fun)
+- **B 站视频演示**：[https://www.bilibili.com/video/BV1qNSEzxESa/](https://www.bilibili.com/video/BV1qNSEzxESa/)
 - **百度网盘分流**（固定地址）：[https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv)（提取码：`avvv`）
 
 <p align="center">

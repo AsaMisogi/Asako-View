@@ -12,6 +12,7 @@
   </p>
   <p>
     <a href="https://view.asogi.fun"><strong>公式サイト（view.asogi.fun）</strong></a> ·
+    <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>実機デモ動画（Bilibili）</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk（抽出コード：avvv）</a>
   </p>
@@ -31,6 +32,7 @@
 > せっかく作ったのだからそのまま公開してしまおうと思いリリースします。同じニーズを持つ皆さんの助けになれば嬉しいです。
 
 - **公式サイト**：[https://view.asogi.fun](https://view.asogi.fun)
+- **実機デモ動画（Bilibili）**：[https://www.bilibili.com/video/BV1qNSEzxESa/](https://www.bilibili.com/video/BV1qNSEzxESa/)
 - **Baidu Netdisk ミラー**（固定リンク）：[https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv)（抽出コード：`avvv`）
 
 <p align="center">
