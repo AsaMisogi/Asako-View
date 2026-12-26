@@ -1268,7 +1268,18 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
         let end = main.update(cx, |_, other, _| {
             on_bar(w, other, f32::from(expected_line) + 24., 5.)
         })?;
-        let away = point(px(175.), px(300.));
+        // 两扇隐藏窗由 Windows 级联放置。源窗的固定 x 可能刚好落在目标窗左侧的
+        // 分栏热区，正确的分栏提示反而会被判为残留。移到目标正文中央，保留后面
+        // 的右边缘插栏测试，分别验证「离开插槽」和「主动停靠」两种真实手势。
+        let away = main.update(cx, |_, other, _| {
+            let size = other.viewport_size();
+            on_bar(
+                w,
+                other,
+                f32::from(size.width) / 2.,
+                f32::from(size.height) / 2.,
+            )
+        })?;
         draw(w, cx);
         press(w, cx, start, MouseButton::Left, 1);
         drag_tab(w, cx, end);
