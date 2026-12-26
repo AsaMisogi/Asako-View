@@ -104,22 +104,37 @@ fn all_callouts_and_inline_styles() {
 }
 
 #[test]
-fn real_book_if_present() -> anyhow::Result<()> {
-    let path = std::path::Path::new(r"E:\学习\markdown切割工具\草稿\文学创作论-孙绍振著.md");
-    if !path.try_exists()? {
-        return Ok(());
+fn generated_book_outline_and_utf8_ranges() {
+    use std::fmt::Write;
+    // 不依赖外部书稿。章节标题和正文混用 1～4 字节字符，跨越多个 64 KiB 边界。
+    let mut src = String::from("# 目录测试\n\n");
+    for i in 1..=320 {
+        writeln!(src, "## 第 {i} 章 · café 🌙\n").unwrap();
+        for _ in 0..4 {
+            src.push_str("段落 **粗体** 与 *斜体*，一行日本語と絵文字 🐈。\n\n");
+        }
     }
-    let src = crate::encoding::load(path)?.text;
     let doc = MarkdownDoc::parse(&src);
-    eprintln!(
-        "文学创作论: {} 块，{} 条目录",
-        doc.blocks.len(),
-        doc.outline.len()
-    );
-    assert_eq!(doc.outline[0].title, "文学创作论");
-    assert!(doc.outline.len() > 250 && doc.outline.iter().any(|i| i.title == "第一章 假定论"));
-    assert!(doc.blocks.len() > 1000);
-    let buf = TextBuffer::new(&src);
+    assert_eq!(doc.outline.len(), 321);
+    assert_eq!(doc.outline[320].title, "第 320 章 · café 🌙");
+    assert_eq!(doc.blocks.len(), 1601);
+    check_book(&src, &doc);
+}
+
+#[test]
+#[ignore = "设置 ASAKOVIEW_BOOK_SAMPLE 后用 --ignored 显式运行"]
+fn local_book_sample() -> anyhow::Result<()> {
+    let path = std::env::var_os("ASAKOVIEW_BOOK_SAMPLE")
+        .ok_or_else(|| anyhow::anyhow!("请指定 ASAKOVIEW_BOOK_SAMPLE"))?;
+    let src = crate::encoding::load(std::path::Path::new(&path))?.text;
+    let doc = MarkdownDoc::parse(&src);
+    assert!(!doc.outline.is_empty() && !doc.blocks.is_empty());
+    check_book(&src, &doc);
+    Ok(())
+}
+
+fn check_book(src: &str, doc: &MarkdownDoc) {
+    let buf = TextBuffer::new(src);
     for item in &doc.outline {
         assert_eq!(item.line, buf.line_of(item.byte_offset));
         assert!(src.is_char_boundary(item.byte_offset));
@@ -127,7 +142,6 @@ fn real_book_if_present() -> anyhow::Result<()> {
     for block in &doc.blocks {
         assert!(src.get(block.source_range.clone()).is_some());
     }
-    Ok(())
 }
 
 #[test]

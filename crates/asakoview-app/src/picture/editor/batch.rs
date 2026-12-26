@@ -223,6 +223,8 @@ pub(super) struct Batch {
     pub has_webp: bool,
     pub finished: bool,
     pub written: usize,
+    // 上一次已启动的批次尚未完成。重算文件名不能抹掉关窗提示。
+    pub incomplete: bool,
     pub thumbs: HashMap<PathBuf, Option<Image>>,
     pub range: std::ops::Range<usize>,
     pub loading: Option<gpui::Task<()>>,
@@ -252,6 +254,7 @@ impl Batch {
             has_webp: false,
             finished: false,
             written: 0,
+            incomplete: false,
             thumbs: HashMap::new(),
             range: 0..0,
             loading: None,
@@ -296,6 +299,20 @@ impl Batch {
     pub fn current(&self) -> Option<&Item> {
         self.items.get(self.focus?)
     }
+    pub fn pending_rows(&self) -> impl Iterator<Item = (usize, &Item)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.checked && !i.saved())
+    }
+
+    pub fn record(&mut self, row: usize, status: Result<(), String>) {
+        let item = &mut self.items[row];
+        debug_assert!(item.checked && !item.saved());
+        self.written += usize::from(status.is_ok());
+        item.result = Some(status);
+    }
+
     pub fn locked(&self) -> bool {
         self.options.overwrite && self.written != 0
     }
@@ -306,12 +323,92 @@ impl Batch {
     }
 }
 
-/// 不随切换预览重新选定原件版本。即便用户在确认前改过命名规则，覆盖的仍必须
-/// 是第一次加入时的文件。变化的文件逐项报错，其余文件仍可继续。
+pub(super) struct Plan {
+    folder_error: bool,
+    rows: Vec<(usize, Option<SourceStamp>, Result<Target, String>)>,
+}
+
+impl Batch {
+    /// 首次规划时检查所有勾选项。重试只重查当初未能生成目标的行，保留
+    /// 原序号、版本戳和已经展示的目标路径，不因前面几行成功而从 1 重新编号。
+    pub fn check_targets(&self, format: Format) -> impl Future<Output = Plan> + Send + use<> {
+        let options = self.options.clone();
+        let mut names = HashMap::new();
+        let input: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.checked)
+            .enumerate()
+            .filter_map(|(index, (row, i))| {
+                if let Ok(t) = &i.target {
+                    names.insert(file_key(&t.path), 2);
+                    return None;
+                }
+                (!i.saved()).then(|| (index, row, i.path.clone(), i.stamp))
+            })
+            .collect();
+        async move {
+            let folder_error =
+                !options.overwrite && options.folder.as_ref().is_some_and(|p| !p.is_dir());
+            let rows = input
+                .into_iter()
+                .map(|(index, row, path, old)| {
+                    let mut stamp = old;
+                    let target = (|| -> Result<Target> {
+                        ensure!(!folder_error, tr("文件夹不存在或不可访问"));
+                        let current = SourceStamp::read(&path)?;
+                        ensure!(
+                            old.is_none_or(|v| v == current),
+                            tr("图片已被其他程序更改，请重新打开")
+                        );
+                        stamp = Some(current);
+                        let (out, format) = if options.overwrite {
+                            (path.clone(), engine::overwrite_format(&path, current)?)
+                        } else {
+                            (
+                                options.destination(&path, index, format, &mut names)?,
+                                format,
+                            )
+                        };
+                        Ok(Target {
+                            path: out,
+                            stamp: current,
+                            format,
+                        })
+                    })();
+                    (row, stamp, target.map_err(|err| diagnostics::reason(&err)))
+                })
+                .collect::<Vec<_>>();
+            Plan { folder_error, rows }
+        }
+    }
+
+    pub fn apply_plan(&mut self, plan: Plan) {
+        self.folder_error = plan.folder_error;
+        for (row, stamp, target) in plan.rows {
+            let i = &mut self.items[row];
+            i.stamp = i.stamp.or(stamp);
+            i.target = target.and_then(|t| {
+                if i.stamp == Some(t.stamp) {
+                    Ok(t)
+                } else {
+                    Err(tr("图片已被其他程序更改，请重新打开").into())
+                }
+            });
+            if let Ok(target) = &i.target {
+                self.ready += 1;
+                self.has_jpeg |= target.format == Format::Jpeg;
+                self.has_webp |= target.format == Format::WebP;
+            }
+        }
+    }
+}
+
 pub(super) fn replan(id: TabId, cx: &mut App) {
     let e = &mut pic_mut(cx, id).editor;
     let Some(b) = e.batch.as_mut() else { return };
-    if b.locked() || e.progress.is_some() {
+    if b.locked() || e.progress.is_some() || e.confirming {
         return;
     }
     b.plan = None;
@@ -321,84 +418,23 @@ pub(super) fn replan(id: TabId, cx: &mut App) {
     b.has_webp = false;
     b.folder_error = false;
     b.written = 0;
-    let options = b.options.clone();
-    let format = e.format;
-    // 输出计划、序号和进度只遍历勾选项。保留原下标，任务回写时不把第 n 个
-    // 勾选项误当成列表第 n 行。
-    let input: Vec<_> = b
-        .items
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(index, i)| {
-            i.result = None;
-            i.target = Err(String::new());
-            i.checked.then(|| (index, i.path.clone(), i.stamp))
-        })
-        .collect();
-    b.count = input.len();
+    for item in &mut b.items {
+        item.result = None;
+        item.target = Err(String::new());
+    }
+    b.count = b.items.iter().filter(|i| i.checked).count();
     if b.count == 0 {
+        b.incomplete = false;
         return;
     }
     // Task 归 Batch 所有。替换计划或关闭标签时旧回调随之撤销，不会把旧名字写回。
+    let check = b.check_targets(e.format);
     let task = cx.spawn(async move |cx| {
-        let (folder_error, rows) = cx
-            .background_spawn(async move {
-                let mut names = HashMap::new();
-                let folder_error =
-                    !options.overwrite && options.folder.as_ref().is_some_and(|p| !p.is_dir());
-                let rows = input
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (row, path, old))| {
-                        let mut stamp = old;
-                        let target = (|| -> Result<Target> {
-                            ensure!(!folder_error, tr("文件夹不存在或不可访问"));
-                            let current = SourceStamp::read(&path)?;
-                            ensure!(
-                                old.is_none_or(|v| v == current),
-                                tr("图片已被其他程序更改，请重新打开")
-                            );
-                            stamp = Some(current);
-                            let (out, format) = if options.overwrite {
-                                (path.clone(), engine::overwrite_format(&path, current)?)
-                            } else {
-                                (
-                                    options.destination(&path, index, format, &mut names)?,
-                                    format,
-                                )
-                            };
-                            Ok(Target {
-                                path: out,
-                                stamp: current,
-                                format,
-                            })
-                        })();
-                        (row, stamp, target.map_err(|err| format!("{err:#}")))
-                    })
-                    .collect::<Vec<_>>();
-                (folder_error, rows)
-            })
-            .await;
+        let plan = cx.background_spawn(check).await;
         cx.update(|cx| {
             let owner = tab(cx, id).owner;
             let b = pic_mut(cx, id).editor.batch.as_mut().unwrap();
-            b.folder_error = folder_error;
-            for (row, stamp, target) in rows {
-                let i = &mut b.items[row];
-                i.stamp = i.stamp.or(stamp);
-                i.target = target.and_then(|t| {
-                    if i.stamp == Some(t.stamp) {
-                        Ok(t)
-                    } else {
-                        Err(tr("图片已被其他程序更改，请重新打开").into())
-                    }
-                });
-                if let Ok(target) = &i.target {
-                    b.ready += 1;
-                    b.has_jpeg |= target.format == Format::Jpeg;
-                    b.has_webp |= target.format == Format::WebP;
-                }
-            }
+            b.apply_plan(plan);
             b.plan = None;
             cx.notify(owner);
         });

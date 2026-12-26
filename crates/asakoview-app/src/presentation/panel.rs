@@ -1,0 +1,266 @@
+//! 备注属于标签，不复用便签、正文缓冲或侧栏。按本页的实际排版命中 UTF-8 边界。
+use super::*;
+use gpui::{HighlightStyle, StyledText};
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+const BAR: f32 = 34.;
+const NOTES: f32 = 134.;
+fn warning(reader: &Reader, page: usize) -> Option<&'static str> {
+    if reader.busy {
+        return Some(tr("正在生成原版式…"));
+    }
+    if reader.copy.mode != Mode::Native {
+        return None;
+    }
+    let deck = &reader.copy.info;
+    let slide = &deck.slides[page];
+    if let Some(w) = slide.warnings.first() {
+        return Some(match w {
+            Warning::Image => tr("部分图片无法显示"),
+            Warning::Object => tr("部分对象仅显示占位框"),
+            Warning::Damaged => tr("本页部分内容无法读取"),
+            Warning::Glyph => tr("系统字体缺少部分字符"),
+            Warning::Limit => tr("部分内容超出读取上限"),
+        });
+    }
+    deck.legacy.then(|| tr("旧版演示文稿 · 基础预览"))
+}
+impl WorkspaceWindow {
+    fn deck_bar<'a>(&self, id: TabId, cx: &'a App) -> Option<&'a Reader> {
+        if self.frame.bare || self.clean {
+            return None;
+        }
+        let s = app(cx).sessions.get(&id)?.pdf()?;
+        s.deck.as_ref().filter(|_| !s.source.active)
+    }
+    pub fn deck_top(&self, id: TabId, cx: &App) -> f32 {
+        if self
+            .deck_bar(id, cx)
+            .is_some_and(|r| warning(r, doc(cx, id).current()).is_some())
+        {
+            BAR
+        } else {
+            0.
+        }
+    }
+    pub fn deck_height(&self, id: TabId, cx: &App) -> f32 {
+        self.deck_bar(id, cx).map_or(0., |r| {
+            self.deck_top(id, cx) + BAR + if r.open { NOTES } else { 0. }
+        })
+    }
+    fn deck_actions(&self, id: TabId, reader: &Reader, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let mut buttons = row().gap_1().min_w_0().overflow_hidden();
+        for (mode, available) in [
+            (Mode::Native, true),
+            (Mode::PowerPoint, reader.ppt),
+            (Mode::LibreOffice, reader.lo),
+        ] {
+            if !available || reader.busy || reader.copy.mode == mode {
+                continue;
+            }
+            buttons = buttons.child(
+                row()
+                    .id((mode.label(), id))
+                    .min_w_0()
+                    .truncate()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(t.accent)
+                    .hover(move |d| d.bg(t.soft))
+                    .child(mode.label())
+                    .on_click(cx.listener(move |this, _, w, cx| this.enhance(id, mode, w, cx))),
+            );
+        }
+        buttons
+    }
+    pub fn deck_reader(&self, id: TabId, v: &ViewportState, cx: &Cx) -> Div {
+        let paper = self.reader(id, v, cx);
+        let Some(reader) = self.deck_bar(id, cx) else {
+            return paper;
+        };
+        let t = theme(cx);
+        let page = doc(cx, id).current();
+        let slide = &reader.copy.info.slides[page];
+        let message = warning(reader, page);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .text_size(ui_size(12.))
+            .text_color(t.muted);
+        if let Some(msg) = message {
+            content = content.child(
+                row()
+                    .px_3()
+                    .h(px(BAR))
+                    .flex_none()
+                    .gap_2()
+                    .bg(t.surface)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(icon("presentation", 16.).text_color(t.accent))
+                    .child(div().flex_1().truncate().child(msg))
+                    .child(self.deck_actions(id, reader, cx)),
+            );
+        }
+        let notes = &slide.notes;
+        let has = !notes.is_empty();
+        let mut bar = row()
+            .px_2()
+            .h(px(BAR))
+            .flex_none()
+            .border_t_1()
+            .border_color(t.line)
+            .bg(t.surface)
+            .gap_2()
+            .child(
+                row()
+                    .id(("speaker", id))
+                    .relative()
+                    .when(app(cx).test, |r| r.child(self.probe_exact(smoke::SPEAKER)))
+                    .gap_2()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.soft))
+                    .text_color(if reader.open { t.accent } else { t.ink })
+                    .child(div().rounded_full().size(px(6.)).bg(if has {
+                        t.accent
+                    } else {
+                        t.line
+                    }))
+                    .child(tr("演讲者备注"))
+                    .child(if reader.open { "⌄" } else { "⌃" })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let deck = edit(cx, id).deck.as_mut().unwrap();
+                        deck.open = !deck.open;
+                        deck.selection = Default::default();
+                        cx.notify()
+                    })),
+            )
+            .child(div().flex_1().truncate().child(if slide.hidden {
+                tr("隐藏页")
+            } else if !has && !reader.open {
+                tr("本页无备注")
+            } else {
+                ""
+            }));
+        if message.is_none() {
+            bar = bar.child(self.deck_actions(id, reader, cx))
+        }
+        if reader.open && has {
+            bar = bar.child(
+                row()
+                    .id(("copy-notes", id))
+                    .cursor_pointer()
+                    .px_2()
+                    .child(tr("复制"))
+                    .hover(move |r| r.text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let d = doc(cx, id).deck.as_ref().unwrap();
+                        let text = d
+                            .selected(page)
+                            .unwrap_or_else(|| d.copy.info.slides[page].notes.clone());
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        this.notify(tr("已复制选中文字"), cx);
+                    })),
+            )
+        }
+        content = content
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(paper),
+            )
+            .child(bar);
+        if reader.open && !has {
+            return content.child(
+                div()
+                    .h(px(NOTES))
+                    .flex_none()
+                    .bg(t.surface)
+                    .px_4()
+                    .py_2()
+                    .child(tr("本页无备注")),
+            );
+        }
+        if reader.open {
+            let Selection {
+                page: p,
+                anchor: a,
+                head: b,
+            } = reader.selection;
+            let range = a.min(b)..a.max(b);
+            let selected = p == page && a != b && notes.get(range.clone()).is_some();
+            let text = StyledText::new(notes.clone()).with_highlights(selected.then_some((
+                range,
+                HighlightStyle {
+                    background_color: Some(mix(t.surface, t.accent, 0.28).into()),
+                    ..Default::default()
+                },
+            )));
+            let layout = text.layout().clone();
+            let hit = move |pt| layout.index_for_position(pt).unwrap_or_else(|i| i);
+            content = content.child(
+                div()
+                    .id(("notes-scroll", id * 4096 + page))
+                    .relative()
+                    .when(app(cx).test, |r| r.child(self.probe_exact(smoke::NOTES)))
+                    .h(px(NOTES))
+                    .flex_none()
+                    .bg(t.surface)
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pt_1()
+                    .pb_3()
+                    .text_color(t.ink)
+                    .text_size(ui_size(14.))
+                    .line_height(px(23.))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let hit = hit.clone();
+                            move |_, e: &gpui::MouseDownEvent, _, cx| {
+                                let s = edit(cx, id);
+                                s.selection.clear();
+                                let d = s.deck.as_mut().unwrap();
+                                let notes = &d.copy.info.slides[page].notes;
+                                let index = notes.floor_char_boundary(hit(e.position));
+                                let (anchor, head) = if e.click_count >= 2 {
+                                    (0, notes.len())
+                                } else {
+                                    (index, index)
+                                };
+                                d.selection = Selection { page, anchor, head };
+                                cx.notify();
+                                cx.stop_propagation()
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |_, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            let d = edit(cx, id).deck.as_mut().unwrap();
+                            if d.selection.page == page {
+                                d.selection.head = d.copy.info.slides[page]
+                                    .notes
+                                    .floor_char_boundary(hit(e.position));
+                                cx.notify()
+                            }
+                        }
+                    }))
+                    .child(text),
+            )
+        }
+        content
+    }
+}

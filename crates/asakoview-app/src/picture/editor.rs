@@ -218,8 +218,22 @@ impl Editor {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    pub(crate) fn unfinished_batch(&self) -> bool {
+        self.batch.as_ref().is_some_and(|b| b.incomplete)
+    }
     pub fn dirty(&self) -> bool {
-        self.history.dirty()
+        self.unfinished_batch() || self.history.dirty()
+    }
+    fn finish_export(&mut self, current_saved: bool) {
+        // 样板是否保存和整批是否完成是两件事；停止甚至可能发生在第一张之前。
+        let complete = self.batch.as_mut().is_some_and(|b| {
+            b.finished = true;
+            b.incomplete = b.written < b.count;
+            !b.incomplete
+        });
+        if current_saved || complete {
+            self.history.saved = Some(self.history.ops.len());
+        }
     }
     pub fn busy(&self) -> bool {
         self.progress.is_some() || self.rendering || self.confirming
@@ -402,7 +416,10 @@ impl WorkspaceWindow {
                         }
                         e.preview = Some(preview);
                     }
-                    Err(err) => e.notice = trf!("无法编辑：{err:#}", [err]),
+                    Err(err) => {
+                        let err = diagnostics::reason(&err);
+                        e.notice = trf!("无法编辑：{err:#}", [err]);
+                    }
                 }
                 cx.refresh_windows();
             });
@@ -437,7 +454,9 @@ impl WorkspaceWindow {
         let answer = w.prompt(
             gpui::PromptLevel::Warning,
             tr("丢弃尚未导出的图片编辑？"),
-            Some(if e.locked() {
+            Some(if e.unfinished_batch() {
+                tr("批量导出尚未完成。已成功的文件会保留，可返回重试未完成项。")
+            } else if e.locked() {
                 tr("已覆盖的原图不会还原。")
             } else {
                 tr("原图不会改变。要保留修改，请先导出副本。")
@@ -514,7 +533,10 @@ impl WorkspaceWindow {
                             batch::replan(id, cx);
                         }
                     }
-                    Err(err) => e.notice = trf!("编辑失败：{err:#}", [err]),
+                    Err(err) => {
+                        let err = diagnostics::reason(&err);
+                        e.notice = trf!("编辑失败：{err:#}", [err]);
+                    }
                 }
                 cx.refresh_windows();
             });
@@ -643,5 +665,52 @@ mod tests {
         h.commit(Step::Undo);
         h.commit(Step::Append(Op::FlipHorizontal));
         assert!(h.dirty() && h.redo.is_empty());
+    }
+
+    #[test]
+    fn partial_batch_stays_dirty_and_only_retries_unsaved_rows() {
+        for overwrite in [false, true] {
+            let mut e = Editor::fresh();
+            e.history.commit(Step::Append(Op::Clockwise));
+            let mut b = Batch::new(
+                (0..4).map(|i| format!("{i}.png").into()).collect(),
+                Path::new("0.png"),
+            );
+            b.options.overwrite = overwrite;
+            b.items[1].checked = false;
+            b.count = 3;
+            b.record(0, Ok(()));
+            b.record(2, Err("占用".into()));
+            // 第四行尚未开始就停止。第一行即当前图，已写出不代表整批完成。
+            e.batch = Some(b);
+            e.finish_export(true);
+            assert!(!e.history.dirty() && e.dirty());
+            assert_eq!(e.locked(), overwrite);
+            assert!(queue::Command::Retry.enabled(&e, false));
+            assert_eq!(queue::Command::Refresh.enabled(&e, false), !overwrite);
+            let b = e.batch.as_mut().unwrap();
+            assert_eq!(b.pending_rows().map(|(i, _)| i).collect::<Vec<_>>(), [2, 3]);
+            b.record(2, Err("仍占用".into()));
+            b.record(3, Ok(()));
+            e.finish_export(false);
+            assert!(e.dirty());
+            assert_eq!(e.locked(), overwrite);
+            let b = e.batch.as_mut().unwrap();
+            assert_eq!(b.pending_rows().map(|(i, _)| i).collect::<Vec<_>>(), [2]);
+            b.record(2, Ok(()));
+            e.finish_export(false);
+            assert!(!e.dirty() && !queue::Command::Retry.enabled(&e, false));
+            assert_eq!(e.locked(), overwrite);
+            assert_eq!(e.batch.unwrap().written, 3);
+        }
+    }
+
+    #[test]
+    fn stop_before_first_export_still_prompts_without_edits() {
+        let mut e = Editor::fresh();
+        e.batch = Some(Batch::new(vec!["1.png".into()], Path::new("1.png")));
+        e.finish_export(false);
+        assert!(e.dirty() && e.unfinished_batch());
+        assert!(queue::Command::Retry.enabled(&e, false));
     }
 }

@@ -96,6 +96,58 @@ fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn gif_dispose_before_area_filter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("局部处置.gif");
+    // 2×1 画布，调色板为白、透明绿、红、蓝。每帧仅写一个像素：
+    // Keep 白，Previous 红，Background 蓝，最后写透明点。
+    let mut gif = b"GIF89a\x02\0\x01\0\x81\0\0".to_vec();
+    gif.extend([255, 255, 255, 0, 255, 0, 255, 0, 0, 0, 0, 255]);
+    for (dispose, x, index) in [(1, 0, 0), (3, 0, 2), (2, 1, 3), (1, 1, 1)] {
+        gif.extend([
+            0x21,
+            0xf9,
+            4,
+            dispose * 4 + 1,
+            5,
+            0,
+            1,
+            0,
+            0x2c,
+            x,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+        ]);
+        // 3 位 LZW 码：Clear(4)、颜色索引、End(5)。
+        gif.extend([2, 2, 4 | (index << 3) | 64, 1, 0]);
+    }
+    gif.push(0x3b);
+    fs::write(&path, gif)?;
+    let mut samples = vec![];
+    play(&path, |image, _| {
+        let tiny = shrink_area(image.as_raw(), image.dimensions(), (1, 1), || true).unwrap();
+        samples.push(tiny[(0, 0)].0);
+        true
+    })?;
+    assert_eq!(
+        samples,
+        [
+            [255, 255, 255, 128],
+            [255, 0, 0, 128],
+            [128, 128, 255, 255],
+            [255, 255, 255, 128]
+        ]
+    );
+    Ok(())
+}
+
 fn psd_header(channels: u16, w: u32, h: u32) -> Vec<u8> {
     let mut bytes = b"8BPS\x00\x01".to_vec();
     bytes.extend([0; 6]);
@@ -265,6 +317,19 @@ fn wide_image_keeps_native_pixels_but_is_not_an_editable_preview() -> Result<()>
     let path = dir.path().join("宽图.bin");
     for format in [ImageFormat::Png, ImageFormat::Pnm] {
         source.save_with_format(&path, format)?;
+        for preview_only in [false, true] {
+            display(
+                &path,
+                || true,
+                DisplayOptions {
+                    read_profile: true,
+                    prefetch_budget: Some(usize::MAX),
+                    preview_only,
+                },
+                |_, _| panic!("邻图不应进入概览转换"),
+                |_, _| panic!("邻图不应建完金字塔再丢弃"),
+            )?;
+        }
         let mut pyramid = None;
         load_stamped_while(
             &path,
@@ -336,6 +401,55 @@ fn large_samples() -> Result<()> {
             assert_eq!(tile.dimensions(), (772, 772));
         }
         eprintln!("24 tiles: {:?}", begin.elapsed());
+    }
+    Ok(())
+}
+
+#[test]
+fn neighbor_stops_before_pixels_but_small_photos_keep_both_prefetch_modes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("邻图.ppm");
+    // 只有文件头，读像素就会失败；证明不是建完再丢。
+    fs::write(&file, b"P6\n100003 3\n255\n")?;
+    display(
+        &file,
+        || true,
+        DisplayOptions {
+            prefetch_budget: Some(usize::MAX),
+            ..Default::default()
+        },
+        |_, _| unreachable!(),
+        |_, _| unreachable!(),
+    )?;
+    for (preview_only, budget) in [(false, usize::MAX), (true, usize::MAX), (false, 1024)] {
+        RgbImage::new(2401, 3).save(&file)?;
+        let mut scales = vec![];
+        display(
+            &file,
+            || true,
+            DisplayOptions {
+                read_profile: true,
+                prefetch_budget: Some(budget),
+                preview_only,
+            },
+            |im, _| {
+                im.fill(255);
+                Ok(())
+            },
+            |l, _| {
+                assert_eq!(l.pixels[(0, 0)].0, [255; 4]);
+                scales.push(l.scale);
+                true
+            },
+        )?;
+        assert_eq!(
+            scales,
+            if preview_only || budget == 1024 {
+                vec![2]
+            } else {
+                vec![2, 1]
+            }
+        );
     }
     Ok(())
 }

@@ -65,7 +65,22 @@ pub struct ImportResult {
     pub rollback_path: PathBuf,
 }
 
+/// 锁住稳定的旁路文件而不是即将被 rename 替换的 inode。不要删锁文件：
+/// 等待中的进程可能已打开它；进程崩溃时系统会随句柄关闭自动解锁。
+pub(crate) fn lock_data(root: &Path) -> Result<File> {
+    fs::create_dir_all(root)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".asakoview.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub fn export_backup(destination: &Path) -> Result<BackupManifest> {
+    let _guard = lock_data(&data_dir()?)?;
     export_from(&data_dir()?, destination, false)
 }
 
@@ -145,7 +160,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         ensure!(
             !matches!(
                 leaf.trim_end_matches(['.', ' ']),
-                SETTINGS | NOTES | PLUGINS | "backups"
+                SETTINGS | NOTES | PLUGINS | "backups" | ".asakoview.lock"
             ),
             "不能覆盖用户数据文件"
         );
@@ -172,7 +187,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         let path = root.join(name);
         // 原样保留旧版配置的注释、顺序与额外字段。首次启动还没有文件时才合成默认值。
         let source = if let Some(m) = metadata(&path)? {
-            ensure!(m.len() <= remaining, "用户数据超过备份上限");
+            ensure!(m.len() <= remaining, crate::FileIssue::BackupSize);
             fs::read_to_string(path)?
         } else if name == SETTINGS {
             toml::to_string_pretty(&AppConfig::default())?
@@ -186,7 +201,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         }
         remaining = remaining
             .checked_sub(source.len() as u64)
-            .context("用户数据超过备份上限")?;
+            .context(crate::FileIssue::BackupSize)?;
         zip.start_file(name, options())?;
         zip.write_all(source.as_bytes())?;
     }
@@ -198,7 +213,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
     while let Some((dir, prefix)) = dirs.pop() {
         for item in fs::read_dir(dir)? {
             entries += 1;
-            ensure!(entries <= MAX_ENTRIES, "备份条目过多");
+            ensure!(entries <= MAX_ENTRIES, crate::FileIssue::BackupEntries);
             let item = item?;
             let path = item.path();
             let leaf = item
@@ -212,7 +227,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
                 zip.add_directory(format!("{name}/"), options())?;
                 dirs.push((path, name));
             } else {
-                ensure!(m.len() <= remaining, "插件数据超过备份上限");
+                ensure!(m.len() <= remaining, crate::FileIssue::BackupSize);
                 zip.start_file(name, options())?;
                 let size = io::copy(&mut File::open(path)?.take(remaining + 1), &mut zip)?;
                 ensure!(size == m.len(), "备份过程中插件文件发生变化");
@@ -238,7 +253,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
 /// 不信任目录声明的大小；恢复只向全新临时目录写，绝不直接 extract 到用户目录。
 fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfig, Notebook)> {
     let mut zip = ZipArchive::new(File::open(path)?)?;
-    ensure!(zip.len() <= MAX_ENTRIES, "备份条目过多");
+    ensure!(zip.len() <= MAX_ENTRIES, crate::FileIssue::BackupEntries);
     zip.validate_header_consistency()?;
     let mut files = Vec::new();
     let mut explicit = BTreeSet::new();
@@ -260,7 +275,7 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
         let key = clean.to_lowercase();
         ensure!(explicit.insert(key.clone()), "重复备份条目：{name}");
         let size = entry.size();
-        ensure!(size <= remaining, "解压数据超过 512 MiB");
+        ensure!(size <= remaining, crate::FileIssue::BackupSize);
         remaining -= size;
         if dir {
             ensure!(
@@ -301,7 +316,8 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
         );
         match name.as_str() {
             MANIFEST => {
-                let m: BackupManifest = serde_json::from_str(&s)?;
+                let m: BackupManifest =
+                    serde_json::from_str(&s).context(crate::FileIssue::BackupManifest)?;
                 ensure!(
                     m.format_version == 1,
                     "不支持的备份版本 {}",
@@ -331,17 +347,27 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
             "文件与目录冲突：{name}"
         );
     }
-    let m = manifest.context("缺少 manifest.json")?;
-    let notes = notebook.context("缺少 annotations.toml")?;
+    let m = manifest
+        .context("缺少 manifest.json")
+        .context(crate::FileIssue::BackupManifest)?;
+    let notes = notebook
+        .context("缺少 annotations.toml")
+        .context(crate::FileIssue::BackupManifest)?;
     ensure!(
         m.plugin_files == count && m.annotation_books == notes.books.len(),
-        "备份清单与实际内容不符"
+        crate::FileIssue::BackupManifest
     );
-    Ok((m, config.context("缺少 settings.toml")?, notes))
+    Ok((
+        m,
+        config
+            .context("缺少 settings.toml")
+            .context(crate::FileIssue::BackupManifest)?,
+        notes,
+    ))
 }
 
 fn import_into(root: &Path, source: &Path) -> Result<ImportResult> {
-    fs::create_dir_all(root)?;
+    let _guard = lock_data(root)?;
     let stage = tempfile::tempdir_in(root)?;
     let (manifest, config, notebook) = unpack(source, Some(stage.path()))?;
     let backups = root.join("backups");
@@ -409,3 +435,221 @@ fn install(root: &Path, stage: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// 路径不存在也是一种基线：确认后有别人新建同名文件，不能当成已同意覆盖。
+pub type Version = (u64, SystemTime);
+pub fn version(path: &Path) -> io::Result<Option<Version>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some((m.len(), m.modified()?))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+#[derive(Debug)]
+pub struct Changed(pub PathBuf);
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ctrl+Shift+S: {}", self.0.display())
+    }
+}
+impl std::error::Error for Changed {}
+
+/// 临时文件已回读、刷盘并关闭。每次短退避都使上一次校验失效，
+/// 所以复查紧贴每次提交；版本冲突保留成品，其他失败仍由 TempPath 清理。
+pub fn commit_checked(
+    mut temp: tempfile::TempPath,
+    target: &Path,
+    expected: Option<Version>,
+    check_source: impl Fn() -> bool,
+) -> Result<Version> {
+    let saved = version(&temp)?.context("missing stage")?;
+    for attempt in 1..=5 {
+        if !check_source() || !version(target).is_ok_and(|v| v == expected) {
+            return Err(Changed(temp.keep()?).into());
+        }
+        let result = if expected.is_none() {
+            temp.persist_noclobber(target)
+        } else {
+            temp.persist(target)
+        };
+        match result {
+            Ok(()) => return Ok(saved),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(Changed(e.path.keep()?).into());
+            }
+            Err(e) if attempt < 5 && matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                temp = e.path;
+                std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
+// Shell 和 EXE 共用交接格式。tempfile 负责随机数、独占创建和错误回收。
+pub const BATCH_HEADER: &str = "AsakoView-Batch/1";
+const BATCH_PREFIX: &str = "asakoview-transfer-";
+pub struct BatchFile(tempfile::TempPath);
+impl BatchFile {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+    pub fn handoff(mut self) {
+        self.0.disable_cleanup(true);
+    }
+}
+pub fn batch_file(files: &[PathBuf]) -> io::Result<BatchFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix(BATCH_PREFIX)
+        .rand_bytes(24)
+        .suffix(".avlist")
+        .tempfile()?;
+    writeln!(file, "{BATCH_HEADER}")?;
+    for path in files {
+        let text = path
+            .to_str()
+            .filter(|p| !p.contains(['\r', '\n']))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        writeln!(file, "{text}")?;
+    }
+    Ok(BatchFile(file.into_temp_path()))
+}
+pub fn batch_candidate(path: &Path) -> bool {
+    path.parent() == Some(std::env::temp_dir().as_path())
+        && path
+            .file_name()
+            .and_then(|p| p.to_str())
+            .and_then(|s| s.strip_prefix(BATCH_PREFIX))
+            .and_then(|s| s.strip_suffix(".avlist"))
+            .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+#[test]
+fn two_processes_merge_real_settings_and_marks() -> Result<()> {
+    use crate::annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
+    use std::process::Command;
+    let book = PathBuf::from("same.pdf");
+    if let Some(root) = std::env::var_os("ASAKOVIEW_MERGE_TEST") {
+        let root = PathBuf::from(root);
+        let id = std::env::var("ASAKOVIEW_MERGE_ID")?.parse::<u64>()?;
+        let mut settings = AppConfig::default();
+        if id == 1 {
+            settings.theme_id = "sepia".into();
+        } else {
+            settings.content_font_size = 29.;
+        }
+        settings.recent_files.push(format!("{id}.txt").into());
+        let mark = LocalMark {
+            annotation: Annotation {
+                id,
+                page: 0,
+                color: Color::Amber,
+                mark: Mark::Note {
+                    position: (0., 0.),
+                    text: id.to_string(),
+                },
+            },
+            excerpt: String::new(),
+        };
+        let mut notes = Notebook::default();
+        for path in [book, PathBuf::from(format!("{id}.pdf"))] {
+            notes.books.insert(path.clone(), vec![mark.clone()]);
+            notes.layers.insert(path, NativeLayer::default());
+        }
+        settings.merge_save(&AppConfig::default(), &root.join(SETTINGS))?;
+        notes.merge_save(&Notebook::default(), &root.join(NOTES))?;
+        let old = notes.clone();
+        for list in notes.books.values_mut() {
+            list[0].excerpt = format!("second {id}");
+        }
+        return notes.merge_save(&old, &root.join(NOTES));
+    }
+    let root = tempfile::tempdir()?;
+    let start = |id: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::two_processes_merge_real_settings_and_marks",
+            ])
+            .env("ASAKOVIEW_MERGE_TEST", root.path())
+            .env("ASAKOVIEW_MERGE_ID", id)
+            .spawn()
+    };
+    let mut a = start("1")?;
+    let mut b = start("2")?;
+    assert!(a.wait()?.success() && b.wait()?.success());
+    let config = AppConfig::load(&root.path().join(SETTINGS))?;
+    assert_eq!(
+        (
+            &*config.theme_id,
+            config.content_font_size,
+            config.recent_files.len()
+        ),
+        ("sepia", 29., 2)
+    );
+    let path = root.path().join(NOTES);
+    let base = Notebook::load(&path)?;
+    assert_eq!(base.books.len(), 3);
+    assert_eq!(base.books[&book].len(), 2);
+    assert!(
+        base.books[&book]
+            .iter()
+            .all(|m| m.excerpt.starts_with("second"))
+    );
+    let mut a = base.clone();
+    let mut b = base.clone();
+    a.books.get_mut(&book).unwrap().remove(0);
+    b.books.get_mut(&book).unwrap()[0].excerpt = "conflict".into();
+    a.merge_save(&base, &path)?;
+    assert!(
+        b.merge_save(&base, &path)
+            .unwrap_err()
+            .is::<crate::annotation::MergeConflict>()
+    );
+    assert_eq!(Notebook::load(&path)?.books[&book].len(), 1);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn retry_requires_fresh_baseline() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("target.txt");
+    for change in [true, false] {
+        fs::write(&path, "old")?;
+        let expected = version(&path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(root.path())?;
+        stage.write_all(b"local")?;
+        let temp = stage.into_temp_path();
+        let lock = File::options().read(true).share_mode(3).open(&path)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let dest = path.clone();
+        let writer = std::thread::spawn(move || {
+            commit_checked(temp, &dest, expected, || {
+                let _ = tx.try_send(());
+                true
+            })
+        });
+        rx.recv()?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        if change {
+            fs::write(&path, "external")?;
+        }
+        drop(lock);
+        let result = writer.join().unwrap();
+        if change {
+            let e = result.unwrap_err();
+            assert_eq!(
+                fs::read_to_string(&e.downcast_ref::<Changed>().unwrap().0)?,
+                "local"
+            );
+            assert_eq!(fs::read_to_string(&path)?, "external");
+        } else {
+            assert_eq!(Some(result?), version(&path)?);
+            assert_eq!(fs::read_to_string(&path)?, "local");
+        }
+    }
+    Ok(())
+}

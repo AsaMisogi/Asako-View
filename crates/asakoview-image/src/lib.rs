@@ -3,8 +3,9 @@
 pub mod edit;
 mod extra;
 mod large;
-pub use large::Pyramid;
+pub use large::{Pyramid, source_region};
 mod mip;
+pub use mip::shrink_area;
 mod orient;
 mod psd;
 mod timeline;
@@ -33,7 +34,7 @@ pub struct Level {
     /// 有分块源时，pixels 只是该级概览。100% 画面必须通过源取回真实像素。
     pub pyramid: Option<std::sync::Arc<Pyramid>>,
     pub scale: u32,
-    /// RGBA8（直通 alpha）。只有 GPU 上传时才转 BGRA 或预乘。
+    /// RGBA8（直通 alpha）。上传只交换红蓝，预乘只用于浮点采样。
     pub pixels: RgbaImage,
 }
 
@@ -116,9 +117,24 @@ fn system_header(head: &[u8]) -> bool {
 }
 #[derive(Default)]
 struct DisplaySource {
+    prefetch: bool,
     read_profile: bool,
     profile: Option<Vec<u8>>,
     pyramid: Option<std::sync::Arc<Pyramid>>,
+}
+/// 邻图到达分块门槛就停止；这是正常的推迟，不把错误提示存到相册。
+#[derive(Debug)]
+struct Deferred;
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("分块图等待进入视口")
+    }
+}
+impl DisplaySource {
+    fn require_tiles(&self) -> Result<()> {
+        ensure!(!self.prefetch, Deferred);
+        Ok(())
+    }
 }
 fn decode_while(
     path: &Path,
@@ -181,7 +197,9 @@ fn decode_while(
         decode_limits.max_image_height = Some(300_000);
     }
     reader.limits(decode_limits);
-    let mut decoder = reader.into_decoder().context("图片头损坏或格式暂不支持")?;
+    let mut decoder = reader
+        .into_decoder()
+        .context(asakoview_core::FileIssue::ImageHeader)?;
     let (w, h) = decoder.dimensions();
     if let Some(info) = display.as_deref_mut()
         && (u64::from(w) * u64::from(h) > MAX_BYTES / 4
@@ -189,6 +207,8 @@ fn decode_while(
             || decoder.total_bytes() > MAX_BYTES
             || w.max(h) > MAX_EDGE)
     {
+        // 在 WIC 重开文件或连续解码器申请映射之前判断，普通相册无需额外探测。
+        info.require_tiles()?;
         let orientation = decoder.orientation()?;
         if info.read_profile {
             info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(vec![]));
@@ -208,7 +228,13 @@ fn decode_while(
             drop(decoder);
             return extra::system(path, active, Some(info), true, Some(orientation));
         }
-        return large::contiguous(decoder, info, orientation, active);
+        return large::contiguous(decoder, info, orientation, active).map_err(|e| {
+            if e.is::<image::ImageError>() {
+                e.context(asakoview_core::FileIssue::ImagePixels)
+            } else {
+                e
+            }
+        });
     }
     check_size(w, h)?;
     ensure!(
@@ -221,7 +247,8 @@ fn decode_while(
     }
     let orientation = decoder.orientation()?;
     ensure!(active(), "已切换图片");
-    let image = DynamicImage::from_decoder(decoder).context("图片像素解码失败")?;
+    let image =
+        DynamicImage::from_decoder(decoder).context(asakoview_core::FileIssue::ImagePixels)?;
     ensure!(active(), "已切换图片");
     Ok(orient::apply(image, orientation))
 }
@@ -288,33 +315,22 @@ pub fn load_preview_for_display(
     read_profile: bool,
     convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
 ) -> Result<Option<(Level, Option<edit::SourceStamp>)>> {
-    if !active() {
-        return Ok(None);
-    }
-    let before = edit::SourceStamp::read(path).ok();
-    let mut info = DisplaySource {
-        read_profile,
-        ..Default::default()
-    };
-    let result = decode_while(path, &active, Some(&mut info));
-    if !active() {
-        return Ok(None);
-    }
-    let mut pixels = result?;
-    convert(&mut pixels, info.profile.as_deref())?;
-    if !active() {
-        return Ok(None);
-    }
-    let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
-    let Some(mut level) = mip::into_preview(pixels, active) else {
-        return Ok(None);
-    };
-    if let Some(source) = &info.pyramid {
-        (level.width, level.height) = source.dimensions();
-        level.scale *= source.overview_scale();
-        level.pyramid = Some(source.clone());
-    }
-    Ok(Some((level, stamp)))
+    let mut preview = None;
+    display(
+        path,
+        active,
+        DisplayOptions {
+            read_profile,
+            preview_only: true,
+            prefetch_budget: None,
+        },
+        convert,
+        |level, stamp| {
+            preview = Some((level, stamp));
+            false
+        },
+    )?;
+    Ok(preview)
 }
 
 /// 整图或概览在建立快览层之前做显示变换。分块源保留原始 RGBA，
@@ -325,6 +341,35 @@ pub fn load_for_display(
     active: impl Fn() -> bool,
     read_profile: bool,
     convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
+    publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
+) -> Result<()> {
+    display(
+        path,
+        active,
+        DisplayOptions {
+            read_profile,
+            ..Default::default()
+        },
+        convert,
+        publish,
+    )
+}
+
+#[derive(Default)]
+pub struct DisplayOptions {
+    pub read_profile: bool,
+    pub preview_only: bool,
+    /// 邻图若需分块，正常返回但不交付图层；转到前台再打开。
+    /// 普通图若超出邻图预算，逐级释放而非先集齐各层再丢弃。
+    pub prefetch_budget: Option<usize>,
+}
+
+/// 解码入口与色彩管理共用；预读不额外开文件，不靠扩展名猜大小。
+pub fn display(
+    path: &Path,
+    active: impl Fn() -> bool,
+    options: DisplayOptions,
+    convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
     mut publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
 ) -> Result<()> {
     if !active() {
@@ -332,11 +377,12 @@ pub fn load_for_display(
     }
     let before = edit::SourceStamp::read(path).ok();
     let mut info = DisplaySource {
-        read_profile,
+        read_profile: options.read_profile,
+        prefetch: options.prefetch_budget.is_some(),
         ..Default::default()
     };
     let result = decode_while(path, &active, Some(&mut info));
-    if !active() {
+    if !active() || result.as_ref().is_err_and(|e| e.is::<Deferred>()) {
         return Ok(());
     }
     let mut pixels = result?;
@@ -345,14 +391,25 @@ pub fn load_for_display(
         return Ok(());
     }
     let stamp = before.filter(|s| edit::SourceStamp::read(path).ok() == Some(*s));
-    mip::publish(pixels, active, |mut level| {
+    let mut send = |mut level: Level| {
         if let Some(source) = &info.pyramid {
             (level.width, level.height) = source.dimensions();
             level.scale *= source.overview_scale();
             level.pyramid = Some(source.clone());
         }
         publish(level, stamp)
-    });
+    };
+    if options.preview_only
+        || options
+            .prefetch_budget
+            .is_some_and(|limit| pixels.len() > limit)
+    {
+        if let Some(level) = mip::into_preview(pixels, active) {
+            send(level);
+        }
+    } else {
+        mip::publish(pixels, active, send);
+    }
     Ok(())
 }
 

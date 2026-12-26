@@ -107,7 +107,7 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TabId> {
-        if self.closing.is_some() || app(cx).backup_busy {
+        if self.closing.is_some() || app(cx).blocked() {
             return None;
         }
         self.frame.bare = false;
@@ -244,6 +244,70 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    /// 重试不走 replan：清空旧结果会丢失原位覆盖锁。只重查原计划未通过的行，
+    /// 已通过的仍按原路径和版本戳发布，副本遇到同名文件仍由 noclobber 拒绝。
+    pub(super) fn retry_batch(id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        let e = &mut pic_mut(cx, id).editor;
+        let b = e.batch.as_ref().unwrap();
+        if b.pending_rows().all(|(_, i)| i.target.is_ok()) {
+            Self::confirm_batch(id, w, cx);
+            return;
+        }
+        let revision = e.revision;
+        let check = b.check_targets(e.format);
+        e.confirming = true;
+        cx.spawn_in(w, async move |this, cx| {
+            let plan = cx.background_spawn(check).await;
+            let _ = this.update_in(cx, |_, w, cx| {
+                let Some(e) = pending(cx, id, revision) else {
+                    return;
+                };
+                e.confirming = false;
+                e.batch.as_mut().unwrap().apply_plan(plan);
+                Self::confirm_batch(id, w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_batch(id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        let e = &pic(cx, id).editor;
+        let revision = e.revision;
+        let b = e.batch.as_ref().unwrap();
+        let count = b.pending_rows().filter(|(_, i)| i.target.is_ok()).count();
+        if b.options.overwrite && count > 0 {
+            let message = trf!(
+                "将原位替换 {} 张图片，不能撤销。仅保留静态像素，原始元数据会丢失。",
+                count
+            );
+            let answer = w.prompt(
+                gpui::PromptLevel::Warning,
+                tr("确认覆盖原图？"),
+                Some(&message),
+                &[tr("取消"), tr("覆盖原图")],
+                cx,
+            );
+            pic_mut(cx, id).editor.confirming = true;
+            cx.spawn(async move |_, cx| {
+                let accepted = answer.await == Ok(1);
+                cx.update(|cx| {
+                    let Some(e) = pending(cx, id, revision) else {
+                        return;
+                    };
+                    e.confirming = false;
+                    if accepted {
+                        Self::run_export(id, None, cx);
+                    }
+                    cx.notify(tab(cx, id).owner);
+                });
+            })
+            .detach();
+        } else {
+            Self::run_export(id, None, cx);
+        }
+    }
+
     pub(super) fn choose_output(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic(cx, id);
         let e = &p.editor;
@@ -255,37 +319,7 @@ impl WorkspaceWindow {
             if b.plan.is_some() || b.ready == 0 || b.finished {
                 return;
             }
-            if b.options.overwrite {
-                let count = b.ready;
-                let message = trf!(
-                    "将原位替换 {} 张图片，不能撤销。仅保留静态像素，原始元数据会丢失。",
-                    count
-                );
-                let answer = w.prompt(
-                    gpui::PromptLevel::Warning,
-                    tr("确认覆盖原图？"),
-                    Some(&message),
-                    &[tr("取消"), tr("覆盖原图")],
-                    cx,
-                );
-                pic_mut(cx, id).editor.confirming = true;
-                cx.spawn(async move |_, cx| {
-                    let accepted = answer.await == Ok(1);
-                    cx.update(|cx| {
-                        let Some(e) = pending(cx, id, revision) else {
-                            return;
-                        };
-                        e.confirming = false;
-                        if accepted {
-                            Self::run_export(id, None, cx);
-                        }
-                        cx.notify(tab(cx, id).owner);
-                    });
-                })
-                .detach();
-            } else {
-                Self::run_export(id, None, cx);
-            }
+            Self::confirm_batch(id, w, cx);
             cx.notify();
             return;
         }
@@ -339,6 +373,9 @@ impl WorkspaceWindow {
     /// 冻结用户看见的文件名、原件版本和操作栈。副本在预览之后被抢占时宁可报错，
     /// 不自动改写别的路径。单张和批量共用逐张调度，但覆盖没有可自由指定的写入路径。
     fn run_export(id: TabId, single: Option<Job>, cx: &mut App) {
+        if app(cx).blocked() {
+            return;
+        }
         let p = pic_mut(cx, id);
         let source = file_key(&p.path);
         let e = &mut p.editor;
@@ -346,7 +383,6 @@ impl WorkspaceWindow {
         let ops = Arc::new(e.history.ops.clone());
         let quality = e.quality;
         let lossless = e.lossless;
-        let batch = single.is_none();
         let overwrite = e.batch.as_ref().is_some_and(|b| b.options.overwrite);
         let jobs: Vec<_> = if let Some(job) = single {
             vec![(0, Ok(job))]
@@ -354,10 +390,7 @@ impl WorkspaceWindow {
             e.batch
                 .as_ref()
                 .unwrap()
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| i.checked)
+                .pending_rows()
                 .map(|(row, i)| {
                     (
                         row,
@@ -421,7 +454,7 @@ impl WorkspaceWindow {
                                 }
                             })
                             .await
-                            .map_err(|err| format!("{err:#}"));
+                            .map_err(|err| diagnostics::reason(&err));
                         current_saved |= is_current && result.is_ok();
                         result
                     }
@@ -447,8 +480,7 @@ impl WorkspaceWindow {
                         p.current = jobs.peek().map_or(usize::MAX, |(next, _)| *next);
                     }
                     if let Some(b) = e.batch.as_mut() {
-                        b.items[row].result = Some(status);
-                        b.written = successes;
+                        b.record(row, status);
                         if let Some((next, _)) = jobs.peek() {
                             b.list.scroll_to_item(*next, gpui::ScrollStrategy::Nearest);
                         }
@@ -461,13 +493,19 @@ impl WorkspaceWindow {
                     return;
                 };
                 e.progress = None;
-                if current_saved || (batch && successes == total) || (overwrite && successes > 0) {
-                    e.history.saved = Some(e.history.ops.len());
-                }
+                e.finish_export(current_saved);
                 let summary = if let Some(b) = e.batch.as_mut() {
-                    b.finished = true;
-                    let status = if successes + failed < total {
+                    // 摘要按整批累计，避免重试后显示“1/1”掩盖前一轮的结果。
+                    let stopped = successes + failed < total;
+                    let (successes, total) = (b.written, b.count);
+                    let failed = b
+                        .pending_rows()
+                        .filter(|(_, i)| matches!(i.result, Some(Err(_))))
+                        .count();
+                    let status = if stopped {
                         tr("已停止")
+                    } else if b.incomplete {
+                        tr("批量未完成")
                     } else {
                         tr("批量完成")
                     };

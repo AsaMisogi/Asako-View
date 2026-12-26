@@ -233,6 +233,7 @@ impl WorkspaceWindow {
         match key {
             "a" if ctrl => self.field.select(0, text.len()),
             "c" | "x" if ctrl => {
+                state(cx).next_copy();
                 cx.write_to_clipboard(ClipboardItem::new_string(text[sel].to_string()));
                 if key == "x" {
                     self.field.insert(None, "");
@@ -416,7 +417,7 @@ impl EntityInputHandler for WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.typing() {
+        if app(cx).blocked() || !self.typing() {
             return;
         }
         self.field.insert(r, text);
@@ -433,7 +434,7 @@ impl EntityInputHandler for WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.typing() {
+        if app(cx).blocked() || !self.typing() {
             return;
         }
         let start = self.field.insert(r, text);

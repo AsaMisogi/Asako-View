@@ -182,6 +182,8 @@ impl WorkspaceWindow {
                 return;
             }
             s.flow.query.clone_from(&query);
+            s.flow.cancel = Default::default();
+            let cancel = s.flow.cancel.clone();
             let pending = cx.spawn(async move |_, cx| {
                 if debounce {
                     cx.background_executor()
@@ -201,28 +203,36 @@ impl WorkspaceWindow {
                 }) else {
                     return;
                 };
-                let (hits, items, query) = cx
+                let Some((hits, items, query)) = cx
                     .background_spawn(async move {
-                        let hits = asakoview_text::TextBuffer::search_text(&text, &query);
                         // 命中和块按原文顺序递增，一次扫描映射到缩略轨，不在 UI 线程逐项二分。
                         let mut items = Vec::new();
                         let mut i = 0;
-                        for hit in &hits {
-                            let item = if let Some(blocks) = &blocks {
-                                while blocks.get(i + 1).is_some_and(|at| *at <= hit.range.start) {
-                                    i += 1;
+                        let hits = asakoview_text::buffer::MatchIndex::search(
+                            &text,
+                            &query,
+                            &cancel,
+                            |hit| {
+                                let item = if let Some(blocks) = &blocks {
+                                    while blocks.get(i + 1).is_some_and(|at| *at <= hit.range.start)
+                                    {
+                                        i += 1;
+                                    }
+                                    i
+                                } else {
+                                    hit.line
+                                };
+                                if items.last() != Some(&item) {
+                                    items.push(item);
                                 }
-                                i
-                            } else {
-                                hit.line
-                            };
-                            if items.last() != Some(&item) {
-                                items.push(item);
-                            }
-                        }
-                        (hits, items, query)
+                            },
+                        )?;
+                        Some((hits, items, query))
                     })
-                    .await;
+                    .await
+                else {
+                    return;
+                };
                 cx.update(|cx| {
                     let Some(e) = state(cx).sessions.get_mut(&id) else {
                         return;

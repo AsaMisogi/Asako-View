@@ -85,6 +85,9 @@ pub(super) fn composite(
         !tiled || display.is_some(),
         "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
     );
+    if let Some(info) = display.as_deref().filter(|_| tiled) {
+        info.require_tiles()?;
+    }
     let mode = u32::from_be_bytes(read(&mut input)?);
     input.seek_relative(i64::from(mode))?;
     let resources = u32::from_be_bytes(read(&mut input)?);

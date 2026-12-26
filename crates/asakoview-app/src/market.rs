@@ -429,7 +429,7 @@ impl WorkspaceWindow {
     }
     pub fn install_item(&mut self, i: usize, cx: &mut Context<Self>) {
         let a = app(cx);
-        if self.market.busy || a.test || a.safe_mode || a.backup_busy || a.mods.loading {
+        if self.market.busy || a.test || a.safe_mode || a.blocked() || a.mods.loading {
             return;
         }
         let Some(item) = self.market.items.get(i).cloned() else {
@@ -454,7 +454,7 @@ impl WorkspaceWindow {
             let _ = this.update(cx, |v, cx| {
                 v.market.busy = false;
                 let a = app(cx);
-                if a.backup_busy
+                if a.blocked()
                     || a.mods.loading
                     || a.mods
                         .catalog

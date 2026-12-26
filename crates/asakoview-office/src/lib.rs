@@ -1,5 +1,6 @@
 //! 只编辑 OOXML 中明确映射到正文的节点。没有将整本书导入再从零导出：
 //! 未触及的 ZIP 条目（图片、图表、样式等）直接复制压缩数据，未改动的 XML 保留原字节。
+pub mod presentation;
 mod sheet;
 mod template;
 mod word;
@@ -34,6 +35,39 @@ pub struct OfficeFile {
     snapshot: tempfile::TempPath,
     stamp: (u64, SystemTime),
 }
+
+fn target_version(path: &Path) -> Result<Option<(u64, SystemTime)>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some((m.len(), m.modified()?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Office 读写库独立于界面，保留底层替换失败的系统错误供诊断。
+#[derive(Debug)]
+pub enum WriteIssue {
+    ReadOnly,
+    InUse,
+}
+impl std::fmt::Display for WriteIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Office {self:?}")
+    }
+}
+impl std::error::Error for WriteIssue {}
+
+#[derive(Debug)]
+pub struct Changed(pub std::path::PathBuf);
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "文件已在外部修改。请按 Ctrl+Shift+S 另存为，保留两份内容：{}",
+            self.0.display()
+        )
+    }
+}
+impl std::error::Error for Changed {}
 
 fn stamp(path: &Path) -> Result<(u64, SystemTime)> {
     let meta = fs::metadata(path)?;
@@ -136,18 +170,26 @@ impl OfficeFile {
     /// 每次以最近保存的版本为底稿，支持保存后再修改、撤销和另存为。
     /// 写完先用同一个读取器重新建立坐标并核对正文，再在同目录原子替换。
     pub fn save(&self, target: &Path, text: &str) -> Result<Self> {
+        self.save_version(target, text, target_version(target)?)
+    }
+    pub fn save_version(
+        &self,
+        target: &Path,
+        text: &str,
+        expected: Option<(u64, SystemTime)>,
+    ) -> Result<Self> {
         let same = target == self.source
             || target
                 .canonicalize()
                 .is_ok_and(|p| self.source.canonicalize().is_ok_and(|s| s == p));
-        ensure!(
-            !same || stamp(target)? == self.stamp,
-            "文件已在外部修改。请按 Ctrl+Shift+S 另存为，保留两份内容"
-        );
+        let expected = if same { Some(self.stamp) } else { expected };
         ensure!(
             !text.chars().any(|c| c < ' ' && !matches!(c, '\n' | '\t')),
             "正文中包含 Office 不支持的控制字符"
         );
+        if let Ok(meta) = fs::metadata(target) {
+            ensure!(!meta.permissions().readonly(), WriteIssue::ReadOnly);
+        }
         let mut package = ZipArchive::new(File::open(&self.snapshot)?)?;
         let (suffix, parts) = match &self.layout {
             Layout::Word(_) => (".docx", word::update(&mut package, text)?),
@@ -185,27 +227,30 @@ impl OfficeFile {
         drop(package);
         let (mut saved, readback) = Self::load(temp.path())?;
         ensure!(text == readback, "保存后正文与输入不一致，原文件未改动");
-        ensure!(
-            !same || stamp(target)? == self.stamp,
-            "保存期间原文件发生变化，已停止覆盖"
-        );
         let mut temp = temp.into_temp_path();
-        // Windows 下杀毒软件或预览窗格可能短暂锁定目标文件，原子替换时做短退避重试。
-        for attempt in 0..5 {
-            match temp.persist(target) {
+        // 关闭写句柄后时间戳才稳定；提交后不能再读取可能被外部重写的目标戳。
+        saved.stamp = stamp(&temp)?;
+        for attempt in 1..=5 {
+            if !target_version(target).is_ok_and(|v| v == expected) {
+                return Err(Changed(temp.keep()?).into());
+            }
+            let result = if expected.is_none() {
+                temp.persist_noclobber(target)
+            } else {
+                temp.persist(target)
+            };
+            match result {
                 Ok(()) => break,
-                Err(err)
-                    if attempt < 4 && matches!(err.error.raw_os_error(), Some(5 | 32 | 33)) =>
-                {
-                    temp = err.path;
-                    std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1) as u64));
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(Changed(e.path.keep()?).into());
                 }
-                Err(err) => {
-                    return Err(err).context("替换失败，请检查文件是否被 Office 占用");
+                Err(e) if attempt < 5 && matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                    temp = e.path;
+                    std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
                 }
+                Err(e) => return Err(e).context(WriteIssue::InUse),
             }
         }
-        saved.stamp = stamp(target)?;
         saved.source = target.into();
         Ok(saved)
     }
@@ -220,3 +265,19 @@ impl std::fmt::Display for MissingConverter {
     }
 }
 impl std::error::Error for MissingConverter {}
+
+#[test]
+fn saved_stamp_from_stage_and_changed_destination_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("new.docx");
+    let (book, text) = OfficeFile::blank(false)?;
+    let saved = book.save(&target, &text)?;
+    assert_eq!(saved.stamp, stamp(&target)?);
+    let other = dir.path().join("copy.docx");
+    fs::write(&other, b"new user content")?;
+    let err = saved.save_version(&other, &text, None).err().unwrap();
+    assert_eq!(fs::read(&other)?, b"new user content");
+    let recovered = &err.downcast_ref::<Changed>().unwrap().0;
+    assert_eq!(OfficeFile::load(recovered)?.1, text);
+    Ok(())
+}

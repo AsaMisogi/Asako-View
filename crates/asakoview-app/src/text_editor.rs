@@ -1,7 +1,7 @@
 //! 正文与查找框分别注册输入实体。编辑坐标是全文 UTF-8；只在系统边界转换
 //! UTF-16。命中、上下移动、光标和候选窗都复用 paint 实际用过的 WrappedLine。
 use super::*;
-use asakoview_text::{TextBuffer, TextMatch};
+use asakoview_text::{TextBuffer, buffer::MatchIndex};
 use gpui::{
     EntityInputHandler, FocusHandle, ListAlignment, ListOffset, ListState, UTF16Selection,
     WrappedLine,
@@ -78,7 +78,8 @@ pub struct Flow {
     pub marked: Option<Range<usize>>,
     pub geometry: Geometry,
     pub query: String,
-    pub hits: Vec<TextMatch>,
+    pub hits: MatchIndex,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub index: usize,
     pub pending: Option<gpui::Task<()>>,
     pub reveal: bool,
@@ -89,6 +90,12 @@ pub struct Flow {
     pub bare_zoom: Option<f64>,
     pub display_size: Option<anim::Tween>,
     pub jump: Option<(usize, anim::Tween)>,
+}
+impl Drop for Flow {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 impl Default for Flow {
     fn default() -> Self {
@@ -106,7 +113,8 @@ impl Default for Flow {
             marked: None,
             geometry: Default::default(),
             query: String::new(),
-            hits: vec![],
+            hits: Default::default(),
+            cancel: Default::default(),
             index: 0,
             pending: None,
             reveal: false,
@@ -160,14 +168,16 @@ impl Flow {
         self.list.reset(n);
         self.scroll(i);
     }
-    /// 仅关闭面板时退还峰值容量，逐键检索只清长度。
+    /// 关闭面板时同时释放缩略轨缓存和检索索引。
     pub fn close_search(&mut self) {
         self.clear_search();
-        self.hits = Vec::new();
+
         self.hit_items = Vec::new();
     }
     pub fn clear_search(&mut self) {
         self.search_generation = self.search_generation.wrapping_add(1);
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.hits.clear();
         self.hit_items.clear();
         self.pending = None;
@@ -301,17 +311,27 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                 .collect::<Vec<_>>();
             if keep_projection {
                 preview.pretty = f.preview.pretty.take();
+                preview.json = std::mem::take(&mut f.preview.json);
             }
             let old = std::mem::replace(&mut f.preview, preview);
             f.projecting = false;
             for (id, mut byte, offset) in anchors {
                 let s = tab_mut(cx, id).text_mut().unwrap();
                 if !keep_projection && (f.preview.pretty.is_some() || old.pretty.is_some()) {
-                    let before = old.pretty.as_ref().unwrap_or(&f.buf);
-                    let after = f.display(s.mode);
-                    if before.text() != after.text() {
+                    {
                         s.flow.clear_search();
-                        let convert = |p| json_index(before.text(), after.text(), p);
+                        let convert = |p| {
+                            let raw = if old.pretty.is_some() {
+                                old.json.map(p, true)
+                            } else {
+                                p
+                            };
+                            if f.preview.pretty.is_some() {
+                                f.preview.json.map(raw, false)
+                            } else {
+                                raw
+                            }
+                        };
                         byte = convert(byte);
                         s.flow.head = convert(s.flow.head);
                         s.flow.anchor = convert(s.flow.anchor);
@@ -418,6 +438,9 @@ fn changed(
     notify_file(file, cx);
 }
 pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
+    if app(cx).blocked() {
+        return false;
+    }
     let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
         return false;
     };
@@ -441,7 +464,7 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
         && f.preview.pretty.is_some();
     let displayed = projected.then(|| r.clone());
     let r = if projected {
-        let convert = |p| json_index(f.display(ViewMode::Reading).text(), f.buf.text(), p);
+        let convert = |p| f.preview.json.map(p, true);
         convert(r.start)..convert(r.end)
     } else {
         r
@@ -459,6 +482,7 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
             f.preview.pretty = None;
         }
         if let Some(p) = &displayed {
+            f.preview.json.edit(r.clone(), p.clone(), len);
             f.preview.pretty.as_mut().unwrap().replace(p.clone(), text);
         }
         drop(f);
@@ -476,6 +500,9 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
     true
 }
 pub fn history(id: TabId, redo: bool, cx: &mut App) {
+    if app(cx).blocked() {
+        return;
+    }
     let Some(file) = tab(cx, id).text().map(|s| s.file.clone()) else {
         return;
     };
@@ -484,8 +511,8 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
         return;
     };
     // 撤销也要同步显示投影，否则压缩 JSON 会短暂退回一条超长源码行。
-    let displayed = f.preview.pretty.as_ref().map(|view| {
-        let convert = |p| json_index(f.buf.text(), view.text(), p);
+    let displayed = f.preview.pretty.as_ref().map(|_| {
+        let convert = |p| f.preview.json.map(p, false);
         convert(start)..convert(start + removed)
     });
     if redo {
@@ -494,6 +521,9 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
         f.buf.undo();
     }
     if let Some(p) = &displayed {
+        f.preview
+            .json
+            .edit(start..start + removed, p.clone(), inserted);
         let value = f.buf.text()[start..start + inserted].to_owned();
         f.preview
             .pretty
@@ -522,7 +552,7 @@ impl EditorInput {
     fn id(&self, cx: &App) -> Option<TabId> {
         let entity = self.owner.upgrade()?;
         let view = entity.read(cx);
-        if view.modal != Modal::None || view.closing.is_some() {
+        if app(cx).blocked() || view.modal != Modal::None || view.closing.is_some() {
             return None;
         }
         let id = view.nav.reading()?;

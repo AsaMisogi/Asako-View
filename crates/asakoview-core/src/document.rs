@@ -24,6 +24,7 @@ pub enum DocumentKind {
     PlainText,
     Word,
     Workbook,
+    Presentation,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,12 @@ impl DocumentKind {
     // README、Dockerfile 等按整名匹配的文件没有通用后缀，不应注册为全局默认。
     pub const EXTENSIONS: &'static [(Self, &'static [&'static str])] = &[
         (Self::Pdf, &["pdf"]),
+        (
+            Self::Presentation,
+            &[
+                "pptx", "ppsx", "potx", "ppt", "pps", "pot", "pptm", "ppsm", "potm",
+            ],
+        ),
         (
             Self::Image,
             &[
@@ -447,6 +454,16 @@ impl DocumentKind {
                 ..book
             },
             Self::Comic => book,
+            // 放映页使用 PDF 后端，但不是可标注、反色或对开的纸张。
+            Self::Presentation => DocumentCapabilities {
+                paginated: true,
+                canvas_zoom: true,
+                outline: true,
+                thumbnails: true,
+                dual_mode: true,
+                font_scale: true,
+                ..text
+            },
             // 格式适配层生成固定版面，允许保存标注的是本地阅读副本。
             Self::Epub => Self::Pdf.capabilities(),
             Self::Markdown | Self::Code | Self::PlainText | Self::Word | Self::Workbook => {
@@ -606,6 +623,7 @@ mod tests {
         // 位序与结构体字段顺序一致；完整检查每一个开、关位。
         for (kind, expected) in [
             (Pdf, "11111111111101"),
+            (Presentation, "10101101100101"),
             (Image, "11110000100000"),
             (Comic, "11110010100000"),
             (Markdown, "00001101010111"),
@@ -642,6 +660,7 @@ mod tests {
         use DocumentKind::*;
         for (file, kind) in [
             ("示例.PDF", Pdf),
+            ("投影.PpSm", Presentation),
             ("图片.JpG", Image),
             ("大画布.PSB", Image),
             ("分层.PSD", Image),

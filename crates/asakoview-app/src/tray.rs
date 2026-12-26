@@ -199,7 +199,7 @@ pub fn request_exit(
     cx: &mut Context<WorkspaceWindow>,
 ) -> bool {
     this.close_plan(save::Target::Quit, w, cx);
-    this.closing.is_some() || app(cx).backup_busy || app(cx).notes.busy()
+    this.closing.is_some() || app(cx).blocked() || app(cx).notes.busy()
 }
 
 pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
@@ -258,6 +258,9 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
     };
     cx.spawn(async move |cx| {
         while let Ok(action) = rx.recv().await {
+            if cx.update(|cx| app(cx).updates.restarting) {
+                continue;
+            }
             match action {
                 Action::New => {
                     let parked = cx.update(|cx| {

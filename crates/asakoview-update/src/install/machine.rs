@@ -40,6 +40,10 @@ pub(super) fn request(dir: &Path, stage: &Path) -> Result<()> {
     );
     name(stage)?;
     staged_manifest(stage)?;
+    ensure!(
+        !stage.join("started").try_exists()? && !stage.join("launch-failed").try_exists()?,
+        "此更新任务已执行"
+    );
     let mut watcher = Command::new(dir.join(MAINTENANCE))
         .args(["--watch", &std::process::id().to_string()])
         .arg(stage)
@@ -232,13 +236,15 @@ fn apply_verified(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result
         );
         let mut timed_out = false;
         replace(dir, private, &m, || {
+            // 不接受启动前已存在的回执。原用户只写下载区，完成标记由助手自己写入私有目录。
+            ensure!(!source.join("started").try_exists()?, "更新回执已过期");
             fs::File::create_new(private.join("launch"))?;
             let start = Instant::now();
             loop {
-                if source.join("started").is_file() {
+                ensure!(!source.join("launch-failed").try_exists()?, "新版启动失败");
+                if plain_file(&source.join("started")) {
                     return Ok(());
                 }
-                ensure!(!source.join("launch-failed").is_file(), "新版启动失败");
                 if start.elapsed() > Duration::from_secs(60) {
                     // 没有回执不代表程序没有运行，沿用便携版的恢复策略。
                     timed_out = true;
@@ -248,6 +254,10 @@ fn apply_verified(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result
             }
         })?;
         ensure!(!timed_out, "等待新版启动回执超时，已保留 previous");
+        // 仍在独占安装锁内。清理失败不能把已经成功启动的新版误报为更新失败。
+        if let Err(e) = finish_install(dir, private) {
+            eprintln!("无法清理已完成的维护目录：{e:#}");
+        }
         Ok(())
     })();
     if let Err(err) = &result
@@ -256,4 +266,159 @@ fn apply_verified(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result
         let _ = writeln!(f, "{err:#}");
     }
     result
+}
+
+const COMPLETE: &str = "maintenance-complete";
+
+/// 只保留本轮 previous。旧助手没有写过完成标记的任务无法证明成功，宁可保留，
+/// 不能根据年龄、用户下载区的 started 或目录名前缀推断可以删除。
+fn finish_install(dir: &Path, current: &Path) -> Result<()> {
+    ensure!(plain_dir(dir) && current.parent() == Some(dir) && plain_dir(current));
+    let task = name(current)?;
+    let mut marker = fs::File::create_new(current.join(COMPLETE))?;
+    marker.write_all(task.as_bytes())?;
+    marker.sync_all()?;
+    for entry in fs::read_dir(dir)?.flatten() {
+        let stage = entry.path();
+        if stage != current && name(&stage).is_ok() && plain_dir(&stage) {
+            // 一个历史目录被锁住或不属于我们，不妨碍其他已完成任务收尾。
+            let _ = remove_finished(&stage);
+        }
+    }
+    Ok(())
+}
+
+/// 高权限清理只碰助手写出的固定结构。先核对整棵两层目录，再逐个删除白名单文件；
+/// 任意未知项（含失败标记、临时锁）、目录联接或符号链接都让整个任务原样保留。
+fn remove_finished(stage: &Path) -> Result<()> {
+    let task = name(stage)?;
+    let marker = stage.join(COMPLETE);
+    ensure!(plain_file(&marker));
+    let mut guard = fs::File::options().read(true).write(true).open(&marker)?;
+    guard.try_lock()?;
+    ensure!(guard.metadata()?.len() == task.len() as u64);
+    let mut owner = String::new();
+    guard.read_to_string(&mut owner)?;
+    ensure!(owner == task);
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        match file.to_str() {
+            Some("ready" | "launch" | COMPLETE) => ensure!(plain_file(&entry.path())),
+            Some(NEW | BACKUP) => ensure!(plain_dir(&entry.path())),
+            _ => bail!("非维护助手文件"),
+        }
+    }
+    for file in ["ready", "launch"] {
+        ensure!(plain_file(&stage.join(file)));
+    }
+    let mut files = Vec::new();
+    for folder in [NEW, BACKUP] {
+        let path = stage.join(folder);
+        ensure!(plain_dir(&path));
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            ensure!(
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| FILES.contains(&n))
+                    && plain_file(&entry.path())
+            );
+            files.push(entry.path());
+        }
+    }
+    ensure!(
+        FILES
+            .iter()
+            .all(|n| plain_file(&stage.join(BACKUP).join(n)))
+    );
+    for path in files {
+        fs::remove_file(path)?;
+    }
+    for folder in [NEW, BACKUP] {
+        fs::remove_dir(stage.join(folder))?;
+    }
+    for file in ["ready", "launch"] {
+        fs::remove_file(stage.join(file))?;
+    }
+    fs::remove_file(marker)?;
+    drop(guard);
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(root: &Path, id: &str) -> Result<PathBuf> {
+        let path = root.join(format!(".asakoview-update-{id}"));
+        fs::create_dir_all(path.join(NEW))?;
+        fs::create_dir(path.join(BACKUP))?;
+        for n in FILES {
+            fs::write(path.join(BACKUP).join(n), "old")?;
+        }
+        for n in ["ready", "launch"] {
+            fs::File::create_new(path.join(n))?;
+        }
+        Ok(path)
+    }
+
+    #[test]
+    fn consecutive_receipts_clean_only_owned_inactive_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let first = stage(root, "first")?;
+        finish_install(root, &first)?;
+        assert!(first.join(BACKUP).is_dir());
+        let waiting = stage(root, "waiting")?;
+        let failed = stage(root, "failed")?;
+        let busy = stage(root, "busy")?;
+        let foreign = stage(root, "foreign")?;
+        let extra = stage(root, "extra")?;
+        for path in [&failed, &busy, &extra] {
+            fs::write(path.join(COMPLETE), name(path)?)?;
+        }
+        fs::write(foreign.join(COMPLETE), name(&first)?)?;
+        fs::write(failed.join("update-error.txt"), "rollback")?;
+        fs::write(extra.join(NEW).join("user.txt"), "keep")?;
+        let locked = fs::File::options().write(true).open(busy.join(COMPLETE))?;
+        locked.try_lock()?;
+        let second = stage(root, "second")?;
+        finish_install(root, &second)?;
+        assert!(!first.exists());
+        for path in [&waiting, &failed, &busy, &foreign, &extra, &second] {
+            assert!(path.join(BACKUP).join(EXE).is_file(), "{}", path.display());
+        }
+        drop(locked);
+        remove_finished(&busy)?;
+        assert!(!busy.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_rejects_wrong_types_and_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let bad = stage(root, "wrongtype")?;
+        fs::write(bad.join(COMPLETE), name(&bad)?)?;
+        fs::remove_dir(bad.join(NEW))?;
+        fs::write(bad.join(NEW), "not a directory")?;
+        let unrelated = root.join(".asakoview-update-notfolder");
+        fs::write(&unrelated, "keep")?;
+        let link = root.join(".asakoview-update-symlink");
+        let target = stage(root, "outside")?;
+        fs::write(target.join(COMPLETE), name(&link)?)?;
+        // 普通 Windows 账户不一定有创建符号链接的权限；有权限时还验证不会跟随链接。
+        if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+            assert!(!plain_dir(&link));
+        }
+        let current = stage(root, "current")?;
+        finish_install(root, &current)?;
+        assert!(bad.join(BACKUP).join(EXE).is_file());
+        assert!(target.join(BACKUP).join(EXE).is_file());
+        assert_eq!(fs::read_to_string(unrelated)?, "keep");
+        Ok(())
+    }
 }

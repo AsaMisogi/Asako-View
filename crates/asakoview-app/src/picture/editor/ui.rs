@@ -46,6 +46,9 @@ impl Editor {
 }
 impl WorkspaceWindow {
     fn edit_action(&mut self, id: TabId, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        if app(cx).blocked() {
+            return;
+        }
         let e = &mut pic_mut(cx, id).editor;
         if let Action::Cancel = action
             && let Some(task) = e.progress.as_mut()
@@ -361,7 +364,10 @@ impl Controls<'_, '_> {
                 _ => e.preview.is_some(),
             }
         };
-        let primary = action == Action::Export || action == Action::Text(true);
+        let primary = matches!(
+            action,
+            Action::Export | Action::Text(true) | Action::Queue(queue::Command::Retry)
+        );
         let bg = if primary {
             t.accent
         } else if selected {

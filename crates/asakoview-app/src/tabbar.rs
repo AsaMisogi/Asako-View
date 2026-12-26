@@ -533,17 +533,8 @@ impl WorkspaceWindow {
                 ));
             }
         }
-        // 窄窗口紧凑标题栏下同样保留醒目的更新提醒图标按钮，点击直达设置更新页。
-        if let Some((version, ready)) = app(cx)
-            .updates
-            .available_version()
-            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()))
-        {
-            let tip = if ready {
-                trf!("新版本 v{version} 已就绪，点击前往更新", [version])
-            } else {
-                trf!("发现新版本 v{version}，点击前往更新", [version])
-            };
+        // 紧凑栏通过提示显示版本及实际动作。
+        if let Some((_, tip)) = app(cx).updates.reminder() {
             bar = bar.child(
                 row()
                     .id("update-available-compact")
@@ -564,7 +555,7 @@ impl WorkspaceWindow {
                     .child(div().size(px(6.)).rounded_full().bg(t.accent))
                     .child(icon("refresh", 13.))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.view_update(w, cx))),
             );
         }
         self.window_controls(bar, w, cx)
@@ -627,10 +618,7 @@ impl WorkspaceWindow {
         let group = app(cx).routing.name(w);
         self.workspace_badge = group.is_some();
         let trial = self.trial_label(cx);
-        let update = app(cx)
-            .updates
-            .available_version()
-            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()));
+        let update = app(cx).updates.reminder();
         let reserve = if trial.is_some() { 100. } else { 0. }
             + if self.split.is_some() { 60. } else { 0. }
             + if update.is_some() { 116. } else { 0. };
@@ -924,18 +912,7 @@ impl WorkspaceWindow {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             );
-        // 检测到新版本（或已下载待安装）时在标题栏展示明确提醒按钮，一键跳转「设置 → 关于」。
-        if let Some((version, ready)) = update {
-            let label = if ready {
-                tr("重启更新").to_owned()
-            } else {
-                trf!("更新 v{version}", [version])
-            };
-            let tip = if ready {
-                trf!("新版本 v{version} 已就绪，点击前往更新", [version])
-            } else {
-                trf!("发现新版本 v{version}，点击前往更新", [version])
-            };
+        if let Some((label, tip)) = update {
             bar = bar.child(
                 row()
                     .id("update-available")
@@ -958,7 +935,7 @@ impl WorkspaceWindow {
                     .child(div().size(px(6.)).rounded_full().bg(t.accent))
                     .child(label)
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.view_update(w, cx))),
             );
         }
         bar = bar.child(self.button_in(

@@ -15,17 +15,94 @@ pub enum Action {
     Open,
     Restart,
 }
+enum Note {
+    Text(&'static str),
+    Check(anyhow::Error),
+    Download(anyhow::Error),
+    Restart(anyhow::Error),
+}
+impl Note {
+    // 不缓存翻译结果：从备份恢复语言或切换语言后，同一条错误仍可重绘。
+    fn render(&self) -> String {
+        match self {
+            Self::Text(key) => tr(key).into(),
+            Self::Check(err) => {
+                let e = diagnostics::reason(err);
+                trf!("检查未完成：{e:#}", [e])
+            }
+            Self::Download(err) => {
+                let e = diagnostics::reason(err);
+                trf!("下载未完成：{e:#}", [e])
+            }
+            Self::Restart(err) if err.is::<asakoview_update::ApprovalFailed>() => {
+                diagnostics::reason(err)
+            }
+            Self::Restart(err) => {
+                let e = diagnostics::reason(err);
+                trf!("更新助手启动失败：{e:#}", [e])
+            }
+        }
+    }
+}
+
+fn route(source: UpdateSource) -> Source {
+    match source {
+        UpdateSource::Auto => Source::Auto,
+        UpdateSource::Mirror => Source::Mirror,
+        UpdateSource::GitHub => Source::GitHub,
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub checking: bool,
     pub restarting: bool,
     pub offer: Option<Offer>,
     pub ready: Option<Ready>,
-    pub note: String,
+    note: Option<Note>,
     pub transfer: Option<(u64, u64)>,
     cancel: Option<Arc<AtomicBool>>,
 }
 impl State {
+    pub fn note(&self) -> Option<String> {
+        self.note.as_ref().map(Note::render)
+    }
+
+    // 不可原地安装时，提醒本身就是打开目录的入口，其他情况只进入更新详情。
+    pub fn reminder(&self) -> Option<(&'static str, String)> {
+        let version = self.available_version()?;
+        let action = if self.folder_only() {
+            tr("打开目录")
+        } else {
+            tr("查看更新")
+        };
+        Some((
+            action,
+            trf!("新版本 v{version} · {action}", [version, action]),
+        ))
+    }
+
+    fn folder_only(&self) -> bool {
+        self.ready.as_ref().is_some_and(|r| !r.can_install)
+    }
+
+    /// 只撤销失效的本地文件，保留可用的 offer。拒绝 UAC 并不意味着文件失效。
+    fn recover_missing(&mut self) -> bool {
+        if self.ready.as_ref().is_some_and(|r| !r.is_present()) {
+            self.ready = None;
+            self.note = Some(Note::Text("更新文件已移走或不完整，请重新下载。"));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restart_failed(&mut self, error: anyhow::Error) {
+        if !self.recover_missing() {
+            self.note = Some(Note::Restart(error));
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.checking || self.restarting || self.transfer.is_some()
     }
@@ -46,7 +123,7 @@ pub fn startup(cx: &mut Cx) {
         .detach();
         cx.update(|cx| {
             let a = app(cx);
-            if a.config.check_updates && a.updates.note.is_empty() && a.updates.offer.is_none() {
+            if a.config.check_updates && a.updates.note.is_none() && a.updates.offer.is_none() {
                 check_app(Some(this), cx);
             }
         });
@@ -62,11 +139,7 @@ fn check_app(notify_target: Option<gpui::WeakEntity<WorkspaceWindow>>, cx: &mut 
     if a.test || a.updates.busy() || a.updates.ready.is_some() {
         return;
     }
-    let source = match a.config.update_source {
-        UpdateSource::Auto => Source::Auto,
-        UpdateSource::Mirror => Source::Mirror,
-        UpdateSource::GitHub => Source::GitHub,
-    };
+    let source = route(a.config.update_source);
     a.updates = State {
         checking: true,
         ..Default::default()
@@ -79,11 +152,8 @@ fn check_app(notify_target: Option<gpui::WeakEntity<WorkspaceWindow>>, cx: &mut 
             updates.checking = false;
             match result {
                 Ok(Some(offer)) => updates.offer = Some(offer),
-                Ok(None) => updates.note = tr("已是最新版本").into(),
-                Err(e) if e.to_string() == "暂未找到公开发行包" => {
-                    updates.note = tr("仓库尚未公开或没有正式发行版").into()
-                }
-                Err(e) => updates.note = trf!("检查未完成：{e:#}", [e]),
+                Ok(None) => updates.note = Some(Note::Text("已是最新版本")),
+                Err(e) => updates.note = Some(Note::Check(e)),
             }
             let v = updates.offer.as_ref().map(|o| o.version.clone());
             // 刷新所有窗口，使标题栏和首页的更新提醒按钮立即显现。
@@ -110,7 +180,7 @@ fn download(full: bool, cx: &mut Cx) {
     let Some(offer) = a.updates.offer.clone() else {
         return;
     };
-    a.updates.note.clear();
+    a.updates.note = None;
     a.updates.transfer = Some((
         0,
         if full {
@@ -147,8 +217,8 @@ fn download(full: bool, cx: &mut Cx) {
             u.transfer = None;
             match result {
                 Ok(ready) => u.ready = Some(ready),
-                Err(_) if cancelled => u.note = tr("已取消下载").into(),
-                Err(e) => u.note = trf!("下载未完成：{e:#}", [e]),
+                Err(_) if cancelled => u.note = Some(Note::Text("已取消下载")),
+                Err(e) => u.note = Some(Note::Download(e)),
             }
             cx.refresh_windows();
         });
@@ -156,18 +226,53 @@ fn download(full: bool, cx: &mut Cx) {
     .detach();
     cx.refresh_windows();
 }
+impl AppState {
+    /// 所有窗口共用一个入口。WM_COPYDATA 可能在嵌套消息泵中回调，
+    /// 不可在回调里借用 GPUI；与主线程的状态切换在同一同步操作中发布。
+    pub fn restart_gate(&mut self, closed: bool) {
+        #[cfg(windows)]
+        crate::instance::RESTARTING.store(closed, Ordering::Release);
+        self.updates.restarting = closed;
+        self.notes.freeze(closed);
+    }
+}
 impl WorkspaceWindow {
+    pub fn view_update(&mut self, w: &mut Window, cx: &mut Cx) {
+        if app(cx).updates.folder_only() {
+            self.update_command(Action::Open, w, cx);
+            if app(cx).updates.ready.is_some() {
+                return;
+            }
+        }
+        self.act(Cmd::About, w, cx);
+    }
+
     pub fn update_command(&mut self, op: Action, w: &mut Window, cx: &mut Cx) {
         let a = state(cx);
+        if a.updates.restarting {
+            return;
+        }
+        if matches!(op, Action::Open | Action::Restart) && a.updates.recover_missing() {
+            cx.refresh_windows();
+            return;
+        }
         match op {
             Action::AutoCheck => {
                 a.config.check_updates = !a.config.check_updates;
                 a.save();
             }
-            Action::Source(s) if !a.updates.busy() && a.config.update_source != s => {
+            Action::Source(s) if !a.updates.busy() => {
+                let changed = a.config.update_source != s;
                 a.config.update_source = s;
-                a.save();
-                if a.updates.ready.is_none() {
+                if changed {
+                    a.save();
+                }
+                let missing = a.updates.recover_missing();
+                if missing || a.updates.ready.is_some() {
+                    if let Some(offer) = &mut a.updates.offer {
+                        offer.set_source(route(s));
+                    }
+                } else if changed {
                     a.updates = State::default();
                 }
             }
@@ -176,7 +281,7 @@ impl WorkspaceWindow {
             Action::Cancel => {
                 if let Some(f) = &a.updates.cancel {
                     f.store(true, Ordering::Relaxed);
-                    a.updates.note = tr("正在停止下载…").into();
+                    a.updates.note = Some(Note::Text("正在停止下载…"));
                 }
             }
             Action::Open => {
@@ -191,42 +296,68 @@ impl WorkspaceWindow {
         }
         cx.refresh_windows();
     }
-    pub fn apply_update(&mut self, cx: &mut Cx) {
+    pub fn apply_update(&mut self, w: &mut Window, cx: &mut Cx) {
+        // 退出回调执行时写者已停止，必须在排空设置前捕获所有窗口。
+        let mut snapshots = Vec::new();
+        if !self.settings_only && !self.parked {
+            snapshots.push(self.session_snapshot(true, cx));
+        }
+        for h in cx
+            .windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<WorkspaceWindow>())
+        {
+            if h.window_id() != w.window_handle().window_id()
+                && let Ok(v) = h.read(cx)
+                && !v.parked
+            {
+                snapshots.push(v.session_snapshot(app(cx).focused == Some(h.window_id()), cx));
+            }
+        }
         let a = state(cx);
-        if a.notes.busy() {
-            return self.notify(tr(annotations::WRITING), cx);
+        if !snapshots.is_empty() {
+            a.record_windows(snapshots, true);
         }
-        if !a.writing.is_empty() || a.backup_busy {
-            self.notify(tr("请等文件保存完成后再重启更新"), cx);
-            return;
-        }
-        if a.updates.restarting {
-            return;
-        }
-        let Some(ready) = a.updates.ready.as_ref().map(|r| Ready {
-            path: r.path.clone(),
-            can_install: r.can_install,
-        }) else {
+        // 在用户处理未保存文档期间，更新目录也可能被移走。
+        a.updates.recover_missing();
+        let Some(ready) = a.updates.ready.clone() else {
+            a.restart_gate(false);
+            cx.refresh_windows();
             return;
         };
-        a.updates.restarting = true;
-        a.updates.note = tr("正在准备更新并等待授权…").into();
+
+        let window = w.window_handle();
+
+        let drain = a.writable().then(|| a.pause_settings());
+        let restore = drain.is_some();
+        a.updates.note = Some(Note::Text("正在准备更新并等待授权…"));
+        let focused = w.focused(cx).unwrap_or_else(|| self.focus.clone());
         cx.refresh_windows();
         // 将 UAC 等待和大文件复制移入后台线程，避免 GPUI 主线程界面假死。
-        let job = cx.background_spawn(async move { ready.restart() });
+        let job = cx.background_spawn(async move {
+            if let Some(drain) = drain {
+                drain()?;
+            }
+            ready.restart()
+        });
         cx.spawn(async move |_, cx| {
             let result = job.await;
             cx.update(|cx| {
                 let a = state(cx);
-                a.updates.restarting = false;
+
                 match result {
                     Ok(()) => cx.quit(),
                     Err(e) => {
-                        a.updates.note = if e.is::<asakoview_update::ApprovalFailed>() {
-                            tr("未获更新授权或安装文件验证失败，阅读器保持打开").into()
-                        } else {
-                            trf!("更新助手启动失败：{e:#}", [e])
-                        };
+                        a.restart_gate(false);
+
+                        if restore {
+                            a.resume_settings();
+                        }
+                        a.updates.restart_failed(e);
+                        if restore {
+                            AppState::observe_settings(cx);
+                        }
+                        let _ = window.update(cx, |_, w, cx| w.focus(&focused, cx));
                         cx.refresh_windows();
                     }
                 }
@@ -238,7 +369,44 @@ impl WorkspaceWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{Note, Ready, State};
+    use std::fs;
+
+    #[test]
+    fn valid_package_survives_refusal_but_missing_files_unlock_download() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("new");
+        fs::create_dir(&path)?;
+        for file in ["asako-view.exe", "pdfium.dll"] {
+            fs::write(path.join(file), "data")?;
+        }
+        fs::write(temp.path().join("update.json"), "manifest")?;
+        let ready = Ready {
+            path: path.clone(),
+            can_install: true,
+        };
+        let mut u = State {
+            ready: Some(ready.clone()),
+            ..Default::default()
+        };
+        u.restart_failed(asakoview_update::ApprovalFailed.into());
+        assert!(u.ready.is_some() && matches!(u.note, Some(Note::Restart(_))));
+        fs::remove_file(temp.path().join("update.json"))?;
+        assert!(u.recover_missing());
+        assert!(u.ready.is_none() && matches!(u.note, Some(Note::Text(_))));
+        u.ready = Some(Ready {
+            can_install: false,
+            ..ready.clone()
+        });
+        assert!(u.folder_only() && !u.recover_missing());
+        fs::remove_file(path.join("pdfium.dll"))?;
+        assert!(u.recover_missing() && u.ready.is_none());
+        fs::rename(&path, temp.path().join("moved"))?;
+        u.ready = Some(ready);
+        u.restart_failed(asakoview_update::ApprovalFailed.into());
+        assert!(u.ready.is_none() && !u.busy());
+        Ok(())
+    }
 
     #[test]
     fn available_version_is_none_by_default() {

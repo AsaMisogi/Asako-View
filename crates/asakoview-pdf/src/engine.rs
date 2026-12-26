@@ -104,7 +104,10 @@ impl SearchReply {
             }
             Self::Live(tx, last) if !batch.hits.is_empty() => {
                 // 首个命中页立即可用，后续合并刷新；UI 不消费时也绝不阻塞 PDF 工作线程。
-                if done || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(40)) {
+                if done
+                    || batch.hits.len() >= 512
+                    || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
+                {
                     let _ = tx.try_send(Ok(std::mem::take(batch)));
                     *last = Some(Instant::now());
                 }
@@ -117,11 +120,12 @@ enum Job {
     Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
     Save(
         DocumentId,
-        Option<PathBuf>,
+        Option<(PathBuf, Option<save::Stamp>)>,
         NativeLayer,
         Vec<LocalMark>,
         Tx<()>,
     ),
+    Rebind(DocumentId, Option<NativeLayer>, Tx<()>),
     Close(DocumentId, Tx<()>),
     Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
     Text(DocumentId, usize, bool, Tx<PageText>),
@@ -134,6 +138,11 @@ enum Job {
     },
 }
 
+impl Job {
+    fn backpressured(&self) -> bool {
+        matches!(self,Self::Search{reply:SearchReply::Live(tx,_),..} if !tx.is_closed() && tx.is_full())
+    }
+}
 type Inbox = mpsc::Sender<(Priority, Job)>;
 static SHARED: Mutex<Weak<Inbox>> = Mutex::new(Weak::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -179,10 +188,14 @@ impl PdfEngine {
     pub fn open_layer(&self, path: PathBuf, layer: Option<NativeLayer>) -> Reply<DocumentMetadata> {
         self.submit(Priority::VisibleTile, |tx| Job::Open(path, layer, tx))
     }
+    /// 导入备份后按原 ID 重开只读句柄，所有分窗继续使用同一视口和页面索引。
+    pub fn rebind(&self, id: DocumentId, layer: Option<NativeLayer>) -> Reply<()> {
+        self.submit(Priority::VisibleTile, |tx| Job::Rebind(id, layer, tx))
+    }
     /// 逐批交付、通道关闭即完成。释放接收端会撤销未扫描的页面。
     /// 已有 DocumentBackend::search 仍一次返回全部结果，不生成摘要。
     pub fn search_stream(&self, doc: DocumentId, query: String) -> Reply<SearchBatch> {
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::bounded(2);
         let job = Job::Search {
             doc,
             query,
@@ -203,6 +216,17 @@ impl PdfEngine {
         layer: NativeLayer,
         marks: Vec<LocalMark>,
     ) -> Reply<()> {
+        let copy = match copy
+            .map(|p| asakoview_core::storage::version(&p).map(|v| (p, v)))
+            .transpose()
+        {
+            Ok(copy) => copy,
+            Err(e) => {
+                let (tx, rx) = async_channel::bounded(1);
+                let _ = tx.try_send(Err(e.into()));
+                return rx;
+            }
+        };
         self.submit(Priority::VisibleTile, |tx| {
             Job::Save(id, copy, layer, marks, tx)
         })
@@ -265,7 +289,7 @@ impl DocumentBackend for PdfEngine {
 const HOT_PAGES: usize = 4;
 
 struct Book<'a> {
-    hot: VecDeque<(usize, PdfPage<'a>)>,
+    hot: VecDeque<(usize, PdfPage<'a>, bool)>,
     doc: PdfDocument<'a>,
     path: PathBuf,
     layer: Option<NativeLayer>,
@@ -339,14 +363,15 @@ impl<'a> Book<'a> {
             info,
         ))
     }
-    fn page(&mut self, i: usize) -> Result<&PdfPage<'a>> {
-        if let Some(pos) = self.hot.iter().position(|(idx, _)| *idx == i) {
+    fn page(&mut self, i: usize) -> Result<(&PdfPage<'a>, bool)> {
+        if let Some(pos) = self.hot.iter().position(|(idx, ..)| *idx == i) {
             if pos + 1 < self.hot.len()
                 && let Some(entry) = self.hot.remove(pos)
             {
                 self.hot.push_back(entry);
             }
-            return Ok(&self.hot.back().unwrap().1);
+            let (_, page, forms) = self.hot.back().unwrap();
+            return Ok((page, *forms));
         }
         let mut page = self.doc.pages().get(i.try_into()?)?;
         if let Some(layer) = &self.layer
@@ -365,11 +390,17 @@ impl<'a> Book<'a> {
         if self.hot.len() >= HOT_PAGES {
             self.hot.pop_front();
         }
-        self.hot.push_back((i, page));
-        Ok(&self.hot.back().unwrap().1)
+        // 只在进入热页时探测一次，不让每块高清瓦片重新遍历全部批注。
+        let forms = self.doc.form().is_some()
+            && page
+                .annotations()
+                .iter()
+                .any(|a| a.as_form_field().is_some());
+        self.hot.push_back((i, page, forms));
+        Ok((&self.hot.back().unwrap().1, forms))
     }
     fn extract_transient(&self, i: usize) -> Result<PageText> {
-        if let Some((_, page)) = self.hot.iter().find(|(idx, _)| *idx == i) {
+        if let Some((_, page, _)) = self.hot.iter().find(|(idx, ..)| *idx == i) {
             return text::extract(page);
         }
         let page = self.doc.pages().get(i.try_into()?)?;
@@ -382,7 +413,7 @@ impl<'a> Book<'a> {
         batch: &mut SearchBatch,
         preview: bool,
     ) -> Result<bool> {
-        if let Some((_, page)) = self.hot.iter().find(|(n, _)| *n == index) {
+        if let Some((_, page, _)) = self.hot.iter().find(|(n, ..)| *n == index) {
             text::search_page(page, index, query, batch, preview)?;
         } else {
             let page = self.doc.pages().get(index.try_into()?)?;
@@ -396,10 +427,16 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
     let mut books: HashMap<DocumentId, Book> = HashMap::new();
     let mut queue = PriorityQueue::default();
     let mut scratch = Vec::new();
+    let mut waiting: Vec<Job> = Vec::new();
     loop {
         // 每个原生调用之间接收新请求。没有任务时阻塞休眠，不轮询占用 CPU。
         for (p, job) in rx.try_iter() {
             queue.push(p, job);
+        }
+        // 每条流只有一个生产任务；满时连下一页都不提取，只保留页码和查询。
+        // 已关闭的接收端也移回队列，由下方统一丢弃。渲染任务从不等待 UI 消费。
+        for job in waiting.extract_if(.., |job| !job.backpressured()) {
+            queue.push(Priority::Search, job);
         }
         // 只清理尚未领走的过期/已取消任务。退回明确的取消结果，让等待方能区分撤回与渲染失败。
         queue.retain(|job| match job {
@@ -418,6 +455,14 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
             _ => None,
         }) {
             Some(job) => job,
+            None if !waiting.is_empty() => match rx.recv_timeout(Duration::from_millis(16)) {
+                Ok((priority, job)) => {
+                    queue.push(priority, job);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
             None => match rx.recv() {
                 Ok((p, j)) => {
                     queue.push(p, j);
@@ -426,6 +471,10 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 Err(_) => break,
             },
         };
+        if job.backpressured() {
+            waiting.push(job);
+            continue;
+        }
         match job {
             Job::Save(id, copy, layer, marks, tx) => {
                 let result = (|| {
@@ -433,7 +482,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     let saved = save::atomic(
                         pdfium,
                         &b.path,
-                        copy.as_deref(),
+                        copy.as_ref().map(|(path, v)| (path.as_path(), *v)),
                         b.stamp,
                         b.doc.pages().len() as usize,
                         &layer,
@@ -463,6 +512,17 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     }
                 }
             }
+            Job::Rebind(id, layer, reply) => {
+                let result = (|| {
+                    let old = books.get_mut(&id).context("文档已关闭")?;
+                    let (fresh, _) = Book::open(pdfium, old.path.clone(), layer)?;
+                    ensure!(old.stamp == fresh.stamp, "源文件已更改，请重新打开");
+                    // 仅成功后交换，连同旧 hot 页一起销毁，避免残留已删除原生镜像的页。
+                    *old = fresh;
+                    Ok(())
+                })();
+                let _ = reply.try_send(result);
+            }
             Job::Close(id, reply) => {
                 books.remove(&id);
                 let _ = reply.try_send(Ok(()));
@@ -475,14 +535,14 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     if !ticket.start() || !generation.is_current() {
                         return Err(Cancelled.into());
                     }
-                    let page = books
+                    let (page, forms) = books
                         .get_mut(&key.document)
                         .context("文档已关闭")?
                         .page(key.page)?;
                     if !generation.is_current() {
                         return Err(Cancelled.into());
                     }
-                    renderer::render(page, key.rotation, key.layer, &mut scratch)
+                    renderer::render(page, forms, key.rotation, key.layer, &mut scratch)
                 })();
                 // 同步 PDFium 调用不能从外部杀掉；渲染期间失效的像素不回传、不进入图集。
                 let _ = reply.try_send(if generation.is_current() {
@@ -496,7 +556,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     let _ =
                         reply.try_send(books.get_mut(&id).context("文档已关闭").and_then(|b| {
                             if cache_hot {
-                                text::extract(b.page(i)?)
+                                text::extract(b.page(i)?.0)
                             } else {
                                 b.extract_transient(i)
                             }

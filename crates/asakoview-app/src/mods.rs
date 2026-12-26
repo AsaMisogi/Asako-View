@@ -262,7 +262,7 @@ impl WorkspaceWindow {
         self.launch(id, (i, script, entry), None, w, cx);
     }
     pub fn hook(&mut self, id: TabId, hook: Hook, w: &mut Window, cx: &mut Context<Self>) {
-        if app(cx).backup_busy || app(cx).safe_mode || !app(cx).sessions.contains_key(&id) {
+        if app(cx).blocked() || app(cx).safe_mode || !app(cx).sessions.contains_key(&id) {
             return;
         }
         if app(cx).mods.loading {
@@ -282,6 +282,9 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if app(cx).blocked() {
+            return;
+        }
         let generation = app(cx).mods.generation;
         let e = tab(cx, id);
         let token = selection_token(e);
@@ -307,7 +310,9 @@ impl WorkspaceWindow {
             ..Default::default()
         };
         if let Some(s) = e.pdf() {
-            ctx.doc_kind = if s.meta.kind == DocumentKind::Epub {
+            ctx.doc_kind = if s.meta.kind == DocumentKind::Presentation {
+                "presentation"
+            } else if s.meta.kind == DocumentKind::Epub {
                 "ebook"
             } else {
                 "pdf"
@@ -395,6 +400,7 @@ impl WorkspaceWindow {
                 let mods = &mut state(cx).mods;
                 let run = mods.running.remove(&serial);
                 mods.generation == generation
+                    && !app(cx).updates.restarting
                     && run.is_some_and(|r| !r.cancel.load(Ordering::Relaxed))
             });
             if !apply {
@@ -444,6 +450,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         use anyhow::{Context as _, ensure};
+        if app(cx).blocked() {
+            return Ok(());
+        }
         let msg = match action {
             Action::Toast(msg) => msg,
             // 运行时将 Log/print/debug 统一记录在 Installed::script().logs()。
@@ -562,6 +571,7 @@ impl WorkspaceWindow {
             }
             Action::Copy(text, msg) => {
                 if !app(cx).test {
+                    state(cx).next_copy();
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
                 if msg.is_empty() {
@@ -596,7 +606,7 @@ impl WorkspaceWindow {
                 let a = state(cx);
                 let s = a.sessions[&id]
                     .pdf()
-                    .filter(|s| !s.source.active)
+                    .filter(|s| !s.source.active && s.capabilities().canvas_annotations)
                     .context(tr("请先在 PDF 纸面选中文字"))?;
                 let (page, _) = s.selection.text.as_ref().context(tr("请先选中文字"))?;
                 let b = s.selection.lines.first().context(tr("请先选中文字"))?;

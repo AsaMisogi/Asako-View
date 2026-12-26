@@ -241,8 +241,36 @@ pub struct Workspace {
     pub prefs: WindowPrefs,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FavoriteId {
+    Builtin,
+    User,
+    #[default]
+    Legacy,
+}
+
+// 旧版总把初始组放在第一位，之后只允许追加。仅迁移旧首组的默认名，
+// 不在后续同名组、曾转为工作区的组或已显式标为 User 的组上猜测。
+fn favorite_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<FavoriteGroup>, D::Error> {
+    let mut groups = Vec::<FavoriteGroup>::deserialize(d)?;
+    for (i, group) in groups.iter_mut().enumerate() {
+        if group.id == FavoriteId::Legacy {
+            group.id = if i == 0 && !group.workspace && group.name == "我的收藏" {
+                FavoriteId::Builtin
+            } else {
+                FavoriteId::User
+            };
+        }
+    }
+    Ok(groups)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FavoriteGroup {
+    /// 只决定标题是否使用内置译文。用户重命名后永久改为 User，即使改回同名也不再翻译。
+    #[serde(default)]
+    pub id: FavoriteId,
     /// 旧收藏不会因升级自动接管外部打开请求。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace: bool,
@@ -255,6 +283,7 @@ pub struct AppConfig {
     // 保留普通窗口原来的顶层 TOML 键，升级不改用户已经明确保存的偏好。
     #[serde(flatten)]
     pub ordinary: WindowPrefs,
+    #[serde(deserialize_with = "favorite_groups")]
     pub favorites: Vec<FavoriteGroup>,
     pub workspaces: Vec<Workspace>,
     pub focused_workspace: Option<String>,
@@ -344,6 +373,7 @@ impl Default for AppConfig {
             autostart_minimized: false,
             workspaces: vec![],
             favorites: vec![FavoriteGroup {
+                id: FavoriteId::Builtin,
                 workspace: false,
                 name: "我的收藏".into(),
                 paths: vec![],
@@ -437,7 +467,7 @@ impl Workspace {
         anyhow::ensure!(
             path.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("asakoworkspace")),
-            "Expected .asakoworkspace"
+            crate::FileIssue::WorkspaceExtension
         );
         let mut workspace = self.clone();
         workspace.prefs.resume_on_start = false;
@@ -452,9 +482,12 @@ impl Workspace {
     pub fn load(path: &Path) -> Result<Self> {
         anyhow::ensure!(
             fs::metadata(path)?.len() <= 8 * 1024 * 1024,
-            "Workspace too large"
+            crate::FileIssue::WorkspaceSize
         );
-        let mut file: WorkspaceFile = toml::from_str(&fs::read_to_string(path)?)?;
+        let raw = fs::read(path)?;
+        let text = std::str::from_utf8(&raw).context(crate::FileIssue::WorkspaceFormat)?;
+        let mut file: WorkspaceFile =
+            toml::from_str(text).context(crate::FileIssue::WorkspaceFormat)?;
         let g = &mut file.workspace;
         g.name = g.name.trim().to_owned();
         anyhow::ensure!(
@@ -466,7 +499,7 @@ impl Workspace {
                     .iter()
                     .chain(&g.prefs.last_session.files)
                     .all(|p| p.is_absolute()),
-            "Invalid AsakoView workspace"
+            crate::FileIssue::WorkspaceFormat
         );
         g.prefs.resume_on_start = false;
         Ok(file.workspace)
@@ -514,6 +547,29 @@ impl WindowPrefs {
     }
 }
 impl AppConfig {
+    /// 只重放本进程实际动过的字段。serde 表示与持久化字段一致，包括
+    /// flatten 下的窗口偏好；新增偏好无需再维护一张手写合并清单。
+    pub fn merge_save(&self, base: &Self, path: &Path) -> Result<()> {
+        let _guard = crate::storage::lock_data(path.parent().unwrap_or(Path::new(".")))?;
+        let disk = Self::load(path)?;
+        if self == base && path.try_exists()? {
+            return Ok(());
+        }
+        if disk == *base {
+            return self.save(path);
+        }
+        let mut merged = serde_json::to_value(disk)?;
+        merge_settings(
+            "",
+            &serde_json::to_value(base)?,
+            &serde_json::to_value(self)?,
+            &mut merged,
+        );
+        let mut result: Self = serde_json::from_value(merged)?;
+        result.recent_files.truncate(100);
+        result.save(path)
+    }
+
     pub fn prefs(&self, name: Option<&str>) -> &WindowPrefs {
         name.and_then(|n| self.workspaces.iter().find(|g| g.name == n))
             .map(|g| &g.prefs)
@@ -535,6 +591,88 @@ impl AppConfig {
         atomic_toml(self, path)
     }
 }
+/// 会话的 active 下标与文件列表必须成组替换。书签按路径，工作区和
+/// 收藏夹按名称对齐；集合先应用本地删除，再保留外部新增项。
+fn merge_settings(
+    field: &str,
+    base: &serde_json::Value,
+    local: &serde_json::Value,
+    disk: &mut serde_json::Value,
+) {
+    use serde_json::Value;
+    if base == local {
+        return;
+    }
+    if field != "last_session"
+        && let (Value::Object(b), Value::Object(l), Value::Object(d)) = (base, local, &mut *disk)
+    {
+        for key in b.keys().filter(|k| !l.contains_key(*k)) {
+            d.remove(key);
+        }
+        for (key, value) in l {
+            let old = b.get(key).unwrap_or(&Value::Null);
+            if value != old {
+                merge_settings(key, old, value, d.entry(key).or_insert(Value::Null));
+            }
+        }
+        return;
+    }
+    if let (Value::Array(b), Value::Array(l), Value::Array(d)) = (base, local, &mut *disk) {
+        if field == "recent_files" {
+            // 只把本地这次前移的前缀放到最前，保留磁盘的相对新旧次序。
+            // 否则在已满 100 条的列表末尾追加另一副本的新记录，会立即截掉新记录。
+            let mut start = l.len();
+            let mut old = b.len();
+            while start > 0 {
+                let Some(index) = b[..old].iter().rposition(|item| item == &l[start - 1]) else {
+                    break;
+                };
+                old = index;
+                start -= 1;
+            }
+            let mut recent = l[..start].to_vec();
+            recent.extend(
+                d.drain(..)
+                    .filter(|v| !l[..start].contains(v) && (!b.contains(v) || l.contains(v))),
+            );
+            *d = recent;
+            return;
+        }
+        let key = match field {
+            "bookmarks" | "text_bookmarks" => Some("path"),
+            "workspaces" | "favorites" => Some("name"),
+            "paths" | "disabled_plugins" => None,
+            _ => {
+                *d = l.clone();
+                return;
+            }
+        };
+        let same = |a: &Value, b: &Value| key.map_or(a == b, |k| a[k] == b[k]);
+        let mut out = Vec::new();
+        for item in l {
+            let old = b.iter().find(|i| same(i, item));
+            let mut now = d
+                .iter()
+                .find(|i| same(i, item))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if old != Some(item) {
+                merge_settings("", old.unwrap_or(&Value::Null), item, &mut now);
+            }
+            if !now.is_null() {
+                out.push(now);
+            }
+        }
+        out.extend(
+            d.drain(..)
+                .filter(|i| !l.iter().chain(b).any(|x| same(i, x))),
+        );
+        *d = out;
+        return;
+    }
+    disk.clone_from(local);
+}
+
 pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
     let dir = path
         .parent()
@@ -770,4 +908,45 @@ mod tests {
         assert!(AppConfig::load(&path).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn stale_recent_list_preserves_newest_from_both_instances() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("settings.toml");
+    let base = AppConfig {
+        recent_files: (0..100).map(|i| PathBuf::from(i.to_string())).collect(),
+        ..Default::default()
+    };
+    base.save(&path)?;
+    for file in ["A", "B"] {
+        let mut config = base.clone();
+        config.recent_files.insert(0, file.into());
+        config.recent_files.truncate(100);
+        config.favorites[0].paths.push(file.into());
+        config.merge_save(&base, &path)?;
+    }
+    let saved = AppConfig::load(&path)?;
+    assert_eq!(saved.recent_files.len(), 100);
+    assert_eq!(
+        saved.recent_files[..2],
+        [PathBuf::from("B"), PathBuf::from("A")]
+    );
+    assert_eq!(saved.favorites[0].paths.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn favorite_identity_survives_legacy_import_and_rename() -> Result<()> {
+    let group = "[[favorites]]\nname='我的收藏'\npaths=['书.pdf']\n";
+    let old: AppConfig = toml::from_str(group)?;
+    assert_eq!(old.favorites[0].id, FavoriteId::Builtin);
+    let mut edited: AppConfig =
+        toml::from_str(&format!("[[favorites]]\nname='自选'\npaths=[]\n{group}"))?;
+    assert!(edited.favorites.iter().all(|g| g.id == FavoriteId::User));
+    edited.favorites.remove(0);
+    let again: AppConfig = toml::from_str(&toml::to_string(&edited)?)?;
+    assert_eq!(again.favorites, edited.favorites);
+    assert_eq!(again.favorites[0].name, "我的收藏");
+    Ok(())
 }

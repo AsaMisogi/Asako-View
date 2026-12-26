@@ -1,14 +1,22 @@
 //! Windows 构建期资源嵌入脚本：把多分辨率 `assets/icon.ico` 与版本元数据写入可执行文件。
 
+mod placeholders;
+#[cfg(windows)]
+#[path = "../asakoview-update/version_resource.rs"]
+mod version_resource;
+
 fn main() {
     translations();
-    println!("cargo:rerun-if-changed=asakoview.rc");
-    println!("cargo:rerun-if-changed=../../assets/icon.ico");
     #[cfg(windows)]
     {
-        embed_resource::compile("asakoview.rc", embed_resource::NONE)
-            .manifest_optional()
-            .expect("无法编译并嵌入 Windows 图标资源");
+        let rc = version_resource::generate(
+            "asako-view",
+            "图片与多格式文档阅读器",
+            "Image and document viewer",
+        );
+        embed_resource::compile(rc, embed_resource::NONE)
+            .manifest_required()
+            .expect("无法编译并嵌入 Windows 图标及版本资源");
     }
 }
 
@@ -28,18 +36,27 @@ fn translations() {
         );
         let key = cols[0];
         assert!(seen.insert(key), "重复文案：{key}");
+        let expected = placeholders::slots(key);
+        for (language, value) in ["繁中", "英文", "日文"].into_iter().zip(&cols[1..]) {
+            assert_eq!(
+                expected,
+                placeholders::slots(value),
+                "{language}占位符与简中不一致：{key} → {value}"
+            );
+        }
         if !key.contains('{') {
             writeln!(plain, r#""{key}" => ["{}"][column()],"#, cols.join("\",\"")).unwrap();
             continue;
         }
         let mut names = Vec::new();
-        for slot in key.split('{').skip(1) {
-            let field = slot.split('}').next().unwrap();
+        for field in placeholders::arguments(key) {
             let name = field.split(':').next().unwrap();
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
             }
-            if let Some(width) = field.strip_prefix(":>").and_then(|w| w.strip_suffix('$')) {
+            if let Some(width) = field.strip_prefix(":>").and_then(|w| w.strip_suffix('$'))
+                && !names.contains(&width)
+            {
                 names.push(width);
             }
         }

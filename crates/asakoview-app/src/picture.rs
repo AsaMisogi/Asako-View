@@ -189,8 +189,13 @@ impl Picture {
         if hidden {
             self.slides.cancel();
         }
-        for player in self.assets.values_mut().filter_map(|a| a.player.as_mut()) {
-            player.set_hidden(hidden);
+        for asset in self.assets.values_mut() {
+            if hidden {
+                asset.cancel_reduction();
+            }
+            if let Some(player) = asset.player.as_mut() {
+                player.set_hidden(hidden);
+            }
         }
     }
     pub(crate) fn smoke_state(&self) -> (bool, bool, bool) {
@@ -267,12 +272,12 @@ impl WorkspaceWindow {
         path: PathBuf,
         activate: bool,
         recent: bool,
-        home: Option<TabId>,
+        destination: Option<tree::Destination>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.create_picture(path, recent, w, cx);
-        self.attach(id, activate, home, w, cx);
+        self.attach(id, activate, destination, w, cx);
         // 看图需要邻图；资源管理器直接进入编辑时等返回看图再扫描。
         self.refresh_folder(id, w, cx);
     }

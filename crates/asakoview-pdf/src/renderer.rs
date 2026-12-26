@@ -9,6 +9,7 @@ use pdfium_render::prelude::*;
 
 pub(crate) fn render(
     page: &PdfPage<'_>,
+    forms: bool,
     rotation: Rotation,
     layer: Layer,
     scratch: &mut Vec<u8>,
@@ -26,7 +27,7 @@ pub(crate) fn render(
     let top = region.y.min(BLEED);
     if left == 0 && top == 0 {
         let mut bgra = vec![255; (region.width * region.height * 4) as usize];
-        paint_into(page, rotation, region, &mut bgra)?;
+        paint_into(page, forms, rotation, region, &mut bgra)?;
         return Ok(Raster {
             width: region.width,
             height: region.height,
@@ -43,7 +44,7 @@ pub(crate) fn render(
     let needed = (padded.width * padded.height * 4) as usize;
     scratch.resize(needed, 255);
     scratch.fill(255);
-    paint_into(page, rotation, padded, scratch)?;
+    paint_into(page, forms, rotation, padded, scratch)?;
     let stride = region.width as usize * 4;
     let mut bgra = Vec::with_capacity(stride * region.height as usize);
     for row in 0..region.height {
@@ -59,6 +60,7 @@ pub(crate) fn render(
 
 fn paint_into(
     page: &PdfPage<'_>,
+    forms: bool,
     rotation: Rotation,
     region: Region,
     bgra: &mut [u8],
@@ -82,19 +84,35 @@ fn paint_into(
         Rotation::R180 => PdfMatrix::new(-s, 0., 0., -s, w - x, h - y),
         Rotation::R270 => PdfMatrix::new(0., -s, s, 0., -x, w - y),
     };
-    // 使用固定输出尺寸。set_target_size 会自动再缩放一次；仅 clip 也不会限制分配大小。
-    // 0.9.8 的默认值会交换红蓝，必须显式关闭。开启 render_form_data 以正常显示电子发票、
-    // 合同与交互式表格中已填写的 AcroForm 表单内容。
     let (bw, bh) = (width as Pixels, height as Pixels);
     let config = PdfRenderConfig::new()
-        .set_fixed_size(bw, bh)
         .set_format(PdfBitmapFormat::BGRA)
         .set_reverse_byte_order(false)
         .clear_before_rendering(false)
-        .render_form_data(true)
-        .render_annotations(true)
-        .clip(0, 0, bw, bh)
-        .reset_matrix(matrix)?;
+        .render_annotations(true);
+    // pdfium-render 0.9.8 的 clip 会关闭 FFLDraw，而打开表单又会忽略矩阵。
+    // 表单页改用等价的整页设备坐标：页和控件共用一次取整、旋转及负原点，
+    // 由实际位图边界裁掉外围（此处 x、y 已包括 BLEED）。不分配整页，不扁平化。
+    let config = if forms {
+        use PdfPageRenderRotation as R;
+        let (w, h) = (w.round().max(1.) as Pixels, h.round().max(1.) as Pixels);
+        let (w, h, r) = match rotation {
+            Rotation::R0 => (w, h, R::None),
+            Rotation::R90 => (h, w, R::Degrees90),
+            Rotation::R180 => (w, h, R::Degrees180),
+            Rotation::R270 => (h, w, R::Degrees270),
+        };
+        config
+            .set_fixed_size(w, h)
+            .rotate(r, false)
+            .set_origin(-(region.x as Pixels), -(region.y as Pixels))
+            .render_form_data(true)
+    } else {
+        config
+            .set_fixed_size(bw, bh)
+            .clip(0, 0, bw, bh)
+            .reset_matrix(matrix)?
+    };
     // 直接借用目标缓冲；先释放位图句柄再移交 Vec。无 as_image 或通道复制。
     let mut bitmap = PdfBitmap::from_bytes(bw, bh, PdfBitmapFormat::BGRA, bgra)?;
     page.render_into_bitmap_with_config(&mut bitmap, &config)?;

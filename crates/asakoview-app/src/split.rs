@@ -494,7 +494,11 @@ impl WorkspaceWindow {
                 s.rail_range = 0..0;
                 let v = self.paper_frame(
                     id,
-                    (width as f64, height as f64, w.scale_factor() as f64),
+                    (
+                        width as f64,
+                        (height - self.deck_height(id, cx)).max(1.) as f64,
+                        w.scale_factor() as f64,
+                    ),
                     frame.now,
                     cx,
                 );
@@ -508,7 +512,7 @@ impl WorkspaceWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.reader(id, &v, cx))
+                    .child(self.deck_reader(id, &v, cx))
             };
             // 先注册捕获再绘制正文。首次滚轮、单击和右键就交给指针所在栏，
             // 不必先点一次；已捕获的拖选跨过分隔线时则保持原标签。

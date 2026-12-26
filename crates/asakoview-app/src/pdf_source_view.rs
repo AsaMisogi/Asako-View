@@ -28,24 +28,14 @@ impl PdfSource {
             .min(self.flow.list.item_count().saturating_sub(1))
     }
     pub fn selected(&self) -> String {
-        let r = self.flow.range();
-        if r.is_empty() {
-            return String::new();
-        }
+        // 同步调用者（查找、插件）不可把缓存中的残片当成完整选区。
+        collect_selection(self.flow.range(), &self.cached(), |_| Err(())).unwrap_or_default()
+    }
+    fn cached(&self) -> BTreeMap<usize, String> {
         self.pages
-            .range(r.start / PAGE..=r.end / PAGE)
-            .filter_map(|(&page, data)| {
-                let text = data.formatted_text();
-                let base = page * PAGE;
-                let from = text.floor_char_boundary(r.start.saturating_sub(base).min(text.len()));
-                let to = text.ceil_char_boundary(r.end.saturating_sub(base).min(text.len()));
-                (from < to)
-                    .then(|| text.get(from..to))
-                    .flatten()
-                    .map(str::to_string)
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+            .iter()
+            .map(|(&p, t)| (p, t.formatted_text().to_owned()))
+            .collect()
     }
     pub fn click(&self, pos: usize, count: usize) -> std::ops::Range<usize> {
         let page = pos / PAGE;
@@ -131,23 +121,24 @@ pub fn prepare(id: TabId, cx: &mut App) {
         source.indexed.clear();
     }
     if !s.search.query.is_empty() {
-        source.indexed.retain(|p| source.pages.contains_key(p));
-        source
-            .flow
-            .hits
-            .retain(|h| source.pages.contains_key(&(h.range.start / PAGE)));
-        for (&page, data) in &source.pages {
-            if !source.indexed.insert(page) {
-                continue;
+        if source.indexed.len() != source.pages.len()
+            || !source
+                .pages
+                .keys()
+                .all(|page| source.indexed.contains(page))
+        {
+            source.flow.hits.clear();
+            source.indexed.clear();
+            for (&page, data) in &source.pages {
+                source.indexed.insert(page);
+                for mut hit in
+                    asakoview_text::TextBuffer::search_text(data.formatted_text(), &s.search.query)
+                {
+                    hit.range.start += page * PAGE;
+                    hit.range.end += page * PAGE;
+                    source.flow.hits.push(hit);
+                }
             }
-            for mut hit in
-                asakoview_text::TextBuffer::search_text(data.formatted_text(), &s.search.query)
-            {
-                hit.range.start += page * PAGE;
-                hit.range.end += page * PAGE;
-                source.flow.hits.push(hit);
-            }
-            source.flow.hits.sort_by_key(|h| h.range.start);
         }
         // PDF 文字版只保留视口邻页，当前命中的本地下标会随页面淘汰而变化。
         // 按页和本页内序号重算，避免用户点正文后强调色跑到缓存第一处。
@@ -244,9 +235,9 @@ impl Painter<'_> {
                         let _ = view.update(cx, |v, cx| {
                             if copy {
                                 if let Some(data) = doc(cx, id).source.pages.get(&i) {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        data.formatted_text().to_owned(),
-                                    ));
+                                    let text = data.formatted_text().to_owned();
+                                    state(cx).next_copy();
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                                     v.notify(tr("已复制本页正文"), cx);
                                 }
                             } else {
@@ -328,16 +319,116 @@ impl Painter<'_> {
         row().w_full().justify_center().child(body)
     }
 }
+fn collect_selection(
+    r: std::ops::Range<usize>,
+    pages: &BTreeMap<usize, String>,
+    mut load: impl FnMut(usize) -> Result<String, ()>,
+) -> Result<String, usize> {
+    let mut out = String::new();
+    if r.is_empty() {
+        return Ok(out);
+    }
+    for page in r.start / PAGE..=(r.end - 1) / PAGE {
+        let loaded;
+        let text = if let Some(s) = pages.get(&page) {
+            s
+        } else {
+            loaded = load(page).map_err(|_| page + 1)?;
+            &loaded
+        };
+        let base = page * PAGE;
+        let from = text.floor_char_boundary(r.start.saturating_sub(base).min(text.len()));
+        let to = text.ceil_char_boundary((r.end - base).min(text.len()));
+        if from < to {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&text[from..to]);
+        }
+    }
+    Ok(out)
+}
+/// 独立暂存，任一页提取/写入失败只销毁临时文件。分隔符与原来的
+/// UTF-8 无 BOM、LF 输出一致，空白页也占一个页间位置。
+struct TextExport(tempfile::NamedTempFile);
+impl TextExport {
+    fn new(path: &Path) -> anyhow::Result<Self> {
+        Ok(Self(tempfile::NamedTempFile::new_in(
+            path.parent().unwrap_or(Path::new(".")),
+        )?))
+    }
+    fn page(&mut self, i: usize, body: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        if i > 0 {
+            self.0.write_all(b"\n\n")?;
+        }
+        self.0.write_all(body.as_bytes())?;
+        Ok(())
+    }
+    fn commit(self, path: &Path, baseline: Option<storage::Version>) -> anyhow::Result<()> {
+        self.0.as_file().sync_all()?;
+        storage::commit_checked(self.0.into_temp_path(), path, baseline, || true)?;
+        Ok(())
+    }
+}
 impl WorkspaceWindow {
-    pub fn export_pdf_text(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy_source(&mut self, id: TabId, cx: &mut Context<Self>) {
         let s = doc(cx, id);
-        let meta = s.meta.clone();
+        let range = s.source.flow.range();
+        if range.is_empty() {
+            return;
+        }
+        let pages = s.source.cached();
+        let book = s.meta.id;
+        let engine = app(cx).engine.clone().unwrap();
+        let serial = state(cx).next_copy();
+        self.notify(tr("正在复制跨页文字…"), cx);
+        let work = cx.background_spawn(async move {
+            collect_selection(range, &pages, |page| {
+                let text = engine
+                    .page_text_low(book, page)
+                    .recv_blocking()
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                Ok(PdfSourcePage::new(page, &text).formatted_text().to_owned())
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if app(cx).copy_serial != serial
+                    || !app(cx)
+                        .sessions
+                        .get(&id)
+                        .and_then(TabEntry::pdf)
+                        .is_some_and(|s| s.meta.id == book)
+                {
+                    return;
+                }
+                match result {
+                    Ok(text) if !text.is_empty() => {
+                        state(cx).next_copy();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        this.notify(tr("已复制选中文字"), cx);
+                    }
+                    Err(page) => {
+                        this.notify(trf!("第 {page} 页提取失败，剪贴板未更改", [page]), cx)
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+    pub fn export_pdf_text(&mut self, id: TabId, _w: &mut Window, cx: &mut Context<Self>) {
+        let meta = doc(cx, id).meta.clone();
         let engine = app(cx).engine.clone().unwrap();
         let picker = cx.prompt_for_new_path(
             meta.path.parent().unwrap_or(Path::new(".")),
             Some(&format!("{}.txt", filename(&meta.path))),
         );
-        cx.spawn_in(w, async move |this, cx| {
+        // 全局任务负责释放路径，发起窗口中途关闭也不能遗留占用。
+        cx.spawn(async move |this, cx| {
             let result = async {
                 let Some(path) = picker.await?? else {
                     return Ok::<_, anyhow::Error>(false);
@@ -347,32 +438,91 @@ impl WorkspaceWindow {
                         .is_some_and(|s| s.eq_ignore_ascii_case("txt")),
                     tr("请指定 .txt 文件，不能覆盖 PDF")
                 );
+                let key = file_key(&path);
+                let baseline = storage::version(&path)?;
                 anyhow::ensure!(
-                    cx.update(|_, cx| app(cx).shared(&file_key(&path)).is_none())?,
+                    cx.update(|cx| {
+                        let a = state(cx);
+                        !a.blocked() && a.shared(&key).is_none() && a.writing.insert(key.clone())
+                    }),
                     tr("目标文件已在编辑器打开")
                 );
                 let _ = this.update(cx, |this, cx| this.notify(tr("正在后台导出全文…"), cx));
-                cx.background_spawn(async move {
-                    let mut out = String::new();
-                    for i in 0..meta.pages.len() {
-                        let text = engine.page_text_low(meta.id, i).recv().await??;
-                        if i > 0 {
-                            out.push_str("\n\n");
+                let written = cx
+                    .background_spawn(async move {
+                        let mut stage = TextExport::new(&path)?;
+                        for i in 0..meta.pages.len() {
+                            let text = engine.page_text_low(meta.id, i).recv().await??;
+                            stage.page(i, PdfSourcePage::new(i, &text).formatted_text())?;
                         }
-                        out.push_str(PdfSourcePage::new(i, &text).formatted_text());
-                    }
-                    asakoview_text::save_atomic(&path, &out, &Default::default())
-                })
-                .await?;
+                        // 演示文稿沿用原先仅新建、不覆盖的约定。
+                        let expected = if meta.kind == DocumentKind::Presentation {
+                            None
+                        } else {
+                            baseline
+                        };
+                        stage.commit(&path, expected)
+                    })
+                    .await;
+                cx.update(|cx| state(cx).writing.remove(&key));
+                written?;
                 Ok(true)
             }
             .await;
             let _ = this.update(cx, |v, cx| match result {
                 Ok(true) => v.notify(tr("已导出全文"), cx),
-                Err(e) => v.notify(trf!("导出失败：{e}", [e]), cx),
+                Err(e) => v.notify(save::failure(&e), cx),
                 _ => {}
             });
         })
         .detach();
     }
+}
+
+#[test]
+fn long_selection_loads_every_missing_page_or_fails() {
+    let cache = BTreeMap::from([(12, "12".to_owned()), (20, "20".to_owned())]);
+    let range = 1..PAGE * 20 + 1;
+    let actual = collect_selection(range.clone(), &cache, |i| {
+        Ok(if i == 3 {
+            String::new()
+        } else {
+            format!("{i:02}")
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        actual,
+        "0\n\n01\n\n02\n\n04\n\n05\n\n06\n\n07\n\n08\n\n09\n\n10\n\n11\n\n12\n\n13\n\n14\n\n15\n\n16\n\n17\n\n18\n\n19\n\n2"
+    );
+    assert_eq!(
+        collect_selection(range, &cache, |i| if i == 8 {
+            Err(())
+        } else {
+            Ok(i.to_string())
+        }),
+        Err(9)
+    );
+}
+
+#[test]
+fn stream_export_is_atomic_and_protects_new_target() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let path = d.path().join("export.txt");
+    let mut aborted = TextExport::new(&path)?;
+    aborted.page(0, "only first")?;
+    drop(aborted);
+    assert_eq!(d.path().read_dir()?.count(), 0);
+    let mut out = TextExport::new(&path)?;
+    for (i, text) in ["甲", "", "乙"].into_iter().enumerate() {
+        out.page(i, text)?;
+    }
+    std::fs::write(&path, "external")?;
+    let error = out.commit(&path, None).unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path)?, "external");
+    assert_eq!(
+        std::fs::read_to_string(&error.downcast_ref::<storage::Changed>().unwrap().0)?,
+        "甲\n\n\n\n乙"
+    );
+    Ok(())
 }

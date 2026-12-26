@@ -29,7 +29,7 @@ struct Writer {
     thread: Option<thread::JoinHandle<anyhow::Result<()>>>,
 }
 impl Writer {
-    fn start(path: PathBuf) -> Self {
+    fn start(path: PathBuf, baseline: Arc<std::sync::Mutex<AppConfig>>) -> Self {
         let (tx, rx) = mpsc::channel::<AppConfig>();
         let (report, status) = async_channel::unbounded();
         let thread = thread::spawn(move || {
@@ -48,7 +48,12 @@ impl Writer {
                     };
                     config = next;
                 }
-                last = config.save(&path);
+                let mut base = baseline.lock().unwrap();
+                last = config.merge_save(&base, &path);
+                if last.is_ok() {
+                    *base = config;
+                }
+                drop(base);
                 let error = last
                     .as_ref()
                     .err()
@@ -143,6 +148,7 @@ impl Selection {
     }
 }
 pub struct DocumentSession {
+    pub deck: Option<presentation::Reader>,
     pub source: pdf_source_view::PdfSource,
     pub meta: Arc<DocumentMetadata>,
     pub layout: ContinuousLayout,
@@ -226,8 +232,11 @@ impl DocumentSession {
             layout.arrange(config.page_layout, config.spread_order);
             layout.set_cover_page(config.double_cover_page);
         }
-        let paged = (caps.paginated && config.scroll_mode == ScrollMode::Paged).then_some(0);
+        let paged = (meta.kind == DocumentKind::Presentation
+            || caps.paginated && config.scroll_mode == ScrollMode::Paged)
+            .then_some(0);
         Self {
+            deck: None,
             source: Default::default(),
             meta,
             layout,
@@ -312,6 +321,7 @@ pub struct AppState {
     pub updates: updates::State,
     pub components: components::State,
     pub backup_busy: bool,
+    pub draining_notes: bool,
     pub font_index: font_index::Index,
     pub test: bool,
     pub focused: Option<gpui::WindowId>,
@@ -326,12 +336,14 @@ pub struct AppState {
     pub notes: annotations::Notes,
     pub config: AppConfig,
     writer: Option<Writer>,
+    pub(crate) settings_base: Arc<std::sync::Mutex<AppConfig>>,
     pub warning: Option<String>,
     pub settings_error: Option<String>,
     pub engine: Option<PdfEngine>,
     pub sessions: HashMap<TabId, TabEntry>,
     pub safe_mode: bool,
     pub data_dir: Option<PathBuf>,
+    pub copy_serial: u64,
     pub writing: HashSet<PathBuf>,
     pub next_id: TabId,
     pub cache: TextureCache,
@@ -369,14 +381,17 @@ impl AppState {
         let root = (!test).then(storage::data_dir).transpose();
         let data_dir = root.as_ref().ok().cloned().flatten();
         let path = data_dir.as_ref().map(|d| d.join("settings.toml"));
-        let notes = if let Some(path) = &path {
-            annotations::Notes::load(path.with_file_name("annotations.toml"))
-        } else {
-            annotations::Notes::default()
-        };
-        let (mut config, writer, warning) = if let Some(path) = path {
-            match AppConfig::load(&path) {
-                Ok(c) => (c, Some(Writer::start(path)), None),
+        let settings_base = Arc::new(std::sync::Mutex::new(AppConfig::default()));
+        let (mut config, writer, warning) = if let Some(path) = &path {
+            match AppConfig::load(path) {
+                Ok(c) => {
+                    *settings_base.lock().unwrap() = c.clone();
+                    (
+                        c,
+                        Some(Writer::start(path.clone(), settings_base.clone())),
+                        None,
+                    )
+                }
                 Err(e) => (
                     AppConfig::default(),
                     None,
@@ -390,17 +405,28 @@ impl AppState {
                 root.err().map(|e| trf!("无法读取系统数据目录：{e}", [e])),
             )
         };
+        // 标注库加载也可能报错；先选定首窗语言。读取失败继续保留 writer=None，
+        // 不能把回退的默认偏好写回损坏的 settings.toml。
+        if !test {
+            i18n::apply(config.language);
+        }
+        let notes = path
+            .map(|p| annotations::Notes::load(p.with_file_name("annotations.toml")))
+            .unwrap_or_default();
         Self::normalize(&mut config);
         let cache = TextureCache::new(config.cache_limit_mb);
         Self {
             config,
+            settings_base,
             updates: Default::default(),
             components: Default::default(),
             test,
             data_dir,
             backup_busy: false,
+            draining_notes: false,
             font_index: Default::default(),
             safe_mode: false,
+            copy_serial: 0,
             writing: Default::default(),
             focused: None,
             tab_dock: None,
@@ -424,6 +450,9 @@ impl AppState {
     /// 只在失败或恢复时唤醒界面，不依赖发起保存的窗口还开着。
     pub fn observe_writers(cx: &mut App) {
         annotations::observe_writes(cx);
+        Self::observe_settings(cx);
+    }
+    pub fn observe_settings(cx: &mut App) {
         let Some(writer) = &app(cx).writer else {
             return;
         };
@@ -464,12 +493,19 @@ impl AppState {
     }
     /// 备份期间断开发送端，在工作线程等待最终原子写入；两个 join 都完成后才可恢复。
     pub fn pause_writers(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
-        self.save();
-        let mut writer = self.writer.take();
+        let settings = self.pause_settings();
         let notes = self.notes.pause();
         self.backup_busy = true;
         move || {
             let side = notes();
+            settings()?;
+            side
+        }
+    }
+    pub fn pause_settings(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
+        self.save();
+        let mut writer = self.writer.take();
+        move || {
             let w = writer
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!(tr("配置写入已暂停")))?;
@@ -478,16 +514,35 @@ impl AppState {
                 .take()
                 .unwrap()
                 .join()
-                .map_err(|_| anyhow::anyhow!(tr("设置写入线程提前退出")))??;
-            side
+                .map_err(|_| anyhow::anyhow!(tr("设置写入线程提前退出")))?
         }
     }
     pub fn resume_writers(&mut self) {
-        let root = self.data_dir.as_ref().unwrap();
-        self.writer = Some(Writer::start(root.join("settings.toml")));
-        self.settings_error = None;
-        self.notes.resume(root.join("annotations.toml"));
+        self.resume_settings();
+        self.resume_notes();
         self.backup_busy = false;
+    }
+    pub fn resume_notes(&mut self) {
+        if let Some(root) = &self.data_dir {
+            self.notes.resume(root.join("annotations.toml"));
+        } else {
+            self.notes.resume_memory();
+        }
+    }
+    pub fn resume_settings(&mut self) {
+        let root = self.data_dir.as_ref().unwrap();
+        self.writer = Some(Writer::start(
+            root.join("settings.toml"),
+            self.settings_base.clone(),
+        ));
+        self.settings_error = None;
+    }
+    pub fn next_copy(&mut self) -> u64 {
+        self.copy_serial += 1;
+        self.copy_serial
+    }
+    pub fn blocked(&self) -> bool {
+        self.backup_busy || self.updates.restarting || self.draining_notes
     }
     pub fn writable(&self) -> bool {
         self.writer.is_some() && self.data_dir.is_some()
@@ -501,7 +556,7 @@ impl AppState {
         assert!(self.test);
         self.data_dir = path.parent().map(Path::to_owned);
         self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
-        self.writer = Some(Writer::start(path));
+        self.writer = Some(Writer::start(path, self.settings_base.clone()));
     }
     /// 单独关窗只保存该组；退出和备份同时记录哪些组应当在下次启动时唤醒。
     pub fn record_windows(&mut self, mut windows: Vec<WindowSnapshot>, exiting: bool) {
@@ -1071,7 +1126,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.toml");
         std::fs::create_dir(&path)?;
-        let writer = Writer::start(path.clone());
+        let writer = Writer::start(path.clone(), Default::default());
         let tx = writer.tx.as_ref().unwrap();
         tx.send(AppConfig::default())?;
         assert!(writer.status.recv_blocking()?.unwrap().contains("未保存"));
@@ -1201,4 +1256,22 @@ mod tests {
         assert!(!s.failures.contains_key(&key));
         assert!(s.plan.is_empty(), "同页重试不能沿用已失败的绘制计划");
     }
+}
+
+#[test]
+fn night_conversion_preserves_dark_widget_and_background_contrast() -> anyhow::Result<()> {
+    let bgra = vec![255, 255, 255, 255, 0, 0, 0, 255];
+    let image = convert(
+        Raster {
+            width: 2,
+            height: 1,
+            bgra,
+        },
+        true,
+    )?;
+    assert_eq!(
+        image.as_bytes(0).unwrap(),
+        [37, 32, 29, 255, 193, 215, 224, 255]
+    );
+    Ok(())
 }

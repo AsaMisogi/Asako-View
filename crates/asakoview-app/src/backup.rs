@@ -25,7 +25,7 @@ fn inspect(source: PathBuf) -> Result<(Job, String)> {
     // 先校验源文件体积上限，避免误选超大文件时直接拷贝撑爆系统临时盘。
     ensure!(
         std::fs::metadata(&source)?.len() <= 512 * 1024 * 1024,
-        tr("备份文件超过 512 MiB 上限")
+        FileIssue::BackupSize
     );
     // 确认后导入刚才验过的副本，避免共享盘上的同名文件在弹窗期间被替换。
     let file = tempfile::Builder::new()
@@ -76,17 +76,14 @@ fn run(job: Job) -> Result<(BackupManifest, Option<ImportResult>)> {
     }
 }
 impl AppState {
-    fn apply_restore(&mut self, r: ImportResult) {
+    fn apply_restore(&mut self, r: ImportResult) -> anyhow::Result<()> {
         let mut config = r.config;
+        *self.settings_base.lock().unwrap() = config.clone();
         Self::normalize(&mut config);
         // 开机启动以本机注册表为准；导入别台机器的配置不能偷偷开启登录启动。
         config.autostart = self.config.autostart;
         config.autostart_minimized = self.config.autostart_minimized;
         self.config = config;
-        i18n::apply(self.config.language);
-        for (target, builtin) in self.mods.themes.iter_mut().zip(themes()) {
-            target.name = builtin.name;
-        }
         self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();
@@ -98,6 +95,7 @@ impl AppState {
             s.gap(c.page_gap);
             s.invalidate_content();
         }
+        self.refresh_language()
     }
 }
 impl WorkspaceWindow {
@@ -143,7 +141,10 @@ impl WorkspaceWindow {
             let choice = dialog.await;
             let _ = this.update_in(cx, |this, w, cx| match choice {
                 Ok(Some(job)) => this.start_backup(job, w, cx),
-                Err(e) => this.notify(trf!("无法准备备份：{e:#}", [e]), cx),
+                Err(e) => {
+                    let e = diagnostics::reason(&e);
+                    this.notify(trf!("无法准备备份：{e:#}", [e]), cx)
+                }
                 Ok(None) => {}
             });
         })
@@ -151,7 +152,7 @@ impl WorkspaceWindow {
     }
     fn start_backup(&mut self, job: Job, w: &mut Window, cx: &mut Context<Self>) {
         let a = app(cx);
-        if !a.writable() {
+        if a.blocked() || !a.writable() {
             return self.notify(tr("数据目录不可写或正在备份，请检查后重试"), cx);
         }
         if a.mods.loading || !a.mods.running.is_empty() || !a.writing.is_empty() || a.notes.busy() {
@@ -201,17 +202,51 @@ impl WorkspaceWindow {
         // 事务属于全局 AppState，即使发起窗口已被系统回收，也必须恢复写者。
         cx.spawn(async move |this, cx| {
             let result = work.await;
+            let mut rebound = HashSet::new();
+            let mut failure = None;
+            if let Ok((_, Some(data))) = &result {
+                let jobs = cx.update(|cx| {
+                    let a = app(cx);
+                    let mut jobs = Vec::new();
+                    for s in a.sessions.values().filter_map(TabEntry::pdf) {
+                        let path = &s.meta.path;
+                        let layer = data.notebook.layers.get(path).cloned();
+                        if a.notes.layer(path) != layer
+                            && rebound.insert(s.meta.id)
+                            && let Some(engine) = &a.engine
+                        {
+                            jobs.push(engine.rebind(s.meta.id, layer));
+                        }
+                    }
+                    jobs
+                });
+                for job in jobs {
+                    if let Err(e) = job
+                        .recv()
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                    {
+                        failure = Some(e);
+                    }
+                }
+            }
             cx.update(|cx| {
                 let mut reload = false;
                 let msg = match result {
-                    Err(e) => trf!("备份操作失败：{e:#}", [e]),
+                    Err(e) => {
+                        let e = diagnostics::reason(&e);
+                        trf!("备份操作失败：{e:#}", [e])
+                    }
                     Ok((m, data)) => {
                         let title = if let Some(data) = data {
                             reload = true;
-                            state(cx).apply_restore(data);
-                            tr("已导入，回滚副本已存入 backups")
+                            match state(cx).apply_restore(data) {
+                                Ok(()) => tr("已导入，回滚副本已存入 backups").to_owned(),
+                                Err(e) => format!("{} · {e}", tr("已导入，回滚副本已存入 backups")),
+                            }
                         } else {
-                            tr("已导出备份")
+                            tr("已导出备份").to_owned()
                         };
                         trf!(
                             "{title} · {} 本书的标注 · {} 个插件文件",
@@ -226,12 +261,21 @@ impl WorkspaceWindow {
                 if reload {
                     let a = state(cx);
                     a.cache.dirty = true;
-                    let removed = a.cache.lru.set_budget(a.config.cache_limit_mb << 20);
+                    let mut removed = a
+                        .cache
+                        .lru
+                        .remove_where(|k| rebound.contains(&k.0.document));
+                    removed.extend(a.cache.lru.set_budget(a.config.cache_limit_mb << 20));
                     release(removed, None, cx);
                     picture::trim_parked(app(cx).config.cache_limit_mb, cx);
                     state(cx).mods.catalog = Default::default();
                     mods::reload(cx);
                 }
+                let msg = if let Some(e) = failure {
+                    trf!("已恢复备份，请重新打开未刷新的文档：{e}", [e])
+                } else {
+                    msg
+                };
                 let _ = this.update(cx, |this, cx| this.notify(msg, cx));
                 cx.refresh_windows();
             });
@@ -278,12 +322,14 @@ mod tests {
         let root = storage::data_dir()?;
         ensure!(root == base.join("AsakoView") && !root.exists());
         let mut a = AppState::new(false);
+        i18n::apply(config::Language::ZhHans);
         let s = test_session();
         let plugin = root.join("plugins/演示");
         fs::create_dir_all(&plugin)?;
         fs::write(plugin.join("plugin.toml"), "id='demo'")?;
         fs::write(plugin.join("main.rhai"), "fn test(){}")?;
         let path = base.join(suggested_name());
+        a.config.language = config::Language::Ja;
         a.config.theme_id = "sepia".into();
         a.config.fonts.heading_font = "示例标题".into();
         a.notes.commit(
@@ -315,6 +361,7 @@ mod tests {
         // 确认后原包被改动，导入仍只能使用刚才展示的内容。
         fs::write(&legacy, "not a zip")?;
         assert!(inspect(legacy).is_err());
+        a.config.language = config::Language::ZhHans;
         a.config.theme_id = "paper".into();
         a.config.fonts.heading_font.clear();
         a.notes
@@ -324,7 +371,8 @@ mod tests {
         let (_, restored) = run(job)?;
         let r = restored.unwrap();
         let rollback = r.rollback_path.clone();
-        a.apply_restore(r);
+        a.apply_restore(r)?;
+        assert_eq!(i18n::column(), 3);
         a.resume_writers();
         assert_eq!(a.config.theme_id, "sepia");
         assert_eq!(a.config.fonts.heading_font, "示例标题");
@@ -343,6 +391,13 @@ mod tests {
         assert_eq!(before.config.theme_id, "paper");
         assert!(before.notebook.books[&s.meta.path].is_empty());
         assert_eq!(fs::read_to_string(plugin.join("main.rhai"))?, "modified");
+        // 恢复后再次冷启动，错误设置不可被默认值覆盖。
+        let settings = storage::settings_path()?;
+        fs::write(&settings, "language = [")?;
+        let broken = AppState::new(false);
+        assert!(!broken.writable() && broken.warning.is_some());
+        broken.save();
+        assert_eq!(fs::read_to_string(settings)?, "language = [");
         Ok(())
     }
 }

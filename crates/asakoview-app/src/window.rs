@@ -35,27 +35,39 @@ pub enum Preference {
     RotationZoom,
     FileZoom,
 }
+impl AppState {
+    /// 普通切换、还原默认值和导入备份共用此入口。更新状态保留语义，在绘制时翻译。
+    pub(crate) fn refresh_language(&mut self) -> anyhow::Result<()> {
+        i18n::apply(self.config.language);
+        for (target, builtin) in self.mods.themes.iter_mut().zip(themes()) {
+            target.name = builtin.name;
+        }
+        for entry in self.sessions.values_mut() {
+            if let Some(p) = entry.picture_mut() {
+                p.clear_details();
+            }
+        }
+        #[cfg(windows)]
+        if !self.test && !cfg!(test) {
+            associations::refresh_menu_titles().map_err(|e| {
+                anyhow::anyhow!(trf!(
+                    "语言已切换，右键菜单标题未刷新。请重选语言重试：{e}",
+                    [e]
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
 impl Preference {
     pub(crate) fn apply(self, a: &mut AppState, name: Option<&str>) -> anyhow::Result<()> {
         let c = a.config.prefs_mut(name);
         match self {
             Self::Language(value) => {
                 a.config.language = value;
-                i18n::apply(value);
-                for (target, builtin) in a.mods.themes.iter_mut().zip(themes()) {
-                    target.name = builtin.name;
-                }
-                // 清空已缓存的图片详情标签，确保切换语言后重开信息面板立刻展示新语言字段名。
-                for entry in a.sessions.values_mut() {
-                    if let Some(p) = entry.picture_mut() {
-                        p.clear_details();
-                    }
-                }
-                a.updates.note.clear();
-                #[cfg(windows)]
-                if !a.test {
-                    associations::refresh_menu_titles();
-                }
+                // 菜单写入失败也不能撤销已选语言；下次可重试同一个选项。
+                a.save();
+                return a.refresh_language();
             }
             Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
             Self::OpenWindow(value) => c.open_in_new_window = value,
@@ -556,6 +568,7 @@ pub struct WorkspaceWindow {
     pub pending: HashMap<PathBuf, usize>,
     pub opening: ebook::Opening,
     pub message: Option<String>,
+    pub failed_deck: Option<(PathBuf, &'static str)>,
     pub tab_scroll: gpui::ScrollHandle,
     pub reveal: bool,
     pub transferring: Option<TabId>,
@@ -790,6 +803,9 @@ fn build_view(
             }
         })
         .detach();
+        if settings_only {
+            w.on_window_should_close(cx, |_, cx| !app(cx).blocked());
+        }
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
         let entity = cx.entity_id();
@@ -870,6 +886,7 @@ fn build_view(
             loading: 0,
             pending: Default::default(),
             opening: Default::default(),
+            failed_deck: None,
             message: if settings_only {
                 None
             } else {
@@ -1028,10 +1045,20 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if app(cx).blocked() {
+            return;
+        }
+        let mut paths = paths;
+        let count = paths.len();
+        paths.retain(|p| !app(cx).writing.contains(&file_key(p)));
+        if count != paths.len() {
+            self.notify(tr("另一个文档正在使用这个路径"), cx);
+        }
         if paths.is_empty() {
             return;
         }
         if restore.is_none() {
+            self.failed_deck = None;
             self.message = None;
         } else {
             let owner = cx.entity_id();
@@ -1041,6 +1068,10 @@ impl WorkspaceWindow {
         self.font_picker = None;
         // 文件读取可能耗时；只消耗启动这次打开时所在的主页，不占用用户随后新建的主页。
         let mut home = target.slot(self, cx);
+        // 只有该批次自己激活标签时才推进焦点预期。用户改看别签或回到书桌后，
+        // 慢结果仍可交付，但不能跳回原签、抢占后来打开的目录主页或弹出试读。
+        let mut expected = (self.nav.active, self.nav.home, self.folder_home(cx));
+        let mut inherited: Vec<_> = paths.iter().map(|p| target.inherit(p, self, cx)).collect();
         let batch = self.opening.new_batch(w, cx);
         let epoch = self.load_epoch;
         self.loading += paths.len();
@@ -1054,10 +1085,33 @@ impl WorkspaceWindow {
             let mut paths = load_queue(paths, restore).into_iter().peekable();
             let mut anchor = None;
             let mut ahead = None;
-            while let Some((index, path)) = paths.next() {
+            // PDF/电子书失败改试文本时沿用原队列项。不另建批次，因而不丢槽位、树快照、
+            // 过期检查或“留在后台”的意图，也不打断用户后来发起的试读。
+            let mut retry = None;
+            loop {
+                let try_text = retry.is_some();
+                let Some((index, path, background, fallback)) = retry.take()
+                    .or_else(|| paths.next().map(|(i, p)| (i, p, false, None)))
+                else { break };
+                let front = expected;
+                let foreground = |v: &Self, cx: &App| front == (v.nav.active, v.nav.home, v.folder_home(cx));
+                let mut destination = |id, activate, occupy| {
+                    if activate {
+                        expected = (Some(id), false, None);
+                    }
+                    let replace = matches!(target, tree::OpenAt::Replace(..));
+                    Some(tree::Destination {
+                        slot: home.take().filter(|_| occupy && (activate || replace)),
+                        tree: inherited[index].take(),
+                    })
+                };
                 if this.read_with(cx, |v,_| v.load_epoch!=epoch).unwrap_or(true) {break;}
-                let prepared = ahead.take();
-                let forced=match target {tree::OpenAt::As(_,module)=>Some(module),tree::OpenAt::TryText|tree::OpenAt::Block(..)=>Some(DocumentKind::PlainText),_=>None};
+                let prepared = if try_text { None } else { ahead.take() };
+                let forced = match target {
+                    tree::OpenAt::As(_, module) => Some(module),
+                    tree::OpenAt::ExplicitText | tree::OpenAt::Block(..) => Some(DocumentKind::PlainText),
+                    _ => try_text.then_some(DocumentKind::PlainText),
+                };
                 let kind=if forced.is_some(){forced}else{
                     let probe=path.clone();
                     cx.background_spawn(async move {compat::detect(&probe)}).await
@@ -1076,10 +1130,10 @@ impl WorkspaceWindow {
                             return;
                         }
                         if let Some(path) = path {
-                            let activate =
-                                restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            let activate = foreground(this, cx)
+                                && (restore.is_none_or(|i| i == index) || this.nav.active.is_none());
                             let id = app(cx).next_id + 1;
-                            this.add_picture(path, activate, restore.is_none(), home.take(), w, cx);
+                            this.add_picture(path, activate, restore.is_none(), destination(id, activate, true), w, cx);
                             restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         } else if restore.is_none() {
                             this.message = Some(tr("图片不存在或无法读取").into());
@@ -1088,11 +1142,18 @@ impl WorkspaceWindow {
                     });
                     continue;
                 }
-                if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub)) {
+                if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation)) {
                     let key = file_key(&path);
                     let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
                     let share=|cx:&App|app(cx).shared(&key).filter(|s|s.borrow().block.is_none() && block.is_none());
-                    let Ok(shared) = cx.update(|_, cx| share(cx)) else {
+                    let Ok((shared, fallback)) = cx.update(|_, cx| {
+                        // 分段切换继续携带第一次失败的诊断；显式“以文本打开”不制造失败提示。
+                        let fallback = if let tree::OpenAt::Block(id, _) = target {
+                            app(cx).sessions.get(&id).and_then(TabEntry::text)
+                                .and_then(|s| s.file.borrow().fallback.clone())
+                        } else { fallback };
+                        (share(cx), fallback)
+                    }) else {
                         break;
                     };
                     let file = if shared.is_none() {
@@ -1101,12 +1162,16 @@ impl WorkspaceWindow {
                                 return Ok(None);
                             }
                             if kind.is_none() || forced.is_some(){
-                                TextFile::try_text(path,block).map(Some)
+                                if let Some(mode)=block {TextFile::open_block(path,mode).map(Some)}else{TextFile::try_text(path,None).map(Some)}
                             }else{
                                 // 错误扩展名的 Office/漫画容器也允许检查原始内容。
                                 TextFile::load(Some(path.clone())).or_else(|err| {
                                     if err.is::<asakoview_office::MissingConverter>() || restore.is_some() || !path.is_file(){Err(err)}
-                                    else {TextFile::try_text(path,None)}
+                                    else {
+                                        let mut file = TextFile::try_text(path,None)?;
+                                        file.fallback = Some(compat::Fallback::new(kind.unwrap(), err));
+                                        Ok(file)
+                                    }
                                 }).map(Some)
                             }
                         })
@@ -1120,10 +1185,13 @@ impl WorkspaceWindow {
                         if !target.valid(this, cx) {
                             return;
                         }
+                        if app(cx).writing.contains(&key) {
+                            return this.notify(tr("另一个文档正在使用这个路径"),cx);
+                        }
                         let file = share(cx).or(shared).or_else(|| match file {
                             Ok(f) => f.map(|f| std::rc::Rc::new(std::cell::RefCell::new(f))),
                             Err(e) if e.is::<asakoview_office::MissingConverter>() => {
-                                if this.modal == Modal::None && this.closing.is_none() {
+                                if foreground(this, cx) && this.modal == Modal::None && this.closing.is_none() {
                                     this.act(Cmd::Components,w,cx);
                                     this.settings_scroll[SettingsPage::Components as usize].set_offset(point(px(0.),px(-1000.)));
                                 }
@@ -1136,10 +1204,13 @@ impl WorkspaceWindow {
                             }
                         });
                         if let Some(file) = file {
-                            let activate =
-                                restore.is_none_or(|i| i == index) || this.nav.active.is_none();
+                            if fallback.is_some() {
+                                file.borrow_mut().fallback = fallback;
+                            }
+                            let activate = !background && foreground(this, cx)
+                                && (restore.is_none_or(|i| i == index) || this.nav.active.is_none());
                             let id = app(cx).next_id + 1;
-                            this.add_text(file, activate, restore.is_none(), home.take(), w, cx);
+                            this.add_text(file, activate, restore.is_none(), destination(id, activate, !background), w, cx);
                             restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         }
                         cx.notify();
@@ -1151,7 +1222,7 @@ impl WorkspaceWindow {
                         .sessions
                         .values()
                         .filter_map(TabEntry::pdf)
-                        .find(|s| s.meta.path == path)
+                        .find(|s| kind!=Some(DocumentKind::Presentation) && s.meta.kind==kind.unwrap() && s.meta.path == path)
                         .map(|s| s.meta.clone())
                 });
                 let Ok(existing) = existing else {
@@ -1163,7 +1234,7 @@ impl WorkspaceWindow {
                 let ticket = (batch, index);
                 let original = path.clone();
                 let result = if let Some(meta) = existing {
-                    Ok(Some((None, meta)))
+                    Ok(Some((None, meta,None)))
                 } else {
                     let Ok((layer, cache)) =
                         cx.update(|_, cx| (app(cx).notes.layer(&path), app(cx).data_dir.clone()))
@@ -1173,7 +1244,9 @@ impl WorkspaceWindow {
                     if preview {
                         // 不等试读完成才开始排版，两个任务并行；缓存命中不会闪出试读层。
                         let _ = this.update_in(cx, |this, w, cx| {
-                            if this.load_epoch==epoch {this.peek_book(ticket, path.clone(), w, cx);}
+                            if this.load_epoch == epoch && target.valid(this, cx) && foreground(this, cx) {
+                                this.peek_book(ticket, path.clone(), w, cx);
+                            }
                         });
                     }
                     // 连开书籍最多预排下一本，不为整个目录同时启动几十个转换器。
@@ -1194,8 +1267,12 @@ impl WorkspaceWindow {
                         if restore.is_some() && !path.is_file() {
                             return Ok(None);
                         }
-                        let engine = PdfEngine::new()?;
-                        let meta = if kind == Some(DocumentKind::Epub) {
+                        let engine = PdfEngine::new().map_err(|e| e.context(compat::PdfUnavailable))?;
+                        let mut deck=None;
+                        let meta = if kind==Some(DocumentKind::Presentation){
+                            let (meta,copy)=presentation::open(&engine,&path,cache.as_deref())?;
+                            deck=Some(copy); meta
+                        }else if kind == Some(DocumentKind::Epub) {
                             let dir = cache
                                 .ok_or_else(|| anyhow::anyhow!(tr("无法创建电子书阅读副本")))?
                                 .join("books");
@@ -1211,7 +1288,7 @@ impl WorkspaceWindow {
                         } else {
                             engine.open_layer(path, layer).recv().await??
                         };
-                        Ok::<_, anyhow::Error>(Some((Some(engine), Arc::new(meta))))
+                        Ok::<_, anyhow::Error>(Some((Some(engine), Arc::new(meta),deck)))
                     })
                     .await
                 };
@@ -1219,7 +1296,7 @@ impl WorkspaceWindow {
                     .as_ref()
                     .ok()
                     .and_then(Option::as_ref)
-                    .and_then(|(e, m)| e.clone().map(|e| (e, m.id)));
+                    .and_then(|(e, m,_)| e.clone().map(|e| (e, m.id)));
                 let _ = this.update_in(cx, |this, w, cx| {
                     if epoch!=this.load_epoch {return;}
                     this.loading -= 1;
@@ -1229,15 +1306,20 @@ impl WorkspaceWindow {
                         }
                         return;
                     }
-                    if preview && !matches!(result, Ok(Some(_))) {
-                        this.opening.finish(ticket, None, w, cx);
-                    }
+                    let background_retry = preview && !matches!(result, Ok(Some(_)))
+                        && !this.opening.finish(ticket, None, w, cx);
                     match result {
+                        // 明确的演示文稿失败不得转入自动试读；OpenAt::As(PlainText) 仍可主动查看原始字节。
+                        Err(e) if kind==Some(DocumentKind::Presentation)=>{
+                            let message=presentation::error(&e);
+                            this.message=Some(message.into());
+                            this.failed_deck=Some((original,message));
+                        }
                         Err(e) if e.is::<ebook::MissingConverter>() => {
                             if !this.retry_books.contains(&original) {
                                 this.retry_books.push(original);
                             }
-                            if this.closing.is_none() && this.modal == Modal::None && !app(cx).test
+                            if foreground(this, cx) && this.closing.is_none() && this.modal == Modal::None && !app(cx).test
                             {
                                 this.act(Cmd::Components, w, cx);
                             } else {
@@ -1246,20 +1328,22 @@ impl WorkspaceWindow {
                         }
                         Err(e) => {
                             if forced.is_none() && restore.is_none(){
-                                this.load_at(vec![original.clone()],None,tree::OpenAt::TryText,w,cx);
+                                this.loading += 1;
+                                retry = Some((index, original, background_retry, Some(compat::Fallback::new(kind.unwrap(), e))));
                             } else {this.message = Some(format!("{e:#}"));}
                         }
                         Ok(None) => {}
-                        Ok(Some((engine, meta))) => {
+                        Ok(Some((engine, meta,deck))) => {
                             let owner = cx.entity_id();
                             let id = app(cx).next_id + 1;
                             let focus = !preview || this.finish_book_preview(ticket, id, w, cx);
+                            let foreground = foreground(this, cx);
                             let a = state(cx);
                             let meta = if let Some(known) = a
                                 .sessions
                                 .values()
                                 .filter_map(TabEntry::pdf)
-                                .find(|s| s.meta.path == meta.path)
+                                .find(|s| s.meta.path == meta.path && s.meta.kind==meta.kind && presentation::same(&deck,s))
                             {
                                 known.meta.clone()
                             } else {
@@ -1276,10 +1360,11 @@ impl WorkspaceWindow {
                             a.next_id = id;
                             // 用原始下标选择活动项，丢失文件不会把后面的标签错位。
                             // 恢复其余书只建会话，不反复切换/重建 GPU 图集。
-                            let activate = focus
+                            let activate = focus && foreground
                                 && (restore.is_none_or(|i| i == index)
                                     || this.nav.active.is_none());
                             let mut session = DocumentSession::new(meta, owner, a.config.prefs(a.routing.scope(owner)));
+                            session.deck=deck.map(presentation::Reader::new);
                             session.visible = activate;
                             a.sessions.insert(
                                 id,
@@ -1290,7 +1375,7 @@ impl WorkspaceWindow {
                                 },
                             );
                             // 主动转入后台，或者已在另一标签阅读：只加入标签栏，不占用主页。
-                            this.attach(id, activate, home.take().filter(|_| focus), w, cx);
+                            this.attach(id, activate, destination(id, activate, focus), w, cx);
                             restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
                         }
                     }
@@ -1598,6 +1683,15 @@ impl WorkspaceWindow {
         }
         self.nav.reading().is_none_or(|id| {
             let e = tab(cx, id);
+            if e.pdf()
+                .is_some_and(|s| s.meta.kind == DocumentKind::Presentation)
+            {
+                match cmd {
+                    Cmd::SavePdf(copy) => return copy,
+                    Cmd::Scroll(_) => return false,
+                    _ => {}
+                }
+            }
             if e.flow().is_some()
                 && matches!(
                     cmd,
@@ -1619,7 +1713,7 @@ impl WorkspaceWindow {
         if self.cancel_tab_drag(cx) {
             cx.notify();
         }
-        if app(cx).backup_busy {
+        if app(cx).blocked() {
             return;
         }
         if self.closing.is_some() {
@@ -1748,6 +1842,7 @@ impl WorkspaceWindow {
             w.focus(&self.focus, cx);
         }
         self.modal = Modal::None;
+        self.failed_deck = None;
         self.message = None;
         // 完整设置、对话框与保存流程需要普通窗口的可用面积，贴图小窗不硬塞。
         if matches!(
@@ -1854,6 +1949,7 @@ impl WorkspaceWindow {
                     if matches!(cmd, Reveal(_)) {
                         cx.reveal_path(&path);
                     } else {
+                        state(cx).next_copy();
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                             path.display().to_string(),
                         ));
@@ -1905,7 +2001,10 @@ impl WorkspaceWindow {
                         std::rc::Rc::new(std::cell::RefCell::new(file)),
                         true,
                         false,
-                        self.current_home(cx),
+                        self.current_home(cx).map(|home| tree::Destination {
+                            slot: Some(home),
+                            tree: None,
+                        }),
                         w,
                         cx,
                     ),
@@ -2083,10 +2182,14 @@ impl WorkspaceWindow {
                 self.modal = Modal::Settings;
                 let name = app(cx).routing.name(w).map(str::to_string);
                 if let Err(e) = pref.apply(state(cx), name.as_deref()) {
-                    self.notify(trf!("无法更新开机启动项：{e}", [e]), cx);
-                } else {
-                    cx.refresh_windows();
+                    let msg = if matches!(pref, Preference::Language(_)) {
+                        e.to_string()
+                    } else {
+                        trf!("无法更新开机启动项：{e}", [e])
+                    };
+                    self.notify(msg, cx);
                 }
+                cx.refresh_windows();
             }
             Toggle(i) => {
                 self.modal = Modal::Settings;
@@ -2303,11 +2406,21 @@ impl WorkspaceWindow {
                 let start = s.displayed();
                 match cmd {
                     Copy => {
+                        if !self.frame.bare
+                            && !self.clean
+                            && let Some(text) =
+                                s.deck.as_ref().and_then(|d| d.selected(s.current()))
+                        {
+                            state(cx).next_copy();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            return self.notify(tr("已复制选中文字"), cx);
+                        }
                         let sel = &s.selection;
                         if let Some((_, text)) = &sel.text
                             && let Some(str) = text.selection(sel.range.clone())
                             && !str.is_empty()
                         {
+                            state(cx).next_copy();
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(str));
                             edit(cx, id).selection.clear();
                             self.notify(tr("已复制选中文字"), cx);
@@ -2371,7 +2484,7 @@ impl WorkspaceWindow {
         let k = &e.keystroke;
         let key = k.key.as_str();
         let shift = k.modifiers.shift;
-        if app(cx).backup_busy {
+        if app(cx).blocked() {
             return;
         }
         if self.closing.is_some() {
@@ -2410,6 +2523,10 @@ impl WorkspaceWindow {
             && matches!(self.modal, Modal::None | Modal::Search)
             && self.find_open(cx)
             && !self.field.is_composing()
+            // 正文的合成区不属于搜索框；F3 与 Shift+F3 都应先交给输入法。
+            && !self.nav.reading()
+                .and_then(|id| tab(cx, id).flow())
+                .is_some_and(|flow| flow.marked.is_some())
         {
             self.act(NextHit(shift), w, cx);
             cx.stop_propagation();
@@ -2619,7 +2736,7 @@ impl Render for WorkspaceWindow {
                 )
                 .on_drop(cx.listener(|this, p: &ExternalPaths, w, cx| {
                     this.pdf_drag = 0;
-                    if this.closing.is_none() && !app(cx).backup_busy {
+                    if this.closing.is_none() && !app(cx).blocked() {
                         let paths = p.paths().to_vec();
                         // 拖过窗口时不做磁盘探测；松手后在后台识别带扩展名的文件夹和网络路径。
                         let batch = this.nav.reading().filter(|&id| {
@@ -2644,7 +2761,7 @@ impl Render for WorkspaceWindow {
                                 .await;
 
                             let _ = this.update_in(cx, |this, w, cx| {
-                                if this.closing.is_some() || app(cx).backup_busy {
+                                if this.closing.is_some() || app(cx).blocked() {
                                     return;
                                 }
                                 if let Some(id) = batch
@@ -2664,13 +2781,18 @@ impl Render for WorkspaceWindow {
                                     app(cx).routing.request(files, None);
                                     return;
                                 }
-                                let folders = !dirs.is_empty();
-                                for dir in dirs {
-                                    this.show_directory(dir, false, w, cx);
+                                for dir in &dirs {
+                                    this.show_directory(dir.clone(), false, w, cx);
                                 }
                                 if !files.is_empty() {
-                                    if folders {
-                                        this.load_at(files, None, tree::OpenAt::New, w, cx)
+                                    if !dirs.is_empty() {
+                                        this.load_at(
+                                            files,
+                                            None,
+                                            tree::OpenAt::Folders(dirs),
+                                            w,
+                                            cx,
+                                        )
                                     } else {
                                         this.open_files(files, false, w, cx)
                                     }
@@ -2730,7 +2852,8 @@ impl Render for WorkspaceWindow {
                     let dims = (
                         (f32::from(screen.width) - width - self.rail_width() - self.find_width)
                             .max(1.) as f64,
-                        (f32::from(screen.height) - self.header(cx)).max(1.) as f64,
+                        (f32::from(screen.height) - self.header(cx) - self.deck_height(id, cx))
+                            .max(1.) as f64,
                         w.scale_factor() as f64,
                     );
                     let mut v = self.paper_frame(id, dims, now, cx);
@@ -2785,7 +2908,7 @@ impl Render for WorkspaceWindow {
                     } else {
                         let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
                         root = root.child(
-                            body.child(self.reader(id, &v, cx))
+                            body.child(self.deck_reader(id, &v, cx))
                                 .child(rail)
                                 .child(self.find_space()),
                         );
@@ -2805,7 +2928,7 @@ impl Render for WorkspaceWindow {
                         root = root.child(
                             self.hud(id, &v, w, cx)
                                 .opacity(opacity)
-                                .bottom(px(10. + 10. * opacity)),
+                                .bottom(px(10. + 10. * opacity + self.deck_height(id, cx))),
                         );
                     }
                     if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
@@ -2885,7 +3008,7 @@ impl Render for WorkspaceWindow {
             .paint_toast(root, &mut frame, cx)
             .child(self.capture(cx));
         let root = self.confirm_layer(root, cx);
-        let root = root.when(app(cx).backup_busy, |r| {
+        let root = root.when(app(cx).blocked(), |r| {
             r.child(
                 row()
                     .absolute()
@@ -2893,7 +3016,13 @@ impl Render for WorkspaceWindow {
                     .occlude()
                     .justify_center()
                     .bg(rgba(0x10141a59))
-                    .child(panel(t).px_5().py_3().child(tr("正在处理用户数据备份…"))),
+                    .child(panel(t).px_5().py_3().child(if app(cx).updates.restarting {
+                        tr("正在准备更新并等待授权…")
+                    } else if app(cx).draining_notes {
+                        tr("正在保存…")
+                    } else {
+                        tr("正在处理用户数据备份…")
+                    })),
             )
         });
         self.ui.icons.get_mut().end(&mut frame);

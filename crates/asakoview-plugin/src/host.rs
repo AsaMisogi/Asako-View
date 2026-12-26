@@ -29,7 +29,7 @@ fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW：不弹出额外控制台。
+        command.creation_flags(0x08000004); // CREATE_NO_WINDOW：不弹出额外控制台。
     }
     // 关闭标准输入防止子进程无限期等待 stdin；独立线程排空管道避免缓冲区满死锁，
     // 主线程轮询 try_wait 以响应取消并及时终止挂起子进程。
@@ -39,39 +39,50 @@ fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(error)?;
-    let out_reader = child.stdout.take().map(|mut s| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let err_reader = child.stderr.take().map(|mut s| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = s.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(error)? {
-            break status;
-        }
-        if cancel.load(Ordering::Relaxed) {
+    // 在挂起状态加入 Job，不能先运行再补绑，否则最早启动的孙进程可能逃出清理范围。
+    #[cfg(windows)]
+    let job = match winjob::attach(&child) {
+        Ok(job) => job,
+        Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            if let Some(h) = out_reader {
-                let _ = h.join();
-            }
-            if let Some(h) = err_reader {
-                let _ = h.join();
-            }
+            return Err(error(e));
+        }
+    };
+    let read = |mut pipe: Box<dyn Read + Send>| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        })
+    };
+    let out = read(Box::new(child.stdout.take().unwrap()));
+    let err = read(Box::new(child.stderr.take().unwrap()));
+    // 即使直接子进程已经结束，继承标准管道的孙进程也可能还在写。
+    // 在两个读者都结束前保持可取消，不在此处无条件 join。
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            drop(job);
+            #[cfg(not(windows))]
+            let _ = child.kill();
+            child.wait().map_err(error)?;
             return Err(error("脚本已取消"));
         }
-        thread::sleep(Duration::from_millis(25));
+        if let Some(status) = child.try_wait().map_err(error)?
+            && out.is_finished()
+            && err.is_finished()
+        {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(15));
     };
-    let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let drain = |h: thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+        h.join()
+            .map_err(|_| error("命令输出读取线程异常退出"))?
+            .map_err(error)
+    };
+    let stdout = drain(out)?;
+    let stderr = drain(err)?;
     Ok([
         ("success".into(), status.success().into()),
         ("code".into(), INT::from(status.code().unwrap_or(-1)).into()),
@@ -216,4 +227,138 @@ pub(crate) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
     engine.register_fn("non_blank_count", |s: &str| {
         s.chars().filter(|c| !c.is_whitespace()).count() as INT
     });
+}
+
+#[cfg(windows)]
+mod winjob {
+    use std::{
+        io,
+        os::windows::{
+            io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+            process::ChildExt,
+        },
+        process::Child,
+        ptr,
+    };
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min: usize,
+        max: usize,
+        processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Extended {
+        basic: Limits,
+        io: [u64; 6],
+        memory: [usize; 4],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const (), name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: u32,
+            info: *const Extended,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+    pub(super) fn attach(child: &Child) -> io::Result<OwnedHandle> {
+        let mut limits = Extended::default();
+        limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        unsafe {
+            let raw = CreateJobObjectW(ptr::null(), ptr::null());
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(raw);
+            if SetInformationJobObject(raw, 9, &limits, size_of::<Extended>() as u32) == 0
+                || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
+                || ResumeThread(child.main_thread_handle().as_raw_handle()) == u32::MAX
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn cancel_kills_inherited_pipe_descendant() -> std::io::Result<()> {
+    use std::{
+        env,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        time::Instant,
+    };
+    const VAR: &str = "ASAKOVIEW_JOB_CHILD";
+    let task = || {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "host::cancel_kills_inherited_pipe_descendant",
+            "--nocapture",
+        ]);
+        cmd
+    };
+    if let Some(file) = env::var_os(VAR) {
+        if env::var_os("ASAKOVIEW_JOB_GRANDCHILD").is_some() {
+            fs::write(file, std::process::id().to_string())?;
+            for _ in 0..256 {
+                println!("{}", "a".repeat(4096));
+                eprintln!("{}", "b".repeat(4096));
+            }
+            thread::sleep(Duration::from_secs(30));
+        } else {
+            let mut child = task().env("ASAKOVIEW_JOB_GRANDCHILD", "1").spawn()?;
+            child.wait()?;
+        }
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pid");
+    let mut cmd = task();
+    cmd.env(VAR, &path);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let run = thread::spawn(move || output(cmd, &flag).unwrap_err().to_string());
+    let start = Instant::now();
+    let pid = loop {
+        if let Some(n) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            break n;
+        }
+        assert!(start.elapsed() < Duration::from_secs(6) && !run.is_finished());
+        thread::sleep(Duration::from_millis(10));
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, ms: u32) -> u32;
+    }
+    let handle = unsafe { OpenProcess(0x100000, 0, pid) };
+    assert!(!handle.is_null());
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+        258
+    );
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 2000) },
+        0
+    );
+    assert!(run.join().unwrap().contains("取消"));
+    Ok(())
 }

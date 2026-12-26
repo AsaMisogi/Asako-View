@@ -1,8 +1,86 @@
-//! 固定二倍降采样。每级像素面积约为上一级的 1/4，全部预览层合计只增加
+//! 显示层与缩略图的面积降采样。固定二倍时，每级像素面积约为上一级的 1/4，全部预览层合计只增加
 //! 约 1/3 原图大小；拿到最小层后反向交给画布，原图始终不参与二次放大。
 use super::Level;
 use image::{GenericImageView, RgbaImage};
 use rayon::prelude::*;
+
+/// 将直通 RGBA8（或 BGRA8，输出保持相同顺序）缩到任意较小尺寸。
+/// 用目标像素数作分母表示源坐标：横向每个源像素宽 dw，每个目标像素宽 sw。
+/// 因而奇数边也能精确分摊，不必重复末行/列。两轴权重相乘后统一舍入，
+/// 不建全幅浮点中间图。返回 None 表示取消或尺寸不适用。
+pub fn shrink_area(
+    bytes: &[u8],
+    (sw, sh): (u32, u32),
+    (dw, dh): (u32, u32),
+    active: impl Fn() -> bool + Sync,
+) -> Option<RgbaImage> {
+    let area = u64::from(sw) * u64::from(sh);
+    if !(1..=sw).contains(&dw)
+        || !(1..=sh).contains(&dh)
+        || area.checked_mul(4) != Some(bytes.len() as u64)
+        || !active()
+    {
+        return None;
+    }
+    if (sw, sh) == (dw, dh) {
+        return RgbaImage::from_raw(sw, sh, bytes.to_vec());
+    }
+    let mut dst = RgbaImage::new(dw, dh);
+    let src = bytes.as_chunks::<4>().0;
+    let span = |i: u32, from: u32, to: u32| {
+        let left = u64::from(i) * u64::from(from);
+        let right = left + u64::from(from);
+        let step = u64::from(to);
+        (left / step..right.div_ceil(step)).map(move |j| {
+            let overlap = right.min((j + 1) * step) - left.max(j * step);
+            (j as usize, overlap)
+        })
+    };
+    // 水平区间跨行复用。行内顺序读，按行并行；缩到单行时也能在源行间撤销。
+    let columns: Vec<_> = (0..dw).map(|x| span(x, sw, dw)).collect();
+    dst.as_mut()
+        .par_chunks_mut(dw as usize * 4)
+        .enumerate()
+        .with_min_len(8)
+        .try_for_each_init(
+            || vec![[0u64; 4]; dw as usize],
+            |sums, (y, row)| {
+                if !active() {
+                    return None;
+                }
+                sums.fill([0; 4]);
+                for (sy, wy) in span(y as u32, sh, dh) {
+                    if sy % 32 == 0 && !active() {
+                        return None;
+                    }
+                    let src = &src[sy * sw as usize..][..sw as usize];
+                    for (sum, xs) in sums.iter_mut().zip(&columns) {
+                        for (sx, wx) in xs.clone() {
+                            let [r, g, b, a] = src[sx];
+                            let weight = wx * wy * u64::from(a);
+                            sum[0] += weight * u64::from(r);
+                            sum[1] += weight * u64::from(g);
+                            sum[2] += weight * u64::from(b);
+                            sum[3] += weight;
+                        }
+                    }
+                }
+                for (dst, [r, g, b, a]) in row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(sums.iter().copied())
+                {
+                    if a != 0 {
+                        let color = |sum| ((sum + a / 2) / a) as u8;
+                        *dst = [color(r), color(g), color(b), ((a + area / 2) / area) as u8];
+                    }
+                }
+                Some(())
+            },
+        )?;
+    active().then_some(dst)
+}
 
 pub(super) fn publish(
     pixels: RgbaImage,
@@ -110,6 +188,33 @@ pub(super) fn half_into(src: &RgbaImage, dst: &mut RgbaImage) {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn area_covers_hidden_rgb_alpha_and_partial_texels() {
+        let shrink = |src: &RgbaImage, size| {
+            shrink_area(src.as_raw(), src.dimensions(), size, || true).unwrap()
+        };
+        for hidden in [[0; 4], [0, 255, 0, 0]] {
+            let mut src = RgbaImage::from_pixel(2, 1, Rgba(hidden));
+            src[(0, 0)] = Rgba([255; 4]);
+            assert_eq!(shrink(&src, (1, 1))[(0, 0)].0, [255, 255, 255, 128]);
+            assert_eq!(shrink(&src, (2, 1)), src);
+        }
+        let pair = RgbaImage::from_raw(2, 1, vec![255, 0, 0, 128, 0, 0, 255, 64]).unwrap();
+        assert_eq!(shrink(&pair, (1, 1))[(0, 0)].0, [170, 0, 85, 96]);
+        let mut odd = RgbaImage::new(1, 3);
+        odd[(0, 1)] = Rgba([91, 2, 3, 255]);
+        assert_eq!(
+            shrink(&odd, (1, 2)),
+            RgbaImage::from_pixel(1, 2, Rgba([91, 2, 3, 85]))
+        );
+        for x in 0..8 {
+            let mut line = RgbaImage::new(8, 1);
+            line[(x, 0)] = Rgba([255; 4]);
+            assert_eq!(shrink(&line, (2, 1))[(x / 4, 0)].0, [255, 255, 255, 64]);
+        }
+        assert!(shrink_area(odd.as_raw(), (1, 3), (1, 1), || false).is_none());
+    }
 
     #[test]
     fn translucent_boundaries_and_unpaired_edges() {

@@ -148,6 +148,7 @@ impl WorkspaceWindow {
             .flex_none()
             .gap_3()
             .child(book)
+            .child(presentation::components(cx))
             .child(codecs)
             .child(
                 section(t)

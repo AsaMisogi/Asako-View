@@ -87,6 +87,7 @@ fn bytes(image: &Image) -> usize {
 impl Asset {
     fn frame_bytes(&self) -> usize {
         self.preview.as_ref().map_or(0, |(_, im)| bytes(im))
+            + self.reduced.as_ref().map_or(0, |(_, im)| bytes(im))
             + self.tiles.values().map(bytes).sum::<usize>()
     }
 
@@ -129,7 +130,10 @@ impl Asset {
     fn release_source(&mut self, cx: &mut App) {
         self.loading = None;
         self.waiting = false;
-        self.cutting = false;
+        self.cutting = None;
+        if let Some(img) = self.clear_reduction() {
+            cx.drop_image(img, None);
+        }
         self.pyramid = None;
         self.levels.clear();
         if self.player.take().is_some() {

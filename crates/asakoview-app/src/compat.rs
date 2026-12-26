@@ -2,29 +2,68 @@
 use super::*;
 use std::io::Read;
 
-/// 只在后台嗅探一小段文件头；原生图片已由解码器识别，不给每次翻图增加一次打开。
+/// 后台检查容器签名；图片后缀仅在首次打开时检查，文件夹内翻图仍走图片管线。
 pub fn detect(path: &Path) -> Option<DocumentKind> {
     let declared = DocumentKind::from_path(path);
-    if declared == Some(DocumentKind::Image)
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-    {
-        return declared;
-    }
     let mut head = [0u8; 4096];
     if let Ok(mut file) = std::fs::File::open(path)
         && let Ok(n) = file.read(&mut head)
     {
         let head = &head[..n];
-        if head.starts_with(b"%PDF-") {
+        if head.starts_with(b"%PDF-") && declared != Some(DocumentKind::Image) {
             return Some(DocumentKind::Pdf);
         }
-        if asakoview_image::is_picture_header(head) {
+        if (head.starts_with(b"PK\x03\x04") || head.starts_with(b"\xd0\xcf\x11\xe0"))
+            && let Some(format) = asakoview_office::presentation::probe(path)
+            && (format != asakoview_office::presentation::Format::Protected
+                || !matches!(declared, Some(DocumentKind::Word | DocumentKind::Workbook)))
+        {
+            return Some(DocumentKind::Presentation);
+        }
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            && asakoview_image::is_picture_header(head)
+        {
             return Some(DocumentKind::Image);
         }
     }
     declared
+}
+
+/// 自动回退与手动试读分开记录。切语言只重绘提示；诊断保留完整原文（包括路径），
+/// 不把容器损坏、PDFium 加载失败和文本解码警告混作同一个问题。
+pub struct Fallback {
+    kind: DocumentKind,
+    error: anyhow::Error,
+}
+
+#[derive(Debug)]
+pub struct PdfUnavailable;
+impl std::fmt::Display for PdfUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PDFium")
+    }
+}
+
+impl Fallback {
+    pub fn new(kind: DocumentKind, error: anyhow::Error) -> Arc<Self> {
+        Arc::new(Self { kind, error })
+    }
+    pub fn hint(&self) -> String {
+        let reason = if self.error.is::<PdfUnavailable>() {
+            tr("无法加载 PDFium，请检查阅读组件。")
+        } else {
+            match self.kind {
+                DocumentKind::Pdf => tr("无法解析 PDF，请检查文件是否损坏或加密。"),
+                DocumentKind::Word | DocumentKind::Workbook => {
+                    tr("无法读取 Office 文档，请检查格式、签名或加密状态。")
+                }
+                _ => tr("原阅读器无法读取此文件。"),
+            }
+        };
+        trf!("原格式打开失败，当前以试读模式显示。{reason}", [reason])
+    }
 }
 
 /// 固定字节窗口让任意位置都可直接定位，不需要先逐行数完一个几 GB 的文件。
@@ -35,6 +74,7 @@ pub struct Block {
     pub page: u64,
     pub count: u64,
     pub binary: bool,
+    pub encoding: asakoview_text::TextEncoding,
 }
 
 /// 两边使用相同的切分规则，跨页的字符归前一页。只向后读至多一个 UTF-8
@@ -60,6 +100,15 @@ pub fn read_text(
     encoding: Option<asakoview_text::TextEncoding>,
     requested: Option<u64>,
 ) -> anyhow::Result<(asakoview_text::DecodedText, Option<Block>)> {
+    read_mode(path, encoding, requested, None)
+}
+pub fn read_mode(
+    path: &Path,
+    encoding: Option<asakoview_text::TextEncoding>,
+    requested: Option<u64>,
+    mode: Option<Block>,
+) -> anyhow::Result<(asakoview_text::DecodedText, Option<Block>)> {
+    use asakoview_text::TextEncoding::*;
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -70,7 +119,27 @@ pub fn read_text(
     file.by_ref().take(CHUNK).read_to_end(&mut bytes)?;
     let utf16 = bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]);
     let utf16_be = bytes.starts_with(&[0xfe, 0xff]);
-    let mut binary = !utf16 && encoding.is_none() && bytes.contains(&0);
+    let mut binary = mode.map_or_else(
+        || !utf16 && encoding.is_none() && bytes.contains(&0),
+        |m| m.binary,
+    );
+    // 只允许真正被窗口边界截断的尾序列；中间非法字节和文件末尾损坏仍按原规则处理。
+    let mut enc = mode.map(|m| m.encoding).or(encoding).unwrap_or_else(|| {
+        if utf16_be {
+            Utf16Be
+        } else if utf16 {
+            Utf16Le
+        } else if bytes.starts_with(b"\xef\xbb\xbf") {
+            Utf8Bom
+        } else if std::str::from_utf8(&bytes)
+            .err()
+            .is_none_or(|e| size > CHUNK && e.error_len().is_none())
+        {
+            Utf8
+        } else {
+            Gb18030
+        }
+    });
     if !binary && size <= 64 << 20 && requested.is_none() {
         file.by_ref()
             .take(size.saturating_sub(CHUNK))
@@ -98,7 +167,7 @@ pub fn read_text(
             }
             Err(error) if encoding.is_some() => return Err(error),
             Err(_) => binary = true,
-            _ => {}
+            Ok(doc) => enc = doc.format.encoding,
         }
     }
     let offset = page * CHUNK;
@@ -134,37 +203,72 @@ pub fn read_text(
             format: Default::default(),
         }
     } else {
-        let enc = encoding.unwrap_or_else(|| {
-            if utf16_be {
-                asakoview_text::TextEncoding::Utf16Be
-            } else if utf16 {
-                asakoview_text::TextEncoding::Utf16Le
-            } else {
-                // 跳过段首跨界续字节与段尾至多 3 字节未闭合序列来判断是否为合法 UTF-8，
-                // 若非 UTF-8 则自动改用 GB18030，避免超大中文文本乱码。
-                let start = if offset == 0 {
-                    0
-                } else {
-                    continuation(&bytes, asakoview_text::TextEncoding::Utf8)
-                };
-                let end = bytes.len().saturating_sub(3).max(start);
-                if std::str::from_utf8(&bytes[start..end]).is_ok() {
-                    asakoview_text::TextEncoding::Utf8
-                } else {
-                    asakoview_text::TextEncoding::Gb18030
-                }
+        // 同一物理边界两面调用相同规则，CRLF、UTF-8 续字节和低代理项一并归前页。
+        let mut boundary = |at: u64| -> anyhow::Result<usize> {
+            if at == 0 || at >= size {
+                return Ok(0);
             }
-        });
-        let begin = if offset == 0 {
-            0
-        } else {
-            continuation(&bytes, enc)
+            let mut buf = [0u8; 6];
+            file.seek(SeekFrom::Start(at - 2))?;
+            let n = ((size - at).min(4) + 2) as usize;
+            file.read_exact(&mut buf[..n])?;
+            let tail = &buf[2..n];
+            let extra = match enc {
+                Utf16Le if buf.starts_with(&[13, 0, 10, 0]) => 2,
+                Utf16Be if buf.starts_with(&[0, 13, 0, 10]) => 2,
+                _ if buf[1] == 13 && tail.first() == Some(&10) => 1,
+                Gb18030 => {
+                    // GB 的尾字节也可能是首字节，不能靠高位猜。在最近 ASCII
+                    // 同步点后逐个跳过双/四字节字符；纯双字节连续区按奇偶定位。
+                    // 只保存固定窗口，超长无换行的旧编码文本也不能在此分配整段前缀。
+                    let mut pos = at;
+                    let mut block = [0u8; 4096];
+                    while pos > 0 {
+                        let len = pos.min(block.len() as u64) as usize;
+                        pos -= len as u64;
+                        file.seek(SeekFrom::Start(pos))?;
+                        file.read_exact(&mut block[..len])?;
+                        if let Some(j) = block[..len]
+                            .iter()
+                            .rposition(|b| *b < 0x30 || (0x3a..0x40).contains(b))
+                        {
+                            pos += j as u64 + 1;
+                            break;
+                        }
+                    }
+                    let end = at as usize;
+                    let mut i = pos as usize;
+                    while i < end {
+                        file.seek(SeekFrom::Start(i as u64))?;
+                        let n = file.read(&mut block)?;
+                        if n < 2 {
+                            break;
+                        }
+                        let base = i;
+                        while i < end && i - base + 1 < n {
+                            let b = block[i - base];
+                            i += if (0x81..=0xfe).contains(&b) {
+                                if block[i - base + 1].is_ascii_digit() {
+                                    4
+                                } else {
+                                    2
+                                }
+                            } else {
+                                1
+                            };
+                        }
+                    }
+                    i.saturating_sub(end).min(tail.len())
+                }
+                _ => continuation(tail, enc),
+            };
+            Ok(extra)
         };
-        if page + 1 < count {
-            let mut tail = [0; 3];
+        let begin = boundary(offset)?.min(bytes.len());
+        let extra = boundary(offset + CHUNK)?;
+        if extra > 0 {
             file.seek(SeekFrom::Start(offset + CHUNK))?;
-            let n = file.read(&mut tail)?;
-            bytes.extend_from_slice(&tail[..continuation(&tail[..n], enc)]);
+            file.by_ref().take(extra as u64).read_to_end(&mut bytes)?;
         }
         let bytes = &bytes[begin..];
         asakoview_text::decode_with(bytes, enc).unwrap_or_else(|_| asakoview_text::DecodedText {
@@ -182,6 +286,7 @@ pub fn read_text(
             page,
             count,
             binary,
+            encoding: enc,
         }),
     ))
 }
@@ -190,8 +295,15 @@ impl WorkspaceWindow {
     fn open_block(&mut self, page: u64, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.nav.reading()
             && let Some(path) = tab(cx, id).path()
+            && let Some(mode) = tab(cx, id).text().and_then(|s| s.file.borrow().block)
         {
-            self.load_at(vec![path], None, tree::OpenAt::Block(id, page), w, cx);
+            self.load_at(
+                vec![path],
+                None,
+                tree::OpenAt::Block(id, Block { page, ..mode }),
+                w,
+                cx,
+            );
         }
     }
     pub fn trial_label(&self, cx: &App) -> Option<&'static str> {
@@ -209,7 +321,7 @@ impl WorkspaceWindow {
             if file.format.lossy {
                 return Some(tr("有损试读"));
             }
-            if declared == Some(file.kind) {
+            if file.fallback.is_none() && declared == Some(file.kind) {
                 return None;
             }
         } else if let Some(p) = entry.picture() {
@@ -256,6 +368,11 @@ impl WorkspaceWindow {
             .reading()
             .and_then(|id| tab(cx, id).text())
             .is_some_and(|s| s.file.borrow().format.lossy);
+        let fallback = self
+            .nav
+            .reading()
+            .and_then(|id| tab(cx, id).text()?.file.borrow().fallback.clone());
+        let generic = fallback.is_none();
         panel(t)
             .absolute()
             .right(px(14.))
@@ -266,11 +383,29 @@ impl WorkspaceWindow {
             .gap_2()
             .text_size(ui_size(13.))
             .child(tr("尝试重新打开"))
-            .child(div().text_color(t.muted).child(if lossy {
-                tr("内容可能不完整或有乱码。只可另存副本，不能覆盖原件。")
-            } else {
-                tr("格式未适配，显示可能不准确。可换一种方式读取。")
-            }))
+            .when_some(fallback, |d, info| {
+                d.child(div().text_color(t.accent).child(info.hint()))
+                    .child(
+                        row()
+                            .id("copy-open-error")
+                            .cursor_pointer()
+                            .text_color(t.accent)
+                            .child(tr("复制原始诊断"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
+                                    "{:#}",
+                                    info.error
+                                )))
+                            }),
+                    )
+            })
+            .when(lossy || generic, |d| {
+                d.child(div().text_color(t.muted).child(if lossy {
+                    tr("内容可能不完整或有乱码。只可另存副本，不能覆盖原件。")
+                } else {
+                    tr("格式未适配，显示可能不准确。可换一种方式读取。")
+                }))
+            })
             .when_some(
                 self.nav
                     .reading()
@@ -435,6 +570,49 @@ fn split_codepoints_are_shown_exactly_once() -> anyhow::Result<()> {
         let first = read_text(&p, None, Some(0))?.0.text;
         let last = read_text(&p, None, Some(1))?.0.text;
         assert_eq!(first + last.as_str(), source);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_line_utf8_across_64k_pages() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let p = d.path().join("中文.txt");
+    for lead in ["", "a", "ab"] {
+        let source = format!("{lead}{}", "中".repeat(102_401));
+        std::fs::write(&p, &source)?;
+        let first = TextFile::try_text(p.clone(), None)?;
+        let mode = first.block.unwrap();
+        assert_eq!(mode.encoding, asakoview_text::TextEncoding::Utf8);
+        let mut out = String::new();
+        for page in (0..mode.count).rev() {
+            let f = TextFile::open_block(p.clone(), Block { page, ..mode })?;
+            assert!(f.format.lossy);
+            out.insert_str(0, f.buf.text());
+        }
+        assert_eq!(out, source);
+    }
+    Ok(())
+}
+
+#[test]
+fn inherited_gb18030_four_byte_and_crlf() -> anyhow::Result<()> {
+    let d = tempfile::tempdir()?;
+    let p = d.path().join("gb.txt");
+    for end in ["🌙中", "中", "\r\n中"] {
+        let source = format!("{}{end}", "a".repeat(CHUNK as usize - 1));
+        let (data, _, errors) = encoding_rs::GB18030.encode(&source);
+        assert!(!errors);
+        std::fs::write(&p, data)?;
+        let (first, mode) = read_text(&p, Some(asakoview_text::TextEncoding::Gb18030), Some(0))?;
+        let next = TextFile::open_block(
+            p.clone(),
+            Block {
+                page: 1,
+                ..mode.unwrap()
+            },
+        )?;
+        assert_eq!(first.text + next.buf.text(), source.replace("\r\n", "\n"));
     }
     Ok(())
 }

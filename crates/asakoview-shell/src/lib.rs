@@ -4,8 +4,6 @@
 use asakoview_core::DocumentKind;
 use std::{
     ffi::{OsString, c_void},
-    fs,
-    io::Write,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     process::Command,
@@ -26,7 +24,6 @@ use windows::{
 const EDIT: GUID = GUID::from_u128(0x4a019fb3_53ec_4bcd_b036_b954b17767ad);
 const BATCH: GUID = GUID::from_u128(0xc34dc277_ffb8_4818_9db8_eefb798b5179);
 const GROUP: GUID = GUID::from_u128(0x07e00278_99e6_4a19_8ee1_6da0eeb7df68);
-static BATCH_LIST_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -34,11 +31,10 @@ unsafe extern "system" {
 }
 
 /// 缺失注册表标题键时，按 Windows 用户界面语言回退，避免非中文系统出现简体中文菜单。
-fn fallback_titles() -> (&'static str, &'static str, &'static str, &'static str) {
-    let lang = unsafe { GetUserDefaultUILanguage() };
+fn fallback_titles(lang: u16) -> (&'static str, &'static str, &'static str, &'static str) {
     let primary = lang & 0x3ff;
     if primary == 0x04 {
-        if matches!(lang, 0x0404 | 0x0c04 | 0x1404) {
+        if matches!(lang, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) {
             (
                 "編輯",
                 "批次編輯",
@@ -179,20 +175,6 @@ fn selected(items: &IShellItemArray) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// 当批量选中的图片路径总长度超过 16 KiB 时，写入临时 UTF-8 路径清单，
-/// 避免触发 Windows CreateProcessW 32,767 字符命令行硬上限导致启动失败。
-fn write_batch_list(files: &[PathBuf]) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    let seq = BATCH_LIST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("asakoview-batch-{pid}-{seq}.txt"));
-    let mut file = fs::File::create(&path)?;
-    for p in files {
-        writeln!(file, "{}", p.to_string_lossy())?;
-    }
-    Ok(path)
-}
-
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 struct Lease;
 impl Lease {
@@ -231,7 +213,8 @@ impl Verb {
 }
 impl IExplorerCommand_Impl for Verb_Impl {
     fn GetTitle(&self, _: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let (edit_short, batch_short, edit_full, batch_full) = fallback_titles();
+        let (edit_short, batch_short, edit_full, batch_full) =
+            fallback_titles(unsafe { GetUserDefaultUILanguage() });
         let title = match self.action {
             Action::Submenu => "AsakoView".to_owned(),
             Action::Edit if self.child => {
@@ -259,7 +242,12 @@ impl IExplorerCommand_Impl for Verb_Impl {
             Action::Submenu => GROUP,
         })
     }
-    fn GetState(&self, items: Ref<IShellItemArray>, _: BOOL) -> Result<u32> {
+    fn GetState(&self, items: Ref<IShellItemArray>, slow: BOOL) -> Result<u32> {
+        // 属性和显示路径都可能需要访问网络。快速调用连第一项也不探测，
+        // 让资源管理器在允许慢操作的线程重新请求完整判定。
+        if !slow.as_bool() && items.as_ref().is_some() {
+            return Err(HRESULT(0x8000000a_u32 as i32).into()); // E_PENDING
+        }
         let visible = setting(w!("ImageContextMenu")).as_deref() == Some("on")
             && setting(w!("ImageMenuProvider")).as_deref() == Some("explorer")
             && (self.child || grouped() == (self.action == Action::Submenu))
@@ -279,17 +267,22 @@ impl IExplorerCommand_Impl for Verb_Impl {
         let files = selected(items.ok()?)?;
         let approx_chars: usize = files.iter().map(|p| p.as_os_str().len() + 3).sum();
         let mut cmd = Command::new(executable()?);
+        let mut transfer = None;
         if self.action == Action::Batch && approx_chars > 16_384 {
-            let list = write_batch_list(&files).map_err(|e| {
+            let list = asakoview_core::storage::batch_file(&files).map_err(|e| {
                 windows_core::Error::from(HRESULT::from_win32(e.raw_os_error().unwrap_or(1) as u32))
             })?;
-            cmd.arg("--batch-edit-list").arg(list);
+            cmd.arg("--batch-edit-list").arg(list.path());
+            transfer = Some(list);
         } else {
             cmd.arg(flag).args(files);
         }
         cmd.spawn().map_err(|e| {
             windows_core::Error::from(HRESULT::from_win32(e.raw_os_error().unwrap_or(1) as u32))
         })?;
+        if let Some(list) = transfer {
+            list.handoff();
+        }
         Ok(())
     }
     fn GetFlags(&self) -> Result<u32> {
@@ -470,10 +463,43 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn fast_state_defers_real_shell_selection() -> Result<()> {
+        // 用当前测试程序组成真实选区：它不是图片，慢路径应隐藏，快速调用必须先返回 E_PENDING。
+        // 不注册扩展，不改资源管理器配置。
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let _apartment = Apartment;
+            let path = HSTRING::from(std::env::current_exe().unwrap().as_os_str());
+            let item: IShellItem = SHCreateItemFromParsingName(&path, None)?;
+            let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)?;
+            let command = Verb::make(Action::Batch, true);
+            assert_eq!(
+                command.GetState(&items, false).unwrap_err().code(),
+                HRESULT(0x8000000a_u32 as i32)
+            );
+            assert_eq!(command.GetState(&items, true)?, ECS_HIDDEN.0 as u32);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn installer_uses_the_exported_classes() {
         let packaging = include_str!("../../../scripts/build-explorer.ps1");
         for id in [EDIT, BATCH] {
             assert!(packaging.contains(&format!("{id:?}")));
         }
     }
+}
+
+#[test]
+fn neutral_traditional_langid_uses_traditional_titles() {
+    assert_eq!(fallback_titles(0x7c04), fallback_titles(0x0404));
+    assert_eq!(fallback_titles(0x7c04).0, "編輯");
+    assert_eq!(fallback_titles(0x0804).0, "编辑");
 }

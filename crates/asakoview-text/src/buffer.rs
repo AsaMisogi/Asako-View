@@ -3,7 +3,7 @@
 use crate::encoding::normalize;
 use std::ops::Range;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextMatch {
     pub range: Range<usize>,
     pub line: usize,
@@ -406,5 +406,202 @@ mod tests {
         assert_eq!(b.search("i")[0].range, 0..2);
         assert_eq!(b.search("b\n甲").len(), 1);
         assert_eq!(TextBuffer::new("ΟΣ ος").search("ΟΣ").len(), 2);
+    }
+}
+
+/// 每 256 项一个绝对锚点。连续的等长匹配只存锚点，其余项用字节间距、
+/// 长度和行增量编码。跳到末项也最多解一组，不需要还原整份结果。
+#[derive(Default)]
+pub struct MatchIndex {
+    blocks: Vec<Anchor>,
+    data: Vec<u8>,
+    count: usize,
+    last: Option<TextMatch>,
+}
+const GROUP: usize = 256;
+struct Anchor {
+    first: TextMatch,
+    offset: usize,
+    continuous: usize,
+}
+fn integer(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 128 {
+        out.push(value as u8 | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+fn number(bytes: &mut &[u8]) -> usize {
+    let mut value = 0;
+    let mut shift = 0;
+    loop {
+        let byte = bytes[0];
+        *bytes = &bytes[1..];
+        value |= usize::from(byte & 127) << shift;
+        if byte < 128 {
+            return value;
+        }
+        shift += 7;
+    }
+}
+impl MatchIndex {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    pub fn capacity(&self) -> usize {
+        self.blocks.capacity() * GROUP
+    }
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    pub fn push(&mut self, hit: TextMatch) {
+        let within = self.count % GROUP;
+        if within == 0 {
+            self.blocks.push(Anchor {
+                first: hit.clone(),
+                offset: self.data.len(),
+                continuous: 1,
+            });
+        } else {
+            let last = self.last.as_ref().unwrap();
+            let block = self.blocks.last_mut().unwrap();
+            if within == block.continuous
+                && hit.range.start == last.range.end
+                && last.range.len() == hit.range.len()
+                && hit.line == last.line
+            {
+                block.continuous += 1;
+            } else {
+                // start 差而非 end 差：Unicode 小写展开可能映射到同一个原字符。
+                let change = usize::from(hit.range.len() != last.range.len());
+                let line = usize::from(hit.line != last.line);
+                integer(
+                    &mut self.data,
+                    ((hit.range.start - last.range.start) << 2) | change | (line << 1),
+                );
+                if change != 0 {
+                    integer(&mut self.data, hit.range.len());
+                }
+                if line != 0 {
+                    integer(&mut self.data, hit.line.wrapping_sub(last.line));
+                }
+            }
+        }
+        self.count += 1;
+        self.last = Some(hit);
+    }
+    pub fn get(&self, n: usize) -> Option<TextMatch> {
+        if n >= self.count {
+            return None;
+        }
+        let b = &self.blocks[n / GROUP];
+        let i = n % GROUP;
+        let mut len = b.first.range.len();
+        let mut start = b.first.range.start + len * i.min(b.continuous - 1);
+        let mut line = b.first.line;
+        let mut bytes = &self.data[b.offset..];
+        for _ in b.continuous..=i {
+            let delta = number(&mut bytes);
+            start += delta >> 2;
+            if delta & 1 != 0 {
+                len = number(&mut bytes);
+            }
+            if delta & 2 != 0 {
+                line = line.wrapping_add(number(&mut bytes));
+            }
+        }
+        Some(TextMatch {
+            range: start..start + len,
+            line,
+        })
+    }
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = TextMatch> + '_ {
+        (0..self.count).map(|n| self.get(n).unwrap())
+    }
+    pub fn partition_point(&self, pred: impl Fn(&TextMatch) -> bool) -> usize {
+        let mut lo = 0;
+        let mut hi = self.count;
+        while lo < hi {
+            let n = lo + (hi - lo) / 2;
+            if pred(&self.get(n).unwrap()) {
+                lo = n + 1;
+            } else {
+                hi = n;
+            }
+        }
+        lo
+    }
+
+    /// 固定窗口复用与普通搜索相同的 Unicode 折叠逻辑；向后多看一个
+    /// 查询的最大原文字节数。跨缝命中由左窗收下，右窗从命中末尾继续。
+    pub fn search(
+        text: &str,
+        query: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        mut record: impl FnMut(&TextMatch),
+    ) -> Option<Self> {
+        let mut index = Self::default();
+        if query.is_empty() {
+            return Some(index);
+        }
+        let mut pos = 0;
+        let mut line = 0;
+        let lookahead = query.len().saturating_mul(4);
+        while pos < text.len() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let edge = text.ceil_char_boundary(pos + lookahead.max(64 << 10));
+            let end = text.ceil_char_boundary(edge.saturating_add(lookahead));
+            let mut next = edge;
+            for mut hit in TextBuffer::search_text(&text[pos..end], query) {
+                hit.range.start += pos;
+                if hit.range.start >= edge {
+                    break;
+                }
+                hit.range.end += pos;
+                hit.line += line;
+                next = next.max(hit.range.end);
+                record(&hit);
+                index.push(hit);
+            }
+            line += text[pos..next].matches('\n').count();
+            pos = next;
+        }
+        Some(index)
+    }
+}
+
+#[test]
+fn dense_64_mib_keeps_all_results_and_releases_storage() {
+    use std::sync::atomic::AtomicBool;
+    let text = ("0".repeat(4095) + "\n").repeat(16384);
+    let mut hits = MatchIndex::search(&text, "0", &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(hits.len(), 67_092_480);
+    assert_eq!(
+        hits.get(hits.len() - 1).unwrap(),
+        TextMatch {
+            range: text.len() - 2..text.len() - 1,
+            line: 16383
+        }
+    );
+    assert_eq!(hits.get(0).unwrap().range, 0..1);
+    let bytes = hits.blocks.capacity() * size_of::<Anchor>() + hits.data.capacity();
+    eprintln!("dense index: {bytes} bytes");
+    assert!(bytes < 32 << 20);
+    hits.clear();
+    assert_eq!((hits.capacity(), hits.data.capacity()), (0, 0));
+    assert!(MatchIndex::search(&text, "0", &AtomicBool::new(true), |_| {}).is_none());
+}
+#[test]
+fn indexed_search_matches_whole_text() {
+    use std::sync::atomic::AtomicBool;
+    let text = format!("{}{}", "a".repeat(65535), "İσ0AaAςK\n".repeat(16000));
+    for query in ["aaa", "aİ", "σ", "i", "k", "0", "K\nİ"] {
+        let idx = MatchIndex::search(&text, query, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(idx.iter().eq(TextBuffer::search_text(&text, query)));
     }
 }

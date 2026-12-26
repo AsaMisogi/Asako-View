@@ -265,7 +265,7 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 在 Microsoft Store 查看兼容性和价格。安装后回到图片，按 F5 重试。	在 Microsoft Store 檢視相容性和價格。安裝後回到圖片，按 F5 重試。	Check compatibility and prices in Microsoft Store. Press F5 on the image after setup.	互換性と価格は Microsoft Store で確認してください。導入後は画像に戻り F5 で再試行します。
 打开商店	開啟商店	Open Store	ストアを開く
 外观	外觀	Style	外観
-外观与字体	外觀與字型	Fonts	外観とフォント
+外观与字体	外觀與字型	Appearance & fonts	外観とフォント
 阅读	閱讀	Reading	閲覧
 阅读与编辑	閱讀與編輯	Reading	閲覧と編集
 系统	系統	System	システム
@@ -331,11 +331,10 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 手动打开时也生效	手動開啟時也生效	Also applies when opening manually	手動で開く場合も有効
 系统托盘	系統匣	System tray	通知領域
 最小化时隐藏到右下角系统托盘	最小化時隱藏到右下角系統匣	Hide in tray when minimized	最小化時に通知領域に格納
-点击关闭按钮时最小化到托盘	點選關閉按鈕時最小化到托盤	Close to tray	閉じるときに通知領域に格納
-仅最后一个窗口关闭时驻留，按 Ctrl+Q 完全退出。	僅最後一個視窗關閉時駐留，按 Ctrl+Q 完全退出。	Only the last window stays in the tray. Press Ctrl+Q to quit.	最後のウィンドウだけが常駐します。Ctrl+Q で終了します。
+关闭最后一个窗口后驻留托盘	關閉最後一個視窗後常駐系統匣	Stay in tray after the last window closes	最後のウィンドウを閉じても通知領域に常駐
 随 Windows 启动	隨 Windows 啟動	Windows startup	Windows 起動時
 开机自动启动 AsakoView	開機自動啟動 AsakoView	Launch AsakoView at sign-in	サインイン時に起動
-开机自启时最小化到托盘	開機自啟時最小化到托盤	Start in tray	通知領域で起動
+开机自启时最小化到托盘	開機自啟時最小化到系統匣	Start in tray	通知領域で起動
 用户数据与备份	使用者資料與備份	Data & backup	データとバックアップ
 包含设置、阅读位置、标注与用户插件，不含文档原件。	包含設定、閱讀位置、標註與使用者外掛，不含文件原件。	Includes settings, positions, annotations and plugins, not original documents.	設定、閲覧位置、注釈、プラグインを含みます。文書本体は含みません。
 打开数据目录	開啟資料目錄	Data folder	データフォルダー
@@ -441,8 +440,10 @@ PDF / 电子书排布	PDF / 電子書排布	PDF / e-book layout	PDF・電子書�
 双页对开	雙頁對開	Facing pages	見開き表示
 双页	雙頁	Spread	見開き
 双页顺序	雙頁順序	Page order	ページ順
-左 1 右 2	左 1 右 2	1 left	左 1 右 2
-左 2 右 1	左 2 右 1	1 right	左 2 右 1
+首页在左	首頁在左	Left first	左始まり
+左 1 右 2	左 1 右 2	Page 1 on the left	左 1 右 2
+左 2 右 1	左 2 右 1	Page 1 on the right	左 2 右 1
+首页在右	首頁在右	Right first	右始まり
 翻阅方式	翻閱方式	Navigation	ページ移動
 连续滚动	連續滾動	Continuous	連続
 传统切页	傳統切頁	Paged	ページ単位
@@ -590,6 +591,7 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 已导出：{}	已匯出：{}	Exported: {}	出力しました：{}
 导出失败：{}	匯出失敗：{}	Export failed: {}	出力失敗：{}
 已停止	已停止	Stopped	停止しました
+批量未完成	批次未完成	Batch incomplete	一括処理未完了
 批量完成	批次完成	Batch complete	一括処理完了
 {status} · {successes}/{total} 张已导出，{} 张失败	{status} · {successes}/{total} 張已匯出，{} 張失敗	{status} · {successes}/{total} exported, {} failed	{status} · {successes}/{total} 枚を出力、{} 枚失敗
 返回看图	返回看圖	Back to viewer	画像に戻る
@@ -716,7 +718,7 @@ Word 请另存为 .docx，Excel 请另存为 .xlsx	Word 請另存為 .docx，Exc
 展开工具栏与底栏|Ctrl+Shift+B	展開工具欄與底欄|Ctrl+Shift+B	Show toolbars|Ctrl+Shift+B	上下のバーを表示|Ctrl+Shift+B
 收起工具栏与底栏|Ctrl+Shift+B	收起工具欄與底欄|Ctrl+Shift+B	Hide toolbars|Ctrl+Shift+B	上下のバーを隠す|Ctrl+Shift+B
 最小化	最小化	Minimize	最小化
-隐藏到托盘|Ctrl+Q 完全退出	隱藏到托盤|Ctrl+Q 完全退出	Hide in tray|Ctrl+Q to quit	通知領域に格納|Ctrl+Q で終了
+隐藏到托盘|Ctrl+Q 完全退出	隱藏到系統匣|Ctrl+Q 完全退出	Hide in tray|Ctrl+Q to quit	通知領域に格納|Ctrl+Q で終了
 关闭窗口|Alt+F4	關閉視窗|Alt+F4	Close window|Alt+F4	ウィンドウを閉じる|Alt+F4
 还原	還原	Restore	元に戻す
 最大化	最大化	Maximize	最大化
@@ -793,7 +795,7 @@ PDF 文字层	PDF 文字層	PDF text	PDF テキスト
 显示 AsakoView	顯示 AsakoView	Show AsakoView	AsakoView を表示
 打开文档...	開啟文件...	Open document…	文書を開く…
 新建独立窗口	新建獨立視窗	New window	新しいウィンドウ
-托盘消息窗口创建失败：{}	托盤訊息視窗建立失敗：{}	Tray window failed: {}	通知領域ウィンドウの作成失敗：{}
+托盘消息窗口创建失败：{}	系統匣訊息視窗建立失敗：{}	Tray window failed: {}	通知領域ウィンドウの作成失敗：{}
 无法注册系统托盘图标	無法註冊系統匣圖示	Cannot register tray icon	通知領域にアイコンを登録できません
 无法新建独立窗口：{e}	無法新建獨立視窗：{e}	Cannot open window: {e}	ウィンドウを開けません：{e}
 文件夹为空	資料夾為空	Empty folder	空のフォルダー
@@ -802,6 +804,11 @@ PDF 文字层	PDF 文字層	PDF text	PDF テキスト
 打开文件夹	開啟資料夾	Open folder	フォルダーを開く
 无法打开文件夹：{e}	無法開啟資料夾：{e}	Cannot open folder: {e}	フォルダーを開けません：{e}
 暂不支持此文件类型或链接	暫不支援此檔案類型或連結	Unsupported file or link	非対応のファイルまたはリンクです
+返回上级	返回上一層	Go up one folder	親フォルダーに移動
+返回初始目录	返回初始資料夾	Return to starting folder	最初のフォルダーに戻る
+设为根目录	設為根目錄	Set as root folder	ルートフォルダーに設定
+定位当前文件	定位目前檔案	Locate current file	現在のファイルを表示
+显示上层目录	顯示上層資料夾	Show parent folders	上位フォルダーを表示
 刷新文件树	重新整理檔案樹	Refresh file tree	ツリーを更新
 收起文件树	收起檔案樹	Collapse file tree	ツリーを閉じる
 在新标签页打开|Ctrl+单击	在新標籤頁開啟|Ctrl+單擊	Open in new tab|Ctrl+click	新規タブで開く|Ctrl+クリック
@@ -851,7 +858,6 @@ B站空间	B站空間	Bilibili	Bilibili
 跟随系统	跟隨系統	System	システム
 我的收藏	我的收藏	My favorites	お気に入り
 暂未找到公开发行包	尚無公開發行版	No public release found	公開リリースが見つかりません
-仓库尚未公开或没有正式发行版	儲存庫尚未公開或沒有正式發行版	Repository private or no stable release yet	非公開または正式リリースがありません
 无法读取开机启动项：{e}	無法讀取啟動項目：{e}	Cannot read startup setting: {e}	起動設定を読み込めません：{e}
 插件市场	外掛市集	Marketplace	マーケット
 开发指南	開發指南	Developer guide	開発ガイド
@@ -880,11 +886,10 @@ B站空间	B站空間	Bilibili	Bilibili
 仅旧格式需要本机 Office 转换器，也可先另存为 .docx 或 .xlsx。	僅舊格式需要本機 Office 轉換器，也可先另存為 .docx 或 .xlsx。	Only legacy files require Office converters. You can also save them as .docx or .xlsx first.	旧形式には Office 変換ツールが必要です。.docx または .xlsx での保存も可能です。
 路径过长，请从官网下载并安装 Calibre	路徑過長，請從官網下載並安裝 Calibre	Path too long. Install Calibre from the official site.	パスが長すぎます。公式サイトから Calibre を導入してください。
 启动安全模式前，请先退出正在运行的阅读器（包括托盘）。	啟動安全模式前，請先結束執行中的閱讀器（含系統匣）。	Quit the running reader, including its tray icon, before starting in safe mode.	セーフモードの起動前に、通知領域を含めてアプリを終了してください。
-未获更新授权或安装文件验证失败，阅读器保持打开	未取得更新授權或安裝檔驗證失敗，閱讀器仍保持開啟	Update not approved or files failed verification. The reader is still open.	更新が許可されなかったか、ファイルの検証に失敗しました。アプリは終了していません。
+未获更新授权或安装文件验证失败，阅读器保持打开。可再次点击重启安装。	未取得更新授權或安裝檔驗證失敗，閱讀器仍保持開啟。可再次點選重新啟動安裝。	Update not approved or verification failed. The reader is still open. Try Restart & install again.	更新が許可されなかったか、検証に失敗しました。アプリは開いたままです。「再起動して更新」で再試行できます。
 偏好设置	偏好設定	Preferences	環境設定
 关闭工作区管理|Esc	關閉工作區管理|Esc	Close workspaces|Esc	ワークスペース管理を閉じる|Esc
-关闭时按上方设置记忆标签。最小化保留全部标签。Ctrl+Q 完全退出。	關閉時依上方設定記憶分頁。最小化保留所有分頁。Ctrl+Q 完全結束。	Close follows session settings. Minimize keeps all tabs. Ctrl+Q quits.	閉じるときは上の設定に従います。最小化は全タブを保持。Ctrl+Q で終了。
-关闭最后一个窗口后驻留托盘	關閉最後一個視窗後常駐系統匣	Stay in tray after the last window closes	最後のウィンドウを閉じても通知領域に常駐
+关闭会释放标签，按上方设置记忆会话。最小化保留全部标签。Ctrl+Q 完全退出。	關閉會釋放分頁，並依上方設定記住工作階段。最小化會保留所有分頁。Ctrl+Q 完全結束。	Closing releases tabs and follows the session settings above. Minimizing keeps all tabs. Ctrl+Q quits.	閉じるとタブを解放し、上の設定に従ってセッションを記憶します。最小化では全タブを保持。Ctrl+Q で終了。
 切换到工作区	切換到工作區	Switch to workspace	切り替え
 切换工作区	切換工作區	Switch workspace	ワークスペースを切り替え
 删除工作区	刪除工作區	Delete workspace	削除
@@ -972,6 +977,9 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 选择文件夹…	選擇資料夾…	Choose folder…	指定…
 重名自动加编号，不覆盖已有文件。	重名自動加編號，不覆寫已有檔案。	Duplicates are numbered. Existing files are kept.	重複時は番号を付け、既存のファイルを残します。
 重新预览	重新預覽	Refresh preview	再プレビュー
+重试未完成项	重試未完成項目	Retry unfinished	未完了分を再試行
+重试失败项	重試失敗項目	Retry failed	失敗分を再試行
+批量导出尚未完成。已成功的文件会保留，可返回重试未完成项。	批次匯出尚未完成。已成功的檔案會保留，可返回重試未完成項目。	Batch export is incomplete. Exported files are kept. Go back to retry the rest.	一括出力が完了していません。出力済みのファイルは残ります。戻って未完了分を再試行できます。
 请输入完整的文件夹路径	請輸入完整的資料夾路徑	Enter an absolute folder path	フォルダーのフルパスを入力してください
 文件夹不存在或不可访问	資料夾不存在或無法存取	Folder not found or inaccessible	フォルダーが存在しないか、アクセスできません
 不导出	不匯出	Excluded	出力しない
@@ -1076,11 +1084,78 @@ EUC-KR · 韩文	EUC-KR · 韓文	EUC-KR · Korean	EUC-KR · 韓国語
 Windows-1252 · 西欧	Windows-1252 · 西歐	Windows-1252 · Western European	Windows-1252 · 西ヨーロッパ
 正在准备更新并等待授权…	正在準備更新並等待授權…	Preparing update and waiting for approval…	更新を準備し、承認を待っています…
 电子书排版超时，请确认文件完整且未损坏	電子書排版逾時，請確認檔案完整且未損壞	E-book layout timed out. Check that the file is complete and not corrupted.	電子書籍の組版がタイムアウトしました。ファイルが破損していないか確認してください。
-备份文件超过 512 MiB 上限	備份檔案超過 512 MiB 上限	Backup file exceeds the 512 MiB limit	バックアップファイルが 512 MiB の上限を超えています
 仅支持打开 http 或 https 链接	僅支援開啟 http 或 https 連結	Only http and https links are supported	http または https リンクのみ開けます
-更新 v{version}	更新 v{version}	Update v{version}	更新 v{version}
-重启更新	重啟更新	Restart to update	再起動して更新
-发现新版本 v{version}，点击前往更新	發現新版本 v{version}，點擊前往更新	New version v{version} available. Click to update	新しいバージョン v{version} が利用可能です。クリックして更新
-新版本 v{version} 已就绪，点击前往更新	新版本 v{version} 已就緒，點擊前往更新	Version v{version} is ready. Click to install	バージョン v{version} の準備ができました。クリックして更新
-发现新版本 v{version} · 点击前往更新	發現新版本 v{version} · 點擊前往更新	New version v{version} available · Click to update	新しいバージョン v{version} が利用可能 · クリックして更新
-新版本 v{version} 已就绪 · 点击前往安装	新版本 v{version} 已就緒 · 點擊前往安裝	Version v{version} is ready · Click to install	バージョン v{version} の準備完了 · クリックしてインストール
+查看更新	查看更新	View update	更新の詳細を見る
+新版本 v{version} · {action}	新版本 v{version} · {action}	v{version} available · {action}	新しいバージョン v{version} · {action}
+更新文件已移走或不完整，请重新下载。	更新檔案已移走或不完整，請重新下載。	Update files are missing or incomplete. Download the update again.	更新ファイルが見つからないか不完全です。もう一度ダウンロードしてください。
+演示文稿	簡報	Presentation	プレゼンテーション
+演示文稿为只读	簡報為唯讀	Presentations are read-only	プレゼンテーションは読み取り専用です
+幻灯片	投影片	Slide	スライド
+隐藏页	隱藏頁	Hidden slide	非表示スライド
+演讲者备注	演講者備忘稿	Speaker notes	発表者ノート
+本页无备注	本頁無備忘稿	No notes on this slide	このスライドにノートはありません
+这份演示文稿没有幻灯片。	這份簡報沒有投影片。	This presentation has no slides.	このプレゼンテーションにはスライドがありません。
+文件已加密或受保护。请在原应用中解锁并另存副本。	檔案已加密或受保護。請在原應用程式中解鎖並另存副本。	This file is encrypted or protected. Unlock it in the original app and save a copy.	暗号化または保護されています。元のアプリで保護を解除し、コピーを保存してください。
+演示文稿超出安全读取上限，请拆分后打开。	簡報超出安全讀取上限，請分割後開啟。	This presentation exceeds the reading limit. Split it into smaller files.	読み込み上限を超えています。ファイルを分割して開いてください。
+系统字体不可用，请检查 Windows 字体。	系統字型無法使用，請檢查 Windows 字型。	System fonts unavailable. Check your Windows fonts.	システムフォントを使用できません。Windows のフォントを確認してください。
+无法读取演示文稿。请检查文件是否损坏，或用原应用另存为 PPTX。	無法讀取簡報。請檢查檔案是否損毀，或用原應用程式另存為 PPTX。	Cannot read presentation. Check for damage or save as PPTX in the original app.	読み込めません。破損を確認するか、元のアプリで PPTX として保存してください。
+导出页数或比例不符，已保留当前页面。	匯出頁數或比例不符，已保留目前頁面。	Slide count or aspect ratio changed. Keeping the current view.	ページ数または縦横比が異なるため、現在の表示を維持します。
+原稿已变更，请重新打开。	原稿已變更，請重新開啟。	Source changed. Reopen the file.	元のファイルが変更されました。開き直してください。
+未检测到	未偵測到	Not detected	未検出
+内置离线版式	內建離線版面	Built-in layout	内蔵オフライン表示
+PPTX 离线阅读，旧版 PPT 提供基础预览。仅在主动选择时调用本机转换器。	PPTX 可離線閱讀，舊版 PPT 提供基本預覽。僅在您選擇時使用本機轉換器。	Read PPTX offline or preview older PPT files. Local converters run only when you choose them.	PPTX はオフラインで閲覧でき、旧形式の PPT は簡易プレビューに対応します。変換ソフトは選択した場合のみ起動します。
+原版式转换失败，已保留当前页面。	原版面轉換失敗，已保留目前頁面。	Conversion failed. Keeping the current view.	変換に失敗しました。現在の表示を維持します。
+未检测到所选转换器，请检查本机安装。	未偵測到所選轉換器，請檢查本機安裝。	Converter not found. Check the local installation.	変換ソフトが見つかりません。インストールを確認してください。
+已另存为 PDF 副本	已另存為 PDF 副本	PDF copy saved	PDF のコピーを保存しました
+另存为 PDF 副本	另存為 PDF 副本	Save a PDF copy	PDF のコピーを保存
+无法保存副本，请选择未使用的 PDF 文件名。	無法儲存副本，請選擇未使用的 PDF 檔名。	Cannot save the copy. Choose a new PDF filename.	コピーを保存できません。新しい PDF ファイル名を指定してください。
+用 PowerPoint 查看原版式	用 PowerPoint 查看原版面	View original layout with PowerPoint	PowerPoint で元のレイアウトを表示
+用 LibreOffice 查看原版式	用 LibreOffice 查看原版面	View original layout with LibreOffice	LibreOffice で元のレイアウトを表示
+转换超时，已保留当前页面。	轉換逾時，已保留目前頁面。	Conversion timed out. Keeping the current view.	変換がタイムアウトしました。現在の表示を維持します。
+正在生成原版式…	正在產生原版面…	Preparing original layout…	元のレイアウトを準備中…
+部分图片无法显示	部分圖片無法顯示	Some pictures are unavailable	一部の画像を表示できません
+部分对象仅显示占位框	部分物件僅顯示預留框	Some objects are shown as placeholders	一部のオブジェクトは代替枠で表示しています
+本页部分内容无法读取	本頁部分內容無法讀取	Some slide content could not be read	このスライドの一部を読み込めません
+系统字体缺少部分字符	系統字型缺少部分字元	Some characters are missing from system fonts	システムフォントに一部の文字がありません
+部分内容超出读取上限	部分內容超出讀取上限	Some content exceeded the reading limit	一部の内容が読み込み上限を超えました
+旧版演示文稿 · 基础预览	舊版簡報 · 基本預覽	Legacy slides · Basic preview	旧形式 · 簡易プレビュー
+以文本打开	以文字開啟	Open as text	テキストとして開く
+放弃	放棄	Discard	破棄
+重试	重試	Retry	再試行
+导出	匯出	Export	書き出す
+另一副本改动了同一条标注，请导出保留当前版本	另一副本變更了同一筆標註，請匯出保留目前版本	Another instance changed the same annotation. Export to keep this version.	別のプロセスが同じ注釈を変更しました。現在の内容を書き出してください。
+请等待文件保存完成	請等待檔案儲存完成	Wait for the file to finish saving.	ファイルの保存完了をお待ちください。
+本地标注未保存	本機標註尚未儲存	Local annotations not saved	ローカルの注釈が未保存です
+退出前请重试或导出标注副本	結束前請重試或匯出標註副本	Retry or export your notes before quitting	終了前に再試行するか注釈を書き出してください
+放弃后，未落盘的标注将丢失。	放棄後，尚未儲存的標註將遺失。	Discarding will lose unsaved annotations.	破棄すると未保存の注釈が失われます。
+导出失败，请选用新文件名：{e}	匯出失敗，請選用新檔名：{e}	Export failed. Choose a new filename: {e}	書き出せません。別のファイル名を選択してください：{e}
+正在准备更新，请稍后重新打开文件	正在準備更新，請稍後重新開啟檔案	Preparing an update. Try opening the files again shortly.	更新を準備中です。後でもう一度ファイルを開いてください。
+目标文件已变化，未覆盖。请按 Ctrl+Shift+S 另存为。临时副本：{path}	目標檔案已變更，未覆寫。請按 Ctrl+Shift+S 另存新檔。暫存副本：{path}	The destination changed and was not overwritten. Use Ctrl+Shift+S to save a copy. Recovery copy: {path}	保存先が変更されたため上書きしていません。Ctrl+Shift+S で別名保存してください。一時コピー：{path}
+第 {page} 页提取失败，剪贴板未更改	第 {page} 頁擷取失敗，剪貼簿未變更	Could not extract page {page}. Clipboard unchanged.	{page} ページ目を抽出できません。クリップボードは変更していません。
+正在复制跨页文字…	正在複製跨頁文字…	Copying text across pages…	ページ間のテキストをコピー中…
+已恢复备份，请重新打开未刷新的文档：{e}	已復原備份，請重新開啟未更新的文件：{e}	Backup restored. Reopen documents that could not be refreshed: {e}	復元しました。更新できなかった文書を開き直してください：{e}
+缺少图片清单	缺少圖片清單	Missing image list	画像リストがありません
+语言已切换，右键菜单标题未刷新。请重选语言重试：{e}	語言已切換，右鍵選單標題未更新。請重新選取語言再試：{e}	Language changed. Select it again to retry updating the context menu: {e}	言語を変更しました。右クリックメニューの更新に失敗したため、言語を選び直してください：{e}
+文件为只读，未覆盖。请另存副本。	檔案為唯讀，未覆寫。請另存副本。	The file is read-only and was not overwritten. Save a copy.	読み取り専用のため上書きしていません。別名で保存してください。
+文件被占用或无写入权限。请关闭其他程序或另存副本。	檔案使用中或沒有寫入權限。請關閉其他程式或另存副本。	File in use or access denied. Close other apps or save a copy.	ファイルが使用中か書き込み権限がありません。他のアプリを閉じるか別名で保存してください。
+PDF 原件已变化，未覆盖。请重新打开后再保存。	PDF 原檔已變更，未覆寫。請重新開啟後再儲存。	The original PDF changed and was not overwritten. Reopen it before saving.	元の PDF が変更されたため上書きしていません。開き直してから保存してください。
+PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副本。	PDF 使用中或沒有寫入權限。請關閉其他程式或換個位置另存副本。	PDF in use or access denied. Close other apps or save a copy elsewhere.	PDF が使用中か書き込み権限がありません。他のアプリを閉じるか別の場所に保存してください。
+图片头损坏或格式不受支持。请检查原图或转换格式。	圖片標頭損毀或格式不受支援。請檢查原圖或轉換格式。	Damaged image header or unsupported format. Check the original or convert it.	画像のヘッダーが破損しているか、未対応の形式です。元の画像を確認するか変換してください。
+图片解码失败。请检查文件是否完整或重新导出图片。	圖片解碼失敗。請檢查檔案是否完整或重新匯出圖片。	Could not decode the image. Check that the file is complete or export it again.	画像をデコードできません。欠損がないか確認するか、書き出し直してください。
+同名文件已存在，未覆盖。请换个文件名：{}	同名檔案已存在，未覆寫。請換個檔名：{}	File already exists. Choose a different name: {}	同名のファイルがあります。別の名前を選んでください：{}
+备份数据超过 512 MiB。请减少文件或选择较小的备份。	備份資料超過 512 MiB。請減少檔案或選擇較小的備份。	Backup exceeds 512 MiB. Reduce the data or choose a smaller backup.	バックアップが 512 MiB を超えています。ファイルを減らすか、小さいバックアップを選んでください。
+备份超过 32768 个条目。请减少文件和文件夹数量。	備份超過 32768 個項目。請減少檔案和資料夾數量。	Backup exceeds 32,768 entries. Reduce the number of files and folders.	バックアップが 32,768 項目を超えています。ファイルやフォルダーを減らしてください。
+备份清单缺失、无效或与内容不符。请选择其他备份。	備份清單遺失、無效或與內容不符。請選擇其他備份。	The backup manifest is missing, invalid or inconsistent. Choose another backup.	バックアップの一覧がないか、無効または内容と一致しません。別のバックアップを選んでください。
+请使用 .asakoworkspace 扩展名保存工作区。	請使用 .asakoworkspace 副檔名儲存工作區。	Save the workspace with the .asakoworkspace extension.	拡張子を .asakoworkspace にして保存してください。
+工作区文件超过 8 MiB。请选择较小的文件。	工作區檔案超過 8 MiB。請選擇較小的檔案。	Workspace exceeds 8 MiB. Choose a smaller file.	ワークスペースが 8 MiB を超えています。小さいファイルを選んでください。
+工作区格式无效。请选择由 AsakoView 导出的工作区。	工作區格式無效。請選擇由 AsakoView 匯出的工作區。	Invalid workspace. Choose a workspace exported by AsakoView.	形式が無効です。AsakoView で書き出したワークスペースを選んでください。
+没有可用的公开发行包，请稍后再检查。	沒有可用的公開發行套件，請稍後再檢查。	No public release is available. Check again later.	公開リリースがありません。後でもう一度確認してください。
+更新源暂时限制访问，请稍后重试或切换下载源。	更新來源暫時限制存取，請稍後再試或切換下載來源。	The update server is limiting requests. Retry later or switch sources.	更新元がアクセスを制限しています。後で再試行するか、ダウンロード元を変更してください。
+无法连接更新源。请检查网络或切换下载源。	無法連線至更新來源。請檢查網路或切換下載來源。	Cannot reach the update server. Check your connection or switch sources.	更新元に接続できません。ネットワークを確認するか、ダウンロード元を変更してください。
+临时副本：{}	暫存副本：{}	Recovery copy: {}	一時コピー：{}
+原格式打开失败，当前以试读模式显示。{reason}	原格式開啟失敗，目前以試讀模式顯示。{reason}	The original format could not be opened. Showing a text preview. {reason}	元の形式で開けないため、試し読みモードで表示しています。{reason}
+无法加载 PDFium，请检查阅读组件。	無法載入 PDFium，請檢查閱讀元件。	PDFium could not load. Check the PDF component.	PDFium を読み込めません。PDF コンポーネントを確認してください。
+无法解析 PDF，请检查文件是否损坏或加密。	無法解析 PDF，請檢查檔案是否損毀或加密。	Cannot parse the PDF. Check for damage or encryption.	PDF を解析できません。破損や暗号化の有無を確認してください。
+无法读取 Office 文档，请检查格式、签名或加密状态。	無法讀取 Office 文件，請檢查格式、簽章或加密狀態。	Cannot read the Office document. Check its format, signature or encryption.	Office 文書を読み込めません。形式、署名、暗号化の状態を確認してください。
+原阅读器无法读取此文件。	原閱讀器無法讀取此檔案。	The original viewer cannot read this file.	元のビューアーで読み込めません。
+复制原始诊断	複製原始診斷	Copy diagnostic details	診断情報をコピー

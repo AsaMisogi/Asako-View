@@ -3,6 +3,41 @@
 use super::*;
 use asakoview_text::{FileFormat, SyntaxLang, TextEncoding};
 use std::rc::Rc;
+pub fn failure(e: &anyhow::Error) -> String {
+    if e.is::<FileIssue>() || e.is::<asakoview_office::WriteIssue>() {
+        let mut reason = diagnostics::reason(e);
+        if let Some(copy) = e.downcast_ref::<storage::Changed>() {
+            reason.push_str(" · ");
+            reason.push_str(&trf!("临时副本：{}", copy.0.display()));
+        }
+        return reason;
+    }
+    if let Some(p) = e
+        .downcast_ref::<storage::Changed>()
+        .map(|v| &v.0)
+        .or_else(|| e.downcast_ref::<asakoview_office::Changed>().map(|v| &v.0))
+    {
+        let path = p.display();
+        trf!(
+            "目标文件已变化，未覆盖。请按 Ctrl+Shift+S 另存为。临时副本：{path}",
+            [path]
+        )
+    } else {
+        let e = if let Some(io) = e.root_cause().downcast_ref::<std::io::Error>()
+            && (io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(32 | 33)))
+        {
+            let reason = diagnostics::reason(&FileIssue::WriteDenied.into());
+            match io.raw_os_error() {
+                Some(code) => format!("{reason} (OS {code})"),
+                None => reason,
+            }
+        } else {
+            diagnostics::reason(e)
+        };
+        trf!("保存失败：{e:#}", [e])
+    }
+}
 pub enum Target {
     Tabs(Vec<TabId>),
     Window,
@@ -28,6 +63,9 @@ pub struct ClosePlan {
     discarded: Vec<(SharedFile, u64, FileFormat)>,
     ask: TabId,
     busy: bool,
+    local_error: Option<String>,
+    // 导出/放弃只对当时的代次有效；别窗再落笔必须重新确认。
+    approved: Option<u64>,
 }
 impl ClosePlan {
     fn next(&self, nav: &Navigation, a: &AppState) -> Option<TabId> {
@@ -62,7 +100,7 @@ impl ClosePlan {
 }
 impl WorkspaceWindow {
     pub fn close_plan(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
-        if app(cx).backup_busy {
+        if app(cx).blocked() {
             return;
         }
         if self.closing.is_some() {
@@ -74,11 +112,16 @@ impl WorkspaceWindow {
             target,
             discarded: vec![],
             ask: 0,
+            local_error: None,
+            approved: None,
             busy: false,
         });
         self.advance_close(w, cx);
     }
     fn advance_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if app(cx).blocked() {
+            return;
+        }
         let Some(mut plan) = self.closing.take() else {
             return;
         };
@@ -98,9 +141,77 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
+        let mut exiting = plan.target.exits_app(reader_count(cx));
+        #[cfg(windows)]
+        if matches!(plan.target, Target::Window) && tray::will_hide(cx, true) {
+            exiting = false;
+        }
+        if exiting {
+            if !app(cx).writing.is_empty() {
+                return self.notify(tr("请等待文件保存完成"), cx);
+            }
+            let update = matches!(plan.target, Target::Update);
+            if update {
+                // 到这里所有草稿都已逐项确认。在第一次 await 之前关闭入口，
+                // 包括可在嵌套消息泵中被同步调用的 WM_COPYDATA。
+                state(cx).restart_gate(true);
+            }
+            if app(cx).notes.unpersisted() && plan.approved != Some(app(cx).notes.queued) {
+                state(cx).draining_notes = true;
+                let drain = state(cx).notes.pause();
+                let task = cx.background_spawn(async move { drain() });
+                cx.refresh_windows();
+                let handle = w.window_handle();
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    cx.update(|cx| {
+                        let a = state(cx);
+                        a.draining_notes = false;
+                        a.notes.write_error = result.as_ref().err().map(|e| format!("{e:#}"));
+                        a.resume_notes();
+                        if update {
+                            if result.is_err() {
+                                a.restart_gate(false);
+                            } else {
+                                a.notes.freeze(true);
+                            }
+                        }
+                        annotations::observe_writes(cx);
+                        cx.refresh_windows();
+                    });
+                    // 写者恢复不依赖发起窗口的存活。成功时直接交给助手准备，
+                    // 不在排空与 UAC 之间短暂解锁，也不让旧的成功授权适用于新笔画。
+                    let resumed = handle.update(cx, |_, w, cx| {
+                        this.update(cx, |this, cx| {
+                            if let Err(e) = result {
+                                this.frame.bare = false;
+                                this.modal = Modal::None;
+                                plan.busy = false;
+                                plan.local_error = Some(format!("{e:#}"));
+                                this.closing = Some(plan);
+                                cx.notify();
+                            } else if update {
+                                this.apply_update(w, cx);
+                            } else {
+                                this.closing = Some(plan);
+                                this.advance_close(w, cx);
+                            }
+                        })
+                    });
+                    if update && !matches!(resumed, Ok(Ok(()))) {
+                        cx.update(|cx| {
+                            state(cx).restart_gate(false);
+                            cx.refresh_windows();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
         match plan.target {
             Target::Quit => cx.quit(),
-            Target::Update => self.apply_update(cx),
+            Target::Update => self.apply_update(w, cx),
             Target::Window => {
                 let last = reader_count(cx) == 1;
                 let snapshot = self.session_snapshot(true, cx);
@@ -123,6 +234,11 @@ impl WorkspaceWindow {
                     self.parked = true;
                     if tray::hide(w, cx, true) {
                         return;
+                    }
+                    // 托盘不可用时，原本的驻留可能退化为真退出，不能绕开最后一笔检查。
+                    self.parked = false;
+                    if last && app(cx).notes.unpersisted() {
+                        return self.close_plan(Target::Quit, w, cx);
                     }
                 }
                 if last {
@@ -151,6 +267,12 @@ impl WorkspaceWindow {
         };
         if plan.busy {
             return;
+        }
+        if plan.local_error.take().is_some() {
+            if !keep {
+                plan.approved = Some(app(cx).notes.queued);
+            }
+            return self.advance_close(w, cx);
         }
         let id = plan.ask;
         if let Some(entry) = app(cx).sessions.get(&id) {
@@ -194,6 +316,61 @@ impl WorkspaceWindow {
         }
         self.advance_close(w, cx);
     }
+    fn export_local(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.closing.as_mut() else {
+            return;
+        };
+        if plan.busy {
+            return;
+        }
+        plan.busy = true;
+        let generation = app(cx).notes.queued;
+        let snapshot = app(cx).notes.export_snapshot();
+        let picker = cx.prompt_for_new_path(Path::new("."), Some("AsakoView-notes.toml"));
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let result = async {
+                let Some(path) = picker.await?? else {
+                    return Ok::<_, anyhow::Error>(false);
+                };
+                cx.background_spawn(async move {
+                    // 导出的是独立救援副本，不能覆盖活动侧车或另一份文件。
+                    let mut tmp =
+                        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+                    use std::io::Write;
+                    tmp.write_all(toml::to_string_pretty(&snapshot)?.as_bytes())?;
+                    tmp.as_file().sync_all()?;
+                    tmp.persist_noclobber(path)?;
+                    Ok::<_, anyhow::Error>(true)
+                })
+                .await
+            }
+            .await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                let Some(plan) = this
+                    .closing
+                    .as_mut()
+                    .filter(|p| p.local_error.is_some() && p.busy)
+                else {
+                    return;
+                };
+                plan.busy = false;
+                match result {
+                    Ok(true) => {
+                        plan.approved = Some(generation);
+                        plan.local_error = None;
+                        this.advance_close(w, cx);
+                    }
+                    Ok(false) => cx.notify(),
+                    Err(e) => {
+                        plan.local_error = Some(trf!("导出失败，请选用新文件名：{e}", [e]));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
     pub fn confirm_layer(&self, root: Div, cx: &Context<Self>) -> Div {
         let Some(plan) = &self.closing else {
             return root;
@@ -212,16 +389,19 @@ impl WorkspaceWindow {
             || file.as_ref().is_some_and(|f| f.borrow().saving)
             || image.is_some_and(|s| s.editor.busy());
         let mut actions = row().mt_5().gap_2();
-        let labels = if image.is_some() {
-            [tr("丢弃编辑"), tr("取消"), tr("继续编辑")]
+        let local = plan.local_error.is_some();
+        let labels = if local {
+            vec![tr("放弃"), tr("取消"), tr("重试"), tr("导出")]
+        } else if image.is_some() {
+            vec![tr("丢弃编辑"), tr("取消"), tr("继续编辑")]
         } else {
-            [tr("不保存"), tr("取消"), tr("保存")]
+            vec![tr("不保存"), tr("取消"), tr("保存")]
         };
         for (n, label) in labels.into_iter().enumerate() {
             if n == 1 {
                 actions = actions.child(div().flex_1());
             }
-            let disabled = busy && n != 1;
+            let disabled = busy && (local || n != 1);
             actions = actions.child(
                 row()
                     .id(("confirm-save", n))
@@ -236,6 +416,9 @@ impl WorkspaceWindow {
                         b.cursor_pointer()
                             .hover(|s| s.opacity(0.78))
                             .on_click(cx.listener(move |this, _, w, cx| {
+                                if n == 3 {
+                                    return this.export_local(w, cx);
+                                }
                                 if n == 1 {
                                     this.closing = None;
                                     cx.notify();
@@ -267,7 +450,9 @@ impl WorkspaceWindow {
                                 .gap_2()
                                 .text_color(t.accent)
                                 .child(icon("save", 17.))
-                                .child(if image.is_some() {
+                                .child(if local {
+                                    tr("本地标注未保存")
+                                } else if image.is_some() {
                                     tr("还有未导出的图片编辑")
                                 } else {
                                     tr("未保存的更改")
@@ -278,7 +463,9 @@ impl WorkspaceWindow {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_size(ui_size(17.))
                                 .truncate()
-                                .child(if image.is_some() {
+                                .child(if local {
+                                    tr("退出前请重试或导出标注副本").to_owned()
+                                } else if image.is_some() {
                                     name
                                 } else {
                                     trf!("保存对「{name}」的修改？", [name])
@@ -286,11 +473,18 @@ impl WorkspaceWindow {
                         )
                         .child(div().text_color(t.muted).child(if busy {
                             tr("正在保存…")
+                        } else if local {
+                            tr("放弃后，未落盘的标注将丢失。")
+                        } else if image.is_some_and(|s| s.editor.unfinished_batch()) {
+                            tr("批量导出尚未完成。已成功的文件会保留，可返回重试未完成项。")
                         } else if image.is_some() {
                             tr("尚未导出的编辑将丢失。继续编辑后可导出副本。")
                         } else {
                             tr("如果不保存，上次保存后的修改将会丢失。")
                         }))
+                        .when_some(plan.local_error.clone(), |v, msg| {
+                            v.child(div().text_color(t.muted).child(msg))
+                        })
                         .child(actions),
                 ),
         )
@@ -385,6 +579,9 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if app(cx).blocked() {
+            return;
+        }
         let key = file_key(&path);
         if !app(cx)
             .sessions
@@ -442,21 +639,28 @@ impl WorkspaceWindow {
         } else {
             f.format.clone()
         };
+        let baseline = match f.stamp.filter(|_| f.key == key) {
+            Some(s) => Some(s.version()),
+            None => match storage::version(&path) {
+                Ok(b) => b,
+                Err(e) => return self.save_error(failure(&e.into()), cx),
+            },
+        };
         f.saving = true;
         f.buf.end_edit_group();
         let revision = f.buf.revision();
         let text = f.buf.text().to_owned();
         let office = f.office.clone();
-        let expected = f.stamp.filter(|_| f.key == key);
+
         drop(f);
         state(cx).writing.insert(key.clone());
         let task = cx.background_spawn(async move {
             let result = if let Some(office) = office {
                 office
-                    .save(&path, &text)
+                    .save_version(&path, &text, baseline)
                     .map(|book| (Some(Arc::new(book)), None))
             } else {
-                asakoview_text::encoding::save_checked(&path, &text, &format, expected)
+                asakoview_text::encoding::save_version(&path, &text, &format, baseline)
                     .map(|stamp| (None, Some(stamp)))
             };
             (path, format, result)
@@ -489,6 +693,7 @@ impl WorkspaceWindow {
                     f.kind = DocumentKind::from_path(&path).unwrap_or(DocumentKind::PlainText);
                     if changed {
                         f.block = None;
+                        f.fallback = None;
                     }
                     f.path = Some(path.clone());
                     // 只提交实际写出的格式；写入期间的后续选择不能被旧任务回滚。
@@ -546,7 +751,7 @@ impl WorkspaceWindow {
                                w: &mut Window,
                                cx: &mut Context<WorkspaceWindow>| {
                 if let Err(e) = result {
-                    return this.save_error(trf!("保存失败：{e:#}", [e]), cx);
+                    return this.save_error(failure(&e), cx);
                 }
                 if retry {
                     if waiting && let Some(plan) = &mut this.closing {
@@ -642,6 +847,8 @@ mod tests {
             target: Target::Window,
             discarded: vec![],
             ask: 0,
+            local_error: None,
+            approved: None,
             busy: false,
         };
         assert_eq!(plan.next(&nav, &a), None);

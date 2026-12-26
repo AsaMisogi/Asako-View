@@ -43,7 +43,7 @@ image.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "ApplicationModel", "Management_Deployment"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "ApplicationModel", "Management_Deployment"] }
 url = "2"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [

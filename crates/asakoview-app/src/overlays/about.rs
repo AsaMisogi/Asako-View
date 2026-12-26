@@ -29,7 +29,7 @@ impl WorkspaceWindow {
             );
         }
         let button = |s: &str, op, primary| {
-            action(live, s, Cmd::Update(op), primary, cx)
+            action(live && !u.restarting, s, Cmd::Update(op), primary, cx)
                 .px_3()
                 .h(px(32.))
                 .when(primary, |b| b.font_weight(FontWeight::SEMIBOLD))
@@ -70,7 +70,7 @@ impl WorkspaceWindow {
         if let Some(r) = &u.ready {
             controls = controls
                 .child(div().flex_1().child(tr("已下载并校验")))
-                .child(button(tr("打开目录"), Open, false));
+                .child(button(tr("打开目录"), Open, !r.can_install));
             if r.can_install {
                 controls = controls.child(button(tr("重启安装"), Restart, true));
             }
@@ -142,12 +142,12 @@ impl WorkspaceWindow {
             );
         }
         block = block.child(controls);
-        if !u.note.is_empty() {
+        if let Some(note) = u.note() {
             block = block.child(
                 div()
                     .text_size(ui_size(12.))
                     .text_color(t.muted)
-                    .child(u.note.clone()),
+                    .child(note),
             );
         }
         col().p(px(16.)).flex_none().gap_3()

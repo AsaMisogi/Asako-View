@@ -99,7 +99,7 @@ impl WorkspaceWindow {
         }
     }
     fn smooth_wheel(&mut self, area: Area, delta: ScrollDelta, cx: &mut Context<Self>) {
-        if self.active_area() != Some(area) || app(cx).backup_busy || self.drag.is_some() {
+        if self.active_area() != Some(area) || app(cx).blocked() || self.drag.is_some() {
             return;
         }
         let h = self.handle(area);

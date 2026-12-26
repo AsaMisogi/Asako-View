@@ -20,6 +20,7 @@ fn group(kind: DocumentKind) -> &'static str {
         Epub | Comic => tr("电子书"),
         Word => "Word",
         Workbook => "Excel",
+        Presentation => tr("演示文稿"),
         Markdown => "Markdown",
         PlainText => tr("文本"),
         Code => tr("代码与配置"),
@@ -313,13 +314,7 @@ mod windows {
             }
             if enabled {
                 let path = target(&key, flag, grouped);
-                let title = if !grouped {
-                    tr(label)
-                } else if flag == "--edit-image" {
-                    tr("编辑")
-                } else {
-                    tr("批量编辑")
-                };
+                let title = verb_title(label, flag, grouped);
                 set(root, &format!(r"{path}\command"), "", &command)?;
                 set(root, &path, "Icon", &icon)?;
                 set(root, &path, "MultiSelectModel", "Document")?;
@@ -328,6 +323,70 @@ mod windows {
         }
         Ok(())
     }
+    fn verb_title(label: &'static str, flag: &str, grouped: bool) -> &'static str {
+        if !grouped {
+            tr(label)
+        } else if flag == "--edit-image" {
+            tr("编辑")
+        } else {
+            tr("批量编辑")
+        }
+    }
+    fn modern_titles(root: HKEY) -> anyhow::Result<()> {
+        for (name, title) in [
+            ("ImageEditTitle", tr("通过AsakoView编辑")),
+            ("ImageBatchTitle", tr("通过AsakoView批量编辑")),
+            ("ImageEditShort", tr("编辑")),
+            ("ImageBatchShort", tr("批量编辑")),
+        ] {
+            set(root, MENU_STATE, name, title)?;
+        }
+        Ok(())
+    }
+
+    // 注册命令可能已被另一份便携版接管，逐项核对完整命令而不是只看全局开关。
+    // 只改现有标题，不补齐缺项、不改样式、图标、命令或菜单提供者。
+    fn classic_titles(root: HKEY, exe: &str, grouped: bool) -> anyhow::Result<bool> {
+        let mut changed = false;
+        for (key, label, flag) in image_keys() {
+            let path = target(&key, flag, grouped);
+            let command = format!(r#""{exe}" {flag} "%1""#);
+            if string(root, &format!(r"{path}\command"), "")
+                .is_some_and(|v| v.eq_ignore_ascii_case(&command))
+                && string(root, &path, "").is_some()
+            {
+                set(root, &path, "", verb_title(label, flag, grouped))?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn refresh_titles() -> anyhow::Result<()> {
+        let root = HKEY_CURRENT_USER;
+        if !preference("ImageContextMenu", "on") {
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        if preference("ImageMenuProvider", "explorer") {
+            // installed 核对两个包的 EffectiveExternalPath，绝不在切语言时调用 install。
+            if !explorer::installed(exe.parent().unwrap())? {
+                return Ok(());
+            }
+            modern_titles(root)?;
+        } else if !classic_titles(
+            root,
+            &exe.to_string_lossy(),
+            preference("ImageMenuStyle", "grouped"),
+        )? {
+            return Ok(());
+        }
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+        }
+        Ok(())
+    }
+
     fn preference(name: &str, value: &str) -> bool {
         string(HKEY_CURRENT_USER, MENU_STATE, name).as_deref() == Some(value)
     }
@@ -376,14 +435,7 @@ mod windows {
             grouped,
         )?;
         if modern {
-            for (name, title) in [
-                ("ImageEditTitle", tr("通过AsakoView编辑")),
-                ("ImageBatchTitle", tr("通过AsakoView批量编辑")),
-                ("ImageEditShort", tr("编辑")),
-                ("ImageBatchShort", tr("批量编辑")),
-            ] {
-                set(root, MENU_STATE, name, title)?;
-            }
+            modern_titles(root)?;
         }
         set(
             root,
@@ -431,6 +483,15 @@ mod windows {
                 format!(r#""{exe}" {flag} "%1""#)
             );
         }
+        let key = image_keys().next().unwrap().0;
+        set(root, &key, "", "旧标题")?;
+        assert!(!classic_titles(root, "other.exe", false)?);
+        assert_eq!(string(root, &key, "").as_deref(), Some("旧标题"));
+        assert!(classic_titles(root, exe, false)?);
+        assert_eq!(
+            string(root, &key, "").as_deref(),
+            Some(tr("通过AsakoView编辑"))
+        );
         verbs(root, exe, true, true)?;
         verbs(root, "other.exe", false, false)?;
         for (key, _, flag) in image_keys() {
@@ -543,11 +604,8 @@ mod windows {
     }
 }
 #[cfg(windows)]
-pub fn refresh_menu_titles() {
-    let status = windows::menu_status();
-    if status.enabled {
-        let _ = windows::menu(true, status.grouped, false);
-    }
+pub fn refresh_menu_titles() -> anyhow::Result<()> {
+    windows::refresh_titles()
 }
 
 #[cfg(windows)]
@@ -558,6 +616,7 @@ pub fn setup() -> anyhow::Result<bool> {
     };
     let value = arg.to_string_lossy();
     if let Some(formats) = value.strip_prefix("--register-formats=") {
+        i18n::startup_language();
         // 老安装器不带第二参数；除非用户明确选择，保留已有自启设置。
         let startup = args.next();
         anyhow::ensure!(args.next().is_none(), "无效的安装参数");
@@ -920,6 +979,10 @@ impl WorkspaceWindow {
         let hint = if extensions == DocumentKind::SYSTEM_IMAGES {
             Some(tr(
                 "需要 Windows 安装对应解码器。建议先试开样片，再关联这些格式。",
+            ))
+        } else if extensions.contains(&"pptx") {
+            Some(tr(
+                "PPTX 离线阅读，旧版 PPT 提供基础预览。仅在主动选择时调用本机转换器。",
             ))
         } else if extensions.contains(&"epub") {
             Some(tr(

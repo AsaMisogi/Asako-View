@@ -1,7 +1,15 @@
 //! 收藏只记路径，不搬文件，也不在启动时探测磁盘或网络共享。
 //! 分组以唯一名称定位：文件选择器返回前别的窗口可能已删除或重命名该组。
 use super::*;
-use asakoview_core::config::FavoriteGroup;
+use asakoview_core::config::{FavoriteGroup, FavoriteId};
+
+pub(crate) fn display_name(g: &FavoriteGroup) -> &str {
+    if g.id == FavoriteId::Builtin {
+        tr("我的收藏")
+    } else {
+        &g.name
+    }
+}
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 
 #[derive(Default)]
@@ -87,8 +95,10 @@ impl WorkspaceWindow {
                 return;
             };
             g.name = name.clone();
+            g.id = FavoriteId::User;
         } else {
             a.config.favorites.push(FavoriteGroup {
+                id: FavoriteId::User,
                 name: name.clone(),
                 paths: vec![],
                 workspace: false,
@@ -99,7 +109,7 @@ impl WorkspaceWindow {
         cx.refresh_windows();
     }
     fn collect_paths(&mut self, name: &str, paths: Vec<PathBuf>, cx: &mut Cx) {
-        if app(cx).backup_busy {
+        if app(cx).blocked() {
             return;
         }
         let a = state(cx);
@@ -108,15 +118,11 @@ impl WorkspaceWindow {
             return;
         };
         let count = add(group, paths);
+        let name = display_name(group).to_owned();
         if count > 0 {
             a.save();
             cx.refresh_windows();
         }
-        let name = if name == "我的收藏" {
-            tr("我的收藏")
-        } else {
-            name
-        };
         self.notify(
             if count > 0 {
                 trf!("已添加 {count} 项到「{name}」", [count, name])
@@ -154,7 +160,7 @@ impl WorkspaceWindow {
         cx.spawn_in(w, async move |this, cx| {
             let (path, info) = task.await;
             let _ = this.update_in(cx, |this, w, cx| {
-                if this.modal != Modal::Favorites || this.closing.is_some() || app(cx).backup_busy {
+                if this.modal != Modal::Favorites || this.closing.is_some() || app(cx).blocked() {
                     return;
                 }
                 let Ok(meta) = info else {
@@ -215,11 +221,7 @@ impl WorkspaceWindow {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(if name == "我的收藏" {
-                                tr("我的收藏").to_owned()
-                            } else {
-                                name.clone()
-                            }),
+                            .child(display_name(g).to_owned()),
                     )
                     .child(div().text_color(t.muted).child(g.paths.len().to_string()))
                     .on_click(

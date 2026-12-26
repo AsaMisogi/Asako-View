@@ -51,20 +51,31 @@ impl<F: FnMut()> Drop for Close<F> {
 pub(super) fn atomic(
     pdfium: &Pdfium,
     source: &Path,
-    copy: Option<&Path>,
+    copy: Option<(&Path, Option<Stamp>)>,
     expected: Stamp,
     count: usize,
     layer: &NativeLayer,
     marks: &[LocalMark],
 ) -> Result<Stamp> {
-    let target = copy.unwrap_or(source);
+    let (target, baseline) = copy.unwrap_or((source, Some(expected)));
     if copy.is_some() && target.exists() {
         ensure!(
             target.canonicalize()? != source.canonicalize()?,
             "副本不能覆盖原书"
         );
     }
-    ensure!(stamp(source)? == expected, "源文件已更改，请重新打开");
+    use asakoview_core::FileIssue;
+    let current = stamp(source).map_err(|e| {
+        let missing = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        e.context(if missing {
+            FileIssue::PdfChanged
+        } else {
+            FileIssue::PdfBusy
+        })
+    })?;
+    ensure!(current == expected, FileIssue::PdfChanged);
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -199,11 +210,34 @@ pub(super) fn atomic(
     }
     // Windows 关闭写句柄后才保证最终修改时间可见。
     let tmp = temp.into_temp_path();
+    use asakoview_core::storage::{self, Changed};
+    if baseline.is_none() {
+        return storage::commit_checked(tmp, target, baseline, || {
+            stamp(source).is_ok_and(|s| s == expected)
+        });
+    }
+    // 阅读句柄仍开着：保留 std 的同卷 rename（Windows 支持替换共享删除的
+    // 打开文件），不能改为 tempfile 的 MoveFileExW，否则第二次保存可能拒绝访问。
     let saved = stamp(&tmp)?;
-    ensure!(stamp(source)? == expected, "保存期间源文件被改动");
-    // 同卷替换是唯一提交点；绝不先删旧文件，也不降级为复制覆盖。
-    fs::rename(&tmp, target).context("无法原子替换 PDF，请检查文件占用与写权限")?;
-    Ok(saved)
+    for attempt in 1..=5 {
+        let source_changed = !stamp(source).is_ok_and(|s| s == expected);
+        if source_changed || !storage::version(target).is_ok_and(|v| v == baseline) {
+            let changed = Changed(tmp.keep()?);
+            return if source_changed {
+                Err(anyhow::Error::new(changed).context(FileIssue::PdfChanged))
+            } else {
+                Err(changed.into())
+            };
+        }
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(saved),
+            Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+            }
+            Err(e) => return Err(e).context(FileIssue::PdfBusy),
+        }
+    }
+    unreachable!()
 }
 struct Space {
     crop: FS_RECTF,

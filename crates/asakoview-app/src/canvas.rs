@@ -226,7 +226,9 @@ impl DocumentSession {
                 s.layout.arrange(c.page_layout, c.spread_order);
                 s.layout.set_cover_page(c.double_cover_page);
             }
-            s.paged = (caps.paginated && c.scroll_mode == ScrollMode::Paged).then_some(i);
+            s.paged = (s.meta.kind == DocumentKind::Presentation
+                || caps.paginated && c.scroll_mode == ScrollMode::Paged)
+                .then_some(i);
         });
     }
     pub fn zoom(&mut self, z: f64) {
@@ -728,7 +730,9 @@ impl WorkspaceWindow {
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
             (f32::from(p.x) - self.active_left() - self.sidebar_width()) as f64,
-            (f32::from(p.y) - self.active_top(cx)) as f64,
+            (f32::from(p.y)
+                - self.active_top(cx)
+                - self.nav.reading().map_or(0., |id| self.deck_top(id, cx))) as f64,
         )
     }
     fn pinch(&mut self, e: &gpui::PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -830,6 +834,9 @@ impl WorkspaceWindow {
         state(cx).remember(id);
         cx.notify();
         let s = edit(cx, id);
+        if let Some(r) = &mut s.deck {
+            r.clear_selection()
+        }
         if self.hand
             || self.space
             || (!s.capabilities().text_selection && !self.pen)

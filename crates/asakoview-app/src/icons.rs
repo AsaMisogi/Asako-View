@@ -48,6 +48,8 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    PROJECTOR line "M2 4h20M4 4v12h16V4M12 16v3m-4 2 4-2 4 2";
+    PROJECTOR_CHART line "M7 12l3-3 3 2 4-4";
     GLYPH_TURNLEFT line "M3.8 10A8.4 8.4 0 1 1 6 18";
     GLYPH_TURNLEFT_MARK line "M3.8 4.5V10h5.5";
     GLYPH_DETAILS line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z";
@@ -81,6 +83,8 @@ parts! {
     PIN_STEM line "M12 15V22";
     TOP line "M4 4H20";
     TOP_ARROW line "M12 21V8M6 14L12 8L18 14";
+    PARENT_STEM line "M12 20V4";
+    PARENT_HEAD line "M5 11l7-7 7 7";
     WEB line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z";
     MERIDIAN line "M3 12h18M12 3C6 8 6 16 12 21C18 16 18 8 12 3Z";
     WORKSPACE line "M3 10 12 5l9 5-9 5z";
@@ -324,6 +328,7 @@ catalog! {
         Prev => "prev",
         Next => "next",
         Up => "up",
+        Parent => "parent",
         Down => "down",
     Collapse => "collapse",
         Plus => "plus",
@@ -332,6 +337,7 @@ catalog! {
         Puzzle => "puzzle",
         Keys => "keys",
         Book => "book",
+        Projector => "presentation",
         File => "file",
         Picture => "picture",
         Bare => "bare", Pin => "pin", Top => "top", Web => "web", Workspace => "workspace", Pair => "pair",Star => "star",
@@ -635,6 +641,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Next => {
             direction(180.).into_iter().for_each(draw);
         }
+        Glyph::Parent => {
+            draw(part(PARENT_STEM).shift(0., -h));
+            draw(part(PARENT_HEAD).shift(0., -h));
+        }
         Glyph::Up => {
             direction(90.).into_iter().for_each(draw);
         }
@@ -670,6 +680,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
             draw(glow(RANGE));
             draw(part(FRAME));
             draw(part(KEYS).shift(0., v - 1.4 * p.press));
+        }
+        Glyph::Projector => {
+            draw(part(PROJECTOR));
+            draw(glow(PROJECTOR_CHART).shift(0., -0.6 * v));
         }
         Glyph::Book => {
             draw(part(LEFT));
@@ -814,6 +828,7 @@ pub fn format(kind: DocumentKind) -> &'static str {
         DocumentKind::Pdf => "pdf",
         DocumentKind::Image => "picture",
         DocumentKind::Epub => "book",
+        DocumentKind::Presentation => "presentation",
         DocumentKind::Markdown => "markdown",
         DocumentKind::Code => "code",
         _ => "file",
@@ -892,6 +907,7 @@ mod tests {
             "prev",
             "next",
             "up",
+            "parent",
             "down",
             "collapse",
             "minus",
@@ -906,6 +922,7 @@ mod tests {
             "restore",
             "tear",
             "book",
+            "presentation",
             "file",
             "picture",
             "pdf",

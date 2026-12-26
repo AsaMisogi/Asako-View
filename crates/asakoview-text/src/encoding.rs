@@ -253,12 +253,8 @@ impl SourceStamp {
         Ok(Self(meta.len(), meta.modified()?))
     }
 
-    fn check(self, path: &Path) -> Result<()> {
-        ensure!(
-            Self::read(path).is_ok_and(|current| current == self),
-            "磁盘文件已被外部修改、删除或无法读取，未覆盖。请按 Ctrl+Shift+S 另存为副本以保留当前内容"
-        );
-        Ok(())
+    pub fn version(self) -> asakoview_core::storage::Version {
+        (self.0, self.1)
     }
 }
 
@@ -274,9 +270,19 @@ pub fn save_checked(
     format: &FileFormat,
     expected: Option<SourceStamp>,
 ) -> Result<SourceStamp> {
-    if let Some(stamp) = expected {
-        stamp.check(path)?;
-    }
+    let baseline = match expected {
+        Some(s) => Some(s.version()),
+        None => asakoview_core::storage::version(path)?,
+    };
+    save_version(path, text, format, baseline)
+}
+
+pub fn save_version(
+    path: &Path,
+    text: &str,
+    format: &FileFormat,
+    baseline: Option<asakoview_core::storage::Version>,
+) -> Result<SourceStamp> {
     let bytes = encode(text, format)?;
     let dir = path
         .parent()
@@ -285,32 +291,17 @@ pub fn save_checked(
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(&bytes)?;
     if let Ok(metadata) = fs::metadata(path) {
-        ensure!(!metadata.permissions().readonly(), "文件为只读");
+        ensure!(
+            !metadata.permissions().readonly(),
+            asakoview_core::FileIssue::ReadOnly
+        );
         f.as_file().set_permissions(metadata.permissions())?;
     }
     f.as_file().sync_all()?;
     // Windows 关闭写句柄后修改时间才稳定。取临时文件的版本，避免把替换后的外部编辑误记为自己的。
-    let mut temp = f.into_temp_path();
-    let saved = SourceStamp::read(&temp)?;
-    if let Some(stamp) = expected {
-        stamp.check(path)?;
-    }
-    // Windows 下杀毒软件或搜索索引器可能短暂占用目标文件，对原子替换做短退避重试。
-    for attempt in 0..5 {
-        match temp.persist(path) {
-            Ok(()) => return Ok(saved),
-            Err(err) if attempt < 4 && is_transient_lock(&err.error) => {
-                temp = err.path;
-                std::thread::sleep(std::time::Duration::from_millis(40 * (attempt + 1) as u64));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(saved)
-}
-
-fn is_transient_lock(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    let (len, mtime) =
+        asakoview_core::storage::commit_checked(f.into_temp_path(), path, baseline, || true)?;
+    Ok(SourceStamp(len, mtime))
 }
 
 #[cfg(test)]

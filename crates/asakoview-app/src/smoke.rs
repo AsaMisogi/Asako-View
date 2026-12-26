@@ -30,7 +30,13 @@ pub const MENU_FIND: usize = 21;
 pub const MENU_SAGE: usize = 22;
 pub const FIRST_RECENT: usize = 23;
 pub const REMOVE_RECENT: usize = 24;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 25]>;
+pub const TREE_ROOT: usize = 25;
+pub const TREE_UP: usize = 26;
+pub const TREE_LOCATE: usize = 27;
+pub const BATCH_RETRY: usize = 28;
+pub const SPEAKER: usize = 29;
+pub const NOTES: usize = 30;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 31]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -226,6 +232,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
         let mut native_test = NativeDrag::default();
         let mut fixture = PathBuf::new();
         let mut unsaved = 0;
+        let mut tree_serial = 0;
         let mut first = 0;
         let mut zoom = 0.;
         let mut times = vec![];
@@ -234,7 +241,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                 .timer(Duration::from_millis(4))
                 .await;
             // 批量检查在真正的新窗中继续派发事件；原窗的三栏布局和未保存标签必须还在。
-            let batch_window = if (17..=20).contains(&stage) {
+            let in_batch = matches!(stage, 17..=20 | 23);
+            let batch_window = if in_batch {
                 cx.update(|cx| {
                     cx.windows().into_iter().find_map(|h| {
                         let win = h.downcast::<WorkspaceWindow>()?;
@@ -249,7 +257,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
             let result = target.update(cx, |_, w, cx| -> anyhow::Result<bool> {
                 use anyhow::ensure;
                 ensure!(start.elapsed().as_secs() < 30, "看图检查超时，阶段 {stage}");
-                let root = if (17..=20).contains(&stage) {
+                let root = if in_batch {
                     let Some((_, other)) = &batch_window else {
                         return Ok(false);
                     };
@@ -269,6 +277,25 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                 };
                 let at = Instant::now();
                 draw(w, cx);
+                if stage == 22 {
+                    // 等待错误文件头的文本重试。先切到外部图片，晚到的新签不能抢焦点。
+                    let view = root.read(cx);
+                    if view.loading != 0 {
+                        return Ok(false);
+                    }
+                    ensure!(
+                        view.nav.active == Some(first) && view.nav.tabs.len() == 3,
+                        "重试抢焦点或重复建签"
+                    );
+                    let second = view.nav.tabs[2];
+                    ensure!(
+                        tab(cx, second).text().is_some(),
+                        "错误 PDF 头未转入文本试读"
+                    );
+                    root.update(cx, |v, cx| v.activate(second, w, cx));
+                    stage = 14;
+                    return Ok(false);
+                }
                 // 从主页选择器返回后的入口开始，使用独立子目录，避免依赖真实文件排列。
                 if (11..=16).contains(&stage) {
                     let view = root.read(cx);
@@ -278,12 +305,34 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         return Ok(false);
                     };
                     let folder = fixture.join("子目录");
-                    let one = folder.join("一.txt");
-                    let two = folder.join("二.txt");
+                    let deep = folder.join("第一卷");
+                    let sibling = fixture.join("旁支");
+                    let other = sibling.join("一.txt");
+                    let one = deep.join("一.txt");
+                    let two = deep.join("二.txt");
                     match stage {
-                        11 | 12 => {
+                        11 => {
                             ensure!(view.folder_home(cx) == Some(id) && view.nav.tabs.len() == 2);
-                            let Some(i) = tree.index_of(if stage == 11 { &folder } else { &one })
+                            let Some(i) = tree.index_of(&folder) else {
+                                return Ok(false);
+                            };
+                            let j = tree.index_of(&sibling).expect("根下有兄弟目录");
+                            tree_serial = tree.serial;
+                            root.update(cx, |v, cx| {
+                                v.pick_entry(id, i, false, w, cx);
+                                v.pick_entry(id, j, false, w, cx);
+                            });
+                            stage += 1;
+                        }
+                        12 => {
+                            ensure!(view.folder_home(cx) == Some(id) && view.nav.tabs.len() == 2);
+                            if !tree.expanded(&deep) {
+                                if let Some(i) = tree.index_of(&deep) {
+                                    root.update(cx, |v, cx| v.pick_entry(id, i, false, w, cx));
+                                }
+                                return Ok(false);
+                            }
+                            let (Some(i), Some(_)) = (tree.index_of(&one), tree.index_of(&other))
                             else {
                                 return Ok(false);
                             };
@@ -295,10 +344,25 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 view.nav.tabs.len() == 2 && view.side,
                                 "文件夹应原位进入文档"
                             );
-                            let Some(i) = tree.index_of(&two) else {
-                                return Ok(false);
-                            };
-                            ensure!(tree.index_of(&folder).is_none(), "切换后仍在旧根目录");
+                            ensure!(
+                                tree.root == fixture && tree.serial == tree_serial,
+                                "原位打开不应重读或更换父根"
+                            );
+                            ensure!(
+                                tree.expanded(&folder)
+                                    && tree.expanded(&deep)
+                                    && tree.expanded(&sibling),
+                                "深层与兄弟分支必须仍展开"
+                            );
+                            ensure!(
+                                tree.index_of(&one).is_some_and(|i| tree.selected_at(i))
+                                    && tree.index_of(&other).is_some_and(|i| !tree.selected_at(i)),
+                                "应仅高亮当前文件而非旁支同名文件"
+                            );
+                            let probes = view.probes.clone();
+                            let row = tree.index_of(&sibling).unwrap();
+                            let set_root = probes[TREE_ROOT].get().center()
+                                + point(px(0.), px(32. * row as f32));
                             unsaved = id;
                             entry
                                 .text()
@@ -307,11 +371,54 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 .borrow_mut()
                                 .buf
                                 .replace(0..0, "未保存");
-                            root.update(cx, |v, cx| v.pick_entry(id, i, false, w, cx));
-                            stage += 1;
+                            // 从真实行尾按钮进入不含正文的兄弟目录，再分别用 ↑ 和定位回到父树。
+                            for back in [TREE_UP, TREE_LOCATE] {
+                                hover(w, cx, set_root);
+                                draw(w, cx);
+                                click(w, cx, set_root);
+                                draw(w, cx);
+                                let tree = tab(cx, id).tree.as_ref().unwrap();
+                                ensure!(
+                                    tree.root == sibling
+                                        && tree
+                                            .index_of(&other)
+                                            .is_some_and(|i| !tree.selected_at(i))
+                                        && tab(cx, id).path().as_ref() == Some(&one)
+                                        && tab(cx, id).dirty(&app(cx).notes),
+                                    "设根不应影响正文、编辑状态或误选同名文件"
+                                );
+                                click(w, cx, probes[back].get().center());
+                                draw(w, cx);
+                                let tree = tab(cx, id).tree.as_ref().unwrap();
+                                ensure!(
+                                    tree.root == fixture
+                                        && tree.expanded(&sibling)
+                                        && tree.expanded(&deep)
+                                        && tree.index_of(&one).is_some_and(|i| tree.selected_at(i)),
+                                    "返回父树未恢复视图"
+                                );
+                            }
+                            let i = tab(cx, id)
+                                .tree
+                                .as_ref()
+                                .unwrap()
+                                .index_of(&two)
+                                .expect("同层文件未丢失");
+                            root.update(cx, |v, cx| {
+                                v.pick_entry(id, i, false, w, cx);
+                                v.activate(first, w, cx);
+                            });
+                            stage = 22;
                         }
                         14 if entry.path().as_ref() == Some(&two) => {
                             ensure!(view.nav.tabs == [first, unsaved, id], "切换不能丢失修改");
+                            ensure!(
+                                tree.root == fixture
+                                    && tree.serial != tree_serial
+                                    && tree.expanded(&sibling)
+                                    && tree.index_of(&two).is_some_and(|i| tree.selected_at(i)),
+                                "未保存分叉未继承视图"
+                            );
                             ensure!(
                                 tab(cx, unsaved).text().unwrap().file.borrow().buf.text()
                                     == "未保存内容"
@@ -324,7 +431,38 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         }
                         15 if entry.path().as_ref() == Some(&one) => {
                             ensure!(view.nav.tabs.len() == 4, "新标签模式不应替换来源标签");
-                            println!("打开文件夹、展开子级、原位换文档、新标签与未保存保护通过");
+                            ensure!(
+                                tree.root == fixture
+                                    && tree.expanded(&deep)
+                                    && tree.expanded(&sibling)
+                                    && tree.index_of(&one).is_some_and(|i| tree.selected_at(i)),
+                                "新标签未继承父树"
+                            );
+                            let source = view.nav.tabs[2];
+                            let i = tree.index_of(&sibling).expect("新标签缺少旁支");
+                            root.update(cx, |v, cx| v.pick_entry(id, i, false, w, cx));
+                            ensure!(
+                                tab(cx, id)
+                                    .tree
+                                    .as_ref()
+                                    .unwrap()
+                                    .index_of(&other)
+                                    .is_none()
+                                    && tab(cx, source)
+                                        .tree
+                                        .as_ref()
+                                        .unwrap()
+                                        .index_of(&other)
+                                        .is_some()
+                                    && tab(cx, unsaved)
+                                        .tree
+                                        .as_ref()
+                                        .unwrap()
+                                        .index_of(&other)
+                                        .is_some(),
+                                "折叠新签不应影响其他标签"
+                            );
+                            println!("多层父树、旁支、原位高亮、新标签独立折叠与未保存保护通过");
                             // 同窗混排：不重建会话，右栏首次点击即激活，F10 和 Esc 不丢焦点。
                             root.update(cx, |v, cx| v.act(Cmd::Split(Some(first)), w, cx));
                             draw(w, cx);
@@ -426,7 +564,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     }
                     return Ok(false);
                 }
-                if (17..=20).contains(&stage) {
+                if in_batch {
                     let id = root.read(cx).nav.reading().unwrap();
                     let editor = &tab(cx, id).picture().unwrap().editor;
                     let Some((count, total)) = editor.smoke_batch() else {
@@ -492,10 +630,30 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         }
                         19 => {
                             ensure!(editor.dirty(), "批量裁剪未生效");
+                            // 规划之后才占用第二个目标，模拟真实的单项发布失败。
+                            std::fs::create_dir(fixture.join("批量 输出/样片2-副本.png"))?;
                             shortcut(w, cx, "ctrl-s");
                             stage += 1;
                         }
+                        20 => {
+                            let out = fixture.join("批量 输出");
+                            ensure!(editor.dirty() && editor.unfinished_batch());
+                            ensure!(out.join("样片1-副本.png").is_file());
+                            shortcut(w, cx, "ctrl-w");
+                            draw(w, cx);
+                            ensure!(root.read(cx).closing.is_some(), "部分成功后未提示");
+                            shortcut(w, cx, "escape");
+                            std::fs::remove_dir(out.join("样片2-副本.png"))?;
+                            draw(w, cx);
+                            // 点击顶栏最右侧的“重试失败项”，不能再次写入已成功的文件。
+                            let retry = root.read(cx).probes[BATCH_RETRY].get();
+                            ensure!(retry.size.width > px(0.), "重试按钮未显示");
+                            click(w, cx, retry.center());
+                            stage = 23;
+                        }
                         _ => {
+                            ensure!(!editor.dirty(), "未完成项重试失败");
+                            println!("批量部分成功、关窗保护与仅重试失败项通过");
                             let out = fixture.join("批量 输出");
                             ensure!(
                                 std::fs::read_dir(&out)?.count() == 2,
@@ -727,10 +885,13 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     10 if !p.editor.busy() => {
                         ensure!(!p.editor.dirty(), "撤销后应回到原图");
                         fixture = p.path.parent().unwrap().join("树测试");
-                        let dir = fixture.join("子目录");
+                        let dir = fixture.join("子目录/第一卷");
                         std::fs::create_dir_all(&dir)?;
+                        std::fs::create_dir_all(fixture.join("旁支"))?;
+                        std::fs::write(fixture.join("旁支/一.txt"), "同名文件")?;
                         std::fs::write(dir.join("一.txt"), "内容")?;
-                        std::fs::write(dir.join("二.txt"), "第二份")?;
+                        // 让兼容探测先判成 PDF、打开失败后重试文本，覆盖原树上下文交接。
+                        std::fs::write(dir.join("二.txt"), "%PDF-1.7\n第二份")?;
                         println!("同标签切图、双页、拖条、编辑、关闭保护与撤销通过");
                         shortcut(w, cx, "escape");
                         draw(w, cx);
@@ -788,6 +949,124 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                 Ok(Ok(false)) => continue,
                 Ok(Ok(true)) => ok.set(true),
                 Err(err) | Ok(Err(err)) => eprintln!("图片冒烟失败，阶段 {stage}：{err:#}"),
+            }
+            cx.update(|cx| cx.quit());
+            break;
+        }
+    })
+    .detach();
+}
+/// 隐藏窗口，不调用外部转换器、不碰剪贴板。单击真实备注控件，按真实坐标拖选。
+pub fn deck_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
+    let root = cx.entity();
+    let handle = w.window_handle();
+    let start = Instant::now();
+    cx.spawn(async move |_, cx| {
+        let mut stage = 0;
+        let mut page = 0;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(12))
+                .await;
+            let result = handle.update(cx, |_, w, cx| -> anyhow::Result<bool> {
+                use anyhow::ensure;
+                ensure!(start.elapsed().as_secs() < 25, "演示文稿冒烟超时");
+                draw(w, cx);
+                let Some(id) = root.read(cx).nav.reading() else {
+                    return Ok(false);
+                };
+                let entry = tab(cx, id);
+                let s = entry.pdf().ok_or_else(|| anyhow::anyhow!("错误分流"))?;
+                ensure!(
+                    s.meta.kind == DocumentKind::Presentation
+                        && s.meta.path == entry.path().unwrap()
+                        && s.deck.is_some()
+                );
+                let view = root.read(cx);
+                match stage {
+                    0 if !s.painted.is_empty() => {
+                        ensure!(
+                            s.paged == Some(0)
+                                && s.fitted == Some(false)
+                                && s.meta.pages.len() >= 2
+                                && !s.meta.outline.is_empty()
+                        );
+                        ensure!(
+                            !view.supports(Cmd::SavePdf(false), cx)
+                                && view.supports(Cmd::SavePdf(true), cx)
+                                && !entry.dirty(&app(cx).notes)
+                        );
+                        ensure!(!view.supports(Cmd::Pen, cx) && !view.supports(Cmd::Invert, cx));
+                        let notes = s
+                            .deck
+                            .as_ref()
+                            .unwrap()
+                            .notes_page()
+                            .ok_or_else(|| anyhow::anyhow!("需要有讲稿的样本"))?;
+                        page = notes;
+                        root.update(cx, |v, cx| v.act(Cmd::Jump(page), w, cx));
+                        stage = 1;
+                    }
+                    1 if s.current() == page && s.motion.is_none() => {
+                        let b = view.probes[SPEAKER].get();
+                        ensure!(b.size.width > px(24.));
+                        click(w, cx, b.center());
+                        stage = 2;
+                    }
+                    2 => {
+                        let b = view.probes[NOTES].get();
+                        ensure!(b.size.height > px(60.) && view.deck_height(id, cx) > 100.);
+                        let p = b.origin + point(px(17.), px(15.));
+                        let q = p + point(px(88.), px(0.));
+                        press(w, cx, p, MouseButton::Left, 1);
+                        drag_tab(w, cx, q);
+                        release(w, cx, q, 1);
+                        stage = 3;
+                    }
+                    3 => {
+                        ensure!(
+                            s.deck.as_ref().unwrap().selected(page).is_some(),
+                            "讲稿拖选未命中"
+                        );
+                        shortcut(w, cx, "f10");
+                        stage = 4;
+                    }
+                    4 => {
+                        ensure!(view.frame.bare && view.deck_height(id, cx) == 0.);
+                        shortcut(w, cx, "escape");
+                        draw(w, cx);
+                        shortcut(w, cx, "ctrl-e");
+                        stage = 5;
+                    }
+                    5 if s.source.active && !s.source.pages.is_empty() => {
+                        ensure!(!entry.capabilities().editable);
+                        shortcut(w, cx, "ctrl-e");
+                        stage = 6
+                    }
+                    6 if !s.source.active => {
+                        ensure!(s.current() == page);
+                        shortcut(w, cx, "f11");
+                        stage = 7
+                    }
+                    7 => {
+                        ensure!(view.clean && view.deck_height(id, cx) == 0.);
+                        shortcut(w, cx, "f11");
+                        root.update(cx, |v, cx| v.act(Cmd::Next, w, cx));
+                        stage = 8;
+                    }
+                    8 if s.motion.is_none() => {
+                        ensure!(s.current() == (page + 1).min(s.meta.pages.len() - 1));
+                        println!("演示文稿：单页、只读、备注拖选、F10、Ctrl+E、F11、翻页通过");
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+                Ok(false)
+            });
+            match result {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => ok.set(true),
+                other => eprintln!("演示文稿冒烟失败 {stage}: {other:?}"),
             }
             cx.update(|cx| cx.quit());
             break;
@@ -3611,6 +3890,12 @@ impl TextCheck {
                     .unwrap();
                 click(w, cx, p);
                 ensure!(tab(cx, id).text().unwrap().mode == ViewMode::Reading);
+                state(cx).restart_gate(true);
+                input.update(cx, |input, cx| {
+                    input.replace_and_mark_text_in_range(None, "锁定", None, w, cx)
+                });
+                ensure!(!text_editor::replace(id, 0..0, "禁止编辑", false, cx));
+                state(cx).restart_gate(false);
                 input.update(cx, |input, cx| {
                     input.replace_text_in_range(None, "新", w, cx)
                 });
@@ -3685,7 +3970,72 @@ impl TextCheck {
                 shortcut(w, cx, "ctrl-e");
                 ensure!(doc(cx, id).current() == self.page + 1, "文字版返回页码错误");
                 println!("JSON 美化、大纲、自动换行、两种缩放、PDF 懒加载及双向页码 OK");
+                // 只碰 main 创建的独立测试目录。用同名目录模拟最后一笔原子替换失败。
+                use asakoview_core::annotation::{Annotation, Color, Mark};
+                let a = state(cx);
+                ensure!(a.test);
+                std::fs::create_dir(a.data_dir.as_ref().unwrap().join("annotations.toml"))?;
+                a.notes.commit(
+                    a.sessions[&id].pdf().unwrap(),
+                    annotations::Annotate::Save,
+                    None,
+                    Some(Annotation {
+                        id: 0,
+                        page: 0,
+                        color: Color::Sage,
+                        mark: Mark::Ink {
+                            width: 2.,
+                            strokes: vec![vec![(0., 0.), (0.1, 0.1)]],
+                        },
+                    }),
+                )?;
+                shortcut(w, cx, "ctrl-q");
+                self.stage = 50;
+                return Ok(false);
+            }
+            50..=53 => {
+                if app(cx).blocked() {
+                    return Ok(false);
+                }
+                ensure!(
+                    v.closing.is_some()
+                        && app(cx).notes.unpersisted()
+                        && app(cx).notes.write_error.is_some(),
+                    "未落盘的标注不能静默退出"
+                );
+                if self.stage == 53 {
+                    std::fs::remove_dir(
+                        app(cx).data_dir.as_ref().unwrap().join("annotations.toml"),
+                    )?;
+                    // 回车重试更新退出；此测试没有安装包，排空后必须解除闸门。
+                    shortcut(w, cx, "enter");
+                } else {
+                    shortcut(w, cx, "escape");
+                    root.update(cx, |v, cx| match self.stage {
+                        #[cfg(windows)]
+                        50 => {
+                            tray::request_exit(v, w, cx);
+                        }
+                        #[cfg(not(windows))]
+                        50 => v.close_plan(save::Target::Quit, w, cx),
+                        51 => v.close_plan(save::Target::Window, w, cx),
+                        _ => v.close_plan(save::Target::Update, w, cx),
+                    });
+                }
+            }
+            54 => {
+                if app(cx).blocked() {
+                    return Ok(false);
+                }
+                ensure!(v.closing.is_none() && !app(cx).notes.unpersisted());
+                let notes = asakoview_core::annotation::Notebook::load(
+                    &app(cx).data_dir.as_ref().unwrap().join("annotations.toml"),
+                )?;
+                ensure!(notes.books[&doc(cx, id).meta.path].len() == 1);
+                println!("Ctrl+Q、托盘退出、最后一窗、更新重启均阻止未落盘退出，修复后重试成功");
                 shortcut(w, cx, "ctrl-w");
+                self.stage = 8;
+                return Ok(false);
             }
             8 => {
                 let s = entry.text().unwrap();
@@ -3915,7 +4265,7 @@ impl TextCheck {
                     click(w, cx, bounds.origin + point(px(80.), px(86.)));
                     let f = &tab(cx, id).text().unwrap().flow;
                     ensure!(
-                        f.index == 1 && f.range() == f.hits[1].range,
+                        f.index == 1 && f.range() == f.hits.get(1).unwrap().range,
                         "第二项没有跳到实际匹配位置"
                     );
                 }

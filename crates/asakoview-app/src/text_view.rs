@@ -54,6 +54,7 @@ type Spans = Vec<(Range<usize>, Range<usize>, Option<String>)>;
 pub struct Painter<'a> {
     pub fmt: &'a Format,
     pub flow: &'a Flow,
+    probes: std::cell::RefCell<Vec<PathBuf>>,
     pub w: &'a mut Window,
     pub editing: bool,
     show_caret: bool,
@@ -350,20 +351,23 @@ impl Painter<'_> {
                                     cursor = None;
                                 }
                                 if let Some(f) = flow {
-                                    intersect_hits(
-                                        &f.hits,
-                                        |m| &m.range,
-                                        &mut cursor,
-                                        start + left..start + right,
-                                        |n, part| {
-                                            paint(
-                                                part.start - start,
-                                                part.end - start,
-                                                hit_color(n == f.index),
-                                                false,
-                                            );
-                                        },
-                                    );
+                                    let row = start + left..start + right;
+                                    let first =
+                                        f.hits.partition_point(|m| m.range.end <= row.start);
+                                    for (n, m) in f
+                                        .hits
+                                        .iter()
+                                        .enumerate()
+                                        .skip(first)
+                                        .take_while(|(_, m)| m.range.start < row.end)
+                                    {
+                                        paint(
+                                            m.range.start.max(row.start) - start,
+                                            m.range.end.min(row.end) - start,
+                                            hit_color(n == f.index),
+                                            false,
+                                        );
+                                    }
                                 } else if ordered {
                                     intersect_hits(
                                         &mapped,
@@ -902,6 +906,7 @@ impl Painter<'_> {
                                     .on_click({
                                         let view = fmt.view.clone();
                                         move |_, _, cx| {
+                                            crate::state(cx).next_copy();
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy.clone(),
                                             ));
@@ -995,12 +1000,10 @@ impl Painter<'_> {
                     }))
             }
             BlockKind::Image { url, alt, .. } => {
-                let decoded = percent_encoding::percent_decode_str(url).decode_utf8_lossy();
                 let path = file
                     .path
                     .as_deref()
-                    .and_then(Path::parent)
-                    .map(|p| p.join(decoded.as_ref()));
+                    .and_then(|doc| illustration_path(doc, url));
                 let label = if alt.trim().is_empty() {
                     tr("插图暂不可用").to_string()
                 } else {
@@ -1012,7 +1015,13 @@ impl Painter<'_> {
                     .p_3()
                     .text_color(t.muted)
                     .overflow_hidden();
-                if let Some(path) = path.filter(|p| !url.contains("://") && p.is_file()) {
+                if let Some(path) = path.filter(|p| {
+                    let mut cache = file.preview.illustrations.borrow_mut();
+                    *cache.entry(p.clone()).or_insert_with(|| {
+                        self.probes.borrow_mut().push(p.clone());
+                        None
+                    }) == Some(true)
+                }) {
                     d.child(
                         gpui::img(path)
                             .w_full()
@@ -1205,14 +1214,8 @@ impl WorkspaceWindow {
             s.inline = None;
             s.flow.marked = None;
             s.flow.clear_search();
-            let b = f.display(s.mode);
             if f.preview.pretty.is_some() && (f.fresh() || f.projecting) {
-                let old = f.display(if s.mode == ViewMode::Reading {
-                    ViewMode::Source
-                } else {
-                    ViewMode::Reading
-                });
-                let convert = |i: usize| json_index(old.text(), b.text(), i);
+                let convert = |i| f.preview.json.map(i, s.mode == ViewMode::Source);
                 top = convert(top);
                 s.flow.head = convert(s.flow.head);
                 s.flow.anchor = convert(s.flow.anchor);
@@ -1300,10 +1303,15 @@ impl WorkspaceWindow {
             }
             Copy | Cut | Paste => {
                 if cmd != Paste {
+                    if tab(cx, id).pdf().is_some_and(|s| s.source.active) {
+                        self.copy_source(id, cx);
+                        return true;
+                    }
                     let value = tab(cx, id).selection();
                     if value.is_empty() {
                         return true;
                     }
+                    state(cx).next_copy();
                     cx.write_to_clipboard(ClipboardItem::new_string(value));
                     if cmd == Copy {
                         self.notify(tr("已复制选中文字"), cx);
@@ -1857,6 +1865,23 @@ impl WorkspaceWindow {
             if grid && let Some(book) = &f.office {
                 page = page.child(office::controls(id, s, book, column, size, cx));
             }
+            if let Some(info) = &f.fallback {
+                // 兼容按钮也会保留原始诊断入口；窄窗直接点击提示即可打开。
+                page = page.child(
+                    div()
+                        .id("fallback-cause")
+                        .px_4()
+                        .py_2()
+                        .bg(t.soft)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .child(info.hint())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.modal = Modal::Trial;
+                            cx.notify();
+                        })),
+                );
+            }
             let hint = if f.block.is_some() {
                 Some(tr(
                     "仅显示当前分段，原文件已保护。点击顶部的分段按钮跳转或切换阅读方式。",
@@ -1917,6 +1942,7 @@ impl WorkspaceWindow {
                     let mut painter = Painter {
                         fmt: &fmt,
                         flow: e.flow().unwrap(),
+                        probes: Default::default(),
                         w,
                         editing,
                         show_caret,
@@ -1927,6 +1953,40 @@ impl WorkspaceWindow {
                     } else {
                         painter.pdf_item(e.pdf().unwrap(), i)
                     };
+                    let probes = painter.probes.into_inner();
+                    // 绘制只登记首次可见的路径，文件系统探测绝不在布局/绘制回调中执行。
+                    // 编辑产生新的 Preview 后，旧修订的返回值不能写入新缓存。
+                    if !probes.is_empty()
+                        && let Some(s) = e.text()
+                    {
+                        let file = Rc::downgrade(&s.file);
+                        let rev = s.file.borrow().preview.revision;
+                        let task = cx.background_spawn(async move {
+                            probes
+                                .into_iter()
+                                .map(|p| {
+                                    let ok = p.is_file();
+                                    (p, ok)
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        cx.spawn(async move |cx| {
+                            let found = task.await;
+                            cx.update(|cx| {
+                                let Some(file) = file.upgrade() else { return };
+                                let f = file.borrow();
+                                if f.preview.revision != rev {
+                                    return;
+                                }
+                                let mut cache = f.preview.illustrations.borrow_mut();
+                                for (path, ok) in found {
+                                    cache.insert(path, Some(ok));
+                                }
+                                cx.refresh_windows();
+                            });
+                        })
+                        .detach();
+                    }
                     d.into_any_element()
                 })
                 .size_full(),
@@ -2142,4 +2202,38 @@ fn glyph_positions_match_gpui_for_clusters_and_rtl() {
             assert_eq!(lookup(i), layout.x_for_index(i));
         }
     }
+}
+
+/// 文档内的 URL 不能暗中触发 UNC、设备路径或网络协议访问。相对路径
+/// 仍可跟随用户主动打开的共享盘文档；解码后再检查，避免百分号绕过。
+fn illustration_path(doc: &Path, url: &str) -> Option<PathBuf> {
+    let decoded = percent_encoding::percent_decode_str(url)
+        .decode_utf8()
+        .ok()?;
+    let normalized = decoded.replace('\\', "/");
+    if normalized.starts_with("//") || normalized.contains("://") || normalized.contains('\0') {
+        return None;
+    }
+    let path = Path::new(&normalized);
+    if normalized.contains(':') && (!path.is_absolute() || normalized.get(2..)?.contains(':')) {
+        return None;
+    }
+    let parent = doc.parent()?;
+    if path.is_absolute() && path.components().next() != parent.components().next() {
+        return None;
+    }
+    Some(parent.join(path))
+}
+#[test]
+fn illustration_rejects_implicit_network() {
+    let doc = Path::new(r"C:\local\doc.md");
+    for url in [
+        "https://example.org/a.png",
+        "%5C%5Cserver%5Cx.png",
+        "//server/x",
+        "file://server/x",
+    ] {
+        assert!(illustration_path(doc, url).is_none());
+    }
+    assert!(illustration_path(Path::new(r"\\server\share\a.md"), "图.png").is_some());
 }

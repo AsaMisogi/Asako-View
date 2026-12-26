@@ -236,6 +236,24 @@ fn dimensions(w: u32, h: u32, o: Orientation) -> (u32, u32) {
     }
 }
 
+/// 将屏幕方向的块（含采样外沿）映回该级原始坐标。内存概览与压缩块
+/// 共用同一套边界检查和整数反变换，先检查再做无符号减法。
+pub fn source_region(base: (u32, u32), area: Region, view: Orientation) -> Result<Region> {
+    let size = dimensions(base.0, base.1, view);
+    let (x, y, b, d) = area;
+    ensure!(
+        b > 0
+            && d > 0
+            && x < size.0
+            && y < size.1
+            && b <= size.0 - x
+            && d <= size.1 - y
+            && u64::from(b) * u64::from(d) <= super::MAX_BYTES / 4,
+        "大图区域越界"
+    );
+    Ok(inverse(base, area, view))
+}
+
 impl Pyramid {
     /// 标签缓存只计入常驻的压缩块，不按整幅原图展开后的大小估算。
     pub fn resident_bytes(&self) -> usize {
@@ -259,6 +277,8 @@ impl Pyramid {
         orientation: Orientation,
         read: impl FnMut(u32, &mut RgbaImage) -> Result<()>,
     ) -> Result<RgbaImage> {
+        // SVG、WIC 等专用解码器也走这道门，在分配概览或读取首条带前退出。
+        display.require_tiles()?;
         let (w, h) = size;
         ensure!(
             w > 0 && h > 0 && w.max(h) <= 300_000,
@@ -340,19 +360,7 @@ impl Pyramid {
         );
         let (w, h) = (self.width.div_ceil(scale), self.height.div_ceil(scale));
         let base = dimensions(w, h, self.orientation);
-        let size = dimensions(base.0, base.1, view);
-        let (x, y, b, d) = area;
-        ensure!(
-            b > 0
-                && d > 0
-                && x < size.0
-                && y < size.1
-                && b <= size.0 - x
-                && d <= size.1 - y
-                && u64::from(b) * u64::from(d) <= super::MAX_BYTES / 4,
-            "大图区域越界"
-        );
-        let (x, y, b, d) = inverse((w, h), inverse(base, area, view), self.orientation);
+        let (x, y, b, d) = inverse((w, h), source_region(base, area, view)?, self.orientation);
         let chunks = &self.levels[scale.ilog2() as usize];
         let rows = self.band / scale;
         let mut out = RgbaImage::new(b, d);

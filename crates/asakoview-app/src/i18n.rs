@@ -31,6 +31,28 @@ pub fn apply(pref: Language) {
     COLUMN.store(resolve(pref, lang), Ordering::Relaxed);
 }
 
+/// 只供在建立 AppState 前便会退出的分支调用。serde 跳过书签、工作区等集合，
+/// 不启动写者，也不会把“只读语言成功”当作整份设置有效。
+pub fn startup_language() {
+    #[derive(serde::Deserialize)]
+    struct Preference {
+        language: Language,
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(path) = asakoview_core::storage::settings_path()
+            && let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(pref) = toml::from_str::<Preference>(&raw)
+        {
+            apply(pref.language);
+        }
+    });
+}
+pub fn startup_tr(key: &'static str) -> &'static str {
+    startup_language();
+    tr(key)
+}
+
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
 
 #[test]
@@ -41,6 +63,7 @@ fn chooses_display_language_and_honors_manual_choice() {
         (0x404, 1),
         (0xc04, 1),
         (0x1404, 1),
+        (0x7c04, 1),
         (0x411, 3),
         (0x409, 2),
         (0x40c, 2),

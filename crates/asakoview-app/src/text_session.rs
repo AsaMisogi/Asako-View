@@ -33,6 +33,7 @@ pub fn mode_labels(kind: DocumentKind) -> [&'static str; 2] {
     match kind {
         DocumentKind::Pdf => [tr("页面"), tr("提取文字")],
         DocumentKind::Epub => [tr("阅览"), tr("提取文字")],
+        DocumentKind::Presentation => [tr("幻灯片"), tr("提取文字")],
         DocumentKind::Word => [tr("阅览"), tr("正文")],
         DocumentKind::Workbook => [tr("表格"), tr("数据")],
         _ => [tr("阅览"), tr("源码")],
@@ -68,7 +69,7 @@ impl TabEntry {
     pub fn dirty(&self, notes: &annotations::Notes) -> bool {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().is_dirty(),
-            TabContent::Pdf(s) => notes.dirty(&s.meta.path),
+            TabContent::Pdf(s) => s.capabilities().save_back && notes.dirty(&s.meta.path),
             TabContent::Picture(s) => s.editor.dirty(),
             TabContent::Home => false,
         }
@@ -215,6 +216,7 @@ pub struct TextFile {
     pub path: Option<PathBuf>,
     pub kind: DocumentKind,
     pub block: Option<compat::Block>,
+    pub fallback: Option<Arc<compat::Fallback>>,
     pub manual_lang: Option<SyntaxLang>,
     pub lang: SyntaxLang,
     pub format: FileFormat,
@@ -232,6 +234,8 @@ pub struct Preview {
     pub revision: u64,
     pub md: Option<MarkdownDoc>,
     pub pretty: Option<TextBuffer>,
+    pub json: JsonMap,
+    pub illustrations: std::cell::RefCell<HashMap<PathBuf, Option<bool>>>,
     pub invalid: Option<String>,
     pub outline: Vec<TextOutlineItem>,
     /// 目录按源码定位，微缩轨按渲染块定位；在解析线程完成两者的映射。
@@ -288,10 +292,11 @@ impl Preview {
     ) -> Self {
         let mut md = markdown.then(|| MarkdownDoc::for_editor(text));
         let mut invalid = None;
+        let mut map = JsonMap::default();
         let pretty = if json {
             // 使用零分配的 IgnoredAny 校验 JSON 语法，避免大 JSON 额外构建完整 Value DOM 树。
             match serde_json::from_str::<serde::de::IgnoredAny>(text) {
-                Ok(_) => Some(TextBuffer::new(&format_json(text))),
+                Ok(_) => Some(TextBuffer::new(&format_json(text, &mut map))),
                 Err(e) => {
                     invalid = Some(trf!(
                         "JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文",
@@ -354,6 +359,8 @@ impl Preview {
             revision,
             md,
             pretty,
+            json: map,
+            illustrations: Default::default(),
             invalid,
             outline,
             heading_items,
@@ -365,15 +372,17 @@ impl Preview {
     }
 }
 // 格式化只更改字符串外部空白，避免 Value 重排键、合并重复键或舍入长数字。
-fn format_json(s: &str) -> String {
+fn format_json(s: &str, map: &mut JsonMap) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 4);
     let mut depth = 0usize;
     let mut quoted = false;
     let mut escaped = false;
     let mut prev = ' ';
-    for ch in s.chars() {
+    let mut last = (0, 0);
+    for (at, ch) in s.char_indices() {
         if quoted {
             out.push(ch);
+            last = (at + ch.len_utf8(), out.len());
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
@@ -403,44 +412,67 @@ fn format_json(s: &str) -> String {
         if matches!(ch, '[' | '{') {
             depth += 1;
         }
+        map.gap(last, (at, out.len()));
         out.push(ch);
+        last = (at + ch.len_utf8(), out.len());
         if ch == ':' {
             out.push(' ');
         }
         prev = ch;
     }
+    map.gap(last, (s.len(), out.len()));
     out
 }
-/// JSON 美化只增删字符串以外的空白。按非空白字节配对，再补齐相邻空白；
-/// 保留字符串内空格的精确光标位置，不把显示缩进写回压缩过的源文件。
-pub fn json_index(from: &str, to: &str, at: usize) -> usize {
-    let at = from.floor_char_boundary(at);
-    if at == from.len() {
-        return to.len();
-    }
-    let prefix = &from[..at];
-    let mut cursor = 0;
-    let mut source = 0;
-    for (i, ch) in prefix.char_indices().filter(|(_, c)| !c.is_whitespace()) {
-        let rest = to[cursor..].trim_start();
-        if !rest.starts_with(ch) {
-            return to.floor_char_boundary(at);
+/// 只为长度变化的空白段记录前后坐标。两个方向都单调，二分找到左断点，
+/// 段内等距前进且不越过右断点。字符串内的空格、转义和多字节字符原样映射。
+#[derive(Default)]
+pub struct JsonMap(Vec<(usize, usize)>);
+impl JsonMap {
+    fn gap(&mut self, start: (usize, usize), end: (usize, usize)) {
+        if end.0 - start.0 != end.1 - start.1 {
+            self.0.extend([start, end]);
         }
-        cursor = to.len() - rest.len() + ch.len_utf8();
-        source = i + ch.len_utf8();
     }
-    let spaces = to[cursor..].len() - to[cursor..].trim_start().len();
-    if from[at..].starts_with(char::is_whitespace) {
-        to.floor_char_boundary(cursor + (at - source).min(spaces))
-    } else {
-        cursor + spaces
+    pub fn map(&self, at: usize, pretty: bool) -> usize {
+        let pair = |(raw, view)| if pretty { (view, raw) } else { (raw, view) };
+        let n = self.0.partition_point(|&p| pair(p).0 <= at);
+        let (x, y) = if n == 0 { (0, 0) } else { pair(self.0[n - 1]) };
+        let pos = y + (at - x);
+        self.0.get(n).map_or(pos, |&p| pos.min(pair(p).1))
+    }
+    // 即时投影和源码应用相同输入。只裁掉被替换段覆盖的断点，后段整体平移；
+    // 后台重新排版前连续输入、撤销仍可沿用同一映射。
+    pub fn edit(&mut self, raw: Range<usize>, view: Range<usize>, inserted: usize) {
+        let left = self
+            .0
+            .partition_point(|&(x, y)| x < raw.start || y < view.start);
+        let right = self
+            .0
+            .partition_point(|&(x, y)| x <= raw.end && y <= view.end);
+        for (x, y) in &mut self.0[right..] {
+            *x = x.saturating_sub(raw.len()) + inserted;
+            *y = y.saturating_sub(view.len()) + inserted;
+        }
+        self.0.splice(
+            left..right,
+            [
+                (raw.start, view.start),
+                (raw.start + inserted, view.start + inserted),
+            ],
+        );
     }
 }
 pub fn file_key(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
     #[cfg(windows)]
     if let Some(s) = absolute.to_str() {
-        return PathBuf::from(s.trim_start_matches(r"\\?\").to_lowercase());
+        // 只规范比较键，不改传给系统的文件名。扩展 UNC 去掉前缀后仍应是共享路径，
+        // 而不是相对于当前工作目录的 “UNC\server\share”。
+        let key = s.to_lowercase();
+        if let Some(share) = key.strip_prefix(r"\\?\unc\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        return PathBuf::from(key.strip_prefix(r"\\?\").unwrap_or(&key));
     }
     absolute
 }
@@ -466,14 +498,29 @@ impl TextFile {
         Self::open(None, None, name, false, None)
     }
     pub fn try_text(path: PathBuf, page: Option<u64>) -> anyhow::Result<Self> {
-        Self::open(Some(path), None, String::new(), true, page)
+        Self::open(
+            Some(path),
+            None,
+            String::new(),
+            true,
+            page.map(|p| (p, None)),
+        )
+    }
+    pub fn open_block(path: PathBuf, mode: compat::Block) -> anyhow::Result<Self> {
+        Self::open(
+            Some(path),
+            Some(mode.encoding),
+            String::new(),
+            true,
+            Some((mode.page, Some(mode))),
+        )
     }
     fn open(
         path: Option<PathBuf>,
         encoding: Option<asakoview_text::TextEncoding>,
         draft_name: String,
         trial: bool,
-        page: Option<u64>,
+        page: Option<(u64, Option<compat::Block>)>,
     ) -> anyhow::Result<Self> {
         let p = path.as_deref().unwrap_or(Path::new(&draft_name));
 
@@ -501,7 +548,11 @@ impl TextFile {
             }
         } else if path.is_some() {
             let before = SourceStamp::read(p)?;
-            let (decoded, chunk) = compat::read_text(p, encoding, page)?;
+            let (decoded, chunk) = if let Some((page, Some(mode))) = page {
+                compat::read_mode(p, encoding, Some(page), Some(mode))?
+            } else {
+                compat::read_text(p, encoding, page.map(|x| x.0))?
+            };
             anyhow::ensure!(
                 SourceStamp::read(p)? == before,
                 tr("读取时文件发生变化，请重新打开")
@@ -543,6 +594,7 @@ impl TextFile {
             kind,
             lang,
             block,
+            fallback: None,
             manual_lang: None,
             saved_format: format.clone(),
             format,
@@ -767,7 +819,7 @@ impl WorkspaceWindow {
         file: SharedFile,
         activate: bool,
         recent: bool,
-        home: Option<TabId>,
+        destination: Option<tree::Destination>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -805,7 +857,7 @@ impl WorkspaceWindow {
         if draft {
             w.focus(&self.focus, cx);
         }
-        self.attach(id, activate, home, w, cx);
+        self.attach(id, activate, destination, w, cx);
     }
     pub fn current_home(&self, cx: &App) -> Option<TabId> {
         self.nav
@@ -816,13 +868,22 @@ impl WorkspaceWindow {
         &mut self,
         id: TabId,
         activate: bool,
-        home: Option<TabId>,
+        destination: Option<tree::Destination>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // 树内换文件先读成功，再替换标签。读盘间隙也可能产生新修改，必须在这里复查。
         // 有未存工作时自动保留原标签，无需关闭或丢弃来继续浏览。
-        let home = home.filter(|old| self.nav.tabs.contains(old));
+        let tree::Destination {
+            slot,
+            tree: inherited,
+        } = destination.unwrap_or_default();
+        let home = slot.filter(|old| {
+            self.nav.tabs.contains(old)
+                && (activate
+                    || (self.nav.active != Some(*old)
+                        && !self.split.as_ref().is_some_and(|s| s.ids.contains(old))))
+        });
         let keep = home.is_some_and(|old| {
             let entry = tab(cx, old);
             entry.dirty(&app(cx).notes)
@@ -832,16 +893,22 @@ impl WorkspaceWindow {
         if let Some(home) = home.filter(|_| !keep)
             && let Some(i) = self.nav.tabs.iter().position(|&t| t == home)
         {
-            self.finish_block(cx);
+            // 原位成功就移动活树，保留等待期间的新展开和滚动。用户已切签时，
+            // 只提交到原槽，不结束另一份正文的编辑，也不退出它所在的分栏。
+            if self.nav.active == Some(home) {
+                self.finish_block(cx);
+                self.leave_split(w, cx);
+            }
             let tree = tab_mut(cx, home).tree.take();
-            tab_mut(cx, id).tree = tree;
-            self.leave_split(w, cx);
+            tab_mut(cx, id).tree = tree.or(inherited);
             self.nav.tabs[i] = id;
             if self.nav.active == Some(home) {
                 self.nav.active = None;
             }
             AppState::retire(home, true, Some(w), cx);
         } else {
+            // Ctrl/＋、未保存保护、转后台的书籍，均从点击瞬间的独立快照起步。
+            tab_mut(cx, id).tree = inherited;
             self.nav.tabs.push(id);
             if keep {
                 self.notify(tr("已保留原标签的编辑，新文件在另一标签打开"), cx);
@@ -929,20 +996,38 @@ mod tests {
     #[test]
     fn pretty_edits_project_quoted_spaces_and_utf8() {
         let raw = r#"{"标题":"中 文","n":2}"#;
-        let view = format_json(raw);
+        let mut map = JsonMap::default();
+        let view = format_json(raw, &mut map);
         for ch in ["文", "中", "2", " 文"] {
             let a = view.find(ch).unwrap();
             let b = raw.find(ch).unwrap();
-            assert_eq!(json_index(&view, raw, a), b);
-            assert_eq!(json_index(raw, &view, b), a);
+            assert_eq!(map.map(a, true), b);
+            assert_eq!(map.map(b, false), a);
         }
     }
     #[test]
     fn pretty_keeps_keys_numbers_and_escapes() {
         let s = r#"{"z":1.234567890123456789,"a":"\",:","z":[]}"#;
         assert_eq!(
-            format_json(s),
+            format_json(s, &mut JsonMap::default()),
             "{\n  \"z\": 1.234567890123456789,\n  \"a\": \"\\\",:\",\n  \"z\": []\n}"
         );
     }
+}
+
+#[test]
+fn json_breakpoints_survive_inline_insert_and_undo() {
+    let raw = r#"{"标题":"中 文","n":2}"#;
+    let mut map = JsonMap::default();
+    let view = format_json(raw, &mut map);
+    let a = raw.find('中').unwrap();
+    let b = view.find('中').unwrap();
+    let n = raw.find('2').unwrap();
+    let m = view.find('2').unwrap();
+    map.edit(a..a, b..b, 3);
+    assert_eq!(map.map(m + 3, true), n + 3);
+    assert_eq!(map.map(n + 3, false), m + 3);
+    map.edit(a..a + 3, b..b + 3, 0);
+    assert_eq!(map.map(m, true), n);
+    assert_eq!(map.map(n, false), m);
 }

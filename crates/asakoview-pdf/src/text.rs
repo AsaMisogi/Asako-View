@@ -99,10 +99,8 @@ fn fold_with_map(text: &str) -> (String, Vec<usize>) {
     let mut map = Vec::with_capacity(text.len());
     for (byte_pos, ch) in text.char_indices() {
         for lc in ch.to_lowercase() {
-            let start = folded.len();
             folded.push(lc);
             map.resize(folded.len(), byte_pos);
-            let _ = start;
         }
     }
     (folded, map)

@@ -236,6 +236,12 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
         0,
         "本地叠层不应重复着色"
     );
+    engine.rebind(local.id, None).recv_blocking()??;
+    assert_eq!(paint(local.id)?.bgra, image.bgra);
+    engine
+        .rebind(local.id, Some(layer.clone()))
+        .recv_blocking()??;
+    assert_eq!(changed(&paint(local.id)?, 45, 450), 0);
     let mut invalid = marks.clone();
     invalid[0].annotation.page = 1;
     assert!(
@@ -342,5 +348,202 @@ fn export_rotated_crop_and_keep_original() -> Result<()> {
         engine.close(doc.id).recv_blocking()??;
         engine.close(output.id).recv_blocking()??;
     }
+    Ok(())
+}
+
+#[test]
+fn acroform_no_ap() -> Result<()> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /DA (/Helv 32 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Rotate 00 /MediaBox [0 0 900 800] /Annots [4 0 R 5 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /P 3 0 R /FT /Tx /T (invoice) /V (ABC123) /Rect [540 180 700 240] /F 4 >>",
+        "<< /Type /Annot /Subtype /Widget /P 3 0 R /FT /Btn /T (paid) /V /Yes /AS /Yes /Rect [720 190 760 230] /F 4 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut pdf = String::from("%PDF-1.5\n");
+    let mut xref = String::from("xref\n0 7\n0000000000 65535 f \n");
+    for (i, obj) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, obj));
+    }
+    let pdf = format!(
+        "{pdf}{xref}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("invoice.pdf");
+    let engine = PdfEngine::new()?;
+    assert!(!pdf.contains("/AP"));
+    // 空值对照使用完全相同的边框与字段；不能把边框或占位底色误算成勾选。
+    std::fs::write(
+        &path,
+        pdf.replace("ABC123", "      ").replace("/Yes", "/Off"),
+    )?;
+    let empty = engine.open(path.clone()).recv_blocking()??;
+    let blank = engine
+        .render(
+            RasterKey {
+                document: empty.id,
+                page: 0,
+                rotation: Rotation::R0,
+                layer: Layer::Base { long_edge: 900 },
+            },
+            Priority::VisibleBase,
+            ViewportClock::default().current(),
+        )
+        .recv_blocking()??;
+    engine.close(empty.id).recv_blocking()??;
+    for intrinsic in [0, 90] {
+        std::fs::write(
+            &path,
+            pdf.replace("/Rotate 00", &format!("/Rotate {intrinsic:02}")),
+        )?;
+        let doc = engine.open(path.clone()).recv_blocking()??;
+        let clock = ViewportClock::default();
+        let paint = |layer, rotation| {
+            engine
+                .render(
+                    RasterKey {
+                        document: doc.id,
+                        page: 0,
+                        rotation,
+                        layer,
+                    },
+                    Priority::VisibleTile,
+                    clock.current(),
+                )
+                .recv_blocking()
+                .unwrap()
+        };
+        let zero = if intrinsic == 0 {
+            Rotation::R0
+        } else {
+            Rotation::R270
+        };
+        let full = paint(Layer::Base { long_edge: 900 }, zero)?;
+        let count = |xs: std::ops::Range<usize>| {
+            (560..620)
+                .flat_map(|y| xs.clone().map(move |x| 4 * (900 * y + x)))
+                .filter(|&i| full.bgra[i] < 160 && blank.bgra[i] > 200)
+                .count()
+        };
+        eprintln!(
+            "form ink pixels: text {}, check {}",
+            count(545..690),
+            count(727..753)
+        );
+        assert!(count(545..690) > 100, "text {}", count(545..690));
+        assert!(count(727..753) > 10, "check {}", count(727..753));
+        let thumb = paint(Layer::Base { long_edge: 225 }, zero)?;
+        assert!(
+            thumb
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|x| x[0] < 180)
+                .count()
+                > 25
+        );
+        for rotation in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
+            let base = paint(Layer::Base { long_edge: 900 }, rotation)?;
+            assert!(
+                base.bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|x| x[0] < 160)
+                    .count()
+                    > 200
+            );
+            for row in 0..2 {
+                for col in 0..2 {
+                    let tile = paint(
+                        Layer::Detail(Tile {
+                            level: Level::for_scale(1.),
+                            col,
+                            row,
+                        }),
+                        rotation,
+                    )?;
+                    for (i, line) in tile.bgra.chunks_exact(tile.width as usize * 4).enumerate() {
+                        let offset =
+                            4 * ((row * TILE + i as u32) * base.width + col * TILE) as usize;
+                        assert!(
+                            line == &base.bgra[offset..offset + line.len()],
+                            "{rotation:?}: {row}/{col}"
+                        );
+                    }
+                }
+            }
+        }
+        engine.close(doc.id).recv_blocking()??;
+    }
+    Ok(())
+}
+
+#[test]
+fn saturated_search_yields_to_paint_and_resumes_without_loss() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("dense.pdf");
+    let stream = format!("BT /F 1 Tf 0 100 Td ({}) Tj ET\n", "a".repeat(520));
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [5 0 R 6 0 R 7 0 R 8 0 R] /Count 4 >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    objects.extend((0..4).map(|_|"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 900 800] /Contents 3 0 R /Resources << /Font << /F 4 0 R >> >> >>".to_string()));
+    let mut pdf = String::from("%PDF-1.5\n");
+    let mut xref = String::from("xref\n0 9\n0000000000 65535 f \n");
+    for (i, obj) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, obj));
+    }
+    std::fs::write(
+        &path,
+        format!(
+            "{pdf}{xref}trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            pdf.len()
+        ),
+    )?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path).recv_blocking()??;
+    let stream = engine.search_stream(doc.id, "a".into());
+    let wait = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|| stream.is_full() || stream.is_closed());
+    assert!(stream.is_full());
+    let clock = ViewportClock::default();
+    let paint = engine.render(
+        RasterKey {
+            document: doc.id,
+            page: 3,
+            rotation: Rotation::R0,
+            layer: Layer::Base { long_edge: 300 },
+        },
+        Priority::VisibleBase,
+        clock.current(),
+    );
+    wait(&|| !paint.is_empty());
+    assert_eq!(paint.recv_blocking()??.width, 300);
+    let mut count = 0;
+    while let Ok(batch) = stream.recv_blocking() {
+        let batch = batch?;
+        assert_eq!(batch.excerpts.len(), batch.hits.len());
+        for hit in batch.hits {
+            assert_eq!(hit.page, count / 520);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 4 * 520);
+    engine.close(doc.id).recv_blocking()??;
     Ok(())
 }

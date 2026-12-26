@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[\w.-]+/[\w.-]+$')][string] $Repository,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string] $Thumbprint,
     [string] $BaseRelease,
-    # 指定 ISCC 路径时额外生成每用户安装版；不改变仅制作便携包的已有调用。
+    # 指定 ISCC 路径时额外生成系统安装版；不改变仅制作便携包的已有调用。
     [string] $Iscc,
     # 可选：受 Windows 信任的代码签名证书（与应用更新公钥分开）。
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate

@@ -280,6 +280,9 @@ fn deliver(
     w: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) {
+    if app(cx).updates.restarting {
+        return;
+    }
     let id = w.window_handle().window_id();
     let entity = cx.entity_id();
     view.parked = false;
@@ -289,7 +292,7 @@ fn deliver(
     } else if !b.separate || r.ordinary.is_none() {
         r.ordinary = Some(id);
     }
-    for path in dirs {
+    for path in dirs.iter().cloned() {
         if let Some(&tab_id) = view.nav.tabs.iter().find(|&&i| {
             let item = tab(cx, i);
             matches!(item.content, TabContent::Home)
@@ -327,12 +330,7 @@ fn deliver(
             view.activate(tab_id, w, cx);
         }
     }
-    let target = if view.folder_home(cx).is_some() {
-        tree::OpenAt::New
-    } else {
-        tree::OpenAt::Normal
-    };
-    view.load_at(b.paths, b.active, target, w, cx);
+    view.load_at(b.paths, b.active, tree::OpenAt::Folders(dirs), w, cx);
     cx.notify();
 }
 
@@ -415,6 +413,9 @@ pub fn start(
                     Err(_) => break,
                 },
             };
+            if cx.update(|cx| app(cx).updates.restarting) {
+                continue;
+            }
             if let Intent::Settings(page) = job.intent {
                 show_settings(job.group, page, cx).await;
                 continue;

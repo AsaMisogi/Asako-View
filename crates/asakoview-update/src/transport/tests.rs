@@ -6,7 +6,7 @@ fn route_order_and_cancel() {
     let mut routes = Vec::new();
     let _ = Source::Auto.try_routes::<()>(|s| {
         routes.push(s.to_owned());
-        bail!("测试断线")
+        anyhow::bail!("测试断线")
     });
     assert_eq!(routes, ["https://gh-proxy.org/", ""]);
     for (source, expected) in [
@@ -98,8 +98,22 @@ fn binary_delta_and_full_converge_and_preserve_user_files() -> Result<()> {
 #[ignore = "可选：直接检查编译时配置的公开仓，绝不下载或安装"]
 fn public_metadata() -> Result<()> {
     match check(Source::Auto) {
-        Err(e) if e.to_string().contains("暂未找到公开发行包") => println!("{e}"),
+        Err(e) if e.downcast_ref::<FetchIssue>() == Some(&FetchIssue::NoRelease) => println!("{e}"),
         other => println!("新版：{:?}", other?.map(|o| o.version)),
     }
     Ok(())
+}
+
+#[test]
+fn http_errors_keep_status_and_category() {
+    for (code, expected) in [
+        (404, FetchIssue::NoRelease),
+        (403, FetchIssue::RateLimited),
+        (429, FetchIssue::RateLimited),
+        (503, FetchIssue::Network),
+    ] {
+        let e = fetch_issue(ureq::Error::StatusCode(code), true);
+        assert_eq!(e.downcast_ref::<FetchIssue>(), Some(&expected));
+        assert!(e.is::<ureq::Error>());
+    }
 }

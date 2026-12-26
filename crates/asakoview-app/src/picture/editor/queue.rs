@@ -18,6 +18,7 @@ pub(super) enum Command {
     Compare,
     Proof,
     Refresh,
+    Retry,
     Reveal,
 }
 
@@ -42,6 +43,7 @@ impl Command {
             return false;
         }
         match self {
+            Self::Retry => b.finished && b.incomplete && !e.original() && b.plan.is_none(),
             Self::Reveal => b.current().is_some_and(Item::saved),
             Self::Page(_) => true,
             Self::Compare => e.preview.is_some() && !e.history.ops.is_empty() && !b.locked(),
@@ -137,6 +139,7 @@ impl WorkspaceWindow {
                     Ok(proof) => e.comparison = Some(proof),
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
+                            let err = diagnostics::reason(&err);
                             this.notify(trf!("无法编辑：{err:#}", [err]), cx)
                         });
                     }
@@ -182,6 +185,10 @@ impl WorkspaceWindow {
             }
             Page(out) => {
                 b.output_page = out;
+                return;
+            }
+            Retry => {
+                Self::retry_batch(id, w, cx);
                 return;
             }
             Reveal => {
@@ -322,7 +329,10 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
                         (x as f32 * scale).max(1.) as u32,
                         (y as f32 * scale).max(1.) as u32,
                     );
-                    raster::texture(image::imageops::thumbnail(pixels, w, h))
+                    let small =
+                        asakoview_image::shrink_area(pixels.as_raw(), (x, y), (w, h), || true)
+                            .expect("缩略尺寸在原图范围内");
+                    raster::texture(small)
                 };
                 if let Some(loaded) = loaded {
                     return Some(thumbnail(&loaded));

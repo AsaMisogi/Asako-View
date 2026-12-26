@@ -96,6 +96,9 @@ impl WorkspaceWindow {
                     .justify_center()
                     .text_color(if index == i { t.accent } else { t.muted })
                     .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
+                    .when(live && compact && cmd == Cmd::Appearance, |r| {
+                        r.tooltip(|_, cx| cx.new(|_| Tip::text(tr("外观与字体").into())).into())
+                    })
                     .when(live, |r| {
                         r.cursor_pointer()
                             .hover(move |s| s.text_color(t.ink))
@@ -991,11 +994,11 @@ impl WorkspaceWindow {
                         app(cx).config.close_to_tray,
                     ))
                     .child(
-                        row()
+                        div()
                             .px_2()
                             .text_color(t.muted)
                             .text_size(ui_size(12.))
-                            .child(tr("关闭时按上方设置记忆标签。最小化保留全部标签。Ctrl+Q 完全退出。")),
+                            .child(tr("关闭会释放标签，按上方设置记忆会话。最小化保留全部标签。Ctrl+Q 完全退出。")),
                     ),
             )
             .child(
@@ -1080,8 +1083,12 @@ impl WorkspaceWindow {
                     a.config.check_updates = defaults.check_updates;
                     a.config.update_source = defaults.update_source;
                     a.config.cache_limit_mb = defaults.cache_limit_mb;
-                    let _ = Preference::Language(defaults.language).apply(a, None);
+                    let refreshed = Preference::Language(defaults.language).apply(a, None);
                     TextureCache::resize(defaults.cache_limit_mb, w, cx);
+                    if let Err(e) = refreshed {
+                        cx.refresh_windows();
+                        return this.notify(e.to_string(), cx);
+                    }
                 } else {
                     a.config.prefs_mut(name.as_deref()).reset(name.is_some());
                     a.invalidate_fonts();

@@ -11,3 +11,5 @@ Thumbs.db
 /runtime/target/
 /.asakoview-cache/
 /screenshots/
+/release-promo/
+/runtime/pdfium-cache.json

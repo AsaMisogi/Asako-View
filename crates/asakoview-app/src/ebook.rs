@@ -80,7 +80,7 @@ fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-fn stable_identity(source: &Path) -> Result<u64> {
+pub(crate) fn stable_identity(source: &Path) -> Result<u64> {
     let info = fs::metadata(source)?;
     let mtime = info
         .modified()?

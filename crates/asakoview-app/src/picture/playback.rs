@@ -1,11 +1,14 @@
 //! 播放器由一条可中断的解码游标和一个有界帧通道组成。拖动不中断 UI；
-//! 旧请求即使恰好完成也不能覆盖新位置。暂停不销毁游标，继续不会跳回片头。
+//! 旧请求即使恰好完成也不能覆盖新位置。暂停释放文件句柄，但保留播放位置。
 use super::*;
 use anyhow::{Context as _, Result};
 use asakoview_image::Timeline;
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -23,8 +26,37 @@ pub(super) struct Frame {
     pub pixels: Image,
     /// 当前帧驻留在播放缓存中时，主线程不随切帧立即驱逐其 GPU 图集纹理，避免每轮循环重传。
     pub cached: bool,
-    /// 播放缓存淘汰的旧帧，交由主线程统一释放 GPU 纹理。
-    pub evicted: Vec<Image>,
+    /// 已处置、合成、转向、转色之后派生的显示层，永不替代全尺寸帧。
+    pub reduced: Option<Image>,
+}
+
+/// 淘汰不从属于任何一次播放请求；排在同一条 FIFO 里，不能被暂停/跳转吞掉。
+pub(super) enum Event {
+    Evicted(Vec<Image>),
+    Present(Frame),
+}
+
+#[derive(Default)]
+struct Demand {
+    revision: AtomicU64,
+    // 单次读写同时取得宽和高，0 表示按原图绘制。
+    size: AtomicU64,
+}
+
+impl Demand {
+    fn prepare(&self, frame: &Image, request: Request) -> Option<Image> {
+        let packed = self.size.load(Ordering::Relaxed);
+        if packed == 0 {
+            return None;
+        }
+        // 只借用下一帧到期前的空闲时间。迟到、拖动或变倍立即让路给播放。
+        let size = ((packed >> 32) as u32, packed as u32);
+        raster::reduce(frame, size, || {
+            self.revision.load(Ordering::Relaxed) == request.rev
+                && self.size.load(Ordering::Relaxed) == packed
+                && Instant::now() < request.due
+        })
+    }
 }
 
 pub(super) struct Player {
@@ -37,7 +69,8 @@ pub(super) struct Player {
     position: Duration,
     since: Instant,
     requested: Option<usize>,
-    revision: u64,
+    pub(super) revision: u64,
+    demand: Arc<Demand>,
     commands: mpsc::Sender<Request>,
 }
 
@@ -54,7 +87,12 @@ impl Player {
             since: Instant::now(),
             requested: None,
             revision: 0,
+            demand: Arc::default(),
         }
+    }
+    pub(super) fn set_target_size(&self, size: Option<(u32, u32)>) {
+        let packed = size.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h));
+        self.demand.size.store(packed, Ordering::Relaxed);
     }
     pub(super) fn receive(&mut self, frame: &Frame) -> bool {
         if self.hidden || frame.rev != self.revision {
@@ -78,6 +116,7 @@ impl Player {
     }
     fn send(&mut self, target: Option<usize>, pause: bool, wait: Duration) {
         self.revision += 1;
+        self.demand.revision.store(self.revision, Ordering::Relaxed);
         // 只有拖动才存在“目标尚未显示”。正常续播时等待当前帧结束仍要计时。
         if pause {
             self.requested = target;
@@ -151,7 +190,8 @@ fn run(
     orientation: Orientation,
     timeline: Arc<Timeline>,
     commands: mpsc::Receiver<Request>,
-    tx: &async_channel::Sender<Result<Frame>>,
+    demand: &Demand,
+    tx: &async_channel::Sender<Result<Event>>,
 ) -> Result<()> {
     // 初次启动就隐藏时先等唤醒，不打开解码游标。
     let mut stream = None;
@@ -219,6 +259,11 @@ fn run(
                 }
                 image
             };
+        // 即使随后进入长时间休眠，也必须先移交淘汰；通道关闭则由 Asset 统一清算。
+        if !evicted.is_empty() && tx.send_blocking(Ok(Event::Evicted(evicted))).is_err() {
+            break;
+        }
+        let reduced = demand.prepare(&pixels, request);
         // 上一帧展示期间先解码下一帧。等待时可被暂停或拖动唤醒，
         // 避免存在数秒长停帧的 GIF 要等到下一帧才响应点击。
         match commands.recv_timeout(request.due.saturating_duration_since(Instant::now())) {
@@ -234,9 +279,9 @@ fn run(
             index: target,
             pixels,
             cached,
-            evicted,
+            reduced,
         };
-        if tx.send_blocking(Ok(frame)).is_err() {
+        if tx.send_blocking(Ok(Event::Present(frame))).is_err() {
             break;
         }
         request.due = Instant::now() + timeline.delay(target);
@@ -259,13 +304,14 @@ pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>)
         let timeline = Arc::new(index);
         let (send, commands) = mpsc::channel();
         let player = Player::new(timeline.clone(), send);
+        let demand = player.demand.clone();
         if !cx.update(|cx| raster::attach_player(cx, id, &path, player)) {
             return;
         }
         let file = path.clone();
         // 阻塞等待播放指令不能占用 GPUI 的共享工作线程。切走时休眠，关闭或回收时断开两端。
         std::thread::spawn(move || {
-            if let Err(err) = run(&file, color, orientation, timeline, commands, &tx) {
+            if let Err(err) = run(&file, color, orientation, timeline, commands, &demand, &tx) {
                 let _ = tx.send_blocking(Err(err));
             }
         });
@@ -298,6 +344,7 @@ mod tests {
         let (send, commands) = mpsc::channel();
         let mut player = Player::new(timeline.clone(), send);
         let (tx, rx) = async_channel::bounded(1);
+        let demand = player.demand.clone();
         player.seek(0.2); // 28 ms：按帧数均分会错误地落到第 1 帧。
         let worker = std::thread::spawn(move || {
             run(
@@ -309,19 +356,26 @@ mod tests {
                 },
                 timeline,
                 commands,
+                &demand,
                 &tx,
             )
         });
-        let a = rx.recv_blocking()??;
+        let next_frame = || -> Result<Frame> {
+            let Event::Present(frame) = rx.recv_blocking()?? else {
+                panic!("三帧小图不应淘汰")
+            };
+            Ok(frame)
+        };
+        let a = next_frame()?;
         assert_eq!(a.index, 1);
         player.seek(1.);
         assert!(!player.receive(&a), "较早的请求不应覆盖拖动位置");
-        let b = rx.recv_blocking()??;
+        let b = next_frame()?;
         assert!(player.receive(&b) && player.paused);
         assert_eq!(player.current, 2);
         assert_eq!(player.position, Duration::from_millis(140));
         player.seek(0.5);
-        assert!(player.receive(&rx.recv_blocking()??));
+        assert!(player.receive(&next_frame()?));
         assert!(player.paused && player.current == 1);
         player.set_hidden(true);
         let frozen = player.position();
@@ -336,7 +390,7 @@ mod tests {
         player.set_hidden(false);
         // 继续从选中的帧向后播放，只有抵达末帧才回到片头。
         for next in [2, 0] {
-            assert!(player.receive(&rx.recv_blocking()??));
+            assert!(player.receive(&next_frame()?));
             assert_eq!(player.current, next);
         }
         player.toggle();
@@ -344,5 +398,96 @@ mod tests {
         drop(player);
         drop(rx);
         worker.join().unwrap()
+    }
+
+    #[test]
+    fn eviction_precedes_wait_even_if_hidden_paused_or_redirected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("缓存轮转.gif");
+        let mut gif = GifEncoder::new(std::fs::File::create(&path)?);
+        for red in 0..132 {
+            gif.encode_frame(image::Frame::from_parts(
+                RgbaImage::from_pixel(8, 1, Rgba([red, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(1000, 1),
+            ))?;
+        }
+        drop(gif);
+        let timeline = Arc::new(asakoview_image::timeline(&path, || true)?.unwrap());
+        let (send, commands) = mpsc::channel();
+        let (tx, rx) = async_channel::bounded(1);
+        let request = |target, wait| {
+            send.send(Request {
+                rev: 0,
+                target,
+                pause: true,
+                due: Instant::now() + Duration::from_secs(wait),
+            })
+            .unwrap()
+        };
+        request(Some(0), 0);
+        let worker = std::thread::spawn(move || {
+            run(
+                &path,
+                Default::default(),
+                Default::default(),
+                timeline,
+                commands,
+                &Demand::default(),
+                &tx,
+            )
+        });
+        let mut ids = vec![];
+        for i in 0..128 {
+            if i > 0 {
+                request(Some(i), 0);
+            }
+            let Event::Present(frame) = rx.recv_blocking()?? else {
+                panic!("未满不淘汰")
+            };
+            ids.push(frame.pixels.id);
+        }
+        for (i, id) in ids.iter().take(4).enumerate() {
+            // 先命中最老帧，下一次预解码会逐出当前画面；在截止前打断。
+            request(Some(i), 0);
+            let Event::Present(frame) = rx.recv_blocking()?? else {
+                panic!()
+            };
+            assert_eq!(frame.pixels.id, *id);
+            request(Some(128 + i), 60);
+            let Event::Evicted(images) = rx.recv_blocking()?? else {
+                panic!("应在等候前交接")
+            };
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].id, *id);
+            request(None, 0);
+        }
+        drop(send);
+        drop(rx);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn prefilter_observes_seek_revision_and_deadline() {
+        let demand = Demand::default();
+        demand.size.store((2 << 32) | 1, Ordering::Relaxed);
+        let mut pixels = RgbaImage::new(8, 1);
+        pixels[(3, 0)] = Rgba([255, 0, 0, 255]);
+        let original = raster::texture(pixels);
+        let mut request = Request {
+            rev: 0,
+            target: Some(0),
+            pause: false,
+            due: Instant::now() + Duration::from_secs(2),
+        };
+        let filtered = demand.prepare(&original, request).unwrap();
+        assert_eq!(filtered.as_bytes(0).unwrap(), [0, 0, 255, 64, 0, 0, 0, 0]);
+        assert_eq!(original.as_bytes(0).unwrap().len(), 32);
+        demand.revision.store(1, Ordering::Relaxed);
+        assert!(demand.prepare(&original, request).is_none());
+        request.rev = 1;
+        request.due = Instant::now();
+        assert!(demand.prepare(&original, request).is_none());
     }
 }

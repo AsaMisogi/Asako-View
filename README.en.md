@@ -8,10 +8,11 @@
   </p>
   <p><strong>A fast, quiet, native Windows workbench for reading and lightweight editing across formats</strong></p>
   <p>
-    Built natively with <strong>Rust + GPUI + PDFium</strong>. Read and annotate PDFs and e-books, browse massive images and animations, batch-edit photos, write Markdown and code, and lightly edit Word and Excel — all inside one cohesive window.
+    Built natively with <strong>Rust + GPUI + PDFium</strong>. Read and annotate PDFs and e-books, view PPT / PPTX presentations offline, browse massive images and animations, batch-edit photos, write Markdown and code, and lightly edit Word and Excel — all inside one cohesive window.
   </p>
   <p>
     Windows x64 Native ·
+    <a href="LICENSE">MIT License</a> ·
     Author: <strong>朝禊ASOGI</strong> ·
     <a href="https://space.bilibili.com/315312">Bilibili</a> ·
     <a href="https://github.com/AsaMisogi/Asako-View">GitHub Repository</a>
@@ -26,7 +27,7 @@
 
 ## Why AsakoView?
 
-- **One window for daily reading and light editing**: Manage PDFs, images & animations, Markdown, plain text, code, JSON, Word, Excel, e-books, and comics in unified tabs instead of juggling half a dozen apps.
+- **One window for daily reading and light editing**: Manage PDFs, PPT / PPTX presentations, images & animations, Markdown, plain text, code, JSON, Word, Excel, e-books, and comics in unified tabs instead of juggling half a dozen apps.
 - **Native speed, smooth even on huge files**: No embedded browser engine. Hundreds of PDF pages are rasterized on demand; smooth zooming up to **6400%** keeps fine text razor-sharp, and multi-hundred-megapixel canvases stream lossless tiles for only what is visible.
 - **Flexible split view, read side by side**: Drag any tab to the left or right edge of the viewport to compare side by side, add more panes, switch to top/bottom stacking, enable synchronized scrolling, tear off independent windows, or press `F10` for a frameless floating content window.
 - **Non-destructive by default**: Single-image editing exports copies; batch editing defaults to copies and asks for explicit confirmation before overwriting originals. In-place saves for text, Office, and PDF verify disk versions first and write via atomic temp-file replacement. All settings and annotations are stored separately from the application binaries.
@@ -62,7 +63,7 @@ Click **`+`** (`Ctrl+T`) or press `Alt+Home` to visit the Desk Home: drag and dr
   <img src="docs/media/02-home-welcome.png" alt="AsakoView Desk Home with six blank draft cards and recent reading shelf" width="96%" />
 </p>
 
-Press **`Ctrl+Shift+E`** while reading to open the **File Tree** (supports OneDrive and cloud-synced folders; single-click replaces the current tab, `Ctrl+Click` or `+` opens a new tab while keeping unsaved edits). Toggle **Show all files** to browse unfamiliar or extensionless files. Press **`Ctrl+F`** for live search with an expandable **Results list** showing surrounding context. Right-click selected text to find in document or open a Bing lookup in your system browser.
+Press **`Ctrl+Shift+E`** while reading (or drop a multi-level folder) to open the **File Tree** (supports OneDrive and cloud-synced folders): clicking deep files switches the document in place and highlights the selection while **preserving your parent folder root, expanded branches, and scroll position** (`Ctrl+Click` or `+` inherits the current view into a new tab while keeping unsaved edits). Includes an always-available **Go up (`↑`)** button, clickable breadcrumbs, **Set as root folder**, **Locate current file**, and **Return to starting folder**. Toggle **Show all files** to browse unfamiliar or extensionless files. Press **`Ctrl+F`** for live search with an expandable **Results list** showing surrounding context. Right-click selected text to find in document or open a Bing lookup in your system browser.
 
 <p align="center">
   <img src="docs/media/12-tree-find.png" alt="Directory file tree on the left with live in-document search and results list on the right" width="96%" />
@@ -115,7 +116,7 @@ The top **Page layout** menu brings together **Single / Double-page spread** (wi
 
 Drop any image to browse the entire folder smoothly in a **single tab**: sort by modified time, name, size, or type (ascending/descending), switch to equal-height double-page spread, zoom around the cursor with a **corner minimap navigator**, and customize navigation keys and scroll wheel bindings. Massive images (including 500 MB+ PSD/PSB and multi-hundred-megapixel PNG/JPG) stream lossless tiles on demand, retain their pyramid across rotations, and render at true 100% (`Ctrl+0`) detail. Windows WIC decoding preserves EXIF orientation and embedded ICC color profiles.
 
-- **Viewing controls**: Free panning even at fit zoom (toggle **Confine pan** or press `Ctrl+2` to re-center). Five canvas backgrounds (light/dark checkerboard, black, white, theme). **Image info** displays local timestamps, format, dimensions, and EXIF metadata.
+- **Viewing controls**: Free panning even at fit zoom (toggle **Confine pan** or press `Ctrl+2` to re-center). Five canvas backgrounds (light/dark checkerboard, black, white, theme) backed by alpha-weighted, tile-clamped GPU sampling so transparent GIFs, PNGs, and SVGs stay crisp with zero dark or color fringing. **Image info** displays local timestamps, format, dimensions, and EXIF metadata.
 - **Slideshow & color management**: Classic collapsible bottom bar (or lockable floating bar in settings), wrap-around navigation, customizable slideshow interval or target FPS (24/30/45/60 FPS synced to display refresh), plus display RGB ICC color management (Original, sRGB, Display P3, Adobe RGB, or custom monitor ICC).
 
 <p align="center">
@@ -131,7 +132,7 @@ Multi-frame **GIF, animated WebP, and APNG** files automatically reveal an **ani
 Right-click images in Windows File Explorer to choose **Edit with AsakoView** or **Batch edit with AsakoView** (configurable in **Settings → File types** as direct top-level items, a submenu, or disabled).
 
 - **Single-image editor (`Ctrl+E`)**: Crop, rotate, flip, draw with pen/arrows, apply mosaic/Gaussian blur, place multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
-- **Batch editor**: Opens in an independent window. Check files (`Shift+Click` range select), inspect per-image crops, preview encoded output and file size with real-time quality/lossless adjustment, configure folders, prefixes/suffixes, and sequential numbering, and track per-file progress. Defaults to non-destructive copies; in-place overwrite requires explicit re-confirmation.
+- **Batch editor**: Opens in an independent window. Check files (`Shift+Click` range select), inspect per-image crops, preview encoded output and file size with real-time quality/lossless adjustment, configure folders, prefixes/suffixes, and sequential numbering, track per-file progress, and retry only failed or unfinished items in one click. Defaults to non-destructive copies; in-place overwrite requires explicit re-confirmation.
 
 <p align="center">
   <img src="docs/media/26-image-batch.png" alt="Batch image editor with file selection, crop preview, naming, and output settings" width="96%" />
@@ -162,8 +163,9 @@ Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with 
 
 ---
 
-### 6. E-books, Direct Comic Rendering & Office Light Editing
+### 6. Presentations (PPT / PPTX), E-books, Comics & Office Light Editing
 
+- **Offline PPT / PPTX Presentation Reader**: Open `.pptx`, `.ppsx`, `.potx`, `.ppt`, `.pps`, `.pot`, and static read-only `.pptm`, `.ppsm`, `.potm` (macros are never executed) without installing Microsoft Office. The built-in Rust layout engine preserves slide aspect ratios, theme colors, master/layout inheritance, backgrounds, cropped images, merged tables, and searchable CJK/Latin text with smooth zoom, text selection, full-text search, chapter outline, thumbnails, split view, `F10` borderless view, extracted text, and a collapsible bottom **Speaker notes** panel. Legacy `.ppt` files open with an offline structured preview, and when PowerPoint or LibreOffice is installed locally, you can explicitly click to view native-app layout on demand. Original decks are strictly read-only, with `Ctrl+Shift+S` export to PDF copies.
 - **E-books & Comics**: Opening EPUB, FB2, MOBI, AZW, or AZW3 immediately shows an **opening excerpt** while paginating the full book in the background (powered by optional local Calibre, installable on demand from **Settings → Add-ons**). Standard JPEG **CBZ** comics paginate directly at original quality without external tools. Full books share the complete PDF zoom, double-page, outline, search, and annotation engine while leaving original e-books untouched.
 
 <p align="center">
@@ -191,9 +193,9 @@ Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (
 
 <br />
 
-- **Plugins & Themes**: Discover public `asakoview-plugin` GitHub repositories in **Settings → Plugins → Marketplace**, install zero-code `theme.toml` themes or Rhai script plugins (disabled by default until reviewed), inspect the built-in Console log, or start with `--safe-mode`.
-- **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (322 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click.
-- **Signed Updates & `.asakoviewbak` Backups**: Automatic background update check on startup with clear Home & Titlebar reminder buttons that jump straight to Settings → About (optional, never auto-installs without your approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with automatic rollback, and one-click backup/restore of your settings, annotations, and plugins.
+- **Plugins & Themes**: Discover public `asakoview-plugin` GitHub repositories in **Settings → Plugins → Marketplace**, install zero-code `theme.toml` themes or Rhai script plugins, inspect the built-in Console log, or start with `--safe-mode`. Marketplace plugins start disabled; manually copied plugins may run when scanned. Scripts run with your Windows account's permissions and can read or change files and run commands — enable only plugins you trust.
+- **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (331 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click. Note: Windows 11 modern context menu items require the Explorer extension from the installer (otherwise Explorer falls back to the classic menu).
+- **Signed Updates & `.asakoviewbak` Backups**: Automatic background update check on startup with clear Home & Titlebar **View update** buttons that jump straight to Settings → About (optional, never auto-downloads or installs without approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with rollback support, and one-click backup/restore of your settings, annotations, and plugins.
 
 </details>
 
@@ -201,11 +203,12 @@ Switch effortlessly between **Paper**, **Sepia**, **Obsidian**, and **Midnight (
 
 ## Supported Formats Overview
 
-AsakoView recognizes **322 file extensions** (plus 37 common extensionless filenames like `README`, `Makefile`, and `Dockerfile`) across 8 categories:
+AsakoView recognizes **331 file extensions** (plus 37 common extensionless filenames like `README`, `Makefile`, and `Dockerfile`) across 9 categories:
 
 | Category | Common Formats | Notes |
 | :--- | :--- | :--- |
 | **PDF** | `.pdf` | Built-in PDFium engine with zooming, spreads, AcroForm rendering, search, annotations, and atomic write-back |
+| **Presentations (PPT)** | `.pptx` `.ppsx` `.potx` `.ppt` `.pps` `.pot` `.pptm` `.ppsm` `.potm` | Built-in offline vector layout & legacy preview with search and speaker notes; optional local PowerPoint / LibreOffice layout view; macros never run |
 | **Built-in Images & Animations** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | Works out of the box; PSD/PSB read 8/16-bit RGB & grayscale composites; `.svg` opens in source mode with one-click image preview |
 | **Windows System Codecs** | `.heic` `.heif` `.avif` `.jxl` `.jp2` `.jxr` and Camera RAW (`.dng` `.arw` `.cr2` `.cr3` `.nef` `.orf` `.raf` `.rw2`, etc.) | Uses installed Windows WIC codecs with EXIF orientation and ICC profile support |
 | **E-books & Comics** | `.cbz` `.epub` `.mobi` `.azw` `.azw3` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` | Standard JPEG `.cbz` paginates directly; reflowable e-books use optional local Calibre |
@@ -221,12 +224,12 @@ AsakoView recognizes **322 file extensions** (plus 37 common extensionless filen
 ### Download & Run
 Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/releases):
 
-- **Installer (Recommended)**: Run `AsakoView-vX.Y.Z-Setup-x64.exe` (installs to `C:\Program Files\AsakoView` by default). Choose desktop shortcut, start on sign-in, and file formats to register. Upgrades require no PC reboot, and your reading progress, annotations, and settings are always preserved.
-- **Portable ZIP**: Extract `AsakoView-vX.Y.Z-win64.zip` to any writable folder and run **`asako-view.exe`**. Both editions share the same per-user data directory (`%APPDATA%\AsakoView\`).
+- **Installer (Recommended)**: Run `AsakoView-vX.Y.Z-Setup-x64.exe` (installs to `C:\Program Files\AsakoView` by default). The installer requires administrator approval. Choose desktop shortcut, start on sign-in, and file formats to register. Upgrades require no PC reboot, and your reading progress, annotations, and settings remain in your user data directory. If the previous version is still running, save your work, press `Ctrl+Q` or quit from the system tray, then select **Retry**.
+- **Portable ZIP**: Extract `AsakoView-vX.Y.Z-win64.zip` to any writable folder and run **`asako-view.exe`**. Both editions share the same per-user data directory (`%APPDATA%\AsakoView\`) with cross-process lock coordination.
 
 > **Privacy & Optional Components**
-> - All document reading, editing, and annotation runs **100% locally**. User data stays in `%APPDATA%\AsakoView\`.
-> - By default, the app performs one silent version check 2 seconds after launch and displays a clear update button on the Home screen and Titlebar when a new version is available (can be turned off in **Settings → About**; it never auto-downloads or auto-installs). Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
+> - Document reading, editing, and annotation run **locally**, with personal data stored in `%APPDATA%\AsakoView\` (third-party script plugins run with your Windows account permissions).
+> - By default, the app performs one silent version check 2 seconds after launch using the default **Mirror first** route (tries public proxy `gh-proxy.org` and falls back to GitHub) and displays a **View update** button on the Home screen and Titlebar when a new version is available. You can switch to **GitHub only** or disable automatic checks in **Settings → About**; it never auto-downloads or auto-installs. Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
 
 ### Essential Shortcuts
 
@@ -243,7 +246,10 @@ Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/r
 | `Ctrl + G` | Jump to PDF page or image index |
 | `Ctrl + S` / `Ctrl + Shift + S` | Save document or annotations / Save as |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (Text, PDF annotations, Image Editor) |
+| `Wheel` / `Ctrl + Wheel` | Scroll / zoom documents (in Image Viewer: wheel zooms and `Ctrl+Wheel` switches images by default; customizable in Settings) |
 | `Ctrl + =` / `-` / `0` / `1` / `2` | Zoom in / out / 100% actual size / fit width / fit page |
+| `Ctrl + Alt + =` / `-` / `0` | Increase / decrease / reset text reading font size |
+| `Ctrl + Alt + [` / `]` / `Alt + Z` | Adjust text reading margins / toggle source word wrap |
 | `V` / `H` / `P` | PDF select text / hand pan / freehand ink |
 | `Ctrl + K` / `Ctrl + ,` / `Ctrl + Q` | Command palette / Settings / Quit app completely |
 
@@ -268,13 +274,15 @@ cargo build --release -p asakoview-app
 .\target\release\asako-view.exe
 ```
 
+You can also double-click [启动AsakoView.bat](启动AsakoView.bat) or drag files onto it after building.
+
 </details>
 
 ---
 
-## Documentation (Chinese)
+## Documentation & License
 
-- **User Guides**:
+- **User Guides (Chinese)**:
   [Image Engine & Formats](docs/IMAGE_ENGINE.md) ·
   [Image Editing & Batch Export](docs/IMAGE_EDIT.md) ·
   [E-books & Comics](docs/EBOOK.md) ·
@@ -284,6 +292,7 @@ cargo build --release -p asakoview-app
   [Plugins & Custom Themes](docs/PLUGINS.md) ·
   [Sample Plugins](plugins/README.md) ·
   [Design System](docs/DESIGN_SYSTEM.md)
-- **Architecture & Releases**:
+- **Architecture, Releases & License**:
   [Architecture Overview](docs/ARCHITECTURE.md) ·
-  [Changelog](CHANGELOG.md)
+  [Changelog](CHANGELOG.md) ·
+  [MIT License](LICENSE)

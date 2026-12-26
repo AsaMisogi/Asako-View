@@ -223,8 +223,29 @@ impl WorkspaceWindow {
             } else {
                 SavePdf
             };
+            if let Some(s) = tab(cx, id).pdf().filter(|s| s.deck.is_some()) {
+                let path = s.meta.path.clone();
+                let text = m
+                    .entry(tr("以文本打开"), "file", cx)
+                    .cursor_pointer()
+                    .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.load_at(vec![path.clone()], None, tree::OpenAt::ExplicitText, w, cx)
+                    }));
+                m.items.push(text.into_any_element());
+            }
             m.item(tr("保存"), "save", save(false), "Ctrl+S", cx);
-            m.item(tr("另存为…"), "copy", save(true), "Ctrl+Shift+S", cx);
+            m.item(
+                if tab(cx, id).pdf().is_some_and(|s| s.deck.is_some()) {
+                    tr("另存为 PDF 副本")
+                } else {
+                    tr("另存为…")
+                },
+                "copy",
+                save(true),
+                "Ctrl+Shift+S",
+                cx,
+            );
             m.item(
                 tr("编码与换行符…"),
                 "keys",
@@ -1102,8 +1123,18 @@ impl WorkspaceWindow {
             let mut segment = row().flex_none().rounded(px(9.)).bg(t.chrome).p(px(2.));
             for (index, (name, cmd)) in options.into_iter().enumerate() {
                 let on = current == cmd;
+                // 紧凑菜单只有 88 px；英文完整说明留在提示里，以免两侧按钮互相遮挡。
+                let short = i18n::column() == 2 && (compact || c.ui_font_scale > 1.1);
+                let label = match cmd {
+                    Order(SpreadOrder::LeftToRight) if short => tr("首页在左"),
+                    Order(SpreadOrder::RightToLeft) if short => tr("首页在右"),
+                    _ => name,
+                };
                 segment = segment.child(
-                    action(live, name, cmd, on, cx)
+                    action(live, label, cmd, on, cx)
+                        .when(live && label != name, |r| {
+                            r.tooltip(move |_, cx| cx.new(|_| Tip::text(name.into())).into())
+                        })
                         .id(gpui::SharedString::from(format!(
                             "layout-{compact}-{cmd:?}"
                         )))
@@ -1443,7 +1474,15 @@ impl WorkspaceWindow {
                 (SavePdf(false), tr("保存到 PDF"), "save", "Ctrl+S"),
                 (
                     SavePdf(true),
-                    tr("另存带标注副本"),
+                    if self
+                        .nav
+                        .reading()
+                        .is_some_and(|id| tab(cx, id).pdf().is_some_and(|s| s.deck.is_some()))
+                    {
+                        tr("另存为 PDF 副本")
+                    } else {
+                        tr("另存带标注副本")
+                    },
                     "save as export",
                     "Ctrl+Shift+S",
                 ),
@@ -1980,7 +2019,37 @@ impl WorkspaceWindow {
                     .bottom(px(85. - 6. * (1. - show)))
                     .opacity(show)
                     .justify_center()
-                    .child(panel(t).max_w(px(500.)).px_3().py_2().child(msg)),
+                    .child(
+                        panel(t)
+                            .max_w(px(500.))
+                            .px_3()
+                            .py_2()
+                            .child(msg.clone())
+                            .when_some(
+                                self.failed_deck
+                                    .as_ref()
+                                    .filter(|(_, m)| *m == msg)
+                                    .map(|(p, _)| p.clone()),
+                                |d, path| {
+                                    d.child(
+                                        row()
+                                            .id("deck-as-text")
+                                            .cursor_pointer()
+                                            .text_color(t.accent)
+                                            .child(tr("以文本打开"))
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.load_at(
+                                                    vec![path.clone()],
+                                                    None,
+                                                    tree::OpenAt::ExplicitText,
+                                                    w,
+                                                    cx,
+                                                )
+                                            })),
+                                    )
+                                },
+                            ),
+                    ),
             );
         }
         root

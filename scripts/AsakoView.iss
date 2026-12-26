@@ -155,6 +155,7 @@ Name: "epub"; Description: "EPUB  (.epub)"; GroupDescription: "{cm:Books}"
 Name: "cbz"; Description: "CBZ  (.cbz)"; GroupDescription: "{cm:Books}"
 Name: "txt"; Description: "Text  (.txt)"; GroupDescription: "{cm:Books}"
 Name: "md"; Description: "Markdown  (.md)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "presentation"; Description: "PowerPoint  (.pptx / .ppt / .pps / .pot …)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 Name: "office"; Description: "Word / Excel  (.docx / .xlsx)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 Name: "kindle"; Description: "Kindle  (.mobi / .azw / .azw3)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 
@@ -344,6 +345,7 @@ begin
   AddFormat('webp', 'webp');
   AddFormat('tif', 'tif,tiff');
   AddFormat('office', 'docx,xlsx');
+  AddFormat('presentation', 'pptx,ppsx,potx,ppt,pps,pot,pptm,ppsm,potm');
   AddFormat('kindle', 'mobi,azw,azw3');
   { 应用和安装器共用一份扩展名白名单及注册实现。已注册项随目录迁移。 }
   Args := '--register-formats=' + Formats;

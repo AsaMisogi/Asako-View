@@ -60,13 +60,25 @@ impl std::fmt::Display for ApprovalFailed {
 }
 impl std::error::Error for ApprovalFailed {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Ready {
     pub path: PathBuf,
     pub can_install: bool,
 }
 
 impl Ready {
+    /// 目录可能仍在，但用户已经移走其中一个文件。这里只检查重试所需文件；
+    /// 真正安装仍须重新验签和核对清单，不能用存在性检查替代。
+    pub fn is_present(&self) -> bool {
+        let Some(stage) = self.path.parent() else {
+            return false;
+        };
+        plain_dir(stage)
+            && plain_dir(&self.path)
+            && FILES.iter().all(|file| plain_file(&self.path.join(file)))
+            && (!self.can_install || plain_file(&stage.join(MANIFEST)))
+    }
+
     /// 在所有未保存检查通过后调用。返回成功才允许旧进程退出。
     pub fn restart(&self) -> Result<()> {
         let root = root()?;
@@ -116,6 +128,26 @@ impl Ready {
     }
 }
 
+/// 不能跟随目录联接或其他重解析点，尤其不能让管理员助手越过安装目录。
+fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    Some(meta)
+}
+fn plain_dir(path: &Path) -> bool {
+    plain_metadata(path).is_some_and(|m| m.is_dir())
+}
+fn plain_file(path: &Path) -> bool {
+    plain_metadata(path).is_some_and(|m| m.is_file())
+}
+
 fn stage_name(s: &str) -> bool {
     s.strip_prefix(".asakoview-update-").is_some_and(|id| {
         (4..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -145,7 +177,11 @@ pub fn started() {
 pub fn cleanup_old_stages() {
     let current = env::var(ACK).ok();
     let mut bases = Vec::new();
-    if let Ok(dir) = root() {
+    // 即使阅读器碰巧正以管理员身份运行，也不得按“超过一天”删除系统安装区。
+    // 只有维护助手能确认私有备份是否已完成；用户侧只管理下载区与便携版。
+    if let Ok(dir) = root()
+        && matches!(dir.join(MAINTENANCE).try_exists(), Ok(false))
+    {
         bases.push(dir);
     }
     if let Ok(dl) = downloads()
@@ -154,6 +190,9 @@ pub fn cleanup_old_stages() {
         bases.push(dl);
     }
     for base in bases {
+        if !plain_dir(&base) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&base) else {
             continue;
         };
@@ -165,13 +204,25 @@ pub fn cleanup_old_stages() {
                 continue;
             }
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let Some(meta) = plain_metadata(&path) else {
                 continue;
             };
-            if !meta.is_dir() || path.join("update-error.txt").exists() {
+            if !meta.is_dir()
+                || ["update-error.txt", "launch-failed", "ready", "launch"]
+                    .iter()
+                    .any(|file| path.join(file).try_exists().unwrap_or(true))
+            {
                 continue;
             }
-            let finished = path.join("started").is_file();
+            let finished = plain_file(&path.join("started"));
+            // 未回执且已开始替换的便携版也可能需要恢复；过期只淘汰未使用的下载。
+            if !finished
+                && [BACKUP, HELPER]
+                    .iter()
+                    .any(|file| path.join(file).try_exists().unwrap_or(true))
+            {
+                continue;
+            }
             let stale = meta
                 .modified()
                 .ok()

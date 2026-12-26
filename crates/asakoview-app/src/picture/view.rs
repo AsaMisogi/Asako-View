@@ -46,7 +46,17 @@ fn paint_ground(
         while origin.x < area.right() {
             let b = Bounds::new(origin, size(px(256.), px(256.)));
             let padded = Bounds::new(origin - point(px(1.), px(1.)), size(px(258.), px(258.)));
-            let _ = w.paint_image(b, padded, Default::default(), texture.clone(), 0, false);
+            // paint_image 的子矩形会收紧源纹素边界。只裁目的区域，让采样仍能看到保护边。
+            w.with_content_mask(Some(gpui::ContentMask { bounds: b }), |w| {
+                let _ = w.paint_image(
+                    padded,
+                    padded,
+                    Default::default(),
+                    texture.clone(),
+                    0,
+                    false,
+                );
+            });
             origin.x += px(256.);
         }
         origin.y += px(256.);
@@ -553,7 +563,11 @@ impl WorkspaceWindow {
         for path in p.visible() {
             let a = &p.assets[path];
             if let Some(e) = &a.error {
-                errors.push(e.clone());
+                errors.push(format!(
+                    "{} · {}",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    diagnostics::reason(e)
+                ));
                 system |= path
                     .extension()
                     .and_then(|s| s.to_str())

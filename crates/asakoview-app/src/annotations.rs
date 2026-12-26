@@ -6,13 +6,18 @@ use asakoview_core::annotation::{
 };
 use gpui::Rgba;
 use std::{
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 
 /// Sidecar 单写者是整个应用共享的，按 UI 提交顺序重放增量。每次松笔只复制
 /// 这一笔和页索引，不在主线程克隆整本书，更不把 PDF 原件路径交给写入函数。
 struct Change {
+    generation: u64,
     book: PathBuf,
     layer: NativeLayer,
     // None 表示仅更新 PDF 写回基线；Some((id,None)) 表示删除。
@@ -44,17 +49,21 @@ struct Sidecar {
     status: Arc<Mutex<WriteStatus>>,
 }
 impl Sidecar {
-    fn start(path: PathBuf, initial: &Notebook) -> Self {
-        let mut mirror = Notebook {
-            books: initial.books.clone(),
-            layers: initial.layers.clone(),
-        };
+    fn start(
+        path: PathBuf,
+        initial: &Notebook,
+        base: Arc<Mutex<Notebook>>,
+        persisted: Arc<AtomicU64>,
+        mut generation: u64,
+    ) -> Self {
+        let mut mirror = initial.clone();
         let (tx, rx) = mpsc::channel::<Option<Change>>();
         let status = Arc::new(Mutex::new(WriteStatus::default()));
         let signal = status.clone();
         let worker = thread::spawn(move || {
             while let Ok(first) = rx.recv() {
                 if let Some(first) = first {
+                    generation = first.generation;
                     first.apply(&mut mirror);
                 }
                 // 短突发合并；连续书写时也至多等 450ms。断开发送端会立即
@@ -68,13 +77,24 @@ impl Sidecar {
                         break;
                     };
                     if let Some(change) = change {
+                        generation = change.generation;
                         change.apply(&mut mirror);
                     }
                 }
-                let error = mirror
-                    .save(&path)
-                    .err()
-                    .map(|e| trf!("本地标注未保存，下次编辑时重试：{e:#}", [e]));
+                let mut before = base.lock().unwrap();
+                let error = match mirror.merge_save(&before, &path) {
+                    Ok(()) => {
+                        before.clone_from(&mirror);
+                        // 只有原子替换成功，才承认本批最后一笔已经安全落盘。
+                        persisted.store(generation, Ordering::Release);
+                        None
+                    }
+                    Err(e) if e.is::<asakoview_core::annotation::MergeConflict>() => {
+                        Some(tr("另一副本改动了同一条标注，请导出保留当前版本").into())
+                    }
+                    Err(e) => Some(trf!("本地标注未保存，下次编辑时重试：{e:#}", [e])),
+                };
+                drop(before);
                 let mut state = signal.lock().unwrap();
                 if state.error != error {
                     if let Some(msg) = &error {
@@ -166,6 +186,10 @@ pub struct Notes {
     // 同一页原位修改也要刷新进度轨，不能只比较标注总数。
     pub revision: u64,
     writer: Option<Sidecar>,
+    pub queued: u64,
+    persisted: Arc<AtomicU64>,
+    // 暂停写者后仍需保存最后一次成功提交的基线；失败的批次要能整批重试。
+    base: Arc<Mutex<Notebook>>,
     paused: bool,
     pub write_error: Option<String>,
     pub memory_warning: Option<&'static str>,
@@ -176,20 +200,42 @@ pub struct Notes {
 }
 pub const WRITING: &str = "正在将标注写入文档，请稍候…";
 
+// 旧版的 max+1 在两个相同快照上一定撞号。保留单进程递增次序，
+// 用微秒和进程号区分共享资料库的新笔画；极端同号由三方合并检测，不覆盖。
+fn next_id(last: u64, items: &[LocalMark]) -> u64 {
+    // 从 2020 年起算，留足 TOML 有符号整数的时间范围。
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH + Duration::from_secs(1_577_836_800))
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let mut id = ((us << 12) | u64::from(std::process::id() & 4095)).max(last + 1);
+    while items.iter().any(|m| m.annotation.id == id) {
+        id += 1;
+    }
+    id
+}
+
 impl Notes {
     pub fn load(path: PathBuf) -> Self {
         match Notebook::load(&path) {
-            Ok(notebook) => Self {
-                writer: Some(Sidecar::start(path, &notebook)),
-                notebook,
-                ..Default::default()
-            },
+            Ok(notebook) => {
+                let mut notes = Self::restored(notebook);
+                notes.resume(path);
+                notes
+            }
             Err(e) => Self {
                 error: Some(trf!("本地标注读取失败，未覆盖原文件：{e}", [e])),
                 ..Default::default()
             },
         }
     }
+    pub fn unpersisted(&self) -> bool {
+        self.queued != self.persisted.load(Ordering::Acquire)
+    }
+    pub fn export_snapshot(&self) -> Notebook {
+        self.notebook.clone()
+    }
+
     pub fn busy(&self) -> bool {
         !self.saving.is_empty()
     }
@@ -197,6 +243,7 @@ impl Notes {
     pub fn pause(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
         self.paused = true;
         let writer = self.writer.take();
+        let (queued, persisted) = (self.queued, self.persisted.clone());
         move || {
             let writer = writer.ok_or_else(|| anyhow::anyhow!(tr("本地标注不可写")))?;
             let status = writer.status.clone();
@@ -211,17 +258,41 @@ impl Notes {
             if let Some(e) = &s.error {
                 anyhow::bail!("{e}");
             }
+            anyhow::ensure!(
+                persisted.load(Ordering::Acquire) == queued,
+                tr("本地标注不可写")
+            );
             Ok(())
         }
+    }
+    pub fn resume_memory(&mut self) {
+        self.paused = false;
+    }
+    pub fn freeze(&mut self, value: bool) {
+        self.paused = value;
     }
     pub fn resume(&mut self, path: PathBuf) {
         self.paused = false;
         if self.error.is_none() {
-            self.writer = Some(Sidecar::start(path, &self.notebook));
+            let writer = Sidecar::start(
+                path,
+                &self.notebook,
+                self.base.clone(),
+                self.persisted.clone(),
+                self.queued,
+            );
+            writer
+                .status
+                .lock()
+                .unwrap()
+                .error
+                .clone_from(&self.write_error);
+            self.writer = Some(writer);
         }
     }
     pub fn restored(notebook: Notebook) -> Self {
         Self {
+            base: Arc::new(Mutex::new(notebook.clone())),
             notebook,
             ..Self::default()
         }
@@ -233,7 +304,8 @@ impl Notes {
             self.write_error = status.lock().unwrap().error.clone();
         }
     }
-    fn enqueue(&self, path: &Path, id: Option<u64>) -> anyhow::Result<()> {
+    fn enqueue(&mut self, path: &Path, id: Option<u64>) -> anyhow::Result<()> {
+        self.queued += 1;
         if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
             let mark = id.map(|id| {
                 (
@@ -245,6 +317,7 @@ impl Notes {
                 )
             });
             tx.send(Some(Change {
+                generation: self.queued,
                 book: path.to_owned(),
                 mark,
                 layer: self.notebook.layers[path].clone(),
@@ -257,6 +330,9 @@ impl Notes {
         self.histories.remove(&id);
     }
     pub fn list(&self, meta: &DocumentMetadata) -> &[LocalMark] {
+        if meta.kind == DocumentKind::Presentation {
+            return &[];
+        }
         self.notebook
             .books
             .get(&meta.path)
@@ -271,6 +347,7 @@ impl Notes {
         insert: Option<Annotation>,
     ) -> anyhow::Result<()> {
         use Annotate::*;
+        anyhow::ensure!(s.capabilities().canvas_annotations, tr("演示文稿为只读"));
         if self.paused {
             anyhow::bail!(tr("备份期间暂停修改标注"));
         }
@@ -296,9 +373,7 @@ impl Notes {
             h.baseline = Some(items.clone());
         }
         let edit = if let Some(mut a) = insert {
-            h.next = 1 + h
-                .next
-                .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
+            h.next = next_id(h.next, items);
             a.id = h.next;
             if let Mark::Ink { width, .. } = a.mark {
                 h.removed
@@ -357,9 +432,7 @@ impl Notes {
                         ),
                         _ => return Ok(()),
                     };
-                    h.next = 1 + h
-                        .next
-                        .max(items.iter().map(|m| m.annotation.id).max().unwrap_or(0));
+                    h.next = next_id(h.next, items);
                     let excerpt = text.chars[sel.range.clone()]
                         .iter()
                         .map(|c| c.ch)
@@ -694,7 +767,7 @@ impl WorkspaceWindow {
             return None;
         }
         let left = self.active_left() + self.sidebar_width() + 8.;
-        let top = self.active_top(cx) + 6.;
+        let top = self.active_top(cx) + self.deck_top(id, cx) + 6.;
         let extensions: Vec<_> = app(cx)
             .mods
             .catalog
@@ -1025,7 +1098,11 @@ impl WorkspaceWindow {
         let path = &doc(cx, id).meta.path;
         let picker = cx.prompt_for_new_path(
             path.parent().unwrap_or(Path::new(".")),
-            Some(&trf!("{} - 标注.pdf", filename(path))),
+            Some(&if doc(cx, id).deck.is_some() {
+                format!("{}.pdf", filename(path))
+            } else {
+                trf!("{} - 标注.pdf", filename(path))
+            }),
         );
         cx.spawn_in(w, async move |this, cx| {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
@@ -1061,15 +1138,37 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let a = state(cx);
+        if a.blocked() {
+            return;
+        }
         let Some(s) = a.sessions.get(&id).and_then(TabEntry::pdf) else {
             return;
         };
         let meta = s.meta.clone();
+        if meta.kind == DocumentKind::Presentation {
+            if let (Some(reader), Some(target)) = (&s.deck, copy) {
+                let source = reader.copy.clone();
+                return self.export_deck(source, target, cx);
+            }
+            return self.notify(tr("演示文稿为只读"), cx);
+        }
         if let Some(e) = a.notes.error.clone() {
             return self.notify(e, cx);
         }
+        let target = copy.as_deref().map(file_key);
+        if let Some(key) = &target
+            && (a.writing.contains(key)
+                || a.sessions
+                    .values()
+                    .any(|e| e.path().is_some_and(|p| file_key(&p) == *key)))
+        {
+            return self.notify(tr("另一个文档正在使用这个路径"), cx);
+        }
         if !a.notes.saving.insert(meta.path.clone()) {
             return self.notify(tr("正在保存这本书"), cx);
+        }
+        if let Some(key) = &target {
+            a.writing.insert(key.clone());
         }
         let marks = a.notes.list(&meta).to_vec();
         let mut layer = a.notes.layer(&meta.path).unwrap_or_default();
@@ -1089,9 +1188,12 @@ impl WorkspaceWindow {
             let (msg, written) = cx.update(|cx| {
                 let a = state(cx);
                 a.notes.saving.remove(&meta.path);
+                if let Some(key) = target {
+                    a.writing.remove(&key);
+                }
                 let written = !export && result.is_ok();
                 let msg = match result {
-                    Err(e) => trf!("保存失败：{e:#}", [e]),
+                    Err(e) => save::failure(&e),
                     Ok(()) if export => tr("已另存带标注副本 · 原书未改动").into(),
                     Ok(()) => match a.notes.saved(&meta, marks, layer) {
                         Ok(()) if meta.kind == DocumentKind::Epub => {
@@ -1146,7 +1248,7 @@ mod persistence {
     }
 
     #[test]
-    fn first_memory_only_edit_warns_but_does_not_block_exit() -> anyhow::Result<()> {
+    fn memory_only_edit_blocks_real_exit_not_ordinary_save() -> anyhow::Result<()> {
         let mut notes = Notes::default();
         let s = test_session();
         assert!(notes.memory_warning.is_none());
@@ -1155,6 +1257,7 @@ mod persistence {
         add(&mut notes, &s)?;
         assert!(notes.memory_warning.is_none());
         assert!(notes.dirty(&s.meta.path) && !notes.busy());
+        assert!(notes.unpersisted() && notes.pause()().is_err());
         notes.saving.insert(s.meta.path.clone());
         assert!(notes.busy());
         Ok(())
@@ -1171,13 +1274,19 @@ mod persistence {
         }
         notes.commit(&s, Annotate::Undo, None, None)?;
         notes.commit(&s, Annotate::Redo, None, None)?;
-        notes.commit(&s, Annotate::Delete(3), None, None)?;
+        notes.commit(
+            &s,
+            Annotate::Delete(notes.list(&s.meta)[2].annotation.id),
+            None,
+            None,
+        )?;
         notes.saved(
             &s.meta,
             notes.list(&s.meta).to_vec(),
             notes.layer(&s.meta.path).unwrap(),
         )?;
         notes.shutdown();
+        assert!(!notes.unpersisted());
         assert_eq!(Notebook::load(&path)?, notes.notebook);
         assert!(!notes.dirty(&s.meta.path));
         assert_eq!(notes.list(&s.meta).len(), 7);
@@ -1188,11 +1297,16 @@ mod persistence {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("annotations.toml");
         let mut notes = Notes::load(path.clone());
-        std::fs::create_dir(path)?;
+        std::fs::create_dir(&path)?;
         let s = test_session();
         add(&mut notes, &s)?;
-        notes.shutdown();
-        assert!(notes.write_error.is_some());
+        assert!(notes.pause()().is_err());
+        assert!(notes.unpersisted());
+        std::fs::remove_dir(&path)?;
+        notes.resume(path.clone());
+        notes.pause()()?;
+        assert!(!notes.unpersisted());
+        assert_eq!(Notebook::load(&path)?, notes.notebook);
         assert_eq!(notes.list(&s.meta).len(), 1);
         Ok(())
     }

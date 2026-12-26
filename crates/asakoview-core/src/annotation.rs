@@ -50,7 +50,7 @@ pub struct LocalMark {
     pub annotation: Annotation,
     pub excerpt: String,
 }
-#[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notebook {
     /// 旧版只有 books：没有同步记录的非空标注均视为待写回。
     #[serde(default)]
@@ -90,10 +90,102 @@ impl Notebook {
             Err(e) => Err(e.into()),
         }
     }
+    /// base 始终是上次成功提交的**本地**视图，不是合并结果。否则下一次
+    /// 仅因本窗口没见过另一副本新增的笔迹，就会把那些笔迹当成删除。
+    pub fn merge_save(&self, base: &Self, path: &Path) -> anyhow::Result<()> {
+        let _guard = crate::storage::lock_data(path.parent().unwrap_or(Path::new(".")))?;
+        let mut disk = Self::load(path)?;
+        let books = self
+            .books
+            .keys()
+            .chain(self.layers.keys())
+            .chain(base.books.keys())
+            .chain(base.layers.keys())
+            .collect::<std::collections::BTreeSet<_>>();
+        for book in books {
+            let before = base.books.get(book).map(Vec::as_slice).unwrap_or_default();
+            let after = self.books.get(book).map(Vec::as_slice).unwrap_or_default();
+            let layer = self.layers.get(book);
+            if before == after && base.layers.get(book) == layer {
+                continue;
+            }
+            let marks = disk.books.entry(book.clone()).or_default();
+            let mut latest: std::collections::BTreeMap<_, _> =
+                marks.drain(..).map(|m| (m.annotation.id, m)).collect();
+            let index = |items: &[LocalMark]| {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (m.annotation.id, i))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let (old, new) = (index(before), index(after));
+            for id in old
+                .keys()
+                .chain(new.keys().filter(|id| !old.contains_key(id)))
+            {
+                let prev = old.get(id).map(|&i| &before[i]);
+                let next = new.get(id).map(|&i| &after[i]);
+                if prev == next {
+                    continue;
+                }
+                // 同一笔的改写与删除不能用提交顺序猜测用户意图，交回 UI 导出或重试。
+                anyhow::ensure!(
+                    latest.get(id) == prev || latest.get(id) == next,
+                    MergeConflict
+                );
+                if let Some(m) = next {
+                    latest.insert(*id, m.clone());
+                } else {
+                    latest.remove(id);
+                }
+            }
+            marks.extend(latest.into_values());
+            marks.sort_by_key(|m| (m.annotation.page, m.annotation.id));
+            if let Some(next) = layer {
+                let mut merged = next.clone();
+                if let Some(other) = disk.layers.get(book)
+                    && (Some(other) != base.layers.get(book) || marks != after)
+                {
+                    // 同一本从空白开始标注时沿用先落盘的归属。不同步清除另一份
+                    // 文档写回留下的页集合，也不能把合并后尚未写回的内容标为干净。
+                    if other.key != next.key && !next.dirty {
+                        return Err(MergeConflict.into());
+                    }
+                    merged.key.clone_from(&other.key);
+                    merged.pages.extend(&other.pages);
+                    merged.dirty |= marks != after;
+                }
+                merged.pages.extend(marks.iter().map(|m| m.annotation.page));
+                disk.layers.insert(book.clone(), merged);
+            } else if base.layers.contains_key(book) && marks.is_empty() {
+                anyhow::ensure!(
+                    !disk.layers.contains_key(book)
+                        || disk.layers.get(book) == base.layers.get(book),
+                    MergeConflict
+                );
+                disk.layers.remove(book);
+            }
+            // 整本移除也按条目做三方合并；别的进程刚加的笔画不能跟着被删。
+            if !self.books.contains_key(book) && marks.is_empty() {
+                disk.books.remove(book);
+            }
+        }
+        disk.save(path)
+    }
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         crate::config::atomic_toml(self, path)
     }
 }
+
+#[derive(Debug)]
+pub struct MergeConflict;
+impl std::fmt::Display for MergeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("annotation merge conflict")
+    }
+}
+impl std::error::Error for MergeConflict {}
 
 /// 只记录本次操作改变的标注。新增时 before=None，删除时 after=None。
 #[derive(Clone, Debug, PartialEq)]

@@ -4,7 +4,7 @@ use crate::{
     install::{self, Ready},
     package::*,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Hash, SHA256};
 use std::{
     fs::{self, File},
@@ -45,6 +45,36 @@ pub struct Offer {
     signed: Vec<u8>,
 }
 
+impl Offer {
+    /// 下载源只影响传输路线，不改变已经验证的清单。失效后可沿新路线重新下载同一版本。
+    pub fn set_source(&mut self, source: Source) {
+        self.source = source;
+    }
+}
+
+/// 按响应状态分类；保留 ureq 的原始错误作为 cause，不靠某种语言的文案决定分支。
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchIssue {
+    NoRelease,
+    RateLimited,
+    Network,
+}
+impl std::fmt::Display for FetchIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for FetchIssue {}
+
+fn fetch_issue(error: ureq::Error, small: bool) -> anyhow::Error {
+    let issue = match &error {
+        ureq::Error::StatusCode(404) if small => FetchIssue::NoRelease,
+        ureq::Error::StatusCode(403 | 429) => FetchIssue::RateLimited,
+        _ => FetchIssue::Network,
+    };
+    anyhow::Error::new(error).context(issue)
+}
+
 /// 只通过 HTTPS 请求公开资产。API 元数据作为未签名开发构建的信任根，禁止重定向。
 fn get(url: &str, api: bool, small: bool) -> Result<ureq::Body> {
     let agent = ureq::Agent::config_builder()
@@ -62,13 +92,8 @@ fn get(url: &str, api: bool, small: bool) -> Result<ureq::Body> {
         )
         .build()
         .new_agent();
-    let res = match agent.get(url).call() {
-        Err(ureq::Error::StatusCode(404)) if small => bail!("暂未找到公开发行包"),
-        Err(ureq::Error::StatusCode(403 | 429)) => bail!("下载源暂时限制访问，请稍后重试"),
-        Err(e) => bail!("无法访问更新源：{e}"),
-        Ok(res) => res,
-    };
-    ensure!(res.status().as_u16() == 200, "服务器未返回正常文件");
+    let res = agent.get(url).call().map_err(|e| fetch_issue(e, small))?;
+    ensure!(res.status().as_u16() == 200, FetchIssue::Network);
     Ok(res.into_body())
 }
 
@@ -90,7 +115,8 @@ fn public_release() -> Result<(String, Blob)> {
     let raw = get(&url, true, true)?
         .with_config()
         .limit(512 * 1024)
-        .read_to_vec()?;
+        .read_to_vec()
+        .context(FetchIssue::Network)?;
     let release: PublicRelease = serde_json::from_slice(&raw)?;
     let tag = release
         .tag_name
@@ -101,7 +127,7 @@ fn public_release() -> Result<(String, Blob)> {
         .assets
         .iter()
         .find(|a| a.name == MANIFEST)
-        .context("最新发行版暂未提供更新清单")?;
+        .context(FetchIssue::NoRelease)?;
     let digest = asset
         .digest
         .as_deref()
@@ -130,7 +156,8 @@ pub fn check(source: Source) -> Result<Option<Offer>> {
         let raw = get(&url, false, true)?
             .with_config()
             .limit(64 * 1024)
-            .read_to_vec()?;
+            .read_to_vec()
+            .context(FetchIssue::Network)?;
         if let Some((_, blob)) = &trusted {
             blob.verify(&raw)?;
         }
@@ -196,7 +223,7 @@ fn receive(
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0;
     loop {
-        let n = input.read(&mut buf)?;
+        let n = input.read(&mut buf).context(FetchIssue::Network)?;
         if n == 0 {
             break;
         }

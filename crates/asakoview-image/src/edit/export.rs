@@ -90,7 +90,10 @@ pub fn export(
         "扩展名与格式不符，请使用 .{}",
         format.extension()
     );
-    ensure!(batch || !path.try_exists()?, "同名文件已存在，请换个文件名");
+    ensure!(
+        batch || !path.try_exists()?,
+        asakoview_core::FileIssue::ImageExists(path.clone())
+    );
     let dir = path.parent().context("无效的输出目录")?;
     let mut staged = stage(source, dir, expected, ops, encoding)?;
 
@@ -102,6 +105,10 @@ pub fn export(
             Err(e) if batch && e.error.kind() == ErrorKind::AlreadyExists => {
                 staged = e.file;
                 target = dir.join(format!("{stem} ({n}).{}", format.extension()));
+            }
+            // 对话框返回到正式提交之间，目标也可能被别的程序抢先创建。
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                return Err(e.error).context(asakoview_core::FileIssue::ImageExists(target));
             }
             Err(e) => return Err(e.error).context("未写入副本，请检查路径和文件名"),
         }

@@ -13,6 +13,7 @@ mod backup;
 mod canvas;
 mod compat;
 mod components;
+mod diagnostics;
 mod ebook;
 mod encoding_menu;
 mod updates;
@@ -34,6 +35,7 @@ mod motion;
 mod overlays;
 mod pdf_source_view;
 mod picture;
+mod presentation;
 mod rail;
 mod routing;
 mod save;
@@ -121,14 +123,8 @@ fn main() -> anyhow::Result<()> {
     if asakoview_update::run_helper()? {
         return Ok(());
     }
-    // 优先读取用户已保存的语言设置，避免安装器升级注册关联与右键菜单时将自选语言重置回系统语言。
-    let saved_lang = asakoview_core::storage::data_dir()
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("settings.toml")).ok())
-        .and_then(|s| toml::from_str::<asakoview_core::config::AppConfig>(&s).ok())
-        .map(|c| c.language)
-        .unwrap_or(asakoview_core::config::Language::System);
-    i18n::apply(saved_lang);
+    // 成功转交不需要语言或配置。仅安装命令、启动错误按需读语言，首窗由 AppState 独占完整读取。
+    i18n::apply(config::Language::System);
     // 安装器只调用白名单注册/卸载操作，不能启动窗口、加载插件或转交给另一个版本。
     #[cfg(windows)]
     if associations::setup()? {
@@ -137,31 +133,52 @@ fn main() -> anyhow::Result<()> {
     let mut test = false;
     let mut text_test = false;
     let mut image_test = false;
+    let mut deck_test = false;
     let mut safe = false;
     let mut minimized = false;
     let mut intent = routing::Intent::Open;
     let mut paths = Vec::new();
     let mut args = std::env::args_os().skip(1);
+    // 冒烟参数无论出现在命令行何处，错误提示都不读取真实配置。
+    let smoke = || {
+        std::env::args_os().skip(1).any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--smoke" | "--smoke-image" | "--smoke-text" | "--smoke-presentation")
+            )
+        })
+    };
+    let startup_tr = |key| {
+        if smoke() {
+            tr(key)
+        } else {
+            i18n::startup_tr(key)
+        }
+    };
     while let Some(arg) = args.next() {
         if arg == "--edit-image" {
             intent = routing::Intent::Edit;
         } else if arg == "--batch-edit" {
             intent = routing::Intent::Batch;
         } else if arg == "--batch-edit-list" {
-            // 配合 Windows 11 右键扩展突破 CreateProcessW 32K 命令行限制，读完即删临时清单。
             intent = routing::Intent::Batch;
-            if let Some(list_path) = args.next() {
-                let list_path = PathBuf::from(list_path);
-                if let Ok(content) = std::fs::read_to_string(&list_path) {
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if !line.is_empty() {
-                            paths.push(PathBuf::from(line));
-                        }
+            let list = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!(startup_tr("缺少图片清单")))?;
+            match read_batch(Path::new(&list), startup_tr) {
+                Ok(items) => paths.extend(items),
+                Err(e) => {
+                    #[cfg(windows)]
+                    if !smoke() {
+                        i18n::startup_language();
+                        instance::alert(&e);
                     }
+                    return Err(e);
                 }
-                let _ = std::fs::remove_file(&list_path);
             }
+        } else if arg == "--smoke-presentation" {
+            test = true;
+            deck_test = true;
         } else if arg == "--smoke-image" {
             test = true;
             image_test = true;
@@ -185,7 +202,7 @@ fn main() -> anyhow::Result<()> {
                     || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
             });
         if !valid {
-            let err = anyhow::anyhow!(tr("批量导出只接受支持的图片格式"));
+            let err = anyhow::anyhow!(startup_tr("批量导出只接受支持的图片格式"));
             #[cfg(windows)]
             if !test {
                 instance::alert(&err);
@@ -202,12 +219,21 @@ fn main() -> anyhow::Result<()> {
             Ok(Some(owner)) => Some(owner),
             Ok(None) => return Ok(()),
             Err(error) => {
+                i18n::startup_language();
                 instance::alert(&error);
                 return Err(error);
             }
         }
     };
-    if image_test {
+    if deck_test {
+        anyhow::ensure!(
+            !image_test
+                && !text_test
+                && paths.len() == 1
+                && DocumentKind::from_path(&paths[0]) == Some(DocumentKind::Presentation),
+            "--smoke-presentation <至少两页且有备注的演示文稿>"
+        );
+    } else if image_test {
         anyhow::ensure!(
             !text_test
                 && paths.len() >= 2
@@ -223,7 +249,7 @@ fn main() -> anyhow::Result<()> {
     let sandbox = if test {
         let dir = tempfile::tempdir()?;
         for (i, path) in paths.iter_mut().enumerate() {
-            let file = if text_test || image_test {
+            let file = if text_test || image_test || deck_test {
                 dir.path().join(format!(
                     "{i}-{}",
                     path.file_name().unwrap_or_default().to_string_lossy()
@@ -292,8 +318,6 @@ placement=["palette"]
             if test {
                 // 冒烟断言使用固定语言，不受 CI 机器系统语言影响。
                 i18n::apply(asakoview_core::config::Language::ZhHans);
-            } else {
-                i18n::apply(app(cx).config.language);
             }
             if image_test {
                 // 复制文件可能保留原始 mtime；测试用文件名前缀保证大图始终排第一。
@@ -340,11 +364,13 @@ placement=["palette"]
                         } else {
                             routing::start(handle, paths, intent, minimized, incoming, cx);
                             asakoview_update::started();
-                            if !safe && app(cx).config.check_updates {
+                            if !safe {
                                 updates::startup(cx);
                             }
                         }
-                        if image_test {
+                        if deck_test {
+                            smoke::deck_run(w, cx, done);
+                        } else if image_test {
                             smoke::image_run(w, cx, done);
                         } else if text_test {
                             smoke::text_run(w, cx, done);
@@ -363,9 +389,97 @@ placement=["palette"]
     anyhow::ensure!(!test || ok.get(), "未完成隐藏真书验证");
     if !text_test
         && !image_test
+        && !deck_test
         && let Some(path) = smoke_settings
     {
         smoke::verify_exit(&path)?;
     }
+    Ok(())
+}
+
+fn read_batch(
+    path: &Path,
+    startup_tr: impl Fn(&'static str) -> &'static str,
+) -> anyhow::Result<Vec<PathBuf>> {
+    use std::io::{BufRead, BufReader};
+    let candidate = storage::batch_candidate(path) && path.symlink_metadata()?.is_file();
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    if candidate {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 读取期间不共享写入/删除，按同一已验证句柄标记删除，避免换名后误删其他文件。
+        options
+            .access_mode(0x80000000 | 0x10000)
+            .share_mode(1)
+            .custom_flags(0x00200000);
+    }
+    let file = options.open(path)?;
+    let mut own = false;
+    let mut paths = Vec::new();
+    for (i, line) in BufReader::new(&file).lines().enumerate() {
+        let line = line?;
+        if i == 0 && line == storage::BATCH_HEADER {
+            own = candidate;
+            continue;
+        }
+        let p = PathBuf::from(line.trim());
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            (!own || p.is_absolute())
+                && (DocumentKind::from_path(&p) == Some(DocumentKind::Image)
+                    || p.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg"))),
+            startup_tr("批量导出只接受支持的图片格式")
+        );
+        paths.push(p);
+    }
+    anyhow::ensure!(!paths.is_empty(), startup_tr("缺少图片清单"));
+    // 旧版 DLL 与手工清单没有专用头，只读不删。
+    if own {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetFileInformationByHandle(
+                    handle: *mut std::ffi::c_void,
+                    class: u32,
+                    data: *const u8,
+                    size: u32,
+                ) -> i32;
+            }
+            // FileDispositionInfo = 4；FILE_DISPOSITION_INFO 仅含一个 BOOLEAN。
+            if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, &1, 1) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(windows))]
+        std::fs::remove_file(path)?;
+    }
+    Ok(paths)
+}
+
+#[test]
+fn shell_handoff_only_cleans_verified_files() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = [dir.path().join("甲.png"), dir.path().join("乙.jpg")];
+    let launch_failure = storage::batch_file(&files)?;
+    let path = launch_failure.path().to_owned();
+    drop(launch_failure);
+    assert!(!path.exists());
+    let list = storage::batch_file(&files)?;
+    let path = list.path().to_owned();
+    assert!(storage::batch_candidate(&path));
+    list.handoff();
+    assert_eq!(read_batch(&path, tr)?, files);
+    assert!(!path.exists());
+    let old = dir.path().join("asakoview-batch-1-2.txt");
+    std::fs::write(&old, files[0].to_str().unwrap())?;
+    assert_eq!(read_batch(&old, tr)?, files[..1]);
+    assert!(old.exists());
+    std::fs::write(&old, "oops.exe")?;
+    assert!(read_batch(&old, tr).is_err() && old.exists());
     Ok(())
 }

@@ -131,7 +131,7 @@ impl WorkspaceWindow {
                 Ok(Some(paths)) => {
                     this.add_members(&name, paths, cx);
                 }
-                Err(e) => this.notify(e.to_string(), cx),
+                Err(e) => this.notify(diagnostics::reason(&e), cx),
                 _ => {}
             });
         })
@@ -165,7 +165,7 @@ impl WorkspaceWindow {
                     this.select_space(name, cx);
                     cx.refresh_windows();
                 }
-                Err(e) => this.notify(e.to_string(), cx),
+                Err(e) => this.notify(diagnostics::reason(&e), cx),
                 _ => {}
             });
         })
@@ -241,7 +241,7 @@ impl WorkspaceWindow {
             .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(true) => this.notify(tr("已保存工作区文件"), cx),
-                Err(e) => this.notify(e.to_string(), cx),
+                Err(e) => this.notify(diagnostics::reason(&e), cx),
                 _ => {}
             });
         })

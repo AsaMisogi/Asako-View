@@ -131,7 +131,7 @@ impl WorkspaceWindow {
 
     fn forget_recent(&mut self, all: bool, cx: &mut Cx) {
         self.modal = Modal::None;
-        if app(cx).backup_busy {
+        if app(cx).blocked() {
             return;
         }
         let a = state(cx);
@@ -197,6 +197,7 @@ impl WorkspaceWindow {
         let kind = match glyph {
             "pdf" => "PDF",
             "book" => tr("电子书"),
+            "presentation" => tr("演示文稿"),
             _ if DocumentKind::from_path(path) == Some(DocumentKind::Word) => "Word",
             _ if DocumentKind::from_path(path) == Some(DocumentKind::Workbook) => "Excel",
             "markdown" => "MD",
@@ -402,10 +403,7 @@ impl WorkspaceWindow {
             .count();
         let keys = width > 630. * c.ui_font_scale;
         let key = |s| if keys { s } else { "" };
-        let update = app(cx)
-            .updates
-            .available_version()
-            .map(|v| (v.to_owned(), app(cx).updates.ready.is_some()));
+        let update = app(cx).updates.reminder();
         let has_update = update.is_some();
         let mut desk = col()
             .w(px(width))
@@ -462,13 +460,7 @@ impl WorkspaceWindow {
                             .child(div().text_color(t.muted).child(tr("阅读与书写"))),
                     ),
             )
-            .when_some(update, |d, (version, ready)| {
-                // 首页更新提醒按钮：发现新版本或已下载待安装时明确提示，点击直达「设置 → 关于」。
-                let label = if ready {
-                    trf!("新版本 v{version} 已就绪 · 点击前往安装", [version])
-                } else {
-                    trf!("发现新版本 v{version} · 点击前往更新", [version])
-                };
+            .when_some(update, |d, (_, label)| {
                 d.child(
                     row()
                         .id("home-update")
@@ -490,7 +482,7 @@ impl WorkspaceWindow {
                         .child(div().size(px(7.)).rounded_full().bg(t.accent))
                         .child(label)
                         .child(icon("next", 13.))
-                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.view_update(w, cx))),
                 )
             })
             .child(

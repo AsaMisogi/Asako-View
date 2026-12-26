@@ -124,6 +124,16 @@ impl Controls<'_, '_> {
                     })
                     .when(b.finished && !b.locked(), |r| {
                         r.child(self.button(tr("重新预览"), Queue(Refresh)))
+                    })
+                    .when(b.finished && b.incomplete, |r| {
+                        let label = if b.pending_rows().any(|(_, i)| i.result.is_none()) {
+                            tr("重试未完成项")
+                        } else {
+                            tr("重试失败项")
+                        };
+                        r.child(self.button(label, Queue(Retry)).when(app(cx).test, |b| {
+                            b.relative().child(view.probe_exact(smoke::BATCH_RETRY))
+                        }))
                     });
             }
         }
