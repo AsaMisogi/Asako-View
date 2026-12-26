@@ -15,12 +15,18 @@ pub fn prepare(root: &Path) -> Result<()> {
 id="probe"
 version="1"
 name="Probe"
+capabilities=["reader"]
 launcher="command:start"
 icon="M4 4L20 12L4 20Z"
 [[commands]]
 id="start"
 title="Start"
 entry="start"
+placement=["palette"]
+[[commands]]
+id="gallery"
+title="Gallery"
+entry="gallery"
 placement=["palette"]
 [[views]]
 id="work"
@@ -32,12 +38,25 @@ handler="echo"
 id="side"
 title="Inspector"
 location="sidebar"
+dock="left"
+width=260
 page="panel.html"
 [[views]]
 id="orbit"
 title="Orbit"
 page="orbit.html"
 extensions=["obj"]
+[[views]]
+id="drawing"
+title="Draft"
+page="draft.html"
+extensions=["dxf"]
+[[views]]
+id="layers"
+title="Layers"
+page="draft.html"
+location="sidebar"
+width=280
 "#,
     )?;
     fs::write(
@@ -45,20 +64,52 @@ extensions=["obj"]
         r#"
 fn start(ctx) { if ctx.doc_path != "" {throw "expected home";} #{action:"open_view",id:"work"} }
 fn echo(ctx) { #{action:"reply",data:ctx.message+"!"} }
+fn gallery(ctx) {
+    if ctx.plugin_data_dir == "" { throw "missing data path"; }
+    let a = path_join(ctx.data_dir, "A.png");
+    let b = path_join(ctx.data_dir, "B.png");
+    #{action:"open_gallery", paths:[b,a,b], page:2}
+}
 "#,
     )?;
     fs::write(
         dir.join("index.html"),
         r#"<meta charset="utf-8"><script>
 const app=window.chrome.webview;
+let opened=false;
 app.addEventListener("message",({data:m})=>{
+  if(m.type==="init" && m.launch?.part===42) app.postMessage({type:"set_title",title:"零件 42"});
   if(m.type==="init" && m.file) app.postMessage({type:"read",id:"a",offset:1,length:2});
   if(m.id==="a" && m.data.base64==="/wI=") app.postMessage({type:"invoke",id:"b",data:"ok"});
-  if(m.id==="b" && m.data==="ok!") app.postMessage({type:"open_view",view:"side"});
+  if(m.id==="b" && m.data==="ok!") {
+    app.postMessage({type:"share",data:{part:42}});
+    app.postMessage({type:"open_view",view:"side"});
+  }
+  if(!opened && m.file && m.peer?.data?.part===42) {
+    opened=true;
+    app.postMessage({type:"new_view",view:"work",data:m.peer.data});
+  }
 });
 </script>"#,
     )?;
-    fs::write(dir.join("panel.html"), "<p>Inspector</p>")?;
+    fs::write(
+        dir.join("panel.html"),
+        r#"<script>
+const app=window.chrome.webview;
+app.addEventListener("message",({data:m})=>{
+  if(m.peer?.data?.part===42) app.postMessage({type:"share",data:m.peer.data});
+  if(m.document?.kind==="image" && m.document.count===3 && m.document.page===2) {
+    app.postMessage({type:"next_page",document:m.document.id});
+  }
+});
+</script>"#,
+    )?;
+    for name in ["A.png", "B.png"] {
+        fs::write(
+            root.join(name),
+            include_bytes!("../../../../assets/icon.png"),
+        )?;
+    }
     // 直接装载随仓库交付的示例；只有脚本在真实内嵌页中读到并解析出三角形后才发信号。
     let orbit = include_str!("../../../../plugins/orbit/index.html").to_string()
         + r#"<script>
@@ -71,6 +122,34 @@ const done=new MutationObserver(()=>{
 done.observe(document.body,{subtree:true,childList:true});
 </script>"#;
     fs::write(dir.join("orbit.html"), orbit)?;
+    // 读真实双层 DXF，点击侧栏首层。只有主画布实际减去一个可见实体才上报成功，
+    // 不能把 HTML 加载完成、侧栏显示了按钮误当成整个往返已经通过。
+    let draft = include_str!("../../../../plugins/draft/index.html").to_owned()
+        + r##"<script>
+(() => {
+  let opened = false, clicked = false;
+  const check = new MutationObserver(() => {
+    const row = document.querySelector("#layerRows button");
+    if (row && !clicked) { clicked=true; row.click(); }
+    if (document.getElementById("entities").textContent!=="2") return;
+    if (!opened) { opened=true; document.getElementById("layers").click(); }
+    if (document.getElementById("visible").textContent==="1") {
+      check.disconnect();
+      window.chrome.webview.postMessage({type:"share", data:"drawing-ok"});
+    }
+  });
+  check.observe(document.body,{subtree:true,childList:true});
+})();
+</script>"##;
+    fs::write(dir.join("draft.html"), draft)?;
+    fs::write(
+        root.join("图层.dxf"),
+        concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\nFrame\n10\n0\n20\n0\n11\n30\n21\n18\n",
+            "0\nCIRCLE\n8\nLens\n10\n12\n20\n16\n40\n7\n0\nENDSEC\n0\nEOF\n"
+        ),
+    )?;
     fs::write(
         root.join("三角.obj"),
         "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
@@ -135,18 +214,46 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         });
                     }
                     3=>{
-                        if !v.extensions.mounts.get(&Slot::Side).is_some_and(|m|m.ready) {return Ok(false);}
-                        ensure!(v.extensions.mounts.len()==2 && v.nav.tabs.len()==1);
+                        if v.nav.tabs.len()!=2 || tab(cx,v.nav.tabs[1]).title()!="零件 42" {return Ok(false);}
+                        ensure!(v.extensions.mounts.len()==3);
                         ensure!(tab(cx,v.nav.tabs[0]).title()=="模型.MESH");
+                        root.update(cx,|v,cx| {
+                            v.act(Cmd::Borderless,w,cx);
+                            assert!(v.immersive_view(cx) && v.header(cx)==0.);
+                            v.act(Cmd::Cancel,w,cx);
+                            assert!(!v.immersive_view(cx) && v.header(cx)==36.);
+                            v.act(Cmd::Borderless,w,cx);
+                            v.act(Cmd::OpenView(0,1),w,cx);
+                            assert!(!v.immersive_view(cx) && v.extensions.side.as_deref()==Some("probe/side"));
+                            v.act(Cmd::Close,w,cx);
+                            v.act(Cmd::Run(0,1),w,cx);
+                        });
+                    }
+                    4=>{
+                        // 第二页 A 由脚本指定，第三页 B 必须由侧栏接收 reader 上下文后翻到。
+                        let Some(pic)=v.nav.reading().and_then(|id|tab(cx,id).picture()) else{return Ok(false);};
+                        if pic.index!=2 {return Ok(false);}
+                        ensure!(pic.files.len()==3 && pic.files[0]==pic.files[2] && pic.path.ends_with("B.png"));
                         let path=a.data_dir.as_ref().unwrap().join("三角.obj");
+                        root.update(cx,|v,cx|{
+                            v.act(Cmd::Cancel,w,cx);v.act(Cmd::Close,w,cx);
+                            v.act(Cmd::Close,w,cx);
+                            v.load_tabs(vec![path],None,w,cx);
+                        });
+                    }
+                    5=>{
+                        if !v.extensions.mounts.get(&Slot::Side).is_some_and(|m|m.ready) {return Ok(false);}
+                        ensure!(tab(cx,v.nav.tabs[0]).title()=="三角.obj");
+                        let path=a.data_dir.as_ref().unwrap().join("图层.dxf");
                         root.update(cx,|v,cx|{
                             v.act(Cmd::Cancel,w,cx);v.act(Cmd::Close,w,cx);
                             v.load_tabs(vec![path],None,w,cx);
                         });
                     }
-                    4=>{
-                        if !v.extensions.mounts.get(&Slot::Side).is_some_and(|m|m.ready) {return Ok(false);}
-                        ensure!(tab(cx,v.nav.tabs[0]).title()=="三角.obj");
+                    6=>{
+                        #[cfg(windows)]
+                        if !v.extensions.mounts.values().any(|m|m.key=="probe/drawing" && m.shared=="drawing-ok") {return Ok(false);}
+                        ensure!(tab(cx,v.nav.tabs[0]).title()=="图层.dxf");
                         let path=a.data_dir.as_ref().unwrap().join("正常.txt");
                         choose_default(0,0,cx);
                         root.update(cx,|v,cx|{
@@ -154,12 +261,12 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                             v.load_tabs(vec![path],None,w,cx);
                         });
                     }
-                    5=>{
+                    7=>{
                         if v.nav.tabs.is_empty() {return Ok(false);}
                         ensure!(tab(cx,v.nav.tabs[0]).is_surface());
                         root.update(cx,|v,cx|v.act(Cmd::UseNative,w,cx));
                     }
-                    6=>{
+                    8=>{
                         let Some(id)=v.nav.reading() else{return Ok(false);};
                         ensure!(tab(cx,id).text().is_some());
                         ensure!(v.nav.tabs.len()==2,"内置打开未保留扩展标签 {:?}",v.nav.tabs);
@@ -170,18 +277,48 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(v.nav.tabs.is_empty() && v.main_surface(cx).is_some(),
                             "主页未激活: {:?} active={:?} home={} loading={} side={:?} key={:?}",v.nav.tabs,v.nav.active,v.nav.home,v.loading,v.extensions.side,app(cx).config.extension_home);
                     }
-                    7=>{
+                    9=>{
                         if !v.extensions.mounts.get(&Slot::Home).is_some_and(|m|m.ready) {return Ok(false);}
                         ensure!(v.nav.tabs.is_empty() && v.extensions.mounts.len()==1);
                         mods::toggle(0,cx);
                     }
-                    8=>{
+                    10=>{
                         ensure!(a.config.extension_overrides.is_empty());
                         ensure!(!a.mods.catalog.installed[0].script().unwrap().activated());
                         ensure!(v.extensions.mounts.is_empty() && v.main_surface(cx).is_none());
                         ensure!(a.config.extension_home.is_none() && a.config.extension_grants.is_empty());
                         ensure!(a.mods.running.is_empty());
-                        eprintln!("扩展通过：停用起步、图标栏折叠与悬停、无文档命令、分块、脚本往返、侧栏、Orbit、覆盖与原生打开、主页、卸载");
+                        root.update(cx,|v,cx|{
+                            v.market.items=market::examples();
+                            let i=v.market.items.iter().position(|p| p.id=="orbit").unwrap();
+                            v.install_item(i,cx);
+                            v.install_item(i,cx);
+                        });
+                    }
+                    11=>{
+                        if v.market.busy {return Ok(false);}
+                        ensure!(v.market.completed.as_deref()==Some("orbit"),"{}",v.market.note);
+                        ensure!(a.mods.catalog.installed.len()==2 && a.mods.catalog.installed[1].plugin.pending);
+                        mods::toggle(1,cx);
+                        choose_home(1,0,cx);
+                        choose_default(1,0,cx);
+                    }
+                    12=>{
+                        if !v.extensions.mounts.get(&Slot::Home).is_some_and(|m|m.ready) {return Ok(false);}
+                        ensure!(!a.config.extension_overrides.is_empty());
+                        root.update(cx,|v,cx|{
+                            v.uninstall_plugin(1,cx);
+                            assert!(app(cx).data_dir.as_ref().unwrap().join("plugins/orbit").is_dir());
+                            v.uninstall_plugin(1,cx);
+                        });
+                    }
+                    13=>{
+                        if v.market.busy {return Ok(false);}
+                        ensure!(!v.market.failed,"{}",v.market.note);
+                        ensure!(a.mods.catalog.installed.len()==1 && !a.data_dir.as_ref().unwrap().join("plugins/orbit").exists());
+                        ensure!(a.config.extension_home.is_none() && a.config.extension_grants.is_empty() && a.config.extension_overrides.is_empty());
+                        ensure!(v.extensions.mounts.is_empty() && v.main_surface(cx).is_none());
+                        eprintln!("扩展通过：惰性加载、图标栏、脚本往返、跨视图共享、子标签、沉浸模式、原生图集与翻页、Orbit、Draft 图层、格式接管、安装与卸载恢复");
                         return Ok(true);
                     }
                     _=>unreachable!()

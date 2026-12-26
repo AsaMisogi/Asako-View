@@ -14,6 +14,17 @@ mod bridge;
 pub mod smoke;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 
+/// 脚本数据和 WebView 使用不同的根目录、相同的 ID 编码。避免大小写、
+/// 设备名和尾点在 Windows 路径中折叠，也不把用户收藏写进可卸载的程序目录。
+pub fn data_key(id: &str) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(id.len() * 2);
+    for b in id.bytes() {
+        write!(result, "{b:02x}").unwrap();
+    }
+    result
+}
+
 /// 许可不是脚本沙箱。更换版本、增加本机脚本或扩大可读文件范围都需重新启用。
 pub fn grant(m: &Manifest) -> String {
     let formats: Vec<_> = m.views.iter().flat_map(|v| &v.extensions).collect();
@@ -95,6 +106,8 @@ pub struct Page {
     pub key: String,
     pub title: String,
     pub path: Option<PathBuf>,
+    /// new_view 的启动参数随标签拆窗迁移；不是任意路径，也不写入最近文件或设置。
+    pub launch: Option<Value>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
@@ -116,6 +129,8 @@ pub struct Request {
 pub struct Surfaces {
     pub side: Option<String>,
     pub bar: bar::Bar,
+    // F10 只对当前扩展页有效，不把无边框状态带给下一本书。
+    pub immersive: Option<Slot>,
     mounts: HashMap<Slot, Mount>,
     next: usize,
 }
@@ -131,6 +146,10 @@ struct Mount {
     context: Option<bridge::Stamp>,
     #[cfg(windows)]
     reading: bool,
+    #[cfg(windows)]
+    shared: Value,
+    #[cfg(windows)]
+    revision: u64,
 }
 impl Drop for Mount {
     fn drop(&mut self) {
@@ -201,10 +220,8 @@ impl WorkspaceWindow {
         destination: Option<tree::Destination>,
         w: &mut Window,
         cx: &mut Cx,
-    ) {
-        let Some((_, _, view)) = app(cx).mods.catalog.view(&key) else {
-            return;
-        };
+    ) -> Option<TabId> {
+        let (_, _, view) = app(cx).mods.catalog.view(&key)?;
         let title = path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -219,10 +236,16 @@ impl WorkspaceWindow {
             TabEntry {
                 owner,
                 tree: None,
-                content: TabContent::Extension(Page { key, title, path }),
+                content: TabContent::Extension(Page {
+                    key,
+                    title,
+                    path,
+                    launch: None,
+                }),
             },
         );
         self.attach(id, activate, destination, w, cx);
+        Some(id)
     }
     pub fn open_view(&mut self, i: usize, j: usize, w: &mut Window, cx: &mut Cx) {
         let Some(key) = key(i, j, cx) else {
@@ -270,13 +293,21 @@ impl WorkspaceWindow {
         }
         let view = &app(cx).mods.catalog.installed[i].plugin.manifest.views[j];
         if view.location == Location::Sidebar {
-            self.extensions.side=(self.extensions.side.as_ref()!=Some(&key)).then_some(key);
-            self.frame.bare=false;
-            self.clean=false;
-        } else if let Some(&existing)=self.nav.tabs.iter().find(|&&id|matches!(&tab(cx,id).content,TabContent::Extension(p) if p.key==key && p.path.is_none())) {
-            self.activate(existing,w,cx);
+            // F10/纯净阅读只把侧栏藏了起来。此时点“图层”应直接唤回，
+            // 不能误判为再次点击已显示的侧栏而把它关闭。
+            let hidden = self.frame.bare || self.clean || self.immersive_view(cx);
+            self.extensions.side =
+                (hidden || self.extensions.side.as_ref() != Some(&key)).then_some(key);
+            self.frame.bare = false;
+            self.clean = false;
+            self.extensions.immersive = None;
+        } else if let Some(&existing) = self.nav.tabs.iter().find(|&&id| {
+            matches!(&tab(cx,id).content, TabContent::Extension(p)
+                if p.key == key && p.path.is_none() && p.launch.is_none())
+        }) {
+            self.activate(existing, w, cx);
         } else {
-            self.add_view(key,None,true,None,w,cx);
+            self.add_view(key, None, true, None, w, cx);
         }
         cx.notify();
     }
@@ -310,6 +341,12 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    pub fn immersive_view(&self, cx: &App) -> bool {
+        self.extensions
+            .immersive
+            .is_some_and(|slot| self.main_surface(cx).is_some_and(|(s, _)| slot == s))
+    }
+
     /// GPUI 的顶栏永远由宿主管理，插件无法盖住关闭、文件菜单和恢复入口。
     /// 最小化与弹窗仅隐藏已创建的子窗口；关签、停用、重扫、撤换首页则真正销毁。
     fn surfaces_visible(&self, cx: &App) -> bool {
@@ -322,14 +359,15 @@ impl WorkspaceWindow {
     }
     pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
         let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
+        if !self.immersive_view(cx) {
+            self.extensions.immersive = None;
+        }
         if main.is_none() && self.extensions.side.is_none() && self.extensions.mounts.is_empty() {
             return (None, None);
         }
-        let side = self
-            .extensions
-            .side
-            .clone()
-            .filter(|_| !self.frame.bare && !self.clean && !self.opening.visible());
+        let side = self.extensions.side.clone().filter(|_| {
+            !self.frame.bare && !self.clean && !self.opening.visible() && !self.immersive_view(cx)
+        });
         let visible = self.surfaces_visible(cx);
         self.extensions.mounts.retain(|slot, m| {
             let keep = match slot {
@@ -349,28 +387,50 @@ impl WorkspaceWindow {
             keep
         });
         let size = w.viewport_size();
-        let width = if side.is_some() {
-            (size.width * 0.38).clamp(px(272.), px(408.))
-        } else {
-            px(0.)
-        };
+        // 原生文档仍按原有方式叠加侧栏；当中间也是扩展时，两个子 HWND
+        // 必须严格分栏，窄窗不能出现负宽度、越界命中区域或不可点击的关闭按钮。
+        let panel = side
+            .as_deref()
+            .and_then(|k| app(cx).mods.catalog.view(k))
+            .map(|(_, _, v)| v);
+        let left = panel.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left));
+        let width = panel.map_or(px(0.), |v| {
+            let desired = v.width.map_or_else(
+                || (size.width * 0.38).clamp(px(272.), px(408.)),
+                |n| px(f32::from(n)),
+            );
+            desired.min(if main.is_some() {
+                size.width * 0.72
+            } else {
+                size.width
+            })
+        });
         let bounds =
             |left, top, width| Bounds::new(point(left, top), gpui::size(width, size.height - top));
         let page = main.map(|(slot, key)| {
-            let b = bounds(px(0.), px(36.), size.width - width);
+            let b = bounds(
+                if left { width } else { px(0.) },
+                px(self.header(cx)),
+                size.width - width,
+            );
             self.surface(slot, key, b, visible, w, cx)
         });
         let drawer = side.and_then(|key| {
             let t = theme(cx);
             let title = app(cx).mods.catalog.view(&key)?.2.title.clone();
             let top = px(self.header(cx));
-            let b = bounds(size.width - width, top + px(38.), width);
+            let b = bounds(
+                if left { px(0.) } else { size.width - width },
+                top + px(38.),
+                width,
+            );
             let view = self.surface(Slot::Side, key, b, visible, w, cx);
             Some(
                 col()
                     .absolute()
                     .top(top)
-                    .right_0()
+                    .when(left, |d| d.left_0())
+                    .when(!left, |d| d.right_0())
                     .bottom_0()
                     .w(width)
                     .occlude()
@@ -429,6 +489,10 @@ impl WorkspaceWindow {
                 context: None,
                 #[cfg(windows)]
                 reading: false,
+                #[cfg(windows)]
+                shared: Value::Null,
+                #[cfg(windows)]
+                revision: 0,
             };
             #[cfg(windows)]
             if let Err(e) = mount.start(slot, w, cx) {

@@ -374,6 +374,10 @@ pub struct WindowPrefs {
     pub page_gap: f64,
     /// 只保存手动选择。系统变色时不改这里，关掉跟随后还能恢复原来的主题。
     pub theme_id: String,
+    /// 选用扩展主题前的内置主题与跟随开关。连续切换多个 Mod 也只记一个回退点，
+    /// 随普通窗口或对应工作区持久化；停用、卸载后不把其它窗口强制改成浅色。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_before_mod: Option<(String, bool)>,
     /// 全新配置用 Default 的 true；旧 TOML 缺少此字段时按 bool::default() 读取，
     /// 保留升级前普通窗口、各工作区分别选定的内置或扩展主题。
     #[serde(default)]
@@ -467,6 +471,7 @@ impl Default for WindowPrefs {
             scroll_mode: Default::default(),
             page_gap: 0.,
             theme_id: "paper".into(),
+            theme_before_mod: None,
             follow_system_theme: true,
             dark_invert: false,
             reduce_motion: false,

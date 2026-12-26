@@ -140,10 +140,17 @@ impl WorkspaceWindow {
         // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
         let progress = sheets.content.value();
         let offset = if live { px(0.) } else { handle.offset().y };
+        // 本地与市场只绘制目标列表，方向跟随指示线；不会同时挂两套输入与滚动热区。
+        let shift = if self.settings_page == SettingsPage::Mods {
+            f32::from(self.market.open) - self.market.ui.tab.value()
+        } else {
+            0.
+        };
         let content = body
             .relative()
             .top(offset + px(3. * (1. - progress)))
-            .opacity(progress)
+            .left(px(12. * shift))
+            .opacity(progress * (1. - shift.abs()))
             .pb(px(14.));
         let viewport = col().relative().flex_1().min_h_0().overflow_hidden();
         let viewport = if live {
@@ -200,18 +207,24 @@ impl WorkspaceWindow {
                 )
             },
         )
+        .when(self.settings_page == SettingsPage::Mods, |r| {
+            r.child(self.plugin_header(live, dims.width, cx).opacity(progress))
+        })
         .child(viewport);
         if self.settings_page == SettingsPage::Mods {
             let mut footer = row()
                 .flex_none()
                 .justify_between()
                 .px(px(20.))
-                .h(px(58.))
+                .min_h(px(58.))
                 .border_t_1()
                 .border_color(t.line)
                 .bg(t.elevated)
                 .rounded_b(px(13.))
                 .opacity(progress);
+            if let Some(feedback) = self.plugin_feedback(live, cx) {
+                return shell.child(footer.child(feedback));
+            }
             for (name, label, cmd) in [
                 ("open", tr("打开插件目录"), Cmd::Folder),
                 (
@@ -233,23 +246,27 @@ impl WorkspaceWindow {
                     .gap_2()
                     .text_color(t.accent)
                     .when(cmd == Cmd::Reload, |r| r.bg(t.soft));
-                footer = footer.child(
-                    if live {
-                        self.icon_events(b, id, cx)
-                            .cursor_pointer()
-                            .hover(move |r| r.bg(t.chrome))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if cmd == Cmd::Reload {
-                                    this.ui.icons.get_mut().kick(id);
-                                }
-                                this.act(cmd, w, cx)
-                            }))
-                            .child(self.glyph(id, 16., false, t.accent, cx))
-                    } else {
-                        b.child(icon(name, 16.).text_color(t.accent))
-                    }
-                    .child(label),
-                );
+                footer =
+                    footer.child(
+                        if live
+                            && (cmd == Cmd::Folder || !app(cx).safe_mode && !app(cx).mods.loading)
+                        {
+                            self.icon_events(b, id, cx)
+                                .cursor_pointer()
+                                .hover(move |r| r.bg(t.chrome))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if cmd == Cmd::Reload {
+                                        this.ui.icons.get_mut().kick(id);
+                                    }
+                                    this.act(cmd, w, cx)
+                                }))
+                                .child(self.glyph(id, 16., false, t.accent, cx))
+                        } else {
+                            b.child(icon(name, 16.).text_color(t.accent))
+                                .when(live, |b| b.opacity(0.6))
+                        }
+                        .child(label),
+                    );
             }
             shell = shell.child(footer);
         }
@@ -1185,29 +1202,7 @@ impl WorkspaceWindow {
         if self.market.open {
             return self.market_panel(live, cx);
         }
-        let mut list = col().flex_none().p(px(20.)).child(
-            row()
-                .justify_between()
-                .mb_3()
-                .child(
-                    div()
-                        .text_size(ui_size(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("本地插件")),
-                )
-                .child(self.market_link(live, cx))
-                .child(div().flex_1())
-                .child(div().text_size(ui_size(12.)).text_color(t.muted).child(
-                    trf!("已启用 {} / {}",
-                            catalog
-                                .installed
-                                .iter()
-                                .filter(|p| p.plugin.enabled)
-                                .count(),
-                            catalog.installed.len()
-                        ),
-                )),
-        );
+        let mut list = col().flex_none().p(px(16.));
         list = list.child(
             caption(
                 t,
@@ -1335,12 +1330,20 @@ impl WorkspaceWindow {
                     );
                 }
             }
-            let path = p.directory.display().to_string();
+            let (anchor, emphasis) = self.plugin_target(&m.id);
             list = list.child(
                 card()
-                    .child(head.child(self.switch(live, Cmd::Toggle(i), p.enabled, cx)))
+                    .id(gpui::SharedString::from(format!("plugin-card-{}", m.id)))
+                    .anchor_scroll(anchor)
+                    .border_color(mix(t.line, t.accent, emphasis))
+                    .child(head.child(self.switch(
+                        live && !mods.loading && !self.market.uninstalling,
+                        Cmd::Toggle(i),
+                        p.enabled,
+                        cx,
+                    )))
                     .child(m.description.clone())
-                    .when(m.api == 2, |d| {
+                    .when(m.api == 2 || script.is_some(), |d| {
                         let mut permissions = vec![];
                         if !m.views.is_empty() {
                             permissions.push(tr("交互视图 · 可联网"));
@@ -1351,11 +1354,13 @@ impl WorkspaceWindow {
                         if script.is_some() {
                             permissions.push(tr("本机脚本 · 完整用户权限"));
                         }
-                        d.child(
-                            caption()
-                                .text_color(t.accent)
-                                .child(permissions.join("   /   ")),
-                        )
+                        d.when(!permissions.is_empty(), |d| {
+                            d.child(
+                                caption()
+                                    .text_color(t.accent)
+                                    .child(permissions.join("   /   ")),
+                            )
+                        })
                     })
                     .children(m.views.iter().enumerate().map(|(j, v)| {
                         let key = format!("{}/{}", m.id, v.id);
@@ -1528,15 +1533,7 @@ impl WorkspaceWindow {
                             d.child(output)
                         })
                     })
-                    .child(
-                        caption()
-                            .id(("source", i))
-                            .truncate()
-                            .child(path.clone())
-                            .when(live, |r| {
-                                r.tooltip(move |_, cx| cx.new(|_| Tip::text(path.clone())).into())
-                            }),
-                    ),
+                    .child(self.plugin_source(i, live, cx)),
             );
         }
         for err in &catalog.errors {
@@ -1550,10 +1547,25 @@ impl WorkspaceWindow {
                     .child(caption().child(err.message.clone())),
             );
         }
-        if catalog.installed.is_empty() && catalog.errors.is_empty() {
-            list = list.child(card().child(tr(
-                "把包含 plugin.toml 的文件夹放进插件目录，再点重新扫描。",
-            )));
+        if catalog.installed.is_empty() && catalog.errors.is_empty() && !app(cx).safe_mode {
+            list = list.child(
+                card()
+                    .items_center()
+                    .py(px(28.))
+                    .child(icon("puzzle", 26.).text_color(t.accent))
+                    .child(if mods.loading {
+                        tr("正在扫描…")
+                    } else {
+                        tr("还没有本地插件")
+                    })
+                    .when(!mods.loading, |d| {
+                        d.child(
+                            caption()
+                                .text_center()
+                                .child(tr("可导入插件文件夹或 ZIP，也可在插件市场试用离线示例。")),
+                        )
+                    }),
+            );
         }
         list
     }

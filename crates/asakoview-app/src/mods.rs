@@ -1,5 +1,5 @@
 //! 目录扫描、Rhai 编译/执行在后台。发布目录快照时一次替换主题与命令，
-//! 跨窗口统一刷新；旧命令回到 UI 时必须仍属于同一代、同一标签与同一选区。
+//! 跨窗口统一刷新；旧命令回到 UI 时，原插件须未被卸下、标签与选区须仍相同。
 use super::*;
 use asakoview_core::annotation::Color;
 use asakoview_plugin::Hook;
@@ -70,9 +70,7 @@ fn roots(user: Option<PathBuf>) -> Vec<PathBuf> {
         && let Some(bin) = exe.parent()
     {
         dirs.push(bin.join("plugins"));
-        if let Some(target) = bin.ancestors().find(|p| p.ends_with("target"))
-            && let Some(root) = target.parent()
-        {
+        if let Some(root) = development_root(bin) {
             dirs.push(root.join("plugins"));
         }
     }
@@ -81,7 +79,24 @@ fn roots(user: Option<PathBuf>) -> Vec<PathBuf> {
     }
     dirs
 }
-fn sync(a: &mut AppState) {
+
+/// 仅从本项目的 Cargo 构建目录直接运行时加载仓库示例。便携包即便解压到
+/// target/packages 下，也不能误把源码目录当成已安装插件，更不能执行其中的旧版脚本。
+fn development_root(bin: &Path) -> Option<&Path> {
+    if !bin.ends_with("debug") && !bin.ends_with("release") {
+        return None;
+    }
+    let target = bin.ancestors().find(|p| p.ends_with("target"))?;
+    if bin.strip_prefix(target).ok()?.starts_with("packages") {
+        return None;
+    }
+    let root = target.parent()?;
+    root.join("crates/asakoview-app/Cargo.toml")
+        .is_file()
+        .then_some(root)
+}
+/// 同步所有依赖启用状态的入口，返回是否修复了主题设置（含独立工作区）。
+fn sync(a: &mut AppState) -> bool {
     let mods = &mut a.mods;
     mods.generation += 1;
     mods.launchers = extensions::bar::launchers(&mods.catalog);
@@ -108,9 +123,7 @@ fn sync(a: &mut AppState) {
             mods.theme_ids.push(swatch.id.clone());
         }
     }
-    if !mods.themes.iter().any(|t| t.id == a.config.theme_id) {
-        a.config.theme_id = "paper".into();
-    }
+    theme::restore_missing_themes(&mut a.config, &mods.themes)
 }
 pub fn reload(cx: &mut App) {
     let a = state(cx);
@@ -162,9 +175,7 @@ pub fn reload(cx: &mut App) {
             }
             a.config.extension_grants.retain(|g| grants.contains(g));
             let old_home = a.config.extension_home.clone();
-            let old_theme = a.config.theme_id.clone();
-            sync(a);
-            if old_theme != a.config.theme_id
+            if sync(a)
                 || old_home != a.config.extension_home
                 || old_overrides != a.config.extension_overrides.len()
                 || old_grants != a.config.extension_grants.len()
@@ -191,6 +202,38 @@ pub fn reload(cx: &mut App) {
     })
     .detach();
 }
+/// 管理页和主窗可能不是同一个窗口。退出当前更新后再清理受影响的视图，
+/// 不像“重新扫描”那样重建无关插件的页面，避免丢失未保存的输入。
+fn reconcile(cx: &mut App) {
+    cx.defer(|cx| {
+        for h in cx
+            .windows()
+            .into_iter()
+            .filter_map(|h| h.downcast::<WorkspaceWindow>())
+        {
+            let _ = h.update(cx, |v, w, cx| v.reconcile_views(false, w, cx));
+        }
+        cx.refresh_windows();
+    });
+}
+
+/// 已把插件移出扫描目录才调用。卸载待启用包不能借道 toggle：
+/// 否则旧版脚本可能在删除前被短暂启用。清理授权和格式接管后再刷新窗口。
+pub fn forget(index: usize, cx: &mut App) {
+    let a = state(cx);
+    let item = a.mods.catalog.installed.remove(index);
+    let manifest = &item.plugin.manifest;
+    for task in a.mods.running.values().filter(|r| r.plugin == manifest.id) {
+        task.cancel.store(true, Ordering::Relaxed);
+    }
+    a.config.disabled_plugins.retain(|id| id != &manifest.id);
+    let grant = extensions::grant(manifest);
+    a.config.extension_grants.retain(|g| g != &grant);
+    sync(a);
+    a.save();
+    reconcile(cx);
+}
+
 pub fn toggle(index: usize, cx: &mut App) {
     let a = state(cx);
     if let Some(item) = a.mods.catalog.installed.get_mut(index) {
@@ -231,17 +274,7 @@ pub fn toggle(index: usize, cx: &mut App) {
         }
         sync(a);
         a.save();
-        // 开关可能位于独立设置窗，也可能在当前工作窗内；退出当前更新后再统一清理。
-        cx.defer(|cx| {
-            for h in cx
-                .windows()
-                .into_iter()
-                .filter_map(|h| h.downcast::<WorkspaceWindow>())
-            {
-                let _ = h.update(cx, |v, w, cx| v.reconcile_views(false, w, cx));
-            }
-            cx.refresh_windows();
-        });
+        reconcile(cx);
     }
 }
 pub struct Toast {
@@ -370,7 +403,6 @@ impl WorkspaceWindow {
         if app(cx).blocked() {
             return;
         }
-        let generation = app(cx).mods.generation;
         let m = &app(cx).mods.catalog.installed[i].plugin.manifest;
         let mut ctx = asakoview_plugin::Context {
             theme_id: active_theme(cx, prefs(cx)).id.clone(),
@@ -381,6 +413,15 @@ impl WorkspaceWindow {
                 .unwrap_or_default(),
             ..Default::default()
         };
+        if m.api == 2
+            && let Some(dir) = &app(cx).data_dir
+        {
+            ctx.plugin_data_dir = dir
+                .join("plugin-data")
+                .join(extensions::data_key(&m.id))
+                .display()
+                .to_string();
+        }
         let snapshot = match &trigger {
             Trigger::Command(snapshot) => *snapshot,
             _ => m.snapshot(),
@@ -515,12 +556,13 @@ impl WorkspaceWindow {
                 notify_consoles(cx);
                 let mods = &mut state(cx).mods;
                 let run = mods.running.remove(&serial);
-                mods.generation == generation
-                    && !app(cx).updates.restarting
+                // 只有整库重扫或本包停用会取消此令牌。别的包卸载会改变下标，
+                // 但这里到执行结束只认已捕获的插件 ID、请求序号和原标签，不再读旧下标。
+                !app(cx).updates.restarting
                     && run.is_some_and(|r| !r.cancel.load(Ordering::Relaxed))
             });
             if !apply {
-                // 例如管理器里切换了另一个插件：原页面仍在等待，需显式结束这次请求。
+                // 管理器里停止任务时，原页面仍在等待，需显式结束这次请求。
                 if let Some(req) = &request {
                     let _ = handle.update(cx, |this, _, _| {
                         this.extensions.reply(req, Err("cancelled".into()))
@@ -557,6 +599,7 @@ impl WorkspaceWindow {
                     }
                 };
                 let mut reply = serde_json::Value::Null;
+                let generation = app(cx).mods.generation;
                 for action in actions {
                     // 每个动作都重新检查。第一条可能关闭标签或切换目录，下一条不能借用新的焦点。
                     if app(cx).mods.generation != generation {
@@ -579,6 +622,7 @@ impl WorkspaceWindow {
                                 | Action::SetTheme(_)
                                 | Action::OpenView(_)
                                 | Action::OpenFile(_)
+                                | Action::OpenGallery(..)
                                 | Action::OpenUrl(_)
                                 | Action::Copy(..)
                         )
@@ -633,6 +677,9 @@ impl WorkspaceWindow {
             Action::OpenFile(path) => {
                 self.open_files(vec![path.into()], false, w, cx);
                 return Ok(());
+            }
+            Action::OpenGallery(paths, page) => {
+                return self.open_gallery(paths, page, w, cx);
             }
             Action::OpenUrl(url) => {
                 // 仅放行 http/https 链接，避免插件脚本通过 file:// 或自定义协议意外执行本机程序。
@@ -814,8 +861,8 @@ impl WorkspaceWindow {
         Ok(())
     }
 }
-type SelectionToken = (ViewMode, u64, usize, usize, Option<(usize, f64, f64)>);
-fn selection_token(e: &TabEntry) -> SelectionToken {
+pub(crate) type SelectionToken = (ViewMode, u64, usize, usize, Option<(usize, f64, f64)>);
+pub(crate) fn selection_token(e: &TabEntry) -> SelectionToken {
     if let Some(f) = e.flow() {
         (
             e.mode(),
@@ -845,7 +892,8 @@ fn apply_config(
         !matches!(
             key.split('.').next(),
             Some(
-                "extension_grants"
+                "theme_before_mod"
+                    | "extension_grants"
                     | "extension_home"
                     | "extension_overrides"
                     | "external_image_editor"
@@ -921,6 +969,27 @@ fn apply_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unpacked_packages_do_not_inherit_development_plugins() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        assert_eq!(development_root(&root.join("target/debug")), Some(root));
+        assert_eq!(
+            development_root(&root.join("target/x86_64-pc-windows-msvc/release")),
+            Some(root)
+        );
+        assert_eq!(
+            development_root(&root.join("target/packages/1.3.0/portable")),
+            None
+        );
+        assert_eq!(
+            development_root(&root.join("target/packages/release")),
+            None
+        );
+    }
     #[test]
     fn disabled_theme_falls_back() {
         let mut a = AppState::new(true);

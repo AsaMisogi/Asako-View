@@ -958,7 +958,7 @@ impl WorkspaceWindow {
             && c.hud.visible(self.clean)
     }
     pub fn header(&self, cx: &App) -> f32 {
-        if self.frame.bare {
+        if self.frame.bare || self.immersive_view(cx) {
             return 0.;
         }
         if self.main_surface(cx).is_some() {
@@ -1467,6 +1467,7 @@ impl WorkspaceWindow {
         .detach();
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.extensions.immersive = None;
         // 先把即将显示的标签移出回收队列，避免 A、B 往返时互相挤掉对方。
         picture::resume(id, cx);
         if self.split.as_ref().is_some_and(|s| !s.ids.contains(&id)) {
@@ -1698,6 +1699,7 @@ impl WorkspaceWindow {
         }
         if cmd == Cmd::Borderless {
             return self.frame.bare
+                || self.main_surface(cx).is_some()
                 || self.nav.reading().is_some() && picture.is_none_or(|p| !p.editor.active());
         }
         if cmd == Cmd::Copy
@@ -1789,13 +1791,11 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
-        if self.market.open && !matches!(cmd, Reload | Folder) {
-            self.market.open = false;
-            self.field = Default::default();
-            if cmd == Cancel {
-                cx.notify();
-                return;
-            }
+        if self.modal == Modal::Settings
+            && self.settings_page == SettingsPage::Mods
+            && self.plugin_page_command(cmd, w, cx)
+        {
+            return;
         }
         if self.font_picker.take().is_some() {
             self.field = Default::default();
@@ -1985,6 +1985,16 @@ impl WorkspaceWindow {
                 }
             }
             Split(id) => self.pair(id, w, cx),
+            Borderless if self.main_surface(cx).is_some() => {
+                self.extensions.immersive = if self.immersive_view(cx) {
+                    None
+                } else {
+                    self.main_surface(cx).map(|(slot, _)| slot)
+                };
+            }
+            Cancel if old == Modal::None && self.immersive_view(cx) => {
+                self.extensions.immersive = None;
+            }
             Borderless | LockWindow | Topmost => self.toggle_window(cmd, w, cx),
             SvgPreview => {
                 if let Some(id) = self.nav.reading() {
@@ -2518,8 +2528,7 @@ impl WorkspaceWindow {
                             && a.mods.themes.iter().any(|t| &t.id == id)
                         {
                             // 只有仍存在的主题才能结束跟随；热重载前的旧命令不能改动偏好。
-                            c.follow_system_theme = false;
-                            c.theme_id = id.clone();
+                            choose_theme(c, id, &a.mods.themes);
                         }
                     }
                     _ => unreachable!(),
@@ -2642,6 +2651,19 @@ impl WorkspaceWindow {
             return;
         }
         if self.preview_key(k, w, cx) || self.picture_key(e, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // 插件安装与卸载只接受明确点击；确认期间的回车不能穿透到搜索框发起网络请求。
+        if key == "enter"
+            && self.modal == Modal::Settings
+            && self.settings_page == SettingsPage::Mods
+            && !self.field.is_composing()
+            && (e.is_held || self.market.confirm.is_some() || self.market.removing.is_some())
+        {
+            if !e.is_held {
+                self.act(Cancel, w, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -2841,6 +2863,9 @@ impl Render for WorkspaceWindow {
             self.prepare_find(w, cx);
         }
         self.animate_ui(&mut frame, cx);
+        if self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods {
+            self.animate_market(&mut frame, w, cx);
+        }
         // GPUI 的 Exited/Ended 会撤销 active_drag 并触发一次刷新，没有额外定时器。
         if !cx.has_active_drag() {
             self.pdf_drag = 0;
@@ -2945,7 +2970,9 @@ impl Render for WorkspaceWindow {
                         .detach();
                     }
                 }))
-                .when(!self.frame.bare, |r| r.child(self.tabbar(w, cx)));
+                .when(!self.frame.bare && !self.immersive_view(cx), |r| {
+                    r.child(self.tabbar(w, cx))
+                });
             // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
             if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
                 root = root.child(self.toolbar(w, cx));

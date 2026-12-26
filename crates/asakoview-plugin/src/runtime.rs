@@ -25,6 +25,9 @@ pub struct Context {
     pub document_text: String,
     pub theme_id: String,
     pub plugin_dir: String,
+    /// API 2 的可写数据目录，与会被卸载的插件代码分离。宿主只给出路径，
+    /// 脚本第一次写入时自行创建；用户数据目录不可用或旧版脚本时为空。
+    pub plugin_data_dir: String,
     pub data_dir: String,
     pub view_id: String,
     pub message: serde_json::Value,
@@ -37,6 +40,8 @@ pub enum Action {
     Goto(usize, String),
     AddNote(String, String, String),
     OpenFile(String),
+    /// 顺序由脚本决定，起始页与 goto_page 一样从 1 开始。
+    OpenGallery(Vec<String>, usize),
     OpenUrl(String),
     ReplaceSelection(String),
     InsertText(String),
@@ -52,7 +57,7 @@ pub enum Action {
 }
 impl Action {
     fn parse(value: Dynamic) -> Result<Self> {
-        let m = value
+        let mut m = value
             .try_cast::<Map>()
             .context("命令应返回动作 Map、数组或 ()")?;
         let string = |k: &str| m.get(k).and_then(|v| v.clone().into_string().ok());
@@ -80,6 +85,37 @@ impl Action {
                 toast,
             ),
             "open_file" => Self::OpenFile(required("path")?),
+            "open_gallery" => {
+                // 目录可跨卷，页面次序未必是文件名次序；解析时不排序、去重或遍历磁盘。
+                // 直接取走数组，避免大图库在 Rhai 与 Rust 交界处复制一整份路径清单。
+                let items = m
+                    .remove("paths")
+                    .and_then(|v| v.try_cast::<Array>())
+                    .context("paths 应为图片路径数组")?;
+                ensure!(
+                    (1..=10_000).contains(&items.len()),
+                    "图库应有 1 至 10000 张图片"
+                );
+                let page = match m.get("page") {
+                    None => 1,
+                    Some(n) => n
+                        .as_int()
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| (1..=items.len()).contains(n))
+                        .context("起始页应在图库页码范围内")?,
+                };
+                let paths = items
+                    .into_iter()
+                    .map(|v| {
+                        v.into_string()
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .context("图片路径应为非空字符串")
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Self::OpenGallery(paths, page)
+            }
             "open_url" => Self::OpenUrl(required("url")?),
             "replace_selection" => Self::ReplaceSelection(text()?),
             "insert_text" => Self::InsertText(text()?),
@@ -122,15 +158,33 @@ pub struct LogEntry {
 }
 
 #[derive(Default)]
-struct Logs(Mutex<VecDeque<LogEntry>>);
+struct LogBuffer {
+    entries: VecDeque<LogEntry>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Logs(Mutex<LogBuffer>);
+
 impl Logs {
-    fn push(&self, level: LogLevel, message: String) {
+    // 插件停用后仍保留控制台。不能仅限制行数：一条调试输出就可能包含整张
+    // 图片的 Base64。这里只限制显示副本，脚本结果和交给页面的数据保持原样。
+    const ENTRY_LIMIT: usize = 16 << 10;
+    const BUFFER_LIMIT: usize = 512 << 10;
+
+    fn push(&self, level: LogLevel, message: &str) {
+        let message = if message.len() > Self::ENTRY_LIMIT {
+            let end = message.floor_char_boundary(Self::ENTRY_LIMIT - "…".len());
+            format!("{}…", &message[..end])
+        } else {
+            message.to_owned()
+        };
         let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // 只淘汰过期的显示记录，避免循环 print 占满宿主内存，不限制脚本或返回动作数。
-        if q.len() >= 1024 {
-            q.pop_front();
+        while q.entries.len() >= 1024 || q.bytes + message.len() > Self::BUFFER_LIMIT {
+            q.bytes -= q.entries.pop_front().unwrap().message.len();
         }
-        q.push_back(LogEntry { level, message });
+        q.bytes += message.len();
+        q.entries.push_back(LogEntry { level, message });
     }
 }
 
@@ -203,6 +257,16 @@ impl Script {
     pub(crate) fn lazy(directory: PathBuf, entry: PathBuf, entries: Vec<String>) -> Self {
         Self::new(directory, Some(entry), entries)
     }
+    /// 安装包从暂存目录原子移入用户目录后，脚本和相对模块须从新位置延迟加载。
+    /// 此时插件从未运行过；若调用方仍持有克隆，也不向它共享一份会变化的入口。
+    pub(crate) fn relocate_pending(&mut self, directory: PathBuf) {
+        debug_assert!(!self.activated());
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.directory = directory;
+        } else {
+            *self = Self::new(directory, self.0.entry.clone(), self.0.entries.clone());
+        }
+    }
     /// 关闭插件时立刻断开目录对编译结果的引用。在途任务持有旧实例，
     /// 退出后自行释放；保留控制台记录，重新启用时再读取脚本。
     pub(crate) fn unload(&mut self) {
@@ -238,18 +302,14 @@ impl Script {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .iter()
             .cloned()
             .collect()
     }
     pub fn drain_logs(&self) -> Vec<LogEntry> {
-        self.0
-            .logs
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect()
+        let mut q = self.0.logs.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q).entries.into()
     }
 
     pub fn run(&self, entry: &str, ctx: Context) -> Result<Vec<Action>> {
@@ -267,14 +327,17 @@ impl Script {
             ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
             let mut engine = self.engine(cancel.clone());
             let ast = self.ast(&engine, None)?;
+            // 任务可能刚等完首次编译或等到同一插件的其他窗口完成编译。
+            // 取消只属于本次调用，不应当被 OnceLock 当成编译错误永久缓存。
+            ensure!(!cancel.load(Ordering::Relaxed), "脚本已取消");
             let print = self.0.logs.clone();
             let debug = print.clone();
             engine
-                .on_print(move |msg| print.push(LogLevel::Print, msg.into()))
+                .on_print(move |msg| print.push(LogLevel::Print, msg))
                 .on_debug(move |msg, src, pos| {
                     debug.push(
                         LogLevel::Debug,
-                        format!("{} {pos}: {msg}", src.unwrap_or("Mod")),
+                        &format!("{} {pos}: {msg}", src.unwrap_or("Mod")),
                     )
                 })
                 .on_progress(move |_| {
@@ -306,7 +369,7 @@ impl Script {
                 .collect::<Result<Vec<_>>>()?;
             for action in &actions {
                 if let Action::Log(msg) = action {
-                    self.0.logs.push(LogLevel::Log, msg.clone());
+                    self.0.logs.push(LogLevel::Log, msg);
                 }
             }
             Ok(actions)

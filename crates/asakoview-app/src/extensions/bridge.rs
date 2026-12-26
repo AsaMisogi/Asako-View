@@ -2,15 +2,78 @@
 //! eval 或任意脚本函数。Rhai 后端必须由作者在清单单独声明，且按本机脚本授权。
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use base64::prelude::*;
-use std::io::{Read, Seek, SeekFrom};
+use asakoview_plugin::read_chunk as chunk;
 use webhost::{Event, WebHost};
 
 #[derive(PartialEq)]
 pub(super) struct Stamp {
     theme: String,
     language: usize,
-    doc: Option<(TabId, usize, usize, ViewMode)>,
+    doc: Option<Document>,
+    selection_version: u64,
+    immersive: bool,
+    peer: Option<(usize, u64)>,
+}
+
+/// 只比较数字状态，不为每一帧构造 JSON、复制选区或抽取 PDF 文字。
+/// 像素位置、正文修订号等仅在本机用于判变，页面按需请求选区。
+#[derive(PartialEq)]
+struct Document {
+    id: TabId,
+    kind: &'static str,
+    page: usize,
+    count: usize,
+    zoom: u32,
+    selection: mods::SelectionToken,
+}
+impl Document {
+    fn capture(id: TabId, cx: &App) -> Self {
+        let e = tab(cx, id);
+        let (kind, index, zoom) = if let Some(s) = e.pdf() {
+            let kind = match s.meta.kind {
+                DocumentKind::Comic => "comic",
+                DocumentKind::Presentation => "presentation",
+                DocumentKind::Epub => "ebook",
+                _ => "pdf",
+            };
+            let page = if s.source.active {
+                s.source.current()
+            } else {
+                s.current()
+            };
+            (
+                kind,
+                page,
+                e.flow().map_or_else(|| s.view.zoom(), |f| f.zoom) * 100.,
+            )
+        } else if let Some(p) = e.picture() {
+            ("image", p.index, p.zoom_percent())
+        } else {
+            let kind = match e.text().map(|s| s.file.borrow().kind) {
+                Some(DocumentKind::Markdown) => "markdown",
+                Some(DocumentKind::Code) => "code",
+                Some(DocumentKind::Word) => "word",
+                Some(DocumentKind::Workbook) => "excel",
+                _ => "text",
+            };
+            (kind, 0, e.flow().map_or(100., |f| f.zoom * 100.))
+        };
+        Self {
+            id,
+            kind,
+            page: index + 1,
+            count: e.page_count().max(1),
+            zoom: zoom.round() as u32,
+            selection: mods::selection_token(e),
+        }
+    }
+}
+
+/// 工作台共享的是最新状态，而不是无界消息队列。拒绝把大模型或整本图集当作布局参数。
+fn small_data(msg: &Value) -> Result<Value> {
+    let data = &msg["data"];
+    ensure!(serde_json::to_vec(data)?.len() <= 65536, "data_too_large");
+    Ok(data.clone())
 }
 fn hex(v: gpui::Rgba) -> String {
     let channel = |x: f32| (x * 255.).round() as u8;
@@ -22,17 +85,6 @@ fn hex(v: gpui::Rgba) -> String {
     )
 }
 
-/// 单次只读用户交给当前标签的文件的一小段；避免在 UI 线程映射、复制整本模型。
-fn chunk(path: &Path, offset: u64, length: u64) -> Result<Value> {
-    ensure!((1..=1 << 20).contains(&length), "invalid_length");
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    ensure!(offset <= size, "invalid_offset");
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0; length.min(size - offset) as usize];
-    file.read_exact(&mut bytes)?;
-    Ok(json!({"base64":BASE64_STANDARD.encode(bytes),"size":size,"offset":offset}))
-}
 impl Mount {
     pub(super) fn respond(&self, id: &str, result: Result<Value, String>) {
         if let Some(host) = &self.host {
@@ -47,20 +99,12 @@ impl Mount {
         let a = app(cx);
         let (i, _, view) = a.mods.catalog.view(&self.key).context("view_not_found")?;
         let p = &a.mods.catalog.installed[i].plugin;
-        // 目录名不含原始 ID；逐字节编码，避免 Windows 对大小写、尾点或保留设备名的折叠。
-        let name: String = p
-            .manifest
-            .id
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         let profile = a
             .data_dir
             .as_deref()
             .context(tr("系统数据目录不可用"))?
             .join("view-data")
-            .join(name);
+            .join(data_key(&p.manifest.id));
         let (tx, rx) = async_channel::bounded(64);
         self.host = Some(WebHost::new(w, &p.directory, &view.page, &profile, tx)?);
         let serial = self.serial;
@@ -111,6 +155,8 @@ impl Mount {
                                     "ctrl-t" => Cmd::NewHome,
                                     "ctrl-tab" => Cmd::NextTab(false),
                                     "ctrl-shift-tab" => Cmd::NextTab(true),
+                                    "f10" if v.main_surface(cx).is_some() => Cmd::Borderless,
+                                    "escape" if v.immersive_view(cx) => Cmd::Cancel,
                                     "escape" if slot == Slot::Side => {
                                         v.extensions.side = None;
                                         cx.notify();
@@ -164,14 +210,27 @@ impl WorkspaceWindow {
                 self.extensions.side.as_ref() == Some(&m.key)
                     && !self.clean
                     && !self.frame.bare
+                    && !self.immersive_view(cx)
                     && !self.opening.visible()
             } else {
                 self.main_surface(cx)
                     .is_some_and(|(s, k)| s == slot && k == m.key)
             }
     }
+    /// 只连接当前窗口同一包的可见主画布与侧栏，绝不按裸 view ID 广播。
+    /// 首次装载、切换模型和重建侧栏时重送最新状态；关页随 Mount 一起释放。
+    fn peer(&self, slot: Slot, plugin: &str, cx: &App) -> Option<&Mount> {
+        let target = if slot == Slot::Side {
+            self.main_surface(cx)?.0
+        } else {
+            Slot::Side
+        };
+        let other = self.extensions.mounts.get(&target)?;
+        (other.ready && other.key.split_once('/')?.0 == plugin && self.active_surface(target, cx))
+            .then_some(other)
+    }
     pub(super) fn update_context(&mut self, slot: Slot, cx: &Cx) {
-        let Some(m) = self.extensions.mounts.get_mut(&slot).filter(|m| m.ready) else {
+        let Some(m) = self.extensions.mounts.get(&slot).filter(|m| m.ready) else {
             return;
         };
         let Some((i, _, view)) = app(cx).mods.catalog.view(&m.key) else {
@@ -179,29 +238,30 @@ impl WorkspaceWindow {
         };
         let plugin = &app(cx).mods.catalog.installed[i].plugin.manifest;
         let reader = plugin.capabilities.iter().any(|s| s == "reader");
-        let doc = self.nav.reading().filter(|_| reader).map(|id| {
-            let e = tab(cx, id);
-            let page = e
-                .pdf()
-                .map(|s| {
-                    if s.source.active {
-                        s.source.current()
-                    } else {
-                        s.current()
-                    }
-                })
-                .or_else(|| e.picture().map(|p| p.index))
-                .unwrap_or(0);
-            (id, page + 1, e.page_count().max(1), e.mode())
-        });
+        let doc = self
+            .nav
+            .reading()
+            .filter(|_| reader)
+            .map(|id| Document::capture(id, cx));
+        let peer = self.peer(slot, &plugin.id, cx);
+        let peer_stamp = peer.map(|p| (p.serial, p.revision));
+        let immersive = self.immersive_view(cx);
         let swatch = active_theme(cx, prefs(cx));
         let language = i18n::column();
-        if m.context
-            .as_ref()
-            .is_some_and(|s| s.doc == doc && s.theme == swatch.id && s.language == language)
-        {
+        let old = m.context.as_ref();
+        if old.is_some_and(|s| {
+            s.doc == doc
+                && s.theme == swatch.id
+                && s.language == language
+                && s.immersive == immersive
+                && s.peer == peer_stamp
+        }) {
             return;
         }
+        let selection_version = old.map_or(1, |s| {
+            let token = |d: &Document| (d.id, d.selection);
+            s.selection_version + u64::from(s.doc.as_ref().map(token) != doc.as_ref().map(token))
+        });
         let t = swatch.colors;
         let file = if let Slot::Tab(id) = slot {
             tab(cx, id)
@@ -210,21 +270,35 @@ impl WorkspaceWindow {
         } else {
             None
         };
-        let data = json!({
-            "type":if m.context.is_none() {"init"}else{"context"},"api":2,
+        let mut data = json!({
+            "type":if old.is_none() {"init"}else{"context"},"api":2,
+            "immersive":immersive,
+            "peer":peer.map(|p| json!({"view":p.key.split_once('/').unwrap().1,
+                "instance":p.serial, "revision":p.revision, "data":p.shared})),
             "view":view.id,"theme":swatch.id,"language":(["zh-CN","zh-TW","en","ja"][language]),"file":file,
             "colors":{"canvas":hex(t.canvas),"chrome":hex(t.chrome),"surface":hex(t.surface),"elevated":hex(t.elevated),
                 "line":hex(t.line),"ink":hex(t.ink),"muted":hex(t.muted),"accent":hex(t.accent),"soft":hex(t.soft)},
-            "document":doc.map(|(id,page,count,mode)|json!({"id":id,"title":tab(cx,id).title(),"page":page,"count":count,
-                "mode":if mode==ViewMode::Source{"source"}else{"reading"}})),
+            "document":doc.as_ref().map(|d|json!({"id":d.id,"kind":d.kind,"title":tab(cx,d.id).title(),
+                "page":d.page,"count":d.count,"zoomPercent":d.zoom,"selectionVersion":selection_version,
+                "mode":d.selection.0})),
         });
+        if old.is_none()
+            && let Slot::Tab(id) = slot
+            && let TabContent::Extension(p) = &tab(cx, id).content
+            && let Some(launch) = &p.launch
+        {
+            data["launch"] = launch.clone();
+        }
         if let Some(host) = &m.host
             && host.post(&data.to_string()).is_ok()
         {
-            m.context = Some(Stamp {
+            self.extensions.mounts.get_mut(&slot).unwrap().context = Some(Stamp {
                 theme: swatch.id.clone(),
                 language,
                 doc,
+                selection_version,
+                immersive,
+                peer: peer_stamp,
             });
         }
     }
@@ -252,9 +326,10 @@ impl WorkspaceWindow {
             _ => None,
         };
         let serial = m.serial;
-        // 原生菜单遮挡、已切走的标签都不能接管阅读器。自己的文件读取可以继续。
+        // 后台页可以读完自己的文件并更新本页的共享快照，不能接管阅读器。
+        // 切回时再由 peer() 检查包和可见性，不为后台解析唤醒绘制。
         let op = msg["type"].as_str().context("missing_type")?;
-        if op != "read" {
+        if !matches!(op, "read" | "share") {
             ensure!(self.active_surface(slot, cx), "inactive");
         }
         match op {
@@ -307,16 +382,59 @@ impl WorkspaceWindow {
                 );
             }
             "open" => self.act(Cmd::Open, w, cx),
-            "open_view" => {
+            "share" => {
+                let data = small_data(msg)?;
+                if m.shared != data {
+                    let m = self.extensions.mounts.get_mut(&slot).unwrap();
+                    m.shared = data;
+                    m.revision += 1;
+                    if self.active_surface(slot, cx) {
+                        cx.notify();
+                    }
+                }
+            }
+            "set_title" => {
+                let Slot::Tab(t) = slot else {
+                    anyhow::bail!("not_a_tab")
+                };
+                ensure!(file.is_none(), "file_title_reserved");
+                let title = msg["title"].as_str().unwrap_or_default().trim();
+                ensure!(
+                    !title.is_empty()
+                        && title.chars().count() <= 100
+                        && !title.contains(char::is_control),
+                    "invalid_title"
+                );
+                if let TabContent::Extension(page) = &mut tab_mut(cx, t).content {
+                    page.title = title.to_owned();
+                    w.set_window_title(&tab(cx, t).window_title());
+                    cx.notify();
+                }
+            }
+            "open_view" | "new_view" => {
                 let key = format!(
                     "{}/{}",
                     manifest.id,
                     msg["view"].as_str().context("missing_view")?
                 );
-                let (i, j, _) = catalog.view(&key).context("view_not_found")?;
-                self.act(Cmd::OpenView(i, j), w, cx);
+                let (i, j, target) = catalog.view(&key).context("view_not_found")?;
+                if op == "open_view" {
+                    self.act(Cmd::OpenView(i, j), w, cx);
+                } else {
+                    ensure!(target.location == Location::Tab, "not_a_tab");
+                    let data = small_data(msg)?;
+                    let t = self
+                        .add_view(key, None, true, None, w, cx)
+                        .context("view_not_found")?;
+                    if let TabContent::Extension(page) = &mut tab_mut(cx, t).content {
+                        page.launch = Some(data);
+                    }
+                }
             }
-            "selection" | "goto_page" | "zoom_in" | "zoom_out" if reader => {
+            "selection" | "goto_page" | "zoom_in" | "zoom_out" | "zoom_reset" | "next_page"
+            | "prev_page"
+                if reader =>
+            {
                 let tab_id = self.nav.reading().context("no_document")?;
                 ensure!(
                     msg["document"].as_u64() == Some(tab_id as u64),
@@ -326,6 +444,7 @@ impl WorkspaceWindow {
                 if op == "selection" {
                     m.respond(id, Ok(json!(e.selection())));
                 } else {
+                    ensure!(!e.picture().is_some_and(|p| p.editor.active()), "busy");
                     let cmd = match op {
                         "goto_page" => {
                             let page = msg["page"].as_u64().context("invalid_page")?;
@@ -333,8 +452,12 @@ impl WorkspaceWindow {
                             Cmd::Jump(page as usize - 1)
                         }
                         "zoom_in" => Cmd::Scale(1.25),
-                        _ => Cmd::Scale(0.8),
+                        "zoom_out" => Cmd::Scale(0.8),
+                        "zoom_reset" => Cmd::Zoom(1.),
+                        "next_page" => Cmd::Next,
+                        _ => Cmd::Prev,
                     };
+                    ensure!(self.supports(cmd, cx), "unsupported_or_denied");
                     self.act(cmd, w, cx);
                 }
             }

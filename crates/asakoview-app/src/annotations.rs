@@ -960,9 +960,7 @@ impl WorkspaceWindow {
                                 .cursor_pointer()
                                 .child(label)
                                 .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.act(Cmd::Run(i, j), w, cx)
-                                })),
+                                .on_click(cx.listener(overlays::catalog_click(Cmd::Run(i, j), cx))),
                         );
                     }
                 }

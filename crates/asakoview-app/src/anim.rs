@@ -31,6 +31,15 @@ impl Frame {
             w.request_animation_frame();
         }
     }
+    /// 仅用于无法预估总量的在途操作。一个来回为一个周期，减弱动效时保留静态标记。
+    pub fn sweep(&mut self, start: Instant) -> f32 {
+        if self.reduced {
+            return 0.5;
+        }
+        self.pending = true;
+        let elapsed = self.now.saturating_duration_since(start).as_secs_f32();
+        0.5 - 0.5 * (std::f32::consts::TAU * elapsed / 1.5).cos()
+    }
 }
 
 /// 一个槽只驱动一个连续属性（或共享进度的一组属性）。from/target 是逻辑值，
@@ -431,6 +440,18 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activity_sweeps_without_waking_reduced_motion() {
+        let start = Instant::now();
+        for (ms, expected) in [(0, 0.), (750, 1.), (1500, 0.)] {
+            let mut frame = Frame::new(start + Duration::from_millis(ms), false);
+            assert!((frame.sweep(start) - expected).abs() < 0.0001);
+            assert!(frame.pending);
+        }
+        let mut reduced = Frame::new(start, true);
+        assert_eq!(reduced.sweep(start), 0.5);
+        assert!(!reduced.pending);
+    }
     #[test]
     fn exact_end_and_idle_never_schedule_frames() {
         let now = Instant::now();

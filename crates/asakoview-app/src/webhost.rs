@@ -535,6 +535,7 @@ fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
         (true, false, VK_T) => Some("ctrl-t"),
         (true, false, VK_O) => Some("ctrl-o"),
         (false, false, VK_ESCAPE) => Some("escape"),
+        (false, false, VK_F10) => Some("f10"),
         _ => None,
     }
 }
@@ -548,13 +549,19 @@ fn accelerator(
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
         args.KeyEventKind(&mut kind)?;
         let down = |key| GetKeyState(i32::from(key)) < 0;
-        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-            || [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down)
+        // Windows 也可能把未带修饰键的 F10 投递为 WM_SYSKEYDOWN。
+        if !matches!(
+            kind,
+            COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        ) || [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down)
         {
             return Ok(());
         }
         let mut key = 0;
         args.VirtualKey(&mut key)?;
+        if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && key != u32::from(VK_F10) {
+            return Ok(());
+        }
         let Some(action) = shortcut(key as u16, down(VK_CONTROL), down(VK_SHIFT)) else {
             return Ok(());
         };
@@ -621,6 +628,7 @@ mod tests {
         assert_eq!(shortcut(VK_T, true, false), Some("ctrl-t"));
         assert_eq!(shortcut(VK_O, true, false), Some("ctrl-o"));
         assert_eq!(shortcut(VK_ESCAPE, false, false), Some("escape"));
+        assert_eq!(shortcut(VK_F10, false, false), Some("f10"));
         for shift in [false, true] {
             assert_eq!(shortcut(VK_TAB, false, shift), None);
             for key in [VK_C, VK_V, VK_X, VK_Z, VK_Y] {

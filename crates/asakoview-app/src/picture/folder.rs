@@ -72,6 +72,10 @@ fn scan(path: &Path, prefs: &PicturePrefs) -> std::io::Result<Vec<PathBuf>> {
 }
 impl WorkspaceWindow {
     pub(crate) fn refresh_folder(&mut self, id: TabId, _: &mut Window, cx: &mut Context<Self>) {
+        if pic(cx, id).gallery {
+            // 刷新当前页、切换排序或从编辑器返回时，都不能把图集偷换成所在目录。
+            return;
+        }
         let path = pic(cx, id).path.clone();
         let prefs = prefs(cx).pictures.clone();
         let job = cx.background_spawn(async move { scan(&path, &prefs) });

@@ -41,6 +41,13 @@ pub enum Location {
     Sidebar,
 }
 
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Dock {
+    Left,
+    Right,
+}
+
 /// 视图只登记一个本地入口。宿主决定何时创建画面，只有用户能选择默认主页。
 #[derive(Debug, Deserialize)]
 pub struct View {
@@ -49,6 +56,9 @@ pub struct View {
     pub page: PathBuf,
     #[serde(default)]
     pub location: Location,
+    /// 侧栏的建议位置和逻辑像素宽度；实际宽度仍以窗口可用空间为准。
+    pub dock: Option<Dock>,
+    pub width: Option<u16>,
     #[serde(default)]
     pub extensions: Vec<String>,
     /// 可选的可信 Rhai 后端。网页不能指定任意脚本函数名。
@@ -151,6 +161,24 @@ pub struct Plugin {
 
 pub const PENDING: &str = ".asakoview-pending";
 
+/// 启动时只需要清单和主题的小段文本。手工放入的包沿用较宽松的限制，
+/// 但不能让误命名的模型或视频把整个大文件读进内存。
+pub(crate) fn read_metadata(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1 << 20;
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "扩展元数据超过 1 MiB",
+        ));
+    }
+    Ok(text)
+}
+
 /// 扫描一个根目录。不存在代表尚未安装；单个坏清单独立返回错误，不遮住其它插件。
 pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
     let entries = match fs::read_dir(root) {
@@ -172,7 +200,7 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
             continue;
         }
         let file = directory.join("plugin.toml");
-        let source = match fs::read_to_string(&file) {
+        let source = match read_metadata(&file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             other => other,
         };

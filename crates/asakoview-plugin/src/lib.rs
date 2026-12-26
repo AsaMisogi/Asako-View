@@ -3,12 +3,12 @@ mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
+pub use host::read_chunk;
 use manifest::Plugin;
-pub use manifest::{Command, Hook, Hooks, Location, Placement, Snapshot, View};
+pub use manifest::{Command, Dock, Hook, Hooks, Location, Placement, Snapshot, View};
 pub use runtime::{Action, Context, LogEntry, LogLevel, Script};
 use std::{
     collections::HashSet,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -57,6 +57,15 @@ pub struct Installed {
     script: Option<Script>,
 }
 impl Installed {
+    /// 已通过校验的暂存目录以改名方式发布。只重定向尚未运行的入口，
+    /// 无需重新扫描、关闭其它插件的视图或丢弃它们的编译缓存。
+    pub fn relocate_pending(&mut self, directory: PathBuf) {
+        assert!(self.plugin.pending && !self.plugin.enabled);
+        if let Some(script) = &mut self.script {
+            script.relocate_pending(directory.clone());
+        }
+        self.plugin.directory = directory;
+    }
     pub fn unload(&mut self) {
         if let Some(script) = &mut self.script {
             script.unload();
@@ -120,6 +129,8 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
             valid_id(&v.id)
                 && ids.insert(&v.id)
                 && !v.title.trim().is_empty()
+                && v.width.is_none_or(|width| (180..=960).contains(&width))
+                && (v.location == Location::Sidebar || (v.dock.is_none() && v.width.is_none()))
                 && v.page
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("html"))
@@ -192,7 +203,7 @@ fn load(plugin: Plugin) -> Result<Installed> {
     let theme = m
         .theme
         .as_ref()
-        .map(|path| Theme::parse(&fs::read_to_string(asset(&plugin.directory, path)?)?))
+        .map(|path| Theme::parse(&manifest::read_metadata(&asset(&plugin.directory, path)?)?))
         .transpose()?;
     let script = if m.scripted() {
         let entry = m.entry.as_deref().unwrap_or(Path::new("main.rhai"));
@@ -227,6 +238,28 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 impl Catalog {
+    /// 安装前与完整扫描使用相同的去重规则。未启用的主题也占用 ID，否则启用顺序会改变颜色。
+    pub fn check_conflict(&self, item: &Installed) -> Result<()> {
+        ensure!(
+            !self
+                .installed
+                .iter()
+                .any(|other| other.plugin.manifest.id == item.plugin.manifest.id),
+            "重复的插件 ID"
+        );
+        if let Some(t) = item.theme() {
+            ensure!(
+                !["paper", "sepia", "obsidian", "midnight"].contains(&t.id.as_str())
+                    && !self
+                        .installed
+                        .iter()
+                        .any(|other| other.theme().is_some_and(|x| x.id == t.id)),
+                "重复的主题 ID"
+            );
+        }
+        Ok(())
+    }
+
     pub fn discover(roots: &[PathBuf], disabled: &[String]) -> Self {
         let mut catalog = Self::default();
         let mut dirs = HashSet::new();
@@ -249,28 +282,12 @@ impl Catalog {
                     .as_ref()
                     .map(|p| p.directory.clone())
                     .unwrap_or_else(|_| root.clone());
-                let item =
-                    entry
-                        .and_then(|plugin| runtime::isolate(|| load(plugin)))
-                        .and_then(|item| {
-                            ensure!(
-                                !catalog.installed.iter().any(
-                                    |other| other.plugin.manifest.id == item.plugin.manifest.id
-                                ),
-                                "重复的插件 ID"
-                            );
-                            if let Some(t) = item.theme() {
-                                ensure!(
-                                    !["paper", "sepia", "obsidian", "midnight"]
-                                        .contains(&t.id.as_str())
-                                        && !catalog.installed.iter().any(|other| other
-                                            .theme()
-                                            .is_some_and(|x| x.id == t.id)),
-                                    "重复的主题 ID"
-                                );
-                            }
-                            Ok(item)
-                        });
+                let item = entry
+                    .and_then(|plugin| runtime::isolate(|| load(plugin)))
+                    .and_then(|item| {
+                        catalog.check_conflict(&item)?;
+                        Ok(item)
+                    });
                 match item {
                     Ok(good) => catalog.installed.push(good),
                     Err(e) => catalog.errors.push(Fault {
@@ -357,6 +374,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn large_catalog_defers_scripts_until_first_use() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -426,6 +444,13 @@ page="index.html"
 extensions=["obj"]
 "#;
         validate(&toml::from_str(good)?)?;
+        let sidebar = good.replace(
+            "extensions=[\"obj\"]",
+            "location='sidebar'\ndock='left'\nwidth=340",
+        );
+        validate(&toml::from_str(&sidebar)?)?;
+        assert!(validate(&toml::from_str(&sidebar.replace("340", "0"))?).is_err());
+        assert!(validate(&toml::from_str(&sidebar.replace("sidebar", "tab"))?).is_err());
         for (from, to) in [
             ("api=2", "api=3"),
             ("view:main", "view:missing"),

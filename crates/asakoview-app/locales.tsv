@@ -883,6 +883,34 @@ B站空间	B站空間	Bilibili	Bilibili
 暂未找到公开发行包	尚無公開發行版	No public release found	公開リリースが見つかりません
 无法读取开机启动项：{e}	無法讀取啟動項目：{e}	Cannot read startup setting: {e}	起動設定を読み込めません：{e}
 插件市场	外掛市集	Marketplace	マーケット
+导入插件	匯入外掛	Import plugin	プラグインを追加
+文件夹	資料夾	Folder	フォルダー
+卸载	解除安裝	Uninstall	削除
+外部目录	外部目錄	External folder	外部フォルダー
+将删除整个插件文件夹，保留单独存放的插件数据。	將刪除整個外掛資料夾，保留另存的外掛資料。	The entire plugin folder will be deleted. Separately stored plugin data will be kept.	プラグインのフォルダー全体を削除します。別に保存されたプラグインデータは残ります。
+确认卸载	確認解除安裝	Confirm uninstall	削除を確定
+安装后默认停用。交互视图可联网，请先核对来源。	安裝後預設停用。互動檢視可連線，請先核對來源。	Installed but disabled by default. Views can access the network. Verify the source.	初期状態は無効です。ビューは通信できるため、配布元をご確認ください。
+安装后默认停用，请先核对来源。	安裝後預設停用，請先核對來源。	Installed but disabled by default. Check the source before installing.	初期状態は無効です。インストール前に配布元をご確認ください。
+定位插件	定位外掛	Show in list	一覧で表示
+安装中…	安裝中…	Installing…	導入中…
+还没有本地插件	還沒有本機外掛	No local plugins yet	プラグインはまだありません
+可导入插件文件夹或 ZIP，也可在插件市场试用离线示例。	可匯入外掛資料夾或 ZIP，也可在外掛市集試用離線範例。	Import a plugin folder or ZIP, or try an offline example in the Marketplace.	フォルダーや ZIP を読み込むか、マーケットでオフラインのサンプルをお試しください。
+选择插件文件夹	選擇外掛資料夾	Select plugin folder	プラグインフォルダーを選択
+选择插件 ZIP	選擇外掛 ZIP	Select plugin ZIP	プラグインの ZIP を選択
+正在检查本地插件…	正在檢查本機外掛…	Checking local plugin…	ローカルプラグインを確認中…
+正在检查插件…	正在檢查外掛…	Checking plugin…	プラグインを確認中…
+正在卸载插件…	正在解除安裝外掛…	Uninstalling plugin…	プラグインを削除中…
+插件卸载失败	外掛解除安裝失敗	Couldn’t uninstall plugin	プラグインを削除できませんでした
+已卸载	已解除安裝	Plugin uninstalled	削除しました
+插件已移除，部分文件仍被占用	外掛已移除，部分檔案仍在使用中	Plugin removed. Some files are still in use	プラグインを削除しました。一部のファイルは使用中です
+请选择含 plugin.toml 的文件夹或 ZIP	請選擇含 plugin.toml 的資料夾或 ZIP	Choose a folder or ZIP containing plugin.toml	plugin.toml を含むフォルダーか ZIP を選んでください
+插件包超过 16 MiB 或 512 项	外掛套件超過 16 MiB 或 512 個項目	Plugin package exceeds 16 MiB or 512 entries	パッケージが 16 MiB または 512 項目を超えています
+本地插件超过 256 MiB 或 16384 项	本機外掛超過 256 MiB 或 16384 個項目	Local plugin exceeds 256 MiB or 16,384 entries	ローカルプラグインが 256 MiB または 16,384 項目を超えています
+不支持链接或特殊文件	不支援連結或特殊檔案	Links and special files are not supported	リンクや特殊ファイルには対応していません
+插件路径无效或重复	外掛路徑無效或重複	Invalid or duplicate plugin path	プラグインのパスが無効か重複しています
+同名主题已存在	同名主題已存在	A theme with this name already exists	同名のテーマがすでにあります
+未找到插件入口	找不到外掛進入點	Plugin entry point not found	プラグインのエントリーポイントが見つかりません
+请将一个插件放在 ZIP 根目录或单个文件夹中	請將一個外掛放在 ZIP 根目錄或單一資料夾中	Place one plugin at the ZIP root or in a single top-level folder	ZIP の直下または最上位のフォルダー 1 つにプラグインを 1 個入れてください
 开发指南	開發指南	Developer guide	開発ガイド
 搜索名称、作者或粘贴 GitHub 仓库地址	搜尋名稱、作者或貼上 GitHub 儲存庫網址	Search by name, author or GitHub URL	名前・作者または GitHub URL を入力
 识别仓库	識別儲存庫	Inspect	確認

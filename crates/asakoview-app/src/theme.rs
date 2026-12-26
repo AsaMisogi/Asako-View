@@ -89,6 +89,60 @@ pub fn themes() -> [Swatch; 4] {
 pub fn theme(cx: &Context<WorkspaceWindow>) -> Theme {
     colors(cx, prefs(cx))
 }
+
+/// 主题列表始终以内置配色开头。只有显式选择扩展主题时建立恢复点，
+/// 之后若用户改用内置配色或主动跟随系统，以用户最后一次选择为准。
+pub fn choose_theme(prefs: &mut WindowPrefs, id: &str, list: &[Swatch]) {
+    let builtin = |name: &str| list.iter().take(4).any(|t| t.id == name);
+    if builtin(id) {
+        prefs.theme_before_mod = None;
+    } else if builtin(&prefs.theme_id) {
+        prefs.theme_before_mod = Some((prefs.theme_id.clone(), prefs.follow_system_theme));
+    }
+    prefs.follow_system_theme = false;
+    prefs.theme_id = id.to_owned();
+}
+
+pub fn restore_missing_themes(config: &mut AppConfig, list: &[Swatch]) -> bool {
+    let mut changed = false;
+    for prefs in std::iter::once(&mut config.ordinary)
+        .chain(config.workspaces.iter_mut().map(|g| &mut g.prefs))
+    {
+        if list.iter().any(|t| t.id == prefs.theme_id) {
+            continue;
+        }
+        let (id, follow) = prefs
+            .theme_before_mod
+            .take()
+            .filter(|(id, _)| list.iter().take(4).any(|t| t.id == *id))
+            .unwrap_or_else(|| ("paper".into(), false));
+        prefs.theme_id = id;
+        prefs.follow_system_theme |= follow;
+        changed = true;
+    }
+    changed
+}
+
+#[test]
+fn mod_theme_restores_the_original_choice_across_restarts() -> anyhow::Result<()> {
+    let mut c = AppConfig::default();
+    let mut list = Vec::from(themes());
+    list.push(tokens("a", "A", [0; 9]));
+    list.push(tokens("b", "B", [0; 9]));
+    for system in [false, true] {
+        choose_theme(&mut c, "midnight", &list);
+        c.follow_system_theme = system;
+        choose_theme(&mut c, "a", &list);
+        choose_theme(&mut c, "b", &list);
+        c = toml::from_str(&toml::to_string(&c)?)?;
+        assert!(!restore_missing_themes(&mut c, &list));
+        assert!(restore_missing_themes(&mut c, &themes()));
+        assert_eq!(c.theme_id, "midnight");
+        assert_eq!(c.follow_system_theme, system);
+        assert!(c.theme_before_mod.is_none());
+    }
+    Ok(())
+}
 pub fn window_prefs<'a>(w: &Window, cx: &'a App) -> &'a WindowPrefs {
     let a = app(cx);
     a.config.prefs(a.routing.name(w))

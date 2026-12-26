@@ -2,13 +2,14 @@
 //! 读写文件和运行进程在调用脚本的后台线程上同步进行。错误作为 Rhai 异常交给 try/catch。
 #[path = "https.rs"]
 mod https;
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use rhai::{
     Array, Dynamic, Engine, EvalAltResult, INT, Map,
     serde::{from_dynamic, to_dynamic},
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -22,6 +23,30 @@ use std::{
 type Native<T> = Result<T, Box<EvalAltResult>>;
 fn error(e: impl std::fmt::Display) -> Box<EvalAltResult> {
     e.to_string().into()
+}
+
+/// WebView 的 read 与可信脚本的 fs_read_chunk 共用字节边界和返回格式。
+/// 路径由调用层决定：页面只能读自己的标签文件，脚本则能取本机转换器生成的文件。
+/// 先验证长度再打开文件，按实际余量分配，避免因超大模型或异常参数分配整份文件。
+pub fn read_chunk(path: &Path, offset: u64, length: u64) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!((1..=1 << 20).contains(&length), "invalid_length");
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    anyhow::ensure!(offset <= size, "invalid_offset");
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; length.min(size - offset) as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(serde_json::json!({
+        "base64": BASE64_STANDARD.encode(bytes),
+        "offset": offset,
+        "size": size,
+    }))
+}
+
+fn fs_read_chunk(path: &str, offset: INT, length: INT) -> Native<Dynamic> {
+    let offset = u64::try_from(offset).map_err(|_| error("invalid_offset"))?;
+    let length = u64::try_from(length).map_err(|_| error("invalid_length"))?;
+    to_dynamic(read_chunk(Path::new(path), offset, length).map_err(error)?)
 }
 
 fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
@@ -176,6 +201,7 @@ fn han_count(s: &str) -> INT {
 
 pub(crate) fn register(engine: &mut Engine, cancel: Arc<AtomicBool>) {
     https::register(engine, cancel.clone());
+    engine.register_fn("fs_read_chunk", fs_read_chunk);
     engine.register_fn("fs_read", |path: &str| {
         fs::read_to_string(path).map_err(error)
     });

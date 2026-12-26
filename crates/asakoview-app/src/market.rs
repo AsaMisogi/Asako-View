@@ -1,15 +1,10 @@
-//! 发现只读 GitHub Topic 与 Raw 文件，搜索词永远在本地过滤。清单不是信任凭据：
-//! 安装时重新核对归档内的清单、入口和路径，禁用标识随目录一起发布，绝不运行安装脚本。
+//! 本地导入和市场下载共用安装事务。搜索词只在本地过滤；清单不是信任凭据，
+//! 安装时重新核对实际内容，禁用标识随目录一起发布，绝不运行安装脚本。
+mod package;
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use asakoview_plugin::{
-    Catalog,
-    manifest::{Manifest, PENDING},
-};
-use std::{
-    fs,
-    io::{Cursor, Read, Write},
-};
+use asakoview_plugin::manifest::Manifest;
+use package::{Removal, Source};
 const TOPIC: &str = "https://github.com/topics/asakoview-plugin";
 const MAX: u64 = 16 << 20;
 const OFFICIAL: &str = "AsaMisogi/Asako-View";
@@ -24,11 +19,16 @@ pub struct Item {
     pub version: String,
     pub script: bool,
     pub views: bool,
+    pub icon: Option<String>,
     sample: bool,
 }
 
 impl Item {
     pub fn matches(&self, term: &str) -> bool {
+        // 列表动效会连续重绘；没有关键词时无需为每个仓库拼接并转换整段简介。
+        if term.trim().is_empty() {
+            return true;
+        }
         let text = [
             &self.name,
             &self.description,
@@ -57,6 +57,11 @@ impl Item {
 
 fn sample(id: &str) -> (&'static str, &'static str, &'static str) {
     match id {
+        "draft" => (
+            include_str!("../../../plugins/draft/plugin.toml"),
+            "index.html",
+            include_str!("../../../plugins/draft/index.html"),
+        ),
         "orbit" => (
             include_str!("../../../plugins/orbit/plugin.toml"),
             "index.html",
@@ -78,12 +83,54 @@ fn sample(id: &str) -> (&'static str, &'static str, &'static str) {
 
 #[derive(Default)]
 pub struct Panel {
+    pub ui: crate::overlays::market_page::PanelUi,
     pub open: bool,
     pub busy: bool,
+    pub failed: bool,
     pub note: String,
     pub items: Vec<Item>,
     pub confirm: Option<usize>,
     pub guide: bool,
+    pub import_open: bool,
+    pub installing: Option<usize>,
+    pub completed: Option<String>,
+    pub removing: Option<String>,
+    pub uninstalling: bool,
+    removal: Option<Removal>,
+}
+
+impl Panel {
+    /// 底栏同一时刻只显示一个操作。新任务不沿用上一次的成功标记或危险操作确认。
+    fn begin(&mut self, note: &str) {
+        self.busy = true;
+        self.failed = false;
+        self.confirm = None;
+        self.removing = None;
+        self.removal = None;
+        self.completed = None;
+        self.import_open = false;
+        self.note = note.into();
+    }
+
+    fn finish(&mut self, note: String, failed: bool) {
+        self.busy = false;
+        self.uninstalling = false;
+        self.installing = None;
+        self.failed = failed;
+        self.note = note;
+    }
+}
+
+/// 渲染时仅比较路径，不做磁盘 I/O。真正移动目录前再核验目录、链接和清单。
+pub fn removable(index: usize, cx: &App) -> bool {
+    let a = app(cx);
+    a.data_dir.as_deref().is_some_and(|user| {
+        a.mods
+            .catalog
+            .installed
+            .get(index)
+            .is_some_and(|p| p.plugin.directory.parent() == Some(&user.join("plugins")))
+    })
 }
 
 pub fn repository(input: &str) -> Option<String> {
@@ -210,6 +257,7 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
             version: m.version,
             description: m.description,
             author: m.author,
+            icon: m.icon,
             script,
             views,
             sample,
@@ -219,7 +267,7 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
 }
 
 pub fn examples() -> Vec<Item> {
-    ["matcha-paper-theme", "markdown-quote", "orbit"]
+    ["draft", "orbit", "matcha-paper-theme", "markdown-quote"]
         .into_iter()
         .map(|id| {
             parse(OFFICIAL, sample(id).0.as_bytes(), true)
@@ -296,83 +344,16 @@ fn discover(direct: Option<String>) -> Result<(Vec<Item>, usize)> {
     Ok((entries, skipped))
 }
 
-fn extract(bytes: Vec<u8>, dest: &Path) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    ensure!(archive.len() <= 512, "ZIP");
-    let mut root = None;
-    let mut left = MAX;
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        let name = file.name()?;
-        let (prefix, path) = name.split_once('/').context("ZIP")?;
-        ensure!(
-            storage::valid_component(prefix)
-                && root.get_or_insert_with(|| prefix.to_string()) == prefix,
-            "ZIP"
-        );
-        if file.is_dir() {
-            continue;
-        }
-        ensure!(
-            valid_path(path)
-                && !file.is_symlink()
-                && file.size() <= left
-                && !path.eq_ignore_ascii_case(PENDING),
-            "ZIP"
-        );
-        let target = dest.join(path);
-        fs::create_dir_all(target.parent().unwrap())?;
-        let mut out = fs::File::create_new(target)?;
-        let written = std::io::copy(&mut file.take(left + 1), &mut out)?;
-        left = left.checked_sub(written).context("ZIP")?;
-    }
-    Ok(())
-}
-
-fn prepare(item: &Item, user: &Path) -> Result<tempfile::TempDir> {
-    // 暂存放在 plugins 之外，扫描、备份和启动均不会碰到半个插件。
-    fs::create_dir_all(user)?;
-    let stage = tempfile::tempdir_in(user)?;
-    let dir = stage.path().join("package");
-    fs::create_dir(&dir)?;
-    if item.sample {
-        let (manifest, file, content) = sample(&item.id);
-        fs::write(dir.join("plugin.toml"), manifest)?;
-        fs::write(dir.join(file), content)?;
-    } else {
-        let url = format!("https://codeload.github.com/{}/zip/HEAD", item.repo);
-        extract(fetch(&client(), &url, MAX)?, &dir)?;
-    }
-    let (actual, files) = parse(&item.repo, &fs::read(dir.join("plugin.toml"))?, item.sample)?;
-    // 发现和下载可能跨越一次推送。以真正落盘的入口为准，不把缺文件的包交给用户。
-    ensure!(files.iter().all(|p| dir.join(p).is_file()), "plugin.toml");
+/// 除隔离的扩展测试外，测试路径不允许触碰真实插件。恢复备份和重扫期间
+/// 也不能发布目录，否则后台加载的旧快照会覆盖刚才的更改。
+fn plugin_root(a: &AppState) -> Result<&Path> {
     ensure!(
-        actual.id == item.id
-            && actual.version == item.version
-            && actual.script == item.script
-            && actual.views == item.views
-            && actual.name == item.name
-            && actual.author == item.author,
-        "plugin.toml"
+        !a.safe_mode && !a.blocked() && !a.mods.loading && (!a.test || a.extensions_test),
+        tr("插件列表已改变，请重试")
     );
-    fs::File::create_new(dir.join(PENDING))?.write_all(item.url().as_bytes())?;
-    let catalog = Catalog::discover(&[stage.path().to_owned()], &[]);
-    ensure!(
-        catalog.errors.is_empty()
-            && catalog.installed.len() == 1
-            && catalog.installed[0].plugin.pending,
-        "plugin.toml"
-    );
-    Ok(stage)
-}
-
-fn publish(stage: tempfile::TempDir, user: &Path, item: &Item) -> Result<()> {
-    let plugins = user.join("plugins");
-    fs::create_dir_all(&plugins)?;
-    let dest = plugins.join(&item.id);
-    ensure!(!dest.try_exists()?, "{}", tr("同名插件已存在"));
-    fs::rename(stage.path().join("package"), dest)?;
-    Ok(())
+    a.data_dir
+        .as_deref()
+        .context(tr("数据目录不可写或正在备份，请检查后重试"))
 }
 
 impl WorkspaceWindow {
@@ -385,22 +366,20 @@ impl WorkspaceWindow {
         if self.market.busy || app(cx).test {
             return;
         }
-        let query = self.field.value.trim();
-        let direct = repository(query);
+        self.market.begin(tr("正在检查 GitHub 仓库…"));
+        let query = self.field.value.trim().to_string();
+        let direct = repository(&query);
         if direct.is_none() && query.contains('/') {
-            self.market.note = tr("请输入公开的 GitHub 仓库地址").into();
+            self.market
+                .finish(tr("请输入公开的 GitHub 仓库地址").into(), true);
             cx.notify();
             return;
         }
-        self.market.busy = true;
-        self.market.confirm = None;
-        self.market.note = tr("正在检查 GitHub 仓库…").into();
         let specific = direct.is_some();
         let job = cx.background_spawn(async move { discover(direct) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |v, cx| {
-                v.market.busy = false;
                 match result {
                     Ok((items, skipped)) => {
                         if !specific {
@@ -411,15 +390,24 @@ impl WorkspaceWindow {
                             v.market.items.retain(|x| x.sample || x.repo != item.repo);
                             v.market.items.push(item);
                         }
+                        // 请求在途时用户可能已经切到别的输入框，不能清空新的文字。
                         if specific {
-                            v.field = Default::default();
+                            if v.market_visible() && v.field.value.trim() == query {
+                                v.field = Default::default();
+                            } else if !v.market.open && v.market.ui.query.trim() == query {
+                                // 切回本地时会暂存搜索文字。下次进入不能让旧 URL 过滤掉新结果。
+                                v.market.ui.query.clear();
+                            }
                         }
-                        v.market.note = trf!("找到 {} 个社区插件 · 跳过 {} 个仓库", n, skipped);
+                        v.market.finish(
+                            trf!("找到 {} 个社区插件 · 跳过 {} 个仓库", n, skipped),
+                            false,
+                        );
                     }
-                    Err(e) => {
-                        v.market.note =
-                            format!("{} · {e}", tr("无法读取目录或插件，请检查网络和仓库格式"))
-                    }
+                    Err(e) => v.market.finish(
+                        format!("{} · {e}", tr("无法读取目录或插件，请检查网络和仓库格式")),
+                        true,
+                    ),
                 }
                 cx.notify();
             });
@@ -428,55 +416,173 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn install_item(&mut self, i: usize, cx: &mut Context<Self>) {
-        let a = app(cx);
-        if self.market.busy || a.test || a.safe_mode || a.blocked() || a.mods.loading {
+        if self.market.busy {
             return;
         }
-        let Some(item) = self.market.items.get(i).cloned() else {
-            return;
-        };
-        let Some(user) = a.data_dir.clone() else {
+        let Some(item) = self.market.items.get(i) else {
             return;
         };
         if self.market.confirm != Some(i) {
             self.market.confirm = Some(i);
+            self.market.completed = None;
+            self.market.removing = None;
+            self.market.note.clear();
+            self.market.failed = false;
             cx.notify();
             return;
         }
-        self.market.confirm = None;
-        self.market.busy = true;
-        self.market.note = tr("正在下载并检查插件…").into();
-        let root = user.clone();
-        let selected = item.clone();
-        let task = cx.background_spawn(async move { prepare(&selected, &root) });
+        let item = item.clone();
+        self.market.begin(if item.sample {
+            tr("正在检查插件…")
+        } else {
+            tr("正在下载并检查插件…")
+        });
+        self.market.installing = Some(i);
+        self.install(Source::Market(item), cx);
+    }
+
+    pub fn import_plugin(&mut self, folder: bool, cx: &mut Context<Self>) {
+        if self.market.busy || app(cx).test {
+            return;
+        }
+        let prompt = if folder {
+            tr("选择插件文件夹")
+        } else {
+            tr("选择插件 ZIP")
+        };
+        self.market.begin("");
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
         cx.spawn(async move |this, cx| {
-            let stage = task.await;
+            let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |v, cx| {
-                v.market.busy = false;
-                let a = app(cx);
-                if a.blocked()
-                    || a.mods.loading
-                    || a.mods
-                        .catalog
-                        .installed
-                        .iter()
-                        .any(|p| p.plugin.manifest.id == item.id)
-                {
-                    v.market.note = tr("插件列表已改变，请重试").into();
-                } else {
-                    // 下载完成后重新检查占用状态；本地提交仅为同卷目录改名，不经过删除或覆盖。
-                    match stage.and_then(|s| publish(s, &user, &item)) {
-                        Ok(()) => {
-                            v.market.note = tr("已安装并停用，请在本地插件中手动启用").into();
-                            mods::reload(cx);
-                        }
-                        Err(e) => v.market.note = format!("{} · {e}", tr("插件安装失败")),
+                match result {
+                    Ok(Some(mut files)) if !files.is_empty() => {
+                        let path = files.pop().unwrap();
+                        v.market.note = tr("正在检查本地插件…").into();
+                        v.install(
+                            if folder {
+                                Source::Folder(path)
+                            } else {
+                                Source::Zip(path)
+                            },
+                            cx,
+                        );
                     }
+                    Ok(_) => v.market.finish(String::new(), false),
+                    Err(e) => v.market.finish(e.to_string(), true),
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn install(&mut self, source: Source, cx: &mut Context<Self>) {
+        let user = match plugin_root(app(cx)) {
+            Ok(path) => path.to_owned(),
+            Err(e) => {
+                self.market.finish(e.to_string(), true);
+                cx.notify();
+                return;
+            }
+        };
+        let root = user.clone();
+        let task = cx.background_spawn(async move { package::prepare(source, &root) });
+        cx.spawn(async move |this, cx| {
+            // 同名冲突、窗口已关闭等情况也在后台清理暂存树，不让大量小文件阻塞绘制。
+            let mut stage = None;
+            let ready = task.await.map(|(guard, item)| {
+                stage = Some(guard);
+                item
+            });
+            let _ = this.update(cx, |v, cx| {
+                let result = ready.and_then(|item| {
+                    ensure!(plugin_root(app(cx))? == user, tr("插件列表已改变，请重试"));
+                    package::publish(item, &user, &mut state(cx).mods.catalog)
+                });
+                match result {
+                    Ok(id) => {
+                        v.market.completed = Some(id);
+                        v.market
+                            .finish(tr("已安装并停用，请在本地插件中手动启用").into(), false);
+                        cx.refresh_windows();
+                    }
+                    Err(e) => v
+                        .market
+                        .finish(format!("{} · {e}", tr("插件安装失败")), true),
+                }
+                cx.notify();
+            });
+            cx.background_spawn(async move { drop(stage) }).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn uninstall_plugin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.market.busy || !removable(index, cx) {
+            return;
+        }
+        let Some(snapshot) = Removal::capture(index, app(cx)) else {
+            return;
+        };
+        if self.market.removing.as_ref() != Some(&snapshot.id) {
+            self.market.removing = Some(snapshot.id.clone());
+            self.market.removal = Some(snapshot);
+            self.market.confirm = None;
+            self.market.completed = None;
+            self.market.failed = false;
+            self.market.note.clear();
+            cx.notify();
+            return;
+        }
+        let confirmed = self.market.removal.take();
+        self.market.begin(tr("正在卸载插件…"));
+        self.market.uninstalling = true;
+        // 在同一个 UI 回调内完成确认核对、同卷改名和停用。目录不是由字符串拼接猜出，
+        // 旧索引即使恰好指向同名插件，只要代次或路径不同也会拒绝。
+        let result = plugin_root(app(cx)).and_then(|user| {
+            ensure!(
+                confirmed.as_ref() == Some(&snapshot),
+                tr("插件列表已改变，请重试")
+            );
+            snapshot.detach(user)
+        });
+        match result {
+            Err(e) => self
+                .market
+                .finish(format!("{} · {e}", tr("插件卸载失败")), true),
+            Ok(trash) => {
+                mods::forget(index, cx);
+                let task = cx.background_spawn(async move {
+                    let path = trash.path().to_owned();
+                    trash.close().map_err(|e| {
+                        format!(
+                            "{} · {} · {e}",
+                            tr("插件已移除，部分文件仍被占用"),
+                            path.display()
+                        )
+                    })
+                });
+                cx.spawn(async move |this, cx| {
+                    let cleanup = task.await;
+                    let _ = this.update(cx, |v, cx| {
+                        match cleanup {
+                            Ok(()) => v.market.finish(tr("已卸载").into(), false),
+                            Err(message) => v.market.finish(message, true),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
         cx.notify();
     }
 }
@@ -510,49 +616,5 @@ mod tests {
         ] {
             assert!(!valid_path(bad));
         }
-    }
-    #[test]
-    fn github_archive_is_confined_to_one_plugin() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let archive = |names: &[&str]| -> Result<_> {
-            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            for name in names {
-                zip.start_file(*name, zip::write::SimpleFileOptions::default())?;
-                zip.write_all(b"theme")?;
-            }
-            Ok(zip.finish()?.into_inner())
-        };
-        let dest = dir.path().join("package");
-        fs::create_dir(&dest)?;
-        for path in [
-            "root/../outside",
-            "root/.asakoview-pending",
-            "root/a:NUL",
-            "root/CON",
-        ] {
-            assert!(extract(archive(&[path])?, &dest).is_err());
-        }
-        assert!(!dir.path().join("outside").exists());
-        assert!(extract(archive(&["one/a", "two/b"])?, &dest).is_err());
-        extract(archive(&["root/theme/theme.toml"])?, &dest)?;
-        assert_eq!(fs::read(dest.join("theme/theme.toml"))?, b"theme");
-        Ok(())
-    }
-
-    #[test]
-    fn installed_samples_survive_reload_disabled_and_cannot_overwrite() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        for item in examples() {
-            publish(prepare(&item, root.path())?, root.path(), &item)?;
-            assert!(publish(prepare(&item, root.path())?, root.path(), &item).is_err());
-        }
-        let c = Catalog::discover(&[root.path().join("plugins")], &[]);
-        assert_eq!(c.installed.len(), examples().len());
-        assert!(
-            c.installed
-                .iter()
-                .all(|p| !p.plugin.enabled && p.plugin.pending)
-        );
-        Ok(())
     }
 }

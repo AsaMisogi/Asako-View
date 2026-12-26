@@ -105,6 +105,8 @@ impl Orientation {
 pub struct Picture {
     pub path: PathBuf,
     pub files: Arc<Vec<PathBuf>>,
+    // 插件交付的是有顺序的快照，可能跨目录甚至包含重复页，不参与目录重排。
+    gallery: bool,
     pub index: usize,
     pub editor: editor::Editor,
     // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
@@ -269,6 +271,33 @@ pub fn retire(id: TabId, close: bool, w: Option<&mut Window>, cx: &mut App) {
 }
 
 impl WorkspaceWindow {
+    /// 沿用原生看图会话，只换掉“由目录生成书页”的步骤。绝不在 UI 线程逐页 stat
+    /// 或预解码；个别缺页由原来的看图错误页处理，仍能继续翻阅其它页。
+    pub fn open_gallery(
+        &mut self,
+        paths: Vec<String>,
+        page: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let files: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        anyhow::ensure!(
+            (1..=files.len()).contains(&page)
+                && files.iter().all(|p| p.is_absolute()
+                    && (DocumentKind::from_path(p) == Some(DocumentKind::Image)
+                        || p.extension().is_some_and(|s| s.eq_ignore_ascii_case("svg")))),
+            "open_gallery: expected absolute image paths and a valid page"
+        );
+        let index = page - 1;
+        let id = self.create_picture(files[index].clone(), false, w, cx);
+        let p = pic_mut(cx, id);
+        p.files = Arc::new(files);
+        p.index = index;
+        p.gallery = true;
+        self.attach(id, true, None, w, cx);
+        Ok(())
+    }
+
     pub fn add_picture(
         &mut self,
         path: PathBuf,
@@ -300,6 +329,7 @@ impl WorkspaceWindow {
         }
         let session = Picture {
             files: Arc::new(vec![path.clone()]),
+            gallery: false,
             path,
             index: 0,
             editor: Default::default(),

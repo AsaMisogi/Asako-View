@@ -1,23 +1,24 @@
 # 示例插件与主题包
 
-本目录包含仓库自带的三个示例，分别展示交互应用、主题和脚本：
+本目录的四个示例分别展示画布与侧栏联动、三维交互、主题和脚本：
 
+- **[draft](draft/)（二维图纸）**：在相机示例里按 L 打开图层、按 M 测距、按 0 适应窗口。支持文本 DXF 中的 LINE、CIRCLE、ARC 和直段 LWPOLYLINE，未支持的实体会提示跳过。上限 16 MiB、10 万实体、30 万顶点、256 层；不读取 DWG。解析测试：`node --test plugins/draft/tests/dxf.test.mjs`。
 - **[orbit](orbit/)（模型工作台）**：API 2 的离线 WebGL 2 查看器。点立方体图标或打开 .obj 文件，拖动旋转，滚轮缩放；可设为主页。只用 plugin.toml 和 index.html，无需本机脚本。
 - **[matcha-paper-theme](matcha-paper-theme/)（抹茶宣纸主题）**：一套柔和青绿纸感的自定义配色主题包。
 - **[markdown-quote](markdown-quote/)（Markdown 摘录）**：提供「复制为 Markdown 引用」（附带文档名与页码）和「统计选中字数」两条常用命令，挂载在划词菜单与命令面板中。
 
 > [!NOTE]
-> 安装版和便携版都可从 **设置 → 插件与 Mod → 插件市场** 离线安装这三个示例，再回本地列表手动启用。要发布自己的项目，见 [开发与市场收录指南](../docs/PLUGINS.md)。
+> 安装版和便携版都可从 **设置 → 插件与 Mod → 插件市场** 离线安装这四个示例，再点「定位插件」手动启用。要发布自己的项目，见 [开发与市场收录指南](../docs/PLUGINS.md)。
 
 ![Orbit 使用 WebGL 2 显示内置的三叶结示例，可拖动检查曲面或切换线框](../docs/media/orbit-obj.png)
 
 ## 如何手动安装
 
-1. 打开 AsakoView，按 `Ctrl+,` 进入 **设置 → 插件与 Mod**，点击 **打开插件目录**（默认路径为 `%APPDATA%\AsakoView\plugins\`）。
-2. 将 `orbit`、`matcha-paper-theme` 或 `markdown-quote` 整个文件夹复制进去。
-3. 回到设置页点击 **重新扫描**，新发现的插件会立刻出现在列表中，可直接启用或停用，无需重启软件。
+1. 打开 AsakoView，按 `Ctrl+,` 进入 **设置 → 插件与 Mod → 本地插件 → 导入插件**。
+2. 选「文件夹」并指定一个包含 `plugin.toml` 的目录，或选「ZIP」导入一个插件包。
+3. 确认来源和权限后开启开关。点「卸载」并确认会删除用户插件目录里的整份副本，导入来源不变。
 
-如果你从源码目录直接运行程序，AsakoView 也会自动扫描程序旁或仓库根目录下的 `plugins/` 文件夹。
+从 Cargo 的 debug 或 release 目录直接运行程序时，AsakoView 会自动扫描仓库根目录下的 `plugins/`。这些开发副本和程序旁的插件属于外部目录，无需重复导入，修改后点「重新扫描」。
 
 ## 安全提醒与故障排查
 

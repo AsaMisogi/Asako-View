@@ -2,7 +2,7 @@
 use super::*;
 mod about;
 mod components_page;
-mod market_page;
+pub(crate) mod market_page;
 mod settings;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
@@ -137,7 +137,7 @@ impl<'a> Menu<'a> {
                     .text_size(ui_size(12.))
                     .child(key),
             )
-            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)));
+            .on_click(cx.listener(catalog_click(cmd, cx)));
         self.items.push(item.into_any_element());
     }
     fn panel(self, p: Point<Pixels>, w: &Window) -> Div {
@@ -862,6 +862,28 @@ impl WorkspaceWindow {
         h.alpha.to(f32::from(show), 180, frame)
     }
 }
+/// 设置页、菜单和命令面板在按下与松开之间都可能收到另一个窗口的卸载结果。
+/// 只有依赖目录下标的命令需要检查代次；普通设置不必等待插件扫描。
+pub(crate) fn catalog_click(
+    cmd: Cmd,
+    cx: &Cx,
+) -> impl Fn(&mut WorkspaceWindow, &gpui::ClickEvent, &mut Window, &mut Cx) + use<> {
+    let generation = app(cx).mods.generation;
+    move |this, _, w, cx| {
+        if matches!(
+            cmd,
+            Cmd::Toggle(_)
+                | Cmd::OpenView(..)
+                | Cmd::ViewHome(..)
+                | Cmd::ViewDefault(..)
+                | Cmd::Run(..)
+        ) && (app(cx).mods.loading || app(cx).mods.generation != generation)
+        {
+            return;
+        }
+        this.act(cmd, w, cx)
+    }
+}
 fn action(
     live: bool,
     label: impl Into<String>,
@@ -883,7 +905,7 @@ fn action(
             r.cursor_pointer()
                 .hover(move |s| s.bg(t.canvas))
                 .active(move |s| s.bg(t.line))
-                .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                .on_click(cx.listener(catalog_click(cmd, cx)))
         })
 }
 fn setting(name: &'static str) -> Div {
@@ -924,7 +946,7 @@ impl WorkspaceWindow {
                 r.cursor_pointer()
                     .hover(|s| s.opacity(0.88))
                     .active(|s| s.opacity(0.76))
-                    .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                    .on_click(cx.listener(catalog_click(cmd, cx)))
             })
             .child(
                 div()
@@ -1705,7 +1727,7 @@ impl WorkspaceWindow {
                         r.cursor_pointer()
                             .hover(move |s| s.bg(t.canvas))
                             .active(move |s| s.bg(t.line))
-                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+                            .on_click(cx.listener(catalog_click(cmd, cx)))
                     })
                     .child(div().min_w_0().truncate().child(name))
                     .child(

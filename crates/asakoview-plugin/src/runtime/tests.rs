@@ -8,6 +8,139 @@ use std::{
 };
 
 #[test]
+fn staged_script_reads_binary_data_after_install() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stage = root.path().join("stage");
+    let package = root.path().join("installed");
+    let storage = root.path().join("plugin-data/41");
+    let entry = PathBuf::from("main.rhai");
+    fs::create_dir(&stage)?;
+    fs::write(stage.join("util.rhai"), r#"fn file() { "网格.bin" }"#)?;
+    fs::write(
+        stage.join(&entry),
+        r#"
+        import "util" as util;
+        fn read(ctx) {
+            let path=path_join(ctx.plugin_data_dir,util::file());
+            #{action:"reply",data:fs_read_chunk(path,ctx.message.offset,ctx.message.length)}
+        }
+        "#,
+    )?;
+    let mut script = Script::lazy(stage.clone(), entry, vec!["read".into()]);
+    fs::rename(&stage, &package)?;
+    script.relocate_pending(package.clone());
+    assert!(!script.activated());
+    assert!(!storage.exists());
+    fs::create_dir_all(&storage)?;
+    let blob = storage.join("网格.bin");
+    fs::write(&blob, [0, 255, 2, 3])?;
+    let ctx = |offset: i64, length: i64| Context {
+        plugin_data_dir: storage.display().to_string(),
+        message: serde_json::json!({"offset":offset,"length":length}),
+        ..Default::default()
+    };
+    assert!(
+        script
+            .run_cancellable("read", ctx(1, 3), Arc::new(AtomicBool::new(true)))
+            .is_err()
+    );
+    assert!(!script.activated());
+    for (offset, length, expected) in [(1, 2, "/wI="), (1, 1 << 20, "/wID"), (4, 1, "")] {
+        assert_eq!(
+            script.run("read", ctx(offset, length))?,
+            vec![Action::Reply(serde_json::json!({
+                "base64": expected,"offset": offset,"size":4
+            }))]
+        );
+    }
+    for (offset, length) in [(-1, 1), (5, 1), (0, -1), (0, 0), (0, (1 << 20) + 1)] {
+        assert!(script.run("read", ctx(offset, length)).is_err());
+    }
+    script.unload();
+    assert!(!script.activated());
+    fs::remove_dir_all(package)?;
+    assert_eq!(fs::read(blob)?, [0, 255, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn gallery_preserves_order_and_checks_all_paths_and_start_page() -> Result<()> {
+    let script = Script::compile(
+        r#"
+        fn open(ctx) {
+            let gallery=#{action:"open_gallery",paths:ctx.message.paths};
+            if "page" in ctx.message { gallery.page=ctx.message.page; }
+            gallery
+        }
+        "#,
+        &[],
+    )?;
+    let run = |message| {
+        script.run(
+            "open",
+            Context {
+                message,
+                ..Default::default()
+            },
+        )
+    };
+    use serde_json::json;
+    let paths = vec![
+        "B.png".to_string(),
+        "甲.jpg".to_string(),
+        "B.png".to_string(),
+    ];
+    assert_eq!(
+        run(json!({"paths":paths}))?,
+        vec![Action::OpenGallery(paths.clone(), 1)]
+    );
+    assert_eq!(
+        run(json!({"paths":paths,"page":3}))?,
+        vec![Action::OpenGallery(paths, 3)]
+    );
+    for page in [json!(0), json!(-2), json!(2), json!("1"), json!(1.5)] {
+        assert!(run(json!({"paths":["p"],"page":page})).is_err());
+    }
+    for paths in [
+        json!([]),
+        json!("p"),
+        json!(["p", " "]),
+        json!(["p", 7]),
+        json!(vec!["p"; 10_001]),
+    ] {
+        assert!(run(json!({"paths":paths})).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn console_caps_text_without_splitting_unicode_or_truncating_actions() -> Result<()> {
+    let script = Script::compile(
+        r#"fn show(ctx) {
+            for i in 0..60 { print(ctx.message); }
+            #{action:"log", message:ctx.message}
+        }"#,
+        &[],
+    )?;
+    let text = "雪".repeat(Logs::ENTRY_LIMIT);
+    let ctx = Context {
+        message: text.clone().into(),
+        ..Default::default()
+    };
+    let actions = script.run("show", ctx)?;
+    assert_eq!(actions, vec![Action::Log(text)]);
+    let logs = script.drain_logs();
+    assert!(!logs.is_empty() && logs.len() < 61);
+    assert!(
+        logs.iter()
+            .all(|e| e.message.ends_with('…') && e.message.len() <= Logs::ENTRY_LIMIT)
+    );
+    assert!(logs.iter().map(|e| e.message.len()).sum::<usize>() <= Logs::BUFFER_LIMIT);
+    assert!(script.logs().is_empty());
+    Ok(())
+}
+
+#[test]
 fn cancellation_is_per_invocation() -> Result<()> {
     let script = Script::compile(
         r#"

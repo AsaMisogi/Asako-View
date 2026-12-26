@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.23"
 rhai = { version = "1.27", default-features = false, features = [
     "std", "sync", "serde",
 ] }
