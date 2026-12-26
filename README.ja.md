@@ -6,7 +6,7 @@
     <a href="README.en.md">English</a> ·
     <strong>日本語</strong>
   </p>
-  <p><strong>軽快で静か、手になじむ Windows ネイティブ多形式閲覧・軽編集ワークベンチ</strong></p>
+  <p><strong>軽快で静か、手になじむ Windows ネイティブ多形式閲覧・軽編集リーダー</strong></p>
   <p>
     <strong>Rust + GPUI + PDFium</strong> でネイティブ構築。ひとつのウィンドウの中で、PDF・電子書籍の閲覧と注釈、PPT / PPTX プレゼンテーションのオフライン閲覧、超高解像度画像やアニメーションの連続閲覧・一括編集、Markdown やコードの執筆、Word・Excel の軽編集までシームレスにこなせます。
   </p>

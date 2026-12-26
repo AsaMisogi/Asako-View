@@ -6,7 +6,7 @@
     <strong>English</strong> ·
     <a href="README.ja.md">日本語</a>
   </p>
-  <p><strong>A fast, quiet, native Windows workbench for reading and lightweight editing across formats</strong></p>
+  <p><strong>A fast, quiet, native Windows reader for reading and lightweight editing across formats</strong></p>
   <p>
     Built natively with <strong>Rust + GPUI + PDFium</strong>. Read and annotate PDFs and e-books, view PPT / PPTX presentations offline, browse massive images and animations, batch-edit photos, write Markdown and code, and lightly edit Word and Excel — all inside one cohesive window.
   </p>

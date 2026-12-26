@@ -6,7 +6,7 @@
     <a href="README.en.md">English</a> ·
     <a href="README.ja.md">日本語</a>
   </p>
-  <p><strong>轻快、安静、顺手的 Windows 本地多格式阅读与编辑工作台</strong></p>
+  <p><strong>轻快、安静、顺手的 Windows 本地多格式阅读器</strong></p>
   <p>
     基于 <strong>Rust + GPUI + PDFium</strong> 原生构建，在同一个窗口里阅读与标注 PDF 和电子书、直接浏览 PPT / PPTX 演示文稿、连看大图与动图、批量处理图片、编写 Markdown 和代码，以及轻编辑 Word 与 Excel。
   </p>
