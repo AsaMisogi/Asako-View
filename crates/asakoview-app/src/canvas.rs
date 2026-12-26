@@ -146,19 +146,14 @@ impl DocumentSession {
         };
         self.constrain();
     }
-    /// “上一组”从本组首张向前找，避免奇数末页和从右页出发时跳错一组。
+    /// 键盘、翻页按钮和底栏滚轮使用同一分组规则。
     pub fn step_page(&mut self, forward: bool) -> bool {
-        let range = self.layout.spread_range(self.current());
-        let page = if forward {
-            range.end
-        } else if range.start > 0 {
-            self.layout.spread_range(range.start - 1).start
-        } else {
+        self.step_pages(if forward { 1 } else { -1 })
+    }
+    pub fn step_pages(&mut self, offset: isize) -> bool {
+        let Some(page) = self.layout.offset_spread(self.current(), offset) else {
             return false;
         };
-        if page >= self.meta.pages.len() {
-            return false;
-        }
         self.jump(page);
         true
     }

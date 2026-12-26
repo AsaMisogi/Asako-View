@@ -627,9 +627,13 @@ impl WorkspaceWindow {
                 self.button("prev", tr("上一张"), Cmd::Prev, false, cx)
             })
             .child(
-                chip("pic-index", index, false, t)
-                    .font_family(mono_family(cx))
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Go, w, cx))),
+                self.page_counter(
+                    id,
+                    chip("pic-index", index, false, t)
+                        .font_family(mono_family(cx))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Go, w, cx))),
+                    cx,
+                ),
             )
             .child(if rtl {
                 self.button("next", tr("上一张"), Cmd::Prev, false, cx)

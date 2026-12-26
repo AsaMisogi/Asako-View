@@ -145,6 +145,14 @@ impl ContinuousLayout {
     pub fn spread_range(&self, page: usize) -> Range<usize> {
         self.row_range(self.row_of(page))
     }
+    /// 按显示行跳转，而不是直接给页码加二。这样从右页、独立封面或落单末页
+    /// 出发，都能一步定位目标组的首页；到达首尾后不再重置当前组的阅读位置。
+    pub fn offset_spread(&self, page: usize, offset: isize) -> Option<usize> {
+        let row = self.row_of(page);
+        let last = self.row_count().checked_sub(1)?;
+        let next = row.saturating_add_signed(offset).min(last);
+        (next != row).then(|| self.row_range(next).start)
+    }
     fn measure(&self, row: usize) -> PageMetrics {
         let pages = self.row_range(row);
         let mut p = self.size(pages.start);
@@ -485,6 +493,22 @@ mod tests {
         }
         v.wheel(&l, (0., 0.), (0., -10.), false, true, false);
         assert_eq!(v.scroll_x, 10.);
+    }
+
+    #[test]
+    fn wheel_steps_follow_rows_and_clamp_at_the_ends() {
+        let mut l = ContinuousLayout::new(&[PAGE; 6], 0.);
+        assert_eq!(l.offset_spread(1, 3), Some(4));
+        assert_eq!(l.offset_spread(0, -1), None);
+        l.arrange(PageLayoutMode::Double, SpreadOrder::RightToLeft);
+        assert_eq!(l.offset_spread(3, 1), Some(4));
+        assert_eq!(l.offset_spread(3, -1), Some(0));
+        assert_eq!(l.offset_spread(5, 1), None);
+        l.set_cover_page(true);
+        assert_eq!(l.offset_spread(0, 2), Some(3));
+        assert_eq!(l.offset_spread(2, 10), Some(5));
+        assert_eq!(l.offset_spread(5, -1), Some(3));
+        assert_eq!(l.offset_spread(4, -10), Some(0));
     }
 
     #[test]

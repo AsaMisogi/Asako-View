@@ -137,6 +137,7 @@ fn main() -> anyhow::Result<()> {
     let mut text_test = false;
     let mut extensions_test = false;
     let mut image_test = false;
+    let mut strip_test = false;
     let mut deck_test = false;
     let mut safe = false;
     let mut minimized = false;
@@ -152,6 +153,7 @@ fn main() -> anyhow::Result<()> {
                     "--smoke-extensions"
                         | "--smoke"
                         | "--smoke-image"
+                        | "--smoke-strip"
                         | "--smoke-text"
                         | "--smoke-presentation"
                 )
@@ -192,9 +194,10 @@ fn main() -> anyhow::Result<()> {
         } else if arg == "--smoke-presentation" {
             test = true;
             deck_test = true;
-        } else if arg == "--smoke-image" {
+        } else if arg == "--smoke-image" || arg == "--smoke-strip" {
             test = true;
             image_test = true;
+            strip_test = arg == "--smoke-strip";
         } else if arg == "--smoke-text" {
             test = true;
             text_test = true;
@@ -252,6 +255,10 @@ fn main() -> anyhow::Result<()> {
             "--smoke-presentation <至少两页且有备注的演示文稿>"
         );
     } else if image_test {
+        anyhow::ensure!(
+            !strip_test || paths.len() >= 8,
+            "--smoke-strip 需至少 8 张图片"
+        );
         anyhow::ensure!(
             !text_test
                 && paths.len() >= 2
@@ -393,6 +400,8 @@ placement=["palette"]
                             extensions::smoke::run(w, cx, done);
                         } else if deck_test {
                             smoke::deck_run(w, cx, done);
+                        } else if strip_test {
+                            smoke::strip::run(w, cx, done);
                         } else if image_test {
                             smoke::image_run(w, cx, done);
                         } else if text_test {

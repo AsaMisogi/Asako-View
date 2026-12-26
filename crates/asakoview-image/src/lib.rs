@@ -1,6 +1,8 @@
 //! 图片浏览和编辑共用的离线解码入口。这里不依赖窗口、GPU 或用户配置，
 //! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
 pub mod edit;
+mod embedded;
+pub use embedded::{embedded_preview, scaled_jpeg_preview};
 mod extra;
 mod large;
 pub use large::{Pyramid, source_region};
@@ -26,8 +28,9 @@ use std::{
     time::Duration,
 };
 
-/// width/height 始终是按 EXIF 摆正后的原图像素数。图层尺寸为各自除以 scale
-/// 后向上取整；画布投影必须使用原始宽高，避免奇数尺寸换层时边缘漂移。
+/// width/height 始终是按 EXIF 摆正后的原图像素数。正常图层尺寸为各自除以 scale
+/// 后向上取整；内嵌拖动缩略图的比例由相机或制图软件决定，scale 仅作估算。
+/// 画布投影必须使用原始宽高，避免奇数尺寸换层时边缘漂移。
 pub struct Level {
     pub width: u32,
     pub height: u32,

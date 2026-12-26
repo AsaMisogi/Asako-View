@@ -298,7 +298,11 @@ impl WorkspaceWindow {
                 let r = ((x as f32 - l) / width.max(1.)).clamp(0., 1.);
                 let r = controls::strip_fraction(r, pic(cx, id).right_to_left());
                 let i = (r * pic(cx, id).files.len().saturating_sub(1) as f32).round() as usize;
+                let moved = i != pic(cx, id).index;
                 self.seek_picture(id, i, w, cx);
+                if moved && self.drag.is_some() {
+                    raster::strip::prime(id, cx);
+                }
                 return;
             }
             Grab::Map(tab, b, off) if tab == id => {
@@ -530,7 +534,16 @@ impl WorkspaceWindow {
             super::resume(id, cx);
         }
         pic_mut(cx, id).set_window_hidden(hidden);
-        raster::sync(id, self.split.is_none(), cx);
+        // 只在拖条还在移动的短窗口里让小图先行。停住不松手也会自动精修；
+        // MouseUp 已经取走 drag，无需再等防抖时间。键盘和普通翻页不走此分支。
+        let scrubbing = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id)
+            && pic(cx, id)
+                .last_jump
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(60));
+        if scrubbing {
+            w.request_animation_frame();
+        }
+        raster::sync(id, self.split.is_none(), scrubbing, cx);
         self.slide_tick(id, w, cx);
         let header = self.header(cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;

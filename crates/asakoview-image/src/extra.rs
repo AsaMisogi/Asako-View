@@ -1,4 +1,4 @@
-//! 低频格式走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
+//! 低频格式和拖动时的 JPEG 降档走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
 use super::*;
 use std::sync::{Arc, OnceLock};
 
@@ -153,6 +153,120 @@ unsafe fn wic_icc_profile(
 }
 
 #[cfg(windows)]
+struct Apartment(bool);
+
+#[cfg(windows)]
+impl Apartment {
+    /// COM 初始化按线程计数。已有 STA 时沿用；新初始化或 S_FALSE 都需对称释放。
+    /// 必须先于 WIC 对象创建，保证对象释放时当前线程仍处于初始化状态。
+    fn enter() -> windows::core::Result<Self> {
+        use windows::Win32::{Foundation::RPC_E_CHANGED_MODE, System::Com::*};
+        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if result != RPC_E_CHANGED_MODE {
+            result.ok()?;
+        }
+        Ok(Self(result.is_ok()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
+        core::{Interface, PCWSTR},
+    };
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 12 << 20 {
+        return None;
+    }
+    let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let _com = Apartment::enter().ok()?;
+    // 只用 Windows 内置 JPEG 解码器的原生降档，不让通用缩放器回退到整图解码。
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream
+            .InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_READ.0)
+            .ok()?;
+        let decoder: IWICBitmapDecoder =
+            CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER).ok()?;
+        decoder
+            .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if width.min(height) < 8 || width.max(height) > 8192 || width * height > 8_000_000 {
+            return None;
+        }
+        let orientation = wic_orientation(&frame);
+        // 渐进 JPEG 即使只取 1/8 尺寸，也可能先把全部扫描层读完。只要第 0 层
+        // 就能辨认画面，后续清晰度交给暂停/松手后的正式解码。基线 JPEG 没有此接口。
+        if let Ok(levels) = frame.cast::<IWICProgressiveLevelControl>() {
+            levels.SetCurrentLevel(0).ok()?;
+        }
+        let transform = frame.cast::<IWICBitmapSourceTransform>().ok()?;
+        let (mut w, mut h) = (width / 8, height / 8);
+        transform.GetClosestSize(&mut w, &mut h).ok()?;
+        // 只接受原生降档，每张输出 RGBA 上限 512 KiB；不符合时不申请像素缓冲。
+        if (w, h) != (width.div_ceil(8), height.div_ceil(8)) || w * h > 131_072 {
+            return None;
+        }
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        transform.GetClosestPixelFormat(&mut format).ok()?;
+        let channels = if format == GUID_WICPixelFormat24bppBGR {
+            3
+        } else if format == GUID_WICPixelFormat8bppGray {
+            1
+        } else {
+            return None;
+        };
+        let stride = w * channels;
+        let mut buf = vec![0; (stride * h) as usize];
+        transform
+            .CopyPixels(
+                std::ptr::null(),
+                w,
+                h,
+                &format,
+                WICBitmapTransformRotate0,
+                stride,
+                &mut buf,
+            )
+            .ok()?;
+        let pixels = if channels == 3 {
+            for p in buf.as_chunks_mut::<3>().0 {
+                p.swap(0, 2);
+            }
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, buf)?)
+        } else {
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, buf)?)
+        };
+        if orientation.to_exif() >= 5 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        Some(Level {
+            width,
+            height,
+            scale: 8,
+            pyramid: None,
+            pixels: orient::apply(pixels, orientation),
+        })
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn system(
     path: &Path,
     active: &dyn Fn() -> bool,
@@ -162,32 +276,13 @@ pub(super) fn system(
 ) -> Result<RgbaImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        Win32::{
-            Foundation::{GENERIC_READ, RPC_E_CHANGED_MODE},
-            Graphics::Imaging::*,
-            System::Com::*,
-        },
+        Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
         core::PCWSTR,
     };
-    struct Apartment(bool);
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
     let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // COM 初始化按线程计数。已有 STA 时沿用；新初始化或 S_FALSE 都需对称释放。
     // 不跨线程交付 WIC 对象，像素拷贝前复用内置解码器相同的尺寸检查。
+    let _com = Apartment::enter()?;
     unsafe {
-        let result = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if result != RPC_E_CHANGED_MODE {
-            result.ok()?;
-        }
-        let _com = Apartment(result.is_ok());
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let decoder = factory

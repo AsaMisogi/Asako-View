@@ -442,7 +442,7 @@ Console 日志	Console 日誌	Console	ログ
 打开文档…	開啟文件…	Open document…	文書を開く…
 上一页|PageUp	上一頁|PageUp	Previous page|PageUp	前のページ|PageUp
 页码	頁碼	Page	ページ
-跳转页码|Ctrl+G	跳轉頁碼|Ctrl+G	Go to page|Ctrl+G	ページ指定|Ctrl+G
+点击页码跳转，滚轮翻页|Ctrl+G	點擊頁碼跳轉，滾輪翻頁|Ctrl+G	Click to jump, scroll to turn pages|Ctrl+G	クリックで移動、ホイールでページ送り|Ctrl+G
 下一页|PageDown	下一頁|PageDown	Next page|PageDown	次のページ|PageDown
 缩小|Ctrl+-	縮小|Ctrl+-	Zoom out|Ctrl+-	縮小|Ctrl+-
 缩放与页面工具	縮放與頁面工具	Zoom and page tools	倍率とページ操作

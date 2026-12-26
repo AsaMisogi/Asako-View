@@ -11,6 +11,7 @@ use std::sync::{
 };
 
 pub(super) mod parked;
+pub(super) mod strip;
 
 // 限制所有窗口同时运行的重型解码数。等待者是可撤销的异步任务，
 // 正在运行的解码即使被切走，也要到真正归还像素内存后才允许下一张开始。
@@ -34,6 +35,7 @@ impl Drop for Permit {
 }
 
 const SIDE: u32 = 768;
+const RECENT_LIMIT: usize = 24;
 type Tile = (u32, u32, u32);
 #[derive(Default)]
 pub(super) struct Asset {
@@ -48,6 +50,7 @@ pub(super) struct Asset {
     pub color: color::DisplayColor,
     pub error: Option<anyhow::Error>,
     pub(super) preview: Option<(u32, Image)>,
+    strip: strip::Probe,
     // 仅负责一次显示，不能传给复制、编辑、导出或冒充 scale=1 的原图。
     reduced: Option<(ReductionKey, Image)>,
     reducing: Option<Arc<ReductionKey>>,
@@ -61,7 +64,7 @@ pub(super) struct Asset {
     deferred: bool,
     // 后台已回收解码源，但原来的屏幕仍可完整绘制；只有视口出现缺块才重新请求。
     pub(super) frame_only: bool,
-    ready: bool,
+    pub(super) ready: bool,
     loading: Option<gpui::Task<()>>,
     waiting: bool,
     visible: Arc<AtomicBool>,
@@ -366,6 +369,7 @@ fn request(
                         a.color = color;
                     }
                     Output::Preview(size, scale, image, stamp, pyramid) => {
+                        a.strip = strip::Probe::default();
                         a.cutting = None;
                         a.deferred = false;
                         a.tiled = pyramid.is_some();
@@ -400,7 +404,15 @@ fn request(
                                 a.deferred = a.preview.is_none();
                                 a.ready = full && (!a.tiled || a.pyramid.is_some());
                             }
-                            Err(error) => a.error = Some(error),
+                            Err(error) => {
+                                // 原图损坏不能让嵌入的小图冒充成功解码的结果。
+                                if a.strip.is_draft() {
+                                    a.size = None;
+                                    stale.extend(a.preview.take().map(|(_, image)| image));
+                                    stale.extend(a.clear_reduction());
+                                }
+                                a.error = Some(error);
+                            }
                         }
                     }
                 }
@@ -436,20 +448,19 @@ fn keep_previews(id: TabId, active: &[PathBuf], cx: &mut App) -> Vec<PathBuf> {
     }
     let mut used = 0;
     recent.retain(|path| {
-        let Some((scale, _)) = p.assets.get(path).and_then(|a| a.preview.as_ref()) else {
+        let Some((_, image)) = p.assets.get(path).and_then(|a| a.preview.as_ref()) else {
             return false;
         };
-        let Some((w, h)) = p.assets[path].size else {
-            return false;
-        };
-        let cost = w.div_ceil(*scale) as usize * h.div_ceil(*scale) as usize * 4;
+        // 内嵌小图不一定整除原图尺寸，统一以真实纹理大小结算。
+        let (w, h) = image_size(image);
+        let cost = w as usize * h as usize * 4;
         if used + cost > budget && !p.last_frame.iter().any(|(k, _)| k == path) {
             return false;
         }
         used += cost;
         true
     });
-    recent.truncate(24);
+    recent.truncate(RECENT_LIMIT);
     let cold = recent
         .iter()
         .filter(|k| !active.contains(k))
@@ -459,7 +470,7 @@ fn keep_previews(id: TabId, active: &[PathBuf], cx: &mut App) -> Vec<PathBuf> {
     cold
 }
 
-pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>) {
+pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
     let paths = p.visible();
     let settled = paths.iter().all(|k| {
@@ -545,6 +556,10 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
     }
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
     for (i, path) in desired.into_iter().enumerate() {
+        // 扩展提供的图集允许同一路径重复出现。只调度一次，邻图不能覆盖正在显示的页。
+        if pic(cx, id).assets.contains_key(&path) {
+            continue;
+        }
         let mut a = old.remove(&path).unwrap_or_default();
         let show = i < count;
         let was = a.visible.swap(show, Ordering::Relaxed);
@@ -579,9 +594,21 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
                 }
             }
         }
+        // 正在划过时，当前页和紧邻的两个方向先试探小图；不排队解码沿途的原图。
+        // 没有可用预览的格式或文件仍走普通通道，已经就绪的高清图绝不降级。
+        if scrubbing && i < hot {
+            strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
+        }
+        let quick = a.strip.can_preview();
+        let previewing = scrubbing && quick;
+        if previewing && a.waiting {
+            a.loading = None;
+            a.waiting = false;
+        }
         // 只加急仍在预读延迟中的任务；已经进入解码器的邻图原地升档，避免重解。
         let restart = show && !was && a.waiting;
         let load = a.error.is_none()
+            && !previewing
             && !a.ready
             && !a.frame_only
             && (show || (settled && !a.deferred && a.preview.is_none()))
@@ -592,7 +619,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, cx: &mut Context<WorkspaceWindow>)
             request(
                 id,
                 path.clone(),
-                if fast {
+                if fast || (show && (scrubbing || quick)) {
                     0
                 } else if !show {
                     // 优先读前进方向；反方向错开重型解码，只预热切图需要的快览。

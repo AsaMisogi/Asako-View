@@ -31,11 +31,56 @@ type Action = (Cmd, String, &'static str, &'static str);
 #[derive(Default)]
 pub struct HudState {
     near: bool,
+    counter_wheel: CounterWheel,
     pulse: Option<gpui::Task<()>>,
     until: Option<Instant>,
     badge: Option<TabId>,
     badge_alpha: anim::Tween,
     alpha: anim::Tween,
+}
+
+/// 底栏只收自己的滚动余量，不借用画布的滚轮/缩放惯性。随窗口创建、切签时清空。
+/// 正数前进，负数后退；一个合并包可以跨多组，但只调用一次跳转。
+#[derive(Default)]
+struct CounterWheel {
+    last: Option<Instant>,
+    fraction: f64,
+    precise: bool,
+}
+impl CounterWheel {
+    fn steps(&mut self, e: &gpui::ScrollEvent, now: Instant) -> isize {
+        use gpui::{ScrollDelta, TouchPhase};
+        if e.modifiers.modified() || e.touch_phase == TouchPhase::Cancelled {
+            *self = Self::default();
+            return 0;
+        }
+        let delta = match e.delta {
+            ScrollDelta::Lines(d) => -motion::notches(d.y, false),
+            // 不让触控板水平滑动的轻微纵向抖动触发翻页。门槛与纸面切页一致。
+            ScrollDelta::Pixels(d) if d.y.abs() > d.x.abs() => -f64::from(f32::from(d.y)) / 96.,
+            _ => 0.,
+        };
+        let precise = e.delta.precise();
+        if self.precise != precise
+            || self.fraction * delta < 0.
+            || e.touch_phase == TouchPhase::Started
+            || self.last.is_some_and(|last| {
+                now.saturating_duration_since(last) > Duration::from_millis(250)
+            })
+        {
+            self.fraction = 0.;
+        }
+        self.last = Some(now);
+        self.precise = precise;
+        self.fraction += delta;
+        // 高精度滚轮可能把一格拆成多个 f32 小数；允许末位误差，不丢掉最后一格。
+        let steps = (self.fraction.abs() + 1e-6).floor().copysign(self.fraction);
+        self.fraction -= steps;
+        if self.fraction.abs() < 1e-6 || e.touch_phase == TouchPhase::Ended {
+            self.fraction = 0.;
+        }
+        steps as isize
+    }
 }
 impl HudState {
     pub fn zooming(&self, id: TabId) -> bool {
@@ -696,6 +741,53 @@ impl WorkspaceWindow {
 }
 
 impl WorkspaceWindow {
+    /// 只给数字区域注册滚轮。命中后包括碎格、文档边界在内都不向下传给画布，
+    /// 避免翻页的同时又触发看图缩放或 PDF 连续滚动。点击仍使用 Ctrl+G 的原入口。
+    pub(crate) fn page_counter(&self, id: TabId, control: Stateful<Div>, cx: &Cx) -> Stateful<Div> {
+        control
+            .when(app(cx).test, |r| {
+                r.relative().child(self.probe_exact(smoke::HUD_COUNTER))
+            })
+            .tooltip(|_, cx| {
+                cx.new(|_| Tip::action(tr("点击页码跳转，滚轮翻页|Ctrl+G")))
+                    .into()
+            })
+            .on_hover(cx.listener(|this, inside: &bool, _, _| {
+                if !inside {
+                    this.hud_state.counter_wheel = Default::default();
+                }
+            }))
+            .on_scroll(cx.listener(move |this, e, w, cx| {
+                cx.stop_propagation();
+                if this.nav.reading() != Some(id)
+                    || this.modal != Modal::None
+                    || this.drag.is_some()
+                    || this.closing.is_some()
+                    || app(cx).blocked()
+                    || !this.hud_visible(cx)
+                {
+                    this.hud_state.counter_wheel = Default::default();
+                    return;
+                }
+                let steps = this.hud_state.counter_wheel.steps(e, Instant::now());
+                if steps == 0 {
+                    return;
+                }
+                if let Some(p) = tab(cx, id).picture() {
+                    let to = p.neighbour(steps > 0, steps.unsigned_abs());
+                    this.act(Cmd::Jump(to), w, cx);
+                } else if let Some(s) = tab_mut(cx, id).pdf_mut() {
+                    // 连续滚动时从目标页累加，不要从还在播放过渡的显示帧重新起步。
+                    let start = s.displayed();
+                    if s.step_pages(steps) {
+                        s.animate_to(start);
+                        s.advance();
+                        AppState::remember_soon(id, cx);
+                        cx.notify();
+                    }
+                }
+            }))
+    }
     /// 不向配置写入任何状态。保留 near，指针必须先离开再进入才能唤回。
     pub fn dismiss_hud(&mut self) {
         self.hud_state.near = true;
@@ -1004,8 +1096,9 @@ impl WorkspaceWindow {
                 )
                 .w(px(slot)),
             );
+            let mut counter = row().id("hud-counter");
             if self.modal == Modal::Page {
-                pill = pill.child(
+                counter = counter.child(
                     row()
                         .w(px(58.))
                         .px_1()
@@ -1017,7 +1110,7 @@ impl WorkspaceWindow {
                         .child(self.editor(tr("页码"), cx)),
                 );
             } else {
-                pill = pill.child(
+                counter = counter.child(
                     action(true, page, Go, false, cx)
                         .id("hud-page")
                         .whitespace_nowrap()
@@ -1031,11 +1124,10 @@ impl WorkspaceWindow {
                         }))
                         .font_family(mono_family(cx))
                         .text_size(ui_size(if narrow { 12. } else { 14. }))
-                        .text_color(t.accent)
-                        .tooltip(|_, cx| cx.new(|_| Tip::action(tr("跳转页码|Ctrl+G"))).into()),
+                        .text_color(t.accent),
                 );
             }
-            pill = pill.child(
+            counter = counter.child(
                 mono(cx)
                     .whitespace_nowrap()
                     .text_size(ui_size(if narrow { 12. } else { 14. }))
@@ -1043,6 +1135,12 @@ impl WorkspaceWindow {
                     .pr(px(if narrow { 2. } else { 5. }))
                     .child(format!("/ {}", s.meta.pages.len())),
             );
+            // 当前页与总页数之间不留死区；输入页码时则把整个区域交回编辑器。
+            pill = pill.child(if self.modal == Modal::Page {
+                counter
+            } else {
+                self.page_counter(id, counter, cx)
+            });
             pill = pill.child(
                 self.button_in(
                     anim::IconId("hud", "next", 0),
@@ -2191,6 +2289,34 @@ impl WorkspaceWindow {
         }
         root
     }
+}
+
+#[cfg(test)]
+#[test]
+fn counter_wheel_distinguishes_gestures_and_preserves_fast_steps() {
+    use gpui::{ScrollDelta, ScrollEvent, TouchPhase};
+    let mut wheel = CounterWheel::default();
+    let start = Instant::now();
+    let mut scroll = |dy: f32, phase, ms| {
+        wheel.steps(
+            &ScrollEvent {
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                touch_phase: phase,
+                ..Default::default()
+            },
+            start + Duration::from_millis(ms),
+        )
+    };
+    assert_eq!(scroll(-80., TouchPhase::Started, 0), 0);
+    assert_eq!(scroll(-16., TouchPhase::Moved, 8), 1);
+    assert_eq!(scroll(-192., TouchPhase::Moved, 9), 2);
+    assert_eq!(scroll(80., TouchPhase::Moved, 15), 0);
+    assert_eq!(scroll(-96., TouchPhase::Moved, 16), 1);
+    assert_eq!(scroll(64., TouchPhase::Moved, 23), 0);
+    assert_eq!(scroll(64., TouchPhase::Moved, 600), 0);
+    assert_eq!(scroll(96., TouchPhase::Cancelled, 610), 0);
+    assert_eq!(scroll(32., TouchPhase::Moved, 620), 0);
+    assert_eq!(scroll(64., TouchPhase::Ended, 621), -1);
 }
 
 #[cfg(test)]

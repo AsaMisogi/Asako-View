@@ -209,6 +209,23 @@ impl Picture {
             .all(|path| self.assets.get(path).is_some_and(|a| a.size.is_some()));
         (available, self.double(), self.smoke_tile().is_some())
     }
+    /// 不能只看页码或加载标志。快拖时上一幅可能仍在候场，检查真正交给画布的所有路径。
+    pub(crate) fn strip_frame(&self) -> (bool, bool) {
+        let visible = self.visible();
+        let shown = self.last_frame.len() == visible.len()
+            && self.last_frame.iter().enumerate().all(|(i, (path, _))| {
+                let i = if self.right_to_left() {
+                    visible.len() - i - 1
+                } else {
+                    i
+                };
+                path == &visible[i]
+            });
+        (
+            shown,
+            shown && visible.iter().all(|path| self.assets[path].ready),
+        )
+    }
     pub fn failed(&self) -> bool {
         self.assets
             .get(&self.path)
@@ -237,7 +254,7 @@ impl Picture {
         let n = if self.double() { 2 } else { 1 };
         &self.files[self.index..(self.index + n).min(self.files.len())]
     }
-    fn neighbour(&self, forward: bool, count: usize) -> usize {
+    pub(crate) fn neighbour(&self, forward: bool, count: usize) -> usize {
         let step = if self.double() { 2 } else { 1 };
         cycle(self.index, self.files.len(), step, forward, count)
     }

@@ -5,6 +5,7 @@ use gpui::{
     ScrollEvent,
 };
 use std::{cell::Cell, rc::Rc};
+pub(crate) mod strip;
 pub const SETTINGS: usize = 0;
 pub const CLOSE: usize = 1;
 pub const PALETTE: usize = 2;
@@ -40,7 +41,8 @@ pub const SYSTEM_THEME: usize = 31;
 pub const EXTERNAL_EDITOR: usize = 32;
 pub const LAUNCH: usize = 33;
 pub const FOLD: usize = 34;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 35]>;
+pub const HUD_COUNTER: usize = 35;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 36]>;
 impl WorkspaceWindow {
     /// 记录最终排版结果，不用布局公式自身来证明布局正确。
     pub fn probe(&self, index: usize) -> impl IntoElement + use<> {
@@ -804,6 +806,11 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     5 if available => {
                         ensure!(p.index == 0, "Ctrl+滚轮应切回第一张");
                         let last = p.files.len() - 1;
+                        let number = root.read(cx).probes[HUD_COUNTER].get().center();
+                        scroll_at(w, cx, number, false, -1.);
+                        ensure!(tab(cx, id).picture().unwrap().index == 1, "经典底栏页数下滚未切到下一张");
+                        scroll_at(w, cx, number, false, 1.);
+                        ensure!(tab(cx, id).picture().unwrap().index == 0, "经典底栏页数上滚未回到上一张");
                         shortcut(w, cx, "left");
                         ensure!(
                             tab(cx, id).picture().unwrap().index == last,
@@ -857,6 +864,12 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             tab(cx, id).picture().unwrap().index == last,
                             "双页未循环至末组"
                         );
+                        let number = root.read(cx).probes[HUD_COUNTER].get().center();
+                        scroll_at(w, cx, number, false, -1.);
+                        ensure!(tab(cx, id).picture().unwrap().index == 0, "浮动底栏双页向后未循环");
+                        scroll_at(w, cx, number, false, 1.);
+                        ensure!(tab(cx, id).picture().unwrap().index == last, "浮动底栏双页向前未循环");
+                        println!("悬停页数滚轮 · 经典单页与浮动双页切图通过");
                         root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = true);
                         draw(w, cx);
                         let y = screen.height - px(46.);
@@ -1403,12 +1416,16 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
 }
 fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
     let p = w.viewport_size();
+    let position = point(
+        (p.width - px(rail::width(f32::from(app(cx).config.minimap_rail)))) / 2. + px(43.),
+        px(78.) + (p.height - px(78.)) / 2.,
+    );
+    scroll_at(w, cx, position, control, lines);
+}
+fn scroll_at(w: &mut Window, cx: &mut App, position: Point<Pixels>, control: bool, lines: f32) {
     w.dispatch_event(
         PlatformInput::Scroll(ScrollEvent {
-            position: point(
-                (p.width - px(rail::width(f32::from(app(cx).config.minimap_rail)))) / 2. + px(43.),
-                px(78.) + (p.height - px(78.)) / 2.,
-            ),
+            position,
             delta: ScrollDelta::Lines(point(0., lines / (motion::notches(1., false) as f32))),
             modifiers: Modifiers {
                 control,
@@ -3248,6 +3265,24 @@ impl Check {
                         && collapse.left() > px(268.),
                     "窄窗收起键越界 {collapse:?}"
                 );
+                // 真实命中当前页及总页数。连续两个滚动包不等过渡结束，仍从目标组累计。
+                let number = root.probes[HUD_COUNTER].get();
+                let current = point(number.left() + px(10.), number.center().y);
+                let total = point(number.right() - px(10.), number.center().y);
+                scroll_at(w, cx, current, false, 1.);
+                ensure!(doc(cx, id).current() == 22, "双页当前页未向前翻一组");
+                scroll_at(w, cx, total, false, 1.);
+                ensure!(doc(cx, id).current() == 20, "总页数未向前翻一组");
+                scroll_at(w, cx, total, false, -2.);
+                ensure!(doc(cx, id).current() == 24, "滚轮合并包未回到原组");
+                click(w, cx, current);
+                scroll_at(w, cx, total, false, 1.);
+                ensure!(
+                    self.root.read(cx).modal == Modal::Page && doc(cx, id).current() == 24,
+                    "跳页输入期间不应执行滚轮翻页"
+                );
+                shortcut(w, cx, "escape");
+                println!("PDF 页码滚轮 · 窄窗、双页、连续及合并滚动和输入框保护通过");
                 click(w, cx, collapse.center());
                 ensure!(self.root.read(cx).hud_dismissed);
                 shortcut(w, cx, "ctrl-g");

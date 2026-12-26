@@ -49,8 +49,7 @@ impl PanSamples {
 
 /// GPUI 在 Windows 已把 WM_MOUSEWHEEL 乘以「每格滚动行数」；Shift 和横轮则是字符数。
 /// 只读系统参数，还原物理格数，保留高精度滚轮的小数格与同一事件合并的多格。
-/// 使用 1 秒短 TTL 线程局部缓存减少高频滚轮的 Win32 系统调用，并兼容
-/// 「一次滚动一个屏幕」（`WHEEL_PAGESCROLL = u32::MAX`），避免除以 u32::MAX 导致滚轮失灵。
+/// 使用 1 秒短 TTL 线程局部缓存减少高频滚轮的 Win32 系统调用。
 pub fn notches(lines: f32, horizontal: bool) -> f64 {
     if lines == 0. {
         return 0.;
@@ -91,17 +90,28 @@ pub fn notches(lines: f32, horizontal: bool) -> f64 {
             }
             if horizontal { h_chars } else { v_lines }
         });
-        // Windows 选择「一次滚动一个屏幕」时返回 WHEEL_PAGESCROLL (u32::MAX)；
-        // 此时 GPUI 按每格 1 页或标准行数换算，切不可除以 u32::MAX。
-        if count > 0 && count != u32::MAX {
-            return lines as f64 / count as f64;
-        }
-        if count == u32::MAX {
-            return (lines as f64 / 3.).clamp(-6., 6.);
+        if count > 0 {
+            return wheel_notches(lines, count);
         }
     }
     let _ = horizontal;
     lines as f64
+}
+
+/// gpui_platform_windows 0.3.0 的 events.rs 会直接乘上系统值转成的 f32，
+/// 包括「一次滚动一个屏幕」的 u32::MAX。反算必须用同一系数，否则一格会翻多页。
+#[cfg(any(windows, test))]
+fn wheel_notches(lines: f32, per_notch: u32) -> f64 {
+    f64::from(lines) / f64::from(per_notch as f32)
+}
+
+#[test]
+fn windows_wheel_preference_does_not_change_page_count() {
+    for unit in [1, 3, 7, u32::MAX] {
+        for n in [-3., -0.25, 0.5, 1.] {
+            assert_eq!(wheel_notches(n * unit as f32, unit), f64::from(n));
+        }
+    }
 }
 
 fn base_step(span: f64) -> f64 {
