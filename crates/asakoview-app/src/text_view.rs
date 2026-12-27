@@ -42,7 +42,7 @@ pub fn family(name: &str, default: &str) -> String {
         name.to_owned()
     }
 }
-const HEADING_SCALE: [f32; 7] = [1., 1.94, 1.55, 1.31, 1.17, 1.08, 1.];
+const HEADING_SCALE: [f32; 7] = [1., 1.78, 1.50, 1.30, 1.16, 1.08, 1.];
 #[derive(Clone)]
 pub struct Format {
     top: usize,
@@ -50,6 +50,7 @@ pub struct Format {
     still: bool,
     limit_images: bool,
     sizing: Option<usize>,
+    panning: Option<usize>,
     pub id: TabId,
     pub width: f32,
     pub size: f32,
@@ -161,8 +162,15 @@ impl Painter<'_> {
         let mut capsules = vec![];
         let mut runs = runs;
         for r in &mut runs {
-            if r.background_color == Some(t.soft.into()) {
-                capsules.push(offset..offset + r.len);
+            let mark = mix(t.surface, t.accent, 0.21);
+            if r.background_color == Some(t.soft.into()) || r.background_color == Some(mark.into())
+            {
+                let color = if r.background_color == Some(t.soft.into()) {
+                    mix(t.surface, t.muted, 0.12)
+                } else {
+                    mark
+                };
+                capsules.push((offset..offset + r.len, color));
                 r.background_color = None;
             }
             offset += r.len;
@@ -327,8 +335,8 @@ impl Painter<'_> {
                                     }
                                 };
                                 let top = h * i as f32;
-                                let start_cap = capsules.partition_point(|r| r.end <= left);
-                                for r in &capsules[start_cap..] {
+                                let start_cap = capsules.partition_point(|(r, _)| r.end <= left);
+                                for (r, color) in &capsules[start_cap..] {
                                     if r.start >= right {
                                         break;
                                     }
@@ -339,7 +347,7 @@ impl Painter<'_> {
                                             origin + point(pos(lo) - px(2.), top + px(3.)),
                                             size(pos(hi) - pos(lo) + px(4.), h - px(6.)),
                                         );
-                                        w.paint_quad(gpui::fill(cap, t.soft).corner_radii(px(5.)));
+                                        w.paint_quad(gpui::fill(cap, *color).corner_radii(px(5.)));
                                     }
                                 }
                                 let mut paint = |l, r, color: gpui::Rgba, underline| {
@@ -490,7 +498,8 @@ impl Painter<'_> {
         let em = fmt.size * HEADING_SCALE[level.min(6) as usize];
         let mut out = col().w_full().flex_none();
         let align = inline::alignment(spans.iter().find_map(|s| s.style.align), align);
-        for group in spans.split(|s| s.style.line_break == Some(md::LineBreak::Hard)) {
+        // 编辑视图始终按同一物理换行排版，Enter 后不把两行悄悄接成一个空格。
+        for group in spans.split(|s| s.style.line_break.is_some()) {
             if group.is_empty() {
                 out = out.child(div().h(px(em * 1.88)));
                 continue;
@@ -507,7 +516,7 @@ impl Painter<'_> {
                 value.push_str(&inline::display(s));
                 map.push((
                     from..value.len(),
-                    s.source_range.clone(),
+                    inline::visible_range(s, self.file().buf.text()),
                     s.style.link.clone(),
                 ));
                 runs.push(self.rich_run(&s.style, level, value.len() - from));
@@ -558,10 +567,26 @@ impl Painter<'_> {
         level: u8,
         file: &TextFile,
     ) -> Div {
-        let search = self.search(&b.source_range)
+        let search = self.reading().show_syntax
+            && self.search(&b.source_range)
             && spans
                 .iter()
                 .any(|s| self.search(&s.source_range) && (s.style.hidden || inline::special(s)));
+        if spans.is_empty() && !self.live && level > 0 {
+            return self.line(
+                "",
+                b.source_range.end,
+                vec![],
+                vec![],
+                LineStyle {
+                    width,
+                    em: self.fmt.size * HEADING_SCALE[level as usize],
+                    leading: 1.5,
+                    wrap: true,
+                    align: TextAlign::Left,
+                },
+            );
+        }
         if !self.active(&b.source_range) && !search {
             return self.prose(spans, width, level, TextAlign::Left);
         }
@@ -627,9 +652,13 @@ impl Painter<'_> {
         let raw = b.source_range.clone();
         let at = raw.start;
         let active = self.active(&raw);
-        let reveal = active || self.search(&raw);
+        let reveal = active || self.reading().show_syntax && self.search(&raw);
         let block = match &b.kind {
-            BlockKind::HiddenComment | BlockKind::HiddenDefinition if !reveal => div(),
+            BlockKind::HiddenComment | BlockKind::HiddenDefinition
+                if !reveal && !self.search(&raw) =>
+            {
+                div()
+            }
             BlockKind::HiddenComment | BlockKind::HiddenDefinition | BlockKind::LiteralLine => {
                 self.raw(raw.clone(), width)
             }
@@ -647,20 +676,21 @@ impl Painter<'_> {
             BlockKind::Heading { level, content } => self
                 .live_prose(b, content, width, *level, file)
                 .relative()
-                .pt(px(em * 0.55))
+                .pt(px(em * if *level <= 2 { 1.05 } else { 0.76 }))
+                .pb(px(em * 0.26))
                 .when(*level == 1, |d| {
-                    d.pb(px(em * 0.32))
+                    d.pb(px(em * 0.42))
                         .border_b_1()
-                        .border_color(mix(t.line, t.accent, 0.14))
+                        .border_color(mix(t.line, t.accent, 0.22))
                 })
                 .when(*level == 2 && !active, |d| {
                     d.child(
                         div()
                             .absolute()
                             .left(px(-10.))
-                            .bottom(px(em * 0.48))
-                            .h(px(em * 1.28))
-                            .w(px(3.))
+                            .top(px(em * 1.55))
+                            .h(px(em * 1.22))
+                            .w(px(4.))
                             .rounded_full()
                             .bg(t.accent),
                     )
@@ -679,7 +709,7 @@ impl Painter<'_> {
                         .max(35.)
                 });
                 col()
-                    .gap(px(em * 0.26))
+                    .gap(px(em * 0.34))
                     .children(items.iter().enumerate().map(|(i, item)| {
                         let mut mark = row()
                             .w(px(gutter))
@@ -691,16 +721,13 @@ impl Painter<'_> {
                         let content = item.blocks.first().map(|b| b.source_range.start);
                         // 不把整张列表一起切成源码。只有光标进入前缀才露出该项的原始标记。
                         if self.live
+                            && item.task.is_none()
                             && self.flow.head >= line_start
                             && self.flow.head < content.unwrap_or(item.source_range.end)
                         {
                             let from = item.source_range.start;
                             let raw = &file.buf.text()[from..];
-                            let marker = if let Some(task) = &item.task {
-                                task.source_range.end - from
-                            } else {
-                                raw.find(char::is_whitespace).unwrap_or(0)
-                            };
+                            let marker = raw.find(char::is_whitespace).unwrap_or(0);
                             let n =
                                 marker + raw[marker..].chars().take_while(|c| *c == ' ').count();
                             mark = mark.child(self.marker(&raw[..n], from, 35., em * 1.88));
@@ -725,30 +752,11 @@ impl Painter<'_> {
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         let _ = view.update(cx, |_, cx| {
-                                            let Some(s) =
-                                                app(cx).sessions.get(&id).and_then(TabEntry::text)
-                                            else {
-                                                return;
-                                            };
-                                            let f = s.file.borrow();
-                                            let at = task.source_range.start + 1;
-                                            if !f.fresh()
-                                                || !matches!(
-                                                    f.buf.text().get(at - 1..at + 2),
-                                                    Some("[ ]" | "[x]" | "[X]")
-                                                )
-                                            {
-                                                return;
-                                            }
-                                            drop(f);
-                                            text_editor::replace(
-                                                id,
-                                                at..at + 1,
-                                                if task.checked { " " } else { "x" },
-                                                false,
-                                                cx,
-                                            );
+                                            text_editor::toggle_task(id, &task, cx);
                                         });
+                                    })
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
                                     }),
                             );
                         } else {
@@ -757,10 +765,21 @@ impl Painter<'_> {
                                 |n| format!("{}.", n.saturating_add(i as u64)),
                             ));
                         }
-                        let mut body = col().flex_1().min_w_0().gap_1().children(
-                            item.blocks
-                                .iter()
-                                .map(|b| self.block(b, width - gutter, file)),
+                        let checked = item.task.as_ref().is_some_and(|task| task.checked);
+                        let mut body = col().flex_1().min_w_0().gap(px(em * 0.32)).children(
+                            item.blocks.iter().map(|b| {
+                                // 只改变本项的字形装饰，嵌套子任务保留自己的完成状态和行高。
+                                if checked && let BlockKind::Paragraph(spans) = &b.kind {
+                                    let mut done = spans.clone();
+                                    for span in &mut done {
+                                        span.style.strike = true;
+                                    }
+                                    self.live_prose(b, &done, width - gutter, 0, file)
+                                        .opacity(0.72)
+                                } else {
+                                    self.block(b, width - gutter, file)
+                                }
+                            }),
                         );
                         if item.blocks.is_empty() {
                             let tail = file.buf.text()[line_start..]
@@ -895,7 +914,7 @@ impl Painter<'_> {
             .when(prose && f.kind == DocumentKind::PlainText, |d| {
                 d.mb(px(fmt.size * 0.42))
             });
-        self.live = s.inline.as_ref().is_some_and(|e| e.index == i) && s.flow.range().is_empty();
+        self.live = s.syntax_at(i);
         if let Some(m) = s.markdown(&f) {
             if let Some(block) = m.blocks.get(i) {
                 body = body.child(self.block(block, width, &f));
@@ -967,7 +986,7 @@ impl Painter<'_> {
             .w_full()
             .justify_center()
             .when(i == 0 && f.kind != DocumentKind::Workbook, |d| {
-                d.pt(px(if prose { 30. } else { 14. }))
+                d.pt(px(if prose { 32. } else { 14. }))
             })
             .child(body)
     }
@@ -1463,7 +1482,19 @@ impl WorkspaceWindow {
                 .is_some_and(|s| s.file.borrow().kind == DocumentKind::Workbook);
         let numbers = reading && !grid && c.reading_line_numbers;
         let column = if pdf || reading && !grid {
-            column_width(width, c.reading_margin_pct, numbers)
+            let available = column_width(width, c.reading_margin_pct, numbers);
+            if reading
+                && tab(cx, id)
+                    .text()
+                    .is_some_and(|s| s.file.borrow().kind == DocumentKind::Markdown)
+            {
+                // 中文约 52 字一行；小屏先让出页边距，大屏避免视线横跨整块显示器。
+                available
+                    .min((size * 52.).clamp(760., 1120.))
+                    .min((width - 72.).max(320.))
+            } else {
+                available
+            }
         } else {
             width
         };
@@ -1473,6 +1504,12 @@ impl WorkspaceWindow {
             viewport: list.viewport_bounds(),
             still: c.reduce_motion || cx.reduce_motion(),
             limit_images: c.markdown_limit_images,
+            panning: match self.drag {
+                Some(Drag::MarkdownMedia(media::Grab::Diagram { tab, at, .. })) if tab == id => {
+                    Some(at)
+                }
+                _ => None,
+            },
             sizing: match self.drag {
                 Some(Drag::MarkdownMedia(media::Grab::Size { tab, at, .. })) if tab == id => {
                     Some(at)
@@ -1835,7 +1872,7 @@ impl WorkspaceWindow {
                     r.child(self.flow_rail(id, cx))
                 }),
         );
-        page = page.children(self.format_bar(id, cx));
+        page = page.children(self.format_bar(id, width, cx));
         if self.hud_visible(cx) {
             page = page.child(self.flow_hud(id, width, cx));
         }

@@ -720,6 +720,13 @@ impl TextSession {
         // 等解析线程交还新版期间仍用上一帧的块；不能把块号当成行号跳回书首。
         f.preview.md.as_ref()
     }
+    /// 输入焦点与语法透视是两件事。划词时也不改变当前布局。
+    pub fn syntax_at(&self, index: usize) -> bool {
+        self.mode == ViewMode::Reading
+            && self.reading.show_syntax
+            && self.inline.as_ref().is_some_and(|edit| edit.index == index)
+            && self.flow.range().is_empty()
+    }
     pub fn editable(&self) -> bool {
         self.mode == ViewMode::Source || self.inline.is_some()
     }

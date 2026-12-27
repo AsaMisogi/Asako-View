@@ -19,22 +19,28 @@ pub(super) mod strip;
 
 // 限制所有窗口同时运行的重型解码数。等待者是可撤销的异步任务，
 // 正在运行的解码即使被切走，也要到真正归还像素内存后才允许下一张开始。
-static SLOTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
-    LazyLock::new(|| {
-        let (tx, rx) = async_channel::bounded(2);
-        for _ in 0..2 {
-            tx.try_send(()).unwrap();
-        }
-        (tx, rx)
-    });
-pub(super) struct Permit;
+type Slots = (async_channel::Sender<()>, async_channel::Receiver<()>);
+fn slots(count: usize) -> Slots {
+    let (tx, rx) = async_channel::bounded(count);
+    for _ in 0..count {
+        tx.try_send(()).unwrap();
+    }
+    (tx, rx)
+}
+static SLOTS: LazyLock<Slots> = LazyLock::new(|| slots(2));
+// 快览每张最多 50 万像素。双页并发时仍给折返留一个槽，不与原图、导出争用。
+static MID_SLOTS: LazyLock<Slots> = LazyLock::new(|| slots(3));
+pub(super) struct Permit(&'static async_channel::Sender<()>);
+async fn acquire(pool: &'static Slots) -> Permit {
+    pool.1.recv().await.expect("常驻图片任务通道");
+    Permit(&pool.0)
+}
 pub(super) async fn permit() -> Permit {
-    SLOTS.1.recv().await.expect("常驻图片任务通道");
-    Permit
+    acquire(&SLOTS).await
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let _ = SLOTS.0.try_send(());
+        let _ = self.0.try_send(());
     }
 }
 
@@ -609,6 +615,16 @@ fn prefetch_whole_pair_across_odd_tail() {
     assert_eq!(next_pair(cycle(1, 6, 2, true, 1), 6), [Some(3), Some(4)]);
 }
 
+fn cancel_obsolete(old: &mut HashMap<PathBuf, Asset>, desired: &[PathBuf]) {
+    for (path, a) in old {
+        if !desired.contains(path) {
+            a.strip = Default::default();
+            a.loading = None;
+            a.visible.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
     let paths = p.visible();
@@ -620,6 +636,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 双栏的两个工作集共用解码槽。当前原图已吃掉大半预算时，也不要再为
     // 尚未翻到的两张大图各解码一次再扔掉原图。普通相册仍提前准备前后邻图。
     let keep = (app(cx).config.cache_limit_mb << 20) / 4;
+    // 拖条不猜下一页。指针可能跨过几十页或立即折返，猜测会挤占当前目标。
     let prefetch = prefetch
         && !scrubbing
         && !p.turns.sweeping()
@@ -646,24 +663,6 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         edges[0] = Some(&p.files[index]);
         if p.double() {
             edges[1] = p.files.get(index + 1);
-        }
-    } else if scrubbing && !p.turns.moving() && !p.window_hidden && !p.network_pages() {
-        // 文件条按单张移动，双页也只多露出一张。先预解下一张；目标已命中时
-        // 才用第二个空槽多备一张，吸收少数慢页。折返即换向，不环绕、不碰网络或正式层。
-        let hot = paths.iter().all(|path| {
-            p.assets
-                .get(path)
-                .is_some_and(|a| a.preview.is_some() || a.main_draft().is_some())
-        });
-        for (offset, edge) in edges.iter_mut().take(if hot { 2 } else { 1 }).enumerate() {
-            *edge = if p.forward {
-                p.files.get(p.index + count + offset)
-            } else {
-                p.index.checked_sub(1 + offset).map(|i| &p.files[i])
-            }
-            .filter(|path| {
-                image::ImageFormat::from_path(path).ok() == Some(image::ImageFormat::Jpeg)
-            });
         }
     } else if prefetch && p.network_pages() {
         // 章节只预读相邻页。打开第一页不应顺便下载结尾，双页优先备齐下一跨页。
@@ -709,6 +708,24 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     let desired = paths.iter().chain(edges.into_iter().flatten().filter(|k| {
         !paths.contains(k) && (p.assets.contains_key(*k) || !cache::has_read(id, k, cx))
     }));
+    // 输入回调已同步取回缓存或投递了唯一的 Mid。重绘时只借用原工作集，
+    // 不为同一目标重复搬运路径、扫描 LRU 或派发解码。
+    if scrubbing
+        && ahead.is_none()
+        && p.assets.len() == count
+        && paths.iter().all(|k| {
+            p.assets.get(k).is_some_and(|a| {
+                a.visible.load(Ordering::Relaxed)
+                    && (a.preview.is_some()
+                        || a.main_draft().is_some()
+                        || a.strip.started()
+                        || a.loading.is_some() && !a.waiting
+                        || a.error.is_some())
+            })
+        })
+    {
+        return;
+    }
     if settled
         && desired.clone().count() == p.assets.len()
         && desired.clone().enumerate().all(|(i, path)| {
@@ -737,7 +754,10 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     let desired = desired.cloned().collect::<Vec<_>>();
     pic_mut(cx, id).remember_read();
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
-    // 两个 Mid 先进入解码队列，避免第一个目标的全图解码抢走第二个目标的槽。
+    // 先撤销离开工作集的代次，再给目标发票。双页重叠的那一半沿用旧票，
+    // 不把仍要显示的页也作废。缓存回收放在派工之后，避免淘汰待取回的纹理。
+    cancel_obsolete(&mut old, &desired);
+    // 两个可见目标先领快览票，再提交普通解码。
     let mut loads = Vec::new();
     for (i, path) in desired.into_iter().enumerate() {
         // 扩展提供的图集允许同一路径重复出现。只调度一次，邻图不能覆盖正在显示的页。
@@ -776,7 +796,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                 .hit(a.main_draft().is_some(), a.preview.is_some());
         }
         if (next_target || scrubbing || show && turning) && !pic(cx, id).is_remote(&path) {
-            strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
+            strip::probe(id, &path, &mut a, pic(cx, id).orientation, show, cx);
         }
         // JPEG 立即试 Mid；在线页等目标停稳才请求。其它本地格式沿用预读预算探测。
         let local_scrub = scrubbing

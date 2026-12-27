@@ -657,17 +657,18 @@ impl WorkspaceWindow {
         {
             self.prepare_turn(id, w, cx);
         }
-        // 拖动和高速滚轮只给 Mid 一段很短的独占期；停下后复用同一工作集升档。
+        // 滚轮维持原有节拍。拖条跨页间歇不启动原图，按住停稳才升档，
+        // 整个按住期间不猜邻页；MouseUp 在输入回调里直接恢复正常调度。
         let dragging = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id);
         let scrubbing = pic(cx, id).turns.moving()
             || (dragging
                 && pic(cx, id)
                     .last_jump
-                    .is_some_and(|at| at.elapsed() < turn::DWELL));
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(120)));
         if scrubbing {
             w.request_animation_frame();
         }
-        raster::sync(id, self.split.is_none(), scrubbing, cx);
+        raster::sync(id, self.split.is_none() && !dragging, scrubbing, cx);
         self.slide_tick(id, w, cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let p = pic_mut(cx, id);

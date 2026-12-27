@@ -38,11 +38,49 @@ impl Painter<'_> {
     }
     fn toggle(&self, b: &Block, open: bool, title: String) -> gpui::Stateful<Div> {
         let at = b.source_range.start;
-        self.button("disclose", at, if open { "▾" } else { "▸" }, move |s| {
+        let start = self.reading().local(at).toggled;
+        let still = self.fmt.still;
+        let color = self.fmt.t.muted;
+        self.button("disclose", at, "", move |s| {
             s.finish_inline();
-            s.reading.local.entry(at).or_default().open = Some(!open);
+            let local = s.reading.local.entry(at).or_default();
+            local.open = Some(!open);
+            local.toggled = Some(Instant::now());
         })
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |b, _, w, _| {
+                    let progress = if still {
+                        1.
+                    } else {
+                        start.map_or(1., |t| (t.elapsed().as_secs_f32() / 0.14).min(1.))
+                    };
+                    if progress < 1. {
+                        w.request_animation_frame();
+                    }
+                    let k = anim::ease_out_cubic(progress);
+                    let angle = if open { k } else { 1. - k } * std::f32::consts::FRAC_PI_2;
+                    let (sin, cos) = angle.sin_cos();
+                    let p = |x: f32, y: f32| {
+                        b.center() + point(px(x * cos - y * sin), px(x * sin + y * cos))
+                    };
+                    let mut path = gpui::PathBuilder::stroke(px(1.65));
+                    path.move_to(p(-2., -4.));
+                    path.line_to(p(2., 0.));
+                    path.line_to(p(-2., 4.));
+                    if let Ok(arrow) = path.build() {
+                        w.paint_path(arrow, color);
+                    }
+                },
+            )
+            .size(px(14.))
+            .flex_none(),
+        )
         .gap_2()
+        .flex_1()
+        .justify_start()
+        .h(px((self.fmt.size * 1.7).max(30.)))
         .min_w_0()
         .text_size(px(self.fmt.size * 0.91))
         .font_weight(FontWeight::SEMIBOLD)
@@ -58,16 +96,29 @@ impl Painter<'_> {
     ) -> Div {
         let t = self.fmt.t;
         let open = self.opened(b, initial);
+        let properties = matches!(b.kind, BlockKind::Frontmatter { .. });
         col()
             .w(px(width))
             .px(px(11.))
-            .py_2()
+            .py(px(if properties { 3. } else { 6. }))
             .gap_2()
-            .rounded_lg()
-            .bg(mix(t.surface, t.chrome, 0.7))
+            .rounded(px(if properties && !open { 18. } else { 11. }))
+            .bg(mix(
+                t.surface,
+                t.chrome,
+                if properties { 0.38 } else { 0.72 },
+            ))
             .border_1()
             .border_color(t.line)
-            .child(row().child(self.toggle(b, open, title).text_color(t.ink)))
+            .child(
+                row().w_full().child(
+                    self.toggle(b, open, title)
+                        .when(properties, |d| {
+                            d.text_size(ui_size(13.)).text_color(t.muted)
+                        })
+                        .when(!properties, |d| d.text_color(t.ink)),
+                ),
+            )
             .when(open, |d| d.child(content()))
     }
     pub(super) fn quote(
@@ -81,10 +132,10 @@ impl Painter<'_> {
         let t = self.fmt.t;
         let mut color = t.muted;
         let mut card = col()
-            .gap_1()
+            .gap(px(self.fmt.size * 0.36))
             .px(px(15.))
-            .py_2()
-            .rounded_r(px(9.))
+            .py(px(11.))
+            .rounded(px(11.))
             .border_l(px(3.));
         let mut open = true;
         if let Some(c) = callout {
@@ -102,7 +153,7 @@ impl Painter<'_> {
                 }
                 md::CalloutKind::Note => (asakoview_text::TokenKind::Key, "note", tr("笔记")),
             };
-            color = mix(syntax_theme::pigment(t, tone), t.ink, 0.38);
+            color = mix(syntax_theme::pigment(t, tone), t.ink, 0.24);
             open = self.opened(b, c.initially_open.unwrap_or(true));
             let title = if c.title.is_empty() {
                 label.into()
@@ -112,15 +163,23 @@ impl Painter<'_> {
             card = card.child(
                 row()
                     .gap_1()
-                    .child(icon(glyph, 16.).text_color(color))
+                    .pb(px(3.))
+                    .when(open, |d| {
+                        d.border_b_1().border_color(mix(t.surface, color, 0.16))
+                    })
+                    .child(icon(glyph, 17.).text_color(color))
                     .child(self.toggle(b, open, title).text_color(color)),
             );
         }
-        card.bg(mix(t.surface, color, 0.07))
-            .border_color(color)
-            .when(open, |d| {
-                d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
-            })
+        card.bg(mix(
+            t.surface,
+            color,
+            if callout.is_some() { 0.085 } else { 0.05 },
+        ))
+        .border_color(color)
+        .when(open, |d| {
+            d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
+        })
     }
     pub(super) fn definition(
         &self,
@@ -187,7 +246,7 @@ impl Painter<'_> {
     ) -> Div {
         let t = self.fmt.t;
         let em = self.fmt.size;
-        let mut widths = vec![em * 3.5 + 21.; alignment.len().max(1)];
+        let mut widths = vec![em * 3.5 + 25.; alignment.len().max(1)];
         for (i, r) in rows.iter().take(48).enumerate() {
             for (size, cell) in widths.iter_mut().zip(r) {
                 let measured = cell
@@ -206,7 +265,7 @@ impl Painter<'_> {
                         )
                     })
                     .sum::<f32>();
-                *size = size.max(measured.ceil().min(em * 21.) + 24.);
+                *size = size.max(measured.ceil().min(em * 19.) + 27.);
             }
         }
         let extra = ((width - 2. - widths.iter().sum::<f32>()) / widths.len() as f32).max(0.);
@@ -217,13 +276,13 @@ impl Painter<'_> {
         let grid = col()
             .border_1()
             .border_color(t.line)
-            .rounded(px(9.))
+            .rounded(px(11.))
             .overflow_hidden()
             .children(rows.iter().enumerate().map(|(i, r)| {
                 row()
                     .items_stretch()
                     .flex_none()
-                    .when(i == 0, |d| d.bg(mix(t.chrome, t.soft, 0.48)))
+                    .when(i == 0, |d| d.bg(mix(t.chrome, t.accent, 0.09)))
                     .when(i > 0, |d| d.border_t_1().border_color(t.line))
                     .when(i > 0 && i % 2 == 0, |d| {
                         d.bg(mix(t.surface, t.chrome, 0.55))
@@ -236,7 +295,9 @@ impl Painter<'_> {
                         };
                         let raw = cell.cell_range.clone();
                         let revealed;
-                        let content = if self.active(&raw) || self.search(&raw) {
+                        let content = if self.active(&raw)
+                            || self.reading().show_syntax && self.search(&raw)
+                        {
                             let source = file.buf.text();
                             let cell_text = &source[raw.clone()];
                             let left = raw.end - cell_text.trim_start().len();
@@ -252,14 +313,22 @@ impl Painter<'_> {
                             &cell.content
                         };
                         let geometry = self.flow.geometry.clone();
-                        let inner = if content.is_empty() {
+                        // 空单元格也有解析器放置的零长度占位；居中/右对齐不能在 compose 中丢掉它。
+                        let inner = if content
+                            .iter()
+                            .all(|s| s.text.is_empty() && !inline::special(s))
+                        {
                             self.line(
                                 "",
-                                raw.start,
+                                if self.flow.head >= raw.start && self.flow.head <= raw.end {
+                                    self.flow.head
+                                } else {
+                                    raw.start
+                                },
                                 vec![],
                                 vec![],
                                 LineStyle {
-                                    width: w - 21.,
+                                    width: w - 25.,
                                     em,
                                     leading: 1.88,
                                     wrap: true,
@@ -267,15 +336,15 @@ impl Painter<'_> {
                                 },
                             )
                         } else {
-                            self.prose(content, w - 21., if i == 0 { 6 } else { 0 }, align)
+                            self.prose(content, w - 25., if i == 0 { 6 } else { 0 }, align)
                         };
                         div()
                             .relative()
                             .flex_none()
                             .overflow_hidden()
                             .w(px(w))
-                            .px(px(10.))
-                            .py_1()
+                            .px(px(12.))
+                            .py(px(7.))
                             .when(j > 0, |d| d.border_l_1().border_color(t.line))
                             .child(inner)
                             .child(
@@ -295,6 +364,37 @@ impl Painter<'_> {
                             )
                     }))
             }));
-        self.scroll_box(b, width, total, grid)
+        let table = self.scroll_box(b, width, total, grid);
+        if total <= width + 0.5 {
+            return table;
+        }
+        let offset = self
+            .reading()
+            .local(b.source_range.start)
+            .x
+            .min(total - width);
+        let thumb = (width * width / total).clamp(24., width);
+        let left = (width - thumb) * offset / (total - width);
+        // 横向滚动位置与实际单元格偏移共用同一比例，避免把截断的表格误当成只有几列。
+        col()
+            .gap_1()
+            .child(table)
+            .child(
+                div().rounded_full().bg(t.chrome).h(px(5.)).child(
+                    div()
+                        .ml(px(left))
+                        .w(px(thumb))
+                        .h_full()
+                        .rounded_full()
+                        .bg(mix(t.muted, t.accent, 0.35)),
+                ),
+            )
+            .child(
+                row()
+                    .justify_center()
+                    .text_size(ui_size(12.))
+                    .text_color(t.muted)
+                    .child("↔  Shift + 滚轮横向滚动"),
+            )
     }
 }

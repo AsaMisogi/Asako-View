@@ -96,10 +96,7 @@ fn templates_and_node_inheritance() -> Result<()> {
     for &surface in workbench::SURFACES {
         let nodes = resolve_surface(&c.workbench, &LayoutPatch::default(), surface);
         assert!(!nodes.is_empty());
-        if matches!(
-            surface,
-            PictureToolbar | GalleryToolbar | PictureMenu | GalleryMenu
-        ) {
+        if matches!(surface, PictureMenu | GalleryMenu) {
             for id in [
                 "copy_path",
                 "reveal",
@@ -120,6 +117,60 @@ fn templates_and_node_inheritance() -> Result<()> {
                         .iter()
                         .any(|n| n.id == id && n.visible && n.parent.is_empty()),
                     "{surface:?} {id}"
+                );
+            }
+        }
+        if matches!(surface, PictureToolbar | GalleryToolbar) {
+            for id in [
+                "tree",
+                "open",
+                "sort",
+                "reverse",
+                "reload",
+                "single",
+                "double",
+                "slides",
+                "flip_x",
+                "flip_y",
+                "ground",
+                "confine",
+                "image_info",
+                "minimap",
+                "edit",
+                "theme",
+                "borderless",
+            ] {
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|n| n.id == id && n.visible && n.parent.is_empty()),
+                    "{surface:?} {id}"
+                );
+            }
+            // 底栏和右键菜单已承载的操作不默认挤占看图工具栏根层。
+            for id in [
+                "prev",
+                "go",
+                "next",
+                "actual_size",
+                "zoom_out",
+                "zoom_in",
+                "rotate_left",
+                "rotate_right",
+                "fit_window",
+                "fit_width",
+                "copy_path",
+                "reveal",
+                "lock_window",
+                "topmost",
+                "split",
+                "thumbnails",
+            ] {
+                assert!(
+                    !nodes
+                        .iter()
+                        .any(|n| n.id == id && n.visible && n.parent.is_empty()),
+                    "{surface:?} 不应默认直出 {id}"
                 );
             }
         }

@@ -1,4 +1,4 @@
-//! 工作台只存相对内置模板的差量，绝不保存一整排按钮的副本。ID 是命令契约，
+//! 自定义菜单只存相对内置模板的差量，绝不保存一整排按钮的副本。ID 是命令契约，
 //! 不是译文；同一 ID 在不同 surface 可分别调整。宿主最后按文档能力过滤。
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,15 +177,17 @@ pub struct LayoutNode {
     pub group: bool,
 }
 
-// 一行是一组适合紧凑横排的命令。常用动作都在根层，只有低频项进 more。
-// 同类文档共享命令集合，菜单优先文件/选区，工具栏优先阅读/变换。
+// 工具栏按阅读步骤排，右键从当前文件开始。! 表示仍注册在可选仓库，
+// 但不在默认菜单中显示；先装模板再叠差量，旧版本无需回写整份配置。
 const FILE: &str = "copy_path reveal";
 const WINDOW: &str = "borderless topmost lock_window split clean";
-const FIT: &str = "fit_window fit_width actual_size zoom_out zoom_in";
-const BOOK: &str = "prev go next single double thumbnails minimap";
+const FIT: &str = "fit_window fit_width";
+const NAV: &str = "!prev !go !next !actual_size !zoom_out !zoom_in";
 const IMAGE: &str = "rotate_left rotate_right flip_x flip_y image_info";
-const TEXT: &str = "copy search mode wrap line_numbers font_smaller font_larger minimap";
-const PAGE: &str = "search outline hand rotate_right";
+const READER: &str = "minimap view search theme borderless clean";
+// 文件和窗口操作由右键直出；仅在用户显式开启后进入工具栏。
+const OPTIONAL_WINDOW: &str = "!copy_path !reveal !lock_window !topmost !split !sync !stack";
+const PAGE_MENU: &str = "copy search rotate_right thumbnails minimap";
 fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
     use Surface::*;
     match surface {
@@ -197,45 +199,99 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             "extensions about",
         ),
         PictureToolbar | GalleryToolbar => (
-            &[IMAGE, FIT, BOOK, "edit slides", FILE, WINDOW],
-            "sort reverse ground reload external_edit batch",
+            &[
+                "tree open",
+                "sort reverse reload",
+                "single double spread_order",
+                "slides flip_x flip_y ground confine image_info minimap",
+                "edit theme borderless",
+                "!rotate_left !rotate_right !fit_window !fit_width !thumbnails",
+                OPTIONAL_WINDOW,
+                NAV,
+            ],
+            "copy external_edit batch clean",
         ),
         PictureMenu | GalleryMenu => (
-            &[FILE, IMAGE, FIT, BOOK, WINDOW, "edit slides"],
-            "sort reverse ground reload external_edit batch",
-        ),
-        PdfToolbar | PageMenu | PdfMenu => (
             &[
-                "open save_pdf copy pen highlight",
-                PAGE,
-                FIT,
-                BOOK,
                 FILE,
+                "copy",
+                IMAGE,
+                "thumbnails minimap",
+                FIT,
+                WINDOW,
+                "edit",
+                NAV,
+            ],
+            "single double spread_order slides sort reverse ground confine reload external_edit batch",
+        ),
+        PdfToolbar => (
+            &[
+                "side tree open save_pdf mode select hand pen highlight underline note",
+                "!single !double !spread_order",
+                READER,
+                OPTIONAL_WINDOW,
+                NAV,
+            ],
+            "copy outline thumbnails rotate_right fit_window fit_width cover_page gap invert save_as export_text font_smaller font_larger",
+        ),
+        PdfMenu | PageMenu => (
+            &[FILE, PAGE_MENU, "select hand pen highlight", WINDOW, NAV],
+            "open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
+        ),
+        TextToolbar => (
+            &[
+                "side tree open save_text syntax svg",
+                "mode font_smaller font_larger",
+                "search minimap theme borderless clean",
+                OPTIONAL_WINDOW,
+            ],
+            "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin",
+        ),
+        TextMenu => (
+            &[
+                FILE,
+                "copy cut paste select_all search wrap minimap save_text",
                 WINDOW,
             ],
-            "save_as cover_page spread_order gap invert",
+            "open undo redo mode syntax svg line_numbers font_smaller font_larger save_as encoding margin",
         ),
-        TextToolbar | TextMenu => (
-            &["open save_text undo redo cut paste", TEXT, FILE, WINDOW],
-            "save_as encoding margin select_all",
-        ),
-        OfficeToolbar | OfficeMenu | EbookToolbar | EbookMenu => (
+        OfficeToolbar | EbookToolbar => (
             &[
-                "copy mode font_smaller font_larger",
-                PAGE,
-                FIT,
-                BOOK,
-                FILE,
-                WINDOW,
+                "side tree open save_text save_pdf mode select hand pen font_smaller font_larger",
+                "!single !double !spread_order",
+                READER,
+                OPTIONAL_WINDOW,
+                NAV,
             ],
-            "export_text cover_page spread_order gap invert",
+            "copy outline thumbnails rotate_right fit_window fit_width export_text cover_page gap invert",
         ),
-        PresentationToolbar | PresentationMenu => (
-            &["present copy", BOOK, FIT, PAGE, FILE, WINDOW],
-            "first last invert",
+        OfficeMenu | EbookMenu => (
+            &[FILE, PAGE_MENU, "mode", WINDOW, NAV],
+            "save_text save_pdf export_text font_smaller font_larger outline select hand single double fit_window fit_width cover_page spread_order gap invert",
+        ),
+        PresentationToolbar => (
+            &[
+                "side tree open mode present select hand pen",
+                READER,
+                OPTIONAL_WINDOW,
+                NAV,
+                "!first !last",
+            ],
+            "copy thumbnails outline fit_window fit_width single double rotate_right invert export_text font_smaller font_larger",
+        ),
+        PresentationMenu => (
+            &[FILE, PAGE_MENU, "present", WINDOW, NAV, "!first !last"],
+            "select hand outline single double fit_window fit_width invert",
         ),
         EditorToolbar | EditorMenu => (
-            &["save undo redo crop draw", IMAGE, FIT, FILE, WINDOW],
+            &[
+                "save undo redo crop draw",
+                IMAGE,
+                FIT,
+                "!actual_size !zoom_out !zoom_in",
+                FILE,
+                WINDOW,
+            ],
             "save_as export",
         ),
         BatchToolbar | BatchMenu => (&["add remove output run", FILE, WINDOW], "clear"),
@@ -272,12 +328,14 @@ pub fn resolve_surface(
     let (root, more) = template(surface);
     let mut nodes = BTreeMap::new();
     let mut insert = |id: &str, parent: &str, group: bool| {
+        let visible = !id.starts_with('!');
+        let id = id.trim_start_matches('!');
         let order = (nodes.len() as i64 + 1) * 1024;
         nodes.insert(
             id.to_owned(),
             LayoutNode {
                 id: id.into(),
-                visible: true,
+                visible,
                 parent: parent.into(),
                 order,
                 title: None,
@@ -345,4 +403,90 @@ pub fn resolve_surface(
     let mut result: Vec<_> = nodes.into_values().collect();
     result.sort_by_key(|n| n.order);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_toolbar_keeps_only_reader_controls_in_original_order() {
+        for surface in [Surface::PictureToolbar, Surface::GalleryToolbar] {
+            let nodes = resolve_surface(&LayoutPatch::default(), &LayoutPatch::default(), surface);
+            let direct = nodes
+                .iter()
+                .filter(|n| n.visible && n.parent.is_empty() && !n.group)
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                direct,
+                "tree open sort reverse reload single double spread_order slides flip_x flip_y ground confine image_info minimap edit theme borderless"
+            );
+        }
+    }
+
+    #[test]
+    fn bottom_controls_are_opt_in_even_inside_more() {
+        let mut ordinary = LayoutPatch::default();
+        let mut workspace = LayoutPatch::default();
+        for &surface in SURFACES {
+            let items = resolve_surface(&ordinary, &workspace, surface);
+            let (rows, more) = template(surface);
+            let count = rows
+                .iter()
+                .map(|s| s.split_ascii_whitespace().count())
+                .sum::<usize>();
+            assert_eq!(
+                items.len(),
+                count + 1 + more.split_ascii_whitespace().count(),
+                "{surface:?} 重复命令"
+            );
+            for item in items {
+                if matches!(
+                    item.id.as_str(),
+                    "prev"
+                        | "go"
+                        | "next"
+                        | "zoom_out"
+                        | "zoom_in"
+                        | "actual_size"
+                        | "first"
+                        | "last"
+                ) {
+                    assert!(!item.visible, "{surface:?} {}", item.id);
+                }
+            }
+        }
+        let surface = Surface::PictureToolbar;
+        let visible = |base: &LayoutPatch, delta: &LayoutPatch| {
+            resolve_surface(base, delta, surface)
+                .into_iter()
+                .find(|n| n.id == "go")
+                .unwrap()
+                .visible
+        };
+        ordinary.set_node_delta(
+            surface,
+            "go",
+            NodeDelta {
+                visible: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(visible(&ordinary, &workspace));
+        workspace.set_node_delta(
+            surface,
+            "go",
+            NodeDelta {
+                visible: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!visible(&ordinary, &workspace));
+        workspace.revert_surface(surface);
+        assert!(visible(&ordinary, &workspace));
+        ordinary.revert_surface(surface);
+        assert!(!visible(&ordinary, &workspace));
+    }
 }

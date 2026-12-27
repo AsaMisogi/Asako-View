@@ -83,7 +83,7 @@ impl WorkspaceWindow {
             ),
             (tr("组件"), Cmd::Components),
             (tr("关于"), Cmd::About),
-            (tr("工作台"), Cmd::Workbench(self.bench.surface)),
+            (tr("自定义菜单"), Cmd::Workbench(self.bench.surface)),
         ]
         .into_iter()
         .enumerate()

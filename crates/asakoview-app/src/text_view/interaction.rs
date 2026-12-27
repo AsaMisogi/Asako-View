@@ -6,14 +6,17 @@ use std::cell::RefCell;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Local {
     pub open: Option<bool>,
+    pub toggled: Option<Instant>,
     pub wrap: bool,
     pub source: bool,
+    pub diagram: media::Diagram,
     pub image_width: Option<f32>,
     pub x: f32,
     pub y: f32,
 }
 #[derive(Clone)]
 pub(super) enum Follow {
+    Canvas(Point<Pixels>),
     Note(usize),
     Link(String),
     Enlarge(media::Asset),
@@ -26,13 +29,15 @@ pub(super) struct Region {
 }
 #[derive(Default)]
 pub struct Reading {
+    /// 编辑资格归 inline，语法透视单独按分栏保存；重排、撤销都不应切换它。
+    pub show_syntax: bool,
     pub(super) local: HashMap<usize, Local>,
     pub(super) regions: Rc<RefCell<Vec<Region>>>,
     pub(super) viewer: Option<media::Viewer>,
     pub(super) menu: Option<formatting::Menu>,
     pub(super) code_layouts: RefCell<HashMap<usize, code::Layout>>,
     pressed: Option<(u64, Follow)>,
-    focused: Option<usize>,
+    pub(super) focused: Option<usize>,
     returns: HashMap<usize, usize>,
     pub(super) flash: Option<(usize, Instant)>,
     pub(super) target: Option<usize>,
@@ -57,6 +62,7 @@ impl Reading {
             .collect();
         *self = Self {
             local,
+            show_syntax: self.show_syntax,
             ..Default::default()
         };
     }
@@ -97,6 +103,29 @@ impl Reading {
     }
     pub(super) fn local(&self, n: usize) -> Local {
         self.local.get(&n).copied().unwrap_or_default()
+    }
+    /// 图内优先于全局字号；使用未裁剪的画布中心，半屏可见时缩放也不漂移。
+    pub fn zoom_diagram(&mut self, p: Point<Pixels>, control: bool, power: f32) -> bool {
+        let regions = self.regions.borrow();
+        let hit = regions.iter().rev().find_map(|r| {
+            if let Some(Follow::Canvas(center)) = &r.action
+                && r.bounds.contains(&p)
+                && (control || self.focused == Some(r.raw.start))
+            {
+                Some((r.raw.start, *center))
+            } else {
+                None
+            }
+        });
+        let Some((at, center)) = hit else {
+            return false;
+        };
+        self.local
+            .entry(at)
+            .or_default()
+            .diagram
+            .scale(power.clamp(-0.6, 0.6).exp(), p - center);
+        true
     }
     pub fn wheel(&mut self, p: Point<Pixels>, delta: Point<Pixels>, shift: bool) -> bool {
         let regions = self.regions.borrow();
@@ -183,7 +212,13 @@ impl TextSession {
                 .or_else(|| link.map(Follow::Link))
                 .map(|action| (self.file.borrow().buf.revision(), action));
         }
-        hit.map(|h| h.raw.start)
+        hit.map(|h| {
+            if e.position.x > h.bounds.center().x {
+                h.raw.end
+            } else {
+                h.raw.start
+            }
+        })
     }
     pub fn media_at(&self, p: Point<Pixels>) -> Option<usize> {
         self.reading
@@ -223,6 +258,7 @@ impl WorkspaceWindow {
             return false;
         }
         match action {
+            Follow::Canvas(_) => return true,
             Follow::Note(n) => s.note(n),
             Follow::Enlarge(asset) => s.reading.viewer = Some(media::Viewer::new(asset)),
             Follow::Link(url) => {
@@ -305,6 +341,12 @@ impl Painter<'_> {
     ) -> Div {
         let regions = self.reading().regions.clone();
         let id = self.fmt.id;
+        let caret = self.show_caret
+            && !self.live
+            && (self.flow.head == raw.start || self.flow.head == raw.end)
+            && matches!(&action,Some(Follow::Enlarge(a)) if !matches!(a.key.source.content,mm::Content::Diagram(_)));
+        let right = self.flow.head == raw.end;
+        let ink = self.fmt.t.accent;
         d.relative().child(
             gpui::canvas(
                 |_, _, _| (),
@@ -312,10 +354,21 @@ impl Painter<'_> {
                     let clip = w.content_mask().bounds;
                     let rect = b.intersect(&clip);
                     if rect.size.width > px(0.) && rect.size.height > px(0.) {
+                        // 图片与公式是原子对象，不能把插入点放到 URL 或 LaTeX 内部。
+                        if caret {
+                            let x = if right { b.right() - px(1.5) } else { b.left() };
+                            w.paint_quad(gpui::fill(
+                                Bounds::new(point(x, b.top()), size(px(1.5), b.size.height)),
+                                ink,
+                            ));
+                        }
                         regions.borrow_mut().push(Region {
                             bounds: rect,
                             raw: raw.clone(),
-                            action,
+                            action: match action {
+                                Some(Follow::Canvas(_)) => Some(Follow::Canvas(b.center())),
+                                other => other,
+                            },
                             limit,
                         });
                     }
@@ -411,6 +464,91 @@ mod tests {
             Some(true)
         );
         assert!(!file.buf.is_dirty());
+    }
+    #[test]
+    fn showcase_editing_never_implies_reveal() {
+        let raw = include_str!("../../../../docs/MARKDOWN_SHOWCASE.md").replace("\r\n", "\n");
+        let mut file = TextFile::draft("showcase.md".into()).unwrap();
+        file.buf = asakoview_text::TextBuffer::new(&raw);
+        file.preview = Preview::build(&raw, SyntaxLang::Markdown, false, file.buf.revision());
+        let f = Rc::new(RefCell::new(file));
+        let mut s = TextSession::new(f.clone(), &AppConfig::default(), false);
+        assert!(!s.reading.show_syntax);
+        for needle in [
+            "全面渲染测试文档",
+            "建议这样测试",
+            "修复同块正文",
+            "单元格内联公式与符号",
+            "flowchart LR",
+            "折叠状态下",
+        ] {
+            let pos = raw
+                .find(needle)
+                .unwrap_or_else(|| panic!("示例中缺少：{needle}"));
+            s.flow.move_to(pos, false);
+            s.bind_inline(&f.borrow());
+            let i = s.inline.as_ref().unwrap().index;
+            assert!(s.editable() && !s.syntax_at(i));
+            s.reading.show_syntax = true;
+            s.reading.changed(pos..pos, 3);
+            assert!(s.syntax_at(i) && !s.syntax_at(i + 1));
+            s.flow.anchor = pos + needle.len();
+            assert!(!s.syntax_at(i));
+            s.reading.show_syntax = false;
+        }
+        assert!(!f.borrow().is_dirty());
+    }
+    #[test]
+    fn task_edits_only_marker_and_remains_undoable() {
+        let text = "- [ ] **甲**\n- [x] 乙";
+        let mut buf = asakoview_text::TextBuffer::new(text);
+        let mut doc = md::MarkdownDoc::for_editor(text);
+        let task = |doc: &md::MarkdownDoc| {
+            let BlockKind::List { items, .. } = &doc.blocks[0].kind else {
+                panic!()
+            };
+            items[0].task.clone().unwrap()
+        };
+        let first = task(&doc);
+        assert!(first.toggle(&mut buf));
+        assert!(!first.toggle(&mut buf));
+        let at = first.source_range.start + 1;
+        doc.edit_blocks(buf.text(), at..at + 1, 1);
+        assert!(task(&doc).checked);
+        assert_eq!(buf.text(), "- [x] **甲**\n- [x] 乙");
+        buf.undo();
+        assert_eq!(buf.text(), text);
+    }
+    #[test]
+    fn diagram_zoom_is_local_and_anchored() {
+        let mut state = Reading::default();
+        let p = point(px(40.), px(45.));
+        let center = point(px(50.), px(100.));
+        state.regions.borrow_mut().push(Region {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+            raw: 5..25,
+            action: Some(Follow::Canvas(center)),
+            limit: (0., 0.),
+        });
+        assert!(!state.zoom_diagram(p, false, 0.2));
+        assert!(state.zoom_diagram(p, true, 0.2));
+        let d = state.local(5).diagram;
+        assert_eq!(d.pan, (p - center) - (p - center) * d.zoom);
+        assert_eq!(state.local(26).diagram.zoom, 1.);
+        state.focused = Some(5);
+        for _ in 0..10 {
+            assert!(state.zoom_diagram(p, false, 0.6));
+        }
+        assert_eq!(state.local(5).diagram.zoom, 4.);
+        for _ in 0..10 {
+            state.zoom_diagram(p, false, -0.6);
+        }
+        assert_eq!(state.local(5).diagram.zoom, 0.4);
+        state.local.get_mut(&5).unwrap().diagram.reset();
+        let d = state.local(5).diagram;
+        assert_eq!(d.zoom, 1.);
+        assert_eq!(d.pan, Point::default());
+        assert!(!state.local(5).source);
     }
     #[test]
     fn focused_wheel_and_edges() {

@@ -22,6 +22,27 @@ pub(super) fn display(s: &Inline) -> String {
         s.text.replace('\n', " ")
     }
 }
+/// 行内代码包含两侧反引号，显示的字节从正文起算，不能让光标写进定界符。
+pub(super) fn visible_range(s: &Inline, source: &str) -> Range<usize> {
+    let r = s.source_range.clone();
+    if s.style.code
+        && !s.style.marker
+        && let Some(raw) = source.get(r.clone())
+        && raw.starts_with('`')
+        && raw.len() > s.text.len()
+    {
+        let ticks = raw.len() - raw.trim_start_matches('`').len();
+        if let Some(inner) = raw.get(ticks..raw.len().saturating_sub(ticks)) {
+            let pad =
+                usize::from(inner.len() == s.text.len() + 2 && inner.starts_with([' ', '\n']));
+            let start = r.start + ticks + pad;
+            if inner.len() == s.text.len() + 2 * pad {
+                return start..start + s.text.len();
+            }
+        }
+    }
+    r
+}
 pub(super) struct Boxed {
     pub node: Div,
     pub width: f32,
@@ -88,7 +109,9 @@ impl Painter<'_> {
             len,
             if a.marker {
                 t.muted
-            } else if a.link.is_some() || a.code || a.footnote.is_some() {
+            } else if a.code {
+                mix(t.accent, t.ink, 0.34)
+            } else if a.link.is_some() || a.footnote.is_some() {
                 t.accent
             } else {
                 t.ink
@@ -116,7 +139,7 @@ impl Painter<'_> {
         if a.highlight || a.code {
             r.background_color = Some(
                 if a.highlight {
-                    mix(t.surface, t.accent, 0.23)
+                    mix(t.surface, t.accent, 0.21)
                 } else {
                     t.soft
                 }
@@ -179,7 +202,13 @@ impl Painter<'_> {
             Some(ScriptPosition::Sub) => -em * 0.22,
             None => 0.,
         };
-        let pad = if style.kbd || note.is_some() { 4. } else { 0. };
+        let pad = if style.kbd {
+            6.
+        } else if note.is_some() {
+            4.
+        } else {
+            0.
+        };
         let width = advance + pad * 2.;
         let mut node = div().w(px(width)).h(px(h)).px(px(pad)).child(self.line(
             text,
@@ -196,11 +225,11 @@ impl Painter<'_> {
         ));
         if style.kbd {
             node = node
-                .bg(t.chrome)
+                .bg(mix(t.surface, t.muted, 0.09))
                 .border_1()
                 .border_b_2()
-                .border_color(t.line)
-                .rounded(px(4.));
+                .border_color(mix(t.line, t.muted, 0.24))
+                .rounded(px(5.));
         }
         if let Some((_, tip)) = note {
             let at = raw.start;
@@ -210,9 +239,9 @@ impl Painter<'_> {
                 .bg(if self.lit(at) {
                     mix(t.accent, t.surface, 0.63)
                 } else {
-                    t.soft
+                    mix(t.surface, t.accent, 0.12)
                 })
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .hover(move |d| d.bg(mix(t.accent, t.soft, 0.14)))
                 .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into());
             node = self.region(
@@ -236,7 +265,7 @@ impl Painter<'_> {
         let mut line = Line::default();
         for span in group.iter().filter(|s| !s.style.hidden) {
             let a = &span.style;
-            let raw = span.source_range.clone();
+            let raw = visible_range(span, self.file().buf.text());
             let mut text = display(span);
             if special(span) {
                 let object = if let Some(m) = &a.math {
@@ -320,6 +349,23 @@ impl Painter<'_> {
         line.finish(&mut out, width, align);
         out
     }
+}
+
+#[test]
+fn rendered_code_maps_to_inner_utf8_and_preserves_closing_marks() {
+    for source in ["甲 `中文`", "**甲** 和 `` a`b ``"] {
+        let doc = md::MarkdownDoc::for_editor(source);
+        let BlockKind::Paragraph(spans) = &doc.blocks[0].kind else {
+            panic!()
+        };
+        let code = spans.iter().find(|s| s.style.code).unwrap();
+        let r = visible_range(code, source);
+        assert_eq!(&source[r.clone()], code.text);
+        assert!(text_editor::closes_inline(&source[r.end..]));
+    }
+    assert!(text_editor::closes_inline("**"));
+    assert!(text_editor::closes_inline("](./guide.md)"));
+    assert!(!text_editor::closes_inline("** 还有正文"));
 }
 
 #[test]

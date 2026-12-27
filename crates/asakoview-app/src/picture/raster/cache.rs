@@ -35,10 +35,10 @@ fn allowance(b: usize) -> usize {
     (b * 3 / 8).min(96 << 20)
 }
 
-// 路过层与已读层分开限额。默认 256 MiB 可容纳约 21 张 453×640 中清图，
+// 路过层与已读层分开限额。默认 256 MiB 可容纳约 36 张 453×640 中清图，
 // 缩小全局预算时按同一比例缩减，争用时仍先让路给已读画面。
 fn passing_limit(b: usize) -> usize {
-    (3 * b / 32).min(24 << 20)
+    (5 * b / 32).min(40 << 20)
 }
 
 impl PictureCache {
@@ -221,8 +221,8 @@ mod tests {
     use super::*;
     #[test]
     fn passing_is_bounded_even_with_a_large_cache() {
-        assert_eq!(passing_limit(128 << 20), 12 << 20);
-        assert_eq!(passing_limit(1024 << 20), 24 << 20);
+        assert_eq!(passing_limit(128 << 20), 20 << 20);
+        assert_eq!(passing_limit(1024 << 20), 40 << 20);
     }
 
     #[test]

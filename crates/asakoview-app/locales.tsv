@@ -1348,7 +1348,7 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 子菜单	子選單	Submenu	サブメニュー
 子菜单名称	子選單名稱	Submenu name	サブメニュー名
 定位小窗	定位小窗	Navigator	ナビゲーター
-工作台	工作台	Workbench	ワークベンチ
+自定义菜单	自訂選單	Customize menus	メニューのカスタマイズ
 工具栏	工具列	Toolbar	ツールバー
 左侧	左側	Left	左
 快捷键	快速鍵	Shortcuts	ショートカット
@@ -1396,7 +1396,7 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 跟随默认	跟隨預設	Inherited	既定値を使用
 还原为跟随默认	還原為跟隨預設	Use default	既定値に戻す
 还原字体	還原字型	Reset fonts	フォントをリセット
-还原工作台	還原工作台	Reset workbench	ワークベンチをリセット
+还原自定义菜单	還原自訂選單	Reset menus	メニューをリセット
 还原此栏	還原此列	Reset layout	配置をリセット
 还原此项	還原此項	Reset item	項目をリセット
 适应时留白	適應時留白	Margin when fitting	フィット時の余白
@@ -1483,3 +1483,22 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 限制 Markdown 图片预览高度（38%）	限制 Markdown 圖片預覽高度（38%）	Limit Markdown image height to 38%	Markdown 画像の高さを 38% に制限
 拖动调整图片大小，双击还原	拖曳調整圖片大小，按兩下還原	Drag to resize · Double-click to reset	ドラッグで画像のサイズ変更、ダブルクリックで戻す
 图表超过 128 KiB，已显示源码	圖表超過 128 KiB，已顯示原始碼	Diagram exceeds 128 KiB. Showing source.	図が 128 KiB を超えるためソースを表示します
+背景	背景	Background	背景
+右旋	右旋	Rotate R	右回転
+左旋	左旋	Rotate L	左回転
+适页	適頁	Fit page	全体
+适宽	適寬	Fit width	幅
+幻灯	幻燈	Slides	スライド
+信息	資訊	Info	情報
+抓手	抓手	Pan	手のひら
+选字	選字	Select	文字選択
+换行	換行	Wrap	折り返し
+行号	行號	Lines	行番号
+小地图	小地圖	Minimap	ミニマップ
+底栏	底列	Bottom bar	下部バー
+反色	反色	Invert	反転
+同步	同步	Sync	同期
+上下	上下	Stack	上下
+显示语法	顯示語法	Show syntax	構文を表示
+查看源码	檢視原始碼	View source	ソースを表示
+全屏放大	全螢幕放大	View full screen	全画面で表示

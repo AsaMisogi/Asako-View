@@ -93,16 +93,18 @@ impl Painter<'_> {
         let inner = (width - 28.).max(8.);
         let lang = md::code_language(language, code);
         let prefs = self.reading().local(at);
-        let active = self.active(&b.source_range);
+        let active = !meta.mermaid && self.active(&b.source_range);
         let hit = self.search(&b.source_range);
         let mermaid = meta.mermaid;
-        let source = prefs.source || active || hit;
+        // 图表始终由明确的源码按钮切换，不能由光标、搜索或语法透视隐式切换。
+        let source = prefs.source;
         let mut header = row()
             .gap_1()
-            .bg(t.chrome)
+            .bg(mix(t.chrome, t.soft, 0.22))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .border_b_1()
             .border_color(t.line)
-            .px(px(6.))
+            .px(px(9.))
             .occlude()
             .text_size(ui_size(12.))
             .text_color(t.muted);
@@ -117,18 +119,29 @@ impl Painter<'_> {
             title.push_str("  ·  ");
             title.push_str(name);
         }
-        if width > 380. {
-            title.push_str(&format!("   ·   {} {}", meta.lines.len(), tr("行")));
-        }
         header = header.child(
             div()
                 .min_w_0()
                 .flex_1()
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.ink)
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         );
+        if width > 340. && !mermaid {
+            // 文件名过长时只省略文件名，行数与操作始终可见。
+            header = header.child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .border_l_1()
+                    .border_color(t.line)
+                    .child(format!("{} {}", meta.lines.len(), tr("行"))),
+            );
+        }
         let mut diag = None;
+        let mut zoom_row = None;
+        let mut source_button = None;
         // 大于引擎上限的围栏直接复用按行虚拟化的源码路径；不能每次滚动都将整块塞进缓存键。
         let oversized = mermaid && code.len() > asakoview_text::render_svg::MAX_DIAGRAM_BYTES;
         let mut failure = oversized.then(|| {
@@ -145,12 +158,19 @@ impl Painter<'_> {
                 code,
                 inner,
             );
-            header = header.child(self.button(
+            source_button = Some(self.button(
                 "mermaid-source",
                 at,
-                if source { tr("预览") } else { tr("源码") },
+                if source {
+                    tr("预览")
+                } else if width < 400. {
+                    tr("源码")
+                } else {
+                    tr("查看源码")
+                },
                 move |s| {
                     s.finish_inline();
+                    s.reading.focused = None;
                     s.reading.local.entry(at).or_default().source = !source;
                 },
             ));
@@ -158,9 +178,65 @@ impl Painter<'_> {
                 match self.fetch(&asset) {
                     Some(Ok(r)) => {
                         let zoom = asset.clone();
-                        header = header.child(self.button("mermaid-zoom", at, "⤢", move |s| {
-                            s.reading.viewer = Some(media::Viewer::new(zoom.clone()))
-                        }));
+                        let controls = row()
+                            .gap(px(2.))
+                            .child(
+                                self.button("diagram-less", at, "−", move |s| {
+                                    s.reading
+                                        .local
+                                        .entry(at)
+                                        .or_default()
+                                        .diagram
+                                        .scale(1. / 1.2, Point::default());
+                                })
+                                .text_size(ui_size(16.)),
+                            )
+                            .child(
+                                self.button(
+                                    "diagram-percent",
+                                    at,
+                                    format!("{:.0}%", prefs.diagram.zoom * 100.),
+                                    move |s| {
+                                        let d = &mut s.reading.local.entry(at).or_default().diagram;
+                                        d.scale(1. / d.zoom, Point::default());
+                                    },
+                                )
+                                .w(px(54.))
+                                .text_color(t.ink),
+                            )
+                            .child(
+                                self.button("diagram-more", at, "+", move |s| {
+                                    s.reading
+                                        .local
+                                        .entry(at)
+                                        .or_default()
+                                        .diagram
+                                        .scale(1.2, Point::default());
+                                })
+                                .text_size(ui_size(16.)),
+                            )
+                            .child(self.button("diagram-fit", at, tr("适应"), move |s| {
+                                s.reading.local.entry(at).or_default().diagram.reset();
+                            }));
+                        if width < 590. * window_prefs(self.w, self.cx).ui_font_scale {
+                            zoom_row = Some(controls.justify_center().h(px(32.)).bg(t.chrome));
+                        } else {
+                            header = header.child(controls);
+                        }
+                        let expand = self
+                            .button(
+                                "mermaid-zoom",
+                                at,
+                                if width < 400. { "⤢" } else { tr("全屏放大") },
+                                move |s| s.reading.viewer = Some(media::Viewer::new(zoom.clone())),
+                            )
+                            .tooltip(|_, cx| cx.new(|_| Tip::text(tr("全屏放大").into())).into());
+                        header = header.child(self.region(
+                            div().child(expand),
+                            asset.raw.clone(),
+                            Some(Follow::Enlarge(asset.clone())),
+                            (0., 0.),
+                        ));
                         diag = Some(self.diagram(&asset, &r, inner));
                     }
                     Some(Err(reason)) => {
@@ -216,13 +292,18 @@ impl Painter<'_> {
             .w(px(width))
             .flex_none()
             .relative()
-            .rounded(px(10.))
+            .rounded(px(11.))
             .border_1()
             .border_color(t.line)
             .overflow_hidden()
             .bg(mix(t.chrome, t.surface, 0.32));
         if let Some(d) = diag {
-            return card.child(header.h(px(36.)).child(copy)).child(d);
+            return card
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .child(header.h(px(40.)).child(copy).children(source_button))
+                .children(zoom_row)
+                .child(d);
         }
         let (rows, full_width) = {
             let mut cache = self.reading().code_layouts.borrow_mut();
@@ -241,6 +322,22 @@ impl Painter<'_> {
         let long = rows > cap && failure.is_none();
         let open = !long || prefs.open.unwrap_or(false) || active || hit;
         let shown = if open { rows } else { cap };
+        // 不按全文高度做插值：两万行的围栏只需动画到超过可见区，离屏部分一次到位。
+        let progress = if open && long && !fmt.still && !hit && !active {
+            prefs
+                .toggled
+                .map_or(1., |t| (t.elapsed().as_secs_f32() / 0.16).min(1.))
+        } else {
+            1.
+        };
+        let height = if progress < 1. {
+            let start = cap as f32 * h;
+            start
+                + (shown as f32 * h - start).min(viewport.max(720.))
+                    * anim::ease_out_cubic(progress)
+        } else {
+            shown as f32 * h
+        };
         let y = if open {
             0.
         } else {
@@ -285,6 +382,7 @@ impl Painter<'_> {
                     s.finish_inline();
                     let v = s.reading.local.entry(at).or_default();
                     v.open = Some(!open);
+                    v.toggled = (!open).then(Instant::now);
                     v.y = 0.;
                     if open {
                         let top = s.flow.list.viewport_bounds().top();
@@ -302,8 +400,12 @@ impl Painter<'_> {
                 },
             ));
         }
-        header = header.child(copy).h(px(36.)).w(px(width - 2.));
-        card = card.child(div().h(px(36.)).flex_none()).children(failure);
+        header = header
+            .child(copy)
+            .children(source_button)
+            .h(px(40.))
+            .w(px(width - 2.));
+        card = card.child(div().h(px(40.)).flex_none()).children(failure);
         if active && let Some(f) = &meta.fence {
             card = card.child(self.raw(f.opening.clone(), inner));
         }
@@ -411,6 +513,9 @@ impl Painter<'_> {
                 Some((el, changed, target))
             },
             move |bounds, view: Option<(AnyElement, bool, Option<usize>)>, w, cx| {
+                if progress < 1. {
+                    w.request_animation_frame();
+                }
                 if let Some((mut el, changed, target)) = view {
                     el.paint(w, cx);
                     if changed {
@@ -420,7 +525,7 @@ impl Painter<'_> {
                         let f = tab(cx, id).flow().unwrap();
                         let view = f.list.viewport_bounds();
                         let top = bounds.top() + px(y as f32);
-                        if top < view.top() + px(36.) || top > view.bottom() - px(h) {
+                        if top < view.top() + px(40.) || top > view.bottom() - px(h) {
                             f.list.scroll_by(top - view.top() - px(88.));
                             w.refresh();
                         }
@@ -429,14 +534,25 @@ impl Painter<'_> {
             },
         )
         .w(px(inner))
-        .h(px(shown as f32 * h));
+        .h(px(height));
         card = card.child(
             div()
                 .mx(px(13.))
                 .my(px(12.))
                 .overflow_hidden()
                 .flex_none()
-                .child(body),
+                .relative()
+                .child(body)
+                .when(!open, |d| {
+                    let bg = mix(t.chrome, t.surface, 0.32);
+                    d.child(div().absolute().bottom_0().w_full().h(px(h * 1.15)).bg(
+                        gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(gpui::Rgba { a: 0., ..bg }, 0.),
+                            gpui::linear_color_stop(gpui::Rgba { a: 0.88, ..bg }, 1.),
+                        ),
+                    ))
+                }),
         );
         if active && let Some(end) = meta.fence.as_ref().and_then(|f| f.closing.clone()) {
             card = card.child(self.raw(end, inner));
@@ -454,10 +570,16 @@ impl Painter<'_> {
                         self.button(
                             "code-more",
                             at,
-                            format!("⌄   {}", tr("展开全部")),
+                            format!(
+                                "⌄   {}  ({} {})",
+                                tr("展开全部"),
+                                meta.lines.len(),
+                                tr("行")
+                            ),
                             move |s| {
                                 let local = s.reading.local.entry(at).or_default();
                                 local.open = Some(true);
+                                local.toggled = Some(Instant::now());
                                 local.y = 0.;
                             },
                         )
@@ -472,7 +594,7 @@ impl Painter<'_> {
                 move |b, w, cx| {
                     let mut el = header.into_any_element();
                     let y = if open && long {
-                        sticky(b.top(), b.bottom(), top, px(36.))
+                        sticky(b.top(), b.bottom(), top, px(40.))
                     } else {
                         b.top()
                     };
@@ -480,7 +602,7 @@ impl Painter<'_> {
                         point(b.left(), y),
                         size(
                             AvailableSpace::Definite(b.size.width),
-                            AvailableSpace::Definite(px(36.)),
+                            AvailableSpace::Definite(px(40.)),
                         ),
                         w,
                         cx,

@@ -7,6 +7,12 @@ use mm::{Content, Key, Metrics, Ready, Source};
 /// 从不把 HTML width、alt 或专用标记写回文档。
 #[derive(Clone, Copy)]
 pub enum Grab {
+    Diagram {
+        tab: TabId,
+        at: usize,
+        origin: Point<Pixels>,
+        pan: Point<Pixels>,
+    },
     Size {
         tab: TabId,
         at: usize,
@@ -23,6 +29,22 @@ pub enum Grab {
 impl Grab {
     pub fn apply(self, p: Point<Pixels>, cx: &mut Context<WorkspaceWindow>) {
         match self {
+            Self::Diagram {
+                tab,
+                at,
+                origin,
+                pan,
+            } => {
+                if let Some(s) = state(cx)
+                    .sessions
+                    .get_mut(&tab)
+                    .and_then(TabEntry::text_mut)
+                {
+                    let diagram = &mut s.reading.local.entry(at).or_default().diagram;
+                    diagram.pan = pan + (p - origin);
+                    diagram.transition = None;
+                }
+            }
             Self::Size {
                 tab: id,
                 at,
@@ -120,6 +142,53 @@ fn fit(m: Metrics, b: Bounds<Pixels>) -> f32 {
 fn zoom_pan(old: Point<Pixels>, at: Point<Pixels>, ratio: f32) -> Point<Pixels> {
     at - (at - old) * ratio
 }
+/// 相对适配尺寸的倍率。平移用逻辑像素，不让缩放改变列表项高度。
+#[derive(Clone, Copy)]
+pub(super) struct Diagram {
+    pub zoom: f32,
+    pub pan: Point<Pixels>,
+    transition: Option<(Instant, f32, Point<Pixels>)>,
+}
+impl Default for Diagram {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            pan: Point::default(),
+            transition: None,
+        }
+    }
+}
+impl Diagram {
+    fn sample(self) -> (f32, Point<Pixels>, bool) {
+        let Some((time, from, pan)) = self.transition else {
+            return (self.zoom, self.pan, false);
+        };
+        let t = (time.elapsed().as_secs_f32() / 0.105).min(1.);
+        let k = anim::ease_out_cubic(t);
+        (
+            from + (self.zoom - from) * k,
+            pan + (self.pan - pan) * k,
+            t < 1.,
+        )
+    }
+    pub fn reset(&mut self) {
+        let (from, pan, _) = self.sample();
+        *self = Self {
+            transition: Some((Instant::now(), from, pan)),
+            ..Default::default()
+        };
+    }
+    pub fn scale(&mut self, ratio: f32, anchor: Point<Pixels>) {
+        let next = (self.zoom * ratio).clamp(0.4, 4.);
+        if next == self.zoom {
+            return;
+        }
+        let (from, pan, _) = self.sample();
+        self.transition = Some((Instant::now(), from, pan));
+        self.pan = zoom_pan(self.pan, anchor, next / self.zoom);
+        self.zoom = next;
+    }
+}
 impl Viewer {
     pub fn new(asset: Asset) -> Self {
         Self {
@@ -144,6 +213,10 @@ fn picture(asset: &Asset, r: &Ready, width: f32, height: f32, viewer: bool) -> D
         gpui::img(r.image.clone())
             .id(id)
             .size_full()
+            .when(
+                !viewer && matches!(asset.key.source.content, Content::Local(..)),
+                |pic| pic.rounded(px((width.min(height) * 0.08).min(9.))),
+            )
             .object_fit(gpui::ObjectFit::Fill),
     )
 }
@@ -256,15 +329,96 @@ impl Painter<'_> {
         }
     }
     pub(super) fn diagram(&self, asset: &Asset, r: &Ready, width: f32) -> Div {
+        let at = asset.raw.start;
+        let id = self.fmt.id;
         let m = r.metrics;
-        let k = (width / m.width).min(680. / m.height).min(1.35);
-        let node = picture(asset, r, m.width * k, m.height * k, false).cursor_pointer();
-        row().justify_center().py_3().child(self.region(
-            node,
+        let d = self.reading().local(at).diagram;
+        let fit = (width / m.width).min(680. / m.height).min(1.35);
+        let h = (m.height * fit + 28.).max(96.);
+        let w = width + 26.;
+        let (zoom, pan, moving) = if self.fmt.still {
+            (d.zoom, d.pan, false)
+        } else {
+            d.sample()
+        };
+        let dw = m.width * fit * zoom;
+        let dh = m.height * fit * zoom;
+        // 缩放当帧直接复用纹理；仅跨越清晰度档位才向后台申请更高分辨率。
+        let mut sharp = asset.clone();
+        let tier = if d.zoom > 2. {
+            4.
+        } else if d.zoom > 1. {
+            2.
+        } else {
+            1.
+        };
+        sharp.key = asset
+            .key
+            .source
+            .request(width * tier, self.w.scale_factor());
+        let crisp = (tier > 1.)
+            .then(|| self.fetch(&sharp))
+            .flatten()
+            .and_then(Result::ok);
+        let view = self.fmt.view.clone();
+        let canvas = div()
+            .w(px(w))
+            .h(px(h))
+            .overflow_hidden()
+            .flex_none()
+            .bg(self.fmt.t.surface)
+            .when(moving, |d| {
+                d.child(
+                    gpui::canvas(|_, _, _| (), |_, _, w, _| w.request_animation_frame())
+                        .absolute()
+                        .inset_0(),
+                )
+            })
+            .cursor(if self.fmt.panning == Some(at) {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .child(
+                picture(asset, crisp.as_ref().unwrap_or(r), dw, dh, false)
+                    .absolute()
+                    .left(px((w - dw) * 0.5) + pan.x)
+                    .top(px((h - dh) * 0.5) + pan.y),
+            )
+            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |v, cx| {
+                    if v.nav.reading() != Some(id) || v.modal != Modal::None {
+                        return;
+                    }
+                    let Some(s) = tab_mut(cx, id).text_mut() else {
+                        return;
+                    };
+                    s.reading.focused = Some(at);
+                    let diagram = &mut s.reading.local.entry(at).or_default().diagram;
+                    if e.click_count >= 2 {
+                        diagram.reset();
+                    } else {
+                        diagram.zoom = zoom;
+                        diagram.pan = pan;
+                        diagram.transition = None;
+                        v.drag_button = MouseButton::Left;
+                        v.drag = Some(Drag::MarkdownMedia(Grab::Diagram {
+                            tab: id,
+                            at,
+                            origin: e.position,
+                            pan: diagram.pan,
+                        }));
+                    }
+                    cx.notify();
+                });
+            });
+        self.region(
+            canvas,
             asset.raw.clone(),
-            Some(Follow::Enlarge(asset.clone())),
+            Some(Follow::Canvas(Point::default())),
             (0., 0.),
-        ))
+        )
     }
     pub(super) fn image_box(
         &self,
@@ -321,7 +475,10 @@ impl Painter<'_> {
                 .unwrap_or_else(|| Follow::Enlarge(a.clone()));
             let enlarged = a.clone();
             let mut d = picture(a, r, w, h, false).group("md-img").cursor_pointer();
-            if w >= 26. && h >= 26. {
+            if w >= 32. && h >= 32.
+                || self.fmt.sizing == Some(at)
+                || self.reading().local(at).image_width.is_some()
+            {
                 let view = self.fmt.view.clone();
                 let id = self.fmt.id;
                 let sizing = self.fmt.sizing == Some(at);
@@ -330,7 +487,8 @@ impl Painter<'_> {
                     .absolute()
                     .bottom_0()
                     .right_0()
-                    .size(px(23.))
+                    .size(px((w.min(h) * 0.28).clamp(12., 22.)))
+                    .text_size(px((w.min(h) * 0.2).clamp(9., 15.)))
                     .justify_center()
                     .rounded_tl(px(7.))
                     .bg(t.elevated)
@@ -338,7 +496,7 @@ impl Painter<'_> {
                     .cursor(CursorStyle::ResizeUpLeftDownRight)
                     .child("◢")
                     .when(!sizing, |d| {
-                        d.opacity(0.).group_hover("md-img", |d| d.opacity(1.))
+                        d.opacity(0.).group_hover("md-img", |d| d.opacity(0.9))
                     })
                     .tooltip(|_, cx| {
                         cx.new(|_| Tip::text(tr("拖动调整图片大小，双击还原").into()))
@@ -506,7 +664,13 @@ impl Painter<'_> {
                     below: 0.,
                 })
             }
-            None => None,
+            // 后台排版的第一帧也不闪现带分隔符的 LaTeX。
+            None => Some(Boxed {
+                node: div().text_color(self.fmt.t.muted).child("…"),
+                width: (em * 2.).min(width),
+                above: em,
+                below: em * 0.25,
+            }),
         }
     }
     pub(super) fn display_math(&self, b: &Block, m: &md::Math, width: f32) -> Div {
@@ -521,16 +685,26 @@ impl Painter<'_> {
                     Some(Follow::Enlarge(a.clone())),
                     (0., 0.),
                 );
-                let child = row().justify_center().py_4().child(picture);
+                let child = row()
+                    .justify_center()
+                    .py(px((self.fmt.size * 1.45).max(30.)))
+                    .child(picture);
                 self.scroll_box(b, width, width.max(metrics.width), child)
                     .group("md-math")
                     .child(
-                        self.copy_button(&a, tr("复制 LaTeX 源码"))
+                        row()
                             .absolute()
                             .right_0()
                             .top_0()
+                            .gap_1()
+                            .bg(t.elevated)
+                            .rounded_md()
                             .opacity(0.)
-                            .group_hover("md-math", |d| d.opacity(1.)),
+                            .group_hover("md-math", |d| d.opacity(0.96))
+                            .child(self.copy_button(&a, "复制 LaTeX"))
+                            .child(self.button("math-open", m.raw.start, "放大", move |s| {
+                                s.reading.viewer = Some(Viewer::new(a.clone()))
+                            })),
                     )
             }
             Some(Err(reason)) => col()

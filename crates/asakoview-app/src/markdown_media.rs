@@ -616,6 +616,10 @@ mod tests {
         let (ready, vector) = work(&key, None).unwrap();
         let m = ready.metrics;
         assert!(m.width > 0. && m.height > m.depth && m.depth > 0.);
+        // 空白必须透出纸色，既不能写死白底，也不能把整个公式清空。
+        let pixels = ready.image.as_bytes(0).unwrap();
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         let (large, _) = work(&key.source.request(0., 2.), vector).unwrap();
         assert!(large.image.size(0).width > ready.image.size(0).width);
         assert!(work(&formula(r"\frac{"), None).is_err());

@@ -453,6 +453,45 @@ pub enum Modal {
     Recent(Point<Pixels>),
     Note(Option<u64>),
 }
+impl Modal {
+    // 同一命令的锚点位置会随鼠标和窗口宽度变化，切换时只比较触发动作。
+    fn triggered_by(self, cmd: Cmd) -> bool {
+        match (self, cmd) {
+            (Self::PictureMenu(a, _), Cmd::PictureTool(b)) => a == b,
+            (Self::EncodingMenu(a), Cmd::Encoding(b)) => a == b,
+            (Self::AllTabs, Cmd::AllTabs)
+            | (Self::FileMenu, Cmd::FileMenu)
+            | (Self::WorkspaceMenu, Cmd::WorkspaceMenu)
+            | (Self::ThemeMenu, Cmd::ThemeMenu)
+            | (Self::ViewMenu, Cmd::ViewMenu)
+            | (Self::Presets, Cmd::Presets)
+            | (Self::Page, Cmd::Go) => true,
+            _ => false,
+        }
+    }
+}
+
+#[test]
+fn same_popup_trigger_closes_independent_of_pointer_position() {
+    use picture::Tool;
+    for (modal, trigger) in [
+        (Modal::AllTabs, Cmd::AllTabs),
+        (Modal::FileMenu, Cmd::FileMenu),
+        (Modal::WorkspaceMenu, Cmd::WorkspaceMenu),
+        (Modal::ThemeMenu, Cmd::ThemeMenu),
+        (Modal::ViewMenu, Cmd::ViewMenu),
+        (Modal::Presets, Cmd::Presets),
+        (Modal::Page, Cmd::Go),
+    ] {
+        assert!(modal.triggered_by(trigger));
+        assert!(!Modal::None.triggered_by(trigger));
+    }
+    for tool in [Tool::Ground, Tool::Slides, Tool::Sort, Tool::Details] {
+        let modal = Modal::PictureMenu(tool, px(97.));
+        assert!(modal.triggered_by(Cmd::PictureTool(tool)));
+        assert!(!modal.triggered_by(Cmd::PictureTool(Tool::Reverse)));
+    }
+}
 #[derive(Clone, Copy)]
 pub enum Drag {
     TabWidth,
@@ -582,6 +621,8 @@ pub struct WorkspaceWindow {
     pub(crate) title_metrics: tabbar::TitleMetrics,
     pub recent_target: PathBuf,
     pub(crate) popup: overlays::context::MenuSession,
+    // 遮罩按下即消失，配对的抬键可能落在下一帧已露出的按钮上。
+    pub(crate) dismissed_press: std::rc::Rc<std::cell::Cell<Option<MouseButton>>>,
     pub split: Option<split::Split>,
     pub frame: frame::Frame,
     pub clean: bool,
@@ -937,6 +978,7 @@ fn build_view(
             recent_target: PathBuf::new(),
             chrome: Default::default(),
             popup: Default::default(),
+            dismissed_press: Default::default(),
             placement: None,
             toast: None,
             space: false,
@@ -1957,6 +1999,11 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        if self.modal.triggered_by(cmd) {
+            self.modal = Modal::None;
+            cx.notify();
+            return;
+        }
         if self.modal == Modal::Settings
             && self.settings_page == SettingsPage::Mods
             && self.plugin_page_command(cmd, w, cx)
@@ -2154,11 +2201,7 @@ impl WorkspaceWindow {
             }
             SmartTabs => self.organize_tabs(true, false, cx),
             AllTabs => self.all_tabs(w, cx),
-            WorkspaceMenu => {
-                if old != Modal::WorkspaceMenu {
-                    self.modal = Modal::WorkspaceMenu;
-                }
-            }
+            WorkspaceMenu => self.modal = Modal::WorkspaceMenu,
             Workspaces => {
                 if old != Modal::Workspaces {
                     self.show_workspaces(w, cx);
@@ -2204,16 +2247,8 @@ impl WorkspaceWindow {
                 self.toggle_window(Borderless, w, cx)
             }
             Quit => self.close_plan(save::Target::Quit, w, cx),
-            ThemeMenu => {
-                if old != Modal::ThemeMenu {
-                    self.modal = Modal::ThemeMenu;
-                }
-            }
-            FileMenu => {
-                if old != Modal::FileMenu {
-                    self.modal = Modal::FileMenu;
-                }
-            }
+            ThemeMenu => self.modal = Modal::ThemeMenu,
+            FileMenu => self.modal = Modal::FileMenu,
             Components => {
                 self.modal = Modal::Settings;
                 self.settings_page = SettingsPage::Components;
@@ -2609,11 +2644,7 @@ impl WorkspaceWindow {
                 self.choice = 0;
                 w.focus(&self.focus, cx);
             }
-            ViewMenu => {
-                if old != Modal::ViewMenu {
-                    self.modal = Modal::ViewMenu;
-                }
-            }
+            ViewMenu => self.modal = Modal::ViewMenu,
             StackPanes | LinkPanes => {
                 if let Some(s) = self.split.as_mut() {
                     if cmd == StackPanes {
@@ -2625,11 +2656,7 @@ impl WorkspaceWindow {
                 }
             }
             DismissHud => self.dismiss_hud(),
-            Presets => {
-                if old != Modal::Presets {
-                    self.modal = Modal::Presets;
-                }
-            }
+            Presets => self.modal = Modal::Presets,
             NextHit(back) => {
                 if old != Modal::Search
                     && let Some(id) = self.nav.reading()

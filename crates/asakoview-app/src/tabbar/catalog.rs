@@ -131,11 +131,7 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     let mut extras = Vec::new();
     match surface {
         HomeToolbar | HomeMenu => extras.push("palette"),
-        PictureToolbar | GalleryToolbar | PictureMenu | GalleryMenu => {
-            extras.extend(["copy", "spread_order", "confine"]);
-        }
         BatchToolbar | BatchMenu => extras.extend(["undo", "redo"]),
-        TextToolbar | TextMenu => extras.extend(["syntax", "svg"]),
         OfficeMenu | OfficeToolbar | EbookMenu | EbookToolbar | PresentationMenu
         | PresentationToolbar | PdfMenu | PageMenu | PdfToolbar => {
             extras.extend(["select", "notes", "save_as", "view", "undo", "redo"]);
@@ -197,26 +193,6 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
                 ("", -2048 + n as i64 * 512)
             }
             "palette" if matches!(surface, HomeToolbar | HomeMenu) => ("", -1024),
-            "side" | "tree" | "sync" | "stack" => ("", -8192 + n as i64 * 512),
-            "copy" => (
-                "",
-                if matches!(surface, PictureMenu | GalleryMenu) {
-                    2304
-                } else {
-                    19600
-                },
-            ),
-            // 双页方向紧跟单双页，不能把上一页、跳页、下一页拆开。
-            "spread_order" => (
-                "",
-                if matches!(surface, PictureMenu | GalleryMenu) {
-                    17440
-                } else {
-                    16400
-                },
-            ),
-            "select" => ("", 3700),
-            "syntax" | "svg" => ("", 15000 + n as i64 * 128),
             _ => ("more", 50000 + n as i64 * 1024),
         };
         let parent = d.parent.unwrap_or_else(|| parent.into());
@@ -319,7 +295,7 @@ impl Build<'_> {
         let pic = e.and_then(TabEntry::picture);
         let step = if pic.is_some() { 1.25 } else { 1.1 };
         let src = self.target.source;
-        let (title, glyph, mut bucket, key) = describe(id);
+        let (title, mut glyph, mut bucket, key) = describe(id);
         let mut label = title.to_owned();
         let mut children = vec![];
         let mut on = false;
@@ -426,7 +402,16 @@ impl Build<'_> {
             "open_directory" if matches!(src, Source::Canvas | Source::Toolbar | Source::Home) => {
                 Action::Command(OpenDirectory)
             }
-            "present" if !v.frame.bare && !v.clean => Action::Notes,
+            "present" if !v.frame.bare && !v.clean && e?.flow().is_none() => Action::Notes,
+            "view" | "single" | "double" | "spread_order" | "rotate_right" | "fit_width"
+            | "fit_window"
+                if e?.flow().is_some() =>
+            {
+                return None;
+            }
+            "export_text" if e?.flow().is_none() => return None,
+            "save_text" if e?.text().is_none() => return None,
+            "save_pdf" if e?.pdf().is_none() => return None,
             "save_as" => Action::Command(if e?.text().is_some() {
                 SaveText(true)
             } else {
@@ -456,18 +441,37 @@ impl Build<'_> {
             } else {
                 Hud(c.hud.toggle(v.clean))
             }),
+            // 单页时没有左右页序。切到双页才展示，和旧版一致。
+            "spread_order"
+                if pic.map_or(c.page_layout, |_| c.pictures.layout) != PageLayoutMode::Double =>
+            {
+                return None;
+            }
             "spread_order" => {
                 let rtl = if pic.is_some() {
                     c.pictures.order
                 } else {
                     c.spread_order
                 } == SpreadOrder::RightToLeft;
-                label = if rtl {
-                    tr("双页顺序 · 左 1 右 2")
+                if self.w.is_none() {
+                    // 只对工具栏展开方向选择；右键菜单沿用直接切换。
+                    for (name, order) in [
+                        (tr("左 1 右 2"), SpreadOrder::LeftToRight),
+                        (tr("左 2 右 1"), SpreadOrder::RightToLeft),
+                    ] {
+                        let mut choice = Row::simple(name, "pair", Action::Command(Order(order)));
+                        choice.on = rtl == (order == SpreadOrder::RightToLeft);
+                        children.push(choice);
+                    }
+                    label = tr("双页顺序").into();
                 } else {
-                    tr("双页顺序 · 左 2 右 1")
+                    label = if rtl {
+                        tr("双页顺序 · 左 1 右 2")
+                    } else {
+                        tr("双页顺序 · 左 2 右 1")
+                    }
+                    .into();
                 }
-                .into();
                 Action::Command(Order(if rtl {
                     SpreadOrder::LeftToRight
                 } else {
@@ -719,9 +723,33 @@ impl Build<'_> {
                 Search => v.find_open(cx),
                 LinkPanes => v.split.as_ref()?.linked,
                 StackPanes => v.split.as_ref()?.stacked,
-                PictureTool(Tool::Slides) => pic?.slides.playing,
+                PictureTool(Tool::Sort) => {
+                    if self.w.is_none() {
+                        label = picture::Picture::sort_label(c.pictures.sort).into();
+                    }
+                    matches!(v.modal, Modal::PictureMenu(Tool::Sort, _))
+                }
+                PictureTool(Tool::Slides) => {
+                    let playing = pic?.slides.playing;
+                    if playing {
+                        glyph = "pause";
+                    }
+                    playing
+                }
+                PictureTool(Tool::FlipX) => pic?.flipped(true),
+                PictureTool(Tool::FlipY) => pic?.flipped(false),
                 PictureTool(Tool::Confine) => c.pictures.confined,
-                PictureTool(Tool::Reverse) => c.pictures.descending,
+                PictureTool(Tool::Reverse) => {
+                    if !c.pictures.descending {
+                        glyph = "sort-asc";
+                        label = tr("升序 ↑").into();
+                    }
+                    c.pictures.descending
+                }
+                PictureReload if !pic?.online() => {
+                    label = tr("重新读取文件夹与原图|F5").split('|').next()?.into();
+                    false
+                }
                 PictureEdit => {
                     key = picture::edit_keys(cx).0;
                     false
@@ -739,7 +767,26 @@ impl Build<'_> {
                 _ => false,
             };
         }
+        if id == "copy" && pic.is_some() {
+            bucket = 1;
+        }
+        // 复用 v1.3.3 的分隔线，不对用户排序做二次重排。右键另用原有快捷行分组。
+        if self.w.is_none() {
+            bucket = match id {
+                "side" | "tree" | "open" | "save_text" | "save_pdf" | "syntax" | "svg" => 16,
+                "sort" | "reverse" | "reload" => 8,
+                "single" | "double" | "spread_order" => 4,
+                "slides" | "flip_x" | "flip_y" | "ground" | "confine" | "image_info" => 2,
+                "minimap" if pic.is_some() => 2,
+                "edit" => 7,
+                "view" | "minimap" | "search" => 12,
+                "theme" | "sync" | "stack" => 6,
+                "select" | "hand" | "pen" | "highlight" | "underline" | "note" | "present" => 11,
+                _ => bucket,
+            };
+        }
         Some(Row {
+            custom: false,
             label,
             glyph,
             key,
@@ -760,7 +807,7 @@ impl Build<'_> {
     fn level(&self, nodes: &[LayoutNode], parent: &str) -> Vec<Row> {
         let mut rows = Vec::new();
         for n in nodes.iter().filter(|n| n.visible && n.parent == parent) {
-            // group_tab 是一个可由工作台移动、收纳或隐藏的动作簇。
+            // group_tab 是一个可由自定义菜单移动、收纳或隐藏的动作簇。
             // 依据右键冻结的目标生成，不从 nav.active 猜测。
             if n.id == "group_tab"
                 && let Source::Tab(id) = self.target.source
@@ -829,6 +876,7 @@ impl Build<'_> {
             };
             if let Some(title) = &n.title {
                 row.label.clone_from(title);
+                row.custom = true;
             }
             rows.push(row);
         }
@@ -853,7 +901,7 @@ impl Build<'_> {
                 group.children = extension.rows();
                 rows.insert(0, group);
             }
-            // 沿用工作台的弹层、悬停链与冻结目标，不改变非 Markdown 的菜单。
+            // 沿用自定义菜单的弹层、悬停链与冻结目标，不改变非 Markdown 的菜单。
             if self.target.source == Source::Canvas
                 && let Some(target) = self
                     .target
@@ -954,4 +1002,87 @@ fn writable(e: &TabEntry) -> bool {
                 !sheet.protected() && file.buf.line_of(r.end) < sheet.start + sheet.rows.len()
             })
     })
+}
+
+#[test]
+fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> anyhow::Result<()> {
+    use Surface::*;
+    use config::workbench::NodeDelta;
+    let mut a = AppState::new(true);
+    a.config.add_workspace("A", vec![]);
+    let surface = PictureToolbar;
+    let direct = |s, a: &AppState| {
+        nodes(a, Some("A"), s)
+            .into_iter()
+            .filter(|n| n.visible && n.parent.is_empty())
+            .map(|n| n.id)
+            .collect::<Vec<_>>()
+    };
+    let root = direct(surface, &a);
+    for s in [PictureToolbar, GalleryToolbar] {
+        assert_eq!(
+            direct(s, &a).join(" "),
+            "tree open sort reverse reload single double spread_order slides flip_x flip_y ground confine image_info minimap edit theme borderless more"
+        );
+    }
+    for s in [
+        PictureToolbar,
+        GalleryToolbar,
+        PdfToolbar,
+        TextToolbar,
+        OfficeToolbar,
+        EbookToolbar,
+        PresentationToolbar,
+    ] {
+        for id in direct(s, &a) {
+            assert!(
+                !matches!(
+                    id.as_str(),
+                    "split"
+                        | "sync"
+                        | "stack"
+                        | "topmost"
+                        | "lock_window"
+                        | "copy_path"
+                        | "reveal"
+                        | "prev"
+                        | "next"
+                        | "go"
+                        | "zoom_in"
+                        | "zoom_out"
+                        | "actual_size"
+                ),
+                "{s:?} {id}"
+            );
+        }
+    }
+    for id in [
+        "copy",
+        "copy_path",
+        "reveal",
+        "lock_window",
+        "split",
+        "topmost",
+        "rotate_left",
+        "rotate_right",
+        "thumbnails",
+        "minimap",
+    ] {
+        assert!(direct(PictureMenu, &a).iter().any(|n| n == id));
+    }
+    // 隐藏的仓库项仍可由母版开启并插到最前，工作区自动跟随。
+    a.config.set_node_delta(
+        None,
+        surface,
+        "reveal",
+        NodeDelta {
+            visible: Some(true),
+            order: Some(0),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(direct(surface, &a)[0], "reveal");
+    a.config.revert_surface(None, surface)?;
+    assert_eq!(direct(surface, &a), root);
+    Ok(())
 }

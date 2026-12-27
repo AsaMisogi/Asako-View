@@ -35,6 +35,24 @@ pub(super) fn sorts() -> [(PictureSort, &'static str); 4] {
         (PictureSort::Type, tr("类型")),
     ]
 }
+impl Picture {
+    // 复用排序菜单的文案，不让按钮和下拉选项采用两套译名。
+    pub(crate) fn sort_label(sort: PictureSort) -> &'static str {
+        sorts()
+            .into_iter()
+            .find(|(value, _)| *value == sort)
+            .expect("已注册的图片排序")
+            .1
+    }
+
+    pub(crate) fn flipped(&self, horizontal: bool) -> bool {
+        if horizontal {
+            self.orientation.mirror_x
+        } else {
+            self.orientation.mirror_y
+        }
+    }
+}
 pub(super) fn chip(
     key: impl Into<String>,
     label: impl Into<String>,

@@ -8,6 +8,8 @@ pub enum Choice {
     Apply(F),
     Headings,
     More,
+    Overflow(usize),
+    Syntax,
     Grid,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -21,14 +23,13 @@ pub struct Target {
 }
 impl Target {
     pub fn capture(id: TabId, cx: &App) -> Option<Self> {
+        Self::for_bar(id, cx).filter(|_| tab(cx, id).text().unwrap().flow.marked.is_none())
+    }
+    // 输入法组词期间只禁用命令，不卸载整条工具栏导致底部正文上下跳动。
+    fn for_bar(id: TabId, cx: &App) -> Option<Self> {
         let s = app(cx).sessions.get(&id)?.text()?;
         let f = s.file.borrow();
-        if f.preview.md.is_none()
-            || f.format.lossy
-            || f.block.is_some()
-            || s.flow.marked.is_some()
-            || s.reading.viewing()
-        {
+        if f.preview.md.is_none() || f.format.lossy || f.block.is_some() || s.reading.viewing() {
             return None;
         }
         Some(Self {
@@ -52,21 +53,39 @@ pub fn items() -> Vec<(&'static str, &'static str, Choice)> {
         ("H ▾", tr("标题"), Headings),
         ("B", tr("粗体"), Apply(F::Bold)),
         ("I", tr("斜体"), Apply(F::Italic)),
-        ("<>", tr("行内代码"), Apply(F::InlineCode)),
-        ("↗", tr("链接"), Apply(F::Link)),
-        ("• ≡", tr("无序列表"), Apply(F::Bullet)),
-        ("☑", tr("任务列表"), Apply(F::Task)),
-        ("1.", tr("有序列表"), Apply(F::Ordered)),
         ("S", tr("删除线"), Apply(F::Strike)),
-        ("=", tr("高亮"), Apply(F::Highlight)),
+        ("高亮", tr("高亮"), Apply(F::Highlight)),
+        ("</>", tr("行内代码"), Apply(F::InlineCode)),
+        ("链接", tr("链接"), Apply(F::Link)),
+        ("• ≡", tr("无序列表"), Apply(F::Bullet)),
+        ("1. ≡", tr("有序列表"), Apply(F::Ordered)),
+        ("☑", tr("任务列表"), Apply(F::Task)),
         ("❝", tr("引用"), Apply(F::Quote)),
-        ("▦", tr("插入表格"), Grid),
         ("{ }", tr("代码块"), Apply(F::CodeBlock)),
+        ("表格", tr("插入表格"), Grid),
+        ("Σ", tr("块级公式"), Apply(F::DisplayMath)),
+        ("脚注", tr("脚注"), Apply(F::Footnote)),
         ("ƒ", tr("行内公式"), Apply(F::InlineMath)),
-        ("∑", tr("块级公式"), Apply(F::DisplayMath)),
-        ("¹", tr("脚注"), Apply(F::Footnote)),
     ]
 }
+/// 以实际分栏宽度排按钮。仅放不下时为「更多」预留一格，溢出菜单接着排尾项。
+fn capacity(width: f32, scale: f32, syntax: bool, count: usize) -> usize {
+    let slots = ((width / scale - 16. - if syntax { 92. } else { 0. }) / 40.).floor() as usize;
+    if slots >= count {
+        count
+    } else {
+        slots.saturating_sub(1)
+    }
+}
+
+#[test]
+fn toolbar_shows_all_when_room_and_reserves_overflow() {
+    assert_eq!(capacity(880., 1., true, 16), 16);
+    assert_eq!(capacity(640., 1., true, 16), 12);
+    assert_eq!(capacity(640., 1., false, 16), 14);
+    assert_eq!(capacity(160., 1.5, true, 16), 0);
+}
+
 impl WorkspaceWindow {
     pub fn format_markdown(
         &mut self,
@@ -84,9 +103,25 @@ impl WorkspaceWindow {
         {
             return;
         }
+        let previous = tab_mut(cx, id).text_mut().unwrap().reading.menu.take();
+        if previous.is_some() {
+            cx.notify();
+        }
         let s = tab_mut(cx, id).text_mut().unwrap();
+        if choice == Choice::Syntax {
+            s.reading.show_syntax = !s.reading.show_syntax;
+            if let Some(edit) = &s.inline {
+                s.flow.list.remeasure_items(edit.index..edit.index + 1);
+            }
+            w.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
         let file = s.file.clone();
         let Choice::Apply(op) = choice else {
+            if previous.is_some_and(|m| m.panel == choice && m.target == target) {
+                return;
+            }
             s.reading.menu = Some(Menu {
                 target,
                 panel: choice,
@@ -133,6 +168,16 @@ impl WorkspaceWindow {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let t = theme(cx);
+        let reading = &tab(cx, target.id).text().unwrap().reading;
+        let opened = reading
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.target == target && m.panel == choice);
+        let enabled = choice == Choice::Syntax && reading.show_syntax;
+        let panel = matches!(
+            choice,
+            Choice::Headings | Choice::More | Choice::Overflow(_) | Choice::Grid
+        );
         row()
             .id(gpui::SharedString::from(format!("md-format-{choice:?}")))
             .cursor_pointer()
@@ -143,6 +188,12 @@ impl WorkspaceWindow {
             .rounded_md()
             .text_size(ui_size(13.))
             .text_color(t.ink)
+            .when(opened || enabled, |d| {
+                d.bg(mix(t.surface, t.accent, 0.16))
+                    .text_color(t.accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(choice == Choice::Apply(F::Strike), |d| d.line_through())
             .when(choice == Choice::Apply(F::Bold), |d| {
                 d.font_weight(FontWeight::BOLD)
             })
@@ -150,36 +201,77 @@ impl WorkspaceWindow {
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .child(label.into())
             .tooltip(move |_, cx| cx.new(|_| Tip::text(tooltip.into())).into())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(
-                cx.listener(move |this, _, w, cx| this.format_markdown(target, choice, w, cx)),
+            // 窗口捕获阶段已关闭外部弹层；以本帧按下前的状态判定，不能再在松手时打开。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    if panel && !opened {
+                        this.format_markdown(target, choice, w, cx);
+                    }
+                }),
             )
+            .when(!panel, |d| {
+                d.on_click(
+                    cx.listener(move |this, _, w, cx| this.format_markdown(target, choice, w, cx)),
+                )
+            })
     }
-    pub(super) fn format_bar(&self, id: TabId, cx: &Context<Self>) -> Option<Div> {
-        let target = Target::capture(id, cx)?;
-        let s = tab(cx, id).text()?;
-        if self.nav.reading() != Some(id) || !s.editable() || self.frame.bare {
+    pub(super) fn format_bar(&self, id: TabId, width: f32, cx: &Context<Self>) -> Option<Div> {
+        let target = Target::for_bar(id, cx)?;
+        if self.nav.reading() != Some(id) || self.frame.bare {
             return None;
         }
+        let s = tab(cx, id).text()?;
         let t = theme(cx);
-        Some(
-            row()
-                .w_full()
-                .flex_none()
-                .py_1()
-                .gap_1()
-                .flex_wrap()
-                .justify_center()
-                .border_t_1()
-                .border_color(t.line)
-                .children(
-                    items()
-                        .into_iter()
-                        .take(7)
-                        .map(|(label, tip, cmd)| self.format_button(target, label, tip, cmd, cx)),
+        let scale = prefs(cx).ui_font_scale;
+        let syntax = target.mode == ViewMode::Reading;
+        let actions = items();
+        let n = capacity(width, scale, syntax, actions.len());
+        let slot = px(38. * scale);
+        let mut bar = row()
+            .w_full()
+            .flex_none()
+            .justify_center()
+            .gap(px(2. * scale))
+            .py(px(5.))
+            .border_t_1()
+            .border_color(t.line)
+            .bg(mix(t.surface, t.chrome, 0.46))
+            .when(s.flow.marked.is_some(), |d| d.opacity(0.52));
+        if syntax {
+            bar = bar
+                .child(
+                    self.format_button(
+                        target,
+                        if s.reading.show_syntax {
+                            "✓ 显示语法"
+                        } else {
+                            tr("显示语法")
+                        },
+                        tr("显示语法"),
+                        Choice::Syntax,
+                        cx,
+                    )
+                    .w(px(84. * scale)),
                 )
-                .child(self.format_button(target, "•••", tr("更多"), Choice::More, cx)),
-        )
+                .child(div().h(px(16.)).w(px(1.)).bg(t.line).mx(px(2.)));
+        }
+        for &(label, tip, cmd) in &actions[..n] {
+            bar = bar.child(
+                self.format_button(target, label, tip, cmd, cx)
+                    .w(slot)
+                    .px_0(),
+            );
+        }
+        if n < actions.len() {
+            bar = bar.child(
+                self.format_button(target, tr("更多"), tr("更多"), Choice::Overflow(n), cx)
+                    .w(slot)
+                    .px_0(),
+            );
+        }
+        Some(bar)
     }
     pub(super) fn format_panel(&self, id: TabId, cx: &Context<Self>) -> Option<Div> {
         let target = Target::capture(id, cx)?;
@@ -258,7 +350,11 @@ impl WorkspaceWindow {
                     row().flex_wrap().children(
                         items()
                             .into_iter()
-                            .skip(if s.editable() { 7 } else { 0 })
+                            .skip(if let Choice::Overflow(n) = menu.panel {
+                                n
+                            } else {
+                                0
+                            })
                             .map(|(_, label, choice)| {
                                 self.format_button(target, label, label, choice, cx)
                                     .w(px(110.))
@@ -267,26 +363,24 @@ impl WorkspaceWindow {
                 )
             }
         }
+        // 监听全窗捕获而不是仅在阅读区铺遮罩：侧栏、底栏、窗口留白也能关。
+        let panel = panel
+            .id("md-format-panel")
+            .on_mouse_down_out(cx.listener(move |_, _, _, cx| {
+                if let Some(s) = tab_mut(cx, id).text_mut()
+                    && s.reading.menu.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
-            div()
+            row()
                 .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_end()
+                .bottom_2()
+                .w_full()
                 .justify_center()
-                .pb_2()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        if let Some(s) = tab_mut(cx, id).text_mut() {
-                            s.reading.menu = None;
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(panel.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())),
+                .child(panel),
         )
     }
 }

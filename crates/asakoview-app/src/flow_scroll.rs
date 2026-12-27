@@ -112,19 +112,28 @@ impl WorkspaceWindow {
         if self.nav.reading() != Some(id) || self.closing.is_some() {
             return;
         }
+        let delta = e.delta.pixel_delta(px(28.));
+        let power = match e.delta {
+            gpui::ScrollDelta::Lines(d) => motion::notches(d.y, false) * 0.17,
+            gpui::ScrollDelta::Pixels(_) => f32::from(delta.y) as f64 * 0.004,
+        };
+        if let Some(s) = tab_mut(cx, id).text_mut()
+            && !e.modifiers.shift
+            && s.reading
+                .zoom_diagram(e.position, e.modifiers.control, power as f32)
+        {
+            s.flow.brake();
+            cx.notify();
+            return;
+        }
         let Some(f) = tab_mut(cx, id).flow_mut() else {
             return;
         };
         f.jump = None;
         f.fraction = None;
         f.reveal = false;
-        let delta = e.delta.pixel_delta(px(28.));
         if e.modifiers.control {
             f.brake();
-            let power = match e.delta {
-                gpui::ScrollDelta::Lines(d) => motion::notches(d.y, false) * 0.17,
-                gpui::ScrollDelta::Pixels(_) => f32::from(delta.y) as f64 * 0.004,
-            };
             self.act(Cmd::Scale(power.clamp(-0.6, 0.6).exp()), w, cx);
             return;
         }

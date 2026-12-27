@@ -942,17 +942,23 @@ impl WorkspaceWindow {
             );
             let mut counter = row().id("hud-counter");
             if self.modal == Modal::Page {
-                counter = counter.child(
-                    row()
-                        .w(px(58.))
-                        .px_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(t.accent)
-                        .opacity(self.ui.overlay.value())
-                        .mt(px(6. * (1. - self.ui.overlay.value())))
-                        .child(self.editor(tr("页码"), cx)),
-                );
+                counter = counter
+                    .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, w, cx| {
+                        if this.modal == Modal::Page {
+                            this.act(Cmd::Cancel, w, cx);
+                        }
+                    }))
+                    .child(
+                        row()
+                            .w(px(58.))
+                            .px_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(t.accent)
+                            .opacity(self.ui.overlay.value())
+                            .mt(px(6. * (1. - self.ui.overlay.value())))
+                            .child(self.editor(tr("页码"), cx)),
+                    );
             } else {
                 counter = counter.child(
                     action(true, page, Go, false, cx)
@@ -1501,6 +1507,12 @@ impl WorkspaceWindow {
             (Mods, tr("管理插件 / Mod"), "plugin manager", ""),
             (FoldExtensions, tr("展开 / 收起扩展栏"), "extension bar", ""),
             (Settings, tr("阅读设置"), "settings preferences", "Ctrl+,"),
+            (
+                Workbench(self.doc_surface(true, cx)),
+                tr("自定义菜单"),
+                "customize toolbar menu",
+                "",
+            ),
             (Invert, tr("切换夜间纸面"), "night invert", ""),
             (Seam, tr("切换无缝拼接"), "gap seamless", ""),
         ];
@@ -1847,7 +1859,15 @@ impl WorkspaceWindow {
                 _ => {}
             }
         }
-        if dark
+        // 页码在 PDF 底栏内编辑时留给输入框自己处理外部点击；
+        // 看图/隐藏底栏的独立跳页框与其它下拉共用遮罩。
+        let floating_page = self.modal == Modal::Page
+            && (!self.hud_visible(cx)
+                || self.nav.reading().is_some_and(|id| {
+                    tab(cx, id).flow().is_some() || tab(cx, id).picture().is_some()
+                }));
+        if floating_page
+            || dark
             || matches!(
                 self.modal,
                 Modal::AllTabs
@@ -1872,8 +1892,9 @@ impl WorkspaceWindow {
             for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
                 backdrop = backdrop.on_mouse_down(
                     button,
-                    cx.listener(|this, _, w, cx| {
+                    cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
                         cx.stop_propagation();
+                        this.dismissed_press.set(Some(e.button));
                         if matches!(
                             this.modal,
                             Modal::Bars(_) | Modal::Recent(_) | Modal::Tab(..)
@@ -1895,6 +1916,32 @@ impl WorkspaceWindow {
                     }));
             }
             root = root.child(backdrop);
+        }
+        // GPUI 在抬键捕获阶段清理控件按下态，冒泡阶段才合成 click。
+        // 只拦截关闭遮罩的这一对事件，不靠毫秒阈值吞掉下一次真实点击。
+        if self.modal != Modal::None || self.dismissed_press.get().is_some() {
+            let press = self.dismissed_press.clone();
+            root = root.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        let reset = press.clone();
+                        w.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, _| {
+                            if phase.capture() {
+                                reset.set(None);
+                            }
+                        });
+                        w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                            if phase.bubble() && press.get() == Some(e.button) {
+                                press.set(None);
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         let dims_settings = settings_size(dims);
         if palette_live {
@@ -2011,12 +2058,7 @@ impl WorkspaceWindow {
                         .child(menu),
                 );
             }
-            Modal::Page
-                if !self.hud_visible(cx)
-                    || self.nav.reading().is_some_and(|id| {
-                        tab(cx, id).flow().is_some() || tab(cx, id).picture().is_some()
-                    }) =>
-            {
+            Modal::Page if floating_page => {
                 if let Some(id) = self.nav.reading() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
                     root = root.child(

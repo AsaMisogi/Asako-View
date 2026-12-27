@@ -238,7 +238,70 @@ impl Flow {
             .iter()
             .find(|(r, _, _)| exact.is_some_and(|i| r.contains(&i)))
             .and_then(|s| s.2.clone());
-        Some((h.source(at), link))
+        // 同一个显示位置可能是前一段末尾，也可能是 **粗体** 的首字。
+        // 取实际按下的字形决定光标落在标记内侧还是外侧。
+        let pos = exact
+            .and_then(|i| {
+                h.spans
+                    .iter()
+                    .find(|(a, _, _)| a.start == at && a.contains(&i))
+            })
+            .map_or_else(|| h.source(at), |(_, b, _)| b.start);
+        Some((pos, link))
+    }
+    /// 只在当前物理行、当前单元格内跨过隐藏的语法；不能误跨表格分隔符。
+    fn visible_row(&self, row: Range<usize>) -> Option<Range<usize>> {
+        let geometry = self.geometry.borrow();
+        let cell = geometry
+            .iter()
+            .find(|h| {
+                h.spans
+                    .iter()
+                    .any(|(_, r, _)| r.start <= self.head && self.head <= r.end)
+            })?
+            .cell;
+        let mut runs = geometry
+            .iter()
+            .filter(|h| h.cell == cell)
+            .flat_map(|h| h.spans.iter().map(|(_, r, _)| r))
+            .filter(|r| r.start >= row.start && r.end <= row.end);
+        let mut visible = runs.next()?.clone();
+        for r in runs {
+            visible.start = visible.start.min(r.start);
+            visible.end = visible.end.max(r.end);
+        }
+        Some(visible)
+    }
+    /// 两个相邻字形中间可能隔着 **、反引号或链接目标。
+    /// 左右键直接跨过不可见区，不在其中停留多次。
+    fn across_markup(&self, to: usize, row: Range<usize>) -> usize {
+        let backward = to < self.head;
+        let g = self.geometry.borrow();
+        let runs = || g.iter().flat_map(|h| h.spans.iter().map(|(_, r, _)| r));
+        if !runs().any(|r| {
+            if backward {
+                r.start == self.head
+            } else {
+                r.end == self.head
+            }
+        }) {
+            return to;
+        }
+        let adjacent = runs()
+            .filter(|r| row.start <= r.start && r.end <= row.end)
+            .filter_map(|r| {
+                if backward {
+                    (r.end < self.head).then_some(r.end)
+                } else {
+                    (r.start > self.head).then_some(r.start)
+                }
+            })
+            .min_by_key(|n| n.abs_diff(self.head));
+        if runs().any(|r| r.start <= to && to <= r.end) {
+            to
+        } else {
+            adjacent.unwrap_or(to)
+        }
     }
     pub fn caret(&self, n: usize) -> Option<Bounds<Pixels>> {
         self.geometry.borrow().iter().find_map(|h| h.caret(n))
@@ -286,6 +349,8 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
             }
             let mut f = file.borrow_mut();
             let mut preview = preview;
+            // 原文件未重新加载。保持媒体键和格式菜单目标有效，避免每次停笔都重载图片。
+            preview.media_epoch = f.preview.media_epoch;
             if let Some(o) = &f.office {
                 preview.office_outline(o, &f.buf);
             }
@@ -365,7 +430,7 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
 }
 /// 同文件其他窗口的选区也要重定位；旧坐标即使没有越界，也可能指向半个汉字。
 fn changed(
-    id: TabId,
+    editor: Option<TabId>,
     file: &SharedFile,
     range: Range<usize>,
     len: usize,
@@ -403,7 +468,10 @@ fn changed(
             s.reading.changed(range.clone(), len);
         }
         s.flow.clear_search();
-        if other != id {
+        if editor.is_none() {
+            // 勾选是等长替换，所有视图都保留原光标、选区、输入焦点和滚动位置。
+            debug_assert_eq!(range.len(), len);
+        } else if editor != Some(other) {
             s.flow.move_to(map(s.flow.head), true);
             s.flow.anchor = map(s.flow.anchor);
             s.inline = None;
@@ -441,6 +509,25 @@ fn changed(
     rebuild(file, cx);
     notify_file(file, cx);
 }
+/// 直接使用解析器校验过的任务标记，不经普通输入的光标迁移路径。
+pub fn toggle_task(id: TabId, task: &asakoview_text::markdown::TaskMarker, cx: &mut App) {
+    if app(cx).blocked() {
+        return;
+    }
+    let Some(s) = tab(cx, id).text() else { return };
+    if s.mode != ViewMode::Reading || s.flow.marked.is_some() {
+        return;
+    }
+    let file = s.file.clone();
+    let mut f = file.borrow_mut();
+    if f.format.lossy || f.block.is_some() || !task.toggle(&mut f.buf) {
+        return;
+    }
+    drop(f);
+    let at = task.source_range.start + 1;
+    changed(None, &file, at..at + 1, 1, None, cx);
+}
+
 pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
     if app(cx).blocked() {
         return false;
@@ -490,7 +577,7 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
             f.preview.pretty.as_mut().unwrap().replace(p.clone(), text);
         }
         drop(f);
-        changed(id, &file, r, len, displayed, cx);
+        changed(Some(id), &file, r, len, displayed, cx);
     } else {
         // 即使粘贴的是相同内容，下面重新定位单元格也需要借用文件。
         drop(f);
@@ -537,7 +624,14 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
         f.projecting = true;
     }
     drop(f);
-    changed(id, &file, start..start + removed, inserted, displayed, cx);
+    changed(
+        Some(id),
+        &file,
+        start..start + removed,
+        inserted,
+        displayed,
+        cx,
+    );
 }
 fn units(b: &TextBuffer, r: Range<usize>) -> Range<usize> {
     b.byte_to_utf16(r.start)..b.byte_to_utf16(r.end)
@@ -740,6 +834,10 @@ pub fn word(text: &str, byte: usize) -> Range<usize> {
         start = end;
     }
     start..start
+}
+pub(super) fn closes_inline(tail: &str) -> bool {
+    let rest = tail.trim().trim_start_matches(['*', '_', '~', '=', '`']);
+    !tail.is_empty() && (rest.is_empty() || rest.starts_with("](") && rest.ends_with(')'))
 }
 /// 回车以选区起点为基准。只在阅览模式续写列表，源码、代码围栏和 Shift+Enter
 /// 保持普通换行；空列表项直接去掉前缀，不会无限生成空项目。
@@ -1028,6 +1126,9 @@ impl WorkspaceWindow {
             return true;
         }
         let (row, col) = b.byte_to_line_col(head);
+        let visual = !s.reading.show_syntax && s.markdown(&f).is_some();
+        let bounds = || b.line_range(row).unwrap();
+        let visible = || visual.then(|| flow.visible_row(bounds())).flatten();
         // 按用户看到的字符移动/删除：肤色修饰、组合重音、家庭表情都算一个字。
         let prev = |at: usize| {
             b.text()[..at]
@@ -1056,6 +1157,15 @@ impl WorkspaceWindow {
                             !matches!(block.kind, asakoview_text::BlockKind::CodeBlock { .. })
                         })
                     });
+                // 在加粗、行内码或链接尾部回车，要让收尾符留在上一行。
+                let r = if r.is_empty()
+                    && visible().is_some_and(|v| v.end == head)
+                    && closes_inline(&b.text()[head..bounds().end])
+                {
+                    bounds().end..bounds().end
+                } else {
+                    r
+                };
                 change = Some(line_break(b, r, list));
                 head
             }
@@ -1086,20 +1196,30 @@ impl WorkspaceWindow {
             }
             "left" if !shift && !r.is_empty() => r.start,
             "right" if !shift && !r.is_empty() => r.end,
-            "left" => prev(head),
-            "right" => next(head),
+            "left" | "right" => {
+                let dest = if key == "left" {
+                    prev(head)
+                } else {
+                    next(head)
+                };
+                if visual {
+                    flow.across_markup(dest, bounds())
+                } else {
+                    dest
+                }
+            }
             "home" => {
                 if ctrl {
                     0
                 } else {
-                    b.line_start(row).unwrap()
+                    visible().unwrap_or_else(bounds).start
                 }
             }
             "end" => {
                 if ctrl {
                     b.text().len()
                 } else {
-                    b.line_range(row).unwrap().end
+                    visible().unwrap_or_else(bounds).end
                 }
             }
             "up" | "down" | "pageup" | "pagedown" => {

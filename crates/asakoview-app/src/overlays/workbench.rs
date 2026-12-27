@@ -1,4 +1,4 @@
-//! 工作台只编辑节点差量。历史记录也只保存当前作用域的补丁，撤销独立项
+//! 自定义菜单只编辑节点差量。历史记录也只保存当前作用域的补丁，撤销独立项
 //! 不会把后来修改的母版值“烘焙”进工作区，更不会回滚文档会话。
 use super::*;
 use config::workbench::{LayoutNode, LayoutPatch, NodeDelta, SURFACES, Surface};
@@ -416,7 +416,7 @@ impl WorkspaceWindow {
                 ))
                 .child(button(
                     "reset-page",
-                    tr("还原工作台"),
+                    tr("还原自定义菜单"),
                     All,
                     !patch.is_empty(),
                 )),
