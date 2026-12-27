@@ -109,6 +109,8 @@ impl WorkspaceWindow {
                     // 按住时发生重排，旧拖动代次不再拥有新列表。
                     p.list_revision += 1;
                     p.turns = Default::default();
+                    p.strip = None;
+                    p.wake = None;
                     p.files = Arc::new(files);
                     p.index = index;
                 }

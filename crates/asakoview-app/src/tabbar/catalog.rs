@@ -45,6 +45,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "settings" => (tr("阅读设置"), "settings", 9, "Ctrl+,"),
         "extensions" => (tr("插件与 Mod"), "puzzle", 9, ""),
         "about" => (tr("关于"), "details", 9, ""),
+        "pdf_edit" => (tr("编辑 PDF"), "ink", 9, ""),
         "save_pdf" => (tr("保存到 PDF"), "save", 9, "Ctrl+S"),
         "save_text" => (tr("保存文档"), "save", 9, "Ctrl+S"),
         "save_as" => (tr("另存为…"), "save", 9, ""),
@@ -560,24 +561,17 @@ impl Build<'_> {
             "batch" => Action::Command(PictureBatch),
             "new_draft" => Action::Command(NewDraft("md")),
             "recent" if c.show_recent_on_home => {
-                for (i, p) in app(cx).config.recent_files.iter().enumerate() {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy();
-                    children.push(Row::simple(
-                        name.into_owned(),
-                        "file",
-                        Action::RecentFile(i),
-                    ));
-                }
-                if children.is_empty() {
+                if app(cx).config.recent_files.is_empty() {
                     return None;
                 }
-                Action::Group
+                Action::RecentGroup
             }
             "favorites" => Action::Command(Favorites),
             "workspaces" => Action::Command(Workspaces),
             "settings" => Action::Command(Settings),
             "extensions" => Action::Command(Mods),
             "about" => Action::Command(About),
+            "pdf_edit" => Action::Command(PdfEdit),
             "save_pdf" => Action::Command(SavePdf(false)),
             "save_text" => Action::Command(SaveText(false)),
             "export_text" => Action::Command(ExportText),
@@ -797,7 +791,8 @@ impl Build<'_> {
         // 复用 v1.3.3 的分隔线，不对用户排序做二次重排。右键另用原有快捷行分组。
         if self.w.is_none() {
             bucket = match id {
-                "side" | "tree" | "open" | "save_text" | "save_pdf" | "syntax" | "svg" => 16,
+                "side" | "tree" | "open" | "save_text" | "save_pdf" | "pdf_edit" | "syntax"
+                | "svg" => 16,
                 "sort" | "reverse" | "reload" => 8,
                 "single" | "double" | "spread_order" | "cover_page" => 4,
                 "slides" | "flip_x" | "flip_y" | "ground" | "confine" | "image_info" => 2,
@@ -940,7 +935,23 @@ impl Build<'_> {
     }
     pub(super) fn rows(&self) -> Vec<Row> {
         let a = app(self.cx);
-        let nodes = nodes(a, a.routing.scope(self.view.entity_id), self.surface);
+        // 每个 surface 只记最后一次已解算模板。有效补丁本身是精确的代次键，
+        // 切工作区、导入或撤销都会即时失效，不因书签等无关配置写入重排。
+        let scope = a.routing.scope(self.view.entity_id);
+        let patch = a.config.prefs(scope).workbench.surfaces.get(&self.surface);
+        let nodes = {
+            let mut cache = self.view.templates.borrow_mut();
+            if !cache
+                .get(&self.surface)
+                .is_some_and(|(last, _)| last.as_ref() == patch)
+            {
+                cache.insert(
+                    self.surface,
+                    (patch.cloned(), nodes(a, scope, self.surface).into()),
+                );
+            }
+            cache[&self.surface].1.clone()
+        };
         let mut rows = self.level(&nodes, "");
         if self.w.is_some() {
             // 不抢 WebView 内的网页右键；扩展操作从当前扩展标签或它的工具栏进入。

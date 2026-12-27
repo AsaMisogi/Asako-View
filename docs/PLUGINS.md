@@ -171,6 +171,7 @@ window.addEventListener("asako:active", () => {
 在入口脚本里同步注册 window.chrome.webview 的 message 监听器，通过 event.data 接收对象；发送时用 window.chrome.webview.postMessage(对象)，不要先 JSON.stringify。
 
 - **init**：页面就绪后收到，含 api、view、theme、language（zh-CN / zh-TW / en / ja）、colors（下节九个色值）、immersive（F10）、`capabilities`（1.4.0+ 运行时能力标记，如 `web_login`、`read_bytes`、`dynamic_gallery`，仅在宿主当前环境满足全部安全与运行时前提时为 `true`）、file（文件标签为 {name}，其他为 null）、peer（下文）、document（有 reader 且前台有原生文档时为 {id,title,kind,page,count,mode,zoomPercent,selectionVersion}，否则为 null）。页码从 1 开始。通过 new_view 创建时另有 launch。
+- **`capabilities.capture_session`**：已启用的 API 2 插件有脚本和私有数据目录、当前视图已绑定 `handler` 且仍属于本次激活时，`init` 才带此标记，值为 `true`。它不依赖网页登录或 SharedBuffer，清单不用新增权限。后续 `context` 不重发能力表，页面应保留首次收到的值。见[只接收站点 Cookie](#只接收站点-cookie)。
 
 ### 高速读取大文件（`window.asako.readBytes`，1.4.0+）
 
@@ -193,8 +194,9 @@ CAD、3D 模型等大文件视图推荐调用 `await window.asako.readBytes({off
 
 - 宿主弹出完全独立的临时 `InPrivate` WebView2 窗口（不映射本地虚拟域、不注入 SDK/HostObjects/WebMessage，展示真实 ASCII 来源、插件信息与取消按钮），拒绝越界跳转、新窗口、下载、外部协议与证书异常；代理遵循与 `https_request` 相同的显式/默认策略且不静默改直连。
 - 等待期间低频通过 `CookieManager.GetCookies(cookie_url)` 按名单检查，凭据整批齐备后原子提交至本插件的对应 `session`（持久项沿用 DPAPI 加密），关闭登录窗并释放临时目录，随后对原请求仅回复一次 `{"ok": true}`。关窗返回 `cancelled`，超时返回 `Timeout`，同插件同会话同时仅允许一个登录。缺省能力标记时扩展应回退原有账号或临时 Cookie 入口。
-- **context**：可见时按变化推送上述状态（不重复发送 launch）。页码、缩放、选区和配对视图的变化都可触发，同一帧可能合并多次操作。selectionVersion 是当前页面的变化序号，切文档、修改正文、移动光标也可能递增。需要文字时再发 selection，不必轮询。
+- **context**：可见时按变化推送上述状态（不重复发送 launch 和 capabilities）。页码、缩放、选区和配对视图的变化都可触发，同一帧可能合并多次操作。selectionVersion 是当前页面的变化序号，切文档、修改正文、移动光标也可能递增。需要文字时再发 selection，不必轮询。
 - **reply**：{type:"reply", id, data} 或 {type:"reply", id, error}。请求使用唯一字符串 id，最多 128 字节。切换文档、取消或忙时可能返回 stale_document、stale_context、inactive、cancelled 或 busy。只把响应交回原页面；关页后不要等待回复。
+- **宿主超时**：`invoke` 触发的原生网页登录超时时，宿主的原始 `reply` 保留 `error: "Timeout"`，另带 `effectiveTimeoutMs`，即本次实际预算（默认 35,000 毫秒，最多 300,000 毫秒）。SDK 本地计时到期仍抛出 `TimeoutError`，异常对象不带这个字段。
 
 | 页面发给宿主 | 效果 |
 | --- | --- |
@@ -366,20 +368,21 @@ fn fetch_chapter(ctx) {
 | `json`、`form` 或 `body` | 最多填一项。`json` 序列化为 JSON；`form: #{q: "雪", page: 2}` 把字符串、数字或布尔值编码成表单。前两者自动补上相应的 Content-Type（application/json、application/x-www-form-urlencoded）。`body` 直接发送 UTF-8 字符串。编码后最多 1 MiB，GET、HEAD 不接受请求体。 |
 | `headers` | 字符串键值表，共 16 KiB 以内，同名头不分大小写、不可重复。支持 Accept、Accept-Language、Authorization、Cookie、Content-Type、If-Match、If-None-Match、If-Modified-Since、If-Unmodified-Since、Cache-Control、User-Agent、Referer、Origin、API-Key、Client-ID 和常用 X-* 自定义头；不允许改写主机、代理、转发或请求方法。 |
 | `timeout_ms` | 1–30,000 的整数，默认 30,000 毫秒。连接、等待响应和单次读写也有独立超时。 |
-| `session` | 可选会话名，如 `"account"`。只在显式指定时收存并发送匹配的 Cookie，不能同时手填 Cookie 头。 |
+| `session` | 可选会话名，如 `"account"`。自动发送匹配的 Cookie，并接收本次响应的 Set-Cookie。不能与 `headers.Cookie` 或 `capture_session` 同用。 |
+| `capture_session` | 可选会话名，如 `"site_1"`。只接收本次响应的 Set-Cookie，不自动发送已有 Cookie。允许手填 `headers.Cookie`，不与存量合并，手填值本身不入库。与 `session` 同传会在联网前报错。仅 `https_request` 支持。 |
 | `proxy` | 默认先读代理环境变量，再读 Windows 手动代理设置，不执行 PAC 脚本。这项策略只用于插件。`"direct"` 表示直连；也可填不含凭据、路径、查询参数的 HTTP(S) CONNECT 代理地址，如 `"http://127.0.0.1:7890"`。覆盖仅影响这次请求；要让图片走同一代理，请在 `open_gallery` 顶层也传入 `proxy`。目标地址始终必须是 HTTPS。 |
 
 **先检查 `response.status`，再处理 `response.body`。** 3xx、4xx、5xx 也返回状态码。正文为 UTF-8 字符串（最多 8 MiB），HEAD、204、304 的正文为空字符串。网络错误、无效参数、超限和非 UTF-8 正文会抛出异常，可用 `try/catch` 处理。
 
 - `response.headers` 用小写键，重复头取第一项，省略非可打印文本及 Cookie、Set-Cookie、Authorization、Proxy-Authorization。
 - 不自动重定向。`response.redirect_url` 把单个有效 Location 解析成完整 HTTPS 地址；缺失、重复或无效时为空字符串。请核对目标再发新请求，尤其不要向另一站点转发凭据。
-- **带请求头下载文件**：`https_download(#{url: src, headers: #{Referer: "https://books.example/"}}, path)` 复用上述选项，不支持 HEAD，`timeout_ms` 上限和默认值均为 120,000。与旧版字符串传参不同，这种写法不自动重定向；两者都要求最终状态 200、父目录已存在、文件尚不存在，限 128 MiB。
+- **带请求头下载文件**：`https_download(#{url: src, headers: #{Referer: "https://books.example/"}}, path)` 复用上述选项，但不支持 HEAD，且会把 `capture_session` 视为未知参数。仍支持 `session`，`timeout_ms` 上限和默认值均为 120,000。与旧版字符串传参不同，这种写法不自动重定向；两者都要求最终状态 200、父目录已存在、文件尚不存在，限 128 MiB。
 
 这些网络函数只供可信 Rhai 脚本调用。同一插件复用连接，在线图集有独立连接池，两者都不借用浏览器登录状态。向需要认证的服务发请求前，先确认目标站点；不要把凭据、带签名的链接写进标题、日志、插件包或返回页面的 `reply`。
 
 ### 需要登录才能阅读时
 
-在登录请求和后续 `https_request`、`https_download` 的选项中传入同一个 `session: "account"`。宿主按站点的 Set-Cookie 更新会话。不同插件、会话名、主机和端口之间不共享 Cookie；即使服务端指定了父域，也不会把 API 站点的 Cookie 自动发给图片子域。
+需要自动收发时，在登录请求和后续 `https_request`、`https_download` 的选项中传入同一个 `session: "account"`。两种会话模式都按原请求地址处理 Set-Cookie，收到响应头就更新会话（包括 302、304、4xx、5xx 和 HEAD），不等正文读取成功。不同插件、会话名、主机和端口之间不共享 Cookie；即使服务端指定了父域，也不会把 API 站点的 Cookie 自动发给图片子域。
 
 `open_gallery` 不自动读取会话。需要给某页附加登录状态时，按**该页的实际地址**取出匹配的 Cookie；没有匹配项时返回空字符串。下面的辅助函数可在上面的循环中替换 `pages.push(url)` 为 `pages.push(private_page(url))`：
 
@@ -391,6 +394,38 @@ fn private_page(url) {
 }
 ```
 
-- 名称区分大小写，限 1–32 个英文字母、数字、`_` 或 `-`。每个插件激活期间最多使用 32 个会话；每个会话最多 32 个来源、128 个 Cookie。单条 Set-Cookie 超过 4 KiB 会被忽略，发出的 Cookie 文本最多 16 KiB。
+- `session` 和 `capture_session` 的名称均为区分大小写的字符串，限 1–32 个英文字母、数字、`_` 或 `-`。每个插件激活期间最多使用 32 个会话；每个会话最多 32 个来源、128 个 Cookie。单条 Set-Cookie 超过 4 KiB 会被忽略，发出的 Cookie 文本最多 16 KiB。
 - 会话型 Cookie 只留在内存中；持久 Cookie 在当前 Windows 用户下用 DPAPI 加密，存于插件数据目录，每个会话最多 1 MiB。这个目录在卸载时会保留。换用户、移动数据或文件损坏导致无法解密时，先 `https_session_clear("account")` 再登录。
 - **退出登录**：按服务要求先调用登出 API，再执行 `https_session_clear("account")`，清除该会话的全部站点数据。清除前发出的请求不会重新写回旧 Cookie。已交给图集的单页头是快照，请同时关闭这些图集。
+
+#### 只接收站点 Cookie
+
+例如，访问书站时需要手填论坛登录信息，同时希望记住书站在 302 响应里下发的排序偏好。先在页面保存 `init` 的能力标记，只把判断结果传给脚本：
+
+```js
+let context = {};
+window.chrome.webview.addEventListener("message", ({data: m}) => {
+  if (m?.type === "init") context = m;
+  else if (m?.type === "context") Object.assign(context, m);
+});
+function refreshSite() {
+  return window.asako.invoke({canCapture: context.capabilities?.capture_session === true});
+}
+```
+
+由可信 `handler` 调用下面的辅助函数。`forum_header` 由脚本按目标站点允许的字段构造，不从页面接收。旧宿主会拒绝未知参数，缺少标记时要**完全省略** `capture_session`，不要传 `false` 或 `null`。
+
+```rust
+fn request_site(ctx, forum_header) {
+    let opts = #{url: "https://books.example/list", headers: #{Cookie: forum_header}};
+    if type_of(ctx.message) == "map" && ctx.message.contains("canCapture")
+        && ctx.message.canCapture == true {
+        opts["capture_session"] = "site_1";
+    }
+    let r = https_request(opts);
+    // 只把业务结果交给页面，不返回凭据或完整响应。
+    #{ action: "reply", data: #{status: r.status} }
+}
+```
+
+脚本可用 `https_session_cookie("site_1", "https://books.example/list")` 读取匹配的 Cookie。若书站只下发排序偏好，下一次用 `session: "site_1"` 也只会自动发送该偏好，不会补上手填的论坛登录信息。

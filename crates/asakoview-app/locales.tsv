@@ -25,7 +25,6 @@
 标注未保存：{e:#}	標註未儲存：{e:#}	Annotations not saved: {e:#}	注釈を保存できません：{e:#}
 添加本地备注…	新增本地備註…	Add a local note…	メモを追加…
 保存备注|Enter	儲存備註|Enter	Save note|Enter	メモを保存|Enter
-取消备注|Esc	取消備註|Esc	Cancel note|Esc	メモをキャンセル|Esc
 复制|Ctrl+C	複製|Ctrl+C	Copy|Ctrl+C	コピー|Ctrl+C
 用 Bing 搜索所选文字 ↗	用 Bing 搜尋所選文字 ↗	Search Bing for selection ↗	選択範囲を Bing で検索 ↗
 下划线	下劃線	Underline	下線
@@ -329,7 +328,6 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 无缝	無縫	None	なし
 减小间距	減小間距	Decrease gap	間隔を狭く
 增大间距	增大間距	Increase gap	間隔を広く
-纹理缓存上限  ·  MB	紋理快取上限  ·  MB	Texture cache · MB	描画キャッシュ上限 · MB
 系统用户数据目录不可用	系統使用者資料目錄不可用	User data folder unavailable	ユーザーフォルダーが使えません
 标签页内打开	標籤頁內開啟	New tab	新規タブ
 新窗口独立打开	新視窗獨立開啟	New window	別ウィンドウ
@@ -1006,7 +1004,6 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 重置语言、自动分流、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。	重設語言、自動分流、系統匣、快取與更新偏好。不改變 Windows 整合或個人資料。	Reset language, routing, tray, cache and update preferences. Keep Windows integration and personal data.	言語、自動振り分け、通知領域、キャッシュ、更新設定を戻します。Windows 連携と個人データは保持します。
 随 Windows 启动（全局）	隨 Windows 啟動（全域）	Windows startup (global)	Windows 起動時（共通）
 界面语言（全局）	介面語言（全域）	Language (global)	言語（共通）
-纹理缓存上限（全局）· MB	紋理快取上限（全域）· MB	Texture cache (global) · MB	描画キャッシュ（共通）· MB
 设置	設定	Settings	設定
 批量编辑图片…	批次編輯圖片…	Batch edit images…	画像を一括編集…
 通过AsakoView编辑	透過AsakoView編輯	Edit with AsakoView	AsakoView で編集
@@ -1472,16 +1469,12 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 已复制源码	已複製原始碼	Source copied	ソースをコピーしました
 复制 LaTeX 源码	複製 LaTeX 原始碼	Copy LaTeX	LaTeX をコピー
 复制图片引用	複製圖片引用	Copy image reference	画像参照をコピー
-不允许重解析点	不允許重新剖析點	Reparse points are blocked	再解析ポイントは使用できません
 渲染失败	算繪失敗	Rendering failed	描画できません
 图片尺寸无效	圖片尺寸無效	Invalid image size	画像のサイズが無効です
-动画超过缓存上限	動畫超過快取上限	Animation exceeds cache limit	アニメーションがキャッシュ上限を超えています
 图片超过安全限制	圖片超過安全限制	Image exceeds safety limits	画像が安全上限を超えています
-仅允许文档目录中的本地文件	僅允許文件目錄中的本機檔案	Only local files within this document’s folder are allowed	文書のフォルダー内にあるローカルファイルのみ使用できます
 文件不存在	檔案不存在	File not found	ファイルが見つかりません
 正在排版…	正在排版…	Rendering…	描画中…
 限制 Markdown 图片预览高度（38%）	限制 Markdown 圖片預覽高度（38%）	Limit Markdown image height to 38%	Markdown 画像の高さを 38% に制限
-拖动调整图片大小，双击还原	拖曳調整圖片大小，按兩下還原	Drag to resize · Double-click to reset	ドラッグで画像のサイズ変更、ダブルクリックで戻す
 图表超过 128 KiB，已显示源码	圖表超過 128 KiB，已顯示原始碼	Diagram exceeds 128 KiB. Showing source.	図が 128 KiB を超えるためソースを表示します
 背景	背景	Background	背景
 右旋	右旋	Rotate R	右回転
@@ -1508,3 +1501,68 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 向右分栏	向右分欄	Split right	右に分割
 向左分栏	向左分欄	Split left	左に分割
 向下分栏	向下分欄	Split down	下に分割
+打开插件设置	開啟外掛程式設定	Open plugin settings	プラグイン設定を開く
+打开链接	開啟連結	Open link	リンクを開く
+左对齐	靠左對齊	Left	左揃え
+右对齐	靠右對齊	Right	右揃え
+居中	置中	Center	中央
+旋转	旋轉	Rotate	回転
+拖动调整图片大小	拖曳調整圖片大小	Drag to resize image	ドラッグで画像サイズを変更
+调整预览高度，双击还原	調整預覽高度，按兩下還原	Resize preview · Double-click to reset	プレビューの高さを調整、ダブルクリックで戻す
+✓ 显示语法	✓ 顯示語法	✓ Syntax	✓ 構文を表示
+列	欄	Columns	列
+PDF 与看图缓存预算（各自独立）· MiB	PDF 與圖片快取預算（各自獨立）· MiB	PDF and image cache budgets (each) · MiB	PDF・画像のキャッシュ予算（個別）· MiB
+两个缓存分别使用此预算。Markdown 媒体单独管理。	兩個快取各自使用此預算。Markdown 媒體另行管理。	Each cache has its own budget. Markdown media is managed separately.	この予算は各キャッシュに個別に適用されます。Markdown メディアは別管理です。
+部分条目无法读取：{e}	部分項目無法讀取：{e}	Some entries could not be read: {e}	読み取れない項目があります：{e}
+另存此段…	另存此段…	Save this section as…	この部分を別名で保存…
+编辑 PDF	編輯 PDF	Edit PDF	PDF を編集
+请先完成 PDF 编辑	請先完成 PDF 編輯	Finish editing the PDF first	先に PDF の編集を完了してください
+未保存的 PDF 备注	未儲存的 PDF 備註	Unsaved PDF note	未保存の PDF メモ
+选择/改字	選取/改字	Select / edit	選択・編集
+添加文字	新增文字	Add text	文字を追加
+另存与导出	另存與匯出	Save as & export	別名保存・書き出し
+正在导出 {n} 页…	正在匯出 {n} 頁…	Exporting {n} pages…	{n} ページを書き出し中…
+确认	確認	Apply	確定
+文字颜色	文字顏色	Text color	文字色
+覆盖改字	覆蓋改字	Cover text	上書き
+遮罩底色	遮罩底色	Cover color	背景色
+删除框	刪除框	Delete box	枠を削除
+覆盖仅遮住原文，原文仍可能被搜索	覆蓋僅遮住原文，原文仍可能被搜尋	Covering only hides the original text. It may still be searchable.	元の文字は隠れるだけで、検索できる場合があります
+拖动上边线移动文本框 · Esc 取消本次修改	拖曳上邊線移動文字框 · Esc 取消本次修改	Drag the top edge to move the box · Esc to cancel	上辺をドラッグして移動 · Esc で取り消し
+未找到可安全修改的文字。点击页面使用覆盖改字，原文仍可能被搜索。	找不到可安全修改的文字。點擊頁面使用覆蓋改字，原文仍可能被搜尋。	No safely editable text. Click to cover an area. Original text may remain searchable.	安全に編集できる文字がありません。クリックで上書きできますが、元の文字は検索できる場合があります。
+空白页 · 同当前尺寸	空白頁 · 與目前相同尺寸	Blank page · same size	空白ページ・現在と同じサイズ
+A4 竖向	A4 直向	A4 portrait	A4 縦
+A4 横向	A4 橫向	A4 landscape	A4 横
+从 PDF 插入页面	從 PDF 插入頁面	Insert pages from PDF	PDF からページを挿入
+插入图片为页	插入圖片為頁	Insert image as page	画像をページとして挿入
+复制当前页	複製目前頁面	Duplicate page	ページを複製
+上移一页	上移一頁	Move page up	前に移動
+下移一页	下移一頁	Move page down	後ろに移動
+删除当前页	刪除目前頁面	Delete page	ページを削除
+黑色	黑色	Black	黒
+白色	白色	White	白
+灰色	灰色	Gray	グレー
+米色	米色	Cream	クリーム
+蓝色	藍色	Blue	青
+红色	紅色	Red	赤
+绿色	綠色	Green	緑
+页码范围	頁碼範圍	Pages	ページ範囲
+留空为全部，如 1-3,5	留空為全部，如 1-3,5	Blank for all, e.g. 1-3,5	空欄ですべて（例：1-3,5）
+多页图片将保存到新建文件夹	多頁圖片將儲存到新資料夾	Multiple images go into a new folder.	複数の画像は新しいフォルダーに保存されます
+质量	品質	Quality	品質
+包含图片	包含圖片	Include images	画像を含める
+包含标注	包含標註	Include annotations	注釈を含める
+选择保存位置…	選擇儲存位置…	Choose destination…	保存先を選択…
+请先确认输入法候选词	請先確認輸入法候選字	Finish composing text first	文字の変換を確定してください
+正在识别本页文字…	正在辨識本頁文字…	Inspecting page text…	ページの文字を確認中…
+插入页面	插入頁面	Insert pages	ページを挿入
+图片尺寸超限	圖片尺寸超限	Image exceeds the size limit	画像サイズが上限を超えています
+页码超出范围或重复，请输入如 1-3,5	頁碼超出範圍或重複，請輸入如 1-3,5	Invalid or repeated pages. Try 1-3,5.	ページの範囲または重複を確認してください（例：1-3,5）
+文件扩展名与导出格式不符	副檔名與匯出格式不符	File extension does not match the export format	拡張子が書き出し形式と一致しません
+已取消导出	已取消匯出	Export canceled	書き出しをキャンセルしました
+文档已关闭	文件已關閉	Document closed	文書を閉じました
+PDF 已写入，请关闭后重新打开	PDF 已寫入，請關閉後重新開啟	PDF saved. Close and reopen the file.	PDF を保存しました。閉じてから開き直してください
+减小字号	減小字型大小	Decrease font size	文字を小さく
+增大字号	增大字型大小	Increase font size	文字を大きく
+放弃备注草稿	放棄備註草稿	Discard note draft	メモの下書きを破棄
+文档已修改，请重新选择要插入的文件	文件已修改，請重新選擇要插入的檔案	Document changed. Choose the file to insert again.	文書が変更されました。挿入するファイルを選び直してください

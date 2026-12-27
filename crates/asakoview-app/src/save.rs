@@ -63,6 +63,7 @@ pub fn failure(e: &anyhow::Error) -> String {
     }
 }
 pub enum Target {
+    FinishPdf(DocumentId),
     Tabs(Vec<TabId>),
     Window,
     Quit,
@@ -81,9 +82,56 @@ fn owner_window(owner: gpui::EntityId, cx: &App) -> Option<gpui::WindowHandle<Wo
         .find(|h| h.entity(cx).is_ok_and(|v| v.entity_id() == owner))
 }
 
+// 快照用强引用固定共享对象身份，不能只比较标题、路径或标签号。
+enum Question {
+    Text(SharedFile, u64, FileFormat),
+    Picture(Arc<Vec<PathBuf>>, u64),
+    Note(DocumentId, u64),
+    Pdf(DocumentId, u64),
+    Sidecar(u64),
+}
+impl Question {
+    fn capture(id: TabId, a: &AppState) -> Option<Self> {
+        let entry = a.sessions.get(&id)?;
+        if let Some(s) = entry.text() {
+            let f = s.file.borrow();
+            return Some(Self::Text(
+                s.file.clone(),
+                f.buf.revision(),
+                f.format.clone(),
+            ));
+        }
+        if let Some(s) = entry.picture() {
+            return Some(Self::Picture(s.files.clone(), s.editor.revision()));
+        }
+        let s = entry.pdf()?;
+        if let Some(d) = &s.note_draft {
+            return Some(Self::Note(s.meta.id, d.revision));
+        }
+        Some(Self::Pdf(
+            s.meta.id,
+            a.notes.edits.get(&s.meta.id)?.revision,
+        ))
+    }
+    fn current(&self, id: TabId, a: &AppState) -> bool {
+        match (self, Self::capture(id, a)) {
+            (Self::Text(f, v, k), Some(Self::Text(g, w, j))) => {
+                Rc::ptr_eq(f, &g) && *v == w && *k == j
+            }
+            (Self::Picture(f, v), Some(Self::Picture(g, w))) => Arc::ptr_eq(f, &g) && *v == w,
+            (Self::Pdf(d, v), Some(Self::Pdf(e, w)))
+            | (Self::Note(d, v), Some(Self::Note(e, w))) => *d == e && *v == w,
+            (Self::Sidecar(v), _) => *v == a.notes.queued,
+            _ => false,
+        }
+    }
+}
 pub struct ClosePlan {
+    question: Option<Question>,
+    pdf: Vec<(DocumentId, u64)>,
+    notes: Vec<(TabId, u64)>,
     target: Target,
-    pictures: Vec<(TabId, u64)>,
+    pictures: Vec<(TabId, Arc<Vec<PathBuf>>, u64)>,
     discarded: Vec<(SharedFile, u64, FileFormat)>,
     ask: TabId,
     busy: bool,
@@ -94,16 +142,36 @@ pub struct ClosePlan {
 impl ClosePlan {
     fn next(&self, nav: &Navigation, a: &AppState) -> Option<TabId> {
         let mut ids = match &self.target {
+            Target::FinishPdf(book) => a
+                .sessions
+                .iter()
+                .filter_map(|(&id, e)| e.pdf().filter(|s| s.meta.id == *book).map(|_| id))
+                .collect(),
             Target::Quit | Target::Update => a.sessions.keys().copied().collect(),
             Target::Window => nav.tabs.clone(),
             Target::Tabs(ids) => ids.clone(),
         };
         ids.sort_unstable();
         ids.iter().copied().find(|id| {
+            if let Some(s) = a.sessions.get(id).and_then(TabEntry::pdf) {
+                if let Some(d) = &s.note_draft {
+                    return !self.notes.contains(&(*id, d.revision));
+                }
+                let book = s.meta.id;
+                return a.notes.edits.get(&book).is_some_and(|e| {
+                    (e.busy() || e.dirty() && !self.pdf.contains(&(book, e.revision)))
+                        && !a.sessions.iter().any(|(other, t)| {
+                            !ids.contains(other) && t.pdf().is_some_and(|p| p.meta.id == book)
+                        })
+                });
+            }
             if let Some(s) = a.sessions.get(id).and_then(TabEntry::picture) {
                 // 导出中不可关闭；同一修订已经确认丢弃才可越过这一步。
                 return s.editor.busy()
-                    || (s.editor.dirty() && !self.pictures.contains(&(*id, s.editor.revision())));
+                    || (s.editor.dirty()
+                        && !self.pictures.iter().any(|(i, f, r)| {
+                            i == id && Arc::ptr_eq(f, &s.files) && *r == s.editor.revision()
+                        }));
             }
             let Some(s) = a.sessions.get(id).and_then(TabEntry::text) else {
                 return false;
@@ -123,6 +191,23 @@ impl ClosePlan {
     }
 }
 impl WorkspaceWindow {
+    pub(crate) fn resume_pdf_close(
+        &mut self,
+        book: DocumentId,
+        next: DocumentId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = &mut self.closing
+            && p.busy
+            && matches!(p.question,Some(Question::Pdf(d,_)) if d==book)
+        {
+            if matches!(p.target, Target::FinishPdf(_)) {
+                p.target = Target::FinishPdf(next)
+            }
+            self.advance_close(w, cx);
+        }
+    }
     pub fn close_plan(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).blocked() {
             return;
@@ -134,6 +219,9 @@ impl WorkspaceWindow {
         self.finish_ink(cx);
         self.cancel_tab_drag(cx);
         self.closing = Some(ClosePlan {
+            pdf: vec![],
+            notes: vec![],
+            question: None,
             pictures: vec![],
             target,
             discarded: vec![],
@@ -144,7 +232,7 @@ impl WorkspaceWindow {
         });
         self.advance_close(w, cx);
     }
-    fn advance_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn advance_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).blocked() {
             return;
         }
@@ -162,6 +250,12 @@ impl WorkspaceWindow {
             self.modal = Modal::None;
             self.font_picker = None;
             plan.ask = id;
+            plan.question = Question::capture(id, app(cx));
+            if let Some(Question::Pdf(book, _)) = plan.question
+                && app(cx).notes.edits[&book].busy()
+            {
+                return self.notify(tr("请等待文件保存完成"), cx);
+            }
             plan.busy = false;
             self.closing = Some(plan);
             cx.notify();
@@ -184,6 +278,7 @@ impl WorkspaceWindow {
             }
             if app(cx).notes.unpersisted() && plan.approved != Some(app(cx).notes.queued) {
                 state(cx).draining_notes = true;
+                plan.question = Some(Question::Sidecar(app(cx).notes.queued));
                 let drain = state(cx).notes.pause();
                 let task = cx.background_spawn(async move { drain() });
                 cx.refresh_windows();
@@ -236,6 +331,7 @@ impl WorkspaceWindow {
             }
         }
         match plan.target {
+            Target::FinishPdf(book) => self.finish_pdf_edit(book, w, cx),
             Target::Quit => cx.quit(),
             Target::Update => self.apply_update(w, cx),
             Target::Window => {
@@ -261,6 +357,7 @@ impl WorkspaceWindow {
                     self.tab_ui = Default::default();
                     self.strip = Default::default();
                     self.parked = true;
+                    self.hide_extensions(w);
                     if tray::hide(w, cx, true) {
                         return;
                     }
@@ -290,12 +387,29 @@ impl WorkspaceWindow {
         }
     }
     /// 鼠标和键盘共用校验；只有明确点击丢弃才传入 false。
+    /// 关闭确认会盖住备注框；取消时仍按所属标签恢复，不能让用户误以为内容丢了。
+    pub(crate) fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.closing = None;
+        if let Some(id) = self.nav.reading() {
+            self.restore_note(id, cx)
+        }
+        cx.notify();
+    }
     pub fn confirm_close(&mut self, keep: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = &mut self.closing else {
             return;
         };
         if plan.busy {
             return;
+        }
+        if !plan
+            .question
+            .as_ref()
+            .is_some_and(|q| q.current(plan.ask, app(cx)))
+            || plan.local_error.is_none() && plan.next(&self.nav, app(cx)) != Some(plan.ask)
+        {
+            plan.local_error = None;
+            return self.advance_close(w, cx);
         }
         if plan.local_error.take().is_some() {
             if !keep {
@@ -304,6 +418,32 @@ impl WorkspaceWindow {
             return self.advance_close(w, cx);
         }
         let id = plan.ask;
+        if let Some(Question::Note(_, rev)) = plan.question {
+            if keep {
+                if let Err(e) = annotations::save_note(id, cx) {
+                    self.closing = None;
+                    if self.nav.reading() == Some(id) {
+                        self.restore_note(id, cx)
+                    }
+                    return self.notify(trf!("标注未保存：{e:#}", [e]), cx);
+                }
+            } else {
+                plan.notes.push((id, rev));
+            }
+            return self.advance_close(w, cx);
+        }
+        if let Some(Question::Pdf(book, rev)) = plan.question {
+            // 另一窗口可能在弹窗期间开始导出：即使修订号没变也不能关掉它。
+            if app(cx).notes.edits[&book].busy() {
+                return self.advance_close(w, cx);
+            }
+            if keep {
+                plan.busy = true;
+                return self.commit_pdf_edit(book, w, cx);
+            }
+            plan.pdf.push((book, rev));
+            return self.advance_close(w, cx);
+        }
         if let Some(entry) = app(cx).sessions.get(&id) {
             if let Some(s) = entry.picture() {
                 if s.editor.busy() {
@@ -328,15 +468,20 @@ impl WorkspaceWindow {
                     }
                     return;
                 }
-                plan.pictures.push((id, s.editor.revision()));
+                plan.pictures
+                    .push((id, s.files.clone(), s.editor.revision()));
             } else if let Some(s) = entry.text() {
                 if s.file.borrow().saving {
                     return;
                 }
                 if keep {
                     plan.busy = true;
+                    let copy = {
+                        let f = s.file.borrow();
+                        f.block.is_some() && f.format.lossy
+                    };
                     cx.notify();
-                    return self.save_text(id, false, w, cx);
+                    return self.save_text(id, copy, w, cx);
                 }
                 let file = s.file.borrow();
                 plan.discarded
@@ -353,6 +498,15 @@ impl WorkspaceWindow {
             return;
         }
         plan.busy = true;
+        if !plan
+            .question
+            .as_ref()
+            .is_some_and(|q| q.current(plan.ask, app(cx)))
+        {
+            plan.busy = false;
+            plan.local_error = None;
+            return self.advance_close(w, cx);
+        }
         let generation = app(cx).notes.queued;
         let snapshot = app(cx).notes.export_snapshot();
         let picker = cx.prompt_for_new_path(Path::new("."), Some("AsakoView-notes.toml"));
@@ -424,7 +578,19 @@ impl WorkspaceWindow {
         } else if image.is_some() {
             vec![tr("丢弃编辑"), tr("取消"), tr("继续编辑")]
         } else {
-            vec![tr("不保存"), tr("取消"), tr("保存")]
+            let copy = file.as_ref().is_some_and(|f| {
+                let f = f.borrow();
+                f.format.lossy && f.block.is_some()
+            });
+            vec![
+                tr("放弃"),
+                tr("取消"),
+                if copy {
+                    tr("另存此段…")
+                } else {
+                    tr("保存")
+                },
+            ]
         };
         for (n, label) in labels.into_iter().enumerate() {
             if n == 1 {
@@ -450,8 +616,7 @@ impl WorkspaceWindow {
                                     return this.export_local(w, cx);
                                 }
                                 if n == 1 {
-                                    this.closing = None;
-                                    cx.notify();
+                                    this.cancel_close(cx);
                                     return;
                                 }
                                 if this.closing.as_ref().is_some_and(|p| p.ask == id) {
@@ -482,6 +647,8 @@ impl WorkspaceWindow {
                                 .child(icon("save", 17.))
                                 .child(if local {
                                     tr("本地标注未保存")
+                                } else if matches!(plan.question, Some(Question::Note(..))) {
+                                    tr("未保存的 PDF 备注")
                                 } else if image.is_some() {
                                     tr("还有未导出的图片编辑")
                                 } else {
@@ -501,6 +668,16 @@ impl WorkspaceWindow {
                                     trf!("保存对「{name}」的修改？", [name])
                                 }),
                         )
+                        .when_some(
+                            entry.and_then(TabEntry::path).filter(|_| !local),
+                            |d, path| {
+                                d.child(
+                                    div().text_size(ui_size(12.)).text_color(t.muted).child(
+                                        path.parent().unwrap_or(&path).display().to_string(),
+                                    ),
+                                )
+                            },
+                        )
                         .child(div().text_color(t.muted).child(if busy {
                             tr("正在保存…")
                         } else if local {
@@ -519,7 +696,7 @@ impl WorkspaceWindow {
                 ),
         )
     }
-    fn save_error(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn save_error(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.closing = None;
         self.notify(msg, cx);
     }
@@ -576,7 +753,7 @@ impl WorkspaceWindow {
         if legacy {
             name.push('x');
         }
-        if export.is_some() {
+        if export.is_some() || file.borrow().format.lossy {
             name.insert_str(name.rfind('.').unwrap_or(name.len()), tr(" - 副本"));
         }
         let picker = cx.prompt_for_new_path(dir, Some(&name));
@@ -597,6 +774,15 @@ impl WorkspaceWindow {
                         if path.try_exists().unwrap_or(true) {
                             return this.save_error(tr("同名文件已存在，请指定完整文件名"), cx);
                         }
+                    }
+                    if let Some(plan) = &this.closing
+                        && plan.ask == id
+                        && !plan
+                            .question
+                            .as_ref()
+                            .is_some_and(|q| q.current(id, app(cx)))
+                    {
+                        return this.advance_close(w, cx);
                     }
                     match Destination::picked(path, appended) {
                         Ok(target) => this.write_text(id, file, target, export, w, cx),
@@ -881,6 +1067,9 @@ mod tests {
         }
         let mut plan = ClosePlan {
             target: Target::Tabs(nav.members(g)),
+            pdf: vec![],
+            notes: vec![],
+            question: None,
             pictures: vec![],
             discarded: vec![],
             ask: 0,
@@ -914,6 +1103,9 @@ mod tests {
             home: false,
         };
         let mut plan = ClosePlan {
+            pdf: vec![],
+            notes: vec![],
+            question: None,
             pictures: vec![],
             target: Target::Window,
             discarded: vec![],
@@ -932,7 +1124,10 @@ mod tests {
             file.borrow().format.clone(),
         ));
         assert_eq!(plan.next(&nav, &a), None);
+        let question = Question::capture(1, &a).unwrap();
+        assert!(question.current(1, &a));
         file.borrow_mut().buf.replace(0..0, "新");
+        assert!(!question.current(1, &a));
         assert_eq!(plan.next(&nav, &a), Some(1));
         a.sessions.remove(&1);
         assert_eq!(plan.next(&nav, &a), Some(2));

@@ -63,7 +63,7 @@ To compare two versions, align each pane where you want to start and toggle **Sy
   <img src="docs/media/demo-split-dock.gif" alt="Drag a tab to the viewport edge to split panes, resize the divider, and double-click to equalize" width="90%" />
 </p>
 
-Want a reference image or page pinned neatly on screen? Press **`F10`** for a **borderless content window** — only the document or image remains. Left-drag moves the window, the scroll wheel scales proportionally around the cursor, and transparent pixels reveal what is behind the window. Hold `Alt` to pan or interact with the content, right-click to toggle **Lock window position** and **Always on top**, and press `Esc` to exit while preserving window size, position, and zoom. Also includes **`F11`** distraction-free mode and **`Ctrl+Shift+B`** to collapse/expand toolbars.
+Want a reference image or page pinned neatly on screen? Press **`F10`** for a **borderless content window** with smooth enter/exit transitions — only the document or image remains. Left-drag moves the window, the scroll wheel scales proportionally around the cursor, and transparent pixels reveal what is behind the window. Hold `Alt` to pan or interact with the content, right-click to toggle **Lock window position** and **Always on top**, and press `Esc` to exit as the chrome **expands smoothly outward from the current zoomed content bounds** without covering the image. Also includes animated **`F11` / `Ctrl+Shift+B`** toolbar collapsing and **`Alt+Left / Alt+Right`** jump-back navigation.
 
 <p align="center">
   <img src="docs/media/15-borderless.png" alt="F10 borderless content window with lock position and always-on-top context menu" width="92%" />
@@ -104,7 +104,7 @@ Click the **Workspace switcher ▾** in the top-left corner to jump between dedi
 
 ---
 
-### 3. PDF Reading, Full Annotations & Text Extraction
+### 3. PDF Reading, Annotations, Native Editing & Multi-Format Export
 
 Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 1:1 Windows Precision Touchpad scrolling and pinch-to-zoom). AcroForm fields (invoices, forms, contracts) render faithfully out of the box.
 
@@ -112,6 +112,8 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
   <img src="docs/media/demo-pdf-zoom.gif" alt="Smooth PDF page scrolling and cursor-anchored zoom demonstration" width="90%" />
 </p>
 
+- **Native PDF Editing & Page Organization**: Click **Edit** in the PDF toolbar to enter the lightweight inline editing mode — edit or rebuild original text with automatic system font subsetting (or explicit cover-edit on scanned pages), add multi-line text boxes with full CJK IME support, insert blank/external PDF/image pages, duplicate, rotate, reorder, or delete pages, with full undo/redo and atomic save verification.
+- **7-Format Export**: Save or split selected pages as **PDF**, render high-DPI **PNG / JPEG / WebP** (150/200/300 DPI), or export to **TXT**, structured **Markdown (`.md`)**, and **Word (`.docx`)**.
 - **Complete annotation toolkit**: Select text to add **4-color highlights (Amber / Sage / Sky / Rose), underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (4 colors × 3 stroke widths, works on scanned PDFs too).
 - **Undo and redo**: On a PDF page, press `Ctrl+Z` to undo or `Ctrl+Y` / `Ctrl+Shift+Z` to redo. Each PDF keeps its own history while open, even after saving. Press `Ctrl+S` again to apply an undo to the file on disk.
 - **Sidebar & dual navigation rail**: Browse table of contents, page thumbnails, and annotations on the left; switch the right rail between a slim scrollbar and a thumbnail minimap with orange search ticks and colored annotation markers.

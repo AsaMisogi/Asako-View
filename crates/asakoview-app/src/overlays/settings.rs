@@ -99,6 +99,13 @@ impl WorkspaceWindow {
                     .justify_center()
                     .text_color(if index == i { t.accent } else { t.muted })
                     .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
+                    .when(index == i && cmd == Cmd::Mods, |r| {
+                        r.bg(mix(
+                            t.elevated,
+                            t.accent,
+                            0.26 * (1. - self.ui.mods_entry.value()),
+                        ))
+                    })
                     .when(live && compact && cmd == Cmd::Appearance, |r| {
                         r.tooltip(|_, cx| cx.new(|_| Tip::text(tr("外观与字体").into())).into())
                     })
@@ -149,7 +156,12 @@ impl WorkspaceWindow {
         };
         // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
         // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
-        let progress = sheets.content.value();
+        let progress = sheets.content.value()
+            * if self.settings_page == SettingsPage::Mods {
+                0.64 + 0.36 * self.ui.mods_entry.value()
+            } else {
+                1.
+            };
         let offset = if live { px(0.) } else { handle.offset().y };
         // 本地与市场只绘制目标列表，方向跟随指示线；不会同时挂两套输入与滚动热区。
         let shift = if self.settings_page == SettingsPage::Mods {
@@ -926,7 +938,8 @@ impl WorkspaceWindow {
                         )
                         .child(divider(t))
                     })
-                    .child(setting(tr("纹理缓存上限（全局）· MB")).child(budget)),
+                    .child(setting(tr("PDF 与看图缓存预算（各自独立）· MiB")).child(budget))
+.child(div().text_color(t.muted).child(tr("两个缓存分别使用此预算。Markdown 媒体单独管理。"))),
             )
     }
     fn external_image_settings(&self, live: bool, cx: &Cx) -> Div {

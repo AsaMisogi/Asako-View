@@ -83,6 +83,9 @@ impl WorkspaceWindow {
             return;
         }
         if let Some(s) = tab(cx, id).text() {
+            if s.reading.viewing() {
+                return;
+            }
             if s.editable() {
                 text_editor::replace(id, s.flow.range(), " ", true, cx);
                 w.notify_text_input_changed(&self.focus);
@@ -112,6 +115,12 @@ impl WorkspaceWindow {
         if self.nav.reading() != Some(id) || self.closing.is_some() {
             return;
         }
+        if let Some(s) = tab_mut(cx, id).text_mut() {
+            if s.reading.viewing() {
+                return;
+            }
+            s.reading.dismiss_tools();
+        }
         let delta = e.delta.pixel_delta(px(28.));
         let power = match e.delta {
             gpui::ScrollDelta::Lines(d) => motion::notches(d.y, false) * 0.17,
@@ -138,8 +147,13 @@ impl WorkspaceWindow {
             return;
         }
         if let Some(s) = tab_mut(cx, id).text_mut()
-            && s.reading
-                .wheel(e.position, delta, e.modifiers.shift, Instant::now())
+            && s.reading.scroll(
+                e.position,
+                e.delta,
+                e.touch_phase,
+                e.modifiers.shift,
+                Instant::now(),
+            )
         {
             s.flow.brake();
             cx.notify();

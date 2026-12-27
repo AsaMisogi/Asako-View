@@ -11,6 +11,8 @@ pub(crate) struct PictureCache {
     read: LruByteBudget<Key, Asset>,
     detail: LruByteBudget<Key, Tiles>,
     passing: LruByteBudget<Key, Asset>,
+    // 独立的稀疏层：一次单向扫过不会把刚才折返的画面和沿途采样点全冲掉。
+    anchors: LruByteBudget<Key, Asset>,
 }
 
 #[derive(Default)]
@@ -35,10 +37,10 @@ fn allowance(b: usize) -> usize {
     (b * 3 / 8).min(96 << 20)
 }
 
-// 路过层与已读层分开限额。默认 256 MiB 可容纳约 36 张 453×640 中清图，
-// 缩小全局预算时按同一比例缩减，争用时仍先让路给已读画面。
+// 两层共享动态预算，默认 256 MiB 最多借用 160 MiB；争用时先归还普通路过页，
+// 然后是折返点/采样页。所有窗口共用这一份限额，不影响已读层的保底容量。
 fn passing_limit(b: usize) -> usize {
-    (5 * b / 32).min(40 << 20)
+    (b * 5 / 8).min(384 << 20)
 }
 
 impl PictureCache {
@@ -46,24 +48,31 @@ impl PictureCache {
         Self {
             read: LruByteBudget::new(allowance(b)),
             detail: LruByteBudget::new(b / 4),
-            passing: LruByteBudget::new(passing_limit(b)),
+            passing: LruByteBudget::new(passing_limit(b) * 3 / 4),
+            anchors: LruByteBudget::new(passing_limit(b) / 4),
         }
     }
     fn used(&self) -> usize {
-        self.read.used() + self.detail.used() + self.passing.used()
+        self.read.used() + self.detail.used() + self.passing.used() + self.anchors.used()
     }
 
     fn trim(&mut self, b: usize, other: usize) -> Evicted {
         let mut out = Evicted::default();
         out.assets.extend(self.read.set_budget(allowance(b)));
         out.tiles.extend(self.detail.set_budget(b / 4));
-        out.assets.extend(self.passing.set_budget(passing_limit(b)));
+        out.assets
+            .extend(self.passing.set_budget(passing_limit(b) * 3 / 4));
+        out.assets
+            .extend(self.anchors.set_budget(passing_limit(b) / 4));
         // 优先让高速扫过的页让路。发生争用时，已读层归还借来的 1/8；
         // 其余标签和邻图只能使用本次结算剩下的额度。
         let spare = b.saturating_sub(other);
         if self.used() > spare {
+            out.assets.extend(self.passing.trim_to(
+                spare.saturating_sub(self.read.used() + self.detail.used() + self.anchors.used()),
+            ));
             out.assets.extend(
-                self.passing
+                self.anchors
                     .trim_to(spare.saturating_sub(self.read.used() + self.detail.used())),
             );
             out.assets.extend(
@@ -82,6 +91,7 @@ impl PictureCache {
     fn forget(&mut self, matches: impl Fn(&Key) -> bool) -> Evicted {
         let mut assets = self.read.remove_where(&matches);
         assets.extend(self.passing.remove_where(&matches));
+        assets.extend(self.anchors.remove_where(&matches));
         Evicted {
             assets,
             tiles: self.detail.remove_where(matches),
@@ -104,6 +114,8 @@ impl PictureCache {
         let bytes = a.frame_bytes();
         let layer = if a.read {
             &mut self.read
+        } else if a.anchor {
+            &mut self.anchors
         } else {
             &mut self.passing
         };
@@ -153,6 +165,13 @@ pub(in crate::picture) fn written(path: &Path, cx: &mut App) {
     }
 }
 
+pub(super) fn hit(id: TabId, path: &Path, cx: &App) -> bool {
+    let Some(c) = app(cx).picture_cache.as_deref() else {
+        return false;
+    };
+    let k = (id, path.to_owned());
+    c.read.contains(&k) || c.passing.contains(&k) || c.anchors.contains(&k)
+}
 pub(super) fn has_read(id: TabId, path: &Path, cx: &App) -> bool {
     app(cx)
         .picture_cache
@@ -165,7 +184,8 @@ pub(super) fn take(id: TabId, path: &Path, cx: &mut App) -> Option<Asset> {
     let mut a = cache
         .read
         .remove(&key)
-        .or_else(|| cache.passing.remove(&key))?;
+        .or_else(|| cache.passing.remove(&key))
+        .or_else(|| cache.anchors.remove(&key))?;
     if let Some(tiles) = cache.detail.remove(&key) {
         a.tiles = tiles;
     }
@@ -221,8 +241,8 @@ mod tests {
     use super::*;
     #[test]
     fn passing_is_bounded_even_with_a_large_cache() {
-        assert_eq!(passing_limit(128 << 20), 20 << 20);
-        assert_eq!(passing_limit(1024 << 20), 40 << 20);
+        assert_eq!(passing_limit(128 << 20), 80 << 20);
+        assert_eq!(passing_limit(1024 << 20), 384 << 20);
     }
 
     #[test]
@@ -249,6 +269,29 @@ mod tests {
         assert!(!c.read.contains(&key(0)));
         assert!(!c.read.contains(&(2, PathBuf::from("5"))));
         c.forget(|k| k.0 == 1);
+        assert_eq!(c.used(), 0);
+    }
+
+    #[test]
+    fn sparse_anchors_outlive_a_sweep_but_share_the_budget() {
+        let mut c = PictureCache::new(8192);
+        let key = |i: usize| (1, PathBuf::from(i.to_string()));
+        for i in 0..225 {
+            c.insert(
+                key(i),
+                Asset {
+                    anchor: i == 1,
+                    preview: Some((2, texture(RgbaImage::new(8, 8)))),
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        assert!(c.anchors.contains(&key(1)) && !c.passing.contains(&key(2)));
+        c.trim(8192, 8192 - 256);
+        assert_eq!(c.used(), 256);
+        assert!(c.anchors.contains(&key(1)));
+        c.trim(8192, 8192);
         assert_eq!(c.used(), 0);
     }
 

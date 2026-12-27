@@ -14,6 +14,28 @@ pub(super) fn time(value: Duration) -> String {
 }
 
 impl Picture {
+    pub(crate) fn timeline_height(&self, width: f32, scale: f32) -> f32 {
+        let n = self
+            .visible()
+            .iter()
+            .filter(|p| self.assets.get(*p).is_some_and(|a| a.player.is_some()))
+            .count();
+        if n == 0 {
+            0.
+        } else if n > 1 && width < 780. * scale {
+            80.
+        } else {
+            40.
+        }
+    }
+    pub(crate) fn bar_fraction(&self, target: bool) -> f32 {
+        if target {
+            f32::from(!self.bar_folded)
+        } else {
+            self.bar_open.value()
+        }
+    }
+
     pub(super) fn player_mut(&mut self, slot: usize) -> Option<&mut Player> {
         let path = self.files.get(self.index + slot)?;
         self.assets.get_mut(path)?.player.as_mut()
@@ -28,6 +50,20 @@ impl Picture {
 }
 
 impl WorkspaceWindow {
+    pub(crate) fn sample_picture_bar(&self, frame: &mut anim::Frame, cx: &mut Context<Self>) {
+        if let Some(p) = self
+            .nav
+            .reading()
+            .and_then(|i| tab_mut(cx, i).picture_mut())
+        {
+            p.bar_open.to(
+                f32::from(!p.bar_folded),
+                if p.bar_folded { 165 } else { 195 },
+                frame,
+            );
+        }
+    }
+
     pub(super) fn picture_timeline(
         &self,
         id: TabId,
@@ -35,7 +71,7 @@ impl WorkspaceWindow {
         cx: &Context<Self>,
     ) -> (Option<Div>, f32) {
         let p = pic(cx, id);
-        if self.split.is_some() || self.header(cx) <= 36. || p.first_animation().is_none() {
+        if self.split.is_some() || self.chrome.reader.top <= 0. || p.first_animation().is_none() {
             return (None, 0.);
         }
         let t = theme(cx);
@@ -60,7 +96,7 @@ impl WorkspaceWindow {
         } else {
             width / animated.len() as f32
         };
-        let height = if stacked { 80. } else { 40. };
+        let height = self.chrome.reader.top;
         let tracks = animated.into_iter().map(|(slot, player)| {
             let label = if p.visible().len() == 1 {
                 tr("动图")
@@ -78,12 +114,17 @@ impl WorkspaceWindow {
         let b = if stacked { col() } else { row() };
         (
             Some(
-                b.w_full()
+                col()
+                    .relative()
+                    .w_full()
                     .h(px(height))
                     .flex_none()
                     .overflow_hidden()
                     .bg(t.chrome)
-                    .children(tracks),
+                    .child(b.w_full().flex_none().children(tracks))
+                    .when(!self.bars_live(cx), |d| {
+                        d.child(div().absolute().inset_0().occlude())
+                    }),
             ),
             height,
         )

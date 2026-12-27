@@ -118,24 +118,47 @@ fn form_body(fields: Map) -> Result<Vec<u8>> {
     Ok(body.0)
 }
 
+enum RequestKind {
+    Api,
+    Download,
+}
+
+enum SessionMode {
+    SendAndCapture(String),
+    CaptureOnly(String),
+}
+
 struct Options {
     url: Url,
-    session: Option<String>,
+    session: Option<SessionMode>,
     route: Route,
     timeout: Duration,
 }
 
-fn prepare(mut args: Map, max_ms: INT) -> Result<(Request<Vec<u8>>, Options)> {
+fn prepare(mut args: Map, kind: RequestKind) -> Result<(Request<Vec<u8>>, Options)> {
+    // 下载仍把 capture_session 当作未知参数拒绝，避免下载因 302 失败却已更新会话。
+    let (max_ms, capture) = match kind {
+        RequestKind::Api => (MAX_MS, args.remove("capture_session")),
+        RequestKind::Download => (DOWNLOAD_MS, None),
+    };
+    let session = match (args.remove("session"), capture) {
+        (Some(_), Some(_)) => bail!("session 和 capture_session 不可同时指定"),
+        (Some(name), None) => Some(SessionMode::SendAndCapture(
+            name.into_string().ok().context("session 必须是字符串")?,
+        )),
+        (None, Some(name)) => Some(SessionMode::CaptureOnly(
+            name.into_string()
+                .ok()
+                .context("capture_session 必须是字符串")?,
+        )),
+        (None, None) => None,
+    };
     let raw = args
         .remove("url")
         .and_then(|v| v.into_immutable_string().ok())
         .context("url 必须是完整的 HTTPS 地址")?;
     let url = https::address(&raw, None)?;
     let route = Route::from_dynamic(args.remove("proxy"))?;
-    let session = args
-        .remove("session")
-        .map(|v| v.into_string().ok().context("session 必须是字符串"))
-        .transpose()?;
     let method = args
         .remove("method")
         .unwrap_or_else(|| "GET".into())
@@ -167,7 +190,8 @@ fn prepare(mut args: Map, max_ms: INT) -> Result<(Request<Vec<u8>>, Options)> {
         args.remove("form"),
     );
     ensure!(
-        session.is_none() || !headers.contains_key(header::COOKIE),
+        !matches!(session, Some(SessionMode::SendAndCapture(_)))
+            || !headers.contains_key(header::COOKIE),
         "session 和 Cookie 不可同时指定"
     );
     ensure!(args.is_empty(), "HTTPS 请求含未知参数");
@@ -278,15 +302,19 @@ fn send(
     net: &super::Network,
 ) -> Result<Response<Body>> {
     check(cancel)?;
-    // 必须显式选择会话，旧脚本和无状态 API 保持原语义。网络等待中不持有会话锁。
-    let ticket = opts
-        .session
-        .as_deref()
-        .map(|name| {
-            net.sessions
-                .begin(name, &net.root, &opts.url, req.headers_mut())
-        })
-        .transpose()?;
+    // 只收模式不接触请求头：手填 Cookie 原样发送，不与旧会话合并，也不作为响应保存。
+    let ticket = match &opts.session {
+        Some(SessionMode::SendAndCapture(name)) => {
+            Some(
+                net.sessions
+                    .begin(name, &net.root, &opts.url, req.headers_mut())?,
+            )
+        }
+        Some(SessionMode::CaptureOnly(name)) => {
+            Some(net.sessions.capture(name, &net.root, &opts.url)?)
+        }
+        None => None,
+    };
     check(cancel)?;
     let agent = pool.get_or_init(https::client);
     // 配置仅作用于本次请求。包括同站跳转在内，所有 3xx 均交给脚本判断，
@@ -314,6 +342,7 @@ fn send(
     // 不向脚本或控制台拼接底层错误：URL 查询参数、代理信息可能携带凭据。
     match result {
         Ok(response) => {
+            // 只按本次请求的 URL 收取响应头，不依赖状态码、Location 或后续正文读取。
             if let Some(ticket) = ticket {
                 ticket.finish(response.headers())?;
             }
@@ -331,7 +360,7 @@ fn request(
     net: &super::Network,
 ) -> Result<Map> {
     check(cancel)?;
-    let (req, opts) = prepare(args, MAX_MS)?;
+    let (req, opts) = prepare(args, RequestKind::Api)?;
     let head = req.method() == Method::HEAD;
     let response = send(pool, req, &opts, cancel, net)?;
     unpack(response, &opts.url, head, cancel)
@@ -346,7 +375,7 @@ fn download(
 ) -> Result<INT> {
     check(cancel)?;
     ensure!(!target.try_exists()?, "下载目标已存在");
-    let (req, opts) = prepare(args, DOWNLOAD_MS)?;
+    let (req, opts) = prepare(args, RequestKind::Download)?;
     ensure!(req.method() != Method::HEAD, "下载不支持 HEAD");
     let response = send(pool, req, &opts, cancel, net)?;
     let status = response.status();
@@ -405,7 +434,7 @@ mod tests {
 
     #[test]
     fn supports_rest_methods_and_conditional_fetch() -> Result<()> {
-        let (get, opts) = prepare(options(), MAX_MS)?;
+        let (get, opts) = prepare(options(), RequestKind::Api)?;
         assert_eq!(get.method(), Method::GET);
         assert_eq!(opts.timeout, Duration::from_secs(30));
         assert!(matches!(opts.route, Route::Default));
@@ -423,7 +452,7 @@ mod tests {
                         .collect(),
                 ),
             );
-            let (req, opts) = prepare(args, MAX_MS)?;
+            let (req, opts) = prepare(args, RequestKind::Api)?;
             assert_eq!(req.method(), method);
             assert_eq!(opts.timeout, Duration::from_millis(750));
             assert_eq!(req.headers()["if-none-match"], "v1");
@@ -440,7 +469,7 @@ mod tests {
             form: #{"a&b": "画 +?", page: 2, safe: true}
         }"#,
         )?;
-        let (req, opts) = prepare(args.clone(), MAX_MS)?;
+        let (req, opts) = prepare(args.clone(), RequestKind::Api)?;
         assert_eq!(
             req.headers()["content-type"],
             "application/x-www-form-urlencoded"
@@ -448,7 +477,10 @@ mod tests {
         assert_eq!(req.body(), b"a%26b=%E7%94%BB+%2B%3F&page=2&safe=true");
         assert!(matches!(opts.route, Route::Proxy(p) if p.port() == 7890));
         args.insert("proxy".into(), "direct".into());
-        assert!(matches!(prepare(args, MAX_MS)?.1.route, Route::Direct));
+        assert!(matches!(
+            prepare(args, RequestKind::Api)?.1.route,
+            Route::Direct
+        ));
         // 原文未到上限，转义后已超限。
         assert!(
             form_body(
@@ -592,6 +624,76 @@ mod tests {
     }
 
     #[test]
+    fn capture_session_keeps_manual_cookies_out_of_the_response_jar() -> Result<()> {
+        // 用同一站点先建立旧会话，再带论坛凭据访问。任何额外跳转都会落到未预期的路径。
+        fn mock(req: Request<SendBody>, _: MiddlewareNext) -> Result<Response<Body>, ureq::Error> {
+            let response = Response::builder();
+            let response = match req.uri().path() {
+                "/seed" => response.header("Set-Cookie", "sid=old; Path=/"),
+                "/login" => {
+                    let cookie = &req.headers()[header::COOKIE];
+                    assert!(cookie.is_sensitive());
+                    assert_eq!(cookie, "forum=manual; user=42");
+                    assert_eq!(req.headers().get_all(header::COOKIE).iter().count(), 1);
+                    response
+                        .status(302)
+                        .header("Location", "/next")
+                        .header("Set-Cookie", "sid=new; Path=/; HttpOnly")
+                        .header("Set-Cookie", "sort=date; Path=/books")
+                        .header("Cookie", "private")
+                        .header("Authorization", "private")
+                        .header("Proxy-Authorization", "private")
+                }
+                "/refresh" => {
+                    assert_eq!(req.method(), Method::HEAD);
+                    assert!(!req.headers().contains_key(header::COOKIE));
+                    response
+                        .status(304)
+                        .header("Set-Cookie", "sid=fresh; Path=/")
+                }
+                "/use" => {
+                    assert_eq!(req.headers()[header::COOKIE], "sid=fresh");
+                    response
+                }
+                _ => unreachable!(),
+            };
+            Ok(response.body(Body::builder().data(""))?)
+        }
+        let dir = tempfile::tempdir()?;
+        let agent = Agent::config_builder().middleware(mock).build().new_agent();
+        let mut engine = Engine::new();
+        register(
+            &mut engine,
+            Arc::default(),
+            Arc::new(OnceLock::from(agent)),
+            super::super::Network {
+                root: dir.path().display().to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(engine.eval::<bool>(
+            r#"
+            let base = "https://example.invalid/";
+            https_request(#{url: base + "seed", session: "Site_1"});
+            let r = https_request(#{
+                url: base + "login", capture_session: "Site_1",
+                headers: #{cOoKiE: "forum=manual; user=42"}
+            });
+            let saved = https_session_cookie("Site_1", base);
+            let books = https_session_cookie("Site_1", base + "books/1");
+            let head = https_request(#{url: base + "refresh", method: "HEAD", capture_session: "Site_1"});
+            https_request(#{url: base + "use", session: "Site_1"});
+            r.status == 302 && r.redirect_url == base + "next" &&
+                r.headers.location == "/next" && r.headers.len() == 1 &&
+                saved == "sid=new" && books.contains("sort=date") &&
+                https_session_cookie("site_1", base) == "" &&
+                head.status == 304 && https_session_cookie("Site_1", base) == "sid=fresh"
+            "#
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_bad_arguments_and_cancellation_before_initializing_tls() -> Result<()> {
         let pool = Arc::new(OnceLock::new());
         let token = Arc::new(AtomicBool::new(false));
@@ -616,11 +718,42 @@ mod tests {
             r#"headers: #{"X-Forwarded-For": "test"}"#,
             r#"headers: #{Accept: "1", accept: "2"}"#,
             r#"headers: #{Origin: "a\r\nb"}"#,
+            r#"session: "account", headers: #{cookie: ""}"#,
+            r#"capture_session: false"#,
         ] {
             let code =
                 format!(r#"let a = #{{url: "https://example.invalid"}}; a += #{{{invalid}}}; a"#);
             let args = engine.eval::<Map>(&code)?;
-            assert!(prepare(args, MAX_MS).is_err(), "{invalid}");
+            assert!(prepare(args, RequestKind::Api).is_err(), "{invalid}");
+        }
+        let dir = tempfile::tempdir()?;
+        let mut scope = rhai::Scope::new();
+        scope
+            .push("url", "https://example.invalid/")
+            .push("target", dir.path().join("file.bin").display().to_string());
+        for (script, expected) in [
+            (
+                r#"https_request(#{url: url, session: "a", capture_session: "b"})"#,
+                "不可同时指定",
+            ),
+            (r#"https_request(#{url: url, capture_session: ""})"#, "1–32"),
+            (
+                r#"https_request(#{url: url, capture_session: "a/b"})"#,
+                "1–32",
+            ),
+            (
+                r#"https_request(#{url: url, capture_session: "site"})"#,
+                "API 2",
+            ),
+            (
+                r#"https_download(#{url: url, capture_session: "site"}, target)"#,
+                "未知参数",
+            ),
+        ] {
+            let err = engine
+                .eval_with_scope::<Dynamic>(&mut scope, script)
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{script}: {err}");
         }
         token.store(true, Ordering::Relaxed);
         let msg = engine
@@ -638,7 +771,7 @@ mod tests {
             let mut args = options();
             args.insert("method".into(), "POST".into());
             args.insert(key.into(), "x".repeat(REQUEST_LIMIT + 1).into());
-            assert!(prepare(args, MAX_MS).is_err());
+            assert!(prepare(args, RequestKind::Api).is_err());
         }
         let cancel = AtomicBool::new(false);
         let base = Url::parse("https://example.invalid/")?;

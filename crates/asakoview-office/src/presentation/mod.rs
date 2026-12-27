@@ -49,6 +49,12 @@ pub enum Warning {
     Glyph,
     Limit,
 }
+/// 图片的外链目标原样交给应用；静态 PDF 只使用包内缓存图，不访问网络。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedImage {
+    pub relationship_id: String,
+    pub target: String,
+}
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SlideInfo {
     pub id: u32,
@@ -58,6 +64,8 @@ pub struct SlideInfo {
     pub hidden: bool,
     pub notes: String,
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_images: Vec<LinkedImage>,
 }
 const CFB: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 const MIB: usize = 1024 * 1024;

@@ -56,7 +56,7 @@ unsafe extern "C" fn write(api: *mut FPDF_FILEWRITE, buf: *const c_void, n: c_ul
     (!sink.failed) as i32
 }
 /// 每个已成功创建的句柄被下层借用，出错时也按标注、页、文档的顺序释放。
-struct Close<F: FnMut()>(F);
+pub(crate) struct Close<F: FnMut()>(pub(crate) F);
 impl<F: FnMut()> Drop for Close<F> {
     fn drop(&mut self) {
         (self.0)()
@@ -72,45 +72,8 @@ pub(super) fn atomic(
     layer: &NativeLayer,
     marks: &[LocalMark],
 ) -> Result<Stamp> {
-    // 新建的 None 直通 commit_checked 的 persist_noclobber；绝不在工作线程
-    // 重新采集基线。即使目标在最后一次检查与提交之间出现也不能覆盖。
-    let (target, baseline) = match copy {
-        None => (source, Some(expected)),
-        Some((path, SaveTargetExpectation::CreateNewOnly)) => (path, None),
-        Some((path, SaveTargetExpectation::OverwriteExpected(v))) => (path, Some(v)),
-    };
-    if copy.is_some() && target.try_exists()? {
-        ensure!(
-            target.canonicalize()? != source.canonicalize()?,
-            "副本不能覆盖原书"
-        );
-    }
-    use asakoview_core::FileIssue;
-    let current = stamp(source).map_err(|e| {
-        let missing = e
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
-        e.context(if missing {
-            FileIssue::PdfChanged
-        } else {
-            FileIssue::PdfBusy
-        })
-    })?;
-    ensure!(current == expected, FileIssue::PdfChanged);
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = tempfile::Builder::new()
-        .prefix(".")
-        .suffix(".asakoview.tmp")
-        .make_in(dir, |path| {
-            File::options()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(path)
-        })?;
+    let (target, baseline) = target_for(source, copy, expected)?;
+    let mut temp = stage(target)?;
     let b = pdfium.bindings();
     // 按页分桶，包含已全部删除的旧页；大批量笔迹不对每一页重扫全部标注。
     let mut pages = std::collections::BTreeMap::<usize, Vec<&LocalMark>>::new();
@@ -142,53 +105,9 @@ pub(super) fn atomic(
                 let page = b.FPDF_LoadPage(doc, i.try_into()?);
                 ensure!(!page.is_null(), "无法读取第 {} 页", i + 1);
                 let _page = Close(|| b.FPDF_ClosePage(page));
-                for j in (0..b.FPDFPage_GetAnnotCount(page)).rev() {
-                    let owned = {
-                        let a = b.FPDFPage_GetAnnot(page, j);
-                        if a.is_null() {
-                            continue;
-                        }
-                        let _a = Close(|| b.FPDFPage_CloseAnnot(a));
-                        let mut buf = [0u16; 128];
-                        let len =
-                            b.FPDFAnnot_GetStringValue(a, "NM", buf.as_mut_ptr(), 256) as usize;
-                        len <= 256 && String::from_utf16_lossy(&buf[..len / 2]).starts_with(&prefix)
-                    };
-                    if owned {
-                        ensure!(b.FPDFPage_RemoveAnnot(page, j) != 0, "无法替换旧标注");
-                    }
-                }
-                let mut crop = FS_RECTF {
-                    left: 0.,
-                    right: 0.,
-                    top: 0.,
-                    bottom: 0.,
-                };
-                ensure!(
-                    b.FPDF_GetPageBoundingBox(page, &mut crop) != 0,
-                    "页面边界无效"
-                );
-                let space = Space {
-                    crop,
-                    rot: b.FPDFPage_GetRotation(page),
-                };
-                for mark in items {
-                    add(b, page, &space, mark, &prefix)?;
-                }
+                replace_marks(b, page, &prefix, items)?;
             }
-            let mut sink = Sink {
-                api: FPDF_FILEWRITE {
-                    version: 1,
-                    WriteBlock: Some(write),
-                },
-                file: temp.as_file_mut(),
-                failed: false,
-            };
-            ensure!(
-                b.FPDF_SaveAsCopy(doc, std::ptr::from_mut(&mut sink).cast(), 0) != 0
-                    && !sink.failed,
-                "临时文件写入失败"
-            );
+            write_document(b, doc, temp.as_file_mut(), 0)?;
         }
     }
     temp.as_file().sync_all()?;
@@ -198,39 +117,161 @@ pub(super) fn atomic(
             .context("临时 PDF 重开失败")?;
         ensure!(doc.pages().len() as usize == count, "回读页数不一致");
         for (&i, items) in &pages {
-            let page = doc.pages().get(i.try_into()?)?;
-            // 核对对象身份与类型，而不只统计数量。不同阅读器的外来对象不参与比对。
-            let mut pending: std::collections::HashMap<_, _> = items
-                .iter()
-                .map(|m| (format!("{prefix}{}", m.annotation.id), &m.annotation.mark))
-                .collect();
-            ensure!(pending.len() == items.len(), "第 {} 页标注 ID 重复", i + 1);
-            for a in page.annotations().iter() {
-                let Some(name) = a.name().filter(|s| s.starts_with(&prefix)) else {
-                    continue;
-                };
-                let mark = pending.remove(&name).context("出现重复或意外标注")?;
-                ensure!(
-                    a.annotation_type() == subtype(mark),
-                    "第 {} 页标注类型不一致",
-                    i + 1
-                );
-                match mark {
-                    Mark::Note { text, .. } => ensure!(
-                        a.contents().as_deref() == Some(text.as_str()),
-                        "批注文字回读不一致"
-                    ),
-                    Mark::Highlight(rows) | Mark::Underline(rows) | Mark::Strikeout(rows) => {
-                        ensure!(a.attachment_points().len() == rows.len(), "标注行数不一致")
-                    }
-                    Mark::Ink { .. } => {}
-                }
-            }
-            ensure!(pending.is_empty(), "第 {} 页缺少标注", i + 1);
+            verify_marks(&doc.pages().get(i.try_into()?)?, i, &prefix, items)?;
         }
     }
+    publish(temp.into_temp_path(), source, target, baseline, expected)
+}
+
+pub(crate) fn target_for<'a>(
+    source: &'a Path,
+    copy: Option<(&'a Path, SaveTargetExpectation)>,
+    expected: Stamp,
+) -> Result<(&'a Path, Option<Stamp>)> {
+    // 新建的 None 直通 commit_checked 的 persist_noclobber；绝不在工作线程
+    // 重新采集基线。即使目标在最后一次检查与提交之间出现也不能覆盖。
+    let (target, baseline) = match copy {
+        None => (source, Some(expected)),
+        Some((path, SaveTargetExpectation::CreateNewOnly)) => (path, None),
+        Some((path, SaveTargetExpectation::OverwriteExpected(v))) => (path, Some(v)),
+    };
+    if copy.is_some() && target.try_exists()? {
+        ensure!(
+            target.canonicalize()? != source.canonicalize()?,
+            "副本不能覆盖原书"
+        );
+    }
+    use asakoview_core::FileIssue;
+    let current = stamp(source).map_err(|e| {
+        let missing = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        e.context(if missing {
+            FileIssue::PdfChanged
+        } else {
+            FileIssue::PdfBusy
+        })
+    })?;
+    ensure!(current == expected, FileIssue::PdfChanged);
+    Ok((target, baseline))
+}
+
+pub(crate) fn stage(target: &Path) -> Result<tempfile::NamedTempFile> {
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = tempfile::Builder::new()
+        .prefix(".")
+        .suffix(".asakoview.tmp")
+        .make_in(dir, |path| {
+            File::options()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(path)
+        })?;
+    Ok(temp)
+}
+pub(crate) fn replace_marks(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    prefix: &str,
+    items: &[&LocalMark],
+) -> Result<()> {
+    // SAFETY: 调用者保证该事务页存活；注释先关闭再移除。
+    unsafe {
+        for j in (0..b.FPDFPage_GetAnnotCount(page)).rev() {
+            let owned = {
+                let a = b.FPDFPage_GetAnnot(page, j);
+                if a.is_null() {
+                    continue;
+                }
+                let _a = Close(|| b.FPDFPage_CloseAnnot(a));
+                let mut buf = [0u16; 128];
+                let len = b.FPDFAnnot_GetStringValue(a, "NM", buf.as_mut_ptr(), 256) as usize;
+                len <= 256 && String::from_utf16_lossy(&buf[..len / 2]).starts_with(prefix)
+            };
+            if owned {
+                ensure!(b.FPDFPage_RemoveAnnot(page, j) != 0, "无法替换旧标注");
+            }
+        }
+        let space = Space::new(b, page)?;
+        for mark in items {
+            add(b, page, &space, mark, prefix)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn write_document(
+    b: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    file: &mut File,
+    flags: u32,
+) -> Result<()> {
+    // SAFETY: 回调只在此次同步 SaveAsCopy 期间借用局部写表。
+    unsafe {
+        let mut sink = Sink {
+            api: FPDF_FILEWRITE {
+                version: 1,
+                WriteBlock: Some(write),
+            },
+            file,
+            failed: false,
+        };
+        ensure!(
+            b.FPDF_SaveAsCopy(doc, std::ptr::from_mut(&mut sink).cast(), flags) != 0
+                && !sink.failed,
+            "临时文件写入失败"
+        );
+    }
+    Ok(())
+}
+pub(crate) fn verify_marks(
+    page: &PdfPage<'_>,
+    i: usize,
+    prefix: &str,
+    items: &[&LocalMark],
+) -> Result<()> {
+    // 核对对象身份与类型，而不只统计数量。不同阅读器的外来对象不参与比对。
+    let mut pending: std::collections::HashMap<_, _> = items
+        .iter()
+        .map(|m| (format!("{prefix}{}", m.annotation.id), &m.annotation.mark))
+        .collect();
+    ensure!(pending.len() == items.len(), "第 {} 页标注 ID 重复", i + 1);
+    for a in page.annotations().iter() {
+        let Some(name) = a.name().filter(|s| s.starts_with(prefix)) else {
+            continue;
+        };
+        let mark = pending.remove(&name).context("出现重复或意外标注")?;
+        ensure!(
+            a.annotation_type() == subtype(mark),
+            "第 {} 页标注类型不一致",
+            i + 1
+        );
+        match mark {
+            Mark::Note { text, .. } => ensure!(
+                a.contents().as_deref() == Some(text.as_str()),
+                "批注文字回读不一致"
+            ),
+            Mark::Highlight(rows) | Mark::Underline(rows) | Mark::Strikeout(rows) => {
+                ensure!(a.attachment_points().len() == rows.len(), "标注行数不一致")
+            }
+            Mark::Ink { .. } => {}
+        }
+    }
+    ensure!(pending.is_empty(), "第 {} 页缺少标注", i + 1);
+    Ok(())
+}
+pub(crate) fn publish(
+    tmp: tempfile::TempPath,
+    source: &Path,
+    target: &Path,
+    baseline: Option<Stamp>,
+    expected: Stamp,
+) -> Result<Stamp> {
+    use asakoview_core::FileIssue;
     // Windows 关闭写句柄后才保证最终修改时间可见。
-    let tmp = temp.into_temp_path();
     use asakoview_core::storage::{self, Changed};
     if baseline.is_none() {
         return storage::commit_checked(tmp, target, baseline, || {
@@ -260,13 +301,34 @@ pub(super) fn atomic(
     }
     unreachable!()
 }
-struct Space {
-    crop: FS_RECTF,
-    rot: i32,
+pub(crate) struct Space {
+    pub crop: FS_RECTF,
+    pub rot: i32,
 }
 impl Space {
+    pub fn new(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> Result<Self> {
+        // SAFETY: 仅查询当前打开页的值，不保留其句柄。
+        unsafe {
+            let mut crop = FS_RECTF {
+                left: 0.,
+                right: 0.,
+                top: 0.,
+                bottom: 0.,
+            };
+            ensure!(
+                b.FPDF_GetPageBoundingBox(page, &mut crop) != 0,
+                "页面边界无效"
+            );
+            let space = Space {
+                crop,
+                rot: b.FPDFPage_GetRotation(page),
+            };
+            ensure!((0..4).contains(&space.rot), "页面旋转无效");
+            Ok(space)
+        }
+    }
     /// 反解 CropBox 与文档固有的 /Rotate；阅读器自己的旋转已在鼠标命中时抵消。
-    fn point(&self, x: f64, y: f64) -> FS_POINTF {
+    pub fn point(&self, x: f64, y: f64) -> FS_POINTF {
         let FS_RECTF {
             left: l,
             right: r,

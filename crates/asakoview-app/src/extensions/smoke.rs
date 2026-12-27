@@ -436,9 +436,12 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(v.extensions.mounts.is_empty());
                         ensure!(!a.mods.catalog.installed[0].script().unwrap().activated());
                         ensure!(v.commands(cx).iter().any(|(cmd,..)| *cmd==Cmd::Run(0,0)));
-                        // 先核对两侧停靠与显隐；随后用真实点击验证折叠柄和悬停唤醒。
+                        // 此处只验终态和真实命中；轨道与中间帧在 anim 的纯单测中覆盖。
+                        if v.ui.launcher_width.running() {return Ok(false);}
+                        let reduced = a.config.reduce_motion;
                         let right=v.chrome.launcher.ok_or_else(||anyhow::anyhow!("缺少主动扩展栏"))?;
                         ensure!(right.x==v.chrome.pane_host.w&&right.w==38.);
+                        state(cx).config.reduce_motion=true;
                         let lay=|w:&mut Window,cx:&mut App|{w.refresh();w.draw(cx).clear(cx);};
                         state(cx).config.set_leaf(None,"extension_bar_side",config::DockSide::Left)?;
                         lay(w,cx);
@@ -462,12 +465,13 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         hover(w,cx,point(px(40.),px(200.)));
                         w.refresh();w.draw(cx).clear(cx);
                         ensure!(!root.read(cx).extensions.bar.open(),"悬停模式应先折叠");
-                        hover(w,cx,root.read(cx).probes[FOLD].get().center());
+                        hover(w,cx,point(w.viewport_size().width-px(2.),px(200.)));
                         w.refresh();w.draw(cx).clear(cx);
                         ensure!(root.read(cx).extensions.bar.open(),"靠近未展开");
                         let icon=root.read(cx).probes[LAUNCH].get();
                         ensure!(icon.size.width>px(0.));
                         hover(w,cx,icon.center());click(w,cx,icon.center());
+                        state(cx).config.reduce_motion=reduced;
                     }
                     2=>{
                         if v.extensions.mounts.values().all(|m|!m.ready) {return Ok(false);}
@@ -487,11 +491,13 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         root.update(cx,|v,cx|v.act(Cmd::FoldExtensions,w,cx));
                         ensure!(root.read(cx).extensions.side==side);
                         ensure!(tab(cx,root.read(cx).nav.tabs[0]).title()=="模型.MESH");
+                        root.update(cx,|v,cx| v.act(Cmd::Borderless,w,cx));
+                        w.refresh();w.draw(cx).clear(cx);
+                        ensure!(root.read(cx).immersive_view(cx) && root.read(cx).header(cx)==0.);
+                        root.update(cx,|v,cx| v.act(Cmd::Cancel,w,cx));
+                        w.refresh();w.draw(cx).clear(cx);
+                        ensure!(!root.read(cx).immersive_view(cx) && root.read(cx).header(cx)==36.);
                         root.update(cx,|v,cx| {
-                            v.act(Cmd::Borderless,w,cx);
-                            assert!(v.immersive_view(cx) && v.header(cx)==0.);
-                            v.act(Cmd::Cancel,w,cx);
-                            assert!(!v.immersive_view(cx) && v.header(cx)==36.);
                             v.act(Cmd::Borderless,w,cx);
                             v.act(Cmd::OpenView(0,1),w,cx);
                             assert!(!v.immersive_view(cx) && v.extensions.side.as_deref()==Some("probe/side"));

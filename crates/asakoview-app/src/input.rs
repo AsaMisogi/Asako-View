@@ -7,14 +7,14 @@ use std::ops::Range;
 #[derive(Default)]
 pub struct Field {
     pub value: String,
-    selected: Range<usize>,
+    pub(crate) selected: Range<usize>,
     /// 区间始终升序，保留活动端以便向左拖选、Shift 扩选和跟随滚动。
-    reversed: bool,
+    pub(crate) reversed: bool,
     offset: Pixels,
-    marked: Option<Range<usize>>,
+    pub(crate) marked: Option<Range<usize>>,
     line: Option<(gpui::ShapedLine, Point<Pixels>)>,
 }
-fn byte(text: &str, n: usize) -> usize {
+pub(crate) fn byte(text: &str, n: usize) -> usize {
     let mut pos = 0;
     for (i, ch) in text.char_indices() {
         if pos >= n {
@@ -30,18 +30,18 @@ impl Field {
         let (line, origin) = self.line.as_ref()?;
         Some(*origin + point(line.x_for_index(byte), px(11.)))
     }
-    fn select(&mut self, anchor: usize, head: usize) {
+    pub(crate) fn select(&mut self, anchor: usize, head: usize) {
         self.selected = anchor.min(head)..anchor.max(head);
         self.reversed = head < anchor;
     }
-    fn head(&self) -> usize {
+    pub(crate) fn head(&self) -> usize {
         if self.reversed {
             self.selected.start
         } else {
             self.selected.end
         }
     }
-    fn anchor(&self) -> usize {
+    pub(crate) fn anchor(&self) -> usize {
         if self.reversed {
             self.selected.end
         } else {
@@ -58,10 +58,10 @@ impl Field {
     pub fn is_composing(&self) -> bool {
         self.marked.is_some()
     }
-    fn index(&self, r: Range<usize>) -> Range<usize> {
+    pub(crate) fn index(&self, r: Range<usize>) -> Range<usize> {
         byte(&self.value, r.start)..byte(&self.value, r.end)
     }
-    fn units(&self, r: Range<usize>) -> Range<usize> {
+    pub(crate) fn units(&self, r: Range<usize>) -> Range<usize> {
         self.value[..r.start].encode_utf16().count()..self.value[..r.end].encode_utf16().count()
     }
     pub fn set(&mut self, text: &str) {
@@ -69,7 +69,7 @@ impl Field {
         self.marked = None;
         self.select(0, text.len());
     }
-    fn insert(&mut self, r: Option<Range<usize>>, text: &str) -> usize {
+    pub(crate) fn insert(&mut self, r: Option<Range<usize>>, text: &str) -> usize {
         let range = r
             .map(|r| self.index(r))
             .or_else(|| self.marked.take())
@@ -98,6 +98,7 @@ impl WorkspaceWindow {
                     | Modal::Group(_)
                     | Modal::Palette
                     | Modal::Search
+                    | Modal::PdfPanel(pdf_edit::Menu::Export)
                     | Modal::Note(_)
                     | Modal::PictureText
                     | Modal::PictureMenu(picture::Tool::Slides, _)
@@ -327,6 +328,7 @@ impl WorkspaceWindow {
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
     fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
+        self.stage_note(cx);
         if self.font_picker.is_some() {
             self.scroll_motion = None;
             self.fonts_scroll.set_offset(Default::default());

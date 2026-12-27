@@ -678,7 +678,12 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         }
         Glyph::Puzzle => {
             draw(glow(CENTER).turn(45.));
-            draw(part(PUZZLE).turn(8. * v).shift(0., -0.7 * h));
+            let pulse = (k * std::f32::consts::TAU).sin() * (1. - k);
+            draw(
+                part(PUZZLE)
+                    .turn(8. * v + 26. * pulse)
+                    .shift(0., -0.7 * h - 2. * pulse),
+            );
         }
         Glyph::More => {
             for x in [-6., 0., 6.] {
@@ -719,7 +724,18 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Github => draw(part(CAT)),
         Glyph::Bars => {
             draw(part(FRAME));
-            draw(part(BARS).stretch(1., 1. - 0.3 * h));
+            let spring = anim::ease_out_back(a);
+            draw(
+                part(BARS)
+                    .stretch(1., 1. - 0.22 * h + 0.55 * spring)
+                    .fade(1. - a),
+            );
+            draw(
+                part(EXPAND)
+                    .turn(90. * (1. - spring))
+                    .stretch(1., 0.76 + 0.24 * spring + 0.12 * h)
+                    .fade(a),
+            );
         }
         Glyph::Expand => {
             draw(part(FRAME));

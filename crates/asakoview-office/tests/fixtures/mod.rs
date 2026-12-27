@@ -57,7 +57,7 @@ fn fixture(path: &Path, height: u32, slides: &str, mime: &str) -> Result<()> {
             ("L", "slideLayout", "../layout.xml"),
             ("P", "image", "../image.png"),
             ("N", "notesSlide", "../notes.xml"),
-        ]),
+        ]).replace("</Relationships>", r#"<Relationship Id="E" Type="x/image" TargetMode="External" Target="https://example.org/a%20b.png"/></Relationships>"#),
     )?;
     part(
         "parts/_rels/layout.xml.rels",
@@ -89,7 +89,7 @@ fn fixture(path: &Path, height: u32, slides: &str, mime: &str) -> Result<()> {
     part(
         "parts/sub/second.xml",
         &format!(
-            r#"<sld {NS} show="0"><cSld><bg><bgPr><blipFill><blip r:embed="P"/><srcRect l="50000"/></blipFill></bgPr></bg><spTree>
+            r#"<sld {NS} show="0"><cSld><bg><bgPr><blipFill><blip r:embed="P" r:link="E"/><srcRect l="50000"/></blipFill></bgPr></bg><spTree>
  <sp><nvSpPr><nvPr><ph idx="8"/></nvPr></nvSpPr><txBody><p><r><t>中文</t></r><r><rPr b="1" u="sng"/><t>测试 Asako</t></r></p></txBody></sp>
  <grpSp><grpSpPr><xfrm rot="5400000"><off x="3810000" y="1905000"/><ext cx="1270000" cy="1270000"/><chOff x="0" y="0"/><chExt cx="2540000" cy="2540000"/></xfrm></grpSpPr>
  <sp><spPr><xfrm><off x="0" y="1270000"/><ext cx="1016000" cy="635000"/></xfrm><solidFill><srgbClr val="00FF00"/></solidFill></spPr></sp></grpSp>
@@ -173,6 +173,11 @@ fn inherited_geometry_search_and_raster() -> Result<()> {
         assert_eq!(first.section, "起点");
         assert_eq!(first.title, "中文测试 Asako");
         assert_eq!(first.notes, "备注");
+        assert_eq!(first.linked_images[0].relationship_id, "E");
+        assert_eq!(
+            first.linked_images[0].target,
+            "https://example.org/a%20b.png"
+        );
         assert_eq!(first.warnings, [Warning::Object]);
         assert_eq!(deck.slides[1].id, 275);
     }

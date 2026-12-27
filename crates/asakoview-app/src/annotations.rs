@@ -177,6 +177,10 @@ struct History {
 }
 #[derive(Default)]
 pub struct Notes {
+    // 生命周期同 PDF 句柄；投影与实际笔记分开，仅在原子提交成功后交换。
+    pub edits: HashMap<DocumentId, pdf_edit::PdfEditSession>,
+    // 原件已经替换、两次重开都未成功的旧句柄不可继续渲染或写回。
+    pub reopen: HashSet<DocumentId>,
     // 同一页原位修改也要刷新进度轨，不能只比较标注总数。
     pub revision: u64,
     writer: Option<Sidecar>,
@@ -189,8 +193,8 @@ pub struct Notes {
     pub memory_warning: Option<&'static str>,
     notebook: Notebook,
     histories: HashMap<DocumentId, History>,
-    error: Option<String>,
-    saving: HashSet<PathBuf>,
+    pub(crate) error: Option<String>,
+    pub(crate) saving: HashSet<PathBuf>,
 }
 pub const WRITING: &str = "正在将标注写入文档，请稍候…";
 
@@ -312,6 +316,8 @@ impl Notes {
         Ok(())
     }
     pub fn close(&mut self, id: DocumentId) {
+        self.edits.remove(&id);
+        self.reopen.remove(&id);
         self.histories.remove(&id);
     }
     pub fn can_history(&self, id: DocumentId, redo: bool) -> bool {
@@ -324,6 +330,12 @@ impl Notes {
         })
     }
     pub fn list(&self, meta: &DocumentMetadata) -> &[LocalMark] {
+        if let Some(e) = self.edits.get(&meta.id) {
+            return &e.snapshot.marks;
+        }
+        self.original(meta)
+    }
+    pub fn original(&self, meta: &DocumentMetadata) -> &[LocalMark] {
         if meta.kind == DocumentKind::Presentation {
             return &[];
         }
@@ -342,6 +354,10 @@ impl Notes {
     ) -> anyhow::Result<()> {
         use Annotate::*;
         anyhow::ensure!(s.capabilities().canvas_annotations, tr("演示文稿为只读"));
+        anyhow::ensure!(
+            !self.edits.values().any(|e| e.original.path == s.meta.path),
+            tr("请先完成 PDF 编辑")
+        );
         if self.paused {
             anyhow::bail!(tr("备份期间暂停修改标注"));
         }
@@ -659,23 +675,90 @@ impl WorkspaceWindow {
         }
         pins
     }
+    // 输入即同步到所属标签，不能等清 Modal 才猜测刚才编辑的是哪一本。
+    pub fn stage_note(&self, cx: &mut App) {
+        let (Modal::Note(key), Some(id)) = (self.modal, self.nav.reading()) else {
+            return;
+        };
+        let Some((tab, book)) = self.note_owner else {
+            return;
+        };
+        if tab != id {
+            return;
+        }
+        let a = state(cx);
+        let Some(s) = a
+            .sessions
+            .get_mut(&id)
+            .and_then(TabEntry::pdf_mut)
+            .filter(|s| s.meta.id == book)
+        else {
+            return;
+        };
+        let body = self.field.value.clone();
+        let existed = key.and_then(|k| a.notes.list(&s.meta).iter().find(|m| m.annotation.id == k));
+        if body.is_empty() && key.is_none()
+            || existed
+                .is_some_and(|m| matches!(&m.annotation.mark,Mark::Note{text,..} if *text==body))
+        {
+            s.note_draft = None;
+            return;
+        }
+        let mut insert = s.note_draft.as_ref().and_then(|d| d.insert.clone());
+        if key.is_none()
+            && insert.is_none()
+            && let (Some((page, _)), Some(r)) = (&s.selection.text, s.selection.lines.first())
+        {
+            insert = Some(Annotation {
+                id: 0,
+                page: *page,
+                color: Color::Amber,
+                mark: Mark::Note {
+                    position: (r.x, r.y),
+                    text: String::new(),
+                },
+            });
+        }
+        if let Some(Annotation {
+            mark: Mark::Note { text, .. },
+            ..
+        }) = &mut insert
+        {
+            *text = body.trim().into();
+        }
+        s.note_draft = Some(Box::new(Draft {
+            key,
+            book,
+            body,
+            insert,
+            revision: pdf_edit::revision(),
+            composing: self.field.is_composing(),
+        }));
+    }
+    pub fn restore_note(&mut self, id: TabId, cx: &App) {
+        if let Some(d) = tab(cx, id).pdf().and_then(|s| s.note_draft.as_ref()) {
+            self.note_owner = Some((id, d.book));
+            self.modal = Modal::Note(d.key);
+            self.field = Default::default();
+            self.field.set(&d.body);
+        }
+    }
     pub fn commit_note(&mut self, key: Option<u64>, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.nav.reading() else {
             return false;
         };
-        let body = self.field.value.trim();
-        if body.is_empty() || self.field.is_composing() {
+        let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
+            return false;
+        };
+        if self.note_owner != Some((id, s.meta.id)) || self.modal != Modal::Note(key) {
+            return false;
+        }
+        if self.field.value.trim().is_empty() || self.field.is_composing() {
             self.notify(tr("请先完成备注输入"), cx);
             return false;
         }
-        let a = state(cx);
-        let Some(s) = a.sessions[&id].pdf() else {
-            return false;
-        };
-        if let Err(e) = a
-            .notes
-            .commit(s, Annotate::Save, Some((key, body.into())), None)
-        {
+        self.stage_note(cx);
+        if let Err(e) = save_note(id, cx) {
             self.notify(trf!("标注未保存：{e:#}", [e]), cx);
             return false;
         }
@@ -691,6 +774,11 @@ impl WorkspaceWindow {
         let marks = app(cx).notes.list(&s.meta);
         match action {
             Note(existing) => {
+                if s.note_draft.is_some() {
+                    self.restore_note(id, cx);
+                    return;
+                }
+                self.note_owner = Some((id, s.meta.id));
                 self.field = Default::default();
                 if let Some(key) = existing
                     && let Some(m) = marks.iter().find(|m| m.annotation.id == key)
@@ -734,6 +822,7 @@ impl WorkspaceWindow {
                     }
                 };
                 let s = edit(cx, id);
+                s.remember_jump();
                 let start = s.displayed();
                 s.jump(page);
                 if let Some(r) = anchor {
@@ -823,6 +912,8 @@ impl WorkspaceWindow {
         let screen = w.viewport_size();
         let (x, y) = if editing {
             (left + 8., top + 8.)
+        } else if note && s.selection.text.is_none() {
+            (left + 8., top + 8.)
         } else {
             let (page, _) = s.selection.text.as_ref()?;
             if !note && !s.pages(v).contains(page) {
@@ -887,9 +978,9 @@ impl WorkspaceWindow {
                     cx,
                 ))
                 .child(self.button_in(
-                    anim::IconId("selection", "close", 0),
-                    tr("取消备注|Esc"),
-                    Cmd::Cancel,
+                    anim::IconId("selection", "delete", 0),
+                    tr("放弃备注草稿"),
+                    Cmd::DiscardNote,
                     false,
                     cx,
                 ));
@@ -1104,6 +1195,30 @@ impl Notes {
             |l| l.dirty,
         )
     }
+    pub fn edited(
+        &mut self,
+        meta: &DocumentMetadata,
+        snapshot: &asakoview_core::pdf_edit::EditSnapshot,
+    ) -> anyhow::Result<()> {
+        if snapshot.marks.is_empty()
+            && !self.notebook.layers.contains_key(&meta.path)
+            && self.original(meta).is_empty()
+        {
+            return Ok(());
+        }
+        let after = snapshot.marks.clone();
+        let before = self
+            .notebook
+            .books
+            .insert(meta.path.clone(), after.clone())
+            .unwrap_or_default();
+        self.histories.remove(&meta.id);
+        self.revision += 1;
+        self.notebook
+            .layers
+            .insert(meta.path.clone(), snapshot.committed_layer());
+        self.enqueue(&meta.path, Some(Edit { before, after }))
+    }
     fn saved(
         &mut self,
         meta: &DocumentMetadata,
@@ -1192,6 +1307,9 @@ impl WorkspaceWindow {
                 return self.export_deck(source, target.path, cx);
             }
             return self.notify(tr("演示文稿为只读"), cx);
+        }
+        if a.notes.edits.values().any(|e| e.original.path == meta.path) {
+            return self.notify(tr("请先完成 PDF 编辑"), cx);
         }
         if let Some(e) = a.notes.error.clone() {
             return self.notify(e, cx);
@@ -1445,4 +1563,36 @@ mod persistence {
         assert_eq!(notes.list(&s.meta).len(), 1);
         Ok(())
     }
+}
+
+/// 临时备注保存锚点而非整页 PageText；拆窗时随 TabEntry 移交。
+pub struct Draft {
+    pub book: DocumentId,
+    pub key: Option<u64>,
+    pub body: String,
+    pub revision: u64,
+    insert: Option<Annotation>,
+    composing: bool,
+}
+pub fn save_note(id: TabId, cx: &mut App) -> anyhow::Result<()> {
+    let a = state(cx);
+    let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
+    let Some(d) = s.note_draft.as_ref() else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        d.book == s.meta.id
+            && !d.composing
+            && !d.body.trim().is_empty()
+            && (d.key.is_some() || d.insert.is_some()),
+        tr("请先完成备注输入")
+    );
+    a.notes.commit(
+        s,
+        Annotate::Save,
+        Some((d.key, d.body.trim().into())),
+        d.insert.clone(),
+    )?;
+    s.note_draft = None;
+    Ok(())
 }

@@ -1,0 +1,387 @@
+//! 逐页制作，按页交还 worker；正文、ZIP 与媒体均写入同卷临时文件。
+//! 多页图片作为新目录一次发布。取消只丢弃本次任务拥有的临时文件。
+mod blocks;
+mod docx;
+
+use super::*;
+use PdfExportFormat::*;
+use asakoview_core::annotation::Mark;
+use blocks::Block;
+use image::{
+    ExtendedColorType, ImageEncoder,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+fn encode(file: &mut File, mut raster: Raster, format: PdfExportFormat, quality: u8) -> Result<()> {
+    let mut out = BufWriter::new(file);
+    let (w, h) = (raster.width, raster.height);
+    // 已在白底绘制，直接在 BGRA 缓冲中就地收拢成 RGB，避免另分配一幅全页位图。
+    let rgb = &mut raster.bgra;
+    for i in 0..rgb.len() / 4 {
+        let [b, g, r] = [rgb[i * 4], rgb[i * 4 + 1], rgb[i * 4 + 2]];
+        rgb[3 * i..3 * i + 3].copy_from_slice(&[r, g, b]);
+    }
+    rgb.truncate(w as usize * h as usize * 3);
+    match format {
+        Png => PngEncoder::new(&mut out).write_image(rgb, w, h, ExtendedColorType::Rgb8)?,
+        Jpeg => {
+            ensure!(w <= 65535 && h <= 65535, "JPEG 单边不能超过 65535 像素");
+            JpegEncoder::new_with_quality(&mut out, quality).encode(
+                rgb,
+                w,
+                h,
+                ExtendedColorType::Rgb8,
+            )?;
+        }
+        Webp => {
+            ensure!(w <= 16383 && h <= 16383, "WebP 单边不能超过 16383 像素");
+            let encoder = webp::Encoder::from_rgb(rgb, w, h);
+            let bytes = encoder
+                .encode_simple(quality == 100, quality as f32)
+                .map_err(|e| anyhow::anyhow!("WebP 编码失败：{e:?}"))?;
+            out.write_all(&bytes)?;
+        }
+        _ => unreachable!(),
+    }
+    out.flush()?;
+    Ok(())
+}
+fn selected(s: &EditSnapshot, opts: &PdfExportOptions) -> Result<Vec<usize>> {
+    let n = s.pages.len();
+    ensure!(n > 0, "没有页面可导出");
+    if opts.ranges.is_empty() {
+        return Ok((0..n).collect());
+    }
+    let mut seen = vec![false; n];
+    let mut list = vec![];
+    for range in &opts.ranges {
+        ensure!(!range.is_empty() && *range.end() < n, "导出范围越界或为空");
+        for i in range.clone() {
+            ensure!(!seen[i], "重复选择第 {} 页", i + 1);
+            seen[i] = true;
+            list.push(i);
+        }
+    }
+    Ok(list)
+}
+
+fn check(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(crate::Cancelled.into());
+    }
+    Ok(())
+}
+
+pub(crate) struct Task<'a> {
+    pdfium: &'a Pdfium,
+    path: PathBuf,
+    doc: PdfDocument<'a>,
+    s: Arc<EditSnapshot>,
+    opts: PdfExportOptions,
+    cancel: Arc<AtomicBool>,
+    selected: Vec<usize>,
+    marks: BTreeMap<usize, Vec<usize>>,
+    at: usize,
+    output: Output,
+}
+
+struct Output {
+    word: Option<docx::Word>,
+    file: tempfile::NamedTempFile,
+    assets: tempfile::TempDir,
+    media: usize,
+    multi: bool,
+    nonempty: bool,
+}
+impl<'a> Task<'a> {
+    pub fn start(
+        pdfium: &'a Pdfium,
+        path: PathBuf,
+        s: Arc<EditSnapshot>,
+        opts: PdfExportOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<Self>> {
+        check(&cancel)?;
+        let selected = selected(&s, &opts)?;
+        ensure!(
+            !opts.output.try_exists()?,
+            "导出目标已存在，请选择新文件或新目录"
+        );
+        let mut file = save::stage(&opts.output)?;
+        if opts.format == Pdf {
+            stage_pdf(
+                pdfium,
+                &path,
+                &s,
+                &selected,
+                opts.include_annotations,
+                &mut file,
+                &|| check(&cancel),
+            )?;
+            check(&cancel)?;
+            save::publish(
+                file.into_temp_path(),
+                &path,
+                &opts.output,
+                None,
+                s.source_stamp,
+            )?;
+            return Ok(None);
+        }
+        let doc = pdfium.load_pdf_from_file(&path, None)?;
+        ensure!(
+            unsafe { pdfium.bindings().FPDF_GetDocPermissions(doc_handle(&doc)) } & 16 != 0,
+            "此 PDF 不允许提取"
+        );
+        if matches!(opts.format, Png | Jpeg | Webp)
+            || (opts.include_images && matches!(opts.format, Markdown | Docx))
+        {
+            ensure!(opts.dpi > 0, "DPI 无效");
+        }
+        if matches!(opts.format, Jpeg | Webp) {
+            ensure!((1..=100).contains(&opts.quality), "图片质量无效");
+        }
+        let assets = tempfile::tempdir_in(file.path().parent().context("导出目录不存在")?)?;
+        let word = if opts.format == Docx {
+            Some(docx::Word::new(file.reopen()?)?)
+        } else {
+            None
+        };
+        let multi = matches!(opts.format, Png | Jpeg | Webp) && selected.len() > 1;
+        let output = Output {
+            word,
+            file,
+            assets,
+            media: 0,
+            multi,
+            nonempty: false,
+        };
+        let mut marks = BTreeMap::<usize, Vec<usize>>::new();
+        if opts.include_annotations {
+            for (i, m) in s.marks.iter().enumerate() {
+                ensure!(m.annotation.page < s.pages.len(), "标注页码越界");
+                marks.entry(m.annotation.page).or_default().push(i);
+            }
+        }
+        Ok(Some(Self {
+            pdfium,
+            path,
+            doc,
+            s,
+            opts,
+            cancel,
+            selected,
+            marks,
+            at: 0,
+            output,
+        }))
+    }
+
+    /// 返回 true 表示还有下一页。每一步只保留本页源句柄，未编辑的原页复用干净文件流。
+    pub fn step(&mut self) -> Result<bool> {
+        check(&self.cancel)?;
+        let i = self.selected[self.at];
+        let slot = &self.s.pages[i];
+        let src = self.s.source(slot)?;
+        pages::check_asset(src)?;
+        let changes = self.s.changes.get(&slot.id);
+        let marks: Vec<_> = self
+            .marks
+            .get(&i)
+            .into_iter()
+            .flatten()
+            .map(|&i| &self.s.marks[i])
+            .collect();
+        let mirror = has_layer(&self.s, slot)? || !marks.is_empty();
+        let temporary;
+        let (doc, index) = if let PageSource::Original { index } = src
+            && changes.is_none()
+            && !mirror
+            && slot.turn == Rotation::R0
+        {
+            (&self.doc, *index)
+        } else {
+            temporary = single(self.pdfium, &self.path, &self.s, slot)?;
+            (&temporary.0, temporary.1)
+        };
+        let b = self.pdfium.bindings();
+        let raw = doc_handle(doc);
+        // 新建图片页、空白页没有外部 PDF 权限字典，不能把 0 当成用户拒绝提取。
+        if matches!(src, PageSource::ImportedPdf { .. }) {
+            ensure!(
+                unsafe { b.FPDF_GetDocPermissions(raw) } & 16 != 0,
+                "源页禁止提取"
+            );
+        }
+        let page = doc.pages().get(index.try_into()?)?;
+        let mut fonts = font::Fonts::new(b, raw, changes.into_iter());
+        if let Some(changes) = changes {
+            apply::apply(raw, &page, slot.id, changes, &mut fonts)?;
+        }
+        rotate(&page, slot.turn)?;
+        if mirror {
+            save::replace_marks(
+                b,
+                b.get_handle_from_page(&page),
+                &self.s.original_layer.prefix(),
+                &marks,
+            )?;
+        }
+        check(&self.cancel)?;
+        self.output
+            .write_page(&page, slot.id, &self.opts, self.at, &marks, &self.cancel)?;
+        pages::check_asset(src)?;
+        self.at += 1;
+        Ok(self.at < self.selected.len())
+    }
+    pub fn finish(self) -> Result<()> {
+        let Output {
+            word,
+            file,
+            assets,
+            media,
+            multi,
+            nonempty,
+        } = self.output;
+        let dest = &self.opts.output;
+        check(&self.cancel)?;
+        if let Some(word) = word {
+            word.finish(assets.path(), media, &|| check(&self.cancel))?;
+        }
+        if matches!(self.opts.format, Txt | Markdown | Docx) {
+            ensure!(nonempty, "没有可导出的文字或图片");
+        }
+        file.as_file().sync_all()?;
+        ensure!(
+            save::stamp(&self.path)? == self.s.source_stamp,
+            asakoview_core::FileIssue::PdfChanged
+        );
+        ensure!(!dest.try_exists()?, "导出目标已出现");
+        check(&self.cancel)?;
+        if multi {
+            fs::rename(assets.path(), dest)?;
+            return Ok(());
+        }
+        let media_dir = dest.with_extension("assets");
+        let publish_assets = self.opts.format == Markdown && media > 0;
+        if publish_assets {
+            ensure!(!media_dir.try_exists()?, "Markdown 素材目录已存在");
+            fs::rename(assets.path(), &media_dir)?;
+        }
+        if let Err(e) = file.persist_noclobber(dest) {
+            // 若最后一刻出现同名文件，回收本任务刚发布的素材，不删除用户原有目录。
+            if publish_assets {
+                fs::rename(media_dir, assets.path())?;
+            }
+            return Err(e.error.into());
+        }
+        Ok(())
+    }
+}
+impl Output {
+    fn write_page(
+        &mut self,
+        page: &PdfPage<'_>,
+        id: PageId,
+        opts: &PdfExportOptions,
+        at: usize,
+        marks: &[&LocalMark],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let file = self.file.as_file_mut();
+        let notes = marks.iter().filter_map(|m| match &m.annotation.mark {
+            Mark::Note { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        match opts.format {
+            Png | Jpeg | Webp => {
+                let raster = renderer::render_export_page(page, opts.dpi)?;
+                check(cancel)?;
+                if self.multi {
+                    let ext = match opts.format {
+                        Png => "png",
+                        Jpeg => "jpg",
+                        _ => "webp",
+                    };
+                    let mut page_file =
+                        File::create(self.assets.path().join(format!("{:06}.{ext}", at + 1)))?;
+                    encode(&mut page_file, raster, opts.format, opts.quality)?;
+                    page_file.sync_all()?;
+                } else {
+                    encode(file, raster, opts.format, opts.quality)?;
+                }
+            }
+            Txt => {
+                if at > 0 {
+                    write!(file, "\n\n")?
+                }
+                let text = page.text()?.all().replace("\r\n", "\n").replace('\r', "\n");
+                self.nonempty |= !text.trim().is_empty();
+                write!(file, "{text}")?;
+                for note in notes {
+                    write!(file, "\n{note}")?;
+                    self.nonempty |= !note.trim().is_empty();
+                }
+            }
+            Markdown | Docx => {
+                if at > 0
+                    && let Some(w) = &mut self.word
+                {
+                    w.new_page()?
+                }
+                let mut blocks = blocks::reflow(page, id, opts.include_images)?;
+                blocks.extend(notes.map(|s| Block::Paragraph(s.to_owned())));
+                self.nonempty |= !blocks.is_empty();
+                for block in blocks {
+                    check(cancel)?;
+                    if let Block::Image(r) = &block {
+                        self.media += 1;
+                        let name = format!("image{}.png", self.media);
+                        let scale = opts.dpi as f64 / 72.;
+                        let region = Region {
+                            scale,
+                            x: (r.x * scale).floor() as _,
+                            y: (r.y * scale).floor() as _,
+                            width: (r.width * scale).ceil() as _,
+                            height: (r.height * scale).ceil() as _,
+                        };
+                        let raster = renderer::region(page, region)?;
+                        let mut img = File::create(self.assets.path().join(&name))?;
+                        encode(&mut img, raster, Png, opts.quality)?;
+                        if self.word.is_none() {
+                            img.sync_all()?;
+                            let path = opts.output.with_extension("assets");
+                            let folder = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .context("素材路径非法")?;
+                            let folder = folder
+                                .replace('%', "%25")
+                                .replace('#', "%23")
+                                .replace(' ', "%20")
+                                .replace('(', "%28")
+                                .replace(')', "%29");
+                            writeln!(file, "![{}]({folder}/{name})\n", at + 1)?;
+                        }
+                    }
+                    if let Some(w) = &mut self.word {
+                        w.block(&block, self.media)?
+                    } else if !matches!(block, Block::Image(_)) {
+                        blocks::markdown(file, &block)?;
+                    }
+                }
+            }
+            Pdf => unreachable!(),
+        }
+        Ok(())
+    }
+}

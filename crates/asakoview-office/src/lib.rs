@@ -29,6 +29,7 @@ pub enum Layout {
 }
 pub struct OfficeFile {
     pub layout: Layout,
+    signed: bool,
     source: std::path::PathBuf,
     // 独立的压缩包快照。外部覆盖时仍可以从打开时的版本“另存为”，
     // 不将新磁盘文件中的表格、图片和用户正在编辑的旧正文混合。
@@ -116,6 +117,48 @@ fn patch(source: &str, mut changes: Changes) -> Result<String> {
     Ok(out)
 }
 
+fn signature_part(name: &str) -> bool {
+    name.trim_start_matches('/')
+        .split_once('/')
+        .is_some_and(|(dir, _)| dir.eq_ignore_ascii_case("_xmlsignatures"))
+}
+
+/// 另存时旧签名不再覆盖新正文。仅删除签名目录、根关系与对应的类型声明。
+fn unsigned_copy(package: &mut Package, parts: &mut Parts) -> Result<()> {
+    for name in ["_rels/.rels", "[Content_Types].xml"] {
+        if package.index_for_name(name).is_none() {
+            continue;
+        }
+        let source = xml(package, name)?;
+        let doc = Document::parse(&source)?;
+        let changes: Changes = doc
+            .root_element()
+            .children()
+            .filter(|n| match n.tag_name().name() {
+                "Relationship" => {
+                    n.attribute("Target").is_some_and(signature_part)
+                        || n.attribute("Type")
+                            .is_some_and(|s| s.ends_with("/digital-signature/origin"))
+                }
+                "Default" | "Override" => {
+                    n.attribute("PartName").is_some_and(signature_part)
+                        || n.attribute("ContentType").is_some_and(|s| {
+                            s.starts_with(
+                                "application/vnd.openxmlformats-package.digital-signature-",
+                            )
+                        })
+                }
+                _ => false,
+            })
+            .map(|n| (n.range(), String::new()))
+            .collect();
+        if !changes.is_empty() {
+            parts.insert(name.into(), patch(&source, changes)?);
+        }
+    }
+    Ok(())
+}
+
 impl OfficeFile {
     pub fn load(path: &Path) -> Result<(Self, String)> {
         if Self::legacy(path) {
@@ -130,11 +173,9 @@ impl OfficeFile {
         ensure!(stamp(path)? == original, "打开期间文档已更改，请重新打开");
         let mut zip = ZipArchive::new(snapshot.reopen()?)
             .context("无法读取 Office 文件，请确认文件完整且未加密")?;
-        ensure!(
-            !zip.file_names()
-                .any(|name| name.is_ok_and(|s| s.starts_with("_xmlsignatures/"))),
-            "此文件带有数字签名，请在 Office 中编辑"
-        );
+        let signed = zip
+            .file_names()
+            .any(|name| name.is_ok_and(|s| signature_part(&s)));
         let (layout, text) = if path
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("docx"))
@@ -146,12 +187,17 @@ impl OfficeFile {
         Ok((
             Self {
                 layout,
+                signed,
                 stamp: original,
                 source: path.into(),
                 snapshot: snapshot.into_temp_path(),
             },
             text,
         ))
+    }
+    /// 包含数字签名部件的原件只读；此标志不表示证书已经过验证。
+    pub fn is_signed(&self) -> bool {
+        self.signed
     }
     pub fn sheets(&self) -> &[Sheet] {
         match &self.layout {
@@ -182,6 +228,10 @@ impl OfficeFile {
             || target
                 .canonicalize()
                 .is_ok_and(|p| self.source.canonicalize().is_ok_and(|s| s == p));
+        ensure!(
+            !(same && self.signed),
+            "原件受数字签名保护，不能覆盖。请按 Ctrl+Shift+S 另存为不含签名的副本"
+        );
         let expected = if same { Some(self.stamp) } else { expected };
         ensure!(
             !text.chars().any(|c| c < ' ' && !matches!(c, '\n' | '\t')),
@@ -191,7 +241,7 @@ impl OfficeFile {
             ensure!(!meta.permissions().readonly(), WriteIssue::ReadOnly);
         }
         let mut package = ZipArchive::new(File::open(&self.snapshot)?)?;
-        let (suffix, parts) = match &self.layout {
+        let (suffix, mut parts) = match &self.layout {
             Layout::Word(_) => (".docx", word::update(&mut package, text)?),
             Layout::Workbook(sheets) => (".xlsx", sheet::update(&mut package, sheets, text)?),
         };
@@ -201,6 +251,9 @@ impl OfficeFile {
                 .is_some_and(|e| e.eq_ignore_ascii_case(&suffix[1..])),
             "请保存为 {suffix} 文件"
         );
+        if self.signed {
+            unsigned_copy(&mut package, &mut parts)?;
+        }
         let parent = target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -212,6 +265,9 @@ impl OfficeFile {
         let mut writer = ZipWriter::new(temp.as_file_mut());
         for i in 0..package.len() {
             let part = package.by_index(i)?;
+            if self.signed && signature_part(part.name()?.as_ref()) {
+                continue;
+            }
             if let Some(s) = parts.get(part.name()?.as_ref()) {
                 writer.start_file(
                     part.name()?,

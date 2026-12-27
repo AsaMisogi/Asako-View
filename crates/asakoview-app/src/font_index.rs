@@ -36,8 +36,8 @@ pub enum Index {
     Ready(Vec<Family>),
 }
 pub struct Family {
-    name: String,
-    label: String,
+    pub(crate) name: String,
+    pub(crate) label: String,
     key: String,
 }
 fn key(s: &str) -> String {

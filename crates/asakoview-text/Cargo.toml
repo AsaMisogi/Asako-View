@@ -17,7 +17,7 @@ ratex-parser.workspace = true
 ratex-layout.workspace = true
 ratex-types.workspace = true
 ratex-svg.workspace = true
-merman.workspace = true
+merman = { workspace = true, features = ["parity-svg"] }
 serde_json.workspace = true
 tempfile.workspace = true
 

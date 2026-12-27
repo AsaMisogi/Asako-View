@@ -1,7 +1,7 @@
 //! 每栏独立管理标签顺序及当前页，文档仍由窗口统一持有；调整宽度只改相邻两栏，不复制正文、历史、动画或缓存。
 use super::*;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
-const GAP: f32 = 6.;
+pub(crate) const GAP: f32 = 6.;
 /// 每帧只从活动栏采样一次。横向按内容宽度、纵向按可滚动进度传递增量，
 /// 保留手动对齐时的起点；跟随者不发事件，避免两栏互相追赶。
 #[derive(Clone, Copy)]
@@ -288,23 +288,49 @@ impl Split {
         // 列表的最终高度在绘制时才可知，最后一帧也要有机会同步修正。
         w.request_animation_frame();
     }
+    #[cfg(test)]
     pub fn layout(&mut self, host: chrome_layout::Rect, bar: f32, aspects: Option<&[f32]>) {
-        let width = if self.stacked { host.h } else { host.w };
+        self.layout_at(host, bar, aspects, f32::from(aspects.is_none()));
+    }
+    fn layout_at(
+        &mut self,
+        host: chrome_layout::Rect,
+        bar: f32,
+        aspects: Option<&[f32]>,
+        open: f32,
+    ) {
         // 隔条拖动、轴向切换和窗口缩放产生的是重排，不是用户在滚动。
         let previous = self.rects.get(self.active).copied();
         let old_bar = self.bar;
         self.bar = bar;
-        let gap = if aspects.is_some() { 0. } else { GAP };
-        let weights = aspects.unwrap_or(&self.weights);
+        Self::rectangles(
+            host,
+            self.stacked,
+            aspects.unwrap_or(&self.weights),
+            open,
+            aspects.is_some(),
+            &mut self.rects,
+        );
+        if previous != self.rects.get(self.active).copied() || old_bar != bar {
+            self.reset_sync();
+        }
+    }
+    // 拖放预览与最终落点共用权重分配、间隔、最小宽和舍入；正式排版复用已有容量。
+    fn rectangles(
+        host: chrome_layout::Rect,
+        stacked: bool,
+        weights: &[f32],
+        open: f32,
+        animating: bool,
+        rects: &mut Vec<Bounds<Pixels>>,
+    ) {
+        let width = if stacked { host.h } else { host.w };
+        let gap = GAP * open;
         let n = weights.len();
         let mut space = (width - gap * (n - 1) as f32).max(1.);
-        let min = if aspects.is_some() {
-            0.
-        } else {
-            (if self.stacked { 120f32 } else { 240f32 }).min(space / n as f32)
-        };
+        let min = (if stacked { 120f32 } else { 240f32 }).min(space / n as f32) * open;
         let mut total = weights.iter().sum::<f32>().max(1e-6);
-        self.rects.clear();
+        rects.clear();
         let mut left = 0.;
         for (i, &weight) in weights.iter().enumerate() {
             let after = (n - i - 1) as f32;
@@ -312,14 +338,10 @@ impl Split {
                 space.max(0.)
             } else {
                 let share = space * weight / total.max(1e-6);
-                let ideal = if aspects.is_some() {
-                    share
-                } else {
-                    share.round()
-                };
+                let ideal = if animating { share } else { share.round() };
                 ideal.clamp(min, (space - min * after).max(min))
             };
-            let rect = if self.stacked {
+            let rect = if stacked {
                 chrome_layout::Rect {
                     y: host.y + left,
                     h: w,
@@ -332,13 +354,10 @@ impl Split {
                     ..host
                 }
             };
-            self.rects.push(rect.bounds());
+            rects.push(rect.bounds());
             left += w + gap;
             space -= w;
             total -= weight;
-        }
-        if previous != self.rects.get(self.active).copied() || old_bar != bar {
-            self.reset_sync();
         }
     }
     fn axis(&self, i: usize) -> (f32, f32) {
@@ -441,23 +460,28 @@ impl WorkspaceWindow {
     /// 先解出本帧外框，再切标签和内容。贴图模式没有标签、隔条，按内容比例分配。
     pub fn arrange_panes(&mut self, cx: &App) {
         let Some(s) = &self.split else { return };
-        let ratios = self.frame.bare.then(|| {
-            s.visible_ids()
+        let open = self.frame.open();
+        let ratios = (open < 1.).then(|| {
+            let mut ratios = s
+                .visible_ids()
                 .map(|id| {
                     let r = self.content_ratio(id, cx) as f32;
                     if s.stacked { r.recip() } else { r }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // 贴图的自然宽高比与用户调好的分栏权重不在同一量纲，先归一再插值。
+            let total = ratios.iter().sum::<f32>();
+            let normal = s.weights.iter().sum::<f32>();
+            for (r, &weight) in ratios.iter_mut().zip(&s.weights) {
+                *r = *r / total * (1. - open) + weight / normal * open;
+            }
+            ratios
         });
-        let bar = if self.frame.bare || self.immersive_view(cx) || self.chrome.tab_rail.is_some() {
-            0.
-        } else {
-            32.
-        };
+        let bar = self.chrome.split_head;
         self.split
             .as_mut()
             .unwrap()
-            .layout(self.chrome.pane_host, bar, ratios.as_deref());
+            .layout_at(self.chrome.pane_host, bar, ratios.as_deref(), open);
     }
     pub fn leave_split(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(split) = self.split.take() {
@@ -628,26 +652,38 @@ impl WorkspaceWindow {
             .split
             .as_ref()
             .and_then(|s| s.panes.iter().position(|p| p.tabs.as_slice() == [d.tab_id]));
-        let n = self.split.as_ref().map_or(1, |s| s.panes.len()) + usize::from(from.is_none());
         let slot = slot - usize::from(from.is_some_and(|i| i < slot));
-        let stacked = d.stacked;
-        let height = (f32::from(w.viewport_size().height) - self.header(cx)) / n as f32;
-        let width = self.chrome.pane_host.w / if stacked { 1. } else { n as f32 };
+        let mut weights = self
+            .split
+            .as_ref()
+            .map_or_else(|| vec![1.], |s| s.weights.clone());
+        let added = from.map_or_else(
+            || weights.iter().sum::<f32>() / weights.len() as f32,
+            |i| weights[i],
+        );
+        if let Some(i) = from {
+            weights.remove(i);
+        }
+        let slot = slot.min(weights.len());
+        weights.insert(slot, added);
+        let mut rects = Vec::new();
+        Split::rectangles(
+            self.chrome.pane_host,
+            d.stacked,
+            &weights,
+            1.,
+            false,
+            &mut rects,
+        );
+        let b = rects[slot];
         let t = colors(cx, self.preferences(cx));
         Some(
             row()
                 .absolute()
-                .when(stacked, |d| {
-                    d.top(px(self.header(cx) + slot as f32 * height + 5.))
-                        .left(px(self.chrome.pane_host.x + 5.))
-                        .h(px((height - 10.).max(1.)))
-                })
-                .when(!stacked, |d| {
-                    d.top(px(self.header(cx) + 5.))
-                        .bottom(px(5.))
-                        .left(px(self.chrome.pane_host.x + slot as f32 * width + 5.))
-                })
-                .w(px((width - 10.).max(1.)))
+                .top(b.top() + px(5.))
+                .left(b.left() + px(5.))
+                .h((b.size.height - px(10.)).max(px(1.)))
+                .w((b.size.width - px(10.)).max(px(1.)))
                 .justify_center()
                 .rounded(px(10.))
                 .border_2()
@@ -791,16 +827,17 @@ impl WorkspaceWindow {
                     )
                 });
             body = body.child(pane);
-            if !self.frame.bare && index + 1 < ids.len() {
+            let gap = GAP * self.frame.open();
+            if gap > 0. && index + 1 < ids.len() {
                 body = body.child(
                     div()
                         .id(("split-resize", index))
                         .flex_none()
                         .when(stacked, |d| {
-                            d.w_full().h(px(GAP)).cursor(CursorStyle::ResizeUpDown)
+                            d.w_full().h(px(gap)).cursor(CursorStyle::ResizeUpDown)
                         })
                         .when(!stacked, |d| {
-                            d.w(px(GAP)).h_full().cursor(CursorStyle::ResizeLeftRight)
+                            d.w(px(gap)).h_full().cursor(CursorStyle::ResizeLeftRight)
                         })
                         .bg(t.line)
                         .hover(move |d| d.bg(t.accent))

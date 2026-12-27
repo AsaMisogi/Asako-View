@@ -2,7 +2,12 @@
 //! 不在保存时 trim 或额外补行，这样用户删掉/添加末行也能精确写回。
 use anyhow::{Result, ensure};
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub enum TextEncoding {
@@ -90,6 +95,50 @@ impl LineEnding {
         }
     }
 }
+// 编辑器与当前格式共享同一份行尾表。保存时 Clone 只取当前版本的快照，
+// 此后第一次换行编辑才复制表；普通字符输入、统一换行文件均无需加锁。
+type Endings = Arc<Vec<LineEnding>>;
+#[derive(Debug, Default)]
+pub struct MixedEndings(Option<Arc<Mutex<Endings>>>);
+
+impl From<Vec<LineEnding>> for MixedEndings {
+    fn from(rows: Vec<LineEnding>) -> Self {
+        Self((!rows.is_empty()).then(|| Arc::new(Mutex::new(Arc::new(rows)))))
+    }
+}
+impl MixedEndings {
+    fn snapshot(&self) -> Option<Endings> {
+        self.0.as_ref().map(|rows| rows.lock().unwrap().clone())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|rows| rows.lock().unwrap().is_empty())
+    }
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+    pub(crate) fn splice(
+        &self,
+        range: std::ops::Range<usize>,
+        inserted: impl Iterator<Item = LineEnding>,
+    ) -> Vec<LineEnding> {
+        let mut rows = self.0.as_ref().unwrap().lock().unwrap();
+        Arc::make_mut(&mut rows).splice(range, inserted).collect()
+    }
+}
+impl Clone for MixedEndings {
+    fn clone(&self) -> Self {
+        Self(self.snapshot().map(|rows| Arc::new(Mutex::new(rows))))
+    }
+}
+impl PartialEq for MixedEndings {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+impl Eq for MixedEndings {}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileFormat {
     pub encoding: TextEncoding,
@@ -97,7 +146,7 @@ pub struct FileFormat {
     /// 有损文档允许预览，但必须由用户显式选择新格式另存。
     pub lossy: bool,
     /// 只有混合换行文件需要存逐行映射，新增行沿用首行格式。
-    pub mixed_endings: Vec<LineEnding>,
+    pub mixed_endings: MixedEndings,
 }
 #[derive(Debug)]
 pub struct DecodedText {
@@ -108,11 +157,14 @@ pub struct DecodedText {
 impl DecodedText {
     /// 解码结果直接移入缓冲，保留混合行尾等保存信息；手工构造时仍接受 CR。
     pub fn into_buffer(self) -> (crate::TextBuffer, FileFormat) {
-        let buf = if self.text.contains('\r') {
+        let mut buf = if self.text.contains('\r') {
             crate::TextBuffer::new(&self.text)
         } else {
             crate::TextBuffer::from_normalized(self.text)
         };
+        if let Some(rows) = &self.format.mixed_endings.0 {
+            buf.mixed = Some((self.format.line_ending, MixedEndings(Some(rows.clone()))));
+        }
         (buf, self.format)
     }
 }
@@ -204,7 +256,7 @@ pub fn decode_chunk_with(
             encoding,
             line_ending,
             lossy,
-            mixed_endings: endings,
+            mixed_endings: endings.into(),
         },
     })
 }
@@ -217,12 +269,13 @@ pub fn encode(text: &str, format: &FileFormat) -> Result<Vec<u8>> {
     );
     ensure!(!text.contains('\r'), "编辑缓冲应仅使用 LF 换行");
     let mut raw = String::with_capacity(text.len());
+    let endings = format.mixed_endings.snapshot();
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             raw.push_str(
-                format
-                    .mixed_endings
-                    .get(i - 1)
+                endings
+                    .as_ref()
+                    .and_then(|rows| rows.get(i - 1))
                     .unwrap_or(&format.line_ending)
                     .as_str(),
             );
@@ -400,6 +453,24 @@ mod tests {
         assert_eq!(decode(b"\xfe\xff\x4e\x2d")?.text, "中");
         assert_eq!(decode(b"\xff\xfe\x2d\x4e")?.text, "中");
         assert_eq!(decode(b"\xd6\xd0\xce\xc4")?.text, "中文");
+        Ok(())
+    }
+    #[test]
+    fn mixed_endings_follow_edits_and_save_snapshots() -> Result<()> {
+        let original = b"a\r\nb\nc\rd";
+        let (mut buf, mut fmt) = decode(original)?.into_buffer();
+        buf.replace(2..2, "x\n");
+        let snapshot = fmt.clone();
+        let text = buf.text().to_owned();
+        buf.replace(5..6, "");
+        assert_eq!(encode(buf.text(), &fmt)?, b"a\r\nx\r\nbc\rd");
+        assert_eq!(encode(&text, &snapshot)?, b"a\r\nx\r\nb\nc\rd");
+        assert!(buf.undo() && buf.undo());
+        assert_eq!(encode(buf.text(), &fmt)?, original);
+        assert!(buf.redo() && buf.redo());
+        assert_eq!(encode(buf.text(), &fmt)?, b"a\r\nx\r\nbc\rd");
+        fmt.mixed_endings.clear();
+        assert_eq!(encode(buf.text(), &fmt)?, b"a\r\nx\r\nbc\r\nd");
         Ok(())
     }
     #[test]

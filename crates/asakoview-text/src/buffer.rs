@@ -1,6 +1,6 @@
 //! 统一坐标：区间左闭右开，行、列均从 0 开始。列是 Unicode 标量数，
 //! GPUI/IME 传入的 UTF-16 码元位置另走专门的转换，不能直接当作字节下标。
-use crate::encoding::normalize;
+use crate::encoding::{LineEnding, MixedEndings, normalize};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +19,7 @@ struct Line {
 struct Edit {
     start: usize,
     removed: String,
+    removed_endings: Vec<LineEnding>,
     inserted: String,
     before: u64,
     after: u64,
@@ -36,6 +37,8 @@ impl Edit {
         {
             self.start = next.start;
             self.removed.insert_str(0, &next.removed);
+            self.removed_endings
+                .splice(0..0, next.removed_endings.iter().copied());
         } else {
             return false;
         }
@@ -48,6 +51,7 @@ impl Edit {
 pub struct TextBuffer {
     text: String,
     lines: Vec<Line>,
+    pub(crate) mixed: Option<(LineEnding, MixedEndings)>,
     revision: u64,
     saved_revision: u64,
     // undo 会回到旧版本号，新分支必须从历史最大值往后分配，不能撞上旧存盘点。
@@ -73,6 +77,7 @@ impl TextBuffer {
         Self {
             text,
             lines,
+            mixed: None,
             revision: 0,
             saved_revision: 0,
             serial: 0,
@@ -178,7 +183,12 @@ impl TextBuffer {
     }
 
     /// 仅扫描增删片段的字符。后续各行直接平移两个坐标，避免每敲一字解码整本书。
-    fn apply(&mut self, range: Range<usize>, inserted: &str) {
+    fn apply(
+        &mut self,
+        range: Range<usize>,
+        inserted: &str,
+        restore: Option<&[LineEnding]>,
+    ) -> Vec<LineEnding> {
         let start = Line {
             byte: range.start,
             utf16: self.byte_to_utf16(range.start),
@@ -193,9 +203,24 @@ impl TextBuffer {
                 l.utf16 = l.utf16 - removed_units + added_units;
             }
         }
+        let trailing = self.lines.len() - tail;
         self.lines
             .splice(first..tail, Self::starts(inserted, start));
         self.text.replace_range(range, inserted);
+        // 每个非首行的行起点，对应它前面的一个换行。撤销用原记录，新增默认沿用首行。
+        let added = self.lines.len() - trailing - first;
+        if (first != tail || added != 0)
+            && let Some((default, rows)) = &self.mixed
+        {
+            let endings = restore
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(*default))
+                .take(added);
+            return rows.splice(first - 1..tail - 1, endings);
+        }
+        Vec::new()
     }
 
     /// 返回是否改变了正文。过期或切断字符的选区会被拒绝。
@@ -218,14 +243,15 @@ impl TextBuffer {
             return false;
         }
         self.serial += 1;
-        let edit = Edit {
+        let mut edit = Edit {
+            removed_endings: vec![],
             start: range.start,
             removed: old.to_owned(),
             inserted,
             before: self.revision,
             after: self.serial,
         };
-        self.apply(range, &edit.inserted);
+        edit.removed_endings = self.apply(range, &edit.inserted, None);
         self.revision = self.serial;
         self.redo.clear();
         if !(merge && self.merging && self.undo.last_mut().is_some_and(|prev| prev.merge(&edit))) {
@@ -238,7 +264,11 @@ impl TextBuffer {
         let Some(edit) = self.undo.pop() else {
             return false;
         };
-        self.apply(edit.start..edit.start + edit.inserted.len(), &edit.removed);
+        self.apply(
+            edit.start..edit.start + edit.inserted.len(),
+            &edit.removed,
+            Some(&edit.removed_endings),
+        );
         self.revision = edit.before;
         self.redo.push(edit);
         self.end_edit_group();
@@ -248,7 +278,11 @@ impl TextBuffer {
         let Some(edit) = self.redo.pop() else {
             return false;
         };
-        self.apply(edit.start..edit.start + edit.removed.len(), &edit.inserted);
+        self.apply(
+            edit.start..edit.start + edit.removed.len(),
+            &edit.inserted,
+            None,
+        );
         self.revision = edit.after;
         self.undo.push(edit);
         self.end_edit_group();

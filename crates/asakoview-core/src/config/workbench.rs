@@ -225,7 +225,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         ),
         PdfToolbar => (
             &[
-                "side tree open save_pdf mode select hand pen highlight underline note",
+                "side tree open save_pdf pdf_edit mode select hand pen highlight underline note",
                 "!single !double !spread_order !cover_page !gap !invert",
                 READER,
                 OPTIONAL_WINDOW,
@@ -233,7 +233,11 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             ],
             "copy outline thumbnails rotate_right fit_window fit_width save_as export_text font_smaller font_larger",
         ),
-        PdfMenu | PageMenu => (
+        PdfMenu => (
+            &[FILE, "pdf_edit", PAGE_MENU, WINDOW, "reading", NAV],
+            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
+        ),
+        PageMenu => (
             &[FILE, PAGE_MENU, WINDOW, "reading", NAV],
             "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
         ),

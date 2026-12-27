@@ -23,13 +23,16 @@ pub struct Target {
 }
 impl Target {
     pub fn capture(id: TabId, cx: &App) -> Option<Self> {
-        Self::for_bar(id, cx).filter(|_| tab(cx, id).text().unwrap().flow.marked.is_none())
+        Self::for_bar(id, cx).filter(|_| {
+            let s = tab(cx, id).text().unwrap();
+            s.flow.marked.is_none() && !s.reading.viewing()
+        })
     }
     // 输入法组词期间只禁用命令，不卸载整条工具栏导致底部正文上下跳动。
     fn for_bar(id: TabId, cx: &App) -> Option<Self> {
         let s = app(cx).sessions.get(&id)?.text()?;
         let f = s.file.borrow();
-        if f.preview.md.is_none() || f.format.lossy || f.block.is_some() || s.reading.viewing() {
+        if f.preview.md.is_none() || f.format.lossy || f.block.is_some() {
             return None;
         }
         Some(Self {
@@ -54,17 +57,17 @@ pub fn items() -> Vec<(&'static str, &'static str, Choice)> {
         ("B", tr("粗体"), Apply(F::Bold)),
         ("I", tr("斜体"), Apply(F::Italic)),
         ("S", tr("删除线"), Apply(F::Strike)),
-        ("高亮", tr("高亮"), Apply(F::Highlight)),
+        (tr("高亮"), tr("高亮"), Apply(F::Highlight)),
         ("</>", tr("行内代码"), Apply(F::InlineCode)),
-        ("链接", tr("链接"), Apply(F::Link)),
+        (tr("链接"), tr("链接"), Apply(F::Link)),
         ("• ≡", tr("无序列表"), Apply(F::Bullet)),
         ("1. ≡", tr("有序列表"), Apply(F::Ordered)),
         ("☑", tr("任务列表"), Apply(F::Task)),
         ("❝", tr("引用"), Apply(F::Quote)),
         ("{ }", tr("代码块"), Apply(F::CodeBlock)),
-        ("表格", tr("插入表格"), Grid),
+        (tr("表格"), tr("插入表格"), Grid),
         ("Σ", tr("块级公式"), Apply(F::DisplayMath)),
-        ("脚注", tr("脚注"), Apply(F::Footnote)),
+        (tr("脚注"), tr("脚注"), Apply(F::Footnote)),
         ("ƒ", tr("行内公式"), Apply(F::InlineMath)),
     ]
 }
@@ -163,7 +166,7 @@ impl WorkspaceWindow {
         &self,
         target: Target,
         label: impl Into<String>,
-        tooltip: &'static str,
+        name: &'static str,
         choice: Choice,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -200,7 +203,9 @@ impl WorkspaceWindow {
             .when(choice == Choice::Apply(F::Italic), |d| d.italic())
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .child(label.into())
-            .tooltip(move |_, cx| cx.new(|_| Tip::text(tooltip.into())).into())
+            .role(gpui::Role::Button)
+            .aria_label(name)
+            .active(move |d| d.bg(t.line))
             // 窗口捕获阶段已关闭外部弹层；以本帧按下前的状态判定，不能再在松手时打开。
             .on_mouse_down(
                 MouseButton::Left,
@@ -226,6 +231,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let scale = prefs(cx).ui_font_scale;
         let syntax = target.mode == ViewMode::Reading;
+        let compact = width / scale < 420.;
         let actions = items();
         let n = capacity(width, scale, syntax, actions.len());
         let slot = px(38. * scale);
@@ -244,8 +250,10 @@ impl WorkspaceWindow {
                 .child(
                     self.format_button(
                         target,
-                        if s.reading.show_syntax {
-                            "✓ 显示语法"
+                        if compact {
+                            "</>"
+                        } else if s.reading.show_syntax {
+                            tr("✓ 显示语法")
                         } else {
                             tr("显示语法")
                         },
@@ -253,20 +261,32 @@ impl WorkspaceWindow {
                         Choice::Syntax,
                         cx,
                     )
-                    .w(px(84. * scale)),
+                    .w(px(if compact { 38. } else { 92. } * scale)),
                 )
                 .child(div().h(px(16.)).w(px(1.)).bg(t.line).mx(px(2.)));
         }
         for &(label, tip, cmd) in &actions[..n] {
             bar = bar.child(
-                self.format_button(target, label, tip, cmd, cx)
-                    .w(slot)
-                    .px_0(),
+                self.format_button(
+                    target,
+                    match cmd {
+                        Choice::Apply(F::Highlight) => "▰",
+                        Choice::Apply(F::Link) => "↗",
+                        Choice::Apply(F::Footnote) => "¹",
+                        Choice::Grid => "▦",
+                        _ => label,
+                    },
+                    tip,
+                    cmd,
+                    cx,
+                )
+                .w(slot)
+                .px_0(),
             );
         }
         if n < actions.len() {
             bar = bar.child(
-                self.format_button(target, tr("更多"), tr("更多"), Choice::Overflow(n), cx)
+                self.format_button(target, "…", tr("更多"), Choice::Overflow(n), cx)
                     .w(slot)
                     .px_0(),
             );
@@ -281,10 +301,13 @@ impl WorkspaceWindow {
             return None;
         }
         let t = theme(cx);
+        let area = s.flow.list.viewport_bounds().size;
+        let available = f32::from(area.width).min(244.);
         let mut panel = col()
             .p_2()
             .gap_1()
-            .w(px(244.))
+            .w(px(available))
+            .max_h((area.height - px(16.)).max(px(1.)))
             .max_w_full()
             .bg(t.elevated)
             .rounded_lg()
@@ -297,53 +320,115 @@ impl WorkspaceWindow {
                 let (r, c) = menu.hover;
                 panel = panel.child(
                     div()
+                        .flex_none()
                         .text_size(ui_size(13.))
                         .text_color(t.muted)
                         .child(format!("{}    {r} × {c}", tr("插入表格"))),
                 );
+                let side = ((available - 20. - 36.) / 10.).min(18.).max(5.);
                 for rows in 1..=8 {
-                    panel = panel.child(row().gap_1().children((1..=10).map(|columns| {
-                        div()
-                            .id(("table-grid", rows * 10 + columns))
-                            .size(px(18.))
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(t.line)
-                            .when(rows <= r && columns <= c, |d| {
-                                d.bg(t.soft).border_color(t.accent)
-                            })
+                    panel = panel.child(row().flex_none().gap(px(4.)).children((1..=10).map(
+                        |columns| {
+                            div()
+                                .id(("table-grid", rows * 10 + columns))
+                                .size(px(side))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(t.line)
+                                .when(rows <= r && columns <= c, |d| {
+                                    d.bg(t.soft).border_color(t.accent)
+                                })
+                                .cursor_pointer()
+                                .on_hover(cx.listener(move |_, over: &bool, _, cx| {
+                                    if *over
+                                        && let Some(s) = tab_mut(cx, id).text_mut()
+                                        && let Some(menu) = &mut s.reading.menu
+                                        && menu.hover != (rows, columns)
+                                    {
+                                        menu.hover = (rows, columns);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.format_markdown(
+                                        target,
+                                        Choice::Apply(F::Table { rows, columns }),
+                                        w,
+                                        cx,
+                                    )
+                                }))
+                        },
+                    )));
+                }
+                // 小网格用于快速选择；步进器覆盖格式引擎支持的完整 100 × 32 范围。
+                for (axis, label, n, max) in [(0, tr("行"), r, 100), (1, tr("列"), c, 32)] {
+                    let step = |plus: bool| {
+                        row()
+                            .id(("md-grid-step", axis * 2 + usize::from(plus)))
                             .cursor_pointer()
-                            .on_hover(cx.listener(move |_, over: &bool, _, cx| {
-                                if *over
-                                    && let Some(s) = tab_mut(cx, id).text_mut()
-                                    && let Some(menu) = &mut s.reading.menu
-                                    && menu.hover != (rows, columns)
+                            .w(px(28.))
+                            .h(px(24.))
+                            .justify_center()
+                            .rounded_md()
+                            .hover(move |d| d.bg(t.soft))
+                            .active(move |d| d.bg(t.line))
+                            .child(if plus { "+" } else { "−" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(menu) = tab_mut(cx, id)
+                                    .text_mut()
+                                    .and_then(|s| s.reading.menu.as_mut())
                                 {
-                                    menu.hover = (rows, columns);
+                                    let value = if axis == 0 {
+                                        &mut menu.hover.0
+                                    } else {
+                                        &mut menu.hover.1
+                                    };
+                                    *value = if plus {
+                                        (*value + 1).min(max)
+                                    } else {
+                                        value.saturating_sub(1).max(1)
+                                    };
                                     cx.notify();
                                 }
                             }))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.format_markdown(
-                                    target,
-                                    Choice::Apply(F::Table { rows, columns }),
-                                    w,
-                                    cx,
-                                )
-                            }))
-                    })));
+                    };
+                    panel = panel.child(
+                        row()
+                            .justify_between()
+                            .text_size(ui_size(12.))
+                            .child(label)
+                            .child(step(false))
+                            .child(n.to_string())
+                            .child(step(true)),
+                    );
                 }
-            }
-            Choice::Headings => {
-                panel = panel.child(row().justify_between().children((1..=6).map(|n| {
+                panel = panel.child(
                     self.format_button(
                         target,
-                        format!("H{n}"),
-                        tr("标题"),
-                        Choice::Apply(F::Heading(n)),
+                        tr("插入表格"),
+                        tr("插入表格"),
+                        Choice::Apply(F::Table {
+                            rows: r,
+                            columns: c,
+                        }),
                         cx,
                     )
-                })))
+                    .bg(t.soft),
+                );
+            }
+            Choice::Headings => {
+                panel = panel.child(row().flex_wrap().justify_between().children((1..=6).map(
+                    |n| {
+                        self.format_button(
+                            target,
+                            format!("H{n}"),
+                            tr("标题"),
+                            Choice::Apply(F::Heading(n)),
+                            cx,
+                        )
+                    },
+                )))
             }
             _ => {
                 panel = panel.child(
@@ -356,8 +441,23 @@ impl WorkspaceWindow {
                                 0
                             })
                             .map(|(_, label, choice)| {
-                                self.format_button(target, label, label, choice, cx)
-                                    .w(px(110.))
+                                let shortcut = match choice {
+                                    Choice::Apply(F::Bold) => "  Ctrl+B",
+                                    Choice::Apply(F::Italic) => "  Ctrl+I",
+                                    _ => "",
+                                };
+                                self.format_button(
+                                    target,
+                                    format!("{label}{shortcut}"),
+                                    label,
+                                    choice,
+                                    cx,
+                                )
+                                .w(px(if available < 240. {
+                                    (available - 20.).max(1.)
+                                } else {
+                                    110.
+                                }))
                             }),
                     ),
                 )
@@ -366,6 +466,8 @@ impl WorkspaceWindow {
         // 监听全窗捕获而不是仅在阅读区铺遮罩：侧栏、底栏、窗口留白也能关。
         let panel = panel
             .id("md-format-panel")
+            .overflow_y_scroll()
+            .overflow_x_hidden()
             .on_mouse_down_out(cx.listener(move |_, _, _, cx| {
                 if let Some(s) = tab_mut(cx, id).text_mut()
                     && s.reading.menu.take().is_some()

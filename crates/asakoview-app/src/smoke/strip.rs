@@ -255,7 +255,7 @@ pub(crate) fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell
                     let i = (n - 1) - step.abs_diff(n - 1);
                     drag_tab(w, cx, pos(i));
                     ensure!(
-                        tab(cx, id).picture().unwrap().index == i,
+                        tab(cx, id).picture().unwrap().indicator() == i,
                         "拖条目标错位：{i}"
                     );
                 }

@@ -1,6 +1,7 @@
-use crate::{SaveTargetExpectation, renderer, save, text};
+use crate::{SaveTargetExpectation, edit, renderer, save, text};
 use anyhow::{Context, Result, bail, ensure};
 use asakoview_core::annotation::{LocalMark, NativeLayer};
+use asakoview_core::{pdf_edit::*, tile::Region};
 use asakoview_core::{
     tile::{PaintTicket, Priority, PriorityQueue, RasterKey, ViewportGen},
     *,
@@ -13,7 +14,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -118,6 +119,17 @@ impl SearchReply {
 }
 enum Job {
     Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
+    BackgroundOpen(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
+    OpenStep,
+    Export(Arc<EditSnapshot>, PdfExportOptions, Arc<AtomicBool>, Tx<()>),
+    ExportStep,
+    ProbePage(Arc<EditSnapshot>, PageId, Tx<PdfEditProbe>),
+    PreviewPage(Arc<EditSnapshot>, PageId, Region, Tx<Raster>),
+    CommitEdit(
+        Arc<EditSnapshot>,
+        Option<(PathBuf, SaveTargetExpectation)>,
+        Tx<CommitReceipt>,
+    ),
     Save(
         DocumentId,
         Option<(PathBuf, SaveTargetExpectation)>,
@@ -187,6 +199,40 @@ impl PdfEngine {
     /// 只有应用掌握某一本地标注层时才隐藏相应的 PDF 对象；普通 open 始终显示完整 PDF。
     pub fn open_layer(&self, path: PathBuf, layer: Option<NativeLayer>) -> Reply<DocumentMetadata> {
         self.submit(Priority::VisibleTile, |tx| Job::Open(path, layer, tx))
+    }
+    /// 仅供非前台会话恢复。排在可见图块、划词和缩略图之后，不改变主动打开的延迟。
+    pub fn open_layer_background(
+        &self,
+        path: PathBuf,
+        layer: Option<NativeLayer>,
+    ) -> Reply<DocumentMetadata> {
+        self.submit(Priority::Search, |tx| Job::BackgroundOpen(path, layer, tx))
+    }
+    /// 导出当前冻结草稿到新路径。调用方置 cancel=true 撤销，不改变当前文档或脏状态。
+    pub fn export(
+        &self,
+        s: Arc<EditSnapshot>,
+        options: PdfExportOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Reply<()> {
+        self.submit(Priority::Search, |tx| Job::Export(s, options, cancel, tx))
+    }
+    /// 读取源页，不含本轮草稿。关闭接收端可撤回排队中的探测或预览。
+    pub fn probe_page(&self, s: Arc<EditSnapshot>, id: PageId) -> Reply<PdfEditProbe> {
+        self.submit(Priority::Text, |tx| Job::ProbePage(s, id, tx))
+    }
+    pub fn preview_page(&self, s: Arc<EditSnapshot>, id: PageId, region: Region) -> Reply<Raster> {
+        self.submit(Priority::VisibleTile, |tx| {
+            Job::PreviewPage(s, id, region, tx)
+        })
+    }
+    /// None 写回并原 ID 换句柄；Some 只输出副本，不改变原书状态。
+    pub fn save_edits_with_target(
+        &self,
+        s: Arc<EditSnapshot>,
+        copy: Option<(PathBuf, SaveTargetExpectation)>,
+    ) -> Reply<CommitReceipt> {
+        self.submit(Priority::VisibleTile, |tx| Job::CommitEdit(s, copy, tx))
     }
     /// 导入备份后按原 ID 重开只读句柄，所有分窗继续使用同一视口和页面索引。
     pub fn rebind(&self, id: DocumentId, layer: Option<NativeLayer>) -> Reply<()> {
@@ -309,21 +355,76 @@ struct Book<'a> {
     stamp: save::Stamp,
 }
 impl<'a> Book<'a> {
+    fn check_source(&self, s: &EditSnapshot) -> Result<()> {
+        ensure!(
+            s.source_stamp == self.stamp && save::stamp(&self.path)? == self.stamp,
+            FileIssue::PdfChanged
+        );
+        Ok(())
+    }
+    fn commit(
+        &mut self,
+        pdfium: &'a Pdfium,
+        s: &EditSnapshot,
+        copy: Option<(PathBuf, SaveTargetExpectation)>,
+    ) -> Result<CommitReceipt> {
+        self.check_source(s)?;
+        let stamp = edit::commit(
+            pdfium,
+            &self.path,
+            s,
+            copy.as_ref().map(|(p, v)| (p.as_path(), *v)),
+        )?;
+        let path = copy
+            .as_ref()
+            .map_or_else(|| self.path.clone(), |(p, _)| p.clone());
+        // 已过原子替换点。重开失败不能再回报“未写入”，否则上层可能再次插页。
+        let fresh =
+            Book::open(pdfium, path.clone(), Some(s.committed_layer())).and_then(|(book, meta)| {
+                ensure!(book.stamp == stamp, FileIssue::PdfChanged);
+                Ok((book, meta))
+            });
+        let (book, mut metadata) = match fresh {
+            Ok(result) => result,
+            Err(error) => return Ok(CommitReceipt::CommittedNeedsRecovery { path, stamp, error }),
+        };
+        if copy.is_none() {
+            metadata.id = s.document;
+            *self = book;
+        }
+        Ok(CommitReceipt::Committed { metadata, stamp })
+    }
     fn open(
         pdfium: &'a Pdfium,
         path: PathBuf,
         layer: Option<NativeLayer>,
     ) -> Result<(Self, DocumentMetadata)> {
+        let book = Self::begin_open(pdfium, path, layer)?;
+        let mut pages = Vec::with_capacity(book.doc.pages().len() as usize);
+        book.sizes(&mut pages, usize::MAX)?;
+        let info = book.metadata(pages);
+        Ok((book, info))
+    }
+    fn begin_open(pdfium: &'a Pdfium, path: PathBuf, layer: Option<NativeLayer>) -> Result<Self> {
         let stamp = save::stamp(&path)?;
         let doc = pdfium
             .load_pdf_from_file(&path, None)
             .with_context(|| format!("打开 {} 失败", path.display()))?;
-        let source = doc.pages();
-        ensure!(!source.is_empty(), "文档没有页面");
+        ensure!(!doc.pages().is_empty(), "文档没有页面");
+        Ok(Self {
+            hot: VecDeque::with_capacity(HOT_PAGES),
+            doc,
+            path,
+            original_layer: layer,
+            stamp,
+        })
+    }
+    fn sizes(&self, pages: &mut Vec<PageMetrics>, limit: usize) -> Result<bool> {
+        let source = self.doc.pages();
         // page_size 走 FPDF_GetPageSizeByIndexF，不调用 FPDF_LoadPage，也不解码整本书。
-        let mut pages = Vec::with_capacity(source.len() as usize);
-        for i in source.as_range() {
-            let rect = source.page_size(i)?;
+        let count = source.len() as usize;
+        for i in pages.len()..pages.len().saturating_add(limit).min(count) {
+            let rect = source.page_size(i.try_into()?)?;
             let (width, height) = (rect.width().value, rect.height().value);
             ensure!(
                 width.is_finite() && height.is_finite() && width > 0. && height > 0.,
@@ -335,6 +436,10 @@ impl<'a> Book<'a> {
                 height: height.into(),
             });
         }
+        Ok(pages.len() == count)
+    }
+    fn metadata(&self, pages: Vec<PageMetrics>) -> DocumentMetadata {
+        let doc = &self.doc;
         // PdfBookmarks::iter 已按深度优先遍历且能检测环；parent 只保留直接父节点。
         let mut depths = HashMap::new();
         let mut outline = vec![];
@@ -356,25 +461,15 @@ impl<'a> Book<'a> {
             depths.insert(item, depth);
         }
         let tag = |kind| doc.metadata().get(kind).map(|t| t.value().to_owned());
-        let info = DocumentMetadata {
+        DocumentMetadata {
             id: DocumentId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
-            path: path.clone(),
+            path: self.path.clone(),
             kind: DocumentKind::Pdf,
             title: tag(PdfDocumentMetadataTagType::Title),
             author: tag(PdfDocumentMetadataTagType::Author),
             pages,
             outline,
-        };
-        Ok((
-            Self {
-                hot: VecDeque::with_capacity(HOT_PAGES),
-                doc,
-                path,
-                original_layer: layer,
-                stamp,
-            },
-            info,
-        ))
+        }
     }
     fn page(&mut self, i: usize) -> Result<(&PdfPage<'a>, bool)> {
         if let Some(pos) = self.hot.iter().position(|(idx, ..)| *idx == i) {
@@ -441,6 +536,9 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
     let mut queue = PriorityQueue::default();
     let mut scratch = Vec::new();
     let mut waiting: Vec<Job> = Vec::new();
+    // 每个 ExportStep 对应 FIFO 队首的一个任务，带句柄的实际状态不经过跨线程队列。
+    let mut exports = VecDeque::new();
+    let mut opening = None;
     loop {
         // 每个原生调用之间接收新请求。没有任务时阻塞休眠，不轮询占用 CPU。
         for (p, job) in rx.try_iter() {
@@ -489,6 +587,75 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
             continue;
         }
         match job {
+            Job::Export(s, options, cancel, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                let start = books
+                    .get(&s.document)
+                    .context("文档已关闭")
+                    .and_then(|book| {
+                        book.check_source(&s)?;
+                        edit::export::Task::start(pdfium, book.path.clone(), s, options, cancel)
+                    });
+                match start {
+                    Ok(Some(task)) => {
+                        exports.push_back((task, tx));
+                        queue.push(Priority::Search, Job::ExportStep);
+                    }
+                    result => {
+                        let _ = tx.try_send(result.map(|_| ()));
+                    }
+                }
+            }
+            Job::ExportStep => {
+                let Some((mut task, tx)) = exports.pop_front() else {
+                    continue;
+                };
+                if tx.is_closed() {
+                    continue;
+                }
+                match task.step() {
+                    Ok(true) => {
+                        exports.push_back((task, tx));
+                        queue.push(Priority::Search, Job::ExportStep);
+                    }
+                    Ok(false) => {
+                        let _ = tx.try_send(task.finish());
+                    }
+                    Err(e) => {
+                        let _ = tx.try_send(Err(e));
+                    }
+                }
+            }
+            Job::ProbePage(s, id, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.try_send(books.get(&s.document).context("文档已关闭").and_then(
+                        |book| {
+                            book.check_source(&s)?;
+                            edit::probe_page(pdfium, &book.path, &s, id)
+                        },
+                    ));
+                }
+            }
+            Job::PreviewPage(s, id, region, tx) => {
+                if !tx.is_closed() {
+                    let _ = tx.try_send(books.get(&s.document).context("文档已关闭").and_then(
+                        |book| {
+                            book.check_source(&s)?;
+                            edit::preview(pdfium, &book.path, &s, id, region)
+                        },
+                    ));
+                }
+            }
+            Job::CommitEdit(s, copy, tx) => {
+                let receipt = books
+                    .get_mut(&s.document)
+                    .context("文档已关闭")
+                    .and_then(|book| book.commit(pdfium, &s, copy))
+                    .unwrap_or_else(|error| CommitReceipt::NotCommitted { error });
+                let _ = tx.try_send(Ok(receipt));
+            }
             Job::Save(id, copy, layer, marks, tx) => {
                 let result = (|| {
                     let b = books.get_mut(&id).context("文档已关闭")?;
@@ -509,6 +676,46 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     Ok(())
                 })();
                 let _ = tx.try_send(result);
+            }
+            Job::BackgroundOpen(path, layer, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                match Book::begin_open(pdfium, path, layer) {
+                    Ok(book) => {
+                        // 后续块优先于下一本后台书，故同一时刻只持有一个半开文档。
+                        opening = Some((book, Vec::new(), tx));
+                        queue.push(Priority::Thumbnail, Job::OpenStep);
+                    }
+                    Err(e) => {
+                        let _ = tx.try_send(Err(e));
+                    }
+                }
+            }
+            Job::OpenStep => {
+                let Some((book, mut sizes, tx)) = opening.take() else {
+                    continue;
+                };
+                if tx.is_closed() {
+                    continue;
+                }
+                // 只降低排队优先级仍会被超长页表占满；每 32 页交还给前台缩放。
+                match book.sizes(&mut sizes, 32) {
+                    Ok(false) => {
+                        opening = Some((book, sizes, tx));
+                        queue.push(Priority::Thumbnail, Job::OpenStep);
+                    }
+                    Ok(true) => {
+                        let info = book.metadata(sizes);
+                        let id = info.id;
+                        if tx.try_send(Ok(info)).is_ok() {
+                            books.insert(id, book);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.try_send(Err(e));
+                    }
+                }
             }
             Job::Open(path, layer, reply) => {
                 if reply.is_closed() {

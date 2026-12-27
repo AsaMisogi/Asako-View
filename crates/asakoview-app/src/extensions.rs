@@ -455,6 +455,14 @@ impl WorkspaceWindow {
 
     /// GPUI 的顶栏永远由宿主管理，插件无法盖住关闭、文件菜单和恢复入口。
     /// 最小化与弹窗仅隐藏已创建的子窗口；关签、停用、重扫、撤换首页则真正销毁。
+    #[cfg(windows)]
+    pub(crate) fn hide_extensions(&self, w: &Window) {
+        for m in self.extensions.mounts.values() {
+            if let Some(host) = &m.host {
+                host.place(w, None);
+            }
+        }
+    }
     fn surfaces_visible(&self, cx: &App) -> bool {
         self.modal == Modal::None
             && self.closing.is_none()
@@ -537,16 +545,32 @@ impl WorkspaceWindow {
         let side = self.extensions.side.clone().filter(|_| panel.is_some());
         // 细轨临展只遮住左侧相交的原生子窗。右侧面板继续显示，原布局和页面均不重建。
         let visible = self.surfaces_visible(cx);
-        let cover = if self.tab_ui.floating
-            && self.chrome.tab_rail.is_some()
-            && self.tab_ui.width.is_none()
-        {
-            f32::from(self.preferences(cx).tabs.width)
-        } else {
-            0.
+        #[cfg(windows)]
+        let visible = visible && !tray::hidden(w);
+        let main_rect = self
+            .split
+            .as_ref()
+            .map_or_else(|| self.chrome.pane_host.bounds(), |s| s.content(s.active));
+        let clear = |b: Bounds<Pixels>| {
+            self.chrome.tab_overlay_rect.is_none_or(|r| {
+                let mask = r.bounds();
+                b.right() <= mask.left()
+                    || b.left() >= mask.right()
+                    || b.bottom() <= mask.top()
+                    || b.top() >= mask.bottom()
+            })
         };
-        let main_visible = visible && self.chrome.pane_host.x >= cover;
-        let side_visible = visible && panel.is_some_and(|r| r.x >= cover);
+        // 原生 HWND 只能整块隐藏，严格按本帧浮出部分和实际子窗求交。
+        // WebHost::place 自身按矩形去重，贴边、不相交和固定展开都不闪切。
+        let main_visible = visible && clear(main_rect);
+        let side_visible = visible
+            && panel.is_some_and(|r| {
+                let mut b = r.bounds();
+                let h = px(38.).min(b.size.height);
+                b.origin.y += h;
+                b.size.height -= h;
+                clear(b)
+            });
         self.extensions.mounts.retain(|slot, m| {
             let keep = app(cx).mods.view_activation(&m.key) == Some(m.activation)
                 && match slot {
@@ -565,18 +589,7 @@ impl WorkspaceWindow {
             keep
         });
         // 原生子窗口和加载/出错时的 GPUI 占位共用同一份矩形。
-        let page = main.map(|(slot, key)| {
-            self.surface(
-                slot,
-                key,
-                self.split
-                    .as_ref()
-                    .map_or_else(|| self.chrome.pane_host.bounds(), |s| s.content(s.active)),
-                main_visible,
-                w,
-                cx,
-            )
-        });
+        let page = main.map(|(slot, key)| self.surface(slot, key, main_rect, main_visible, w, cx));
         let drawer = side.and_then(|key| {
             let t = theme(cx);
             let title = app(cx).mods.catalog.view(&key)?.2.title.clone();

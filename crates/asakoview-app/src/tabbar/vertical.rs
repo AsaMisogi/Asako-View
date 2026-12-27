@@ -8,7 +8,7 @@ type Cx<'a> = Context<'a, WorkspaceWindow>;
 impl WorkspaceWindow {
     pub(crate) fn tab_span(&self, cx: &App) -> f32 {
         let p = self.preferences(cx).tabs;
-        if self.frame.bare || self.immersive_view(cx) || p.axis != TabAxis::Vertical {
+        if self.immersive_view(cx) || p.axis != TabAxis::Vertical {
             return 0.;
         }
         if let Some(width) = self.tab_ui.width {
@@ -241,6 +241,17 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let split = self.split.as_ref().unwrap();
         let id = split.panes[i].active;
+        // 竖签挂载期间分栏头只保留裁剪后的背景，不挂第二套可拖动的列表。
+        if self.chrome.tab_visual.is_some() {
+            return row()
+                .flex_none()
+                .w_full()
+                .h(px(split.bar))
+                .overflow_hidden()
+                .bg(t.chrome)
+                .opacity(1. - self.ui.tab_rail.axis_mix.value())
+                .child(div().pl_2().truncate().child(tab(cx, id).title()));
+        }
         row()
             .flex_none()
             .w_full()
@@ -332,6 +343,8 @@ impl WorkspaceWindow {
             let pos = layout.position(i);
             let width = if vertical { view.w } else { s.length };
             let narrow = width < 64.;
+            let reveal = ((width - 44.) / 66.).clamp(0., 1.);
+            let close = ((width - 76.) / 42.).clamp(0., 1.);
             let base = row()
                 .absolute()
                 .overflow_hidden()
@@ -357,7 +370,9 @@ impl WorkspaceWindow {
                         .rounded_t(px(8.))
                 })
                 .when(narrow, |r| r.justify_center())
-                .when(!narrow, |r| r.px(px(if width >= 132. { 8. } else { 5. })));
+                .when(!vertical && !narrow, |r| {
+                    r.px(px(if width >= 132. { 8. } else { 5. }))
+                });
             match s.item {
                 Item::Pane(index) => {
                     // 细轨仅显示编号，展开后显示完整栏名；两种状态均可点栏头切换焦点。
@@ -443,14 +458,23 @@ impl WorkspaceWindow {
                     let group = nav.groups.of(id).and_then(|g| nav.groups.group(g));
                     let mut item=base.id(("tab",id)).group("tab").bg(if active{t.surface}else{t.chrome})
                         .text_color(if active{t.ink}else{t.muted}).when(!active,|r|r.hover(move|r|r.bg(t.elevated)))
-                        .when(vertical&&!narrow&&group.is_some(),|r|r.pl(px(19.)))
-                        .when(narrow||width>=100.,|r|r.child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
-                        .when(!narrow,|r|r.child(div().flex_1().min_w_0().truncate().child(short_label(&name,width))))
+                        // 图标中心固定在 x=22，标题从锚列右边渐显。宽度跨过 64/100 时
+                        // 不卸载图标，也不让组缩进和关闭键参与锚列的伸缩。
+                        .when(vertical, |r|r.justify_start().gap_0()
+                            .child(row().flex_none().justify_center().w(px(38.))
+                                .child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
+                            .child(div().flex_1().min_w_0().truncate().opacity(reveal)
+                                .when(group.is_some(), |d|d.pl(px(6.))).child(name.clone()))
+                            .when(close>0.,|r|r.child(row().flex_none().w(px(25.)).opacity(close)
+                                .child(self.close_button(id,active,cx)))))
+                        .when(!vertical,|r|r
+                            .when(narrow||width>=100.,|r|r.child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
+                            .when(!narrow,|r|r.child(div().flex_1().min_w_0().truncate().child(short_label(&name,width))))
+                            .when(width>=100.,|r|r.child(self.close_button(id,active,cx))))
                         .when(dirty,|r|{
                             let dot=self.dirty_dot(t,if active{smoke::ACTIVE_DOT}else{smoke::INACTIVE_DOT},cx);
-                            r.child(if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
+                            r.child(if vertical{dot.absolute().left(px(28.)).top(px(3.))}else if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
                         })
-                        .when(width>=100.,|r|r.child(self.close_button(id,active,cx)))
                         .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(if self.split.is_some() && active { if focused { t.accent } else { t.muted } } else { group.map_or(t.accent,|g|g.paint(t)) })
                             .when(vertical,|d|d.left_0().w(px(3.)).h(px(22.)))
                             .when(!vertical,|d|d.top_0().left(px(5.)).right(px(5.)).h(px(2.)))))
@@ -530,7 +554,7 @@ impl WorkspaceWindow {
     fn hover_rail(&mut self, inside: bool, cx: &mut Cx) {
         self.tab_ui.hover += 1;
         let token = self.tab_ui.hover;
-        if self.tab_span(cx) != 44. || !prefs(cx).tabs.hover_expand {
+        if self.frame.bare || self.tab_span(cx) != 44. || !prefs(cx).tabs.hover_expand {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -541,6 +565,7 @@ impl WorkspaceWindow {
                 if !this
                     .update(cx, |v, cx| {
                         if token != v.tab_ui.hover
+                            || v.frame.bare
                             || v.tab_span(cx) != 44.
                             || !v.preferences(cx).tabs.hover_expand
                         {
@@ -564,14 +589,11 @@ impl WorkspaceWindow {
     }
     pub(crate) fn vertical_bar(&mut self, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let mut rail = self.chrome.tab_rail.unwrap();
+        let rail = self.chrome.tab_visual.unwrap();
         let p = self.preferences(cx).tabs;
-        let floating =
-            self.tab_ui.floating && !p.pinned && p.hover_expand && self.tab_ui.width.is_none();
-        if floating {
-            rail.w = p.width.into();
-        }
+        let floating = self.chrome.tab_overlay_rect.is_some();
         let wide = rail.w > 44.;
+        let reveal = ((rail.w - 44.) / 94.).clamp(0., 1.);
         self.solve_strip(
             Rect {
                 y: rail.y + 36.,
@@ -595,35 +617,42 @@ impl WorkspaceWindow {
         let header = row()
             .flex_none()
             .h(px(36.))
-            .px_1()
-            .justify_center()
+            .overflow_hidden()
+            .pl(px(7.))
+            .child(pin)
             .when(wide, |r| {
                 r.child(
-                    div()
+                    row()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .pl_1()
-                        .text_size(ui_size(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{} · {count}", tr("标签页"))),
+                        .overflow_hidden()
+                        .opacity(reveal)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .pl_1()
+                                .text_size(ui_size(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} · {count}", tr("标签页"))),
+                        )
+                        .child(self.button_in(
+                            anim::IconId("rail-tabs", "workspace", 0),
+                            tr("智能分组"),
+                            Cmd::SmartTabs,
+                            false,
+                            cx,
+                        ))
+                        .child(self.button_in(
+                            anim::IconId("rail-tabs", "down", 0),
+                            tr("全部标签与整理"),
+                            Cmd::AllTabs,
+                            false,
+                            cx,
+                        )),
                 )
-                .child(self.button_in(
-                    anim::IconId("rail-tabs", "workspace", 0),
-                    tr("智能分组"),
-                    Cmd::SmartTabs,
-                    false,
-                    cx,
-                ))
-                .child(self.button_in(
-                    anim::IconId("rail-tabs", "down", 0),
-                    tr("全部标签与整理"),
-                    Cmd::AllTabs,
-                    false,
-                    cx,
-                ))
-            })
-            .child(pin);
+            });
         let list = self.strip_view(None, w, cx);
         let add = row()
             .id("rail-new")
@@ -631,12 +660,19 @@ impl WorkspaceWindow {
             .h(px(40.))
             .border_t_1()
             .border_color(t.line)
-            .gap_2()
-            .justify_center()
+            .overflow_hidden()
             .cursor_pointer()
             .hover(move |r| r.bg(t.soft))
-            .child(icon("plus", 16.))
-            .when(wide, |r| r.child(tr("新建标签页")))
+            .child(
+                row()
+                    .w(px(44.))
+                    .flex_none()
+                    .justify_center()
+                    .child(icon("plus", 16.)),
+            )
+            .when(wide, |r| {
+                r.child(div().truncate().opacity(reveal).child(tr("新建标签页")))
+            })
             .when(app(cx).test, |r| {
                 r.relative().child(self.probe(smoke::ADD_TAB))
             })

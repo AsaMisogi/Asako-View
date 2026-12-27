@@ -726,12 +726,22 @@ impl WorkspaceWindow {
     pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
         // 尺寸、分栏、偏好等硬限制与 Ctrl+G 共用同一判定；软退场立即停止接收滚轮。
         if !self.hud_visible(cx) {
-            self.hud_state.alpha = Default::default();
             self.hud_state.counter_wheel = Default::default();
+            if self.split.is_none()
+                && !self.frame.tiny
+                && self.preferences(cx).hud.visible(self.clean)
+            {
+                return self.hud_state.alpha.value()
+                    * self.ui.bars_open.value()
+                    * self.frame.open();
+            }
+            self.hud_state.alpha = Default::default();
             return 0.;
         }
         let show = self.hud_should_show(cx);
         self.hud_state.alpha.to(f32::from(show), 180, frame)
+            * self.ui.bars_open.value()
+            * self.frame.open()
     }
 }
 /// 设置页、菜单和命令面板在按下与松开之间都可能收到另一个窗口的卸载结果。
@@ -1644,6 +1654,7 @@ impl WorkspaceWindow {
                 (Font(1), tr("放大字号"), "font_up", "Ctrl+Alt+="),
                 (Font(-1), tr("缩小字号"), "font_down", "Ctrl+Alt+-"),
                 (Font(0), tr("重置字号"), "font_reset", "Ctrl+Alt+0"),
+                (PdfEdit, tr("编辑 PDF"), "ink", ""),
                 (SavePdf(false), tr("保存到 PDF"), "save", "Ctrl+S"),
                 (
                     SavePdf(true),
@@ -1911,6 +1922,7 @@ impl WorkspaceWindow {
                     | Modal::EncodingMenu(_)
                     | Modal::Syntax(_)
                     | Modal::Trial
+                    | Modal::PdfPanel(_)
                     | Modal::PictureMenu(..)
                     | Modal::ThemeMenu
                     | Modal::FileMenu
@@ -2013,6 +2025,9 @@ impl WorkspaceWindow {
             }
         }
         match self.modal {
+            Modal::PdfPanel(menu) => {
+                root = root.child(self.pdf_panel(menu, w, cx).opacity(alpha).mt(rise))
+            }
             Modal::EncodingMenu(mode) => {
                 root = root.child(self.encoding_menu(mode, w, cx).opacity(alpha).mt(rise))
             }

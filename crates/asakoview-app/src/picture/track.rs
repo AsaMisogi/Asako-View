@@ -121,6 +121,7 @@ impl WorkspaceWindow {
             }
             Some(Drag::Picture(Grab::Timeline(tab, slot, index))) => {
                 if blocked
+                    || !self.bars_live(cx)
                     || id != Some(tab)
                     || picture.is_none_or(|p| {
                         p.index != index
@@ -326,7 +327,7 @@ impl WorkspaceWindow {
                     let p = pic(cx, id);
                     let (text, current) = if slot == 0 {
                         let i = g.index(x, p.files.len(), p.right_to_left());
-                        (label(i, p.files.len(), p.paired(i)), i == p.index)
+                        (label(i, p.files.len(), p.paired(i)), i == p.indicator())
                     } else {
                         let Some(player) = p
                             .visible()

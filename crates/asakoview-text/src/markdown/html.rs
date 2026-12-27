@@ -81,16 +81,9 @@ fn entities(text: &str) -> String {
         .replace("&nbsp;", "\u{a0}")
         .replace("&amp;", "&")
 }
-pub(super) fn safe_url(url: &str) -> bool {
-    let s = url.trim();
-    !s.chars().any(char::is_control)
-        && s.split_once(':').is_none_or(|(scheme, _)| {
-            scheme.contains(['/', '?', '#'])
-                || matches!(
-                    scheme.to_ascii_lowercase().as_str(),
-                    "http" | "https" | "mailto"
-                )
-        })
+// 解析层只保留目标；是否允许读取、联网或跳转由应用决定。
+pub(super) fn valid_url(url: &str) -> bool {
+    !url.contains('\0')
 }
 
 #[derive(Default)]
@@ -115,6 +108,7 @@ impl InlineTags {
             style.hidden |= s.hidden;
             if s.link.is_some() {
                 style.link.clone_from(&s.link);
+                style.link_title.clone_from(&s.link_title);
             }
         }
     }
@@ -140,7 +134,7 @@ impl InlineTags {
                 "\n".into()
             }
             "img" => {
-                let url = tag.attr("src").filter(|s| safe_url(s)).unwrap_or_default();
+                let url = tag.attr("src").filter(|s| valid_url(s)).unwrap_or_default();
                 let alt = tag.attr("alt").unwrap_or_default();
                 style.image = Some(Box::new(Image {
                     url,
@@ -170,7 +164,10 @@ impl InlineTags {
                     "i" | "em" => nested.italic = true,
                     "del" | "s" => nested.strike = true,
                     "code" => nested.code = true,
-                    "a" => nested.link = tag.attr("href").filter(|s| safe_url(s)),
+                    "a" => {
+                        nested.link = tag.attr("href").filter(|s| valid_url(s));
+                        nested.link_title = tag.attr("title");
+                    }
                     "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         nested.align = tag.align().or(nested.align)
                     }

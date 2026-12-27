@@ -253,7 +253,7 @@ impl Sessions {
             !headers.contains_key(header::COOKIE),
             "session 不可与 Cookie 请求头同时使用"
         );
-        let (ticket, cookie) = self.lookup(name, root, url)?;
+        let (ticket, cookie) = self.start(name, root, url, true)?;
         if !cookie.is_empty() {
             let mut value = HeaderValue::from_str(&cookie)
                 .ok()
@@ -264,8 +264,13 @@ impl Sessions {
         Ok(ticket)
     }
 
+    /// 只收响应也要在联网前加载会话、记住当前代次，防止退出后迟到的响应恢复旧账号。
+    pub(crate) fn capture(&self, name: &str, root: &str, url: &Url) -> Result<Ticket> {
+        Ok(self.start(name, root, url, false)?.0)
+    }
+
     pub(crate) fn cookie(&self, name: &str, root: &str, url: &Url) -> Result<String> {
-        Ok(self.lookup(name, root, url)?.1)
+        Ok(self.start(name, root, url, true)?.1)
     }
 
     pub(crate) fn image_cookies(
@@ -299,7 +304,13 @@ impl Sessions {
         Ok(items)
     }
 
-    fn lookup(&self, name: &str, root: &str, url: &Url) -> Result<(Ticket, String)> {
+    fn start(
+        &self,
+        name: &str,
+        root: &str,
+        url: &Url,
+        collect_cookie: bool,
+    ) -> Result<(Ticket, String)> {
         ensure!(
             url.scheme() == "https"
                 && url.has_host()
@@ -310,7 +321,12 @@ impl Sessions {
         let path = session_path(name, root)?;
         let mut state = self.state();
         let entry = state.entry(&path)?;
-        let cookie = cookie_header(&entry.stores, url)?;
+        // 只收时不要拼出旧 Cookie：即使旧值合计超过 16 KiB，也要允许站点刷新或删除它们。
+        let cookie = if collect_cookie {
+            cookie_header(&entry.stores, url)?
+        } else {
+            String::new()
+        };
         Ok((
             Ticket {
                 sessions: self.clone(),
@@ -634,7 +650,7 @@ mod tests {
             http::{Request, Response},
             middleware::MiddlewareNext,
         };
-        // 在真正发出请求前模拟站点。直接运行指南中的三个函数，防止文档和注册签名脱节。
+        // 在真正发出请求前模拟站点。直接运行指南中的函数，防止文档和注册签名脱节。
         fn mock(_: Request<SendBody>, _: MiddlewareNext) -> Result<Response<Body>, ureq::Error> {
             Ok(Response::builder()
                 .header(header::SET_COOKIE, "sid=demo; Path=/")
@@ -658,9 +674,14 @@ mod tests {
             .split("```rust\n")
             .skip(1)
         {
-            if ["fn read_chapter(", "fn fetch_chapter(", "fn private_page("]
-                .iter()
-                .any(|s| snippet.starts_with(s))
+            if [
+                "fn read_chapter(",
+                "fn fetch_chapter(",
+                "fn private_page(",
+                "fn request_site(",
+            ]
+            .iter()
+            .any(|s| snippet.starts_with(s))
             {
                 script.push_str(snippet.split_once("```").unwrap().0);
             }
@@ -674,7 +695,12 @@ mod tests {
             https_request(#{url: url, session: "account"});
             let page = private_page(url);
             https_session_clear("account");
+            let site = "https://books.example/list";
+            request_site(#{message: #{canCapture: false}}, "forum=test");
+            let legacy = https_session_cookie("site_1", site);
+            let reply = request_site(#{message: #{canCapture: true}}, "forum=test");
             local.paths.len() == 3 && online.paths.len() == 1 &&
+                legacy == "" && reply.data.status == 200 && https_session_cookie("site_1", site) == "sid=demo" &&
                 before == url && page.headers.Cookie == "sid=demo" && private_page(url) == url
         "#,
         );
@@ -715,6 +741,29 @@ mod tests {
     }
 
     #[test]
+    fn capture_can_shrink_an_oversized_cookie_header() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().display().to_string();
+        let url = Url::parse("https://api.example.org/")?;
+        let bank = Sessions::default();
+        // 每条都合法，但合起来放不进 16 KiB 的出站 Cookie 头。
+        let mut headers = HeaderMap::new();
+        for i in 0..5 {
+            let value = format!("part{i}={}", "x".repeat(3500));
+            headers.append(header::SET_COOKIE, HeaderValue::from_str(&value)?);
+        }
+        bank.capture("site", &root, &url)?.finish(&headers)?;
+        let err = bank.cookie("site", &root, &url).unwrap_err();
+        assert!(err.to_string().contains("16 KiB"));
+        bank.capture("site", &root, &url)?
+            .finish(&received(&["part0=; Max-Age=0"]))?;
+        let remaining = bank.cookie("site", &root, &url)?;
+        assert!(!remaining.contains("part0="));
+        assert_eq!(remaining.split("; ").count(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn simultaneous_responses_merge_and_logout_invalidates_old_tickets() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().display().to_string();
@@ -722,6 +771,7 @@ mod tests {
         let bank = Sessions::default();
         let start = || bank.begin("user", &root, &url, &mut HeaderMap::new());
         let (first, second, stale) = (start()?, start()?, start()?);
+        let stale_capture = bank.capture("user", &root, &url)?;
         first.finish(&received(&["first=1"]))?;
         second.finish(&received(&["second=2"]))?;
         let text = bank.cookie("user", &root, &url)?;
@@ -729,6 +779,7 @@ mod tests {
         bank.clear("user", &root)?;
         start()?.finish(&received(&["first=new"]))?;
         stale.finish(&received(&["first=old"]))?;
+        stale_capture.finish(&received(&["first=old_capture"]))?;
         assert_eq!(bank.cookie("user", &root, &url)?, "first=new");
         start()?.finish(&received(&["first=; Max-Age=0"]))?;
         assert_eq!(bank.cookie("user", &root, &url)?, "");

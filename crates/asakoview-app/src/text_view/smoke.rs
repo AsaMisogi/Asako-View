@@ -257,6 +257,13 @@ pub(crate) fn step(
             let Some(before) = rect(cx) else {
                 return Ok(false);
             };
+            if !s
+                .reading
+                .photo_at(before.center())
+                .is_some_and(|a| a.photo.as_ref().unwrap().loaded)
+            {
+                return Ok(false);
+            }
             let h = s.flow.list.viewport_bounds().size.height;
             let anchor = text.find("文学").unwrap();
             let path = fixture.path.clone().unwrap();
@@ -276,18 +283,68 @@ pub(crate) fn step(
                     && (enlarged.size.width - enlarged.size.height).abs() < px(2.),
                 "图片拖柄失效 {before:?} -> {enlarged:?}"
             );
-            let handle = enlarged.bottom_right() - point(px(8.), px(8.));
-            press(w, cx, handle, MouseButton::Left, 2);
-            release(w, cx, handle, 2);
-            draw(w, cx);
-            ensure!(
-                rect(cx).is_some_and(|r| r.size == before.size) && !file.borrow().is_dirty(),
-                "双击未还原或污染文档"
-            );
-            println!("Markdown · 图片预览高度 {h:?} × 38%，拖动放大、双击还原且未改文档");
+            // 编辑中的选区和输入法都必须留在原处，轻点角柄与图面同样进入查看器。
             let s = tab_mut(cx, id).text_mut().unwrap();
             s.flow.anchor = anchor + "文学".len();
             s.flow.head = anchor;
+            s.bind_inline(&file.borrow());
+            let selection = s.flow.range();
+            let scroll = s.flow.list.logical_scroll_top();
+            s.flow.marked = Some(selection.clone());
+            let handle = enlarged.bottom_right() - point(px(8.), px(8.));
+            press(w, cx, handle, MouseButton::Left, 1);
+            ensure!(tab(cx, id).flow().unwrap().marked.as_ref() == Some(&selection));
+            release(w, cx, handle, 1);
+            draw(w, cx);
+            ensure!(
+                tab(cx, id).text().unwrap().reading.viewing(),
+                "编辑中轻点角柄未放大"
+            );
+            let input = root.read(cx).text_input.clone();
+            input.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, "穿透", None, w, cx)
+            });
+            for key in ["ctrl-a", "ctrl-x", "ctrl-v", "ctrl-z"] {
+                shortcut(w, cx, key);
+            }
+            shortcut(w, cx, "escape");
+            draw(w, cx);
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            ensure!(
+                !s.reading.viewing()
+                    && s.flow.range() == selection
+                    && s.flow.marked.as_ref() == Some(&selection)
+            );
+            ensure!(
+                s.flow.list.logical_scroll_top() == scroll && !file.borrow().is_dirty(),
+                "查看器改变了正文或阅读位置"
+            );
+            s.flow.marked = None;
+            let linked = s
+                .reading
+                .regions
+                .borrow()
+                .iter()
+                .find_map(|r| match &r.action {
+                    Some(Follow::Enlarge(a))
+                        if a.photo.as_ref().is_some_and(|p| p.link.is_some()) =>
+                    {
+                        Some(r.bounds.center())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("未绘制链接套图"))?;
+            click(w, cx, linked);
+            draw(w, cx);
+            ensure!(
+                tab(cx, id).text().unwrap().reading.viewing(),
+                "链接套图劫持单击"
+            );
+            shortcut(w, cx, "escape");
+            draw(w, cx);
+            println!(
+                "Markdown · 38% 限高、拖柄缩放、编辑中轻点与链接套图放大、IME/快捷键隔离、关闭原位"
+            );
             let target = Target::capture(id, cx).unwrap();
             root.update(cx, |v, cx| {
                 v.format_markdown(
@@ -325,7 +382,7 @@ pub(crate) fn step(
         }
         _ => {
             ensure!(fixture.path.as_ref().unwrap().ends_with("README.md"));
-            if region(s,|a|matches!(a,Follow::Enlarge(asset) if matches!(asset.key.source.content,mm::Content::Local(..)))).is_none(){return Ok(false)}
+            if region(s,|a|matches!(a,Follow::Enlarge(asset) if matches!(asset.key.source.content,mm::Content::External(..)))).is_none(){return Ok(false)}
             ensure!(
                 s.flow
                     .geometry

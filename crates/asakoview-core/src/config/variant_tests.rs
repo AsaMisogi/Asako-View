@@ -437,7 +437,7 @@ fn workspace_v1_v2_import_targets_current_parent_only() -> Result<()> {
 fn reader_defaults_keep_explicit_minimap_and_compact_menus() {
     let fresh: PicturePrefs = serde_json::from_str("{}").unwrap();
     let old: PicturePrefs = serde_json::from_str(r#"{"minimap":false}"#).unwrap();
-    assert!(fresh.minimap && !old.minimap && !old.cover_page);
+    assert!(fresh.minimap && !old.minimap && old.cover_page);
     for &surface in workbench::SURFACES {
         let nodes = resolve_surface(&Default::default(), &Default::default(), surface);
         assert!(!nodes.iter().any(|n| n.id == "clean"));
@@ -466,4 +466,17 @@ fn reader_defaults_keep_explicit_minimap_and_compact_menus() {
             );
         }
     }
+}
+
+#[test]
+fn cover_defaults_only_for_missing_keys() -> Result<()> {
+    let defaults = WindowPrefs::default();
+    let missing: WindowPrefs = serde_json::from_str(r#"{"pictures":{}}"#)?;
+    for prefs in [defaults, missing] {
+        assert!(prefs.double_cover_page && prefs.pictures.cover_page);
+    }
+    let disabled: WindowPrefs =
+        serde_json::from_str(r#"{"double_cover_page":false,"pictures":{"cover_page":false}}"#)?;
+    assert!(!disabled.double_cover_page && !disabled.pictures.cover_page);
+    Ok(())
 }

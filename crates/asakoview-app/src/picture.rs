@@ -139,6 +139,8 @@ pub struct Picture {
     // 右键按下时锁定屏幕对象，菜单打开期间异步解码仍可完成。
     menu_hit: Option<raster::Hit>,
     turns: turn::Turns,
+    strip: Option<turn::StripIntent>,
+    wake: Option<(Instant, gpui::Task<()>)>,
     counter_at: Option<Instant>,
     pub(super) slides: Slides,
     details: Option<(PathBuf, Vec<(String, String)>)>,
@@ -334,8 +336,14 @@ impl Picture {
         self.double() && !(self.spread.cover && index == 0)
     }
     fn visible(&self) -> &[PathBuf] {
-        let n = if self.paired(self.index) { 2 } else { 1 };
-        &self.files[self.index..(self.index + n).min(self.files.len())]
+        self.group(self.index)
+    }
+    fn group(&self, index: usize) -> &[PathBuf] {
+        let n = if self.paired(index) { 2 } else { 1 };
+        &self.files[index..(index + n).min(self.files.len())]
+    }
+    pub(crate) fn indicator(&self) -> usize {
+        self.strip.as_ref().map_or(self.index, |s| s.target)
     }
     pub(crate) fn neighbour(&self, forward: bool, count: usize) -> usize {
         self.spread
@@ -456,6 +464,8 @@ impl WorkspaceWindow {
             presented: None,
             menu_hit: None,
             turns: Default::default(),
+            strip: None,
+            wake: None,
             counter_at: None,
             slides: Default::default(),
             details: None,

@@ -146,6 +146,13 @@ fn slide(
         Issue::Invalid
     );
     info.hidden = !slide.flag("show", true);
+    // 即使缺少几何信息或只有 r:link，也保留原始关系，便于后续读取。
+    info.linked_images.extend(
+        slide
+            .descendants()
+            .filter(|n| n.tag() == "blip")
+            .filter_map(|n| part.rel.linked_image(n)),
+    );
     let notes = part.rel.kind("notesSlide");
     if !notes.is_empty() {
         match pkg.part(notes).and_then(speaker) {
@@ -261,8 +268,14 @@ struct Scene<'a, 'b> {
 }
 impl Scene<'_, '_> {
     fn picture(&mut self, fill: N, rel: &Relations, r: Rect, path: &str) {
-        let key = fill.find_tag("blip").map_or("", |n| rid(n, "embed"));
-        let name = rel.get(key);
+        // 同一图片可以既有 r:link 又有 r:embed，显示优先用内嵌缓存。
+        let name = fill
+            .find_tag("blip")
+            .map_or("", |n| rel.get(rid(n, "embed")));
+        if name.is_empty() {
+            placeholder(self.c, r, Warning::Image);
+            return;
+        }
         match self.pdf.image(name, || self.pkg.bytes(name, 32 * MIB)) {
             Ok((id, _, _)) => blit(self.c, id, r, fill.child("srcRect"), path),
             Err(_) => placeholder(self.c, r, Warning::Image),

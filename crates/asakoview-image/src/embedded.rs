@@ -17,7 +17,7 @@ use std::{
 pub enum PreviewQuality {
     /// EXIF 内嵌图或 WIC 1/8（渐进 JPEG 只需首层）。
     Micro,
-    /// WIC 1/4 或 1/2，含渐进细节，但未经过正式显示色彩变换。
+    /// WIC 中清档（大图也可用 1/8），含渐进细节，未经过正式显示色彩变换。
     Mid,
 }
 
@@ -50,8 +50,8 @@ pub fn decode_fast_preview(
     )
 }
 
-/// 主画布扫页专用。只接受 WIC 1/4、1/2；预算不足时保留上一张清晰帧，
-/// 不读 EXIF 缩略图，也不为最终会被丢弃的 1/8 分配像素。
+/// 主画布扫页专用。普通图片用 WIC 1/4、1/2，大图先原生降档再面积缩放。
+/// 不读 EXIF 缩略图，不回退到全尺寸解码。
 pub fn decode_mid_preview(
     path: &Path,
     target_max_side: u32,
@@ -114,7 +114,7 @@ fn preview_at_least(
             width: level.width,
             height: level.height,
             pixels: level.pixels,
-            quality: if level.scale == 8 {
+            quality: if level.scale == 8 && minimum == PreviewQuality::Micro {
                 PreviewQuality::Micro
             } else {
                 PreviewQuality::Mid
@@ -269,6 +269,30 @@ mod tests {
         assert!(preview(&fixture(16, u32::MAX)).is_none());
         assert!(preview(&fixture(16, 56)[..128]).is_none());
         assert!(preview(b"\x89PNG\r\n\x1a\n").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_jpeg_native_eighth_then_area() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("大图.jpg");
+        let mut gray = image::GrayImage::new(9408, 5353);
+        gray.as_mut()[9408 * 2680..].fill(255);
+        JpegEncoder::new(File::create(&path)?).encode_image(&gray)?;
+        drop(gray);
+        let start = std::time::Instant::now();
+        let p =
+            decode_mid_preview(&path, 640, 500_000, Orientation::NoTransforms, || true).unwrap();
+        eprintln!(
+            "9408×5353 → {:?}: {:?}",
+            p.pixels.dimensions(),
+            start.elapsed()
+        );
+        assert_eq!(p.quality, PreviewQuality::Mid);
+        assert_eq!((p.width, p.height), (9408, 5353));
+        assert_eq!(p.pixels.dimensions(), (640, 364));
+        assert!(p.pixels[(320, 10)][0] < 5 && p.pixels[(320, 350)][0] > 250);
+        Ok(())
     }
 
     #[cfg(windows)]

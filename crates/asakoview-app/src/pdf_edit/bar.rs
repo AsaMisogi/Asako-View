@@ -1,0 +1,659 @@
+//! 顶栏始终保留常用动作。属性只在有活动对象时占第二行；窄窗可横向滚动。
+use super::*;
+use gpui::{Keystroke, Stateful};
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Menu {
+    Pages,
+    Export,
+    Fonts,
+    Color,
+    Fill,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Action {
+    Done,
+    Tool(bool),
+    Menu(Menu),
+    History(bool),
+    Save,
+    Accept,
+    Delete,
+    Side,
+    Blank(u8),
+    Import(bool),
+    Duplicate,
+    Turn,
+    Move(isize),
+    Remove,
+    Font(usize),
+    Size(i8),
+    Bold,
+    Color([u8; 4], bool),
+    Align,
+    Cover,
+    Format(PdfExportFormat),
+    Dpi(u32),
+    Quality(i8),
+    Notes,
+    Images,
+    Export,
+    Stop,
+}
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+fn button(
+    label: impl Into<String>,
+    glyph: &'static str,
+    action: Action,
+    on: bool,
+    cx: &Cx,
+) -> Stateful<Div> {
+    let t = theme(cx);
+    let label = label.into();
+    let hint = match action {
+        Action::History(false) => tr("撤销"),
+        Action::History(true) => tr("重做"),
+        Action::Save => tr("保存"),
+        Action::Blank(0) => tr("空白页 · 同当前尺寸"),
+        Action::Move(-1) => tr("上移一页"),
+        Action::Move(_) => tr("下移一页"),
+        Action::Duplicate => tr("复制当前页"),
+        Action::Turn => tr("顺时针旋转 90°"),
+        Action::Remove => tr("删除当前页"),
+        Action::Bold => tr("粗体"),
+        Action::Size(-1) => tr("减小字号"),
+        Action::Size(_) => tr("增大字号"),
+        _ => &label,
+    }
+    .to_owned();
+    row()
+        .id(gpui::SharedString::from(format!("pdf-{action:?}")))
+        .flex_none()
+        .whitespace_nowrap()
+        .justify_center()
+        .h(px(30.))
+        .min_w(px(28.))
+        .px(px(8.))
+        .gap(px(5.))
+        .rounded(px(7.))
+        .text_size(ui_size(13.))
+        .when(on, |d| {
+            d.bg(t.soft)
+                .text_color(t.accent)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .cursor_pointer()
+        .hover(move |d| d.bg(mix(t.soft, t.accent, 0.12)))
+        .active(move |d| d.bg(t.line))
+        .when(!glyph.is_empty(), |d| d.child(icon(glyph, 15.)))
+        .when(!label.is_empty(), |d| d.child(label))
+        .when(matches!(action, Action::Menu(_)), |d| {
+            d.child(icon("down", 11.))
+        })
+        .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
+        .on_click(cx.listener(move |v, _, w, cx| {
+            if matches!(action, Action::Menu(_)) {
+                v.pdf_menu_x = Some((f32::from(w.mouse_position().x) - 42.).max(6.))
+            }
+            v.pdf_action(action, w, cx)
+        }))
+}
+fn fonts(cx: &App) -> &[font_index::Family] {
+    if let font_index::Index::Ready(v) = &app(cx).font_index {
+        v
+    } else {
+        &[]
+    }
+}
+fn image(f: PdfExportFormat) -> bool {
+    matches!(
+        f,
+        PdfExportFormat::Png | PdfExportFormat::Jpeg | PdfExportFormat::Webp
+    )
+}
+impl WorkspaceWindow {
+    pub fn pdf_toolbar_height(&self, cx: &App) -> Option<f32> {
+        let e = session(cx, self.editing_pdf(cx)?);
+        Some(if e.active.is_some() { 80. } else { 42. })
+    }
+    pub fn pdf_toolbar(&self, book: DocumentId, w: &Window, cx: &Cx) -> Div {
+        use Action::*;
+        let t = theme(cx);
+        let e = session(cx, book);
+        let slim = f32::from(w.viewport_size().width) < 800.;
+        let mut bar = row().h(px(42.)).px_2().gap(px(3.)).flex_none();
+        let actions = [
+            (tr("完成"), "check", Done, true),
+            (tr("选择/改字"), "select", Tool(false), !e.add),
+            (tr("添加文字"), "plus", Tool(true), e.add),
+            (tr("页面"), "file", Menu(self::Menu::Pages), false),
+            (tr("撤销"), "turn-left", History(false), false),
+            (tr("重做"), "rotate", History(true), false),
+            (tr("保存"), "save", Save, e.dirty()),
+            (tr("另存与导出"), "expand", Menu(self::Menu::Export), false),
+        ];
+        if e.busy() {
+            if e.exporting.is_some() {
+                let n = e
+                    .options
+                    .ranges
+                    .iter()
+                    .map(|r| r.end() - r.start() + 1)
+                    .sum::<usize>();
+                let n = if n == 0 { e.snapshot.pages.len() } else { n };
+                bar = bar
+                    .child(icon("file", 16.))
+                    .child(trf!("正在导出 {n} 页…", [n]))
+                    .child(button(tr("取消"), "close", Stop, true, cx));
+            } else {
+                bar = bar.child(tr("正在写入并校验 PDF…"))
+            }
+        } else {
+            for (i, (label, glyph, act, on)) in actions.into_iter().enumerate() {
+                if matches!(i, 1 | 4 | 6) {
+                    bar = bar.child(line(t));
+                }
+                let tiny = slim && matches!(i, 4..=6);
+                let b = button(
+                    if tiny { "" } else { label },
+                    if !tiny && slim { "" } else { glyph },
+                    act,
+                    on,
+                    cx,
+                );
+
+                let disabled = match act {
+                    History(redo) => !e.can_history(redo),
+                    _ => false,
+                };
+                bar = bar.child(b.when(disabled, |d| d.opacity(0.38)));
+            }
+        }
+        let mut out = col().w_full().bg(t.surface).text_color(t.ink).child(
+            row()
+                .id("pdf-main-tools")
+                .w_full()
+                .overflow_x_scroll()
+                .child(bar),
+        );
+        if let Some(a) = &e.active {
+            let b = &a.item.bx;
+            let style = &b.style;
+            let mut p = row()
+                .id("pdf-box-tools")
+                .overflow_x_scroll()
+                .h(px(38.))
+                .w_full()
+                .px_2()
+                .gap_1()
+                .bg(t.chrome)
+                .child(button(tr("确认"), "check", Accept, true, cx))
+                .child(button(
+                    style.family.clone(),
+                    "",
+                    Menu(self::Menu::Fonts),
+                    false,
+                    cx,
+                ))
+                .child(button("", "minus", Size(-1), false, cx))
+                .child(format!("{:.1} pt", style.size_pt))
+                .child(button("", "plus", Size(1), false, cx))
+                .child(button("B", "", Bold, style.bold, cx).font_weight(FontWeight::BOLD))
+                .child(
+                    button(tr("文字颜色"), "", Menu(self::Menu::Color), false, cx).child(
+                        div()
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(rgba(u32::from_be_bytes(style.rgba))),
+                    ),
+                )
+                .child(button(
+                    match style.align {
+                        PdfTextAlign::Left => tr("左对齐"),
+                        PdfTextAlign::Center => tr("居中"),
+                        PdfTextAlign::Right => tr("右对齐"),
+                    },
+                    "",
+                    Align,
+                    false,
+                    cx,
+                ));
+            if a.item.anchor.is_some() {
+                let cover = matches!(a.item.mode, PdfReplaceMode::OverlayCover { .. });
+                p = p.child(button(tr("覆盖改字"), "", Cover, cover, cx));
+                if cover {
+                    p = p.child(button(
+                        tr("遮罩底色"),
+                        "",
+                        Menu(self::Menu::Fill),
+                        false,
+                        cx,
+                    ));
+                }
+            }
+            out = out.child(p.child(button(tr("删除框"), "delete", Delete, false, cx)));
+        }
+        out.opacity(0.5 + 0.5 * self.ui.pdf_tools.value())
+    }
+    pub fn pdf_sidebar(&self, cx: &Cx) -> Div {
+        use Action::*;
+        let s = doc(cx, self.nav.reading().unwrap());
+        let page = s.current();
+        let count = s.meta.pages.len();
+        row()
+            .justify_center()
+            .gap_1()
+            .pb_2()
+            .child(button("", "plus", Blank(0), false, cx))
+            .child(button("", "up", Move(-1), false, cx).when(page == 0, |d| d.opacity(0.38)))
+            .child(
+                button("", "down", Move(1), false, cx).when(page + 1 == count, |d| d.opacity(0.38)),
+            )
+            .child(button("", "copy", Duplicate, false, cx))
+            .child(button("", "rotate", Turn, false, cx))
+            .child(button("", "delete", Remove, false, cx).when(count == 1, |d| d.opacity(0.38)))
+    }
+    pub fn pdf_notice(&self, cx: &Cx) -> Option<Div> {
+        let e = session(cx, self.editing_pdf(cx)?);
+        let text = if let Some(err) = &e.error {
+            err.as_str()
+        } else if e
+            .active
+            .as_ref()
+            .is_some_and(|a| matches!(a.item.mode, PdfReplaceMode::OverlayCover { .. }))
+        {
+            tr("覆盖仅遮住原文，原文仍可能被搜索")
+        } else if e.active.as_ref().is_some_and(|a| a.item.anchor.is_none()) {
+            tr("拖动上边线移动文本框 · Esc 取消本次修改")
+        } else if !e.add && e.probe.as_ref().is_some_and(|p| p.overlay_recommended) {
+            tr("未找到可安全修改的文字。点击页面使用覆盖改字，原文仍可能被搜索。")
+        } else {
+            return None;
+        };
+        let t = theme(cx);
+        Some(
+            div()
+                .absolute()
+                .left(px(self.chrome.content.x + 12.))
+                .bottom(px(64.))
+                .bg(t.elevated)
+                .text_color(t.ink)
+                .text_size(ui_size(13.))
+                .rounded_md()
+                .shadow_sm()
+                .px_3()
+                .py_2()
+                .child(text.to_owned()),
+        )
+    }
+    pub fn pdf_panel(&self, menu: Menu, w: &Window, cx: &Cx) -> Div {
+        let Some(book) = self.editing_pdf(cx) else {
+            return div();
+        };
+        let e = session(cx, book);
+        let t = theme(cx);
+        let wide = menu == Menu::Export;
+        let width =
+            (if wide { 414f32 } else { 250f32 }).min(f32::from(w.viewport_size().width) - 12.);
+        let x = self.pdf_menu_x.unwrap_or(if wide {
+            500.
+        } else if menu == Menu::Pages {
+            260.
+        } else {
+            64.
+        });
+        let mut d = col()
+            .id("pdf-panel-scroll")
+            .overflow_y_scroll()
+            .p_2()
+            .gap_1()
+            .max_h(px((f32::from(w.viewport_size().height)
+                - self.header(cx)
+                - 20.)
+                .max(90.)));
+        match menu {
+            Menu::Pages => {
+                use Action::*;
+                let page = doc(cx, self.nav.reading().unwrap()).current();
+                for (name, glyph, act) in [
+                    (tr("缩略图"), "side", Side),
+                    (tr("空白页 · 同当前尺寸"), "plus", Blank(0)),
+                    (tr("A4 竖向"), "file", Blank(1)),
+                    (tr("A4 横向"), "file", Blank(2)),
+                    (tr("从 PDF 插入页面"), "pdf", Import(false)),
+                    (tr("插入图片为页"), "picture", Import(true)),
+                    (tr("复制当前页"), "copy", Duplicate),
+                    (tr("顺时针旋转 90°"), "rotate", Turn),
+                    (tr("上移一页"), "up", Move(-1)),
+                    (tr("下移一页"), "down", Move(1)),
+                    (tr("删除当前页"), "delete", Remove),
+                ] {
+                    if !e.can_page(act, page) {
+                        continue;
+                    }
+                    d = d.child(button(name, glyph, act, false, cx).justify_start());
+                }
+            }
+            Menu::Fonts => {
+                let list = fonts(cx);
+                for (i, f) in list.iter().enumerate().filter(|(_, f)| {
+                    matches!(
+                        f.name.as_str(),
+                        "Microsoft YaHei"
+                            | "SimSun"
+                            | "SimHei"
+                            | "KaiTi"
+                            | "FangSong"
+                            | "LXGW WenKai GB"
+                            | "Noto Sans SC"
+                            | "Microsoft JhengHei"
+                            | "Yu Gothic"
+                            | "Meiryo"
+                            | "Arial"
+                            | "Calibri"
+                            | "Times New Roman"
+                            | "Segoe UI"
+                            | "Consolas"
+                            | "DengXian"
+                    )
+                }) {
+                    d = d.child(
+                        button(f.label.clone(), "", Action::Font(i), false, cx).justify_start(),
+                    );
+                }
+            }
+            Menu::Color | Menu::Fill => {
+                for (name, c) in [
+                    (tr("黑色"), [24, 24, 24, 255]),
+                    (tr("白色"), [255; 4]),
+                    (tr("灰色"), [238, 238, 238, 255]),
+                    (tr("米色"), [255, 248, 225, 255]),
+                    (tr("蓝色"), [22, 92, 210, 255]),
+                    (tr("红色"), [209, 48, 59, 255]),
+                    (tr("绿色"), [26, 135, 89, 255]),
+                ] {
+                    d = d.child(
+                        button(name, "", Action::Color(c, menu == Menu::Fill), false, cx)
+                            .justify_start()
+                            .child(
+                                div()
+                                    .size(px(17.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(t.line)
+                                    .bg(rgba(u32::from_be_bytes(c))),
+                            ),
+                    );
+                }
+            }
+            Menu::Export => {
+                use Action::*;
+                let o = &e.options;
+                let mut formats = row().gap_1().flex_wrap();
+                for (f, name, _) in output::formats() {
+                    formats = formats.child(button(name, "", Format(f), o.format == f, cx))
+                }
+                d = d
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(icon("save", 17.))
+                            .child(tr("另存与导出")),
+                    )
+                    .child(formats)
+                    .child(
+                        row().gap_2().child(tr("页码范围")).child(
+                            row()
+                                .flex_1()
+                                .bg(t.chrome)
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .child(self.editor(tr("留空为全部，如 1-3,5"), cx)),
+                        ),
+                    );
+                if image(o.format) {
+                    let mut dpi = row().gap_1().child("DPI");
+                    for i in [150, 200, 300] {
+                        dpi = dpi.child(button(i.to_string(), "", Dpi(i), i == o.dpi, cx))
+                    }
+                    d = d.child(dpi).child(
+                        div()
+                            .text_color(t.muted)
+                            .child(tr("多页图片将保存到新建文件夹")),
+                    );
+                    if o.format != PdfExportFormat::Png {
+                        d = d.child(
+                            row()
+                                .gap_2()
+                                .child(tr("质量"))
+                                .child(button("", "minus", Quality(-5), false, cx))
+                                .child(format!("{}%", o.quality))
+                                .child(button("", "plus", Quality(5), false, cx)),
+                        );
+                    }
+                }
+                if matches!(o.format, PdfExportFormat::Markdown | PdfExportFormat::Docx) {
+                    d = d.child(button(
+                        tr("包含图片"),
+                        if o.include_images { "check" } else { "" },
+                        Images,
+                        o.include_images,
+                        cx,
+                    ));
+                }
+                if image(o.format) || o.format == PdfExportFormat::Pdf {
+                    d = d.child(button(
+                        tr("包含标注"),
+                        if o.include_annotations { "check" } else { "" },
+                        Notes,
+                        o.include_annotations,
+                        cx,
+                    ));
+                }
+                d = d.child(button(tr("选择保存位置…"), "save", Export, true, cx));
+            }
+        }
+        panel(t)
+            .absolute()
+            .left(px(x.clamp(
+                6.,
+                (f32::from(w.viewport_size().width) - width - 6.).max(6.),
+            )))
+            .top(px(self.header(cx) + 4.))
+            .w(px(width))
+            .child(d)
+    }
+
+    fn pdf_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        use Action::*;
+        let Some(book) = self.editing_pdf(cx) else {
+            return;
+        };
+        if app(cx).blocked() || self.closing.is_some() {
+            return;
+        }
+        let e = session(cx, book);
+        if action == Stop {
+            if let Some(c) = &e.exporting {
+                c.store(true, Ordering::Relaxed)
+            }
+            return;
+        }
+        if e.busy() {
+            return;
+        }
+        if let History(redo) = action
+            && !e.can_history(redo)
+        {
+            return;
+        }
+        if matches!(action, Move(_) | Remove) {
+            let i = doc(cx, self.nav.reading().unwrap()).current();
+            if !e.can_page(action, i) {
+                return;
+            }
+        }
+        if e.active.as_ref().is_some_and(Active::composing) {
+            return self.notify(tr("请先确认输入法候选词"), cx);
+        }
+        if !matches!(
+            action,
+            Format(_) | Dpi(_) | Quality(_) | Notes | Images | Export
+        ) {
+            self.modal = Modal::None;
+        }
+        match action {
+            Done => self.close_plan(save::Target::FinishPdf(book), w, cx),
+            Tool(add) => {
+                accept(book, false, cx);
+                session_mut(cx, book).add = add;
+            }
+            History(redo) => self.history_pdf(book, redo, cx),
+            Save => self.commit_pdf_edit(book, w, cx),
+            Menu(m) => {
+                if m == self::Menu::Export {
+                    self.field = Default::default();
+                    self.field.set(&e.page_range);
+                    accept(book, false, cx);
+                }
+                self.modal = Modal::PdfPanel(m);
+            }
+            Accept | Delete => accept(book, action == Delete, cx),
+            Side => self.act(Cmd::Drawer(1), w, cx),
+            Import(img) => self.import_pdf_pages(book, img, w, cx),
+            Blank(_) | Duplicate | Turn | Move(_) | Remove => {
+                self.pages_pdf(book, action, vec![], cx)
+            }
+            Export => self.export_pdf(book, cx),
+            Format(f) => session_mut(cx, book).options.format = f,
+            Dpi(i) => session_mut(cx, book).options.dpi = i,
+            Quality(i) => {
+                let o = &mut session_mut(cx, book).options;
+                o.quality = o.quality.saturating_add_signed(i).max(1).min(100);
+            }
+            Notes => {
+                let o = &mut session_mut(cx, book).options;
+                o.include_annotations = !o.include_annotations;
+            }
+            Images => {
+                let o = &mut session_mut(cx, book).options;
+                o.include_images = !o.include_images;
+            }
+            _ => {
+                let font = if let Font(i) = action {
+                    fonts(cx).get(i).map(|f| f.name.clone())
+                } else {
+                    None
+                };
+                let Some(a) = &mut session_mut(cx, book).active else {
+                    return;
+                };
+                a.update(|item| {
+                    let s = &mut item.bx.style;
+                    match action {
+                        Font(_) => {
+                            if let Some(f) = font {
+                                s.family = f
+                            }
+                        }
+                        Size(i) => s.size_pt = (s.size_pt + f32::from(i)).clamp(4., 288.),
+                        Bold => s.bold = !s.bold,
+                        Color(c, false) => s.rgba = c,
+                        Color(c, true) => item.mode = PdfReplaceMode::OverlayCover { fill_rgba: c },
+                        Align => {
+                            s.align = match s.align {
+                                PdfTextAlign::Left => PdfTextAlign::Center,
+                                PdfTextAlign::Center => PdfTextAlign::Right,
+                                _ => PdfTextAlign::Left,
+                            }
+                        }
+                        Cover => {
+                            item.mode = match item.mode {
+                                PdfReplaceMode::OverlayCover { .. } if item.safe => {
+                                    Default::default()
+                                }
+                                _ => PdfReplaceMode::OverlayCover {
+                                    fill_rgba: [255; 4],
+                                },
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+                input::preview(book, cx);
+            }
+        }
+        cx.notify();
+    }
+    pub fn pdf_command(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.editing_pdf(cx).is_none() {
+            return false;
+        }
+        let action = match cmd {
+            Cmd::SavePdf(false) => Action::Save,
+            Cmd::SavePdf(true) => Action::Menu(Menu::Export),
+            Cmd::Undo(r) => Action::History(r),
+            Cmd::Mark(annotations::Annotate::Undo) => Action::History(false),
+            Cmd::Mark(annotations::Annotate::Redo) => Action::History(true),
+            _ => return false,
+        };
+        self.pdf_action(action, w, cx);
+        true
+    }
+    pub fn pdf_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(book) = self.editing_pdf(cx) else {
+            return false;
+        };
+        let key = k.key.as_str();
+        if matches!(self.modal, Modal::PdfPanel(_)) {
+            if key == "escape" {
+                self.modal = Modal::None;
+                cx.notify();
+                return true;
+            }
+            if !self.typing() {
+                return true;
+            }
+            if key == "enter" && !self.field.is_composing() {
+                self.pdf_action(Action::Export, w, cx);
+                return true;
+            }
+            self.edit_key(key, k.modifiers.control, w, cx);
+            return true;
+        }
+        if self.modal != Modal::None {
+            return false;
+        }
+        let e = session(cx, book);
+        if e.busy() {
+            return !k.modifiers.control;
+        }
+        if e.active.as_ref().is_some_and(Active::composing) {
+            return true;
+        }
+        if key == "escape" {
+            if e.active.is_some() {
+                clear_live(book, cx);
+                let e = session_mut(cx, book);
+                e.active = None;
+                e.touch();
+                cx.refresh_windows()
+            } else {
+                self.pdf_action(Action::Done, w, cx)
+            }
+            return true;
+        }
+        if k.modifiers.control && matches!(key, "z" | "y" | "s") {
+            let act = match key {
+                "s" if k.modifiers.shift => Action::Menu(Menu::Export),
+                "s" => Action::Save,
+                _ => Action::History(key == "y" || k.modifiers.shift),
+            };
+            self.pdf_action(act, w, cx);
+            return true;
+        }
+        self.box_key(book, k, w, cx)
+    }
+}

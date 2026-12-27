@@ -410,7 +410,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let name = id.1;
         let tool = matches!(cmd, Cmd::Hand(_) | Cmd::Pen) && name != "check";
-        let pose = self.ui.icons.borrow_mut().pose(id, selected);
+        let mut pose = self.ui.icons.borrow_mut().pose(id, selected);
+        if id == IconId("tab", "bars", 0) {
+            pose.active = 1. - self.ui.bars_open.value();
+        }
         let color = mix(t.ink, t.accent, pose.active.max(pose.hover));
         let button = row()
             .id(button_id(id))
@@ -435,7 +438,11 @@ impl WorkspaceWindow {
             .active(move |s| s.bg(t.line));
         self.icon_events(button, id, cx)
             .child(self.paint_glyph(id, 17., pose, color, t.accent))
-            .tooltip(move |_, cx| cx.new(|_| Tip::action(hint)).into())
+            .role(gpui::Role::Button)
+            .aria_label(hint)
+            .when(id.0 != "selection", |d| {
+                d.tooltip(move |_, cx| cx.new(|_| Tip::action(hint)).into())
+            })
             .on_click(cx.listener(move |this, _, w, cx| {
                 if matches!(name, "rotate" | "theme") {
                     this.ui.icons.get_mut().kick(id);

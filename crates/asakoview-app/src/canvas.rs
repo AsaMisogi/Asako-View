@@ -46,6 +46,21 @@ fn thumbnail_for(layout: &ContinuousLayout, document: DocumentId, page: usize, n
     )
 }
 impl DocumentSession {
+    pub(crate) fn paper_projection(&self) -> (usize, chrome_layout::Rect) {
+        let v = self.displayed();
+        let page = self.current_at(&v);
+        let row = self.layout.row_bounds(self.layout.row_of(page), v.zoom());
+        (
+            page,
+            chrome_layout::Rect {
+                x: (row.x - v.scroll_x) as f32,
+                y: (row.y - v.scroll_y) as f32,
+                w: row.width as f32,
+                h: row.height as f32,
+            },
+        )
+    }
+
     /// 以视口上部的阅读线为准。缩小到一屏多页时，跳到第 n 页后不会误报成 n+3。
     pub fn current(&self) -> usize {
         self.current_at(&self.view)
@@ -281,7 +296,7 @@ impl DocumentSession {
         }
     }
     /// 先二分定位行，再按两张真实纸面的半开矩形命中；装订缝及短页上下留白不可落笔。
-    fn hit_page(&self, x: f64, y: f64) -> Option<usize> {
+    pub(crate) fn hit_page(&self, x: f64, y: f64) -> Option<usize> {
         let v = &self.view;
         let pages = if self.paged.is_some() {
             self.pages(v)
@@ -531,7 +546,9 @@ fn paint(
     let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
         return;
     };
-    let night = s.capabilities().paper_invert && window_prefs(w, cx).dark_invert;
+    let night = !app(cx).notes.edits.contains_key(&s.meta.id)
+        && s.capabilities().paper_invert
+        && window_prefs(w, cx).dark_invert;
     let gap = window_prefs(w, cx).page_gap;
     let highlights = s.highlights(v, &app(cx).notes);
     dispatch(cx);
@@ -643,6 +660,7 @@ fn paint(
             }
         }
     }
+    pdf_edit::paint(id, v, area, w, cx);
     for (r, color) in highlights {
         w.paint_quad(fill(bounds(r, area.origin), rgba(color)));
     }
@@ -671,6 +689,15 @@ fn paint(
 
 impl WorkspaceWindow {
     pub fn reader(&self, id: TabId, v: &ViewportState, cx: &Context<Self>) -> Div {
+        if app(cx).notes.reopen.contains(&doc(cx, id).meta.id) {
+            return div()
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(tr("PDF 已写入，请关闭后重新打开"));
+        }
         let display = v.clone();
         let progress = doc(cx, id).capabilities().paginated
             && !self.clean
@@ -695,6 +722,10 @@ impl WorkspaceWindow {
             .h_full()
             .overflow_hidden()
             .cursor(cursor)
+            .when(
+                self.nav.reading() == Some(id) && self.editing_pdf(cx).is_some(),
+                |d| d.on_mouse_move(cx.listener(Self::pdf_hover)),
+            )
             .on_scroll(cx.listener(Self::wheel))
             .on_pinch(cx.listener(Self::pinch))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
@@ -706,7 +737,8 @@ impl WorkspaceWindow {
                     {
                         let eye = display.clone();
                         move |_, w, cx| {
-                            let night = doc(cx, id).capabilities().paper_invert
+                            let night = !app(cx).notes.edits.contains_key(&doc(cx, id).meta.id)
+                                && doc(cx, id).capabilities().paper_invert
                                 && window_prefs(w, cx).dark_invert;
                             let s = edit(cx, id);
                             let layers = s.layers(&eye, night);
@@ -834,6 +866,11 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else { return };
         self.modal = Modal::None;
         self.drag = None;
+        if e.button == MouseButton::Left
+            && let Some(book) = self.editing_pdf(cx)
+        {
+            return self.pdf_press(book, e, w, cx);
+        }
         let (x, y) = self.local(e.position, cx);
         let now = Instant::now();
         edit(cx, id).freeze();
@@ -1044,6 +1081,20 @@ impl DocumentSession {
 mod tests {
     use super::*;
     #[test]
+    fn default_cover_stands_alone_and_last_pair_is_complete() {
+        let mut s = test_session();
+        let prefs = WindowPrefs {
+            page_layout: PageLayoutMode::Double,
+            ..Default::default()
+        };
+        assert!(prefs.pictures.cover_page && prefs.double_cover_page);
+        s.arrange(&prefs);
+        assert_eq!(s.layout.spread_range(0), 0..1);
+        assert_eq!(s.layout.spread_range(1), 1..3);
+        assert_eq!(s.layout.spread_range(520), 519..521);
+    }
+
+    #[test]
     fn spread_changes_are_local_and_survive_reflow() {
         let mut a = test_session();
         let b = test_session();
@@ -1064,8 +1115,10 @@ mod tests {
     #[test]
     fn spread_fit_hit_highlight_and_last_page_follow_the_same_paper() {
         let mut s = test_session();
+        // 此用例显式使用 40+41 配对，不依赖默认封面策略。
         s.jump(41);
         let mut c = WindowPrefs {
+            double_cover_page: false,
             page_layout: PageLayoutMode::Double,
             scroll_mode: ScrollMode::Paged,
             ..Default::default()
@@ -1132,7 +1185,9 @@ mod tests {
     #[test]
     fn changing_order_keeps_the_enlarged_page_and_its_reading_line() {
         let mut s = test_session();
+        // 此用例显式使用 40+41 配对，不依赖默认封面策略。
         let mut c = WindowPrefs {
+            double_cover_page: false,
             page_layout: PageLayoutMode::Double,
             scroll_mode: ScrollMode::Paged,
             ..Default::default()

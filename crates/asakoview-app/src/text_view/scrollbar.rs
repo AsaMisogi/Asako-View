@@ -115,6 +115,18 @@ impl Painter<'_> {
             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                 cx.stop_propagation();
                 let _ = window.update(cx, |v, cx| {
+                    let pointer = f32::from(e.position.along(axis));
+                    let delta = pointer - origin.get() - track.start;
+                    if !(0. ..=track.thumb).contains(&delta) {
+                        let goal = ((pointer - origin.get() - track.thumb / 2.) / track.travel)
+                            .clamp(0., 1.)
+                            * track.limit;
+                        if let Some(s) = tab_mut(cx, tab).text_mut() {
+                            s.reading.track(at, axis, goal);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     let grab = media::Grab::Scroll {
                         tab,
                         at,

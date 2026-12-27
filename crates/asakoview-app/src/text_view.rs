@@ -43,14 +43,42 @@ pub fn family(name: &str, default: &str) -> String {
         name.to_owned()
     }
 }
+// Office 保留其既有字号。
 const HEADING_SCALE: [f32; 7] = [1., 1.78, 1.50, 1.30, 1.16, 1.08, 1.];
+/// Markdown 阅读、行内盒、表格和源码标记共用这一把尺，切换语法时基线不动。
+struct Typography;
+impl Typography {
+    const SCALE: [f32; 7] = [1., 1.70, 1.50, 1.30, 1.15, 1.10, 1.];
+    const BODY: f32 = 1.61;
+    const TITLE: f32 = 1.45;
+    const GAP: f32 = 0.34;
+    fn leading(level: u8) -> f32 {
+        if level == 0 { Self::BODY } else { Self::TITLE }
+    }
+    fn heading(t: Theme, level: u8) -> (FontWeight, gpui::Rgba) {
+        // 用主题墨色校正澄境六阶强调色，浅纸与夜间主题都留足对比。
+        let i = level.min(6) as usize;
+        let weight = [400., 700., 650., 600., 550., 520., 500.][i];
+        let tint = [
+            t.ink,
+            t.accent,
+            mix(t.accent, t.ink, 0.24),
+            rgb(0x8670e8),
+            rgb(0xe09132),
+            rgb(0x4ca88e),
+            rgb(0x9b80c8),
+        ][i];
+        (
+            FontWeight(weight),
+            mix(tint, t.ink, if i < 3 { 0.18 } else { 0.45 }),
+        )
+    }
+}
 #[derive(Clone)]
 pub struct Format {
-    top: usize,
     viewport: Bounds<Pixels>,
     still: bool,
     limit_images: bool,
-    sizing: Option<usize>,
     panning: Option<usize>,
     scrolling: Option<(usize, gpui::Axis)>,
     pub id: TabId,
@@ -271,6 +299,21 @@ impl Painter<'_> {
             },
             false,
         );
+        // 隐藏的 **、反引号等语法会把同一段选区拆为多个 run。先并集再按折行裁切，
+        // 只给可见外端圆角，避免在字体或颜色变化处留缝。
+        bands.dedup_by(|cur, prev| {
+            if cur.2 == prev.2 && prev.0.end == cur.0.start {
+                prev.0.end = cur.0.end;
+                true
+            } else {
+                false
+            }
+        });
+        let current = self.editing
+            && self.flow.range().is_empty()
+            && self.session.is_some_and(|s| {
+                s.mode == ViewMode::Reading && s.file.borrow().preview.md.is_some()
+            });
         let ordered = mapped
             .windows(2)
             .all(|w| w[0].0.start <= w[1].0.start && w[0].0.end <= w[1].0.end);
@@ -294,6 +337,26 @@ impl Painter<'_> {
                     |_, _, _| (),
                     move |b, _, w, cx| {
                         let origin = b.origin + point(adjustment - px(x), px(0.));
+                        let hit = Hit {
+                            cell: None,
+                            origin,
+                            height: h,
+                            line: line.clone(),
+                            start,
+                            spans,
+                        };
+                        if current && let Some(c) = hit.caret(head) {
+                            w.paint_quad(
+                                gpui::fill(
+                                    Bounds::new(point(b.left(), c.top()), size(b.size.width, h)),
+                                    gpui::Rgba {
+                                        a: 0.05,
+                                        ..t.accent
+                                    },
+                                )
+                                .corner_radii(px(4.)),
+                            );
+                        }
                         let _ = line.paint_background(origin, h, TextAlign::Left, None, w, cx);
                         let flow = app(cx)
                             .sessions
@@ -362,13 +425,16 @@ impl Painter<'_> {
                                         (px(0.), h)
                                     };
                                     let x = pos(l);
-                                    w.paint_quad(gpui::fill(
-                                        Bounds::new(
-                                            origin + point(x, top + y),
-                                            size(pos(r) - x, thick),
-                                        ),
-                                        color,
-                                    ));
+                                    w.paint_quad(
+                                        gpui::fill(
+                                            Bounds::new(
+                                                origin + point(x, top + y),
+                                                size(pos(r) - x, thick),
+                                            ),
+                                            color,
+                                        )
+                                        .corner_radii(px(if underline { 0. } else { 3. })),
+                                    );
                                 };
                                 if !sorted {
                                     cursor = None;
@@ -425,14 +491,6 @@ impl Painter<'_> {
                             }
                         }
                         let _ = line.paint(origin, h, TextAlign::Left, None, w, cx);
-                        let hit = Hit {
-                            cell: None,
-                            origin,
-                            height: h,
-                            line,
-                            start,
-                            spans,
-                        };
                         if caret && let Some(c) = hit.caret(head) {
                             w.paint_quad(gpui::fill(c, t.accent));
                         }
@@ -497,13 +555,13 @@ impl Painter<'_> {
     }
     fn prose(&self, spans: &[Inline], width: f32, level: u8, align: TextAlign) -> Div {
         let fmt = self.fmt;
-        let em = fmt.size * HEADING_SCALE[level.min(6) as usize];
+        let em = fmt.size * Typography::SCALE[level.min(6) as usize];
         let mut out = col().w_full().flex_none();
         let align = inline::alignment(spans.iter().find_map(|s| s.style.align), align);
         // 编辑视图始终按同一物理换行排版，Enter 后不把两行悄悄接成一个空格。
         for group in spans.split(|s| s.style.line_break.is_some()) {
             if group.is_empty() {
-                out = out.child(div().h(px(em * 1.88)));
+                out = out.child(div().h(px(em * Typography::BODY)));
                 continue;
             }
             if !matches!(align, TextAlign::Left) || group.iter().any(inline::special) {
@@ -535,7 +593,7 @@ impl Painter<'_> {
                 LineStyle {
                     width,
                     em,
-                    leading: if level > 0 { 1.5 } else { 1.88 },
+                    leading: Typography::leading(level),
                     wrap: true,
                     align,
                 },
@@ -582,8 +640,8 @@ impl Painter<'_> {
                 vec![],
                 LineStyle {
                     width,
-                    em: self.fmt.size * HEADING_SCALE[level as usize],
-                    leading: 1.5,
+                    em: self.fmt.size * Typography::SCALE[level as usize],
+                    leading: Typography::TITLE,
                     wrap: true,
                     align: TextAlign::Left,
                 },
@@ -635,8 +693,8 @@ impl Painter<'_> {
                     line_start,
                     if level > 0 { self.fmt.hanging } else { 15. },
                     (self.fmt.size
-                        * HEADING_SCALE[level as usize]
-                        * if level == 0 { 1.88 } else { 1.5 })
+                        * Typography::SCALE[level as usize]
+                        * Typography::leading(level))
                     .ceil(),
                 );
                 row = row.child(marker.absolute().right(gpui::relative(1.)).top_0());
@@ -685,7 +743,7 @@ impl Painter<'_> {
                         .border_b_1()
                         .border_color(mix(t.line, t.accent, 0.22))
                 })
-                .when(*level == 2 && !active, |d| {
+                .when(*level == 2, |d| {
                     d.child(
                         div()
                             .absolute()
@@ -697,7 +755,9 @@ impl Painter<'_> {
                             .bg(t.accent),
                     )
                 }),
-            BlockKind::Paragraph(spans) => self.live_prose(b, spans, width, 0, file),
+            BlockKind::Paragraph(spans) => {
+                self.indicated(at, self.live_prose(b, spans, width, 0, file))
+            }
             BlockKind::Rule if active => self.live_prose(b, &[], width, 0, file),
             BlockKind::Rule => div().my_3().bg(t.line).h(px(1.)).w_full(),
             BlockKind::BlockQuote { callout, blocks } => {
@@ -711,11 +771,11 @@ impl Painter<'_> {
                         .max(35.)
                 });
                 col()
-                    .gap(px(em * 0.34))
+                    .gap(px(em * Typography::GAP))
                     .children(items.iter().enumerate().map(|(i, item)| {
                         let mut mark = row()
                             .w(px(gutter))
-                            .h(px(em * 1.88))
+                            .h(px(em * Typography::BODY))
                             .justify_center()
                             .text_color(t.accent)
                             .text_size(px(em));
@@ -732,7 +792,12 @@ impl Painter<'_> {
                             let marker = raw.find(char::is_whitespace).unwrap_or(0);
                             let n =
                                 marker + raw[marker..].chars().take_while(|c| *c == ' ').count();
-                            mark = mark.child(self.marker(&raw[..n], from, 35., em * 1.88));
+                            mark = mark.child(self.marker(
+                                &raw[..n],
+                                from,
+                                35.,
+                                em * Typography::BODY,
+                            ));
                         } else if let Some(task) = &item.task {
                             let task = task.clone();
 
@@ -741,24 +806,40 @@ impl Painter<'_> {
                             mark = mark.child(
                                 row()
                                     .id(("task", task.source_range.start))
-                                    .size(px(em))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(t.accent)
-                                    .cursor_pointer()
+                                    .role(gpui::Role::CheckBox)
+                                    .aria_label(tr("任务列表"))
+                                    .aria_toggled(if task.checked {
+                                        gpui::Toggled::True
+                                    } else {
+                                        gpui::Toggled::False
+                                    })
+                                    .size(px((em * Typography::BODY).min(gutter)))
+                                    .rounded_md()
                                     .justify_center()
-                                    .when(task.checked, |r| {
-                                        r.bg(t.accent)
-                                            .child(icon("check", em * 0.78).text_color(t.elevated))
+                                    .cursor_pointer()
+                                    .hover(move |d| d.bg(t.soft))
+                                    .active(move |d| d.bg(mix(t.surface, t.accent, 0.20)))
+                                    .child(
+                                        row()
+                                            .size(px(em))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .justify_center()
+                                            .when(task.checked, |r| {
+                                                r.bg(t.accent).child(
+                                                    icon("check", em * 0.78).text_color(t.elevated),
+                                                )
+                                            }),
+                                    )
+                                    // click 由 GPUI 在同一命中区按下并抬起后生成，拖出不会误改文件。
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
                                     })
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        cx.stop_propagation();
+                                    .on_click(move |_, _, cx| {
                                         let _ = view.update(cx, |_, cx| {
-                                            text_editor::toggle_task(id, &task, cx);
+                                            text_editor::toggle_task(id, &task, cx)
                                         });
-                                    })
-                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
                                     }),
                             );
                         } else {
@@ -768,21 +849,26 @@ impl Painter<'_> {
                             ));
                         }
                         let checked = item.task.as_ref().is_some_and(|task| task.checked);
-                        let mut body = col().flex_1().min_w_0().gap(px(em * 0.32)).children(
-                            item.blocks.iter().map(|b| {
+                        let mut body = col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(em * Typography::GAP))
+                            .children(item.blocks.iter().map(|b| {
                                 // 只改变本项的字形装饰，嵌套子任务保留自己的完成状态和行高。
                                 if checked && let BlockKind::Paragraph(spans) = &b.kind {
                                     let mut done = spans.clone();
                                     for span in &mut done {
                                         span.style.strike = true;
                                     }
-                                    self.live_prose(b, &done, width - gutter, 0, file)
-                                        .opacity(0.72)
+                                    self.indicated(
+                                        b.source_range.start,
+                                        self.live_prose(b, &done, width - gutter, 0, file),
+                                    )
+                                    .opacity(0.72)
                                 } else {
                                     self.block(b, width - gutter, file)
                                 }
-                            }),
-                        );
+                            }));
                         if item.blocks.is_empty() {
                             let tail = file.buf.text()[line_start..]
                                 .split('\n')
@@ -797,7 +883,7 @@ impl Painter<'_> {
                                 LineStyle {
                                     width: width - gutter,
                                     em,
-                                    leading: 1.88,
+                                    leading: Typography::BODY,
                                     wrap: true,
                                     align: TextAlign::Left,
                                 },
@@ -855,6 +941,7 @@ impl Painter<'_> {
                     height: *height,
                     align: *align,
                 };
+                let align = &self.reading().local(at).align.or(*align);
                 let pic = self.image_box(&img, raw.clone(), width, em);
                 row()
                     .w_full()
@@ -925,7 +1012,7 @@ impl Painter<'_> {
                         .get(i + 1)
                         .is_some_and(|b| !matches!(b.kind, BlockKind::LiteralLine))
                 {
-                    body = body.pb(px(fmt.size * 0.32));
+                    body = body.pb(px(fmt.size * Typography::GAP));
                 }
             }
         } else if let Some(line) = b.line(i) {
@@ -956,7 +1043,7 @@ impl Painter<'_> {
                     vec![],
                     LineStyle {
                         width,
-                        em: fmt.size * if heading { HEADING_SCALE[2] } else { 1. },
+                        em: fmt.size * if heading { Typography::SCALE[2] } else { 1. },
                         leading: if heading { 1.5 } else { 1.88 },
                         wrap: true,
                         align: TextAlign::Left,
@@ -1063,7 +1150,14 @@ impl WorkspaceWindow {
         let entry = tab_mut(cx, id);
         if let Some(s) = entry.text_mut() {
             let f = s.file.borrow();
-            let mut top = s.top(&f);
+            let markdown = f.preview.md.is_some();
+            let (mut top, dy) = if markdown {
+                s.visible_source_byte(&f)
+            } else {
+                (s.top(&f), px(0.))
+            };
+            let previous = s.flow.list.logical_scroll_top();
+            let back = s.reading.mode_return.take();
             s.flow.brake();
             s.mode = if s.mode == ViewMode::Reading {
                 ViewMode::Source
@@ -1081,6 +1175,19 @@ impl WorkspaceWindow {
                 s.flow.anchor = convert(s.flow.anchor);
             }
             s.flow.reset(s.count(&f), s.item(&f, top));
+            if markdown {
+                s.flow.reveal = false;
+                // 无滚动往返时直接恢复原 ListOffset；否则由目标视图在字形排定后修正。
+                if let Some((byte, offset, position)) = back
+                    && byte == top
+                    && (offset - dy).abs() < px(1.)
+                {
+                    s.flow.list.scroll_to(position);
+                } else {
+                    s.reading.restore = Some((top, dy));
+                }
+                s.reading.mode_return = Some((top, dy, previous));
+            }
         } else if let Some(s) = entry.pdf_mut() {
             s.freeze();
             s.selection.clear();
@@ -1246,7 +1353,10 @@ impl WorkspaceWindow {
                 let page = s.source.current();
                 let last = s.meta.pages.len() - 1;
                 let go = match cmd {
-                    Jump(n) => n.min(last),
+                    Jump(n) => {
+                        s.remember_jump();
+                        n.min(last)
+                    }
                     Home => 0,
                     End => last,
                     Prev => page.saturating_sub(1),
@@ -1326,10 +1436,9 @@ impl WorkspaceWindow {
                         .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
                 })
-                .tooltip(move |_, cx| {
-                    cx.new(|_| Tip::shortcut(trf!("切换{} / {}", labels[0], labels[1]), "Ctrl+E"))
-                        .into()
-                })
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_keyshortcuts("Ctrl+E")
                 .child(label);
             pill = pill.child(button);
         }
@@ -1367,7 +1476,20 @@ impl WorkspaceWindow {
         let width = width / c.ui_font_scale;
         let scale = format!("{} px · {:.0}%", c.content_font_size, f.zoom * 100.);
         row()
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                    if let Some(s) = tab_mut(cx, id).text_mut()
+                        && let Some(a) = s.reading.photo_at(e.position)
+                    {
+                        s.reading.tools = Some(a);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else {
+                        this.bar_menu(e, w, cx)
+                    }
+                }),
+            )
             .w_full()
             .justify_center()
             .flex_none()
@@ -1440,7 +1562,12 @@ impl WorkspaceWindow {
         frame: &mut anim::Frame,
     ) -> Div {
         let width = self.content_width(id, w);
+        let tools = self.image_tools(id, cx);
+        let still = cx.reduce_motion() || prefs(cx).reduce_motion;
         if let Some(s) = tab_mut(cx, id).text_mut() {
+            if s.reading.tick(frame.now, still) {
+                w.request_animation_frame();
+            }
             s.reading.regions.borrow_mut().clear();
             if let Some((_, time)) = s.reading.flash {
                 if time.elapsed() > Duration::from_millis(950) {
@@ -1485,7 +1612,9 @@ impl WorkspaceWindow {
         let numbers = reading && !grid && c.reading_line_numbers;
         let column = if pdf || reading && !grid {
             let available = column_width(width, c.reading_margin_pct, numbers);
+            // 0% 是用户明确选择铺满；其它档位仍按舒适行长收窄。
             if reading
+                && c.reading_margin_pct != 0
                 && tab(cx, id)
                     .text()
                     .is_some_and(|s| s.file.borrow().kind == DocumentKind::Markdown)
@@ -1502,7 +1631,6 @@ impl WorkspaceWindow {
         };
         let list = &tab(cx, id).flow().unwrap().list;
         let fmt = Format {
-            top: list.logical_scroll_top().item_ix,
             viewport: list.viewport_bounds(),
             still: c.reduce_motion || cx.reduce_motion(),
             limit_images: c.markdown_limit_images,
@@ -1516,12 +1644,6 @@ impl WorkspaceWindow {
             },
             panning: match self.drag {
                 Some(Drag::MarkdownMedia(media::Grab::Diagram { tab, at, .. })) if tab == id => {
-                    Some(at)
-                }
-                _ => None,
-            },
-            sizing: match self.drag {
-                Some(Drag::MarkdownMedia(media::Grab::Size { tab, at, .. })) if tab == id => {
                     Some(at)
                 }
                 _ => None,
@@ -1549,7 +1671,8 @@ impl WorkspaceWindow {
         if grid {
             office::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
         }
-        let editing = self.nav.reading() == Some(id)
+        let editing = !viewing
+            && self.nav.reading() == Some(id)
             && self.modal == Modal::None
             && self.closing.is_none()
             && tab(cx, id).text().is_some_and(TextSession::editable);
@@ -1586,7 +1709,9 @@ impl WorkspaceWindow {
         // 才提取选区文本。滚动、拖选和输入法组合期间不遮挡正文。
         let format_target = formatting::Target::capture(id, cx);
         let selection = tab(cx, id).flow().and_then(|flow| {
-            if self.nav.reading() != Some(id)
+            if tools.is_some()
+                || viewing
+                || self.nav.reading() != Some(id)
                 || self.modal != Modal::None
                 || self.drag.is_some()
                 || flow.range().is_empty()
@@ -1729,27 +1854,42 @@ impl WorkspaceWindow {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .cursor(if matches!(self.drag, Some(Drag::FlowPan(..))) {
-                CursorStyle::ClosedHand
-            } else if self.space {
-                CursorStyle::OpenHand
-            } else {
-                CursorStyle::IBeam
-            })
+            .cursor(
+                if matches!(
+                    self.drag,
+                    Some(Drag::FlowPan(..) | Drag::MarkdownMedia(media::Grab::Pan { .. }))
+                ) {
+                    CursorStyle::ClosedHand
+                } else if self.space {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::IBeam
+                },
+            )
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, e, w, cx| this.press_text(id, e, w, cx)),
             )
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                    if let Some(s) = tab_mut(cx, id).text_mut()
+                        && let Some(a) = s.reading.photo_at(e.position)
+                    {
+                        s.reading.tools = Some(a);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else {
+                        this.bar_menu(e, w, cx)
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e, w, cx| this.press_text(id, e, w, cx)),
             )
             .child(
                 gpui::list(list, move |i, w, cx| {
-                    if pdf {
-                        pdf_source_view::fetch(id, i, cx);
-                    }
                     let e = tab(cx, id);
                     let mut painter = Painter {
                         fmt: &fmt,
@@ -1767,16 +1907,26 @@ impl WorkspaceWindow {
                     } else {
                         painter.pdf_item(e.pdf().unwrap(), i)
                     };
-                    if let Some(session) = e.text() {
-                        let epoch = session.file.borrow().preview.media_epoch;
-                        mm::submit(
-                            cx,
-                            id,
-                            epoch,
-                            painter.requests.into_inner(),
-                            i >= fmt.top && i <= fmt.top + 20,
-                        );
-                    }
+                    let keys = painter.requests.into_inner();
+                    let owner = e.owner;
+                    // 预量高度不等于上屏。非图片资源以已绘制的列表项为单位登记，
+                    // 插图由 region 按自身裁剪后的像素矩形登记，长段落也不会误播。
+                    let d = d.when(!keys.is_empty(), |d| {
+                        d.relative().child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |b, _, w, cx| {
+                                    if b.intersect(&w.content_mask().bounds).size.height > px(0.) {
+                                        for key in keys {
+                                            mm::mark(cx, owner, key, false);
+                                        }
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    });
                     d.into_any_element()
                 })
                 .size_full(),
@@ -1798,8 +1948,27 @@ impl WorkspaceWindow {
                         // 先画、再看插入点是否真的出界。刚换行时新项还没量过，
                         // bounds_for_item 返回 None 并不等于它在屏幕之外。
                         let entry = tab_mut(cx, id);
+                        if let Some(s) = entry.text_mut()
+                            && let Some((byte, dy)) = s.reading.restore.take()
+                        {
+                            let rect = s.flow.caret(byte).or_else(|| {
+                                s.reading
+                                    .regions
+                                    .borrow()
+                                    .iter()
+                                    .find(|r| r.raw.contains(&byte) && r.action.is_some())
+                                    .map(|r| r.bounds)
+                            });
+                            if let Some(rect) = rect {
+                                let delta = rect.top() - b.top() - dy;
+                                if delta.abs() > px(0.25) {
+                                    s.flow.list.scroll_by(delta);
+                                    w.refresh();
+                                }
+                            }
+                        }
                         let f = entry.flow_mut().unwrap();
-                        if std::mem::take(&mut f.reveal) {
+                        if !viewing && std::mem::take(&mut f.reveal) {
                             if let Some(c) = f.caret(f.head) {
                                 let dy = if c.top() < b.top() {
                                     c.top() - b.top()
@@ -1877,14 +2046,31 @@ impl WorkspaceWindow {
                 .child(viewport)
                 .children(selection)
                 .children(self.format_panel(id, cx))
-                .children(self.media_layer(id, w, cx))
-                .when(!self.frame.bare && self.split.is_none(), |r| {
+                .children(tools)
+                .when(self.chrome.rail.is_some() && self.split.is_none(), |r| {
                     r.child(self.flow_rail(id, cx))
-                }),
+                })
+                .children(self.media_layer(id, w, cx)),
         );
-        page = page.children(self.format_bar(id, width, cx));
-        if self.hud_visible(cx) {
-            page = page.child(self.flow_hud(id, width, cx));
+        page = page.children(self.format_bar(id, width, cx).map(|d| {
+            d.when(viewing, |d| {
+                d.relative().child(div().absolute().inset_0().occlude())
+            })
+        }));
+        if self.split.is_none() && self.chrome.reader.bottom > 0. {
+            let h = self.chrome.reader.bottom;
+            page = page.child(
+                col()
+                    .relative()
+                    .w_full()
+                    .flex_none()
+                    .overflow_hidden()
+                    .h(px(h))
+                    .child(self.flow_hud(id, width, cx).opacity(h / 55.))
+                    .when(!self.hud_visible(cx), |d| {
+                        d.child(div().absolute().inset_0().occlude())
+                    }),
+            );
         }
         if self.hud_state.zooming(id) {
             let flow = tab(cx, id).flow().unwrap();
@@ -1998,18 +2184,21 @@ fn glyph_positions_match_gpui_for_clusters_and_rtl() {
     }
 }
 
-/// 文档内的 URL 不能暗中触发 UNC、设备路径或网络协议访问。相对路径
-/// 仍可跟随用户主动打开的共享盘文档；解码后再检查，避免百分号绕过。
 #[test]
-fn illustration_rejects_implicit_network() {
-    let doc = Path::new(r"C:\local\doc.md");
+fn illustration_supports_network_and_unc() {
+    let doc = Some(Path::new(r"C:\local\doc.md"));
+    assert!(matches!(
+        mm::resolve(doc, "https://example.org/a.png").0,
+        mm::Reference::Http(_)
+    ));
     for url in [
-        "https://example.org/a.png",
-        "%5C%5Cserver%5Cx.png",
-        "//server/x",
-        "file://server/x",
+        "%5C%5Cserver%5Cshare%5Cx.png",
+        "//server/share/x",
+        "file://server/share/x",
     ] {
-        assert!(mm::relative(doc, url).is_none());
+        assert!(
+            matches!(mm::resolve(doc,url).0,mm::Reference::File(p) if p.is_absolute()),
+            "{url}"
+        );
     }
-    assert!(mm::relative(Path::new(r"\\server\share\a.md"), "图.png").is_some());
 }

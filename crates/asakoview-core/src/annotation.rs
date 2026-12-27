@@ -217,10 +217,19 @@ impl Edit<Vec<LocalMark>> {
 
 /// 每个文档一个历史栈。undo/redo 返回要应用的编辑，调用方按 id 覆盖或删除，
 /// 避免拖动画笔时每一步都复制整本书。
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct UndoRedoStack<T = Option<Annotation>> {
     past: Vec<Edit<T>>,
     future: Vec<Edit<T>>,
+}
+// 空栈不创建 T，页面操作等没有“默认编辑”的类型也能复用。
+impl<T> Default for UndoRedoStack<T> {
+    fn default() -> Self {
+        Self {
+            past: Vec::new(),
+            future: Vec::new(),
+        }
+    }
 }
 impl<T: PartialEq + Clone> UndoRedoStack<T> {
     pub fn can_undo(&self) -> bool {

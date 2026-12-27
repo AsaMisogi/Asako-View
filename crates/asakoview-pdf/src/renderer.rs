@@ -58,6 +58,55 @@ pub(crate) fn render(
     })
 }
 
+/// 精预览与导出直接使用设备像素，不经过阅读底图长边分档。单缓冲上限 128 MiB。
+pub(crate) fn region(page: &PdfPage<'_>, region: Region) -> Result<Raster> {
+    let Region {
+        width,
+        height,
+        scale,
+        x,
+        y,
+    } = region;
+    let w = f64::from(page.width().value) * scale;
+    let h = f64::from(page.height().value) * scale;
+    ensure!(
+        scale.is_finite()
+            && scale > 0.
+            && w.max(h) < i32::MAX as f64
+            && f64::from(x) < w
+            && f64::from(y) < h
+            && width > 0
+            && height > 0
+            && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024,
+        "光栅区域无效或过大，请降低 DPI"
+    );
+    let forms = page
+        .annotations()
+        .iter()
+        .any(|a| a.as_form_field().is_some());
+    let mut bgra = vec![255; (width * height * 4) as usize];
+    paint_into(page, forms, Rotation::R0, region, &mut bgra)?;
+    Ok(Raster {
+        width,
+        height,
+        bgra,
+    })
+}
+pub(crate) fn render_export_page(page: &PdfPage<'_>, dpi: u32) -> Result<Raster> {
+    let scale = f64::from(dpi) / 72.;
+    let pixels = |pt: f32| (f64::from(pt) * scale).round().max(1.) as u32;
+    region(
+        page,
+        Region {
+            scale,
+            x: 0,
+            y: 0,
+            width: pixels(page.width().value),
+            height: pixels(page.height().value),
+        },
+    )
+}
+
 fn paint_into(
     page: &PdfPage<'_>,
     forms: bool,

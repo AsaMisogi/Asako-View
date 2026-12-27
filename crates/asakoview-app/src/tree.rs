@@ -127,11 +127,10 @@ struct Entry {
     key: PathBuf,
     label: String,
     dir: bool,
-    link: bool,
     supported: bool,
 }
 
-// 目录表中有这一项就表示展开。只有父级枚举确实返回了非链接目录才会发起下一级读取。
+// 目录表中有这一项就表示展开。只有父级枚举确实返回了目录才会发起下一级读取。
 // Ready 包括空目录和读取失败；失败等用户刷新或重新展开，不靠每帧渲染重试。
 #[derive(Default)]
 enum Read {
@@ -150,6 +149,7 @@ struct Row {
     depth: usize,
 }
 struct Load {
+    depth: usize,
     path: PathBuf,
     token: u64,
 }
@@ -181,70 +181,40 @@ fn name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-/// Windows 下精确区分真正的符号链接/目录联接与 OneDrive/云盘等良性重解析点，
-/// 避免把带 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)` 的同步文件夹误判为链接而禁用。
-#[cfg(windows)]
-fn is_windows_link(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
-    const INVALID_HANDLE: isize = -1;
-    #[repr(C)]
-    struct FindData {
-        attrs: u32,
-        _creation: [u32; 2],
-        _access: [u32; 2],
-        _write: [u32; 2],
-        _size_hi: u32,
-        _size_lo: u32,
-        reparse_tag: u32,
-        _reserved1: u32,
-        _name: [u16; 260],
-        _alt: [u16; 14],
+impl Load {
+    /// 只比较从当前根展开到这里的祖先。不同分支可以指向同一个目标；
+    /// canonicalize 可能访问网络盘，因此和目录枚举一样放在后台。
+    fn read(&self) -> std::io::Result<(Vec<Entry>, Option<std::io::Error>)> {
+        if self.depth > 0 {
+            let target = std::fs::canonicalize(&self.path)?;
+            if self
+                .path
+                .ancestors()
+                .skip(1)
+                .take(self.depth)
+                .any(|p| std::fs::canonicalize(p).is_ok_and(|ancestor| ancestor == target))
+            {
+                return Ok((vec![], None));
+            }
+        }
+        children(&self.path)
     }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn FindFirstFileW(name: *const u16, data: *mut FindData) -> isize;
-        fn FindClose(handle: isize) -> i32;
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut data: FindData = unsafe { std::mem::zeroed() };
-    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-    if handle == INVALID_HANDLE {
-        return false;
-    }
-    unsafe {
-        FindClose(handle);
-    }
-    data.attrs & 0x400 != 0
-        && matches!(
-            data.reparse_tag,
-            IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
-        )
 }
-
-fn children(root: &Path) -> std::io::Result<Vec<Entry>> {
+fn children(root: &Path) -> std::io::Result<(Vec<Entry>, Option<std::io::Error>)> {
     let mut rows = vec![];
-    for entry in std::fs::read_dir(root)?.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
+    // 单个坏链或权限错误不应吞掉可读的兄弟项；同一目录只报告一次。
+    let mut warning = None;
+    for item in std::fs::read_dir(root)? {
+        let (entry, kind) = match item.and_then(|e| e.file_type().map(|k| (e, k))) {
+            Ok(v) => v,
+            Err(e) => {
+                warning.get_or_insert(e);
+                continue;
+            }
         };
         let path = entry.path();
-        let dir = kind.is_dir();
-        // 仅拦截真正的符号链接和目录联接，放行 OneDrive/网盘等云同步重解析点目录。
-        #[cfg(windows)]
-        let link = {
-            use std::os::windows::fs::MetadataExt;
-            kind.is_symlink()
-                || (dir
-                    && entry
-                        .metadata()
-                        .is_ok_and(|m| m.file_attributes() & 0x400 != 0)
-                    && is_windows_link(&path))
-        };
-        #[cfg(not(windows))]
-        let link = kind.is_symlink();
-        let supported = !link && (dir || DocumentKind::from_path(&path).is_some());
+        let dir = kind.is_dir() || kind.is_symlink() && path.is_dir();
+        let supported = dir || DocumentKind::from_path(&path).is_some();
         let label = name(&path);
         rows.push((
             label.to_lowercase(),
@@ -253,7 +223,6 @@ fn children(root: &Path) -> std::io::Result<Vec<Entry>> {
                 path,
                 label,
                 dir,
-                link,
                 supported,
             },
         ));
@@ -264,7 +233,7 @@ fn children(root: &Path) -> std::io::Result<Vec<Entry>> {
             .then_with(|| picture::natural_cmp(a, b))
             .then_with(|| x.label.cmp(&y.label))
     });
-    Ok(rows.into_iter().map(|(_, e)| e).collect())
+    Ok((rows.into_iter().map(|(_, e)| e).collect(), warning))
 }
 // 盘符根和 UNC 共享根都不是普通文件名，不能把 \\server 当成可浏览目录。
 pub(crate) fn parent_dir(root: &Path) -> Option<&Path> {
@@ -350,6 +319,7 @@ impl Tree {
             let token = ticket();
             branch.read = Read::Loading(token);
             jobs.push(Load {
+                depth,
                 path: path.to_owned(),
                 token,
             });
@@ -359,20 +329,17 @@ impl Tree {
         for entry in entries.iter() {
             if self.show_all
                 || entry.supported
-                || (!entry.link
-                    && entry
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| {
-                            self.formats.iter().any(|e| e.eq_ignore_ascii_case(ext))
-                        }))
+                || (entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| self.formats.iter().any(|e| e.eq_ignore_ascii_case(ext))))
             {
                 self.rows.push(Row {
                     entry: entry.clone(),
                     depth,
                 });
-                if ready && entry.dir && !entry.link {
+                if ready && entry.dir {
                     self.append(&entry.path, &entry.key, depth + 1, jobs);
                 }
             }
@@ -403,7 +370,11 @@ impl Tree {
             .values()
             .any(|b| matches!(b.read, Read::Loading(_)))
     }
-    fn apply_load(&mut self, job: Load, result: std::io::Result<Vec<Entry>>) -> bool {
+    fn apply_load(
+        &mut self,
+        job: Load,
+        result: std::io::Result<(Vec<Entry>, Option<std::io::Error>)>,
+    ) -> bool {
         let key = file_key(&job.path);
         let Some(branch) = self.branches.get_mut(&key) else {
             return false;
@@ -413,9 +384,11 @@ impl Tree {
         }
         branch.read = Read::Ready;
         match result {
-            Ok(entries) => {
+            Ok((entries, warning)) => {
                 branch.entries = entries.into_iter().map(Rc::new).collect();
-                if key == file_key(&self.root) {
+                if let Some(e) = warning {
+                    self.message = Some(trf!("部分条目无法读取：{e}", [e]));
+                } else if key == file_key(&self.root) {
                     self.message = branch.entries.is_empty().then(|| tr("文件夹为空").into());
                 }
             }
@@ -425,7 +398,7 @@ impl Tree {
     }
     fn publish(
         &mut self,
-        batch: impl IntoIterator<Item = (Load, std::io::Result<Vec<Entry>>)>,
+        batch: impl IntoIterator<Item = (Load, std::io::Result<(Vec<Entry>, Option<std::io::Error>)>)>,
     ) -> Vec<Load> {
         let mut changed = false;
         for (job, entries) in batch {
@@ -602,7 +575,7 @@ fn request(id: TabId, jobs: Vec<Load>, cx: &mut App) {
     for job in jobs {
         let tx = tx.clone();
         cx.background_spawn(async move {
-            let entries = children(&job.path);
+            let entries = job.read();
             let _ = tx.send((job, entries)).await;
         })
         .detach();
@@ -799,10 +772,6 @@ impl WorkspaceWindow {
             return;
         };
         let item = row.entry.clone();
-        if item.link {
-            self.notify(tr("暂不支持此文件类型或链接"), cx);
-            return;
-        }
         if item.dir {
             if new {
                 self.show_directory(item.path.clone(), true, w, cx);
@@ -1119,8 +1088,8 @@ impl WorkspaceWindow {
                         } else {
                             icons::path_icon(&item.path)
                         };
-                        let supported = item.supported
-                            || (!item.link && extensions::renderer(&item.path, cx).is_some());
+                        let supported =
+                            item.supported || extensions::renderer(&item.path, cx).is_some();
                         Some(
                             div().h(px(ROW_HEIGHT)).px(px(6.)).child(
                                 row()
@@ -1128,9 +1097,7 @@ impl WorkspaceWindow {
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         Self::popup_row(
-                                            overlays::context::Source::Tree(
-                                                id, item.dir, item.link,
-                                            ),
+                                            overlays::context::Source::Tree(id, item.dir, false),
                                             item.path.clone(),
                                             None,
                                             cx,
@@ -1164,91 +1131,65 @@ impl WorkspaceWindow {
                                         t.muted
                                     }))
                                     .child(div().flex_1().min_w_0().truncate().child(label))
-                                    .when(!item.link, |r| {
-                                        r.cursor_pointer()
-                                            .on_click(cx.listener(
-                                                move |this, e: &gpui::ClickEvent, w, cx| {
-                                                    this.pick_entry(
-                                                        id,
-                                                        i,
-                                                        e.modifiers().control,
-                                                        w,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                            .when(item.dir, |r| {
-                                                let path = item.path.clone();
-                                                r.child(
-                                                    row()
-                                                        .id(("file-root", i))
-                                                        .when(i == 0 && app(cx).test, |r| {
-                                                            r.relative().child(
-                                                                this.probe_exact(smoke::TREE_ROOT),
-                                                            )
-                                                        })
-                                                        .flex_none()
-                                                        .size(px(23.))
-                                                        .rounded_md()
-                                                        .justify_center()
-                                                        .text_color(t.muted)
-                                                        .opacity(0.)
-                                                        .group_hover("tree-row", |r| r.opacity(1.))
-                                                        .hover(move |s| {
-                                                            s.text_color(t.accent).bg(t.elevated)
-                                                        })
-                                                        .active(move |s| s.bg(t.line))
-                                                        .tooltip(|_, cx| {
-                                                            cx.new(|_| {
-                                                                Tip::text(tr("设为根目录").into())
-                                                            })
-                                                            .into()
-                                                        })
-                                                        .child(
-                                                            icon("tree", 15.).text_color(t.accent),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, w, cx| {
-                                                                cx.stop_propagation();
-                                                                this.change_root(
-                                                                    id,
-                                                                    path.clone(),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                row()
-                                                    .id(("file-new", i))
-                                                    .flex_none()
-                                                    .size(px(23.))
-                                                    .rounded_md()
-                                                    .justify_center()
-                                                    .text_color(t.muted)
-                                                    .hover(move |s| {
-                                                        s.text_color(t.accent).bg(t.elevated)
-                                                    })
-                                                    .active(move |s| s.bg(t.line))
-                                                    .tooltip(|_, cx| {
-                                                        cx.new(|_| {
-                                                            Tip::action(tr(
-                                                                "在新标签页打开|Ctrl+单击",
-                                                            ))
-                                                        })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(
+                                        move |this, e: &gpui::ClickEvent, w, cx| {
+                                            this.pick_entry(id, i, e.modifiers().control, w, cx)
+                                        },
+                                    ))
+                                    .when(item.dir, |r| {
+                                        let path = item.path.clone();
+                                        r.child(
+                                            row()
+                                                .id(("file-root", i))
+                                                .when(i == 0 && app(cx).test, |r| {
+                                                    r.relative()
+                                                        .child(this.probe_exact(smoke::TREE_ROOT))
+                                                })
+                                                .flex_none()
+                                                .size(px(23.))
+                                                .rounded_md()
+                                                .justify_center()
+                                                .text_color(t.muted)
+                                                .opacity(0.)
+                                                .group_hover("tree-row", |r| r.opacity(1.))
+                                                .hover(move |s| {
+                                                    s.text_color(t.accent).bg(t.elevated)
+                                                })
+                                                .active(move |s| s.bg(t.line))
+                                                .tooltip(|_, cx| {
+                                                    cx.new(|_| Tip::text(tr("设为根目录").into()))
                                                         .into()
-                                                    })
-                                                    .child(icon("plus", 14.).text_color(t.muted))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, w, cx| {
-                                                            cx.stop_propagation();
-                                                            this.pick_entry(id, i, true, w, cx);
-                                                        },
-                                                    )),
-                                            )
-                                    }),
+                                                })
+                                                .child(icon("tree", 15.).text_color(t.accent))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    this.change_root(id, path.clone(), w, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        row()
+                                            .id(("file-new", i))
+                                            .flex_none()
+                                            .size(px(23.))
+                                            .rounded_md()
+                                            .justify_center()
+                                            .text_color(t.muted)
+                                            .hover(move |s| s.text_color(t.accent).bg(t.elevated))
+                                            .active(move |s| s.bg(t.line))
+                                            .tooltip(|_, cx| {
+                                                cx.new(|_| {
+                                                    Tip::action(tr("在新标签页打开|Ctrl+单击"))
+                                                })
+                                                .into()
+                                            })
+                                            .child(icon("plus", 14.).text_color(t.muted))
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                cx.stop_propagation();
+                                                this.pick_entry(id, i, true, w, cx);
+                                            })),
+                                    ),
                             ),
                         )
                     })
@@ -1328,7 +1269,7 @@ mod tests {
         let mut read = vec![];
         while let Some(job) = jobs.pop() {
             read.push(job.path.clone());
-            let result = children(&job.path);
+            let result = job.read();
             jobs.extend(tree.publish([(job, result)]));
         }
         read

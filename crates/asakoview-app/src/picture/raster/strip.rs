@@ -1,4 +1,4 @@
-//! 当前目标走独立的轻量槽；只有滚轮明确请求的第二组才使用普通槽抢跑。
+//! 当前目标走独立的轻量槽；只有滚轮或拖条明确请求的第二组才使用普通槽抢跑。
 //! 每次离开工作集立即撤销票据，旧 WIC 调用返回后也不能提交到新一代同名页。
 use super::*;
 use asakoview_image::PreviewQuality;
@@ -18,15 +18,25 @@ impl Asset {
 }
 
 #[derive(Default)]
-pub(super) struct Probe(Option<Flight>);
+pub(super) enum Probe {
+    #[default]
+    Idle,
+    // ticket 为 true 正在排队，取到名额后为 false；结束后不再用 Task 假扮在途。
+    Active(Flight),
+    Unavailable,
+}
 impl Probe {
     pub(super) fn started(&self) -> bool {
-        self.0.is_some()
+        matches!(self, Self::Active(_))
+    }
+    pub(super) fn running(&self) -> bool {
+        matches!(self, Self::Active(f) if !f.ticket.load(Ordering::Relaxed))
     }
 }
-struct Flight {
-    // 票据存在表示仍想要该页，布尔值只表示是否还在排队等普通槽。
+pub(super) struct Flight {
+    // 票据存在表示仍想要该页，布尔值只表示是否还在排队。
     ticket: Arc<AtomicBool>,
+    priority: bool,
     _task: gpui::Task<()>,
 }
 
@@ -37,7 +47,7 @@ pub(super) fn jpeg(path: &Path, a: &Asset) -> bool {
 }
 
 fn needs_probe(path: &Path, a: &Asset) -> bool {
-    !a.strip.started() && a.main_draft().is_none() && jpeg(path, a)
+    matches!(a.strip, Probe::Idle) && a.main_draft().is_none() && jpeg(path, a)
 }
 
 pub(super) fn probe(
@@ -48,17 +58,27 @@ pub(super) fn probe(
     current: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) {
-    // 已开始的滚轮第二组直接复用；还在普通队列里时转到当前页专用槽。
-    if current
-        && a.strip
-            .0
-            .as_ref()
-            .is_some_and(|f| f.ticket.load(Ordering::Relaxed))
-    {
-        a.strip = Probe::default();
+    // 排队中的第二目标升级到当前页专槽；已经开工的不重解。
+    if current && matches!(&a.strip, Probe::Active(f) if !f.priority && !a.strip.running()) {
+        a.strip = Probe::Idle;
     }
     if needs_probe(path, a) {
-        a.strip.0 = Some(start(id, path, orientation, current, cx));
+        // 当前页先占空槽，避免后台预测在异步任务第一次被轮询前抢走它的名额。
+        let reserved = (current && MID_SLOTS.1.try_recv().is_ok()).then(|| Permit(&MID_SLOTS.0));
+        a.strip = Probe::Active(start(id, path, orientation, current, reserved, cx));
+    }
+}
+
+/// 预测页不排队、不占普通解码槽。调度当前组后才允许借一个空闲槽。
+pub(super) fn speculate(
+    id: TabId,
+    path: &Path,
+    a: &mut Asset,
+    view: Orientation,
+    cx: &mut Context<WorkspaceWindow>,
+) {
+    if needs_probe(path, a) && MID_SLOTS.1.try_recv().is_ok() {
+        a.strip = Probe::Active(start(id, path, view, true, Some(Permit(&MID_SLOTS.0)), cx));
     }
 }
 fn start(
@@ -66,28 +86,35 @@ fn start(
     path: &Path,
     view: Orientation,
     current: bool,
+    reserved: Option<Permit>,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Flight {
     if let Some(test) = &mut pic_mut(cx, id).strip_test {
         test.probes += 1;
     }
     let path = path.to_owned();
-    let ticket = Arc::new(AtomicBool::new(!current));
+    let ticket = Arc::new(AtomicBool::new(true));
     let weak = Arc::downgrade(&ticket);
     let cancel = weak.clone();
     // 票据就是这一页的 generation，只有工作集持强引用。等待名额的任务归
     // Flight 所有，撤销即退出队列，不在后台线程池排一长串过期 MouseMove。
     let task = cx.spawn(async move |_, cx| {
         let pool = if current { &MID_SLOTS } else { &SLOTS };
-        let slot = acquire(pool).await;
+        let slot = match reserved {
+            Some(slot) => slot,
+            None => acquire(pool).await,
+        };
         let Some(ticket) = weak.upgrade() else { return };
         ticket.store(false, Ordering::Relaxed);
         drop(ticket);
+        let file = path.clone();
         let job = cx.background_spawn(async move {
             let _slot = slot;
             // WIC 在开文件、CopyPixels 前后及逐块转换时都会检查 want。
             let want = || cancel.strong_count() != 0;
-            let l = asakoview_image::decode_mid_preview(&path, 640, 500_000, view.as_exif(), want)?;
+            // A2：同一个 Mid 入口对 8K JPEG 先做原生 1/8，再面积缩小到长边
+            // 640；不调用允许返回 EXIF Micro 的入口，方能安全交接到主画布。
+            let l = asakoview_image::decode_mid_preview(&file, 640, 500_000, view.as_exif(), want)?;
             if !want() || l.quality != PreviewQuality::Mid {
                 return None;
             }
@@ -96,11 +123,9 @@ fn start(
                 quality: l.quality,
                 image: texture(l.pixels),
             };
-            Some((path, (l.width, l.height), draft))
+            Some(((l.width, l.height), draft))
         });
-        let Some((path, size, draft)) = job.await else {
-            return;
-        };
+        let result = job.await;
         cx.update(|cx| {
             if weak.strong_count() == 0 {
                 return;
@@ -117,24 +142,40 @@ fn start(
             if a.preview.is_some() || a.error.is_some() || a.main_draft().is_some() {
                 return;
             }
+            let Some((size, draft)) = result else {
+                // 有效代次失败只唤醒一次。下轮 sync 必须放行正式加载，不能重试快路。
+                a.strip = Probe::Unavailable;
+                if !p.window_hidden {
+                    cx.notify(owner);
+                }
+                return;
+            };
+            a.strip = Probe::Idle;
             if let Some(test) = &mut p.strip_test {
                 test.mid += 1;
             }
             a.size = Some(size);
             let old = a.draft.replace(draft);
-            let show = !p.window_hidden && p.visible().contains(&path);
+            let show = !p.window_hidden
+                && (p.visible().contains(&path)
+                    || p.strip
+                        .as_ref()
+                        .and_then(|s| s.ahead())
+                        .is_some_and(|i| p.group(i).contains(&path)));
             if let Some(old) = old {
                 release(old.image, cx);
             }
             if show {
                 cx.notify(owner);
-            } else {
+            }
+            if !pic(cx, id).visible().contains(&path) {
                 // 抢跑页仍是缓存开销；预热完成即与其它窗口一起结算。
                 trim_parked(app(cx).config.cache_limit_mb, cx);
             }
         });
     });
     Flight {
+        priority: current,
         ticket,
         _task: task,
     }
@@ -166,10 +207,11 @@ fn drag_revokes_only_obsolete_generations_before_dispatch() {
         let ticket = Arc::new(AtomicBool::new(false));
         generations.push(Arc::downgrade(&ticket));
         let a = Asset {
-            strip: Probe(Some(Flight {
+            strip: Probe::Active(Flight {
+                priority: true,
                 ticket,
                 _task: gpui::Task::ready(()),
-            })),
+            }),
             ..Default::default()
         };
         work.insert(PathBuf::from(name), a);
@@ -202,4 +244,14 @@ fn formal_and_mid_hits_never_schedule_another_preview() {
         image,
     });
     assert!(!needs_probe(path, &a));
+}
+
+#[test]
+fn unsupported_probe_is_terminal_but_not_in_flight() {
+    let a = Asset {
+        strip: Probe::Unavailable,
+        ..Default::default()
+    };
+    assert!(!a.strip.started() && !a.strip.running());
+    assert!(!needs_probe(Path::new("8k.jpg"), &a));
 }

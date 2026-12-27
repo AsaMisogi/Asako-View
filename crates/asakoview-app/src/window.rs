@@ -343,6 +343,7 @@ pub enum Cmd {
     Drawer(usize),
     Hand(bool),
     Pen,
+    PdfEdit,
     SavePdf(bool),
     Mods,
     Appearance,
@@ -407,6 +408,7 @@ pub enum Cmd {
     Backup(bool),
     Presets,
     Cancel,
+    DiscardNote,
     Copy,
     FindSelection,
     FindList,
@@ -466,6 +468,7 @@ pub enum Modal {
     Syntax(Option<usize>),
     Trial,
     PictureMenu(picture::Tool, Pixels),
+    PdfPanel(pdf_edit::Menu),
     PictureText,
     BatchName(picture::NameField),
     EncodingMenu(EncodingMode),
@@ -526,6 +529,7 @@ fn same_popup_trigger_closes_independent_of_pointer_position() {
 pub enum Drag {
     TabWidth,
     Split(usize),
+    Pdf(pdf_edit::Grab),
     Field(usize),
     FindScroll(TabId, f32),
     Picture(picture::Grab),
@@ -644,6 +648,15 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    pub templates: std::cell::RefCell<
+        std::collections::BTreeMap<
+            config::Surface,
+            (
+                Option<config::SurfacePatch>,
+                Arc<[config::workbench::LayoutNode]>,
+            ),
+        >,
+    >,
     pub chrome: chrome_layout::ChromeLayout,
     pub settings_only: bool,
     pub entity_id: gpui::EntityId,
@@ -695,6 +708,8 @@ pub struct WorkspaceWindow {
     pub space: bool,
     pub space_tap: Option<TabId>,
     pub modal: Modal,
+    pub pdf_menu_x: Option<f32>,
+    pub note_owner: Option<(TabId, DocumentId)>,
     pub field: Field,
     pub choice: usize,
     pub drag: Option<Drag>,
@@ -913,6 +928,10 @@ fn build_view(
                     }
                 }
                 #[cfg(windows)]
+                if hidden {
+                    this.hide_extensions(w);
+                }
+                #[cfg(windows)]
                 if tray::minimized(w) {
                     tray::hide(w, cx, false);
                 }
@@ -938,6 +957,7 @@ fn build_view(
                     this.refresh_associations(cx);
                 }
             } else {
+                this.end_typing(cx);
                 this.cancel_interaction(cx);
                 this.finish_block(cx);
                 this.space = false;
@@ -956,6 +976,7 @@ fn build_view(
         w.focus(&focus, cx);
         let entity = cx.entity_id();
         cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+            crate::markdown_media::forget(cx, entity);
             this.commit_margin(cx);
             // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
             state(cx).restoring.remove(&entity);
@@ -991,7 +1012,7 @@ fn build_view(
             pending_update: None,
             text_input,
 
-            ui: anim::Ui::new(prefs(cx).minimap_rail),
+            ui: anim::Ui::new(prefs(cx)),
             probes: std::rc::Rc::new(std::array::from_fn(|_| Default::default())),
             focus,
             side: false,
@@ -1031,6 +1052,9 @@ fn build_view(
             space: false,
             space_tap: None,
             modal: Modal::None,
+            templates: Default::default(),
+            pdf_menu_x: None,
+            note_owner: None,
             field: Default::default(),
             choice: 0,
             drag: None,
@@ -1095,9 +1119,12 @@ impl WorkspaceWindow {
             && !c.bars_collapsed
             && c.hud.visible(self.clean)
     }
-    pub fn header(&self, cx: &App) -> f32 {
-        if self.frame.bare || self.immersive_view(cx) {
-            return 0.;
+    pub fn header(&self, _cx: &App) -> f32 {
+        self.chrome.below.y
+    }
+    pub(crate) fn toolbar_allowed(&self, cx: &App) -> bool {
+        if self.immersive_view(cx) {
+            return false;
         }
         // 独立扩展首页保留自己的导航；接管文件的视图提供宿主工具栏。
         // 主动编排过扩展栏位的用户在独立视图中也能看到该栏。
@@ -1118,19 +1145,16 @@ impl WorkspaceWindow {
                     .reading()
                     .is_some_and(|i| tab(cx, i).picture().is_some_and(|p| p.editor.active())))
         {
-            return 36.;
+            return false;
         }
-        if !self.frame.tiny
-            && !self.preferences(cx).bars_collapsed
-            && self
+        self.editing_pdf(cx).is_some()
+            || self
                 .preferences(cx)
                 .toolbar
                 .visible(self.clean && !self.nav.home)
-        {
-            78.
-        } else {
-            36.
-        }
+    }
+    pub(crate) fn bars_live(&self, cx: &App) -> bool {
+        !self.frame.bare && (self.editing_pdf(cx).is_some() || !self.preferences(cx).bars_collapsed)
     }
     pub fn toolbar_menu(
         &mut self,
@@ -1278,7 +1302,20 @@ impl WorkspaceWindow {
         paths: Vec<PathBuf>,
         restore: Option<usize>,
         target: tree::OpenAt,
+        slots: tabbar::model::Restore,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_anchored(paths, restore, target, slots, None, w, cx)
+    }
+    // 锚点跟着本次异步打开任务，不能挂在窗口上等“下一个”完成的标签来取。
+    pub(crate) fn load_anchored(
+        &mut self,
+        paths: Vec<PathBuf>,
+        restore: Option<usize>,
+        target: tree::OpenAt,
         mut slots: tabbar::model::Restore,
+        fragment: Option<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1514,6 +1551,9 @@ impl WorkspaceWindow {
                                 && (restore.is_none_or(|i| i == index) || this.nav.active.is_none());
                             let id = app(cx).next_id + 1;
                             this.add_text(file, activate, restore.is_none(), destination(id, activate, !background, false), w, cx);
+                            if let Some(slug)=&fragment && let Some(session)=tab_mut(cx,id).text_mut(){
+                                session.follow_anchor(slug);
+                            }
                             slots.loaded(&mut this.nav,restore,indices[index],id);
                         }
                         cx.notify();
@@ -1525,7 +1565,7 @@ impl WorkspaceWindow {
                         .sessions
                         .values()
                         .filter_map(TabEntry::pdf)
-                        .find(|s| kind!=Some(DocumentKind::Presentation) && s.meta.kind==kind.unwrap() && s.meta.path == path)
+                        .find(|s| kind!=Some(DocumentKind::Presentation) && s.meta.kind==kind.unwrap() && s.meta.path == path && !app(cx).notes.reopen.contains(&s.meta.id))
                         .map(|s| s.meta.clone())
                 });
                 let Ok(existing) = existing else {
@@ -1571,6 +1611,9 @@ impl WorkspaceWindow {
                             return Ok(None);
                         }
                         let engine = PdfEngine::new().map_err(|e| e.context(compat::PdfUnavailable))?;
+                        let open=|path,layer| if restore.is_some_and(|front|front!=index) {
+                            engine.open_layer_background(path,layer)
+                        }else{engine.open_layer(path,layer)};
                         let mut deck=None;
                         let meta = if kind==Some(DocumentKind::Presentation){
                             let (meta,copy)=presentation::open(&engine,&path,cache.as_deref())?;
@@ -1584,12 +1627,12 @@ impl WorkspaceWindow {
                             }
                             // 预排完成至本轮之间，文件可能已被替换；再次查最新缓存键。
                             let pages = ebook::paginate(&path, &dir)?;
-                            let mut meta = engine.open_layer(pages, layer).recv().await??;
+                            let mut meta = open(pages, layer).recv().await??;
                             meta.path = path;
                             meta.kind = DocumentKind::Epub;
                             meta
                         } else {
-                            engine.open_layer(path, layer).recv().await??
+                            open(path, layer).recv().await??
                         };
                         Ok::<_, anyhow::Error>(Some((Some(engine), Arc::new(meta),deck)))
                     })
@@ -1715,6 +1758,16 @@ impl WorkspaceWindow {
         })
         .detach();
     }
+    fn end_typing(&self, cx: &App) {
+        if let Some(s) = self
+            .nav
+            .reading()
+            .and_then(|i| app(cx).sessions.get(&i))
+            .and_then(TabEntry::text)
+        {
+            s.file.borrow_mut().last_typing = None;
+        }
+    }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         self.extensions.immersive = None;
         // 切签前先唤醒目标，避免休眠旧签时恰好挤掉目标纹理。
@@ -1722,6 +1775,7 @@ impl WorkspaceWindow {
         self.opening.activate(id, w, cx);
         self.cancel_tab_drag(cx);
         if self.nav.active != Some(id) {
+            self.end_typing(cx);
             self.brake_flow(cx);
             self.space_tap = None;
             self.finish_block(cx);
@@ -1762,6 +1816,9 @@ impl WorkspaceWindow {
         if self.modal != Modal::Settings {
             self.modal = Modal::None;
         }
+        if self.modal == Modal::None {
+            self.restore_note(id, cx);
+        }
         self.reveal = true;
         self.list_page = None;
         w.set_window_title(&tab(cx, id).window_title());
@@ -1777,7 +1834,8 @@ impl WorkspaceWindow {
             s.visible = true;
             if s.dimensions.0 == 0. {
                 s.dimensions = (dims.0.into(), dims.1.into(), w.scale_factor().into());
-                if a.config.prefs(a.routing.name(w)).restore_reading_position
+                if !a.notes.edits.contains_key(&s.meta.id)
+                    && a.config.prefs(a.routing.name(w)).restore_reading_position
                     && let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path)
                 {
                     if b.restore(&mut s.layout, &mut s.view) {
@@ -1963,6 +2021,48 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if matches!(
+            cmd,
+            Cmd::PdfEdit
+                | Cmd::SavePdf(_)
+                | Cmd::Mode
+                | Cmd::Mark(_)
+                | Cmd::Pen
+                | Cmd::Search
+                | Cmd::ExportText
+        ) && self
+            .nav
+            .reading()
+            .and_then(|i| tab(cx, i).pdf())
+            .is_some_and(|s| app(cx).notes.reopen.contains(&s.meta.id))
+        {
+            return false;
+        }
+        if self.editing_pdf(cx).is_some()
+            && matches!(
+                cmd,
+                Cmd::Mode
+                    | Cmd::Mark(_)
+                    | Cmd::Pen
+                    | Cmd::Hand(_)
+                    | Cmd::Search
+                    | Cmd::FindList
+                    | Cmd::NextHit(_)
+                    | Cmd::ExportText
+                    | Cmd::Rotate
+                    | Cmd::ViewMenu
+                    | Cmd::PdfEdit
+            )
+        {
+            return false;
+        }
+        if cmd == Cmd::PdfEdit {
+            return self
+                .nav
+                .reading()
+                .and_then(|i| tab(cx, i).pdf())
+                .is_some_and(|s| s.meta.kind == DocumentKind::Pdf && !s.source.active);
+        }
         let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
         // 菜单、命令面板与快捷键共用此处。混排也按整组只读处理，避免双页时
         // 由本地页打开的命令对另一侧的网络图片执行文件操作。
@@ -2124,6 +2224,21 @@ impl WorkspaceWindow {
         }
         if self.settings_only && cmd == Cancel {
             w.remove_window();
+            return;
+        }
+        if matches!(
+            cmd,
+            Cmd::Palette
+                | Cmd::Search
+                | Cmd::Desk
+                | Cmd::Settings
+                | Cmd::Go
+                | Cmd::Favorites
+                | Cmd::Workspaces
+        ) {
+            self.end_typing(cx);
+        }
+        if self.pdf_command(cmd, w, cx) {
             return;
         }
         if !self.supports(cmd, cx) {
@@ -2578,6 +2693,19 @@ impl WorkspaceWindow {
                 }
             }
             Mark(action) => self.annotate(action, w, cx),
+            // Esc、切换标签及点空白处只收起备注。唯有原备注框上的放弃按钮可丢弃该稿。
+            DiscardNote => {
+                if let (Modal::Note(key), Some((id, book))) = (old, self.note_owner)
+                    && self.nav.reading() == Some(id)
+                    && let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
+                    && s.meta.id == book
+                    && s.note_draft
+                        .as_ref()
+                        .is_some_and(|d| d.key == key && d.book == book)
+                {
+                    s.note_draft = None;
+                }
+            }
             Cancel => {
                 self.cancel_ink(cx);
                 self.drag = None;
@@ -2630,8 +2758,13 @@ impl WorkspaceWindow {
                     edit(cx, id).selection.clear();
                 }
             }
+            PdfEdit => self.start_pdf_edit(w, cx),
             SavePdf(copy) => self.save_pdf(copy, w, cx),
             Mods | System => {
+                // show_settings 新建和复用都经此入口；同一页再次被唤起也给出定位反馈。
+                if cmd == Mods {
+                    self.ui.mods_entry = Default::default();
+                }
                 self.modal = Modal::Settings;
                 self.settings_page = if cmd == Mods {
                     SettingsPage::Mods
@@ -2688,7 +2821,10 @@ impl WorkspaceWindow {
                 app(cx).save();
                 cx.refresh_windows();
             }
-            FoldExtensions => self.extensions.bar.toggle(prefs(cx).extension_bar),
+            FoldExtensions => self
+                .extensions
+                .bar
+                .toggle(prefs(cx).extension_bar, app(cx).mods.launchers.len()),
             ViewHome(i, j) => {
                 self.modal = Modal::Settings;
                 extensions::choose_home(i, j, cx);
@@ -2881,6 +3017,7 @@ impl WorkspaceWindow {
                 if tab(cx, id).pdf().is_none() {
                     return;
                 }
+                let in_draft = self.editing_pdf(cx).is_some();
                 let s = edit(cx, id);
                 let start = s.displayed();
                 match cmd {
@@ -2931,7 +3068,12 @@ impl WorkspaceWindow {
                     }
                     Home => s.jump(0),
                     End => s.jump(s.meta.pages.len() - 1),
-                    Jump(i) => s.jump(i),
+                    Jump(i) => {
+                        if !in_draft {
+                            s.remember_jump();
+                        }
+                        s.jump(i)
+                    }
                     Rotate => s.rotate(),
                     Fit(width) => s.fit(width),
                     Zoom(z) => s.zoom(z),
@@ -2968,15 +3110,19 @@ impl WorkspaceWindow {
         }
         if self.closing.is_some() {
             if key == "escape" {
-                self.closing = None;
-                cx.notify();
+                self.cancel_close(cx);
             } else if key == "enter" && !e.is_held {
                 self.confirm_close(true, w, cx);
             }
             cx.stop_propagation();
             return;
         }
-        if self.modal == Modal::None && !k.modifiers.control && self.markdown_key(key, w, cx) {
+        if self.jump_key(k, cx) || self.pdf_key(k, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.modal == Modal::None && self.markdown_key(key, k.modifiers.control, w, cx) {
+            w.prevent_default();
             cx.stop_propagation();
             return;
         }
@@ -3235,20 +3381,26 @@ impl Render for WorkspaceWindow {
         let t = theme(cx);
         let now = Instant::now();
         let mut frame = anim::Frame::new(now, cx.reduce_motion() || prefs(cx).reduce_motion);
+        let media_owner = cx.entity_id();
+        let media_active = w.is_window_active()
+            && w.is_visible()
+            && !cx.reduce_motion()
+            && !prefs(cx).reduce_motion;
+        #[cfg(windows)]
+        let media_active = media_active && !tray::hidden(w);
+        crate::markdown_media::begin(cx, media_owner, now, media_active);
         self.scroll_frame(now, cx.reduce_motion() || prefs(cx).reduce_motion, w);
         if !self.settings_only {
-            self.sync_frame(w, cx);
+            self.sync_frame(w, cx, &mut frame);
             self.sync_tree(cx);
             self.prepare_find(cx);
+            self.bind_pdf_input(cx);
+            if w.is_window_active() || app(cx).test {
+                self.probe_pdf(cx);
+            }
         }
         self.animate_ui(&mut frame, cx);
         if !self.settings_only {
-            if self.preferences(cx).tabs.axis != config::TabAxis::Vertical
-                || self.preferences(cx).tabs.pinned
-                || !self.preferences(cx).tabs.hover_expand
-            {
-                self.tab_ui.floating = false;
-            }
             if !app(cx)
                 .tab_dock
                 .is_some_and(|d| d.target_window == w.window_handle().window_id())
@@ -3256,6 +3408,7 @@ impl Render for WorkspaceWindow {
                 self.tab_ui.preview = None;
                 self.tab_ui.hovered = None;
             }
+            self.sample_picture_bar(&mut frame, cx);
             self.arrange_chrome(w, cx);
         }
         self.prepare_tracks(&mut frame, w, cx);
@@ -3371,13 +3524,29 @@ impl Render for WorkspaceWindow {
                         .detach();
                     }
                 }))
-                .when(!self.frame.bare && !self.immersive_view(cx), |r| {
-                    r.child(self.tabbar(w, cx))
+                .when(self.chrome.title.h > 0., |r| {
+                    r.child(
+                        self.chrome
+                            .title
+                            .host()
+                            .child(self.tabbar(w, cx).absolute().bottom_0()),
+                    )
                 });
             let (main_view, side_view) = self.render_extensions(w, cx);
             let host = self.chrome.pane_host;
-            if self.chrome.toolbar.is_some() {
-                root = root.child(self.toolbar(w, cx));
+            if let Some(b) = self.chrome.toolbar {
+                root = root.child(
+                    b.host()
+                        .child(
+                            self.toolbar(w, cx)
+                                .absolute()
+                                .bottom_0()
+                                .opacity((b.h / 42.).min(1.)),
+                        )
+                        .when(!self.bars_live(cx), |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
+                );
             }
             if let Some(preview) = self.book_preview(cx) {
                 root = root.child(host.host().child(preview));
@@ -3393,7 +3562,7 @@ impl Render for WorkspaceWindow {
                     } else {
                         root =
                             root.child(host.host().child(self.picture_body(id, w, cx, &mut frame)));
-                        if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
+                        if self.split.is_none() && !prefs(cx).pictures.classic_bar {
                             let p = tab(cx, id).picture().unwrap();
                             let first = self.last_hud_page.is_none();
                             if !p.slides.playing {
@@ -3408,6 +3577,9 @@ impl Render for WorkspaceWindow {
                                 root = root.child(
                                     self.floating_picture_hud(id, width, cx)
                                         .opacity(alpha)
+                                        .when(!self.hud_interactive(cx), |r| {
+                                            r.child(div().absolute().inset_0().occlude())
+                                        })
                                         .bottom(px(10. + 10. * alpha)),
                                 );
                             }
@@ -3423,7 +3595,7 @@ impl Render for WorkspaceWindow {
                     // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
                     let dims = (
                         self.chrome.content.w.max(1.) as f64,
-                        (self.chrome.content.h - self.deck_height(id, cx)).max(1.) as f64,
+                        self.chrome.reader.actual.h as f64,
                         w.scale_factor() as f64,
                     );
                     let mut v = self.paper_frame(id, dims, now, cx);
@@ -3466,7 +3638,7 @@ impl Render for WorkspaceWindow {
                         );
                     }
                     // 无边框模式不展示导航轨，跳过构建并清空 rail_range/thumb_range，避免后台空拉不可见缩略图。
-                    if self.frame.bare {
+                    if self.frame.bare && !self.frame.moving() {
                         let s = edit(cx, id);
                         s.rail_range = 0..0;
                         s.thumb_range = 0..0;
@@ -3499,6 +3671,9 @@ impl Render for WorkspaceWindow {
                         root = root.child(
                             self.hud(id, &v, w, cx)
                                 .opacity(opacity)
+                                .when(!self.hud_interactive(cx), |r| {
+                                    r.child(div().absolute().inset_0().occlude())
+                                })
                                 .bottom(px(10. + 10. * opacity + self.deck_height(id, cx))),
                         );
                     }
@@ -3542,9 +3717,10 @@ impl Render for WorkspaceWindow {
             if let Some(panel) = self.find_panel(w, cx) {
                 root = root.child(panel);
             }
-            if self.chrome.tab_rail.is_some() {
+            if self.chrome.tab_visual.is_some() {
                 root = root.child(self.vertical_bar(w, cx));
             }
+            root = root.children(self.pdf_notice(cx));
             root = root.children(self.tab_feedback(cx));
             root = root.children(self.drop_preview(w, cx));
         }
@@ -3600,6 +3776,14 @@ impl Render for WorkspaceWindow {
         });
         self.ui.icons.get_mut().end(&mut frame);
         frame.finish(w);
-        root
+        // 放在全部分栏之后：滚动裁剪、折叠和大图遮挡都已反映在本帧的可见键集合中。
+        root.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, _, _, cx| crate::markdown_media::finish(cx, media_owner, media_active),
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 }

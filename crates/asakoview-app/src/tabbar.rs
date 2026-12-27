@@ -70,9 +70,23 @@ impl WorkspaceWindow {
             }
             Some(Drag::FlowPan(..) | Drag::FlowRail(_)) => self.brake_flow(cx),
             Some(Drag::TabWidth) => self.tab_ui.width = None,
+            Some(Drag::MarkdownMedia(text_view::media::Grab::Pan { tab, at, .. })) => {
+                if let Some(s) = state(cx)
+                    .sessions
+                    .get_mut(&tab)
+                    .and_then(TabEntry::text_mut)
+                {
+                    s.reading.brake(at);
+                }
+            }
+            Some(Drag::Text(id, ..)) => {
+                if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut) {
+                    s.reading.cancel_image();
+                }
+            }
             Some(
-                Drag::Text(..)
-                | Drag::MarkdownMedia(_)
+                Drag::MarkdownMedia(_)
+                | Drag::Pdf(_)
                 | Drag::Field(_)
                 | Drag::FindScroll(..)
                 | Drag::Scroll(_)
@@ -260,6 +274,7 @@ impl WorkspaceWindow {
                                     split.resize_at(index, e.position);
                                 }
                             }
+                            Drag::Pdf(g) => this.drag_pdf(g, p, cx),
                             Drag::Field(anchor) => this.drag_field(anchor, p, w),
                             Drag::FindScroll(id, offset) => find::drag_list(id, p, offset, cx),
                             Drag::Picture(grab) => this.picture_drag(grab, p, w, cx),
@@ -333,6 +348,9 @@ impl WorkspaceWindow {
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::Pdf(_) = drag {
+                            this.finish_pdf_drag(cx);
+                        }
                         if let Drag::FindScroll(id, offset) = drag {
                             find::drag_list(id, e.position, offset, cx);
                         }
@@ -345,6 +363,14 @@ impl WorkspaceWindow {
                         }
                         if let Drag::MarkdownMedia(grab) = drag {
                             grab.apply(e.position, cx);
+                            if let text_view::media::Grab::Pan { tab, at, .. } = grab
+                                && let Some(s) = state(cx)
+                                    .sessions
+                                    .get_mut(&tab)
+                                    .and_then(TabEntry::text_mut)
+                            {
+                                s.reading.brake(at);
+                            }
                             cx.notify();
                         }
                         if let Drag::FlowRail(g) = drag {
@@ -546,12 +572,27 @@ impl WorkspaceWindow {
             bar = bar.child(
                 self.button_in(
                     anim::IconId("tab", "puzzle", 0),
-                    tr("插件与 Mod"),
-                    Cmd::Mods,
-                    self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods,
+                    if self.launcher_span(cx) > 0. {
+                        tr("收起扩展栏 · 右键管理")
+                    } else {
+                        tr("展开扩展栏 · 右键管理")
+                    },
+                    Cmd::FoldExtensions,
+                    self.launcher_span(cx) > 0.,
                     cx,
                 )
                 .w(px(key))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.ui.icons.get_mut().kick(anim::IconId("tab", "puzzle", 0));
+                        v.act(Cmd::Mods, w, cx);
+                    }),
+                )
+                .when(app(cx).extensions_test, |r| {
+                    r.relative().child(self.probe_exact(smoke::FOLD))
+                })
                 .when(app(cx).test, |r| {
                     r.relative().child(self.probe_exact(smoke::MODS))
                 }),
@@ -573,7 +614,7 @@ impl WorkspaceWindow {
             let collapsed = prefs(cx).bars_collapsed;
             bar = bar.child(
                 self.button_in(
-                    anim::IconId("tab", if collapsed { "expand" } else { "bars" }, 0),
+                    anim::IconId("tab", "bars", 0),
                     if collapsed {
                         tr("展开工具栏与底栏|Ctrl+Shift+B")
                     } else {
@@ -768,7 +809,7 @@ impl WorkspaceWindow {
     /// 这里先生成所有栏的命中框。即使标题栏折叠，正文仍保留完整标签、加号和拖放目标。
     fn solve_pane_bars(&mut self) {
         let Some(split) = &self.split else { return };
-        if split.bar == 0. {
+        if split.bar == 0. || self.chrome.tab_visual.is_some() {
             self.tab_ui.panes.clear();
             return;
         }
@@ -808,7 +849,7 @@ impl WorkspaceWindow {
             trial.is_some(),
         );
         self.title_metrics = m;
-        let vertical = self.chrome.tab_rail.is_some();
+        let vertical = self.chrome.tab_visual.is_some();
         let split = self.split.is_some();
         self.solve_pane_bars();
         if m.compact {
@@ -1059,6 +1100,9 @@ impl WorkspaceWindow {
     }
 
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {
+        if let Some(book) = self.editing_pdf(cx) {
+            return self.pdf_toolbar(book, w, cx);
+        }
         self.build_tools(w.viewport_size().width.into(), Some(w), cx)
     }
 }

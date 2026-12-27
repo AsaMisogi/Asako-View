@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use asakoview_plugin::{ByteChunk, read_bytes, read_chunk};
+use std::cell::RefCell;
 use webhost::{Event, WebHost};
 
 #[derive(PartialEq)]
@@ -13,6 +14,9 @@ pub(super) struct Stamp {
     selection_version: u64,
     immersive: bool,
     peer: Option<(usize, u64)>,
+    // 按页面和调用 ID 保存实际预算；普通 context 更新时沿用，收到 reply 即移除。
+    // 仅供宿主补充超时信息，不参与页面状态判变，也不传给 Rhai。
+    invoke_timeouts: RefCell<HashMap<String, u64>>,
 }
 
 /// 只比较数字状态，不为每一帧构造 JSON、复制选区或抽取 PDF 文字。
@@ -90,7 +94,7 @@ enum Block {
     Shared(ByteChunk),
 }
 impl Mount {
-    fn login_available(&self, i: usize, view: &asakoview_plugin::View, cx: &App) -> bool {
+    fn has_active_api2_handler(&self, i: usize, view: &asakoview_plugin::View, cx: &App) -> bool {
         let a = app(cx);
         let item = &a.mods.catalog.installed[i];
         view.handler.is_some()
@@ -98,6 +102,11 @@ impl Mount {
             && item.plugin.manifest.api == 2
             && item.script().is_some()
             && a.mods.view_activation(&self.key) == Some(self.activation)
+    }
+    fn login_available(&self, i: usize, view: &asakoview_plugin::View, cx: &App) -> bool {
+        let a = app(cx);
+        let item = &a.mods.catalog.installed[i];
+        self.has_active_api2_handler(i, view, cx)
             && a.data_dir.as_ref().is_some_and(|p| {
                 self.host
                     .as_ref()
@@ -106,9 +115,22 @@ impl Mount {
     }
     pub(super) fn respond(&self, id: &str, result: Result<Value, String>) {
         if let Some(host) = &self.host {
+            let timeout = self
+                .context
+                .as_ref()
+                .and_then(|s| s.invoke_timeouts.borrow_mut().remove(id));
             let msg = match result {
                 Ok(data) => json!({"type":"reply","id":id,"data":data}),
-                Err(err) => json!({"type":"reply","id":id,"error":err}),
+                Err(err) => {
+                    // SDK 按完整错误码识别 Timeout，实际预算另放字段，不能拼进错误文本。
+                    let mut reply = json!({"type":"reply","id":id,"error":err});
+                    if err == "Timeout"
+                        && let Some(ms) = timeout
+                    {
+                        reply["effectiveTimeoutMs"] = json!(ms);
+                    }
+                    reply
+                }
             };
             let _ = host.post(&msg.to_string());
         }
@@ -303,6 +325,12 @@ impl WorkspaceWindow {
         });
         if old.is_none() {
             let mut caps = json!({"dynamic_gallery":true});
+            // 只收会话是 Rhai 的 HTTPS 能力，不依赖 SharedBuffer 或独立登录窗口。
+            if m.has_active_api2_handler(i, view, cx)
+                && mods::private_root(app(cx), &plugin.id).is_some()
+            {
+                caps["capture_session"] = json!(true);
+            }
             if m.host.as_ref().is_some_and(WebHost::shared) {
                 caps["read_bytes"] = json!(true);
                 caps["read_asset"] =
@@ -323,13 +351,18 @@ impl WorkspaceWindow {
         if let Some(host) = &m.host
             && host.post(&data.to_string()).is_ok()
         {
-            self.extensions.mounts.get_mut(&slot).unwrap().context = Some(Stamp {
+            let context = &mut self.extensions.mounts.get_mut(&slot).unwrap().context;
+            *context = Some(Stamp {
                 theme: swatch.id.clone(),
                 language,
                 doc,
                 selection_version,
                 immersive,
                 peer: peer_stamp,
+                invoke_timeouts: context
+                    .take()
+                    .map(|s| s.invoke_timeouts)
+                    .unwrap_or_default(),
             });
         }
     }
@@ -489,8 +522,9 @@ impl WorkspaceWindow {
                         .context("invalid_timeout")?,
                     None => 35000,
                 };
+                let effective_timeout_ms = budget.min(300_000);
                 let req = Request {
-                    deadline: Instant::now() + Duration::from_millis(budget.min(300_000)),
+                    deadline: Instant::now() + Duration::from_millis(effective_timeout_ms),
                     login: !id.trim().is_empty() && m.login_available(i, view, cx),
                     serial,
                     id: id.to_owned(),
@@ -500,6 +534,12 @@ impl WorkspaceWindow {
                     path: file.map(|p| p.display().to_string()),
                 };
                 let script = installed.script().context("no_script")?.clone();
+                if let Some(stamp) = &m.context {
+                    stamp
+                        .invoke_timeouts
+                        .borrow_mut()
+                        .insert(req.id.clone(), effective_timeout_ms);
+                }
                 self.launch(
                     self.nav.reading(),
                     (i, script, entry),

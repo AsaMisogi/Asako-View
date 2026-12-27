@@ -1,6 +1,60 @@
 //! 容器和表格共用行内排版器。收起只影响本窗的呈现；命中搜索时临时穿透折叠。
 use super::*;
 
+/// 用前缀树记录实测行高与单行估值的差。更新一行、从纵坐标定位行号均为 O(log n)，
+/// 不要求单元格等高；换行、公式和异步图片改变行高也不会裁掉下方内容。
+struct Heights {
+    base: f32,
+    tree: Vec<f32>,
+}
+impl Heights {
+    fn new(count: usize, base: f32) -> Self {
+        Self {
+            base,
+            tree: vec![0.; count + 1],
+        }
+    }
+    fn offset(&self, mut i: usize) -> f32 {
+        let mut y = self.base * i as f32;
+        while i > 0 {
+            y += self.tree[i];
+            i &= i - 1;
+        }
+        y
+    }
+    fn measure(&mut self, row: usize, h: f32) -> bool {
+        let delta = h - (self.offset(row + 1) - self.offset(row));
+        if delta.abs() < 0.25 {
+            return false;
+        }
+        let mut i = row + 1;
+        while i < self.tree.len() {
+            self.tree[i] += delta;
+            i += i & i.wrapping_neg();
+        }
+        true
+    }
+    fn row(&self, y: f32) -> usize {
+        let mut index = 0;
+        let mut sum = 0.;
+        let mut step = self.tree.len().next_power_of_two() / 2;
+        while step > 0 {
+            let n = index + step;
+            if n < self.tree.len() && n as f32 * self.base + sum + self.tree[n] <= y {
+                index = n;
+                sum += self.tree[n];
+            }
+            step /= 2;
+        }
+        index
+    }
+}
+pub(super) struct TableLayout {
+    spec: (u32, u32, gpui::SharedString, gpui::SharedString, u64),
+    widths: Rc<Vec<f32>>,
+    heights: Rc<std::cell::RefCell<Heights>>,
+}
+
 impl Painter<'_> {
     pub(super) fn raw(&self, range: Range<usize>, width: f32) -> Div {
         let file = self.file();
@@ -135,8 +189,8 @@ impl Painter<'_> {
             .gap(px(self.fmt.size * 0.36))
             .px(px(15.))
             .py(px(11.))
-            .rounded(px(11.))
-            .border_l(px(3.));
+            .when(callout.is_some(), |d| d.rounded(px(11.)).border_1())
+            .when(callout.is_none(), |d| d.border_l_2());
         let mut open = true;
         if let Some(c) = callout {
             // 语义色取自当前主题的语法色板。图标并列显示，不依赖分辨颜色。
@@ -171,15 +225,15 @@ impl Painter<'_> {
                     .child(self.toggle(b, open, title).text_color(color)),
             );
         }
-        card.bg(mix(
-            t.surface,
-            color,
-            if callout.is_some() { 0.085 } else { 0.05 },
-        ))
-        .border_color(color)
-        .when(open, |d| {
-            d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
-        })
+        card.when(callout.is_some(), |d| d.bg(mix(t.surface, color, 0.078)))
+            .border_color(mix(
+                t.surface,
+                color,
+                if callout.is_some() { 0.23 } else { 0.5 },
+            ))
+            .when(open, |d| {
+                d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
+            })
     }
     pub(super) fn definition(
         &self,
@@ -246,124 +300,286 @@ impl Painter<'_> {
     ) -> Div {
         let t = self.fmt.t;
         let em = self.fmt.size;
-        let mut widths = vec![em * 3.5 + 25.; alignment.len().max(1)];
-        for (i, r) in rows.iter().take(48).enumerate() {
-            for (size, cell) in widths.iter_mut().zip(r) {
-                let measured = cell
-                    .iter()
-                    .map(|s| {
-                        if let Some(img) = &s.style.image {
-                            return img.width.map_or(em * 9., |w| w as f32);
-                        }
-                        let text = inline::display(s);
-                        let run = self.rich_run(&s.style, if i == 0 { 6 } else { 0 }, text.len());
-                        f32::from(
-                            self.w
-                                .text_system()
-                                .shape_line(text.into(), px(em), &[run], None)
-                                .width,
-                        )
-                    })
-                    .sum::<f32>();
-                *size = size.max(measured.ceil().min(em * 19.) + 27.);
+        let at = b.source_range.start;
+        let spec = (
+            width.to_bits(),
+            em.to_bits(),
+            self.fmt.reading.clone(),
+            self.fmt.mono.clone(),
+            file.buf.revision(),
+        );
+        let mut layouts = self.reading().tables.borrow_mut();
+        if layouts.get(&at).is_none_or(|l| l.spec != spec) {
+            let mut widths = vec![em * 3.5 + 25.; alignment.len().max(1)];
+            for (i, r) in rows.iter().take(48).enumerate() {
+                for (size, cell) in widths.iter_mut().zip(r) {
+                    let measured = cell
+                        .iter()
+                        .map(|s| {
+                            if let Some(img) = &s.style.image {
+                                return img.width.map_or(em * 9., |w| w as f32);
+                            }
+                            let text = inline::display(s);
+                            let run =
+                                self.rich_run(&s.style, if i == 0 { 6 } else { 0 }, text.len());
+                            f32::from(
+                                self.w
+                                    .text_system()
+                                    .shape_line(text.into(), px(em), &[run], None)
+                                    .width,
+                            )
+                        })
+                        .sum::<f32>();
+                    *size = size.max(measured.ceil().min(em * 19.) + 27.);
+                }
             }
+            let extra = ((width - 2. - widths.iter().sum::<f32>()) / widths.len() as f32).max(0.);
+            for w in &mut widths {
+                *w += extra;
+            }
+            layouts.insert(
+                at,
+                TableLayout {
+                    spec,
+                    widths: Rc::new(widths),
+                    heights: Rc::new(std::cell::RefCell::new(Heights::new(
+                        rows.len(),
+                        (em * Typography::BODY).ceil() + 15.,
+                    ))),
+                },
+            );
         }
-        let extra = ((width - 2. - widths.iter().sum::<f32>()) / widths.len() as f32).max(0.);
-        for w in &mut widths {
-            *w += extra;
-        }
+        let widths = layouts[&at].widths.clone();
+        let heights = layouts[&at].heights.clone();
+        drop(layouts);
         let total = widths.iter().sum::<f32>() + 2.;
-        let grid = col()
+        let mut grid = col()
             .border_1()
             .border_color(t.line)
             .rounded(px(11.))
-            .overflow_hidden()
-            .children(rows.iter().enumerate().map(|(i, r)| {
-                row()
-                    .items_stretch()
-                    .flex_none()
-                    .when(i == 0, |d| d.bg(mix(t.chrome, t.accent, 0.09)))
-                    .when(i > 0, |d| d.border_t_1().border_color(t.line))
-                    .when(i > 0 && i % 2 == 0, |d| {
-                        d.bg(mix(t.surface, t.chrome, 0.55))
-                    })
-                    .children(r.iter().zip(&widths).enumerate().map(|(j, (cell, &w))| {
-                        let align = match alignment.get(j) {
-                            Some(Alignment::Right) => TextAlign::Right,
-                            Some(Alignment::Center) => TextAlign::Center,
-                            _ => TextAlign::Left,
+            .overflow_hidden();
+        if rows.len() <= 48 {
+            grid = grid.children(
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, r)| self.table_row(i, r, alignment, &widths, file)),
+            );
+        } else {
+            use gpui::{AnyElement, AvailableSpace};
+            let fmt = self.fmt.clone();
+            let (id, live, editing, show_caret) =
+                (fmt.id, self.live, self.editing, self.show_caret);
+            let height = heights.borrow().offset(rows.len());
+            // 在 prepaint 才有真实的表格起点；只创建可见行和两侧各两行预读。
+            grid = grid.child(
+                gpui::canvas(
+                    move |bounds, w, cx| {
+                        let entry = tab(cx, id);
+                        let s = entry.text()?;
+                        let file = s.file.borrow();
+                        let block = code::find_block(&file.preview.md.as_ref()?.blocks, at)?;
+                        let BlockKind::Table { rows, alignments } = &block.kind else {
+                            return None;
                         };
-                        let raw = cell.cell_range.clone();
-                        let revealed;
-                        let content = if self.active(&raw)
-                            || self.reading().show_syntax && self.search(&raw)
-                        {
-                            let source = file.buf.text();
-                            let cell_text = &source[raw.clone()];
-                            let left = raw.end - cell_text.trim_start().len();
-                            let right = raw.start + cell_text.trim_end().len();
-                            let range = if self.active(&raw) {
-                                left.min(self.flow.head)..right.max(self.flow.head)
-                            } else {
-                                left..right.max(left)
-                            };
-                            revealed = md::reveal_line(source, range, cell);
-                            &revealed
-                        } else {
-                            &cell.content
+                        let vp = fmt.viewport;
+                        let (first, last, top, target) = {
+                            let h = heights.borrow();
+                            let start = h.row(f32::from(vp.top() - bounds.top())).saturating_sub(2);
+                            let end =
+                                (h.row(f32::from(vp.bottom() - bounds.top())) + 3).min(rows.len());
+                            let byte = s
+                                .reading
+                                .restore
+                                .map(|p| p.0)
+                                .or(s.flow.reveal.then_some(s.flow.head));
+                            let aim = byte.filter(|b| block.source_range.contains(b)).map(|b| {
+                                let i = rows.partition_point(|r| {
+                                    r.last().is_some_and(|c| c.cell_range.end < b)
+                                });
+                                h.offset(i)
+                            });
+                            (start, end, h.offset(start), aim)
                         };
-                        let geometry = self.flow.geometry.clone();
-                        // 空单元格也有解析器放置的零长度占位；居中/右对齐不能在 compose 中丢掉它。
-                        let inner = if content
-                            .iter()
-                            .all(|s| s.text.is_empty() && !inline::special(s))
-                        {
-                            self.line(
-                                "",
-                                if self.flow.head >= raw.start && self.flow.head <= raw.end {
-                                    self.flow.head
-                                } else {
-                                    raw.start
-                                },
-                                vec![],
-                                vec![],
-                                LineStyle {
-                                    width: w - 25.,
-                                    em,
-                                    leading: 1.88,
-                                    wrap: true,
-                                    align,
-                                },
-                            )
-                        } else {
-                            self.prose(content, w - 25., if i == 0 { 6 } else { 0 }, align)
+                        let painter = Painter {
+                            fmt: &fmt,
+                            flow: &s.flow,
+                            session: Some(s),
+                            cx,
+                            w,
+                            editing,
+                            show_caret,
+                            live,
+                            requests: Default::default(),
                         };
-                        div()
-                            .relative()
-                            .flex_none()
-                            .overflow_hidden()
-                            .w(px(w))
-                            .px(px(12.))
-                            .py(px(7.))
-                            .when(j > 0, |d| d.border_l_1().border_color(t.line))
-                            .child(inner)
-                            .child(
-                                gpui::canvas(
-                                    |_, _, _| (),
-                                    move |b, _, _, _| {
-                                        for hit in geometry.borrow_mut().iter_mut().rev() {
-                                            if !(raw.start..=raw.end).contains(&hit.start) {
-                                                break;
-                                            }
-                                            hit.cell = Some(b);
-                                        }
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                    }))
-            }));
+                        let mut body = col().w(px(total - 2.)).flex_none();
+                        for (i, r) in rows.iter().enumerate().take(last).skip(first) {
+                            let h = heights.clone();
+                            body = body.child(
+                                painter
+                                    .table_row(i, r, alignments, &widths, &file)
+                                    .relative()
+                                    .child(
+                                        gpui::canvas(
+                                            |_, _, _| (),
+                                            move |b, _, w, _| {
+                                                if h.borrow_mut()
+                                                    .measure(i, f32::from(b.size.height))
+                                                {
+                                                    w.refresh();
+                                                }
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    ),
+                            );
+                        }
+                        let owner = entry.owner;
+                        let requests = painter.requests.into_inner();
+                        drop(file);
+                        let mut el = body.into_any_element();
+                        el.prepaint_as_root(
+                            bounds.origin + point(px(0.), px(top)),
+                            size(
+                                AvailableSpace::Definite(px(total - 2.)),
+                                AvailableSpace::MaxContent,
+                            ),
+                            w,
+                            cx,
+                        );
+                        Some((el, target, owner, requests))
+                    },
+                    move |b,
+                          view: Option<(AnyElement, Option<f32>, gpui::EntityId, Vec<mm::Key>)>,
+                          w,
+                          cx| {
+                        if let Some((mut el, target, owner, requests)) = view {
+                            el.paint(w, cx);
+                            for key in requests {
+                                mm::mark(cx, owner, key, false);
+                            }
+                            if let Some(y) = target {
+                                let s = tab(cx, id).text().unwrap();
+                                let vp = s.flow.list.viewport_bounds();
+                                let dest = b.top() + px(y);
+                                if dest < vp.top() || dest > vp.bottom() - px(36.) {
+                                    s.flow.list.scroll_by(dest - vp.top() - px(24.));
+                                    w.refresh();
+                                }
+                            }
+                        }
+                    },
+                )
+                .w(px(total - 2.))
+                .h(px(height))
+                .flex_none(),
+            );
+        }
         self.scroll_box(b, width, total, grid)
     }
+    fn table_row(
+        &self,
+        i: usize,
+        r: &[md::TableCell],
+        alignment: &[Alignment],
+        widths: &[f32],
+        file: &TextFile,
+    ) -> Div {
+        let t = self.fmt.t;
+        let em = self.fmt.size;
+        row()
+            .items_stretch()
+            .flex_none()
+            .when(i == 0, |d| d.bg(mix(t.chrome, t.accent, 0.09)))
+            .when(i > 0, |d| d.border_t_1().border_color(t.line))
+            .when(i > 0 && i % 2 == 0, |d| {
+                d.bg(mix(t.surface, t.chrome, 0.55))
+            })
+            .children(r.iter().zip(widths).enumerate().map(|(j, (cell, &w))| {
+                let align = match alignment.get(j) {
+                    Some(Alignment::Right) => TextAlign::Right,
+                    Some(Alignment::Center) => TextAlign::Center,
+                    _ => TextAlign::Left,
+                };
+                let raw = cell.cell_range.clone();
+                let revealed;
+                let content =
+                    if self.active(&raw) || self.reading().show_syntax && self.search(&raw) {
+                        let source = file.buf.text();
+                        let cell_text = &source[raw.clone()];
+                        let left = raw.end - cell_text.trim_start().len();
+                        let right = raw.start + cell_text.trim_end().len();
+                        let range = if self.active(&raw) {
+                            left.min(self.flow.head)..right.max(self.flow.head)
+                        } else {
+                            left..right.max(left)
+                        };
+                        revealed = md::reveal_line(source, range, cell);
+                        &revealed
+                    } else {
+                        &cell.content
+                    };
+                let geometry = self.flow.geometry.clone();
+                // 空单元格也有解析器放置的零长度占位；居中/右对齐不能在 compose 中丢掉它。
+                let inner = if content
+                    .iter()
+                    .all(|s| s.text.is_empty() && !inline::special(s))
+                {
+                    self.line(
+                        "",
+                        if self.flow.head >= raw.start && self.flow.head <= raw.end {
+                            self.flow.head
+                        } else {
+                            raw.start
+                        },
+                        vec![],
+                        vec![],
+                        LineStyle {
+                            width: w - 25.,
+                            em,
+                            leading: Typography::BODY,
+                            wrap: true,
+                            align,
+                        },
+                    )
+                } else {
+                    self.prose(content, w - 25., if i == 0 { 6 } else { 0 }, align)
+                };
+                div()
+                    .relative()
+                    .flex_none()
+                    .overflow_hidden()
+                    .w(px(w))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .when(j > 0, |d| d.border_l_1().border_color(t.line))
+                    .child(inner)
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |b, _, _, _| {
+                                for hit in geometry.borrow_mut().iter_mut().rev() {
+                                    if !(raw.start..=raw.end).contains(&hit.start) {
+                                        break;
+                                    }
+                                    hit.cell = Some(b);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+            }))
+    }
+}
+#[test]
+fn variable_height_window_tracks_first_and_last() {
+    let mut h = Heights::new(10000, 40.);
+    assert_eq!(h.row(40000.), 1000);
+    assert!(h.measure(1, 300.));
+    assert_eq!(h.row(320.), 1);
+    assert_eq!(h.row(40260.), 1000);
+    assert!(!h.measure(1, 300.));
+    assert_eq!(h.offset(10000), 400260.);
+    assert_eq!(h.row(400259.), 9999);
 }

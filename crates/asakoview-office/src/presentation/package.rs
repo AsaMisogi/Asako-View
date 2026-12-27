@@ -85,11 +85,26 @@ fn resolve(owner: &str, target: &str) -> Option<String> {
 #[derive(Default)]
 pub(super) struct Relations {
     ids: HashMap<String, String>,
+    // 外链不参与包内路径解析，不能把 URI 当作待解压的 ZIP 条目。
+    external: HashMap<String, String>,
     kinds: HashMap<String, String>,
 }
 impl Relations {
     pub fn get(&self, id: &str) -> &str {
         self.ids.get(id).map_or("", String::as_str)
+    }
+    pub fn linked_image(&self, blip: N) -> Option<LinkedImage> {
+        let id = rid(blip, "link");
+        let id = if id.is_empty() {
+            rid(blip, "embed")
+        } else {
+            id
+        };
+        let target = self.external.get(id)?;
+        Some(LinkedImage {
+            relationship_id: id.into(),
+            target: target.clone(),
+        })
     }
     pub fn kind(&self, kind: &str) -> &str {
         self.kinds.get(kind).map_or("", String::as_str)
@@ -184,9 +199,9 @@ impl Package {
             .filter(|n| n.tag() == "Relationship")
         {
             if r.attr("TargetMode").eq_ignore_ascii_case("External") {
-                continue;
-            }
-            if let Some(target) = resolve(name, r.attr("Target")) {
+                out.external
+                    .insert(r.attr("Id").into(), r.attr("Target").into());
+            } else if let Some(target) = resolve(name, r.attr("Target")) {
                 let kind = r.attr("Type").rsplit('/').next().unwrap_or("");
                 out.kinds.insert(kind.into(), target.clone());
                 ensure!(

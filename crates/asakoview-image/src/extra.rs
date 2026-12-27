@@ -1,40 +1,13 @@
 //! 低频格式和拖动时的 JPEG 降档走独立入口，普通 JPEG、PNG 不初始化 COM、不扫描字体。
 use super::*;
-use std::sync::{Arc, OnceLock};
-
-/// 全局缓存 SVG 系统字体库：首次遇到 `<text>` 时扫描一次，避免每张 SVG 重复耗时数百毫秒全盘扫字体。
-pub(super) fn svg_fonts() -> &'static Arc<resvg::usvg::fontdb::Database> {
-    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    })
-}
 
 pub(super) fn vector(
-    input: impl Read,
-    gzip: bool,
+    input: impl BufRead,
     display: Option<&mut DisplaySource>,
     active: &dyn Fn() -> bool,
 ) -> Result<RgbaImage> {
-    use resvg::{tiny_skia, usvg};
-    let input: Box<dyn Read + '_> = if gzip {
-        Box::new(flate2::read::GzDecoder::new(input))
-    } else {
-        Box::new(input)
-    };
-    let mut xml = String::new();
-    const LIMIT: u64 = 32 << 20;
-    input.take(LIMIT + 1).read_to_string(&mut xml)?;
-    ensure!(xml.len() <= LIMIT as usize, "SVG 解压后超过 32 MiB");
-    let mut options = usvg::Options::default();
-    // 预览不应根据文档提供的 href 读取本机路径或网络共享。仅允许内嵌数据。
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    if xml.contains("<text") {
-        options.fontdb = Arc::clone(svg_fonts());
-    }
-    let tree = usvg::Tree::from_str(&xml, &options).context("无法解析 SVG")?;
+    use resvg::tiny_skia;
+    let tree = svg::parse(input, None, 0)?;
     let size = tree.size().to_int_size();
     let (w, h) = (size.width(), size.height());
     let render = |top: u32, out: &mut RgbaImage| -> Result<()> {
@@ -215,7 +188,9 @@ pub(super) fn jpeg_scaled(
     };
     active().then_some(())?;
     let metadata = path.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > 12 << 20 {
+    let mid = minimum == crate::PreviewQuality::Mid;
+    let file_limit = if mid { MAX_BYTES } else { 12 << 20 };
+    if !metadata.is_file() || metadata.len() > file_limit {
         return None;
     }
     let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -236,7 +211,7 @@ pub(super) fn jpeg_scaled(
         let frame = decoder.GetFrame(0).ok()?;
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height).ok()?;
-        if width.min(height) < 8 || width.max(height) > 8192 || width * height > 8_000_000 {
+        if width.min(height) < 8 {
             return None;
         }
         active().then_some(())?;
@@ -249,21 +224,34 @@ pub(super) fn jpeg_scaled(
         let transform = frame.cast::<IWICBitmapSourceTransform>().ok()?;
         // 奇数边用向下取整请求档位，解码器实际保留边缘，必须按向上取整验收。
         // 先筛预算再协商，拒绝 WIC 提升到原图或其它比例，最后才分配缓冲。
-        let (scale, w, h) = [2, 4, 8].into_iter().find_map(|scale| {
-            if (request.is_none() && scale != 8)
-                || (scale == 8 && minimum == crate::PreviewQuality::Mid)
-            {
+        // 原生 1/4 仍比画布大时选能覆盖目标的最小档。中间图最多 4M 像素，
+        // 9408×5353 只需解出 1176×670，而非先申请约 192 MiB 的全尺寸 RGBA。
+        let long = width.max(height);
+        let resize = mid && long.div_ceil(4) > edge;
+        let scales = if resize && long.div_ceil(8) >= edge {
+            [8, 4, 2]
+        } else if resize {
+            [4, 8, 2]
+        } else {
+            [2, 4, 8]
+        };
+        let (scale, w, h) = scales.into_iter().find_map(|scale| {
+            if request.is_none() && scale != 8 || mid && !resize && scale == 8 {
                 return None;
             }
             let expected = (width.div_ceil(scale), height.div_ceil(scale));
-            if expected.0.max(expected.1) > edge || expected.0 * expected.1 > budget {
+            let pixels = u64::from(expected.0) * u64::from(expected.1);
+            if pixels > 4_194_304
+                || !resize && (expected.0.max(expected.1) > edge || pixels > budget.into())
+            {
                 return None;
             }
             let (mut w, mut h) = (width / scale, height / scale);
             transform.GetClosestSize(&mut w, &mut h).ok()?;
             ((w, h) == expected).then_some((scale, w, h))
         })?;
-        if let Some(level) = scan(scale)
+        // 大图 1/8 也用于主画布，渐进流取到与 1/4 相同的细节层。
+        if let Some(level) = scan(if mid { scale.min(4) } else { scale })
             && let Ok(levels) = frame.cast::<IWICProgressiveLevelControl>()
             && levels.SetCurrentLevel(level).is_err()
         {
@@ -315,6 +303,19 @@ pub(super) fn jpeg_scaled(
             }
         }
         drop(buf);
+        if resize {
+            active().then_some(())?;
+            let factor = (f64::from(edge) / f64::from(w.max(h)))
+                .min((f64::from(budget) / f64::from(w * h)).sqrt());
+            if factor < 1. {
+                let side = |n| (f64::from(n) * factor).floor().max(1.) as u32;
+                let target = (side(w), side(h));
+                if target.0 * target.1 > budget {
+                    return None;
+                }
+                pixels = shrink_area(&pixels, (w, h), target, || true)?;
+            }
+        }
         if orientation.to_exif() >= 5 {
             std::mem::swap(&mut width, &mut height);
         }
@@ -404,7 +405,7 @@ fn transparent_svg_does_not_inherit_previous_band() -> Result<()> {
     // 超过常规单边上限的窄图，无需大内存即可经历多次缓冲复用。
     let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="100001"><rect width="2" height="4" fill="red"/></svg>"#;
     let mut info = DisplaySource::default();
-    let overview = vector(&svg[..], false, Some(&mut info), &|| true)?;
+    let overview = vector(&svg[..], Some(&mut info), &|| true)?;
     let source = info.pyramid.unwrap();
     let area = source.read_region(
         1,
@@ -423,10 +424,10 @@ fn svg_and_compressed_svg_match() -> Result<()> {
     let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="8" height="8" fill="red" opacity=".5"/></svg>"#;
     let mut z = flate2::write::GzEncoder::new(Vec::new(), Default::default());
     z.write_all(svg)?;
-    let plain = vector(&svg[..], false, None, &|| true)?;
+    let plain = vector(&svg[..], None, &|| true)?;
     assert_eq!(plain.dimensions(), (16, 8));
     assert_eq!(plain[(0, 0)].0, [255, 0, 0, 128]);
-    assert_eq!(plain, vector(&z.finish()?[..], true, None, &|| true)?);
+    assert_eq!(plain, vector(&z.finish()?[..], None, &|| true)?);
     Ok(())
 }
 #[cfg(windows)]

@@ -365,7 +365,9 @@ fn micro_page(
     let key = canvas::thumbnail(
         s,
         page,
-        s.capabilities().paper_invert && prefs(cx).dark_invert,
+        !app(cx).notes.edits.contains_key(&s.meta.id)
+            && s.capabilities().paper_invert
+            && prefs(cx).dark_invert,
     );
     let cached = state(cx).cache.lru.get(&key).cloned();
     let active = y < (map.top + map.extent) as f32 && y + map.step as f32 > map.top as f32;
@@ -563,6 +565,8 @@ mod tests {
                 page_layout: PageLayoutMode::Double,
                 scroll_mode: mode,
                 spread_order: SpreadOrder::RightToLeft,
+                // 521 页、无独立封面时，只有最后一张落单。
+                double_cover_page: false,
                 ..Default::default()
             });
             s.jump(40);

@@ -155,7 +155,12 @@ impl WorkspaceWindow {
         if a.blocked() || !a.writable() {
             return self.notify(tr("数据目录不可写或正在备份，请检查后重试"), cx);
         }
-        if a.mods.loading || !a.mods.running.is_empty() || !a.writing.is_empty() || a.notes.busy() {
+        if !a.notes.edits.is_empty()
+            || a.mods.loading
+            || !a.mods.running.is_empty()
+            || !a.writing.is_empty()
+            || a.notes.busy()
+        {
             return self.notify(tr("请先等待文档保存、插件运行或扫描结束"), cx);
         }
         // 工作期间禁止其他窗口继续写。启动前捕获所有打开窗口的进度，保留活动项优先级。

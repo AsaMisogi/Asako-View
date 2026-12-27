@@ -58,6 +58,7 @@ pub(super) struct Asset {
     // 保留快览而释放细节时也要记得这是分块图，不能把快览传给整图编辑器。
     pub plan: DisplayPlan,
     read: bool,
+    anchor: bool,
     // 未校色的拖动占位与正式预览严格分开。编辑、复制和播放只能读取 preview。
     draft: Option<strip::Draft>,
     pyramid: Option<Arc<Pyramid>>,
@@ -227,6 +228,8 @@ pub(super) fn clear(id: TabId, cx: &mut App) {
     let p = pic_mut(cx, id);
     p.menu_hit = None;
     p.turns = Default::default();
+    p.strip = None;
+    p.wake = None;
     p.details = None;
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
@@ -249,6 +252,8 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
     let p = pic_mut(cx, id);
     p.menu_hit = None;
     p.turns = Default::default();
+    p.strip = None;
+    p.wake = None;
     p.details = None;
     let old = std::mem::take(&mut p.assets);
     let mut kept = HashMap::new();
@@ -625,6 +630,49 @@ fn cancel_obsolete(old: &mut HashMap<PathBuf, Asset>, desired: &[PathBuf]) {
     }
 }
 
+pub(super) fn in_flight(p: &Picture) -> bool {
+    p.visible()
+        .iter()
+        .any(|k| p.assets.get(k).is_some_and(|a| a.strip.running()))
+}
+pub(super) fn group_hit(id: TabId, index: usize, cx: &App) -> bool {
+    let p = pic(cx, id);
+    p.group(index).iter().all(|k| {
+        p.assets.get(k).map_or_else(
+            || cache::hit(id, k, cx),
+            |a| a.preview.is_some() || a.main_draft().is_some(),
+        )
+    })
+}
+pub(super) fn mark_turn(id: TabId, index: usize, cx: &mut App) {
+    let p = pic_mut(cx, id);
+    for k in p.group(index).to_vec() {
+        if let Some(a) = p.assets.get_mut(&k) {
+            a.anchor = true;
+        }
+    }
+}
+
+// 页码仍按逻辑页计数。比较工作集、分配优先级和发票统一按物理路径，
+// 因此 [A,A] 与 [A] 的开销相同，跨页重叠时也不会被邻图降级。
+fn unique_paths<'a>(
+    paths: &'a [PathBuf],
+    edges: impl Iterator<Item = &'a PathBuf>,
+) -> ([Option<&'a PathBuf>; 4], usize) {
+    // 两个可见槽 + 两个邻图槽；稳定帧只比较栈上引用，不再分配路径向量。
+    let mut wanted = [None; 4];
+    let mut used = 0;
+    let mut visible = 0;
+    for (i, k) in paths.iter().chain(edges).enumerate() {
+        if !wanted[..used].contains(&Some(k)) {
+            wanted[used] = Some(k);
+            used += 1;
+            visible += usize::from(i < paths.len());
+        }
+    }
+    (wanted, visible)
+}
+
 pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<WorkspaceWindow>) {
     let p = pic(cx, id);
     let paths = p.visible();
@@ -636,7 +684,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 双栏的两个工作集共用解码槽。当前原图已吃掉大半预算时，也不要再为
     // 尚未翻到的两张大图各解码一次再扔掉原图。普通相册仍提前准备前后邻图。
     let keep = (app(cx).config.cache_limit_mb << 20) / 4;
-    // 拖条不猜下一页。指针可能跨过几十页或立即折返，猜测会挤占当前目标。
+    // 拖条预测只用轻量快览槽，不走普通邻图预读。
     let prefetch = prefetch
         && !scrubbing
         && !p.turns.sweeping()
@@ -656,10 +704,17 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 明确输入的第二组不属于猜测性邻图。即使第一组尚未就绪也可并行解码，
     // 但不给在线解析器额外授予预取配额；读过的纹理按原规则在真翻到时取回。
     let ahead = p
-        .turns
-        .ahead(len, p.spread)
+        .strip
+        .as_ref()
+        .and_then(|s| s.ahead())
+        .or_else(|| p.turns.ahead(len, p.spread))
         .filter(|_| !p.window_hidden && !p.network_pages());
-    if let Some(index) = ahead {
+    let predicted = p
+        .strip
+        .as_ref()
+        .filter(|_| scrubbing && !p.window_hidden && !p.network_pages())
+        .and_then(|s| s.predict(len));
+    if let Some(index) = ahead.or(predicted) {
         edges[0] = Some(&p.files[index]);
         if p.paired(index) {
             edges[1] = p.files.get(index + 1);
@@ -706,33 +761,41 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         }
     }
     // 已读冷帧不因预读提热，真正翻回时才归还工作集。
-    let desired = paths.iter().chain(edges.into_iter().flatten().filter(|k| {
-        !paths.contains(k) && (p.assets.contains_key(*k) || !cache::has_read(id, k, cx))
-    }));
-    // 输入回调已同步取回缓存或投递了唯一的 Mid。重绘时只借用原工作集，
-    // 不为同一目标重复搬运路径、扫描 LRU 或派发解码。
+    let (desired, count) = unique_paths(
+        paths,
+        edges
+            .into_iter()
+            .flatten()
+            .filter(|k| p.assets.contains_key(*k) || !cache::has_read(id, k, cx)),
+    );
+    let desired = desired.into_iter().flatten();
+    let changed = p.assets.len() != desired.clone().count()
+        || desired.clone().enumerate().any(|(i, k)| {
+            p.assets
+                .get(k)
+                .is_none_or(|a| a.visible.load(Ordering::Relaxed) != (i < count))
+        });
     if scrubbing
-        && ahead.is_none()
-        && p.assets.len() == count
-        && paths.iter().all(|k| {
-            p.assets.get(k).is_some_and(|a| {
-                a.visible.load(Ordering::Relaxed)
-                    && (a.preview.is_some()
-                        || a.main_draft().is_some()
-                        || a.strip.started()
-                        || a.loading.is_some() && !a.waiting
-                        || a.error.is_some())
-            })
+        && !changed
+        && desired.clone().enumerate().all(|(i, k)| {
+            let a = &p.assets[k];
+            a.preview.is_some()
+                || a.main_draft().is_some()
+                || a.strip.started()
+                || a.loading.is_some()
+                || a.error.is_some()
+                || a.deferred && !matches!(a.strip, strip::Probe::Unavailable)
+                || p.is_remote(k)
+                || (i >= count && predicted.is_some())
         })
     {
         return;
     }
     if settled
-        && desired.clone().count() == p.assets.len()
+        && !changed
         && desired.clone().enumerate().all(|(i, path)| {
             p.assets.get(path).is_some_and(|a| {
-                a.visible.load(Ordering::Relaxed) == (i < count)
-                    && (i >= count || !a.needs_player(path))
+                (i >= count || !a.needs_player(path))
                     && (a.loading.is_some()
                         || a.preview.is_some()
                         || a.error.is_some()
@@ -744,12 +807,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     }
     // 解码尚未结束的连续动画帧不遍历其它窗口。只有进出工作集或前后台身份
     // 变化时才重新分配全局额度，后台像素交付另有独立结算点。
-    let changed = p.assets.len() != desired.clone().count()
-        || desired.clone().enumerate().any(|(i, k)| {
-            p.assets
-                .get(k)
-                .is_none_or(|a| a.visible.load(Ordering::Relaxed) != (i < count))
-        });
+    let anchor = p.strip.is_some() && p.index.is_multiple_of(8);
     let double = p.double();
     let turning = p.turns.preparing();
     let desired = desired.cloned().collect::<Vec<_>>();
@@ -761,19 +819,18 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 两个可见目标先领快览票，再提交普通解码。
     let mut loads = Vec::new();
     for (i, path) in desired.into_iter().enumerate() {
-        // 扩展提供的图集允许同一路径重复出现。只调度一次，邻图不能覆盖正在显示的页。
-        if pic(cx, id).assets.contains_key(&path) {
-            continue;
-        }
         let mut a = old
             .remove(&path)
             .or_else(|| cache::take(id, &path, cx))
             .unwrap_or_default();
         let show = i < count;
+        a.anchor |= show && anchor;
         let was = a.visible.swap(show, Ordering::Relaxed);
         if !show && was {
             a.cutting = None;
-            a.strip = Default::default();
+            if ahead.is_none() {
+                a.strip = Default::default();
+            }
             a.cancel_reduction();
             // 成为邻图的上一屏只留可见块；读过的帧进入专用层，不让路过的缩略图提热。
             if a.read && a.player.is_none() {
@@ -796,17 +853,24 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                 .borrow_mut()
                 .hit(a.main_draft().is_some(), a.preview.is_some());
         }
-        if (next_target || scrubbing || show && turning) && !pic(cx, id).is_remote(&path) {
+        let speculative = !show && predicted.is_some();
+        if speculative {
+            strip::speculate(id, &path, &mut a, pic(cx, id).orientation, cx);
+        } else if (next_target || scrubbing || show && turning) && !pic(cx, id).is_remote(&path) {
             strip::probe(id, &path, &mut a, pic(cx, id).orientation, show, cx);
         }
         // JPEG 立即试 Mid；在线页等目标停稳才请求。其它本地格式沿用预读预算探测。
+        let unavailable = matches!(a.strip, strip::Probe::Unavailable);
         let local_scrub = scrubbing
             && show
             && !pic(cx, id).is_remote(&path)
             && !strip::jpeg(&path, &a)
             && !a.deferred
             && a.preview.is_none();
-        let previewing = scrubbing && !local_scrub;
+        // Unavailable 是终态：即使仍在拖也允许回退正式解码，不走可能因预算
+        // 延迟的大图预读。显式第二目标同样可并行，预测页永不升级成重型任务。
+        let previewing =
+            scrubbing && !unavailable && !local_scrub && !(next_target && !strip::jpeg(&path, &a));
         if previewing && a.waiting {
             a.loading = None;
             a.waiting = false;
@@ -825,11 +889,12 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         let restart = show && !was && a.waiting;
         // 显式的第二目标无需等第一组完成；JPEG 预热到 Mid 即止，其余格式借现有预读通道。
         let prepare_edge = if next_target {
-            !strip::jpeg(&path, &a)
+            unavailable || !strip::jpeg(&path, &a)
         } else {
             settled
         };
-        let load = a.error.is_none()
+        let load = !speculative
+            && a.error.is_none()
             && !previewing
             && !a.ready
             && !a.frame_only
@@ -1626,4 +1691,12 @@ mod tests {
             [255, 255, 255, 255, 0, 255, 0, 0]
         );
     }
+}
+
+#[test]
+fn repeated_spread_paths_are_one_physical_job() {
+    let files = [PathBuf::from("a"), "a".into(), "b".into(), "b".into()];
+    let (jobs, visible) = unique_paths(&files[..2], files.iter());
+    assert_eq!(visible, 1);
+    assert_eq!(jobs, [Some(&files[0]), Some(&files[2]), None, None]);
 }

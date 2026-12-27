@@ -71,6 +71,9 @@ impl WorkspaceWindow {
             .border_r_1()
             .border_color(t.line)
             .child(tabs);
+        if self.drawer == 1 && self.editing_pdf(cx).is_some() {
+            panel = panel.child(self.pdf_sidebar(cx));
+        }
         let pages = s.meta.pages.len();
         let outline = &s.meta.outline;
         let current = s.current_at(v);
@@ -124,7 +127,9 @@ impl WorkspaceWindow {
                 ("entries", self.drawer),
                 if thumb { pages } else { outline.len() },
                 cx.processor(move |_, range: Range<usize>, _, cx| {
-                    let night = doc(cx, id).capabilities().paper_invert && prefs(cx).dark_invert;
+                    let night = !app(cx).notes.edits.contains_key(&doc(cx, id).meta.id)
+                        && doc(cx, id).capabilities().paper_invert
+                        && prefs(cx).dark_invert;
                     // uniform_list 额外测量一个样本项；指定可见目标为样本，避免滚到末尾仍去请求首页。
                     if thumb && (range.len() > 1 || pages == 1) {
                         edit(cx, id).thumb_range =

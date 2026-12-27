@@ -208,6 +208,7 @@ pub struct PicturePrefs {
     pub descending: bool,
     pub layout: PageLayoutMode,
     pub order: SpreadOrder,
+    #[serde(default = "yes")]
     pub cover_page: bool,
     pub minimap: bool,
     pub keys: [String; 4],
@@ -230,7 +231,7 @@ impl Default for PicturePrefs {
             descending: false,
             layout: PageLayoutMode::Single,
             order: SpreadOrder::LeftToRight,
-            cover_page: false,
+            cover_page: true,
             minimap: true,
             keys: ["left", "right", "up", "down"].map(String::from),
             wheel: "ctrl+wheel".into(),
@@ -392,7 +393,7 @@ pub struct WindowPrefs {
     #[serde(default)]
     pub page_layout: PageLayoutMode,
     /// 双页模式下是否将首页（封面）单独作为第一行显示，使后续跨页左右对齐。
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub double_cover_page: bool,
     #[serde(default)]
     pub spread_order: SpreadOrder,
@@ -501,7 +502,7 @@ impl Default for WindowPrefs {
             show_selection_bar: true,
             show_hud_on_page_change: true,
             page_layout: Default::default(),
-            double_cover_page: false,
+            double_cover_page: true,
             spread_order: Default::default(),
             scroll_mode: Default::default(),
             page_gap: 0.,

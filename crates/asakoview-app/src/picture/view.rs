@@ -383,20 +383,10 @@ impl WorkspaceWindow {
                     return;
                 }
                 let rtl = picture.right_to_left();
-                let progress = picture.index as f32 / (picture.files.len() - 1) as f32;
+                let progress = picture.indicator() as f32 / (picture.files.len() - 1) as f32;
                 let forward = g.forward(p.x, progress, rtl);
                 let i = g.index(p.x, picture.files.len(), rtl);
-                let moved = i != picture.index;
-                self.seek_picture(id, i, forward, w, cx);
-                if let Some(stats) = &pic(cx, id).strip_stats {
-                    stats
-                        .borrow_mut()
-                        .target(i, moved, self.drag.is_some(), pic(cx, id).double());
-                }
-                if moved || self.drag.is_none() {
-                    // MouseUp 已取走 drag，即使松手没有再跨页也立刻升档。
-                    raster::sync(id, self.split.is_none(), self.drag.is_some(), cx);
-                }
+                self.strip_input(id, i, forward, w, cx);
                 return;
             }
             Grab::Map(tab, b, off) if tab == id => {
@@ -675,41 +665,58 @@ impl WorkspaceWindow {
             self.prepare_turn(id, w, cx);
         }
         // 滚轮维持原有节拍。拖条跨页间歇不启动原图，按住停稳才升档，
-        // 整个按住期间不猜邻页；MouseUp 在输入回调里直接恢复正常调度。
+        // 抢跑只借空闲的快览槽；MouseUp 在输入回调里直接恢复正常调度。
         let dragging = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id);
-        let scrubbing = pic(cx, id).turns.moving()
-            || (dragging
-                && pic(cx, id)
-                    .last_jump
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(120)));
-        if scrubbing {
-            w.request_animation_frame();
+        if dragging {
+            self.flush_strip(id, frame.now, w, cx);
+        } else {
+            pic_mut(cx, id).strip = None;
         }
+        let p = pic(cx, id);
+        let until = p
+            .strip
+            .as_ref()
+            .map(turn::StripIntent::deadline)
+            .or_else(|| p.turns.deadline());
+        let scrubbing = until.is_some_and(|at| frame.now < at);
         raster::sync(id, self.split.is_none() && !dragging, scrubbing, cx);
         self.slide_tick(id, w, cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let p = pic_mut(cx, id);
-        if p.counter_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
-        {
-            w.request_animation_frame();
-        } else {
+        let counter = p.counter_at.map(|at| at + Duration::from_millis(100));
+        if counter.is_some_and(|at| at <= frame.now) {
             p.counter_at = None;
         }
+        let online_wait = p.network_pages()
+            && p.visible().iter().any(|k| {
+                let a = &p.assets[k];
+                a.preview.is_none() && a.error.is_none()
+            });
+        let network = online_wait
+            .then_some(p.last_jump)
+            .flatten()
+            .map(|t| t + Duration::from_millis(180));
+        let deadline = [until, counter, network]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t > frame.now)
+            .min();
+        Self::picture_wake(id, deadline, cx);
+        let p = pic_mut(cx, id);
         let folded = p.bar_folded;
-        let open = if classic {
-            p.bar_open
-                .to(f32::from(!folded), if folded { 165 } else { 195 }, frame)
+        let bar_height = if self.split.is_none() {
+            self.chrome.reader.bottom
         } else {
             0.
         };
+        let open = bar_height / 54.;
         if !classic || !folded {
             p.handle_near = false;
             p.handle_alpha = Default::default();
         }
         let handle = p.handle_alpha.to(f32::from(p.handle_near), 135, frame);
         // 布局、相机和可点击区域共享同一进度，避免工具栏收完以后画面又跳一次。
-        let bar_height = 54. * open;
+
         let origin = self.pane_left(id);
         let sidebar = self.chrome.drawer_width();
         let sw = self.content_width(id, w);
@@ -780,7 +787,8 @@ impl WorkspaceWindow {
         if c.confined {
             c.constrain();
         }
-        if self.frame.bare && height > 0. {
+        let projection = self.frame.projection(id);
+        if self.frame.bare && !self.frame.moving() && height > 0. {
             // 贴图模式直接使用客户区，忽略适应边距和临时平移。
             // 双页等高排版；末端对齐整窗，不将像素取整误差留作一条底色。
             // 记录贴图真实显示倍率而非进入前的旧相机。恢复工具栏只改变可见范围，
@@ -811,6 +819,20 @@ impl WorkspaceWindow {
                 layout.push((path, b));
             }
         } else if height > 0. {
+            if let Some((_, (x, y, h))) = projection {
+                // 同一投影锚点跟随客户区四边收缩。退出时没有进入投影，直接沿用
+                // 贴图末帧的 Free 倍率；触边只能缩小可视范围，不能缩回适页。
+                c.chase = None;
+                c.mode = Fit::Free;
+                c.dpi = w.scale_factor() as f64;
+                c.zoom = h * c.dpi / height;
+                c.extent = (width, height);
+                c.screen = (sw as f64, sh as f64);
+                c.center = (
+                    (sw as f64 * 0.5 - x) / c.factor(),
+                    (sh as f64 * 0.5 - y) / c.factor(),
+                );
+            }
             c.arrange(
                 (width, height),
                 (sw as f64, sh as f64),
@@ -858,7 +880,7 @@ impl WorkspaceWindow {
             && (c.rect().w > sw as f64 + 1. || c.rect().h > sh as f64 + 1.)
             && sw > 400.
             && sh > 230.;
-        let ground = (!self.frame.bare).then_some(p.prefs.ground);
+        let ground = (!self.frame.transparent).then_some(p.prefs.ground);
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
         let busy = waiting && !holding;
         let body = col().flex_1().w_full().min_h_0();
@@ -943,32 +965,31 @@ impl WorkspaceWindow {
                     ),
             );
         }
-        if waiting && !busy && p.network_pages() && !scrubbing {
-            if p.last_jump
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
-            {
-                w.request_animation_frame();
-            } else {
-                let missing = p
-                    .visible()
-                    .iter()
-                    .position(|path| p.assets[path].preview.is_none())
-                    .unwrap_or_default();
-                surface = surface.child(
-                    row()
-                        .absolute()
-                        .top(px(12.))
-                        .right(px(12.))
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(t.surface)
-                        .text_color(t.muted)
-                        .child(trf!("第 {} 页", p.index + missing + 1))
-                        .child(" · ")
-                        .child(tr("正在加载网络图片…")),
-                );
-            }
+        if waiting
+            && !busy
+            && p.network_pages()
+            && !scrubbing
+            && network.is_none_or(|at| frame.now >= at)
+        {
+            let missing = p
+                .visible()
+                .iter()
+                .position(|path| p.assets[path].preview.is_none())
+                .unwrap_or_default();
+            surface = surface.child(
+                row()
+                    .absolute()
+                    .top(px(12.))
+                    .right(px(12.))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(t.surface)
+                    .text_color(t.muted)
+                    .child(trf!("第 {} 页", p.index + missing + 1))
+                    .child(" · ")
+                    .child(tr("正在加载网络图片…")),
+            );
         }
         // 同一跨页可有不同的失败原因和冷却时限，分别显示和重试。不覆盖健康页中央。
         let mut wake = None;
@@ -1161,7 +1182,11 @@ impl WorkspaceWindow {
                     .w_full()
                     .flex_none()
                     .overflow_hidden()
-                    .child(self.picture_hud(id, sw, cx).opacity(open)),
+                    .relative()
+                    .child(self.picture_hud(id, sw, cx).opacity(open))
+                    .when(!classic || folded, |d| {
+                        d.child(div().absolute().inset_0().occlude())
+                    }),
             );
         }
         body.child(

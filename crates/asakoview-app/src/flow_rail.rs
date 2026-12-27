@@ -406,7 +406,7 @@ fn draw_rail(
 
 impl WorkspaceWindow {
     pub fn flow_rail_width(&self, id: TabId, cx: &App) -> f32 {
-        if self.frame.bare || self.split.is_some() {
+        if self.split.is_some() {
             return 0.;
         }
         if tab(cx, id).text().is_some() {

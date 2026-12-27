@@ -409,6 +409,7 @@ impl NativeDrag {
         w: &mut Window,
         cx: &mut App,
         ratio: f64,
+        reader: chrome_layout::Rect,
     ) -> anyhow::Result<()> {
         use anyhow::ensure;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -457,14 +458,29 @@ impl NativeDrag {
                 draw(w, cx);
             }
             53 => {
+                let dpi = w.scale_factor();
+                let (x, y, width, height) = self.bare;
+                let px = |n: f32| (n * dpi).round() as i32;
+                // 大小和位置均按画布验证，不能只看窗口变大；触边夹紧允许整体平移。
+                let can_fit = b.2 >= width + px(reader.x) && b.3 >= height + px(reader.y);
                 ensure!(
-                    self.bare == b,
-                    "退出贴图不应改变窗口 {:?} → {b:?}",
-                    self.bare
+                    b.2 >= width && b.3 > height && reader.y > 0.,
+                    "退出未向外展开 {b:?}"
                 );
+                if can_fit {
+                    ensure!(
+                        (px(reader.w) - width).abs() <= 1 && (px(reader.h) - height).abs() <= 1,
+                        "原画布被工作台侵占：{:?} → {reader:?}",
+                        self.bare
+                    );
+                }
+                let actual = (b.0 + px(reader.x), b.1 + px(reader.y));
+                if let Some(expected) = frame::unclipped_origin(w, (x, y), actual) {
+                    ensure!(actual == expected, "画布锚点移动 {expected:?} → {actual:?}");
+                }
                 println!(
-                    "原生客户区 {:?} → {:?}，拖动 (+34,+21)、滚轮等比缩放、Esc 保持位置与尺寸通过",
-                    self.normal, self.bare
+                    "原生客户区 {:?} → {:?}，拖动、等比缩放与 Esc 贴边外扩通过",
+                    self.normal, b
                 );
                 *stage = 1;
                 return Ok(());
@@ -869,7 +885,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             shortcut(w, cx, "f10");
                             draw(w, cx);
                             ensure!(
-                                root.read(cx).header(cx) == 0. && !root.read(cx).hud_visible(cx)
+                                root.read(cx).frame.bare && !root.read(cx).hud_visible(cx)
                             );
                             shortcut(w, cx, "escape");
                             draw(w, cx);
@@ -1087,7 +1103,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         }
                     }
                     #[cfg(windows)]
-                    50..=53 if available => {
+                    50..=53 if available && !root.read(cx).frame.moving() => {
                         if stage == 52 {
                             native_test.last_zoom = p.zoom_percent();
                         }
@@ -1097,7 +1113,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 "退出贴图后倍率改变"
                             );
                         }
-                        native_test.check(&mut stage, w, cx, p.aspect().unwrap())?;
+                        native_test.check(&mut stage, w, cx, p.aspect().unwrap(),root.read(cx).chrome.reader.actual)?;
                     }
                     1 if available => {
                         zoom = p.zoom_percent();
@@ -1215,7 +1231,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     7 if available => {
                         ensure!(p.index + 1 == p.files.len(), "拖条应抵达末张");
                         // 双页拖到末张后循环到第一组，再向前应显示完整末组或落单末张。
-                        let last = (p.files.len() - 1) / 2 * 2;
+                        let first = usize::from(p.spread.cover);
+                        let last = first + (p.files.len() - 1 - first) / 2 * 2;
                         shortcut(w, cx, "right");
                         ensure!(
                             tab(cx, id).picture().unwrap().index == 0,
@@ -1794,7 +1811,10 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
                     .is_some_and(|s| s.visible_ids().last() == Some(id)),
                 "跨窗未并排，松键 {drop:?}，目标标签 {:?} / {:?} 源窗 {:?}",
                 dst.read(cx).nav.tabs,
-                dst.read(cx).split.as_ref().map(|s| s.visible_ids().collect::<Vec<_>>()),
+                dst.read(cx)
+                    .split
+                    .as_ref()
+                    .map(|s| s.visible_ids().collect::<Vec<_>>()),
                 src.read(cx).nav.tabs
             );
             main.update(cx, |_, other, cx| shortcut(other, cx, "ctrl-\\"))?;
@@ -1950,6 +1970,8 @@ impl Check {
                 && self.root.read(cx).nav.active == Some(active),
             "折叠组未保留唯一活动代理"
         );
+        let reduced = app(cx).config.reduce_motion;
+        state(cx).config.reduce_motion = true;
         let axis = self.root.read(cx).probes[TAB_AXIS].get().center();
         click(w, cx, axis);
         frame(w, cx);
@@ -1979,6 +2001,7 @@ impl Check {
                 && self.root.read(cx).chrome.tab_rail.is_none()
                 && self.root.read(cx).probes[TAB_DRAG].get() == region
         );
+        state(cx).config.reduce_motion = reduced;
         self.root.update(cx, |v, cx| {
             v.nav.undo_groups();
             let manual = v.nav.new_group(before[0]);
@@ -2062,6 +2085,8 @@ impl Check {
         frame(w, cx);
         let c = &app(cx).config;
         let policies = (c.toolbar, c.hud);
+        let reduced = c.reduce_motion;
+        state(cx).config.reduce_motion = true;
         let p = self.root.read(cx).probes[BARS].get().center();
         click(w, cx, p);
         frame(w, cx);
@@ -2082,6 +2107,7 @@ impl Check {
         click(w, cx, desk);
         frame(w, cx);
         ensure!(self.root.read(cx).nav.home && self.root.read(cx).header(cx) == 36.);
+        state(cx).config.reduce_motion = reduced;
         println!("文件菜单外部点击与 Esc、按 ID 主题直选、标题栏收展与快捷键 OK");
         Ok(())
     }
@@ -4339,7 +4365,6 @@ impl TextCheck {
                     shortcut(w, cx, "ctrl-z");
                     ensure!(!file.borrow().buf.is_dirty(), "任务框无法撤销");
                 }
-                let original = tab(cx, id).flow().unwrap().geometry.borrow()[0].origin;
                 // 按下后跨过段落才松手，不应先展开语法导致拖选目标偏移。
                 let body = tab(cx, id)
                     .flow()
@@ -4374,6 +4399,11 @@ impl TextCheck {
                 shortcut(w, cx, "ctrl-z");
                 w.refresh();
                 w.draw(cx).clear(cx);
+                // 标题标尺可调；比较同一个标题激活前后的真实坐标与高度，不绑定旧主题的 47px。
+                let original = {
+                    let hits = tab(cx, id).flow().unwrap().geometry.borrow();
+                    (hits[0].origin, hits[0].height)
+                };
                 click(w, cx, p);
                 w.refresh();
                 w.draw(cx).clear(cx);
@@ -4386,8 +4416,8 @@ impl TextCheck {
                     .find(|h| h.line.text.starts_with("光与空间"))
                     .map(|h| (h.origin, h.height));
                 ensure!(
-                    title == Some((original, px(47.))),
-                    "激活标题时位置或字号变化：{title:?}"
+                    title == Some(original),
+                    "激活标题时位置或字号变化：{original:?} → {title:?}"
                 );
                 shortcut(w, cx, "down");
                 w.refresh();
@@ -4426,9 +4456,30 @@ impl TextCheck {
                             .geometry
                             .borrow()
                             .iter()
-                            .any(|h| h.height == px(31.) && h.line.text.contains("**身体**")),
-                    "下移没有保留段落层级或语法"
+                            .any(|h| h.height == px((s.flow.metrics.1 * 1.61).ceil())
+                                && h.line.text.contains("身体")
+                                && !h.line.text.contains("**身体**")),
+                    "下移没有保留段落层级或默认隐藏语法"
                 );
+                let target = text_view::formatting::Target::capture(id, cx).unwrap();
+                root.update(cx, |v, cx| {
+                    v.format_markdown(target, text_view::formatting::Choice::Syntax, w, cx)
+                });
+                draw(w, cx);
+                ensure!(
+                    tab(cx, id)
+                        .flow()
+                        .unwrap()
+                        .geometry
+                        .borrow()
+                        .iter()
+                        .any(|h| h.line.text.contains("**身体**")),
+                    "显示语法没有展开标记"
+                );
+                root.update(cx, |v, cx| {
+                    v.format_markdown(target, text_view::formatting::Choice::Syntax, w, cx)
+                });
+                draw(w, cx);
                 shortcut(w, cx, "up");
                 w.refresh();
                 w.draw(cx).clear(cx);
@@ -5233,7 +5284,7 @@ impl TextCheck {
                     "未原位替换主页"
                 );
                 shortcut(w, cx, "ctrl-shift-b");
-                ensure!(root.read(cx).header(cx) == 36. && !root.read(cx).hud_visible(cx));
+                ensure!(app(cx).config.bars_collapsed && !root.read(cx).hud_visible(cx));
                 shortcut(w, cx, "ctrl-shift-b");
                 let swap = app(cx).config.swap_wheel_zoom;
                 root.update(cx, |v, cx| {

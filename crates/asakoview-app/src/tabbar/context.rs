@@ -79,6 +79,7 @@ enum Action {
     CloseOthers(i8),
     Notes,
     Colors,
+    RecentGroup,
     RecentFile(usize),
     Customize(Surface),
     Syntax,
@@ -137,6 +138,7 @@ impl Row {
             Action::Command(Cmd::Search) => tr("查找"),
             Action::Command(Cmd::ThemeMenu) => tr("主题"),
             Action::Command(Cmd::ViewMenu) => tr("布局"),
+            Action::Command(Cmd::PdfEdit) => tr("编辑"),
             Action::Command(Cmd::Wrap) => tr("换行"),
             Action::Command(Cmd::LineNumbers) => tr("行号"),
             Action::Command(Cmd::Font(-1)) => "A−",
@@ -164,8 +166,18 @@ impl Row {
             _ => return None,
         })
     }
+    fn group(&self) -> bool {
+        self.action == Action::RecentGroup || !self.children.is_empty()
+    }
+    fn recent_rows(paths: &[PathBuf]) -> Vec<Row> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Self::simple(filename(p), "file", Action::RecentFile(i)))
+            .collect()
+    }
     fn dropdown(&self) -> bool {
-        !self.children.is_empty()
+        self.group()
             || matches!(
                 self.action,
                 Action::Syntax
@@ -189,7 +201,7 @@ impl Row {
         if self.custom
             || matches!(
                 self.action,
-                Action::Group | Action::Editor("save_as" | "export" | "run")
+                Action::Group | Action::RecentGroup | Action::Editor("save_as" | "export" | "run")
             )
         {
             return Some(&self.label);
@@ -220,7 +232,11 @@ impl Row {
                     Action::Syntax
                     | Action::Notes
                     | Action::Command(
-                        Cmd::Font(_) | Cmd::Search | Cmd::SvgPreview | Cmd::ExportText,
+                        Cmd::PdfEdit
+                        | Cmd::Font(_)
+                        | Cmd::Search
+                        | Cmd::SvgPreview
+                        | Cmd::ExportText,
                     ) => self.short(),
                     Action::Command(Cmd::SavePdf(_) | Cmd::SaveText(_)) if !compact => self.short(),
                     _ => None,
@@ -345,7 +361,11 @@ impl MenuSession {
             return;
         };
         level.selected = Some(index);
-        let children = item.children.clone();
+        let children = if item.action == Action::RecentGroup {
+            Row::recent_rows(&self.recent)
+        } else {
+            item.children.clone()
+        };
         self.chain.truncate(depth + 1);
         self.focus_depth = depth;
         if !children.is_empty() {
@@ -679,6 +699,9 @@ impl WorkspaceWindow {
         ) {
             return false;
         }
+        if !matches!(key, "escape" | "left" | "right" | "enter" | "up" | "down") {
+            return false;
+        }
         self.ensure_menu(w, cx);
         let m = &mut self.popup;
         m.cancel();
@@ -698,7 +721,7 @@ impl WorkspaceWindow {
             "enter" | "right" => {
                 let index = level.selected.unwrap_or(0);
                 if let Some(row) = level.items.get(index) {
-                    if !row.children.is_empty() {
+                    if row.group() {
                         m.enter(d, index, true);
                     } else if key == "enter" {
                         let action = row.action;
@@ -791,7 +814,7 @@ impl WorkspaceWindow {
             m.guard = Some((p, now));
             return;
         }
-        let group = !item.children.is_empty();
+        let group = item.group();
         if let Some(c) = child
             && let Some((start, at)) = m.guard
             && corridor(start, p, c.bounds, c.left, now - at)
@@ -838,7 +861,7 @@ impl WorkspaceWindow {
             // 横排热区仍逐个占据键盘序号，ScrollHandle 则按真实行号滚动。
             for (i, r) in l.items.iter().enumerate() {
                 let compact = matches!(r.bucket, 2..=4 | 6 | 10 | 11 | 13)
-                    && r.children.is_empty()
+                    && !r.group()
                     && r.short().is_some();
                 let cost = if compact { 1 } else { 5 };
                 if last != Some(r.bucket) || cells + cost > 4 {
@@ -893,7 +916,7 @@ impl WorkspaceWindow {
                 for &i in line {
                     let r = &level.items[i];
                     let selected = level.selected == Some(i);
-                    let group = !r.children.is_empty();
+                    let group = r.group();
                     let label = r.label.clone();
                     let hint = if r.key.is_empty() {
                         label.clone()
@@ -1415,7 +1438,7 @@ impl WorkspaceWindow {
             if app(cx).test {
                 button = self.mark_tool_path(button, &r);
             }
-            if r.children.is_empty() {
+            if !r.group() {
                 let action = r.action;
                 let target = target.clone();
                 // 主题和布局按最终按钮边界定位，点击上沿时面板也不会覆盖触发器。
@@ -1445,6 +1468,7 @@ impl WorkspaceWindow {
             } else {
                 let bounds = std::rc::Rc::new(std::cell::Cell::new(BoxPx::default()));
                 let b = bounds.clone();
+                let recent = r.action == Action::RecentGroup;
                 let group = r.children;
                 button = button
                     .relative()
@@ -1456,7 +1480,15 @@ impl WorkspaceWindow {
                     // 根按钮只接受点击。遮罩撤下会重新命中原按钮，不能把它当作
                     // 新的悬停意图；侧弹子菜单仍由 menu_motion 控制。
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.trigger_tools(bounds.get(), group.clone(), cx)
+                        v.trigger_tools(
+                            bounds.get(),
+                            if recent {
+                                Row::recent_rows(&app(cx).config.recent_files)
+                            } else {
+                                group.clone()
+                            },
+                            cx,
+                        )
                     }));
             }
             bar = bar.child(button);

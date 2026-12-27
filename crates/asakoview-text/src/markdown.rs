@@ -38,6 +38,57 @@ pub struct Image {
     pub align: Option<HtmlAlign>,
 }
 
+// CommonMark 会将 UNC 的两个前导反斜杠解成一个，也会吞掉 \_ 等目录分隔符。
+// 只对盘符和 UNC 取回原文，普通地址仍走解析器的转义和实体规则。
+fn windows_path(raw: &str) -> Option<&str> {
+    let raw = raw.trim_start();
+    let path = if let Some(s) = raw.strip_prefix('<') {
+        s.split_once('>')?.0
+    } else {
+        raw.split_whitespace().next()?
+    };
+    (path.starts_with(r"\\")
+        || matches!(
+            path.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
+        ))
+    .then_some(path)
+}
+
+impl Image {
+    /// 仅消费末尾合法的 |宽、|宽x高 和可选对齐，普通 alt 里的竖线保持原样。
+    fn caption(&mut self, text: &mut String) {
+        let Some((prefix, size)) = text.rsplit_once('|') else {
+            return;
+        };
+        let dimension = |s: &str| s.trim().parse::<u32>().ok().filter(|&v| v > 0);
+        let (width, height) = match size.split_once(['x', 'X', '×']) {
+            Some((w, h)) => {
+                let Some(h) = dimension(h) else { return };
+                (dimension(w), Some(h))
+            }
+            None => (dimension(size), None),
+        };
+        let Some(width) = width else { return };
+        self.width = Some(width);
+        self.height = height;
+        let mut len = prefix.len();
+        if let Some((alt, side)) = prefix.rsplit_once('|') {
+            let align = match side.trim().to_ascii_lowercase().as_str() {
+                "left" => Some(HtmlAlign::Left),
+                "center" => Some(HtmlAlign::Center),
+                "right" => Some(HtmlAlign::Right),
+                _ => None,
+            };
+            if align.is_some() {
+                self.align = align;
+                len = alt.len();
+            }
+        }
+        text.truncate(len);
+    }
+}
+
 /// cell_range 是两根分隔竖线之间的完整原文，包括留白；补齐格指向本行末尾。
 #[derive(Debug)]
 pub struct TableCell {
@@ -59,6 +110,8 @@ pub struct MarkdownDoc {
     /// fragment 不含 #，目标使用全文 UTF-8 坐标。
     pub anchors: HashMap<String, BlockTarget>,
     pub definitions: Vec<Range<usize>>,
+    // 编辑时复用行起点，换行增删只需统计改动区间。
+    line_starts: Vec<usize>,
 }
 #[derive(Debug)]
 pub struct Block {
@@ -171,6 +224,7 @@ pub struct InlineStyle {
     pub code: bool,
     pub highlight: bool,
     pub link: Option<String>,
+    pub link_title: Option<String>,
     /// 段落中的图片保留在原位置，不打断前后文字。
     pub image: Option<Box<Image>>,
     pub math: Option<Box<Math>>,
@@ -564,7 +618,9 @@ impl MarkdownDoc {
                 .entries
                 .iter()
                 .any(|n| touches(&n.definition.raw) || n.duplicates.iter().any(|t| touches(&t.raw)))
-            || (from == 0 && text.starts_with("---") && frontmatter(text).is_some())
+            || (from == 0
+                && (matches!(self.blocks[0].kind, BlockKind::Frontmatter { .. })
+                    || text.starts_with("---") && frontmatter(text).is_some()))
         {
             return rebuild(self);
         }
@@ -584,8 +640,13 @@ impl MarkdownDoc {
                 b.shift(delta);
             }
         }
+        let simple = index::plain_edit(&self.blocks[first..end], &part, &old, delta);
         self.blocks.splice(first..end, part);
-        self.index(text);
+        if simple {
+            self.shift_index(text, old, inserted, count as isize - (end - first) as isize);
+        } else {
+            self.index(text);
+        }
         (first..end, count)
     }
 
@@ -675,6 +736,28 @@ impl MarkdownDoc {
             | Options::ENABLE_GFM;
         let masked = math::mask(source, opts);
         let parser = Parser::new_ext(&masked, opts | Options::ENABLE_MATH);
+        let paths: HashMap<_, _> = parser
+            .reference_definitions()
+            .iter()
+            .filter_map(|(id, d)| {
+                let (_, raw) = source[d.span.clone()].split_once("]:")?;
+                let path = windows_path(raw)?;
+                Some((unicase::UniCase::new(id.to_owned()), path))
+            })
+            .collect();
+        let destination = |dest: pulldown_cmark::CowStr<'_>, id: &str, raw: &str| {
+            if !dest.starts_with('\\') && dest.as_bytes().get(1) != Some(&b':') {
+                return dest.into_string();
+            }
+            let path = if id.is_empty() {
+                raw.strip_suffix(')')
+                    .and_then(|s| s.rsplit_once("]("))
+                    .and_then(|(_, s)| windows_path(s))
+            } else {
+                paths.get(&unicase::UniCase::new(id.to_owned())).copied()
+            };
+            path.map_or_else(|| dest.into_string(), str::to_owned)
+        };
         let mut doc = Self {
             definitions: parser
                 .reference_definitions()
@@ -722,16 +805,35 @@ impl MarkdownDoc {
                         Tag::Strong => style.bold = true,
                         Tag::Emphasis => style.italic = true,
                         Tag::Strikethrough => style.strike = true,
-                        Tag::Link { dest_url, .. } => {
-                            style.link = html::safe_url(&dest_url).then(|| dest_url.into_string())
+                        Tag::Link {
+                            dest_url,
+                            title,
+                            id,
+                            ..
+                        } => {
+                            let url = destination(dest_url, &id, &source[range.clone()]);
+                            style.link = html::valid_url(&url).then_some(url);
+                            style.link_title = (!title.is_empty()).then(|| title.into_string());
                         }
                         Tag::Image {
-                            dest_url, title, ..
+                            dest_url,
+                            title,
+                            id,
+                            ..
                         } => {
                             current.html.apply(&mut style);
+                            let raw = &source[range.clone()];
+                            let wiki = raw
+                                .strip_prefix("![[")
+                                .and_then(|s| s.strip_suffix("]]"))
+                                .filter(|_| masked[range.clone()].starts_with("![]("));
+                            let url = wiki.map_or_else(
+                                || destination(dest_url, &id, raw),
+                                |body| body.split('|').next().unwrap().trim().to_owned(),
+                            );
                             style.image = Some(Box::new(Image {
-                                url: if html::safe_url(&dest_url) {
-                                    dest_url.into_string()
+                                url: if html::valid_url(&url) {
+                                    url
                                 } else {
                                     String::new()
                                 },
@@ -742,7 +844,7 @@ impl MarkdownDoc {
                                 height: None,
                                 align: style.align,
                             }));
-                            images.push((current.content.len(), range));
+                            images.push((current.content.len(), range, wiki));
                         }
                         _ => unreachable!(),
                     }
@@ -757,12 +859,21 @@ impl MarkdownDoc {
                 ) => {
                     let mut style = styles.pop().unwrap();
                     if end == TagEnd::Image
-                        && let Some((from, r)) = images.pop()
+                        && let Some((from, r, wiki)) = images.pop()
                         && r.start >= skip_to
                     {
-                        let text = plain_text(&current.content[from..]);
+                        let mut text = plain_text(&current.content[from..]);
                         current.content.truncate(from);
                         if let Some(image) = &mut style.image {
+                            if let Some(body) = wiki {
+                                text = body.into();
+                                image.caption(&mut text);
+                                text = text
+                                    .split_once('|')
+                                    .map_or_else(|| image.url.clone(), |(_, alt)| alt.to_owned());
+                            } else if !source[r.clone()].contains(r"\|") {
+                                image.caption(&mut text);
+                            }
                             image.alt.clone_from(&text);
                         }
                         current.content.push(Inline {

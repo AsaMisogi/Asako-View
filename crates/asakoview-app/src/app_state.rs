@@ -24,6 +24,8 @@ fn settings_wait(elapsed: Duration) -> Duration {
 
 /// 写入串行化。滚动中连续更新的进度合并成最后一份快照，避免 fsync 阻塞 UI。
 struct Writer {
+    dirty: async_channel::Sender<()>,
+    changes: async_channel::Receiver<()>,
     tx: Option<mpsc::Sender<AppConfig>>,
     status: async_channel::Receiver<Option<String>>,
     thread: Option<thread::JoinHandle<anyhow::Result<()>>>,
@@ -31,6 +33,7 @@ struct Writer {
 impl Writer {
     fn start(path: PathBuf, baseline: Arc<std::sync::Mutex<AppConfig>>) -> Self {
         let (tx, rx) = mpsc::channel::<AppConfig>();
+        let (dirty, changes) = async_channel::bounded(1);
         let (report, status) = async_channel::unbounded();
         let thread = thread::spawn(move || {
             let mut previous = None;
@@ -67,6 +70,8 @@ impl Writer {
         });
         Self {
             tx: Some(tx),
+            dirty,
+            changes,
             status,
             thread: Some(thread),
         }
@@ -207,9 +212,11 @@ fn explicit_layout_is_remembered_by_path_without_changing_defaults() {
     assert_eq!(Spread::pages(&c), b);
 }
 pub struct DocumentSession {
+    pub jumps: jumps::Trail,
     pub spread: Spread,
     pub local_spread: bool,
     pub deck: Option<presentation::Reader>,
+    pub note_draft: Option<Box<annotations::Draft>>,
     pub source: pdf_source_view::PdfSource,
     pub meta: Arc<DocumentMetadata>,
     pub layout: ContinuousLayout,
@@ -297,9 +304,11 @@ impl DocumentSession {
             || caps.paginated && config.scroll_mode == ScrollMode::Paged)
             .then_some(0);
         Self {
+            jumps: Default::default(),
             spread: Spread::pages(config),
             local_spread: false,
             deck: None,
+            note_draft: None,
             source: Default::default(),
             meta,
             layout,
@@ -415,7 +424,15 @@ impl WorkspaceWindow {
         WindowSnapshot {
             membership: self.nav.groups.live.clone(),
             name: a.routing.scope(self.entity_id).map(str::to_owned),
-            tabs: self.nav.tabs.clone(),
+            tabs: self.split.as_ref().map_or_else(
+                || self.nav.tabs.clone(),
+                |s| {
+                    s.panes
+                        .iter()
+                        .flat_map(|p| p.tabs.iter().copied())
+                        .collect()
+                },
+            ),
             active: self.nav.active,
             focused,
             restoring: a.restoring.contains(&self.entity_id),
@@ -573,6 +590,22 @@ impl AppState {
         let Some(writer) = &app(cx).writer else {
             return;
         };
+        // 生产端只发一张脏票。一个批次中即使关掉上百个标签也只冻一次最新配置。
+        // 暂停和退出同步刷尾，不依赖下一次事件循环或旧写者的定时器。
+        let changes = writer.changes.clone();
+        cx.spawn(async move |cx| {
+            while changes.recv().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(75))
+                    .await;
+                let _ = changes.try_recv();
+                if changes.is_closed() {
+                    break;
+                }
+                cx.update(|cx| app(cx).flush_settings());
+            }
+        })
+        .detach();
         let status = writer.status.clone();
         cx.spawn(async move |cx| {
             while let Ok(error) = status.recv().await {
@@ -666,7 +699,7 @@ impl AppState {
         }
     }
     pub fn pause_settings(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
-        self.save();
+        self.flush_settings();
         let mut writer = self.writer.take();
         move || {
             let w = writer
@@ -711,6 +744,11 @@ impl AppState {
         self.writer.is_some() && self.data_dir.is_some()
     }
     pub fn save(&self) {
+        if let Some(w) = &self.writer {
+            let _ = w.dirty.try_send(());
+        }
+    }
+    fn flush_settings(&self) {
         if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
             let _ = tx.send(self.config.clone());
         }
@@ -820,6 +858,7 @@ impl AppState {
             a.record_windows(windows, true);
         }
         // 关闭通道立即解除 350ms 写入合并等待，等原子替换完成再结束进程。
+        a.flush_settings();
         drop(a.writer.take());
         a.notes.shutdown();
     }
@@ -871,7 +910,10 @@ impl AppState {
             return text.remember(&mut self.config);
         }
         let Some(s) = entry.pdf() else { return false };
-        if s.dimensions.0 == 0. {
+        if self.notes.edits.contains_key(&s.meta.id)
+            || self.notes.reopen.contains(&s.meta.id)
+            || s.dimensions.0 == 0.
+        {
             return false;
         }
         let current = Bookmark::capture(&s.meta.path, s.current(), &s.layout, &s.view);
@@ -947,7 +989,15 @@ impl AppState {
                 .filter_map(TabEntry::pdf)
                 .any(|s| s.meta.id == document)
         {
-            let images = a.cache.lru.remove_where(|k| k.0.document == document);
+            let mut images = a.cache.lru.remove_where(|k| k.0.document == document);
+            if let Some(img) = a
+                .notes
+                .edits
+                .get_mut(&document)
+                .and_then(|e| e.preview.take())
+            {
+                images.push(img);
+            }
             a.notes.close(document);
             drop(a.engine.as_ref().unwrap().close(document));
             release(images, w, cx);
@@ -971,7 +1021,7 @@ const NIGHT_G: [u8; 256] = night_lut(32, 215);
 const NIGHT_R: [u8; 256] = night_lut(29, 224);
 
 /// BGRA 直接交给 GPUI，不交换红蓝。夜读以暖灰替换高亮白纸，并压低墨色的峰值亮度。
-fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
+pub(crate) fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     if night {
         for p in r.bgra.as_chunks_mut::<4>().0 {
             p[0] = NIGHT_B[p[0] as usize];
@@ -1157,7 +1207,15 @@ fn request(id: TabId, key: Key, priority: Priority, index: usize, cx: &mut App) 
     let generation = s.content_gen.current();
     let ticket = PaintTicket::new(priority, index);
     s.issued.insert(key, ticket.clone());
-    let rx = engine.render_tracked(key.0, priority, generation.clone(), ticket.clone());
+    let mut physical = key.0;
+    let rx = a
+        .notes
+        .edits
+        .get(&key.0.document)
+        .and_then(|e| e.render(engine, &mut physical))
+        .unwrap_or_else(|| {
+            engine.render_tracked(physical, priority, generation.clone(), ticket.clone())
+        });
     let token = generation.clone();
     let task = cx.background_spawn(async move {
         let raster = rx.recv().await??;

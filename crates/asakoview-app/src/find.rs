@@ -37,13 +37,15 @@ impl TabEntry {
     }
     fn reveal_hit(&mut self, n: usize) {
         if let Some(s) = self.pdf_mut() {
+            s.remember_jump();
             s.search.index = n;
             s.show_hit();
         } else if let Some(s) = self.text_mut()
             && let Some(hit) = s.flow.hits.get(n)
         {
-            s.flow.index = n;
             let (from, to) = (hit.range.start, hit.range.end);
+            s.remember_jump();
+            s.flow.index = n;
             s.flow.move_to(from, false);
             let list = &s.flow.list;
             // 留少量上文，防止长行的命中恰好落在右上角悬浮查找框下面。
@@ -409,7 +411,9 @@ impl WorkspaceWindow {
         )
     }
     pub fn find_panel(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
-        if self.opening.visible() || (self.frame.bare && self.modal != Modal::Search) {
+        if self.opening.visible()
+            || (self.frame.bare && !self.frame.moving() && self.modal != Modal::Search)
+        {
             return None;
         }
         let id = self.nav.reading()?;
@@ -432,18 +436,24 @@ impl WorkspaceWindow {
         let rail = self.chrome.rail_width();
         let pane = self.pane_width(id, w);
         let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
+        let top = self.pane_top(id, cx);
+        let height = self.pane_height(id, w, cx);
+        let bottom = (f32::from(window.height) - top - height).max(0.);
+        let pad = (pane * 0.05).min(10.);
         let dock = self.find_width > 0.;
         let width = if dock {
-            self.find_width
+            self.find_width.min(pane)
         } else {
-            (pane - rail - 20.).clamp(220., if p.expanded { 310. } else { 445. })
+            (pane - rail - pad * 2.)
+                .max(1.)
+                .min(if p.expanded { 310. } else { 445. })
         };
         let stacked = p.expanded || width < 375.;
         let mut panel = if dock {
             col()
                 .absolute()
-                .top(px(self.active_top(cx)))
-                .bottom_0()
+                .top(px(top))
+                .bottom(px(bottom))
                 .right(px(inset))
                 .occlude()
                 .bg(t.surface)
@@ -452,9 +462,10 @@ impl WorkspaceWindow {
         } else {
             panel(t)
                 .absolute()
-                .right(px(inset + rail + 10.))
-                .top(px(self.active_top(cx) + 10.))
-                .when(p.expanded, |d| d.bottom(px(14.)))
+                .right(px(inset + rail + pad))
+                .top(px(top + pad))
+                .max_h(px((height - pad * 2.).max(1.)))
+                .when(p.expanded, |d| d.bottom(px(bottom + pad)))
         }
         .w(px(width))
         .overflow_hidden();
@@ -492,7 +503,15 @@ impl WorkspaceWindow {
             .text_color(t.accent)
             .hover(move |d| d.bg(t.soft))
             .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-            .child(if p.expanded {
+            .role(gpui::Role::Button)
+            .aria_label(if p.expanded {
+                tr("收起列表")
+            } else {
+                tr("结果列表")
+            })
+            .child(if width < 260. {
+                "≡"
+            } else if p.expanded {
                 tr("收起列表")
             } else {
                 tr("结果列表")

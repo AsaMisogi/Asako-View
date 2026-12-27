@@ -46,7 +46,7 @@ fn escaped(bytes: &[u8], at: usize) -> bool {
 }
 
 pub(super) fn mask(src: &str, opts: Options) -> Cow<'_, str> {
-    if !src.contains('$') && !src.contains(r"\(") && !src.contains(r"\[") {
+    if !src.contains("![[") && !src.contains('$') && !src.contains(r"\(") && !src.contains(r"\[") {
         return Cow::Borrowed(src);
     }
     let mut out = src.as_bytes().to_vec();
@@ -66,6 +66,27 @@ fn scan(src: &str, out: &mut [u8], mut i: usize, end: usize) {
     let b = src.as_bytes();
     let mut no_close = [0; 4];
     while i < end {
+        // 等长伪装成普通 ![](z...)，让 CommonMark 继续负责外层链接和嵌套。
+        // 不吃掉 ![[alt]](url) 或引用式图片，代码、HTML 与公式由同一遍扫描隔离。
+        if b[i..end].starts_with(b"![[")
+            && !escaped(b, i)
+            && let Some(n) = src[i + 3..end].find(['[', ']', '\r', '\n'])
+            && b[i + 3 + n..end].starts_with(b"]]")
+            && !matches!(b.get(i + 5 + n), Some(b'(' | b'['))
+            && !src[i + 3..i + 3 + n]
+                .split('|')
+                .next()
+                .unwrap()
+                .trim()
+                .is_empty()
+        {
+            let to = i + 5 + n;
+            out[i..i + 4].copy_from_slice(b"![](");
+            out[i + 4..to - 1].fill(b'z');
+            out[to - 1] = b')';
+            i = to;
+            continue;
+        }
         // 对长串斜杠只在可能是定界符时回看一次，避免二次复杂度。
         if !(b[i] == b'$' || b[i] == b'\\' && matches!(b.get(i + 1), Some(b'(' | b'[')))
             || escaped(b, i)

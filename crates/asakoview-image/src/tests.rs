@@ -98,8 +98,6 @@ fn gif_plays_one_round_and_cancels_between_frames() -> Result<()> {
 
 #[test]
 fn gif_dispose_before_area_filter() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("局部处置.gif");
     // 2×1 画布，调色板为白、透明绿、红、蓝。每帧仅写一个像素：
     // Keep 白，Previous 红，Background 蓝，最后写透明点。
     let mut gif = b"GIF89a\x02\0\x01\0\x81\0\0".to_vec();
@@ -129,13 +127,15 @@ fn gif_dispose_before_area_filter() -> Result<()> {
         gif.extend([2, 2, 4 | (index << 3) | 64, 1, 0]);
     }
     gif.push(0x3b);
-    fs::write(&path, gif)?;
+    let timeline = timeline_from_reader(Cursor::new(&gif))?.unwrap();
+    let frames = AnimationFrames::from_reader(Cursor::new(gif), Some((1, 1)))?.unwrap();
     let mut samples = vec![];
-    play(&path, |image, _| {
-        let tiny = shrink_area(image.as_raw(), image.dimensions(), (1, 1), || true).unwrap();
+    for (index, frame) in frames.enumerate() {
+        let (tiny, delay) = frame?;
+        assert_eq!(tiny.dimensions(), (1, 1));
+        assert_eq!(delay, timeline.delay(index));
         samples.push(tiny[(0, 0)].0);
-        true
-    })?;
+    }
     assert_eq!(
         samples,
         [

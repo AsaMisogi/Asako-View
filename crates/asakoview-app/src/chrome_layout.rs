@@ -38,10 +38,16 @@ impl Rect {
 }
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct ChromeLayout {
+    // 保存这次实际绘制的规格。F10 从它起步，不用已切换的模式重新猜上一帧。
+    pub spec: ChromeSpec,
     pub title: Rect,
     pub toolbar: Option<Rect>,
     pub below: Rect,
     pub tab_rail: Option<Rect>,
+    pub tab_visual: Option<Rect>,
+    pub tab_overlay_rect: Option<Rect>,
+    pub split_head: f32,
+    pub reader: ReaderViewport,
     pub launcher: Option<Rect>,
     pub ext_l: Option<Rect>,
     pub ext_r: Option<Rect>,
@@ -51,28 +57,66 @@ pub(crate) struct ChromeLayout {
     pub find: Option<Rect>,
     pub content: Rect,
 }
-#[derive(Default)]
-struct Input {
-    width: f32,
-    height: f32,
-    header: f32,
+/// content 是阅读器外壳；actual 才是图片、纸面、列表使用的矩形。
+/// 顶端时间轴和底部 HUD 也属于 chrome，反求外框时不能漏算。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReaderViewport {
+    pub actual: Rect,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ChromeSpec {
+    pub width: f32,
+    pub height: f32,
+    title: f32,
+    toolbar: f32,
     tab: f32,
+    visual: f32,
     launcher: f32,
     left: bool,
     side: f32,
     side_left: bool,
     drawer: f32,
     rail: f32,
-    find: bool,
+    find: f32,
+    pub split_head: f32,
+    top: f32,
+    bottom: f32,
 }
-impl ChromeLayout {
-    fn solve(i: Input) -> Self {
-        let h = i.header.min(i.height);
+impl ChromeSpec {
+    /// 从完整策略裁出本帧占位。窗口过渡使用已经解过窄窗限制的端点，
+    /// 不在途中反复跨越查找栏、动图双行等断点。
+    pub fn sampled(mut self, width: f32, height: f32, open: f32) -> Self {
+        self.width = width;
+        self.height = height;
+        for value in [
+            &mut self.title,
+            &mut self.toolbar,
+            &mut self.tab,
+            &mut self.visual,
+            &mut self.launcher,
+            &mut self.side,
+            &mut self.drawer,
+            &mut self.rail,
+            &mut self.find,
+            &mut self.split_head,
+            &mut self.top,
+            &mut self.bottom,
+        ] {
+            *value *= open;
+        }
+        self
+    }
+    pub fn solve(self) -> ChromeLayout {
+        let i = self;
+        let h = (i.title + i.toolbar).min(i.height);
         let title = Rect {
             x: 0.,
             y: 0.,
             w: i.width,
-            h: h.min(36.),
+            h: h.min(i.title),
         };
         let toolbar = (h > title.h).then_some(Rect {
             y: title.h,
@@ -86,10 +130,17 @@ impl ChromeLayout {
         };
         let mut pane_host = below;
         let tab_rail = pane_host.take(i.tab, true);
+        let tab_visual = (i.visual > 0.).then_some(Rect {
+            w: i.visual.min(i.width),
+            ..below
+        });
+        let tab_overlay_rect = tab_visual.filter(|r| r.w > pane_host.x).map(|r| Rect {
+            x: pane_host.x,
+            w: r.w - pane_host.x,
+            ..r
+        });
         let launcher = pane_host.take(i.launcher, i.left);
-        // 小窗仍能关扩展，同时给分栏、文件树和阅读区保留操作空间。
-        let limit = (pane_host.w - i.drawer - i.rail - 260.).max(pane_host.w * 0.32);
-        let side = pane_host.take(i.side.min(limit), i.side_left);
+        let side = pane_host.take(i.side, i.side_left);
         let (ext_l, ext_r) = if i.side_left {
             (side, None)
         } else {
@@ -97,17 +148,27 @@ impl ChromeLayout {
         };
         let mut content = pane_host;
         let drawer = content.take(i.drawer, true);
-        let find = if i.find && content.w - i.rail >= 565. {
-            content.take(((content.w - i.rail) * 0.31).clamp(270., 322.), false)
-        } else {
-            None
-        };
+        let find = content.take(i.find, false);
         let rail = content.take(i.rail, false);
-        Self {
+        let top = i.top.min((content.h - 1.).max(0.));
+        let bottom = i.bottom.min((content.h - top - 1.).max(0.));
+        let reader = ReaderViewport {
+            top,
+            bottom,
+            actual: Rect {
+                y: content.y + top,
+                h: (content.h - top - bottom).max(1.),
+                ..content
+            },
+        };
+        ChromeLayout {
+            spec: i,
             title,
             toolbar,
             below,
             tab_rail,
+            tab_visual,
+            tab_overlay_rect,
             launcher,
             ext_l,
             ext_r,
@@ -116,8 +177,12 @@ impl ChromeLayout {
             rail,
             find,
             content,
+            reader,
+            split_head: i.split_head,
         }
     }
+}
+impl ChromeLayout {
     pub fn right(&self) -> f32 {
         self.title.w - self.content.x - self.content.w
     }
@@ -129,45 +194,144 @@ impl ChromeLayout {
     }
 }
 impl WorkspaceWindow {
-    pub(crate) fn arrange_chrome(&mut self, w: &Window, cx: &Context<Self>) {
-        let screen = w.viewport_size();
-        let width = f32::from(screen.width);
-        let launcher = self.launcher_span(cx);
-        let id = self.nav.reading();
-        let single = id.filter(|_| self.split.is_none() && !self.frame.bare);
-        let reader = single.filter(|&id| tab(cx, id).picture().is_none());
-        let side = self
+    /// target 只读最终政策，普通绘制则读同一个 Frame 已采样的各条轨道。
+    /// 无边框是外层裁剪，不能污染目标值，否则退出时会反求到全零边距。
+    pub(crate) fn chrome_spec(
+        &self,
+        width: f32,
+        height: f32,
+        target: bool,
+        cx: &App,
+    ) -> ChromeSpec {
+        let c = self.preferences(cx);
+        let single = self.nav.reading().filter(|_| self.split.is_none());
+        let reader = single.filter(|&i| tab(cx, i).picture().is_none());
+        let tabs = &self.ui.tab_rail;
+        let tab_width = if target {
+            self.tab_span(cx)
+        } else {
+            tabs.reserved.value()
+        };
+        let launcher = if target {
+            self.launcher_span(cx)
+        } else {
+            self.ui.launcher_width.value()
+        };
+        let bars = if target {
+            f32::from(!c.bars_collapsed)
+        } else {
+            self.ui.bars_open.value()
+        };
+        let immersive = self.immersive_view(cx);
+        let tiny = width < 260. || height < 180.;
+        let toolbar = if !tiny && self.toolbar_allowed(cx) {
+            self.pdf_toolbar_height(cx).unwrap_or(42. * bars)
+        } else {
+            0.
+        };
+        let drawer = single
+            .filter(|&i| {
+                tab(cx, i)
+                    .picture()
+                    .is_none_or(|p| !p.editor.active() && !p.online())
+            })
+            .map_or(0., |_| {
+                if target {
+                    anim::SIDE * f32::from(self.side && !self.clean)
+                } else {
+                    self.sidebar_width()
+                }
+            });
+        let rail = reader.map_or(0., |i| {
+            if !target {
+                return self.flow_rail_width(i, cx);
+            }
+            let mini = f32::from(c.minimap_rail && self.supports(Cmd::Minimap, cx));
+            rail::width(mini)
+                + if tab(cx, i).text().is_some() {
+                    22. * mini
+                } else {
+                    0.
+                }
+        });
+        let view = self
             .extensions
             .side
             .as_ref()
-            .filter(|_| {
-                !self.frame.bare
-                    && !self.clean
-                    && !self.opening.visible()
-                    && !self.immersive_view(cx)
-            })
+            .filter(|_| !self.clean && !self.opening.visible() && !immersive)
             .and_then(|k| app(cx).mods.catalog.view(k))
             .map(|(_, _, v)| v);
-        self.chrome = ChromeLayout::solve(Input {
-            width,
-            height: screen.height.into(),
-            header: self.header(cx),
-            tab: self.tab_span(cx),
-            launcher,
-            left: prefs(cx).extension_bar_side == config::DockSide::Left,
-            side: side.map_or(0., |v| {
+        let host = (width - tab_width - launcher).max(1.);
+        let limit = (host - drawer - rail - 260.).max(host * 0.32);
+        let side = view
+            .map_or(0., |v| {
                 v.width
                     .map_or_else(|| (width * 0.38).clamp(272., 408.), f32::from)
-            }),
-            side_left: side.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left)),
-            drawer: single
-                .filter(|&i| tab(cx, i).picture().is_none_or(|p| !p.editor.active()))
-                .map_or(0., |_| self.sidebar_width()),
-            rail: reader.map_or(0., |i| self.flow_rail_width(i, cx)),
-            find: reader
+            })
+            .min(limit);
+        let available = host - side - drawer - rail;
+        let find = if available >= 565.
+            && reader
                 .and_then(|i| tab(cx, i).find())
-                .is_some_and(|p| p.expanded),
-        });
+                .is_some_and(|p| p.expanded)
+        {
+            (available * 0.31).clamp(270., 322.)
+        } else {
+            0.
+        };
+        let mut spec = ChromeSpec {
+            width,
+            height,
+            title: if immersive { 0. } else { 36. },
+            toolbar,
+            tab: tab_width,
+            visual: if target {
+                tab_width
+            } else {
+                tabs.visual.value()
+            },
+            launcher,
+            left: c.extension_bar_side == config::DockSide::Left,
+            side,
+            side_left: view.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left)),
+            drawer,
+            rail,
+            find,
+            split_head: if immersive {
+                0.
+            } else if target {
+                32. * f32::from(tab_width == 0.)
+            } else {
+                32. * (1. - tabs.axis_mix.value())
+            },
+            ..Default::default()
+        };
+        let hud = if !tiny && c.hud.visible(self.clean) {
+            bars
+        } else {
+            0.
+        };
+        if let Some(id) = single {
+            if let Some(p) = tab(cx, id).picture() {
+                spec.top =
+                    p.timeline_height((available - find).max(1.), c.ui_font_scale) * toolbar / 42.;
+                if c.pictures.classic_bar {
+                    spec.bottom = 54. * hud * p.bar_fraction(target);
+                }
+            } else if tab(cx, id).flow().is_some() {
+                spec.bottom = 55. * hud;
+            } else {
+                (spec.top, spec.bottom) = self.deck_insets(id, cx);
+            }
+        }
+        spec
+    }
+
+    pub(crate) fn arrange_chrome(&mut self, w: &Window, cx: &Context<Self>) {
+        let screen = w.viewport_size();
+        let (width, height) = (screen.width.into(), screen.height.into());
+        let spec = self.chrome_spec(width, height, false, cx);
+        self.chrome = self.frame.sampled_spec(spec).solve();
         // 分栏和原生扩展在绘制前就要拿到同一份绝对正文框。
         self.arrange_panes(cx);
         self.find_width = self.chrome.find.map_or(0., |r| r.w);
@@ -178,10 +342,11 @@ impl WorkspaceWindow {
 fn columns_partition_screen() {
     for width in [480., 1160., 1920.] {
         for left in [false, true] {
-            let c = ChromeLayout::solve(Input {
+            let c = ChromeSpec {
                 width,
                 height: 900.,
-                header: 78.,
+                title: 36.,
+                toolbar: 42.,
                 tab: 44.,
                 launcher: 38.,
                 left,
@@ -189,8 +354,10 @@ fn columns_partition_screen() {
                 side_left: !left,
                 drawer: 120.,
                 rail: 86.,
-                find: true,
-            });
+                find: 270.,
+                ..Default::default()
+            }
+            .solve();
             let mut regions = [
                 c.tab_rail,
                 c.launcher,
@@ -212,5 +379,48 @@ fn columns_partition_screen() {
             }
             assert!((width - x).abs() < 0.01);
         }
+    }
+}
+
+#[test]
+fn reader_pixels_survive_outer_expansion_and_tab_hover() {
+    let spec = ChromeSpec {
+        width: 1120.,
+        height: 892.,
+        title: 36.,
+        toolbar: 42.,
+        tab: 44.,
+        visual: 240.,
+        launcher: 38.,
+        drawer: 268.,
+        rail: 70.,
+        top: 40.,
+        bottom: 54.,
+        ..Default::default()
+    };
+    let c = spec.solve();
+    assert_eq!(c.tab_overlay_rect.unwrap().w, 196.);
+    assert_eq!(
+        c.reader.actual,
+        Rect {
+            x: 312.,
+            y: 118.,
+            w: 700.,
+            h: 720.
+        }
+    );
+    for open in [0., 0.125, 0.5, 0.75, 1.] {
+        let sample = spec
+            .sampled(700. + 420. * open, 720. + 172. * open, open)
+            .solve();
+        assert_eq!(
+            sample.reader.actual,
+            Rect {
+                x: 312. * open,
+                y: 118. * open,
+                w: 700.,
+                h: 720.
+            }
+        );
     }
 }

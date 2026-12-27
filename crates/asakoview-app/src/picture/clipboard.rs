@@ -287,3 +287,49 @@ impl WorkspaceWindow {
         self.notify(tr("图片剪贴板仅支持 Windows"), cx);
     }
 }
+
+impl WorkspaceWindow {
+    /// 直接复制查看器的单帧直通 BGRA，网络图、SVG 和动态帧都不用暴露临时文件。
+    #[cfg(windows)]
+    pub(crate) fn copy_markdown_pixels(
+        &mut self,
+        image: crate::Image,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = crate::frame::hwnd(w) else {
+            return;
+        };
+        let owner = owner as usize;
+        let job = cx.background_spawn(async move {
+            let size = image.size(0);
+            native::prepare(
+                size.width.0 as u32,
+                size.height.0 as u32,
+                image.as_bytes(0).unwrap(),
+                true,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if !app(cx).test {
+                    match result.and_then(|data| native::publish(data, owner)) {
+                        Ok(()) => this.notify(tr("已复制图片画面"), cx),
+                        Err(e) => this.notify(e.to_string(), cx),
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+    #[cfg(not(windows))]
+    pub(crate) fn copy_markdown_pixels(
+        &mut self,
+        _: crate::Image,
+        _: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notify(tr("图片剪贴板仅支持 Windows"), cx);
+    }
+}

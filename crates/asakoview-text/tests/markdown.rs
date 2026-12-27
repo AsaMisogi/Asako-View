@@ -106,8 +106,8 @@ fn protected() {
     );
     for src in [
         "$x 永不闭合".to_string(),
-        "$".to_owned() + &"x".repeat(16385) + "$",
-        "$$".to_owned() + &"x".repeat(16385) + "$$",
+        "$".to_owned() + &"x".repeat(asakoview_text::render_svg::MAX_TEX_BYTES + 1) + "$",
+        "$$".to_owned() + &"x".repeat(asakoview_text::render_svg::MAX_TEX_BYTES + 1) + "$$",
         r"\[x".to_string(),
     ] {
         let d = MarkdownDoc::parse(&src);
@@ -433,7 +433,11 @@ fn malformed_and_nested_html() {
     let src = "前<a href='javascript:run()'>链接</a>后<script>x()</script>保留";
     let d = MarkdownDoc::parse(src);
     assert_eq!(plain_text(parts(&d)), "前链接后保留");
-    assert!(parts(&d).iter().all(|s| s.style.link.is_none()));
+    assert!(
+        parts(&d)
+            .iter()
+            .any(|s| s.style.link.as_deref() == Some("javascript:run()"))
+    );
     let d = MarkdownDoc::parse("> [!NOTE]- 可折叠\n> 说明");
     assert!(
         matches!(&d.blocks[0].kind,BlockQuote{callout:Some(c),..}if c.initially_open==Some(false)&&c.title=="可折叠")
@@ -442,14 +446,17 @@ fn malformed_and_nested_html() {
 #[test]
 fn metadata_offsets_and_global_edit() {
     let mut src = String::from(
-        "---\nname: 中文\n---\n\n一\n\n二\n\n三\n\n引用[^q]\n\n[^q]: 注\n\n[logo]: pic.png\n\n> `x`\n\n$$x$$",
+        "---\nname: 中文\n---\n\n一\n\n# 前\n二\n# 标题\n\n引用[^q]\n\n[^q]: 注\n\n[logo]: pic.png\n\n> `x`\n\n$$x$$",
     );
     let mut d = MarkdownDoc::for_editor(&src);
     let start = src.find("二").unwrap();
-    src.insert_str(start, "修改");
-    d.edit_blocks(&src, start..start, 6);
+    let change = "修改\n\n新增";
+    src.insert_str(start, change);
+    d.edit_blocks(&src, start..start, change.len());
     let full = MarkdownDoc::for_editor(&src);
     assert_eq!(d.definitions, full.definitions);
+    assert_eq!(d.anchors, full.anchors);
+    assert_eq!(d.outline[1].line, full.outline[1].line);
     assert_eq!(
         d.notes.entries[0].references,
         full.notes.entries[0].references
@@ -475,4 +482,71 @@ fn mixed_money_and_math() {
     let revealed = reveal_line(src, 0..src.len(), parts(&d));
     assert_eq!(plain_text(&revealed), src);
     assert!(revealed.iter().all(|s| s.style.math.is_none()));
+}
+
+#[test]
+fn image_sources_and_obsidian_sizes() {
+    let src = r#"前 [![[图.png|别名|right|480]]](reader:book "跳转") ![图|left|320x90](C:\_图\a.png "原图") ![UNC](\\server\share\图.jpg) <a href='file:///C:/a'><img src='data:image/png;base64,A' title='缩略'></a> 后"#;
+    let d = MarkdownDoc::parse(src);
+    let spans: Vec<_> = parts(&d)
+        .iter()
+        .filter(|s| s.style.image.is_some())
+        .collect();
+    let images: Vec<_> = spans
+        .iter()
+        .map(|s| s.style.image.as_ref().unwrap())
+        .collect();
+    assert_eq!(images.len(), 4, "{d:?}");
+    assert_eq!(
+        &src[spans[0].source_range.clone()],
+        "![[图.png|别名|right|480]]"
+    );
+    assert_eq!(spans[0].style.link_title.as_deref(), Some("跳转"));
+    assert_eq!(
+        (
+            images[0].url.as_str(),
+            images[0].alt.as_str(),
+            images[0].width,
+            images[0].align,
+            images[0].link.as_deref()
+        ),
+        (
+            "图.png",
+            "别名",
+            Some(480),
+            Some(HtmlAlign::Right),
+            Some("reader:book")
+        )
+    );
+    assert_eq!(
+        (
+            images[1].url.as_str(),
+            images[1].title.as_str(),
+            images[1].width,
+            images[1].height,
+            images[1].align
+        ),
+        (
+            r"C:\_图\a.png",
+            "原图",
+            Some(320),
+            Some(90),
+            Some(HtmlAlign::Left)
+        )
+    );
+    assert_eq!(images[2].url, r"\\server\share\图.jpg");
+    assert_eq!(images[3].link.as_deref(), Some("file:///C:/a"));
+    assert_eq!(images[3].url, "data:image/png;base64,A");
+    for (input, expected) in [
+        ("![[图片.png]]", None),
+        ("![[图片.png|320]]", Some(320)),
+        ("![alt|480](图片.png)", Some(480)),
+    ] {
+        let doc = MarkdownDoc::parse(input);
+        assert!(
+            matches!(&doc.blocks[0].kind, BlockKind::Image{url,width,..} if url=="图片.png" && *width==expected)
+        );
+    }
+    let d = MarkdownDoc::parse("反引号 \u{60}![[x]]\u{60} \\![[x]] 及 [跳转](../a)");
+    assert!(parts(&d).iter().all(|s| s.style.image.is_none()));
 }

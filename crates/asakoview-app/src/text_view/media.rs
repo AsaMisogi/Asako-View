@@ -6,6 +6,21 @@ use mm::{Content, Key, Metrics, Ready, Source};
 /// 复用窗口指针捕获，拖出控件仍能移动和松手。只改分栏视图，不写回文档。
 #[derive(Clone, Copy)]
 pub enum Grab {
+    Pan {
+        tab: TabId,
+        at: usize,
+        limit: (f32, f32),
+        origin: Point<Pixels>,
+        start: (f32, f32),
+    },
+    Height {
+        tab: TabId,
+        at: usize,
+        origin: Pixels,
+        height: f32,
+        min: f32,
+        max: f32,
+    },
     Scroll {
         tab: TabId,
         at: usize,
@@ -18,14 +33,6 @@ pub enum Grab {
         origin: Point<Pixels>,
         pan: Point<Pixels>,
     },
-    Size {
-        tab: TabId,
-        at: usize,
-        origin: Point<Pixels>,
-        w: f32,
-        h: f32,
-        max: f32,
-    },
     Slider {
         tab: TabId,
         track: Bounds<Pixels>,
@@ -34,6 +41,38 @@ pub enum Grab {
 impl Grab {
     pub fn apply(self, p: Point<Pixels>, cx: &mut Context<WorkspaceWindow>) {
         match self {
+            Self::Pan {
+                tab,
+                at,
+                limit,
+                origin,
+                start,
+            } => {
+                if let Some(s) = state(cx)
+                    .sessions
+                    .get_mut(&tab)
+                    .and_then(TabEntry::text_mut)
+                {
+                    s.reading.pan(at, limit, start, p - origin);
+                }
+            }
+            Self::Height {
+                tab,
+                at,
+                origin,
+                height,
+                min,
+                max,
+            } => {
+                if let Some(s) = state(cx)
+                    .sessions
+                    .get_mut(&tab)
+                    .and_then(TabEntry::text_mut)
+                {
+                    s.reading.local.entry(at).or_default().code_height =
+                        Some((height + f32::from(p.y - origin)).clamp(min, max));
+                }
+            }
             Self::Scroll {
                 tab,
                 at,
@@ -45,6 +84,7 @@ impl Grab {
                     .get_mut(&tab)
                     .and_then(TabEntry::text_mut)
                 {
+                    s.reading.brake(at);
                     let local = s.reading.local.entry(at).or_default();
                     drag.apply(local, axis, p);
                 }
@@ -63,23 +103,6 @@ impl Grab {
                     let diagram = &mut s.reading.local.entry(at).or_default().diagram;
                     diagram.pan = pan + (p - origin);
                     diagram.transition = None;
-                }
-            }
-            Self::Size {
-                tab: id,
-                at,
-                origin,
-                w,
-                h,
-                max,
-            } => {
-                if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut) {
-                    let d = p - origin;
-                    // 位移投影到对角线，横拖、竖拖和任意比例图片都可操作。
-                    let delta = (f32::from(d.x) * w + f32::from(d.y) * h) / (w * w + h * h);
-                    let min = 32f32.max(26. * w / h).min(max);
-                    let new_width = (w * (1. + delta)).clamp(min, max);
-                    s.reading.local.entry(at).or_default().image_width = Some(new_width);
                 }
             }
             Self::Slider { tab: id, track } => {
@@ -143,7 +166,17 @@ fn slider(id: TabId, scale: f32, t: Theme, cx: &Context<WorkspaceWindow>) -> Div
         )
 }
 #[derive(Clone)]
+pub(super) struct Photo {
+    pub bounds: Bounds<Pixels>,
+    pub column: f32,
+    pub align: md::HtmlAlign,
+    pub link: Option<String>,
+    pub loaded: bool,
+    pub description: String,
+}
+#[derive(Clone)]
 pub(super) struct Asset {
+    pub photo: Option<Photo>,
     pub key: Key,
     pub raw: Range<usize>,
     pub copy: Arc<str>,
@@ -153,6 +186,9 @@ pub(super) struct Viewer {
     pub(super) zoom: Option<f32>,
     pan: Point<Pixels>,
     drag: Option<Point<Pixels>>,
+    turns: u8,
+    shown: std::cell::RefCell<Option<Key>>,
+    scale: std::cell::Cell<f32>,
 }
 fn fit(m: Metrics, b: Bounds<Pixels>) -> f32 {
     ((f32::from(b.size.width) - 44.).max(24.) / m.width)
@@ -216,6 +252,9 @@ impl Viewer {
             zoom: None,
             pan: Point::default(),
             drag: None,
+            turns: 0,
+            shown: Default::default(),
+            scale: std::cell::Cell::new(1.),
         }
     }
 }
@@ -224,7 +263,7 @@ fn copy(value: Arc<str>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
 }
 fn picture(asset: &Asset, r: &Ready, width: f32, height: f32, viewer: bool) -> Div {
-    // GPUI 的动画帧保存在 ElementId 下。同图多处引用、正文和浮层必须各自计时。
+    // 每次交给 GPUI 的只有一帧；动画时钟由窗口统一管理。
     let id = (
         if viewer { "md-large" } else { "md-image" },
         asset.raw.start,
@@ -234,22 +273,18 @@ fn picture(asset: &Asset, r: &Ready, width: f32, height: f32, viewer: bool) -> D
             .id(id)
             .size_full()
             .when(
-                !viewer && matches!(asset.key.source.content, Content::Local(..)),
+                !viewer && matches!(asset.key.source.content, Content::External(..)),
                 |pic| pic.rounded(px((width.min(height) * 0.08).min(9.))),
             )
             .object_fit(gpui::ObjectFit::Fill),
     )
 }
-fn local(f: &TextFile, url: &str, t: Theme, still: bool) -> Option<Source> {
-    let path = mm::relative(f.path.as_deref()?, url)?;
-    Some(Source::new(
-        Content::Local(path, f.preview.media_epoch, still),
+fn source(f: &TextFile, url: &str, t: Theme) -> Source {
+    Source::new(
+        Content::External(mm::resolve(f.path.as_deref(), url).0, f.preview.media_epoch),
         t,
         1.,
-    ))
-}
-fn is_bitmap(src: &Source) -> bool {
-    matches!(&src.content,Content::Local(p,..) if !p.extension().is_some_and(|v|v.eq_ignore_ascii_case("svg")))
+    )
 }
 /// 默认只限制阅读高度，不放大小图；手调宽度优先于预览上限，但不会挤出当前单元格。
 fn dimensions(
@@ -281,17 +316,15 @@ fn dimensions(
 }
 impl Painter<'_> {
     pub(super) fn fetch(&self, asset: &Asset) -> Option<Result<Ready, String>> {
-        let value = mm::peek(self.cx, &asset.key);
-        if value.is_none() {
-            let mut keys = self.requests.borrow_mut();
-            if keys.len() < 32 && !keys.contains(&asset.key) {
-                keys.push(asset.key.clone());
-            }
+        if !matches!(asset.key.source.content, Content::External(..)) {
+            self.requests.borrow_mut().push(asset.key.clone());
         }
-        value
+        mm::peek(self.cx, &asset.key)
     }
     pub(super) fn copy_button(&self, asset: &Asset, label: &'static str) -> gpui::Stateful<Div> {
         let value = asset.copy.clone();
+        let (id, at) = (self.fmt.id, asset.raw.start);
+        let copied = self.copied(at);
         let view = self.fmt.view.clone();
         let t = self.fmt.t;
         row()
@@ -305,12 +338,25 @@ impl Painter<'_> {
             .text_color(t.muted)
             .text_size(ui_size(12.))
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
-            .child(icon("copy", 13.))
+            .role(gpui::Role::Button)
+            .aria_label(if label.is_empty() {
+                tr("复制源码")
+            } else {
+                label
+            })
+            .active(move |d| d.bg(t.line))
+            .child(
+                icon(if copied { "check" } else { "copy" }, 13.).text_color(if copied {
+                    rgb(0x279969)
+                } else {
+                    t.muted
+                }),
+            )
             .child(label)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 copy(value.clone(), cx);
-                let _ = view.update(cx, |v, cx| v.notify(tr("已复制源码"), cx));
+                let _ = view.update(cx, |v, cx| v.copied_code(id, at, cx));
             })
     }
     pub(super) fn retry_button(&self, asset: &Asset) -> gpui::Stateful<Div> {
@@ -337,13 +383,9 @@ impl Painter<'_> {
         value: &str,
         width: f32,
     ) -> Asset {
-        let key = if is_bitmap(&source) {
-            source.request(0., 1.)
-        } else {
-            source.request(width, self.w.scale_factor())
-        };
         Asset {
-            key,
+            key: source.request(width, self.w.scale_factor()),
+            photo: None,
             raw,
             copy: Arc::from(value),
         }
@@ -449,171 +491,146 @@ impl Painter<'_> {
     ) -> Boxed {
         let file = self.file();
         let t = self.fmt.t;
+        let at = raw.start;
+        let local = self.reading().local(at);
+        let align = local.align.or(img.align).unwrap_or(md::HtmlAlign::Center);
+        let draft = self.reading().draft_width(at);
+        let manual = draft.or(local.image_width);
+        let view_height = f32::from(self.fmt.viewport.size.height);
+        let cap =
+            self.fmt
+                .limit_images
+                .then_some(if view_height > 0. { view_height } else { 720. });
+        // 拖动期间只拉伸原纹理，松手才按新宽度请求采样，避免每个鼠标包都解码一次。
+        let sample = local
+            .image_width
+            .or(img.width.map(|n| n as f32))
+            .unwrap_or(width)
+            .min(width);
+        let mut asset = self.asset(
+            source(&file, &img.url, t),
+            raw.clone(),
+            file.buf.text().get(raw.clone()).unwrap_or(&img.url),
+            sample,
+        );
+        if local.image_width.is_none()
+            && let Some(limit) = cap
+        {
+            asset.key.limit_height(limit * 0.38 * self.w.scale_factor());
+        }
+        let result = self
+            .fetch(&asset)
+            .or_else(|| mm::previous(self.cx, &asset.key).map(Ok));
         let label = if img.alt.is_empty() {
-            tr("插图暂不可用")
+            tr("图片")
         } else {
             &img.alt
         };
-        let source = local(&file, &img.url, t, self.fmt.still);
-        let mut asset = None;
-        let result = if let Some(src) = source {
-            let a = self.asset(
-                src,
-                raw.clone(),
-                file.buf.text().get(raw.clone()).unwrap_or(&img.url),
-                img.width.map_or(width, |w| width.min(w as f32)),
-            );
-            let r = self.fetch(&a);
-            asset = Some(a);
-            r
+        let description = if img.title.is_empty() {
+            label.to_string()
         } else {
-            Some(Err(tr("仅允许文档目录中的本地文件").into()))
+            format!("{label} · {}", img.title)
         };
-        if let (Some(Ok(r)), Some(a)) = (&result, &asset) {
-            let at = raw.start;
-            let view_height = f32::from(self.fmt.viewport.size.height);
-            let cap =
-                self.fmt
-                    .limit_images
-                    .then_some(if view_height > 0. { view_height } else { 720. });
-            let (w, h) = dimensions(
-                img,
-                r.metrics,
-                width,
-                cap,
-                self.reading().local(at).image_width,
-            );
-            let tip = if img.title.is_empty() {
-                img.alt.clone()
-            } else {
-                img.title.clone()
-            };
-            let action = img
-                .link
-                .clone()
-                .map(Follow::Link)
-                .unwrap_or_else(|| Follow::Enlarge(a.clone()));
-            let enlarged = a.clone();
-            let mut d = picture(a, r, w, h, false).group("md-img").cursor_pointer();
-            if w >= 32. && h >= 32.
-                || self.fmt.sizing == Some(at)
-                || self.reading().local(at).image_width.is_some()
-            {
-                let view = self.fmt.view.clone();
-                let id = self.fmt.id;
-                let sizing = self.fmt.sizing == Some(at);
-                let handle = row()
-                    .id(("resize-illustration", at))
-                    .absolute()
-                    .bottom_0()
-                    .right_0()
-                    .size(px((w.min(h) * 0.28).clamp(12., 22.)))
-                    .text_size(px((w.min(h) * 0.2).clamp(9., 15.)))
-                    .justify_center()
-                    .rounded_tl(px(7.))
-                    .bg(t.elevated)
-                    .text_color(t.accent)
-                    .cursor(CursorStyle::ResizeUpLeftDownRight)
-                    .child("◢")
-                    .when(!sizing, |d| {
-                        d.opacity(0.).group_hover("md-img", |d| d.opacity(0.9))
-                    })
-                    .tooltip(|_, cx| {
-                        cx.new(|_| Tip::text(tr("拖动调整图片大小，双击还原").into()))
-                            .into()
-                    })
-                    .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                        cx.stop_propagation();
-                        let _ = view.update(cx, |v, cx| {
-                            if v.nav.reading() != Some(id) || v.modal != Modal::None {
-                                return;
-                            }
-                            let Some(s) = tab_mut(cx, id).text_mut() else {
-                                return;
-                            };
-                            if s.flow.marked.is_some() {
-                                return;
-                            }
-                            if e.click_count >= 2 {
-                                s.reading.local.entry(at).or_default().image_width = None;
-                            } else {
-                                v.drag_button = MouseButton::Left;
-                                v.drag = Some(Drag::MarkdownMedia(Grab::Size {
-                                    tab: id,
-                                    at,
-                                    origin: e.position,
-                                    w,
-                                    h,
-                                    max: width,
-                                }));
-                            }
-                            cx.notify();
+        let loaded = matches!(result, Some(Ok(_)));
+        let (mut node, w, h) = match result {
+            Some(Ok(r)) => {
+                let (w, h) = dimensions(img, r.metrics, width, cap, manual);
+                let mut d = picture(&asset, &r, w, h, false).group("md-img");
+                if w.min(h) >= 32. {
+                    let left = align == md::HtmlAlign::Right;
+                    // 不在手柄上截走 mouse-down；与图面走同一条抬起/拖动判定路径。
+                    let handle = div()
+                        .id(("resize-illustration", at))
+                        .absolute()
+                        .bottom(px(2.))
+                        .when(left, |d| {
+                            d.left(px(2.))
+                                .border_l_2()
+                                .rounded_bl(px(4.))
+                                .cursor(CursorStyle::ResizeUpRightDownLeft)
+                        })
+                        .when(!left, |d| {
+                            d.right(px(2.))
+                                .border_r_2()
+                                .rounded_br(px(4.))
+                                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        })
+                        .border_b_2()
+                        .size(px(9.))
+                        .border_color(t.accent)
+                        .role(gpui::Role::Button)
+                        .aria_label(tr("拖动调整图片大小"))
+                        .when(draft.is_none(), |d| {
+                            d.opacity(0.).group_hover("md-img", |d| d.opacity(1.))
                         });
-                    });
-                d = d.child(handle).when(sizing, |d| {
-                    d.child(
+                    d = d.child(handle);
+                }
+                if draft.is_some() {
+                    d = d.child(
                         div()
                             .absolute()
+                            .top_0()
                             .left_0()
-                            .bottom_0()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
                             .bg(t.elevated)
                             .text_color(t.ink)
-                            .text_size(ui_size(11.))
-                            .px_1()
-                            .rounded_tr_md()
-                            .child(format!("{w:.0} × {h:.0}")),
-                    )
-                });
+                            .text_size(ui_size(12.))
+                            .child(format!("{w:.0} × {h:.0}  ·  {:.0}%", w / width * 100.)),
+                    );
+                }
+                (d, w, h)
             }
-            if img.link.is_some() {
-                d = d.child(
-                    self.button("image-expand", raw.start, "⤢", move |s| {
-                        s.reading.viewer = Some(Viewer::new(enlarged.clone()))
-                    })
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bg(t.elevated)
-                    .opacity(0.)
-                    .group_hover("md-img", |d| d.opacity(1.)),
-                );
+            state => {
+                let error = state.and_then(Result::err);
+                let w = width.min(em * if error.is_some() { 25. } else { 14. });
+                let h = (em * 2.7).max(40.);
+                let mut d =
+                    row()
+                        .w(px(w))
+                        .h(px(h))
+                        .px_2()
+                        .gap_1()
+                        .rounded_md()
+                        .bg(t.chrome)
+                        .text_size(px(em * 0.8))
+                        .text_color(t.muted)
+                        .child(
+                            col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().truncate().child(label.to_string()))
+                                .child(div().truncate().child(
+                                    error.clone().unwrap_or_else(|| tr("正在排版…").into()),
+                                )),
+                        );
+                if error.is_some() {
+                    d = d.child(self.retry_button(&asset));
+                }
+                (d, w, h)
             }
-            let d = self
-                .region(d, raw.clone(), Some(action), (0., 0.))
-                .id(("md-img-tip", raw.start))
-                .when(!tip.is_empty(), |d| {
-                    d.tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
-                });
-            return Boxed {
-                node: div().child(d),
-                width: w,
-                above: h,
-                below: 0.,
-            };
-        }
-        let error = result.and_then(Result::err);
-        let w = (em * (label.chars().count().min(24) + 5) as f32).min(width);
-        let h = (em * 1.65).max(26.);
-        let mut d = row()
-            .w(px(w))
-            .h(px(h))
-            .px_1()
-            .gap_1()
-            .bg(t.chrome)
-            .rounded_md()
-            .text_size(px(em * 0.8))
-            .text_color(t.muted)
-            .child(div().truncate().child(label.to_string()));
-        if let (Some(a), Some(_)) = (asset.as_ref(), error.as_ref()) {
-            d = d.child(self.retry_button(a));
-        }
-        let tip = error.unwrap_or_else(|| tr("正在排版…").into());
-        let node = div().child(
-            d.id(("image-error", raw.start))
-                .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into()),
+        };
+        asset.photo = Some(Photo {
+            bounds: Default::default(),
+            column: width,
+            align,
+            link: img.link.clone(),
+            loaded,
+            description: description.clone(),
+        });
+        node = self.region(
+            node.cursor_pointer(),
+            raw,
+            Some(Follow::Enlarge(asset)),
+            (0., 0.),
         );
         Boxed {
-            node,
+            node: div().child(
+                node.id(("md-picture", at))
+                    .role(gpui::Role::Image)
+                    .aria_label(description),
+            ),
             width: w,
             above: h,
             below: 0.,
@@ -666,16 +683,23 @@ impl Painter<'_> {
                 let w = (em * label.chars().count() as f32).min(width);
                 let h = em * 1.7 * (em * label.chars().count() as f32 / w.max(1.)).ceil();
                 let t = self.fmt.t;
+                let view = self.fmt.view.clone();
                 let node = div().w(px(w)).child(
                     div()
                         .id(("bad-math", m.raw.start))
+                        .cursor_pointer()
+                        .role(gpui::Role::Button)
+                        .aria_label(error.clone())
                         .text_size(px(em * 0.92))
                         .line_height(px(em * 1.55))
                         .rounded_md()
                         .bg(t.soft)
                         .text_color(t.ink)
                         .child(label)
-                        .tooltip(move |_, cx| cx.new(|_| Tip::text(error.clone())).into()),
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |v, cx| v.notify(error.clone(), cx));
+                        }),
                 );
                 Some(Boxed {
                     node,
@@ -721,8 +745,8 @@ impl Painter<'_> {
                             .rounded_md()
                             .opacity(0.)
                             .group_hover("md-math", |d| d.opacity(0.96))
-                            .child(self.copy_button(&a, "复制 LaTeX"))
-                            .child(self.button("math-open", m.raw.start, "放大", move |s| {
+                            .child(self.copy_button(&a, tr("复制 LaTeX 源码")))
+                            .child(self.button("math-open", m.raw.start, tr("放大"), move |s| {
                                 s.reading.viewer = Some(Viewer::new(a.clone()))
                             })),
                     )
@@ -788,7 +812,7 @@ fn images<'a>(blocks: &'a [Block], out: &mut Vec<(Range<usize>, &'a str)>) {
 fn viewer(cx: &mut App, id: TabId) -> Option<&mut Viewer> {
     tab_mut(cx, id).text_mut()?.reading.viewer.as_mut()
 }
-fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize, still: bool) {
+fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
     let t = theme(cx);
     let Some(s) = tab_mut(cx, id).text_mut() else {
         return;
@@ -798,91 +822,338 @@ fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize, still: bool
     let Some(doc) = &f.preview.md else { return };
     let mut refs = vec![];
     images(&doc.blocks, &mut refs);
-    refs.retain(|(_, url)| local(&f, url, t, still).is_some());
-    let Some(index) = refs.iter().position(|(r, _)| r.start == v.asset.raw.start) else {
+    let Some(i) = refs.iter().position(|(r, _)| r.start == v.asset.raw.start) else {
         return;
     };
-    let (raw, url) = &refs[(index as isize + step).rem_euclid(refs.len() as isize) as usize];
-    let source = local(&f, url, t, still).unwrap();
+    let (raw, url) = &refs[(i as isize + step).rem_euclid(refs.len() as isize) as usize];
     s.reading.viewer = Some(Viewer::new(Asset {
-        key: source.request(0., 1.),
+        key: source(&f, url, t).request(0., 1.),
         raw: raw.clone(),
+        photo: None,
         copy: Arc::from(f.buf.text().get(raw.clone()).unwrap_or(url)),
     }));
 }
+#[derive(Debug, PartialEq)]
+enum ViewerKey {
+    Close,
+    Prev,
+    Next,
+    Copy,
+    Rotate,
+    Zoom(f32),
+    Fit,
+    Native,
+    Consume,
+}
+fn viewer_key(key: &str, ctrl: bool) -> ViewerKey {
+    use ViewerKey::*;
+    match (key, ctrl) {
+        ("escape", _) => Close,
+        ("left", false) => Prev,
+        ("right", false) => Next,
+        ("c", true) => Copy,
+        ("r", false) => Rotate,
+        ("+" | "=", _) => Zoom(1.2),
+        ("-", _) => Zoom(1. / 1.2),
+        ("0", _) => Fit,
+        ("1", _) => Native,
+        _ => Consume,
+    }
+}
 impl WorkspaceWindow {
-    pub fn markdown_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 查看器是键盘模态层。哪怕不认识这个组合键，也不能回落到正文命令分发器。
+    pub fn markdown_key(
+        &mut self,
+        key: &str,
+        ctrl: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(id) = self.nav.reading() else {
             return false;
         };
-        let still = cx.reduce_motion() || prefs(cx).reduce_motion;
         let Some(s) = tab_mut(cx, id).text_mut() else {
             return false;
         };
-        if s.reading.viewer.is_some() {
-            match key {
-                "escape" => {
+        if let Some(v) = &mut s.reading.viewer {
+            use ViewerKey::*;
+            match viewer_key(key, ctrl) {
+                Close => {
                     s.reading.viewer = None;
                     w.focus(&self.focus, cx);
                 }
-                "left" => change(cx, id, -1, still),
-                "right" => change(cx, id, 1, still),
-                _ => {}
+                Prev => change(cx, id, -1),
+                Next => change(cx, id, 1),
+                Copy => {
+                    let key = v.shown.borrow().clone();
+                    if let Some(Ok(r)) = key.as_ref().and_then(|k| mm::peek(cx, k)) {
+                        self.copy_markdown_pixels(r.image, w, cx);
+                    }
+                }
+                Rotate => {
+                    v.turns = (v.turns + 1) % 4;
+                    v.pan = Point::default();
+                }
+                Zoom(k) => {
+                    v.zoom = Some((v.scale.get() * k).clamp(0.002, 32.));
+                    v.pan = v.pan * k;
+                }
+                Fit | Native => {
+                    v.zoom = (key == "1").then_some(1.);
+                    v.pan = Point::default();
+                }
+                Consume => return true,
             }
-        } else if key != "escape" || s.reading.menu.take().is_none() {
+        } else if key != "escape"
+            || (s.reading.menu.take().is_none() && s.reading.tools.take().is_none())
+        {
             return false;
         }
         cx.notify();
         true
     }
+
+    /// 右键显式调出，或文字选择恰好覆盖这个图片时显示。工具条不占正文排版高度。
+    pub(super) fn image_tools(&self, id: TabId, cx: &Context<Self>) -> Option<Div> {
+        let s = tab(cx, id).text()?;
+        if s.reading.viewing() || self.drag.is_some() {
+            return None;
+        }
+        let asset = s.reading.tools.clone().or_else(|| {
+            let range = s.flow.range();
+            if range.is_empty() {
+                return None;
+            }
+            s.reading
+                .regions
+                .borrow()
+                .iter()
+                .find_map(|r| match &r.action {
+                    Some(Follow::Enlarge(a)) if a.photo.is_some() && r.raw == range => {
+                        Some(a.clone())
+                    }
+                    _ => None,
+                })
+        })?;
+        let photo = asset.photo.clone()?;
+        let at = asset.raw.start;
+        let t = theme(cx);
+        let b = s.flow.list.viewport_bounds();
+        let width = f32::from(b.size.width).min(514.);
+        let x = (f32::from(photo.bounds.center().x - b.left()) - width * 0.5)
+            .clamp(0., (f32::from(b.size.width) - width).max(0.));
+        let y = (f32::from(photo.bounds.top() - b.top()) - 66.)
+            .clamp(0., (f32::from(b.size.height) - 106.).max(0.));
+        let mut buttons = row().flex_wrap().gap_1();
+        for (i, label) in [
+            tr("放大"),
+            tr("左对齐"),
+            tr("居中"),
+            tr("右对齐"),
+            "25%",
+            "50%",
+            "75%",
+            "100%",
+            tr("重置"),
+            tr("复制图片引用"),
+            tr("打开链接"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 10 && photo.link.is_none() {
+                continue;
+            }
+            let a = asset.clone();
+            let link = photo.link.clone();
+            let column = photo.column;
+            buttons = buttons.child(
+                row()
+                    .id(("photo-action", i))
+                    .cursor_pointer()
+                    .h(px(26.))
+                    .px_1()
+                    .rounded_md()
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .hover(move |d| d.bg(t.soft).text_color(t.accent))
+                    .active(move |d| d.bg(t.line))
+                    .when(i == 10, |d| d.child("🔗 "))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        let Some(s) = tab_mut(cx, id).text_mut() else {
+                            return;
+                        };
+                        s.reading.tools = None;
+                        let pref = s.reading.local.entry(at).or_default();
+                        match i {
+                            0 => s.reading.viewer = Some(Viewer::new(a.clone())),
+                            1..=3 => {
+                                pref.align = Some(
+                                    [
+                                        md::HtmlAlign::Left,
+                                        md::HtmlAlign::Center,
+                                        md::HtmlAlign::Right,
+                                    ][i - 1],
+                                )
+                            }
+                            4..=7 => pref.image_width = Some(column * (i - 3) as f32 / 4.),
+                            8 => {
+                                pref.image_width = None;
+                                pref.align = None;
+                            }
+                            9 => copy(a.copy.clone(), cx),
+                            _ => {
+                                if let Some(url) = &link {
+                                    this.open_reference(id, url, w, cx)
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(
+            col()
+                .absolute()
+                .top(px(y))
+                .left(px(x))
+                .w(px(width))
+                .p_1()
+                .occlude()
+                .rounded_lg()
+                .shadow_md()
+                .bg(t.elevated)
+                .text_color(t.ink)
+                .text_size(ui_size(12.))
+                .child(
+                    div()
+                        .truncate()
+                        .px_1()
+                        .text_color(t.muted)
+                        .child(photo.description),
+                )
+                .child(buttons),
+        )
+    }
+
     pub(super) fn media_layer(&self, id: TabId, w: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let t = theme(cx);
-        let still = cx.reduce_motion() || prefs(cx).reduce_motion;
         let s = tab(cx, id).text()?;
         let v = s.reading.viewer.as_ref()?;
-        let epoch = s.file.borrow().preview.media_epoch;
         let b = s.flow.list.viewport_bounds();
-        let mut asset = v.asset.clone();
-        let pan = v.pan;
-        let zoom = v.zoom;
+        let asset = v.asset.clone();
         let source = asset.key.source.themed(t);
-        asset.key.source = source.clone();
-        let base = mm::peek(cx, &asset.key);
+        let external = matches!(source.content, Content::External(..));
+        let turns = v.turns;
+        let zoom = v.zoom;
+        let pan = v.pan;
+        let dpi = w.scale_factor();
+        let mut base = asset.key.clone();
+        base.source = source.clone();
+        let mut key = base.clone();
+        let mut result = mm::peek(cx, &base);
+        let mut scale = 1.;
+        let mut marks = vec![base.clone()];
+        if let Some(Ok(preview)) = &result {
+            let m = preview.metrics;
+            let rotated = if turns % 2 == 1 {
+                Metrics {
+                    width: m.height,
+                    height: m.width,
+                    depth: 0.,
+                }
+            } else {
+                m
+            };
+            // zoom 是物理像素倍率，逻辑宽度需除以 DPI。1:1 取源像素而非正文缩略图宽度。
+            scale = zoom.unwrap_or_else(|| (fit(rotated, b) * dpi).min(1.));
+            let target_width = if scale == 1. && external || scale >= 1. && !preview.scalable {
+                0.
+            } else {
+                m.width * scale
+            };
+            let mut target = source.request(target_width, 1.);
+            target.turns = turns;
+            // 已有的正文位图足够清晰时，在查看器中沿用同一条流，避免播放从头开始。
+            let sampled = preview.image.size(0).width.0 as f32;
+            let enough = !preview.scalable && sampled >= m.width * scale.min(1.) && turns == 0;
+            if target != base && !enough {
+                marks.push(target.clone());
+                match mm::peek(cx, &target) {
+                    None if turns == 0 => {}
+                    other => {
+                        result = other;
+                        key = target;
+                    }
+                }
+            }
+        }
+        v.scale.set(scale);
+        v.shown.replace(Some(key.clone()));
+        let owner = cx.entity_id();
+        for k in marks {
+            mm::mark(cx, owner, k.clone(), k == key);
+        }
         let mut btns = row()
             .gap_1()
             .px_2()
             .py_1()
             .rounded_lg()
             .bg(t.elevated)
-            .shadow_md();
-        let is_local = matches!(source.content, Content::Local(..));
+            .shadow_md()
+            .max_w_full()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let mut layer = div()
             .absolute()
             .inset_0()
             .occlude()
             .overflow_hidden()
-            .bg(t.canvas)
-            .cursor(CursorStyle::OpenHand);
-        match base {
-            Some(Ok(mut r)) => {
+            .bg(rgba(0x10131be6))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, w, cx| {
+                    this.markdown_key("escape", false, w, cx);
+                    cx.stop_propagation();
+                }),
+            );
+        if result.as_ref().is_none_or(|r| r.is_err()) {
+            btns = btns.child(div().w(px(166.)).flex_none());
+        }
+        match result {
+            Some(Ok(r)) => {
                 let m = r.metrics;
-                let scale = zoom.unwrap_or_else(|| fit(m, b));
-                let target = source.request(m.width * scale, w.scale_factor());
-                if !is_bitmap(&source) && target != asset.key {
-                    match mm::peek(cx, &target) {
-                        Some(Ok(sharp)) => r = sharp,
-                        None => mm::submit(cx, id, epoch, vec![target], true),
-                        _ => {}
-                    }
-                }
-                let (width, height) = (m.width * scale, m.height * scale);
-                let center = b.center() + pan - b.origin;
+                let (sw, sh) = if turns % 2 == 0 {
+                    (m.width, m.height)
+                } else {
+                    (m.height, m.width)
+                };
+                let (width, height) = (sw * scale / dpi, sh * scale / dpi);
+                let center = b.center() + pan;
+                let snap = |p: Pixels| px((f32::from(p) * dpi).round() / dpi);
                 layer = layer
                     .child(
                         picture(&asset, &r, width, height, true)
                             .absolute()
-                            .left(center.x - px(width / 2.))
-                            .top(center.y - px(height / 2.)),
+                            .left(snap(center.x - px(width / 2.)) - b.left())
+                            .top(snap(center.y - px(height / 2.)) - b.top())
+                            .cursor(CursorStyle::OpenHand)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| {
+                                    if let Some(v) = viewer(cx, id) {
+                                        if e.click_count >= 2 {
+                                            v.zoom = if v.zoom.is_none() { Some(1.) } else { None };
+                                            v.pan = Point::default();
+                                            v.drag = None;
+                                            cx.notify();
+                                        } else {
+                                            v.drag = Some(e.position);
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
                     )
                     .on_scroll(cx.listener(move |_, e: &gpui::ScrollEvent, _, cx| {
                         if let Some(v) = viewer(cx, id) {
@@ -894,15 +1165,6 @@ impl WorkspaceWindow {
                         }
                         cx.stop_propagation();
                     }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| {
-                            if let Some(v) = viewer(cx, id) {
-                                v.drag = Some(e.position);
-                            }
-                            cx.stop_propagation();
-                        }),
-                    )
                     .on_mouse_move(cx.listener(move |_, e: &gpui::MouseMoveEvent, _, cx| {
                         if let Some(v) = viewer(cx, id) {
                             if e.pressed_button != Some(MouseButton::Left) {
@@ -913,36 +1175,79 @@ impl WorkspaceWindow {
                                 cx.notify();
                             }
                         }
-                    }));
-                btns = btns.child(slider(id, scale, t, cx).when(app(cx).test, |d| {
-                    d.child(self.probe_exact(crate::smoke::MD_ZOOM))
-                }));
-                btns = btns.child(
-                    div()
-                        .text_size(ui_size(12.))
-                        .text_color(t.muted)
-                        .child(format!("{:.0}%", scale * 100.)),
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            if let Some(v) = viewer(cx, id) {
+                                v.drag = None
+                            }
+                        }),
+                    );
+                btns = btns
+                    .child(slider(id, scale, t, cx).when(app(cx).test, |d| {
+                        d.child(self.probe_exact(crate::smoke::MD_ZOOM))
+                    }))
+                    .child(
+                        div()
+                            .text_size(ui_size(12.))
+                            .text_color(t.muted)
+                            .child(format!("{:.0}%", scale * 100.)),
+                    );
+            }
+            Some(Err(msg)) => {
+                layer = layer.flex().items_center().justify_center().child(
+                    col()
+                        .p_3()
+                        .max_w_full()
+                        .rounded_lg()
+                        .bg(t.elevated)
+                        .text_color(t.ink)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(msg)
+                        .child(
+                            div()
+                                .id("viewer-retry")
+                                .cursor_pointer()
+                                .text_color(t.accent)
+                                .child(tr("重试"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    mm::retry(cx, &key);
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
-            Some(Err(msg)) => layer = layer.flex().items_center().justify_center().child(msg),
-            None => mm::submit(cx, id, epoch, vec![asset.key.clone()], true),
+            None => {
+                layer = layer
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(0xffffff))
+                    .child(tr("正在排版…"))
+            }
         }
-        for (i, label) in [
-            "‹",
-            "›",
-            tr("适应窗口"),
-            "1:1",
-            if is_local {
-                tr("复制图片引用")
-            } else {
-                tr("复制源码")
-            },
-            "×",
+        for (i, (label, key)) in [
+            ("‹", "left"),
+            ("›", "right"),
+            (tr("适应窗口"), "0"),
+            ("1:1", "1"),
+            ("↻", "r"),
+            (tr("复制图片"), "c"),
+            (
+                if external {
+                    tr("复制图片引用")
+                } else {
+                    tr("复制源码")
+                },
+                "ref",
+            ),
+            ("×", "escape"),
         ]
         .into_iter()
         .enumerate()
         {
-            if i < 2 && !is_local {
+            if i < 2 && !external {
                 continue;
             }
             let value = asset.copy.clone();
@@ -953,26 +1258,23 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .h(px(30.))
                     .px_2()
-                    .text_size(ui_size(if i <= 1 || i == 5 { 18. } else { 12. }))
+                    .role(gpui::Role::Button)
+                    .aria_label(match key {
+                        "r" => tr("旋转"),
+                        "escape" => tr("关闭"),
+                        _ => label,
+                    })
+                    .text_size(ui_size(if matches!(i, 0 | 1 | 4 | 7) { 18. } else { 12. }))
                     .text_color(t.ink)
                     .hover(move |d| d.bg(t.soft))
+                    .active(move |d| d.bg(t.line))
                     .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        match i {
-                            0 | 1 => change(cx, id, if i == 0 { -1 } else { 1 }, still),
-                            2 | 3 => {
-                                if let Some(v) = viewer(cx, id) {
-                                    v.zoom = (i == 3).then_some(1.);
-                                    v.pan = Point::default();
-                                }
-                            }
-                            4 => copy(value.clone(), cx),
-                            _ => {
-                                this.markdown_key("escape", w, cx);
-                            }
+                        if key == "ref" {
+                            copy(value.clone(), cx)
+                        } else {
+                            this.markdown_key(key, key == "c", w, cx);
                         }
-                        cx.notify();
                     })),
             );
         }
@@ -987,6 +1289,13 @@ impl WorkspaceWindow {
             ),
         )
     }
+}
+#[test]
+fn viewer_consumes_document_shortcuts() {
+    for key in ["a", "v", "x", "z", "s", "y", "backspace", "delete"] {
+        assert_eq!(viewer_key(key, true), ViewerKey::Consume);
+    }
+    assert_eq!(viewer_key("c", true), ViewerKey::Copy);
 }
 #[test]
 fn zoom_keeps_pointer() {

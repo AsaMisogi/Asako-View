@@ -35,6 +35,8 @@ fn math() {
         r"\alpha_i^2+\beta",
         r"\text{速度}",
         r"x+{\color{red}y}",
+        r"\href{file:x}{x} + \url{https://example.org}",
+        r"\def\square#1{#1^2}\square{x}",
     ]
     .into_iter()
     .enumerate()
@@ -68,6 +70,7 @@ fn math() {
 fn diagrams() {
     let mut failures = vec![];
     for source in [
+        "flowchart LR\nA[https://example.org] --- B[style]\nclassDef red fill:red\nstyle A fill:#ccc\nlinkStyle 0 stroke:blue\nclick A \"https://example.org/link\"",
         "flowchart LR\n A[开始] -->|确认| B{完成吗}\n B --> C[结束]",
         "sequenceDiagram\n participant A as 读者\n participant B as 书库\n A->>B: 查询\n B-->>A: 返回图书",
         "classDiagram\n class Book {\n +String title\n }\n Reader --> Book : 阅读",
@@ -94,6 +97,9 @@ fn diagrams() {
                     if let Some(svg) = &light {
                         assert_ne!(svg, &d.svg, "{name}: 未响应主题切换");
                     }
+                    if source.contains("click A") {
+                        assert!(d.svg.contains("https://example.org/link"));
+                    }
                     if source.contains("开始") {
                         assert!(d.svg.contains("开始") && d.svg.contains("确认"));
                     }
@@ -118,20 +124,17 @@ fn diagrams() {
 #[test]
 fn limits() {
     for tex in [
-        "x".repeat(16385),
-        "{".repeat(33),
+        "x".repeat(MAX_TEX_BYTES + 1),
+        "{".repeat(129),
         r"\frac{".into(),
-        r"\href{file:x}{x}".into(),
+        r"\write18{x}".into(),
+        r"\def\a{\a}\a".into(),
     ] {
         assert!(render_math(&tex, false, 0, 24.).is_err());
     }
     for s in [
-        "a".repeat(131073),
-        "a\n".repeat(1025),
+        "a".repeat(MAX_DIAGRAM_BYTES + 1),
         "graph LR\n click A callback".into(),
-        "flowchart LR;classDef red fill:red".into(),
-        "%%{init:{}}%%".into(),
-        "graph LR\nA[https://example.org]".into(),
     ] {
         assert!(render_mermaid(&s, false, DiagramPalette::for_theme(false)).is_err());
     }

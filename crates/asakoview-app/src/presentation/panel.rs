@@ -33,26 +33,29 @@ impl WorkspaceWindow {
         }
     }
     fn deck_bar<'a>(&self, id: TabId, cx: &'a App) -> Option<&'a Reader> {
-        if self.frame.bare || self.clean {
+        if self.clean {
             return None;
         }
         let s = app(cx).sessions.get(&id)?.pdf()?;
         s.deck.as_ref().filter(|_| !s.source.active)
     }
+    // 普通窗口的政策尺寸供 ChromeSpec 反求；命中与绘制均消费原生提交的同一进度。
+    pub(crate) fn deck_insets(&self, id: TabId, cx: &App) -> (f32, f32) {
+        self.deck_bar(id, cx).map_or((0., 0.), |r| {
+            let top = if warning(r, doc(cx, id).current()).is_some() {
+                BAR
+            } else {
+                0.
+            };
+            (top, BAR + if r.open { NOTES } else { 0. })
+        })
+    }
     pub fn deck_top(&self, id: TabId, cx: &App) -> f32 {
-        if self
-            .deck_bar(id, cx)
-            .is_some_and(|r| warning(r, doc(cx, id).current()).is_some())
-        {
-            BAR
-        } else {
-            0.
-        }
+        self.deck_insets(id, cx).0 * self.frame.open()
     }
     pub fn deck_height(&self, id: TabId, cx: &App) -> f32 {
-        self.deck_bar(id, cx).map_or(0., |r| {
-            self.deck_top(id, cx) + BAR + if r.open { NOTES } else { 0. }
-        })
+        let (top, bottom) = self.deck_insets(id, cx);
+        (top + bottom) * self.frame.open()
     }
     fn deck_actions(&self, id: TabId, reader: &Reader, cx: &Cx) -> Div {
         let t = theme(cx);
@@ -85,6 +88,10 @@ impl WorkspaceWindow {
     }
     pub fn deck_reader(&self, id: TabId, v: &ViewportState, cx: &Cx) -> Div {
         let paper = self.reader(id, v, cx);
+        let open = self.frame.open();
+        if open == 0. {
+            return paper;
+        }
         let Some(reader) = self.deck_bar(id, cx) else {
             return paper;
         };
@@ -105,7 +112,9 @@ impl WorkspaceWindow {
             content = content.child(
                 row()
                     .px_3()
-                    .h(px(BAR))
+                    .h(px(BAR * open))
+                    .overflow_hidden()
+                    .opacity(open)
                     .flex_none()
                     .gap_2()
                     .bg(t.surface)
@@ -121,7 +130,9 @@ impl WorkspaceWindow {
         let mut bar = row()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .px_2()
-            .h(px(BAR))
+            .h(px(BAR * open))
+            .overflow_hidden()
+            .opacity(open)
             .flex_none()
             .border_t_1()
             .border_color(t.line)
@@ -191,7 +202,8 @@ impl WorkspaceWindow {
         if reader.open && !has {
             return content.child(
                 div()
-                    .h(px(NOTES))
+                    .h(px(NOTES * open))
+                    .opacity(open)
                     .flex_none()
                     .bg(t.surface)
                     .px_4()
@@ -221,7 +233,8 @@ impl WorkspaceWindow {
                     .id(("notes-scroll", id * 4096 + page))
                     .relative()
                     .when(app(cx).test, |r| r.child(self.probe_exact(smoke::NOTES)))
-                    .h(px(NOTES))
+                    .h(px(NOTES * open))
+                    .opacity(open)
                     .flex_none()
                     .bg(t.surface)
                     .overflow_y_scroll()

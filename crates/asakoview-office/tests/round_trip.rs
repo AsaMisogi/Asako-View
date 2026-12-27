@@ -117,3 +117,63 @@ fn new_workbook_fills_gaps_and_preserves_formulas() -> Result<()> {
     assert_eq!(OfficeFile::load(&path)?.1, next);
     Ok(())
 }
+
+#[test]
+fn signed_original_is_read_only_and_copy_is_unsigned() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for ext in ["docx", "xlsx"] {
+        let src = dir.path().join(format!("签名.{ext}"));
+        let copy = dir.path().join(format!("副本.{ext}"));
+        let mut zip = ZipWriter::new(fs::File::create(&src)?);
+        let mut add = |name: &str, body: &str| -> Result<()> {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(body.as_bytes())?;
+            Ok(())
+        };
+        add("_xmlsignatures/sig1.xml", "<Signature/>")?;
+        add(
+            "_rels/.rels",
+            r#"<Relationships><Relationship Id="origin" Target="_xmlsignatures/origin.sigs"/></Relationships>"#,
+        )?;
+        add(
+            "[Content_Types].xml",
+            r#"<Types><Default Extension="sigs" ContentType="application/vnd.openxmlformats-package.digital-signature-origin"/><Override PartName="/_xmlsignatures/sig1.xml"/></Types>"#,
+        )?;
+        if ext == "docx" {
+            add(
+                "word/document.xml",
+                r#"<w:document xmlns:w="word"><w:body><w:p><w:r><w:t>12</w:t></w:r></w:p></w:body></w:document>"#,
+            )?;
+        } else {
+            add(
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet id="a" name="甲"/></sheets></workbook>"#,
+            )?;
+            add(
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="a" Type="x/worksheet" Target="a.xml"/></Relationships>"#,
+            )?;
+            add(
+                "xl/a.xml",
+                r#"<worksheet><sheetData><row><c r="A1"><v>12</v></c></row></sheetData></worksheet>"#,
+            )?;
+        }
+        zip.finish()?;
+        let original = fs::read(&src)?;
+        let (doc, text) = OfficeFile::load(&src)?;
+        assert!(doc.is_signed() && text.starts_with("12"));
+        let edited = text.replacen("12", "34", 1);
+        let err = doc.save(&src, &edited).err().unwrap();
+        assert!(err.to_string().contains("另存"));
+        let saved = doc.save(&copy, &edited)?;
+        assert!(!saved.is_signed());
+        assert_eq!(OfficeFile::load(&copy)?.1, edited);
+        assert_eq!(
+            part(&copy, "_rels/.rels")?,
+            "<Relationships></Relationships>"
+        );
+        assert_eq!(part(&copy, "[Content_Types].xml")?, "<Types></Types>");
+        assert_eq!(fs::read(src)?, original);
+    }
+    Ok(())
+}

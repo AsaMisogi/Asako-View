@@ -278,13 +278,45 @@ impl Icons {
         pose
     }
 }
+/// 竖签只占一次版面。临展只改变 visual，钉住时从当前视觉宽度接力，
+/// reserved 自己追到同一终点；不把浮层的瞬时宽度写回偏好。
+#[derive(Default)]
+pub struct TabRailMotion {
+    pub reserved: Tween,
+    pub visual: Tween,
+    pub axis_mix: Tween,
+}
+impl TabRailMotion {
+    fn sample(&mut self, reserved: f32, visual: f32, direct: bool, f: &mut Frame) {
+        let axis = f32::from(reserved > 0.);
+        let switch = axis != self.axis_mix.target;
+        let ms = if direct {
+            0
+        } else if switch {
+            200
+        } else {
+            165
+        };
+        self.axis_mix.to(axis, if direct { 0 } else { 200 }, f);
+        self.reserved.to(reserved, ms, f);
+        let hover = !direct && !switch && reserved == 44. && self.reserved.value() == 44.;
+        self.visual.to(visual, if hover { 130 } else { ms }, f);
+    }
+}
 pub const SIDE: f32 = 268.;
 #[derive(Default)]
 pub struct Ui {
+    pub bars_open: Tween,
+    pub launcher_width: Tween,
+    pub tab_rail: TabRailMotion,
+    pub mods_entry: Tween,
+    pub chrome_open: Tween,
+    initialized: bool,
     pub drawer: Tween,
     pub rail: Tween,
     pub mode: Tween,
     pub tool_pop: Tween,
+    pub pdf_tools: Tween,
     pub desk: Tween,
     pub detach: Tween,
     pub dock: Tween,
@@ -297,8 +329,12 @@ pub struct Ui {
     switches: Vec<(Cmd, Tween)>,
 }
 impl Ui {
-    pub fn new(minimap: bool) -> Self {
+    pub fn new(c: &WindowPrefs) -> Self {
+        let minimap = c.minimap_rail;
         Self {
+            chrome_open: Tween::at(1.),
+            bars_open: Tween::at(f32::from(!c.bars_collapsed)),
+            mods_entry: Tween::at(1.),
             rail: Tween::at(f32::from(minimap)),
             tool_pop: Tween::at(1.),
             ..Self::default()
@@ -390,7 +426,40 @@ impl WorkspaceWindow {
         let reading = active.is_some();
         let mini = f32::from(prefs(cx).minimap_rail && self.supports(Cmd::Minimap, cx));
         let has_select = self.supports(Cmd::Hand(false), cx);
+        let tabs = self.preferences(cx).tabs;
+        // 先清理策略/临展，再采样，最后只解一次几何。避免先让 WebView 避让旧浮层。
+        self.extensions.bar.sync(self.preferences(cx).extension_bar);
+        let reserved = self.tab_span(cx);
+        if reserved != 44. || !tabs.hover_expand || self.frame.bare {
+            self.tab_ui.floating = false;
+            self.tab_ui.tip = None;
+        }
+        let visual = if self.tab_ui.floating {
+            tabs.width.into()
+        } else {
+            reserved
+        };
+        let launcher = self.launcher_span(cx);
+        let expand = !self.preferences(cx).bars_collapsed;
+        let editing_pdf = self.editing_pdf(cx).is_some();
         let ui = &mut self.ui;
+        ui.pdf_tools.enter(editing_pdf, 145, frame);
+        ui.tab_rail.sample(
+            reserved,
+            visual,
+            !ui.initialized || self.tab_ui.width.is_some(),
+            frame,
+        );
+        if !ui.initialized {
+            ui.launcher_width = Tween::at(launcher);
+            ui.bars_open = Tween::at(f32::from(expand));
+            ui.initialized = true;
+        }
+        ui.launcher_width
+            .to(launcher, if launcher > 0. { 175 } else { 145 }, frame);
+        ui.bars_open
+            .to(f32::from(expand), if expand { 190 } else { 165 }, frame);
+        ui.mods_entry.to(1., 280, frame);
         let side = f32::from(self.side && !self.clean);
 
         // 主页不再画正文，保留返回时的可用宽度，避免切回时重跑两侧入场。
@@ -438,15 +507,12 @@ impl WorkspaceWindow {
         );
     }
     pub fn sidebar_width(&self) -> f32 {
-        if self.frame.bare || self.split.is_some() {
+        if self.split.is_some() {
             return 0.;
         }
         SIDE * self.ui.drawer.value()
     }
     pub fn rail_width(&self) -> f32 {
-        if self.frame.bare {
-            return 0.;
-        }
         rail::width(self.ui.rail.value())
     }
 }
@@ -591,4 +657,34 @@ mod tests {
         assert_eq!(a.active, 1.);
         assert!(!pending && pool.slots.is_empty());
     }
+}
+
+#[test]
+fn tab_motion_floats_without_reserving_then_pins_in_place() {
+    let now = Instant::now();
+    let mut rail = TabRailMotion::default();
+    let mut sample = |ms, reserved, visual, direct| {
+        rail.sample(
+            reserved,
+            visual,
+            direct,
+            &mut Frame::new(now + Duration::from_millis(ms), false),
+        );
+        (
+            rail.reserved.value(),
+            rail.visual.value(),
+            rail.axis_mix.value(),
+        )
+    };
+    assert_eq!(sample(0, 44., 44., true), (44., 44., 1.));
+    sample(1, 44., 240., false);
+    assert_eq!(sample(131, 44., 240., false), (44., 240., 1.));
+    assert_eq!(sample(132, 240., 240., false), (44., 240., 1.));
+    let (r, v, _) = sample(175, 240., 240., false);
+    assert!(r > 44. && r < 240. && v == 240.);
+    assert_eq!(sample(180, 325., 325., true), (325., 325., 1.));
+    sample(181, 0., 0., false);
+    let (r, v, a) = sample(281, 0., 0., false);
+    assert!(r > 0. && r == v && a > 0. && a < 1.);
+    assert_eq!(sample(381, 0., 0., false), (0., 0., 0.));
 }

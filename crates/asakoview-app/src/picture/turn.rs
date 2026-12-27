@@ -68,6 +68,9 @@ impl Turns {
             )
         })
     }
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.swept_at.map(|t| t + DWELL)
+    }
     pub(super) fn moving(&self) -> bool {
         self.swept_at.is_some_and(|t| t.elapsed() < DWELL)
     }
@@ -94,7 +97,212 @@ impl Turns {
     }
 }
 
+/// 拖条是绝对坐标，不能把事件排成滚轮步数。target 立刻跟手；display_target
+/// 是下一次交给画布的整组，只有 present 真正画过它，才允许慢拖迈出下一步。
+pub(super) struct StripIntent {
+    pub(super) target: usize,
+    display_target: usize,
+    // None 表示按下/掉头后的第一目标还没上屏，不能把它冒充已确认页。
+    ack: Option<usize>,
+    forward: bool,
+    directed: bool,
+    last: Instant,
+    speed: f32,
+    // 急扫只保护一个已经开工的近邻，既不排历史队列，也不让它阻塞新目标。
+    handoff: Option<(usize, Instant)>,
+}
+impl StripIntent {
+    fn down(index: usize, forward: bool, now: Instant) -> Self {
+        Self {
+            target: index,
+            display_target: index,
+            ack: Some(index),
+            forward,
+            directed: false,
+            last: now,
+            speed: 0.,
+            handoff: None,
+        }
+    }
+    fn point(&mut self, index: usize, forward: bool, now: Instant, running: Option<usize>) -> bool {
+        let delta = self.target.abs_diff(index);
+        if delta == 0 {
+            return false;
+        }
+        let reverse = self.directed && self.forward != forward;
+        self.directed = true;
+        let dt = now.duration_since(self.last).as_secs_f32().max(0.004);
+        let rate = delta as f32 / dt;
+        self.speed = if reverse {
+            rate
+        } else {
+            self.speed * 0.35 + rate * 0.65
+        };
+        self.last = now;
+        self.target = index;
+        self.forward = forward;
+        let base = self.ack.unwrap_or(self.display_target);
+        let slow = delta <= 2 && base.abs_diff(index) <= 2 && (index > base) == forward;
+        if reverse {
+            self.ack = None;
+            self.handoff = None;
+            self.display_target = index;
+        } else if slow {
+            self.handoff = None;
+            self.display_target = match self.ack {
+                None if delta == 1 => self.display_target,
+                Some(ack) if ack.abs_diff(index) == 2 => ack.midpoint(index),
+                _ => index,
+            };
+        } else {
+            if self.handoff.is_none()
+                && let Some(active) = running
+                && Some(active) != self.ack
+                && (index > active) == forward
+            {
+                self.handoff = Some((active, now + DWELL));
+            }
+            self.display_target = index;
+        }
+        reverse
+    }
+    pub(super) fn deadline(&self) -> Instant {
+        self.last + Duration::from_millis(120)
+    }
+    pub(super) fn ahead(&self) -> Option<usize> {
+        (self.display_target != self.target)
+            .then_some(self.target)
+            .or_else(|| self.handoff.map(|h| h.0))
+    }
+    pub(super) fn predict(&self, len: usize) -> Option<usize> {
+        if self.speed < 15. || self.ahead().is_some() {
+            return None;
+        }
+        // 用实测页速外推约一帧；边缘不环绕，反向时不沿用旧速度。
+        let n = (self.speed * 0.018).round().clamp(1., 12.) as usize;
+        let i = if self.forward {
+            self.target.saturating_add(n).min(len - 1)
+        } else {
+            self.target.saturating_sub(n)
+        };
+        (i != self.target).then_some(i)
+    }
+    pub(super) fn presented(&mut self, index: usize) -> bool {
+        if index != self.display_target {
+            return false;
+        }
+        self.ack = Some(index);
+        self.handoff = None;
+        self.display_target = self.target;
+        index != self.target
+    }
+}
+
 impl WorkspaceWindow {
+    pub(super) fn strip_input(
+        &mut self,
+        id: TabId,
+        index: usize,
+        forward: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let p = pic(cx, id);
+        let down = p.strip.is_none();
+        let moved = p.indicator() != index;
+        let held = self.drag.is_some();
+        if let Some(stats) = &p.strip_stats {
+            stats.borrow_mut().target(index, moved, held, p.double());
+        }
+        if !held {
+            let p = pic_mut(cx, id);
+            let forward = if moved { forward } else { p.forward };
+            p.strip = None;
+            self.seek_picture(id, index, forward, w, cx);
+            raster::sync(id, self.split.is_none(), false, cx);
+            cx.notify();
+            return;
+        }
+        if !down && !moved {
+            return;
+        }
+        let running = raster::in_flight(p).then_some(p.index);
+        let hit = raster::group_hit(id, index, cx);
+        let now = Instant::now();
+        let p = pic_mut(cx, id);
+        let old = p.indicator();
+        let s = p
+            .strip
+            .get_or_insert_with(|| StripIntent::down(index, forward, now));
+        if down && moved {
+            s.directed = true;
+            s.ack = None;
+        }
+        let reverse = s.point(index, forward, now, running);
+        p.forward = s.forward;
+        if reverse {
+            // 折返两侧都值得留；不因此给旧方向续发解码票。
+            let painted = p.index;
+            raster::mark_turn(id, old, cx);
+            if painted != old {
+                raster::mark_turn(id, painted, cx);
+            }
+        }
+        if down || reverse || hit {
+            self.flush_strip(id, now, w, cx);
+            raster::sync(id, false, true, cx);
+            if reverse {
+                raster::mark_turn(id, index, cx);
+            }
+        }
+        // 普通 MouseMove 只改指示页；同一帧不反复搬工作集、改标题或撤销任务。
+        cx.notify();
+    }
+    pub(super) fn flush_strip(
+        &mut self,
+        id: TabId,
+        now: Instant,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut s) = pic_mut(cx, id).strip.take() else {
+            return;
+        };
+        if let Some((i, until)) = s.handoff {
+            let radius = (s.speed * 0.04).ceil().clamp(3., 24.) as usize;
+            if now >= until || i.abs_diff(s.target) > radius || raster::group_hit(id, s.target, cx)
+            {
+                s.handoff = None;
+            } else if raster::group_hit(id, i, cx) {
+                s.display_target = i;
+                s.handoff = None;
+            }
+        }
+        if pic(cx, id).index != s.display_target || pic(cx, id).turns.pending() {
+            self.seek_picture(id, s.display_target, s.forward, w, cx);
+        }
+        pic_mut(cx, id).strip = Some(s);
+    }
+
+    // 等待驻留、页码消退或网络提示时不占用合成器；新截止点替换旧单次任务。
+    pub(super) fn picture_wake(id: TabId, at: Option<Instant>, cx: &mut Context<Self>) {
+        if pic(cx, id).wake.as_ref().map(|a| a.0) == at {
+            return;
+        }
+        let wake = at.map(|at| {
+            (
+                at,
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(at.saturating_duration_since(Instant::now()))
+                        .await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }),
+            )
+        });
+        pic_mut(cx, id).wake = wake;
+    }
+
     pub(crate) fn picture_steps(
         &mut self,
         id: TabId,
@@ -202,4 +410,34 @@ fn rapid_second_pulse_and_wrapping_lookahead() {
     turns.push(0, 1, now + Duration::from_secs(1) + DWELL);
     assert_eq!(turns.prepare(7, spread(2)), 2);
     assert!(!turns.presented(2));
+}
+
+#[test]
+fn strip_stages_two_positions_until_real_paint() {
+    let t = Instant::now();
+    let mut s = StripIntent::down(12, true, t);
+    assert!(!s.point(14, true, t + Duration::from_millis(90), None));
+    assert_eq!((s.target, s.display_target, s.ahead()), (14, 13, Some(14)));
+    assert!(!s.presented(12)); // 候场重播不算确认
+    assert!(s.presented(13));
+    assert_eq!(s.display_target, 14);
+    assert!(!s.presented(14));
+    assert_eq!(s.ahead(), None);
+}
+#[test]
+fn fast_strip_protects_one_real_flight_then_reverses() {
+    let t = Instant::now();
+    let mut s = StripIntent::down(4, true, t);
+    s.point(20, true, t + Duration::from_millis(20), None);
+    assert!(s.predict(225).unwrap() > 20);
+    s.point(24, true, t + Duration::from_millis(24), Some(20));
+    s.point(27, true, t + Duration::from_millis(26), Some(24));
+    assert_eq!(s.ahead(), Some(20));
+    assert!(s.point(25, false, t + Duration::from_millis(28), Some(24)));
+    assert_eq!((s.ahead(), s.display_target), (None, 25));
+    assert!(s.predict(225).unwrap() < 25);
+    s.point(24, false, t + Duration::from_millis(50), Some(25));
+    assert_eq!((s.display_target, s.ahead()), (25, Some(24)));
+    assert!(s.presented(25));
+    assert_eq!(s.display_target, 24);
 }

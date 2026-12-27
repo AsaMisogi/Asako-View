@@ -113,11 +113,15 @@ impl Painter<'_> {
                 mix(t.accent, t.ink, 0.34)
             } else if a.link.is_some() || a.footnote.is_some() {
                 t.accent
+            } else if level > 0 {
+                Typography::heading(t, level).1
             } else {
                 t.ink
             },
         );
-        if a.bold || level > 0 || a.footnote.is_some() {
+        if level > 0 && !a.bold {
+            r.font.weight = Typography::heading(t, level).0;
+        } else if a.bold || a.footnote.is_some() {
             r.font.weight = FontWeight::BOLD;
         }
         if a.italic {
@@ -160,9 +164,7 @@ impl Painter<'_> {
         let note = style.footnote.as_ref().and_then(|label| {
             let file = self.file();
             let n = file.preview.md.as_ref()?.notes.get(label)?;
-            let body = file.buf.text().get(n.definition.raw.clone())?;
-            let preview = body.split_once("]:").map_or(body, |(_, s)| s).trim();
-            Some((n.number?, preview.chars().take(240).collect::<String>()))
+            n.number
         });
         let script = if note.is_some() {
             Some(ScriptPosition::Super)
@@ -177,14 +179,12 @@ impl Painter<'_> {
             } else {
                 1.
             };
-        let value = note.as_ref().map(|(n, _)| n.to_string());
+        let value = note.map(|n| n.to_string());
         let text = value.as_deref().unwrap_or(text);
         let leading = if note.is_some() || style.kbd {
             1.32
-        } else if level > 0 {
-            1.5
         } else {
-            1.88
+            Typography::leading(level)
         };
         let h = (size * leading).ceil();
         let run = self.rich_run(style, level, text.len());
@@ -231,7 +231,7 @@ impl Painter<'_> {
                 .border_color(mix(t.line, t.muted, 0.24))
                 .rounded(px(5.));
         }
-        if let Some((_, tip)) = note {
+        if note.is_some() {
             let at = raw.start;
             let badge = node
                 .id(("note-ref", at))
@@ -243,7 +243,8 @@ impl Painter<'_> {
                 })
                 .rounded(px(6.))
                 .hover(move |d| d.bg(mix(t.accent, t.soft, 0.14)))
-                .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into());
+                .role(gpui::Role::Link)
+                .aria_label(tr("脚注"));
             node = self.region(
                 div().w(px(width)).h(px(h)).child(badge),
                 raw,
@@ -260,9 +261,22 @@ impl Painter<'_> {
     }
     pub(super) fn compose(&self, group: &[Inline], width: f32, level: u8, align: TextAlign) -> Div {
         let width = width.max(8.);
-        let em = self.fmt.size * HEADING_SCALE[level.min(6) as usize];
+        let em = self.fmt.size * Typography::SCALE[level.min(6) as usize];
         let mut out = col().w_full().flex_none();
         let mut line = Line::default();
+        let align = if group.len() == 1
+            && let Some(img) = &group[0].style.image
+        {
+            alignment(
+                self.reading()
+                    .local(group[0].source_range.start)
+                    .align
+                    .or(img.align),
+                TextAlign::Center,
+            )
+        } else {
+            align
+        };
         for span in group.iter().filter(|s| !s.style.hidden) {
             let a = &span.style;
             let raw = visible_range(span, self.file().buf.text());

@@ -561,6 +561,17 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
         r
     };
     let old = f.buf.text().len();
+    // 共享文件的合并边界也必须共享。IME 组词由输入法自己结束，不按停顿拆字。
+    let owner = tab(cx, id).owner;
+    let composing = tab(cx, id).flow().is_some_and(|f| f.marked.is_some());
+    let now = Instant::now();
+    if merge
+        && !composing
+        && !matches!(f.last_typing,Some((i,o,at)) if (i,o)==(id,owner) && now.duration_since(at)<Duration::from_secs(1))
+    {
+        f.buf.end_edit_group();
+    }
+    f.last_typing = merge.then_some((id, owner, now));
     let applied = if merge {
         f.buf.replace_merged(r.clone(), text)
     } else {
@@ -919,6 +930,20 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 必须早于拖窗、focus、end_edit_group 和 move_to：轻点图面时原选区和 IME 均保持。
+        if matches!(self.modal, Modal::None | Modal::Search)
+            && !self.space
+            && e.button == MouseButton::Left
+            && let Some(s) = tab_mut(cx, id).text_mut()
+            && s.capture_image(e.position, e.modifiers.control)
+        {
+            self.modal = Modal::None;
+            self.drag_button = MouseButton::Left;
+            self.drag = Some(Drag::Text(id, e.position, true));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.drag_window(e, w) {
             return;
         }
@@ -932,7 +957,16 @@ impl WorkspaceWindow {
         if self.space || e.button == MouseButton::Middle {
             self.space_tap = None;
             self.drag_button = e.button;
-            self.drag = Some(Drag::FlowPan(id, e.position));
+            self.drag = Some(
+                if let Some(s) = tab_mut(cx, id).text_mut()
+                    && let Some(grab) = s.reading.grab(id, e.position)
+                {
+                    s.flow.brake();
+                    Drag::MarkdownMedia(grab)
+                } else {
+                    Drag::FlowPan(id, e.position)
+                },
+            );
             cx.notify();
             return;
         }
@@ -995,11 +1029,21 @@ impl WorkspaceWindow {
         p: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.nav.reading() != Some(id) || (p.x - from.x).abs() + (p.y - from.y).abs() < px(4.) {
+        if self.nav.reading() != Some(id)
+            || tab_mut(cx, id)
+                .text_mut()
+                .is_some_and(|s| s.drag_image(from, p))
+            || !text_view::interaction::dragged(from, p)
+        {
             return;
         }
         let e = tab_mut(cx, id);
-        let Some((mut n, _)) = e.flow().and_then(|flow| flow.nearest(p)) else {
+        let Some((mut n, _)) = e
+            .text()
+            .and_then(|s| s.media_at(p))
+            .map(|n| (n, None))
+            .or_else(|| e.flow().and_then(|flow| flow.nearest(p)))
+        else {
             return;
         };
         if let Some(s) = e.text() {
@@ -1073,6 +1117,19 @@ impl WorkspaceWindow {
             return false;
         }
         if ctrl {
+            if !shift
+                && matches!(key, "b" | "i")
+                && let Some(target) = text_view::formatting::Target::capture(id, cx)
+            {
+                use asakoview_text::format::Format;
+                let op = if key == "b" {
+                    Format::Bold
+                } else {
+                    Format::Italic
+                };
+                self.format_markdown(target, text_view::formatting::Choice::Apply(op), w, cx);
+                return true;
+            }
             let cmd = match key {
                 "c" => Cmd::Copy,
                 "a" => Cmd::All,

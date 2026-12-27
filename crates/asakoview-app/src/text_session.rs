@@ -74,7 +74,11 @@ impl TabEntry {
     pub fn dirty(&self, notes: &annotations::Notes) -> bool {
         match &self.content {
             TabContent::Text(s) => s.file.borrow().is_dirty(),
-            TabContent::Pdf(s) => s.capabilities().save_back && notes.dirty(&s.meta.path),
+            TabContent::Pdf(s) => {
+                s.note_draft.is_some()
+                    || notes.edits.get(&s.meta.id).is_some_and(|e| e.dirty())
+                    || s.capabilities().save_back && notes.dirty(&s.meta.path)
+            }
             TabContent::Picture(s) => s.editor.dirty(),
             TabContent::Home | TabContent::Extension(_) => false,
         }
@@ -241,6 +245,7 @@ pub struct TextFile {
     pub buf: TextBuffer,
     pub preview: Preview,
     pub projecting: bool,
+    pub last_typing: Option<(TabId, gpui::EntityId, Instant)>,
     pub saving: bool,
     pub queued: bool,
     pub parse: Option<gpui::Task<()>>,
@@ -622,6 +627,7 @@ impl TextFile {
             path,
             preview,
             projecting: false,
+            last_typing: None,
             saving: false,
             queued: false,
             parse: None,
@@ -671,6 +677,7 @@ pub struct InlineEdit {
     pub range: Range<usize>,
 }
 pub struct TextSession {
+    pub jumps: jumps::Trail,
     pub reading: text_view::interaction::Reading,
     pub find: Option<Box<find::Pane>>,
     /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
@@ -683,6 +690,7 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig, restore: bool) -> Self {
         let mut s = Self {
+            jumps: Default::default(),
             reading: Default::default(),
             find: None,
             first_col: 0,
@@ -697,7 +705,7 @@ impl TextSession {
             && let Some(mark) = c
                 .text_bookmarks
                 .iter()
-                .find(|b| Some(&b.path) == f.path.as_ref())
+                .find(|b| f.path.is_some() && file_key(&b.path) == f.key)
         {
             s.mode = mark.view_mode;
             let buf = f.display(s.mode);

@@ -13,9 +13,9 @@ pub struct PdfSource {
     pub active: bool,
     pub flow: Flow,
     pub pages: BTreeMap<usize, PdfSourcePage>,
-    pending: HashSet<usize>,
+    pending: HashMap<usize, u64>,
     errors: HashMap<usize, String>,
-    last: usize,
+    wanted: std::ops::Range<usize>,
     pub target: Option<(usize, usize)>,
     // 代次和查询对整个窗口一致，页内命中使用压缩索引，随页一起淘汰。
     revision: u64,
@@ -31,11 +31,14 @@ impl PdfSource {
     }
     pub fn selected(&self) -> String {
         // 同步调用者（查找、插件）不可把缓存中的残片当成完整选区。
-        collect_selection(self.flow.range(), &self.cached(), |_| Err(())).unwrap_or_default()
+        collect_selection(self.flow.range(), &self.cached(self.flow.range()), |_| {
+            Err(())
+        })
+        .unwrap_or_default()
     }
-    fn cached(&self) -> BTreeMap<usize, String> {
+    fn cached(&self, r: std::ops::Range<usize>) -> BTreeMap<usize, String> {
         self.pages
-            .iter()
+            .range(r.start / PAGE..=r.end.saturating_sub(1).max(r.start) / PAGE)
             .map(|(&p, t)| (p, t.formatted_text().to_owned()))
             .collect()
     }
@@ -65,16 +68,19 @@ impl PdfSource {
 pub fn fetch(id: TabId, index: usize, cx: &mut App) {
     let s = edit(cx, id);
     let book = s.meta.id;
+    let generation = s.content_gen.current();
     let n = s.meta.pages.len();
     let source = &mut s.source;
-    if index >= n
+    if !source.wanted.contains(&index)
+        || index >= n
         || source.pending.len() >= 6
         || source.pages.contains_key(&index)
         || source.errors.contains_key(&index)
-        || !source.pending.insert(index)
+        || source.pending.contains_key(&index)
     {
         return;
     }
+    source.pending.insert(index, generation.value);
     let rx = app(cx).engine.as_ref().unwrap().page_text(book, index);
     cx.spawn(async move |cx| {
         let result = rx
@@ -88,9 +94,19 @@ pub fn fetch(id: TabId, index: usize, cx: &mut App) {
                 return;
             };
             let source = &mut s.source;
+            // 同一个 DocumentId 原地保存后可以再次请求同页，旧响应不能摘掉新请求。
+            if s.meta.id != book || source.pending.get(&index) != Some(&generation.value) {
+                return;
+            }
             source.pending.remove(&index);
-            let top = source.current();
-            if top.abs_diff(index) <= 6 {
+            if !generation.is_current() || !source.active || !source.wanted.contains(&index) {
+                // 过期任务只归还并发槽；不唤醒整窗。若仍欠可见页，接着补位。
+                if source.active {
+                    pump(id, cx)
+                }
+                return;
+            }
+            {
                 match result {
                     Ok(page) => {
                         source.pages.insert(index, page);
@@ -111,10 +127,19 @@ pub fn prepare(id: TabId, cx: &mut App) {
     let s = edit(cx, id);
     let source = &mut s.source;
     let top = source.current();
-    let backwards = top < source.last;
-    source.last = top;
-    source.pages.retain(|&i, _| top.abs_diff(i) <= 6);
-    source.errors.retain(|&i, _| top.abs_diff(i) <= 6);
+    // 列表中连续空页也可能同时显示十余页。用真实排版下沿，而非固定页半径。
+    let list = &source.flow.list;
+    let mut end = top + 1;
+    while end < list.item_count()
+        && list
+            .bounds_for_item(end - 1)
+            .is_some_and(|b| b.bottom() < list.viewport_bounds().bottom())
+    {
+        end += 1;
+    }
+    source.wanted = top.saturating_sub(2)..(end + 2).min(s.meta.pages.len());
+    source.pages.retain(|i, _| source.wanted.contains(i));
+    source.errors.retain(|i, _| source.wanted.contains(i));
     // 与 PDFium 全书命中列表按「页号 + 本页序号」对齐。本页换行可能与
     // PDFium 不同；找不到精确字节时仍停留在正确页，不把字框下标当成 UTF-8。
     let revision = s.content_gen.current().value;
@@ -189,19 +214,20 @@ pub fn prepare(id: TabId, cx: &mut App) {
         s.jump(top);
         AppState::remember_soon(id, cx);
     }
-    fetch(id, top, cx);
-    fetch(id, top + 1, cx);
-    fetch(id, top + 2, cx);
-    fetch(id, top + 3, cx);
-    fetch(
-        id,
-        if backwards {
-            top.saturating_sub(1)
-        } else {
-            top + 4
-        },
-        cx,
-    );
+    pump(id, cx);
+}
+fn pump(id: TabId, cx: &mut App) {
+    let source = &doc(cx, id).source;
+    let range = source.wanted.clone();
+    let top = source
+        .current()
+        .clamp(range.start, range.end.max(range.start));
+    for i in (top..range.end).chain((range.start..top).rev()) {
+        if doc(cx, id).source.pending.len() >= 6 {
+            break;
+        }
+        fetch(id, i, cx);
+    }
 }
 impl Painter<'_> {
     pub fn pdf_item(&self, s: &DocumentSession, i: usize) -> Div {
@@ -387,7 +413,7 @@ impl WorkspaceWindow {
         if range.is_empty() {
             return;
         }
-        let pages = s.source.cached();
+        let pages = s.source.cached(range.clone());
         let book = s.meta.id;
         let engine = app(cx).engine.clone().unwrap();
         let serial = state(cx).next_copy();

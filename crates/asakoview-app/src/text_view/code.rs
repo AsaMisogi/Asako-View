@@ -67,18 +67,24 @@ fn map(line: &CodeLine) -> Spans {
         .collect()
 }
 fn find(blocks: &[Block], at: usize) -> Option<(&str, &CodeMetadata)> {
+    let BlockKind::CodeBlock { code, meta, .. } = &find_block(blocks, at)?.kind else {
+        return None;
+    };
+    Some((code, meta))
+}
+pub(super) fn find_block(blocks: &[Block], at: usize) -> Option<&Block> {
     let b = blocks.get(
         blocks
             .partition_point(|b| b.source_range.start <= at)
             .checked_sub(1)?,
     )?;
     match &b.kind {
-        BlockKind::CodeBlock { code, meta, .. } => Some((code, meta)),
+        BlockKind::CodeBlock { .. } | BlockKind::Table { .. } => Some(b),
         BlockKind::BlockQuote { blocks, .. }
         | BlockKind::Details { blocks, .. }
         | BlockKind::Footnote { blocks, .. }
-        | BlockKind::HtmlGroup { blocks } => find(blocks, at),
-        BlockKind::List { items, .. } => find(
+        | BlockKind::HtmlGroup { blocks } => find_block(blocks, at),
+        BlockKind::List { items, .. } => find_block(
             &items
                 .get(
                     items
@@ -249,7 +255,8 @@ impl Painter<'_> {
                                 },
                                 move |s| s.reading.viewer = Some(media::Viewer::new(zoom.clone())),
                             )
-                            .tooltip(|_, cx| cx.new(|_| Tip::text(tr("全屏放大").into())).into());
+                            .role(gpui::Role::Button)
+                            .aria_label(tr("全屏放大"));
                         header = header.child(self.region(
                             div().child(expand),
                             asset.raw.clone(),
@@ -283,15 +290,25 @@ impl Painter<'_> {
         } else {
             let id = fmt.id;
             let view = fmt.view.clone();
+            let copied = self.copied(at);
             row()
                 .id(("copy-code", at))
+                .role(gpui::Role::Button)
+                .aria_label(tr("复制代码"))
                 .h(px(26.))
                 .px_1()
                 .gap_1()
                 .rounded_md()
                 .cursor_pointer()
                 .hover(move |d| d.bg(t.soft).text_color(t.accent))
-                .child(icon("copy", 13.))
+                .active(move |d| d.bg(t.line))
+                .child(
+                    icon(if copied { "check" } else { "copy" }, 13.).text_color(if copied {
+                        rgb(0x279969)
+                    } else {
+                        t.muted
+                    }),
+                )
                 .when(width > 420., |d| d.child(tr("复制代码")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
@@ -304,7 +321,7 @@ impl Painter<'_> {
                     };
                     state(cx).next_copy();
                     cx.write_to_clipboard(ClipboardItem::new_string(value));
-                    let _ = view.update(cx, |v, cx| v.notify(tr("已复制代码"), cx));
+                    let _ = view.update(cx, |v, cx| v.copied_code(id, at, cx));
                 })
         };
         let mut card = col()
@@ -382,9 +399,12 @@ impl Painter<'_> {
         };
         let viewport = f32::from(fmt.viewport.size.height);
         let cap = preview(rows, h, if viewport > 0. { viewport } else { 700. });
-        let long = rows > cap && failure.is_none();
+        let full = rows as f32 * h;
+        let preview_height = prefs.code_height.unwrap_or(cap as f32 * h).clamp(h, full);
+        let failure_is_clear = failure.is_none();
+        let long = (rows > cap || prefs.code_height.is_some()) && failure_is_clear;
         let open = !long || prefs.open.unwrap_or(false) || active || hit;
-        let shown = if open { rows } else { cap };
+        let shown = if open { full } else { preview_height };
         // 不按全文高度做插值：两万行的围栏只需动画到超过可见区，离屏部分一次到位。
         let progress = if open && long && !fmt.still && !hit && !active {
             prefs
@@ -394,17 +414,23 @@ impl Painter<'_> {
             1.
         };
         let height = if progress < 1. {
-            let start = cap as f32 * h;
-            start
-                + (shown as f32 * h - start).min(viewport.max(720.))
-                    * anim::ease_out_cubic(progress)
+            let start = preview_height;
+            start + (shown - start).min(viewport.max(720.)) * anim::ease_out_cubic(progress)
         } else {
-            shown as f32 * h
+            shown
         };
-        let max_y = (rows - shown) as f32 * h;
+        let max_y = (full - shown).max(0.);
         let max_x = (full_width - inner).max(0.);
         // 与滑块保持同一个像素坐标；触控板的小步长不能吸附到整行。
-        let y = prefs.y.min(max_y);
+        let restore = self
+            .reading()
+            .restore
+            .filter(|(n, _)| b.source_range.contains(n));
+        let restored_y = restore.map(|(n, _)| {
+            let i = meta.lines.partition_point(|l| l.raw.end < n);
+            h * self.reading().code_layouts.borrow()[&at].row(i) as f32
+        });
+        let y = restored_y.unwrap_or(prefs.y).min(max_y);
         let x = reveal.unwrap_or_else(|| prefs.x.min(max_x));
         let wrap = prefs.wrap;
         header = header.child(
@@ -417,6 +443,7 @@ impl Painter<'_> {
                     tr("自动换行")
                 },
                 move |s| {
+                    s.reading.brake(at);
                     let v = s.reading.local.entry(at).or_default();
                     v.wrap = !wrap;
                     v.x = 0.;
@@ -438,6 +465,7 @@ impl Painter<'_> {
                 },
                 move |s| {
                     s.finish_inline();
+                    s.reading.brake(at);
                     let v = s.reading.local.entry(at).or_default();
                     v.open = Some(!open);
                     v.toggled = (!open).then(Instant::now);
@@ -557,7 +585,9 @@ impl Painter<'_> {
                     ));
                     remaining -= h * (extra + 1) as f32;
                 }
-                let target = if s.flow.reveal && (active || hit) {
+                let target = if let Some(row) = restored_y {
+                    Some((row - y).max(0.) as usize)
+                } else if s.flow.reveal && (active || hit) {
                     let i = meta
                         .lines
                         .partition_point(|line| line.raw.end < s.flow.head);
@@ -578,6 +608,11 @@ impl Painter<'_> {
                 }
                 if let Some((mut el, changed, target)) = view {
                     el.paint(w, cx);
+                    if restored_y.is_some()
+                        && let Some(s) = tab_mut(cx, id).text_mut()
+                    {
+                        s.reading.local.entry(at).or_default().y = y;
+                    }
                     if reveal.is_some()
                         && x != prefs.x
                         && let Some(s) = tab_mut(cx, id).text_mut()
@@ -592,7 +627,9 @@ impl Painter<'_> {
                         let view = f.list.viewport_bounds();
                         let top = bounds.top() + px(y as f32);
                         if top < view.top() + px(40.) || top > view.bottom() - px(h) {
-                            f.list.scroll_by(top - view.top() - px(88.));
+                            f.list.scroll_by(
+                                top - view.top() - restore.map_or(px(88.), |(_, dy)| dy),
+                            );
                             w.refresh();
                         }
                     }
@@ -664,6 +701,50 @@ impl Painter<'_> {
                         )
                         .text_color(t.accent),
                     ),
+            );
+        }
+        // 短横线有独立命中行，不与横滚条或展开按钮重叠。手调高度仅存于当前分栏。
+        if rows > 1 && (!open || !long) && failure_is_clear {
+            let view = self.fmt.view.clone();
+            card = card.child(
+                row()
+                    .id(("code-resize", at))
+                    .h(px(12.))
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .role(gpui::Role::Button)
+                    .aria_label(tr("调整预览高度，双击还原"))
+                    .hover(move |d| d.bg(t.soft))
+                    .active(move |d| d.bg(t.line))
+                    .child(
+                        div()
+                            .rounded_full()
+                            .w(px(38.))
+                            .h(px(3.))
+                            .bg(mix(t.line, t.muted, 0.5)),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                        cx.stop_propagation();
+                        let _ = view.update(cx, |v, cx| {
+                            if let Some(s) = tab_mut(cx, id).text_mut() {
+                                s.reading.brake(at);
+                                if e.click_count >= 2 {
+                                    s.reading.local.entry(at).or_default().code_height = None;
+                                } else {
+                                    v.drag_button = MouseButton::Left;
+                                    v.drag = Some(Drag::MarkdownMedia(media::Grab::Height {
+                                        tab: id,
+                                        at,
+                                        origin: e.position.y,
+                                        height,
+                                        min: h,
+                                        max: full,
+                                    }));
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }),
             );
         }
         let top = self.fmt.viewport.top();

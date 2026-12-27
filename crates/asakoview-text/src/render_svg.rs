@@ -20,8 +20,8 @@ pub const LICENSES: &str = concat!(
     include_str!("../licenses/Markdown-dependencies.txt")
 );
 
-pub const MAX_TEX_BYTES: usize = 16 * 1024;
-pub const MAX_DIAGRAM_BYTES: usize = 128 * 1024;
+pub const MAX_TEX_BYTES: usize = 64 * 1024;
+pub const MAX_DIAGRAM_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
@@ -55,46 +55,47 @@ pub struct MathSvg {
 
 fn check_tex(tex: &str) -> Result<(), RenderError> {
     if tex.len() > MAX_TEX_BYTES {
-        return Err(RenderError::Limit("公式超过 16 KiB"));
+        return Err(RenderError::Limit("公式超过 64 KiB"));
     }
+    // 按控制词读，跳过注释和转义符。递归宏由 RaTeX 的展开次数和分配预算终止，
+    // 不把普通定义或 \includegraphics、\href 当成文件操作。
     let mut depth = 0usize;
-    let mut escaped = false;
-    for ch in tex.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
+    let mut chars = tex.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
         match ch {
-            '\\' => escaped = true,
+            '%' => {
+                chars.find(|(_, ch)| *ch == '\n');
+            }
+            '\\' => {
+                let Some((_, first)) = chars.next() else {
+                    break;
+                };
+                if !first.is_ascii_alphabetic() {
+                    continue;
+                }
+                while chars.next_if(|(_, c)| c.is_ascii_alphabetic()).is_some() {}
+                let end = chars.peek().map_or(tex.len(), |&(j, _)| j);
+                if matches!(&tex[i + 1..end], "write" | "openout") {
+                    return Err(RenderError::Unsupported("公式写文件命令"));
+                }
+            }
             '{' => {
                 depth += 1;
-                if depth > 32 {
-                    return Err(RenderError::Limit("公式嵌套超过 32 层"));
+                if depth > 128 {
+                    return Err(RenderError::Limit("公式嵌套超过 128 层"));
                 }
             }
             '}' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    if [
-        r"\input",
-        r"\include",
-        r"\href",
-        r"\url",
-        r"\html",
-        r"\def",
-        r"\gdef",
-        r"\newcommand",
-        r"\renewcommand",
-        r"\write",
-        r"\openout",
-    ]
-    .iter()
-    .any(|s| tex.contains(s))
-    {
-        return Err(RenderError::Unsupported("外部资源、HTML 或自定义宏"));
-    }
     Ok(())
+}
+
+#[test]
+fn tex_control_words() {
+    assert!(check_tex(r"\includegraphics{a.png}\href{file:x}{x}\url{u}\\write").is_ok());
+    assert!(check_tex(r"\openout1").is_err());
 }
 
 /// 排版颜色作为默认值进入盒模型，不覆盖公式局部的显式颜色。
@@ -122,8 +123,8 @@ pub fn render_math(
     let tree = layout(&ast, &options);
     validate_layout(&tree).map_err(RenderError::Formula)?;
     let list = to_display_list(&tree);
-    if list.items.len() > 4096 {
-        return Err(RenderError::Limit("公式绘制项超过 4096"));
+    if list.items.len() > 16384 {
+        return Err(RenderError::Limit("公式绘制项超过 16384"));
     }
     if list.items.is_empty() || list.width <= 0. || list.height + list.depth <= 0. {
         return Err(RenderError::Formula("没有可见内容".into()));
@@ -139,12 +140,7 @@ pub fn render_math(
         },
         ratex_svg::SvgColorSyntax::Rgb,
     );
-    if svg.len() > 8 << 20 {
-        return Err(RenderError::Limit("公式轮廓超过 8 MiB"));
-    }
-    if svg.contains("<text") || svg.contains("<image") {
-        return Err(RenderError::Unsupported("当前字体没有可嵌入的矢量字形"));
-    }
+    static_svg(&svg)?;
     Ok(MathSvg {
         svg,
         width_em: list.width as f32,
@@ -190,68 +186,56 @@ impl DiagramPalette {
 
 fn check_diagram(source: &str) -> Result<(), RenderError> {
     if source.len() > MAX_DIAGRAM_BYTES {
-        return Err(RenderError::Limit("图表超过 128 KiB"));
+        return Err(RenderError::Limit("图表超过 1 MiB"));
     }
-    let lower = source.to_ascii_lowercase();
-    if lower
-        .trim_start_matches(['\u{feff}', ' ', '\n', '\r', '\t'])
-        .starts_with("---")
-        || [
-            "%%{",
-            "javascript:",
-            "file:",
-            "data:",
-            "http:",
-            "https:",
-            "url(",
-            "@import",
-            "<script",
-            "<style",
-            "<img",
-            "<iframe",
-            "<svg",
-            "<a ",
-            "onload=",
-            "onerror=",
-            "themecss",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
-        || lower.split(['\n', ';']).any(|line| {
-            matches!(
-                line.split_whitespace().next(),
-                Some(
-                    "click"
-                        | "style"
-                        | "classdef"
-                        | "linkstyle"
-                        | "link"
-                        | "links"
-                        | "callback"
-                        | "href"
-                        | "cssclass"
-                )
-            )
-        })
-    {
-        return Err(RenderError::Unsupported("图表外链、脚本、样式或配置指令"));
-    }
-    // 只有字节上限无法限制极密的短边、分号写法及深层子图。
-    if source.split(['\n', ';']).count() > 1024
-        || source.lines().any(|l| l.len() > 4096)
-        || ["--", "==", "->", "..", "&", "["]
-            .iter()
-            .map(|s| source.matches(s).count())
-            .sum::<usize>()
-            > 2048
-        || lower.matches("subgraph ").count() > 32
-    {
-        return Err(RenderError::Limit("图表节点、边或嵌套过多"));
+    // 静态 click 链接可以保留；回调不属于离线绘制。节点文字、样式由图表引擎解析。
+    for line in source.split(['\n', ';']) {
+        let mut words = line.split_whitespace();
+        if words.next() == Some("click")
+            && let Some(action) = words.nth(1)
+            && !action.starts_with(['"', '\''])
+            && action != "href"
+            && !action.contains("://")
+        {
+            return Err(RenderError::Unsupported("图表脚本回调"));
+        }
     }
     Ok(())
 }
 
-/// 只取紧凑静态 SVG，不初始化浏览器、CLI、位图导出或磁盘资源。
+/// 统一检查实际输出的元素和属性，不因标签文字、CSS 或静态子图而拒绝整张图。
+fn static_svg(svg: &str) -> Result<roxmltree::Document<'_>, RenderError> {
+    if svg.len() > 32 << 20 {
+        return Err(RenderError::Limit("SVG 超过 32 MiB"));
+    }
+    let xml = roxmltree::Document::parse_with_options(
+        svg,
+        roxmltree::ParsingOptions {
+            nodes_limit: 262144,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| RenderError::InvalidSvg(e.to_string()))?;
+    for node in xml.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name().eq_ignore_ascii_case("script")
+            || node.attributes().any(|a| {
+                a.name()
+                    .get(..2)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("on"))
+                    || (a.name() == "href"
+                        && a.value()
+                            .trim_start()
+                            .get(..11)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("javascript:")))
+            })
+        {
+            return Err(RenderError::Unsupported("SVG 脚本或事件"));
+        }
+    }
+    Ok(xml)
+}
+
+/// 优先紧凑输出；交互链接或复杂样式走 Merman 的兼容 SVG，仍只做静态绘制。
 pub fn render_mermaid(
     source: &str,
     dark: bool,
@@ -290,14 +274,14 @@ pub fn render_mermaid(
     // 排版前再检查展开后的模型，不只依赖近似的输入计数。
     use merman::model::resources::{InputResourceLimitId as Limit, InputResourcePolicy};
     let budget = InputResourcePolicy::default()
-        .with_limit(Limit::MaxModelItems, 2048)
-        .and_then(|p| p.with_limit(Limit::MaxModelNestingDepth, 32))
-        .and_then(|p| p.with_limit(Limit::MaxModelTextBytes, 256 * 1024))
+        .with_limit(Limit::MaxModelItems, 16384)
+        .and_then(|p| p.with_limit(Limit::MaxModelNestingDepth, 96))
+        .and_then(|p| p.with_limit(Limit::MaxModelTextBytes, 2 << 20))
         .map_err(|e| RenderError::Diagram(e.to_string()))?;
     let renderer = merman::Renderer::builder()
         .with_input_resource_policy(budget)
         .with_site_config(config)
-        .with_output_profile(merman::svg::SvgOutputProfile::NativeCompact)
+        .with_auto_output_profile()
         .build()
         .map_err(|e| RenderError::Diagram(e.to_string()))?;
     let output = renderer
@@ -309,27 +293,7 @@ pub fn render_mermaid(
         )
         .map_err(|e| RenderError::Diagram(e.to_string()))?;
     let svg = output.svg();
-    if svg.len() > 8 << 20 {
-        return Err(RenderError::Limit("图表超过 8 MiB"));
-    }
-    let xml = roxmltree::Document::parse_with_options(
-        svg,
-        roxmltree::ParsingOptions {
-            nodes_limit: 32768,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| RenderError::InvalidSvg(e.to_string()))?;
-    for node in xml.descendants().filter(|n| n.is_element()) {
-        if matches!(
-            node.tag_name().name(),
-            "script" | "foreignObject" | "image" | "a" | "style"
-        ) || node.attributes().any(|a| {
-            a.name().starts_with("on") || (a.name() == "href" && !a.value().starts_with('#'))
-        }) {
-            return Err(RenderError::Unsupported("非静态图表元素"));
-        }
-    }
+    let xml = static_svg(svg)?;
     let mut view = xml
         .root_element()
         .attribute("viewBox")

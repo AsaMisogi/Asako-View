@@ -42,7 +42,11 @@ pub fn timeline(path: &Path, active: impl Fn() -> bool) -> Result<Option<Timelin
         file,
         active: &active,
     };
-    let mut input = BufReader::with_capacity(64 << 10, source);
+    timeline_from_reader(BufReader::with_capacity(64 << 10, source))
+}
+
+/// 网络缓存可借用 Cursor<&[u8]> 读取帧头，无需复制压缩数据。
+pub fn timeline_from_reader(mut input: impl BufRead + Seek) -> Result<Option<Timeline>> {
     let mut table = Timeline { ends: Vec::new() };
     match image::guess_format(input.fill_buf()?).ok() {
         Some(ImageFormat::Gif) => gif(&mut input, &mut table)?,

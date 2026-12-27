@@ -720,6 +720,8 @@ mod tests {
             let mut s = test_session();
             s.arrange(&WindowPrefs {
                 page_layout: mode,
+                // 从偶数页 40 验证完整的两页步长，不采用独立封面的奇数起始分组。
+                double_cover_page: false,
                 scroll_mode: ScrollMode::Paged,
                 ..Default::default()
             });

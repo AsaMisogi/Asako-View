@@ -109,6 +109,8 @@ fn reserved(key: &str) -> Option<&'static str> {
         "ctrl+shift+o" => tr("在新窗口打开"),
         "ctrl+w" => tr("关闭标签页"),
         "ctrl+q" => tr("退出应用"),
+        "ctrl+shift+," | "ctrl+shift+，" | "ctrl+shift+comma" | "ctrl+shift+<"
+        | "ctrl+shift+＜" => tr("垂直标签页"),
         "ctrl+," | "ctrl+，" | "ctrl+comma" => tr("阅读设置"),
         "alt+home" => tr("切换主页"),
         "ctrl+tab" | "ctrl+shift+tab" => tr("切换标签页"),
@@ -473,10 +475,11 @@ impl WorkspaceWindow {
         let span = width;
         let classic = p.prefs.classic_bar;
         let n = p.files.len();
-        let r = p.index as f32 / n.saturating_sub(1).max(1) as f32;
+        let indicated = p.indicator();
+        let r = indicated as f32 / n.saturating_sub(1).max(1) as f32;
         let rtl = p.right_to_left();
         let strip = self.picture_track(id, 0, r, rtl, cx);
-        let index = track::label(p.index, n, p.paired(p.index));
+        let index = track::label(indicated, n, p.paired(indicated));
         let digits = n.ilog10() + 1;
         let chars = if p.double() {
             3 * digits + 4

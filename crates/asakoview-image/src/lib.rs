@@ -8,7 +8,7 @@ pub use embedded::{
 };
 mod extra;
 mod svg;
-pub use svg::{RenderedImage, render_svg_bytes};
+pub use svg::{RenderedImage, SvgResolver, render_svg_bytes, render_svg_bytes_with_resolver};
 mod large;
 pub use large::{Pyramid, source_region};
 mod mip;
@@ -16,7 +16,7 @@ pub use mip::shrink_area;
 mod orient;
 mod psd;
 mod timeline;
-pub use timeline::{Timeline, timeline};
+pub use timeline::{Timeline, timeline, timeline_from_reader};
 #[cfg(test)]
 mod tests;
 pub use orient::rotate;
@@ -250,7 +250,7 @@ fn decode_while(
     );
     let head = input.fill_buf()?;
     if svg_header(head) {
-        return extra::vector(input, false, display, active);
+        return extra::vector(input, display, active);
     }
     #[cfg(windows)]
     // JPEG 解码器构造时会保留完整压缩流。输入本身已超本次预算就直接交给 WIC，
@@ -268,7 +268,7 @@ fn decode_while(
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_ascii_lowercase();
         if matches!(ext.as_str(), "svg" | "svgz") && image::guess_format(head).is_err() {
-            return extra::vector(input, ext == "svgz", display, active);
+            return extra::vector(input, display, active);
         }
         #[cfg(windows)]
         // 相机 RAW 常以 TIFF 为容器；不能把有专用解码器的 RAW 降成内嵌缩略图。
@@ -572,6 +572,7 @@ pub fn play(path: &Path, mut publish: impl FnMut(RgbaImage, Duration) -> bool) -
 /// 不必每发出一个跳转请求就重新打开文件。
 pub struct AnimationFrames {
     frames: image::Frames<'static>,
+    target: (u32, u32),
     orientation: image::metadata::Orientation,
 }
 impl Iterator for AnimationFrames {
@@ -580,52 +581,99 @@ impl Iterator for AnimationFrames {
         self.frames.next().map(|frame| {
             let frame = frame?;
             let delay = Duration::from(frame.delay()).max(Duration::from_millis(10));
-            let image = DynamicImage::ImageRgba8(frame.into_buffer());
-            Ok((orient::apply(image, self.orientation), delay))
+            // 先由解码器按原画布合成（含 Previous/Background），再缩小、摆正。
+            // 缩小后的输出不回灌游标，不累积帧，也不做全尺寸旋转副本。
+            let mut pixels = frame.into_buffer();
+            if pixels.dimensions() != self.target {
+                pixels = shrink_area(&pixels, pixels.dimensions(), self.target, || true)
+                    .context("动图帧尺寸不匹配")?;
+            }
+            Ok((
+                orient::apply(DynamicImage::ImageRgba8(pixels), self.orientation),
+                delay,
+            ))
         })
     }
 }
 
 pub fn animation_frames(path: &Path) -> Result<Option<AnimationFrames>> {
-    let mut input = BufReader::with_capacity(64 << 10, open(path)?);
-    ensure!(
-        input.get_ref().metadata()?.len() <= MAX_BYTES,
-        "动图文件超过 512 MiB"
-    );
-    let format = image::guess_format(input.fill_buf()?).ok();
-    let (frames, orientation) = match format {
-        Some(ImageFormat::Gif) => {
-            let mut gif = GifDecoder::new(input)?;
-            if !can_animate(gif.dimensions()) {
-                return Ok(None);
+    animation_file(path, None)
+}
+
+/// 在给定像素框内等比输出，不放大。即使原图超出单纹理限制也可缩小播放。
+pub fn animation_frames_scaled(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> Result<Option<AnimationFrames>> {
+    animation_file(path, Some((width, height)))
+}
+
+fn animation_file(path: &Path, bounds: Option<(u32, u32)>) -> Result<Option<AnimationFrames>> {
+    let file = open(path)?;
+    ensure!(file.metadata()?.len() <= MAX_BYTES, "动图文件超过 512 MiB");
+    AnimationFrames::from_reader(BufReader::with_capacity(64 << 10, file), bounds)
+}
+
+impl AnimationFrames {
+    /// 在播放线程创建并逐帧 next()。缓存字节可直接传 Cursor<Arc<[u8]>>，
+    /// 不必落盘或先解码一整轮。bounds 为 None 时沿用原尺寸播放条件。
+    pub fn from_reader(
+        mut input: impl BufRead + Seek + 'static,
+        bounds: Option<(u32, u32)>,
+    ) -> Result<Option<Self>> {
+        let format = image::guess_format(input.fill_buf()?).ok();
+        let (frames, orientation, (w, h)) = match format {
+            Some(ImageFormat::Gif) => {
+                let mut gif = GifDecoder::new(input)?;
+                let size = gif.dimensions();
+                gif.set_limits(limits())?;
+                (
+                    gif.into_frames(),
+                    image::metadata::Orientation::NoTransforms,
+                    size,
+                )
             }
-            gif.set_limits(limits())?;
-            (
-                gif.into_frames(),
-                image::metadata::Orientation::NoTransforms,
-            )
-        }
-        Some(ImageFormat::WebP) => {
-            let mut webp = WebPDecoder::new(input)?;
-            if !webp.has_animation() || !can_animate(webp.dimensions()) {
-                return Ok(None);
+            Some(ImageFormat::WebP) => {
+                let mut webp = WebPDecoder::new(input)?;
+                if !webp.has_animation() {
+                    return Ok(None);
+                }
+                webp.set_limits(limits())?;
+                let orientation = webp.orientation()?;
+                let size = webp.dimensions();
+                (webp.into_frames(), orientation, size)
             }
-            webp.set_limits(limits())?;
-            let orientation = webp.orientation()?;
-            (webp.into_frames(), orientation)
-        }
-        Some(ImageFormat::Png) => {
-            let mut png = PngDecoder::with_limits(input, limits())?;
-            if !png.is_apng()? || !can_animate(png.dimensions()) {
-                return Ok(None);
+            Some(ImageFormat::Png) => {
+                let mut png = PngDecoder::with_limits(input, limits())?;
+                if !png.is_apng()? {
+                    return Ok(None);
+                }
+                let orientation = png.orientation()?;
+                let size = png.dimensions();
+                (png.apng()?.into_frames(), orientation, size)
             }
-            let orientation = png.orientation()?;
-            (png.apng()?.into_frames(), orientation)
+            _ => return Ok(None),
+        };
+        let target = if let Some((mut tw, mut th)) = bounds {
+            check_size(w, h)?;
+            ensure!(tw > 0 && th > 0, "动图目标尺寸无效");
+            if orientation.to_exif() >= 5 {
+                std::mem::swap(&mut tw, &mut th);
+            }
+            let k = (tw as f64 / w as f64).min(th as f64 / h as f64).min(1.);
+            let side = |n: u32| (n as f64 * k).round().max(1.) as u32;
+            (side(w), side(h))
+        } else {
+            (w, h)
+        };
+        if !can_animate(target) {
+            return Ok(None);
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(AnimationFrames {
-        frames,
-        orientation,
-    }))
+        Ok(Some(Self {
+            frames,
+            orientation,
+            target,
+        }))
+    }
 }

@@ -615,3 +615,390 @@ fn saturated_search_yields_to_paint_and_resumes_without_loss() -> Result<()> {
     engine.close(doc.id).recv_blocking()??;
     Ok(())
 }
+
+use pdf_edit::*;
+use std::sync::Arc;
+
+fn draft(doc: &DocumentMetadata) -> Result<EditSnapshot> {
+    Ok(EditSnapshot::new(
+        doc,
+        storage::version(&doc.path)?.unwrap(),
+    ))
+}
+fn sample_box(page_id: PageId, text: &str) -> PdfTextBox {
+    PdfTextBox {
+        page_id,
+        box_id: 1701,
+        rect: TextRect {
+            x: 30.,
+            y: 50.,
+            width: 460.,
+            height: 98.,
+        },
+        text: text.into(),
+        style: PdfTextStyle {
+            family: "LXGW WenKai GB".into(),
+            size_pt: 24.,
+            ..Default::default()
+        },
+    }
+}
+fn committed(engine: &PdfEngine, s: EditSnapshot) -> Result<DocumentMetadata> {
+    match engine
+        .save_edits_with_target(s.into(), None)
+        .recv_blocking()??
+    {
+        CommitReceipt::Committed { metadata, .. } => Ok(metadata),
+        CommitReceipt::NotCommitted { error }
+        | CommitReceipt::CommittedNeedsRecovery { error, .. } => Err(error),
+    }
+}
+
+#[test]
+fn edit_box_subset_reopen_and_rewrite() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("中文.pdf");
+    std::fs::write(&path, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let mut doc = engine.open(path.clone()).recv_blocking()??;
+    let mut bx = sample_box(PageId(1), "中英测试 Ab9，。");
+    for pass in 0..2 {
+        if pass == 1 {
+            bx.text = "第二次改字！\n新的正文 ABC".into();
+            bx.style.family = "Microsoft YaHei".into();
+            bx.style.bold = true;
+        }
+        let mut s = draft(&doc)?;
+        s.changes
+            .entry(bx.page_id)
+            .or_default()
+            .boxes
+            .push(bx.clone());
+        let s = Arc::new(s);
+        let region = Region {
+            scale: 1.,
+            x: 20,
+            y: 40,
+            width: 480,
+            height: 100,
+        };
+        let preview = engine
+            .preview_page(s.clone(), bx.page_id, region)
+            .recv_blocking()??;
+        assert!(preview.bgra.chunks_exact(4).any(|p| p[2] < 100));
+        assert!(
+            engine
+                .search(doc.id, bx.text.lines().next().unwrap().into())
+                .recv_blocking()??
+                .is_empty()
+        );
+        doc = committed(&engine, Arc::unwrap_or_clone(s))?;
+        let after = engine
+            .preview_page(draft(&doc)?.into(), bx.page_id, region)
+            .recv_blocking()??;
+        assert!(after.bgra == preview.bgra, "重开字形像素与保存前不一致");
+        let size = std::fs::metadata(&path)?.len();
+        let p = engine
+            .probe_page(draft(&doc)?.into(), bx.page_id)
+            .recv_blocking()??;
+        assert_eq!(p.boxes.len(), 1);
+        assert_eq!(p.boxes[0].box_id, bx.box_id);
+        assert_eq!(p.boxes[0].text, bx.text);
+        let line = bx.text.lines().next().unwrap();
+        assert_eq!(
+            engine.search(doc.id, line.into()).recv_blocking()??.len(),
+            1
+        );
+        eprintln!("第 {} 次：{} B，回读 {:?}", pass + 1, size, p.boxes[0].text);
+        assert!(size < 100_000, "字体未子集化");
+        bx = p.boxes[0].clone();
+    }
+    let mut s = draft(&doc)?;
+    s.changes
+        .entry(bx.page_id)
+        .or_default()
+        .deleted_boxes
+        .push(bx.box_id);
+    let doc = committed(&engine, s)?;
+    assert!(
+        engine
+            .probe_page(draft(&doc)?.into(), bx.page_id)
+            .recv_blocking()??
+            .boxes
+            .is_empty()
+    );
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+#[test]
+fn edit_helvetica_chinese_fallback_preserves_background() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("重建.pdf");
+    std::fs::write(&path, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path).recv_blocking()??;
+    let mut s = draft(&doc)?;
+    let id = s.pages[0].id;
+    let p = engine.probe_page(s.clone().into(), id).recv_blocking()??;
+    let a = p.lines[0].anchor.clone();
+    assert!(p.lines[0].editable);
+    assert_eq!(a.original, "AsakoView");
+    assert_eq!(a.style.family, "Helvetica");
+    s.changes
+        .entry(id)
+        .or_default()
+        .replacements
+        .push(PdfTextReplace {
+            style: a.style.clone(),
+            anchor: a,
+            text: "中文".into(),
+            mode: Default::default(),
+        });
+    let doc = committed(&engine, s)?;
+    let text: String = engine
+        .page_text(doc.id, 0)
+        .recv_blocking()??
+        .chars
+        .iter()
+        .map(|c| c.ch)
+        .collect();
+    assert_eq!(text, "中文");
+    let image = engine
+        .render(
+            RasterKey {
+                document: doc.id,
+                page: 0,
+                rotation: Rotation::R0,
+                layer: Layer::Base { long_edge: 990 },
+            },
+            Priority::VisibleBase,
+            ViewportClock::default().current(),
+        )
+        .recv_blocking()??;
+    assert!(
+        !image
+            .bgra
+            .chunks_exact(4)
+            .any(|p| p[..3] == [255, 255, 255])
+    );
+    assert!(image.bgra.chunks_exact(4).any(|p| p[..3] == [0, 0, 0]));
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
+fn edit_page_table_clone_move_rotate_import_and_marks() -> Result<()> {
+    use annotation::{Annotation, Color, LocalMark, Mark};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("页序.pdf");
+    let other = dir.path().join("外部.pdf");
+    std::fs::write(&path, fixture(1.))?;
+    std::fs::write(&other, fixture(2.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    let mut s = draft(&doc)?;
+    s.pages.push(PageSlot::a4(PageId(2), false));
+    s.pages.push(PageSlot::a4(PageId(3), true));
+    let doc = committed(&engine, s)?;
+    let mut s = draft(&doc)?;
+    let orig = s.pages[0].id;
+    let duplicate = PageId(10);
+    s.changes
+        .entry(orig)
+        .or_default()
+        .boxes
+        .push(sample_box(orig, "复制前"));
+    s.duplicate(0, duplicate)?;
+    s.changes.get_mut(&orig).unwrap().boxes[0].text = "复制后".into();
+    s.pages[1].turn = Rotation::R90;
+    s.pages.remove(3);
+    s.pages.swap(0, 2);
+    s.pages.insert(
+        1,
+        PageSlot {
+            id: PageId(11),
+            base_size: PageMetrics {
+                width: 495.,
+                height: 384.,
+            },
+            source: PageSource::ImportedPdf {
+                path: other.clone(),
+                source_stamp: storage::version(&other)?.unwrap(),
+                page_index: 0,
+            },
+            turn: Rotation::R0,
+            content_rev: 0,
+        },
+    );
+    s.remap_marks(&[LocalMark {
+        annotation: Annotation {
+            id: 12,
+            page: 0,
+            color: Color::Rose,
+            mark: Mark::Highlight(vec![TextRect {
+                x: 30.,
+                y: 40.,
+                width: 50.,
+                height: 15.,
+            }]),
+        },
+        excerpt: "测试".into(),
+    }])?;
+    assert_eq!(s.marks.len(), 2);
+    assert_eq!(s.marks[0].annotation.page, 2);
+    assert_ne!(s.marks[0].annotation.id, s.marks[1].annotation.id);
+    assert!(
+        matches!(&s.marks[0].annotation.mark,Mark::Highlight(r) if r[0].x==713. && r[0].y==30.)
+    );
+    let doc = committed(&engine, s)?;
+    assert_eq!(doc.pages.len(), 4);
+    assert!((doc.pages[0].width - 595.28).abs() < 0.01);
+    assert_eq!(doc.pages[1].height, 384.);
+    assert_eq!(
+        doc.pages[2],
+        PageMetrics {
+            width: 768.,
+            height: 990.
+        }
+    );
+    assert_eq!(
+        doc.pages[3],
+        PageMetrics {
+            width: 990.,
+            height: 768.
+        }
+    );
+    for (query, i) in [("复制前", 2), ("复制后", 3)] {
+        let hits = engine.search(doc.id, query.into()).recv_blocking()??;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page, i);
+    }
+    let mut empty = draft(&doc)?;
+    empty.pages.clear();
+    assert!(committed(&engine, empty).is_err());
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
+fn edit_export_draft_images_text_markdown_docx_and_split_pdf() -> Result<()> {
+    use PdfExportFormat::*;
+    use std::{fs, io::Read, sync::atomic::AtomicBool};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("导出.pdf");
+    fs::write(&path, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine
+        .open_layer_background(path.clone(), None)
+        .recv_blocking()??;
+    let mut s = draft(&doc)?;
+    let id = s.pages[0].id;
+    s.changes
+        .entry(id)
+        .or_default()
+        .boxes
+        .push(sample_box(id, "草稿 & <正文>"));
+    let img = dir.path().join("输入.png");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([0, 200, 42])).save(&img)?;
+    let size = PageMetrics {
+        width: 144.,
+        height: 96.,
+    };
+    s.pages.push(PageSlot {
+        id: PageId(9),
+        base_size: size,
+        source: PageSource::ImportedImage {
+            path: img.clone(),
+            source_stamp: storage::version(&img)?.unwrap(),
+        },
+        turn: Rotation::R0,
+        content_rev: 0,
+    });
+    let s = Arc::new(s);
+    let export = |format, name: &str, ranges| -> Result<std::path::PathBuf> {
+        let out = dir.path().join(name);
+        let mut opt = PdfExportOptions::new(format, out.clone());
+        opt.ranges = ranges;
+        engine
+            .export(s.clone(), opt, Arc::new(AtomicBool::new(false)))
+            .recv_blocking()??;
+        Ok(out)
+    };
+    let png = export(Png, "out.png", vec![0..=0])?;
+    let rgb = image::open(png)?.into_rgb8();
+    assert_eq!(rgb.dimensions(), (2063, 1600));
+    assert_eq!(rgb.get_pixel(1, 1).0, [255, 0, 0]);
+    assert_eq!(rgb.get_pixel(2030, 1).0, [0, 0, 255]);
+    for (format, name) in [(Jpeg, "out.jpg"), (Webp, "out.webp")] {
+        let image = image::open(export(format, name, vec![1..=1])?)?.into_rgb8();
+        assert_eq!(image.dimensions(), (300, 200));
+        assert!(image.get_pixel(100, 100)[1] > 180);
+    }
+    let txt = fs::read_to_string(export(Txt, "out.txt", vec![])?)?;
+    assert!(txt.contains("草稿 & <正文>") && !txt.contains('\r'));
+    let md = fs::read_to_string(export(Markdown, "out.md", vec![])?)?;
+    assert!(
+        md.contains("草稿 &amp; &lt;正文&gt;") && md.contains("out.assets/image1.png"),
+        "{md}"
+    );
+    assert_eq!(
+        image::image_dimensions(dir.path().join("out.assets/image1.png"))?,
+        (300, 200)
+    );
+    let file = fs::File::open(export(Docx, "out.docx", vec![])?)?;
+    let mut zip = zip::ZipArchive::new(file)?;
+    for name in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "word/styles.xml",
+        "word/_rels/document.xml.rels",
+    ] {
+        let mut xml = String::new();
+        zip.by_name(name)?.read_to_string(&mut xml)?;
+        let tree = roxmltree::Document::parse(&xml)?;
+        if name == "word/document.xml" {
+            assert!(
+                tree.descendants()
+                    .any(|n| n.text() == Some("草稿 & <正文>"))
+            );
+            assert!(xml.contains("w:type=\"page\"") && xml.contains("r:embed=\"img1\""));
+        }
+    }
+    assert!(zip.by_name("word/media/image1.png")?.size() > 0);
+    let split = engine
+        .open(export(Pdf, "split.pdf", vec![1..=1, 0..=0])?)
+        .recv_blocking()??;
+    assert_eq!(split.pages, [size, doc.pages[0]]);
+    let image = engine
+        .preview_page(
+            draft(&split)?.into(),
+            PageId(1),
+            Region {
+                scale: 1.,
+                x: 64,
+                y: 40,
+                width: 20,
+                height: 20,
+            },
+        )
+        .recv_blocking()??;
+    assert_eq!(&image.bgra[..4], &[42, 200, 0, 255]);
+    assert_eq!(
+        engine.search(split.id, "草稿".into()).recv_blocking()??[0].page,
+        1
+    );
+    engine.close(split.id).recv_blocking()??;
+    let cancelled = PdfExportOptions::new(Txt, dir.path().join("cancelled.txt"));
+    assert!(
+        engine
+            .export(s, cancelled.clone(), Arc::new(AtomicBool::new(true)))
+            .recv_blocking()?
+            .unwrap_err()
+            .is::<Cancelled>()
+    );
+    assert!(!cancelled.output.exists());
+    assert_eq!(fs::read_to_string(path)?, fixture(1.));
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}

@@ -145,14 +145,101 @@ impl Index {
     }
 }
 
+/// 窗口两端可能带上未改动的相邻标题。先排除原文范围不变的标题，
+/// 再判断中间是否全是无索引项；新出现或被吞并的标题仍走完整索引。
+pub(super) fn plain_edit(
+    mut before: &[Block],
+    mut after: &[Block],
+    old: &Range<usize>,
+    delta: isize,
+) -> bool {
+    let same_heading = |a: &Block, b: &Block, shift: isize| {
+        matches!(a.kind, BlockKind::Heading { .. })
+            && matches!(b.kind, BlockKind::Heading { .. })
+            && a.source_range.start.checked_add_signed(shift) == Some(b.source_range.start)
+            && a.source_range.len() == b.source_range.len()
+    };
+    if let ([a, left @ ..], [b, right @ ..]) = (before, after)
+        && a.source_range.end < old.start
+        && same_heading(a, b, 0)
+    {
+        (before, after) = (left, right);
+    }
+    if let ([left @ .., a], [right @ .., b]) = (before, after)
+        && a.source_range.start > old.end
+        && same_heading(a, b, delta)
+    {
+        (before, after) = (left, right);
+    }
+    before.iter().chain(after).all(|block| match &block.kind {
+        BlockKind::Paragraph(spans) => spans.iter().all(|s| s.style.footnote.is_none()),
+        BlockKind::LiteralLine
+        | BlockKind::Image { .. }
+        | BlockKind::Rule
+        | BlockKind::CodeBlock { .. }
+        | BlockKind::DisplayMath(_)
+        | BlockKind::HiddenComment => true,
+        _ => false,
+    })
+}
+
 impl MarkdownDoc {
+    /// 普通段落不改变标题、编号和引用关系。只平移后面的目标，不重新生成 slug 或扫描正文。
+    pub(super) fn shift_index(
+        &mut self,
+        text: &str,
+        old: Range<usize>,
+        inserted: usize,
+        blocks: isize,
+    ) {
+        let bytes = inserted as isize - old.len() as isize;
+        let first = self.line_starts.partition_point(|&n| n <= old.start);
+        let tail = self.line_starts.partition_point(|&n| n <= old.end);
+        let added = text[old.start..old.start + inserted]
+            .match_indices('\n')
+            .map(|(i, _)| old.start + i + 1);
+        let n = self.line_starts.len();
+        if bytes != 0 {
+            for at in &mut self.line_starts[tail..] {
+                *at = at.saturating_add_signed(bytes);
+            }
+        }
+        self.line_starts.splice(first..tail, added);
+        let lines = self.line_starts.len() as isize - n as isize;
+        if bytes == 0 && lines == 0 && blocks == 0 {
+            return;
+        }
+        let from = self
+            .outline
+            .partition_point(|item| item.byte_offset < old.end);
+        for item in &mut self.outline[from..] {
+            item.byte_offset = item.byte_offset.saturating_add_signed(bytes);
+            item.line = item.line.saturating_add_signed(lines);
+        }
+        let shift = |target: &mut BlockTarget| {
+            if target.raw.start >= old.end {
+                target.top = target.top.saturating_add_signed(blocks);
+                target.raw.start = target.raw.start.saturating_add_signed(bytes);
+                target.raw.end = target.raw.end.saturating_add_signed(bytes);
+            }
+        };
+        self.anchors.values_mut().for_each(shift);
+        for note in &mut self.notes.entries {
+            shift(&mut note.definition);
+            note.duplicates
+                .iter_mut()
+                .chain(&mut note.references)
+                .for_each(shift);
+        }
+    }
+
     pub(super) fn index(&mut self, source: &str) {
-        let lines: Vec<_> = std::iter::once(0)
+        self.line_starts = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(at, _)| at + 1))
             .collect();
         let mut index = Index::default();
         for (top, block) in self.blocks.iter().enumerate() {
-            index.visit(block, top, &lines);
+            index.visit(block, top, &self.line_starts);
         }
         let mut notes = index.notes;
         for (label, target) in index.refs {

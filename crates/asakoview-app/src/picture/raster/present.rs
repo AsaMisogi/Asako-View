@@ -65,6 +65,18 @@ impl PresentedSpread {
 }
 
 impl Picture {
+    /// F10 依据最后实际呈现的整组边界；双页、RTL 和候场帧都不靠文件尺寸猜位置。
+    pub(crate) fn projection(&self) -> Option<chrome_layout::Rect> {
+        let f = self.presented.as_ref()?;
+        let b = f.hits.iter().map(|h| h.bounds).reduce(|a, b| a.union(&b))?;
+        let origin = b.origin + f.offset - f.area.origin;
+        Some(chrome_layout::Rect {
+            x: origin.x.into(),
+            y: origin.y.into(),
+            w: b.size.width.into(),
+            h: b.size.height.into(),
+        })
+    }
     // 验证最终提交的屏幕坐标，而非用相机算法再算一遍预期结果。
     pub(crate) fn smoke_bounds(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>, bool)> {
         let frame = self.presented.as_ref()?;
@@ -252,7 +264,8 @@ pub(in crate::picture) fn present(
     // 冷图在手动翻页后可能晚于页码强调结束才解码完，再借一帧给幻灯片
     // 从真正上屏时重新排期；不要依赖其它控件恰好在动画。
     let restart_slides = p.turns.preparing() && p.slides.playing;
-    if p.turns.presented(p.index) || restart_slides {
+    let next_strip = p.strip.as_mut().is_some_and(|s| s.presented(p.index));
+    if p.turns.presented(p.index) || restart_slides || next_strip {
         w.request_animation_frame();
     }
 }

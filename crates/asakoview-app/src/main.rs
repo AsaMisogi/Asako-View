@@ -31,11 +31,13 @@ mod ink;
 mod input;
 #[cfg(windows)]
 mod instance;
+mod jumps;
 mod markdown_media;
 mod market;
 mod mods;
 mod motion;
 mod overlays;
+mod pdf_edit;
 mod pdf_source_view;
 mod picture;
 mod presentation;
