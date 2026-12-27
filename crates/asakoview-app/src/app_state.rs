@@ -219,9 +219,9 @@ impl DocumentSession {
     }
     /// 只撤回离开并集且尚未开工的键。已开工的离屏工作保留到完成，
     /// 此时若反向滚回，同一张工单仍在 issued 中，不会发第二次。
-    fn reconcile(&mut self, wanted: HashMap<Key, Priority>) {
+    fn reconcile(&mut self, wanted: HashMap<Key, Priority>, admitted: &HashSet<Key>) {
         self.issued
-            .retain(|key, ticket| wanted.contains_key(key) || !ticket.withdraw());
+            .retain(|key, ticket| admitted.contains(key) || !ticket.withdraw());
         self.failures.retain(|key, _| wanted.contains_key(key));
         self.wanted = wanted;
     }
@@ -350,6 +350,8 @@ pub struct AppState {
     pub writing: HashSet<PathBuf>,
     pub next_id: TabId,
     pub cache: TextureCache,
+    // 首次离开图片工作集才分配；所有窗口和停放标签共用一份额度。
+    pub picture_cache: Option<Box<picture::PictureCache>>,
     pub opens: usize,
 }
 impl gpui::Global for AppState {}
@@ -446,6 +448,7 @@ impl AppState {
             warning,
             settings_error: None,
             cache,
+            picture_cache: None,
             engine: None,
             sessions: HashMap::new(),
             next_id: 0,
@@ -667,7 +670,7 @@ impl AppState {
         let a = state(cx);
         a.shutting_down = true;
         for run in a.mods.running.values() {
-            run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.cancel.stop();
         }
         #[cfg(windows)]
         drop(a.tray.take());
@@ -787,7 +790,7 @@ impl AppState {
             s.invalidate_content();
         } else {
             s.plan.clear();
-            s.reconcile(HashMap::new());
+            // 先清本栏计划，等全局分配后再撤票，避免撤掉另一窗仍在等的同一页。
             s.painted.clear();
         }
         s.stop_input();
@@ -807,6 +810,7 @@ impl AppState {
             drop(a.engine.as_ref().unwrap().close(document));
             release(images, w, cx);
         }
+        dispatch(cx);
     }
 }
 
@@ -923,11 +927,8 @@ pub fn dispatch(cx: &mut App) {
             }
         }
         // 原发起栏滚走时，另一栏仍在等同一键，不撤回在途任务。
-        s.issued
-            .retain(|key, ticket| admitted.contains(key) || !ticket.withdraw());
+        s.reconcile(wanted, &admitted);
         issued.extend(s.issued.iter().map(|(&k, t)| (k, t.clone())));
-        s.failures.retain(|k, _| wanted.contains_key(k));
-        s.wanted = wanted;
     }
     let mut missing = vec![];
     let now = Instant::now();
@@ -1183,13 +1184,40 @@ mod tests {
         assert!(tickets[1].start());
         s.roll((0., 1.), Instant::now());
         s.zoom_wheel((300., 100.), 1., Instant::now());
-        s.reconcile(HashMap::from([(keys[0], Priority::Thumbnail)]));
+        s.reconcile(
+            HashMap::from([(keys[0], Priority::Thumbnail)]),
+            &HashSet::from([keys[0]]),
+        );
         assert!(token.is_current());
         assert!(s.pending(&keys[0]).unwrap().start() && !tickets[0].start());
         assert!(s.pending(&keys[1]).is_some() && !tickets[1].withdrawn());
         assert!(s.pending(&keys[2]).is_none() && tickets[2].withdrawn());
         s.rotate();
         assert!(!token.is_current() && s.issued.is_empty());
+    }
+
+    #[test]
+    fn hidden_owner_withdraws_only_unshared_queue() {
+        let mut a = test_session();
+        let mut b = test_session();
+        let shared = canvas::thumbnail(&a, 0, false);
+        let own = canvas::thumbnail(&a, 1, false);
+        let p = Priority::Thumbnail;
+        b.plan.push((shared, p));
+        let tickets = [shared, own].map(|key| {
+            let t = PaintTicket::new(p, 0);
+            a.issued.insert(key, t.clone());
+            t
+        });
+        a.visible = false;
+        let admitted = allocate([(1, &a), (2, &b)].into_iter(), usize::MAX)
+            .into_iter()
+            .map(|(_, k, _)| k)
+            .collect();
+        a.reconcile(HashMap::new(), &admitted);
+        assert!(!tickets[0].withdrawn() && tickets[1].withdrawn());
+        a.reconcile(HashMap::new(), &HashSet::new());
+        assert!(tickets[0].withdrawn());
     }
 
     #[test]
@@ -1255,7 +1283,10 @@ mod tests {
         let key = canvas::thumbnail(&s, 0, false);
         s.plan.push((key, Priority::Thumbnail));
         s.failures.insert(key, retry);
-        s.reconcile(HashMap::from([(key, Priority::Thumbnail)]));
+        s.reconcile(
+            HashMap::from([(key, Priority::Thumbnail)]),
+            &HashSet::from([key]),
+        );
         assert!(s.failures.contains_key(&key));
         s.advance();
         assert!(!s.failures.contains_key(&key));

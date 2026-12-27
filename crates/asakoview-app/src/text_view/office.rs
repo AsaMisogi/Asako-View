@@ -392,6 +392,7 @@ pub(super) fn controls(
                 .when(can, |d| {
                     d.cursor_pointer()
                         .hover(move |d| d.bg(t.soft))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let s = tab_mut(cx, id).text_mut().unwrap();
                             s.first_col = if back { start.saturating_sub(n) } else { last };
@@ -429,6 +430,7 @@ pub(super) fn controls(
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .hover(move |d| d.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(sheet.name.clone())
                     .when(sheet.protected(), |d| d.child(tr(" · 已保护")))
                     .on_click(cx.listener(move |_, _, _, cx| {

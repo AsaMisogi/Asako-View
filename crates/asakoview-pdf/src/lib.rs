@@ -6,3 +6,4 @@ mod save;
 mod tests;
 mod text;
 pub use engine::{Cancelled, PdfEngine, SearchBatch, locate_pdfium};
+pub use save::SaveTargetExpectation;

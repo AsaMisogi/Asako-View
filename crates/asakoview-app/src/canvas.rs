@@ -839,6 +839,7 @@ impl WorkspaceWindow {
         {
             s.track(now);
             self.pan_samples = Default::default();
+            self.drag_button = e.button;
             self.drag = Some(Drag::Pan(e.position));
             return;
         }

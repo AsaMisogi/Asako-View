@@ -2,7 +2,7 @@
 
 想把阅读器用成图纸工作台？在 **Ctrl+, → 插件与 Mod → 插件市场** 安装 **Draft**，点「定位插件」后启用。打开示例相机，点「图层」隐藏镜头，再按 **F10** 只看画布，按 **Esc** 返回。也可以把它设为主页，或直接拖入文本 DXF。想转动三维模型，试试同样能离线安装的 **Orbit** 和 OBJ 文件。
 
-这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。`dock`、`width`、`share`、`new_view`、`set_title`、本地图集与分块脚本接口从 **AsakoView 1.3** 起可用。**1.3.2** 起，Rhai 可用 `https_request` 调用外部 API，并把网络图片直接交给 `open_gallery`。清单仍写 `api = 2`。
+这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。`dock`、`width`、`share`、`new_view`、`set_title`、本地图集与分块脚本接口从 **AsakoView 1.3** 起可用。**1.3.2** 起，Rhai 可用 `https_request` 调用外部 API，并把网络图片直接交给 `open_gallery`。**1.4.0** 起，新增原生隔离网页登录 `web_login`、按需单页解析动态图集 `open_dynamic_gallery`、WebView2 `SharedBuffer` 高速二进制通道 `window.asako.readBytes`、声明式原生 UI 插槽 `[[contributions]]`、稳定内置命令 ID 以及带二次确认的独立私有数据清理。清单仍写 `api = 2`。
 
 ## 1. 使用、安装与退出
 
@@ -10,7 +10,7 @@
 - **入口**：Ctrl+K 搜视图名或命令名。标签页可独立打开，侧栏可与原文并排使用。默认先按内置格式识别，再交给声明后缀的扩展；多个扩展支持同一格式时，先发现的生效。在管理页点「优先用此视图打开」可让它优先接管所列后缀。想临时跳过它？在扩展文件标签的文件菜单选「用内置阅读器打开」，不改偏好。
 - **本地导入**：在「本地插件 → 导入插件」选文件夹或 ZIP。文件夹里应有 `plugin.toml`；ZIP 可以直接包含这个文件，也可只包一层目录。一次一个插件，清单至多 64 KiB，压缩包和解压内容各至多 256 MiB、16,384 项。目录导入跳过 .git；拒绝链接、非法路径、保留标记和冲突的主题 ID。只复制，不移动原件。**导入和市场安装后都须手动启用**，旧版脚本也不例外。
 - **本地开发**：也可把包放进 `%APPDATA%\AsakoView\plugins\`，点「重新扫描」。程序旁的 plugins 及从本项目 Cargo 调试或发布目录运行时的仓库示例也会被发现。不要重复放同一 ID。手动放置的旧版脚本可能直接生效。新 API 2 包和版本或权限范围改变的包需重新授权。重新扫描会重建页面，请把需要跨会话恢复的状态单独保存。
-- **退出与恢复**：停用撤下图标、命令、主题、页面和文件接管。卸载时先看清卡片路径，确认后会删除用户插件目录下**这一个文件夹和其中所有文件**。程序旁或仓库中的外部目录只提供停用，点路径可定位源码。切换到扩展主题前的内置主题和跟随系统偏好按工作区保存。若启动异常，用 `asako-view.exe --safe-mode` 跳过扩展，移走问题插件后再正常启动。
+- **退出与恢复**：停用撤下图标、命令、插槽贡献、主题、页面、登录会话活动和文件接管。卸载时先看清卡片路径，确认后会删除用户插件目录下**这一个文件夹和其中所有文件**（默认保留 `plugin-data` 与 `view-data`）。管理页另提供带二次确认的独立 **清理插件数据** 入口，可按需彻底清空指定插件的私有数据与登录状态而不影响其他插件。程序旁或仓库中的外部目录只提供停用，点路径可定位源码。切换到扩展主题前的内置主题和跟随系统偏好按工作区保存。若启动异常，用 `asako-view.exe --safe-mode` 跳过扩展，移走问题插件后再正常启动。
 
 > **只启用可信来源。** 页面可以联网，声明 reader 的页面能看当前文档信息及选区。Rhai 脚本具备当前 Windows 用户的本机权限，能读写文件、联网和执行程序；context 不构成沙箱。停用和卸载不会撤销已写入的文件、主动修改的设置或已发出的请求。插件目录随备份打包；API 2 授权、接管规则和扩展主页不会随备份导入生效。页面数据 `view-data\` 和脚本数据 `plugin-data\` 按 ID 存放，卸载会保留，同 ID 重装后可再次使用；需自行备份。
 
@@ -101,6 +101,8 @@ button.onclick = () => host.postMessage({type:"selection", id:String(++seq), doc
 | dock / width | 仅 sidebar 可设。dock 为 left 或 right（默认）；width 为 180–960 逻辑像素的整数，省略则自适应。与扩展画布并排时不超过窗口宽度的 72%；在原生阅读器上方按侧栏叠加。 |
 | capabilities | 默认省略。仅支持 ["reader"]，允许页面访问前台阅读器的标题、页码、选区和导航。无需此能力也可读取自己的文件。 |
 | theme / entry | 主题 TOML、主脚本的相对路径。声明命令、钩子或 handler 时默认为 main.rhai。纯页面不必引入脚本。 |
+| `[gallery_provider]` | 1.4.0+ 可选。设置 `resolve = "resolve_page"` 声明动态图集单页解析入口，供 `open_dynamic_gallery` 在缓存未命中时按需解析短期图片地址。 |
+| `[[contributions]]` | 1.4.0+ 可选。静态声明原生界面插槽：`anchor` 支持 `reader.toolbar.more`、`file.context`、`selection.context`、`status.trailing`、`palette`；`target` 为同包 `"command:id"` 或 `"view:id"`（纯 Web 视图包无需脚本也可挂载按钮）；支持 `title_i18n` 四语回退及 `kinds`/`extensions`/`has_selection`/`editable`/`is_local`/`group`/`order` 条件过滤。 |
 | context | metadata（API 2 默认）只取元信息；selection 再取选区；document 再取文本。命令可单独覆盖；能用选区就不要复制全文。 |
 
 例如为上面的侧栏增加一个命令：把下面内容追加到清单，另建 main.rhai。只做这个命令也可以删除上面的 [[views]]、capabilities 并改用 launcher = "command:count"。
@@ -167,7 +169,29 @@ window.addEventListener("asako:active", () => {
 
 在入口脚本里同步注册 window.chrome.webview 的 message 监听器，通过 event.data 接收对象；发送时用 window.chrome.webview.postMessage(对象)，不要先 JSON.stringify。
 
-- **init**：页面就绪后收到，含 api、view、theme、language（zh-CN / zh-TW / en / ja）、colors（下节九个色值）、immersive（F10）、file（文件标签为 {name}，其他为 null）、peer（下文）、document（有 reader 且前台有原生文档时为 {id,title,kind,page,count,mode,zoomPercent,selectionVersion}，否则为 null）。页码从 1 开始。通过 new_view 创建时另有 launch。
+- **init**：页面就绪后收到，含 api、view、theme、language（zh-CN / zh-TW / en / ja）、colors（下节九个色值）、immersive（F10）、`capabilities`（1.4.0+ 运行时能力标记，如 `web_login`、`read_bytes`、`dynamic_gallery`，仅在宿主当前环境满足全部安全与运行时前提时为 `true`）、file（文件标签为 {name}，其他为 null）、peer（下文）、document（有 reader 且前台有原生文档时为 {id,title,kind,page,count,mode,zoomPercent,selectionVersion}，否则为 null）。页码从 1 开始。通过 new_view 创建时另有 launch。
+
+### 高速读取大文件（`window.asako.readBytes`，1.4.0+）
+
+CAD、3D 模型等大文件视图推荐调用 `await window.asako.readBytes({offset, length, signal})`（每次 1 至 1,048,576 字节）。当运行时支持 WebView2 `SharedBuffer`（`init.capabilities.read_bytes === true`）时，宿主直接通过只读共享内存投递二进制块（SDK 自动复制为可安全修改的普通 `ArrayBuffer` 并释放映射，省去 Base64 编解码），并在同句柄核对文件修订防止读中篡改；旧运行时自动无缝回退原有 `read` 路径。
+
+### 原生网页登录（`web_login`，1.4.0+）
+
+当扩展页 `init.capabilities.web_login === true` 时，可向用户提供内置网页登录入口：页面经 `await window.asako.invoke({op: "web_login"}, {signal, timeoutMs: 300000})` 调用已授权 handler，脚本检查未登录后返回唯一动作：
+
+```rust
+#{
+    action: "web_login",
+    url: "https://forums.example/login",
+    session: "forum",
+    cookie_url: "https://forums.example/index.php",
+    required_cookies: ["member_id", "pass_hash"],
+    allowed_origins: ["https://forums.example", "https://example"]
+}
+```
+
+- 宿主弹出完全独立的临时 `InPrivate` WebView2 窗口（不映射本地虚拟域、不注入 SDK/HostObjects/WebMessage，展示真实 ASCII 来源、插件信息与取消按钮），拒绝越界跳转、新窗口、下载、外部协议与证书异常；代理遵循与 `https_request` 相同的显式/默认策略且不静默改直连。
+- 等待期间低频通过 `CookieManager.GetCookies(cookie_url)` 按名单检查，凭据整批齐备后原子提交至本插件的对应 `session`（持久项沿用 DPAPI 加密），关闭登录窗并释放临时目录，随后对原请求仅回复一次 `{"ok": true}`。关窗返回 `cancelled`，超时返回 `Timeout`，同插件同会话同时仅允许一个登录。缺省能力标记时扩展应回退原有账号或临时 Cookie 入口。
 - **context**：可见时按变化推送上述状态（不重复发送 launch）。页码、缩放、选区和配对视图的变化都可触发，同一帧可能合并多次操作。selectionVersion 是当前页面的变化序号，切文档、修改正文、移动光标也可能递增。需要文字时再发 selection，不必轮询。
 - **reply**：{type:"reply", id, data} 或 {type:"reply", id, error}。请求使用唯一字符串 id，最多 128 字节。切换文档、取消或忙时可能返回 stale_document、stale_context、inactive、cancelled 或 busy。只把响应交回原页面；关页后不要等待回复。
 
@@ -266,6 +290,8 @@ soft = "#deedda"      # 柔和强调浅底
 | `"add_note"` | `note`（可选 `color`: `amber`/`sage`/`sky`/`rose`、`toast`） | 为当前 PDF/电子书划词选区添加高亮与批注（仅在有纸面选区时生效） |
 | `"open_file"` | `path` | 在 AsakoView 中打开指定文件 |
 | `"open_gallery"` | `paths`，可选 `page`；在线图集还可传 `title`、`headers`、`proxy` | 用原生看图器按指定顺序打开 1–10,000 张图片。可混排本地绝对路径和 HTTPS 图片，保留重复项，从第 `page` 张开始（默认 1），不混入目录里的其它图片。 |
+| `"open_dynamic_gallery"` | `chapter`、`count`（1–10,000）、`title`，可选 `page`、`session`、`proxy`、`prefetch`（`"none"`/`"next"`） | 1.4.0+。按固定总页数打开动态在线图集，仅在缓存未命中时回调 `[gallery_provider].resolve` 解析单页短期 URL 与请求头；登出或停用自动撤销。 |
+| `"web_login"` | `url`、`session`、`cookie_url`、`required_cookies`、`allowed_origins`（可选 `proxy`） | 1.4.0+。须为已授权前台视图 handler 的唯一动作；弹出隔离 WebView2 登录窗并在凭据齐备后原子写入本插件会话，完成后向原请求回复 `{"ok": true}`。 |
 | `"open_url"` | `url` | 调用系统默认浏览器打开网址 |
 | `"replace_selection"` | `text` | 替换当前可编辑文本文档中的选区内容 |
 | `"insert_text"` | `text` | 在当前文本光标处插入文字 |
@@ -274,7 +300,7 @@ soft = "#deedda"      # 柔和强调浅底
 | `"set_theme"` | `theme_id`（或 `id`） | 切换全局主题 |
 | `"set_view_mode"` | `mode`（`"reading"` / `"source"`） | 切换当前标签的阅览或源码模式 |
 | `"set_config"` | `key`, `value` | 调整受支持的配置项 |
-| `"run_command"` | `command`（或 `id`） | 触发内置命令 |
+| `"run_command"` | `command`（或 `id`） | 触发内置命令；1.4.0+ 推荐使用稳定命令 ID（如 `file.save`、`view.toggle_mode`、`reader.next`、`app.home`、`app.plugins`、`app.settings` 等），旧别名继续兼容。 |
 | `"open_view"` | `id` | 打开本包声明的视图 |
 | `"reply"` | `data` | 把可序列化的结果交回原来发起 invoke 的页面 |
 
@@ -302,6 +328,8 @@ fn read_chapter(ctx) {
 - **页清单**：纯本地仍用 `paths: [cover, first]`。网络页可用完整 HTTPS 字符串或 `#{url, headers}`，支持签名查询参数和无后缀地址。`title` 为可选标签标题（1–256 个字符，不能全为空白或含控制字符）；省略时显示「在线图集」。
 - **请求头**：图集公共 `headers` 只发给网络页，可设 `Referer`、`Origin`、`User-Agent`、`Accept`。单页同名头覆盖公共值，不区分大小写。`Cookie`、`Authorization` **只能逐页指定**。值须为非空、无控制字符的 ASCII 字符串，公共头和单页头各自的值合计最多 16 KiB。最多跟随 3 次 HTTPS 重定向，一旦主机或端口改变，就丢弃全部自定义头，跳回原站也不会恢复。
 - **按需加载**：每张网络图片限 32 MiB、45 秒（含重定向），需返回 HTTP 200 和实际的 JPEG、PNG、WebP 或 GIF 图片。临时缓存仅供本次阅读；在线图集不随会话恢复。签名过期时，插件应重新获取地址并传入上次读到的 `page`。需要离线保存时，仍可用 `https_download` 下载到自建目录，再打开本地清单。
+
+- **按需单页解析（`open_dynamic_gallery`，1.4.0+）**：若站点要求翻到某一页时才临时签发该页图片 URL（例如图床短时 token），无需提前拉全整章。在 `plugin.toml` 中声明 `[gallery_provider] resolve = "resolve_page"`，打开时返回 `#{ action: "open_dynamic_gallery", chapter: "ch-7", count: 500, page: 1, title: "第七话", session: "forum", prefetch: "none" }`。宿主仅在缓存未命中时于后台调用 `resolve_page(ctx)`（`ctx` 含 `chapter`、`page`、`reason`），返回 `#{ url, headers?, expires_at? }` 或结构化错误 `#{ error: "login_required" | "not_found" | "rate_limited", retry_after_ms? }`。默认 `prefetch: "none"` 不浪费配额，显式设为 `"next"` 才预取行进方向 1 页；登出或停用自动撤销整个图集会话。
 
 ### 先用 `https_request` 取章节目录
 

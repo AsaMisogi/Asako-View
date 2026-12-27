@@ -1,8 +1,9 @@
 //! 网络请求与下载策略。这里不读取配置、令牌或 Cookie，也不接受清单指定的任意 URL。
 use crate::{
     RELEASES, REPO, SIGNED, VERSION,
-    install::{self, Ready},
+    install::{self, InvalidPackage, Ready},
     package::*,
+    v2::*,
 };
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Hash, SHA256};
@@ -28,7 +29,7 @@ impl Source {
             Self::GitHub => task(""),
             Self::Mirror => task(MIRROR),
             Self::Auto => match task(MIRROR) {
-                Err(e) if !e.is::<Cancelled>() => task(""),
+                Err(e) if e.is::<FetchIssue>() || e.is::<InvalidPackage>() => task(""),
                 result => result,
             },
         }
@@ -41,11 +42,40 @@ pub struct Offer {
     pub full_size: u64,
     pub patch_size: Option<u64>,
     source: Source,
-    manifest: Manifest,
+    catalog: Catalog,
+    routes: Option<(UpdatePlan, UpdatePlan)>,
+    pub kind: InstallKind,
     signed: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+enum Catalog {
+    V1(Manifest),
+    V2(ManifestV2),
+}
+impl Catalog {
+    fn version(&self) -> &str {
+        match self {
+            Self::V1(m) => &m.version,
+            Self::V2(m) => &m.version,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadChoice {
+    Recommended,
+    Full,
+}
 impl Offer {
+    /// v1 没有文件级目标和安装器信息，仍使用 patch_size / full_size 与旧的签名链。
+    pub fn plan(&self, choice: DownloadChoice) -> Option<&UpdatePlan> {
+        let (recommended, full) = self.routes.as_ref()?;
+        Some(if choice == DownloadChoice::Full {
+            full
+        } else {
+            recommended
+        })
+    }
     /// 下载源只影响传输路线，不改变已经验证的清单。失效后可沿新路线重新下载同一版本。
     pub fn set_source(&mut self, source: Source) {
         self.source = source;
@@ -76,8 +106,8 @@ fn fetch_issue(error: ureq::Error, small: bool) -> anyhow::Error {
 }
 
 /// 只通过 HTTPS 请求公开资产。API 元数据作为未签名开发构建的信任根，禁止重定向。
-fn get(url: &str, api: bool, small: bool) -> Result<ureq::Body> {
-    let agent = ureq::Agent::config_builder()
+fn agent(api: bool, small: bool) -> ureq::Agent {
+    ureq::Agent::config_builder()
         .user_agent(concat!("AsakoView/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .max_redirects(if api { 0 } else { 5 })
@@ -91,7 +121,9 @@ fn get(url: &str, api: bool, small: bool) -> Result<ureq::Body> {
                 .build(),
         )
         .build()
-        .new_agent();
+        .new_agent()
+}
+fn get(agent: &ureq::Agent, url: &str, small: bool) -> Result<ureq::Body> {
     let res = agent.get(url).call().map_err(|e| fetch_issue(e, small))?;
     ensure!(res.status().as_u16() == 200, FetchIssue::Network);
     Ok(res.into_body())
@@ -110,9 +142,9 @@ struct PublicAsset {
     digest: Option<String>,
 }
 
-fn public_release() -> Result<(String, Blob)> {
+fn public_release() -> Result<(String, Blob, bool)> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let raw = get(&url, true, true)?
+    let raw = get(&agent(true, true), &url, true)?
         .with_config()
         .limit(512 * 1024)
         .read_to_vec()
@@ -126,7 +158,8 @@ fn public_release() -> Result<(String, Blob)> {
     let asset = release
         .assets
         .iter()
-        .find(|a| a.name == MANIFEST)
+        .find(|a| a.name == MANIFEST_V2)
+        .or_else(|| release.assets.iter().find(|a| a.name == MANIFEST))
         .context(FetchIssue::NoRelease)?;
     let digest = asset
         .digest
@@ -139,35 +172,112 @@ fn public_release() -> Result<(String, Blob)> {
             size: asset.size,
             sha256: digest.into(),
         },
+        asset.name == MANIFEST_V2,
     ))
+}
+
+/// 只有目标资产确实不存在时才回退。损坏的 v2、超时和限流不能解释成“旧发行版”。
+fn prefer_v2<T>(mut read: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    match read(true) {
+        Err(e) if e.downcast_ref::<FetchIssue>() == Some(&FetchIssue::NoRelease) => read(false),
+        other => other,
+    }
 }
 
 pub fn check(source: Source) -> Result<Option<Offer>> {
     let key = option_env!("ASAKOVIEW_UPDATE_KEY");
-    // 开发构建必须由官方 API 确认仓库和摘要后才能把公开链接交给镜像。
-    let (path, trusted) = if SIGNED {
-        ("latest/download".into(), None)
+    let trusted = if SIGNED {
+        None
     } else {
-        let (tag, archive) = public_release()?;
-        (format!("download/v{tag}"), Some((tag, archive)))
+        Some(public_release()?)
     };
-    let (m, signed) = source.try_routes(|prefix| {
-        let url = format!("{prefix}{RELEASES}/{path}/{MANIFEST}");
-        let raw = get(&url, false, true)?
-            .with_config()
-            .limit(64 * 1024)
-            .read_to_vec()
-            .context(FetchIssue::Network)?;
-        if let Some((_, blob)) = &trusted {
-            blob.verify(&raw)?;
-        }
-        let m = manifest(&raw, key)?;
-        if let Some((version, _)) = &trusted {
-            ensure!(version == &m.version, "清单与正式发布版本不一致");
-        }
-        Ok((m, raw))
-    })?;
-    offer(m, signed, source, &install::root()?, VERSION)
+    let path = match &trusted {
+        Some((tag, ..)) => format!("download/v{tag}"),
+        None => "latest/download".into(),
+    };
+    let client = agent(false, true);
+    let read = |v2: bool| {
+        let (name, limit) = if v2 {
+            (MANIFEST_V2, MAX_MANIFEST)
+        } else {
+            (MANIFEST, 65536)
+        };
+        let mut invalid = false;
+        source.try_routes(|prefix| {
+            let url = format!("{prefix}{RELEASES}/{path}/{name}");
+            let response = get(&client, &url, true);
+            if invalid && response.is_err() {
+                anyhow::bail!("更新清单校验失败，无法从官方源确认");
+            }
+            let raw = response?
+                .with_config()
+                .limit(limit)
+                .read_to_vec()
+                .context(FetchIssue::Network)?;
+            let validate = || -> Result<_> {
+                if let Some((_, blob, _)) = &trusted {
+                    blob.verify(&raw)?;
+                }
+                let m = if v2 {
+                    Catalog::V2(ManifestV2::parse(&raw, key)?)
+                } else {
+                    Catalog::V1(manifest(&raw, key)?)
+                };
+                if let Some((tag, ..)) = &trusted {
+                    ensure!(tag == m.version(), "清单与正式发布版本不一致");
+                }
+                Ok(m)
+            };
+            let result = validate()
+                .inspect_err(|_| invalid = true)
+                .context(InvalidPackage)?;
+            Ok((result, raw))
+        })
+    };
+    let (catalog, signed) = match &trusted {
+        Some((_, _, v2)) => read(*v2)?,
+        None => prefer_v2(read)?,
+    };
+    // 没有新版时不做磁盘写权限探测、不扫描文件，也不读取助手资源。
+    if version(catalog.version())? <= version(VERSION)? {
+        return Ok(None);
+    }
+    let root = install::root()?;
+    let kind = install::install_kind();
+    match catalog {
+        Catalog::V2(m) => offer_v2(m, signed, source, &root, kind, install::helper(&root)),
+        Catalog::V1(m) => offer(m, signed, source, &root, VERSION, kind),
+    }
+}
+
+fn offer_v2(
+    m: ManifestV2,
+    signed: Vec<u8>,
+    source: Source,
+    root: &Path,
+    kind: InstallKind,
+    helper: HelperKind,
+) -> Result<Option<Offer>> {
+    if version(&m.version)? <= version(VERSION)? {
+        return Ok(None);
+    }
+    let full = full_plan(&m, kind);
+    let recommended = if kind == InstallKind::ManualOnly {
+        full.clone()
+    } else {
+        plan(&m, kind, helper, &inventory(root, &m))
+    };
+    Ok(Some(Offer {
+        version: m.version.clone(),
+        full_size: full.bytes(),
+        patch_size: matches!(recommended, UpdatePlan::Incremental { .. })
+            .then(|| recommended.bytes()),
+        kind,
+        source,
+        signed,
+        catalog: Catalog::V2(m),
+        routes: Some((recommended, full)),
+    }))
 }
 
 fn offer(
@@ -176,6 +286,7 @@ fn offer(
     source: Source,
     root: &Path,
     current: &str,
+    kind: InstallKind,
 ) -> Result<Option<Offer>> {
     if version(&m.version)? <= version(current)? {
         return Ok(None);
@@ -184,12 +295,18 @@ fn offer(
     let patch_size = m
         .delta
         .as_ref()
-        .filter(|d| d.from == current && d.archive.size < m.full.size)
+        .filter(|d| {
+            kind != InstallKind::ManualOnly
+                && (kind != InstallKind::Installed
+                    || install::helper(root) != HelperKind::Unavailable)
+                && d.from == current
+                && d.archive.size < m.full.size
+        })
         .filter(|d| {
             FILES
                 .iter()
                 .zip(&d.base)
-                .all(|(name, blob)| read_file(root, name, blob).is_ok())
+                .all(|(name, blob)| blob.check(&root.join(name)).is_ok())
         })
         .map(|d| d.archive.size);
     Ok(Some(Offer {
@@ -197,13 +314,15 @@ fn offer(
         full_size: m.full.size,
         patch_size,
         source,
-        manifest: m,
+        catalog: Catalog::V1(m),
+        routes: None,
+        kind,
         signed,
     }))
 }
 
 #[derive(Debug)]
-struct Cancelled;
+pub struct Cancelled;
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "下载已取消")
@@ -216,7 +335,7 @@ fn receive(
     mut input: impl Read,
     dest: &Path,
     blob: &Blob,
-    progress: &mut impl FnMut(u64, u64) -> bool,
+    progress: &mut Progress<'_>,
 ) -> Result<()> {
     let mut output = File::create(dest)?;
     let mut digest = Hash::new(&SHA256);
@@ -228,7 +347,7 @@ fn receive(
             break;
         }
         size += n as u64;
-        ensure!(size <= blob.size, "更新包超过清单大小");
+        ensure!(size <= blob.size, InvalidPackage);
         output.write_all(&buf[..n])?;
         digest.update(&buf[..n]);
         if !progress(size, blob.size) {
@@ -237,7 +356,7 @@ fn receive(
     }
     ensure!(
         size == blob.size && hex::encode(digest.finish()) == blob.sha256,
-        "更新包校验失败"
+        InvalidPackage
     );
     output.sync_all()?;
     Ok(())
@@ -246,99 +365,298 @@ fn receive(
 pub fn download(
     offer: &Offer,
     full: bool,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> Result<Ready> {
+    download_with_source(
+        offer,
+        if full {
+            DownloadChoice::Full
+        } else {
+            DownloadChoice::Recommended
+        },
+        offer.source,
+        progress,
+    )
+}
+
+/// 在任务开始时读取当前线路，不把检查更新时的设置锁死到旧 Offer。
+pub fn download_with_source(
+    offer: &Offer,
+    choice: DownloadChoice,
+    source: Source,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<Ready> {
     let root = install::root()?;
-    let can_install = install::replaceable(&root);
-    let base = staging_base(&root, can_install)?;
+    ensure!(
+        offer.kind == install::install_kind(),
+        "安装目录状态已变化，请重新检查更新"
+    );
+    // 多个独立件共用一个连接池，不逐文件重建 TLS 会话。
+    let client = agent(false, false);
     prepare(
         offer,
-        full,
+        choice,
         &root,
-        &base,
-        can_install,
-        |name, blob, dest| {
-            let url = format!("{RELEASES}/download/v{}/{name}", offer.manifest.version);
-            offer.source.try_routes(|prefix| {
-                if !progress(0, blob.size) {
-                    return Err(Cancelled.into());
-                }
-                let mut body = get(&format!("{prefix}{url}"), false, false)?;
-                receive(body.as_reader(), dest, blob, &mut progress)
-            })?;
-            if !progress(blob.size, blob.size) {
-                return Err(Cancelled.into());
-            }
-            Ok(())
+        &mut progress,
+        |name, blob, path, progress| {
+            let url = format!("{RELEASES}/download/v{}/{name}", offer.catalog.version());
+            source.try_routes(|prefix| {
+                poll(&mut || progress(0, blob.size))?;
+                let mut body = get(&client, &format!("{prefix}{url}"), false)?;
+                receive(body.as_reader(), path, blob, &mut *progress)
+            })
         },
     )
 }
 
-/// 受保护的安装版先在个人目录重建完整文件，下载和差分计算都不需要提权。
-fn staging_base(root: &Path, can_install: bool) -> Result<std::path::PathBuf> {
-    if can_install && !install::installed(root) {
-        return Ok(root.to_owned());
+type Progress<'a> = dyn FnMut(u64, u64) -> bool + 'a;
+/// 下载和重建共用同一取消令牌。重建时进度停留在实际收到的字节数，不虚增传输量。
+struct Transfer<'a, F> {
+    got: u64,
+    total: u64,
+    progress: &'a mut Progress<'a>,
+    fetch: F,
+}
+impl<F: FnMut(&str, &Blob, &Path, &mut Progress<'_>) -> Result<()>> Transfer<'_, F> {
+    fn active(&mut self) -> bool {
+        (self.progress)(self.got, self.total)
     }
-    let dir = install::downloads()?;
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    fn get(&mut self, dir: &Path, asset: &Asset) -> Result<std::path::PathBuf> {
+        poll(&mut || self.active())?;
+        let path = dir.join(&asset.filename);
+        (self.fetch)(&asset.filename, &asset.blob, &path, &mut |n, _| {
+            (self.progress)(self.got + n, self.total)
+        })?;
+        self.got += asset.blob.size;
+        poll(&mut || self.active())?;
+        Ok(path)
+    }
 }
 
 fn prepare(
     offer: &Offer,
-    full: bool,
+    choice: DownloadChoice,
     root: &Path,
-    base: &Path,
-    can_install: bool,
-    fetch: impl FnOnce(&str, &Blob, &Path) -> Result<()>,
+    progress: &mut Progress<'_>,
+    fetch: impl FnMut(&str, &Blob, &Path, &mut Progress<'_>) -> Result<()>,
 ) -> Result<Ready> {
-    let m = &offer.manifest;
-    let use_patch = !full && offer.patch_size.is_some();
-    let delta = m.delta.as_ref().filter(|_| use_patch);
-    let (name, blob) = match delta {
-        Some(d) => (patch_name(&d.from, &m.version), &d.archive),
-        None => (full_name(&m.version), &m.full),
+    let total = if choice == DownloadChoice::Full {
+        offer.full_size
+    } else {
+        offer.patch_size.unwrap_or(offer.full_size)
+    };
+    let mut tx = Transfer {
+        got: 0,
+        total,
+        progress,
+        fetch,
+    };
+
+    let base = if offer.kind == InstallKind::PortableWritable {
+        root.to_path_buf()
+    } else {
+        let path = install::downloads()?;
+        fs::create_dir_all(&path)?;
+        path
     };
     let dir = tempfile::Builder::new()
         .prefix(".asakoview-update-")
-        .tempdir_in(base)
+        .tempdir_in(&base)
         .context("无法创建临时更新目录，请检查可用空间与写入权限")?;
-    let path = dir.path().join(install::NEW);
-    fs::create_dir(&path)?;
-    let archive = dir.path().join(name.clone());
-    fetch(&name, blob, &archive)?;
-    stage(&archive, m, delta, root, &path)?;
-    if can_install {
-        fs::write(dir.path().join(MANIFEST), &offer.signed)?;
-        fs::remove_file(archive)?;
-    } else if !use_patch {
-        fs::rename(archive, path.join(name))?;
-    }
+    let stage_dir = dir.path();
+    // 旧 App 把 path 当作文件夹打开，因此只把交付件放到这个子目录。
+    // 重建结果永远位于另一个内部目录，v2 使用无可执行后缀的编号文件。
+    let create = |name: &str| -> Result<_> {
+        let path = stage_dir.join(name);
+        fs::create_dir(&path)?;
+        Ok(path)
+    };
+    let (path, can_install) = match &offer.catalog {
+        Catalog::V1(m) => {
+            fs::write(stage_dir.join(MANIFEST), &offer.signed)?;
+            let delta = m
+                .delta
+                .as_ref()
+                .filter(|_| choice == DownloadChoice::Recommended && offer.patch_size.is_some());
+            // v1 只能证明便携 ZIP 的来源，不能将它当作安装器或在安装版展示临时阅读器。
+            let can_install = offer.kind == InstallKind::PortableWritable
+                || (offer.kind == InstallKind::Installed
+                    && delta.is_some()
+                    && install::helper(root) != HelperKind::Unavailable);
+            ensure!(
+                can_install || delta.is_none(),
+                "维护助手状态已改变，请重新检查更新"
+            );
+            let path = create(if can_install { "v1" } else { "manual" })?;
+            let asset = match delta {
+                Some(d) => Asset {
+                    filename: patch_name(&d.from, &m.version),
+                    blob: d.archive.clone(),
+                },
+                None => Asset {
+                    filename: full_name(&m.version),
+                    blob: m.full.clone(),
+                },
+            };
+            let archive = tx.get(&path, &asset)?;
+            if can_install {
+                stage(
+                    &archive,
+                    m,
+                    delta,
+                    root,
+                    &create(install::NEW)?,
+                    &mut || tx.active(),
+                )?;
+            }
+            (path, can_install)
+        }
+        Catalog::V2(m) => {
+            fs::write(stage_dir.join(MANIFEST_V2), &offer.signed)?;
+            match offer.plan(choice).unwrap() {
+                UpdatePlan::ManualDownload(asset) => {
+                    let path = create("manual")?;
+                    tx.get(&path, asset)?;
+                    (path, false)
+                }
+                UpdatePlan::FullSetup(asset) => {
+                    let path = create("setup")?;
+                    tx.get(&path, asset)?;
+                    (path, true)
+                }
+                UpdatePlan::FullPortable(asset) => {
+                    let path = create("portable")?;
+                    let archive = tx.get(&path, asset)?;
+                    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+                    let output = create(install::PAYLOAD)?;
+                    for (i, t) in m.targets.iter().enumerate() {
+                        extract(
+                            &mut zip,
+                            &t.role,
+                            &output.join(format!("{i}.bin")),
+                            &t.blob,
+                            &mut || tx.active(),
+                        )?;
+                    }
+                    (path, true)
+                }
+                UpdatePlan::Incremental {
+                    files,
+                    legacy_manifest,
+                } => {
+                    let legacy = legacy_manifest.is_some();
+                    let path = create(if legacy { "legacy" } else { "incremental" })?;
+                    let output = create(if legacy {
+                        install::NEW
+                    } else {
+                        install::PAYLOAD
+                    })?;
+                    if let Some(a) = legacy_manifest {
+                        let raw = fs::read(tx.get(stage_dir, a)?)?;
+                        ensure!(
+                            m.compatible(&manifest(&raw, option_env!("ASAKOVIEW_UPDATE_KEY"))?),
+                            "旧助手清单不兼容"
+                        );
+                    }
+                    for (i, (t, f)) in m.targets.iter().zip(files).enumerate() {
+                        let src = root.join(&t.role);
+                        let dest = if legacy {
+                            output.join(&t.role)
+                        } else {
+                            output.join(format!("{i}.bin"))
+                        };
+                        match &f.action {
+                            FileAction::Keep => {
+                                // 旧助手要求两份完整输入；新助手锁内复验 Keep，不复制未变化文件。
+                                if legacy && FILES.contains(&t.role.as_str()) {
+                                    rebuild(&dest, &t.blob, &mut || tx.active(), |w| {
+                                        std::io::copy(&mut File::open(&src)?, w)
+                                    })?;
+                                } else {
+                                    ensure!(
+                                        Blob::hash_stream(File::open(&src)?, &mut || tx.active())?
+                                            == t.blob,
+                                        "本地文件已变更，请重新检查更新"
+                                    );
+                                }
+                            }
+                            FileAction::Patch(d) => {
+                                let file = tx.get(&path, &d.archive)?;
+                                let base = baseline(&src, &d.source(), &mut || tx.active())?;
+                                patch(
+                                    &mut zip::ZipArchive::new(File::open(file)?)?,
+                                    &t.role,
+                                    &base,
+                                    &dest,
+                                    &t.blob,
+                                    &mut || tx.active(),
+                                )?;
+                            }
+                            FileAction::DownloadFile(a) => {
+                                let file = tx.get(&path, a)?;
+                                extract(
+                                    &mut zip::ZipArchive::new(File::open(file)?)?,
+                                    &t.role,
+                                    &dest,
+                                    &t.blob,
+                                    &mut || tx.active(),
+                                )?;
+                            }
+                        }
+                    }
+                    (path, true)
+                }
+            }
+        }
+    };
+    ensure!(tx.got == total, "下载计划与实际附件长度不一致");
+    poll(&mut || tx.active())?;
     let _ = dir.keep();
     Ok(Ready { path, can_install })
 }
 
-/// 离线验收只把网络输入换为本地发行附件；公钥、签名、差分、文件校验与重启走正式路径。
 #[cfg(feature = "publisher")]
 pub fn offline_patch(release: &Path) -> Result<Ready> {
+    offline(release, DownloadChoice::Recommended)
+}
+#[cfg(feature = "publisher")]
+pub fn offline(release: &Path, choice: DownloadChoice) -> Result<Ready> {
     let root = install::root()?;
     ensure!(install::replaceable(&root), "未在可更新的隔离目录");
-    let signed = fs::read(release.join(MANIFEST))?;
     let key = option_env!("ASAKOVIEW_UPDATE_KEY").context("缺少测试公钥")?;
-    let m = manifest(&signed, Some(key))?;
-    let offer = offer(m, signed, Source::Auto, &root, VERSION)?.context("目标并非新版")?;
-    ensure!(offer.patch_size.is_some(), "差分补丁不可用");
+    let kind = install::install_kind();
+    let offer = if release.join(MANIFEST_V2).is_file() {
+        let raw = fs::read(release.join(MANIFEST_V2))?;
+        offer_v2(
+            ManifestV2::verify(&raw, key)?,
+            raw,
+            Source::Auto,
+            &root,
+            kind,
+            install::helper(&root),
+        )?
+    } else {
+        let raw = fs::read(release.join(MANIFEST))?;
+        offer(
+            manifest(&raw, Some(key))?,
+            raw,
+            Source::Auto,
+            &root,
+            VERSION,
+            kind,
+        )?
+    }
+    .context("目标并非新版")?;
+    ensure!(
+        choice == DownloadChoice::Full || offer.patch_size.is_some(),
+        "差分补丁不可用"
+    );
     prepare(
         &offer,
-        false,
+        choice,
         &root,
-        &staging_base(&root, true)?,
-        true,
-        |name, blob, dest| {
-            receive(File::open(release.join(name))?, dest, blob, &mut |_, _| {
-                true
-            })
-        },
+        &mut |_, _| true,
+        |name, blob, dest, progress| receive(File::open(release.join(name))?, dest, blob, progress),
     )
 }
 

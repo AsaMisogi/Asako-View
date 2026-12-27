@@ -501,7 +501,10 @@ async function load(file) {
           && data.offset === offset, "failed");
         size = data.size;
         check(size <= MAX_SIZE, "large");
-        bytes = Uint8Array.from(atob(data.base64), ch => ch.charCodeAt(0));
+        // atob 每个字符正好对应一个字节。直接填入定长缓冲，避免为每个字节调用回调。
+        const binary = atob(data.base64);
+        bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       } else {
         check(size <= MAX_SIZE, "large");
         bytes = new Uint8Array(await file.slice(offset,offset+CHUNK).arrayBuffer());

@@ -1,4 +1,4 @@
-use crate::{renderer, save, text};
+use crate::{SaveTargetExpectation, renderer, save, text};
 use anyhow::{Context, Result, bail, ensure};
 use asakoview_core::annotation::{LocalMark, NativeLayer};
 use asakoview_core::{
@@ -120,7 +120,7 @@ enum Job {
     Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
     Save(
         DocumentId,
-        Option<(PathBuf, Option<save::Stamp>)>,
+        Option<(PathBuf, SaveTargetExpectation)>,
         NativeLayer,
         Vec<LocalMark>,
         Tx<()>,
@@ -208,7 +208,8 @@ impl PdfEngine {
         }
         rx
     }
-    /// None 表示明确写回原书。Some 表示副本，不允许以不同的拼写指向源文件。
+    /// 兼容旧调用者，在调用时取得副本版本。已持有确认基线或只允许新建时，
+    /// 请使用 save_annotations_with_target，避免在确认后重新采样。
     pub fn save_annotations(
         &self,
         id: DocumentId,
@@ -217,7 +218,7 @@ impl PdfEngine {
         marks: Vec<LocalMark>,
     ) -> Reply<()> {
         let copy = match copy
-            .map(|p| asakoview_core::storage::version(&p).map(|v| (p, v)))
+            .map(|p| asakoview_core::storage::version(&p).map(|v| (p, v.into())))
             .transpose()
         {
             Ok(copy) => copy,
@@ -227,6 +228,17 @@ impl PdfEngine {
                 return rx;
             }
         };
+        self.save_annotations_with_target(id, copy, layer, marks)
+    }
+    /// None 仅用于写回原书（沿用打开或上次写回的版本）；Some 必须提供副本
+    /// 路径及其确认时的写入意图。副本即使经别名指向原书也不允许覆盖。
+    pub fn save_annotations_with_target(
+        &self,
+        id: DocumentId,
+        copy: Option<(PathBuf, SaveTargetExpectation)>,
+        layer: NativeLayer,
+        marks: Vec<LocalMark>,
+    ) -> Reply<()> {
         self.submit(Priority::VisibleTile, |tx| {
             Job::Save(id, copy, layer, marks, tx)
         })

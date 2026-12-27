@@ -826,6 +826,7 @@ impl WorkspaceWindow {
         }
         if self.space || e.button == MouseButton::Middle {
             self.space_tap = None;
+            self.drag_button = e.button;
             self.drag = Some(Drag::FlowPan(id, e.position));
             cx.notify();
             return;

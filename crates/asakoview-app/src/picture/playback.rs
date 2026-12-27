@@ -292,7 +292,8 @@ fn run(
 
 pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>) -> gpui::Task<()> {
     let color = pic(cx, id).assets[&path].color.clone();
-    let backing = pic(cx, id).assets[&path].remote.clone();
+    // 只有真正的播放线程才需要跨帧钉住输入。静图探测结束便删除临时文件。
+    let backing = pic_mut(cx, id).assets.get_mut(&path).unwrap().remote.take();
     let orientation = pic(cx, id).orientation;
     cx.spawn(async move |_, cx| {
         let (tx, rx) = async_channel::bounded(1);
@@ -306,6 +307,19 @@ pub(super) fn start(id: TabId, path: PathBuf, cx: &mut Context<WorkspaceWindow>)
                 async move { asakoview_image::timeline(&source, || !live.is_closed()) },
             )
             .await;
+        if matches!(index, Ok(None)) {
+            cx.update(|cx| {
+                if let Some(a) = state(cx)
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(TabEntry::picture_mut)
+                    .and_then(|p| p.assets.get_mut(&path))
+                {
+                    a.known_still = true;
+                }
+            });
+            return;
+        }
         let Ok(Some(index)) = index else { return };
         let timeline = Arc::new(index);
         let (send, commands) = mpsc::channel();

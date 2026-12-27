@@ -1,55 +1,124 @@
 #Requires -Version 7.2
-# 独立编译前后两版探针。临时 RSA 仅在内存中存在，既不写证书库，也不向远端发布。
+# 临时 RSA 只在内存中。三个独立 PE 与两个真实历史基线；不写证书库、卸载登记、关联或偏好。
+# -Installed 使用编译期固定的隔离安装根；再传 -Iscc 可连跑完整 Setup 的提权交接。
 [CmdletBinding()]
-param([switch] $Installed)
+param([switch] $Installed, [string] $Iscc)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
 Push-Location (Split-Path $PSScriptRoot -Parent)
 $oldKey, $oldVariant = $env:ASAKOVIEW_UPDATE_KEY, $env:ASAKOVIEW_QA_NEXT
-$oldLocal = $env:LOCALAPPDATA
+$oldLocal, $oldRoot = $env:LOCALAPPDATA, $env:ASAKOVIEW_QA_ROOT
 $rsa = [Security.Cryptography.RSA]::Create(2048)
 try {
     $qa = (New-Item -Type Directory -Path "target/update-qa-$([guid]::NewGuid().ToString('N'))").FullName
     $env:ASAKOVIEW_UPDATE_KEY = [Convert]::ToHexString($rsa.ExportRSAPublicKey())
-    $env:ASAKOVIEW_QA_NEXT = $null
-    $old = Join-Path $qa 'old'
+    $old = Join-Path $qa '旧 版'
+    $mid = Join-Path $qa 'middle'
     $next = Join-Path $qa 'next'
-    foreach ($dir in @($old, $next)) {
+    $env:ASAKOVIEW_QA_ROOT = if ($Installed) { $old } else { $null }
+    $env:LOCALAPPDATA = (New-Item -Type Directory -Path "$qa/本地 数据").FullName
+    $bases = @()
+    foreach ($dir in @($old, $mid, $next)) {
         $null = New-Item -Type Directory -Path "$dir/package" -Force
+        $null = New-Item -Type Directory -Path "$dir/sign"
         Set-Content -LiteralPath "$dir/fixture" -Value 'keep'
-        if ($dir -eq $next) { $env:ASAKOVIEW_QA_NEXT = '1' }
-        cargo build --locked -p asakoview-update --features publisher --example update-probe --target-dir target/update-qa-build
+        $env:ASAKOVIEW_QA_NEXT = if ($dir -eq $next) { '9999.0.0' } elseif ($dir -eq $mid) { '9998.0.0' } else { $null }
+        cargo build --locked -p asakoview-update --features update-fixture --example update-probe --target-dir target/update-qa-build
         if ($LASTEXITCODE) { throw '探针编译失败' }
         Copy-Item -LiteralPath 'target/update-qa-build/debug/examples/update-probe.exe' -Destination "$dir/asako-view.exe"
         Copy-Item -LiteralPath 'runtime/pdfium.dll' -Destination $dir
-        $options = @('pack')
-        if ($dir -eq $next) { $options += "$old/package" }
-        & "$dir/asako-view.exe" @options
+        Copy-Item -LiteralPath 'runtime/PDFium' -Destination $dir -Recurse
+        & "$dir/asako-view.exe" pack @bases
         if ($LASTEXITCODE) { throw '打包失败' }
+        if ($dir -eq $next -and $Installed -and $Iscc) {
+            # 输入路径写死到本轮临时目录，不含 [Run]、注册表、卸载程序或任何用户设置。
+            $iss = @"
+[Setup]
+AppId=AsakoView.Isolated.Update
+AppName=AsakoView QA
+AppVersion=9999.0.0
+VersionInfoVersion=9999.0.0.0
+PrivilegesRequired=lowest
+UsePreviousAppDir=no
+CreateUninstallRegKey=no
+Uninstallable=no
+DefaultDirName=$old
+OutputDir=$next\package
+OutputBaseFilename=AsakoView-v9999.0.0-Setup-x64
+CloseApplications=no
+RestartApplications=no
+[CustomMessages]
+UpdateBlocked=Blocked
+AskExit=Exit
+ReaderBusy=Busy
+ComponentBusy=Busy
+[Files]
+Source: "$next\asako-view.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "$next\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "$next\PDFium\*"; DestDir: "{app}\PDFium"; Flags: ignoreversion recursesubdirs
+[Code]
+function ExistingInstall(var Dir: String): Boolean;
+begin
+  Dir := '$old';
+  Result := True;
+end;
+#include "$PSScriptRoot\installer-lifecycle.iss"
+"@
+            Set-Content -LiteralPath "$qa/setup.iss" -Value $iss -Encoding utf8
+            & $Iscc /Q /DVersion=9999.0.0 "$qa/setup.iss"
+            if ($LASTEXITCODE) { throw '隔离安装器编译失败' }
+        }
         Write-UpdateManifest $rsa "$dir/package"
+        & "$dir/asako-view.exe" finalize "$dir/sign"
+        if ($LASTEXITCODE) { throw '生成 v2 清单失败' }
+        Write-UpdateManifest $rsa "$dir/sign"
+        Move-Item -LiteralPath "$dir/sign/update.json" -Destination "$dir/package/update-v2.json"
+        & "$dir/asako-view.exe" verify @bases
+        if ($LASTEXITCODE) { throw '验签或全路线还原失败' }
+        $bases += "$dir/package"
     }
+    $legacy = (Get-Content -LiteralPath "$next/package/update.json" -Raw | ConvertFrom-Json).payload | ConvertFrom-Json
+    if ($legacy.delta.from -ne '9998.0.0') { throw '旧版未选择最新基线' }
     if ($Installed) {
-        # 模拟安装目录和个人下载目录分离。助手走和正式版相同的系统授权、验签及回执路径。
-        cargo build --locked -p asakoview-update --bin asakoview-maintenance --target-dir target/update-qa-build
-        if ($LASTEXITCODE) { throw '系统安装版更新助手编译失败' }
+        cargo build --locked -p asakoview-update --features update-fixture --bin asakoview-maintenance --target-dir target/update-qa-build
+        if ($LASTEXITCODE) { throw '维护助手编译失败' }
         Copy-Item -LiteralPath 'target/update-qa-build/debug/asakoview-maintenance.exe' -Destination $old
-        $env:LOCALAPPDATA = (New-Item -Type Directory -Path "$qa/本地 数据").FullName
+        if ($Iscc) {
+            & "$old/asako-view.exe" check-setup "$next/package"
+            if ($LASTEXITCODE) { throw '安装版完整包损坏检测失败' }
+        }
+    } else {
+        # DLL 缺失时仍必须能打 EXE 补丁，并从独立件补齐引擎。
+        Remove-Item -LiteralPath "$old/pdfium.dll"
     }
-    & "$old/asako-view.exe" upgrade "$next/package"
-    if ($LASTEXITCODE) { throw '未能启动升级' }
-    $limit = [DateTime]::UtcNow.AddSeconds(25)
-    do {
-        Start-Sleep -Milliseconds 160
-        $stage = Get-ChildItem -LiteralPath $old -Directory -Filter '.asakoview-update-*' -Force | Select-Object -First 1
-        $receipt = if ($Installed -and $stage) { "$env:LOCALAPPDATA/AsakoView/updates/$($stage.Name)" } else { "$stage" }
-        if ($stage -and (Test-Path -LiteralPath "$stage/update-error.txt")) { throw (Get-Content -LiteralPath "$stage/update-error.txt") }
-        if ([DateTime]::UtcNow -gt $limit) { throw "未收到启动回执，检查 $old" }
-    } until ($stage -and (Test-Path -LiteralPath "$receipt/started"))
-    if (!(Test-Path -LiteralPath "$old/new-started") -or !(Test-Path -LiteralPath "$stage/previous/asako-view.exe") -or (Get-Content -LiteralPath "$old/fixture") -ne 'keep') { throw '启动、备份或用户文件保留失败' }
-    Get-ChildItem -LiteralPath "$next/package" | Select-Object Name,Length
-    Write-Host "已验签、增量安装、新版回执、保留旧版和旁侧文件：$old"
+    function Exercise([string] $Mode, [string] $Target, [string] $Expected) {
+        $stageRoot = if ($Installed) { "$env:LOCALAPPDATA/AsakoView/updates" } else { $old }
+        $prior = @(Get-ChildItem -LiteralPath $stageRoot -Directory -Filter '.asakoview-update-*' -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+        & "$old/asako-view.exe" $Mode "$Target/package"
+        if ($LASTEXITCODE) { throw "未能启动 $Mode 升级" }
+        $limit = [DateTime]::UtcNow.AddSeconds(90)
+        do {
+            Start-Sleep -Milliseconds 160
+            $stage = Get-ChildItem -LiteralPath $stageRoot -Directory -Filter '.asakoview-update-*' -Force | Where-Object { $_.Name -notin $prior } | Select-Object -First 1
+            if ($stage -and (Test-Path -LiteralPath "$stage/update-error.txt")) { throw (Get-Content -LiteralPath "$stage/update-error.txt") }
+            if ([DateTime]::UtcNow -gt $limit) { throw "未收到启动回执，检查 $old" }
+        } until ($stage -and (Test-Path -LiteralPath "$stage/started"))
+        if (($Mode -eq 'upgrade' -or !$Installed) -and !(Test-Path -LiteralPath "$old/$($stage.Name)/previous/asako-view.exe")) { throw '缺少原文件备份' }
+        if ((Get-Content -LiteralPath "$old/new-started") -ne $Expected -or
+            (Get-Item -LiteralPath "$old/asako-view.exe").VersionInfo.FileVersionRaw -ne [version]"$Expected.0" -or
+            !(Test-Path -LiteralPath "$old/pdfium.dll") -or (Get-Content -LiteralPath "$old/fixture") -ne 'keep') { throw '启动、版本或用户文件保留失败' }
+        Write-Host "$Mode → $Expected OK"
+    }
+    if (!$Installed -or $Iscc) {
+        Exercise upgrade $mid '9998.0.0'
+        Exercise full $next '9999.0.0'
+    } else {
+        Exercise upgrade $next '9999.0.0'
+    }
+    Write-Host "已验证双清单、历史直达、安装和回执：$qa"
 } finally {
     $env:LOCALAPPDATA = $oldLocal
+    $env:ASAKOVIEW_QA_ROOT = $oldRoot
     $rsa.Dispose()
     $env:ASAKOVIEW_UPDATE_KEY = $oldKey
     $env:ASAKOVIEW_QA_NEXT = $oldVariant

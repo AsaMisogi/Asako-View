@@ -106,6 +106,9 @@ impl WorkspaceWindow {
                             files.len() - 1
                         });
                     files[index] = p.path.clone();
+                    // 按住时发生重排，旧拖动代次不再拥有新列表。
+                    p.list_revision += 1;
+                    p.turns = Default::default();
                     p.files = Arc::new(files);
                     p.index = index;
                 }

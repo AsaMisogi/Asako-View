@@ -2,7 +2,7 @@
 //! eval 或任意脚本函数。Rhai 后端必须由作者在清单单独声明，且按本机脚本授权。
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use asakoview_plugin::read_chunk as chunk;
+use asakoview_plugin::{ByteChunk, read_bytes, read_chunk};
 use webhost::{Event, WebHost};
 
 #[derive(PartialEq)]
@@ -85,7 +85,25 @@ fn hex(v: gpui::Rgba) -> String {
     )
 }
 
+enum Block {
+    Legacy(Value),
+    Shared(ByteChunk),
+}
 impl Mount {
+    fn login_available(&self, i: usize, view: &asakoview_plugin::View, cx: &App) -> bool {
+        let a = app(cx);
+        let item = &a.mods.catalog.installed[i];
+        view.handler.is_some()
+            && item.plugin.enabled
+            && item.plugin.manifest.api == 2
+            && item.script().is_some()
+            && a.mods.view_activation(&self.key) == Some(self.activation)
+            && a.data_dir.as_ref().is_some_and(|p| {
+                self.host
+                    .as_ref()
+                    .is_some_and(|host| host.can_login(p, &item.plugin.manifest.id))
+            })
+    }
     pub(super) fn respond(&self, id: &str, result: Result<Value, String>) {
         if let Some(host) = &self.host {
             let msg = match result {
@@ -205,7 +223,7 @@ impl WorkspaceWindow {
         };
         self.surfaces_visible(cx)
             && !app(cx).safe_mode
-            && app(cx).mods.catalog.view(&m.key).is_some()
+            && app(cx).mods.view_activation(&m.key) == Some(m.activation)
             && if slot == Slot::Side {
                 self.extensions.side.as_ref() == Some(&m.key)
                     && !self.clean
@@ -282,6 +300,16 @@ impl WorkspaceWindow {
                 "page":d.page,"count":d.count,"zoomPercent":d.zoom,"selectionVersion":selection_version,
                 "mode":d.selection.0})),
         });
+        if old.is_none() {
+            let mut caps = json!({"dynamic_gallery":true});
+            if m.host.as_ref().is_some_and(WebHost::shared) {
+                caps["read_bytes"] = json!(true);
+            }
+            if m.login_available(i, view, cx) {
+                caps["web_login"] = json!(true);
+            }
+            data["capabilities"] = caps;
+        }
         if old.is_none()
             && let Slot::Tab(id) = slot
             && let TabContent::Extension(p) = &tab(cx, id).content
@@ -318,17 +346,28 @@ impl WorkspaceWindow {
                     if key == id
                         && let Some(task) = token.upgrade()
                     {
-                        task.store(true, Ordering::Relaxed);
+                        task.stop();
                     }
                 }
             }
             return Ok(());
         }
+        let m = &self.extensions.mounts[&slot];
+        // 冲突帧不能用相同 ID 回复错误，否则会提前终结真正的请求。
+        if m.tasks
+            .iter()
+            .any(|(key, t)| key == id && t.strong_count() != 0)
+        {
+            return Ok(());
+        }
+        ensure!(
+            m.ready && app(cx).mods.view_activation(&m.key) == Some(m.activation),
+            "inactive"
+        );
         ensure!(
             !app(cx).blocked() && self.closing.is_none() && !app(cx).safe_mode,
             "busy"
         );
-        let m = &self.extensions.mounts[&slot];
         let catalog = &app(cx).mods.catalog;
         let (i, _, view) = catalog.view(&m.key).context("view_not_found")?;
         let installed = &catalog.installed[i];
@@ -342,31 +381,71 @@ impl WorkspaceWindow {
         // 后台页可以读完自己的文件并更新本页的共享快照，不能接管阅读器。
         // 切回时再由 peer() 检查包和可见性，不为后台解析唤醒绘制。
         let op = msg["type"].as_str().context("missing_type")?;
-        if !matches!(op, "read" | "share") {
+        if !matches!(op, "read" | "read_bytes" | "share") {
             ensure!(self.active_surface(slot, cx), "inactive");
         }
         match op {
-            "read" => {
+            "read" | "read_bytes" => {
                 ensure!(!m.reading, "busy");
+                let binary = op == "read_bytes";
+                ensure!(
+                    !binary || m.host.as_ref().is_some_and(WebHost::shared),
+                    "unsupported"
+                );
                 let path = file.context("no_file")?;
                 let offset = msg["offset"].as_u64().context("invalid_offset")?;
                 let length = msg["length"].as_u64().context("invalid_length")?;
-                self.extensions.mounts.get_mut(&slot).unwrap().reading = true;
+                let rev = m.file_revision;
+                let m = self.extensions.mounts.get_mut(&slot).unwrap();
+                m.reading = true;
                 let id = id.to_owned();
+                let stop = Rc::new(mods::Stop::default());
+                m.tasks.retain(|(_, t)| t.strong_count() > 0);
+                m.tasks.push((id.clone(), Rc::downgrade(&stop)));
+                let flag = stop.flag.clone();
                 let job = cx.background_spawn(async move {
-                    chunk(&path, offset, length).map_err(|e| e.to_string())
+                    if flag.load(std::sync::atomic::Ordering::Acquire) {
+                        anyhow::bail!("cancelled");
+                    }
+                    if binary {
+                        read_bytes(&path, offset, length, rev.as_ref()).map(Block::Shared)
+                    } else {
+                        read_chunk(&path, offset, length).map(Block::Legacy)
+                    }
                 });
                 cx.spawn(async move |this, cx| {
                     let result = job.await;
-                    let _ = this.update(cx, |v, _| {
-                        if let Some(m) = v
-                            .extensions
-                            .mounts
-                            .get_mut(&slot)
-                            .filter(|m| m.serial == serial)
-                        {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(m) = v.extensions.mounts.get_mut(&slot).filter(|m| {
+                            m.serial == serial
+                                && app(cx).mods.view_activation(&m.key) == Some(m.activation)
+                        }) {
                             m.reading = false;
-                            m.respond(&id, result);
+                            if stop.stopped() {
+                                return;
+                            }
+                            match result {
+                                Ok(Block::Legacy(data)) => m.respond(&id, Ok(data)),
+                                Ok(Block::Shared(block)) => {
+                                    m.file_revision = Some(block.revision);
+                                    if block.bytes.is_empty() {
+                                        m.respond(&id, Ok(json!({"eof":true})));
+                                    } else if let Some(host) = &m.host
+                                        && host.post_bytes(&id, &block.bytes).is_err()
+                                    {
+                                        m.respond(&id, Err("transfer_failed".into()));
+                                    }
+                                }
+                                Err(e) => m.respond(
+                                    &id,
+                                    Err(match e.to_string().as_str() {
+                                        code @ ("invalid_offset" | "invalid_length"
+                                        | "file_changed") => code,
+                                        _ => "read_failed",
+                                    }
+                                    .into()),
+                                ),
+                            }
                         }
                     });
                 })
@@ -378,7 +457,16 @@ impl WorkspaceWindow {
                     "busy"
                 );
                 let entry = view.handler.clone().context("no_handler")?;
+                let budget = match msg.get("timeoutMs") {
+                    Some(ms) => ms
+                        .as_u64()
+                        .filter(|n| (1..=2147483647).contains(n))
+                        .context("invalid_timeout")?,
+                    None => 35000,
+                };
                 let req = Request {
+                    deadline: Instant::now() + Duration::from_millis(budget.min(300_000)),
+                    login: !id.trim().is_empty() && m.login_available(i, view, cx),
                     serial,
                     id: id.to_owned(),
                     progress: msg["progress"] == true,
@@ -486,10 +574,25 @@ fn chunks_are_binary_bounded_and_seekable() -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     std::fs::write(file.path(), [0, 255, 2, 3])?;
     assert_eq!(
-        chunk(file.path(), 1, 5)?,
+        read_chunk(file.path(), 1, 5)?,
         json!({"base64":"/wID","offset":1,"size":4})
     );
-    assert!(chunk(file.path(), 0, 1048577).is_err());
-    assert!(chunk(file.path(), 5, 1).is_err());
+    assert!(read_chunk(file.path(), 0, 1048577).is_err());
+    assert!(read_chunk(file.path(), 5, 1).is_err());
+    let first = read_bytes(file.path(), 1, 2, None)?;
+    assert_eq!(first.bytes, [255, 2]);
+    assert!(
+        read_bytes(file.path(), 4, 1, Some(&first.revision))?
+            .bytes
+            .is_empty()
+    );
+    std::fs::write(file.path(), [0, 1, 2])?;
+    assert_eq!(
+        read_bytes(file.path(), 1, 1, Some(&first.revision))
+            .err()
+            .unwrap()
+            .to_string(),
+        "file_changed"
+    );
     Ok(())
 }

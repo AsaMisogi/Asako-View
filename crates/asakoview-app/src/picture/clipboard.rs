@@ -163,7 +163,7 @@ impl WorkspaceWindow {
     pub(super) fn copy_picture(
         &mut self,
         id: TabId,
-        slot: usize,
+        hit: Option<raster::Hit>,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -175,9 +175,7 @@ impl WorkspaceWindow {
         };
         let owner = owner as usize;
         let p = pic(cx, id);
-        let Some(path) = p.visible().get(slot).cloned() else {
-            return;
-        };
+        let path = hit.as_ref().map_or(&p.path, |h| &h.path).clone();
         let asset = p.assets.get(&path);
         // 临时下载只供本标签的解码器使用。复制已显示的画面，不把占位键、
         // 带签名地址或随时可能被回收的临时路径塞进系统的文件剪贴板。
@@ -186,9 +184,20 @@ impl WorkspaceWindow {
             || path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("apng"));
-        // 分块大图没有可直接交给剪贴板的整张位图。传递原文件，既不把
-        // 缩小的概览当原图复制，也不为一次 Ctrl+C 申请近 GiB 的连续内存。
-        let tiled = asset.is_some_and(|a| a.tiled);
+        // 仅硬上限禁止合成。软分块是显示策略，不改变剪贴板原有的文件/像素契约。
+        use asakoview_image::DisplayPlan;
+        let plan = hit
+            .as_ref()
+            .map(|h| h.plan)
+            .or_else(|| asset.map(|a| a.plan))
+            .unwrap_or_default();
+        let stamp = hit.as_ref().and_then(|h| h.stamp);
+        let color = hit
+            .as_ref()
+            .map(|h| h.color.clone())
+            .or_else(|| asset.map(|a| a.color.clone()))
+            .unwrap_or_default();
+        let tiled = plan == DisplayPlan::HardTiled;
         let native = asset
             .into_iter()
             .flat_map(|a| a.levels.iter())
@@ -199,7 +208,8 @@ impl WorkspaceWindow {
             .and_then(|a| a.preview.as_ref())
             // 在线超大图不能交付临时路径，也不为复制强行展开所有分块；可复制已显示的快览。
             .filter(|(scale, _)| *scale == 1 || (remote && (tiled || frame_only)))
-            .map(|(_, im)| im.clone());
+            .map(|(_, im)| im.clone())
+            .or_else(|| hit.and_then(|h| h.remote_frame));
         let orientation = p.orientation;
         self.copying = true;
         let job = cx.background_spawn(async move {
@@ -230,9 +240,18 @@ impl WorkspaceWindow {
                     im.as_bytes(0).unwrap(),
                     true,
                 )
-            } else if frame_only && !remote {
+            } else if !remote && (frame_only || plan == DisplayPlan::SoftTiled || stamp.is_some()) {
                 // 后台回收了解码源后，按需从磁盘重解原图合成图，避免永久提示未就绪。
-                let decoded = orientation.apply(asakoview_image::decode(&path)?);
+                let _slot = raster::permit().await;
+                let before = asakoview_image::edit::SourceStamp::read(&path)?;
+                let mut pixels = asakoview_image::decode(&path)?;
+                anyhow::ensure!(
+                    stamp.is_none_or(|s| s == before)
+                        && asakoview_image::edit::SourceStamp::read(&path)? == before,
+                    tr("图片已被其他程序更改，请重新打开")
+                );
+                color.convert(&mut pixels, &|| true)?;
+                let decoded = orientation.apply(pixels);
                 native::prepare(decoded.width(), decoded.height(), decoded.as_raw(), false)
             } else {
                 anyhow::bail!(tr("合成图尚未就绪，请稍后复制"));
@@ -258,7 +277,13 @@ impl WorkspaceWindow {
         .detach();
     }
     #[cfg(not(windows))]
-    pub(super) fn copy_picture(&mut self, _: TabId, _: usize, _: &Window, cx: &mut Context<Self>) {
+    pub(super) fn copy_picture(
+        &mut self,
+        _: TabId,
+        _: Option<raster::Hit>,
+        _: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.notify(tr("图片剪贴板仅支持 Windows"), cx);
     }
 }

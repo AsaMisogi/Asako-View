@@ -82,7 +82,6 @@ pub(super) struct Camera {
     extent: XY,
     screen: XY,
     origin: XY,
-    pub(super) secondary: Option<Bounds<Pixels>>,
     dpi: f64,
     confined: bool,
     mode: Fit,
@@ -175,8 +174,11 @@ impl Camera {
         }
         self.anchored(z.clamp(0.001, 64.), self.mid());
     }
-    pub fn step(&mut self, f: f64) {
-        self.wheel(f, self.mid(), false);
+    pub(super) fn fitted(&self, width: bool) -> bool {
+        self.mode == if width { Fit::Width } else { Fit::Page }
+    }
+    pub fn step(&mut self, f: f64, instant: bool) {
+        self.wheel(f, self.mid(), instant);
     }
     /// 缩放跟随期间优先解出光标所指区域，而不是永远围绕视口中心预读。
     pub(super) fn zoom_target(&self) -> Option<(f64, XY)> {
@@ -267,11 +269,27 @@ impl Picture {
 pub enum Grab {
     Pan(TabId, Point<Pixels>, XY),
     Map(TabId, Rect, XY),
-    Strip(TabId, f32, f32),
-    Timeline(TabId, usize, Bounds<Pixels>),
+    Strip(TabId, u64),
+    Timeline(TabId, usize, usize),
 }
 fn xy(p: Point<Pixels>) -> XY {
     (f32::from(p.x) as f64, f32::from(p.y) as f64)
+}
+impl Picture {
+    pub(crate) fn sortable(&self) -> bool {
+        !self.gallery && !self.online()
+    }
+    /// 双页或候场时以实际呈现的命中对象为准。首次加载失败尚无画面时仍可定位原件。
+    pub(crate) fn context_path(&self) -> Option<PathBuf> {
+        if self.online() {
+            return None;
+        }
+        let path = self.menu_original();
+        (!path.as_os_str().is_empty()).then(|| path.to_path_buf())
+    }
+    pub(super) fn menu_original(&self) -> &Path {
+        self.menu_hit.as_ref().map_or(&self.path, |h| &h.path)
+    }
 }
 impl WorkspaceWindow {
     pub fn picture_drag(
@@ -286,18 +304,32 @@ impl WorkspaceWindow {
         };
         let (x, y) = xy(p);
         match grab {
-            Grab::Timeline(tab, slot, bar) if tab == id => {
-                if let Some(player) = pic_mut(cx, id).player_mut(slot) {
-                    let r = (p.x - bar.origin.x) / bar.size.width.max(px(1.));
-                    player.seek(f64::from(r));
+            Grab::Timeline(tab, slot, index) if tab == id && index == pic(cx, id).index => {
+                if let Some(g) = self.tracks.geometry(slot + 1)
+                    && let Some(player) = pic_mut(cx, id).player_mut(slot)
+                {
+                    self.tracks.point(id, slot + 1, p.x);
+                    if !g.track.contains(&p) {
+                        self.tracks.leave();
+                    }
+                    player.seek(f64::from(g.fraction(p.x)));
                     cx.notify();
                 }
                 return;
             }
-            Grab::Strip(tab, l, width) if tab == id => {
-                let r = ((x as f32 - l) / width.max(1.)).clamp(0., 1.);
-                let r = controls::strip_fraction(r, pic(cx, id).right_to_left());
-                let i = (r * pic(cx, id).files.len().saturating_sub(1) as f32).round() as usize;
+            Grab::Strip(tab, revision) if tab == id && pic(cx, id).list_revision == revision => {
+                let Some(g) = self.tracks.geometry(0) else {
+                    return;
+                };
+                self.tracks.point(id, 0, p.x);
+                if !g.track.contains(&p) {
+                    self.tracks.leave();
+                }
+                let picture = pic(cx, id);
+                if picture.files.len() == 1 {
+                    return;
+                }
+                let i = g.index(p.x, picture.files.len(), picture.right_to_left());
                 let moved = i != pic(cx, id).index;
                 self.seek_picture(id, i, w, cx);
                 if moved && self.drag.is_some() {
@@ -356,6 +388,7 @@ impl WorkspaceWindow {
             }
         } else {
             self.pan_samples = Default::default();
+            self.drag_button = e.button;
             self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center)));
         }
         cx.notify();
@@ -397,8 +430,8 @@ impl WorkspaceWindow {
             if n > 0 {
                 let next = p.wheel < 0.;
                 p.wheel = p.wheel.fract();
-                let target = p.neighbour(next, n);
-                self.seek_picture(id, target, w, cx);
+                let steps = n.min(isize::MAX as usize) as isize;
+                self.picture_steps(id, if next { steps } else { -steps }, w, cx);
             }
         } else if key == p.prefs.zoom_wheel {
             let (x, y) = xy(e.position);
@@ -428,6 +461,7 @@ impl WorkspaceWindow {
         };
         let r = c.rect();
         let f = k / c.factor();
+        let held = matches!(self.drag, Some(Drag::Picture(Grab::Map(..))));
         panel(t)
             .absolute()
             .right(px(15.))
@@ -437,6 +471,7 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .relative()
+                    .group("picture-map")
                     .w(px(mw as f32))
                     .h(px(mh as f32))
                     .bg(t.canvas)
@@ -457,7 +492,7 @@ impl WorkspaceWindow {
                                             h: b.h * f,
                                         },
                                         area,
-                                        true,
+                                        None,
                                         w,
                                         cx,
                                     );
@@ -473,11 +508,24 @@ impl WorkspaceWindow {
                             .top(px(top as f32))
                             .w(px(bw.max(2.) as f32))
                             .h(px(bh.max(2.) as f32))
-                            .bg(rgba(0x52b9ff24))
+                            .bg(gpui::Rgba {
+                                a: if held { 0.36 } else { 0.15 },
+                                ..t.accent
+                            })
+                            .group_hover("picture-map", move |d| {
+                                d.bg(gpui::Rgba {
+                                    a: if held { 0.36 } else { 0.24 },
+                                    ..t.accent
+                                })
+                            })
                             .border_2()
-                            .border_color(rgb(0x39b2ff))
+                            .border_color(t.accent)
                             .shadow_sm()
-                            .cursor(CursorStyle::OpenHand),
+                            .cursor(if matches!(self.drag, Some(Drag::Picture(Grab::Map(..)))) {
+                                CursorStyle::ClosedHand
+                            } else {
+                                CursorStyle::OpenHand
+                            }),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -505,6 +553,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
+        // 详情面板由右键子菜单打开，异步读取结束前仍需识别同一张原件。
+        if !matches!(
+            self.modal,
+            Modal::Bars(_) | Modal::PictureMenu(Tool::Details, _)
+        ) {
+            pic_mut(cx, id).menu_hit = None;
+        }
         let t = theme(cx);
         let prefs = &prefs(cx).pictures;
         let previous = &pic(cx, id).prefs;
@@ -518,6 +573,7 @@ impl WorkspaceWindow {
             let p = pic_mut(cx, id);
             if reset {
                 p.camera.reset();
+                p.turns = Default::default();
             }
             if p.prefs.classic_bar != prefs.classic_bar {
                 p.bar_folded = false;
@@ -534,6 +590,16 @@ impl WorkspaceWindow {
             super::resume(id, cx);
         }
         pic_mut(cx, id).set_window_hidden(hidden);
+        // 前一帧的 paint 已确认中间组上屏；此处才允许准备第二组。
+        let p = pic(cx, id);
+        if p.turns.pending()
+            && !p.turns.preparing()
+            && !hidden
+            && self.nav.reading() == Some(id)
+            && self.modal == Modal::None
+        {
+            self.prepare_turn(id, w, cx);
+        }
         // 只在拖条还在移动的短窗口里让小图先行。停住不松手也会自动精修；
         // MouseUp 已经取走 drag，无需再等防抖时间。键盘和普通翻页不走此分支。
         let scrubbing = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id)
@@ -548,6 +614,13 @@ impl WorkspaceWindow {
         let header = self.header(cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let p = pic_mut(cx, id);
+        if p.counter_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(100))
+        {
+            w.request_animation_frame();
+        } else {
+            p.counter_at = None;
+        }
         let folded = p.bar_folded;
         let open = if classic {
             p.bar_open
@@ -583,7 +656,7 @@ impl WorkspaceWindow {
                     errors.push(format!(
                         "{} · {}",
                         trf!("第 {} 页", p.index + offset + 1),
-                        tr("网络图片加载失败，请检查网络或链接是否过期。")
+                        p.gallery_error(e)
                     ));
                     continue;
                 }
@@ -605,6 +678,17 @@ impl WorkspaceWindow {
                 parts.push((path.clone(), iw as f64, ih as f64));
             }
         }
+        // 另一侧仍在读时不拿半组修改 Free 相机的中心，也不提前提交单侧错误。
+        let waiting = p.visible().iter().any(|path| {
+            let a = &p.assets[path];
+            a.error.is_none() && (a.size.is_none() || (a.preview.is_none() && a.draft.is_none()))
+        });
+        let holding = waiting && p.can_hold(w.scale_factor());
+        if waiting {
+            parts.clear();
+            errors.clear();
+            system = false;
+        }
         if p.right_to_left() {
             parts.reverse();
         }
@@ -616,12 +700,10 @@ impl WorkspaceWindow {
         } else {
             parts.iter().map(|s| s.1).sum()
         };
-        let expected = p.visible().len();
         let c = &mut p.camera;
         // 手势用全窗口坐标，而相机和图块使用画布局部坐标。记录同一帧的原点，
         // 文件树展开、动图播放条入场和 DPI 变化时仍能保持光标对应的图像像素。
         c.origin = ((origin + sidebar) as f64, top as f64);
-        c.secondary = None;
         let mut layout = vec![];
         c.confined = p.prefs.confined;
         if c.confined {
@@ -654,12 +736,6 @@ impl WorkspaceWindow {
                     w: right - left,
                     h: sh as f64,
                 };
-                if path != p.path {
-                    c.secondary = Some(Bounds::new(
-                        point(px(origin + sidebar + left as f32), px(top)),
-                        size(px(b.w as f32), px(sh)),
-                    ));
-                }
                 left = right;
                 layout.push((path, b));
             }
@@ -699,22 +775,8 @@ impl WorkspaceWindow {
                     h: dh * c.factor(),
                 };
                 r.x += b.w;
-                if path != p.path {
-                    c.secondary = Some(Bounds::new(
-                        point(px(origin + sidebar + b.x as f32), px(top + b.y as f32)),
-                        size(px(b.w as f32), px(b.h as f32)),
-                    ));
-                }
                 layout.push((path, b));
             }
-        }
-        // 双页作为一帧提交；等第二半幅到齐再换，避免先居中一幅又跳到双页。
-        let waiting = layout.len() < expected && errors.is_empty();
-        let holding = waiting && !p.last_frame.is_empty();
-        if holding {
-            layout.clone_from(&p.last_frame);
-        } else if !waiting {
-            p.last_frame.clone_from(&layout);
         }
         let show_map = !holding
             && self.split.is_none()
@@ -726,7 +788,7 @@ impl WorkspaceWindow {
             && sh > 230.;
         let ground = (!self.frame.bare).then_some(p.prefs.ground);
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
-        let busy = layout.is_empty() && errors.is_empty();
+        let busy = waiting && !holding;
         let mut body = col().flex_1().w_full().min_h_0();
         if header > 36. && self.split.is_none() {
             body = body.child(self.picture_toolbar(id, full, cx));
@@ -761,9 +823,7 @@ impl WorkspaceWindow {
                         if let Some(ground) = ground {
                             paint_ground(ground, area, w, t);
                         }
-                        for (path, r) in layout {
-                            raster::paint(id, &path, r, area, holding, w, cx);
-                        }
+                        raster::present(id, layout, waiting, area, w, cx);
                     },
                 )
                 .size_full(),
@@ -840,6 +900,8 @@ impl WorkspaceWindow {
                                     .justify_center()
                                     .cursor_pointer()
                                     .text_color(t.accent)
+                                    .hover(move |s| s.bg(t.soft).underline())
+                                    .active(move |s| s.bg(t.line))
                                     .child(tr("点击重试"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
@@ -859,6 +921,8 @@ impl WorkspaceWindow {
                                     .cursor_pointer()
                                     .pt_2()
                                     .text_color(t.accent)
+                                    .hover(move |s| s.bg(t.soft).underline())
+                                    .active(move |s| s.bg(t.line))
                                     .child(tr("获取 Windows 图像扩展"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
@@ -903,6 +967,7 @@ impl WorkspaceWindow {
                                 .top(px((1. - handle) * 7.))
                                 .opacity(handle)
                                 .hover(move |s| s.bg(t.soft))
+                                .active(move |s| s.bg(t.line))
                                 .child(icon("up", 17.).text_color(t.accent))
                                 .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -940,6 +1005,7 @@ impl WorkspaceWindow {
                                 .group_hover(key, |s| s.opacity(1.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0x111820de)))
+                                .active(move |s| s.bg(t.accent))
                                 .child(
                                     icon(if left { "prev" } else { "next" }, 19.)
                                         .text_color(rgb(0xffffff)),
@@ -965,7 +1031,7 @@ impl WorkspaceWindow {
                     .w_full()
                     .flex_none()
                     .overflow_hidden()
-                    .child(self.picture_hud(id, sw, 0., cx).opacity(open)),
+                    .child(self.picture_hud(id, sw, cx).opacity(open)),
             );
         }
         body.child(

@@ -1,6 +1,6 @@
 //! 可信 Rhai 后端的 HTTPS API 与下载。请求和响应均留在脚本线程，页面只收到插件主动
 //! 交给它的内容。连接池随插件卸载而释放，不保存请求头，不借用 WebView 的 Cookie。
-use super::https::{self, Route, check};
+use super::https::{self, ProxyPlan as Route, check};
 use anyhow::{Context as _, Result, bail, ensure};
 use rhai::{Dynamic, Engine, INT, Map};
 use std::{
@@ -131,7 +131,7 @@ fn prepare(mut args: Map, max_ms: INT) -> Result<(Request<Vec<u8>>, Options)> {
         .and_then(|v| v.into_immutable_string().ok())
         .context("url 必须是完整的 HTTPS 地址")?;
     let url = https::address(&raw, None)?;
-    let route = Route::parse(args.remove("proxy"))?;
+    let route = Route::from_dynamic(args.remove("proxy"))?;
     let session = args
         .remove("session")
         .map(|v| v.into_string().ok().context("session 必须是字符串"))
@@ -300,7 +300,7 @@ fn send(
     let req = match &opts.route {
         Route::Default => config,
         Route::Direct => config.proxy(None),
-        Route::Proxy(p) => config.proxy(Some(p.clone())),
+        Route::Proxy(p) => config.proxy(Some(p.0.clone())),
     }
     .build();
     let result = if req.body().is_empty()

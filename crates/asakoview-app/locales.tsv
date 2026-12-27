@@ -243,11 +243,20 @@ PDF 正文只读	PDF 正文唯讀	PDF content is read-only	PDF の本文は読�
 国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。	國內優先使用 gh-proxy.org，失敗時切換到 GitHub。安裝前會驗證簽名。	Mirror first uses gh-proxy.org, then GitHub. Signatures are verified before installation.	ミラー優先は gh-proxy.org から GitHub に自動で切り替えます。インストール前に署名を確認します。
 开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。	開發版透過 GitHub 核對公開發行包，下載後不會覆蓋開發目錄。	This build checks public GitHub releases and downloads without replacing the app.	開発版は GitHub の公開リリースを確認し、上書きせずダウンロードします。
 已下载并校验	已下載並校驗	Downloaded and verified	ダウンロード・検証済み
-打开目录	開啟目錄	Open folder	フォルダーを開く
-重启安装	重啟安裝	Restart & install	再起動して更新
+重启并安装更新	重新啟動並安裝更新	Restart and install update	再起動して更新をインストール
+退出并原位更新	結束並就地更新	Exit and update in place	終了して上書き更新
+在资源管理器中显示安装包	在檔案總管中顯示安裝程式	Show installer in File Explorer	エクスプローラーでインストーラーを表示
+在资源管理器中显示压缩包	在檔案總管中顯示壓縮檔	Show ZIP in File Explorer	エクスプローラーで ZIP を表示
+重新下载	重新下載	Download again	再ダウンロード
+丢弃	捨棄	Discard	破棄
+重新检查	重新檢查	Check again	再確認
+此版本未提供安装包。便携 ZIP 只能解压到其他目录，不能覆盖已安装的程序。	此版本未提供安裝程式。可攜版 ZIP 只能解壓縮至其他資料夾，不能覆蓋已安裝的程式。	This release has no installer. Extract the portable ZIP to a separate folder, not over the installed app.	このバージョンにはインストーラーがありません。ポータブル版 ZIP はインストール先とは別のフォルダーに展開してください。
+当前目录无法自动更新。请退出阅读器，将 ZIP 解压到可写目录；手动替换前请备份原文件。	目前的資料夾無法自動更新。請結束閱讀器，將 ZIP 解壓縮至可寫入的資料夾；手動替換前請備份原始檔案。	This folder cannot be updated automatically. Exit the reader and extract the ZIP to a writable folder. Back up the original files before replacing them.	現在のフォルダーでは自動更新できません。アプリを終了し、書き込み可能なフォルダーに ZIP を展開してください。手動で置き換える前に元のファイルをバックアップしてください。
 可更新至 v{}	可更新至 v{}	Update to v{}	v{} に更新できます
 增量更新 · {}	增量更新 · {}	Patch · {}	差分更新 · {}
-完整包 · {}	完整包 · {}	Full · {}	完全版 · {}
+完整安装包 · {}	完整安裝程式 · {}	Full installer · {}	インストーラー · {}
+完整便携包 · {}	完整可攜版 · {}	Full portable ZIP · {}	ポータブル完全版 · {}
+下载便携 ZIP · {}	下載可攜版 ZIP · {}	Download portable ZIP · {}	ポータブル版 ZIP をダウンロード · {}
 正在检查…	正在檢查…	Checking…	確認中…
 仅在确认后下载	僅在確認後下載	Download only with approval	確認後のみダウンロード
 检查更新	檢查更新	Check now	更新を確認
@@ -390,7 +399,7 @@ Console 日志	Console 日誌	Console	ログ
 以指定编码另存为…	以指定編碼另存為…	Save with encoding…	文字コードを指定して保存…
 导出纯文本…	匯出純文字…	Export text…	テキストを書き出す…
 文件树	檔案樹	File tree	ファイルツリー
-打开文件所在目录	開啟檔案所在目錄	Show in Explorer	保存場所を開く
+打开所在目录	開啟所在目錄	Show in Explorer	保存場所を開く
 导出用户数据备份…	匯出使用者資料備份…	Export backup…	バックアップを書き出す…
 导入用户数据备份…	匯入使用者資料備份…	Import backup…	バックアップを読み込む…
 阅读设置	閱讀設定	Reading settings	閲覧設定
@@ -852,7 +861,7 @@ Ctrl + 单击或 ＋  在新标签打开	Ctrl + 單擊或 ＋  在新標籤開�
 下载未完成：{e:#}	下載未完成：{e:#}	Download failed: {e:#}	ダウンロード失敗：{e:#}
 正在停止下载…	正在停止下載…	Stopping download…	ダウンロードを停止中…
 请等文件保存完成后再重启更新	請等檔案儲存完成後再重啟更新	Wait for saving to finish before restarting	保存が終わってから再起動してください
-更新助手启动失败：{e:#}	更新助手啟動失敗：{e:#}	Could not start updater: {e:#}	更新ツールを起動できません：{e:#}
+更新准备失败：{e:#}	更新準備失敗：{e:#}	Could not prepare update: {e:#}	更新を準備できません：{e:#}
 作者：朝禊ASOGI	作者：朝禊ASOGI	By 朝禊 ASOGI	作者：朝禊 ASOGI
   ·  作者 朝禊ASOGI	  ·  作者 朝禊ASOGI	  ·  By 朝禊 ASOGI	  ·  作者 朝禊 ASOGI
 B站空间	B站空間	Bilibili	Bilibili
@@ -946,7 +955,11 @@ B站空间	B站空間	Bilibili	Bilibili
 仅旧格式需要本机 Office 转换器，也可先另存为 .docx 或 .xlsx。	僅舊格式需要本機 Office 轉換器，也可先另存為 .docx 或 .xlsx。	Only legacy files require Office converters. You can also save them as .docx or .xlsx first.	旧形式には Office 変換ツールが必要です。.docx または .xlsx での保存も可能です。
 路径过长，请从官网下载并安装 Calibre	路徑過長，請從官網下載並安裝 Calibre	Path too long. Install Calibre from the official site.	パスが長すぎます。公式サイトから Calibre を導入してください。
 启动安全模式前，请先退出正在运行的阅读器（包括托盘）。	啟動安全模式前，請先結束執行中的閱讀器（含系統匣）。	Quit the running reader, including its tray icon, before starting in safe mode.	セーフモードの起動前に、通知領域を含めてアプリを終了してください。
-未获更新授权或安装文件验证失败，阅读器保持打开。可再次点击重启安装。	未取得更新授權或安裝檔驗證失敗，閱讀器仍保持開啟。可再次點選重新啟動安裝。	Update not approved or verification failed. The reader is still open. Try Restart & install again.	更新が許可されなかったか、検証に失敗しました。アプリは開いたままです。「再起動して更新」で再試行できます。
+已取消安装授权或向导。阅读器仍可使用，可再次尝试安装。	已取消安裝授權或精靈。閱讀器仍可使用，可再次嘗試安裝。	Approval or setup was canceled. The reader is still open. You can retry installation.	承認またはセットアップがキャンセルされました。アプリは引き続き使用でき、インストールも再試行できます。
+更新文件正被占用。请关闭占用它的程序后重试。	更新檔案使用中。請關閉使用它的程式後重試。	The update file is in use. Close the app using it and try again.	更新ファイルが使用中です。使用しているアプリを閉じて再試行してください。
+此更新任务已执行，不能重复安装。请重新检查更新。	此更新工作已執行，無法重複安裝。請重新檢查更新。	This update has already run. Check for updates again.	この更新はすでに実行されました。もう一度更新を確認してください。
+安装目录或写入权限已变化，请重新检查更新。	安裝資料夾或寫入權限已變更，請重新檢查更新。	The installation folder or its permissions changed. Check for updates again.	インストール先または書き込み権限が変更されました。もう一度更新を確認してください。
+更新清单校验失败，请稍后重试或切换下载源。	更新清單驗證失敗，請稍後重試或切換下載來源。	Update manifest verification failed. Try again later or switch sources.	更新情報を検証できませんでした。後で再試行するか、配信元を変更してください。
 偏好设置	偏好設定	Preferences	環境設定
 关闭工作区管理|Esc	關閉工作區管理|Esc	Close workspaces|Esc	ワークスペース管理を閉じる|Esc
 关闭会释放标签，按上方设置记忆会话。最小化保留全部标签。Ctrl+Q 完全退出。	關閉會釋放分頁，並依上方設定記住工作階段。最小化會保留所有分頁。Ctrl+Q 完全結束。	Closing releases tabs and follows the session settings above. Minimizing keeps all tabs. Ctrl+Q quits.	閉じるとタブを解放し、上の設定に従ってセッションを記憶します。最小化では全タブを保持。Ctrl+Q で終了。
@@ -1143,11 +1156,14 @@ Shift-JIS · 日文	Shift-JIS · 日文	Shift-JIS · Japanese	Shift-JIS · 日�
 EUC-KR · 韩文	EUC-KR · 韓文	EUC-KR · Korean	EUC-KR · 韓国語
 Windows-1252 · 西欧	Windows-1252 · 西歐	Windows-1252 · Western European	Windows-1252 · 西ヨーロッパ
 正在准备更新并等待授权…	正在準備更新並等待授權…	Preparing update and waiting for approval…	更新を準備し、承認を待っています…
+正在准备原位更新…	正在準備就地更新…	Preparing to update in place…	上書き更新を準備しています…
+正在复核更新文件…	正在重新驗證更新檔案…	Rechecking update file…	更新ファイルを再検証しています…
+正在校验并准备更新文件…	正在驗證並準備更新檔案…	Verifying and preparing update files…	更新ファイルを検証して準備しています…
 电子书排版超时，请确认文件完整且未损坏	電子書排版逾時，請確認檔案完整且未損壞	E-book layout timed out. Check that the file is complete and not corrupted.	電子書籍の組版がタイムアウトしました。ファイルが破損していないか確認してください。
 仅支持打开 http 或 https 链接	僅支援開啟 http 或 https 連結	Only http and https links are supported	http または https リンクのみ開けます
 查看更新	查看更新	View update	更新の詳細を見る
 新版本 v{version} · {action}	新版本 v{version} · {action}	v{version} available · {action}	新しいバージョン v{version} · {action}
-更新文件已移走或不完整，请重新下载。	更新檔案已移走或不完整，請重新下載。	Update files are missing or incomplete. Download the update again.	更新ファイルが見つからないか不完全です。もう一度ダウンロードしてください。
+更新文件已移走或校验失败，请重新下载。	更新檔案已移走或驗證失敗，請重新下載。	Update files are missing or failed verification. Download the update again.	更新ファイルが見つからないか検証に失敗しました。もう一度ダウンロードしてください。
 演示文稿	簡報	Presentation	プレゼンテーション
 演示文稿为只读	簡報為唯讀	Presentations are read-only	プレゼンテーションは読み取り専用です
 幻灯片	投影片	Slide	スライド
@@ -1268,3 +1284,34 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 {} 个需导入新版包	{} 個需匯入新版包	{} need a local package	{} 件は手動で取り込み
 {} 个外部目录	{} 個外部目錄	{} external	{} 件は外部フォルダー
 尚未安装插件	尚未安裝外掛	No plugins installed	プラグインがありません
+更多	更多	More	その他
+窗口	視窗	Window	ウィンドウ
+移动或合并	移動或合併	Move or merge	移動・結合
+打开该目录	開啟該目錄	Open folder	フォルダーを開く
+在新标签页打开	在新分頁開啟	Open in new tab	新しいタブで開く
+定位已保存的输出	顯示已儲存的輸出	Show saved output	保存した出力を表示
+打开	開啟	Open	開く
+展开工具栏与底栏	展開工具列與底列	Show toolbars	上下のバーを表示
+变换与适配	變換與適配	Transform & fit	変形とフィット
+显示	顯示	Display	表示
+选区操作	選取區操作	Selection	選択範囲
+搜索与扩展	搜尋與擴充	Search & extensions	検索と拡張機能
+标注与保存	標註與儲存	Annotate & save	注釈と保存
+逆时针旋转	逆時針旋轉	Rotate left	左に回転
+返回	返回	Back	戻る
+编码	編碼	Encoding	文字コード
+视图	檢視	View	表示
+网页登录	網頁登入	Web sign-in	ウェブログイン
+登录会话	登入工作階段	Sign-in session	ログインセッション
+图集会话已失效，请重新登录后打开。	圖集工作階段已失效，請重新登入後開啟。	Gallery session expired. Sign in again and reopen it.	ギャラリーのセッションが切れました。再ログインして開き直してください。
+需要登录才能查看此页。	需要登入才能檢視此頁。	Sign in to view this page.	このページの表示にはログインが必要です。
+图集请求过于频繁，请稍后重试。	圖集請求過於頻繁，請稍後重試。	Too many gallery requests. Try again later.	ギャラリーへのリクエストが多すぎます。しばらくしてから再試行してください。
+扩展操作	擴充操作	Extension actions	拡張機能の操作
+清理插件数据	清除外掛資料	Clear plugin data	プラグインデータを消去
+停用插件，永久删除其私有文件、缓存和登录状态。保留插件本体。	停用外掛，永久刪除其私有檔案、快取和登入狀態。保留外掛本體。	Disable the plugin and permanently delete its private files, cache and sign-ins. Keep it installed.	プラグインを無効にし、専用ファイル、キャッシュ、ログイン情報を完全に消去します。本体は残ります。
+确认清理	確認清除	Confirm deletion	消去する
+正在清理插件数据…	正在清除外掛資料…	Clearing plugin data…	プラグインデータを消去中…
+已清理插件数据，插件保持停用。	已清除外掛資料，外掛維持停用。	Data cleared. The plugin remains disabled.	データを消去しました。プラグインは無効のままです。
+清理未完成，请关闭占用文件的程序后重试。	清除未完成，請關閉使用檔案的程式後重試。	Cleanup incomplete. Close any apps using the files and try again.	消去できませんでした。ファイルを使用中のアプリを閉じて再試行してください。
+原生界面入口	原生介面入口	Native UI actions	ネイティブ UI 操作
+按需解析图集	隨需解析圖集	On-demand gallery pages	ギャラリーのページを随時取得

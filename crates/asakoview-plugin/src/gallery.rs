@@ -2,7 +2,7 @@
 //! 网络地址和请求头只在本进程内传递，不拼进文件名、标签标题或错误信息。
 use crate::{
     Action,
-    host::https::{self, Route},
+    host::https::{self, ProxyPlan as Route},
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use rhai::{Array, Dynamic, Map};
@@ -22,6 +22,11 @@ use url::Url;
 const LIMIT: u64 = 32 << 20;
 const MAX_REDIRECTS: usize = 3;
 type Headers = BTreeMap<String, HeaderValue>;
+
+mod dynamic;
+pub use dynamic::{
+    DynamicGallerySpec, GalleryError, GalleryPrefetch, GalleryReason, ResolvedGalleryPage,
+};
 
 #[derive(Debug, PartialEq)]
 pub struct OnlineGallery {
@@ -43,6 +48,8 @@ pub struct RemoteImage {
     url: Arc<Url>,
     headers: Arc<Headers>,
     route: Route,
+    // 只有动态页附加短时有效性；静态页的缓存键、下载方式和凭据语义不变。
+    validity: Option<Arc<dynamic::Validity>>,
 }
 
 impl fmt::Debug for RemoteImage {
@@ -61,6 +68,7 @@ impl RemoteImage {
             url: Arc::new(https::address(url, None)?),
             headers,
             route,
+            validity: None,
         })
     }
 }
@@ -97,7 +105,7 @@ pub(crate) fn parse(items: Array, page: usize, mut action: Map) -> Result<Action
     // 本地路径沿用旧动作，由宿主按操作系统检查绝对路径和支持的文件类型。
     // 随机签名 URL 允许没有后缀，不能用扩展名判断是否是网络页。
     let shared = Arc::new(headers(action.remove("headers"), false)?);
-    let route = Route::parse(action.remove("proxy"))?;
+    let route = Route::from_dynamic(action.remove("proxy"))?;
     let mut pages = Vec::with_capacity(items.len());
     let mut online = false;
     for item in items {
@@ -139,8 +147,16 @@ pub(crate) fn parse(items: Array, page: usize, mut action: Map) -> Result<Action
             .collect();
         return Ok(Action::OpenGallery(paths, page));
     }
-    let title = action
-        .remove("title")
+    let title = title(action.remove("title"))?;
+    Ok(Action::OpenOnlineGallery(OnlineGallery {
+        pages,
+        page,
+        title,
+    }))
+}
+
+fn title(value: Option<Dynamic>) -> Result<Option<String>> {
+    value
         .map(|v| {
             v.into_string()
                 .ok()
@@ -151,12 +167,7 @@ pub(crate) fn parse(items: Array, page: usize, mut action: Map) -> Result<Action
                 })
                 .context("图集标题应为 1–256 个字符且不含控制符")
         })
-        .transpose()?;
-    Ok(Action::OpenOnlineGallery(OnlineGallery {
-        pages,
-        page,
-        title,
-    }))
+        .transpose()
 }
 
 /// 同一图集使用一个惰性连接池，不借用 WebView、浏览器或其它插件的登录状态。
@@ -185,7 +196,7 @@ impl GalleryClient {
             let config = match &image.route {
                 Route::Default => config,
                 Route::Direct => config.proxy(None),
-                Route::Proxy(p) => config.proxy(Some(p.clone())),
+                Route::Proxy(p) => config.proxy(Some(p.0.clone())),
             };
             config
                 .max_redirects(0)
@@ -207,13 +218,33 @@ fn fetch(
     let start = Instant::now();
     let mut url = image.url.as_ref().clone();
     let empty = Headers::new();
-    let mut fields = image.headers.as_ref();
+    let mut same_origin = true;
     for hop in 0..=MAX_REDIRECTS {
         ensure!(active(), "网络图片已取消");
+        if let Some(v) = &image.validity {
+            v.check()?;
+        }
         let remaining = Duration::from_secs(45)
             .checked_sub(start.elapsed())
             .context("网络图片请求超时")?;
-        let response = get(&url, fields, remaining)?;
+        let fields = if same_origin {
+            image.headers.as_ref()
+        } else {
+            &empty
+        };
+        let response = if same_origin
+            && let Some(v) = &image.validity
+            && let Some(cookie) = v.cookie(&url)?
+        {
+            let mut scoped = fields.clone();
+            scoped.insert("cookie".into(), cookie);
+            get(&url, &scoped, remaining)?
+        } else {
+            get(&url, fields, remaining)?
+        };
+        if image.validity.as_ref().is_some_and(|v| !v.current()) {
+            return Err(GalleryError::Cancelled.into());
+        }
         let code = response.status().as_u16();
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
             ensure!(hop < MAX_REDIRECTS, "网络图片重定向次数过多");
@@ -224,13 +255,25 @@ fn fetch(
                 .context("网络图片重定向缺少目标地址")?;
             let next = https::address(location, Some(&url))?;
             // 协议、主机和端口必须都相同。跨源后即使又跳回原站，也不再追加任何自定义头。
-            if next.origin() != url.origin() {
-                fields = &empty;
-            }
+            same_origin &= next.origin() == url.origin();
             url = next;
             continue;
         }
-        ensure!(code == 200, "网络图片返回 HTTP {code}");
+        if code != 200 {
+            let retry_after_ms = response.headers().get("retry-after").and_then(|v| {
+                v.to_str()
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(1000)
+            });
+            return Err(GalleryError::Http {
+                status: code,
+                retry_after_ms,
+            }
+            .into());
+        }
         if let Some(mime) = response.body().mime_type() {
             ensure!(
                 !mime.eq_ignore_ascii_case("text/html")
@@ -241,11 +284,17 @@ fn fetch(
         // 不将客户端底层错误原样返回，避免错误链中包含签名 URL 或站点凭据。
         // 无 Content-Type 的图床也可用；文件格式由宿主按真实图片魔数再次验证。
         let size = https::transfer_while(response.into_body(), output, LIMIT, || {
-            ensure!(active(), "网络图片已取消");
+            ensure!(
+                active() && image.validity.as_ref().is_none_or(|v| v.current()),
+                "网络图片已取消"
+            );
             Ok(())
         })
         .map_err(|_| anyhow!("网络图片传输中断或超过 32 MiB"))?;
         ensure!(size > 0, "网络图片为空");
+        if let Some(v) = &image.validity {
+            ensure!(v.current() && active(), "网络图片已取消");
+        }
         return Ok(size);
     }
     unreachable!()

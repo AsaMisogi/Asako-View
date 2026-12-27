@@ -325,7 +325,14 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(_, v)| v)
     }
-    fn trim(&mut self, target: usize) -> Vec<V> {
+    /// 探测已读帧能否满足当前投影，不提升热度；实际呈现时再调用 get。
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.peek(key).map(|(_, v)| v)
+    }
+    /// 按最旧优先临时让出空间（如给另一组在途解码），不改变配置的长期字节预算。
+    /// 返回值仍持有资源，调用者释放后才能把对应字节重新分配给其他任务。
+    #[must_use = "请释放返回的图集纹理"]
+    pub fn trim_to(&mut self, target: usize) -> Vec<V> {
         let mut removed = Vec::new();
         while self.used > target {
             let (_, (bytes, v)) = self.entries.pop_lru().expect("非零计费必有缓存项");
@@ -337,7 +344,7 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
     #[must_use = "请释放返回的图集纹理"]
     pub fn set_budget(&mut self, budget: usize) -> Vec<V> {
         self.budget = budget;
-        self.trim(budget)
+        self.trim_to(budget)
     }
     #[must_use = "请释放返回的图集纹理"]
     pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -352,7 +359,7 @@ impl<K: Hash + Eq, V> LruByteBudget<K, V> {
             return vec![value];
         }
         let old = self.remove(&key);
-        let mut evicted = self.trim(self.budget - bytes);
+        let mut evicted = self.trim_to(self.budget - bytes);
         evicted.extend(old);
         self.entries.put(key, (bytes, value));
         self.used += bytes;
@@ -450,6 +457,18 @@ mod tests {
         assert_eq!(l.set_budget(4), ["C"]);
         assert_eq!(l.remove(&0), Some("D"));
         assert_eq!(l.used(), 0);
+    }
+    #[test]
+    fn probing_and_temporarily_lending_bytes_preserve_policy() {
+        let mut cache = LruByteBudget::new(10);
+        assert!(cache.insert(1, "A", 4).is_empty());
+        assert!(cache.insert(2, "B", 6).is_empty());
+        assert_eq!(cache.peek(&1), Some(&"A"));
+        assert_eq!(cache.trim_to(6), ["A"]);
+        assert_eq!((cache.used(), cache.budget()), (6, 10));
+        assert!(cache.insert(3, "C", 4).is_empty());
+        assert_eq!(cache.trim_to(0), ["B", "C"]);
+        assert_eq!(cache.used(), 0);
     }
     #[test]
     fn priority_fifo_and_view_isolation() {

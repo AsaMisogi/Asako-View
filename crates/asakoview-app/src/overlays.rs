@@ -2,6 +2,8 @@
 use super::*;
 mod about;
 mod components_page;
+#[path = "tabbar/context.rs"]
+pub(crate) mod context;
 pub(crate) mod market_page;
 mod settings;
 use gpui::Stateful;
@@ -99,6 +101,7 @@ struct Menu<'a> {
     owner: &'a WorkspaceWindow,
     items: Vec<gpui::AnyElement>,
     height: f32,
+    last_divider: usize,
     theme: Theme,
 }
 impl<'a> Menu<'a> {
@@ -107,10 +110,16 @@ impl<'a> Menu<'a> {
             owner,
             items: vec![],
             height: 0.,
+            last_divider: 0,
             theme: t,
         }
     }
     fn divider(&mut self) {
+        // 文件菜单中的整组动作可能因格式能力全部被过滤。
+        if self.items.len() == self.last_divider {
+            return;
+        }
+        self.last_divider = self.items.len() + 1;
         let d = div()
             .flex_none()
             .h(px(1.))
@@ -187,17 +196,22 @@ impl<'a> Menu<'a> {
     }
     fn panel(self, p: Point<Pixels>, w: &Window) -> Div {
         let dims = w.viewport_size();
+        let width =
+            px(262. * (w.rem_size() / px(16.)).max(1.)).min((dims.width - px(16.)).max(px(1.)));
         let h = self.height.min((f32::from(dims.height) - 30.).max(1.));
         panel(self.theme)
             .absolute()
-            .w(px(262.).min((dims.width - px(16.)).max(px(1.))))
+            .w(width)
             .p(px(6.))
-            .left(p.x.min(dims.width - px(270.)).max(px(8.)))
+            .left(p.x.min(dims.width - width - px(8.)).max(px(8.)))
             .top(p.y.min(dims.height - px(h + 22.)).max(px(8.)))
             .child(
                 col()
                     .children(self.items)
                     .id("context-options")
+                    .when(self.owner.modal != Modal::FileMenu, |d| {
+                        d.track_scroll(&self.owner.popup.scroll)
+                    })
                     .max_h(px(h))
                     .overflow_y_scroll(),
             )
@@ -252,6 +266,11 @@ impl WorkspaceWindow {
                     )
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        Self::popup_row(context::Source::Recent, path.clone(), None, cx),
+                    )
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.modal = Modal::None;
@@ -285,6 +304,7 @@ impl WorkspaceWindow {
                     .entry(tr("以文本打开"), "file", cx)
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.load_at(vec![path.clone()], None, tree::OpenAt::ExplicitText, w, cx)
                     }));
@@ -319,7 +339,8 @@ impl WorkspaceWindow {
             m.item(tr("导出纯文本…"), "file", ExportText, "", cx);
             if tab(cx, id).path().is_some() {
                 m.item(tr("文件树"), "tree", Tree, "Ctrl+Shift+E", cx);
-                m.item(tr("打开文件所在目录"), "open", Reveal(id), "", cx);
+                m.item(tr("打开所在目录"), "open", Reveal(id), "", cx);
+                m.item(tr("复制文件路径"), "copy", CopyPath(id), "", cx);
             }
         }
         m.divider();
@@ -336,7 +357,11 @@ impl WorkspaceWindow {
             m.item(tr("展开 / 收起扩展栏"), "puzzle", FoldExtensions, "", cx);
         }
         let catalog = &app(cx).mods.catalog;
-        if catalog.views().next().is_some()
+        if app(cx)
+            .mods
+            .anchors
+            .contains_key(&asakoview_plugin::Anchor::ReaderToolbarMore)
+            || catalog.views().next().is_some()
             || catalog
                 .commands(asakoview_plugin::Placement::Toolbar)
                 .any(|(i, _, c)| {
@@ -435,6 +460,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .when(selected, |r| r.bg(t.soft).text_color(t.accent))
                     .hover(move |r| r.bg(t.chrome))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(row().children(dots))
                     .child(
                         div()
@@ -479,265 +505,6 @@ impl WorkspaceWindow {
                 },
             )
     }
-    fn context_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
-        use Cmd::*;
-        use annotations::Annotate::*;
-        let c = prefs(cx);
-        let mut m = Menu::new(self, theme(cx));
-        let body = p.y >= px(self.header(cx));
-        let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
-        let selected = self.nav.reading().is_some_and(|id| {
-            let e = tab(cx, id);
-            e.flow().map_or_else(
-                || e.pdf().is_some_and(|s| !s.selection.lines.is_empty()),
-                |f| !f.range().is_empty(),
-            )
-        });
-        if selected {
-            m.item(tr("复制"), "copy", Copy, "Ctrl+C", cx);
-            m.item(tr("在文档中查找所选文字"), "search", FindSelection, "", cx);
-            if self.supports(Mark(Underline), cx) {
-                m.divider();
-                let colors = m
-                    .entry(tr("荧光高亮"), "highlight", cx)
-                    .child(annotations::swatches(self, cx));
-                m.items.push(colors.into_any_element());
-                m.item(tr("添加下划线"), "underline", Mark(Underline), "", cx);
-                m.item(tr("添加删除线"), "strike", Mark(Strike), "", cx);
-                m.item(tr("添加便签批注…"), "note", Mark(Note(None)), "", cx);
-            }
-            m.divider();
-            m.item(tr("用 Bing 搜索所选文字 ↗"), "web", WebSearch, "", cx);
-            m.divider();
-        }
-        if body
-            && let Some(s) = self.nav.reading().and_then(|id| tab(cx, id).pdf())
-            && !s.source.active
-        {
-            let undo = app(cx).notes.can_history(s.meta.id, false);
-            let redo = app(cx).notes.can_history(s.meta.id, true);
-            if undo {
-                m.item(
-                    tr("撤销标注"),
-                    "turn-left",
-                    Mark(annotations::Annotate::Undo),
-                    "Ctrl+Z",
-                    cx,
-                );
-            }
-            if redo {
-                m.item(tr("重做标注"), "rotate", Mark(Redo), "Ctrl+Y", cx);
-            }
-            if undo || redo {
-                m.divider();
-            }
-        }
-        if self.frame.bare {
-            m.item(tr("退出无边框"), "bare", Borderless, "Esc", cx);
-        }
-        if body && let Some(pic) = picture {
-            m.item(tr("复制图片"), "copy", Copy, "Ctrl+C", cx);
-            if pic.online() {
-                m.item(tr("重新加载当前页"), "refresh", PictureReload, "F5", cx);
-            }
-        }
-        if !self.frame.bare {
-            m.item(tr("无边框"), "bare", Borderless, "F10", cx);
-        }
-        m.item(
-            if self.split.is_some() {
-                tr("退出分栏")
-            } else {
-                tr("左右分栏对照")
-            },
-            "pair",
-            Split(None),
-            "Ctrl+\\",
-            cx,
-        );
-        if let Some(id) = self.nav.reading() {
-            m.item(tab(cx, id).mode_command(), "book", Mode, "Ctrl+E", cx);
-        }
-        m.item(tr("管理工作区"), "workspace", Workspaces, "", cx);
-        m.item(tr("收藏夹"), "star", Favorites, "Ctrl+D", cx);
-        m.item(
-            if self.frame.locked {
-                tr("解除固定")
-            } else {
-                tr("固定窗口位置")
-            },
-            "pin",
-            LockWindow,
-            "",
-            cx,
-        );
-        m.item(
-            if self.frame.top {
-                tr("取消置顶")
-            } else {
-                tr("窗口置顶")
-            },
-            "top",
-            Topmost,
-            "",
-            cx,
-        );
-        m.divider();
-        if self
-            .nav
-            .reading()
-            .is_some_and(|id| tab(cx, id).flow().is_some())
-            && body
-        {
-            if !selected {
-                m.item(tr("复制"), "copy", Copy, "Ctrl+C", cx);
-                m.item(tr("查找…"), "search", Search, "Ctrl+F", cx);
-            }
-            m.item(tr("剪切"), "select", Cut, "Ctrl+X", cx);
-            m.item(tr("粘贴"), "note", Paste, "Ctrl+V", cx);
-            m.item(tr("全选"), "select", All, "Ctrl+A", cx);
-            m.item(
-                if c.show_selection_bar {
-                    tr("关闭划词悬浮工具条")
-                } else {
-                    tr("开启划词悬浮工具条")
-                },
-                "selbar",
-                SelectionBar,
-                "",
-                cx,
-            );
-            m.item(tr("预览 SVG 图片"), "picture", SvgPreview, "", cx);
-            m.divider();
-            m.item(tr("自动换行"), "keys", Wrap, "Alt+Z", cx);
-            m.item(tr("保存"), "save", SaveText(false), "Ctrl+S", cx);
-            m.item(tr("另存为…"), "save", SaveText(true), "Ctrl+Shift+S", cx);
-            m.item(tr("导出纯文本…"), "save", ExportText, "", cx);
-            for (i, j, command) in app(cx)
-                .mods
-                .catalog
-                .commands(asakoview_plugin::Placement::Selection)
-            {
-                m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
-            }
-        } else if selected && body {
-            m.item(tr("取消选择"), "close", Deselect, "", cx);
-            for (i, j, command) in app(cx)
-                .mods
-                .catalog
-                .commands(asakoview_plugin::Placement::Selection)
-            {
-                m.item(command.title.clone(), "puzzle", Run(i, j), "Mod", cx);
-            }
-        } else {
-            if self.supports(PictureEdit, cx) && body {
-                let (builtin, external) = picture::edit_keys(cx);
-                m.item(tr("图片编辑"), "ink", PictureEdit, builtin, cx);
-                m.item(
-                    tr("用外部编辑器打开原图"),
-                    "tear",
-                    PictureExternal,
-                    external,
-                    cx,
-                );
-                m.item(tr("批量处理…"), "save", PictureBatch, "", cx);
-                m.divider();
-            }
-            m.item(
-                if c.toolbar.visible(self.clean && !self.nav.home) {
-                    tr("隐藏顶部工具栏")
-                } else {
-                    tr("显示顶部工具栏")
-                },
-                "keys",
-                Toolbar(c.toolbar.toggle(self.clean && !self.nav.home)),
-                "",
-                cx,
-            );
-            if self.supports(ViewMenu, cx)
-                || picture.is_some()
-                || self
-                    .nav
-                    .reading()
-                    .is_some_and(|id| tab(cx, id).flow().is_some())
-            {
-                m.item(
-                    if c.hud.visible(self.clean) {
-                        tr("隐藏底部阅读栏")
-                    } else {
-                        tr("显示底部阅读栏")
-                    },
-                    "seam",
-                    Hud(c.hud.toggle(self.clean)),
-                    "",
-                    cx,
-                );
-            }
-            if self.nav.reading().is_some() {
-                m.item(
-                    if picture.is_some() {
-                        if c.pictures.minimap {
-                            tr("隐藏定位小窗")
-                        } else {
-                            tr("显示定位小窗")
-                        }
-                    } else if c.minimap_rail {
-                        tr("切回常规滚动条")
-                    } else {
-                        tr("显示右侧缩略图条")
-                    },
-                    "minimap",
-                    Minimap,
-                    "",
-                    cx,
-                );
-                m.item(
-                    if c.show_selection_bar {
-                        tr("关闭划词悬浮工具条")
-                    } else {
-                        tr("开启划词悬浮工具条")
-                    },
-                    "selbar",
-                    SelectionBar,
-                    "",
-                    cx,
-                );
-                m.item(
-                    if self.clean {
-                        tr("退出纯净模式")
-                    } else {
-                        tr("纯净阅读")
-                    },
-                    "focus",
-                    Clean,
-                    "F11",
-                    cx,
-                );
-                m.divider();
-                if self.header(cx) > 36. {
-                    m.item(tr("视图与缩放"), "book", ViewMenu, "", cx);
-                }
-                m.item(tr("适应宽度"), "width", Fit(true), "Ctrl+1", cx);
-                m.item(tr("适应整页"), "fit", Fit(false), "Ctrl+2", cx);
-                m.item(tr("实际大小 · 100%"), "actual", Zoom(1.), "Ctrl+0", cx);
-                m.item(tr("顺时针旋转"), "rotate", Rotate, "", cx);
-                m.divider();
-                m.item(tr("查找…"), "search", Search, "Ctrl+F", cx);
-                m.item(tr("快速跳页"), "book", Go, "Ctrl+G", cx);
-            }
-            m.divider();
-            m.item(tr("打开文档…"), "open", Open, "Ctrl+O", cx);
-            m.item(
-                tr("在新窗口打开…"),
-                "tear",
-                OpenSeparate,
-                "Ctrl+Shift+O",
-                cx,
-            );
-            m.item(tr("阅读设置"), "settings", Settings, "Ctrl+,", cx);
-        }
-        m.panel(p, w)
-    }
 }
 
 impl WorkspaceWindow {
@@ -765,6 +532,7 @@ impl WorkspaceWindow {
                     || this.closing.is_some()
                     || app(cx).blocked()
                     || !this.hud_visible(cx)
+                    || (tab(cx, id).pdf().is_some() && !this.hud_interactive(cx))
                 {
                     this.hud_state.counter_wheel = Default::default();
                     return;
@@ -773,9 +541,8 @@ impl WorkspaceWindow {
                 if steps == 0 {
                     return;
                 }
-                if let Some(p) = tab(cx, id).picture() {
-                    let to = p.neighbour(steps > 0, steps.unsigned_abs());
-                    this.act(Cmd::Jump(to), w, cx);
+                if tab(cx, id).picture().is_some() {
+                    this.picture_steps(id, steps, w, cx);
                 } else if let Some(s) = tab_mut(cx, id).pdf_mut() {
                     // 连续滚动时从目标页累加，不要从还在播放过渡的显示帧重新起步。
                     let start = s.displayed();
@@ -923,14 +690,47 @@ impl WorkspaceWindow {
             (viewport.width + px(self.sidebar_width() - self.rail_width() - self.find_width)) / 2.;
         // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
         let margin = if self.hud_state.near { 32. } else { 0. };
+        if self
+            .nav
+            .reading()
+            .is_some_and(|id| tab(cx, id).picture().is_some())
+            && !prefs(cx).pictures.classic_bar
+        {
+            let (left, right) = self.extensions.insets;
+            let left = self.sidebar_width() + left;
+            let width = f32::from(viewport.width) - left - right;
+            let span = picture::floating_span(width);
+            let center = px(left + width * 0.5);
+            let (start, end, top) = self.tracks.geometry(0).map_or(
+                (
+                    center - px(span / 2.),
+                    center + px(span / 2.),
+                    viewport.height - px(86.),
+                ),
+                |g| {
+                    (
+                        g.track.left() - px(19.),
+                        g.track.right() + px(19.),
+                        g.track.top() - px(12.),
+                    )
+                },
+            );
+            self.set_near(
+                pos.x >= start - px(margin)
+                    && pos.x <= end + px(margin)
+                    && pos.y >= top - px(margin),
+                cx,
+            );
+            return;
+        }
         let near = pos.x >= px(self.sidebar_width())
             && (pos.x - center).abs() < px(320. + margin)
             && pos.y >= viewport.height - px(86. + margin);
         self.set_near(near, cx);
     }
-    pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
+    fn hud_should_show(&self, cx: &App) -> bool {
         let mode = self.preferences(cx).hud;
-        let collapsed = self.preferences(cx).bars_collapsed;
+
         let blocked = self.blocks_hud() || self.hud_dismissed;
         let pinned = self
             .nav
@@ -938,20 +738,27 @@ impl WorkspaceWindow {
             .is_some_and(|id| tab(cx, id).picture().is_some())
             && (self.preferences(cx).pictures.pinned_bar
                 || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
-        let h = &mut self.hud_state;
-        // 显式隐藏时立即释放输入框，避免和独立 Ctrl+G 同时响应；
-        // 临时遮挡则从当前透明度继续退场，常显策略也可被单次收起。
-        if self.frame.bare || collapsed || !mode.visible(self.clean) {
-            h.alpha = Default::default();
-            return 0.;
-        }
-        let show = !blocked
+        let h = &self.hud_state;
+        self.hud_visible(cx)
+            && !blocked
             && (pinned
                 || mode == BarPolicy::Shown
                 || h.near
                 || (h.badge.is_none() && h.until.is_some())
-                || matches!(self.modal, Modal::Page | Modal::Presets));
-        h.alpha.to(f32::from(show), 180, frame)
+                || matches!(self.modal, Modal::Page | Modal::Presets))
+    }
+    pub fn hud_interactive(&self, cx: &App) -> bool {
+        self.hud_should_show(cx) && self.hud_state.opacity() > 0.
+    }
+    pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
+        // 尺寸、分栏、偏好等硬限制与 Ctrl+G 共用同一判定；软退场立即停止接收滚轮。
+        if !self.hud_visible(cx) {
+            self.hud_state.alpha = Default::default();
+            self.hud_state.counter_wheel = Default::default();
+            return 0.;
+        }
+        let show = self.hud_should_show(cx);
+        self.hud_state.alpha.to(f32::from(show), 180, frame)
     }
 }
 /// 设置页、菜单和命令面板在按下与松开之间都可能收到另一个窗口的卸载结果。
@@ -1233,6 +1040,11 @@ impl WorkspaceWindow {
                 }
             }
         }
+        if s.dimensions.0 > 720.
+            && let Some(action) = self.status_action(id, cx)
+        {
+            pill = pill.child(sep()).child(action);
+        }
         pill = pill.child(sep()).child(
             self.button_in(
                 anim::IconId("hud", "collapse", 0),
@@ -1416,6 +1228,7 @@ impl WorkspaceWindow {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.chrome))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(self.glyph(icon_id, 16., on, t.muted, cx))
                     .child(label)
                     .when(on, |r| {
@@ -1489,10 +1302,67 @@ impl WorkspaceWindow {
                 .cursor_pointer()
                 .rounded(px(7.))
                 .hover(move |r| r.bg(t.chrome))
+                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                 .child(self.glyph(glyph, 16., false, t.muted, cx))
                 .child(tr("顺时针旋转 90°"))
                 .on_click(cx.listener(|this, _, w, cx| this.act(Rotate, w, cx)));
             body = body.child(self.icon_events(rotate, glyph, cx));
+        }
+        body = body.child(divider(t));
+        for (label, glyph, cmd, on) in [
+            (
+                if c.minimap_rail {
+                    tr("切回常规滚动条")
+                } else {
+                    tr("显示右侧缩略图条")
+                },
+                "minimap",
+                Minimap,
+                c.minimap_rail,
+            ),
+            (
+                if c.show_selection_bar {
+                    tr("关闭划词悬浮条")
+                } else {
+                    tr("开启划词悬浮条")
+                },
+                "selbar",
+                SelectionBar,
+                c.show_selection_bar,
+            ),
+            (tr("夜间纸面"), "night", Invert, c.dark_invert),
+            (
+                if self.clean {
+                    tr("退出纯净模式")
+                } else {
+                    tr("纯净阅读")
+                },
+                "focus",
+                Clean,
+                self.clean,
+            ),
+            (tr("无边框"), "bare", Borderless, self.frame.bare),
+        ] {
+            if !self.supports(cmd, cx) || (cmd == Minimap && self.split.is_some()) {
+                continue;
+            }
+            body = body.child(
+                row()
+                    .id(gpui::SharedString::from(format!("view-option-{glyph}")))
+                    .flex_none()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.soft))
+                    .active(move |s| s.bg(t.line))
+                    .child(icon(glyph, 16.))
+                    .child(label)
+                    .child(div().flex_1())
+                    .when(on, |d| d.child(icon("check", 15.).text_color(t.accent)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.act(cmd, w, cx))),
+            );
         }
         panel(t)
             .absolute()
@@ -1544,7 +1414,7 @@ impl WorkspaceWindow {
             ),
             (
                 Desk,
-                if self.nav.home && self.nav.active.is_some() {
+                if self.desk_returns(cx) {
                     tr("返回阅读 · 主页")
                 } else {
                     tr("回到主页")
@@ -1753,15 +1623,25 @@ impl WorkspaceWindow {
             .placement
             .unwrap_or(asakoview_plugin::Placement::Palette);
         let catalog = &app(cx).mods.catalog;
-        for (i, j, c) in catalog.commands(placement) {
-            if self.nav.reading().is_some()
-                || !catalog.installed[i].plugin.manifest.requires_document(c)
-            {
-                items.push((Run(i, j), c.title.clone(), tr("插件 mod"), "Mod"));
+        use asakoview_plugin::{Anchor, Placement};
+        let anchor = match placement {
+            Placement::Palette => Anchor::Palette,
+            Placement::Toolbar => Anchor::ReaderToolbarMore,
+            Placement::Selection => Anchor::SelectionContext,
+        };
+        let target = extensions::slots::Target::capture(self.nav.reading(), None, cx);
+        let mut views = HashSet::new();
+        for e in target.entries(anchor, cx) {
+            if let OpenView(i, j) = e.cmd {
+                views.insert((i, j));
             }
+            items.push((e.cmd, e.title, tr("插件 mod"), "Mod"));
         }
         if placement != asakoview_plugin::Placement::Selection {
             for (i, j, view) in catalog.views() {
+                if views.contains(&(i, j)) {
+                    continue;
+                }
                 let key = if view.location == asakoview_plugin::Location::Sidebar {
                     tr("侧边栏")
                 } else {
@@ -1816,6 +1696,9 @@ impl WorkspaceWindow {
         let entries = &snapshot.rows;
         let n = entries.len();
         let first = snapshot.choice.saturating_sub(6);
+        // 面板绘制后异步切页/重扫，旧行不得把动作投递给新焦点或新插件。
+        let tab = self.nav.reading();
+        let target = extensions::slots::Target::capture(tab, None, cx);
         for (i, (cmd, name, _, key)) in entries.iter().cloned().enumerate().skip(first).take(7) {
             list = list.child(
                 row()
@@ -1829,7 +1712,18 @@ impl WorkspaceWindow {
                         r.cursor_pointer()
                             .hover(move |s| s.bg(t.canvas))
                             .active(move |s| s.bg(t.line))
-                            .on_click(cx.listener(catalog_click(cmd, cx)))
+                            .on_click(cx.listener({
+                                let target = target.clone();
+                                let run = catalog_click(cmd, cx);
+                                move |v, event, w, cx| {
+                                    if matches!(cmd, Cmd::Run(..) | Cmd::OpenView(..))
+                                        && (v.nav.reading() != tab || !target.live(v, cx))
+                                    {
+                                        return;
+                                    }
+                                    run(v, event, w, cx);
+                                }
+                            }))
                     })
                     .child(div().min_w_0().truncate().child(name))
                     .child(
@@ -1898,6 +1792,14 @@ impl WorkspaceWindow {
                     .opacity(sheets.shade.value()),
             );
         }
+        // 收藏和工作区的行菜单只盖在面板上，不重建分组、输入框或滚动位置。
+        if matches!(self.modal, Modal::Bars(_)) {
+            match self.popup.parent() {
+                Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
+                Modal::Workspaces => root = root.child(self.workspace_panel(w, cx)),
+                _ => {}
+            }
+        }
         if dark
             || matches!(
                 self.modal,
@@ -1927,8 +1829,7 @@ impl WorkspaceWindow {
                             this.modal,
                             Modal::Bars(_) | Modal::Recent(_) | Modal::Tab(..)
                         ) {
-                            this.modal = Modal::None;
-                            cx.notify();
+                            this.close_popup(cx);
                         } else {
                             this.act(Cmd::Cancel, w, cx);
                         }
@@ -2001,152 +1902,15 @@ impl WorkspaceWindow {
             }
             Modal::Workspaces => root = root.child(self.workspace_panel(w, cx)),
             Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
-            Modal::Recent(p) => {
-                root = root.child(self.recent_menu(p, w, cx).opacity(alpha).mt(rise))
-            }
-            Modal::Bars(p) => {
+            Modal::Recent(p) | Modal::Bars(p) => {
                 root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
             }
-            Modal::Tab(id, x, y) => {
-                let width = px(192. * prefs(cx).ui_font_scale.max(1.));
-                let mut menu = panel(t)
-                    .absolute()
-                    .left(px(x).min(dims.width - width - px(8.)))
-                    .top(px(y) + rise)
-                    .opacity(alpha)
-                    .w(width)
-                    .p(px(5.));
-                // 仅同窗重名时按需显示位置；平时不为标签悬停构造路径。
-                let path = app(cx).sessions.get(&id).and_then(TabEntry::path);
-                if let Some(path) = &path
-                    && let Some(dir) = path.parent()
-                    && self.nav.tabs.iter().any(|&other| {
-                        id != other
-                            && tab(cx, other)
-                                .path()
-                                .is_some_and(|p| p.file_name() == path.file_name() && p != *path)
-                    })
-                {
-                    menu = menu
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .text_size(ui_size(12.))
-                                .text_color(t.muted)
-                                .truncate()
-                                .child(
-                                    dir.file_name()
-                                        .unwrap_or(dir.as_os_str())
-                                        .to_string_lossy()
-                                        .into_owned(),
-                                ),
-                        )
-                        .child(divider(t));
-                }
-                if self.supports(Cmd::Split(None), cx) && self.can_pair(id, cx) {
-                    let label = if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
-                        tr("退出分栏")
-                    } else if self.nav.reading() == Some(id) {
-                        tr("与相邻标签并排")
-                    } else {
-                        tr("与当前标签并排")
-                    };
-                    menu = menu.child(
-                        row()
-                            .id("split-tab")
-                            .h(px(33.))
-                            .rounded_md()
-                            .px_3()
-                            .gap_2()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.soft))
-                            .child(icon("pair", 16.))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.act(Cmd::Split(Some(id)), w, cx)
-                            })),
-                    );
-                }
-                let destination = self.merge_destination(id, w, cx);
-                for (i, name) in [
-                    tr("移到独立窗口"),
-                    tr("关闭"),
-                    tr("关闭其他标签页"),
-                    tr("关闭右侧标签页"),
-                ]
-                .into_iter()
-                .chain(destination.map(|_| tr("合并到其他窗口")))
-                .enumerate()
-                {
-                    if i == 2 && self.nav.tabs.len() <= 1
-                        || i == 3 && self.nav.tabs.last() == Some(&id)
-                    {
-                        continue;
-                    }
-                    menu = menu.child(
-                        row()
-                            .id(("context", i))
-                            .when(i == 4 && app(cx).test, |r| {
-                                r.relative().child(self.probe_exact(smoke::MERGE_TAB))
-                            })
-                            .h(px(33.))
-                            .rounded_md()
-                            .px_3()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.soft))
-                            .active(move |s| s.bg(t.line))
-                            .child(name)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.modal = Modal::None;
-                                match i {
-                                    0 => this.tear(id, point(px(x), px(y + 55.)), w, cx),
-                                    1 => this.remove(id, false, w, cx),
-                                    4 => {
-                                        if let Some(d) = destination {
-                                            this.merge_tab(d, w, cx);
-                                        }
-                                    }
-                                    _ => {
-                                        let tabs = this
-                                            .nav
-                                            .tabs
-                                            .iter()
-                                            .copied()
-                                            .skip_while(|&t| i != 2 && t != id)
-                                            .filter(|&t| t != id)
-                                            .collect();
-                                        this.close_plan(save::Target::Tabs(tabs), w, cx);
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-                if path.is_some() {
-                    menu = menu.child(divider(t));
-                    for (i, (name, cmd)) in [
-                        (tr("打开文件所在目录"), Cmd::Reveal(id)),
-                        (tr("复制文件路径"), Cmd::CopyPath(id)),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        menu = menu.child(
-                            row()
-                                .id(("path-action", i))
-                                .h(px(33.))
-                                .rounded_md()
-                                .px_3()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.soft))
-                                .active(move |s| s.bg(t.line))
-                                .child(name)
-                                .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx))),
-                        );
-                    }
-                }
-                root = root.child(menu);
+            Modal::Tab(_, x, y) => {
+                root = root.child(
+                    self.context_menu(point(px(x), px(y)), w, cx)
+                        .opacity(alpha)
+                        .mt(rise),
+                )
             }
             Modal::ViewMenu => {
                 if let Some(id) = self.nav.reading() {

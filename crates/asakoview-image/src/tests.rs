@@ -165,7 +165,7 @@ fn psd_skips_layers_and_decodes_planes_and_negative_alpha_flag() -> Result<()> {
     raw.extend([0; 6]); // 无图层，未压缩。额外通道不应被看作 alpha。
     raw.extend([1, 2, 3, 0]);
     assert_eq!(
-        psd::composite(Cursor::new(raw), None)?[(0, 0)].0,
+        psd::composite(Cursor::new(raw), None, &|| true)?[(0, 0)].0,
         [1, 2, 3, 255]
     );
 
@@ -174,16 +174,16 @@ fn psd_skips_layers_and_decodes_planes_and_negative_alpha_flag() -> Result<()> {
     data.extend([0, 1]); // PackBits
     data.extend([0, 2, 0, 3, 0, 2, 0, 3]); // 各通道压缩字节数
     data.extend([255, 255, 1, 127, 8, 255, 127, 1, 128, 255]);
-    let image = psd::composite(Cursor::new(&data), None)?;
+    let image = psd::composite(Cursor::new(&data), None, &|| true)?;
     assert_eq!(image[(0, 0)].0, [255, 0, 0, 128]);
     assert_eq!(image[(1, 0)].0, [255, 8, 127, 255]);
     let mut truncated = data.clone();
     truncated.pop();
-    assert!(psd::composite(Cursor::new(truncated), None).is_err());
+    assert!(psd::composite(Cursor::new(truncated), None, &|| true).is_err());
     // 首行声明两个像素，实际要求写三个，必须在本行失败。
     let first_row = data.len() - 10;
     data[first_row] = 254;
-    assert!(psd::composite(Cursor::new(data), None).is_err());
+    assert!(psd::composite(Cursor::new(data), None, &|| true).is_err());
     Ok(())
 }
 
@@ -204,13 +204,13 @@ fn psb_uses_long_layer_lengths_and_32bit_rle_counts() -> Result<()> {
         data.extend(len.to_be_bytes());
     }
     data.extend([255, 255, 1, 127, 8, 255, 127, 1, 128, 255, 255, 0]);
-    let image = psd::composite(Cursor::new(&data), None)?;
+    let image = psd::composite(Cursor::new(&data), None, &|| true)?;
     assert_eq!(image[(0, 0)].0, [255, 0, 0, 128]);
     assert_eq!(image[(1, 0)].0, [255, 8, 127, 255]);
     data[54..58].fill(255);
-    assert!(psd::composite(Cursor::new(&data), None).is_err());
+    assert!(psd::composite(Cursor::new(&data), None, &|| true).is_err());
     data[34..42].fill(255);
-    assert!(psd::composite(Cursor::new(&data), None).is_err());
+    assert!(psd::composite(Cursor::new(&data), None, &|| true).is_err());
     Ok(())
 }
 
@@ -225,18 +225,18 @@ fn psb_wide_rows_and_big_endian_gray_are_not_truncated() -> Result<()> {
         data.push(127);
         data.extend(0u8..128);
     }
-    let im = psd::composite(Cursor::new(&data), None)?;
+    let im = psd::composite(Cursor::new(&data), None, &|| true)?;
     assert_eq!(im[(65535, 0)].0, [127, 127, 127, 255]);
     let mut raw = psb_header(1, 1, 2);
     raw[25] = 1;
     raw[23] = 16;
     raw.extend([0; 10]);
     raw.extend([0x20, 0x80, 0xff, 0xff]);
-    let im = psd::composite(Cursor::new(&raw), None)?;
+    let im = psd::composite(Cursor::new(&raw), None, &|| true)?;
     assert_eq!(im[(0, 0)].0, [32, 32, 32, 255]);
     assert_eq!(im[(0, 1)].0, [255; 4]);
     raw.pop();
-    assert!(psd::composite(Cursor::new(raw), None).is_err());
+    assert!(psd::composite(Cursor::new(raw), None, &|| true).is_err());
     Ok(())
 }
 
@@ -253,7 +253,7 @@ fn psb_embedded_profile_and_truncated_large_canvas() -> Result<()> {
         read_profile: true,
         ..Default::default()
     };
-    let im = psd::composite(Cursor::new(raw), Some(&mut info))?;
+    let im = psd::composite(Cursor::new(raw), Some(&mut info), &|| true)?;
     assert_eq!(info.profile, Some(vec![1, 2, 3]));
     assert_eq!(im[(0, 0)].0, [11, 22, 33, 255]);
     let mut huge = psb_header(1, 20000, 20000);
@@ -261,12 +261,12 @@ fn psb_embedded_profile_and_truncated_large_canvas() -> Result<()> {
     huge.extend([0; 10]);
     // 即使数据截断，完整解码入口与浏览入口也必须分别报告超限和截断。
     assert!(
-        psd::composite(Cursor::new(&huge), None)
+        psd::composite(Cursor::new(&huge), None, &|| true)
             .unwrap_err()
             .to_string()
             .contains("512")
     );
-    assert!(psd::composite(Cursor::new(&huge), Some(&mut info)).is_err());
+    assert!(psd::composite(Cursor::new(&huge), Some(&mut info), &|| true).is_err());
     assert!(info.pyramid.is_none());
     Ok(())
 }
@@ -350,6 +350,7 @@ fn wide_image_keeps_native_pixels_but_is_not_an_editable_preview() -> Result<()>
             |_, _| Ok(()),
             |level, stamp| {
                 assert!(level.pyramid.is_some());
+                assert_eq!(level.display_plan(), DisplayPlan::HardTiled);
                 assert_eq!(stamp, Some(original), "浏览切换需要核对分块源版本");
                 false
             },
@@ -368,7 +369,206 @@ fn wide_image_keeps_native_pixels_but_is_not_an_editable_preview() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn planning_distinguishes_peak_from_hard_limits_before_allocating() -> Result<()> {
+    use DisplayPlan::*;
+    use image::metadata::Orientation::*;
+    let choose = |dims, native, encoded, orientation, budget| -> Result<DisplayPlan> {
+        let mut info = DisplaySource::default();
+        info.budget.working_bytes = budget;
+        info.use_tiles(dims, encoded, native, orientation)?;
+        Ok(info.plan)
+    };
+    let single = Some(256 << 20);
+    let double = Some(128 << 20);
+    let wallpaper = (7680, 4320);
+    assert_eq!(
+        mip::chain_bytes(7680, 4320),
+        (7680 * 4320 + 3840 * 2160 + 1920 * 1080) * 4
+    );
+    assert_eq!(choose(wallpaper, None, 0, NoTransforms, single)?, Full);
+    assert_eq!(choose(wallpaper, None, 0, NoTransforms, double)?, SoftTiled);
+    assert_eq!(
+        choose((10000, 10000), None, 0, NoTransforms, single)?,
+        SoftTiled
+    );
+    assert_eq!(choose((10000, 10000), None, 0, NoTransforms, None)?, Full);
+    assert_eq!(
+        choose((12000, 12000), None, 0, NoTransforms, None)?,
+        HardTiled
+    );
+    assert_eq!(
+        choose(wallpaper, Some(MAX_BYTES + 1), 0, NoTransforms, single)?,
+        HardTiled
+    );
+    assert_eq!(
+        choose(wallpaper, None, MAX_BYTES + 1, NoTransforms, single)?,
+        HardTiled
+    );
+    assert_eq!(
+        choose(wallpaper, None, 0, Rotate90, Some(200 << 20))?,
+        SoftTiled
+    );
+    assert_eq!(
+        choose(
+            wallpaper,
+            Some(7680 * 4320 * 3),
+            0,
+            NoTransforms,
+            Some(200 << 20)
+        )?,
+        SoftTiled
+    );
+    Ok(())
+}
+
+#[test]
+fn soft_tiles_keep_native_pixels_stamp_and_edit_path() -> Result<()> {
+    use image::metadata::Orientation::NoTransforms;
+    let dir = tempfile::tempdir()?;
+    let source = RgbImage::from_fn(537, 521, |x, y| Rgb([x as u8, y as u8, (x + y) as u8]));
+    let path = dir.path().join("预算.bin");
+    // Windows 顺序条带、内置连续映射和 PSD 平面合成分别验证。最后一条带不足整行组。
+    for format in [
+        Some(ImageFormat::Png),
+        Some(ImageFormat::Pnm),
+        Some(ImageFormat::Farbfeld),
+        None,
+    ] {
+        match format {
+            None => {
+                let mut bytes = psd_header(3, source.width(), source.height());
+                bytes.extend([0; 6]);
+                for channel in 0..3 {
+                    bytes.extend(source.pixels().map(|p| p[channel]));
+                }
+                fs::write(&path, bytes)?;
+            }
+            Some(format @ ImageFormat::Farbfeld) => {
+                image::ImageBuffer::from_fn(537, 521, |x, y| {
+                    Rgba([x as u16, y as u16, 128u16, 129u16])
+                })
+                .save_with_format(&path, format)?;
+            }
+            Some(format) => source.save_with_format(&path, format)?,
+        }
+        let stamp = edit::SourceStamp::read(&path)?;
+        let mut result = None;
+        let budget = DisplayBudget {
+            working_bytes: Some(1 << 20),
+            pyramid_bytes: 0,
+        };
+        display_with_budget(
+            &path,
+            || true,
+            DisplayOptions::default(),
+            budget,
+            |_, _| Ok(()),
+            |l, version| {
+                assert_eq!(l.display_plan(), DisplayPlan::SoftTiled);
+                assert_eq!(version, Some(stamp));
+                assert_eq!(l.pixels.dimensions(), (269, 261));
+                result = l.pyramid;
+                false
+            },
+        )?;
+        let p = result.context("应交付软分块")?;
+        assert_eq!(p.resident_bytes(), 0);
+        let calls = std::cell::Cell::new(0);
+        let area = (0, 0, 537, 521);
+        let cancelled = p.read_region_while(1, area, NoTransforms, || {
+            calls.set(calls.get() + 1);
+            calls.get() < 6
+        })?;
+        assert!(cancelled.is_none() && calls.get() == 6);
+        let whole = decode(&path)?;
+        assert!(p.read_region(1, area, NoTransforms)? == whole, "{format:?}");
+        // 原有的常规浏览入口仍然可以整图交付。
+        load_for_display(
+            &path,
+            || true,
+            false,
+            |_, _| Ok(()),
+            |l, _| {
+                assert_eq!(l.display_plan(), DisplayPlan::Full);
+                assert!(l.pixels == whole);
+                false
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn soft_prefetch_defers_before_missing_pixels_are_read() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("截断.ppm");
+    fs::write(&path, b"P6\n10000 10000\n255\n")?;
+    display_with_budget(
+        &path,
+        || true,
+        DisplayOptions {
+            prefetch_budget: Some(64 << 20),
+            ..Default::default()
+        },
+        DisplayBudget {
+            working_bytes: Some(256 << 20),
+            pyramid_bytes: 32 << 20,
+        },
+        |_, _| panic!("不应转换"),
+        |_, _| panic!("不应发布"),
+    )?;
+    Ok(())
+}
+
 /// 用本机原件测试浏览入口，仅读取，不将大型样本或其内容写入仓库。
+#[test]
+#[ignore = "ASAKOVIEW_SOFT_SAMPLES 指定可整图编辑的 8K PNG / PSD 文件列表"]
+fn budgeted_wallpapers() -> Result<()> {
+    use image::metadata::Orientation::NoTransforms;
+    let budget = DisplayBudget {
+        working_bytes: Some(128 << 20),
+        pyramid_bytes: 32 << 20,
+    };
+    for path in std::env::split_paths(&std::env::var_os("ASAKOVIEW_SOFT_SAMPLES").unwrap()) {
+        let mut stored = None;
+        display_with_budget(
+            &path,
+            || true,
+            DisplayOptions::default(),
+            budget,
+            |_, _| Ok(()),
+            |level, stamp| {
+                assert_eq!(level.display_plan(), DisplayPlan::SoftTiled);
+                assert!(stamp.is_some());
+                stored = level.pyramid;
+                false
+            },
+        )?;
+        let p = stored.context("未交付分块源")?;
+        assert!(p.resident_bytes() <= budget.pyramid_bytes);
+        let (w, h) = p.dimensions();
+        eprintln!(
+            "{:?} {w}×{h}，驻留压缩块 {} B",
+            path.extension(),
+            p.resident_bytes()
+        );
+        // 只保留几个跨块与末端区域，然后释放浏览源，再模拟进入整图编辑。
+        let mut areas = Vec::new();
+        for (x, y) in [(0, 0), (w / 2 - 129, h / 2 - 129), (w - 513, h - 513)] {
+            areas.push((x, y, p.read_region(1, (x, y, 513, 513), NoTransforms)?));
+        }
+        drop(p);
+        let full = decode(&path)?;
+        assert_eq!(full.dimensions(), (w, h));
+        for (x, y, area) in areas {
+            assert!(image::imageops::crop_imm(&full, x, y, 513, 513).to_image() == area);
+        }
+    }
+    Ok(())
+}
+
+/// 超过整图硬限制的原件，验证连续取不同区域时无需再次解码整张图。
 #[test]
 #[ignore = "需在 ASAKOVIEW_LARGE_SAMPLES 中指定大画布文件列表"]
 fn large_samples() -> Result<()> {

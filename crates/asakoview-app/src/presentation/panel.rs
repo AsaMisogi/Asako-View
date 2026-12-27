@@ -25,6 +25,13 @@ fn warning(reader: &Reader, page: usize) -> Option<&'static str> {
     deck.legacy.then(|| tr("旧版演示文稿 · 基础预览"))
 }
 impl WorkspaceWindow {
+    pub(crate) fn toggle_notes(&mut self, id: TabId, cx: &mut Cx) {
+        if let Some(deck) = edit(cx, id).deck.as_mut() {
+            deck.open = !deck.open;
+            deck.selection = Default::default();
+            cx.notify();
+        }
+    }
     fn deck_bar<'a>(&self, id: TabId, cx: &'a App) -> Option<&'a Reader> {
         if self.frame.bare || self.clean {
             return None;
@@ -69,6 +76,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .text_color(t.accent)
                     .hover(move |d| d.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(mode.label())
                     .on_click(cx.listener(move |this, _, w, cx| this.enhance(id, mode, w, cx))),
             );
@@ -111,6 +119,7 @@ impl WorkspaceWindow {
         let notes = &slide.notes;
         let has = !notes.is_empty();
         let mut bar = row()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .px_2()
             .h(px(BAR))
             .flex_none()
@@ -129,6 +138,7 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .text_color(if reader.open { t.accent } else { t.ink })
                     .child(div().rounded_full().size(px(6.)).bg(if has {
                         t.accent
@@ -137,12 +147,7 @@ impl WorkspaceWindow {
                     }))
                     .child(tr("演讲者备注"))
                     .child(if reader.open { "⌄" } else { "⌃" })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let deck = edit(cx, id).deck.as_mut().unwrap();
-                        deck.open = !deck.open;
-                        deck.selection = Default::default();
-                        cx.notify()
-                    })),
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_notes(id, cx))),
             )
             .child(div().flex_1().truncate().child(if slide.hidden {
                 tr("隐藏页")
@@ -162,6 +167,7 @@ impl WorkspaceWindow {
                     .px_2()
                     .child(tr("复制"))
                     .hover(move |r| r.text_color(t.accent))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let d = doc(cx, id).deck.as_ref().unwrap();
                         let text = d

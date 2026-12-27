@@ -330,6 +330,7 @@ mod tests {
         fs::write(plugin.join("main.rhai"), "fn test(){}")?;
         let path = base.join(suggested_name());
         a.config.language = config::Language::Ja;
+        a.config.update_source = config::UpdateSource::GitHub;
         a.config.theme_id = "sepia".into();
         a.config.fonts.heading_font = "示例标题".into();
         a.notes.commit(
@@ -362,6 +363,8 @@ mod tests {
         fs::write(&legacy, "not a zip")?;
         assert!(inspect(legacy).is_err());
         a.config.language = config::Language::ZhHans;
+        a.config.update_source = config::UpdateSource::Mirror;
+        assert_eq!(a.update_source(), asakoview_update::Source::Mirror);
         a.config.theme_id = "paper".into();
         a.config.fonts.heading_font.clear();
         a.notes
@@ -372,6 +375,7 @@ mod tests {
         let r = restored.unwrap();
         let rollback = r.rollback_path.clone();
         a.apply_restore(r)?;
+        assert_eq!(a.update_source(), asakoview_update::Source::GitHub);
         assert_eq!(i18n::column(), 3);
         a.resume_writers();
         assert_eq!(a.config.theme_id, "sepia");

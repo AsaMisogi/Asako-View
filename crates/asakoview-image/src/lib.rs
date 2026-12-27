@@ -2,7 +2,9 @@
 //! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
 pub mod edit;
 mod embedded;
-pub use embedded::{embedded_preview, scaled_jpeg_preview};
+pub use embedded::{
+    FastPreview, PreviewQuality, decode_fast_preview, embedded_preview, scaled_jpeg_preview,
+};
 mod extra;
 mod large;
 pub use large::{Pyramid, source_region};
@@ -39,6 +41,47 @@ pub struct Level {
     pub scale: u32,
     /// RGBA8（直通 alpha）。上传只交换红蓝，预乘只用于浮点采样。
     pub pixels: RgbaImage,
+}
+
+impl Level {
+    /// 编辑、合成复制应判断 HardTiled，而不是仅凭 pyramid.is_some() 禁用。
+    /// SoftTiled 的概览仍不是原件，进入编辑时需按版本戳复核并重新 decode。
+    pub fn display_plan(&self) -> DisplayPlan {
+        self.pyramid
+            .as_ref()
+            .map_or(DisplayPlan::Full, |p| p.display_plan())
+    }
+}
+
+/// 显示所用的存储方式，不改变源文件的格式、动画或覆盖写入限制。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayPlan {
+    #[default]
+    Full,
+    /// 普通整图可解码，本次仅为了降低常驻和转换峰值而按块浏览。
+    SoftTiled,
+    /// 原图尺寸、位深或压缩输入超出原有整图解码上限。
+    HardTiled,
+}
+
+/// 本任务的字节额度。双页由调度端分摊，不能把整窗额度重复传给每一页。
+/// 与 DisplayOptions 分开，兼容旧调用者完整列举其字段的结构体字面量。
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayBudget {
+    /// 连续整图工作集的分流提示，None 沿用旧策略。不是进程内存硬上限：
+    /// 专用解码器内部工作区、仅支持连续输出的格式及 GPU 纹理仍需单独计费。
+    pub working_bytes: Option<usize>,
+    /// 金字塔中压缩块的驻留上限，0 表示全部使用匿名临时文件，不含概览与索引。
+    pub pyramid_bytes: usize,
+}
+
+impl Default for DisplayBudget {
+    fn default() -> Self {
+        Self {
+            working_bytes: None,
+            pyramid_bytes: 128 << 20,
+        }
+    }
 }
 
 // 限制的是单张位图/解码器申请量，不是用户的缓存总量。即使输入压缩到几 KB，
@@ -120,6 +163,8 @@ fn system_header(head: &[u8]) -> bool {
 }
 #[derive(Default)]
 struct DisplaySource {
+    budget: DisplayBudget,
+    plan: DisplayPlan,
     prefetch: bool,
     read_profile: bool,
     profile: Option<Vec<u8>>,
@@ -134,6 +179,47 @@ impl std::fmt::Display for Deferred {
     }
 }
 impl DisplaySource {
+    /// 读完尺寸后、申请原图前决定路径。native 是需要另行转换为 RGBA8 的样本字节数。
+    /// 解码、转向、建 mip 分阶段发生，取各阶段峰值而不是把不共存的缓冲相加。
+    /// PSD 只读合成图，跳过的图层不传入 encoded；不能因文件大就禁止合成复制。
+    fn use_tiles(
+        &mut self,
+        (w, h): (u32, u32),
+        encoded: u64,
+        native: Option<u64>,
+        orientation: image::metadata::Orientation,
+    ) -> Result<bool> {
+        let area = u64::from(w) * u64::from(h);
+        if area > MAX_BYTES / 4
+            || w.max(h) > MAX_EDGE
+            || encoded > MAX_BYTES
+            || native.is_some_and(|n| n > MAX_BYTES)
+        {
+            self.plan = DisplayPlan::HardTiled;
+        } else if self.plan == DisplayPlan::Full
+            && let Some(limit) = self.budget.working_bytes
+        {
+            let rgba = area * 4;
+            let decode = native.unwrap_or(rgba) + encoded;
+            let convert = native.unwrap_or(0) + rgba;
+            let rotate = if orientation.to_exif() >= 5 {
+                rgba * 2
+            } else {
+                rgba
+            };
+            let peak = mip::chain_bytes(w, h).max(decode).max(convert).max(rotate);
+            if peak > limit as u64 {
+                self.plan = DisplayPlan::SoftTiled;
+            }
+        }
+        // 分块需要重开 WIC、映射或建临时文件，预读遇此路径必须在这些操作之前退出。
+        let tiled = self.plan != DisplayPlan::Full;
+        if tiled {
+            self.require_tiles()?;
+        }
+        Ok(tiled)
+    }
+
     fn require_tiles(&self) -> Result<()> {
         ensure!(!self.prefetch, Deferred);
         Ok(())
@@ -152,7 +238,7 @@ fn decode_while(
         },
     );
     if input.fill_buf()?.starts_with(b"8BPS") {
-        return psd::composite(input, display);
+        return psd::composite(input, display, active);
     }
     let encoded = input.get_ref().file.metadata()?.len();
     ensure!(
@@ -164,10 +250,17 @@ fn decode_while(
         return extra::vector(input, false, display, active);
     }
     #[cfg(windows)]
-    // JPEG 解码器构造时会保留完整压缩流。超长 JPEG 直接交给 WIC，
+    // JPEG 解码器构造时会保留完整压缩流。输入本身已超本次预算就直接交给 WIC，
     // 其余格式不按文件字节数分流（例如 32 位 BMP、无压缩 TIFF 和 PNM）。
-    if system_header(head) || (encoded > MAX_BYTES && head.starts_with(&[0xff, 0xd8, 0xff])) {
-        return extra::system(path, active, display, encoded > MAX_BYTES, None);
+    if system_header(head)
+        || (head.starts_with(&[0xff, 0xd8, 0xff])
+            && (encoded > MAX_BYTES
+                || display
+                    .as_ref()
+                    .and_then(|d| d.budget.working_bytes)
+                    .is_some_and(|n| encoded > n as u64)))
+    {
+        return extra::system(path, active, display, encoded, None);
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext = ext.to_ascii_lowercase();
@@ -182,7 +275,7 @@ fn decode_while(
                 Err(_) | Ok(ImageFormat::Tiff | ImageFormat::Avif)
             )
         {
-            return extra::system(path, active, display, encoded > MAX_BYTES, None);
+            return extra::system(path, active, display, encoded, None);
         }
     }
     let mut reader = ImageReader::new(input).with_guessed_format()?;
@@ -204,15 +297,11 @@ fn decode_while(
         .into_decoder()
         .context(asakoview_core::FileIssue::ImageHeader)?;
     let (w, h) = decoder.dimensions();
+    let orientation = decoder.orientation()?;
+    let native = (decoder.color_type() != image::ColorType::Rgba8).then(|| decoder.total_bytes());
     if let Some(info) = display.as_deref_mut()
-        && (u64::from(w) * u64::from(h) > MAX_BYTES / 4
-            || encoded > MAX_BYTES
-            || decoder.total_bytes() > MAX_BYTES
-            || w.max(h) > MAX_EDGE)
+        && info.use_tiles((w, h), encoded, native, orientation)?
     {
-        // 在 WIC 重开文件或连续解码器申请映射之前判断，普通相册无需额外探测。
-        info.require_tiles()?;
-        let orientation = decoder.orientation()?;
         if info.read_profile {
             info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(vec![]));
         }
@@ -229,7 +318,7 @@ fn decode_while(
         ) {
             // 只有存在可靠系统解码器的格式才走 WIC。内置 WebP 等不能依赖可选扩展。
             drop(decoder);
-            return extra::system(path, active, Some(info), true, Some(orientation));
+            return extra::system(path, active, Some(info), encoded, Some(orientation));
         }
         return large::contiguous(decoder, info, orientation, active).map_err(|e| {
             if e.is::<image::ImageError>() {
@@ -248,7 +337,6 @@ fn decode_while(
     if let Some(info) = display.filter(|i| i.read_profile) {
         info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(Vec::new()));
     }
-    let orientation = decoder.orientation()?;
     ensure!(active(), "已切换图片");
     let image =
         DynamicImage::from_decoder(decoder).context(asakoview_core::FileIssue::ImagePixels)?;
@@ -373,6 +461,26 @@ pub fn display(
     active: impl Fn() -> bool,
     options: DisplayOptions,
     convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
+    publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
+) -> Result<()> {
+    display_with_budget(
+        path,
+        active,
+        options,
+        DisplayBudget::default(),
+        convert,
+        publish,
+    )
+}
+
+/// 与 display 的交付顺序及版本戳语义一致，另可按任务分配整图和压缩块额度。
+/// 分块预读会在建树前正常结束，不交付图层。ICC 回调应复用同一 active 做分段早停。
+pub fn display_with_budget(
+    path: &Path,
+    active: impl Fn() -> bool,
+    options: DisplayOptions,
+    budget: DisplayBudget,
+    convert: impl FnOnce(&mut RgbaImage, Option<&[u8]>) -> Result<()>,
     mut publish: impl FnMut(Level, Option<edit::SourceStamp>) -> bool,
 ) -> Result<()> {
     if !active() {
@@ -380,6 +488,7 @@ pub fn display(
     }
     let before = edit::SourceStamp::read(path).ok();
     let mut info = DisplaySource {
+        budget,
         read_profile: options.read_profile,
         prefetch: options.prefetch_budget.is_some(),
         ..Default::default()

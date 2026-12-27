@@ -29,17 +29,80 @@ fn error(e: impl std::fmt::Display) -> Box<EvalAltResult> {
     e.to_string().into()
 }
 
-/// WebView 的 read 与可信脚本的 fs_read_chunk 共用字节边界和返回格式。
-/// 路径由调用层决定：页面只能读自己的标签文件，脚本则能取本机转换器生成的文件。
-/// 先验证长度再打开文件，按实际余量分配，避免因超大模型或异常参数分配整份文件。
-pub fn read_chunk(path: &Path, offset: u64, length: u64) -> anyhow::Result<serde_json::Value> {
+/// 只在宿主侧保存。长度、写入时间相同的另一份文件也不能拼入当前模型。
+/// 这是文件系统级修订（不扫描或摘要整份文件），不是页面可自报的授权凭据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRevision {
+    identity: (u64, u64),
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+fn revision(file: &fs::File) -> std::io::Result<FileRevision> {
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: 使用本次读取持有的有效句柄，输出只写入栈上结构，系统不保留指针。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Ok(FileRevision {
+        identity,
+        size: meta.len(),
+        modified: meta.modified()?,
+    })
+}
+
+pub struct ByteChunk {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+    pub revision: FileRevision,
+}
+
+/// readBytes 首块传 None，后续块必须由宿主传回同一读取任务的修订。
+/// 在同一个句柄上前后核对，避免按路径查询和实际打开之间被替换；短读也不交付。
+pub fn read_bytes(
+    path: &Path,
+    offset: u64,
+    length: u64,
+    expected: Option<&FileRevision>,
+) -> anyhow::Result<ByteChunk> {
     anyhow::ensure!((1..=1 << 20).contains(&length), "invalid_length");
     let mut file = fs::File::open(path)?;
-    let size = file.metadata()?.len();
+    let before = revision(&file)?;
+    anyhow::ensure!(expected.is_none_or(|v| v == &before), "file_changed");
+    let size = before.size;
     anyhow::ensure!(offset <= size, "invalid_offset");
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = vec![0; length.min(size - offset) as usize];
-    file.read_exact(&mut bytes)?;
+    let read = file.read_exact(&mut bytes);
+    anyhow::ensure!(revision(&file)? == before, "file_changed");
+    read?;
+    Ok(ByteChunk {
+        bytes,
+        size,
+        revision: before,
+    })
+}
+
+/// 旧 read / fs_read_chunk 保留原 JSON 形状和随机读取语义，不要求旧页面管理修订。
+pub fn read_chunk(path: &Path, offset: u64, length: u64) -> anyhow::Result<serde_json::Value> {
+    let ByteChunk { bytes, size, .. } = read_bytes(path, offset, length, None)?;
     Ok(serde_json::json!({
         "base64": BASE64_STANDARD.encode(bytes),
         "offset": offset,
@@ -51,6 +114,16 @@ fn fs_read_chunk(path: &str, offset: INT, length: INT) -> Native<Dynamic> {
     let offset = u64::try_from(offset).map_err(|_| error("invalid_offset"))?;
     let length = u64::try_from(length).map_err(|_| error("invalid_length"))?;
     to_dynamic(read_chunk(Path::new(path), offset, length).map_err(error)?)
+}
+
+const PIPE_LIMIT: u64 = 8 << 20;
+
+/// 只保留每一路的前 8 MiB。超过上限仍读到 EOF，否则子进程写满管道后无法退出。
+fn drain_pipe(mut pipe: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    pipe.by_ref().take(PIPE_LIMIT).read_to_end(&mut bytes)?;
+    let discarded = std::io::copy(&mut pipe, &mut std::io::sink())?;
+    Ok((bytes, discarded != 0))
 }
 
 fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
@@ -80,14 +153,10 @@ fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
             return Err(error(e));
         }
     };
-    let read = |mut pipe: Box<dyn Read + Send>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    };
-    let out = read(Box::new(child.stdout.take().unwrap()));
-    let err = read(Box::new(child.stderr.take().unwrap()));
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = thread::spawn(move || drain_pipe(stdout));
+    let err = thread::spawn(move || drain_pipe(stderr));
     // 即使直接子进程已经结束，继承标准管道的孙进程也可能还在写。
     // 在两个读者都结束前保持可取消，不在此处无条件 join。
     let status = loop {
@@ -107,15 +176,17 @@ fn output(mut command: Command, cancel: &AtomicBool) -> Native<Map> {
         }
         thread::sleep(Duration::from_millis(15));
     };
-    let drain = |h: thread::JoinHandle<std::io::Result<Vec<u8>>>| {
+    let drain = |h: thread::JoinHandle<std::io::Result<(Vec<u8>, bool)>>| {
         h.join()
             .map_err(|_| error("命令输出读取线程异常退出"))?
             .map_err(error)
     };
-    let stdout = drain(out)?;
-    let stderr = drain(err)?;
+    let (stdout, stdout_truncated) = drain(out)?;
+    let (stderr, stderr_truncated) = drain(err)?;
     Ok([
         ("success".into(), status.success().into()),
+        ("stdout_truncated".into(), stdout_truncated.into()),
+        ("stderr_truncated".into(), stderr_truncated.into()),
         ("code".into(), INT::from(status.code().unwrap_or(-1)).into()),
         (
             "stdout".into(),
@@ -342,6 +413,50 @@ mod winjob {
             Ok(job)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn byte_chunks_refuse_changes_and_keep_legacy_wire_format() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("模型");
+    fs::write(&path, [0, 1, 255, 2])?;
+    let first = read_bytes(&path, 0, 2, None)?;
+    assert_eq!((first.bytes, first.size), (vec![0, 1], 4));
+    let read = |off, n| read_bytes(&path, off, n, Some(&first.revision));
+    assert_eq!(read(2, 1 << 20)?.bytes, [255, 2]);
+    assert!(read(4, 1)?.bytes.is_empty());
+    for (off, n) in [(5, 1), (u64::MAX, 1), (0, 0), (0, (1 << 20) + 1)] {
+        assert!(read(off, n).is_err());
+    }
+    assert_eq!(
+        read_chunk(&path, 2, 7)?,
+        serde_json::json!({"base64":"/wI=","offset":2,"size":4})
+    );
+    fs::rename(&path, dir.path().join("old"))?;
+    fs::write(&path, [9; 4])?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(first.revision.modified)?;
+    assert_eq!(read(2, 1).err().unwrap().to_string(), "file_changed");
+    let next = read_bytes(&path, 0, 2, None)?;
+    fs::write(&path, [3; 2])?;
+    assert!(read_bytes(&path, 0, 2, Some(&next.revision)).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pipe_capture_is_bounded_but_drains_to_eof() -> std::io::Result<()> {
+    for n in [1, PIPE_LIMIT, PIPE_LIMIT + 64_000] {
+        let mut source = std::io::repeat(42).take(n);
+        let (data, truncated) = drain_pipe(&mut source)?;
+        assert_eq!(source.limit(), 0);
+        assert_eq!(data.len() as u64, n.min(PIPE_LIMIT));
+        assert_eq!(truncated, n > PIPE_LIMIT);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, windows))]

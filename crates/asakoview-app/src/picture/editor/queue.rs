@@ -320,8 +320,12 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
         .map(|p| p.original.clone());
     let task = cx.spawn(async move |cx| {
         let work = path.clone();
+        // 令牌仅由队列任务持有；列收窄、清队列或关闭编辑后后台立即停止等待/交付。
+        let ticket = Arc::new(());
+        let weak = Arc::downgrade(&ticket);
         let small = cx
             .background_spawn(async move {
+                let active = || weak.strong_count() != 0;
                 let thumbnail = |pixels: &RgbaImage| {
                     let (x, y) = pixels.dimensions();
                     let scale = (88. / x.max(y) as f32).min(1.);
@@ -330,18 +334,23 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
                         (y as f32 * scale).max(1.) as u32,
                     );
                     let small =
-                        asakoview_image::shrink_area(pixels.as_raw(), (x, y), (w, h), || true)
-                            .expect("缩略尺寸在原图范围内");
-                    raster::texture(small)
+                        asakoview_image::shrink_area(pixels.as_raw(), (x, y), (w, h), active)?;
+                    Some(raster::texture(small))
                 };
                 if let Some(loaded) = loaded {
-                    return Some(thumbnail(&loaded));
+                    return thumbnail(&loaded);
+                }
+                if !active() {
+                    return None;
                 }
                 let _slot = raster::permit().await;
-                asakoview_image::load_preview_while(&work, || true)
+                if !active() {
+                    return None;
+                }
+                asakoview_image::load_preview_while(&work, active)
                     .ok()
                     .flatten()
-                    .map(|level| thumbnail(&level.pixels))
+                    .and_then(|level| thumbnail(&level.pixels))
             })
             .await;
         cx.update(|cx| {

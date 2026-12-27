@@ -1,0 +1,265 @@
+//! 候场记录的是画布的绘制命令，不是上一页的文件路径。小地图、缩放动画、
+//! 预读回收都不能改变已经交给用户看的那一帧。仅克隆 Arc，不读回 GPU。
+use super::*;
+
+#[derive(Clone)]
+pub(in crate::picture) struct Hit {
+    pub index: usize,
+    pub path: PathBuf,
+    pub plan: DisplayPlan,
+    pub stamp: Option<SourceStamp>,
+    pub color: color::DisplayColor,
+    // 在线页没有可回读的用户文件。只让菜单临时钉住正式画面，不钉住源、临时路径或拖动微图。
+    pub remote_frame: Option<Image>,
+    bounds: Bounds<Pixels>,
+}
+
+pub(in crate::picture) struct Draw {
+    pub image: Image,
+    target: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+}
+
+impl Draw {
+    fn paint(&self, w: &mut Window, offset: Point<Pixels>) {
+        let mut clip = self.clip;
+        let mut target = self.target;
+        clip.origin += offset;
+        target.origin += offset;
+        w.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
+            draw(w, target, &self.image)
+        });
+    }
+}
+
+pub(in crate::picture) struct PresentedSpread {
+    // 目录扫描总是换 Arc，即使路径和页数没变也不会把老下标当新下标。
+    files: Arc<Vec<PathBuf>>,
+    index: usize,
+    double: bool,
+    rtl: bool,
+    area: Bounds<Pixels>,
+    dpi: f32,
+    offset: Point<Pixels>,
+    hits: Vec<Hit>,
+    pub draws: Vec<Draw>,
+    // 缓存先淘汰、画面后切换时，图集释放推迟到下一次真正提交。
+    retired: Vec<Image>,
+    readable_since: Option<Instant>,
+}
+
+impl PresentedSpread {
+    pub(in crate::picture) fn matches(&self, p: &Picture) -> bool {
+        Arc::ptr_eq(&self.files, &p.files)
+            && self.index == p.index
+            && self.double == p.double()
+            && self.rtl == p.right_to_left()
+    }
+    fn replay(&self, area: Bounds<Pixels>, w: &mut Window) {
+        // 改变窗口大小、侧栏或时间轴时仍按实像素居中，不拉伸旧画面。
+        let offset = area.center() - self.area.center();
+        for op in &self.draws {
+            op.paint(w, offset);
+        }
+    }
+}
+
+impl Picture {
+    pub(crate) fn smoke_readable(&self) -> bool {
+        self.presented
+            .as_ref()
+            .is_some_and(|frame| frame.matches(self) && frame.readable_since.is_some())
+    }
+    pub(crate) fn smoke_menu_index(&self) -> Option<usize> {
+        self.menu_hit.as_ref().map(|h| h.index)
+    }
+    pub(crate) fn capture_picture_hit(&mut self, point: Point<Pixels>) {
+        self.menu_hit = self.presented.as_ref().and_then(|frame| {
+            frame
+                .hits
+                .iter()
+                .find(|h| h.bounds.contains(&(point - frame.offset)))
+                .or_else(|| frame.hits.iter().min_by_key(|h| h.index))
+                .cloned()
+        });
+    }
+    pub(in crate::picture) fn action_hit(&self, modal: Modal) -> Option<Hit> {
+        if matches!(modal, Modal::Bars(_)) {
+            return self.menu_hit.clone();
+        }
+        self.presented
+            .as_ref()?
+            .hits
+            .iter()
+            .min_by_key(|h| h.index)
+            .cloned()
+    }
+
+    pub(in crate::picture) fn can_hold(&self, dpi: f32) -> bool {
+        self.presented.as_ref().is_some_and(|frame| {
+            Arc::ptr_eq(&frame.files, &self.files) && frame.dpi == dpi && !frame.draws.is_empty()
+        })
+    }
+    pub(super) fn remember_read(&mut self) {
+        let Some(frame) = &self.presented else { return };
+        if frame
+            .readable_since
+            .is_none_or(|at| at.elapsed() < Duration::from_millis(120))
+        {
+            return;
+        }
+        for hit in &frame.hits {
+            if let Some(a) = self.assets.get_mut(&hit.path)
+                && hit.stamp.is_some()
+                && hit.stamp == a.file_stamp
+                && a.player.is_none()
+            {
+                a.read = true;
+            }
+        }
+    }
+}
+
+/// 绝大部分回收项都没有别名。只有最后一屏还在引用该纹理时才交接所有权。
+pub(super) fn release(image: Image, cx: &mut App) {
+    if Arc::strong_count(&image) > 1 {
+        for e in state(cx).sessions.values_mut() {
+            if let Some(frame) = e.picture_mut().and_then(|p| p.presented.as_mut())
+                && frame.draws.iter().any(|d| d.image.id == image.id)
+            {
+                frame.retired.push(image);
+                return;
+            }
+        }
+    }
+    cx.drop_image(image, None);
+}
+
+pub(in crate::picture) fn forget_frame(id: TabId, cx: &mut App) {
+    if let Some(frame) = pic_mut(cx, id).presented.take() {
+        for image in frame.retired {
+            cx.drop_image(image, None);
+        }
+    }
+}
+
+pub(in crate::picture) fn present(
+    id: TabId,
+    layout: Vec<(PathBuf, Rect)>,
+    waiting: bool,
+    area: Bounds<Pixels>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    if waiting {
+        let p = pic_mut(cx, id);
+        if p.can_hold(w.scale_factor())
+            && let Some(frame) = &mut p.presented
+        {
+            frame.offset = area.center() - frame.area.center();
+            frame.replay(area, w);
+            if let Some(test) = &mut p.strip_test {
+                test.held += 1;
+            }
+        }
+        return;
+    }
+    let p = pic_mut(cx, id);
+    let now = Instant::now();
+    let mut frame = p.presented.take().unwrap_or_else(|| {
+        Box::new(PresentedSpread {
+            files: p.files.clone(),
+            index: p.index,
+            double: p.double(),
+            rtl: p.right_to_left(),
+            area,
+            dpi: w.scale_factor(),
+            offset: Point::default(),
+            hits: Vec::new(),
+            draws: Vec::new(),
+            retired: Vec::new(),
+            readable_since: None,
+        })
+    });
+    if !frame.matches(p) {
+        frame.readable_since = None;
+        frame.files = p.files.clone();
+        frame.index = p.index;
+        frame.double = p.double();
+        frame.rtl = p.right_to_left();
+    }
+    frame.area = area;
+    frame.offset = Point::default();
+    frame.dpi = w.scale_factor();
+    frame.hits.clear();
+    frame.draws.clear();
+    for image in frame.retired.drain(..) {
+        cx.drop_image(image, None);
+    }
+    let mut formal = true;
+    for (order, (path, rect)) in layout.into_iter().enumerate() {
+        let p = pic(cx, id);
+        let a = &p.assets[&path];
+        // 正式预览必须覆盖实际物理投影，缺口只认本级可见块，不把父块回退算已读。
+        formal &= a.preview.is_some();
+        let slot = if p.visible().len() == 2 && p.visible()[0] == p.visible()[1] {
+            if frame.rtl { 1 - order } else { order }
+        } else {
+            usize::from(path != p.path)
+        };
+        paint(id, &path, rect, area, Some(&mut frame.draws), w, cx);
+        let a = &pic(cx, id).assets[&path];
+        formal &= a.covers(rect, area, w.scale_factor());
+        frame.hits.push(Hit {
+            index: frame.index + slot,
+            plan: a.plan,
+            stamp: a.file_stamp,
+            color: a.color.clone(),
+            remote_frame: a
+                .preview
+                .as_ref()
+                .filter(|_| pic(cx, id).is_remote(&path))
+                .map(|(_, image)| image.clone()),
+            bounds: rect.bounds(area.origin),
+            path,
+        });
+    }
+    if formal && !frame.hits.is_empty() {
+        frame.readable_since.get_or_insert(now);
+    } else {
+        frame.readable_since = None;
+    }
+    let p = pic_mut(cx, id);
+    if let Some(test) = &mut p.strip_test
+        && test.history.last() != Some(&p.index)
+    {
+        test.history.push(p.index);
+    }
+    p.presented = Some(frame);
+    // 冷图在手动翻页后可能晚于页码强调结束才解码完，再借一帧给幻灯片
+    // 从真正上屏时重新排期；不要依赖其它控件恰好在动画。
+    let restart_slides = p.turns.preparing() && p.slides.playing;
+    if p.turns.presented(p.index) || restart_slides {
+        w.request_animation_frame();
+    }
+}
+
+pub(super) fn record(
+    w: &mut Window,
+    list: &mut Option<&mut Vec<Draw>>,
+    target: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+    image: &Image,
+) {
+    if let Some(list) = list {
+        let op = Draw {
+            image: image.clone(),
+            target,
+            clip,
+        };
+        op.paint(w, Point::default());
+        list.push(op);
+    } else {
+        draw(w, target, image);
+    }
+}

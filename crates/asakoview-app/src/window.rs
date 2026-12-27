@@ -541,6 +541,8 @@ pub struct WorkspaceWindow {
     pub copying: bool,
     pub picture_binding: Option<usize>,
     pub closing: Option<ClosePlan>,
+    /// 保存确认期间只允许安装发起确认时的那份更新。
+    pub pending_update: Option<PathBuf>,
     pub text_input: gpui::Entity<text_editor::EditorInput>,
     pub nav: Navigation,
     pub ui: anim::Ui,
@@ -550,8 +552,10 @@ pub struct WorkspaceWindow {
     pub drawer: usize,
     pub shelf: favorites::Shelf,
     pub spaces: workspaces::Manager,
-    pub workspace_badge: bool,
+    pub(crate) wide_tool_scroll: gpui::ScrollHandle,
+    pub(crate) title_metrics: tabbar::TitleMetrics,
     pub recent_target: PathBuf,
+    pub(crate) popup: overlays::context::Popup,
     pub split: Option<split::Split>,
     pub frame: frame::Frame,
     pub clean: bool,
@@ -579,6 +583,9 @@ pub struct WorkspaceWindow {
     pub field: Field,
     pub choice: usize,
     pub drag: Option<Drag>,
+    pub drag_button: MouseButton,
+    pub margin_dirty: bool,
+    pub margin_refresh: bool,
     pub pan_samples: motion::PanSamples,
     pub list: UniformListScrollHandle,
     pub list_page: Option<(TabId, usize, usize)>,
@@ -591,6 +598,7 @@ pub struct WorkspaceWindow {
     pub reveal: bool,
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
+    pub tracks: picture::Tracks,
     /// 每个窗口独立记录显示帧，不把短暂收起或菜单定位写入偏好。
     pub last_hud_page: Option<(TabId, usize)>,
     pub hud_dismissed: bool,
@@ -768,8 +776,16 @@ fn build_view(
                     if let Some(e) = state(cx).sessions.get_mut(id).filter(|e| e.owner == owner) {
                         if let Some(p) = e.picture_mut() {
                             p.set_window_hidden(hidden);
-                        } else if hidden && let Some(s) = e.pdf_mut() {
-                            s.plan.clear();
+                        } else if let Some(s) = e.pdf_mut() {
+                            s.visible = !hidden
+                                && (this.nav.reading() == Some(*id)
+                                    || this
+                                        .split
+                                        .as_ref()
+                                        .is_some_and(|split| split.ids.contains(id)));
+                            if !s.visible {
+                                s.plan.clear();
+                            }
                         }
                     }
                 }
@@ -778,6 +794,7 @@ fn build_view(
                     tray::hide(w, cx, false);
                 }
                 state(cx).cache.dirty = true;
+                dispatch(cx);
                 if !hidden {
                     cx.notify();
                 }
@@ -798,27 +815,13 @@ fn build_view(
                     this.refresh_associations(cx);
                 }
             } else {
-                this.finish_ink(cx);
+                this.cancel_interaction(cx);
                 this.finish_block(cx);
                 this.space = false;
                 this.space_tap = None;
                 this.brake_flow(cx);
                 this.ui.icons.get_mut().leave();
-                this.cancel_tab_drag(cx);
-                if matches!(
-                    this.drag,
-                    Some(
-                        Drag::Scroll(_)
-                            | Drag::Field(_)
-                            | Drag::FindScroll(..)
-                            | Drag::Picture(_)
-                            | Drag::Margin(_)
-                            | Drag::FlowPan(..)
-                            | Drag::FlowRail(_)
-                    )
-                ) {
-                    this.drag = None;
-                }
+                this.tracks.reset();
                 cx.notify();
             }
         })
@@ -830,6 +833,7 @@ fn build_view(
         w.focus(&focus, cx);
         let entity = cx.entity_id();
         cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+            this.commit_margin(cx);
             // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
             state(cx).restoring.remove(&entity);
             for id in this.nav.tabs.drain(..) {
@@ -860,6 +864,7 @@ fn build_view(
             parked: false,
             nav,
             closing: None,
+            pending_update: None,
             text_input,
 
             ui: anim::Ui::new(prefs(cx).minimap_rail),
@@ -869,7 +874,8 @@ fn build_view(
             drawer: 0,
             shelf: Default::default(),
             spaces: Default::default(),
-            workspace_badge: false,
+            wide_tool_scroll: Default::default(),
+            title_metrics: Default::default(),
             split: None,
             frame: Default::default(),
             clean: false,
@@ -893,6 +899,7 @@ fn build_view(
             copying: false,
             picture_binding: None,
             recent_target: PathBuf::new(),
+            popup: Default::default(),
             placement: None,
             toast: None,
             space: false,
@@ -901,6 +908,9 @@ fn build_view(
             field: Default::default(),
             choice: 0,
             drag: None,
+            drag_button: MouseButton::Left,
+            margin_dirty: false,
+            margin_refresh: false,
             pan_samples: Default::default(),
             list: UniformListScrollHandle::new(),
             list_page: None,
@@ -917,6 +927,7 @@ fn build_view(
             reveal: true,
             transferring: None,
             hud_state: Default::default(),
+            tracks: Default::default(),
             last_hud_page: None,
             hud_dismissed: false,
             encoding_anchor: Default::default(),
@@ -961,7 +972,7 @@ impl WorkspaceWindow {
         if self.frame.bare || self.immersive_view(cx) {
             return 0.;
         }
-        if self.main_surface(cx).is_some() {
+        if self.nav.reading().is_none() || self.main_surface(cx).is_some() {
             return 36.;
         }
         if !self.frame.tiny
@@ -976,16 +987,62 @@ impl WorkspaceWindow {
             36.
         }
     }
+    pub fn toolbar_menu(
+        &mut self,
+        e: &gpui::MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_popup(
+            overlays::context::Source::Toolbar,
+            e.position,
+            None,
+            None,
+            cx,
+        );
+    }
     pub fn bar_menu(&mut self, e: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // 左键仍在抓轨道时不弹出右键菜单，否则弹层会间接终止尚未松开的拖动。
+        if matches!(
+            self.drag,
+            Some(Drag::Picture(
+                picture::Grab::Strip(..) | picture::Grab::Timeline(..)
+            ))
+        ) {
+            cx.stop_propagation();
+            return;
+        }
         if let Some(id) = self.nav.reading()
             && tab(cx, id).pdf().is_some_and(|s| !s.source.active)
         {
             edit(cx, id).freeze();
             state(cx).remember(id);
         }
-        self.modal = Modal::Bars(e.position);
-        cx.stop_propagation();
-        cx.notify();
+        if let Some(id) = self.nav.reading()
+            && let Some(p) = tab_mut(cx, id).picture_mut()
+        {
+            p.capture_picture_hit(e.position);
+        }
+        let id = self.nav.reading();
+        let path = id.and_then(|id| {
+            let e = tab(cx, id);
+            if let Some(p) = e.picture() {
+                p.context_path()
+            } else {
+                e.path()
+            }
+        });
+        self.show_popup(
+            if id.is_some() {
+                overlays::context::Source::Canvas
+            } else {
+                overlays::context::Source::Home
+            },
+            e.position,
+            path,
+            None,
+            cx,
+        );
     }
     fn choose(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).test {
@@ -1148,10 +1205,11 @@ impl WorkspaceWindow {
                         let _ = wait.recv().await;
                     }
                     let key = cx.update(|_,cx| {
-                        if kind.is_none() {extensions::renderer(&path,cx)}
-                        else {extensions::preferred(&path,cx).map(str::to_owned)}
+                        let key = if kind.is_none() {extensions::renderer(&path,cx)}
+                        else {extensions::preferred(&path,cx).map(str::to_owned)}?;
+                        Some((app(cx).mods.view_activation(&key)?, key))
                     }).ok().flatten();
-                    if let Some(key) = key {
+                    if let Some((activation,key)) = key {
                         let candidate = path.clone();
                         let file = cx.background_spawn(async move {
                             let p = std::path::absolute(&candidate).unwrap_or(candidate);
@@ -1159,7 +1217,11 @@ impl WorkspaceWindow {
                         }).await;
                         let opened = this.update_in(cx, |this,w,cx| {
                             if epoch != this.load_epoch { return true; }
-                            if app(cx).mods.catalog.view(&key).is_none() { return false; }
+                            // 探测文件期间用户可能撤销接管，或同名插件已换源重装。
+                            if app(cx).mods.view_activation(&key)!=Some(activation)
+                                || if kind.is_none(){extensions::renderer(&path,cx).as_ref()!=Some(&key)}
+                                    else {extensions::preferred(&path,cx)!=Some(&key)}
+                            { return false; }
                             this.loading -= 1;
                             if !target.valid(this,cx) {return true;}
                             if let Some(path) = file {
@@ -1490,9 +1552,11 @@ impl WorkspaceWindow {
         if self.nav.reading() != Some(id) {
             self.last_hud_page = None;
             self.hud_state = Default::default();
+            self.tracks.reset();
             self.hud_dismissed = false;
         }
         self.drag = None;
+        self.drag_button = MouseButton::Left;
         self.font_picker = None;
         self.nav.select(id);
         self.nav.home = tab(cx, id).is_surface();
@@ -1598,6 +1662,7 @@ impl WorkspaceWindow {
         }
         self.modal = Modal::None;
         self.drag = None;
+        self.drag_button = MouseButton::Left;
         if self.nav.active == Some(id) {
             self.nav.active = None;
             if let Some(next) =
@@ -1645,10 +1710,10 @@ impl WorkspaceWindow {
         self.frame.bare = false;
         self.nav.toggle_home();
         if self.nav.home {
-            self.finish_ink(cx);
-            self.drag = None;
+            self.cancel_interaction(cx);
             self.space = false;
             self.hud_state = Default::default();
+            self.tracks.reset();
             if let Some(id) = self.nav.active
                 && tab(cx, id).picture().is_some()
             {
@@ -1661,12 +1726,14 @@ impl WorkspaceWindow {
                 let book = edit(cx, id);
                 book.freeze();
                 book.plan.clear();
+                book.visible = false;
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
                     book.search = Default::default();
                 }
                 state(cx).cache.dirty = true;
                 state(cx).remember(id);
+                dispatch(cx);
             }
             w.set_window_title("AsakoView");
         } else if let Some(id) = self.nav.active {
@@ -1684,11 +1751,10 @@ impl WorkspaceWindow {
                 return viewing.is_some_and(|p| !p.online())
                     && app(cx).config.external_image_editor.is_some();
             }
-            Cmd::PictureEdit
-            | Cmd::PictureBatch
-            | Cmd::PictureTool(
-                picture::Tool::Sort | picture::Tool::Reverse | picture::Tool::Details,
-            ) => {
+            Cmd::PictureTool(picture::Tool::Sort | picture::Tool::Reverse) => {
+                return viewing.is_some_and(|p| p.sortable());
+            }
+            Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureTool(picture::Tool::Details) => {
                 return viewing.is_some_and(|p| !p.online());
             }
             Cmd::PictureReload | Cmd::PictureTool(_) => return viewing.is_some(),
@@ -1714,6 +1780,9 @@ impl WorkspaceWindow {
             && let Some(p) = picture
         {
             return !p.editor.active();
+        }
+        if cmd == Cmd::Wrap && self.modal != Modal::Settings {
+            return self.nav.reading().is_some_and(|id| tab(cx, id).can_wrap());
         }
         if cmd == Cmd::Tree {
             return self
@@ -1809,6 +1878,7 @@ impl WorkspaceWindow {
             self.field = Default::default();
             self.scroll_motion = None;
             self.drag = None;
+            self.drag_button = MouseButton::Left;
             if cmd == Cancel {
                 cx.notify();
                 return;
@@ -2045,6 +2115,9 @@ impl WorkspaceWindow {
             About => {
                 self.modal = Modal::Settings;
                 self.settings_page = SettingsPage::About;
+                // 复用已有设置窗口时，更新提醒也应回到页首，而不是停在上次的赞赏码。
+                self.scroll_motion = None;
+                self.settings_scroll[SettingsPage::About as usize].set_offset(Default::default());
             }
             Associations => {
                 self.modal = Modal::Settings;
@@ -2246,6 +2319,7 @@ impl WorkspaceWindow {
             Cancel => {
                 self.cancel_ink(cx);
                 self.drag = None;
+                self.drag_button = MouseButton::Left;
                 if old == Modal::None {
                     if self.clean {
                         self.clean = false;
@@ -2653,6 +2727,10 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if self.popup_key(key, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" && self.cancel_tab_drag(cx) {
             cx.notify();
             cx.stop_propagation();
@@ -2854,6 +2932,21 @@ fn search_terms_stay_one_parameter() {
 }
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .nav
+            .reading()
+            .into_iter()
+            .chain(self.split.iter().flat_map(|s| s.ids.iter().copied()))
+            .any(|id| {
+                app(cx)
+                    .sessions
+                    .get(&id)
+                    .and_then(TabEntry::picture)
+                    .is_some_and(|p| !p.gallery_current(&app(cx).mods))
+            })
+        {
+            self.reconcile_views(false, w, cx);
+        }
         if let Some(warning) = app(cx).notes.memory_warning
             && w.is_window_active()
         {
@@ -2867,10 +2960,26 @@ impl Render for WorkspaceWindow {
         self.scroll_frame(now, cx.reduce_motion() || prefs(cx).reduce_motion, w);
         if !self.settings_only {
             self.sync_frame(w, cx);
+            // 多语、放大字号和图集工具比普通纸面需要更宽的最小内容区。
+            let picture = self
+                .nav
+                .reading()
+                .is_some_and(|id| tab(cx, id).picture().is_some());
+            let need =
+                if picture { 900. } else { 660. } + if self.split.is_some() { 65. } else { 0. };
+            if !self.frame.bare
+                && !self.frame.tiny
+                && f32::from(w.viewport_size().width) < need * prefs(cx).ui_font_scale.max(1.)
+            {
+                self.frame
+                    .tool_scroll
+                    .get_or_insert_with(|| self.wide_tool_scroll.clone());
+            }
             self.sync_tree(cx);
             self.prepare_find(w, cx);
         }
         self.animate_ui(&mut frame, cx);
+        self.prepare_tracks(&mut frame, w, cx);
         if self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods {
             self.animate_market(&mut frame, w, cx);
         }
@@ -2888,6 +2997,7 @@ impl Render for WorkspaceWindow {
             .track_focus(&self.focus)
             .on_mouse_exit(cx.listener(|this, _, _, cx| {
                 this.ui.icons.get_mut().leave();
+                this.tracks.leave();
                 this.set_near(false, cx);
                 cx.notify();
             }))
@@ -2981,10 +3091,6 @@ impl Render for WorkspaceWindow {
                 .when(!self.frame.bare && !self.immersive_view(cx), |r| {
                     r.child(self.tabbar(w, cx))
                 });
-            // 顶栏倍率与底栏、画布共用同一次 frame 采样，最后一帧也不能差一个百分点。
-            if self.nav.home && self.header(cx) > 36. && !self.opening.visible() {
-                root = root.child(self.toolbar(w, cx));
-            }
             let (main_view, side_view) = self.render_extensions(w, cx);
             if let Some(preview) = self.book_preview(cx) {
                 root = root.child(preview);
@@ -3018,6 +3124,7 @@ impl Render for WorkspaceWindow {
                                 );
                             }
                         }
+                        root = root.children(self.track_hint(id, cx));
                     }
                 } else if tab(cx, id).flow().is_some() {
                     if self.header(cx) > 36. {
@@ -3195,7 +3302,7 @@ impl Render for WorkspaceWindow {
                     .justify_center()
                     .bg(rgba(0x10141a59))
                     .child(panel(t).px_5().py_3().child(if app(cx).updates.restarting {
-                        tr("正在准备更新并等待授权…")
+                        app(cx).updates.restart_message()
                     } else if app(cx).draining_notes {
                         tr("正在保存…")
                     } else {

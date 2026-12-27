@@ -305,10 +305,13 @@ impl Ui {
         }
     }
     pub fn switch(&self, cmd: Cmd, on: bool) -> f32 {
-        self.switches
-            .iter()
-            .find(|(key, _)| *key == cmd)
-            .map_or(f32::from(on), |(_, v)| v.value())
+        // 插件页严格按 installed 的下标建槽。其他设置页只有固定数量的开关。
+        let slot = if let Cmd::Toggle(i) = cmd {
+            self.switches.get(i).filter(|(key, _)| *key == cmd)
+        } else {
+            self.switches.iter().find(|(key, _)| *key == cmd)
+        };
+        slot.map_or(f32::from(on), |(_, v)| v.value())
     }
     // 只在当前设置页保留槽位；首次挂载直接显示真实开关状态，不做假切换。
     fn toggles(

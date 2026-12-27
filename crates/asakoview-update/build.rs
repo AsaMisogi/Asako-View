@@ -12,6 +12,20 @@ fn main() {
         embed_resource::compile_for(&rc, ["asakoview-maintenance"], embed_resource::NONE)
             .manifest_required()
             .expect("无法生成更新助手资源");
+        // 三个探针分别带真实 PE 数字资源，不能只篡改测试清单上的版本号。
+        #[cfg(feature = "update-fixture")]
+        let rc = {
+            println!("cargo:rerun-if-env-changed=ASAKOVIEW_QA_NEXT");
+            let path = rc.with_file_name("probe.rc");
+            let v = std::env::var("ASAKOVIEW_QA_NEXT")
+                .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
+            std::fs::write(
+                &path,
+                version_resource::render(&v, "asako-view", "测试探针", "Update probe"),
+            )
+            .unwrap();
+            path
+        };
         embed_resource::compile_for_examples(&rc, embed_resource::NONE)
             .manifest_required()
             .expect("无法生成更新探针资源");

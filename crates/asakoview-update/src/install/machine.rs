@@ -1,5 +1,5 @@
 //! 系统安装版的两个角色：watch 以阅读器原权限协调退出、拉起新版；apply 经
-//! Windows 授权，只在自己所在的安装目录写入两份验签文件。高权限进程从不启动
+//! Windows 授权，只在自己所在的安装目录写入验签清单中的受管文件。高权限进程从不启动
 //! 阅读器，也不加载插件、运行下载的脚本或接受命令行指定的安装目标。
 use super::*;
 use std::{
@@ -21,7 +21,7 @@ use windows_sys::{
     w,
 };
 
-fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+pub(super) fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
@@ -33,31 +33,30 @@ fn name(stage: &Path) -> Result<&str> {
         .context("无效的更新任务标识")
 }
 
-pub(super) fn request(dir: &Path, stage: &Path) -> Result<()> {
+pub(super) fn request(dir: &Path, stage: &Path, v2: bool) -> Result<()> {
     ensure!(
         stage.parent() == Some(downloads()?.as_path()),
         "更新来源目录错误"
     );
     name(stage)?;
-    staged_manifest(stage)?;
+    ensure!(
+        plain_file(&dir.join(MAINTENANCE)) && (!v2 || helper(dir) == HelperKind::V2),
+        "需要完整安装包修复维护助手"
+    );
     ensure!(
         !stage.join("started").try_exists()? && !stage.join("launch-failed").try_exists()?,
         "此更新任务已执行"
     );
-    let mut watcher = Command::new(dir.join(MAINTENANCE))
-        .args(["--watch", &std::process::id().to_string()])
+    let watcher = Command::new(dir.join(MAINTENANCE))
+        .args([
+            if v2 { "--watch-v2" } else { "--watch" },
+            &std::process::id().to_string(),
+        ])
         .arg(stage)
         .current_dir(dir)
         .stdout(Stdio::piped())
         .spawn()?;
-    // 此处不能提前退出：用户可能在 UAC 选择「否」，或安装目录被另一个更新占用。
-    let mut allowed = [0u8; 1];
-    let mut pipe = watcher.stdout.take().context("无法接收更新回执")?;
-    if pipe.read_exact(&mut allowed).is_err() || allowed != [1] {
-        let _ = watcher.wait();
-        return Err(super::ApprovalFailed.into());
-    }
-    Ok(())
+    receipt(watcher)
 }
 
 pub fn maintenance() -> Result<()> {
@@ -86,26 +85,36 @@ pub fn maintenance() -> Result<()> {
         "无效的本地更新路径"
     );
     let private = dir.join(name(&source)?);
-    if mode == "--watch" {
+    let v2 = mode == "--watch-v2" || mode == "--apply-v2";
+    if mode == "--watch" || mode == "--watch-v2" {
         ensure!(
             source.parent() == Some(downloads()?.as_path()),
             "更新用户不匹配"
         );
-        watch(&dir, &source, &private, pid)
-    } else if mode == "--apply" {
-        apply_verified(&dir, &source, &private, pid)
+        let result = watch(&dir, &source, &private, pid, v2);
+        if result.as_ref().is_err_and(|e| e.is::<ApprovalFailed>()) {
+            let _ = signal(2);
+        }
+        result
+    } else if mode == "--apply" || mode == "--apply-v2" {
+        apply_verified(&dir, &source, &private, pid, v2)
     } else {
         bail!("未知更新操作")
     }
 }
 
-fn authorize(dir: &Path, source: &Path, pid: u32) -> Result<OwnedHandle> {
-    let file = wide(dir.join(MAINTENANCE).as_os_str());
-    let cwd = wide(dir.as_os_str());
-    let mut args = std::ffi::OsString::from(format!("--apply {pid} \""));
+fn authorize(dir: &Path, source: &Path, pid: u32, v2: bool) -> Result<OwnedHandle> {
+    let mode = if v2 { "--apply-v2" } else { "--apply" };
+    let mut args = std::ffi::OsString::from(format!("{mode} {pid} \""));
     args.push(source);
     args.push("\"");
-    let params = wide(&args);
+    elevate(&dir.join(MAINTENANCE), dir, &args)
+}
+
+pub(super) fn elevate(file: &Path, dir: &Path, args: &std::ffi::OsStr) -> Result<OwnedHandle> {
+    let file = wide(file.as_os_str());
+    let cwd = wide(dir.as_os_str());
+    let params = wide(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -115,18 +124,22 @@ fn authorize(dir: &Path, source: &Path, pid: u32) -> Result<OwnedHandle> {
         lpDirectory: cwd.as_ptr(),
         ..Default::default()
     };
-    // 仅启动已安装的固定助手。使用进程句柄判断授权、预检、回滚是否结束。
+    // 只允许调用方已锁定的官方安装器或预装维护助手，句柄用于确认真实退出码。
     unsafe {
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
-            return Err(io::Error::last_os_error().into());
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32) {
+                return Err(ApprovalFailed.into());
+            }
+            return Err(err.into());
         }
         Ok(OwnedHandle::from_raw_handle(info.hProcess))
     }
 }
 
-fn watch(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result<()> {
+fn watch(dir: &Path, source: &Path, private: &Path, pid: u32, v2: bool) -> Result<()> {
     ensure!(!private.try_exists()?, "此更新任务已执行");
-    let child = authorize(dir, source, pid)?;
+    let child = authorize(dir, source, pid, v2)?;
     let mut ready = false;
     let mut next = None;
     let mut failed = false;
@@ -146,7 +159,11 @@ fn watch(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result<()> {
             unsafe {
                 GetExitCodeProcess(child.as_raw_handle(), &mut exit);
             }
-            if exit != 0 && ready && (next.is_none() || failed) {
+            if exit != 0
+                && ready
+                && (next.is_none() || failed)
+                && !private.join("restore-failed").exists()
+            {
                 Command::new(dir.join(EXE)).current_dir(dir).spawn()?;
             }
             ensure!(exit == 0, "系统更新未完成");
@@ -175,7 +192,7 @@ fn watch(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result<()> {
 
 /// 助手在系统安装时写入，后续增量只替换主程序及 PDFium。因此还需比较已安装
 /// 主程序的真实版本，不能只拿助手编译时的版本号防止旧包回放。
-fn installed_version(path: &Path) -> Result<semver::Version> {
+pub(super) fn installed_version(path: &Path) -> Result<semver::Version> {
     let path = wide(path.as_os_str());
     unsafe {
         let n = GetFileVersionInfoSizeW(path.as_ptr(), null_mut());
@@ -203,33 +220,18 @@ fn installed_version(path: &Path) -> Result<semver::Version> {
     }
 }
 
-fn apply_verified(dir: &Path, source: &Path, private: &Path, pid: u32) -> Result<()> {
-    let m = staged_manifest(source)?;
+fn apply_verified(dir: &Path, source: &Path, private: &Path, pid: u32, v2: bool) -> Result<()> {
+    let mut m = Batch::read(source, v2)?;
     let current = installed_version(&dir.join(EXE))?;
     ensure!(version(&m.version)? > current, "目标版本过旧");
-    // 预检完成后才占用本次任务名。只允许新建，避免使用旧目录中的文件或链接。
-    let files = FILES
-        .iter()
-        .zip(&m.files)
-        .map(|(name, blob)| read_file(&source.join(NEW), name, blob))
-        .collect::<Result<Vec<_>>>()?;
+    // 与 Setup 共用同一安装根锁。先准备受保护的完整变更集，再通知客户端安全退出。
+    let _lock = lock(dir)?;
     fs::create_dir(private)?;
     let result = (|| -> Result<()> {
-        let target = private.join(NEW);
-        fs::create_dir(&target)?;
-        for (name, data) in FILES.iter().zip(files) {
-            fs::File::create_new(target.join(name))?.write_all(&data)?;
-        }
+        m.protect(dir, private)?;
         fs::File::create_new(private.join("ready"))?;
         wait_parent(pid)?;
-        // 不允许两个用户同时安装。锁文件的所有权只在切换这一步持有，进程
-        // 异常结束后系统会释放锁；再次检查版本，避免覆盖先完成的另一个更新。
-        let lock = fs::File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(".asakoview-install.lock"))?;
-        lock.try_lock()?;
+        // 旧进程释放映像后再次检查真实主程序 PE，不能只比较助手版本。
         ensure!(
             installed_version(&dir.join(EXE))? == current,
             "当前版本已改变"
@@ -313,31 +315,36 @@ fn remove_finished(stage: &Path) -> Result<()> {
         ensure!(plain_file(&stage.join(file)));
     }
     let mut files = Vec::new();
+    let mut directories = Vec::new();
     for folder in [NEW, BACKUP] {
-        let path = stage.join(folder);
-        ensure!(plain_dir(&path));
-        for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            ensure!(
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| FILES.contains(&n))
-                    && plain_file(&entry.path())
-            );
-            files.push(entry.path());
+        let base = stage.join(folder);
+        for sub in ["", "PDFium", "PDFium/licenses"] {
+            let path = base.join(sub);
+            if !sub.is_empty() && !path.try_exists()? {
+                continue;
+            }
+            ensure!(plain_dir(&path));
+            directories.push(path.clone());
+            for entry in fs::read_dir(&path)? {
+                let path = entry?.path();
+                let role = path
+                    .strip_prefix(&base)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if role == "PDFium" || role == "PDFium/licenses" {
+                    ensure!(plain_dir(&path));
+                } else {
+                    ensure!(valid_role(&role) && plain_file(&path));
+                    files.push(path);
+                }
+            }
         }
     }
-    ensure!(
-        FILES
-            .iter()
-            .all(|n| plain_file(&stage.join(BACKUP).join(n)))
-    );
     for path in files {
         fs::remove_file(path)?;
     }
-    for folder in [NEW, BACKUP] {
-        fs::remove_dir(stage.join(folder))?;
+    for folder in directories.into_iter().rev() {
+        fs::remove_dir(folder)?;
     }
     for file in ["ready", "launch"] {
         fs::remove_file(stage.join(file))?;

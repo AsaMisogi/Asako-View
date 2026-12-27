@@ -202,7 +202,13 @@ impl WorkspaceWindow {
                             move |p: Point<Pixels>| b.contains(&p) && p.x >= b.right() - px(15.);
                         let hover = over(w.mouse_position()) && hit.is_hovered(w);
                         let wide = hover || dragging;
-                        let width = px(if wide { 8. } else { 6. });
+                        let width = px(if dragging {
+                            10.
+                        } else if wide {
+                            8.
+                        } else {
+                            6.
+                        });
                         let x = b.right() - px(8.) - width / 2.;
                         let rect = Bounds::new(
                             point(x, b.top() + px(track.top)),
@@ -211,7 +217,9 @@ impl WorkspaceWindow {
                         w.paint_quad(
                             gpui::fill(
                                 rect,
-                                if wide {
+                                if dragging {
+                                    mix(t.accent, t.ink, 0.24)
+                                } else if wide {
                                     t.accent
                                 } else {
                                     mix(t.line, t.muted, 0.59)

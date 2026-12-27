@@ -12,15 +12,19 @@ pub(crate) use external::edit_keys;
 mod folder;
 mod gallery;
 pub(crate) use folder::natural_cmp;
-pub(crate) use gallery::release_online;
+pub(crate) use gallery::{release_online, revoke_stale};
 mod tools;
 use tools::Slides;
 pub use tools::Tool;
 mod controls;
 mod playback;
+pub(crate) use raster::cache::PictureCache;
 pub(super) use raster::parked::{resume, trim_parked};
 mod raster;
 mod timeline;
+mod track;
+mod turn;
+pub(crate) use track::{Tracks, floating_span};
 mod view;
 use view::Camera;
 pub use view::Grab;
@@ -112,6 +116,8 @@ pub struct Picture {
     // 只有含 HTTPS 页的图集才创建网络会话。普通照片、目录、离线插件不创建连接池。
     network: Option<Box<gallery::Session>>,
     pub index: usize,
+    list_revision: u64,
+    pub(crate) strip_test: Option<Box<smoke::strip::Metrics>>,
     pub editor: editor::Editor,
     // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
     bar_open: anim::Tween,
@@ -126,9 +132,11 @@ pub struct Picture {
     prefs: PicturePrefs,
     scan: Option<gpui::Task<()>>,
     assets: HashMap<PathBuf, raster::Asset>,
-    // 上一次完整绘制的布局和有限的最近快览。它们只用于显示，不作为复制、编辑的来源。
-    last_frame: Vec<(PathBuf, raster::Rect)>,
-    recent_previews: std::collections::VecDeque<PathBuf>,
+    presented: Option<Box<raster::PresentedSpread>>,
+    // 右键按下时锁定屏幕对象，菜单打开期间异步解码仍可完成。
+    menu_hit: Option<raster::Hit>,
+    turns: turn::Turns,
+    counter_at: Option<Instant>,
     pub(super) slides: Slides,
     details: Option<(PathBuf, Vec<(String, String)>)>,
     forward: bool,
@@ -187,6 +195,14 @@ fn wrap_both_ways_including_odd_spreads() {
     assert_eq!(cycle(0, 5, 2, false, 2), 2);
 }
 impl Picture {
+    /// 双页和候场时使用右键按下时命中的页，而非已经变化的阅读位置。
+    pub(crate) fn context_page(&self, path: Option<&Path>) -> Option<usize> {
+        let path = path?;
+        self.menu_hit
+            .as_ref()
+            .filter(|h| h.path == path)
+            .map(|h| h.index + 1)
+    }
     /// 也记住播放器尚未创建时的可见性，避免后台完成索引后在隐藏窗口启动。
     pub fn set_window_hidden(&mut self, hidden: bool) {
         let hidden = hidden || self.parked_at.is_some();
@@ -206,6 +222,13 @@ impl Picture {
             }
         }
     }
+    /// 离线冒烟用已下载的编码字节填充冷缓存。解码、呈现和淘汰仍经正式工作集。
+    pub(crate) fn smoke_cached_page(&mut self, index: usize, bytes: Vec<u8>) {
+        self.network
+            .as_mut()
+            .unwrap()
+            .remember(&self.files[index], Arc::new(bytes));
+    }
     pub(crate) fn smoke_state(&self) -> (bool, bool, bool) {
         let available = self
             .visible()
@@ -216,19 +239,30 @@ impl Picture {
     /// 不能只看页码或加载标志。快拖时上一幅可能仍在候场，检查真正交给画布的所有路径。
     pub(crate) fn strip_frame(&self) -> (bool, bool) {
         let visible = self.visible();
-        let shown = self.last_frame.len() == visible.len()
-            && self.last_frame.iter().enumerate().all(|(i, (path, _))| {
-                let i = if self.right_to_left() {
-                    visible.len() - i - 1
-                } else {
-                    i
-                };
-                path == &visible[i]
-            });
+        let shown = self
+            .presented
+            .as_ref()
+            .is_some_and(|f| f.matches(self) && !f.draws.is_empty());
         (
             shown,
-            shown && visible.iter().all(|path| self.assets[path].ready),
+            shown
+                && visible.iter().all(|path| {
+                    let a = &self.assets[path];
+                    a.ready || a.frame_only && self.smoke_readable()
+                }),
         )
+    }
+    pub(crate) fn smoke_draws(&self) -> Vec<gpui::ImageId> {
+        self.presented
+            .iter()
+            .flat_map(|f| f.draws.iter().map(|d| d.image.id))
+            .collect()
+    }
+    pub(crate) fn smoke_plans(&self) -> Vec<asakoview_image::DisplayPlan> {
+        self.visible()
+            .iter()
+            .filter_map(|k| self.assets.get(k).map(|a| a.plan))
+            .collect()
     }
     pub fn failed(&self) -> bool {
         self.assets
@@ -354,6 +388,8 @@ impl WorkspaceWindow {
             network: None,
             path,
             index: 0,
+            list_revision: 0,
+            strip_test: a.test.then(Box::default),
             editor: Default::default(),
             bar_open: anim::Tween::at(1.),
             handle_near: false,
@@ -366,8 +402,10 @@ impl WorkspaceWindow {
             prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
             scan: None,
             assets: Default::default(),
-            last_frame: vec![],
-            recent_previews: Default::default(),
+            presented: None,
+            menu_hit: None,
+            turns: Default::default(),
+            counter_at: None,
             slides: Default::default(),
             details: None,
             forward: true,
@@ -387,6 +425,12 @@ impl WorkspaceWindow {
     }
 
     fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let p = pic_mut(cx, id);
+        p.slides.cancel();
+        p.turns = Default::default();
+        self.move_picture(id, index, w, cx);
+    }
+    fn move_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic_mut(cx, id);
         if index == p.index || index >= p.files.len() {
             return;
@@ -434,8 +478,7 @@ impl WorkspaceWindow {
         }
         match cmd {
             Copy => {
-                let second = matches!(old, Modal::Bars(point) if p.camera.secondary.is_some_and(|b| b.contains(&point)));
-                self.copy_picture(id, usize::from(second), w, cx);
+                self.copy_picture(id, p.action_hit(old), w, cx);
             }
             PictureEdit | PictureBatch | PictureExternal => {
                 if p.online() {
@@ -443,27 +486,44 @@ impl WorkspaceWindow {
                     return true;
                 }
                 // 双页右键命中第二张时，独立窗口只取路径，不让原窗翻页、退出分栏或改变缩放。
-                let second = matches!(old, Modal::Bars(point)
-                    if p.camera.secondary.is_some_and(|bounds| bounds.contains(&point)));
-                let index = p.index + usize::from(second);
-                let source = p.files.get(index).unwrap_or(&p.path).clone();
+                let hit = p.action_hit(old);
+                let source = hit.as_ref().map_or(&p.path, |h| &h.path).clone();
+                let index = hit
+                    .as_ref()
+                    .and_then(|h| {
+                        if p.files.get(h.index) == Some(&h.path) {
+                            Some(h.index)
+                        } else {
+                            p.files.iter().position(|path| path == &h.path)
+                        }
+                    })
+                    .unwrap_or(p.index);
+                let hard = hit
+                    .as_ref()
+                    .is_some_and(|h| h.plan == asakoview_image::DisplayPlan::HardTiled)
+                    || p.assets
+                        .get(&source)
+                        .is_some_and(|a| a.plan == asakoview_image::DisplayPlan::HardTiled);
                 if cmd == PictureExternal {
                     self.open_external_image(id, source, w, cx);
                 } else if cmd == PictureBatch {
                     self.choose_batch(id, source, w, cx);
-                } else if p.assets.get(&source).is_some_and(|a| a.tiled) {
+                } else if hard {
                     // 分块图可按原尺寸浏览，但编辑导出仍需完整连续位图。
                     self.notify(tr("超大画布支持原图浏览，暂不支持编辑或导出"), cx);
-                } else if self.preferences(cx).edit_image_in_new_window {
+                } else if self.preferences(cx).edit_image_in_new_window || p.files[index] != source
+                {
                     EditRequest::Images(vec![source]).open(cx);
                 } else {
-                    if second {
+                    if index != p.index {
                         self.seek_picture(id, index, w, cx);
                     }
                     self.start_picture_edit(id, w, cx);
                 }
             }
             PictureReload => {
+                self.tracks.reset();
+                self.drag = None;
                 pic_mut(cx, id).retry_online();
                 raster::clear(id, cx);
                 self.refresh_folder(id, w, cx);
@@ -484,8 +544,17 @@ impl WorkspaceWindow {
             }
             Fit(width) => pic_mut(cx, id).camera.fit(width),
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
-            Scale(factor) => pic_mut(cx, id).camera.step(factor),
+            Scale(factor) => {
+                let instant = cx.reduce_motion() || prefs(cx).reduce_motion;
+                pic_mut(cx, id).camera.step(factor, instant);
+            }
             Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {
+                if cmd == PictureTool(Tool::Left) {
+                    self.ui
+                        .icons
+                        .get_mut()
+                        .kick(anim::IconId("toolbar", "turn-left", 0));
+                }
                 let delta = match cmd {
                     PictureTool(Tool::FlipX) => Orientation {
                         turns: 0,

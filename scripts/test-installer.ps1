@@ -43,26 +43,49 @@ $(Section 'Languages')
 $(Section 'CustomMessages')
 $(Section 'Files')
 [Code]
+{ 只替换注册表查询；所有升级模式检查和握手均来自正式生命周期脚本。 }
+function ExistingInstall(var Dir: String): Boolean;
+begin
+  Dir := ExpandConstant('{src}\Installed');
+  Result := True;
+end;
 #include "$PSScriptRoot\installer-lifecycle.iss"
 "@
 Set-Content -LiteralPath "$work/test.iss" -Value $iss -Encoding utf8
 & $Iscc /Q "/DVersion=$Version" "/DSource=$Source" "/DOutput=$work" "$work/test.iss"
 if ($LASTEXITCODE) { throw "测试安装包编译失败：$work" }
 
-function Install([string]$Name, [string]$Locked = '', [int]$Expected = 0) {
+function Install([string]$Name, [string]$Locked = '', [int]$Expected = 0, [string[]]$Extra = @(), [switch]$Handshake) {
     $handle = $null
     $log = "$work/$Name.log"
+    $ready = $go = $null
     try {
         if ($Locked) { $handle = [IO.File]::Open("$app/$Locked", 'Open', 'Read', 'Read') }
-        $p = Start-Process -FilePath "$work/Isolated.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
-            '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=23',('/LOG="{0}"' -f $log))
+        if ($Handshake) {
+            $nonce = [Guid]::NewGuid().ToString('N')
+            $ready = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\AsakoView.Update.$nonce.Ready")
+            $go = [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\AsakoView.Update.$nonce.Go")
+            $Extra += "/ASVUPDATE=$nonce"
+        }
+        $arguments = @(
+            '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/RESTARTEXITCODE=23',('/LOG="{0}"' -f $log)) + $Extra
+        $p = Start-Process -FilePath "$work/Isolated.exe" -WindowStyle Hidden -PassThru -ArgumentList $arguments
+        if ($Handshake) {
+            if (!$ready.WaitOne(15000) -or $p.HasExited) { throw "未收到安装器就绪回执：$log" }
+            if ((Get-Item -LiteralPath "$app/asako-view.exe").VersionInfo.FileMajorPart -ne 0) { throw '收到退出确认之前已覆盖旧版' }
+            $handle.Dispose()
+            $null = $go.Set()
+        }
+        if (!$p.WaitForExit(60000)) { throw "安装器未退出：$log" }
     } finally {
         if ($handle) { $handle.Dispose() }
+        if ($ready) { $ready.Dispose() }
+        if ($go) { $go.Dispose() }
     }
     # 7 表示写入前安全中止；23 会暴露被 /NORESTART 隐藏的重启请求。
     $output = Get-Content -LiteralPath $log -Raw -Encoding utf8
     if ($p.ExitCode -ne $Expected -or $output.Contains('Need to restart Windows? Yes') -or
-        ($Expected -eq 7 -and (!$output.Contains('AsakoView: cannot replace') -or $output.Contains('Installing the file.')))) {
+        ($Expected -eq 7 -and (($Locked -and !$output.Contains('AsakoView: cannot replace')) -or $output.Contains('Installing the file.')))) {
         throw "$Name 退出码 $($p.ExitCode)，详见 $log"
     }
     Write-Host "$Name OK"
@@ -85,4 +108,32 @@ if ([Environment]::OSVersion.Version.Build -ge 22000) {
         throw '修复安装未替换测试组件'
     }
 }
+# 旧版和更高版本仅需 PE 资源，不运行这些夹具，也不触碰任何真实卸载登记。
+$token = '/ASVUPDATE=' + [guid]::NewGuid().ToString('N')
+foreach ($variant in @('Older','Newer')) {
+    $number = if ($variant -eq 'Older') { '0.0.1.0' } else { '65534.0.0.0' }
+    # Inno 写出原生 VERSIONINFO；Add-Type 的程序集属性不一定生成 Win32 版本资源。
+    @"
+[Setup]
+AppName=Version Fixture
+AppVersion=$number
+VersionInfoVersion=$number
+OutputDir=$work
+OutputBaseFilename=$variant
+DefaultDirName={src}\Fixture
+PrivilegesRequired=lowest
+Uninstallable=no
+CreateAppDir=no
+"@ | Set-Content -LiteralPath "$work/$variant.iss" -Encoding utf8
+    & $Iscc /Q "$work/$variant.iss"
+    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$work/$variant.exe").VersionInfo.FileVersionRaw -ne [version]$number) { throw "测试 PE 版本生成失败：$number" }
+}
+Copy-Item -LiteralPath "$work/Newer.exe" -Destination "$app/asako-view.exe" -Force
+Install 'reject-downgrade' -Expected 7
+Copy-Item -LiteralPath "$work/Older.exe" -Destination "$app/asako-view.exe" -Force
+Install 'reject-no-watcher' -Expected 7 -Extra @($token)
+Install 'reject-redirect' -Expected 7 -Extra @($token, ('/DIR="{0}\Wrong"' -f $work))
+Install 'handoff' -Locked 'asako-view.exe' -Handshake
+if ((Get-Item -LiteralPath "$app/asako-view.exe").VersionInfo.FileVersion -ne
+    (Get-Item -LiteralPath "$Source/asako-view.exe").VersionInfo.FileVersion) { throw '交接后主程序版本不符' }
 Write-Host "安装测试记录与隔离样本：$work"

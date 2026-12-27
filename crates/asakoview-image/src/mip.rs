@@ -4,6 +4,20 @@ use super::Level;
 use image::{GenericImageView, RgbaImage};
 use rayon::prelude::*;
 
+pub(super) const PREVIEW_EDGE: u32 = 2300;
+
+/// 仅用于已经通过整图硬限制的尺寸。与实际快览使用同一截止边长及奇数边取整，
+/// 不能直接套 4/3：细长图、恰好跨档的图片和小图都会算错。
+pub(super) fn chain_bytes(mut w: u32, mut h: u32) -> u64 {
+    let mut bytes = u64::from(w) * u64::from(h) * 4;
+    while w.max(h) > PREVIEW_EDGE {
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+        bytes += u64::from(w) * u64::from(h) * 4;
+    }
+    bytes
+}
+
 /// 将直通 RGBA8（或 BGRA8，输出保持相同顺序）缩到任意较小尺寸。
 /// 用目标像素数作分母表示源坐标：横向每个源像素宽 dw，每个目标像素宽 sw。
 /// 因而奇数边也能精确分摊，不必重复末行/列。两轴权重相乘后统一舍入，
@@ -91,7 +105,7 @@ pub(super) fn publish(
     let mut layers = vec![pixels];
     let mut scale = 1;
     // 快览即便是正方形也在 21 MiB 内。小图直接走原图，不建多余的层和线程。
-    while width.max(height).div_ceil(scale) > 2300 {
+    while width.max(height).div_ceil(scale) > PREVIEW_EDGE {
         if !active() {
             return;
         }
@@ -119,7 +133,7 @@ pub(super) fn publish(
 pub(super) fn into_preview(mut pixels: RgbaImage, active: impl Fn() -> bool) -> Option<Level> {
     let (width, height) = pixels.dimensions();
     let mut scale = 1;
-    while width.max(height).div_ceil(scale) > 2300 {
+    while width.max(height).div_ceil(scale) > PREVIEW_EDGE {
         if !active() {
             return None;
         }

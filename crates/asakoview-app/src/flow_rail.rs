@@ -212,7 +212,7 @@ fn draw_rail(
     map: Map,
     b: Bounds<Pixels>,
     t: Theme,
-    hot: bool,
+    (hot, dragging): (bool, bool),
     mini: bool,
     w: &mut Window,
 ) {
@@ -382,9 +382,17 @@ fn draw_rail(
     let inset = if mini || hot { 1.5 } else { 3. };
     let ink = if mini {
         Rgba {
-            a: if hot { 0.24 } else { 0.14 },
+            a: if dragging {
+                0.37
+            } else if hot {
+                0.24
+            } else {
+                0.14
+            },
             ..t.accent
         }
+    } else if dragging {
+        mix(t.accent, t.ink, 0.24)
     } else if hot {
         t.accent
     } else {
@@ -415,6 +423,7 @@ impl WorkspaceWindow {
         let dragging = matches!(self.drag, Some(Drag::FlowRail(_)));
         let track = div()
             .id("flow-rail")
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .size_full()
             .overflow_hidden()
             .bg(mix(t.chrome, t.surface, self.ui.rail.value()))
@@ -459,7 +468,7 @@ impl WorkspaceWindow {
                         });
                         let e = tab(cx, id);
                         let map = Map::measure(&e.flow().unwrap().list, mini, pdf);
-                        draw_rail(e, map, b, t, dragging || hover, mini, w);
+                        draw_rail(e, map, b, t, (dragging || hover, dragging), mini, w);
                     },
                 )
                 .size_full(),

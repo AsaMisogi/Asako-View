@@ -86,6 +86,7 @@ impl WorkspaceWindow {
                     .when(!disabled, |d| {
                         d.cursor_pointer()
                             .hover(move |r| r.bg(t.chrome).text_color(t.accent))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.choose_encoding(id, mode, encoding, w, cx)
                             }))
@@ -120,6 +121,7 @@ impl WorkspaceWindow {
                             .font_family(mono_family(cx))
                             .when(selected, |r| r.bg(t.soft).text_color(t.accent))
                             .hover(move |r| r.bg(t.chrome))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .when(app(cx).test && ending == LineEnding::CrLf, |d| {
                                 d.relative().child(self.probe(smoke::CRLF))
                             })

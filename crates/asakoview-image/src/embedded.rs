@@ -12,6 +12,80 @@ use std::{
     path::Path,
 };
 
+/// 仅描述拖动占位图的来源，不与正式图层的 scale 或 ICC 状态混用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreviewQuality {
+    /// EXIF 内嵌图或 WIC 1/8（渐进 JPEG 只需首层）。
+    Micro,
+    /// WIC 1/4 或 1/2，含渐进细节，但未经过正式显示色彩变换。
+    Mid,
+}
+
+/// 专用返回类型，故意不携带编辑版本戳或原图倍率。width/height 是摆正并应用
+/// 用户方向后的原图尺寸，实际可用像素以 pixels.dimensions() 为准，不能用于导出。
+pub struct FastPreview {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: image::RgbaImage,
+    pub quality: PreviewQuality,
+}
+
+/// 拖动时单独调度的可取消 JPEG 快路。请求长边不超过 320 时优先取 EXIF；
+/// 升清请求直接尝试满足长边与像素双上限的最大原生档，不被已有微图截走。
+/// view 是 EXIF 之后的用户变换。取消或无可用档返回 None，绝不回退到整幅解码。
+pub fn decode_fast_preview(
+    path: &Path,
+    target_max_side: u32,
+    max_pixels: u32,
+    view: Orientation,
+    active: impl Fn() -> bool,
+) -> Option<FastPreview> {
+    if target_max_side == 0 || max_pixels == 0 || !active() {
+        return None;
+    }
+    let micro = || {
+        active().then_some(())?;
+        let mut l = embedded_preview(path)?;
+        let (w, h) = l.pixels.dimensions();
+        if w.max(h) > target_max_side || w * h > max_pixels || !active() {
+            return None;
+        }
+        if view.to_exif() >= 5 {
+            std::mem::swap(&mut l.width, &mut l.height);
+        }
+        let pixels = orient::apply(image::DynamicImage::ImageRgba8(l.pixels), view);
+        active().then_some(FastPreview {
+            width: l.width,
+            height: l.height,
+            pixels,
+            quality: PreviewQuality::Micro,
+        })
+    };
+    let prefer_micro = target_max_side <= 320;
+    if prefer_micro && let Some(preview) = micro() {
+        return Some(preview);
+    }
+    #[cfg(windows)]
+    if let Some(level) = super::extra::jpeg_scaled(
+        path,
+        Some((target_max_side, max_pixels, view)),
+        &active,
+        super::extra::preview_scan,
+    ) {
+        return Some(FastPreview {
+            width: level.width,
+            height: level.height,
+            pixels: level.pixels,
+            quality: if level.scale == 8 {
+                PreviewQuality::Micro
+            } else {
+                PreviewQuality::Mid
+            },
+        });
+    }
+    if prefer_micro { None } else { micro() }
+}
+
 /// 只用于拖动时的临时画面，不能当作编辑、复制、导出或最终显示的来源。
 /// 不存在缩略图、文件头过长、格式不支持或读取失败都返回 None，留给普通加载通道。
 pub fn embedded_preview(path: &Path) -> Option<Level> {
@@ -131,6 +205,89 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn native_mid_respects_both_limits_view_and_cancellation() -> anyhow::Result<()> {
+        use Orientation::*;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("中清.jpg");
+        let gray = image::GrayImage::from_fn(1809, 2558, |x, _| {
+            image::Luma([if x < 900 { 0 } else { 255 }])
+        });
+        JpegEncoder::new(File::create(&path)?).encode_image(&gray)?;
+        for (edge, budget, expected) in [
+            (640, 500_000, (453, 640)),
+            (1280, 500_000, (453, 640)),
+            (1280, 1_500_000, (905, 1279)),
+        ] {
+            let p = decode_fast_preview(&path, edge, budget, Rotate90, || true).unwrap();
+            assert_eq!(p.quality, PreviewQuality::Mid);
+            assert_eq!((p.width, p.height), (2558, 1809));
+            assert_eq!(p.pixels.dimensions(), (expected.1, expected.0));
+            assert!(p.pixels[(0, 10)][0] < 5 && p.pixels[(0, expected.0 - 10)][0] > 250);
+        }
+        let p = decode_fast_preview(&path, 640, 100_000, NoTransforms, || true).unwrap();
+        assert_eq!(p.quality, PreviewQuality::Micro);
+        assert_eq!(p.pixels.dimensions(), (227, 320));
+        assert!(decode_fast_preview(&path, 640, 1, NoTransforms, || true).is_none());
+        assert!(decode_fast_preview(&path, 640, 500_000, NoTransforms, || false).is_none());
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            decode_fast_preview(&path, 640, 500_000, NoTransforms, || {
+                calls.set(calls.get() + 1);
+                calls.get() < 7
+            })
+            .is_none()
+        );
+        assert!(calls.get() >= 7);
+        // 带 EXIF 缩略图也不能挡住中清。主图 EXIF 90° 与用户 270° 恰好抵消。
+        std::fs::write(&path, fixture(16, 56))?;
+        let small = decode_fast_preview(&path, 320, 500_000, Rotate270, || true).unwrap();
+        assert_eq!(small.quality, PreviewQuality::Micro);
+        assert_eq!(small.pixels.dimensions(), (16, 8));
+        let mid = decode_fast_preview(&path, 640, 500_000, Rotate270, || true).unwrap();
+        assert_eq!(mid.quality, PreviewQuality::Mid);
+        assert_eq!((mid.width, mid.height), (640, 32));
+        assert_eq!(mid.pixels.dimensions(), (320, 16));
+        assert!(mid.pixels[(4, 4)][0] > 250);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "指定 ASAKOVIEW_PROGRESSIVE_SAMPLE，仅比较同尺寸渐进 JPEG 的扫描层"]
+    fn progressive_levels() {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("ASAKOVIEW_PROGRESSIVE_SAMPLE").unwrap());
+        for edge in [640, 1280] {
+            let run = |index: Option<u32>| {
+                let start = std::time::Instant::now();
+                let l = crate::extra::jpeg_scaled(
+                    &path,
+                    Some((edge, 1_500_000, Orientation::NoTransforms)),
+                    &|| true,
+                    |_| index,
+                )
+                .unwrap();
+                (l.pixels, start.elapsed())
+            };
+            let (reference, _) = run(None);
+            for scan in [Some(0), Some(3), None] {
+                let (im, elapsed) = run(scan);
+                let error = im
+                    .iter()
+                    .zip(reference.iter())
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum::<u64>();
+                eprintln!(
+                    "{:?} scan {scan:?} {elapsed:?}, RGB MAE {:.3}",
+                    im.dimensions(),
+                    error as f64 * 4. / (3. * im.len() as f64)
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn native_scale_keeps_color_orientation_and_odd_dimensions() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("降档.jpg");
@@ -167,6 +324,43 @@ mod tests {
     }
 
     /// 统计拖动快路的可用率和每张开销，便于区分「相册没内嵌预览」与「预览读取慢」。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "需用 ASAKOVIEW_JPEG_FOLDER 指定本机 JPEG 相册，只读"]
+    fn mid_samples() -> anyhow::Result<()> {
+        let folder = std::env::var_os("ASAKOVIEW_JPEG_FOLDER").unwrap();
+        for (edge, budget) in [(640, 500_000), (1280, 1_500_000)] {
+            let mut samples = Vec::new();
+            let mut sizes = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&folder)? {
+                let path = entry?.path();
+                if ImageFormat::from_path(&path).ok() != Some(ImageFormat::Jpeg) {
+                    continue;
+                }
+                let start = std::time::Instant::now();
+                let p =
+                    decode_fast_preview(&path, edge, budget, Orientation::NoTransforms, || true);
+                samples.push(start.elapsed());
+                let key = p.map(|p| {
+                    let (w, h) = p.pixels.dimensions();
+                    assert!(w.max(h) <= edge && w * h <= budget);
+                    (p.quality, w, h)
+                });
+                *sizes.entry(key).or_insert(0usize) += 1;
+            }
+            assert!(!samples.is_empty());
+            samples.sort_unstable();
+            let n = samples.len();
+            eprintln!(
+                "长边 {edge}，分布 {sizes:?}，P50 {:?} · P95 {:?}",
+                samples[n / 2],
+                samples[n * 95 / 100]
+            );
+        }
+        Ok(())
+    }
+
+    /// 内嵌微图单独计时，避免把中清解码代价计入首响。
     #[test]
     #[ignore = "需用 ASAKOVIEW_JPEG_FOLDER 指定本机 JPEG 相册，只读"]
     fn embedded_samples() -> anyhow::Result<()> {

@@ -10,6 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod batch;
+use batch::*;
+#[cfg(windows)]
+mod setup;
+pub(crate) const PAYLOAD: &str = "payload";
 pub const NEW: &str = "new";
 const BACKUP: &str = "previous";
 const HELPER: &str = "apply.exe";
@@ -19,13 +24,11 @@ const ACK: &str = "ASAKOVIEW_UPDATE_RECEIPT";
 pub(crate) mod machine;
 pub(crate) const MAINTENANCE: &str = "asakoview-maintenance.exe";
 
-/// 只有安装包部署此文件。便携版仍在自身目录内更新，不需要管理员权限。
-pub(crate) fn installed(dir: &Path) -> bool {
-    cfg!(windows)
-        && SIGNED
-        && fs::symlink_metadata(dir.join(MAINTENANCE)).is_ok_and(|m| m.is_file())
-}
-
+mod identity;
+use crate::v2::*;
+pub(crate) use identity::helper;
+pub use identity::install_kind;
+use identity::installed;
 pub(crate) fn downloads() -> Result<PathBuf> {
     let data = PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到本地下载目录")?);
     ensure!(data.is_absolute(), "本地应用目录无效");
@@ -40,22 +43,15 @@ pub fn root() -> Result<PathBuf> {
 }
 
 pub fn replaceable(dir: &Path) -> bool {
-    SIGNED
-        && cfg!(all(windows, target_arch = "x86_64"))
-        && env::current_exe().is_ok_and(|p| p == dir.join(EXE))
-        && !dir.join("Cargo.toml").exists()
-        && !dir.parent().is_some_and(|p| p.ends_with("target"))
-        && FILES
-            .iter()
-            .all(|f| fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file()))
+    root().is_ok_and(|r| r == dir) && install_kind() != InstallKind::ManualOnly
 }
 
-/// 预检或 Windows 授权被拒绝时，错误由前端按界面语言展示，不能退出旧进程。
+/// 只表示用户取消 UAC 或安装向导。清单、权限和磁盘错误保留各自的原因。
 #[derive(Debug)]
 pub struct ApprovalFailed;
 impl std::fmt::Display for ApprovalFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("未获更新授权或安装文件验证失败，阅读器保持打开")
+        f.write_str("已取消安装授权，阅读器保持打开")
     }
 }
 impl std::error::Error for ApprovalFailed {}
@@ -66,66 +62,189 @@ pub struct Ready {
     pub can_install: bool,
 }
 
+/// Phase 4 仅对 Setup 和手动下载提供「在资源管理器中显示」；不要直接执行交付件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyKind {
+    Incremental,
+    FullSetup,
+    FullPortable,
+    ManualDownload,
+    Legacy,
+}
+
+#[derive(Debug)]
+pub struct InvalidPackage;
+impl std::fmt::Display for InvalidPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("更新文件已移走或不完整，请重新下载")
+    }
+}
+impl std::error::Error for InvalidPackage {}
+
 impl Ready {
-    /// 目录可能仍在，但用户已经移走其中一个文件。这里只检查重试所需文件；
-    /// 真正安装仍须重新验签和核对清单，不能用存在性检查替代。
+    pub fn kind(&self) -> ReadyKind {
+        match self.path.file_name().and_then(|s| s.to_str()) {
+            Some("setup") => ReadyKind::FullSetup,
+            Some("portable") => ReadyKind::FullPortable,
+            Some("incremental" | "legacy") => ReadyKind::Incremental,
+            _ if !self.can_install => ReadyKind::ManualDownload,
+            _ => ReadyKind::Legacy,
+        }
+    }
+    /// 返回可在资源管理器中选中的真实交付文件；便携原位更新没有可供启动的副本。
+    pub fn artifact_path(&self) -> Result<Option<PathBuf>> {
+        if !matches!(
+            self.kind(),
+            ReadyKind::FullSetup | ReadyKind::ManualDownload
+        ) {
+            return Ok(None);
+        }
+        self.validate(&root()?).context(InvalidPackage)
+    }
     pub fn is_present(&self) -> bool {
-        let Some(stage) = self.path.parent() else {
-            return false;
+        // 兼容旧 App 已构造的 Ready；新版下载从不以 new 作为公开目录。
+        if self.path.ends_with(NEW) && !SIGNED {
+            return self.path.parent().is_some_and(|stage| {
+                plain_dir(stage)
+                    && plain_dir(&self.path)
+                    && FILES.iter().all(|f| plain_file(&self.path.join(f)))
+                    && (!self.can_install || plain_file(&stage.join(MANIFEST)))
+            });
+        }
+        root().and_then(|root| self.validate(&root)).is_ok()
+    }
+    fn validate(&self, root: &Path) -> Result<Option<PathBuf>> {
+        let stage = self.path.parent().context("缺少更新目录")?;
+        ensure!(
+            plain_dir(stage)
+                && plain_dir(&self.path)
+                && !stage.join("started").try_exists()?
+                && !stage.join("launch-failed").try_exists()?,
+            "更新任务已失效"
+        );
+        let artifact = |a: &Asset| -> Result<_> {
+            let path = self.path.join(&a.filename);
+            a.blob.check(&path)?;
+            Ok(Some(path))
         };
-        plain_dir(stage)
-            && plain_dir(&self.path)
-            && FILES.iter().all(|file| plain_file(&self.path.join(file)))
-            && (!self.can_install || plain_file(&stage.join(MANIFEST)))
+        if self.path.ends_with("manual") && !stage.join(MANIFEST_V2).try_exists()? {
+            let m = manifest(
+                &read_manifest(&stage.join(MANIFEST), 65536)?,
+                option_env!("ASAKOVIEW_UPDATE_KEY"),
+            )?;
+            return artifact(&Asset {
+                filename: full_name(&m.version),
+                blob: m.full,
+            });
+        }
+        if self.path.ends_with("v1") || self.path.ends_with(NEW) {
+            Batch::read(stage, false)?.verify(root)?;
+            return Ok(None);
+        }
+        let m = staged_v2(stage)?;
+        match self.kind() {
+            ReadyKind::FullSetup => artifact(m.full.setup.as_ref().context("缺少安装包")?),
+            ReadyKind::ManualDownload => artifact(&m.full.portable),
+            ReadyKind::Incremental if self.path.ends_with("legacy") => {
+                let a = m.legacy_manifest.as_ref().context("缺少旧助手清单")?;
+                a.blob.check(&stage.join(MANIFEST))?;
+                let old = staged_manifest(stage)?;
+                ensure!(m.compatible(&old), "旧助手清单不匹配");
+                Batch::legacy(old, stage).verify(root)?;
+                for t in &m.targets {
+                    if !FILES.contains(&t.role.as_str()) {
+                        t.blob.check(&root.join(&t.role))?;
+                    }
+                }
+                Ok(None)
+            }
+            ReadyKind::FullPortable | ReadyKind::Incremental => {
+                Batch::from_v2(m, stage)?.verify(root)?;
+                Ok(None)
+            }
+            ReadyKind::Legacy => bail!("未知更新交付类型"),
+        }
     }
 
-    /// 在所有未保存检查通过后调用。返回成功才允许旧进程退出。
+    /// 后台调用，保留原 App 的保存与退出闸门，只有收到安装端的准备回执才返回成功。
     pub fn restart(&self) -> Result<()> {
         let root = root()?;
         let stage = self.path.parent().context("缺少更新目录")?;
         ensure!(
-            self.can_install && replaceable(&root),
-            "仅正式版支持原位更新"
-        );
-        #[cfg(windows)]
-        if installed(&root) {
-            return machine::request(&root, stage);
-        }
-        ensure!(
-            stage.parent() == Some(&root)
-                && stage.join(NEW) == self.path
-                && fs::symlink_metadata(stage)?.is_dir()
+            self.can_install
+                && replaceable(&root)
                 && stage
                     .file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(stage_name),
-            "无效更新目录"
+            "仅正式版支持原位更新"
         );
-        // 用户可以先打开目录查看文件。若其间清单、文件或目录被移动，旧进程仍可继续使用。
-        let m = staged_manifest(stage)?;
-        for (name, blob) in FILES.iter().zip(m.files) {
-            let file = fs::symlink_metadata(self.path.join(name))?;
+        self.validate(&root).context(InvalidPackage)?;
+        #[cfg(windows)]
+        if installed(&root) {
             ensure!(
-                file.is_file() && file.len() == blob.size,
-                "下载文件已变化，请重新下载"
+                stage.parent() == Some(downloads()?.as_path()),
+                "安装来源目录错误"
             );
+            return match self.kind() {
+                ReadyKind::FullSetup => setup::request(stage),
+                ReadyKind::Incremental | ReadyKind::Legacy => {
+                    machine::request(&root, stage, self.path.ends_with("incremental"))
+                }
+                _ => bail!("不能把便携包用于安装版"),
+            };
         }
-        let helper = stage.join(HELPER);
-        let mut temp = tempfile::NamedTempFile::new_in(stage)?;
-        io::copy(&mut fs::File::open(env::current_exe()?)?, &mut temp)?;
-        temp.persist_noclobber(&helper)
-            .context("无法准备本地更新助手")?;
-        Command::new(&helper)
-            .arg(ARG)
+        ensure!(
+            stage.parent() == Some(&root)
+                && install_kind() == InstallKind::PortableWritable
+                && !matches!(
+                    self.kind(),
+                    ReadyKind::ManualDownload | ReadyKind::FullSetup
+                ),
+            "无效便携更新目录"
+        );
+        start_watcher(stage, ARG)
+    }
+}
+
+fn start_watcher(stage: &Path, arg: &str) -> Result<()> {
+    let helper = stage.join(HELPER);
+    let mut temp = tempfile::NamedTempFile::new_in(stage)?;
+    io::copy(&mut fs::File::open(env::current_exe()?)?, &mut temp)?;
+    temp.persist_noclobber(&helper)
+        .context("无法准备本地更新助手")?;
+    let result = (|| {
+        let watcher = Command::new(&helper)
+            .arg(arg)
             .arg(std::process::id().to_string())
             .current_dir(stage)
-            .spawn()
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&helper);
-            })
-            .context("无法启动更新助手")?;
-        Ok(())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        receipt(watcher)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(helper);
     }
+    result
+}
+/// 单字节管道沿用老助手的 1，新增 2 专指用户取消。未获回执不得退出或继续切换。
+fn receipt(mut child: std::process::Child) -> Result<()> {
+    use std::io::Read;
+    let mut status = [0];
+    let mut pipe = child.stdout.take().context("缺少更新管道")?;
+    if pipe.read_exact(&mut status).is_ok() && status == [1] {
+        return Ok(());
+    }
+    let _ = child.wait();
+    if status == [2] {
+        return Err(ApprovalFailed.into());
+    }
+    bail!("安装预检未通过，阅读器保持打开")
+}
+fn signal(status: u8) -> Result<()> {
+    io::stdout().write_all(&[status])?;
+    io::stdout().flush()?;
+    Ok(())
 }
 
 /// 不能跟随目录联接或其他重解析点，尤其不能让管理员助手越过安装目录。
@@ -141,10 +260,10 @@ fn plain_metadata(path: &Path) -> Option<fs::Metadata> {
     }
     Some(meta)
 }
-fn plain_dir(path: &Path) -> bool {
+pub(crate) fn plain_dir(path: &Path) -> bool {
     plain_metadata(path).is_some_and(|m| m.is_dir())
 }
-fn plain_file(path: &Path) -> bool {
+pub(crate) fn plain_file(path: &Path) -> bool {
     plain_metadata(path).is_some_and(|m| m.is_file())
 }
 
@@ -264,8 +383,15 @@ fn wait_parent(_: u32) -> Result<()> {
 
 pub fn run_helper() -> Result<bool> {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(ARG)) {
-        return Ok(false);
+    let arg = args.next();
+    let mode = arg.as_deref().and_then(|s| s.to_str());
+    if !matches!(mode, Some(ARG | "--asakoview-setup-watch")) {
+        // 内部协调副本不能被双击后当作第二个阅读器实例启动。
+        return Ok(env::current_exe()?.ends_with(HELPER)
+            && root()?
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(stage_name));
     }
     let stage = root()?;
     ensure!(
@@ -284,6 +410,18 @@ pub fn run_helper() -> Result<bool> {
         .and_then(|s| s.to_str()?.parse::<u32>().ok())
         .filter(|n| *n != 0)
         .context("更新助手缺少进程号")?;
+    #[cfg(windows)]
+    if mode == Some("--asakoview-setup-watch") {
+        if let Err(e) = setup::watch(&stage, pid) {
+            if e.is::<ApprovalFailed>() {
+                let _ = signal(2);
+            } else {
+                let _ = fs::write(stage.join("update-error.txt"), format!("{e:#}"));
+            }
+            return Err(e);
+        }
+        return Ok(true);
+    }
     if let Err(e) = apply(&stage, pid) {
         if let Ok(mut file) = fs::File::create_new(stage.join("update-error.txt")) {
             let _ = writeln!(file, "{e:#}");
@@ -295,60 +433,49 @@ pub fn run_helper() -> Result<bool> {
 
 fn staged_manifest(stage: &Path) -> Result<Manifest> {
     let key = option_env!("ASAKOVIEW_UPDATE_KEY").context("仅支持正式版更新")?;
-    use std::io::Read;
-    let file = fs::File::open(stage.join(MANIFEST))?;
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 64 * 1024, "更新清单异常");
+    let bytes = read_manifest(&stage.join(MANIFEST), 65536)?;
     let m = manifest(&bytes, Some(key))?;
     ensure!(version(&m.version)? > version(VERSION)?, "目标版本过旧");
-    ensure!(
-        fs::symlink_metadata(stage.join(NEW))?.is_dir(),
-        "待更新目录已变化"
-    );
+    ensure!(plain_dir(&stage.join(NEW)), "待更新目录已变化");
     Ok(m)
 }
 
 fn apply(stage: &Path, pid: u32) -> Result<()> {
     let dir = stage.parent().context("更新目录不可用")?;
+    let _lock = lock(dir)?;
+    let old = Blob::file(&stage.join(HELPER))?;
+    old.check(&dir.join(EXE))?;
+    let batch = Batch::read(stage, stage.join(MANIFEST_V2).try_exists()?)?;
+    batch.verify(dir)?;
+    signal(1)?;
     wait_parent(pid)?;
-    // 同时下载多份更新时，后执行的旧版助手不能覆盖刚装好的版本。
-    let old = Blob::read(&fs::read(stage.join(HELPER))?);
-    read_file(dir, EXE, &old).context("当前的客户端已变化，请重新检查更新")?;
-    let m = staged_manifest(stage).and_then(|m| {
-        for (name, blob) in FILES.iter().zip(&m.files) {
-            read_file(&stage.join(NEW), name, blob)?;
-        }
-        Ok(m)
-    });
+    old.check(&dir.join(EXE)).context("当前客户端已变化")?;
     let mut timed_out = false;
-    let result = m.and_then(|m| {
-        replace(dir, stage, &m, || {
-            let mut next = Command::new(dir.join(EXE))
-                .env(ACK, stage.file_name().unwrap())
-                .current_dir(dir)
-                .spawn()
-                .context("无法启动新版")?;
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(60) {
-                if stage.join("started").is_file() {
-                    return Ok(());
-                }
-                if next.try_wait()?.is_some() && !stage.join("started").is_file() {
-                    bail!("新版创建首窗前退出");
-                }
-                std::thread::sleep(Duration::from_millis(100));
+    let result = replace(dir, stage, &batch, || {
+        let mut next = Command::new(dir.join(EXE))
+            .env(ACK, stage.file_name().unwrap())
+            .current_dir(dir)
+            .spawn()
+            .context("无法启动新版")?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
+            if stage.join("started").is_file() {
+                return Ok(());
             }
-            // 不强行终止仍可能在恢复会话的进程，保留完整 previous 供用户恢复。
-            timed_out = true;
-            Ok(())
-        })
+            if next.try_wait()?.is_some() && !stage.join("started").is_file() {
+                bail!("新版创建首窗前退出");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // 不强行终止仍可能在恢复会话的进程，保留完整 previous 供用户恢复。
+        timed_out = true;
+        Ok(())
     });
     if timed_out {
         bail!("等待新版启动回执超时，未干预进程，已保留 previous");
     }
     if let Err(e) = result {
-        if dir.join(EXE).is_file() && read_file(dir, EXE, &old).is_ok() {
+        if !stage.join("restore-failed").exists() && old.check(&dir.join(EXE)).is_ok() {
             let _ = Command::new(dir.join(EXE)).current_dir(dir).spawn();
         }
         return Err(e);
@@ -369,47 +496,6 @@ fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     unreachable!()
-}
-
-/// 每个文件通过同盘 rename 原子替换。两文件不是一次文件系统事务：先备齐两份，
-/// DLL 成功后再换入口，失败只恢复已经替换过的文件，断电时仍有独立备份可用。
-fn replace(
-    dir: &Path,
-    stage: &Path,
-    m: &Manifest,
-    launch: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let backup = stage.join(BACKUP);
-    fs::create_dir(&backup)?;
-    let mut changed = Vec::new();
-    for (name, target) in FILES.iter().zip(&m.files).rev() {
-        let old = dir.join(name);
-        ensure!(
-            fs::symlink_metadata(&old)?.is_file(),
-            "旧程序文件类型不正确"
-        );
-        let copy = backup.join(name);
-        fs::copy(&old, &copy)?;
-        if read_file(&backup, name, target).is_err() {
-            changed.push(name);
-        }
-    }
-    let mut done = Vec::new();
-    let result = (|| {
-        for name in changed {
-            rename_retry(&stage.join(NEW).join(name), &dir.join(name))?;
-            done.push(name);
-        }
-        launch()
-    })();
-    if result.is_err() {
-        for name in done.into_iter().rev() {
-            let recovery = stage.join(name);
-            fs::copy(backup.join(name), &recovery)?;
-            rename_retry(&recovery, &dir.join(name)).context("请用 previous 中的文件恢复旧版")?;
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -438,7 +524,7 @@ mod tests {
                 full: Blob::read(b"full"),
             };
             let mut entered = false;
-            let result = replace(root, &stage, &m, || {
+            let result = replace(root, &stage, &Batch::legacy(m, &stage), || {
                 entered = true;
                 bail!("模拟新版启动失败")
             });
@@ -452,6 +538,68 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_ready_requires_actual_signed_bytes_not_folder() -> Result<()> {
+        // 默认无钥测试用清单原文；隔离探针另用临时 RSA 走真实签名与重启。
+        if SIGNED {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let stage = tmp.path();
+        let dir = stage.join("setup");
+        fs::create_dir(&dir)?;
+        let mut m = crate::v2::tests::fixture();
+        let a = m.full.setup.as_mut().unwrap();
+        a.blob = Blob::read(b"setup");
+        let file = dir.join(&a.filename);
+        let raw = serde_json::to_vec(
+            &serde_json::json!({"payload":serde_json::to_string(&m)?,"signature":""}),
+        )?;
+        fs::write(stage.join(MANIFEST_V2), raw)?;
+        fs::write(&file, b"setup")?;
+        let ready = Ready {
+            path: dir,
+            can_install: true,
+        };
+        assert!(ready.is_present());
+        assert_eq!(ready.artifact_path()?, Some(file.clone()));
+        assert!(!stage.join(NEW).exists());
+        fs::write(&file, b"setuP")?;
+        assert!(!ready.is_present());
+        let err = ready.artifact_path().unwrap_err();
+        assert!(err.is::<InvalidPackage>() && !err.is::<ApprovalFailed>());
+        fs::remove_file(&file)?;
+        assert!(!ready.is_present());
+        Ok(())
+    }
+    #[test]
+    fn missing_dll_and_notices_rollback_to_absence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join(EXE), "old")?;
+        fs::write(root.join("settings.toml"), "keep")?;
+        let stage = root.join("stage");
+        let output = stage.join(PAYLOAD);
+        fs::create_dir_all(&output)?;
+        let m = crate::v2::tests::fixture();
+        for (i, t) in m.targets.iter().enumerate() {
+            fs::write(output.join(format!("{i}.bin")), &t.role)?;
+        }
+        let batch = Batch::from_v2(m, &stage)?;
+        let mut launched = false;
+        let result = replace(root, &stage, &batch, || {
+            launched = true;
+            assert!(root.join("PDFium/licenses/pdfium.txt").exists());
+            assert!(root.join(FILES[1]).exists());
+            bail!("首窗启动失败")
+        });
+        assert!(launched && result.is_err());
+        assert!(!root.join(FILES[1]).exists() && !root.join("PDFium/LICENSE").exists());
+        assert_eq!(fs::read_to_string(root.join(EXE))?, "old");
+        assert_eq!(fs::read_to_string(root.join("settings.toml"))?, "keep");
         Ok(())
     }
 }

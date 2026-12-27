@@ -1,6 +1,48 @@
 //! 工作线程保留原始错误和类型，直到展示时才翻译。绝不拿路径或底层错误文本查词表。
 use super::*;
-use asakoview_update::FetchIssue;
+use asakoview_update::{ApprovalFailed, FetchIssue, InvalidPackage, Ready};
+
+/// 只在更新流程中解释共享冲突，不把保存、解码等其他操作的系统错误翻译成更新提示。
+/// 校验器会在底层 I/O 错误外包一层 InvalidPackage，必须先辨认临时占用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateIssue {
+    Approval,
+    InUse,
+    Invalid,
+    Consumed,
+    InstallChanged,
+}
+
+impl UpdateIssue {
+    /// 在工作线程上调用。底座把已消费的任务与损坏文件都归到 InvalidPackage；
+    /// 仅在失败时检查同一任务的终态回执，不解析本地化错误字符串。
+    pub fn classify(e: &anyhow::Error, ready: Option<&Ready>) -> Option<Self> {
+        if e.is::<ApprovalFailed>() {
+            return Some(Self::Approval);
+        }
+        if let Some(io) = e.root_cause().downcast_ref::<std::io::Error>()
+            && matches!(io.raw_os_error(), Some(32 | 33))
+        {
+            return Some(Self::InUse);
+        }
+        if let Some(stage) = ready.and_then(|r| r.path.parent())
+            && (stage.join("started").exists() || stage.join("launch-failed").exists())
+        {
+            return Some(Self::Consumed);
+        }
+        e.is::<InvalidPackage>().then_some(Self::Invalid)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Approval => tr("已取消安装授权或向导。阅读器仍可使用，可再次尝试安装。"),
+            Self::InUse => tr("更新文件正被占用。请关闭占用它的程序后重试。"),
+            Self::Invalid => tr("更新文件已移走或校验失败，请重新下载。"),
+            Self::Consumed => tr("此更新任务已执行，不能重复安装。请重新检查更新。"),
+            Self::InstallChanged => tr("安装目录或写入权限已变化，请重新检查更新。"),
+        }
+    }
+}
 
 pub fn reason(e: &anyhow::Error) -> String {
     let office = e
@@ -33,8 +75,10 @@ pub fn reason(e: &anyhow::Error) -> String {
             FetchIssue::RateLimited => tr("更新源暂时限制访问，请稍后重试或切换下载源。"),
             FetchIssue::Network => tr("无法连接更新源。请检查网络或切换下载源。"),
         }
-    } else if e.is::<asakoview_update::ApprovalFailed>() {
-        tr("未获更新授权或安装文件验证失败，阅读器保持打开。可再次点击重启安装。")
+    } else if e.is::<ApprovalFailed>() {
+        UpdateIssue::Approval.label()
+    } else if e.is::<InvalidPackage>() {
+        UpdateIssue::Invalid.label()
     } else {
         return format!("{e:#}");
     };
@@ -108,7 +152,8 @@ mod tests {
             FetchIssue::NoRelease.into(),
             FetchIssue::RateLimited.into(),
             FetchIssue::Network.into(),
-            asakoview_update::ApprovalFailed.into(),
+            ApprovalFailed.into(),
+            InvalidPackage.into(),
         ];
         let mut seen = vec![HashSet::new(); errors.len()];
         for (lang, expected) in [
@@ -135,7 +180,8 @@ mod tests {
                         "图片头损坏",
                         "备份清单",
                         "暂未找到公开",
-                        "未获更新授权",
+                        "已取消安装授权",
+                        "校验失败",
                     ] {
                         assert!(!message.contains(untranslated), "{message}");
                     }

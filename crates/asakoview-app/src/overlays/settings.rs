@@ -102,6 +102,7 @@ impl WorkspaceWindow {
                     .when(live, |r| {
                         r.cursor_pointer()
                             .hover(move |s| s.text_color(t.ink))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                     })
                     .child(label),
@@ -254,6 +255,7 @@ impl WorkspaceWindow {
                             self.icon_events(b, id, cx)
                                 .cursor_pointer()
                                 .hover(move |r| r.bg(t.chrome))
+                                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if cmd == Cmd::Reload {
                                         this.ui.icons.get_mut().kick(id);
@@ -562,15 +564,34 @@ impl WorkspaceWindow {
                     ))),
             )
     }
-    pub fn drag_margin(&mut self, b: Bounds<Pixels>, p: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn commit_margin(&mut self, cx: &mut App) {
+        if std::mem::take(&mut self.margin_dirty) {
+            app(cx).save();
+        }
+    }
+    pub fn drag_margin(
+        &mut self,
+        b: Bounds<Pixels>,
+        p: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal != Modal::Settings {
             return;
         }
         let value = (((p.x - b.left()) / b.size.width).clamp(0., 1.) * 35.).round() as u8;
         if prefs(cx).reading_margin_pct != value {
             prefs_mut(cx).reading_margin_pct = value;
-            app(cx).save();
-            cx.refresh_windows();
+            self.margin_dirty = true;
+            cx.notify();
+            // 本窗立即预览；同一帧的跨窗通知只发一次。松手或失焦再复制配置送写盘线程。
+            if !self.margin_refresh {
+                self.margin_refresh = true;
+                cx.on_next_frame(w, |this, _, cx| {
+                    this.margin_refresh = false;
+                    cx.refresh_windows();
+                });
+            }
         }
     }
     fn margins(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
@@ -587,6 +608,7 @@ impl WorkspaceWindow {
                     .is_some_and(|id| tab(cx, id).text().is_some()),
         );
         let view = cx.weak_entity();
+        let pressed = matches!(self.drag, Some(Drag::Margin(_)));
         let slider = gpui::canvas(
             |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
             move |b, hit, w, _| {
@@ -604,7 +626,28 @@ impl WorkspaceWindow {
                         .corner_radii(px(2.)),
                     );
                 }
-                for (r, color) in [(8., t.accent), (4.5, t.elevated)] {
+                let hot = live && hit.id.is_hovered(w);
+                if live {
+                    let box_id = hit.id;
+                    w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, _| {
+                        if phase.capture()
+                            && hot != (b.contains(&e.position) && box_id.is_hovered(w))
+                        {
+                            w.refresh();
+                        }
+                    });
+                }
+                let radius = if pressed {
+                    10.
+                } else if hot {
+                    9.
+                } else {
+                    8.
+                };
+                for (r, color) in [
+                    (radius, t.accent),
+                    (if pressed { 3. } else { 4.5 }, t.elevated),
+                ] {
                     w.paint_quad(
                         gpui::fill(
                             Bounds::new(
@@ -626,7 +669,7 @@ impl WorkspaceWindow {
                             let _ = view.update(cx, |this, cx| {
                                 this.scroll_motion = None;
                                 this.drag = Some(Drag::Margin(b));
-                                this.drag_margin(b, e.position, cx);
+                                this.drag_margin(b, e.position, w, cx);
                                 cx.notify();
                             });
                             cx.stop_propagation();
@@ -672,7 +715,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .flex_1()
-                            .cursor_pointer()
+                            .when(live, |d| d.cursor_pointer())
                             .child(slider)
                             .when(app(cx).test, |d| {
                                 d.relative().child(self.probe(smoke::MARGIN))
@@ -956,6 +999,7 @@ impl WorkspaceWindow {
                     self.icon_events(r, id, cx)
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.chrome))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                 })
                 .child(
@@ -1195,7 +1239,6 @@ impl WorkspaceWindow {
     }
     fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
         use asakoview_plugin::Hook::*;
-        use std::sync::atomic::Ordering;
         let t = theme(cx);
         let mods = &app(cx).mods;
         let catalog = &mods.catalog;
@@ -1340,7 +1383,9 @@ impl WorkspaceWindow {
                     .anchor_scroll(anchor)
                     .border_color(mix(t.line, t.accent, emphasis))
                     .child(head.child(self.switch(
-                        live && !mods.loading && !self.market.uninstalling,
+                        live && !mods.loading
+                            && !self.market.uninstalling
+                            && !mods.cleaning.contains(&m.id),
                         Cmd::Toggle(i),
                         p.enabled,
                         cx,
@@ -1357,6 +1402,12 @@ impl WorkspaceWindow {
                         }
                         if m.capabilities.iter().any(|s| s == "reader") {
                             permissions.push(tr("读取选区与控制阅读器"));
+                        }
+                        if !m.contributions.is_empty() {
+                            permissions.push(tr("原生界面入口"));
+                        }
+                        if m.gallery_provider.is_some() {
+                            permissions.push(tr("按需解析图集"));
                         }
                         if script.is_some() {
                             permissions.push(tr("本机脚本 · 完整用户权限"));
@@ -1500,8 +1551,10 @@ impl WorkspaceWindow {
                                     .text_size(ui_size(12.))
                                     .child(label)
                                     .when(live, |r| {
-                                        r.cursor_pointer().hover(move |r| r.bg(t.line)).on_click(
-                                            cx.listener(move |this, _, _, cx| {
+                                        r.cursor_pointer()
+                                            .hover(move |r| r.bg(t.line))
+                                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 match n {
                                                     0 => this.console = (!open).then(|| id.clone()),
                                                     1 => {
@@ -1509,13 +1562,12 @@ impl WorkspaceWindow {
                                                     }
                                                     _ => {
                                                         for stop in &stops {
-                                                            stop.store(true, Ordering::Relaxed);
+                                                            stop.stop();
                                                         }
                                                     }
                                                 }
                                                 cx.refresh_windows();
-                                            }),
-                                        )
+                                            }))
                                     }),
                             );
                         }

@@ -461,6 +461,7 @@ impl WorkspaceWindow {
                 };
                 let status = match result {
                     Ok(path) => {
+                        cx.update(|cx| raster::cache::written(&path, cx));
                         last_output = Some(path);
                         successes += 1;
                         Ok(())

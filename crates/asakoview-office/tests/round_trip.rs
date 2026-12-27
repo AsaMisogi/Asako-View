@@ -54,6 +54,51 @@ fn edit_keeps_run_styles_and_unrelated_parts() -> Result<()> {
 }
 
 #[test]
+fn sparse_sheets_keep_exact_fields_and_line_numbers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("跨表.xlsx");
+    let mut zip = ZipWriter::new(fs::File::create(&path)?);
+    for (name, xml) in [
+        (
+            "xl/workbook.xml",
+            r#"<workbook><sheets><sheet id="a" name="甲"/><sheet id="b" name="乙"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships><Relationship Id="a" Type="x/worksheet" Target="a.xml"/><Relationship Id="b" Type="x/worksheet" Target="b.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/a.xml",
+            r#"<worksheet><sheetData><row><c r="B1" t="inlineStr"><is><t> 甲&#9;乙&#10; </t></is></c></row><row r="1048576"><c r="XFD1048576"><v>42</v></c></row></sheetData></worksheet>"#,
+        ),
+        (
+            "xl/b.xml",
+            r#"<worksheet><sheetData><row><c><f>1+2</f></c></row></sheetData></worksheet>"#,
+        ),
+    ] {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(xml.as_bytes())?;
+    }
+    zip.finish()?;
+    let (book, text) = OfficeFile::load(&path)?;
+    let mut lines = vec!["\t\t\t\t\t\t"; 25];
+    lines[0] = "\t 甲⇥乙⏎ \t\t\t\t\t";
+    lines[24] = "\t\t\t\t\t\t42";
+    lines.extend(["\t\t\t\t\t"; 24]);
+    lines[25] = "=1+2\t\t\t\t\t";
+    assert_eq!(text, lines.join("\n"));
+    let first = book.sheet(24).unwrap();
+    assert_eq!(
+        (first.start, first.rows[24], first.cols[6]),
+        (0, 1048576, 16384)
+    );
+    assert_eq!(book.sheet(25).unwrap().start, 25);
+    assert!(book.sheet(49).is_none());
+    book.save(&dir.path().join("副本.xlsx"), &text)?;
+    Ok(())
+}
+
+#[test]
 fn new_workbook_fills_gaps_and_preserves_formulas() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("统计.xlsx");

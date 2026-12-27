@@ -114,14 +114,19 @@ pub(super) fn hit(
             let base = origin(other)?;
             let p = local(screen, base, scale(other));
             let width = other.viewport_size().width;
-            let bar = insertion(
-                p,
-                width,
-                target.tabs_left(cx),
-                target.tab_scroll.offset().x,
-                target.last_tab_span(),
-                target.nav.tabs.len(),
-            );
+            // 紧凑栏没有可重排标签，不能用上次宽窗留下的滚动偏移命中隐藏槽。
+            let bar = (!target.title_metrics.compact && !target.frame.bare)
+                .then(|| {
+                    insertion(
+                        p,
+                        width,
+                        target.tabs_left(),
+                        target.tab_scroll.offset().x,
+                        target.last_tab_span(),
+                        target.nav.tabs.len(),
+                    )
+                })
+                .flatten();
             if bar.is_none()
                 && (p.x < px(0.) || p.x >= width || p.y >= other.viewport_size().height)
             {
@@ -246,10 +251,19 @@ mod tests {
     use super::*;
     #[test]
     fn tab_slots_round_at_midpoints_and_respect_scrolled_hidden_toolbar() {
-        let slot = |x, y, n| insertion(point(px(x), px(y)), px(880.), LEFT + 36., px(-TAB), TAB, n);
-        assert_eq!(slot(81., 18., 5), Some(1));
-        assert_eq!(slot(193., 18., 5), Some(1));
-        assert_eq!(slot(194., 18., 5), Some(2));
+        let slot = |x, y, n| {
+            insertion(
+                point(px(x), px(y)),
+                px(880.),
+                TitleMetrics::measure(880., false, true, false, false).left,
+                px(-TAB),
+                TAB,
+                n,
+            )
+        };
+        assert_eq!(slot(129., 18., 5), Some(1));
+        assert_eq!(slot(241., 18., 5), Some(1));
+        assert_eq!(slot(242., 18., 5), Some(2));
         assert_eq!(slot(888., 64., 3), Some(3));
         assert_eq!(slot(-8., -12., 0), Some(0));
         for (x, y) in [(-9., 0.), (889., 0.), (20., -13.), (20., 65.)] {

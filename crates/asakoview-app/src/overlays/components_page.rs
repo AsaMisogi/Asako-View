@@ -15,6 +15,7 @@ impl WorkspaceWindow {
                 .when(live, |r| {
                     r.cursor_pointer()
                         .hover(move |r| r.bg(t.soft))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(move |_, _, cx| cx.open_url(url))
                 })
                 .child(label)
@@ -71,6 +72,8 @@ impl WorkspaceWindow {
                 if next.is_some() {
                     controls = controls.child(primary(tr("继续打开")).when(live, |r| {
                         r.cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.68))
                             .on_click(cx.listener(|this, _, w, cx| this.retry_books(w, cx)))
                     }));
                 }
@@ -84,6 +87,8 @@ impl WorkspaceWindow {
                 ));
                 controls = controls.child(primary(tr("下载并安装")).when(live, |r| {
                     r.cursor_pointer()
+                        .hover(|s| s.opacity(0.88))
+                        .active(|s| s.opacity(0.68))
                         .on_click(|_, _, cx| components::start(cx))
                 }));
             }

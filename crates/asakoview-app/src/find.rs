@@ -380,6 +380,7 @@ impl WorkspaceWindow {
                 .cursor_pointer()
                 .when(active, |d| d.bg(t.soft))
                 .hover(move |d| d.bg(if active { t.soft } else { t.chrome }))
+                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                 .child(
                     row()
                         .justify_between()
@@ -498,6 +499,7 @@ impl WorkspaceWindow {
             .text_size(ui_size(12.))
             .text_color(t.accent)
             .hover(move |d| d.bg(t.soft))
+            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
             .child(if p.expanded {
                 tr("收起列表")
             } else {

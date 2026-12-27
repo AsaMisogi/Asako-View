@@ -311,6 +311,26 @@ impl WorkspaceWindow {
                 ("flow-outline", id),
                 count,
                 cx.processor(move |_, range: Range<usize>, _, cx| {
+                    // 当前阅读位置对整批可见行相同；PDF 大纲不一定按页排序，只扫描一次。
+                    let active = if let Some(s) = tab(cx, id).text() {
+                        let f = s.file.borrow();
+                        let top = s.top(&f);
+                        Some(
+                            f.outline(s.mode)
+                                .partition_point(|o| o.byte_offset <= top)
+                                .saturating_sub(1),
+                        )
+                    } else {
+                        let s = doc(cx, id);
+                        let page = s.source.current();
+                        s.meta
+                            .outline
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, o)| o.page.filter(|&p| p <= page).map(|p| (p, i)))
+                            .max()
+                            .map(|(_, i)| i)
+                    };
                     range
                         .map(|i| {
                             let (title, depth, target, current) =
@@ -318,29 +338,15 @@ impl WorkspaceWindow {
                                     let f = s.file.borrow();
                                     let items = f.outline(s.mode);
                                     let item = &items[i];
-                                    let active = items
-                                        .partition_point(|o| o.byte_offset <= s.top(&f))
-                                        .saturating_sub(1);
                                     (
                                         item.title.clone(),
                                         item.level.saturating_sub(1) as usize,
                                         Some(item.byte_offset),
-                                        active == i,
+                                        active == Some(i),
                                     )
                                 } else {
                                     let s = doc(cx, id);
                                     let o = &s.meta.outline[i];
-                                    let cur_page = s.source.current();
-                                    let active = s
-                                        .meta
-                                        .outline
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(idx, item)| {
-                                            item.page.filter(|p| *p <= cur_page).map(|p| (p, idx))
-                                        })
-                                        .max()
-                                        .map(|(_, idx)| idx);
                                     (o.title.clone(), o.depth, o.page, active == Some(i))
                                 };
                             div().h(px(35.)).px_2().child(
@@ -359,6 +365,7 @@ impl WorkspaceWindow {
                                             .font_weight(FontWeight::SEMIBOLD)
                                     })
                                     .hover(move |d| d.bg(t.surface).text_color(t.ink))
+                                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                     .child(div().truncate().child(title))
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         if let Some(pos) = target {

@@ -8,10 +8,25 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    time::SystemTime,
 };
 
-pub(super) type Stamp = (u64, SystemTime);
+pub(super) type Stamp = asakoview_core::storage::Version;
+
+/// 副本的写入授权在确认目标路径时确定，排队、回读、重试均不能扩大授权。
+/// 自动补 .pdf 的路径没有经过覆盖确认，必须使用 CreateNewOnly。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveTargetExpectation {
+    CreateNewOnly,
+    /// 只允许替换用户确认的那一版。确认后删除也属于冲突，不能变成新建。
+    OverwriteExpected(asakoview_core::storage::Version),
+}
+
+impl From<Option<asakoview_core::storage::Version>> for SaveTargetExpectation {
+    fn from(version: Option<Stamp>) -> Self {
+        version.map_or(Self::CreateNewOnly, Self::OverwriteExpected)
+    }
+}
+
 pub(super) fn stamp(path: &Path) -> Result<Stamp> {
     let info = fs::metadata(path)?;
     Ok((info.len(), info.modified()?))
@@ -51,14 +66,20 @@ impl<F: FnMut()> Drop for Close<F> {
 pub(super) fn atomic(
     pdfium: &Pdfium,
     source: &Path,
-    copy: Option<(&Path, Option<Stamp>)>,
+    copy: Option<(&Path, SaveTargetExpectation)>,
     expected: Stamp,
     count: usize,
     layer: &NativeLayer,
     marks: &[LocalMark],
 ) -> Result<Stamp> {
-    let (target, baseline) = copy.unwrap_or((source, Some(expected)));
-    if copy.is_some() && target.exists() {
+    // 新建的 None 直通 commit_checked 的 persist_noclobber；绝不在工作线程
+    // 重新采集基线。即使目标在最后一次检查与提交之间出现也不能覆盖。
+    let (target, baseline) = match copy {
+        None => (source, Some(expected)),
+        Some((path, SaveTargetExpectation::CreateNewOnly)) => (path, None),
+        Some((path, SaveTargetExpectation::OverwriteExpected(v))) => (path, Some(v)),
+    };
+    if copy.is_some() && target.try_exists()? {
         ensure!(
             target.canonicalize()? != source.canonicalize()?,
             "副本不能覆盖原书"

@@ -30,6 +30,7 @@ fn button(label: &'static str, primary: bool, t: Theme) -> gpui::Stateful<Div> {
         .text_color(if primary { t.accent } else { t.ink })
         .when(primary, |d| d.bg(t.soft))
         .hover(move |d| d.bg(t.line))
+        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
         .child(label)
 }
 fn add(group: &mut FavoriteGroup, paths: Vec<PathBuf>) -> usize {
@@ -152,7 +153,7 @@ impl WorkspaceWindow {
         })
         .detach();
     }
-    fn open_favorite(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
+    pub(crate) fn open_favorite(&mut self, path: PathBuf, w: &mut Window, cx: &mut Cx) {
         let task = cx.background_spawn(async move {
             let info = path.metadata();
             (path, info)
@@ -216,6 +217,7 @@ impl WorkspaceWindow {
                         r.bg(t.soft).text_color(t.accent)
                     })
                     .hover(move |r| r.bg(t.line))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(
                         div()
                             .flex_1()
@@ -312,6 +314,15 @@ impl WorkspaceWindow {
                         .child(
                             col()
                                 .id(("saved-path", i))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    Self::popup_row(
+                                        overlays::context::Source::Favorite,
+                                        path.clone(),
+                                        None,
+                                        cx,
+                                    ),
+                                )
                                 .flex_1()
                                 .min_w_0()
                                 .rounded_md()
@@ -319,6 +330,7 @@ impl WorkspaceWindow {
                                 .py_2()
                                 .cursor_pointer()
                                 .hover(move |r| r.bg(t.soft))
+                                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                 .child(div().truncate().child(path.file_name().map_or_else(
                                     || full.clone(),
                                     |n| n.to_string_lossy().into_owned(),

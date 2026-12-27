@@ -262,12 +262,12 @@ impl WorkspaceWindow {
                     .border_1()
                     .border_color(t.accent)
                     .bg(gpui::Rgba {
-                        a: if dragging { 0.24 } else { 0.14 },
+                        a: if dragging { 0.37 } else { 0.14 },
                         ..t.accent
                     })
                     .group_hover("rail", move |d| {
                         d.bg(gpui::Rgba {
-                            a: 0.23,
+                            a: if dragging { 0.37 } else { 0.23 },
                             ..t.accent
                         })
                     }),
@@ -290,11 +290,17 @@ impl WorkspaceWindow {
                         .right(px(if dragging { 1.5 } else { 3. }))
                         .rounded_full()
                         .bg(if dragging {
-                            t.accent
+                            mix(t.accent, t.ink, 0.24)
                         } else {
                             gpui::Rgba { a: 0.55, ..t.muted }
                         })
-                        .group_hover("rail", move |d| d.left(px(1.5)).right(px(1.5)).bg(t.accent)),
+                        .group_hover("rail", move |d| {
+                            d.left(px(1.5)).right(px(1.5)).bg(if dragging {
+                                mix(t.accent, t.ink, 0.24)
+                            } else {
+                                t.accent
+                            })
+                        }),
                 );
         }
         let mut rail = div()
@@ -341,7 +347,7 @@ fn micro_page(
     map: &Map,
     t: Theme,
     cx: &mut Context<WorkspaceWindow>,
-) -> Div {
+) -> gpui::Stateful<Div> {
     let y = (page as f64 * map.step - map.offset) as f32;
     let s = doc(cx, id);
     let dim = s.layout.size(page);
@@ -385,6 +391,7 @@ fn micro_page(
                 }),
         );
     row()
+        .id(("micro-page", page))
         .absolute()
         .left(px(2.))
         .top(px(y))
@@ -392,6 +399,7 @@ fn micro_page(
         .w(px(82.))
         .rounded(px(4.))
         .hover(move |d| d.bg(t.soft))
+        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
         .child(label)
         .child(
             row().w(px(53.)).justify_center().child(

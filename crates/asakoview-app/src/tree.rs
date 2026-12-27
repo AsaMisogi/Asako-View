@@ -267,7 +267,7 @@ fn children(root: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(rows.into_iter().map(|(_, e)| e).collect())
 }
 // 盘符根和 UNC 共享根都不是普通文件名，不能把 \\server 当成可浏览目录。
-fn parent_dir(root: &Path) -> Option<&Path> {
+pub(crate) fn parent_dir(root: &Path) -> Option<&Path> {
     root.parent().filter(|p| p.is_absolute())
 }
 
@@ -403,13 +403,13 @@ impl Tree {
             .values()
             .any(|b| matches!(b.read, Read::Loading(_)))
     }
-    fn publish(&mut self, job: Load, result: std::io::Result<Vec<Entry>>) -> Vec<Load> {
+    fn apply_load(&mut self, job: Load, result: std::io::Result<Vec<Entry>>) -> bool {
         let key = file_key(&job.path);
         let Some(branch) = self.branches.get_mut(&key) else {
-            return vec![];
+            return false;
         };
         if !matches!(branch.read, Read::Loading(token) if token == job.token) {
-            return vec![];
+            return false;
         }
         branch.read = Read::Ready;
         match result {
@@ -420,6 +420,19 @@ impl Tree {
                 }
             }
             Err(e) => self.message = Some(trf!("无法读取：{e}", [e])),
+        }
+        true
+    }
+    fn publish(
+        &mut self,
+        batch: impl IntoIterator<Item = (Load, std::io::Result<Vec<Entry>>)>,
+    ) -> Vec<Load> {
+        let mut changed = false;
+        for (job, entries) in batch {
+            changed |= self.apply_load(job, entries);
+        }
+        if !changed {
+            return vec![];
         }
         // 其他分支加载完时，插入点可能在视口上方。保住首行，不把人拉回选中行。
         self.restore_top = self.top();
@@ -584,24 +597,32 @@ fn request(id: TabId, jobs: Vec<Load>, cx: &mut App) {
     let tree = tab_mut(cx, id).tree.as_mut().unwrap();
     tree.formats = formats;
     let serial = tree.serial;
+    // 并发读取不等最慢的盘。每次唤醒只重建一次，顺带接收同一轮已到达的结果。
+    let (tx, rx) = async_channel::unbounded();
     for job in jobs {
-        let work = cx.background_spawn(async move {
+        let tx = tx.clone();
+        cx.background_spawn(async move {
             let entries = children(&job.path);
-            (job, entries)
-        });
-        cx.spawn(async move |cx| {
-            let (job, entries) = work.await;
+            let _ = tx.send((job, entries)).await;
+        })
+        .detach();
+    }
+    drop(tx);
+    cx.spawn(async move |cx| {
+        while let Ok(first) = rx.recv().await {
             cx.update(|cx| {
                 let Some((id, owner, tree)) = recipient(&mut state(cx).sessions, id, serial) else {
                     return;
                 };
-                let more = tree.publish(job, entries);
+                let more = tree.publish(
+                    std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())),
+                );
                 request(id, more, cx);
                 cx.notify(owner);
             });
-        })
-        .detach();
-    }
+        }
+    })
+    .detach();
 }
 fn registered_formats(cx: &App) -> Vec<String> {
     app(cx)
@@ -715,7 +736,7 @@ impl WorkspaceWindow {
         let jobs = slot.as_mut().unwrap().select(key, false);
         request(id, jobs, cx);
     }
-    fn change_root(&self, id: TabId, root: PathBuf, w: &mut Window, cx: &mut Cx) {
+    pub(crate) fn change_root(&self, id: TabId, root: PathBuf, w: &mut Window, cx: &mut Cx) {
         let tree = tab_mut(cx, id).tree.as_mut().unwrap();
         let jobs = tree.navigate(root);
         request(id, jobs, cx);
@@ -723,6 +744,23 @@ impl WorkspaceWindow {
             w.set_window_title(&tab(cx, id).window_title());
         }
         cx.notify();
+    }
+    pub(crate) fn pick_path(
+        &mut self,
+        id: TabId,
+        path: &Path,
+        new: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if let Some(index) = app(cx)
+            .sessions
+            .get(&id)
+            .and_then(|e| e.tree.as_ref())
+            .and_then(|tree| tree.rows.iter().position(|r| r.entry.path == path))
+        {
+            self.pick_entry(id, index, new, w, cx);
+        }
     }
     pub(crate) fn pick_entry(
         &mut self,
@@ -792,6 +830,7 @@ impl WorkspaceWindow {
                 .text_color(t.muted)
                 .cursor_pointer()
                 .hover(move |r| r.bg(t.chrome).text_color(t.accent))
+                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                 .child(icon(symbol, 16.).text_color(t.muted))
                 .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.into())).into())
         };
@@ -903,6 +942,7 @@ impl WorkspaceWindow {
                 r.cursor_pointer()
                     .text_color(t.accent)
                     .hover(move |s| s.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.change_root(id, parent.clone(), w, cx)
                     }))
@@ -953,6 +993,7 @@ impl WorkspaceWindow {
                         .child("…")
                         .when(tree.ancestors_open, |r| r.bg(t.soft).text_color(t.accent))
                         .hover(move |r| r.bg(t.chrome))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .tooltip(|_, cx| cx.new(|_| Tip::text(tr("显示上层目录").into())).into())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let tree = tab_mut(cx, id).tree.as_mut().unwrap();
@@ -981,6 +1022,7 @@ impl WorkspaceWindow {
                 .when(i != last, |r| {
                     r.cursor_pointer()
                         .hover(move |s| s.bg(t.soft).text_color(t.accent))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.change_root(id, target.clone(), w, cx)
                         }))
@@ -1050,7 +1092,7 @@ impl WorkspaceWindow {
                     .filter_map(|i| {
                         let visible = tree.rows.get(i)?;
                         let item = &visible.entry;
-                        let active = tree.selected_at(i);
+                        let active = tree.selected_at(i) || this.popup_at_tree(&item.path);
                         let expanded = item.dir && tree.branches.contains_key(&item.key);
                         let label = item.label.clone();
                         let symbol = if item.dir {
@@ -1064,6 +1106,17 @@ impl WorkspaceWindow {
                             div().h(px(ROW_HEIGHT)).px(px(6.)).child(
                                 row()
                                     .id(("file-row", i))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        Self::popup_row(
+                                            overlays::context::Source::Tree(
+                                                id, item.dir, item.link,
+                                            ),
+                                            item.path.clone(),
+                                            None,
+                                            cx,
+                                        ),
+                                    )
                                     .group("tree-row")
                                     .h(px(30.))
                                     .rounded_md()
@@ -1077,6 +1130,7 @@ impl WorkspaceWindow {
                                     })
                                     .when(!supported, |r| r.text_color(t.muted).opacity(0.65))
                                     .hover(move |s| s.bg(if active { t.soft } else { t.chrome }))
+                                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                     .child(if item.dir {
                                         div().child(
                                             icon(if expanded { "down" } else { "next" }, 12.)
@@ -1124,6 +1178,7 @@ impl WorkspaceWindow {
                                                         .hover(move |s| {
                                                             s.text_color(t.accent).bg(t.elevated)
                                                         })
+                                                        .active(move |s| s.bg(t.line))
                                                         .tooltip(|_, cx| {
                                                             cx.new(|_| {
                                                                 Tip::text(tr("设为根目录").into())
@@ -1157,6 +1212,7 @@ impl WorkspaceWindow {
                                                     .hover(move |s| {
                                                         s.text_color(t.accent).bg(t.elevated)
                                                     })
+                                                    .active(move |s| s.bg(t.line))
                                                     .tooltip(|_, cx| {
                                                         cx.new(|_| {
                                                             Tip::action(tr(
@@ -1234,6 +1290,7 @@ impl WorkspaceWindow {
                             .py_2()
                             .text_color(t.accent)
                             .hover(move |s| s.bg(t.soft))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .child(tr("打开其他文件夹…"))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.act(Cmd::OpenDirectory, w, cx)),
@@ -1253,7 +1310,7 @@ mod tests {
         while let Some(job) = jobs.pop() {
             read.push(job.path.clone());
             let result = children(&job.path);
-            jobs.extend(tree.publish(job, result));
+            jobs.extend(tree.publish([(job, result)]));
         }
         read
     }

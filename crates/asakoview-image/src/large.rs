@@ -2,7 +2,7 @@
 //! 不依赖编解码器支持随机定位；滚轮和拖动都不再从文件头重解 JPEG / PNG。
 //! 只有当前条带及整图概览必须是连续位图。原尺寸与中间层的块超过驻留预算后
 //! 溢写到匿名临时文件，随最后一个读者释放；不在用户的图片目录建立缓存。
-use super::{DisplaySource, mip, orient};
+use super::{DisplayPlan, DisplaySource, mip, orient};
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, RgbaImage, metadata::Orientation};
 use rayon::prelude::*;
@@ -13,7 +13,6 @@ use std::{
 };
 
 const BLOCK: u32 = 256;
-const MEMORY: usize = 128 << 20;
 const OVERVIEW: u64 = 20_000_000;
 
 enum Chunk {
@@ -51,7 +50,13 @@ impl Store {
         self.end += bytes.len() as u64;
         Ok(Chunk::Disk(pos, bytes.len()))
     }
-    fn read(&self, chunk: &Chunk, input: &mut Vec<u8>, output: &mut [u8]) -> Result<()> {
+    fn read(
+        &self,
+        chunk: &Chunk,
+        input: &mut Vec<u8>,
+        output: &mut [u8],
+        active: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         let bytes = match chunk {
             Chunk::Ram(v) => &v[..],
             Chunk::Disk(offset, len) => {
@@ -63,16 +68,23 @@ impl Store {
                     .unwrap()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                // 排队等待游标期间可能已经换页，拿到锁也不要再发起过时的磁盘读取。
+                if !active() {
+                    return Ok(false);
+                }
                 file.seek(SeekFrom::Start(*offset))?;
                 file.read_exact(input)?;
                 input.as_slice()
             }
         };
+        if !active() {
+            return Ok(false);
+        }
         ensure!(
             lz4_flex::block::decompress_into(bytes, output)? == output.len(),
             "大图缓存长度不符"
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -85,7 +97,6 @@ pub(super) fn contiguous(
     orientation: Orientation,
     active: &dyn Fn() -> bool,
 ) -> Result<RgbaImage> {
-    use image::{ColorType, ImageBuffer, Rgb, Rgba, buffer::ConvertBuffer};
     let (w, h) = decoder.dimensions();
     let kind = decoder.color_type();
     let len = decoder.total_bytes();
@@ -98,104 +109,77 @@ pub(super) fn contiguous(
         memmap2::MmapMut::map_anon(usize::try_from(len)?).context("无法分配连续解码区")?;
     decoder.read_image(&mut data).context("图片像素解码失败")?;
     let stride = w as usize * kind.bytes_per_pixel() as usize;
-    Pyramid::build(display, (w, h), orientation, |top, strip| {
+    Pyramid::build(display, (w, h), orientation, active, |top, strip| {
         ensure!(active(), "已切换图片");
         let h = strip.height();
         let rows = &data[top as usize * stride..][..h as usize * stride];
-        // 解码器的 16 位和浮点样本已经是本机字节序；沿用普通图的颜色转换与舍入。
-        macro_rules! rgba {
-            ($ty:ty) => {{
-                let samples = bytemuck::try_cast_slice(rows)
-                    .ok()
-                    .context("像素行未对齐")?;
-                ImageBuffer::<$ty, _>::from_raw(w, h, samples)
-                    .context("像素行长度不符")?
-                    .convert()
-            }};
+        // 每 64K 像素检查一次，单条极宽的扫描线也能中途放弃。按像素而非字节
+        // 切开，保证 16 位和浮点输入的通道对齐，且不用为整条带再分配转换副本。
+        let step = 65536 * kind.bytes_per_pixel() as usize;
+        for (src, dst) in rows.chunks(step).zip(strip.as_mut().chunks_mut(256 << 10)) {
+            ensure!(active(), "已切换图片");
+            convert_block(kind, src, dst)?;
         }
-        let dst = strip.as_mut().as_chunks_mut::<4>().0;
-        // 高频格式直接原地写入复用的 strip 缓冲，避免每条带重复分配最多 32 MiB 新画布。
-        match kind {
-            ColorType::Rgba8 => {
-                strip.as_mut().copy_from_slice(rows);
-                return Ok(());
-            }
-            ColorType::Rgb8 => {
-                for (src, out) in rows.as_chunks::<3>().0.iter().zip(dst) {
-                    *out = [src[0], src[1], src[2], 255];
-                }
-                return Ok(());
-            }
-            ColorType::L8 => {
-                for (&g, out) in rows.iter().zip(dst) {
-                    *out = [g, g, g, 255];
-                }
-                return Ok(());
-            }
-            ColorType::La8 => {
-                for (src, out) in rows.as_chunks::<2>().0.iter().zip(dst) {
-                    *out = [src[0], src[0], src[0], src[1]];
-                }
-                return Ok(());
-            }
-            ColorType::Rgba16 => {
-                let s: &[u16] = bytemuck::try_cast_slice(rows)
-                    .ok()
-                    .context("像素行未对齐")?;
-                for (src, out) in s.as_chunks::<4>().0.iter().zip(dst) {
-                    *out = [
-                        (src[0] >> 8) as u8,
-                        (src[1] >> 8) as u8,
-                        (src[2] >> 8) as u8,
-                        (src[3] >> 8) as u8,
-                    ];
-                }
-                return Ok(());
-            }
-            ColorType::Rgb16 => {
-                let s: &[u16] = bytemuck::try_cast_slice(rows)
-                    .ok()
-                    .context("像素行未对齐")?;
-                for (src, out) in s.as_chunks::<3>().0.iter().zip(dst) {
-                    *out = [
-                        (src[0] >> 8) as u8,
-                        (src[1] >> 8) as u8,
-                        (src[2] >> 8) as u8,
-                        255,
-                    ];
-                }
-                return Ok(());
-            }
-            ColorType::L16 => {
-                let s: &[u16] = bytemuck::try_cast_slice(rows)
-                    .ok()
-                    .context("像素行未对齐")?;
-                for (&g, out) in s.iter().zip(dst) {
-                    let v = (g >> 8) as u8;
-                    *out = [v, v, v, 255];
-                }
-                return Ok(());
-            }
-            ColorType::La16 => {
-                let s: &[u16] = bytemuck::try_cast_slice(rows)
-                    .ok()
-                    .context("像素行未对齐")?;
-                for (src, out) in s.as_chunks::<2>().0.iter().zip(dst) {
-                    let v = (src[0] >> 8) as u8;
-                    *out = [v, v, v, (src[1] >> 8) as u8];
-                }
-                return Ok(());
-            }
-            ColorType::Rgb32F => *strip = rgba!(Rgb<f32>),
-            ColorType::Rgba32F => *strip = rgba!(Rgba<f32>),
-            _ => anyhow::bail!("暂不支持此像素格式"),
-        };
         Ok(())
     })
 }
 
+fn convert_block(kind: image::ColorType, src: &[u8], dst: &mut [u8]) -> Result<()> {
+    use image::{ColorType, ImageBuffer, Luma, LumaA, Rgb, Rgba, buffer::ConvertBuffer};
+    // 高位深按普通解码器的精度和舍入规则转为 RGBA8。直接截断高八位会让
+    // 同一文件在单页（整图）和双页（软分块）切换时部分通道相差一个色阶。
+    macro_rules! rgba {
+        ($ty:ty) => {{
+            let samples = bytemuck::try_cast_slice(src).ok().context("像素行未对齐")?;
+            let pixels: RgbaImage =
+                ImageBuffer::<$ty, _>::from_raw((dst.len() / 4) as u32, 1, samples)
+                    .context("像素行长度不符")?
+                    .convert();
+            dst.copy_from_slice(pixels.as_raw());
+        }};
+    }
+    // 高频格式直接写入复用的条带，不申请临时画布。
+    match kind {
+        ColorType::Rgba8 => dst.copy_from_slice(src),
+        ColorType::Rgb8 => {
+            for (&[r, g, b], out) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                *out = [r, g, b, 255];
+            }
+        }
+        ColorType::L8 => {
+            for (&g, out) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                *out = [g, g, g, 255];
+            }
+        }
+        ColorType::La8 => {
+            for (&[g, a], out) in src
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                *out = [g, g, g, a];
+            }
+        }
+        ColorType::Rgba16 => rgba!(Rgba<u16>),
+        ColorType::Rgb16 => rgba!(Rgb<u16>),
+        ColorType::L16 => rgba!(Luma<u16>),
+        ColorType::La16 => rgba!(LumaA<u16>),
+        ColorType::Rgb32F => rgba!(Rgb<f32>),
+        ColorType::Rgba32F => rgba!(Rgba<f32>),
+        _ => anyhow::bail!("暂不支持此像素格式"),
+    }
+    Ok(())
+}
+
 /// 块按行优先连续编号。层数和步长都是 2 的幂，末尾的奇数行列不丢弃。
 pub struct Pyramid {
+    plan: DisplayPlan,
     width: u32,
     height: u32,
     band: u32,
@@ -255,6 +239,11 @@ pub fn source_region(base: (u32, u32), area: Region, view: Orientation) -> Resul
 }
 
 impl Pyramid {
+    /// 只描述此次分块原因。即使文件版本没变，双页与单页也可能选到不同方案。
+    pub fn display_plan(&self) -> DisplayPlan {
+        self.plan
+    }
+
     /// 标签缓存只计入常驻的压缩块，不按整幅原图展开后的大小估算。
     pub fn resident_bytes(&self) -> usize {
         self.store.used
@@ -275,6 +264,7 @@ impl Pyramid {
         display: &mut DisplaySource,
         size: (u32, u32),
         orientation: Orientation,
+        active: &dyn Fn() -> bool,
         read: impl FnMut(u32, &mut RgbaImage) -> Result<()>,
     ) -> Result<RgbaImage> {
         // SVG、WIC 等专用解码器也走这道门，在分配概览或读取首条带前退出。
@@ -284,13 +274,18 @@ impl Pyramid {
             w > 0 && h > 0 && w.max(h) <= 300_000,
             "大图尺寸无效：{w} × {h}"
         );
+        // 概览不挤占整份额度，给条带、减半层与转向留余量。不能为了小预算
+        // 把首张快览也降清：至少容纳 2300²，额外细节照常由无损块提供。
+        let max_pixels = display.budget.working_bytes.map_or(OVERVIEW, |n| {
+            (n as u64 / 8).clamp(u64::from(mip::PREVIEW_EDGE).pow(2), OVERVIEW)
+        });
         let mut scale = 2u32;
-        while u64::from(w.div_ceil(scale)) * u64::from(h.div_ceil(scale)) > OVERVIEW
+        while u64::from(w.div_ceil(scale)) * u64::from(h.div_ceil(scale)) > max_pixels
             || w.max(h).div_ceil(scale) > 16384
         {
             scale *= 2;
         }
-        Self::build_at(display, size, orientation, scale, MEMORY, read)
+        Self::build_at(display, size, orientation, scale, active, read)
     }
 
     fn build_at(
@@ -298,14 +293,21 @@ impl Pyramid {
         (w, h): (u32, u32),
         orientation: Orientation,
         scale: u32,
-        memory: usize,
+        active: &dyn Fn() -> bool,
         mut read: impl FnMut(u32, &mut RgbaImage) -> Result<()>,
     ) -> Result<RgbaImage> {
+        ensure!(active(), "已切换图片");
+        let memory = display.budget.pyramid_bytes;
+        let band_bytes = display
+            .budget
+            .working_bytes
+            .map_or(32 << 20, |n| (n / 6).min(32 << 20));
         let mut band = BLOCK;
-        while band > scale && u64::from(w) * u64::from(band) * 4 > 32 << 20 {
+        while band > scale && u64::from(w) * u64::from(band) * 4 > band_bytes as u64 {
             band /= 2;
         }
         let mut data = Self {
+            plan: display.plan,
             width: w,
             height: h,
             band,
@@ -319,6 +321,7 @@ impl Pyramid {
         // 最后一带单独缩短，不能用上一带的尾行填充奇数边。
         let mut work: Vec<RgbaImage> = Vec::new();
         for top in (0..h).step_by(band as usize) {
+            ensure!(active(), "已切换图片");
             let rows = band.min(h - top);
             if work.is_empty() || rows != band {
                 work.clear();
@@ -329,6 +332,7 @@ impl Pyramid {
             }
             read(top, &mut work[0])?;
             for (level, layer) in data.levels.iter_mut().enumerate() {
+                ensure!(active(), "已切换图片");
                 let (larger, smaller) = work.split_at_mut(level + 1);
                 let src = &larger[level];
                 // 两个只读任务共享同一条带与既有的 Rayon 线程池，不复制像素。
@@ -337,6 +341,7 @@ impl Pyramid {
                     || mip::half_into(src, &mut smaller[0]),
                 );
                 for bytes in chunks {
+                    ensure!(active(), "已切换图片");
                     layer.push(data.store.insert(bytes, memory)?);
                 }
             }
@@ -344,6 +349,8 @@ impl Pyramid {
             let row = work[data.levels.len()].as_raw();
             overview.as_mut()[pos..pos + row.len()].copy_from_slice(row);
         }
+        drop(work);
+        ensure!(active(), "已切换图片");
         display.pyramid = Some(Arc::new(data));
         Ok(orient::apply(
             DynamicImage::ImageRgba8(overview),
@@ -354,6 +361,22 @@ impl Pyramid {
     /// 只解出与请求矩形相交的块，包括调用方需要的插值外沿。
     /// EXIF 先于用户的转向生效，反查时按相反顺序映射。没有额外缩放或编码损失。
     pub fn read_region(&self, scale: u32, area: Region, view: Orientation) -> Result<RgbaImage> {
+        self.read_region_while(scale, area, view, || true)?
+            .context("大图读取已取消")
+    }
+
+    /// 与 read_region 使用同样的护边和方向。取消返回 Ok(None)，不把未完成的区域
+    /// 当成坏图交给画布；后续 ICC 转换和上传前也应检查同一个任务令牌。
+    pub fn read_region_while(
+        &self,
+        scale: u32,
+        area: Region,
+        view: Orientation,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<RgbaImage>> {
+        if !active() {
+            return Ok(None);
+        }
         ensure!(
             scale.is_power_of_two() && scale < self.overview_scale(),
             "大图倍率无效"
@@ -370,14 +393,20 @@ impl Pyramid {
             let top = j * rows;
             let height = rows.min(h - top);
             for i in x / BLOCK..(x + b).div_ceil(BLOCK) {
+                if !active() {
+                    return Ok(None);
+                }
                 let left = i * BLOCK;
                 let width = BLOCK.min(w - left);
                 let index = (j * w.div_ceil(BLOCK) + i) as usize;
-                self.store.read(
+                if !self.store.read(
                     &chunks[index],
                     &mut input,
                     &mut buf[..(width * height * 4) as usize],
-                )?;
+                    &active,
+                )? {
+                    return Ok(None);
+                }
                 let start = left.max(x);
                 let n = ((left + width).min(x + b) - start) as usize * 4;
                 for sy in top.max(y)..(top + height).min(y + d) {
@@ -387,8 +416,12 @@ impl Pyramid {
                 }
             }
         }
+        if !active() {
+            return Ok(None);
+        }
         let combined = orient::compose(self.orientation, view);
-        Ok(orient::apply(DynamicImage::ImageRgba8(out), combined))
+        let pixels = orient::apply(DynamicImage::ImageRgba8(out), combined);
+        Ok(active().then_some(pixels))
     }
 }
 
@@ -416,18 +449,39 @@ mod tests {
     use super::*;
     use image::{Rgba, imageops};
     #[test]
+    fn cancelled_strip_does_not_compress_or_publish_a_partial_source() {
+        let mut info = DisplaySource::default();
+        let current = std::cell::Cell::new(true);
+        let mut reads = 0;
+        let result = Pyramid::build(
+            &mut info,
+            (537, 521),
+            Orientation::NoTransforms,
+            &|| current.get(),
+            |_, _| {
+                reads += 1;
+                current.set(false);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
+        assert!(info.pyramid.is_none());
+    }
+    #[test]
     fn compare_regions_with_whole_canvas() -> Result<()> {
         let original = RgbaImage::from_fn(537, 521, |x, y| {
             Rgba([x as u8, y as u8, (x * y) as u8, (x ^ y) as u8])
         });
         let half = mip::half(&original);
         let mut info = DisplaySource::default();
+        info.budget.pyramid_bytes = 256 * 256 * 4;
         let overview = Pyramid::build_at(
             &mut info,
             original.dimensions(),
             Orientation::NoTransforms,
             4,
-            256 * 256 * 4,
+            &|| true,
             |top, strip| {
                 let start = top as usize * original.width() as usize * 4;
                 let len = strip.as_raw().len();

@@ -36,6 +36,8 @@ struct State {
     focused: Cell<bool>,
     ready: Cell<bool>,
     failed: Cell<bool>,
+    shared: Cell<bool>,
+    login: OnceCell<bool>,
 }
 
 /// 控制器创建成功就接管所有权，即使用户已经关签或后续初始化失败也会 Close。
@@ -135,6 +137,8 @@ impl WebHost {
             focused: Cell::new(false),
             ready: Cell::new(false),
             failed: Cell::new(false),
+            shared: Cell::default(),
+            login: OnceCell::default(),
         });
         let weak = Rc::downgrade(&state);
         let root = HSTRING::from(directory.as_os_str());
@@ -203,6 +207,55 @@ impl WebHost {
         }
     }
 
+    /// 纯 Web 视图和未声明 handler 的包无需探测登录策略。
+    pub fn can_login(&self, root: &Path, id: &str) -> bool {
+        *self.0.login.get_or_init(|| {
+            crate::web_login::valid_root(root, id)
+                && self.0.controller.get().is_some_and(|ctrl| unsafe {
+                    ctrl.0
+                        .CoreWebView2()
+                        .is_ok_and(|web| crate::web_login::supported(&web))
+                })
+        })
+    }
+    pub fn shared(&self) -> bool {
+        self.0.shared.get()
+    }
+
+    pub fn post_bytes(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        let state = &self.0;
+        ensure!(self.shared() && state.ready.get() && !state.failed.get() && !bytes.is_empty());
+        // SAFETY: 仅在控制器所属 STA 上访问指针，映射恰有 bytes.len() 字节。
+        // 投递后渲染进程持有自己的引用；不重复写入或复用旧映射。
+        unsafe {
+            let web = state
+                .controller
+                .get()
+                .context("not_ready")?
+                .0
+                .CoreWebView2()?;
+            ensure!(trusted(&web, &state.entry), "origin");
+            let env = web
+                .cast::<ICoreWebView2_2>()?
+                .Environment()?
+                .cast::<ICoreWebView2Environment12>()?;
+            let web = web.cast::<ICoreWebView2_17>()?;
+            let buffer = env.CreateSharedBuffer(bytes.len() as u64)?;
+            let mut dest = std::ptr::null_mut();
+            buffer.Buffer(&mut dest)?;
+            ensure!(!dest.is_null());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+            let info = serde_json::json!({"type":"asako:bytes","id":id}).to_string();
+            let sent = web.PostSharedBufferToScript(
+                &buffer,
+                COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+                &HSTRING::from(info),
+            );
+            let _ = buffer.Close();
+            sent?;
+        }
+        Ok(())
+    }
     pub fn post(&self, json: &str) -> Result<()> {
         let state = &self.0;
         ensure!(
@@ -326,6 +379,17 @@ impl State {
                     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
                 )?;
             restrict(&web)?;
+            // 利用已创建的本地环境探测接口，启动和目录扫描阶段不创建浏览器。
+            self.shared.set(
+                web.cast::<ICoreWebView2_17>().is_ok()
+                    && web
+                        .cast::<ICoreWebView2_2>()?
+                        .Environment()?
+                        .cast::<ICoreWebView2Environment12>()
+                        .and_then(|env| env.CreateSharedBuffer(1))
+                        .and_then(|b| b.Close())
+                        .is_ok(),
+            );
             self.connect(&web, ctrl)?;
             // 注册是异步操作，确认完成才导航。入口 HTML 的第一段脚本就能使用 SDK；
             // 不等待同步回调、不依赖远程 CDN，旧的 chrome.webview 消息接口照常可用。
@@ -702,7 +766,20 @@ mod tests {
         fs::write(
             root.join("main.js"),
             r#"
-            chrome.webview.addEventListener("message", e => {
+            chrome.webview.addEventListener("message", async e => {
+                if (e.data.type==="init") {
+                    // 两种传输均模拟取消以后迟到的回复，不能串到下一个请求。
+                    const ctl=new AbortController();
+                    const pending=asako.readBytes({offset:1,length:3,signal:ctl.signal});
+                    ctl.abort();
+                    if (!await pending.then(()=>false,err=>err.name==="AbortError")) return;
+                    const data = new Uint8Array(await asako.readBytes({offset:1,length:3}));
+                    const ok = data.length===3 && data[0]===255 && data[1]===2 && data[2]===3;
+                    data[0]=0;
+                    chrome.webview.postMessage({ok:ok && data[0]===0, via:e.data.capabilities.read_bytes});
+                    return;
+                }
+                if (e.data.type==="reply") return;
                 location.href = "other.html";
                 setTimeout(() => location.reload(), 80);
                 setTimeout(() => chrome.webview.postMessage(e.data), 160);
@@ -749,6 +826,7 @@ mod tests {
         host.place_native(parents.0[0], Default::default(), rect);
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut ready = false;
+        let mut cancellations = 0;
         loop {
             ensure!(Instant::now() < deadline, "WebView2 timeout");
             let mut msg = MSG::default();
@@ -766,14 +844,27 @@ mod tests {
                     ready = true;
                     host.place_native(parents.0[0], Default::default(), None);
                     host.place_native(parents.0[1], Default::default(), rect);
-                    host.post(r#"{"value":"回声"}"#)?;
+                    ensure!(host.shared(), "Runtime 不支持 SharedBuffer");
+                    host.post(r#"{"type":"init","capabilities":{"read_bytes":true}}"#)?;
                 }
                 Ok(Event::Message(json)) => {
-                    assert_eq!(
-                        serde_json::from_str::<serde_json::Value>(&json)?["value"],
-                        "回声"
-                    );
-                    break;
+                    let m = serde_json::from_str::<serde_json::Value>(&json)?;
+                    let id = m["id"].as_str().unwrap_or_default();
+                    match m["type"].as_str(){
+                        Some("cancel")=>{cancellations+=1;},
+                        Some("read_bytes")=>host.post_bytes(id,&[255,2,3])?,
+                        Some("read")=>host.post(&serde_json::json!({"type":"reply","id":id,"data":{"offset":1,"size":4,"base64":"/wID"}}).to_string())?,
+                        _ if m["via"]==true=>{
+                            ensure!(m["ok"]==true);
+                            host.post(r#"{"type":"init","capabilities":{"read_bytes":false}}"#)?;
+                        }
+                        _ if m["via"]==false=>{
+                            ensure!(m["ok"]==true);
+                            ensure!(cancellations==2);
+                            host.post(r#"{"value":"回声"}"#)?;
+                        }
+                        _=>{assert_eq!(m["value"],"回声");break;}
+                    }
                 }
                 Ok(other) => anyhow::bail!("{other:?}"),
                 Err(_) => {}

@@ -95,6 +95,10 @@ ja.FinishedHeadingLabel=インストールが完了しました
 ja.FinishedLabel=スタートから AsakoView を開けます。Ctrl+, で自動起動、追加コンポーネント、プラグインを管理できます。
 
 [CustomMessages]
+zhcn.UpdateBlocked=无法确认原安装位置或更新授权，或已安装的版本更新。未替换文件。
+zhtw.UpdateBlocked=無法確認原安裝位置或更新授權，或已安裝的版本較新。未取代檔案。
+en.UpdateBlocked=The installation path or authorization could not be verified, or a newer version is already installed. No files were replaced.
+ja.UpdateBlocked=インストール先または更新の承認を確認できないか、新しいバージョンが既に存在します。ファイルは変更されていません。
 zhcn.AskExit=AsakoView 正在运行。要让它正常退出吗？如有未保存的修改，阅读器会先请你确认。
 zhtw.AskExit=請先結束此目錄的 AsakoView。現在要求正常結束嗎？如有未儲存的內容，請在閱讀器中確認。
 en.AskExit=Ask this copy of AsakoView to quit? Review any unsaved changes in the reader.
@@ -169,10 +173,10 @@ Source: "{#Source}\PDFium\*"; DestDir: "{app}\PDFium"; Flags: ignoreversion recu
 
 [Icons]
 Name: "{autoprograms}\AsakoView"; Filename: "{app}\asako-view.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\AsakoView"; Filename: "{app}\asako-view.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\AsakoView"; Filename: "{app}\asako-view.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: ManualSetup
 
 [Run]
-Filename: "{app}\asako-view.exe"; Description: "{cm:LaunchProgram,AsakoView}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\asako-view.exe"; Description: "{cm:LaunchProgram,AsakoView}"; Flags: nowait postinstall skipifsilent; Check: ManualSetup
 Filename: "ms-settings:defaultapps?registeredAppUser=AsakoView"; Description: "{cm:Defaults}"; Flags: shellexec nowait postinstall skipifsilent; Check: Registered
 
 [UninstallRun]
@@ -185,6 +189,14 @@ var
   LeftList, RightList: TNewCheckListBox;
   SplitAt: Integer;
   StartupChecked: Boolean;
+
+{ 不接受协调者指定的任意目录，必须与系统级 64 位 Inno 卸载记录完全一致。 }
+function ExistingInstall(var Dir: String): Boolean;
+begin
+  Result := RegQueryStringValue(HKLM64,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\AsakoView_is1',
+    'InstallLocation', Dir);
+end;
 
 #include "installer-lifecycle.iss"
 
@@ -259,6 +271,7 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Code: Integer;
 begin
+  if not ManualSetup then Exit;
   if (CurPageID <> wpSelectTasks) or WizardSilent then Exit;
   if not StartupChecked and not ExplicitTasks then begin
     if ExecAsOriginalUser(ExpandConstant('{sys}\reg.exe'),
@@ -293,6 +306,7 @@ var
   Heading, Values, S: String;
 begin
   Result := MemoDirInfo;
+  if not ManualSetup then Exit;
   Heading := '';
   Values := '';
   with WizardForm.TasksList do
@@ -318,7 +332,7 @@ end;
 
 function Registered: Boolean;
 begin
-  Result := IsRegistered;
+  Result := ManualSetup and IsRegistered;
 end;
 
 procedure AddFormat(TaskName, Extensions: String);
@@ -331,7 +345,8 @@ var
   Code: Integer;
   Args: String;
 begin
-  if CurStep <> ssPostInstall then Exit;
+  { 应用内升级不重新注册默认任务，不碰原用户的文件关联或自启；只由原权限协调者启动。 }
+  if (CurStep <> ssPostInstall) or not ManualSetup then Exit;
   Formats := '';
   AddFormat('pdf', 'pdf');
   AddFormat('epub', 'epub');

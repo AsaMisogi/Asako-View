@@ -3,14 +3,12 @@
 use super::*;
 use asakoview_plugin::{Location, manifest::Manifest};
 use serde_json::{Value, json};
-use std::sync::{
-    Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::rc::{Rc, Weak};
 
 pub mod bar;
 #[cfg(windows)]
 mod bridge;
+pub(crate) mod slots;
 pub mod smoke;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 
@@ -33,10 +31,21 @@ pub fn grant(m: &Manifest) -> String {
         m.version,
         m.scripted(),
         !m.views.is_empty(),
-        m.capabilities,
+        m.grant_capabilities(),
         formats
     ])
     .to_string()
+}
+/// 已授权的同名同版本包换目录、换市场来源也不可复用授权。旧版只有能力
+/// 摘要，首次扫描在完全匹配且非待启用时迁移一次，后续只保存新版凭据。
+pub fn bound_grant(plugin: &asakoview_plugin::manifest::Plugin) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    let directory = plugin
+        .directory
+        .as_os_str()
+        .encode_wide()
+        .collect::<Vec<_>>();
+    json!([grant(&plugin.manifest), directory, plugin.origin]).to_string()
 }
 fn key(i: usize, j: usize, cx: &App) -> Option<String> {
     let p = &app(cx).mods.catalog.installed.get(i)?.plugin;
@@ -118,6 +127,8 @@ pub enum Slot {
 
 /// 不能按页面名路由回复。同一模型可同时打开多次，关掉后还可能马上打开同名页面。
 pub struct Request {
+    pub deadline: Instant,
+    pub login: bool,
     serial: usize,
     id: String,
     pub progress: bool,
@@ -145,11 +156,13 @@ struct Mount {
     host: Option<webhost::WebHost>,
     ready: bool,
     error: Option<String>,
-    tasks: Vec<(String, Weak<AtomicBool>)>,
+    tasks: Vec<(String, Weak<mods::Stop>)>,
     #[cfg(windows)]
     context: Option<bridge::Stamp>,
     #[cfg(windows)]
     reading: bool,
+    file_revision: Option<asakoview_plugin::FileRevision>,
+    activation: u64,
     #[cfg(windows)]
     shared: Value,
     #[cfg(windows)]
@@ -161,9 +174,30 @@ impl Drop for Mount {
     }
 }
 impl Mount {
+    fn new(key: String, serial: usize, activation: u64) -> Self {
+        Self {
+            key,
+            serial,
+            activation,
+            ready: false,
+            error: None,
+            tasks: vec![],
+            file_revision: None,
+            #[cfg(windows)]
+            host: None,
+            #[cfg(windows)]
+            context: None,
+            #[cfg(windows)]
+            reading: false,
+            #[cfg(windows)]
+            shared: Value::Null,
+            #[cfg(windows)]
+            revision: 0,
+        }
+    }
     fn cancel_tasks(&mut self) {
         for task in self.tasks.drain(..).filter_map(|(_, weak)| weak.upgrade()) {
-            task.store(true, Ordering::Relaxed);
+            task.stop();
         }
     }
 }
@@ -176,10 +210,10 @@ impl Surfaces {
             .values()
             .any(|m| m.serial == req.serial && m.ready)
     }
-    pub fn track(&mut self, req: &Request, cancel: &Arc<AtomicBool>) {
+    pub fn track(&mut self, req: &Request, cancel: &Rc<mods::Stop>) {
         if let Some(m) = self.mounts.values_mut().find(|m| m.serial == req.serial) {
             m.tasks.retain(|(_, t)| t.strong_count() > 0);
-            m.tasks.push((req.id.clone(), Arc::downgrade(cancel)));
+            m.tasks.push((req.id.clone(), Rc::downgrade(cancel)));
         }
     }
     pub fn reply(&self, req: &Request, result: Result<Value, String>) {
@@ -281,6 +315,7 @@ impl WorkspaceWindow {
         if self.settings_only {
             // 独立设置窗口没有阅读标签。把操作交给同工作区的阅读窗口，避免“打开”到不可见的后台。
             self.modal = Modal::Settings;
+            let activation = app(cx).mods.view_activation(&key);
             let scope = app(cx).routing.scope(self.entity_id).map(str::to_owned);
             cx.defer(move |cx| {
                 let target = cx
@@ -297,7 +332,9 @@ impl WorkspaceWindow {
                     });
                 if let Some(h) = target {
                     let _ = h.update(cx, |v, w, cx| {
-                        if let Some((i, j, _)) = app(cx).mods.catalog.view(&key) {
+                        if app(cx).mods.view_activation(&key) == activation
+                            && let Some((i, j, _)) = app(cx).mods.catalog.view(&key)
+                        {
                             v.act(Cmd::OpenView(i, j), w, cx);
                             w.activate_window();
                         }
@@ -307,7 +344,9 @@ impl WorkspaceWindow {
                     cx.spawn(async move |cx| {
                         if let Ok(h) = task.await {
                             let _ = h.update(cx, |v, w, cx| {
-                                if let Some((i, j, _)) = app(cx).mods.catalog.view(&key) {
+                                if app(cx).mods.view_activation(&key) == activation
+                                    && let Some((i, j, _)) = app(cx).mods.catalog.view(&key)
+                                {
                                     v.act(Cmd::OpenView(i, j), w, cx);
                                 }
                             });
@@ -346,7 +385,7 @@ impl WorkspaceWindow {
         }
         self.extensions
             .mounts
-            .retain(|_, m| catalog.view(&m.key).is_some());
+            .retain(|_, m| app(cx).mods.view_activation(&m.key) == Some(m.activation));
         if self.extensions.side.as_deref().is_some_and(|key| {
             catalog
                 .view(key)
@@ -362,23 +401,38 @@ impl WorkspaceWindow {
             .copied()
             .filter(|&id| {
                 match &tab(cx, id).content {
-                    TabContent::Extension(p) => catalog
-                        .view(&p.key)
-                        .is_none_or(|(_, _, v)| v.location != Location::Tab),
-                    // 远程页的授权随发起脚本撤销，不能让卸载前的凭据继续下载下一页。
-                    TabContent::Picture(p) => p.gallery_owner().is_some_and(|owner| {
-                        !catalog
-                            .installed
-                            .iter()
-                            .any(|item| item.plugin.enabled && item.plugin.manifest.id == owner)
+                    TabContent::Extension(p) => catalog.view(&p.key).is_none_or(|(_, _, v)| {
+                        v.location != Location::Tab
+                            || p.path.as_deref().is_some_and(|path| {
+                                !path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|ext| {
+                                        v.extensions.iter().any(|x| x.eq_ignore_ascii_case(ext))
+                                    })
+                            })
                     }),
+                    // 远程页的授权随发起脚本撤销，不能让卸载前的凭据继续下载下一页。
+                    TabContent::Picture(p) => !p.gallery_current(&app(cx).mods),
                     _ => false,
                 }
             })
             .collect();
         for id in stale {
+            if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
+                self.leave_split(w, cx);
+            }
             if tab(cx, id).picture().is_some() {
+                if self.nav.active == Some(id) {
+                    self.cancel_interaction(cx);
+                    self.tracks.reset();
+                    self.hud_state = Default::default();
+                    self.frame.bare = false;
+                    self.nav.home = true;
+                    self.modal = Modal::None;
+                }
                 picture::release_online(id, cx);
+                self.notify(tr("图集会话已失效，请重新登录后打开。"), cx);
             }
             tab_mut(cx, id).content = TabContent::Home;
             if self.nav.active == Some(id) {
@@ -419,11 +473,12 @@ impl WorkspaceWindow {
         });
         let visible = self.surfaces_visible(cx);
         self.extensions.mounts.retain(|slot, m| {
-            let keep = match slot {
-                Slot::Tab(id) => self.nav.tabs.contains(id),
-                Slot::Home => app(cx).config.extension_home.as_ref() == Some(&m.key),
-                Slot::Side => self.extensions.side.as_ref() == Some(&m.key),
-            };
+            let keep = app(cx).mods.view_activation(&m.key) == Some(m.activation)
+                && match slot {
+                    Slot::Tab(id) => self.nav.tabs.contains(id),
+                    Slot::Home => app(cx).config.extension_home.as_ref() == Some(&m.key),
+                    Slot::Side => self.extensions.side.as_ref() == Some(&m.key),
+                };
             #[cfg(windows)]
             if let Some(host) = &m.host
                 && (!keep
@@ -524,6 +579,7 @@ impl WorkspaceWindow {
                                     .cursor_pointer()
                                     .rounded_md()
                                     .hover(move |r| r.bg(t.line))
+                                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                     .child(icon("close", 14.))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.extensions.side = None;
@@ -549,23 +605,10 @@ impl WorkspaceWindow {
         if !self.extensions.mounts.contains_key(&slot) && visible {
             self.extensions.next += 1;
             let serial = self.extensions.next;
-            let mut mount = Mount {
-                key,
-                serial,
-                ready: false,
-                error: None,
-                tasks: vec![],
-                #[cfg(windows)]
-                host: None,
-                #[cfg(windows)]
-                context: None,
-                #[cfg(windows)]
-                reading: false,
-                #[cfg(windows)]
-                shared: Value::Null,
-                #[cfg(windows)]
-                revision: 0,
+            let Some(activation) = app(cx).mods.view_activation(&key) else {
+                return div();
             };
+            let mut mount = Mount::new(key, serial, activation);
             #[cfg(windows)]
             if let Err(e) = mount.start(slot, w, cx) {
                 mount.error = Some(e.to_string());
@@ -610,6 +653,8 @@ impl WorkspaceWindow {
                             .child(
                                 row()
                                     .id(("retry-view", m.serial))
+                                    .hover(move |s| s.bg(t.elevated))
+                                    .active(move |s| s.bg(t.line))
                                     .cursor_pointer()
                                     .rounded_md()
                                     .px_3()
@@ -630,4 +675,22 @@ impl WorkspaceWindow {
         }
         body
     }
+}
+
+#[test]
+fn detach_cancels_only_the_original_mount() {
+    let mut surfaces = Surfaces::default();
+    let original = Rc::new(mods::Stop::default());
+    let other = Rc::new(mods::Stop::default());
+    for (id, stop) in [(1, &original), (2, &other)] {
+        let mut mount = Mount::new("test".into(), id, 1);
+        mount.ready = true;
+        mount.tasks.push(("login".into(), Rc::downgrade(stop)));
+        surfaces.mounts.insert(Slot::Tab(id), mount);
+    }
+    surfaces.detach(1);
+    assert!(original.stopped());
+    assert!(!other.stopped());
+    drop(surfaces);
+    assert!(other.stopped());
 }

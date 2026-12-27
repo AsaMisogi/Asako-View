@@ -2,6 +2,7 @@ use super::*;
 use crate::{Context, Script};
 use serde_json::json;
 use std::{cell::Cell, io};
+mod dynamic;
 
 #[test]
 fn script_keeps_order_signed_query_and_per_page_credentials() -> Result<()> {

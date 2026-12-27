@@ -58,6 +58,8 @@ use text_session::*;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod web_login;
+#[cfg(windows)]
 mod webhost;
 mod welcome;
 mod window;
@@ -381,6 +383,11 @@ placement=["palette"]
                         state(cx).warning.get_or_insert_with(|| e.to_string());
                     }
                 }
+            }
+            #[cfg(windows)]
+            if let Some(root) = app(cx).data_dir.clone() {
+                cx.background_spawn(async move { web_login::sweep(&root) })
+                    .detach();
             }
             mods::reload(cx);
             let open = open_window(None, None, minimized && cfg!(windows), cx);

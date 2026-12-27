@@ -296,6 +296,7 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .gap_2()
                     .hover(move |r| r.bg(t.chrome))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .when(selected, |r| r.bg(t.soft).text_color(t.accent))
                     .child(icon(if i == 0 { "home" } else { "workspace" }, 16.))
                     .child(div().flex_1().min_w_0().truncate().child(label))
@@ -339,10 +340,18 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(icon("settings", 16.))
                     .child(tr("管理工作区"))
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Workspaces, w, cx))),
             )
+    }
+    pub(crate) fn open_member(&mut self, path: PathBuf, cx: &mut Cx) {
+        app(cx)
+            .routing
+            .request(vec![path], Some(self.spaces.selected.clone()));
+        self.modal = Modal::None;
+        cx.notify();
     }
     pub fn workspace_panel(&self, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
@@ -374,6 +383,7 @@ impl WorkspaceWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .hover(move |r| r.bg(t.line))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(icon("workspace", 16.))
                     .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                     .when(a.routing.is_open(&name), |r| {
@@ -409,6 +419,15 @@ impl WorkspaceWindow {
                         .child(
                             col()
                                 .id(("space-path", i))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    Self::popup_row(
+                                        overlays::context::Source::Workspace,
+                                        p.clone(),
+                                        None,
+                                        cx,
+                                    ),
+                                )
                                 .flex_1()
                                 .min_w_0()
                                 .px_2()
@@ -416,6 +435,7 @@ impl WorkspaceWindow {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(move |r| r.bg(t.soft))
+                                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                 .child(div().truncate().child(path.file_name().map_or_else(
                                     || full.clone(),
                                     |f| f.to_string_lossy().into_owned(),
@@ -429,12 +449,7 @@ impl WorkspaceWindow {
                                 )
                                 .tooltip(move |_, cx| cx.new(|_| Tip::text(full.clone())).into())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    app(cx).routing.request(
-                                        vec![path.clone()],
-                                        Some(this.spaces.selected.clone()),
-                                    );
-                                    this.modal = Modal::None;
-                                    cx.notify();
+                                    this.open_member(path.clone(), cx);
                                 })),
                         )
                         .child(

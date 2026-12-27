@@ -17,7 +17,9 @@ pub struct PdfSource {
     errors: HashMap<usize, String>,
     last: usize,
     pub target: Option<(usize, usize)>,
-    indexed: HashSet<usize>,
+    // 代次和查询对整个窗口一致，页内命中使用压缩索引，随页一起淘汰。
+    revision: u64,
+    indexed: BTreeMap<usize, asakoview_text::buffer::MatchIndex>,
 }
 impl PdfSource {
     pub fn current(&self) -> usize {
@@ -115,27 +117,32 @@ pub fn prepare(id: TabId, cx: &mut App) {
     source.errors.retain(|&i, _| top.abs_diff(i) <= 6);
     // 与 PDFium 全书命中列表按「页号 + 本页序号」对齐。本页换行可能与
     // PDFium 不同；找不到精确字节时仍停留在正确页，不把字框下标当成 UTF-8。
-    if source.flow.query != s.search.query {
+    let revision = s.content_gen.current().value;
+    if source.revision != revision || source.flow.query != s.search.query {
+        source.revision = revision;
         source.flow.query.clone_from(&s.search.query);
         source.flow.hits.clear();
         source.indexed.clear();
     }
     if !s.search.query.is_empty() {
-        if source.indexed.len() != source.pages.len()
-            || !source
-                .pages
-                .keys()
-                .all(|page| source.indexed.contains(page))
-        {
+        let old_len = source.indexed.len();
+        source.indexed.retain(|p, _| source.pages.contains_key(p));
+        if old_len != source.indexed.len() || source.indexed.len() != source.pages.len() {
             source.flow.hits.clear();
-            source.indexed.clear();
             for (&page, data) in &source.pages {
-                source.indexed.insert(page);
-                for mut hit in
-                    asakoview_text::TextBuffer::search_text(data.formatted_text(), &s.search.query)
-                {
-                    hit.range.start += page * PAGE;
-                    hit.range.end += page * PAGE;
+                let matches = source.indexed.entry(page).or_insert_with(|| {
+                    let mut index = asakoview_text::buffer::MatchIndex::default();
+                    for mut hit in asakoview_text::TextBuffer::search_text(
+                        data.formatted_text(),
+                        &s.search.query,
+                    ) {
+                        hit.range.start += page * PAGE;
+                        hit.range.end += page * PAGE;
+                        index.push(hit);
+                    }
+                    index
+                });
+                for hit in matches.iter() {
                     source.flow.hits.push(hit);
                 }
             }
@@ -160,7 +167,7 @@ pub fn prepare(id: TabId, cx: &mut App) {
             }
         }
         if let Some((page, n)) = source.target
-            && source.indexed.contains(&page)
+            && source.indexed.contains_key(&page)
         {
             source.target = None;
             if let Some(m) = source
@@ -228,6 +235,7 @@ impl Painter<'_> {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |d| d.text_color(t.accent).bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(icon(if copy { "copy" } else { "book" }, 14.))
                     .child(label)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -285,6 +293,7 @@ impl Painter<'_> {
                             .text_color(t.accent)
                             .cursor_pointer()
                             .hover(move |d| d.bg(t.soft))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .child(tr("点击重试"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {

@@ -2,21 +2,47 @@
 //! 跨窗口统一刷新；旧命令回到 UI 时，原插件须未被卸下、标签与选区须仍相同。
 use super::*;
 use asakoview_core::annotation::Color;
-use asakoview_plugin::Hook;
+use asakoview_plugin::{Anchor, Hook};
+use std::rc::Rc;
+/// 每个请求只有一把取消开关。Rhai 和后台 I/O 只看到原子位；STA 还会立即
+/// 关闭登录提交门并唤醒窗口，避免关签后恰好完成的那批 Cookie 重新登录。
+#[derive(Default)]
+pub struct Stop {
+    pub flag: Arc<AtomicBool>,
+    pub on_stop: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+}
+impl Stop {
+    pub fn stopped(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+    pub fn stop(&self) {
+        self.flag.store(true, Ordering::Release);
+        if let Some(f) = self.on_stop.take() {
+            f();
+        }
+    }
+}
+
 use asakoview_plugin::{Action, Catalog, Snapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Trigger {
     Command(Snapshot),
+    File(PathBuf, Option<usize>),
     Hook(Hook),
     View(extensions::Request),
 }
 pub struct Running {
     pub plugin: String,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Rc<Stop>,
 }
 pub struct Mods {
     pub running: HashMap<usize, Running>,
     serial: usize,
+    next_activation: u64,
+    pub activations: HashMap<String, u64>,
+    pub anchors: HashMap<Anchor, Vec<(usize, usize)>>,
+    pub cleaning: HashSet<String>,
+    pub logins: HashMap<(String, String), usize>,
     pending: Vec<(TabId, Hook)>,
     pub catalog: Catalog,
     pub launchers: Vec<extensions::bar::Launcher>,
@@ -28,11 +54,82 @@ pub struct Mods {
     /// 仅陌生格式在第一次扫描期间等候注册表发布，不拖延 PDF、图片等原生路径。
     pub discovery: Option<async_channel::Receiver<()>>,
 }
+impl Mods {
+    pub fn view_activation(&self, key: &str) -> Option<u64> {
+        let (i, _, _) = self.catalog.view(key)?;
+        self.activations
+            .get(&self.catalog.installed[i].plugin.manifest.id)
+            .copied()
+    }
+    pub fn reserve_login(
+        &mut self,
+        key: (String, String),
+        serial: usize,
+        active: bool,
+    ) -> Result<(), &'static str> {
+        use std::collections::hash_map::Entry;
+        let Entry::Vacant(slot) = self.logins.entry(key) else {
+            return Err("busy");
+        };
+        if !active {
+            return Err("inactive");
+        }
+        slot.insert(serial);
+        Ok(())
+    }
+    pub fn finish_login(&mut self, serial: usize) {
+        self.running.remove(&serial);
+        self.logins.retain(|_, run| *run != serial);
+    }
+    pub fn cancel_logins(&self) {
+        for serial in self.logins.values() {
+            if let Some(run) = self.running.get(serial) {
+                run.cancel.stop();
+            }
+        }
+    }
+    /// 下标只在当前目录快照内部使用。未受影响的插件保留原激活号，停用再开、
+    /// 升级和重新扫描均分配新号，即使 ID 和版本完全一样也不能接收旧回调。
+    pub(crate) fn index(&mut self) {
+        let mut old = std::mem::take(&mut self.activations);
+        self.anchors.clear();
+        for (i, item) in self
+            .catalog
+            .installed
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.plugin.enabled)
+        {
+            let m = &item.plugin.manifest;
+            self.activations.insert(
+                m.id.clone(),
+                old.remove(&m.id).unwrap_or_else(|| {
+                    self.next_activation += 1;
+                    self.next_activation
+                }),
+            );
+            for (j, c) in m.contributions.iter().enumerate() {
+                self.anchors.entry(c.anchor).or_default().push((i, j));
+            }
+        }
+        for items in self.anchors.values_mut() {
+            items.sort_by_key(|&(i, j)| {
+                let c = &self.catalog.installed[i].plugin.manifest.contributions[j];
+                (&c.group, c.order)
+            });
+        }
+    }
+}
 impl Default for Mods {
     fn default() -> Self {
         Self {
             running: Default::default(),
             serial: 0,
+            next_activation: 0,
+            activations: Default::default(),
+            anchors: Default::default(),
+            logins: Default::default(),
+            cleaning: Default::default(),
             pending: vec![],
             catalog: Catalog::default(),
             launchers: Vec::new(),
@@ -99,6 +196,7 @@ fn development_root(bin: &Path) -> Option<&Path> {
 fn sync(a: &mut AppState) -> bool {
     let mods = &mut a.mods;
     mods.generation += 1;
+    mods.index();
     mods.launchers = extensions::bar::launchers(&mods.catalog);
     a.config.extension_overrides.retain(|ext, key| {
         mods.catalog
@@ -127,9 +225,10 @@ fn sync(a: &mut AppState) -> bool {
 }
 pub fn reload(cx: &mut App) {
     let a = state(cx);
-    if a.safe_mode || a.mods.loading {
+    if a.safe_mode || a.mods.loading || !a.mods.cleaning.is_empty() {
         return;
     }
+    a.mods.cancel_logins();
     a.mods.loading = true;
     let (done, wait) = async_channel::bounded(1);
     a.mods.discovery = Some(wait);
@@ -148,18 +247,32 @@ pub fn reload(cx: &mut App) {
         let mut catalog = task.await;
         cx.update(|cx| {
             let a = state(cx);
+            let mut migrated = false;
             for p in &mut catalog.installed {
                 let plugin = &mut p.plugin;
+                if !plugin.pending
+                    && plugin.manifest.api == 2
+                    && plugin.manifest.contributions.is_empty()
+                    && plugin.manifest.gallery_provider.is_none()
+                {
+                    let legacy = extensions::grant(&plugin.manifest);
+                    if let Some(old) = a.config.extension_grants.iter_mut().find(|s| **s == legacy)
+                    {
+                        *old = extensions::bound_grant(plugin);
+                        migrated = true;
+                    }
+                }
                 plugin.enabled = !plugin.pending
                     && !a.config.disabled_plugins.contains(&plugin.manifest.id)
                     && (plugin.manifest.api == 1
                         || a.config
                             .extension_grants
-                            .contains(&extensions::grant(&plugin.manifest)));
+                            .contains(&extensions::bound_grant(plugin)));
             }
             for r in a.mods.running.values() {
-                r.cancel.store(true, Ordering::Relaxed);
+                r.cancel.stop();
             }
+            a.mods.activations.clear();
             a.mods.catalog = catalog;
             a.mods.loading = false;
             a.mods.discovery = None;
@@ -170,12 +283,13 @@ pub fn reload(cx: &mut App) {
             let mut grants = HashSet::new();
             for p in &a.mods.catalog.installed {
                 if p.plugin.manifest.api == 2 && p.plugin.enabled {
-                    grants.insert(extensions::grant(&p.plugin.manifest));
+                    grants.insert(extensions::bound_grant(&p.plugin));
                 }
             }
             a.config.extension_grants.retain(|g| grants.contains(g));
             let old_home = a.config.extension_home.clone();
             if sync(a)
+                || migrated
                 || old_home != a.config.extension_home
                 || old_overrides != a.config.extension_overrides.len()
                 || old_grants != a.config.extension_grants.len()
@@ -230,10 +344,10 @@ pub fn retire(item: asakoview_plugin::Installed, cx: &mut App) {
     let a = state(cx);
     let manifest = &item.plugin.manifest;
     for task in a.mods.running.values().filter(|r| r.plugin == manifest.id) {
-        task.cancel.store(true, Ordering::Relaxed);
+        task.cancel.stop();
     }
     a.config.disabled_plugins.retain(|id| id != &manifest.id);
-    let grant = extensions::grant(manifest);
+    let grant = extensions::bound_grant(&item.plugin);
     a.config.extension_grants.retain(|g| g != &grant);
     sync(a);
     a.save();
@@ -244,6 +358,9 @@ pub fn toggle(index: usize, cx: &mut App) {
     let a = state(cx);
     if let Some(item) = a.mods.catalog.installed.get_mut(index) {
         let p = &mut item.plugin;
+        if a.mods.cleaning.contains(&p.manifest.id) {
+            return;
+        }
         if p.pending {
             if let Err(e) = p.clear_pending() {
                 a.settings_error = Some(e.to_string());
@@ -254,7 +371,7 @@ pub fn toggle(index: usize, cx: &mut App) {
         }
         p.enabled = !p.enabled;
         if p.manifest.api == 2 {
-            let grant = extensions::grant(&p.manifest);
+            let grant = extensions::bound_grant(p);
             a.config.extension_grants.retain(|g| g != &grant);
             if p.enabled {
                 a.config.extension_grants.push(grant);
@@ -269,10 +386,13 @@ pub fn toggle(index: usize, cx: &mut App) {
                 .values()
                 .filter(|r| r.plugin == p.manifest.id)
             {
-                r.cancel.store(true, Ordering::Relaxed);
+                r.cancel.stop();
             }
             if p.manifest.api == 1 {
                 disabled.push(p.manifest.id.clone());
+            }
+            if let Some(script) = item.script() {
+                script.drain_logs();
             }
             item.unload();
         }
@@ -426,7 +546,13 @@ impl WorkspaceWindow {
                 .display()
                 .to_string();
         }
+        let checkpoint = script.session_checkpoint();
+        let root = ctx.plugin_data_dir.clone();
+        let Some(&activation) = app(cx).mods.activations.get(&m.id) else {
+            return;
+        };
         let snapshot = match &trigger {
+            Trigger::View(req) if req.data["op"] == "web_login" => Snapshot::Metadata,
             Trigger::Command(snapshot) => *snapshot,
             _ => m.snapshot(),
         };
@@ -437,9 +563,19 @@ impl WorkspaceWindow {
                 ctx.doc_path = request.path.clone().unwrap_or_default();
                 (None, Some(request))
             }
+            Trigger::File(path, page) => {
+                ctx.doc_title = filename(&path);
+                ctx.doc_kind = extensions::slots::file_kind(&path)
+                    .unwrap_or_default()
+                    .into();
+                ctx.doc_path = path.display().to_string();
+                ctx.page_number = page.unwrap_or(1);
+                (None, None)
+            }
             Trigger::Hook(h) => (Some(h), None),
             _ => (None, None),
         };
+        let login_op = ctx.message["op"] == "web_login";
         let token = id.map(|id| selection_token(tab(cx, id)));
         if let Some(id) = id {
             let e = tab(cx, id);
@@ -532,15 +668,16 @@ impl WorkspaceWindow {
         let mods = &mut state(cx).mods;
         mods.serial += 1;
         let serial = mods.serial;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Rc::new(Stop::default());
+        let cancel = stop.flag.clone();
         if let Some(req) = &request {
-            self.extensions.track(req, &cancel);
+            self.extensions.track(req, &stop);
         }
         mods.running.insert(
             serial,
             Running {
                 plugin: mods.catalog.installed[i].plugin.manifest.id.clone(),
-                cancel: cancel.clone(),
+                cancel: stop.clone(),
             },
         );
         notify_consoles(cx);
@@ -557,13 +694,14 @@ impl WorkspaceWindow {
         } else {
             (None, None)
         };
+        let worker = script.clone();
         let task = cx.background_spawn(async move {
             if let Some(rx) = page_text
                 && let Ok(Ok(text)) = rx.recv().await
             {
                 ctx.document_text = text.text();
             }
-            script.run_observed(&entry, ctx, cancel, progress)
+            worker.run_observed(&entry, ctx, cancel, progress)
         });
         // 退出、拆窗、重载或选择变化后，后台回调不能改写另一份文档。
         let handle = w.window_handle().downcast::<WorkspaceWindow>().unwrap();
@@ -577,14 +715,43 @@ impl WorkspaceWindow {
                 }
             }
             let result = task.await;
+            // 登录是唯一异步终态：脚本至此已释放，原请求及任务占位保留到关窗。
+            #[cfg(windows)]
+            if let Ok(actions) = &result
+                && let [Action::WebLogin(spec)] = actions.as_slice()
+            {
+                if let Some(req) = request {
+                    let login = web_login::Login {
+                        run: serial,
+                        plugin: plugin_id,
+                        activation,
+                        script,
+                        spec: spec.clone(),
+                        root,
+                        stop,
+                        handle,
+                        req,
+                    };
+                    let reply = login.run(checkpoint, cx).await;
+                    let _ = handle.update(cx, |v, _, _| v.extensions.reply(&login.req, reply));
+                }
+                cx.update(|cx| {
+                    state(cx).mods.finish_login(serial);
+                    picture::revoke_stale(cx);
+                    notify_consoles(cx);
+                });
+                return;
+            }
             let apply = cx.update(|cx| {
+                picture::revoke_stale(cx);
                 notify_consoles(cx);
                 let mods = &mut state(cx).mods;
                 let run = mods.running.remove(&serial);
                 // 只有整库重扫或本包停用会取消此令牌。别的包卸载会改变下标，
                 // 但这里到执行结束只认已捕获的插件 ID、请求序号和原标签，不再读旧下标。
                 !app(cx).updates.restarting
-                    && run.is_some_and(|r| !r.cancel.load(Ordering::Relaxed))
+                    && app(cx).mods.activations.get(&plugin_id) == Some(&activation)
+                    && run.is_some_and(|r| !r.cancel.stopped())
             });
             if !apply {
                 // 管理器里停止任务时，原页面仍在等待，需显式结束这次请求。
@@ -617,7 +784,14 @@ impl WorkspaceWindow {
                     Ok(a) => a,
                     Err(e) => {
                         if let Some(req) = &request {
-                            this.extensions.reply(req, Err(e.to_string()));
+                            this.extensions.reply(
+                                req,
+                                Err(if login_op {
+                                    "login_failed".into()
+                                } else {
+                                    e.to_string()
+                                }),
+                            );
                             return;
                         }
                         return this.notify(trf!("Mod 执行失败：{e}", [e]), cx);
@@ -633,6 +807,7 @@ impl WorkspaceWindow {
                                 | Action::OpenView(_)
                                 | Action::OpenGallery(..)
                                 | Action::OpenOnlineGallery(_)
+                                | Action::OpenDynamicGallery(_)
                                 | Action::OpenUrl(_)
                         )
                     })
@@ -665,13 +840,26 @@ impl WorkspaceWindow {
                                 | Action::OpenFile(_)
                                 | Action::OpenGallery(..)
                                 | Action::OpenOnlineGallery(..)
+                                | Action::OpenDynamicGallery(..)
                                 | Action::OpenUrl(_)
                                 | Action::Copy(..)
                         )
                     {
                         continue;
                     }
-                    if let Err(err) = this.apply_action(current, &plugin_id, action, hook, w, cx) {
+                    let outcome = match action {
+                        Action::OpenDynamicGallery(spec) if !app(cx).blocked() => this
+                            .open_dynamic_gallery(
+                                &plugin_id,
+                                activation,
+                                script.clone(),
+                                spec,
+                                w,
+                                cx,
+                            ),
+                        _ => this.apply_action(current, &plugin_id, action, hook, w, cx),
+                    };
+                    if let Err(err) = outcome {
                         if let Some(req) = &request {
                             this.extensions.reply(req, Err(err.to_string()));
                             return;
@@ -725,6 +913,10 @@ impl WorkspaceWindow {
             }
             Action::OpenOnlineGallery(gallery) => {
                 return self.open_online_gallery(plugin_id, gallery, w, cx);
+            }
+            // 异步专用动作必须保留原始脚本/请求，禁止走同步动作循环。
+            Action::OpenDynamicGallery(_) | Action::WebLogin(_) => {
+                anyhow::bail!("invalid_async_action");
             }
             Action::OpenUrl(url) => {
                 // 仅放行 http/https 链接，避免插件脚本通过 file:// 或自定义协议意外执行本机程序。
@@ -794,7 +986,7 @@ impl WorkspaceWindow {
             }
             Action::RunCommand(key) => {
                 let command = match key.as_str() {
-                    "save" | "save_document" => {
+                    "file.save" | "save" | "save_document" => {
                         let id = document()?;
                         if tab(cx, id).text().is_some() {
                             Cmd::SaveText(false)
@@ -802,18 +994,28 @@ impl WorkspaceWindow {
                             Cmd::SavePdf(false)
                         }
                     }
-                    "toggle_mode" | "toggle_view_mode" => Cmd::Mode,
-                    "toggle_wrap" => Cmd::Wrap,
-                    "open" => Cmd::Open,
-                    "zoom_in" => Cmd::Scale(1.25),
-                    "zoom_out" => Cmd::Scale(0.8),
-                    "zoom_reset" => Cmd::Zoom(1.),
-                    "new" | "new_document" => Cmd::NewDraft("md"),
-                    "close" => Cmd::Close,
-                    "search" => Cmd::Search,
-                    "settings" => Cmd::Settings,
-                    "undo" => Cmd::Undo(false),
-                    "redo" => Cmd::Undo(true),
+                    "view.toggle_mode" | "toggle_mode" | "toggle_view_mode" => Cmd::Mode,
+                    "view.toggle_wrap" | "toggle_wrap" => Cmd::Wrap,
+                    "file.open" | "open" => Cmd::Open,
+                    "view.zoom_in" | "zoom_in" => Cmd::Scale(1.25),
+                    "view.zoom_out" | "zoom_out" => Cmd::Scale(0.8),
+                    "view.zoom_reset" | "zoom_reset" => Cmd::Zoom(1.),
+                    "file.new" | "new" | "new_document" => Cmd::NewDraft("md"),
+                    "file.close" | "close" => Cmd::Close,
+                    "edit.find" | "search" => Cmd::Search,
+                    "app.settings" | "settings" => Cmd::Settings,
+                    "edit.undo" | "undo" => Cmd::Undo(false),
+                    "edit.redo" | "redo" => Cmd::Undo(true),
+                    "reader.next" => Cmd::Next,
+                    "reader.previous" => Cmd::Prev,
+                    "view.fit_width" => Cmd::Fit(true),
+                    "view.fit_page" => Cmd::Fit(false),
+                    "app.home" => Cmd::NewHome,
+                    "app.plugins" => Cmd::Mods,
+                    "app.palette" => Cmd::Palette,
+                    "edit.copy" => Cmd::Copy,
+                    "edit.select_all" => Cmd::All,
+                    // 稳定 ID 在先；保留旧版按名称调用的兼容路径。
                     _ => {
                         self.commands(cx)
                             .into_iter()
@@ -828,7 +1030,16 @@ impl WorkspaceWindow {
                     }
                 };
                 // 从主页启动时没有绑定文档，不能把迟到的撤销、关闭等命令用到新标签。
-                if id.is_none() && !matches!(command, Cmd::Open | Cmd::Settings | Cmd::NewDraft(_))
+                if id.is_none()
+                    && !matches!(
+                        command,
+                        Cmd::Open
+                            | Cmd::Settings
+                            | Cmd::NewDraft(_)
+                            | Cmd::NewHome
+                            | Cmd::Mods
+                            | Cmd::Palette
+                    )
                 {
                     document()?;
                 }

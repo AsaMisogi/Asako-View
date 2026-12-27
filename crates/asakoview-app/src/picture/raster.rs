@@ -1,9 +1,13 @@
 //! 只把快览和可见细节交给图集。高分辨率原图用 Arc 在后台按需切片，
 //! 从不在滚轮帧复制整图，也不让一张大图在转成图块的瞬间吃两份原图内存。
 use super::*;
-use asakoview_image::Pyramid;
+use asakoview_image::{DisplayBudget, DisplayPlan, Pyramid};
+pub(crate) mod cache;
+mod present;
 use asakoview_image::edit::SourceStamp;
 use image::RgbaImage;
+pub(super) use present::{Hit, PresentedSpread, present};
+use present::{forget_frame, record, release};
 use rayon::prelude::*;
 use std::sync::{
     LazyLock,
@@ -35,19 +39,21 @@ impl Drop for Permit {
 }
 
 const SIDE: u32 = 768;
-const RECENT_LIMIT: usize = 24;
 type Tile = (u32, u32, u32);
 #[derive(Default)]
 pub(super) struct Asset {
     pub size: Option<(u32, u32)>,
-    // 仅热区握住下载文件；离开热区后，由章节 LRU 决定文件的去留。
+    // 仅在原生解码器与动画探测交接时持有下载的临时输入；章节 LRU 不持有文件。
     pub(super) remote: Option<Arc<gallery::Page>>,
     /// 可安全交接给整图编辑器的静态版本戳（动图激活后会清空）。
     stamp: Option<SourceStamp>,
     /// 磁盘原件版本戳（用于切回后台标签时校验文件是否变动，不受动图暂停/释放影响）。
     file_stamp: Option<SourceStamp>,
     // 保留快览而释放细节时也要记得这是分块图，不能把快览传给整图编辑器。
-    pub tiled: bool,
+    pub plan: DisplayPlan,
+    read: bool,
+    // 未校色的拖动占位与正式预览严格分开。编辑、复制和播放只能读取 preview。
+    pub(super) draft: Option<Image>,
     pyramid: Option<Arc<Pyramid>>,
     pub color: color::DisplayColor,
     pub error: Option<anyhow::Error>,
@@ -61,6 +67,8 @@ pub(super) struct Asset {
     tiles: HashMap<Tile, Image>,
     // 仅记录最后一次绘制的投影；切走且预算不足时才计算哪些图块能回收。
     viewport: Option<(Grid, Bounds<Pixels>)>,
+    // 当前可见块以外的预热容量由全局管理器分配，绝不能每个标签/每张图片再领 B/4。
+    warm_slots: usize,
     // 仅当前批次的令牌可以回填或清忙。方向绕一圈、同路径重载也不复用代次。
     cutting: Option<Arc<()>>,
     deferred: bool,
@@ -71,6 +79,8 @@ pub(super) struct Asset {
     waiting: bool,
     visible: Arc<AtomicBool>,
     playing: Option<gpui::Task<()>>,
+    // 完成静态探测与“探测仍在进行”不能用同一个 Task 表示；后者离开前台要撤销。
+    pub(super) known_still: bool,
     pub player: Option<playback::Player>,
 }
 pub(super) fn texture(mut pixels: RgbaImage) -> Image {
@@ -114,6 +124,16 @@ impl Picture {
 }
 
 impl Asset {
+    fn covers(&self, rect: Rect, area: Bounds<Pixels>, dpi: f32) -> bool {
+        let (Some((scale, _)), Some(size)) = (&self.preview, self.size) else {
+            return false;
+        };
+        let level = display_scale(*scale, size, rect, dpi);
+        level == *scale
+            || Grid::new(level, size, rect)
+                .keys(area, 0)
+                .all(|k| self.tiles.contains_key(&k))
+    }
     fn finish_cut(&mut self, ticket: &Arc<()>) -> bool {
         self.cutting
             .take_if(|current| Arc::ptr_eq(ticket, current))
@@ -121,7 +141,10 @@ impl Asset {
     }
 
     fn needs_player(&self, path: &Path) -> bool {
-        self.ready
+        self.ready && self.unchecked_animation(path)
+    }
+    fn unchecked_animation(&self, path: &Path) -> bool {
+        !self.known_still
             && self.playing.is_none()
             && self.size.is_some_and(asakoview_image::can_animate)
             && (DocumentKind::from_path(path) != Some(DocumentKind::Image)
@@ -135,7 +158,7 @@ impl Asset {
         let current = self.preview.as_ref().map(|(_, im)| im.id);
         for image in self.anim_retained.drain(..) {
             if Some(image.id) != current {
-                cx.drop_image(image, None);
+                release(image, cx);
             }
         }
     }
@@ -148,11 +171,12 @@ impl Asset {
     }
     fn discard(&mut self, cx: &mut App, all: bool) {
         if let Some(img) = self.clear_reduction() {
-            cx.drop_image(img, None);
+            release(img, cx);
         }
         self.pyramid = None;
         self.levels.clear();
         self.playing = None;
+        self.remote = None;
         if self.player.take().is_some() {
             self.stamp = None;
         }
@@ -161,10 +185,13 @@ impl Asset {
         self.viewport = None;
         self.cutting = None;
         for (_, image) in self.tiles.drain() {
-            cx.drop_image(image, None);
+            release(image, cx);
+        }
+        if all && let Some(image) = self.draft.take() {
+            release(image, cx);
         }
         if all && let Some((_, image)) = self.preview.take() {
-            cx.drop_image(image, None);
+            release(image, cx);
         }
         self.ready = self.preview.as_ref().is_some_and(|(s, _)| *s == 1);
     }
@@ -175,16 +202,18 @@ pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), 
         return None;
     }
     let asset = p.assets.get_mut(&p.path)?;
-    if asset.tiled || asset.player.is_some() || asset.error.is_some() {
+    if asset.plan != DisplayPlan::Full || asset.player.is_some() || asset.error.is_some() {
         return None;
     }
     Some((asset.stamp?, asset.size?, asset.preview.take()?.1))
 }
 
 pub(super) fn clear(id: TabId, cx: &mut App) {
+    forget_frame(id, cx);
+    cache::forget_tab(id, cx);
     let p = pic_mut(cx, id);
-    p.last_frame.clear();
-    p.recent_previews.clear();
+    p.menu_hit = None;
+    p.turns = Default::default();
     p.details = None;
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
@@ -202,9 +231,11 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
         clear(id, cx);
         return;
     }
+    forget_frame(id, cx);
+    cache::forget_tab(id, cx);
     let p = pic_mut(cx, id);
-    p.last_frame.clear();
-    p.recent_previews.clear();
+    p.menu_hit = None;
+    p.turns = Default::default();
     p.details = None;
     let old = std::mem::take(&mut p.assets);
     let mut kept = HashMap::new();
@@ -244,7 +275,7 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
     }
     pic_mut(cx, id).assets = kept;
     for img in dropped {
-        cx.drop_image(img, None);
+        release(img, cx);
     }
 }
 
@@ -265,6 +296,7 @@ fn request(
     path: PathBuf,
     delay: u64,
     preview_only: bool,
+    local_scrub: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) {
     let p = pic(cx, id);
@@ -272,9 +304,15 @@ fn request(
     let orientation = p.orientation;
     let visible = p.assets[&path].visible.clone();
     let online = p.network.as_ref().and_then(|s| s.request(&path));
-    let keep = (app(cx).config.cache_limit_mb << 20) / 3;
+    let b = app(cx).config.cache_limit_mb << 20;
+    let keep = b / 4;
+    let pages = if p.double() { 2 } else { 1 };
+    let budget = DisplayBudget {
+        working_bytes: Some(b / pages),
+        pyramid_bytes: (b / 4 / pages).min(128 << 20),
+    };
     let key = path.clone();
-    let task = cx.spawn(async move |_, cx| {
+    let task = cx.spawn(async move |this, cx| {
         if delay > 0 {
             cx.background_executor()
                 .timer(Duration::from_millis(delay))
@@ -284,34 +322,79 @@ fn request(
         let remote = if let Some(req) = online {
             let cached = cx.update(|cx| {
                 let p = state(cx).sessions.get_mut(&id)?.picture_mut()?;
+                if !p.network.as_ref()?.current() {
+                    return None;
+                }
                 let a = p.assets.get_mut(&path)?;
                 if !Arc::ptr_eq(&a.visible, &visible) {
                     return None;
                 }
                 a.waiting = false;
-                Some(
-                    a.remote
-                        .clone()
-                        .or_else(|| p.network.as_mut()?.cached(&path)),
-                )
+                Some((a.remote.clone(), p.network.as_mut()?.cached(&path)))
             });
-            let Some(cached) = cached else { return };
-            let result = match cached {
-                Some(page) => Ok(page),
-                None => req.load(cx).await,
+            let Some((hot, cached)) = cached else { return };
+            let result = if let Some(page) = hot {
+                Ok((page, None))
+            } else {
+                let source = match cached {
+                    Some(bytes) => Ok(bytes),
+                    None => req.load(cx, visible.clone()).await,
+                };
+                match source {
+                    Ok(bytes) => {
+                        cx.background_spawn(async move {
+                            let page = gallery::Request::stage(&bytes)?;
+                            Ok((page, Some(bytes)))
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             };
+            if let Err(error) = &result
+                && visible.load(Ordering::Acquire)
+            {
+                use asakoview_plugin::GalleryError::*;
+                if matches!(
+                    error.downcast_ref::<asakoview_plugin::GalleryError>(),
+                    Some(
+                        LoginRequired
+                            | RateLimited { .. }
+                            | Http {
+                                status: 401 | 429,
+                                ..
+                            }
+                    )
+                ) {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Some(p) = app(cx).sessions.get(&id).and_then(|s| s.picture())
+                            && p.gallery_current(&app(cx).mods)
+                            && p.parked_at.is_none()
+                        {
+                            v.notify(p.gallery_error(error), cx);
+                        }
+                    });
+                }
+            }
             let page = cx.update(|cx| {
                 let e = state(cx).sessions.get_mut(&id)?;
                 let owner = e.owner;
                 let p = e.picture_mut()?;
+                if !p.network.as_ref()?.current() {
+                    return None;
+                }
                 let a = p.assets.get_mut(&path)?;
                 if !Arc::ptr_eq(&a.visible, &visible) {
                     return None;
                 }
                 match result {
-                    Ok(page) => {
+                    Ok((page, bytes)) => {
+                        a.known_still = page.jpeg;
                         a.remote = Some(page.clone());
-                        p.network.as_mut()?.remember(&path, page.clone());
+                        if let Some(bytes) = bytes {
+                            p.network.as_mut()?.remember(&path, bytes);
+                            trim_parked(app(cx).config.cache_limit_mb, cx);
+                        }
                         Some(page)
                     }
                     Err(err) => {
@@ -350,8 +433,8 @@ fn request(
             let mut full = false;
             let mut first = true;
             let managed = target != ColorTarget::Original;
-            let prefetch = !visible.load(Ordering::Relaxed);
-            let result = asakoview_image::display(
+            let prefetch = local_scrub || !visible.load(Ordering::Relaxed);
+            let result = asakoview_image::display_with_budget(
                 remote.as_ref().map_or(file.as_path(), |page| &*page.file),
                 || !tx.is_closed(),
                 asakoview_image::DisplayOptions {
@@ -359,6 +442,7 @@ fn request(
                     preview_only: preview_only && prefetch,
                     prefetch_budget: prefetch.then_some(keep),
                 },
+                budget,
                 |pixels, icc| {
                     if managed {
                         let color = color::DisplayColor::new(icc, &target);
@@ -409,6 +493,9 @@ fn request(
                 };
                 let owner = e.owner;
                 let Some(p) = e.picture_mut() else { return };
+                if p.network.as_ref().is_some_and(|s| !s.current()) {
+                    return;
+                }
                 let parked = p.parked_at.is_some();
                 let Some(a) = p.assets.get_mut(&path) else {
                     return;
@@ -422,16 +509,23 @@ fn request(
                     }
                     Output::Preview(size, scale, image, stamp, pyramid) => {
                         a.strip = strip::Probe::default();
+                        a.frame_only = false;
                         a.cutting = None;
                         a.deferred = false;
-                        a.tiled = pyramid.is_some();
+                        a.plan = pyramid
+                            .as_ref()
+                            .map_or(DisplayPlan::Full, |p| p.display_plan());
+                        stale.extend(a.draft.take());
                         a.pyramid = pyramid.filter(|_| show);
                         // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
                         if a.preview.is_some()
-                            && (a.stamp != stamp || stamp.is_none())
+                            && (a.stamp != stamp
+                                || stamp.is_none()
+                                || a.preview.as_ref().is_some_and(|(old, _)| *old > scale))
                             && let Some((_, old)) = a.preview.take()
                         {
                             a.levels.clear();
+                            a.read = false;
                             a.viewport = None;
                             stale.extend(a.clear_reduction());
                             stale.push(old);
@@ -439,6 +533,9 @@ fn request(
                         }
                         a.size = Some(size);
                         if a.preview.is_none() {
+                            if a.remote.is_none() && a.file_stamp != stamp {
+                                a.known_still = false;
+                            }
                             a.stamp = stamp;
                             a.file_stamp = stamp;
                             a.preview = Some((scale, image));
@@ -454,11 +551,13 @@ fn request(
                         match result {
                             Ok(full) => {
                                 a.deferred = a.preview.is_none();
-                                a.ready = full && (!a.tiled || a.pyramid.is_some());
+                                a.ready =
+                                    full && (a.plan == DisplayPlan::Full || a.pyramid.is_some());
                             }
                             Err(error) => {
                                 // 原图损坏不能让嵌入的小图冒充成功解码的结果。
-                                if a.strip.is_draft() {
+                                if let Some(draft) = a.draft.take() {
+                                    stale.push(draft);
                                     a.size = None;
                                     stale.extend(a.preview.take().map(|(_, image)| image));
                                     stale.extend(a.clear_reduction());
@@ -468,11 +567,14 @@ fn request(
                         }
                     }
                 }
-                for image in stale {
-                    cx.drop_image(image, None);
+                if done && (!show || parked || !a.needs_player(&path)) {
+                    a.remote = None;
                 }
-                if parked && done {
-                    // 切走时已在解码的当前图可完成一次，但也要计入后台总预算。
+                for image in stale {
+                    release(image, cx);
+                }
+                if parked || !show {
+                    // 邻图和停放源的每次像素交付都纳入同一份全局结算。
                     trim_parked(app(cx).config.cache_limit_mb, cx);
                 } else if show && !parked {
                     cx.notify(owner);
@@ -483,43 +585,25 @@ fn request(
             }
         }
     });
-    let a = pic_mut(cx, id).assets.get_mut(&key).unwrap();
+    let p = pic_mut(cx, id);
+    if let Some(test) = &mut p.strip_test {
+        test.requests += 1;
+    }
+    let a = p.assets.get_mut(&key).unwrap();
     a.waiting = true;
     a.loading = Some(task);
 }
 
-/// 热区保留当前跨页和两侧邻图，冷区只留快览。预算按实际像素计，不让大相册无限增长。
-/// 上一帧尚在屏幕上时始终保留，避免新帧解码期间图集被回收、画面闪白。
-fn keep_previews(id: TabId, active: &[PathBuf], cx: &mut App) -> Vec<PathBuf> {
-    let budget = ((app(cx).config.cache_limit_mb << 20) / 6).min(64 << 20);
-    let p = pic_mut(cx, id);
-    let mut recent = std::mem::take(&mut p.recent_previews);
-    for (path, _) in &p.last_frame {
-        recent.retain(|k| k != path);
-        recent.push_front(path.clone());
-    }
-    let mut used = 0;
-    recent.retain(|path| {
-        let Some((_, image)) = p.assets.get(path).and_then(|a| a.preview.as_ref()) else {
-            return false;
-        };
-        // 内嵌小图不一定整除原图尺寸，统一以真实纹理大小结算。
-        let (w, h) = image_size(image);
-        let cost = w as usize * h as usize * 4;
-        if used + cost > budget && !p.last_frame.iter().any(|(k, _)| k == path) {
-            return false;
-        }
-        used += cost;
-        true
-    });
-    recent.truncate(RECENT_LIMIT);
-    let cold = recent
-        .iter()
-        .filter(|k| !active.contains(k))
-        .cloned()
-        .collect();
-    p.recent_previews = recent;
-    cold
+/// 本地双页预读与翻页使用同一条循环规则。奇数尾张、任意起点和逆向都不按 ±2 猜测。
+fn next_pair(index: usize, len: usize) -> [Option<usize>; 2] {
+    [Some(index), (index + 1 < len).then_some(index + 1)]
+}
+
+#[test]
+fn prefetch_whole_pair_across_odd_tail() {
+    assert_eq!(next_pair(cycle(4, 5, 2, true, 1), 5), [Some(0), Some(1)]);
+    assert_eq!(next_pair(cycle(0, 5, 2, false, 1), 5), [Some(4), None]);
+    assert_eq!(next_pair(cycle(1, 6, 2, true, 1), 6), [Some(3), Some(4)]);
 }
 
 pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<WorkspaceWindow>) {
@@ -532,8 +616,11 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     });
     // 双栏的两个工作集共用解码槽。当前原图已吃掉大半预算时，也不要再为
     // 尚未翻到的两张大图各解码一次再扔掉原图。普通相册仍提前准备前后邻图。
-    let keep = (app(cx).config.cache_limit_mb << 20) / 3;
+    let keep = (app(cx).config.cache_limit_mb << 20) / 4;
     let prefetch = prefetch
+        && !scrubbing
+        && !p.turns.sweeping()
+        && !p.window_hidden
         && paths.iter().all(|path| {
             p.assets
                 .get(path)
@@ -551,7 +638,13 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         let next = p.index + count;
         let back = p.index.checked_sub(1).map(|i| &p.files[i]);
         let ahead = p.files.get(next);
-        edges = if count == 2 || fast {
+        edges = if let Some(policy) = p.network.as_ref().and_then(|s| s.prefetch()) {
+            if policy == asakoview_plugin::GalleryPrefetch::Next {
+                [if p.forward || fast { ahead } else { back }, None]
+            } else {
+                [None, None]
+            }
+        } else if count == 2 || fast {
             if p.forward || fast {
                 [ahead, p.files.get(next + 1)]
             } else {
@@ -562,6 +655,9 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         } else {
             [back, ahead]
         };
+    } else if prefetch && p.double() && count < len {
+        let next = p.neighbour(p.forward || fast, 1);
+        edges = next_pair(next, len).map(|i| i.map(|i| &p.files[i]));
     } else if prefetch && count < len {
         let next = (p.index + count) % len;
         let other = if fast {
@@ -577,13 +673,12 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             edges.reverse();
         }
     }
-    let desired = paths.iter().chain(edges.into_iter().flatten());
-    let hot = count + edges.into_iter().flatten().count();
+    // 已读冷帧不因预读提热，真正翻回时才归还工作集。
+    let desired = paths.iter().chain(edges.into_iter().flatten().filter(|k| {
+        !paths.contains(k) && (p.assets.contains_key(*k) || !cache::has_read(id, k, cx))
+    }));
     if settled
-        && p.last_frame.len() == count
-        && paths
-            .iter()
-            .all(|path| p.last_frame.iter().any(|(k, _)| k == path))
+        && desired.clone().count() == p.assets.len()
         && desired.clone().enumerate().all(|(i, path)| {
             p.assets.get(path).is_some_and(|a| {
                 a.visible.load(Ordering::Relaxed) == (i < count)
@@ -594,93 +689,78 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                         || (i >= count && a.deferred))
             })
         })
-        && p.assets.len() <= hot + p.recent_previews.len()
     {
         return;
     }
-    let rapid = p
-        .last_jump
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(40));
-    let mut desired = desired.cloned().collect::<Vec<_>>();
-    if p.assets.len() > count || !p.last_frame.is_empty() {
-        desired.extend(keep_previews(id, &desired, cx));
-    }
-    let p = pic(cx, id);
-    // 缩放与播放时绝大多数帧的工作集没变，不要每帧搬动整个 HashMap。
-    if settled
-        && desired.len() == p.assets.len()
-        && desired.iter().enumerate().all(|(i, path)| {
-            p.assets.get(path).is_some_and(|a| {
-                a.visible.load(Ordering::Relaxed) == (i < count)
-                    && (a.error.is_some()
-                        || a.loading.is_some()
-                        || a.preview.is_some()
-                        || (i >= count && a.deferred))
-                    && (i >= count || !a.needs_player(path))
-            })
-        })
-    {
-        return;
-    }
+    // 解码尚未结束的连续动画帧不遍历其它窗口。只有进出工作集或前后台身份
+    // 变化时才重新分配全局额度，后台像素交付另有独立结算点。
+    let changed = p.assets.len() != desired.clone().count()
+        || desired.clone().enumerate().any(|(i, k)| {
+            p.assets
+                .get(k)
+                .is_none_or(|a| a.visible.load(Ordering::Relaxed) != (i < count))
+        });
+    let double = p.double();
+    let desired = desired.cloned().collect::<Vec<_>>();
+    pic_mut(cx, id).remember_read();
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
     for (i, path) in desired.into_iter().enumerate() {
         // 扩展提供的图集允许同一路径重复出现。只调度一次，邻图不能覆盖正在显示的页。
         if pic(cx, id).assets.contains_key(&path) {
             continue;
         }
-        let mut a = old.remove(&path).unwrap_or_default();
+        let mut a = old
+            .remove(&path)
+            .or_else(|| cache::take(id, &path, cx))
+            .unwrap_or_default();
         let show = i < count;
         let was = a.visible.swap(show, Ordering::Relaxed);
-        if i >= hot {
-            // 快速往返命中后可立即绘制，只有真正变成当前图才重新请求细节层。
-            a.loading = None;
-            a.waiting = false;
+        if !show && was {
+            a.cutting = None;
+            a.strip = Default::default();
+            a.cancel_reduction();
+            // 成为邻图的上一屏只留可见块；读过的帧进入专用层，不让路过的缩略图提热。
+            if a.read && a.player.is_none() {
+                cache::store(id, path, a, cx);
+                continue;
+            }
             a.discard(cx, false);
-            if pic(cx, id).is_remote(&path) {
-                // 即使快览恰好为原尺寸，也不能让动图播放器把占位键当作本机文件。
-                a.remote = None;
-                a.ready = false;
-            }
-        } else if !show && was {
-            if let Some(img) = a.clear_reduction() {
-                cx.drop_image(img, None);
-            }
-            a.playing = None;
-            if a.player.take().is_some() {
-                a.stamp = None;
-                a.drop_anim_cache(cx);
-            }
-            // 分块大图按常驻压缩块体积计费，不按虚拟展开体积误杀刚看过的金字塔。
-            let resident = a.pyramid.as_ref().map_or_else(
-                || {
-                    a.size
-                        .map_or(usize::MAX, |(w, h)| w as usize * h as usize * 4)
-                },
-                |pyr| pyr.resident_bytes(),
-            );
-            // 刚到一半的当前页降为邻页，让同一请求完成，避免短距离往返重复下载。
-            let downloading =
-                a.preview.is_none() && pic(cx, id).is_remote(&path) && a.loading.is_some();
-            if !downloading && (a.preview.is_none() || resident > keep) {
-                a.discard(cx, false);
+            if a.loading.is_some() && !pic(cx, id).is_remote(&path) {
                 a.loading = None;
-            } else {
-                for (_, image) in a.tiles.drain() {
-                    cx.drop_image(image, None);
-                }
+                a.waiting = false;
             }
         }
-        // 正在划过时，当前页和紧邻的两个方向先试探小图；不排队解码沿途的原图。
-        // 没有可用预览的格式或文件仍走普通通道，已经就绪的高清图绝不降级。
-        if scrubbing && i < hot {
+        if scrubbing && show && !pic(cx, id).is_remote(&path) {
             strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
+            if pic(cx, id)
+                .last_jump
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(22))
+            {
+                strip::upgrade(id, &path, &mut a, pic(cx, id).orientation, cx);
+            }
         }
-        let quick = a.strip.can_preview();
-        // 远端没有本地 EXIF 可以探测，优先复用已显示的预览；手指停下才下载目标页。
-        let previewing = scrubbing && (quick || pic(cx, id).is_remote(&path));
+        // JPEG 走独立微图/中档；在线页等目标停稳后再发网络请求。其余本地格式
+        // 没有内嵌首响，立即借现有槽按预读预算解码，遇到分块源只探头一次。
+        let local_scrub = scrubbing
+            && show
+            && !pic(cx, id).is_remote(&path)
+            && !strip::jpeg(&path, &a)
+            && !a.deferred
+            && a.preview.is_none();
+        let previewing = scrubbing && show && !local_scrub;
         if previewing && a.waiting {
             a.loading = None;
             a.waiting = false;
+        }
+        // 已经回收了临时输入的在线预读帧仍能先画。确有可能是动图才从会话内存重新开源，
+        // 避免把相对占位键传给本地播放器，也避免为静图回看重发网络请求。
+        if show
+            && a.unchecked_animation(&path)
+            && a.remote.is_none()
+            && pic(cx, id).is_remote(&path)
+        {
+            a.frame_only = false;
+            a.ready = false;
         }
         // 只加急仍在预读延迟中的任务；已经进入解码器的邻图原地升档，避免重解。
         let restart = show && !was && a.waiting;
@@ -696,17 +776,14 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             request(
                 id,
                 path.clone(),
-                if fast || (show && (scrubbing || quick)) {
+                if fast || show {
                     0
-                } else if !show {
-                    // 优先读前进方向；反方向错开重型解码，只预热切图需要的快览。
-                    if i == count { 30 } else { 150 }
-                } else if rapid {
-                    8
                 } else {
-                    0
+                    // 优先读前进方向；反方向错开重型解码，只预热切图需要的快览。
+                    if i == count || double { 30 } else { 150 }
                 },
-                !fast && i > count,
+                !fast && !double && i > count,
+                local_scrub,
                 cx,
             );
         }
@@ -715,8 +792,11 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             pic_mut(cx, id).assets.get_mut(&path).unwrap().playing = Some(job);
         }
     }
-    for (_, mut a) in old {
-        a.discard(cx, true);
+    for (path, a) in old {
+        cache::store(id, path, a, cx);
+    }
+    if changed {
+        trim_parked(app(cx).config.cache_limit_mb, cx);
     }
 }
 
@@ -752,7 +832,7 @@ pub(super) fn attach_player(
     // 确认存在时间轴后马上释放静态封面的高分辨率层；动图使用整帧纹理。
     a.levels.clear();
     for (_, tile) in std::mem::take(&mut a.tiles) {
-        cx.drop_image(tile, None);
+        release(tile, cx);
     }
     cx.notify(owner);
     true
@@ -807,7 +887,7 @@ pub(super) fn receive(
         }
     };
     for img in retired {
-        cx.drop_image(img, None);
+        release(img, cx);
     }
     if redraw {
         cx.notify(owner);
@@ -1051,7 +1131,7 @@ fn reduced_image(
     }
     let Some(size) = target else {
         if let Some(old) = a.clear_reduction() {
-            cx.drop_image(old, None);
+            release(old, cx);
         }
         return None;
     };
@@ -1093,7 +1173,7 @@ fn reduced_image(
             }
             a.reducing = None;
             if let Some((_, old)) = a.reduced.replace((key, image)) {
-                cx.drop_image(old, None);
+                release(old, cx);
             }
             cx.notify(owner);
         });
@@ -1102,42 +1182,51 @@ fn reduced_image(
     None
 }
 
+fn display_scale(preview: u32, size: (u32, u32), rect: Rect, dpi: f32) -> u32 {
+    let ratio = (rect.w / size.0 as f64).max(rect.h / size.1 as f64) * dpi as f64;
+    let mut scale = preview;
+    while scale > 1 && ratio * scale as f64 > 1.00001 {
+        scale /= 2;
+    }
+    scale
+}
+
 pub(super) fn paint(
     id: TabId,
     path: &Path,
     rect: Rect,
     area: Bounds<Pixels>,
-    mini: bool,
+    mut draws: Option<&mut Vec<present::Draw>>,
     w: &mut Window,
     cx: &mut App,
 ) {
     let base = rect.bounds(area.origin);
-    // 缩略定位框和双页候场不能改写主画布的播放尺寸。
+    // 只有小地图不记录提交；候场只回放上一次绘制，不会进入这里。
+    let mini = draws.is_none();
     let reduced = if mini {
         None
     } else {
         reduced_image(id, path, base, w.scale_factor(), cx)
     };
-    let capacity = (app(cx).config.cache_limit_mb << 20) / 4 / ((SIDE + 4) as usize).pow(2) / 4;
     let p = pic_mut(cx, id);
     let Some(a) = p.assets.get_mut(path) else {
         return;
     };
     let Some((preview_scale, preview)) = &a.preview else {
+        if let Some(image) = &a.draft {
+            record(w, &mut draws, base, area, image);
+        }
         return;
     };
     let preview = reduced.as_ref().unwrap_or(preview);
     if mini || a.player.is_some() {
-        draw(w, base, preview);
+        record(w, &mut draws, base, area, preview);
         return;
     }
     let size = a.size.unwrap();
     let ratio = (rect.w / size.0 as f64).max(rect.h / size.1 as f64) * w.scale_factor() as f64;
     // 选择不必放大的最省一级。在 50% 以上一律使用原图；分块源不受概览倍率限制。
-    let mut scale = *preview_scale;
-    while scale > 1 && ratio * scale as f64 > 1.00001 {
-        scale /= 2;
-    }
+    let mut scale = display_scale(*preview_scale, size, rect, w.scale_factor());
     // 后台可能只留下上一次的可见块。细节源重新就绪前仍按原倍率画这些块。
     if a.pyramid.is_none() && a.tiles.is_empty() && !a.frame_only {
         scale = a
@@ -1149,12 +1238,16 @@ pub(super) fn paint(
             .unwrap_or(*preview_scale);
     }
     let grid = Grid::new(scale, size, rect);
+    if a.viewport.is_some_and(|(last, _)| last.scale != grid.scale) {
+        // 换层即撤销旧切块；同层平移保留相邻块，避免连续拖动时饿死工作线程。
+        a.cutting = None;
+    }
     a.viewport = Some((grid, area));
     let mut need = Vec::new();
     let mut visible = 0;
     if scale == *preview_scale {
-        draw(w, base, preview);
-        if a.pyramid.is_none() {
+        record(w, &mut draws, base, area, preview);
+        if a.pyramid.is_none() && a.tiles.len() <= a.warm_slots {
             return;
         }
     } else {
@@ -1181,9 +1274,7 @@ pub(super) fn paint(
                 }
                 k = (k.0 * 2, k.1 / 2 / SIDE * SIDE, k.2 / 2 / SIDE * SIDE);
             };
-            w.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
-                draw(w, bounds, img)
-            });
+            record(w, &mut draws, bounds, clip, img);
         }
     }
     if a.frame_only && !need.is_empty() {
@@ -1194,11 +1285,7 @@ pub(super) fn paint(
         return;
     }
     let large = a.pyramid.is_some();
-    let budget = if large {
-        capacity.min(84).max(visible + 6)
-    } else {
-        capacity.max(visible)
-    };
+    let budget = visible + a.warm_slots;
     if !large && need.is_empty() && a.tiles.len() <= budget {
         return;
     }
@@ -1227,7 +1314,10 @@ pub(super) fn paint(
     };
     need.extend(warm.iter().filter(|k| !a.tiles.contains_key(k)).copied());
     let orientation = p.orientation;
-    if a.tiles.len() > budget {
+    // 先为本批次腾出位置，否则最后一批切片交付后窗口停帧，可能长期超额。
+    need.truncate(6);
+    let projected = a.tiles.len() + need.len();
+    if projected > budget {
         let mut keep = warm.into_iter().collect::<std::collections::HashSet<_>>();
         if scale < *preview_scale {
             keep.extend(grid.keys(area, 0));
@@ -1239,7 +1329,7 @@ pub(super) fn paint(
             .copied()
             .collect::<Vec<_>>();
         cold.sort_unstable_by_key(|k| (k.0.abs_diff(scale), by_focus(k)));
-        let excess = a.tiles.len() - budget;
+        let excess = projected - budget;
         for key in cold.into_iter().rev().take(excess) {
             if let Some(img) = pic_mut(cx, id)
                 .assets
@@ -1257,16 +1347,21 @@ pub(super) fn paint(
     }
     let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
     let ticket = Arc::new(());
-    a.cutting = Some(ticket.clone());
+    let active = Arc::downgrade(&ticket);
+    let current = active.clone();
+    a.cutting = Some(ticket);
     let path = path.to_owned();
     // 一次只发一小批；完成后从最新视口重新规划，不积压过时的拖拽任务。
-    need.truncate(6);
     let levels = a.levels.clone();
     let pyramid = a.pyramid.clone();
     let color = a.color.clone();
     let job = cx.background_spawn(async move {
         need.into_par_iter()
             .map(|key @ (s, x, y)| -> anyhow::Result<_> {
+                let active = || active.strong_count() != 0;
+                if !active() {
+                    return Ok(None);
+                }
                 let bounds = tile_bounds(x, y, size.0.div_ceil(s), size.1.div_ceil(s));
                 let image = if let Some((_, source)) = levels.iter().find(|(scale, _)| *scale == s)
                 {
@@ -1275,16 +1370,26 @@ pub(super) fn paint(
                     } else {
                         Orientation::default()
                     };
-                    cut(source, bounds, view)?
+                    let Some(im) = cut(source, bounds, view, active)? else {
+                        return Ok(None);
+                    };
+                    im
                 } else {
                     let source = pyramid
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!(tr("大图细节层不可用")))?;
-                    let mut pixels = source.read_region(s, bounds, orientation.as_exif())?;
-                    color.convert(&mut pixels, &|| true)?;
+                    let Some(mut pixels) =
+                        source.read_region_while(s, bounds, orientation.as_exif(), active)?
+                    else {
+                        return Ok(None);
+                    };
+                    color.convert(&mut pixels, &active)?;
+                    if !active() {
+                        return Ok(None);
+                    }
                     texture(pixels)
                 };
-                Ok((key, image))
+                Ok(active().then_some((key, image)))
             })
             .collect::<anyhow::Result<Vec<_>>>()
     });
@@ -1301,12 +1406,13 @@ pub(super) fn paint(
             };
             // 令牌归这一份源和色彩管线所有；换源、改色、转向、回收都会撤销。
             if p.orientation == orientation
+                && let Some(ticket) = current.upgrade()
                 && a.finish_cut(&ticket)
                 && p.parked_at.is_none()
                 && a.visible.load(Ordering::Relaxed)
             {
                 match result {
-                    Ok(tiles) => a.tiles.extend(tiles),
+                    Ok(tiles) => a.tiles.extend(tiles.into_iter().flatten()),
                     Err(err) => a.error = Some(err),
                 }
                 cx.notify(owner);
@@ -1316,7 +1422,12 @@ pub(super) fn paint(
     .detach();
 }
 
-fn cut(source: &RgbaImage, area: (u32, u32, u32, u32), view: Orientation) -> anyhow::Result<Image> {
+fn cut(
+    source: &RgbaImage,
+    area: (u32, u32, u32, u32),
+    view: Orientation,
+    active: impl Fn() -> bool,
+) -> anyhow::Result<Option<Image>> {
     let (l, t, b, h) = asakoview_image::source_region(source.dimensions(), area, view.as_exif())?;
     let sw = source.width();
     // 按行读取，裁剪与 RGBA → BGRA 合成一次遍历，避免整块二次读写。
@@ -1324,6 +1435,9 @@ fn cut(source: &RgbaImage, area: (u32, u32, u32, u32), view: Orientation) -> any
     let pitch = sw as usize * 4;
     let begin = (t as usize * sw as usize + l as usize) * 4;
     for (i, row) in pixels.as_mut().chunks_exact_mut(b as usize * 4).enumerate() {
+        if i % 32 == 0 && !active() {
+            return Ok(None);
+        }
         let pos = begin + i * pitch;
         let end = pos + row.len();
         let src = source.as_raw()[pos..end].as_chunks::<4>().0;
@@ -1331,7 +1445,7 @@ fn cut(source: &RgbaImage, area: (u32, u32, u32, u32), view: Orientation) -> any
             *dst = [b, g, r, a];
         }
     }
-    Ok(bgra_texture(view.apply(pixels)))
+    Ok(active().then(|| bgra_texture(view.apply(pixels))))
 }
 
 #[cfg(test)]
@@ -1357,7 +1471,7 @@ mod tests {
                     for x in (0..w).step_by(SIDE as usize) {
                         for y in (0..h).step_by(SIDE as usize) {
                             let area @ (l, t, b, d) = tile_bounds(x, y, w, h);
-                            let tile = cut(&src, area, view)?;
+                            let tile = cut(&src, area, view, || true)?.unwrap();
                             let reference = texture(
                                 image::imageops::crop_imm(&expected, l, t, b, d).to_image(),
                             );

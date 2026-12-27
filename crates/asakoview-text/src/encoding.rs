@@ -148,6 +148,16 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedText> {
 
 /// 用户明确指定编码时不再猜测。只剥离匹配的签名，不允许库根据 BOM 偷换解码器。
 pub fn decode_with(bytes: &[u8], encoding: TextEncoding) -> Result<DecodedText> {
+    decode_chunk_with(bytes, encoding, true)
+}
+
+/// 解码已按字符和换行边界切好的块。仅当块从文件偏移 0 开始时传 true；
+/// 后续块即便恰好以同一串字节开头，也是正文里的 U+FEFF，而非文件签名。
+pub fn decode_chunk_with(
+    bytes: &[u8],
+    encoding: TextEncoding,
+    strip_bom: bool,
+) -> Result<DecodedText> {
     use TextEncoding::*;
     let bom: &[u8] = match encoding {
         Utf8 | Utf8Bom => b"\xef\xbb\xbf",
@@ -155,7 +165,11 @@ pub fn decode_with(bytes: &[u8], encoding: TextEncoding) -> Result<DecodedText> 
         Utf16Be => b"\xfe\xff",
         _ => b"",
     };
-    let payload = bytes.strip_prefix(bom).unwrap_or(bytes);
+    let payload = if strip_bom {
+        bytes.strip_prefix(bom).unwrap_or(bytes)
+    } else {
+        bytes
+    };
     let (raw, lossy) = encoding.codec().decode_without_bom_handling(payload);
     let controls = raw
         .bytes()
@@ -307,6 +321,28 @@ pub fn save_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_first_chunk_consumes_a_signature() -> Result<()> {
+        use TextEncoding::*;
+        for encoding in [Utf8, Utf8Bom, Utf16Le, Utf16Be] {
+            let format = FileFormat {
+                encoding,
+                line_ending: LineEnding::CrLf,
+                ..Default::default()
+            };
+            let bytes = encode("甲\n\u{feff}乙", &format)?;
+            let split = encode("甲\n", &format)?.len();
+            let first = decode_chunk_with(&bytes[..split], encoding, true)?;
+            let next = decode_chunk_with(&bytes[split..], encoding, false)?;
+            assert_eq!(first.format, format);
+            assert_eq!(next.text, "\u{feff}乙");
+            assert!(!next.format.lossy);
+            assert_eq!(first.text + &next.text, decode_with(&bytes, encoding)?.text);
+            assert_eq!(decode_with(&bytes[split..], encoding)?.text, "乙");
+        }
+        Ok(())
+    }
+
     #[test]
     fn checked_save_tracks_new_version_and_preserves_external_edits() -> Result<()> {
         let dir = tempfile::tempdir()?;

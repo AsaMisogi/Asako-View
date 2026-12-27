@@ -898,6 +898,7 @@ impl Painter<'_> {
                                     .py_1()
                                     .cursor_pointer()
                                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                     .child(icon("copy", 13.))
                                     .child(tr("复制代码"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1072,10 +1073,7 @@ impl Painter<'_> {
         let f = s.file.borrow();
         let fmt = self.fmt;
         let b = f.display(s.mode);
-        let prose = s.mode == ViewMode::Reading
-            && f.kind != DocumentKind::Code
-            && !f.block.is_some_and(|b| b.binary)
-            && (f.kind != DocumentKind::PlainText || f.lang == SyntaxLang::Plain);
+        let prose = prose_view(s, &f);
         let width = fmt.width;
         let mut body = col()
             .flex_none()
@@ -1194,6 +1192,25 @@ fn paint_numbers(
         let _ = line.paint(point(x, h.origin.y), h.height, TextAlign::Left, None, w, cx);
     }
 }
+fn prose_view(s: &TextSession, f: &TextFile) -> bool {
+    s.mode == ViewMode::Reading
+        && f.kind != DocumentKind::Code
+        && !f.block.is_some_and(|b| b.binary)
+        && (f.kind != DocumentKind::PlainText || f.lang == SyntaxLang::Plain)
+}
+impl TabEntry {
+    /// 与实际调用 numbered / 代码行布局的分支一致。正文和 Office 网格
+    /// 有自己的排版，不应因别处修改源码偏好清空测量值或横向位置。
+    pub fn can_wrap(&self) -> bool {
+        self.text().map_or_else(
+            || self.flow().is_some(),
+            |s| !prose_view(s, &s.file.borrow()),
+        )
+    }
+    fn effective_wrap(&self, pref: bool) -> bool {
+        !self.can_wrap() || pref
+    }
+}
 impl WorkspaceWindow {
     pub fn toggle_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
@@ -1241,6 +1258,7 @@ impl WorkspaceWindow {
         self.last_hud_page = None;
         self.hud_state = Default::default();
         state(cx).cache.dirty = true;
+        dispatch(cx);
         self.hook(id, asakoview_plugin::Hook::ModeChange, w, cx);
         state(cx).remember(id);
         cx.notify();
@@ -1416,7 +1434,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let label = label.into();
         row()
-            .id(gpui::SharedString::from(format!("text-{label}-{cmd:?}")))
+            .id(gpui::SharedString::from(format!(
+                "text-{cmd:?}-{}",
+                matches!(cmd, Cmd::Encoding(_)) && label.ends_with('▾')
+            )))
             .h(px(27.))
             .px(px(9.))
             .justify_center()
@@ -1428,6 +1449,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .when(on, |d| d.bg(t.elevated).shadow_sm())
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
+            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
             .child(label)
             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
     }
@@ -1455,6 +1477,7 @@ impl WorkspaceWindow {
                 .when(!on, |d| {
                     d.cursor_pointer()
                         .hover(move |d| d.text_color(t.ink))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
                 })
                 .tooltip(move |_, cx| {
@@ -1466,9 +1489,9 @@ impl WorkspaceWindow {
         }
         pill
     }
-    pub fn flow_toolbar(&self, id: TabId, mut left: Div, w: &Window, cx: &Context<Self>) -> Div {
+    pub fn flow_tools(&self, id: TabId, mut middle: Div, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let wide = w.viewport_size().width > px(840.);
+        let wide = w.viewport_size().width > px(840. * prefs(cx).ui_font_scale.max(1.));
         if let Some(s) = tab(cx, id).text()
             && s.file.borrow().office.is_none()
         {
@@ -1478,7 +1501,7 @@ impl WorkspaceWindow {
             } else {
                 tr("语法")
             };
-            left = left.child(
+            middle = middle.child(
                 row()
                     .id("syntax-picker")
                     .h(px(28.))
@@ -1487,6 +1510,7 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.soft))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .text_size(ui_size(12.))
                     .child(label)
                     .child(icon("down", 13.))
@@ -1500,7 +1524,7 @@ impl WorkspaceWindow {
             );
         }
         if self.supports(Cmd::SvgPreview, cx) {
-            left = left.child(self.button(
+            middle = middle.child(self.button(
                 "picture",
                 tr("在新标签预览 SVG"),
                 Cmd::SvgPreview,
@@ -1508,71 +1532,15 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        if tab(cx, id).pdf().is_some() {
-            left = left.child(self.text_chip(tr("导出纯文本…"), Cmd::ExportText, false, cx));
-        } else {
-            left =
-                left.child(self.button("save", tr("保存|Ctrl+S"), Cmd::SaveText(false), false, cx));
+        if self.supports(Cmd::Wrap, cx) {
+            middle = middle.child(self.text_chip(
+                tr("自动换行"),
+                Cmd::Wrap,
+                prefs(cx).source_word_wrap,
+                cx,
+            ));
         }
-        row()
-            .flex_none()
-            .w_full()
-            .h(px(42.))
-            .px(px(10.))
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.line)
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
-            .child(left)
-            .child(div().flex_1())
-            .child(self.mode_pill(id, cx))
-            .child(div().flex_1())
-            .child(self.text_chip("A−", Cmd::Font(-1), false, cx))
-            .child(self.text_chip("A+", Cmd::Font(1), false, cx))
-            .child(line(t))
-            .child(self.button(
-                "search",
-                tr("全文搜索|Ctrl+F"),
-                Cmd::Search,
-                self.find_open(cx),
-                cx,
-            ))
-            .when(
-                app(cx)
-                    .mods
-                    .catalog
-                    .commands(asakoview_plugin::Placement::Toolbar)
-                    .next()
-                    .is_some(),
-                |d| {
-                    d.child(self.button(
-                        "down",
-                        tr("工具栏 Mod 命令"),
-                        Cmd::Extensions(asakoview_plugin::Placement::Toolbar),
-                        false,
-                        cx,
-                    ))
-                },
-            )
-            .child(self.button(
-                "minimap",
-                if prefs(cx).minimap_rail {
-                    tr("切换常规滚动条")
-                } else {
-                    tr("切换文本缩略图条")
-                },
-                Cmd::Minimap,
-                prefs(cx).minimap_rail,
-                cx,
-            ))
-            .child(self.button("keys", tr("命令面板|Ctrl+K"), Cmd::Palette, false, cx))
-            .child(self.theme_button(cx))
-            .when(wide, |d| {
-                d.child(self.button("puzzle", tr("插件与 Mod"), Cmd::Mods, false, cx))
-            })
-            .child(self.button("settings", tr("阅读设置|Ctrl+,"), Cmd::Settings, false, cx))
-            .child(self.bare_button(cx))
-            .child(self.button("focus", tr("纯净阅读|F11"), Cmd::Clean, self.clean, cx))
+        middle
     }
     fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
         let t = theme(cx);
@@ -1600,12 +1568,13 @@ impl WorkspaceWindow {
             let s = e.pdf().unwrap();
             (
                 trf!("只读　{} / {}", s.source.current() + 1, s.meta.pages.len()),
-                tr("PDF 文字层").into(),
+                tr("提取文字").into(),
             )
         };
         let width = width / c.ui_font_scale;
         let scale = format!("{} px · {:.0}%", c.content_font_size, f.zoom * 100.);
         row()
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .w_full()
             .justify_center()
             .flex_none()
@@ -1663,20 +1632,11 @@ impl WorkspaceWindow {
                         },
                     )
                     .when(width > 540., |d| d.child(div().px_1().child(status)))
-                    .child(self.text_chip(
-                        if c.source_word_wrap {
-                            tr("自动换行")
-                        } else {
-                            tr("不换行")
-                        },
-                        Cmd::Wrap,
-                        c.source_word_wrap,
-                        cx,
-                    ))
                     .child(line(t))
                     .child(self.text_chip("A−", Cmd::Font(-1), false, cx))
                     .child(self.text_chip(scale, Cmd::Zoom(1.), false, cx))
-                    .child(self.text_chip("A+", Cmd::Font(1), false, cx)),
+                    .child(self.text_chip("A+", Cmd::Font(1), false, cx))
+                    .when(width > 780., |d| d.children(self.status_action(id, cx))),
             )
     }
     pub fn flow_body(
@@ -1734,7 +1694,7 @@ impl WorkspaceWindow {
             width: column,
             hanging: ((width - column) / 2. - if numbers { 40. } else { 0. }).clamp(16., 80.),
             size,
-            wrap: c.source_word_wrap,
+            wrap: tab(cx, id).effective_wrap(c.source_word_wrap),
             mono: family(&c.fonts.mono_font, "Consolas").into(),
             reading: family(&c.fonts.reading_font, "Microsoft YaHei").into(),
             heading: family(&c.fonts.heading_font, "Microsoft YaHei UI").into(),
@@ -1982,7 +1942,9 @@ impl WorkspaceWindow {
                                 for (path, ok) in found {
                                     cache.insert(path, Some(ok));
                                 }
-                                cx.refresh_windows();
+                                drop(cache);
+                                drop(f);
+                                text_editor::notify_file(&file, cx);
                             });
                         })
                         .detach();
@@ -2004,7 +1966,7 @@ impl WorkspaceWindow {
                         if input_ready {
                             w.handle_input(&focus, ElementInputHandler::new(b, input), cx);
                         }
-                        let wrap = window_prefs(w, cx).source_word_wrap;
+                        let wrap = tab(cx, id).effective_wrap(window_prefs(w, cx).source_word_wrap);
                         // 先画、再看插入点是否真的出界。刚换行时新项还没量过，
                         // bounds_for_item 返回 None 并不等于它在屏幕之外。
                         let entry = tab_mut(cx, id);

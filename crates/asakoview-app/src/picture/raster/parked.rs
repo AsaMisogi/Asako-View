@@ -9,7 +9,9 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
     }
     p.parked_at = Some(Instant::now());
     p.set_window_hidden(true);
-    p.recent_previews.clear();
+    p.remember_read();
+    p.turns = Default::default();
+    p.menu_hit = None;
     if let Some(s) = &mut p.network {
         s.forget_cold();
     }
@@ -17,18 +19,21 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
     // 只保留当前页（或双页），不让后台标签各自养着一整个相册的预读任务。
     for (path, mut a) in std::mem::take(&mut p.assets) {
         if p.visible().contains(&path) && a.error.is_none() {
-            if p.is_remote(&path) && a.remote.is_none() {
+            a.cutting = None;
+            a.strip = Default::default();
+            if p.is_remote(&path) {
+                a.remote = None;
                 a.loading = None;
                 a.waiting = false;
             }
             p.assets.insert(path, a);
         } else {
-            removed.push(a);
+            removed.push((path, a));
         }
     }
-    p.last_frame.retain(|(k, _)| p.assets.contains_key(k));
-    for mut a in removed {
-        a.discard(cx, true);
+    forget_frame(id, cx);
+    for (path, a) in removed {
+        cache::store(id, path, a, cx);
     }
     trim_parked(app(cx).config.cache_limit_mb, cx);
 }
@@ -52,6 +57,12 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
         .filter(|(path, a)| !p.is_remote(path) && a.preview.is_some() && a.loading.is_none())
         .map(|(path, a)| (path.clone(), a.file_stamp, Arc::downgrade(&a.visible)))
         .collect::<Vec<_>>();
+    verify(id, checks, cx);
+    trim_parked(app(cx).config.cache_limit_mb, cx);
+}
+
+pub(super) type Check = (PathBuf, Option<SourceStamp>, std::sync::Weak<AtomicBool>);
+pub(super) fn verify(id: TabId, checks: Vec<Check>, cx: &mut App) {
     if checks.is_empty() {
         return;
     }
@@ -74,9 +85,9 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
                     return;
                 }
                 let mut old = p.assets.remove(&path).unwrap();
-                p.last_frame.clear();
                 p.details = None;
                 let show = p.parked_at.is_none();
+                forget_frame(id, cx);
                 old.discard(cx, true);
                 if show {
                     cx.notify(owner);
@@ -87,18 +98,19 @@ pub(crate) fn resume(id: TabId, cx: &mut App) {
     .detach();
 }
 
-fn bytes(image: &Image) -> usize {
+pub(super) fn bytes(image: &Image) -> usize {
     image.as_bytes(0).map_or(0, |data| data.len())
 }
 
 impl Asset {
-    fn frame_bytes(&self) -> usize {
+    pub(super) fn frame_bytes(&self) -> usize {
         self.preview.as_ref().map_or(0, |(_, im)| bytes(im))
+            + self.draft.as_ref().map_or(0, bytes)
             + self.reduced.as_ref().map_or(0, |(_, im)| bytes(im))
             + self.tiles.values().map(bytes).sum::<usize>()
     }
 
-    fn source_bytes(&self) -> usize {
+    pub(super) fn source_bytes(&self) -> usize {
         self.levels.iter().map(|(_, im)| im.len()).sum::<usize>()
             + self.pyramid.as_ref().map_or(0, |p| p.resident_bytes())
             + if self.player.is_some() {
@@ -109,7 +121,7 @@ impl Asset {
     }
 
     /// 保留实际画过的块（含未补齐时的父块），不用截屏，也不复制像素。
-    fn prune_warm(&mut self, cx: &mut App) {
+    pub(super) fn prune_warm(&mut self, cx: &mut App) {
         let Some((grid, area)) = self.viewport else {
             return;
         };
@@ -129,19 +141,19 @@ impl Asset {
             if visible.contains(key) {
                 return true;
             }
-            cx.drop_image(im.clone(), None);
+            release(im.clone(), cx);
             false
         });
     }
 
-    fn release_source(&mut self, cx: &mut App) {
+    pub(super) fn release_source(&mut self, cx: &mut App) {
         self.loading = None;
         self.waiting = false;
         self.cutting = None;
-        if let Some(img) = self.clear_reduction() {
-            cx.drop_image(img, None);
-        }
+        // 精确缩小层就是上一屏，和快览一起结算；不能丢了再重新缩放。
+        self.cancel_reduction();
         self.pyramid = None;
+        self.remote = None;
         self.levels.clear();
         if self.player.take().is_some() {
             self.playing = None;
@@ -163,49 +175,94 @@ pub(crate) fn trim_parked(mb: usize, cx: &mut App) {
         })
         .collect::<Vec<_>>();
     tabs.sort_unstable_by_key(|&entry| std::cmp::Reverse(entry));
-    // 纹理与解码源各有上限。源包含整图多级像素或常驻压缩块，给两份预算，
-    // 避免两张大图对照时频繁重建；匿名文件的磁盘字节不伪算成常驻内存。
-    let mut frames = mb << 20;
-    let mut sources = frames * 2;
-    let mut total: usize = tabs
-        .iter()
-        .map(|&(_, id)| {
-            pic(cx, id)
-                .assets
-                .values()
-                .map(Asset::frame_bytes)
-                .sum::<usize>()
-        })
-        .sum();
-    // 先从最旧标签回收屏外预热块，保证较老标签的最后一屏也有机会留下。
-    for &(_, id) in tabs.iter().rev() {
-        if total <= frames {
-            break;
+    // 只排后台和预读，前台显示必须的源、原图可见瓦片属于工作集，不以缓存
+    // 淘汰方式破坏当前画面。停放源、帧、预读和已读页不再各享一份预算。
+    let b = mb << 20;
+    let mut edges = Vec::new();
+    let mut active = Vec::new();
+    let mut online = Vec::new();
+    let mut other = 0;
+    for (&id, e) in &app(cx).sessions {
+        let Some(p) = e.picture() else { continue };
+        if p.network.is_some() {
+            online.push(id);
         }
-        let mut assets = std::mem::take(&mut pic_mut(cx, id).assets);
-        for a in assets.values_mut() {
-            total -= a.frame_bytes();
+        for (path, a) in &p.assets {
+            if p.parked_at.is_some() || !p.visible().contains(path) {
+                other += a.frame_bytes() + a.source_bytes();
+                if p.parked_at.is_none() {
+                    edges.push((id, path.clone()));
+                }
+            } else {
+                active.push((id, path.clone()));
+            }
+        }
+    }
+    // 屏外预热按完整带保护边的块预留，结算时一并考虑多窗口和双页。
+    // 缩小额度时撤回旧批次，保留屏幕正在采样的块，不让过期回调再把缓存填满。
+    let tile_bytes = ((SIDE + 4) as usize).pow(2) * 4;
+    let slots = (b / 4 / tile_bytes / active.len().max(1)).min(84);
+    let reserve = slots * active.len() * tile_bytes;
+    for (id, path) in active {
+        let a = pic_mut(cx, id).assets.get_mut(&path).unwrap();
+        if a.warm_slots > slots {
+            let mut a = pic_mut(cx, id).assets.remove(&path).unwrap();
+            a.cutting = None;
             a.prune_warm(cx);
-            total += a.frame_bytes();
+            pic_mut(cx, id).assets.insert(path.clone(), a);
         }
-        pic_mut(cx, id).assets = assets;
+        pic_mut(cx, id).assets.get_mut(&path).unwrap().warm_slots = slots;
+    }
+    let mut spare = b - reserve - cache::settle(b, other + reserve, cx);
+    // 先保留最近停放标签的可见贴图，余量给紧邻预读，最后才给整图解码源。
+    for &(_, id) in &tabs {
+        let mut assets = std::mem::take(&mut pic_mut(cx, id).assets);
+        let mut cost = assets.values().map(Asset::frame_bytes).sum::<usize>();
+        if cost > spare {
+            for a in assets.values_mut() {
+                a.prune_warm(cx);
+            }
+            cost = assets.values().map(Asset::frame_bytes).sum();
+        }
+        if cost > spare {
+            for mut a in assets.into_values() {
+                a.discard(cx, true);
+            }
+        } else {
+            spare -= cost;
+            pic_mut(cx, id).assets = assets;
+        }
+    }
+    for (id, path) in edges {
+        let Some(mut a) = pic_mut(cx, id).assets.remove(&path) else {
+            continue;
+        };
+        if a.source_bytes() + a.frame_bytes() > spare {
+            a.release_source(cx);
+            // 预读让路后标记已推迟，直到成为当前页再升级，避免每帧重新派工。
+            a.deferred = true;
+            if a.frame_bytes() > spare {
+                a.discard(cx, true);
+                a.size = None;
+            }
+        }
+        spare -= a.frame_bytes() + a.source_bytes();
+        pic_mut(cx, id).assets.insert(path, a);
+    }
+    // 远端冷源只有会话内存副本，和本地停放源共享余额，不在磁盘维持明文 LRU。
+    for id in online {
+        if let Some(session) = &mut pic_mut(cx, id).network {
+            spare -= session.trim(spare);
+        }
     }
     for (i, (_, id)) in tabs.into_iter().enumerate() {
-        let p = pic(cx, id);
-        let cost = p.assets.values().map(Asset::frame_bytes).sum::<usize>();
-        if cost > frames {
-            clear(id, cx);
-            continue;
-        }
-        frames -= cost;
         let mut assets = std::mem::take(&mut pic_mut(cx, id).assets);
         for a in assets.values_mut() {
             let cost = a.source_bytes();
-            // 仅允许刚切走的一组完成在途解码，快速掠过多个标签时让路给前台。
-            if cost > sources || (i != 0 && a.loading.is_some()) {
+            if cost > spare || (i != 0 && a.loading.is_some()) {
                 a.release_source(cx);
             } else {
-                sources -= cost;
+                spare -= cost;
             }
         }
         pic_mut(cx, id).assets = assets;

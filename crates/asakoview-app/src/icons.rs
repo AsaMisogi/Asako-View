@@ -48,6 +48,7 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    MORE_DOT line "M11.5 12h1";
     PROJECTOR line "M2 4h20M4 4v12h16V4M12 16v3m-4 2 4-2 4 2";
     PROJECTOR_CHART line "M7 12l3-3 3 2 4-4";
     GLYPH_TURNLEFT line "M3.8 10A8.4 8.4 0 1 1 6 18";
@@ -336,6 +337,7 @@ catalog! {
         Close => "close",
         Puzzle => "puzzle",
         Keys => "keys",
+        More => "more",
         Book => "book",
         Projector => "presentation",
         File => "file",
@@ -365,8 +367,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
     };
     match Glyph::lookup(name) {
         Glyph::TurnLeft => {
-            draw(part(GLYPH_TURNLEFT).turn(-24. * h));
-            draw(part(GLYPH_TURNLEFT_MARK).turn(-24. * h));
+            // 与顺时针 Rotate 对称：悬停轻转，点击时沿逆时针完整旋回。
+            let angle = -30. * h - 360. * spin;
+            draw(part(GLYPH_TURNLEFT).turn(angle));
+            draw(part(GLYPH_TURNLEFT_MARK).turn(angle));
         }
         Glyph::Details => {
             draw(part(GLYPH_DETAILS));
@@ -676,6 +680,11 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
             draw(glow(CENTER).turn(45.));
             draw(part(PUZZLE).turn(8. * v).shift(0., -0.7 * h));
         }
+        Glyph::More => {
+            for x in [-6., 0., 6.] {
+                draw(part(MORE_DOT).shift(x * (1. + 0.12 * h), 0.));
+            }
+        }
         Glyph::Keys => {
             draw(glow(RANGE));
             draw(part(FRAME));
@@ -954,6 +963,7 @@ mod tests {
             "sort-asc",
             "sort-desc",
             "copy",
+            "more",
         ];
         let assets = Assets;
         assert_eq!(NAMES.len(), names.len());

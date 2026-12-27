@@ -436,6 +436,7 @@ impl Controls<'_, '_> {
                     .border_color(if e.color == c { t.accent } else { t.surface })
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.line))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.3)).border_color(t.accent))
                     .child(
                         div()
                             .size(px(17.))

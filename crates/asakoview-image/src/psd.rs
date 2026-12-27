@@ -1,7 +1,7 @@
 //! PSD / PSB 只读兼容合成图，不加载编辑器专用图层、路径和智能对象。
 //! 最大样本的图层块超过 500 MB，直接 seek 到尾部像素，比解出每层后自行合成
 //! 更快，也能保留 Photoshop 已经计算好的混合效果。
-use super::{DisplaySource, MAX_BYTES};
+use super::DisplaySource;
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -51,6 +51,7 @@ fn embedded_profile(input: &mut (impl Read + Seek), end: u64) -> Result<Option<V
 pub(super) fn composite(
     mut input: impl Read + Seek,
     mut display: Option<&mut DisplaySource>,
+    active: &dyn Fn() -> bool,
 ) -> Result<RgbaImage> {
     let header: [u8; 26] = read(&mut input)?;
     ensure!(&header[..4] == b"8BPS", "不是 Photoshop 文件");
@@ -80,14 +81,16 @@ pub(super) fn composite(
     ensure!((colors..=56).contains(&channels), "PSD / PSB 通道数量无效");
 
     // 浏览不再用丢行丢列换内存。整图编辑仍要求一张可独立分配且单边不超限的位图。
-    let tiled = u64::from(w) * u64::from(h) > MAX_BYTES / 4 || w.max(h) > super::MAX_EDGE;
-    ensure!(
-        !tiled || display.is_some(),
-        "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
-    );
-    if let Some(info) = display.as_deref().filter(|_| tiled) {
-        info.require_tiles()?;
-    }
+    let orientation = image::metadata::Orientation::NoTransforms;
+    let tiled = if let Some(info) = display.as_deref_mut() {
+        info.use_tiles((w, h), 0, None, orientation)?
+    } else {
+        ensure!(
+            super::check_size(w, h).is_ok(),
+            "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
+        );
+        false
+    };
     let mode = u32::from_be_bytes(read(&mut input)?);
     input.seek_relative(i64::from(mode))?;
     let resources = u32::from_be_bytes(read(&mut input)?);
@@ -120,7 +123,10 @@ pub(super) fn composite(
     let mut offsets = Vec::with_capacity(planes * height + 1);
     offsets.push(0u64);
     if compression == 1 {
-        for _ in 0..planes * height {
+        for i in 0..planes * height {
+            if i % 4096 == 0 {
+                ensure!(active(), "已切换图片");
+            }
             let size = if psb {
                 u32::from_be_bytes(read(&mut input)?) as u64
             } else {
@@ -149,9 +155,11 @@ pub(super) fn composite(
     let mut blocks = vec![Vec::new(); planes];
     let mut decode = |top: u32, out: &mut RgbaImage| -> Result<()> {
         for (band, dst) in out.as_mut().chunks_mut(row_size * rows).enumerate() {
+            ensure!(active(), "已切换图片");
             let first = top as usize + band * rows;
             let end = first + dst.len() / row_size;
             for (ch, block) in blocks.iter_mut().enumerate() {
+                ensure!(active(), "已切换图片");
                 let base = ch * height;
                 let begin = offsets[base + first];
                 let len = offsets[base + end] - begin;
@@ -161,6 +169,9 @@ pub(super) fn composite(
                 input.seek(SeekFrom::Start(origin + begin))?;
                 input.read_exact(block)?;
             }
+            // active 允许捕获非 Sync 的调用者状态，因此在进入并行行组前检查，
+            // 不把它跨线程传给 Rayon。每组最多约 8 MiB 平面数据。
+            ensure!(active(), "已切换图片");
             dst.par_chunks_mut(row_size).enumerate().try_for_each_init(
                 || vec![0u8; stride * planes],
                 |row, (line, rgba)| -> Result<()> {
@@ -202,13 +213,9 @@ pub(super) fn composite(
         Ok(())
     };
     if tiled {
-        return super::Pyramid::build(
-            display.unwrap(),
-            (w, h),
-            image::metadata::Orientation::NoTransforms,
-            decode,
-        );
+        return super::Pyramid::build(display.unwrap(), (w, h), orientation, active, decode);
     }
+    ensure!(active(), "已切换图片");
     let mut out = RgbaImage::new(w, h);
     decode(0, &mut out)?;
     Ok(out)

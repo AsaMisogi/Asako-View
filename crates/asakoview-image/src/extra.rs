@@ -54,25 +54,24 @@ pub(super) fn vector(
             &mut canvas,
         );
         // tiny-skia 返回预乘像素，交给图片引擎前还原半透明边缘。
-        for p in data.as_chunks_mut::<4>().0 {
-            let a = p[3] as u16;
-            if a != 0 && a != 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u16 * 255 + a / 2) / a) as u8;
+        for block in data.chunks_mut(256 << 10) {
+            ensure!(active(), "已切换图片");
+            for p in block.as_chunks_mut::<4>().0 {
+                let a = p[3] as u16;
+                if a != 0 && a != 255 {
+                    for c in &mut p[..3] {
+                        *c = ((*c as u16 * 255 + a / 2) / a) as u8;
+                    }
                 }
             }
         }
         Ok(())
     };
+    let orientation = image::metadata::Orientation::NoTransforms;
     if let Some(info) = display
-        && check_size(w, h).is_err()
+        && info.use_tiles((w, h), 0, None, orientation)?
     {
-        return Pyramid::build(
-            info,
-            (w, h),
-            image::metadata::Orientation::NoTransforms,
-            render,
-        );
+        return Pyramid::build(info, (w, h), orientation, active, render);
     }
     check_size(w, h)?;
     let mut image = RgbaImage::new(w, h);
@@ -180,11 +179,34 @@ impl Drop for Apartment {
 
 #[cfg(windows)]
 pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
+    jpeg_scaled(path, None, &|| true, preview_scan)
+}
+
+#[cfg(windows)]
+pub(super) fn preview_scan(scale: u32) -> Option<u32> {
+    // 渐进 JPEG 的首扫可能只有每个 8×8 块的均色。快拖 1/4 取到第 4 扫：
+    // 对亮度低频排在两次色度扫描之后的文件，也能看到线条。扫描顺序并非固定，
+    // 1/2 不截断，交给 WIC 默认完整解码。常规快路避免先枚举整份压缩流的层数。
+    match scale {
+        8 => Some(0),
+        4 => Some(3),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn jpeg_scaled(
+    path: &Path,
+    request: Option<(u32, u32, image::metadata::Orientation)>,
+    active: &dyn Fn() -> bool,
+    scan: impl FnOnce(u32) -> Option<u32>,
+) -> Option<Level> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
         core::{Interface, PCWSTR},
     };
+    active().then_some(())?;
     let metadata = path.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > 12 << 20 {
         return None;
@@ -210,18 +232,35 @@ pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
         if width.min(height) < 8 || width.max(height) > 8192 || width * height > 8_000_000 {
             return None;
         }
-        let orientation = wic_orientation(&frame);
-        // 渐进 JPEG 即使只取 1/8 尺寸，也可能先把全部扫描层读完。只要第 0 层
-        // 就能辨认画面，后续清晰度交给暂停/松手后的正式解码。基线 JPEG 没有此接口。
-        if let Ok(levels) = frame.cast::<IWICProgressiveLevelControl>() {
-            levels.SetCurrentLevel(0).ok()?;
-        }
+        active().then_some(())?;
+        let (edge, budget, view) = request.unwrap_or((
+            u32::MAX,
+            131_072,
+            image::metadata::Orientation::NoTransforms,
+        ));
+        let orientation = orient::compose(wic_orientation(&frame), view);
         let transform = frame.cast::<IWICBitmapSourceTransform>().ok()?;
-        let (mut w, mut h) = (width / 8, height / 8);
-        transform.GetClosestSize(&mut w, &mut h).ok()?;
-        // 只接受原生降档，每张输出 RGBA 上限 512 KiB；不符合时不申请像素缓冲。
-        if (w, h) != (width.div_ceil(8), height.div_ceil(8)) || w * h > 131_072 {
-            return None;
+        // 奇数边用向下取整请求档位，解码器实际保留边缘，必须按向上取整验收。
+        // 先筛预算再协商，拒绝 WIC 提升到原图或其它比例，最后才分配缓冲。
+        let (scale, w, h) = [2, 4, 8].into_iter().find_map(|scale| {
+            if request.is_none() && scale != 8 {
+                return None;
+            }
+            let expected = (width.div_ceil(scale), height.div_ceil(scale));
+            if expected.0.max(expected.1) > edge || expected.0 * expected.1 > budget {
+                return None;
+            }
+            let (mut w, mut h) = (width / scale, height / scale);
+            transform.GetClosestSize(&mut w, &mut h).ok()?;
+            ((w, h) == expected).then_some((scale, w, h))
+        })?;
+        if let Some(level) = scan(scale)
+            && let Ok(levels) = frame.cast::<IWICProgressiveLevelControl>()
+            && levels.SetCurrentLevel(level).is_err()
+        {
+            // 扫描层较少时取实际末层，不能因为请求档位过高而退回模糊首层。
+            let last = levels.GetLevelCount().ok()?.checked_sub(1)?;
+            levels.SetCurrentLevel(last).ok()?;
         }
         let mut format = GUID_WICPixelFormat24bppBGR;
         transform.GetClosestPixelFormat(&mut format).ok()?;
@@ -232,6 +271,7 @@ pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
         } else {
             return None;
         };
+        active().then_some(())?;
         let stride = w * channels;
         let mut buf = vec![0; (stride * h) as usize];
         transform
@@ -245,23 +285,38 @@ pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
                 &mut buf,
             )
             .ok()?;
-        let pixels = if channels == 3 {
-            for p in buf.as_chunks_mut::<3>().0 {
-                p.swap(0, 2);
+        // 单次 COM 调用不能中断。返回后先查取消，再分段直写 RGBA，
+        // 避免 BGR 先交换一遍、随后再遍历整幅补 alpha。
+        active().then_some(())?;
+        let mut pixels = RgbaImage::new(w, h);
+        for (src, dst) in buf
+            .chunks(channels as usize * 65536)
+            .zip(pixels.as_mut().chunks_mut(4 * 65536))
+        {
+            active().then_some(())?;
+            let out = dst.as_chunks_mut::<4>().0;
+            if channels == 3 {
+                for (&[b, g, r], p) in src.as_chunks::<3>().0.iter().zip(out) {
+                    *p = [r, g, b, 255];
+                }
+            } else {
+                for (&g, p) in src.iter().zip(out) {
+                    *p = [g, g, g, 255];
+                }
             }
-            DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, buf)?)
-        } else {
-            DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, buf)?)
-        };
+        }
+        drop(buf);
         if orientation.to_exif() >= 5 {
             std::mem::swap(&mut width, &mut height);
         }
-        Some(Level {
+        active().then_some(())?;
+        let pixels = orient::apply(DynamicImage::ImageRgba8(pixels), orientation);
+        active().then_some(Level {
             width,
             height,
-            scale: 8,
+            scale,
             pyramid: None,
-            pixels: orient::apply(pixels, orientation),
+            pixels,
         })
     }
 }
@@ -271,7 +326,7 @@ pub(super) fn system(
     path: &Path,
     active: &dyn Fn() -> bool,
     display: Option<&mut DisplaySource>,
-    force_tiled: bool,
+    encoded: u64,
     known_orientation: Option<image::metadata::Orientation>,
 ) -> Result<RgbaImage> {
     use std::os::windows::ffi::OsStrExt;
@@ -299,21 +354,21 @@ pub(super) fn system(
         ensure!(active(), "已切换图片");
         let orientation = known_orientation.unwrap_or_else(|| wic_orientation(&frame));
         let mut display = display;
-        if let Some(info) = display.as_deref_mut()
-            && info.read_profile
-            && info.profile.is_none()
-        {
-            info.profile = wic_icc_profile(&factory, &frame);
+        if let Some(info) = display.as_deref_mut() {
+            // 内置解码器可能因原始位深已判定为硬分块，不能因 WIC 输出是 RGBA8 改回整图。
+            info.use_tiles((w, h), encoded, None, orientation)?;
+            if info.read_profile && info.profile.is_none() {
+                info.profile = wic_icc_profile(&factory, &frame);
+            }
         }
+        ensure!(active(), "已切换图片");
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
         if let Some(info) = display
-            && (u64::from(w) * u64::from(h) > MAX_BYTES / 4 || w.max(h) > MAX_EDGE || force_tiled)
+            && info.plan != DisplayPlan::Full
         {
-            // 内置解码器判定为超限时，即便降至 RGBA8 后已经能放入内存，
-            // 仍要走分块路径：原件高位深解码或整文件读取不能交给普通编辑器。
             // WIC 对象只由创建它的后台线程使用。严格从上往下读，PNG 等顺序
             // 解码器不用为每个横向小块重新从文件头扫描；转换成 RGBA 后才分派并行工作。
-            return Pyramid::build(info, (w, h), orientation, |y, strip| {
+            return Pyramid::build(info, (w, h), orientation, active, |y, strip| {
                 ensure!(active(), "已切换图片");
                 let rect = WICRect {
                     X: 0,
@@ -330,6 +385,7 @@ pub(super) fn system(
         check_size(w, h)?;
         let mut image = RgbaImage::new(w, h);
         source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
+        ensure!(active(), "已切换图片");
         Ok(orient::apply(DynamicImage::ImageRgba8(image), orientation))
     }
 }
@@ -371,10 +427,11 @@ fn system_decoder_returns_rgba_on_worker() -> Result<()> {
     let file = dir.path().join("中文 样本.png");
     let original = RgbaImage::from_pixel(3, 8, image::Rgba([1, 2, 3, 123]));
     original.save(&file)?;
-    assert_eq!(original, system(&file, &|| true, None, false, None)?);
+    assert_eq!(original, system(&file, &|| true, None, 0, None)?);
     let mut info = DisplaySource::default();
     let o = image::metadata::Orientation::NoTransforms;
-    system(&file, &|| true, Some(&mut info), true, Some(o))?;
+    system(&file, &|| true, Some(&mut info), MAX_BYTES + 1, Some(o))?;
+    assert_eq!(info.plan, DisplayPlan::HardTiled);
     assert_eq!(
         original,
         info.pyramid.unwrap().read_region(1, (0, 0, 3, 8), o)?

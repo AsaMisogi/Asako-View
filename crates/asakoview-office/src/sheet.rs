@@ -123,7 +123,8 @@ pub fn read(zip: &mut Package) -> Result<(Layout, String)> {
     }
     let shared = strings(zip)?;
     let mut sheets = vec![];
-    let mut lines = vec![];
+    let mut text = String::new();
+    let mut line_count = 0;
     for n in book.descendants().filter(|n| {
         tag(*n, "sheet") && !matches!(n.attribute("state"), Some("hidden" | "veryHidden"))
     }) {
@@ -182,27 +183,33 @@ pub fn read(zip: &mut Package) -> Result<(Layout, String)> {
         let sheet = Sheet {
             name: n.attribute("name").unwrap_or("工作表").into(),
             part: part.clone(),
-            start: lines.len(),
+            start: line_count,
             rows: rows.into_iter().collect(),
             cols: cols.into_iter().collect(),
             protected: child(root, "sheetProtection").is_some(),
         };
+        // 每行需要 列数 - 1 个 Tab，行间（含跨表）恰好一个 LF。直接写入最终缓冲，
+        // 不再为每行保留一份 String 再 join。行索引用逻辑行数，不能用 UTF-8 字节数。
+        let separators = sheet.rows.len() * sheet.cols.len() - usize::from(line_count == 0);
+        text.reserve(separators + cells.values().map(String::len).sum::<usize>());
         for &row in &sheet.rows {
-            let mut line = String::new();
+            if line_count != 0 {
+                text.push('\n');
+            }
             for (i, &col) in sheet.cols.iter().enumerate() {
                 if i != 0 {
-                    line.push('\t')
+                    text.push('\t');
                 }
                 if let Some(value) = cells.remove(&(row, col)) {
-                    line.push_str(&value)
+                    text.push_str(&value);
                 }
             }
-            lines.push(line);
+            line_count += 1;
         }
         sheets.push(sheet);
     }
     ensure!(!sheets.is_empty(), "没有可显示的工作表");
-    Ok((Layout::Workbook(sheets), lines.join("\n")))
+    Ok((Layout::Workbook(sheets), text))
 }
 
 /// 只为确实发生变化的单元格重建值节点；字符串写成 inlineStr，不修改其他单元格

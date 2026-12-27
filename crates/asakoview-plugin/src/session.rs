@@ -3,11 +3,14 @@
 use anyhow::{Context as _, Result, ensure};
 use cookie_store::CookieStore;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 use ureq::http::{HeaderMap, HeaderValue, header};
 use url::Url;
@@ -16,23 +19,229 @@ const LIMIT: u64 = 1 << 20;
 const RECOVER: &str = "会话无法解密或数据损坏，请用 https_session_clear 清除后重新登录";
 type Stores = BTreeMap<String, CookieStore>;
 
+#[path = "session/login.rs"]
+mod login;
+use login::LoginGate;
+pub use login::{LoginCommitOutcome, LoginCookie, LoginLease, LoginSameSite, LoginWake};
+
 #[derive(Default, Clone)]
-pub(crate) struct Sessions(Arc<Mutex<BTreeMap<PathBuf, Entry>>>);
+pub(crate) struct Sessions(Arc<Bank>);
+
+#[derive(Default)]
+struct Bank {
+    // 接到请求时只读这个计数，不能让 UI 等待另一个网络响应加密落盘。
+    clock: AtomicU64,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    retired: bool,
+    entries: BTreeMap<PathBuf, Entry>,
+    // handler 返回时才知道会话名。已清除的名字也要留下变更记录，防止旧请求复活。
+    // 最多保留一轮会话容量；跨越更久清理历史的请求无法证明仍有效，要求重新发起。
+    clears: VecDeque<(PathBuf, u64)>,
+    floor: u64,
+}
+
+/// 请求入队时捕捉，包含脚本执行和弹窗预约之间的空档；不能跨激活实例借用。
+pub struct SessionCheckpoint {
+    bank: Weak<Bank>,
+    at: u64,
+}
+
+/// 不可复用的会话身份。图集可在下载、解码和发布前无锁检查是否已退出、换号或停用。
+#[derive(Clone, Default)]
+pub struct SessionEpoch(Arc<AtomicBool>);
+
+impl SessionEpoch {
+    pub fn is_current(&self) -> bool {
+        !self.0.load(Ordering::Acquire)
+    }
+    pub(crate) fn revoke(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl PartialEq for SessionEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for SessionEpoch {}
+
+impl std::hash::Hash for SessionEpoch {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
 
 struct Entry {
     // 以对象身份而非会话名判断请求是否仍有效。清除再登录也不会复用旧身份。
-    generation: Arc<()>,
+    generation: SessionEpoch,
+    generation_since: u64,
+    revision: u64,
+    login: Weak<LoginGate>,
+    // 最近一次网页登录声明的凭据名称。只在本次激活内跟踪，不额外保存地址或秘密。
+    account: Option<(String, Vec<String>)>,
     stores: Stores,
+}
+
+impl Entry {
+    fn renew(&mut self, at: u64) {
+        self.generation.revoke();
+        self.generation = SessionEpoch::default();
+        self.generation_since = at;
+    }
+
+    /// 普通响应更新无关字段时继续合并，不因刷新偏好而撤销整本书。
+    /// 若服务端改写或删除了已知登录凭据，则旧请求和动态图片不能沿用旧账号快照。
+    fn replaced_account(&self, updated: &Stores) -> bool {
+        let Some((origin, names)) = &self.account else {
+            return false;
+        };
+        fn values<'a>(
+            stores: &'a Stores,
+            origin: &str,
+            names: &[String],
+        ) -> Vec<(&'a str, &'a cookie_store::CookiePath, &'a str)> {
+            let mut fields: Vec<_> = stores
+                .get(origin)
+                .into_iter()
+                .flat_map(|jar| jar.iter_unexpired())
+                .filter(|c| names.iter().any(|name| name == c.name()))
+                .map(|c| (c.name(), &c.path, c.value()))
+                .collect();
+            fields.sort_unstable();
+            fields
+        }
+        values(&self.stores, origin, names) != values(updated, origin, names)
+    }
+}
+
+impl State {
+    /// 章节打开和登录都在脚本返回时才知道所需的账户。不能把旧章节绑定到中途登录的新账号。
+    fn checked_entry(
+        &mut self,
+        bank: &Sessions,
+        path: &Path,
+        checkpoint: &SessionCheckpoint,
+    ) -> Result<&mut Entry> {
+        ensure!(
+            Weak::ptr_eq(&checkpoint.bank, &Arc::downgrade(&bank.0))
+                && checkpoint.at >= self.floor
+                && !self
+                    .clears
+                    .iter()
+                    .any(|(p, at)| p == path && *at > checkpoint.at),
+            "stale_session"
+        );
+        let entry = self.entry(path)?;
+        ensure!(entry.generation_since <= checkpoint.at, "stale_session");
+        Ok(entry)
+    }
+
+    fn entry(&mut self, path: &Path) -> Result<&mut Entry> {
+        ensure!(!self.retired, "插件已停用");
+        if !self.entries.contains_key(path) {
+            ensure!(self.entries.len() < 32, "每个插件最多使用 32 个会话");
+            self.entries.insert(
+                path.to_owned(),
+                Entry {
+                    generation: SessionEpoch::default(),
+                    generation_since: 0,
+                    revision: 0,
+                    login: Weak::new(),
+                    account: None,
+                    stores: load(path)?,
+                },
+            );
+        }
+        Ok(self.entries.get_mut(path).unwrap())
+    }
 }
 
 pub(crate) struct Ticket {
     sessions: Sessions,
     path: PathBuf,
-    generation: Arc<()>,
+    generation: SessionEpoch,
     url: Url,
 }
 
+/// 动态图片只携带初始 URL 已匹配的 Cookie；每次重定向还要再次收窄路径和有效期。
+/// 不保留整个账户或 CookieStore，防止单张图片拉长其他站点凭据的生命周期。
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ImageCookie {
+    path: cookie_store::CookiePath,
+    expires_at: Option<time::OffsetDateTime>,
+    pair: String,
+}
+impl ImageCookie {
+    pub(crate) fn at(&self, url: &Url) -> Option<&str> {
+        (self.path.matches(url)
+            && self
+                .expires_at
+                .is_none_or(|t| t > time::OffsetDateTime::now_utc()))
+        .then_some(self.pair.as_str())
+    }
+}
+
 impl Sessions {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tick(&self) -> u64 {
+        self.0.clock.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn checkpoint(&self) -> SessionCheckpoint {
+        SessionCheckpoint {
+            bank: Arc::downgrade(&self.0),
+            at: self.0.clock.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn epoch(&self, name: &str, root: &str) -> Result<SessionEpoch> {
+        Ok(self
+            .state()
+            .entry(&session_path(name, root)?)?
+            .generation
+            .clone())
+    }
+
+    pub(crate) fn gallery_epoch(
+        &self,
+        name: &str,
+        root: &str,
+        checkpoint: &SessionCheckpoint,
+    ) -> Result<SessionEpoch> {
+        Ok(self
+            .state()
+            .checked_entry(self, &session_path(name, root)?, checkpoint)?
+            .generation
+            .clone())
+    }
+
+    /// 先在同一把锁下撤销所有旧请求，再在锁外通知 UI；回调可以安全重入宿主。
+    pub(crate) fn retire(&self) {
+        let mut state = self.state();
+        state.retired = true;
+        let entries = std::mem::take(&mut state.entries);
+        let wakes: Vec<_> = entries
+            .into_values()
+            .filter_map(|entry| {
+                let wake = LoginGate::revoke(entry.login);
+                entry.generation.revoke();
+                wake
+            })
+            .collect();
+        drop(state);
+        for wake in wakes {
+            wake();
+        }
+    }
+
     pub(crate) fn begin(
         &self,
         name: &str,
@@ -59,6 +268,37 @@ impl Sessions {
         Ok(self.lookup(name, root, url)?.1)
     }
 
+    pub(crate) fn image_cookies(
+        &self,
+        name: &str,
+        root: &str,
+        url: &Url,
+        epoch: &SessionEpoch,
+    ) -> Result<Vec<ImageCookie>> {
+        let mut state = self.state();
+        let entry = state.entry(&session_path(name, root)?)?;
+        ensure!(&entry.generation == epoch, "stale_session");
+        let Some(store) = entry.stores.get(&url.origin().ascii_serialization()) else {
+            return Ok(Vec::new());
+        };
+        let mut bytes = 0;
+        let mut items = Vec::new();
+        for c in store.matches(url) {
+            let pair = format!("{}={}", c.name(), c.value());
+            bytes += pair.len() + if items.is_empty() { 0 } else { 2 };
+            ensure!(bytes <= 16 << 10, "会话 Cookie 超过 16 KiB");
+            items.push(ImageCookie {
+                path: c.path.clone(),
+                expires_at: match c.expires {
+                    cookie_store::CookieExpiration::AtUtc(t) => Some(t),
+                    cookie_store::CookieExpiration::SessionEnd => None,
+                },
+                pair,
+            });
+        }
+        Ok(items)
+    }
+
     fn lookup(&self, name: &str, root: &str, url: &Url) -> Result<(Ticket, String)> {
         ensure!(
             url.scheme() == "https"
@@ -68,30 +308,9 @@ impl Sessions {
             "会话需要无账号的 HTTPS 地址"
         );
         let path = session_path(name, root)?;
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.contains_key(&path) {
-            ensure!(state.len() < 32, "每个插件最多使用 32 个会话");
-            state.insert(
-                path.clone(),
-                Entry {
-                    generation: Arc::default(),
-                    stores: load(&path)?,
-                },
-            );
-        }
-        let entry = &state[&path];
-        let mut cookie = String::new();
-        if let Some(store) = entry.stores.get(&url.origin().ascii_serialization()) {
-            for (key, value) in store.get_request_values(url) {
-                if !cookie.is_empty() {
-                    cookie.push_str("; ");
-                }
-                cookie.push_str(key);
-                cookie.push('=');
-                cookie.push_str(value);
-            }
-        }
-        ensure!(cookie.len() <= 16 << 10, "会话 Cookie 超过 16 KiB");
+        let mut state = self.state();
+        let entry = state.entry(&path)?;
+        let cookie = cookie_header(&entry.stores, url)?;
         Ok((
             Ticket {
                 sessions: self.clone(),
@@ -105,11 +324,29 @@ impl Sessions {
 
     pub(crate) fn clear(&self, name: &str, root: &str) -> Result<()> {
         let path = session_path(name, root)?;
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // 无须先解密：更换 Windows 用户、损坏或升级失败后仍能主动退出。
-        remove(&path)?;
-        state.remove(&path);
-        Ok(())
+        let mut state = self.state();
+        ensure!(!state.retired, "插件已停用");
+        let at = self.tick();
+        if state.clears.len() == 32 {
+            state.floor = state.clears.pop_front().unwrap().1;
+        }
+        state.clears.push_back((path.clone(), at));
+        let wake = state.entries.get_mut(&path).and_then(|entry| {
+            let wake = LoginGate::revoke(std::mem::take(&mut entry.login));
+            entry.renew(at);
+            entry.revision = at;
+            wake
+        });
+        // 删除失败也要撤销旧票据和登录窗，但保留与磁盘一致的旧数据并报告失败。
+        let result = remove(&path);
+        if result.is_ok() {
+            state.entries.remove(&path);
+        }
+        drop(state);
+        if let Some(wake) = wake {
+            wake();
+        }
+        result
     }
 }
 
@@ -119,54 +356,88 @@ impl Ticket {
         if !headers.contains_key(header::SET_COOKIE) {
             return Ok(());
         }
-        let mut state = self.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = state.get_mut(&self.path) else {
+        let mut state = self.sessions.state();
+        let Some(entry) = state.entries.get_mut(&self.path) else {
             return Ok(());
         };
-        if !Arc::ptr_eq(&entry.generation, &self.generation) {
+        if entry.generation != self.generation {
             return Ok(());
         }
         let mut updated = entry.stores.clone();
         let origin = self.url.origin().ascii_serialization();
         let jar = updated.entry(origin).or_default();
+        let mut changed = false;
         for value in headers.get_all(header::SET_COOKIE) {
             if let Ok(text) = value.to_str()
                 && text.len() <= 4096
             {
                 // 与浏览器一样忽略格式错误、无效域或已经过期的单个 Cookie。
-                let _ = jar.parse(text, &self.url);
+                changed |= jar.parse(text, &self.url).is_ok();
             }
         }
-        // 清除过期记录，尤其是服务器反复设置、删除不同名称时留下的过期项。
-        for store in updated.values_mut() {
-            if store.iter_any().any(|c| c.is_expired()) {
-                *store = CookieStore::from_cookies(
-                    store
-                        .iter_unexpired()
-                        .cloned()
-                        .map(Ok::<_, std::convert::Infallible>),
-                    false,
-                )?;
-            }
+        if !changed {
+            return Ok(());
         }
-        updated.retain(|_, store| store.iter_unexpired().next().is_some());
-        ensure!(
-            updated.len() <= 32
-                && updated
-                    .values()
-                    .map(|s| s.iter_unexpired().count())
-                    .sum::<usize>()
-                    <= 128,
-            "每个会话最多保存 32 个来源和 128 个 Cookie"
-        );
-        // 先保存再提交：写入失败时，内存状态与之前的加密文件仍一致。
+        compact(&mut updated)?;
+        // 普通 HTTP 响应仍可并发合并，只有已知的账号凭据被替换时才撤销其它普通请求。
         let bytes = persistent(&updated)?;
         if bytes != persistent(&entry.stores)? {
             save(&self.path, &bytes)?;
         }
+        let wake = LoginGate::revoke(std::mem::take(&mut entry.login));
+        entry.revision = self.sessions.tick();
+        if entry.replaced_account(&updated) {
+            entry.renew(entry.revision);
+        }
         entry.stores = updated;
+        drop(state);
+        if let Some(wake) = wake {
+            wake();
+        }
         Ok(())
     }
+}
+
+fn cookie_header(stores: &Stores, url: &Url) -> Result<String> {
+    let mut cookie = String::new();
+    if let Some(store) = stores.get(&url.origin().ascii_serialization()) {
+        for (key, value) in store.get_request_values(url) {
+            if !cookie.is_empty() {
+                cookie.push_str("; ");
+            }
+            cookie.push_str(key);
+            cookie.push('=');
+            cookie.push_str(value);
+        }
+    }
+    ensure!(cookie.len() <= 16 << 10, "会话 Cookie 超过 16 KiB");
+    Ok(cookie)
+}
+
+fn compact(updated: &mut Stores) -> Result<()> {
+    // 清除过期记录，尤其是服务器反复设置、删除不同名称时留下的过期项。
+    for store in updated.values_mut() {
+        if store.iter_any().any(|c| c.is_expired()) {
+            *store = CookieStore::from_cookies(
+                store
+                    .iter_unexpired()
+                    .cloned()
+                    .map(Ok::<_, std::convert::Infallible>),
+                false,
+            )?;
+        }
+    }
+    updated.retain(|_, store| store.iter_unexpired().next().is_some());
+    ensure!(
+        updated.len() <= 32
+            && updated
+                .values()
+                .map(|s| s.iter_unexpired().count())
+                .sum::<usize>()
+                <= 128,
+        "每个会话最多保存 32 个来源和 128 个 Cookie"
+    );
+    Ok(())
 }
 
 /// CookieStore 的 serde 实现只序列化未过期的持久项，不保存登录窗口期内的临时 Cookie。
@@ -181,7 +452,7 @@ fn persistent(stores: &Stores) -> Result<Vec<u8>> {
     serde_json::to_vec(&data).ok().context("无法保存会话")
 }
 
-fn session_path(name: &str, root: &str) -> Result<PathBuf> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         (1..=32).contains(&name.len())
             && name
@@ -189,6 +460,11 @@ fn session_path(name: &str, root: &str) -> Result<PathBuf> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
         "session 需为 1–32 个英文字母、数字、下划线或连字符"
     );
+    Ok(())
+}
+
+pub(crate) fn session_path(name: &str, root: &str) -> Result<PathBuf> {
+    validate_name(name)?;
     let dir = Path::new(root);
     ensure!(
         dir.is_absolute()
@@ -249,8 +525,13 @@ fn load(path: &Path) -> Result<Stores> {
 }
 
 fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, stage(path, bytes)?)
+}
+
+/// 登录在会话锁外完成加密、写临时文件和刷盘；只有 publish 需要与退出互斥。
+fn stage(path: &Path, bytes: &[u8]) -> Result<Option<tempfile::NamedTempFile>> {
     if bytes.is_empty() {
-        return remove(path);
+        return Ok(None);
     }
     check_path(path)?;
     let dir = path.parent().context("会话目录无效")?;
@@ -261,6 +542,14 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&sealed)?;
     tmp.as_file().sync_all()?;
+    Ok(Some(tmp))
+}
+
+fn publish(path: &Path, tmp: Option<tempfile::NamedTempFile>) -> Result<()> {
+    let Some(tmp) = tmp else {
+        return remove(path);
+    };
+    check_path(path)?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

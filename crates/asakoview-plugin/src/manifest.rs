@@ -1,8 +1,10 @@
 //! 一个插件占一个目录，清单文件为 plugin.toml。声明能力不等于已授权执行。
 //! 例：id = "quote"、name = "引用"、version = "1.0"、entry = "main.rhai"（每项一行）。
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -22,7 +24,126 @@ pub struct Command {
     pub id: String,
     pub title: String,
     pub entry: String,
+    #[serde(default)]
     pub placement: Vec<Placement>,
+}
+
+/// 动态图集只能回调清单指定的单一函数，网页和动作本身都不能选择脚本入口。
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GalleryProvider {
+    pub resolve: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy, Hash)]
+pub enum Anchor {
+    #[serde(rename = "reader.toolbar.more")]
+    ReaderToolbarMore,
+    #[serde(rename = "file.context")]
+    FileContext,
+    #[serde(rename = "selection.context")]
+    SelectionContext,
+    #[serde(rename = "status.trailing")]
+    StatusTrailing,
+    #[serde(rename = "palette")]
+    Palette,
+}
+
+/// 与 launcher 沿用相同的 command:id / view:id 写法，引用只在当前包内解析。
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone, Hash)]
+#[serde(try_from = "String")]
+pub enum ContributionTarget {
+    Command(String),
+    View(String),
+}
+
+impl TryFrom<String> for ContributionTarget {
+    type Error = &'static str;
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        match value.split_once(':') {
+            Some(("command", id)) if !id.is_empty() => Ok(Self::Command(id.into())),
+            Some(("view", id)) if !id.is_empty() => Ok(Self::View(id.into())),
+            _ => Err("target 应为 command:id 或 view:id"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ContributionContext<'a> {
+    /// 由真实点击对象提供；没有文档或不是文件时不用虚构类型和后缀。
+    pub kind: Option<&'a str>,
+    pub extension: Option<&'a str>,
+    pub has_selection: bool,
+    pub editable: bool,
+    pub is_local: bool,
+}
+
+/// 声明式插槽。过滤只读宿主快照，不为菜单、状态栏启动脚本或常驻 WebView。
+/// 拒绝过滤条件拼写错误，防止本应隐藏的入口无条件出现。
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Contribution {
+    pub anchor: Anchor,
+    pub target: ContributionTarget,
+    pub title: String,
+    #[serde(default)]
+    pub title_i18n: BTreeMap<String, String>,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    pub has_selection: Option<bool>,
+    pub editable: Option<bool>,
+    pub is_local: Option<bool>,
+}
+
+impl Contribution {
+    pub fn title_for(&self, locale: &str) -> &str {
+        self.title_i18n.get(locale).unwrap_or(&self.title)
+    }
+
+    pub fn matches(&self, ctx: &ContributionContext<'_>) -> bool {
+        let accepts = |list: &[String], value: Option<&str>| {
+            list.is_empty() || value.is_some_and(|v| list.iter().any(|s| s.eq_ignore_ascii_case(v)))
+        };
+        accepts(&self.kinds, ctx.kind)
+            && accepts(&self.extensions, ctx.extension)
+            && self.has_selection.is_none_or(|b| b == ctx.has_selection)
+            && self.editable.is_none_or(|b| b == ctx.editable)
+            && self.is_local.is_none_or(|b| b == ctx.is_local)
+    }
+
+    pub(crate) fn validate(&self, manifest: &Manifest) -> Result<()> {
+        let label = |s: &str| !s.trim().is_empty() && !s.chars().any(char::is_control);
+        ensure!(
+            label(&self.title)
+                && (self.group.is_empty() || label(&self.group))
+                && self
+                    .title_i18n
+                    .iter()
+                    .all(
+                        |(k, v)| matches!(k.as_str(), "zh-CN" | "zh-TW" | "en" | "ja") && label(v)
+                    ),
+            "无效的插槽标题、语言或分组"
+        );
+        ensure!(
+            self.kinds.iter().all(|s| label(s) && s.trim() == s)
+                && self.extensions.iter().all(|s| super::valid_extension(s)),
+            "无效的插槽过滤条件"
+        );
+        ensure!(
+            match &self.target {
+                ContributionTarget::Command(id) => manifest.commands.iter().any(|c| c.id == *id),
+                ContributionTarget::View(id) => manifest.views.iter().any(|v| v.id == *id),
+            },
+            "插槽引用的本包命令或视图不存在"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -128,15 +249,30 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub commands: Vec<Command>,
+    pub gallery_provider: Option<GalleryProvider>,
+    #[serde(default)]
+    pub contributions: Vec<Contribution>,
     #[serde(default)]
     pub hooks: Hooks,
 }
 impl Manifest {
     pub fn scripted(&self) -> bool {
         self.entry.is_some()
+            || self.gallery_provider.is_some()
             || !self.commands.is_empty()
             || self.hooks.entries().next().is_some()
             || self.views.iter().any(|v| v.handler.is_some())
+    }
+    /// 供宿主 grant 的能力数组使用。旧包保持数组原样，新能力不混入页面权限白名单。
+    pub fn grant_capabilities(&self) -> Cow<'_, [String]> {
+        let mut summary = Cow::Borrowed(self.capabilities.as_slice());
+        if self.gallery_provider.is_some() {
+            summary.to_mut().push("gallery_provider".into());
+        }
+        if !self.contributions.is_empty() {
+            summary.to_mut().push("contributions".into());
+        }
+        summary
     }
     pub fn snapshot(&self) -> Snapshot {
         self.context.unwrap_or(if self.api == 1 {

@@ -214,9 +214,53 @@ pub fn read_mode(
             file.read_exact(&mut buf[..n])?;
             let tail = &buf[2..n];
             let extra = match enc {
-                Utf16Le if buf.starts_with(&[13, 0, 10, 0]) => 2,
-                Utf16Be if buf.starts_with(&[0, 13, 0, 10]) => 2,
+                // UTF-16 必须按完整码元分派，绝不能落入下面的单字节 CRLF 分支。
+                Utf16Le | Utf16Be => {
+                    let pair = if enc == Utf16Le {
+                        [13, 0, 10, 0]
+                    } else {
+                        [0, 13, 0, 10]
+                    };
+                    let high = buf[usize::from(enc == Utf16Le)];
+                    if buf[..n].starts_with(&pair) {
+                        2
+                    } else if high & 0xfc == 0xd8 {
+                        continuation(tail, enc)
+                    } else {
+                        0
+                    }
+                }
                 _ if buf[1] == 13 && tail.first() == Some(&10) => 1,
+                Big5 | ShiftJis | EucKr => {
+                    // 合法双字节串中，最近一个「不能作首字节」的字节之后必为
+                    // 字符边界。向前连续数首字节候选，奇数才需要借一个尾字节。
+                    // Shift-JIS 半角片假名是单字节，不能按最高位判断。
+                    let lead = |b: u8| match enc {
+                        ShiftJis => matches!(b, 0x81..=0x9f | 0xe0..=0xfc),
+                        _ => matches!(b, 0x81..=0xfe),
+                    };
+                    let valid_tail = match enc {
+                        Big5 => matches!(tail[0], 0x40..=0x7e | 0xa1..=0xfe),
+                        ShiftJis => matches!(tail[0], 0x40..=0x7e | 0x80..=0xfc),
+                        _ => matches!(tail[0], 0x41..=0x5a | 0x61..=0x7a | 0x81..=0xfe),
+                    };
+                    if !valid_tail || !lead(buf[1]) {
+                        return Ok(0);
+                    }
+                    let mut pos = at;
+                    let mut block = [0u8; 4096];
+                    while pos > 0 {
+                        let len = pos.min(block.len() as u64) as usize;
+                        pos -= len as u64;
+                        file.seek(SeekFrom::Start(pos))?;
+                        file.read_exact(&mut block[..len])?;
+                        if let Some(j) = block[..len].iter().rposition(|&b| !lead(b)) {
+                            pos += j as u64 + 1;
+                            break;
+                        }
+                    }
+                    ((at - pos) % 2) as usize
+                }
                 Gb18030 => {
                     // GB 的尾字节也可能是首字节，不能靠高位猜。在最近 ASCII
                     // 同步点后逐个跳过双/四字节字符；纯双字节连续区按奇偶定位。
@@ -271,12 +315,14 @@ pub fn read_mode(
             file.by_ref().take(extra as u64).read_to_end(&mut bytes)?;
         }
         let bytes = &bytes[begin..];
-        asakoview_text::decode_with(bytes, enc).unwrap_or_else(|_| asakoview_text::DecodedText {
-            text: String::from_utf8_lossy(bytes)
-                .replace('\0', "·")
-                .replace("\r\n", "\n")
-                .replace('\r', "\n"),
-            format: Default::default(),
+        asakoview_text::decode_chunk_with(bytes, enc, offset == 0).unwrap_or_else(|_| {
+            asakoview_text::DecodedText {
+                text: String::from_utf8_lossy(bytes)
+                    .replace('\0', "·")
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+                format: Default::default(),
+            }
         })
     };
     doc.format.lossy = true;
@@ -352,6 +398,7 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.line))
+                    .active(move |s| s.bg(t.accent).text_color(t.surface))
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.modal = Modal::None;
@@ -390,6 +437,8 @@ impl WorkspaceWindow {
                             .id("copy-open-error")
                             .cursor_pointer()
                             .text_color(t.accent)
+                            .hover(move |s| s.bg(t.soft))
+                            .active(move |s| s.bg(t.line))
                             .child(tr("复制原始诊断"))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
@@ -427,6 +476,8 @@ impl WorkspaceWindow {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .bg(t.soft)
+                                .hover(move |s| s.bg(t.line))
+                                .active(move |s| s.bg(t.accent).text_color(t.surface))
                                 .child(label)
                                 .on_click(
                                     cx.listener(move |this, _, w, cx| this.open_block(n, w, cx)),
@@ -447,6 +498,8 @@ impl WorkspaceWindow {
                         d.child(controls).child(
                             div()
                                 .id("chunk-bar")
+                                .hover(move |s| s.bg(t.muted))
+                                .active(move |s| s.bg(t.ink))
                                 .h(px(12.))
                                 .rounded_md()
                                 .bg(t.line)
@@ -613,6 +666,59 @@ fn inherited_gb18030_four_byte_and_crlf() -> anyhow::Result<()> {
             },
         )?;
         assert_eq!(first.text + next.buf.text(), source.replace("\r\n", "\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn split_matches_whole_in_both_directions() -> anyhow::Result<()> {
+    use asakoview_text::TextEncoding::*;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("boundary");
+    let check = |enc, bytes: Vec<u8>| -> anyhow::Result<()> {
+        let whole = asakoview_text::decode_with(&bytes, enc)?;
+        std::fs::write(&path, &bytes)?;
+        let mut out = String::new();
+        for page in (0..bytes.len().div_ceil(CHUNK as usize)).rev() {
+            let (part, _) = read_text(&path, Some(enc), Some(page as u64))?;
+            assert!(part.format.lossy);
+            out.insert_str(0, &part.text);
+        }
+        assert_eq!(whole.text, out, "{enc:?}");
+        Ok(())
+    };
+    for enc in [Utf16Le, Utf16Be] {
+        for end in ["അ上", "不ਕ", "\r\n", "🌙", "a\u{feff}"] {
+            let text = format!("\u{feff}{}{end}x", "a".repeat(CHUNK as usize / 2 - 2));
+            check(
+                enc,
+                text.encode_utf16()
+                    .flat_map(|v| {
+                        if enc == Utf16Le {
+                            v.to_le_bytes()
+                        } else {
+                            v.to_be_bytes()
+                        }
+                    })
+                    .collect(),
+            )?;
+        }
+    }
+    check(
+        Utf8Bom,
+        format!("\u{feff}{}\u{feff}x", "a".repeat(CHUNK as usize - 3)).into_bytes(),
+    )?;
+    for (enc, codec, ch) in [
+        (Big5, encoding_rs::BIG5, "中"),
+        (ShiftJis, encoding_rs::SHIFT_JIS, "あ"),
+        (EucKr, encoding_rs::EUC_KR, "한"),
+    ] {
+        for prefix in ["", "a", if enc == ShiftJis { "ｶ" } else { "b" }] {
+            let source = format!("{prefix}{}x", ch.repeat(CHUNK as usize + 1));
+            let (bytes, _, errors) = codec.encode(&source);
+            assert!(!errors);
+            check(enc, bytes.into_owned())?;
+        }
     }
     Ok(())
 }

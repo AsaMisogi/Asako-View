@@ -3,6 +3,30 @@
 use super::*;
 use asakoview_text::{FileFormat, SyntaxLang, TextEncoding};
 use std::rc::Rc;
+/// 路径和用户确认时的版本一起传递。None 是「只许新建」，不是「到写入时再看」。
+pub struct Destination {
+    pub path: PathBuf,
+    pub baseline: Option<storage::Version>,
+}
+impl Destination {
+    pub fn picked(path: PathBuf, appended: bool) -> std::io::Result<Self> {
+        let baseline = if appended {
+            None
+        } else {
+            storage::version(&path)?
+        };
+        Ok(Self { path, baseline })
+    }
+}
+
+/// 比较键负责常规路径，真实路径再挡住目录联接、符号链接和 .. 别名。
+pub fn same_original(old: &Path, new: &Path) -> bool {
+    file_key(old) == file_key(new)
+        || std::fs::canonicalize(new).is_ok_and(|target| {
+            std::fs::canonicalize(old).is_ok_and(|source| file_key(&source) == file_key(&target))
+        })
+}
+
 pub fn failure(e: &anyhow::Error) -> String {
     if e.is::<FileIssue>() || e.is::<asakoview_office::WriteIssue>() {
         let mut reason = diagnostics::reason(e);
@@ -417,6 +441,7 @@ impl WorkspaceWindow {
                     .when(!disabled, |b| {
                         b.cursor_pointer()
                             .hover(|s| s.opacity(0.78))
+                            .active(|s| s.opacity(0.60))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if n == 3 {
                                     return this.export_local(w, cx);
@@ -531,7 +556,14 @@ impl WorkspaceWindow {
             && !legacy
             && let Some(path) = path
         {
-            return self.write_text(id, file, path, None, w, cx);
+            let baseline = match file.borrow().stamp {
+                Some(s) => Some(s.version()),
+                None => match storage::version(&path) {
+                    Ok(v) => v,
+                    Err(e) => return self.save_error(failure(&e.into()), cx),
+                },
+            };
+            return self.write_text(id, file, Destination { path, baseline }, None, w, cx);
         }
         let dir = path
             .as_deref()
@@ -549,7 +581,9 @@ impl WorkspaceWindow {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, w, cx| match result {
                 Ok(Some(mut path)) => {
-                    if path.extension().is_none() && DocumentKind::from_path(&path).is_none() {
+                    let appended =
+                        path.extension().is_none() && DocumentKind::from_path(&path).is_none();
+                    if appended {
                         let suggested = file.borrow().title();
                         let ext = match file.borrow().kind {
                             DocumentKind::Word => "docx",
@@ -557,11 +591,14 @@ impl WorkspaceWindow {
                             _ => suggested.rsplit_once('.').map_or("txt", |(_, ext)| ext),
                         };
                         path.set_extension(ext);
-                        if path.exists() {
+                        if path.try_exists().unwrap_or(true) {
                             return this.save_error(tr("同名文件已存在，请指定完整文件名"), cx);
                         }
                     }
-                    this.write_text(id, file, path, export, w, cx)
+                    match Destination::picked(path, appended) {
+                        Ok(target) => this.write_text(id, file, target, export, w, cx),
+                        Err(e) => this.save_error(failure(&e.into()), cx),
+                    }
                 }
                 Ok(None) => {
                     this.closing = None;
@@ -576,7 +613,7 @@ impl WorkspaceWindow {
         &mut self,
         id: TabId,
         file: SharedFile,
-        path: PathBuf,
+        Destination { path, baseline }: Destination,
         export: Option<TextEncoding>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -615,16 +652,12 @@ impl WorkspaceWindow {
             return self.save_error(tr("另一个文档正在使用这个路径"), cx);
         }
         let mut f = file.borrow_mut();
+        let original = (export.is_some() || f.format.lossy)
+            && f.path
+                .as_deref()
+                .is_some_and(|old| same_original(old, &path));
         let format = if let Some(encoding) = export {
-            if f.path.is_some()
-                && (f.key == key
-                    || std::fs::canonicalize(&path).ok().is_some_and(|p| {
-                        f.path
-                            .as_ref()
-                            .and_then(|old| std::fs::canonicalize(old).ok())
-                            == Some(p)
-                    }))
-            {
+            if original {
                 return self.save_error(tr("副本不能覆盖原文件，请选择其他路径"), cx);
             }
             FileFormat {
@@ -633,7 +666,7 @@ impl WorkspaceWindow {
                 ..f.format.clone()
             }
         } else if f.format.lossy {
-            if f.key == key {
+            if original {
                 return self
                     .save_error(tr("原文解码有损，请用 Ctrl+Shift+S 另存为 UTF-8 副本"), cx);
             }
@@ -641,12 +674,11 @@ impl WorkspaceWindow {
         } else {
             f.format.clone()
         };
-        let baseline = match f.stamp.filter(|_| f.key == key) {
-            Some(s) => Some(s.version()),
-            None => match storage::version(&path) {
-                Ok(b) => b,
-                Err(e) => return self.save_error(failure(&e.into()), cx),
-            },
+        // 选回原文件时仍以打开时的版本为准，不能覆盖其他程序刚修改的内容。
+        let baseline = if baseline.is_some() && f.key == key {
+            f.stamp.map(|stamp| stamp.version()).or(baseline)
+        } else {
+            baseline
         };
         f.saving = true;
         f.buf.end_edit_group();
@@ -868,4 +900,30 @@ mod tests {
         a.sessions.remove(&1);
         assert_eq!(plan.next(&nav, &a), Some(2));
     }
+}
+
+#[test]
+fn appended_target_never_upgrades_to_overwrite() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("new.txt");
+    std::fs::write(&path, "other")?;
+    let target = Destination::picked(path.clone(), true)?;
+    assert_eq!(
+        asakoview_pdf::SaveTargetExpectation::from(target.baseline),
+        asakoview_pdf::SaveTargetExpectation::CreateNewOnly
+    );
+    assert!(
+        asakoview_text::encoding::save_version(
+            &path,
+            "mine",
+            &FileFormat::default(),
+            target.baseline
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, "other");
+    assert!(Destination::picked(path.clone(), false)?.baseline.is_some());
+    std::fs::create_dir(dir.path().join("nested"))?;
+    assert!(same_original(&path, &dir.path().join("nested/../new.txt")));
+    Ok(())
 }

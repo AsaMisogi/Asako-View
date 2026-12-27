@@ -43,11 +43,15 @@ fn dismiss(live: bool, t: Theme) -> Stateful<Div> {
         .justify_center()
         .rounded_md()
         .child(icon("close", 14.).text_color(t.muted))
-        .when(live, |r| r.cursor_pointer().hover(move |s| s.bg(t.chrome)))
+        .when(live, |r| {
+            r.cursor_pointer()
+                .hover(move |s| s.bg(t.chrome))
+                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+        })
 }
 
 impl market::Panel {
-    fn dismiss_result(&mut self) {
+    pub(crate) fn dismiss_result(&mut self) {
         if !self.busy {
             self.note.clear();
             self.completed = None;
@@ -205,9 +209,12 @@ impl WorkspaceWindow {
                     .when(!compact, |d| d.child(icon(name, 16.).text_color(color)))
                     .child(label)
                     .when(live && !selected, |d| {
-                        d.cursor_pointer().hover(move |s| s.bg(t.chrome)).on_click(
-                            cx.listener(move |v, _, w, cx| v.switch_market(market, w, cx)),
-                        )
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(t.chrome))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.switch_market(market, w, cx)),
+                            )
                     }),
             );
         }
@@ -412,7 +419,7 @@ impl WorkspaceWindow {
         let generation = mods.generation;
         let directory = mods.catalog.installed[index].plugin.directory.clone();
         let path = directory.display().to_string();
-        let ready = live && !self.market.busy && !mods.loading;
+        let ready = live && !self.market.busy && !mods.loading && mods.cleaning.is_empty();
         let removable = market::removable(index, cx);
         row()
             .gap_2()
@@ -428,11 +435,32 @@ impl WorkspaceWindow {
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(move |d| d.text_color(t.accent))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .tooltip(move |_, cx| cx.new(|_| Tip::text(path.clone())).into())
                             .on_click(move |_, _, cx| cx.reveal_path(&directory))
                     }),
             )
             .child(self.update_controls(index, live, cx))
+            .when(
+                mods.catalog.installed[index].plugin.manifest.api == 2
+                    && app(cx).data_dir.is_some(),
+                |d| {
+                    d.child(
+                        button(tr("清理插件数据"), ready, false, t)
+                            .id(("clear-data", index))
+                            .h(px(28.))
+                            .text_color(t.muted)
+                            .when(ready, |b| {
+                                b.on_click(cx.listener(move |v, _, _, cx| {
+                                    if app(cx).mods.generation == generation {
+                                        v.market.dismiss_choices();
+                                        v.clear_plugin_data(index, cx);
+                                    }
+                                }))
+                            }),
+                    )
+                },
+            )
             .when(removable, |d| {
                 d.child(
                     button(tr("卸载"), ready, false, t)
@@ -461,6 +489,7 @@ impl WorkspaceWindow {
             Install(usize),
             Upgrade,
             Remove(usize),
+            Clear(usize),
         }
         let t = theme(cx);
         let m = &self.market;
@@ -499,18 +528,33 @@ impl WorkspaceWindow {
                 .find(|(_, p)| &p.plugin.manifest.id == id)
         });
         let install = m.confirm.and_then(|i| m.items.get(i).map(|item| (i, item)));
-        if let Some((op, title, hint, confirm)) = remove
-            .map(|(i, p)| {
+        let clear = m.clearing.and_then(|i| {
+            mods.catalog.installed.get(i).map(|item| {
                 (
-                    Confirm::Remove(i),
+                    Confirm::Clear(i),
                     format!(
                         "{}   ·   {}",
-                        p.plugin.manifest.name,
-                        p.plugin.directory.display()
+                        item.plugin.manifest.name, item.plugin.manifest.id
                     ),
-                    tr("将删除整个插件文件夹，保留单独存放的插件数据。"),
-                    tr("确认卸载"),
+                    tr("停用插件，永久删除其私有文件、缓存和登录状态。保留插件本体。"),
+                    tr("确认清理"),
                 )
+            })
+        });
+        if let Some((op, title, hint, confirm)) = clear
+            .or_else(|| {
+                remove.map(|(i, p)| {
+                    (
+                        Confirm::Remove(i),
+                        format!(
+                            "{}   ·   {}",
+                            p.plugin.manifest.name,
+                            p.plugin.directory.display()
+                        ),
+                        tr("将删除整个插件文件夹，保留单独存放的插件数据。"),
+                        tr("确认卸载"),
+                    )
+                })
             })
             .or_else(|| {
                 m.upgrade.as_ref().map(|upgrade| {
@@ -539,7 +583,7 @@ impl WorkspaceWindow {
                 })
             })
         {
-            let uninstall = matches!(op, Confirm::Remove(_));
+            let uninstall = matches!(op, Confirm::Remove(_) | Confirm::Clear(_));
             let color = if uninstall { danger } else { t.accent };
             let generation = mods.generation;
             let enabled = live && !m.busy && !mods.loading;
@@ -591,6 +635,11 @@ impl WorkspaceWindow {
                                             return;
                                         }
                                         match op {
+                                            Confirm::Clear(index)
+                                                if v.market.clearing == Some(index) =>
+                                            {
+                                                v.clear_plugin_data(index, cx)
+                                            }
                                             Confirm::Remove(index) => v.uninstall_plugin(index, cx),
                                             Confirm::Install(index)
                                                 if v.market.confirm == Some(index) =>
@@ -709,6 +758,7 @@ impl WorkspaceWindow {
                 let tip = format!("{}   ·   {source}", tr("定位插件"));
                 r.cursor_pointer()
                     .hover(move |s| s.text_color(t.ink))
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
                     .on_click(cx.listener(move |v, _, w, cx| v.locate_plugin(id.clone(), w, cx)))
             })
@@ -943,6 +993,10 @@ impl WorkspaceWindow {
                         .child(
                             div()
                                 .id(("repo", i))
+                                .when(live, |r| {
+                                    r.hover(|s| s.underline())
+                                        .active(move |s| s.text_color(t.ink))
+                                })
                                 .min_w_0()
                                 .truncate()
                                 .text_color(t.accent)

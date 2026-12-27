@@ -56,8 +56,8 @@ pub fn signature(live: bool, about: bool, cx: &Cx) -> Div {
                 .child(label)
                 .when(live, |r| {
                     r.cursor_pointer()
-                        .hover(move |s| s.bg(t.soft).text_color(t.ink))
-                        .active(move |s| s.bg(t.line))
+                        .hover(move |s| s.bg(t.soft).text_color(t.ink).underline())
+                        .active(move |s| s.bg(t.line).text_color(t.ink))
                         .tooltip(move |_, cx| cx.new(|_| Tip::text(url.into())).into())
                         .on_click(move |_, _, cx| cx.open_url(url))
                 }),
@@ -129,7 +129,7 @@ impl WorkspaceWindow {
             }))
     }
 
-    fn forget_recent(&mut self, all: bool, cx: &mut Cx) {
+    pub(crate) fn forget_recent(&mut self, all: bool, cx: &mut Cx) {
         self.modal = Modal::None;
         if app(cx).blocked() {
             return;
@@ -143,40 +143,6 @@ impl WorkspaceWindow {
         }
         a.save();
         cx.refresh_windows();
-    }
-
-    pub fn recent_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
-        let t = theme(cx);
-        let dims = w.viewport_size();
-        let width = px(208. * prefs(cx).ui_font_scale.max(1.));
-        panel(t)
-            .absolute()
-            .left(p.x.min(dims.width - width - px(8.)).max(px(8.)))
-            .top(p.y.min(dims.height - px(94.)).max(px(8.)))
-            .w(width)
-            .p(px(6.))
-            .child(
-                row()
-                    .id("remove-recent")
-                    .when(app(cx).test, |r| {
-                        r.relative().child(self.probe_exact(smoke::REMOVE_RECENT))
-                    })
-                    .h(px(34.))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.soft))
-                    .child(tr("从最近列表移除"))
-                    .on_click(cx.listener(|this, _, _, cx| this.forget_recent(false, cx))),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(t.muted)
-                    .text_size(ui_size(12.))
-                    .child(tr("仅移除记录，不删除原文件")),
-            )
     }
 
     fn recent(
@@ -376,9 +342,13 @@ impl WorkspaceWindow {
                 MouseButton::Right,
                 cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.recent_target = remove.clone();
-                    this.modal = Modal::Recent(e.position);
-                    cx.notify();
+                    this.show_popup(
+                        overlays::context::Source::Recent,
+                        e.position,
+                        Some(remove.clone()),
+                        None,
+                        cx,
+                    );
                 }),
             )
             .on_click(
@@ -483,7 +453,7 @@ impl WorkspaceWindow {
                         .child(div().size(px(7.)).rounded_full().bg(t.accent))
                         .child(label)
                         .child(icon("next", 13.))
-                        .on_click(cx.listener(|this, _, w, cx| this.view_update(w, cx))),
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
                 )
             })
             .child(
@@ -504,6 +474,7 @@ impl WorkspaceWindow {
                     .border_color(t.line)
                     .shadow_sm()
                     .hover(move |s| s.border_color(mix(t.line, t.accent, 0.58)).shadow_md())
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(
                         col()
                             .id("drop-zone")
@@ -520,6 +491,7 @@ impl WorkspaceWindow {
                             .cursor_pointer()
                             .bg(mix(t.elevated, t.soft, 0.28))
                             .hover(move |s| s.bg(t.soft).border_color(t.accent))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .child(
                                 row()
                                     .gap(px(9.))
@@ -687,6 +659,7 @@ impl WorkspaceWindow {
                             .text_color(t.muted)
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.soft).text_color(t.accent))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .child(tr("清空最近列表"))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 let answer = w.prompt(

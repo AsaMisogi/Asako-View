@@ -22,28 +22,61 @@ const FILE_LIMIT: u64 = 128 << 20;
 
 /// 路由只作用于本次 API 请求或本章图片，绝不修改连接池或进程的默认代理。
 /// direct 与省略不同：前者明确直连，后者沿用宿主为插件选择的默认设置。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub(crate) enum Route {
+#[derive(Clone, Default, Eq, PartialEq, Hash)]
+pub enum ProxyPlan {
     #[default]
     Default,
     Direct,
-    Proxy(ureq::Proxy),
+    Proxy(ProxyEndpoint),
 }
 
-impl Route {
-    pub(crate) fn parse(value: Option<rhai::Dynamic>) -> Result<Self> {
-        let Some(value) = value else {
+/// 唯一构造路径为 ProxyPlan::parse；不向调用者暴露可带用户名、口令和绕过规则的代理对象。
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct ProxyEndpoint(pub(crate) ureq::Proxy);
+
+impl ProxyEndpoint {
+    pub fn scheme(&self) -> &str {
+        self.0.uri().scheme_str().unwrap()
+    }
+    pub fn host(&self) -> &str {
+        self.0.host()
+    }
+    pub fn port(&self) -> u16 {
+        self.0.port()
+    }
+}
+
+impl std::fmt::Debug for ProxyPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Default => "Default",
+            Self::Direct => "Direct",
+            Self::Proxy(_) => "Proxy(<redacted>)",
+        })
+    }
+}
+
+const INVALID_PROXY: &str = "proxy 应为 direct 或无凭据的 HTTP(S) 代理地址";
+impl ProxyPlan {
+    pub(crate) fn from_dynamic(value: Option<rhai::Dynamic>) -> Result<Self> {
+        let raw = value
+            .map(|v| v.into_string().ok().context(INVALID_PROXY))
+            .transpose()?;
+        Self::parse(raw.as_deref())
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        let Some(raw) = raw else {
             return Ok(Self::Default);
         };
-        const INVALID: &str = "proxy 应为 direct 或无凭据的 HTTP(S) 代理地址";
-        let raw = value.into_immutable_string().ok().context(INVALID)?;
+        const INVALID: &str = INVALID_PROXY;
         if raw == "direct" {
             return Ok(Self::Direct);
         }
         // URL 解析前先拒绝路径、用户信息和空端口，防止解析器将非法配置“修正”为别的地址。
         let (scheme, authority) = raw
             .strip_suffix('/')
-            .unwrap_or(&raw)
+            .unwrap_or(raw)
             .split_once("://")
             .context(INVALID)?;
         ensure!(
@@ -51,15 +84,53 @@ impl Route {
                 && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
                 && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
                 && !authority.is_empty()
-                && !authority.contains(['/', '\\', '@', '?', '#'])
+                && !authority.contains(['/', '\\', '@', '?', '#', '*'])
                 && !authority.ends_with(':'),
             INVALID
         );
-        let url = Url::parse(&raw).ok().context(INVALID)?;
-        ensure!(url.has_host() && url.port() != Some(0), INVALID);
-        Ok(Self::Proxy(
+        let url = Url::parse(raw).ok().context(INVALID)?;
+        // 只交出可安全表达为单个代理端点的规范主机，不接受代理列表或规则分隔符。
+        ensure!(valid_host(&url) && url.port() != Some(0), INVALID);
+        Ok(Self::Proxy(ProxyEndpoint(
             ureq::Proxy::new(url.as_str()).ok().context(INVALID)?,
-        ))
+        )))
+    }
+
+    /// 登录窗按实际目标查询宿主路由（包括环境和 Windows 手动代理的例外）。
+    /// 仅给单个 URL 做决定；若同一浏览器环境无法落实各目标的路由，宿主必须拒绝导航。
+    /// 不可将含认证信息或不支持的代理降级到直连。
+    pub fn for_url(&self, target: &str) -> Result<Self> {
+        let url = address(target, None)?;
+        if !matches!(self, Self::Default) {
+            return Ok(self.clone());
+        }
+        let Some(p) = default_proxy() else {
+            return Ok(Self::Direct);
+        };
+        if p.is_no_proxy(&url.as_str().parse().ok().context("HTTPS 地址无效")?) {
+            return Ok(Self::Direct);
+        }
+        const UNSUPPORTED: &str = "登录窗口无法应用默认代理";
+        ensure!(
+            p.username().is_none() && p.password().is_none(),
+            UNSUPPORTED
+        );
+        Self::parse(Some(&p.uri().to_string()))
+            .ok()
+            .context(UNSUPPORTED)
+    }
+}
+
+pub(crate) fn valid_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            !host.trim_end_matches('.').is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -131,7 +202,7 @@ fn manual_proxy(server: &str, bypass: &str) -> Option<ureq::Proxy> {
     } else {
         format!("http://{authority}")
     };
-    let Route::Proxy(proxy) = Route::parse(Some(uri.into())).ok()? else {
+    let ProxyPlan::Proxy(ProxyEndpoint(proxy)) = ProxyPlan::parse(Some(&uri)).ok()? else {
         return None;
     };
     let mut config = ureq::Proxy::builder(proxy.protocol())
@@ -151,10 +222,15 @@ fn manual_proxy(server: &str, bypass: &str) -> Option<ureq::Proxy> {
     config.build().ok()
 }
 
-pub(crate) fn client() -> Agent {
-    let builder = Agent::config_builder();
+fn default_proxy() -> Option<ureq::Proxy> {
+    let env = ureq::Proxy::try_from_env();
     #[cfg(windows)]
-    let builder = builder.proxy(ureq::Proxy::try_from_env().or_else(system_proxy));
+    let env = env.or_else(system_proxy);
+    env
+}
+
+pub(crate) fn client() -> Agent {
+    let builder = Agent::config_builder().proxy(default_proxy());
     builder
         .user_agent(concat!("AsakoView/", env!("CARGO_PKG_VERSION")))
         // 除初始地址外，重定向的每一跳也由传输层检查，禁止降级到明文 HTTP。
@@ -319,6 +395,48 @@ pub(super) fn register(
 mod tests {
     use super::*;
     use std::{fs, io};
+
+    #[test]
+    fn proxy_plans_are_strict_redacted_and_do_not_fall_back() -> Result<()> {
+        assert_eq!(ProxyPlan::parse(None)?, ProxyPlan::Default);
+        assert_eq!(ProxyPlan::parse(Some("direct"))?, ProxyPlan::Direct);
+        for (raw, scheme, host, port) in [
+            ("https://SECRET.test/", "https", "secret.test", 443),
+            ("http://[::1]:9000", "http", "[::1]", 9000),
+            ("http://localhost", "http", "localhost", 80),
+        ] {
+            let plan = ProxyPlan::parse(Some(raw))?;
+            let ProxyPlan::Proxy(p) = &plan else { panic!() };
+            assert_eq!((p.scheme(), p.host(), p.port()), (scheme, host, port));
+            assert_eq!(plan.for_url("https://site.test/")?, plan);
+            assert_eq!(format!("{plan:?}"), "Proxy(<redacted>)");
+        }
+        for bad in [
+            "",
+            "direct ",
+            "https://@secret",
+            "socks://secret",
+            "https://secret:0",
+            "http://secret:",
+            "http://secret:99999",
+            "http://secret#",
+            "http://secret//",
+            "http://secret/..",
+            "http://secret?x",
+            "http://secret;direct",
+            "http://*.secret",
+            "http://%2A.secret",
+            "http://a:b@secret",
+        ] {
+            assert!(
+                !ProxyPlan::parse(Some(bad))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secret")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_requests_without_starting_network() -> Result<()> {

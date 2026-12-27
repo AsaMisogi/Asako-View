@@ -5,7 +5,10 @@ const
   ShellFile = 'asakoview_shell-{#Version}.dll';
   SetupExit = $8000 + 42;  { 与 tray.rs 的 SETUP_EXIT 对应 }
 var
-  KeepShell: Boolean;
+  KeepShell, HandedOff: Boolean;
+  UpgradeToken: String;
+  InstallLock: NativeInt;
+  LockedDir: String;
 
 function OpenExisting(Path: String; Access, Share: Cardinal; Security: NativeInt;
   Creation, Attributes: Cardinal; Template: NativeInt): NativeInt;
@@ -23,6 +26,125 @@ function ImagePath(H: NativeInt; Flags: Cardinal; Path: String; var Count: Cardi
 function AskTray(W: HWND; Msg: Cardinal; Param: NativeUInt; Data: NativeInt;
   Flags, Timeout: Cardinal; var Reply: NativeUInt): NativeInt;
   external 'SendMessageTimeoutW@user32.dll stdcall';
+
+function UpgradeEvent(Access: Cardinal; Inherit: Boolean; Name: String): NativeInt;
+  external 'OpenEventW@kernel32.dll stdcall';
+function NotifyReader(H: NativeInt): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function WaitReader(H: NativeInt; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+
+function ManualSetup: Boolean;
+begin
+  Result := UpgradeToken = '';
+end;
+
+function InitializeSetup: Boolean;
+var
+  I, J: Integer;
+  S: String;
+begin
+  Result := False;
+  for I := 1 to ParamCount do begin
+    S := ParamStr(I);
+    if Pos('/ASVUPDATE=', Uppercase(S)) = 1 then begin
+      if not ManualSetup then Exit;
+      UpgradeToken := Copy(S, 12, Length(S));
+      if Length(UpgradeToken) <> 32 then Exit;
+      for J := 1 to 32 do
+        if Pos(UpgradeToken[J], '0123456789abcdef') = 0 then Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := not ManualSetup and ((PageID = wpSelectDir) or (PageID = wpSelectTasks)
+    or (PageID = wpWelcome) or (PageID = wpFinished));
+end;
+
+function ValidTarget(const Dir: String): Boolean;
+var
+  Existing: String;
+  Current, Target: Int64;
+begin
+  Result := False;
+  if not ManualSetup then begin
+    if not ExistingInstall(Existing) then Exit;
+    if CompareText(AddBackslash(Existing), Dir) <> 0 then Exit;
+  end;
+  { 助手可能多年未更新；拒绝降级依据是当前目录的主程序 PE，而非旧卸载记录。
+    手工安装仍允许同版修复；受控更新只能升版。 }
+  if not FileExists(Dir + ReaderFile) then begin
+    Result := ManualSetup;
+    Exit;
+  end;
+  if not GetPackedVersion(Dir + ReaderFile, Current) then Exit;
+  if not StrToVersion('{#Version}.0', Target) then Exit;
+  Result := (ComparePackedVersion(Current, Target) < 0) or
+    (ManualSetup and (ComparePackedVersion(Current, Target) = 0));
+end;
+
+function TakeLock(const Dir: String): Boolean;
+begin
+  { 与 Rust 维护助手共用路径。独占打开与两个方向的共享检查互斥，不依赖锁文件是否残留。 }
+  if (InstallLock <> 0) and (InstallLock <> -1) then begin
+    if CompareText(LockedDir, Dir) = 0 then begin
+      Result := True;
+      Exit;
+    end;
+    ReleaseHandle(InstallLock);
+    InstallLock := 0;
+  end;
+  if not DirExists(Dir) then begin
+    Result := ManualSetup;
+    Exit;
+  end;
+  InstallLock := OpenExisting(Dir + '.asakoview-install.lock', $40000000, 0, 0, 4, 0, 0);
+  Result := InstallLock <> -1;
+  LockedDir := Dir;
+end;
+
+procedure ReleaseLock;
+begin
+  if (InstallLock <> 0) and (InstallLock <> -1) then ReleaseHandle(InstallLock);
+  InstallLock := 0;
+end;
+
+procedure DeinitializeSetup;
+begin
+  ReleaseLock;
+end;
+
+procedure DeinitializeUninstall;
+begin
+  ReleaseLock;
+end;
+
+function Handoff: Boolean;
+var
+  Prefix: String;
+  ReadyEvent, GoEvent: NativeInt;
+begin
+  Result := False;
+  Prefix := 'Local\AsakoView.Update.' + UpgradeToken + '.';
+  ReadyEvent := UpgradeEvent(2, False, Prefix + 'Ready');
+  if ReadyEvent = 0 then Exit;
+  try
+    GoEvent := UpgradeEvent($00100000, False, Prefix + 'Go');
+    if GoEvent = 0 then Exit;
+    try
+      { 协调者持有原进程句柄，确认退出后才回 Go；未收到绝不能继续安装。 }
+      if not NotifyReader(ReadyEvent) then Exit;
+      Result := WaitReader(GoEvent, 125000) = 0;
+    finally
+      ReleaseHandle(GoEvent);
+    end;
+  finally
+    ReleaseHandle(ReadyEvent);
+  end;
+end;
 
 function CanReplace(const Path: String): Boolean;
 var
@@ -148,7 +270,7 @@ begin
     FileName := Blocker(Dir, Removing);
     Result := '';
     if FileName = '' then Exit;
-    if (FileName = ReaderFile) and not Asked and not Silent then begin
+    if (FileName = ReaderFile) and not Asked and not Silent and ManualSetup then begin
       Asked := True;
       RequestExit(Dir + FileName);
     end else begin
@@ -164,12 +286,23 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir: String;
 begin
   NeedsRestart := False;
-  Result := CheckFiles(False, WizardSilent);
+  Dir := AddBackslash(ExpandConstant('{app}'));
+  Result := CustomMessage('UpdateBlocked');
+  if not ValidTarget(Dir) or not TakeLock(Dir) then Exit;
+  if not ManualSetup and not HandedOff then begin
+    HandedOff := Handoff;
+    if not HandedOff then Exit;
+  end;
+  if not ValidTarget(Dir) then Exit;
+  Result := CheckFiles(False, WizardSilent or not ManualSetup);
 end;
 
 function InitializeUninstall: Boolean;
 begin
-  Result := CheckFiles(True, UninstallSilent) = '';
+  Result := TakeLock(AddBackslash(ExpandConstant('{app}'))) and
+    (CheckFiles(True, UninstallSilent) = '');
 end;

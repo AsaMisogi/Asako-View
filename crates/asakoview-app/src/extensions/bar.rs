@@ -209,6 +209,7 @@ impl WorkspaceWindow {
                     .when(available, |r| {
                         r.cursor_pointer()
                             .hover(move |r| r.bg(t.line))
+                            .active(move |r| r.bg(mix(t.accent, t.line, 0.6)))
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 if app(cx).mods.generation == generation {
                                     v.act(command, w, cx);
@@ -272,6 +273,7 @@ impl WorkspaceWindow {
                         .cursor_pointer()
                         .rounded_md()
                         .hover(move |r| r.bg(t.line))
+                        .active(move |r| r.bg(mix(t.accent, t.line, 0.6)))
                         .child(icon("next", 14.))
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
@@ -297,7 +299,7 @@ impl WorkspaceWindow {
         }
         strip = strip.child(
             self.button_in(
-                anim::IconId("extensions", "puzzle", 0),
+                anim::IconId("extensions", if open { "next" } else { "prev" }, 0),
                 if open {
                     tr("收起扩展栏 · 右键管理")
                 } else {

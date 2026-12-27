@@ -41,6 +41,37 @@ id="online"
 title="Online"
 entry="online"
 placement=["palette"]
+[[commands]]
+id="dynamic"
+title="Dynamic"
+entry="dynamic"
+placement=["palette"]
+[[commands]]
+id="logout"
+title="Logout"
+entry="logout"
+placement=["palette"]
+[gallery_provider]
+resolve="resolve_page"
+[[contributions]]
+anchor="status.trailing"
+title="Exit"
+target="command:logout"
+kinds=["image"]
+is_local=false
+[[contributions]]
+anchor="palette"
+title="Dynamic gallery"
+target="command:dynamic"
+[[contributions]]
+anchor="file.context"
+title="Check file"
+target="command:check_file"
+extensions=["txt"]
+[[commands]]
+id="check_file"
+title="Check"
+entry="check_file"
 [[views]]
 id="work"
 title="Surface"
@@ -92,6 +123,16 @@ fn gallery(ctx) {
     let b = path_join(ctx.data_dir, "B.png");
     #{action:"open_gallery", paths:[b,a,b], page:2}
 }
+fn dynamic(ctx) {
+    #{action:"open_dynamic_gallery",chapter:path_join(ctx.data_dir,"resolved.txt"),count:500,title:"Lazy",session:"test"}
+}
+fn check_file(ctx) {fs_write(path_join(ctx.data_dir,"clicked.txt"),ctx.doc_path);}
+fn logout(ctx) {https_session_clear("test");}
+fn resolve_page(ctx) {
+    fs_append(ctx.chapter,ctx.page.to_string()+":"+ctx.reason+";");
+    if ctx.page==380 && ctx.reason=="visible" { return #{url:"https://example.invalid/",expires_at:1}; }
+    #{error:"login_required"}
+}
 fn online(ctx) {
     let url = env_get("ASAKOVIEW_GALLERY_SAMPLE");
     let a = path_join(ctx.data_dir, "A.png");
@@ -107,7 +148,17 @@ const app=window.chrome.webview;
 let opened=false;
 app.addEventListener("message",async ({data:m})=>{
   if(m.type==="init" && m.launch?.part===42) app.postMessage({type:"set_title",title:"零件 42"});
-  if(m.type==="init" && m.file) app.postMessage({type:"read",id:"a",offset:1,length:2});
+  if(m.type==="init" && m.file) {
+    if (m.file.name.endsWith("MESH")) {
+      if (!m.capabilities?.dynamic_gallery) return;
+      const buf = await asako.readBytes({offset:1,length:2});
+      const b = new Uint8Array(buf);
+      if (!(buf instanceof ArrayBuffer) || b.length!==2 || b[0]!==255 || b[1]!==2) return;
+      b[0]=1;
+      if (b[0]!==1) return;
+    }
+    app.postMessage({type:"read",id:"a",offset:1,length:2});
+  }
   if(m.id==="a" && m.data.base64==="/wI=" && await window.asako.invoke("ok")==="ok!") {
     let bytes=0;
     const result=await window.asako.invoke("probe",{onProgress:p=>{bytes=p.received}});
@@ -127,6 +178,7 @@ app.addEventListener("message",async ({data:m})=>{
         r#"<script>
 const app=window.chrome.webview;
 app.addEventListener("message",({data:m})=>{
+  if(m.type==="init" && m.capabilities?.web_login) return;
   if(m.peer?.data?.part===42) app.postMessage({type:"share",data:m.peer.data});
   if(m.document?.kind==="image" && m.document.count===3 && m.document.page===2) {
     app.postMessage({type:"next_page",document:m.document.id});
@@ -255,7 +307,7 @@ fn upgrade_step(stage: u8, v: &mut WorkspaceWindow, cx: &mut Cx) -> Result<()> {
             ensure!(v.market.upgrade.is_some(), "{}", v.market.note);
             ensure!(probe.enabled && probe.manifest.version == "1.9.0");
             ensure!(probe.directory.join("old.txt").is_file());
-            ensure!(a.config.extension_grants.contains(&grant(&probe.manifest)));
+            ensure!(a.config.extension_grants.contains(&bound_grant(probe)));
             v.confirm_upgrade(cx);
         }
         16 => {
@@ -453,7 +505,12 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         let Some(id)=v.nav.reading() else{return Ok(false);};
                         ensure!(tab(cx,id).text().is_some());
                         ensure!(v.nav.tabs.len()==2,"内置打开未保留扩展标签 {:?}",v.nav.tabs);
-                        root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
+                        let b=a.data_dir.as_ref().unwrap().join("B.txt");
+                        fs::write(&b,"B")?;
+                        let target=super::slots::Target::capture(None,Some(b),cx);
+                        let items=target.entries(asakoview_plugin::Anchor::FileContext,cx);
+                        ensure!(items.len()==1);
+                        root.update(cx,|v,cx|{target.execute(&items[0],v,w,cx);v.act(Cmd::Close,w,cx);});
                         choose_home(0,0,cx);
                         root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
                         let v=root.read(cx);
@@ -463,6 +520,9 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                     9=>{
                         if !v.extensions.mounts.get(&Slot::Home).is_some_and(|m|m.ready) {return Ok(false);}
                         ensure!(v.nav.tabs.is_empty() && v.extensions.mounts.len()==1);
+                        if !a.mods.running.is_empty(){return Ok(false);}
+                        let base=a.data_dir.as_ref().unwrap();
+                        ensure!(Path::new(&fs::read_to_string(base.join("clicked.txt"))?)==base.join("B.txt"),"右键目标错位");
                         mods::toggle(0,cx);
                     }
                     10=>{
@@ -511,15 +571,66 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         if v.market.busy {return Ok(false);}
                         ensure!(!v.market.failed && matches!(v.market.update_status(1,cx),market::UpdateStatus::Current),"{}",v.market.note);
                         eprintln!("插件更新通过：同 ID 原位升级、撤销旧授权、保留数据、拒绝同版覆盖、市场全查和升级、启用后重扫单查");
+                        let commands=v.commands(cx);
+                        ensure!(commands.iter().filter(|(c,..)|*c==Cmd::Run(0,3)).count()==1);
+                        ensure!(commands.iter().any(|(c,title,..)|*c==Cmd::Run(0,3)&&title=="Dynamic gallery"));
+                        root.update(cx,|v,cx|v.act(Cmd::Run(0,3),w,cx));
+                    }
+                    24..=26=>{
+                        let Some(id)=v.nav.reading() else{return Ok(false)};
+                        let Some(p)=tab(cx,id).picture() else{return Ok(false)};
+                        if stage<26 && !p.failed(){return Ok(false);}
+                        ensure!(p.online() && p.files.len()==500 && tab(cx,id).path().is_none());
+                        let base=a.data_dir.as_ref().unwrap();
+                        let trace=fs::read_to_string(base.join("resolved.txt"))?;
+                        if stage==24 {
+                            ensure!(trace=="1:visible;","首屏不得预取消耗额外额度");
+                            let Some(g)=v.tracks.geometry(0) else{return Ok(false)};
+                            let at=|index:f32|point(g.track.left()+g.track.size.width*(index/499.),g.track.center().y);
+                            crate::smoke::drag_strip(w,cx,at(0.),at(379.));
+                            ensure!(tab(cx,id).picture().unwrap().index==379,"未拖到指定页");
+                        }else if stage==25 {
+                            ensure!(p.index==379 && trace=="1:visible;380:visible;380:refresh;","按需解析或续签次数错误");
+                            let bytes=fs::read(base.join("A.png"))?;
+                            tab_mut(cx,id).picture_mut().unwrap().smoke_cached_page(499,bytes);
+                            root.update(cx,|v,cx|v.act(Cmd::Jump(499),w,cx));
+                        }else{
+                            ensure!(p.index==499 && !p.failed() && trace=="1:visible;380:visible;380:refresh;","已缓存的页不应重新解析");
+                            if !p.strip_frame().0{return Ok(false);}
+                            let target=super::slots::Target::capture(Some(id),None,cx);
+                            let actions=target.entries(asakoview_plugin::Anchor::StatusTrailing,cx);
+                            ensure!(actions.len()==1);
+                            root.update(cx,|v,cx|target.execute(&actions[0],v,w,cx));
+                        }
+                    }
+                    27=>{
+                        if !a.mods.running.is_empty(){return Ok(false);}
+                        ensure!(v.nav.tabs.iter().all(|id|tab(cx,*id).picture().is_none()),"退出未撤销图集");
+                        root.update(cx,|v,cx|{
+                            v.act(Cmd::Close,w,cx);
+                            v.clear_plugin_data(0,cx);
+                            assert!(app(cx).mods.catalog.installed[0].plugin.enabled);
+                            v.clear_plugin_data(0,cx);
+                        });
+                    }
+                    28=>{
+                        if v.market.busy {return Ok(false);}
+                        let base=a.data_dir.as_ref().unwrap();
+                        ensure!(!v.market.failed && !a.mods.catalog.installed[0].plugin.enabled);
+                        ensure!(!base.join("plugin-data").join(data_key("probe")).exists());
+                        ensure!(!base.join("view-data").join(data_key("probe")).exists());
+                        ensure!(base.join("plugins/probe").is_dir());
+                        eprintln!("扩展接线通过：readBytes 读写副本、右键 B 文件、插槽去重、500 页按需解析、实拖到 380 页仅续签一次、500 页缓存直出、退出撤销、独立清理");
+                        mods::toggle(0,cx);
                         if std::env::var_os("ASAKOVIEW_GALLERY_SAMPLE").is_none_or(|s|s.is_empty()) {
                             return Ok(true);
                         }
                         root.update(cx,|v,cx|v.act(Cmd::Run(0,2),w,cx));
                     }
-                    24..=27=>{
+                    29..=32=>{
                         // 起始第 2 页 → 重复的第 3 页 → 本地末页 → 循环至本地首页。
-                        if !sample_ready(v,cx,usize::from((stage-23)%4))? {return Ok(false);}
-                        if stage==27 {
+                        if !sample_ready(v,cx,usize::from((stage-28)%4))? {return Ok(false);}
+                        if stage==32 {
                             root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
                             ensure!(root.read(cx).nav.tabs.is_empty());
                             eprintln!("网络图集通过：HTTPS 原生显示、起始页、重复页、混排循环、标题和路径隔离");

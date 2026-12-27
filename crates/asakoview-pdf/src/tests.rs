@@ -294,6 +294,53 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
 }
 
 #[test]
+fn copy_preserves_creation_and_confirmed_overwrite_across_the_queue() -> Result<()> {
+    use SaveTargetExpectation::*;
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("原件.pdf");
+    let target = dir.path().join("自动补后缀").with_extension("pdf");
+    let original = fixture(1.);
+    fs::write(&source, &original)?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(source.clone()).recv_blocking()??;
+    let save = |intent| {
+        engine.save_annotations_with_target(
+            doc.id,
+            Some((target.clone(), intent)),
+            annotation::NativeLayer::default(),
+            vec![],
+        )
+    };
+
+    // 刻意在提交给引擎之前创建，捕获“提交时才读基线”的旧漏洞。
+    let new_only = CreateNewOnly;
+    fs::write(&target, b"other")?;
+    let err = save(new_only).recv_blocking()?.unwrap_err();
+    assert_eq!(fs::read(&target)?, b"other");
+    let recovered = engine
+        .open(err.downcast_ref::<storage::Changed>().unwrap().0.clone())
+        .recv_blocking()??;
+    assert_eq!(recovered.pages, doc.pages);
+    engine.close(recovered.id).recv_blocking()??;
+
+    let confirmed = OverwriteExpected(storage::version(&target)?.unwrap());
+    fs::write(&target, b"external edit")?;
+    let err = save(confirmed).recv_blocking()?.unwrap_err();
+    assert!(err.is::<storage::Changed>());
+    assert_eq!(fs::read(&target)?, b"external edit");
+    save(storage::version(&target)?.into()).recv_blocking()??;
+    assert!(fs::read(&target)?.starts_with(b"%PDF"));
+    fs::remove_file(&target)?;
+    save(CreateNewOnly).recv_blocking()??;
+    assert!(fs::read(&target)?.starts_with(b"%PDF"));
+    assert_eq!(fs::read_to_string(&source)?, original);
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
 fn export_rotated_crop_and_keep_original() -> Result<()> {
     use annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
     let dir = tempfile::tempdir()?;

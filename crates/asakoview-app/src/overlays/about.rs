@@ -1,16 +1,26 @@
 //! 关于页只加载随程序打包的原始赞赏码。更新状态跨窗口共享，上传、下载均不由渲染触发。
 use super::*;
 use asakoview_core::config::UpdateSource;
-use updates::Action::*;
+use asakoview_update::DownloadChoice;
+use updates::{Action::*, FullPackage, Plans};
 fn mb(n: u64) -> String {
-    format!("{:.1} MB", n as f64 / 1_000_000.)
+    if (1..50_000).contains(&n) {
+        "<0.1 MB".to_owned()
+    } else {
+        format!("{:.1} MB", n as f64 / 1_000_000.)
+    }
 }
 impl WorkspaceWindow {
     pub(super) fn about_page(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
         let u = &app(cx).updates;
         let config = &app(cx).config;
-        let mut options = row().p(px(3.)).gap_1().bg(t.chrome).rounded_md();
+        let mut options = row()
+            .flex_wrap()
+            .p(px(3.))
+            .gap_1()
+            .bg(t.chrome)
+            .rounded_md();
         for (source, label) in [
             (UpdateSource::Auto, tr("国内优先")),
             (UpdateSource::Mirror, tr("仅国内镜像")),
@@ -25,21 +35,28 @@ impl WorkspaceWindow {
                     selected,
                     cx,
                 )
+                .flex_none()
                 .when(selected, |b| b.bg(t.elevated).shadow_sm()),
             );
         }
         let button = |s: &str, op, primary| {
-            action(live && !u.restarting, s, Cmd::Update(op), primary, cx)
+            let enabled = live
+                && (!u.busy()
+                    || op == Cancel && u.transfer.as_ref().is_some_and(|t| !t.cancelled()));
+            action(enabled, s, Cmd::Update(op), primary, cx)
+                .flex_none()
                 .px_3()
                 .h(px(32.))
                 .when(primary, |b| b.font_weight(FontWeight::SEMIBOLD))
+                .when(live && !enabled, |b| b.opacity(0.55))
         };
         let mut block = section(t)
             .py_3()
             .gap_2()
             .child(
                 row()
-                    .h(px(34.))
+                    .min_h(px(34.))
+                    .flex_wrap()
                     .gap_2()
                     .child(icon("refresh", 16.).text_color(t.accent))
                     .child(
@@ -47,36 +64,111 @@ impl WorkspaceWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr("软件更新")),
                     )
+                    .child(
+                        row()
+                            .id("releases")
+                            .flex_none()
+                            .text_color(t.accent)
+                            .text_size(ui_size(12.))
+                            .px_2()
+                            .h(px(30.))
+                            .rounded(px(6.))
+                            .child(tr("发行记录"))
+                            .when(live, |r| {
+                                r.cursor_pointer()
+                                    .hover(move |s| s.underline().bg(t.soft))
+                                    .active(move |s| s.text_color(t.ink).bg(t.line))
+                                    .on_click(|_, _, cx| cx.open_url(asakoview_update::RELEASES))
+                            }),
+                    )
                     .child(div().flex_1())
                     .child(
-                        div()
+                        row()
+                            .gap_2()
+                            .flex_none()
                             .text_color(t.muted)
                             .text_size(ui_size(12.))
-                            .child(tr("启动时检查更新")),
-                    )
-                    .child(self.switch(live, Cmd::Update(AutoCheck), config.check_updates, cx)),
+                            .child(tr("启动时检查更新"))
+                            .child(self.switch(
+                                live,
+                                Cmd::Update(AutoCheck),
+                                config.check_updates,
+                                cx,
+                            )),
+                    ),
             )
-            .child(row().justify_between().child(tr("下载源")).child(options))
-            .child(caption(
-                t,
-                if asakoview_update::SIGNED {
-                    tr("国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。")
-                } else {
-                    tr("开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。")
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_1()
+                    .justify_between()
+                    .child(tr("下载源"))
+                    .child(options),
+            )
+            .when(!asakoview_update::SIGNED, |b| {
+                b.child(caption(
+                    t,
+                    tr("开发版通过 GitHub 核对公开发行包，下载后不会覆盖开发目录。"),
+                ))
+            })
+            .when(
+                asakoview_update::SIGNED && config.update_source == UpdateSource::Auto,
+                |b| {
+                    b.child(caption(
+                        t,
+                        tr("国内优先使用 gh-proxy.org，失败时切换到 GitHub。安装前会验证签名。"),
+                    ))
                 },
-            ))
+            )
             .child(divider(t));
-        let mut controls = row().gap_2().min_h(px(34.));
-        if let Some(r) = &u.ready {
-            controls = controls
-                .child(div().flex_1().child(tr("已下载并校验")))
-                .child(button(tr("打开目录"), Open, !r.can_install));
-            if r.can_install {
-                controls = controls.child(button(tr("重启安装"), Restart, true));
+        // 大字号或长译文优先整颗按钮换行，不把操作挤到可视区域之外。
+        let mut controls = row().flex_wrap().gap_2().min_h(px(34.));
+        if let Some(o) = &u.offer {
+            block = block.child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_color(t.accent)
+                    .child(trf!("可更新至 v{}", o.version))
+                    .when(u.ready.is_some(), |r| {
+                        r.child(caption(t, tr("已下载并校验")))
+                    }),
+            );
+        }
+        if let Some(d) = &u.ready {
+            if let Some(hint) = d.manual_hint() {
+                block = block.child(caption(t, hint));
             }
-        } else if let Some((got, total)) = u.transfer {
+            if let Some(file) = &d.artifact {
+                // 只展示底座确认过的交付文件。长路径悬停可查看全名，点击定位另做复核。
+                let path = file.display().to_string();
+                block = block.child(
+                    div()
+                        .id("update-artifact")
+                        .text_color(t.muted)
+                        .text_size(ui_size(12.))
+                        .truncate()
+                        .text_ellipsis_start()
+                        .child(path.clone())
+                        .when(live, |v| {
+                            v.tooltip(move |_, cx| cx.new(|_| Tip::text(path.clone())).into())
+                        }),
+                );
+            }
+            let restart = d.restart_label();
+            if let Some(label) = restart {
+                controls = controls.child(button(label, Restart, true));
+            }
+            if let Some(label) = d.reveal_label() {
+                controls = controls.child(button(label, Reveal, restart.is_none()));
+            }
+            controls = controls
+                .child(button(tr("重新下载"), Redownload, false))
+                .child(button(tr("丢弃"), Discard, false));
+        } else if let Some(transfer) = &u.transfer {
+            let (got, total) = (transfer.got, transfer.total);
             let progress = if total == 0 {
-                0.
+                1.
             } else {
                 (got as f32 / total as f32).clamp(0., 1.)
             };
@@ -102,21 +194,34 @@ impl WorkspaceWindow {
                         ),
                 )
                 .child(button(tr("取消"), Cancel, false));
-        } else if let Some(o) = &u.offer {
-            block = block.child(
-                div()
-                    .text_color(t.accent)
-                    .child(trf!("可更新至 v{}", o.version)),
-            );
-            if let Some(n) = o.patch_size {
-                controls =
-                    controls.child(button(&trf!("增量更新 · {}", mb(n)), Download(false), true));
+            if got == total && !transfer.cancelled() {
+                block = block.child(caption(t, tr("正在校验并准备更新文件…")));
             }
-            controls = controls.child(button(
-                &trf!("完整包 · {}", mb(o.full_size)),
-                Download(true),
-                o.patch_size.is_none(),
-            ));
+        } else if let Some(o) = &u.offer {
+            let plans = Plans::for_offer(o);
+            if let Some(n) = plans.incremental {
+                controls = controls.child(button(
+                    &trf!("增量更新 · {}", mb(n)),
+                    Download(DownloadChoice::Recommended),
+                    true,
+                ));
+            }
+            let size = mb(plans.full_bytes);
+            let label = match plans.full {
+                FullPackage::Setup => trf!("完整安装包 · {}", size),
+                FullPackage::Portable => trf!("完整便携包 · {}", size),
+                FullPackage::Manual => {
+                    block = block.child(caption(t, updates::manual_hint(o.kind)));
+                    trf!("下载便携 ZIP · {}", size)
+                }
+            };
+            controls = controls
+                .child(button(
+                    &label,
+                    Download(DownloadChoice::Full),
+                    plans.incremental.is_none(),
+                ))
+                .child(button(tr("重新检查"), Check, false));
         } else {
             controls = controls.child(div().flex_1().text_color(t.muted).child(if u.checking {
                 tr("正在检查…")
@@ -126,20 +231,6 @@ impl WorkspaceWindow {
             if !u.checking {
                 controls = controls.child(button(tr("检查更新"), Check, true));
             }
-        }
-        if !u.busy() && u.ready.is_none() {
-            controls = controls.child(
-                row()
-                    .id("releases")
-                    .cursor_pointer()
-                    .text_color(t.accent)
-                    .px_2()
-                    .h(px(32.))
-                    .child(tr("发行记录"))
-                    .when(live, |r| {
-                        r.on_click(|_, _, cx| cx.open_url(asakoview_update::RELEASES))
-                    }),
-            );
         }
         block = block.child(controls);
         if let Some(note) = u.note() {

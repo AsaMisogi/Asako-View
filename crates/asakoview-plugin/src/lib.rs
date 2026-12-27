@@ -4,11 +4,22 @@ mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
-pub use gallery::{GalleryClient, GalleryPage, OnlineGallery, RemoteImage};
-pub use host::read_chunk;
+pub use gallery::{
+    DynamicGallerySpec, GalleryClient, GalleryError, GalleryPage, GalleryPrefetch, GalleryReason,
+    OnlineGallery, RemoteImage, ResolvedGalleryPage,
+};
+pub use host::https::{ProxyEndpoint, ProxyPlan};
+pub use host::session::{
+    LoginCommitOutcome, LoginCookie, LoginLease, LoginSameSite, LoginWake, SessionCheckpoint,
+    SessionEpoch,
+};
+pub use host::{ByteChunk, FileRevision, read_bytes, read_chunk};
 use manifest::Plugin;
-pub use manifest::{Command, Dock, Hook, Hooks, Location, Placement, Snapshot, View};
-pub use runtime::{Action, Context, LogEntry, LogLevel, Script};
+pub use manifest::{
+    Anchor, Command, Contribution, ContributionContext, ContributionTarget, Dock, GalleryProvider,
+    Hook, Hooks, Location, Placement, Snapshot, View,
+};
+pub use runtime::{Action, Context, LogEntry, LogLevel, Script, WebLoginSpec};
 /// 已写入字节数和已知总量。网络线程只报告数值，不跨线程调用 UI。
 pub type DownloadProgress = std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 use std::{
@@ -58,7 +69,16 @@ impl Theme {
 pub struct Installed {
     pub plugin: Plugin,
     theme: Option<Theme>,
-    script: Option<Script>,
+    script: Option<ScriptOwner>,
+}
+
+/// 目录拥有激活权，工作线程只借用 Script。重扫、覆盖升级和卸载会直接丢弃旧目录项，
+/// 即使后台或登录窗仍持克隆，也要在这里撤销，而不是等最后一个引用释放。
+struct ScriptOwner(Script);
+impl Drop for ScriptOwner {
+    fn drop(&mut self) {
+        self.0.revoke_sessions();
+    }
 }
 impl Installed {
     /// 已通过校验的暂存目录以改名方式发布。只重定向尚未运行的入口，
@@ -66,20 +86,20 @@ impl Installed {
     pub fn relocate_pending(&mut self, directory: PathBuf) {
         assert!(self.plugin.pending && !self.plugin.enabled);
         if let Some(script) = &mut self.script {
-            script.relocate_pending(directory.clone());
+            script.0.relocate_pending(directory.clone());
         }
         self.plugin.directory = directory;
     }
     pub fn unload(&mut self) {
         if let Some(script) = &mut self.script {
-            script.unload();
+            script.0.unload();
         }
     }
     pub fn theme(&self) -> Option<&Theme> {
         self.theme.as_ref()
     }
     pub fn script(&self) -> Option<&Script> {
-        self.script.as_ref()
+        self.script.as_ref().map(|s| &s.0)
     }
 }
 pub struct Fault {
@@ -116,6 +136,26 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
     );
     ensure!(matches!(m.api, 1 | 2), "不支持的插件 API 版本 {}", m.api);
     ensure!(m.api == 2 || m.views.is_empty(), "视图需声明 api = 2");
+    ensure!(
+        m.api == 2 || (m.gallery_provider.is_none() && m.contributions.is_empty()),
+        "动态图集与插槽需声明 api = 2"
+    );
+    if let Some(provider) = &m.gallery_provider {
+        let entry = &provider.resolve;
+        ensure!(
+            !entry.trim().is_empty() && !entry.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "无效的动态图集入口"
+        );
+        ensure!(
+            !m.commands.iter().any(|c| &c.entry == entry)
+                && !m.hooks.entries().any(|h| h == entry)
+                && !m.views.iter().any(|v| v.handler.as_ref() == Some(entry)),
+            "图集解析入口不能兼作普通动作入口"
+        );
+    }
+    for contribution in &m.contributions {
+        contribution.validate(m)?;
+    }
     if m.api == 2 {
         ensure!(
             valid_id(&m.id) && !m.version.trim().is_empty(),
@@ -144,12 +184,7 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
         );
         for ext in &v.extensions {
             ensure!(
-                ext.len() <= 32
-                    && !ext.is_empty()
-                    && ext
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
-                    && suffixes.insert(ext.to_ascii_lowercase()),
+                valid_extension(ext) && suffixes.insert(ext.to_ascii_lowercase()),
                 "无效或重复的后缀 {ext}"
             );
         }
@@ -166,7 +201,8 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
                     && ids.insert(&cmd.id)
                     && !cmd.title.trim().is_empty()
                     && !cmd.entry.trim().is_empty()
-                    && !cmd.placement.is_empty(),
+                    && (!cmd.placement.is_empty() || m.contributions.iter().any(|c|
+                        matches!(&c.target, ContributionTarget::Command(id) if id == &cmd.id))),
                 "无效或重复的命令 {}",
                 cmd.id
             );
@@ -218,11 +254,17 @@ fn load(plugin: Plugin) -> Result<Installed> {
             .map(|c| c.entry.clone())
             .chain(m.hooks.entries().map(str::to_owned))
             .chain(m.views.iter().filter_map(|v| v.handler.clone()))
+            .chain(m.gallery_provider.iter().map(|g| g.resolve.clone()))
             .collect();
         Some(Script::lazy(
             plugin.directory.clone(),
             entry.to_owned(),
             entries,
+            m.views
+                .iter()
+                .filter_map(|v| Some((v.id.clone(), v.handler.clone()?)))
+                .collect(),
+            m.gallery_provider.as_ref().map(|g| g.resolve.clone()),
         ))
     } else {
         None
@@ -230,8 +272,15 @@ fn load(plugin: Plugin) -> Result<Installed> {
     Ok(Installed {
         plugin,
         theme,
-        script,
+        script: script.map(ScriptOwner),
     })
+}
+
+fn valid_extension(ext: &str) -> bool {
+    (1..=32).contains(&ext.len())
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -367,6 +416,26 @@ impl Catalog {
                     .map(move |(j, c)| (i, j, c))
             })
     }
+    /// 仅返回当前启用包的匹配项。组内 order 小的排在前，相同优先级保留清单顺序。
+    /// 同锚点不同条件可能同时命中同一目标，按优先级只展示一次。旧 placement 仍由 commands 枚举。
+    pub fn contributions(
+        &self,
+        anchor: Anchor,
+        ctx: &ContributionContext<'_>,
+    ) -> Vec<(usize, &Contribution)> {
+        let mut items: Vec<_> = self
+            .installed
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.plugin.enabled)
+            .flat_map(|(i, p)| p.plugin.manifest.contributions.iter().map(move |c| (i, c)))
+            .filter(|(_, c)| c.anchor == anchor && c.matches(ctx))
+            .collect();
+        items.sort_by(|(_, a), (_, b)| a.group.cmp(&b.group).then(a.order.cmp(&b.order)));
+        let mut seen = HashSet::new();
+        items.retain(|(i, c)| seen.insert((*i, &c.target)));
+        items
+    }
     pub fn script(&self, i: usize, j: usize) -> Option<(Script, String)> {
         let p = self.installed.get(i)?;
         if p.plugin.enabled
@@ -382,6 +451,8 @@ impl Catalog {
     }
 }
 
+#[cfg(test)]
+mod contributions_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

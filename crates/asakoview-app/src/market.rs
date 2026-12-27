@@ -103,6 +103,7 @@ pub struct Panel {
     pub installing: Option<usize>,
     pub completed: Option<String>,
     pub removing: Option<String>,
+    pub clearing: Option<usize>,
     pub uninstalling: bool,
     removal: Option<Removal>,
 }
@@ -113,7 +114,10 @@ impl Panel {
     }
 
     pub(crate) fn awaiting_confirmation(&self) -> bool {
-        self.confirm.is_some() || self.removing.is_some() || self.upgrade.is_some()
+        self.confirm.is_some()
+            || self.clearing.is_some()
+            || self.removing.is_some()
+            || self.upgrade.is_some()
     }
 
     pub(crate) fn dismiss_choices(&mut self) -> bool {
@@ -123,6 +127,7 @@ impl Panel {
         self.removal = None;
         self.confirm = None;
         self.removing = None;
+        self.clearing = None;
         self.upgrade = None;
         visible
     }
@@ -383,7 +388,11 @@ fn discover(direct: Option<String>) -> Result<(Vec<Item>, usize)> {
 /// 也不能发布目录，否则后台加载的旧快照会覆盖刚才的更改。
 fn plugin_root(a: &AppState) -> Result<&Path> {
     ensure!(
-        !a.safe_mode && !a.blocked() && !a.mods.loading && (!a.test || a.extensions_test),
+        !a.safe_mode
+            && !a.blocked()
+            && !a.mods.loading
+            && a.mods.cleaning.is_empty()
+            && (!a.test || a.extensions_test),
         tr("插件列表已改变，请重试")
     );
     a.data_dir
@@ -522,6 +531,84 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    pub fn clear_plugin_data(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.market.busy {
+            return;
+        }
+        let Ok(root) = plugin_root(app(cx)).map(Path::to_owned) else {
+            return;
+        };
+        let Some(target) = Removal::capture(index, app(cx)) else {
+            return;
+        };
+        if self.market.clearing != Some(index) {
+            self.market.dismiss_choices();
+            self.market.dismiss_result();
+            self.market.clearing = Some(index);
+            self.market.removal = Some(target);
+            cx.notify();
+            return;
+        }
+        if self.market.removal.as_ref() != Some(&target) {
+            self.market.dismiss_choices();
+            self.market
+                .finish(tr("插件列表已改变，请重试").into(), true);
+            cx.notify();
+            return;
+        }
+        self.market.begin(tr("正在清理插件数据…"));
+        if app(cx).mods.catalog.installed[index].plugin.enabled {
+            mods::toggle(index, cx);
+        }
+        let id = target.id;
+        state(cx).mods.cleaning.insert(id.clone());
+        // toggle 会在本帧结束时撤销所有窗口的挂载；等待后台任务退场、浏览器
+        // 释放文件句柄。清理期间全局禁止重新启用此包，关掉设置页也要解除占位。
+        cx.spawn(async move |this, cx| {
+            let until = Instant::now() + Duration::from_secs(10);
+            let success = loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                if Instant::now() >= until {
+                    break false;
+                }
+                if cx.update(|cx| app(cx).mods.running.values().any(|r| r.plugin == id)) {
+                    continue;
+                }
+                let base = root.clone();
+                let key = extensions::data_key(&id);
+                let result = cx
+                    .background_spawn(async move { package::clear_data(&base, &key) })
+                    .await;
+                match result {
+                    Ok(()) => break true,
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break false,
+                }
+            };
+            cx.update(|cx| {
+                state(cx).mods.cleaning.remove(&id);
+                cx.refresh_windows();
+            });
+            let _ = this.update(cx, |v, cx| {
+                let msg = if success {
+                    tr("已清理插件数据，插件保持停用。")
+                } else {
+                    tr("清理未完成，请关闭占用文件的程序后重试。")
+                };
+                v.market.finish(msg.into(), !success);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn uninstall_plugin(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.market.busy || !removable(index, cx) {
             return;

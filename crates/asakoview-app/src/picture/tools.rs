@@ -41,6 +41,9 @@ impl Default for Slides {
     }
 }
 impl Slides {
+    pub(crate) fn scheduled(&self) -> bool {
+        self.scheduled.is_some() && self.deadline.is_some()
+    }
     pub(super) fn stop(&mut self) {
         self.playing = false;
         self.cancel();
@@ -247,9 +250,16 @@ impl WorkspaceWindow {
                     self.field.set(&pic(cx, id).slides.rate().to_string());
                     w.focus(&self.focus, cx);
                 }
-                if tool == Tool::Details && pic(cx, id).details.is_none() {
+                if tool == Tool::Details {
                     let p = pic(cx, id);
-                    let path = p.path.clone();
+                    let path = p.menu_original().to_path_buf();
+                    if p.details
+                        .as_ref()
+                        .is_some_and(|(cached, _)| *cached == path)
+                    {
+                        cx.notify();
+                        return;
+                    }
                     let decoded_size = p.assets.get(&path).and_then(|a| a.size);
                     let job = cx.background_spawn(async move {
                         let rows = metadata(&path, decoded_size);
@@ -263,7 +273,7 @@ impl WorkspaceWindow {
                             };
                             let owner = entry.owner;
                             if let Some(p) = entry.picture_mut()
-                                && p.path == path
+                                && p.menu_original() == path
                             {
                                 p.details = Some((path, rows));
                                 cx.notify(owner);
@@ -324,7 +334,8 @@ impl WorkspaceWindow {
         if !p.slides.playing {
             return;
         }
-        if p.window_hidden
+        if p.turns.pending()
+            || p.window_hidden
             || self.modal != Modal::None
             || self.drag.is_some()
             || self.nav.reading() != Some(id)
@@ -412,7 +423,8 @@ impl WorkspaceWindow {
         p.slides.scheduled = None;
         p.slides.timer = None;
         let next = p.neighbour(true, 1);
-        self.seek_picture(id, next, w, cx);
+        // 自动推进沿用原节拍；手动跳转走 seek_picture，撤销旧回调并从新组重新计时。
+        self.move_picture(id, next, w, cx);
     }
     pub(crate) fn picture_menu(
         &self,
@@ -450,7 +462,10 @@ impl WorkspaceWindow {
                             .justify_start()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.modal = Modal::None;
-                                set_pref(cx, |p| p.sort = sort);
+                                // 只允许仍在显示原文件夹的菜单更新全局排序。显式图集的顺序由提供方决定。
+                                if this.nav.reading() == Some(id) && pic(cx, id).sortable() {
+                                    set_pref(cx, |p| p.sort = sort);
+                                }
                             })),
                     );
                 }
@@ -485,14 +500,16 @@ impl WorkspaceWindow {
                     )
                     .child(
                         div().px_2().text_color(t.accent).child(
-                            p.path
+                            p.menu_original()
                                 .file_name()
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .into_owned(),
                         ),
                     );
-                if let Some((_, rows)) = &p.details {
+                if let Some((path, rows)) = &p.details
+                    && path == p.menu_original()
+                {
                     for (k, v) in rows {
                         list = list.child(
                             col()

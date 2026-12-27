@@ -496,19 +496,20 @@ impl Notes {
     }
 }
 
-/// 浮条和右键菜单共享同一组色样及标注命令。
-pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
-    let t = theme(cx);
-    let mut tools = row();
-    for (i, (color, name)) in [
+/// 浮条、右键色样及键盘子菜单共享颜色次序和翻译。
+pub(crate) fn highlight_colors() -> [(Color, &'static str); 4] {
+    [
         (Color::Amber, tr("琥珀金")),
         (Color::Sage, tr("青苔绿")),
         (Color::Sky, tr("晴空蓝")),
         (Color::Rose, tr("珊瑚粉")),
     ]
-    .into_iter()
-    .enumerate()
-    {
+}
+
+pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
+    let t = theme(cx);
+    let mut tools = row();
+    for (i, (color, name)) in highlight_colors().into_iter().enumerate() {
         let fill: Rgba = rgba(tint(color, 255));
         tools = tools.child(
             row()
@@ -639,6 +640,7 @@ impl WorkspaceWindow {
                     .bg(rgba(tint(a.color, 250)))
                     .cursor_pointer()
                     .hover(|r| r.bg(rgb(0xffdd7e)))
+                    .active(|s| s.bg(rgb(0xf3bb53)))
                     .map(|r| self.icon_events(r, anim::IconId("pin", "note", key as usize), cx))
                     .child(self.glyph(
                         anim::IconId("pin", "note", key as usize),
@@ -957,6 +959,7 @@ impl WorkspaceWindow {
                                 .text_size(ui_size(12.))
                                 .rounded_md()
                                 .hover(move |s| s.bg(t.soft))
+                                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                 .cursor_pointer()
                                 .child(label)
                                 .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
@@ -1069,6 +1072,7 @@ impl WorkspaceWindow {
                     .rounded(px(12.))
                     .bg(t.elevated)
                     .hover(move |r| r.border_color(mix(t.line, tint, 0.65)).shadow_sm())
+                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .child(
                         div()
                             .absolute()
@@ -1138,10 +1142,11 @@ impl WorkspaceWindow {
             let result = picker.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, w, cx| match result {
                 Ok(Some(mut path)) => {
-                    if path.extension().is_none() {
+                    let appended = path.extension().is_none();
+                    if appended {
                         path.set_extension("pdf");
                         // 系统对话框仅确认了用户输入的名字，补扩展名后不能悄悄覆盖另一份文件。
-                        if path.exists() {
+                        if path.try_exists().unwrap_or(true) {
                             return this
                                 .notify(tr("副本已存在，请在对话框中指定完整 PDF 文件名"), cx);
                         }
@@ -1152,7 +1157,10 @@ impl WorkspaceWindow {
                     {
                         return this.notify(tr("副本扩展名应为 .pdf"), cx);
                     }
-                    this.write_pdf(id, Some(path), w, cx);
+                    match save::Destination::picked(path, appended) {
+                        Ok(target) => this.write_pdf(id, Some(target), w, cx),
+                        Err(e) => this.notify(save::failure(&e.into()), cx),
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => this.notify(trf!("保存对话框：{e}", [e]), cx),
@@ -1163,7 +1171,7 @@ impl WorkspaceWindow {
     pub fn write_pdf(
         &mut self,
         id: TabId,
-        copy: Option<PathBuf>,
+        copy: Option<save::Destination>,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -1178,14 +1186,20 @@ impl WorkspaceWindow {
         if meta.kind == DocumentKind::Presentation {
             if let (Some(reader), Some(target)) = (&s.deck, copy) {
                 let source = reader.copy.clone();
-                return self.export_deck(source, target, cx);
+                return self.export_deck(source, target.path, cx);
             }
             return self.notify(tr("演示文稿为只读"), cx);
         }
         if let Some(e) = a.notes.error.clone() {
             return self.notify(e, cx);
         }
-        let target = copy.as_deref().map(file_key);
+        if copy
+            .as_ref()
+            .is_some_and(|t| save::same_original(&meta.path, &t.path))
+        {
+            return self.notify(tr("副本不能覆盖原文件，请选择其他路径"), cx);
+        }
+        let target = copy.as_ref().map(|t| file_key(&t.path));
         if let Some(key) = &target
             && (a.writing.contains(key)
                 || a.sessions
@@ -1204,9 +1218,9 @@ impl WorkspaceWindow {
         let mut layer = a.notes.layer(&meta.path).unwrap_or_default();
         layer.pages.extend(marks.iter().map(|m| m.annotation.page));
         let export = copy.is_some();
-        let rx = a.engine.as_ref().unwrap().save_annotations(
+        let rx = a.engine.as_ref().unwrap().save_annotations_with_target(
             meta.id,
-            copy,
+            copy.map(|target| (target.path, target.baseline.into())),
             layer.clone(),
             marks.clone(),
         );

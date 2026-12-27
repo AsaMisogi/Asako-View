@@ -441,5 +441,68 @@ impl Removal {
     }
 }
 
+/// 只接收由宿主按 UTF-8 十六进制编码的精确插件键，不跟随父目录联接。
+/// 对同卷随机隔离目录做递归删除，避免晚到的后台任务碰到同名重建的包。
+pub(super) fn clear_data(user: &Path, key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty()
+            && key.len().is_multiple_of(2)
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+    );
+    let mut dirs = vec![];
+    for name in ["plugin-data", "view-data"] {
+        let root = user.join(name);
+        if !root.try_exists()? {
+            continue;
+        }
+        ensure!(plain(&root)?.is_dir());
+        let target = root.join(key);
+        if !target.try_exists()? {
+            continue;
+        }
+        ensure!(plain(&target)?.is_dir());
+        dirs.push((name, target));
+    }
+    for (name, path) in dirs {
+        let trash = tempfile::tempdir_in(user)?;
+        let retired = trash.path().join(name);
+        fs::rename(&path, &retired)?;
+        // WebView2 可能仍在退出。遇到占用，尽量把剩余数据移回原位供下次重试；
+        // 不能只凭原路径已空就误报清理成功，更不能把别的错误当作可重试的占用。
+        if let Err(error) = fs::remove_dir_all(&retired) {
+            if fs::rename(&retired, &path).is_err() {
+                anyhow::bail!("cleanup_incomplete");
+            }
+            return Err(error.into());
+        }
+        trash.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn private_cleanup_is_scoped_to_exact_key() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for base in ["plugin-data", "view-data", "plugins"] {
+        for id in ["ab", "abcd", "ac"] {
+            let dir = root.join(base).join(id);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("notes"), "test")?;
+        }
+    }
+    assert!(clear_data(root, "../ab").is_err());
+    clear_data(root, "ab")?;
+    for base in ["plugin-data", "view-data"] {
+        assert!(!root.join(base).join("ab").exists());
+        assert!(
+            root.join(base).join("abcd/notes").exists()
+                && root.join(base).join("ac/notes").exists()
+        );
+    }
+    assert!(root.join("plugins/ab/notes").exists());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

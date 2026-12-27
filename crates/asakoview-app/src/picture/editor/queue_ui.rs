@@ -202,6 +202,20 @@ impl Controls<'_, '_> {
             .cursor_pointer()
             .text_size(ui_size(12.))
             .bg(if apply { t.accent } else { t.chrome })
+            .hover(move |s| {
+                s.bg(if apply {
+                    mix(t.accent, t.ink, 0.12)
+                } else {
+                    t.soft
+                })
+            })
+            .active(move |s| {
+                s.bg(if apply {
+                    mix(t.accent, t.ink, 0.26)
+                } else {
+                    t.line
+                })
+            })
             .text_color(if apply { t.elevated } else { t.ink })
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -221,7 +235,14 @@ impl Controls<'_, '_> {
             ("batch-files", id),
             b.items.len(),
             cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                queue::thumbnails(id, range.clone(), cx);
+                if compact {
+                    // 窄列不挂载封面，连已经排队等重槽的请求也一起撤销。
+                    if let Some(b) = pic_mut(cx, id).editor.batch.as_mut() {
+                        b.loading = None;
+                    }
+                } else {
+                    queue::thumbnails(id, range.clone(), cx);
+                }
                 range
                     .map(|i| {
                         let e = &pic(cx, id).editor;
@@ -283,6 +304,19 @@ impl Controls<'_, '_> {
                         };
                         row()
                             .id(("batch-row", i))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                WorkspaceWindow::popup_row(
+                                    overlays::context::Source::Batch,
+                                    item.path.clone(),
+                                    item.target
+                                        .as_ref()
+                                        .ok()
+                                        .filter(|_| item.saved())
+                                        .map(|target| target.path.clone()),
+                                    cx,
+                                ),
+                            )
                             .h(px(68. * prefs(cx).ui_font_scale.max(1.)))
                             .w_full()
                             .border_l_2()
@@ -292,9 +326,12 @@ impl Controls<'_, '_> {
                             .gap_2()
                             .cursor_pointer()
                             .hover(move |r| r.bg(if selected { t.soft } else { t.chrome }))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                             .child(
                                 row()
                                     .id(("batch-check", i))
+                                    .hover(move |s| s.bg(t.soft))
+                                    .active(move |s| s.bg(t.line))
                                     .h_full()
                                     .w(px(22.))
                                     .flex_none()
@@ -358,6 +395,7 @@ impl Controls<'_, '_> {
                                         .rounded_md()
                                         .text_color(t.muted)
                                         .hover(move |d| d.bg(t.line))
+                                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                                         .child("×")
                                         .tooltip(|_, cx| {
                                             cx.new(|_| Tip::text(tr("仅从列表移除").into())).into()
@@ -661,6 +699,7 @@ impl Controls<'_, '_> {
                     input
                         .cursor_text()
                         .hover(move |r| r.border_color(t.accent))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.queue_action(id, Name(field), w, cx)
                         }));
@@ -748,6 +787,7 @@ impl Controls<'_, '_> {
                 line =
                     line.cursor_pointer()
                         .hover(move |s| s.border_color(t.accent))
+                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.queue_action(id, Name(field), w, cx)
                         }));

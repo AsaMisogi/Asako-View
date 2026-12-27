@@ -2,9 +2,8 @@
 //! 时间轴，标明左右图；只有文件目录会改变阅读方向，影片时间始终从左往右。
 use super::*;
 use playback::Player;
-use std::{cell::Cell, rc::Rc};
 
-fn time(value: Duration) -> String {
+pub(super) fn time(value: Duration) -> String {
     let ticks = (value.as_micros() + 5_000) / 10_000;
     format!(
         "{}:{:02}.{:02}",
@@ -104,53 +103,7 @@ impl WorkspaceWindow {
         let position = player.position();
         let progress = (position.as_secs_f64() / total.as_secs_f64()) as f32;
         let width = width / prefs(cx).ui_font_scale.max(1.);
-        // 用本次实际排版的轨道坐标做命中，避开字体、DPI、文件树和左右图带来的偏移。
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let measure = bounds.clone();
-        let track = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h(px(26.))
-            .cursor(CursorStyle::OpenHand)
-            .child(gpui::canvas(move |b, _, _| measure.set(b), |_, _, _, _| {}).size_full())
-            .child(
-                div()
-                    .absolute()
-                    .top(px(10.))
-                    .w_full()
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(mix(t.line, t.muted, 0.18))
-                    .child(
-                        div()
-                            .w(gpui::relative(progress))
-                            .h_full()
-                            .rounded_full()
-                            .bg(t.accent),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(gpui::relative(progress))
-                    .ml(px(-6.))
-                    .top(px(7.))
-                    .size(px(12.))
-                    .border_2()
-                    .border_color(t.accent)
-                    .rounded_full()
-                    .bg(t.elevated),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    let grab = Grab::Timeline(id, slot, bounds.get());
-                    this.drag = Some(Drag::Picture(grab));
-                    this.picture_drag(grab, e.position, w, cx);
-                    cx.stop_propagation();
-                }),
-            );
+        let track = self.picture_track(id, slot + 1, progress, false, cx);
         let count = player.timeline.count();
         let digits = count.ilog10() as usize + 1;
         let last = time(total);
@@ -190,6 +143,7 @@ impl WorkspaceWindow {
                     .text_color(t.elevated)
                     .cursor_pointer()
                     .hover(move |s| s.bg(mix(t.accent, t.ink, 0.2)))
+                    .active(move |s| s.bg(mix(t.accent, t.ink, 0.34)))
                     .child(hint)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(player) = pic_mut(cx, id).player_mut(slot) {

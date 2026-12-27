@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.2
+#Requires -Version 7.2
 # 只在本机打包和签名，不上传、不改 Git，也不覆盖开发版 EXE。用法见 docs/UPDATE.md。
 [CmdletBinding()]
 param(
@@ -8,11 +8,14 @@ param(
     # 指定 ISCC 路径时额外生成系统安装版；不改变仅制作便携包的已有调用。
     [string] $Iscc,
     # 可选：受 Windows 信任的代码签名证书（与应用更新公钥分开）。
-    [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate,
+    # 保留旧参数的位置和含义；指定的单基线优先用于 v1。其余同钥目录全部参与 v2。
+    [string[]] $BaseReleases = @()
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
 if ($BaseRelease) { $BaseRelease = (Resolve-Path -LiteralPath $BaseRelease).Path }
+$BaseReleases = @($BaseReleases | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
 $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint"
 if (!$cert.HasPrivateKey -or $cert.NotAfter -lt [DateTime]::Now) { throw '发布证书无私钥或已过期' }
 $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
@@ -46,24 +49,32 @@ try {
         cargo build --locked --release -p asakoview-update --bin asakoview-maintenance --target-dir $target
         if ($LASTEXITCODE) { throw '编译系统安装版更新助手失败' }
         Copy-Item -LiteralPath "$target/release/asakoview-maintenance.exe" -Destination $staging
-    }
-    $options = @('pack', $staging, $candidate)
-    if ($BaseRelease) { $options += $BaseRelease }
-    & $tool @options
-    if ($LASTEXITCODE) { throw '制作或回读更新包失败' }
-    Write-UpdateManifest $rsa $candidate
-    & $tool verify $candidate
-    if ($LASTEXITCODE) { throw '清单签名或最终附件校验失败' }
-    if ($Iscc) {
         cargo build --locked --release -p asakoview-shell --target-dir $target
         if ($LASTEXITCODE) { throw '编译资源管理器扩展失败' }
         Copy-Item -LiteralPath "$target/release/asakoview_shell.dll" -Destination $staging
         $shellArgs = @{ Source = $staging; Version = $version }
         if ($ShellCertificate) { $shellArgs.ShellCertificate = $ShellCertificate }
         & "$PSScriptRoot/build-explorer.ps1" @shellArgs
+    }
+    $bases = @('--scan', (Join-Path $PWD 'target/packages'))
+    if ($BaseRelease) { $bases += $BaseRelease }
+    foreach ($base in $BaseReleases) { $bases += @('--base', $base) }
+    & $tool pack $staging $candidate @bases
+    if ($LASTEXITCODE) { throw '制作或回读历史直达补丁失败' }
+    if ($Iscc) {
         & $Iscc /Q "/DVersion=$version" "/DOutput=$candidate" "/DSource=$staging" "$PSScriptRoot/AsakoView.iss"
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
     }
+    # 安装器已是最终字节后再签名；复用原来的签名函数，不改写 v1 封套中的任何字节。
+    Write-UpdateManifest $rsa $candidate
+    $signing = (New-Item -Type Directory -Path "$staging/sign-v2").FullName
+    & $tool finalize $candidate $signing
+    if ($LASTEXITCODE) { throw '生成 v2 清单失败' }
+    Write-UpdateManifest $rsa $signing
+    Move-Item -LiteralPath "$signing/update.json" -Destination "$candidate/update-v2.json"
+    & $tool verify $candidate @bases
+    if ($LASTEXITCODE) { throw '签名、安装包或直达路线终检失败' }
+    Write-Host "安装器回归输入：$staging"
     $null = New-Item -Type Directory -Path 'target/packages' -Force
     $dest = Join-Path $PWD.Path $output
     # Windows 杀软或索引服务常在 Inno Setup 刚写出安装包时短暂占用句柄，重试几次避免偶发失败。
