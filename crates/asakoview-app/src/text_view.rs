@@ -3,13 +3,23 @@
 use super::*;
 use asakoview_text::{
     Block, BlockKind, HighlightState, SyntaxLang,
-    markdown::{Alignment, CalloutKind, Inline},
+    markdown::{Alignment, Inline},
 };
 use gpui::{ClipboardItem, ElementInputHandler, TextAlign, TextRun};
 use std::{ops::Range, rc::Rc};
 use syntax_theme::{run, syntax};
 use text_editor::{Flow, Hit};
+mod blocks;
+mod code;
+pub mod formatting;
+mod inline;
+pub mod interaction;
+pub(crate) mod media;
 pub mod office;
+pub(crate) mod smoke;
+use crate::markdown_media as mm;
+use asakoview_text::markdown as md;
+use interaction::Follow;
 
 /// 留白按已扣除侧栏和导航轨的可视宽度算；窄窗优先保证正文宽度。
 pub fn reading_width(viewport: f32, pct: u8) -> f32 {
@@ -32,13 +42,14 @@ pub fn family(name: &str, default: &str) -> String {
         name.to_owned()
     }
 }
-fn closing_fence(raw: &str) -> Option<&str> {
-    raw.lines()
-        .next_back()
-        .filter(|l| l.starts_with("\u{60}\u{60}\u{60}") || l.starts_with("~~~"))
-}
 const HEADING_SCALE: [f32; 7] = [1., 1.94, 1.55, 1.31, 1.17, 1.08, 1.];
+#[derive(Clone)]
 pub struct Format {
+    top: usize,
+    viewport: Bounds<Pixels>,
+    still: bool,
+    limit_images: bool,
+    sizing: Option<usize>,
     pub id: TabId,
     pub width: f32,
     pub size: f32,
@@ -54,7 +65,9 @@ type Spans = Vec<(Range<usize>, Range<usize>, Option<String>)>;
 pub struct Painter<'a> {
     pub fmt: &'a Format,
     pub flow: &'a Flow,
-    probes: std::cell::RefCell<Vec<PathBuf>>,
+    requests: std::cell::RefCell<Vec<mm::Key>>,
+    session: Option<&'a TextSession>,
+    cx: &'a App,
     pub w: &'a mut Window,
     pub editing: bool,
     show_caret: bool,
@@ -474,72 +487,33 @@ impl Painter<'_> {
     }
     fn prose(&self, spans: &[Inline], width: f32, level: u8, align: TextAlign) -> Div {
         let fmt = self.fmt;
-        let t = fmt.t;
         let em = fmt.size * HEADING_SCALE[level.min(6) as usize];
         let mut out = col().w_full().flex_none();
-        for group in spans.split(|s| s.text == "\n") {
+        let align = inline::alignment(spans.iter().find_map(|s| s.style.align), align);
+        for group in spans.split(|s| s.style.line_break == Some(md::LineBreak::Hard)) {
+            if group.is_empty() {
+                out = out.child(div().h(px(em * 1.88)));
+                continue;
+            }
+            if !matches!(align, TextAlign::Left) || group.iter().any(inline::special) {
+                out = out.child(self.compose(group, width, level, align));
+                continue;
+            }
             let mut value = String::new();
             let mut runs = vec![];
             let mut map = vec![];
-            for s in group {
-                let a = &s.style;
+            for s in group.iter().filter(|s| !s.style.hidden) {
                 let from = value.len();
-                if a.image.is_some() {
-                    value.push_str(&trf!("〔图片 · {}〕", s.text));
-                } else if s.text.contains('\n') {
-                    value.push_str(&s.text.replace('\n', " "));
-                } else {
-                    value.push_str(&s.text);
-                }
-                map.push((from..value.len(), s.source_range.clone(), a.link.clone()));
-                let font = if a.code {
-                    &fmt.mono
-                } else if level > 0 {
-                    &fmt.heading
-                } else {
-                    &fmt.reading
-                };
-                let mut r = run(
-                    font,
-                    value.len() - from,
-                    if a.marker {
-                        t.muted
-                    } else if a.link.is_some() || a.code || a.footnote.is_some() {
-                        t.accent
-                    } else {
-                        t.ink
-                    },
-                );
-                if a.bold || level > 0 {
-                    r.font.weight = FontWeight::BOLD;
-                }
-                if a.italic {
-                    r.font.style = gpui::FontStyle::Italic;
-                }
-                if a.strike {
-                    r.strikethrough = Some(gpui::StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    });
-                }
-                if a.link.is_some() {
-                    r.underline = Some(gpui::UnderlineStyle {
-                        thickness: px(1.),
-                        color: None,
-                        wavy: false,
-                    });
-                }
-                if a.highlight || a.code {
-                    r.background_color = Some(
-                        if a.highlight {
-                            rgba(0xf4bb455c)
-                        } else {
-                            t.soft
-                        }
-                        .into(),
-                    );
-                }
-                runs.push(r);
+                value.push_str(&inline::display(s));
+                map.push((
+                    from..value.len(),
+                    s.source_range.clone(),
+                    s.style.link.clone(),
+                ));
+                runs.push(self.rich_run(&s.style, level, value.len() - from));
+            }
+            if map.is_empty() {
+                continue;
             }
             let start = map.first().map_or(0, |(_, r, _)| r.start);
             out = out.child(self.line(
@@ -584,7 +558,11 @@ impl Painter<'_> {
         level: u8,
         file: &TextFile,
     ) -> Div {
-        if !self.live {
+        let search = self.search(&b.source_range)
+            && spans
+                .iter()
+                .any(|s| self.search(&s.source_range) && (s.style.hidden || inline::special(s)));
+        if !self.active(&b.source_range) && !search {
             return self.prose(spans, width, level, TextAlign::Left);
         }
         let source = file.buf.text();
@@ -592,7 +570,7 @@ impl Painter<'_> {
         let range = b.source_range.clone();
         let mut start = range.start;
         let mut lines = col().w_full().flex_none();
-        let mut groups = spans.split(|s| s.text == "\n");
+        let mut groups = spans.split(|s| s.style.line_break.is_some());
         for raw in local[range].split_terminator('\n') {
             let group = groups.next().unwrap_or_default();
             let end = start + raw.len();
@@ -645,81 +623,66 @@ impl Painter<'_> {
         let fmt = self.fmt;
         let t = fmt.t;
         let em = fmt.size;
-        match &b.kind {
-            BlockKind::LiteralLine => {
-                let r = b.source_range.clone();
-                let raw = &file.buf.text()[r.clone()];
-                self.line(
-                    raw,
-                    r.start,
-                    vec![run(&fmt.reading, raw.len(), t.ink)],
-                    vec![],
-                    LineStyle {
-                        width,
-                        em,
-                        leading: if raw.is_empty() { 1.3 } else { 1.88 },
-                        wrap: true,
-                        align: TextAlign::Left,
-                    },
-                )
+        let width = width.max(24.);
+        let raw = b.source_range.clone();
+        let at = raw.start;
+        let active = self.active(&raw);
+        let reveal = active || self.search(&raw);
+        let block = match &b.kind {
+            BlockKind::HiddenComment | BlockKind::HiddenDefinition if !reveal => div(),
+            BlockKind::HiddenComment | BlockKind::HiddenDefinition | BlockKind::LiteralLine => {
+                self.raw(raw.clone(), width)
             }
+            BlockKind::Frontmatter { .. } | BlockKind::DisplayMath(_) | BlockKind::Image { .. }
+                if reveal =>
+            {
+                self.raw(raw.clone(), width)
+            }
+            BlockKind::Frontmatter { body } => {
+                self.disclosure(b, tr("文档属性").into(), false, width, || {
+                    self.raw(body.clone(), width - 24.)
+                })
+            }
+            BlockKind::DisplayMath(m) => self.display_math(b, m, width),
             BlockKind::Heading { level, content } => self
                 .live_prose(b, content, width, *level, file)
-                .pt(px(em * 0.72))
-                .when(*level <= 2, |d| {
-                    d.pb(px(em * 0.48)).border_b_1().border_color(t.line)
+                .relative()
+                .pt(px(em * 0.55))
+                .when(*level == 1, |d| {
+                    d.pb(px(em * 0.32))
+                        .border_b_1()
+                        .border_color(mix(t.line, t.accent, 0.14))
+                })
+                .when(*level == 2 && !active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(-10.))
+                            .bottom(px(em * 0.48))
+                            .h(px(em * 1.28))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
                 }),
             BlockKind::Paragraph(spans) => self.live_prose(b, spans, width, 0, file),
-            BlockKind::Rule if self.live => self.live_prose(b, &[], width, 0, file),
+            BlockKind::Rule if active => self.live_prose(b, &[], width, 0, file),
             BlockKind::Rule => div().my_3().bg(t.line).h(px(1.)).w_full(),
             BlockKind::BlockQuote { callout, blocks } => {
-                let (color, title) = match callout {
-                    Some(c) => {
-                        let (tone, caption) = match c.kind {
-                            CalloutKind::Tip => (0x489878, tr("提示")),
-                            CalloutKind::Important => (0x9573bf, tr("重要")),
-                            CalloutKind::Warning => (0xc68c2c, tr("注意")),
-                            CalloutKind::Caution => (0xc15c56, tr("警告")),
-                            CalloutKind::Note => (0x4c8aae, tr("笔记")),
-                        };
-                        (
-                            mix(rgb(tone), t.ink, 0.22),
-                            Some(if c.title.is_empty() {
-                                caption.into()
-                            } else {
-                                c.title.clone()
-                            }),
-                        )
-                    }
-                    None => (t.muted, None),
-                };
-                col()
-                    .gap_2()
-                    .px(px(15.))
-                    .py_3()
-                    .rounded_r(px(9.))
-                    .border_l(px(3.))
-                    .border_color(color)
-                    .bg(mix(t.surface, color, 0.075))
-                    .when_some(title, |d, s| {
-                        d.child(
-                            row()
-                                .gap_2()
-                                .text_size(px(em * 0.91))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(color)
-                                .child(icon("note", 15.))
-                                .child(s),
-                        )
-                    })
-                    .children(blocks.iter().map(|b| self.block(b, width - 33., file)))
+                self.quote(b, callout.as_ref(), blocks, width, file)
             }
             BlockKind::List { start, items } => {
+                let gutter = start.map_or(35., |n| {
+                    ((n.saturating_add(items.len() as u64).to_string().len() + 2) as f32
+                        * em
+                        * 0.66)
+                        .max(35.)
+                });
                 col()
-                    .gap_1()
+                    .gap(px(em * 0.26))
                     .children(items.iter().enumerate().map(|(i, item)| {
                         let mut mark = row()
-                            .w(px(35.))
+                            .w(px(gutter))
                             .h(px(em * 1.88))
                             .justify_center()
                             .text_color(t.accent)
@@ -789,14 +752,16 @@ impl Painter<'_> {
                                     }),
                             );
                         } else {
-                            mark = mark.child(
-                                start.map_or_else(|| "•".into(), |n| format!("{}.", n + i as u64)),
-                            );
+                            mark = mark.child(start.map_or_else(
+                                || "•".into(),
+                                |n| format!("{}.", n.saturating_add(i as u64)),
+                            ));
                         }
-                        let mut body =
-                            col().flex_1().min_w_0().gap_1().children(
-                                item.blocks.iter().map(|b| self.block(b, width - 35., file)),
-                            );
+                        let mut body = col().flex_1().min_w_0().gap_1().children(
+                            item.blocks
+                                .iter()
+                                .map(|b| self.block(b, width - gutter, file)),
+                        );
                         if item.blocks.is_empty() {
                             let tail = file.buf.text()[line_start..]
                                 .split('\n')
@@ -809,7 +774,7 @@ impl Painter<'_> {
                                 vec![],
                                 vec![],
                                 LineStyle {
-                                    width: width - 35.,
+                                    width: width - gutter,
                                     em,
                                     leading: 1.88,
                                     wrap: true,
@@ -845,228 +810,77 @@ impl Painter<'_> {
                         group.child(row().items_start().child(mark).child(body))
                     }))
             }
-            BlockKind::CodeBlock { language, code } => {
-                let lang =
-                    SyntaxLang::from_label(language.split_whitespace().next().unwrap_or_default());
-                let mut state = HighlightState::default();
-                let copy = code.clone();
-                let range = b.source_range.clone();
-                let mut source = range.start;
-                let raw = file.buf.text().get(range.clone()).unwrap_or("");
-                if raw.trim_start().starts_with("\u{60}\u{60}\u{60}")
-                    || raw.trim_start().starts_with("~~~")
-                {
-                    source += raw.find('\n').map_or(0, |i| i + 1);
-                }
-                col()
-                    .rounded(px(11.))
-                    .border_1()
-                    .border_color(t.line)
-                    .overflow_hidden()
-                    .bg(t.chrome)
-                    .child(
-                        row()
-                            .h(px(35.))
-                            .px_3()
-                            .border_b_1()
-                            .border_color(t.line)
-                            .text_color(t.muted)
-                            .child(if self.live && source > range.start {
-                                self.marker(
-                                    raw.lines().next().unwrap_or_default(),
-                                    range.start,
-                                    (width - 140.).clamp(60., 160.),
-                                    35.,
-                                )
-                            } else {
-                                div()
-                                    .font_family(fmt.mono.clone())
-                                    .text_size(ui_size(12.))
-                                    .child(if language.is_empty() {
-                                        "text".into()
-                                    } else {
-                                        language.clone()
-                                    })
-                            })
-                            .child(div().flex_1())
-                            .child(
-                                row()
-                                    .id(("copy-code", range.start))
-                                    .gap_1()
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                                    .child(icon("copy", 13.))
-                                    .child(tr("复制代码"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click({
-                                        let view = fmt.view.clone();
-                                        move |_, _, cx| {
-                                            crate::state(cx).next_copy();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ));
-                                            let _ = view
-                                                .update(cx, |v, cx| v.notify(tr("已复制代码"), cx));
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(col().px(px(15.)).py_3().children(code.lines().map(|line| {
-                        let start = source;
-                        source += line.len() + 1;
-                        self.line(
-                            line,
-                            start,
-                            syntax(line, lang, &mut state, &fmt.mono, t),
-                            vec![],
-                            LineStyle {
-                                width: width - 32.,
-                                em: em * 0.9,
-                                leading: 1.68,
-                                wrap: true,
-                                align: TextAlign::Left,
-                            },
-                        )
-                    })))
-                    .when_some(closing_fence(raw).filter(|_| self.live), |d, fence| {
-                        let at = range.start + raw.trim_end_matches('\n').len() - fence.len();
-                        d.relative().child(
-                            self.marker(fence, at, 28., 14.)
-                                .absolute()
-                                .bottom_0()
-                                .right(px(15.)),
-                        )
-                    })
-            }
-            BlockKind::Table { alignments, rows } => {
-                let cell = (width - 2.) / alignments.len().max(1) as f32;
-                col()
-                    .border_1()
-                    .border_color(t.line)
-                    .rounded(px(10.))
-                    .overflow_hidden()
-                    .children(rows.iter().enumerate().map(|(i, r)| {
-                        row()
-                            .items_stretch()
-                            .when(i == 0, |d| d.bg(t.chrome))
-                            .when(i != 0, |d| d.border_t_1().border_color(t.line))
-                            .children(r.iter().enumerate().map(|(j, sp)| {
-                                let align = match alignments.get(j) {
-                                    Some(Alignment::Right) => TextAlign::Right,
-                                    Some(Alignment::Center) => TextAlign::Center,
-                                    _ => TextAlign::Left,
-                                };
-                                let projected;
-                                let sp = if self.live
-                                    && let (Some(a), Some(z)) = (sp.first(), sp.last())
-                                {
-                                    let local = file.buf.text();
-                                    let start = a.source_range.start;
-                                    let end = z.source_range.end;
-                                    let first =
-                                        local[..start].rfind(['|', '\n']).map_or(0, |p| p + 1);
-                                    let last = local[end..]
-                                        .find(['|', '\n'])
-                                        .map_or(local.len(), |n| end + n);
-                                    let pad = local[first..start].trim_start().len();
-                                    let tail = local[end..last].trim_end().len();
-                                    projected = asakoview_text::markdown::reveal_line(
-                                        local,
-                                        start - pad..end + tail,
-                                        sp,
-                                    );
-                                    &projected
-                                } else {
-                                    sp
-                                };
-                                div()
-                                    .w(px(cell))
-                                    .overflow_hidden()
-                                    .px(px(10.))
-                                    .py_1()
-                                    .when(j > 0, |d| d.border_l_1().border_color(t.line))
-                                    .child(self.prose(
-                                        sp,
-                                        cell - 21.,
-                                        if i == 0 { 6 } else { 0 },
-                                        align,
-                                    ))
-                            }))
-                    }))
-            }
-            BlockKind::Image { url, alt, .. } => {
-                let path = file
-                    .path
-                    .as_deref()
-                    .and_then(|doc| illustration_path(doc, url));
-                let label = if alt.trim().is_empty() {
-                    tr("插图暂不可用").to_string()
-                } else {
-                    trf!("插图　·　{alt}", [alt])
+
+            BlockKind::CodeBlock {
+                language,
+                code,
+                meta,
+            } => self.code_block(b, language, code, meta, width),
+            BlockKind::Table { alignments, rows } => self.table(b, alignments, rows, width, file),
+            BlockKind::Image {
+                url,
+                alt,
+                title,
+                width: w,
+                height,
+                align,
+            } => {
+                let img = md::Image {
+                    url: url.clone(),
+                    alt: alt.clone(),
+                    title: title.clone(),
+                    link: None,
+                    width: *w,
+                    height: *height,
+                    align: *align,
                 };
-                let d = col()
-                    .rounded_lg()
-                    .bg(t.chrome)
-                    .p_3()
-                    .text_color(t.muted)
-                    .overflow_hidden();
-                if let Some(path) = path.filter(|p| {
-                    let mut cache = file.preview.illustrations.borrow_mut();
-                    *cache.entry(p.clone()).or_insert_with(|| {
-                        self.probes.borrow_mut().push(p.clone());
-                        None
-                    }) == Some(true)
-                }) {
-                    d.child(
-                        gpui::img(path)
-                            .w_full()
-                            .max_h(px(490.))
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .with_fallback(move || div().child(label.clone()).into_any_element()),
+                let pic = self.image_box(&img, raw.clone(), width, em);
+                row()
+                    .w_full()
+                    .when(*align == Some(md::HtmlAlign::Right), |d| d.justify_end())
+                    .when(
+                        *align != Some(md::HtmlAlign::Right) && *align != Some(md::HtmlAlign::Left),
+                        |d| d.justify_center(),
                     )
-                    .when(!alt.is_empty(), |d| d.child(alt.clone()))
+                    .child(pic.node)
+            }
+            BlockKind::Details {
+                open,
+                summary,
+                blocks,
+            } => {
+                let label = md::plain_text(summary);
+                let label = if label.trim().is_empty() {
+                    tr("详细信息").into()
                 } else {
-                    d.child(
-                        row()
-                            .justify_center()
-                            .gap_2()
-                            .text_size(ui_size(12.))
-                            .child(icon("file", 14.))
-                            .child(label),
+                    label
+                };
+                self.disclosure(b, label, *open, width, || {
+                    col().gap_1().children(
+                        blocks
+                            .iter()
+                            .map(|child| self.block(child, width - 24., file)),
                     )
-                }
+                })
             }
-            BlockKind::HtmlBlock(text) => {
-                let raw = text.trim();
-                if raw.starts_with("<details") || raw.starts_with("</details>") {
-                    let summary = raw
-                        .split_once("<summary>")
-                        .and_then(|(_, s)| s.split_once("</summary>"))
-                        .map(|(title, _)| title)
-                        .filter(|s| !s.is_empty());
-                    div()
-                        .text_color(t.muted)
-                        .when_some(summary, |d, s| d.child(s.to_owned()))
-                } else {
-                    div()
-                        .font_family(fmt.mono.clone())
-                        .text_size(ui_size(14.))
-                        .text_color(t.muted)
-                        .child(text.clone())
-                }
+            BlockKind::HtmlGroup { blocks } => {
+                col().children(blocks.iter().map(|child| self.block(child, width, file)))
             }
-            BlockKind::Footnote { label, blocks } => col()
-                .border_t_1()
-                .border_color(t.line)
-                .pt_2()
-                .child(format!("[{label}]"))
-                .children(blocks.iter().map(|b| self.block(b, width, file))),
+            BlockKind::HtmlBlock(_) => self.raw(raw.clone(), width),
+            BlockKind::Footnote { label, blocks } => self.definition(b, label, blocks, width, file),
+        };
+        if matches!(
+            b.kind,
+            BlockKind::Heading { .. } | BlockKind::Footnote { .. }
+        ) {
+            self.region(
+                block.when(self.lit(at), |d| d.bg(t.soft).rounded_md()),
+                raw,
+                None,
+                (0., 0.),
+            )
+        } else {
+            block
         }
     }
     fn text_item(&mut self, s: &TextSession, i: usize) -> Div {
@@ -1085,6 +899,13 @@ impl Painter<'_> {
         if let Some(m) = s.markdown(&f) {
             if let Some(block) = m.blocks.get(i) {
                 body = body.child(self.block(block, width, &f));
+                if matches!(block.kind, BlockKind::Paragraph(_))
+                    && m.blocks
+                        .get(i + 1)
+                        .is_some_and(|b| !matches!(b.kind, BlockKind::LiteralLine))
+                {
+                    body = body.pb(px(fmt.size * 0.32));
+                }
             }
         } else if let Some(line) = b.line(i) {
             let start = b.line_start(i).unwrap();
@@ -1229,6 +1050,7 @@ impl WorkspaceWindow {
                 ViewMode::Reading
             };
             s.inline = None;
+            s.reading.reset_transient();
             s.flow.marked = None;
             s.flow.clear_search();
             if f.preview.pretty.is_some() && (f.fresh() || f.projecting) {
@@ -1274,8 +1096,11 @@ impl WorkspaceWindow {
             self.act(cmd, w, cx);
             return;
         }
-        let c = prefs_mut(cx);
-        c.content_font_size = reading_size(c.content_font_size, delta);
+        set_pref_leaf(
+            cx,
+            "content_font_size",
+            reading_size(prefs(cx).content_font_size, delta),
+        );
         app(cx).save();
         self.zoom_feedback(id, cx);
         cx.refresh_windows();
@@ -1489,59 +1314,6 @@ impl WorkspaceWindow {
         }
         pill
     }
-    pub fn flow_tools(&self, id: TabId, mut middle: Div, w: &Window, cx: &Context<Self>) -> Div {
-        let t = theme(cx);
-        let wide = w.viewport_size().width > px(840. * prefs(cx).ui_font_scale.max(1.));
-        if let Some(s) = tab(cx, id).text()
-            && s.file.borrow().office.is_none()
-        {
-            let lang = s.file.borrow().lang;
-            let label = if wide {
-                syntax_theme::label(lang)
-            } else {
-                tr("语法")
-            };
-            middle = middle.child(
-                row()
-                    .id("syntax-picker")
-                    .h(px(28.))
-                    .px_2()
-                    .gap_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.soft))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                    .text_size(ui_size(12.))
-                    .child(label)
-                    .child(icon("down", 13.))
-                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("代码语言与配色").into())).into())
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.finish_block(cx);
-                        this.modal = Modal::Syntax(None);
-                        w.focus(&this.focus, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        if self.supports(Cmd::SvgPreview, cx) {
-            middle = middle.child(self.button(
-                "picture",
-                tr("在新标签预览 SVG"),
-                Cmd::SvgPreview,
-                false,
-                cx,
-            ));
-        }
-        if self.supports(Cmd::Wrap, cx) {
-            middle = middle.child(self.text_chip(
-                tr("自动换行"),
-                Cmd::Wrap,
-                prefs(cx).source_word_wrap,
-                cx,
-            ));
-        }
-        middle
-    }
     fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let e = tab(cx, id);
@@ -1646,11 +1418,17 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
-        let width = (self.pane_width(id, w)
-            - self.sidebar_width()
-            - self.flow_rail_width(id, cx)
-            - self.find_width)
-            .max(1.);
+        let width = self.content_width(id, w);
+        if let Some(s) = tab_mut(cx, id).text_mut() {
+            s.reading.regions.borrow_mut().clear();
+            if let Some((_, time)) = s.reading.flash {
+                if time.elapsed() > Duration::from_millis(950) {
+                    s.reading.flash = None
+                } else {
+                    w.request_animation_frame();
+                }
+            }
+        }
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         if flow.motion.running() {
             let dy = flow.motion.frame(frame.now);
@@ -1689,7 +1467,18 @@ impl WorkspaceWindow {
         } else {
             width
         };
+        let list = &tab(cx, id).flow().unwrap().list;
         let fmt = Format {
+            top: list.logical_scroll_top().item_ix,
+            viewport: list.viewport_bounds(),
+            still: c.reduce_motion || cx.reduce_motion(),
+            limit_images: c.markdown_limit_images,
+            sizing: match self.drag {
+                Some(Drag::MarkdownMedia(media::Grab::Size { tab, at, .. })) if tab == id => {
+                    Some(at)
+                }
+                _ => None,
+            },
             id,
             width: column,
             hanging: ((width - column) / 2. - if numbers { 40. } else { 0. }).clamp(16., 80.),
@@ -1702,7 +1491,11 @@ impl WorkspaceWindow {
             view: cx.weak_entity(),
         };
         let progress = !self.frame.bare;
-        let input_ready = self.nav.reading() == Some(id)
+        let viewing = tab(cx, id)
+            .text()
+            .is_some_and(|s| s.reading.viewer.is_some());
+        let input_ready = !viewing
+            && self.nav.reading() == Some(id)
             && !pdf
             && self.modal == Modal::None
             && self.closing.is_none();
@@ -1744,6 +1537,7 @@ impl WorkspaceWindow {
         }
         // 利用上次排版的光标矩形定位选区操作；只读几何信息，直到用户点击
         // 才提取选区文本。滚动、拖选和输入法组合期间不遮挡正文。
+        let format_target = formatting::Target::capture(id, cx);
         let selection = tab(cx, id).flow().and_then(|flow| {
             if self.nav.reading() != Some(id)
                 || self.modal != Modal::None
@@ -1765,8 +1559,10 @@ impl WorkspaceWindow {
             } else {
                 caret.bottom() - b.top() + px(6.)
             };
-            let left = (caret.left() - b.left() - px(39.))
-                .clamp(px(0.), (b.size.width - px(82.)).max(px(0.)));
+            let bar_width =
+                px(if format_target.is_some() { 150. } else { 82. } * prefs(cx).ui_font_scale);
+            let left = (caret.left() - b.left() - bar_width * 0.5)
+                .clamp(px(0.), (b.size.width - bar_width).max(px(0.)));
             Some(
                 row()
                     .absolute()
@@ -1792,7 +1588,16 @@ impl WorkspaceWindow {
                         Cmd::WebSearch,
                         false,
                         cx,
-                    )),
+                    ))
+                    .when_some(format_target, |d, target| {
+                        d.child(self.format_button(
+                            target,
+                            tr("格式"),
+                            tr("格式"),
+                            formatting::Choice::More,
+                            cx,
+                        ))
+                    }),
             )
         });
         let flow = tab_mut(cx, id).flow_mut().unwrap();
@@ -1902,7 +1707,9 @@ impl WorkspaceWindow {
                     let mut painter = Painter {
                         fmt: &fmt,
                         flow: e.flow().unwrap(),
-                        probes: Default::default(),
+                        requests: Default::default(),
+                        session: e.text(),
+                        cx,
                         w,
                         editing,
                         show_caret,
@@ -1913,41 +1720,15 @@ impl WorkspaceWindow {
                     } else {
                         painter.pdf_item(e.pdf().unwrap(), i)
                     };
-                    let probes = painter.probes.into_inner();
-                    // 绘制只登记首次可见的路径，文件系统探测绝不在布局/绘制回调中执行。
-                    // 编辑产生新的 Preview 后，旧修订的返回值不能写入新缓存。
-                    if !probes.is_empty()
-                        && let Some(s) = e.text()
-                    {
-                        let file = Rc::downgrade(&s.file);
-                        let rev = s.file.borrow().preview.revision;
-                        let task = cx.background_spawn(async move {
-                            probes
-                                .into_iter()
-                                .map(|p| {
-                                    let ok = p.is_file();
-                                    (p, ok)
-                                })
-                                .collect::<Vec<_>>()
-                        });
-                        cx.spawn(async move |cx| {
-                            let found = task.await;
-                            cx.update(|cx| {
-                                let Some(file) = file.upgrade() else { return };
-                                let f = file.borrow();
-                                if f.preview.revision != rev {
-                                    return;
-                                }
-                                let mut cache = f.preview.illustrations.borrow_mut();
-                                for (path, ok) in found {
-                                    cache.insert(path, Some(ok));
-                                }
-                                drop(cache);
-                                drop(f);
-                                text_editor::notify_file(&file, cx);
-                            });
-                        })
-                        .detach();
+                    if let Some(session) = e.text() {
+                        let epoch = session.file.borrow().preview.media_epoch;
+                        mm::submit(
+                            cx,
+                            id,
+                            epoch,
+                            painter.requests.into_inner(),
+                            i >= fmt.top && i <= fmt.top + 20,
+                        );
                     }
                     d.into_any_element()
                 })
@@ -2022,7 +1803,8 @@ impl WorkspaceWindow {
                         }
                         let hitbox = hit.id;
                         w.on_mouse_event(move |e: &gpui::ScrollEvent, phase, w, cx| {
-                            if !phase.capture()
+                            if viewing
+                                || !phase.capture()
                                 || !b.contains(&e.position)
                                 || !hitbox.should_handle_scroll(w)
                                 || view.upgrade().is_none_or(|v| {
@@ -2047,10 +1829,13 @@ impl WorkspaceWindow {
                 .w_full()
                 .child(viewport)
                 .children(selection)
+                .children(self.format_panel(id, cx))
+                .children(self.media_layer(id, w, cx))
                 .when(!self.frame.bare && self.split.is_none(), |r| {
                     r.child(self.flow_rail(id, cx))
                 }),
         );
+        page = page.children(self.format_bar(id, cx));
         if self.hud_visible(cx) {
             page = page.child(self.flow_hud(id, width, cx));
         }
@@ -2077,7 +1862,7 @@ impl WorkspaceWindow {
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(self.sidebar_width() > 0., |d| {
+            .when(self.chrome.drawer_width() > 0., |d| {
                 d.child(if self.drawer == tree::DRAWER {
                     self.tree_panel(id, cx)
                 } else {
@@ -2168,24 +1953,6 @@ fn glyph_positions_match_gpui_for_clusters_and_rtl() {
 
 /// 文档内的 URL 不能暗中触发 UNC、设备路径或网络协议访问。相对路径
 /// 仍可跟随用户主动打开的共享盘文档；解码后再检查，避免百分号绕过。
-fn illustration_path(doc: &Path, url: &str) -> Option<PathBuf> {
-    let decoded = percent_encoding::percent_decode_str(url)
-        .decode_utf8()
-        .ok()?;
-    let normalized = decoded.replace('\\', "/");
-    if normalized.starts_with("//") || normalized.contains("://") || normalized.contains('\0') {
-        return None;
-    }
-    let path = Path::new(&normalized);
-    if normalized.contains(':') && (!path.is_absolute() || normalized.get(2..)?.contains(':')) {
-        return None;
-    }
-    let parent = doc.parent()?;
-    if path.is_absolute() && path.components().next() != parent.components().next() {
-        return None;
-    }
-    Some(parent.join(path))
-}
 #[test]
 fn illustration_rejects_implicit_network() {
     let doc = Path::new(r"C:\local\doc.md");
@@ -2195,7 +1962,7 @@ fn illustration_rejects_implicit_network() {
         "//server/x",
         "file://server/x",
     ] {
-        assert!(illustration_path(doc, url).is_none());
+        assert!(mm::relative(doc, url).is_none());
     }
-    assert!(illustration_path(Path::new(r"\\server\share\a.md"), "图.png").is_some());
+    assert!(mm::relative(Path::new(r"\\server\share\a.md"), "图.png").is_some());
 }

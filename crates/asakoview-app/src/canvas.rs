@@ -724,7 +724,7 @@ impl WorkspaceWindow {
     }
     pub fn local(&self, p: Point<Pixels>, cx: &App) -> (f64, f64) {
         (
-            (f32::from(p.x) - self.active_left() - self.sidebar_width()) as f64,
+            (f32::from(p.x) - self.active_left() - self.chrome.drawer_width()) as f64,
             (f32::from(p.y)
                 - self.active_top(cx)
                 - self.nav.reading().map_or(0., |id| self.deck_top(id, cx))) as f64,

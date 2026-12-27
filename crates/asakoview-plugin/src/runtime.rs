@@ -106,6 +106,7 @@ impl Action {
                 provider.context("未声明 gallery_provider.resolve")?,
                 root,
                 script.0.activation.clone(),
+                script.0.plugin_id.as_deref(),
             )?),
             "open_gallery" => {
                 // 目录可跨卷，页面次序未必是文件名次序；解析时不排序、去重或遍历磁盘。
@@ -127,7 +128,13 @@ impl Action {
                         .filter(|n| (1..=items.len()).contains(n))
                         .context("起始页应在图库页码范围内")?,
                 };
-                crate::gallery::parse(items, page, m)?
+                crate::gallery::parse(
+                    items,
+                    page,
+                    m,
+                    script.0.plugin_id.as_deref(),
+                    &script.0.activation,
+                )?
             }
             "open_url" => Self::OpenUrl(required("url")?),
             "replace_selection" => Self::ReplaceSelection(text()?),
@@ -207,6 +214,8 @@ pub(crate) fn isolate<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 struct ScriptInner {
+    plugin_id: Option<String>,
+    assets: Arc<crate::assets::Registry>,
     entry: Option<PathBuf>,
     entries: Vec<String>,
     // 清单已验证的视图与入口成对匹配，不能让同名命令或钩子冒充 handler。
@@ -238,6 +247,20 @@ impl Script {
             // 保留安全表达式嵌套深度上限，防止恶意/异常脚本触发原生栈溢出击穿 catch_unwind。
             .set_max_expr_depths(64, 64)
             .set_module_resolver(FileModuleResolver::new_with_path(&self.0.directory));
+        // 脚本只提供相对文件名。根和登记簿由本次调用绑定，不接受页面指定其他插件。
+        let assets = self.0.assets.clone();
+        let activation = self.0.activation.clone();
+        let base = root.clone();
+        engine.register_fn(
+            "register_asset",
+            move |relative: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+                crate::PrivateAsset::new(&base, relative, &activation)
+                    .and_then(|a| assets.register(a))
+                    .map_err(|_| "invalid_asset".into())
+            },
+        );
+        let assets = self.0.assets.clone();
+        engine.register_fn("release_asset", move |id: &str| assets.release(id));
         host::register(
             &mut engine,
             cancel,
@@ -281,6 +304,8 @@ impl Script {
 
     fn new(directory: PathBuf, entry: Option<PathBuf>, entries: Vec<String>) -> Self {
         Self(Arc::new(ScriptInner {
+            plugin_id: None,
+            assets: Default::default(),
             entry,
             entries,
             handlers: vec![],
@@ -294,6 +319,7 @@ impl Script {
         }))
     }
     pub(crate) fn lazy(
+        plugin_id: Option<String>,
         directory: PathBuf,
         entry: PathBuf,
         entries: Vec<String>,
@@ -302,6 +328,7 @@ impl Script {
     ) -> Self {
         let mut script = Self::new(directory, Some(entry), entries);
         let inner = Arc::get_mut(&mut script.0).unwrap();
+        inner.plugin_id = plugin_id;
         inner.handlers = handlers;
         inner.resolver = resolver;
         script
@@ -314,6 +341,7 @@ impl Script {
             inner.directory = directory;
         } else {
             *self = Self::lazy(
+                self.0.plugin_id.clone(),
                 directory,
                 self.0.entry.clone().unwrap(),
                 self.0.entries.clone(),
@@ -329,6 +357,8 @@ impl Script {
         if old.entry.is_some() {
             self.revoke_sessions();
             self.0 = Arc::new(ScriptInner {
+                plugin_id: old.plugin_id.clone(),
+                assets: Default::default(),
                 directory: old.directory.clone(),
                 entry: old.entry.clone(),
                 entries: old.entries.clone(),
@@ -370,7 +400,45 @@ impl Script {
     /// 停用、替换目录或退出时撤销整个旧实例；不删除用户保存的会话。
     pub fn revoke_sessions(&self) {
         self.0.activation.revoke();
+        self.0.assets.clear();
         self.0.sessions.retire();
+    }
+
+    /// SharedBuffer 的宿主入口。root 必须来自与 Context.plugin_data_dir 相同的宿主路径；
+    /// 页面只能提交 asset_id、偏移和长度，不能把任意磁盘路径交给此方法。
+    pub fn register_asset(&self, root: &str, relative: &str) -> Result<String> {
+        self.0.assets.register(crate::PrivateAsset::new(
+            root,
+            relative,
+            &self.0.activation,
+        )?)
+    }
+    pub fn read_asset(
+        &self,
+        root: &str,
+        id: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<crate::ByteChunk> {
+        self.0.assets.get(id, root)?.read_bytes(offset, length)
+    }
+    pub fn release_asset(&self, id: &str) {
+        self.0.assets.release(id)
+    }
+    pub fn owns_gallery(&self, gallery: &crate::GalleryIdentity) -> bool {
+        gallery.matches(self.0.plugin_id.as_deref(), &self.0.activation)
+    }
+    /// 由候选视图自己的 Script 调用。未授权、已停用或同名插件重载后都拿不到载荷。
+    pub fn gallery_event(
+        &self,
+        gallery: &crate::GalleryIdentity,
+        kind: crate::GalleryEventKind,
+        page: usize,
+    ) -> Option<crate::GalleryEvent> {
+        if !self.owns_gallery(gallery) {
+            return None;
+        }
+        gallery.payload(kind, page)
     }
 
     /// 无清单的独立脚本。目录插件应通过 Catalog 加载，以便模块按其所在目录解析。
@@ -453,6 +521,7 @@ impl Script {
             result.map_err(|_| ResolverFailed)?,
             spec,
             &self.0.sessions,
+            &self.0.assets,
         );
         if !live() {
             return Err(Cancelled);

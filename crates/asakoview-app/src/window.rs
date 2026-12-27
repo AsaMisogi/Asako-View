@@ -14,6 +14,7 @@ pub enum SettingsPage {
     Associations,
     Components,
     About,
+    Workbench,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preference {
@@ -35,6 +36,7 @@ pub enum Preference {
     WindowShadow,
     RotationZoom,
     FileZoom,
+    FitMargin,
 }
 impl AppState {
     /// 普通切换、还原默认值和导入备份共用此入口。更新状态保留语义，在绘制时翻译。
@@ -62,7 +64,7 @@ impl AppState {
 }
 impl Preference {
     pub(crate) fn apply(self, a: &mut AppState, name: Option<&str>) -> anyhow::Result<()> {
-        let c = a.config.prefs_mut(name);
+        let c = a.config.prefs(name);
         match self {
             Self::Language(value) => {
                 a.config.language = value;
@@ -71,27 +73,57 @@ impl Preference {
                 return a.refresh_language();
             }
             Self::RouteWorkspaces => a.config.route_workspaces = !a.config.route_workspaces,
-            Self::OpenWindow(value) => c.open_in_new_window = value,
-            Self::EditImageWindow => c.edit_image_in_new_window = !c.edit_image_in_new_window,
+            Self::OpenWindow(value) => a.config.set_leaf(name, "open_in_new_window", value)?,
+            Self::EditImageWindow => a.config.set_leaf(
+                name,
+                "edit_image_in_new_window",
+                !c.edit_image_in_new_window,
+            )?,
             Self::ExternalImageShortcut(enabled) => {
                 if let Some(editor) = &mut a.config.external_image_editor {
                     editor.ctrl_e = enabled;
                 }
             }
-            Self::RotationZoom => c.pictures.keep_rotation_zoom ^= true,
-            Self::FileZoom => c.pictures.keep_file_zoom ^= true,
-            Self::WindowShadow => c.window_shadow = !c.window_shadow,
-            Self::ReduceMotion => c.reduce_motion = !c.reduce_motion,
-            Self::DoubleClickClose => c.double_click_close = !c.double_click_close,
-            Self::Recent => c.show_recent_on_home = !c.show_recent_on_home,
+            Self::RotationZoom => a.config.set_leaf(
+                name,
+                "pictures.keep_rotation_zoom",
+                !c.pictures.keep_rotation_zoom,
+            )?,
+            Self::FileZoom => {
+                a.config
+                    .set_leaf(name, "pictures.keep_file_zoom", !c.pictures.keep_file_zoom)?
+            }
+            Self::FitMargin => {
+                // 只覆盖留白这一项；母版上的变更由 set_leaf 同步给仍跟随它的所有窗口。
+                let value = !c.pictures.fit_margin;
+                a.config.set_leaf(name, "pictures.fit_margin", value)?;
+            }
+            Self::WindowShadow => a.config.set_leaf(name, "window_shadow", !c.window_shadow)?,
+            Self::ReduceMotion => a.config.set_leaf(name, "reduce_motion", !c.reduce_motion)?,
+            Self::DoubleClickClose => {
+                a.config
+                    .set_leaf(name, "double_click_close", !c.double_click_close)?
+            }
+            Self::Recent => {
+                a.config
+                    .set_leaf(name, "show_recent_on_home", !c.show_recent_on_home)?
+            }
             Self::KeepFiles => {
-                c.keep_open_files = !c.keep_open_files;
-                if !c.keep_open_files {
-                    c.last_session = Default::default();
+                let enabled = !c.keep_open_files;
+                a.config.set_leaf(name, "keep_open_files", enabled)?;
+                if !enabled {
+                    a.config.prefs_mut(name).last_session = Default::default();
                 }
             }
-            Self::Restore => c.restore_last_session = !c.restore_last_session,
-            Self::Position => c.restore_reading_position = !c.restore_reading_position,
+            Self::Restore => {
+                a.config
+                    .set_leaf(name, "restore_last_session", !c.restore_last_session)?
+            }
+            Self::Position => a.config.set_leaf(
+                name,
+                "restore_reading_position",
+                !c.restore_reading_position,
+            )?,
             Self::Minimize => a.config.minimize_to_tray = !a.config.minimize_to_tray,
             Self::Close => a.config.close_to_tray = !a.config.close_to_tray,
             Self::Autostart | Self::StartHidden => {
@@ -220,6 +252,14 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    ToggleVerticalTabs,
+    AllTabs,
+    TabPin,
+    TabHover,
+    TabWidth(u16),
+    SmartTabs,
+    Workbench(config::workbench::Surface),
+    BarSide(config::DockSide),
     StackPanes,
     LinkPanes,
     Split(Option<TabId>),
@@ -253,6 +293,7 @@ pub enum Cmd {
     SaveText(bool),
     Encoding(EncodingMode),
     LineNumbers,
+    MarkdownLimitImages,
     Margin(u8),
     ExportText,
     Cut,
@@ -387,6 +428,8 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    AllTabs,
+    Group(tabbar::model::GroupId),
     Favorites,
     Workspaces,
     WorkspaceMenu,
@@ -412,12 +455,14 @@ pub enum Modal {
 }
 #[derive(Clone, Copy)]
 pub enum Drag {
+    TabWidth,
     Split(usize),
     Field(usize),
     FindScroll(TabId, f32),
     Picture(picture::Grab),
     Text(TabId, Point<Pixels>, bool),
     FlowPan(TabId, Point<Pixels>),
+    MarkdownMedia(text_view::media::Grab),
     FlowRail(flow_rail::Grab),
     Margin(Bounds<Pixels>),
     Pan(Point<Pixels>),
@@ -436,29 +481,6 @@ fn load_queue(paths: Vec<PathBuf>, active: Option<usize>) -> Vec<(usize, PathBuf
     queue
 }
 
-/// 活动项先到，随后较早的项顺次插在它之前；不重排用户同时打开或拖动的其它标签。
-fn restore_slot(
-    tabs: &mut Vec<TabId>,
-    anchor: &mut Option<TabId>,
-    active: Option<usize>,
-    index: usize,
-    id: TabId,
-) {
-    let Some(active) = active else {
-        return;
-    };
-    if index == active {
-        *anchor = Some(id);
-    }
-    if index < active
-        && tabs.last() == Some(&id)
-        && let Some(pos) = tabs.iter().position(|t| Some(*t) == *anchor)
-    {
-        tabs.pop();
-        tabs.insert(pos, id);
-    }
-}
-
 #[test]
 fn active_first_preserves_slots_and_skips_missing() {
     let paths = ["slow.epub", "missing", "read.pdf", "last.txt"]
@@ -466,16 +488,16 @@ fn active_first_preserves_slots_and_skips_missing() {
         .to_vec();
     let queue = load_queue(paths.clone(), Some(2));
     assert_eq!(queue.iter().map(|p| p.0).collect::<Vec<_>>(), [2, 0, 1, 3]);
-    let mut tabs = vec![8];
-    let mut anchor = None;
+    let mut nav = Navigation::new(Some(8));
+    let mut anchor = tabbar::model::Restore::default();
     for (i, _) in queue {
         if i == 1 {
             continue;
         }
-        tabs.push(i);
-        restore_slot(&mut tabs, &mut anchor, Some(2), i, i);
+        nav.append_tab(i);
+        anchor.loaded(&mut nav, Some(2), i, i);
     }
-    assert_eq!(tabs, [8, 0, 2, 3]);
+    assert_eq!(nav.tabs, [8, 0, 2, 3]);
     for active in [None, Some(99)] {
         assert_eq!(load_queue(paths.clone(), active)[0].0, 0);
     }
@@ -483,14 +505,17 @@ fn active_first_preserves_slots_and_skips_missing() {
 
 /// active 是会话快照和返回操作需要的“上次阅读”；只有 reading() 能接收文档命令。
 /// 主页不是一个虚构的 PDF 标签，切入时不要 retire，更不能清理它的纹理。
+#[derive(Clone)]
 pub struct Navigation {
+    pub groups: tabbar::model::GroupState,
     pub tabs: Vec<TabId>,
     pub active: Option<TabId>,
     pub home: bool,
 }
 impl Navigation {
-    fn new(active: Option<TabId>) -> Self {
+    pub(crate) fn new(active: Option<TabId>) -> Self {
         Self {
+            groups: Default::default(),
             tabs: active.into_iter().collect(),
             active,
             home: active.is_none(),
@@ -532,6 +557,7 @@ fn repeatable(cmd: Cmd) -> bool {
     )
 }
 pub struct WorkspaceWindow {
+    pub chrome: chrome_layout::ChromeLayout,
     pub settings_only: bool,
     pub entity_id: gpui::EntityId,
     pub load_epoch: u64,
@@ -552,10 +578,10 @@ pub struct WorkspaceWindow {
     pub drawer: usize,
     pub shelf: favorites::Shelf,
     pub spaces: workspaces::Manager,
-    pub(crate) wide_tool_scroll: gpui::ScrollHandle,
+    pub(crate) bench: overlays::workbench::Editor,
     pub(crate) title_metrics: tabbar::TitleMetrics,
     pub recent_target: PathBuf,
-    pub(crate) popup: overlays::context::Popup,
+    pub(crate) popup: overlays::context::MenuSession,
     pub split: Option<split::Split>,
     pub frame: frame::Frame,
     pub clean: bool,
@@ -566,7 +592,7 @@ pub struct WorkspaceWindow {
     pub market: market::Panel,
     pub extensions: extensions::Surfaces,
     pub retry_books: Vec<PathBuf>,
-    pub settings_scroll: [gpui::ScrollHandle; 7],
+    pub settings_scroll: [gpui::ScrollHandle; 8],
     pub associations: associations::Page,
     pub books_scroll: gpui::ScrollHandle,
     pub fonts_scroll: gpui::ScrollHandle,
@@ -594,7 +620,8 @@ pub struct WorkspaceWindow {
     pub opening: ebook::Opening,
     pub message: Option<String>,
     pub failed_deck: Option<(PathBuf, &'static str)>,
-    pub tab_scroll: gpui::ScrollHandle,
+    pub strip: tabbar::StripLayout,
+    pub tab_ui: tabbar::TabUi,
     pub reveal: bool,
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
@@ -661,7 +688,12 @@ pub fn reader_count(cx: &App) -> usize {
 }
 
 /// 在文件请求的同一队列上串行建窗，双击或连续按快捷键只会激活同一工作区的设置。
-pub async fn show_settings(group: Option<String>, page: SettingsPage, cx: &mut gpui::AsyncApp) {
+pub async fn show_settings(
+    group: Option<String>,
+    page: SettingsPage,
+    surface: Option<config::workbench::Surface>,
+    cx: &mut gpui::AsyncApp,
+) {
     let cmd = match page {
         SettingsPage::Reading => Cmd::Reading,
         SettingsPage::Appearance => Cmd::Appearance,
@@ -670,6 +702,9 @@ pub async fn show_settings(group: Option<String>, page: SettingsPage, cx: &mut g
         SettingsPage::Associations => Cmd::Associations,
         SettingsPage::Components => Cmd::Components,
         SettingsPage::About => Cmd::About,
+        SettingsPage::Workbench => {
+            Cmd::Workbench(surface.unwrap_or(config::workbench::Surface::PictureToolbar))
+        }
     };
     let existing = cx.update(|cx| {
         let r = &app(cx).routing;
@@ -836,8 +871,9 @@ fn build_view(
             this.commit_margin(cx);
             // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
             state(cx).restoring.remove(&entity);
-            for id in this.nav.tabs.drain(..) {
+            for id in std::mem::replace(&mut this.nav, Navigation::new(None)).tabs {
                 if app(cx).sessions.get(&id).is_some_and(|s| s.owner == entity) {
+                    this.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryClosed, cx);
                     AppState::retire(id, true, None, cx);
                 }
             }
@@ -874,7 +910,7 @@ fn build_view(
             drawer: 0,
             shelf: Default::default(),
             spaces: Default::default(),
-            wide_tool_scroll: Default::default(),
+            bench: Default::default(),
             title_metrics: Default::default(),
             split: None,
             frame: Default::default(),
@@ -899,6 +935,7 @@ fn build_view(
             copying: false,
             picture_binding: None,
             recent_target: PathBuf::new(),
+            chrome: Default::default(),
             popup: Default::default(),
             placement: None,
             toast: None,
@@ -923,7 +960,8 @@ fn build_view(
             } else {
                 state(cx).warning.take()
             },
-            tab_scroll: gpui::ScrollHandle::new(),
+            strip: Default::default(),
+            tab_ui: Default::default(),
             reveal: true,
             transferring: None,
             hud_state: Default::default(),
@@ -972,7 +1010,23 @@ impl WorkspaceWindow {
         if self.frame.bare || self.immersive_view(cx) {
             return 0.;
         }
-        if self.nav.reading().is_none() || self.main_surface(cx).is_some() {
+        // 独立扩展首页保留自己的导航；接管文件的视图提供宿主工具栏。
+        // 主动编排过扩展栏位的用户在独立视图中也能看到该栏。
+        let extension = self.main_surface(cx).is_some()
+            && (self.nav.active.is_some_and(
+                |i| matches!(&tab(cx,i).content,TabContent::Extension(page) if page.path.is_some()),
+            ) || self
+                .preferences(cx)
+                .workbench
+                .surfaces
+                .contains_key(&config::workbench::Surface::ExtensionToolbar));
+        if !extension
+            && (self.nav.reading().is_none()
+                || self
+                    .nav
+                    .reading()
+                    .is_some_and(|i| tab(cx, i).picture().is_some_and(|p| p.editor.active())))
+        {
             return 36.;
         }
         if !self.frame.tiny
@@ -996,7 +1050,7 @@ impl WorkspaceWindow {
         self.show_popup(
             overlays::context::Source::Toolbar,
             e.position,
-            None,
+            self.toolbar_path(cx),
             None,
             cx,
         );
@@ -1126,12 +1180,33 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_batch(paths, restore, target, Default::default(), w, cx)
+    }
+    pub(crate) fn load_batch(
+        &mut self,
+        paths: Vec<PathBuf>,
+        restore: Option<usize>,
+        target: tree::OpenAt,
+        mut slots: tabbar::model::Restore,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if app(cx).blocked() {
             return;
         }
         let mut paths = paths;
         let count = paths.len();
-        paths.retain(|p| !app(cx).writing.contains(&file_key(p)));
+        let mut ordinal = 0;
+        let mut indices = vec![];
+        paths.retain(|p| {
+            let keep = !app(cx).writing.contains(&file_key(p));
+            if keep {
+                indices.push(ordinal);
+            }
+            ordinal += 1;
+            keep
+        });
+        let restore = restore.map(|i| indices.iter().position(|&j| j == i).unwrap_or(0));
         if count != paths.len() {
             self.notify(tr("另一个文档正在使用这个路径"), cx);
         }
@@ -1164,7 +1239,7 @@ impl WorkspaceWindow {
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
             let mut paths = load_queue(paths, restore).into_iter().peekable();
-            let mut anchor = None;
+
             let mut ahead = None;
             // PDF/电子书失败改试文本时沿用原队列项。不另建批次，因而不丢槽位、树快照、
             // 过期检查或“留在后台”的意图，也不打断用户后来发起的试读。
@@ -1187,6 +1262,19 @@ impl WorkspaceWindow {
                     })
                 };
                 if this.read_with(cx, |v,_| v.load_epoch!=epoch).unwrap_or(true) {break;}
+                // 目录也占原始序号。后台目录签直接建树，不复用活动主页、不抢焦点。
+                if slots.directories.contains(&indices[index]) {
+                    let _=this.update_in(cx,|this,w,cx|{
+                        if epoch!=this.load_epoch{return;}
+                        this.loading-=1;
+                        let activate=foreground(this,cx)&&(restore==Some(index)||this.nav.active.is_none());
+                        let id=this.restore_directory(path,activate,w,cx);
+                        if activate {expected=(Some(id),true,Some(id));}
+                        slots.loaded(&mut this.nav,restore,indices[index],id);
+                        cx.notify();
+                    });
+                    continue;
+                }
                 let prepared = if try_text { None } else { ahead.take() };
                 let forced = match target {
                     tree::OpenAt::As(_, module) => Some(module),
@@ -1230,7 +1318,7 @@ impl WorkspaceWindow {
                                 let id = app(cx).next_id + 1;
                                 if restore.is_none() {state(cx).recent(path.clone());}
                                 this.add_view(key, Some(path), activate, destination(id, activate, true, true), w,cx);
-                                restore_slot(&mut this.nav.tabs,&mut anchor,restore,index,id);
+                                slots.loaded(&mut this.nav,restore,indices[index],id);
                             } else if restore.is_none() {
                                 this.message = Some(tr("文件不存在或无法读取").into());
                             }
@@ -1258,7 +1346,7 @@ impl WorkspaceWindow {
                                 && (restore.is_none_or(|i| i == index) || this.nav.active.is_none());
                             let id = app(cx).next_id + 1;
                             this.add_picture(path, activate, restore.is_none(), destination(id, activate, true, false), w, cx);
-                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
+                            slots.loaded(&mut this.nav,restore,indices[index],id);
                         } else if restore.is_none() {
                             this.message = Some(tr("图片不存在或无法读取").into());
                         }
@@ -1335,7 +1423,7 @@ impl WorkspaceWindow {
                                 && (restore.is_none_or(|i| i == index) || this.nav.active.is_none());
                             let id = app(cx).next_id + 1;
                             this.add_text(file, activate, restore.is_none(), destination(id, activate, !background, false), w, cx);
-                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
+                            slots.loaded(&mut this.nav,restore,indices[index],id);
                         }
                         cx.notify();
                     });
@@ -1500,7 +1588,7 @@ impl WorkspaceWindow {
                             );
                             // 主动转入后台，或者已在另一标签阅读：只加入标签栏，不占用主页。
                             this.attach(id, activate, destination(id, activate, focus, false), w, cx);
-                            restore_slot(&mut this.nav.tabs, &mut anchor, restore, index, id);
+                            slots.loaded(&mut this.nav,restore,indices[index],id);
                         }
                     }
                     cx.notify();
@@ -1580,10 +1668,7 @@ impl WorkspaceWindow {
         }
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
-        let dims = (
-            self.pane_width(id, w) - self.sidebar_width() - self.rail_width(),
-            self.pane_height(id, w, cx),
-        );
+        let dims = (self.content_width(id, w), self.pane_height(id, w, cx));
         let a = state(cx);
         if let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
             s.visible = true;
@@ -1645,12 +1730,14 @@ impl WorkspaceWindow {
             return;
         }
         self.finish_ink(cx);
-        let desk = self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
+        // 在书桌上按下标签不立即激活；确实拆走后，原窗应露出剩余文档，才能拖回并排。
+        let desk =
+            !moving && self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
         let peer = self.split.as_mut().and_then(|s| s.remove(id));
         if self.split.as_ref().is_some_and(|s| s.ids.len() < 2) {
             self.split = None;
         }
-        self.nav.tabs.remove(i);
+        self.nav.remove_tab(i);
         // 关闭或拆窗须先断开原生子窗口，不能等下一帧：排队中的 Ready、快捷键
         // 和脚本结果可能在两帧之间抵达，此时旧的 TabId 已不再属于本窗口。
         self.extensions.detach(id);
@@ -1658,6 +1745,7 @@ impl WorkspaceWindow {
             self.opening.dismiss(w, cx);
         }
         if !moving {
+            self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryClosed, cx);
             AppState::retire(id, true, Some(w), cx);
         }
         self.modal = Modal::None;
@@ -1809,6 +1897,7 @@ impl WorkspaceWindow {
                     | Cmd::Arrow { .. }
                     | Cmd::Wrap
                     | Cmd::LineNumbers
+                    | Cmd::MarkdownLimitImages
             )
         {
             return false;
@@ -1994,6 +2083,16 @@ impl WorkspaceWindow {
             self.finish_block(cx);
         }
         if !self.settings_only {
+            if let Workbench(surface) = cmd {
+                let group = app(cx).routing.scope(self.entity_id).map(str::to_owned);
+                self.modal = Modal::None;
+                cx.spawn(async move |_, cx| {
+                    show_settings(group, SettingsPage::Workbench, Some(surface), cx).await
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             let page = match cmd {
                 Reading | Settings => Some(SettingsPage::Reading),
                 Appearance => Some(SettingsPage::Appearance),
@@ -2047,6 +2146,14 @@ impl WorkspaceWindow {
             self.frame.bare = false;
         }
         match cmd {
+            ToggleVerticalTabs | TabPin | TabHover | TabWidth(_) => {
+                self.tab_preference(cmd, cx);
+                if old == Modal::Settings {
+                    self.modal = old;
+                }
+            }
+            SmartTabs => self.organize_tabs(true, false, cx),
+            AllTabs => self.all_tabs(w, cx),
             WorkspaceMenu => {
                 if old != Modal::WorkspaceMenu {
                     self.modal = Modal::WorkspaceMenu;
@@ -2148,8 +2255,7 @@ impl WorkspaceWindow {
                 }
             }
             BarsToggle => {
-                let c = prefs_mut(cx);
-                c.bars_collapsed = !c.bars_collapsed;
+                set_pref_leaf(cx, "bars_collapsed", !prefs(cx).bars_collapsed);
                 app(cx).save();
                 if self.hud_visible(cx) {
                     self.pulse_hud(cx);
@@ -2170,7 +2276,7 @@ impl WorkspaceWindow {
                         content: TabContent::Home,
                     },
                 );
-                self.nav.tabs.push(id);
+                self.nav.append_tab(id);
                 self.activate(id, w, cx);
             }
             NewDraft(ext) => {
@@ -2203,12 +2309,18 @@ impl WorkspaceWindow {
             }
             Mode => self.toggle_mode(w, cx),
             Encoding(mode) => self.modal = Modal::EncodingMenu(mode),
-            LineNumbers | Margin(_) | Wrap => {
-                let c = prefs_mut(cx);
+            LineNumbers | Margin(_) | Wrap | MarkdownLimitImages => {
                 match cmd {
-                    Margin(n) => c.reading_margin_pct = n.min(35),
-                    LineNumbers => c.reading_line_numbers = !c.reading_line_numbers,
-                    _ => c.source_word_wrap = !c.source_word_wrap,
+                    Margin(n) => set_pref_leaf(cx, "reading_margin_pct", n.min(35)),
+                    MarkdownLimitImages => set_pref_leaf(
+                        cx,
+                        "markdown_limit_images",
+                        !prefs(cx).markdown_limit_images,
+                    ),
+                    LineNumbers => {
+                        set_pref_leaf(cx, "reading_line_numbers", !prefs(cx).reading_line_numbers)
+                    }
+                    _ => set_pref_leaf(cx, "source_word_wrap", !prefs(cx).source_word_wrap),
                 }
                 app(cx).save();
                 if let Margin(n) = cmd
@@ -2219,6 +2331,17 @@ impl WorkspaceWindow {
                 if old == Modal::Settings {
                     self.modal = old;
                 }
+                cx.refresh_windows();
+            }
+            Workbench(surface) => {
+                self.modal = Modal::Settings;
+                self.settings_page = SettingsPage::Workbench;
+                self.switch_surface(surface, cx);
+            }
+            BarSide(side) => {
+                self.modal = Modal::Settings;
+                set_pref_leaf(cx, "extension_bar_side", side);
+                app(cx).save();
                 cx.refresh_windows();
             }
             Appearance => {
@@ -2259,8 +2382,11 @@ impl WorkspaceWindow {
             }
             DefaultSize(delta) => {
                 self.modal = Modal::Settings;
-                let c = prefs_mut(cx);
-                c.content_font_size = reading_size(c.content_font_size, delta);
+                set_pref_leaf(
+                    cx,
+                    "content_font_size",
+                    reading_size(prefs(cx).content_font_size, delta),
+                );
                 app(cx).save();
                 cx.refresh_windows();
             }
@@ -2268,12 +2394,13 @@ impl WorkspaceWindow {
                 if old == Modal::Settings {
                     self.modal = old;
                 }
-                let c = prefs_mut(cx);
-                c.ui_font_scale = if delta == 0 {
+                let c = prefs(cx);
+                let scale = if delta == 0 {
                     1.
                 } else {
                     ((c.ui_font_scale * 100.).round() + delta as f32 * 5.).clamp(85., 140.) / 100.
                 };
+                set_pref_leaf(cx, "ui_font_scale", scale);
                 app(cx).save();
                 cx.refresh_windows();
             }
@@ -2386,7 +2513,7 @@ impl WorkspaceWindow {
                 self.modal = Modal::Settings;
                 let name = app(cx).routing.name(w).map(str::to_string);
                 if let Err(e) = pref.apply(state(cx), name.as_deref()) {
-                    let msg = if matches!(pref, Preference::Language(_)) {
+                    let msg = if matches!(pref, Preference::Language(_) | Preference::FitMargin) {
                         e.to_string()
                     } else {
                         trf!("无法更新开机启动项：{e}", [e])
@@ -2423,11 +2550,11 @@ impl WorkspaceWindow {
             }
             ExtensionBar(policy) => {
                 self.modal = Modal::Settings;
-                state(cx).config.extension_bar = policy;
+                set_pref_leaf(cx, "extension_bar", policy);
                 app(cx).save();
                 cx.refresh_windows();
             }
-            FoldExtensions => self.extensions.bar.toggle(app(cx).config.extension_bar),
+            FoldExtensions => self.extensions.bar.toggle(prefs(cx).extension_bar),
             ViewHome(i, j) => {
                 self.modal = Modal::Settings;
                 extensions::choose_home(i, j, cx);
@@ -2442,6 +2569,9 @@ impl WorkspaceWindow {
                 self.list_page = None;
             }
             Drawer(i) => {
+                // 旧入口只存在于抽屉内；根层按钮也要能唤起尚未展开的抽屉。
+                self.clean = false;
+                self.side = true;
                 self.drawer = i;
                 self.list_page = None;
             }
@@ -2520,100 +2650,78 @@ impl WorkspaceWindow {
             | Invert | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
                 let scope = a.routing.name(w);
-                let c = a.config.prefs_mut(scope);
-                match cmd {
-                    Toolbar(mode) => c.toolbar = mode,
-                    Hud(mode) => c.hud = mode,
-                    AutoHud => c.show_hud_on_page_change = !c.show_hud_on_page_change,
-                    Layout(_) | CoverPage | Order(_) | Scroll(_) => {
-                        match cmd {
-                            Layout(mode) => c.page_layout = mode,
-                            CoverPage => c.double_cover_page = !c.double_cover_page,
-                            Order(order) => c.spread_order = order,
-                            Scroll(mode) => c.scroll_mode = mode,
-                            _ => unreachable!(),
-                        }
-                        // 活动和后台标签都从各自的当前页重排，切回时不再套用旧的行号。
-                        for s in a
-                            .sessions
-                            .values_mut()
-                            .filter(|e| a.routing.scope(e.owner) == scope)
-                            .filter_map(TabEntry::pdf_mut)
-                        {
-                            if s.capabilities().paginated {
-                                s.arrange(c);
-                            }
-                        }
-                        self.last_hud_page = None;
+                let previous = a.config.clone();
+                let c = previous.prefs(scope);
+                let result = match cmd {
+                    Toolbar(v) => a.config.set_leaf(scope, "toolbar", v),
+                    Hud(v) => a.config.set_leaf(scope, "hud", v),
+                    AutoHud => a.config.set_leaf(
+                        scope,
+                        "show_hud_on_page_change",
+                        !c.show_hud_on_page_change,
+                    ),
+                    Layout(v) => a.config.set_leaf(scope, "page_layout", v),
+                    CoverPage => {
+                        a.config
+                            .set_leaf(scope, "double_cover_page", !c.double_cover_page)
                     }
-                    Gap(_) | Seam => {
-                        c.page_gap = if let Gap(g) = cmd {
-                            g
-                        } else if c.page_gap > 0. {
-                            0.
-                        } else {
-                            12.
-                        };
-                        for s in a
-                            .sessions
-                            .values_mut()
-                            .filter(|e| a.routing.scope(e.owner) == scope)
-                            .filter_map(TabEntry::pdf_mut)
-                        {
-                            if s.capabilities().paginated {
-                                s.gap(c.page_gap);
-                            }
-                        }
+                    Order(v) => a.config.set_leaf(scope, "spread_order", v),
+                    Scroll(v) => a.config.set_leaf(scope, "scroll_mode", v),
+                    Gap(v) => a.config.set_leaf(scope, "page_gap", v),
+                    Seam => {
+                        a.config
+                            .set_leaf(scope, "page_gap", if c.page_gap > 0. { 0. } else { 12. })
                     }
-                    FreeAnchor => {
-                        c.free_zoom_anchor = !c.free_zoom_anchor;
-                        for s in a
-                            .sessions
-                            .values_mut()
-                            .filter(|e| a.routing.scope(e.owner) == scope)
-                            .filter_map(TabEntry::pdf_mut)
-                        {
-                            s.freeze();
-                            s.free_anchor = c.free_zoom_anchor;
-                            if !s.free_anchor && s.dimensions.0 > 0. {
-                                let b = s.extent(s.view.zoom());
-                                s.view.scroll_x = b.x
-                                    + motion::horizontal(
-                                        s.view.scroll_x - b.x,
-                                        b.width,
-                                        s.dimensions.0,
-                                    );
-                            }
-                        }
+                    FreeAnchor => a
+                        .config
+                        .set_leaf(scope, "free_zoom_anchor", !c.free_zoom_anchor),
+                    Minimap => a.config.set_leaf(scope, "minimap_rail", !c.minimap_rail),
+                    SelectionBar => {
+                        a.config
+                            .set_leaf(scope, "show_selection_bar", !c.show_selection_bar)
                     }
-                    Minimap => c.minimap_rail = !c.minimap_rail,
-                    SelectionBar => c.show_selection_bar = !c.show_selection_bar,
-                    Swap => c.swap_wheel_zoom = !c.swap_wheel_zoom,
+                    Swap => a
+                        .config
+                        .set_leaf(scope, "swap_wheel_zoom", !c.swap_wheel_zoom),
                     Budget(mb) => {
                         a.config.cache_limit_mb = mb;
-                        TextureCache::resize(mb, w, cx);
+                        Ok(())
                     }
-                    Invert => {
-                        c.dark_invert = !c.dark_invert;
-                        for s in a
-                            .sessions
-                            .values_mut()
-                            .filter(|e| a.routing.scope(e.owner) == scope)
-                            .filter_map(TabEntry::pdf_mut)
-                        {
-                            s.invalidate_content();
-                        }
+                    Invert => a.config.set_leaf(scope, "dark_invert", !c.dark_invert),
+                    FollowSystemTheme => {
+                        a.config
+                            .set_leaf(scope, "follow_system_theme", !c.follow_system_theme)
                     }
-                    FollowSystemTheme => c.follow_system_theme ^= true,
                     Theme(key) => {
-                        if let Some(id) = a.mods.theme_ids.get(key)
-                            && a.mods.themes.iter().any(|t| &t.id == id)
-                        {
-                            // 只有仍存在的主题才能结束跟随；热重载前的旧命令不能改动偏好。
-                            choose_theme(c, id, &a.mods.themes);
-                        }
+                        let Some(id) = a
+                            .mods
+                            .theme_ids
+                            .get(key)
+                            .filter(|id| a.mods.themes.iter().any(|t| t.id == **id))
+                        else {
+                            return;
+                        };
+                        let mut next = c.clone();
+                        choose_theme(&mut next, id, &a.mods.themes);
+                        a.config
+                            .set_leaf(scope, "theme_id", id)
+                            .and_then(|_| a.config.set_leaf(scope, "follow_system_theme", false))
+                            .and_then(|_| {
+                                a.config
+                                    .set_leaf(scope, "theme_before_mod", next.theme_before_mod)
+                            })
                     }
                     _ => unreachable!(),
+                };
+                if let Err(e) = result {
+                    return self.notify(e.to_string(), cx);
+                }
+                a.sync_preferences(&previous);
+                if matches!(cmd, Layout(_) | CoverPage | Order(_) | Scroll(_)) {
+                    self.last_hud_page = None;
+                }
+                if let Budget(mb) = cmd {
+                    TextureCache::resize(mb, w, cx);
                 }
                 if old == Modal::Settings
                     || (old == Modal::ViewMenu
@@ -2727,12 +2835,41 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if self.modal == Modal::None && !k.modifiers.control && self.markdown_key(key, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if !self.settings_only
+            && k.modifiers.control
+            && shift
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && matches!(key, "," | "，" | "comma" | "<" | "＜")
+        {
+            #[cfg(windows)]
+            let first = app(cx).test || shortcut::claim_axis();
+            #[cfg(not(windows))]
+            let first = true;
+            if first && !e.is_held {
+                self.act(ToggleVerticalTabs, w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.popup_key(key, w, cx) {
             cx.stop_propagation();
             return;
         }
         if key == "escape" && self.cancel_tab_drag(cx) {
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        // 内嵌设置与独立设置共用撤销栈。优先于下层图片 / 文本编辑器处理。
+        if self.modal == Modal::Settings
+            && self.settings_page == SettingsPage::Workbench
+            && self.bench_key(k, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -2960,25 +3097,26 @@ impl Render for WorkspaceWindow {
         self.scroll_frame(now, cx.reduce_motion() || prefs(cx).reduce_motion, w);
         if !self.settings_only {
             self.sync_frame(w, cx);
-            // 多语、放大字号和图集工具比普通纸面需要更宽的最小内容区。
-            let picture = self
-                .nav
-                .reading()
-                .is_some_and(|id| tab(cx, id).picture().is_some());
-            let need =
-                if picture { 900. } else { 660. } + if self.split.is_some() { 65. } else { 0. };
-            if !self.frame.bare
-                && !self.frame.tiny
-                && f32::from(w.viewport_size().width) < need * prefs(cx).ui_font_scale.max(1.)
-            {
-                self.frame
-                    .tool_scroll
-                    .get_or_insert_with(|| self.wide_tool_scroll.clone());
-            }
             self.sync_tree(cx);
-            self.prepare_find(w, cx);
+            self.prepare_find(cx);
         }
         self.animate_ui(&mut frame, cx);
+        if !self.settings_only {
+            if self.preferences(cx).tabs.axis != config::TabAxis::Vertical
+                || self.preferences(cx).tabs.pinned
+                || !self.preferences(cx).tabs.hover_expand
+            {
+                self.tab_ui.floating = false;
+            }
+            if !app(cx)
+                .tab_dock
+                .is_some_and(|d| d.target_window == w.window_handle().window_id())
+            {
+                self.tab_ui.preview = None;
+                self.tab_ui.hovered = None;
+            }
+            self.arrange_chrome(w, cx);
+        }
         self.prepare_tracks(&mut frame, w, cx);
         if self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods {
             self.animate_market(&mut frame, w, cx);
@@ -3003,6 +3141,10 @@ impl Render for WorkspaceWindow {
             }))
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, w, cx| {
+                #[cfg(windows)]
+                if matches!(e.keystroke.key.as_str(), "," | "，" | "comma" | "<" | "＜") {
+                    shortcut::release_axis();
+                }
                 if e.keystroke.key == "space" {
                     this.finish_space(w, cx);
                     this.space = false;
@@ -3092,18 +3234,23 @@ impl Render for WorkspaceWindow {
                     r.child(self.tabbar(w, cx))
                 });
             let (main_view, side_view) = self.render_extensions(w, cx);
+            let host = self.chrome.pane_host;
+            if self.chrome.toolbar.is_some() {
+                root = root.child(self.toolbar(w, cx));
+            }
             if let Some(preview) = self.book_preview(cx) {
-                root = root.child(preview);
+                root = root.child(host.host().child(preview));
             } else if let Some(view) = main_view {
-                root = root.child(view);
+                root = root.child(host.host().child(view));
             } else if self.split.is_some() {
-                root = root.child(self.split_body(w, cx, &mut frame));
+                root = root.child(host.host().child(self.split_body(w, cx, &mut frame)));
             } else if let Some(id) = self.nav.reading() {
                 if let Some(p) = tab(cx, id).picture() {
                     if p.editor.active() {
-                        root = root.child(self.picture_editor(id, w, cx));
+                        root = root.child(host.host().child(self.picture_editor(id, w, cx)));
                     } else {
-                        root = root.child(self.picture_body(id, w, cx, &mut frame));
+                        root =
+                            root.child(host.host().child(self.picture_body(id, w, cx, &mut frame)));
                         if self.hud_visible(cx) && !prefs(cx).pictures.classic_bar {
                             let p = tab(cx, id).picture().unwrap();
                             let first = self.last_hud_page.is_none();
@@ -3115,8 +3262,7 @@ impl Render for WorkspaceWindow {
                             }
                             let alpha = self.hud_opacity(&mut frame, cx);
                             if alpha > 0. {
-                                let width =
-                                    f32::from(w.viewport_size().width) - self.sidebar_width();
+                                let width = self.chrome.content.w;
                                 root = root.child(
                                     self.floating_picture_hud(id, width, cx)
                                         .opacity(alpha)
@@ -3127,21 +3273,15 @@ impl Render for WorkspaceWindow {
                         root = root.children(self.track_hint(id, cx));
                     }
                 } else if tab(cx, id).flow().is_some() {
-                    if self.header(cx) > 36. {
-                        root = root.child(self.toolbar(w, cx));
-                    }
-                    root = root.child(self.flow_body(id, w, cx, &mut frame));
+                    root = root.child(host.host().child(self.flow_body(id, w, cx, &mut frame)));
                 } else {
                     let mut body = row().flex_1().min_h_0().w_full();
-                    let width = self.sidebar_width();
+                    let width = self.chrome.drawer_width();
                     // 先落实本帧两侧栏与工具栏尺寸，再且仅采样一次。paint 阶段不得重新
                     // 读时间或修改视口，否则选区、页码与纸面会在同一帧看到不同的位置。
-                    let screen = w.viewport_size();
                     let dims = (
-                        (f32::from(screen.width) - width - self.rail_width() - self.find_width)
-                            .max(1.) as f64,
-                        (f32::from(screen.height) - self.header(cx) - self.deck_height(id, cx))
-                            .max(1.) as f64,
+                        self.chrome.content.w.max(1.) as f64,
+                        (self.chrome.content.h - self.deck_height(id, cx)).max(1.) as f64,
                         w.scale_factor() as f64,
                     );
                     let mut v = self.paper_frame(id, dims, now, cx);
@@ -3161,9 +3301,6 @@ impl Render for WorkspaceWindow {
                     // 用正在画的页而非滚轮的远端目标，避免大步滚动时提前跳号。
                     let page = s.layout.spread_range(s.current_at(&v)).start;
                     self.track_hud_page(id, page, cx);
-                    if self.header(cx) > 36. {
-                        root = root.child(self.toolbar(w, cx));
-                    }
                     if width > 0. {
                         // 内层固定排版，从左侧裁出已展开的区域，窄至 1px 也不会触发文字换行。
                         body = body.child(
@@ -3191,14 +3328,18 @@ impl Render for WorkspaceWindow {
                         let s = edit(cx, id);
                         s.rail_range = 0..0;
                         s.thumb_range = 0..0;
-                        root = root
-                            .child(body.child(self.reader(id, &v, cx)).child(self.find_space()));
+                        root =
+                            root.child(host.host().child(
+                                body.child(self.reader(id, &v, cx)).child(self.find_space()),
+                            ));
                     } else {
                         let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
                         root = root.child(
-                            body.child(self.deck_reader(id, &v, cx))
-                                .child(rail)
-                                .child(self.find_space()),
+                            host.host().child(
+                                body.child(self.deck_reader(id, &v, cx))
+                                    .child(rail)
+                                    .child(self.find_space()),
+                            ),
                         );
                     }
                     let tools = self.selection_tools(id, &v, w, cx);
@@ -3226,14 +3367,13 @@ impl Render for WorkspaceWindow {
                         && !self.frame.bare
                         && self.supports(Cmd::Pen, cx)
                         && self.modal == Modal::None
-                        && !self.inline_ink(w, cx)
                     {
                         let alpha = self.ui.tool_pop.value();
                         root = root.child(
                             self.ink_tools(cx)
                                 .absolute()
                                 .top(px(self.header(cx) + 12. + 5. * (1. - alpha)))
-                                .left(px(self.sidebar_width() + 12.))
+                                .left(px(self.chrome.content.x + 12.))
                                 .opacity(alpha)
                                 .rounded(px(12.))
                                 .border_1()
@@ -3246,18 +3386,24 @@ impl Render for WorkspaceWindow {
             } else {
                 self.ui.selection = Default::default();
                 root = root.child(
-                    (if let Some(id) = self.folder_home(cx) {
-                        self.folder_body(id, cx)
-                    } else {
-                        self.welcome(w, cx)
-                    })
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
+                    host.host().child(
+                        (if let Some(id) = self.folder_home(cx) {
+                            self.folder_body(id, cx)
+                        } else {
+                            self.welcome(w, cx)
+                        })
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
+                    ),
                 );
             }
-            root = root.children(side_view);
+            root = root.children(side_view).children(self.extension_bar(cx));
             if let Some(panel) = self.find_panel(w, cx) {
                 root = root.child(panel);
             }
+            if self.chrome.tab_rail.is_some() {
+                root = root.child(self.vertical_bar(w, cx));
+            }
+            root = root.children(self.tab_feedback(cx));
             root = root.children(self.drop_preview(w, cx));
         }
         let mut root = self.decorate(root, w, cx, &mut frame);

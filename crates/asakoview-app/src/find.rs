@@ -109,19 +109,11 @@ impl WorkspaceWindow {
     pub fn find_space(&self) -> Div {
         div().flex_none().w(px(self.find_width))
     }
-    pub fn prepare_find(&mut self, w: &Window, cx: &mut Context<Self>) {
+    pub fn prepare_find(&mut self, cx: &mut Context<Self>) {
         self.find_width = 0.;
         let Some(id) = self.nav.reading() else { return };
         let e = tab(cx, id);
         let Some(p) = e.find() else { return };
-        if p.expanded && self.split.is_none() && !self.frame.bare {
-            let room = f32::from(w.viewport_size().width)
-                - self.sidebar_width()
-                - self.flow_rail_width(id, cx);
-            if room >= 565. {
-                self.find_width = (room * 0.31).clamp(270., 322.);
-            }
-        }
         if self.modal == Modal::None && (self.field.value != p.draft || self.field.is_composing()) {
             self.field.set(&p.draft);
         }
@@ -437,7 +429,7 @@ impl WorkspaceWindow {
         let focused = self.modal == Modal::Search;
         let window = w.viewport_size();
         // 双栏不占用正文宽度；查找框对齐当前栏右侧，避免盖住另一份文档。
-        let rail = self.flow_rail_width(id, cx);
+        let rail = self.chrome.rail_width();
         let pane = self.pane_width(id, w);
         let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
         let dock = self.find_width > 0.;
@@ -452,7 +444,7 @@ impl WorkspaceWindow {
                 .absolute()
                 .top(px(self.active_top(cx)))
                 .bottom_0()
-                .right_0()
+                .right(px(inset))
                 .occlude()
                 .bg(t.surface)
                 .border_l_1()

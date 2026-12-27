@@ -79,6 +79,19 @@ pub(crate) fn lock_data(root: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// 调用方持有数据锁。先完整同步原始字节，再原子发布；多次导入旧备份时
+/// 不覆盖用户已有的迁移前文件，也不把包含私人路径的副本放进扩展目录。
+pub(crate) fn backup_settings(path: &Path, source: &str) -> Result<()> {
+    let dir = path.with_file_name("backups");
+    fs::create_dir_all(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(source.as_bytes())?;
+    temp.as_file().sync_all()?;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    temp.persist_noclobber(dir.join(format!("settings.pre-v2-{ts}.toml")))?;
+    Ok(())
+}
+
 pub fn export_backup(destination: &Path) -> Result<BackupManifest> {
     let _guard = lock_data(&data_dir()?)?;
     export_from(&data_dir()?, destination, false)
@@ -389,13 +402,15 @@ fn import_into(root: &Path, source: &Path) -> Result<ImportResult> {
 }
 
 fn localize_settings(root: &Path, stage: &Path, config: AppConfig) -> Result<AppConfig> {
-    let editor = AppConfig::load(&root.join(SETTINGS))?.external_image_editor;
+    let editor = AppConfig::load_locked(&root.join(SETTINGS))?.external_image_editor;
     if editor == config.external_image_editor
         && config.extension_grants.is_empty()
         && config.extension_home.is_none()
         && config.extension_overrides.is_empty()
     {
-        return Ok(config);
+        // 解包只做只读校验。即使不需改授权，也要在暂存区完成旧格式迁移，
+        // 确保返回给宿主的 ID 和原子安装到磁盘的 ID 完全相同。
+        return AppConfig::load(&stage.join(SETTINGS));
     }
     // 备份能恢复扩展代码，但恢复前后的插件即便同名也可能已换过内容，必须重新授权。
     // 只改这几个字段，保留其他版本写入的未知选项；外部编辑器沿用本机用户的选择。

@@ -1,0 +1,628 @@
+//! 横竖共用槽位和手势，只有横竖投影、顶底固定控件不同。细轨浮层
+//! 不参与 ChromeLayout 的二次计算，因而不会在移入移出时反复重排正文。
+use super::*;
+use chrome_layout::Rect;
+use config::TabAxis;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+
+impl WorkspaceWindow {
+    pub(crate) fn tab_span(&self, cx: &App) -> f32 {
+        let p = self.preferences(cx).tabs;
+        if self.frame.bare || self.immersive_view(cx) || p.axis != TabAxis::Vertical {
+            return 0.;
+        }
+        if let Some(width) = self.tab_ui.width {
+            width.into()
+        } else if p.pinned {
+            p.width.into()
+        } else {
+            44.
+        }
+    }
+    pub(crate) fn tab_preference(&mut self, cmd: Cmd, cx: &mut Cx) {
+        let p = self.preferences(cx).tabs;
+        match cmd {
+            Cmd::ToggleVerticalTabs => set_pref_leaf(
+                cx,
+                "tabs.axis",
+                if p.axis == TabAxis::Vertical {
+                    TabAxis::Horizontal
+                } else {
+                    TabAxis::Vertical
+                },
+            ),
+            Cmd::TabPin => set_pref_leaf(cx, "tabs.pinned", !p.pinned),
+            Cmd::TabHover => set_pref_leaf(cx, "tabs.hover_expand", !p.hover_expand),
+            Cmd::TabWidth(width) => set_pref_leaf(cx, "tabs.width", width.clamp(180, 360)),
+            _ => return,
+        }
+        self.tab_ui.floating = false;
+        self.tab_ui.hover += 1;
+        self.reveal = true;
+        app(cx).save();
+        cx.refresh_windows();
+    }
+    pub(super) fn pin_width(&mut self, width: u16, cx: &mut Cx) {
+        if !self.preferences(cx).tabs.pinned {
+            set_pref_leaf(cx, "tabs.pinned", true);
+        }
+        self.tab_preference(Cmd::TabWidth(width), cx);
+    }
+    pub(super) fn vertical_switch(&self, cx: &Cx) -> gpui::Stateful<Div> {
+        let t = theme(cx);
+        let on = self.preferences(cx).tabs.axis == TabAxis::Vertical;
+        let ink = if on { t.accent } else { t.ink };
+        row()
+            .id("tab-axis")
+            .relative()
+            .when(app(cx).test, |r| r.child(self.probe_exact(smoke::TAB_AXIS)))
+            .flex_none()
+            .h(px(28.))
+            .rounded_md()
+            .justify_center()
+            .cursor_pointer()
+            .when(on, |r| r.bg(t.soft))
+            .hover(move |r| r.bg(t.line))
+            .child(
+                div()
+                    .size(px(16.))
+                    .h(px(14.))
+                    .border_1()
+                    .border_color(ink)
+                    .rounded(px(3.))
+                    .p(px(2.))
+                    .child(div().w(px(4.)).h_full().rounded(px(1.)).bg(ink)),
+            )
+            .tooltip(|_, cx| {
+                cx.new(|_| Tip::shortcut(tr("垂直标签页"), "Ctrl+Shift+,"))
+                    .into()
+            })
+            .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::ToggleVerticalTabs, w, cx)))
+    }
+    pub(super) fn vertical_title(&self, m: TitleMetrics, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let mut title = row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap_2()
+            .pl_2()
+            .window_control_area(WindowControlArea::Drag);
+        let id = self.nav.active;
+        if let Some(id) = id {
+            let entry = tab(cx, id);
+            title = title
+                .child(icon(entry.icon(), 15.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_size(12.))
+                        .child(entry.title()),
+                )
+                .when(entry.dirty(&app(cx).notes), |d| {
+                    d.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx))
+                });
+        }
+        row()
+            .flex_none()
+            .w(px(m.slots + m.key))
+            .h_full()
+            .child(title)
+            .when_some(id, |r, id| r.child(self.close_button(id, true, cx)))
+    }
+    fn close_button(&self, id: TabId, active: bool, cx: &Cx) -> gpui::Stateful<Div> {
+        let t = theme(cx);
+        row()
+            .id(("x", id))
+            .flex_none()
+            .size(px(19.))
+            .rounded_md()
+            .justify_center()
+            .cursor_pointer()
+            .when(!active, |r| {
+                r.opacity(0.).group_hover("tab", |r| r.opacity(1.))
+            })
+            .hover(move |r| r.bg(t.line))
+            .active(move |r| r.bg(t.canvas))
+            .tooltip(move |_, cx| {
+                cx.new(|_| {
+                    Tip::action(if active {
+                        tr("关闭标签页|Ctrl+W")
+                    } else {
+                        tr("关闭标签页")
+                    })
+                })
+                .into()
+            })
+            .child(icon("close", 13.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |v, _, w, cx| v.remove(id, false, w, cx)))
+    }
+    pub(super) fn solve_strip(&mut self, view: Rect, vertical: bool) {
+        let reveal = std::mem::take(&mut self.reveal) || vertical != self.strip.vertical;
+        self.strip = StripLayout::solve(
+            &self.nav,
+            view,
+            vertical,
+            self.strip.offset,
+            reveal,
+            self.tab_ui.preview,
+        );
+    }
+    fn scroll_tabs(&mut self, delta: f32, cx: &mut Cx) {
+        self.strip.offset = (self.strip.offset + delta).clamp(0., self.strip.max);
+        self.tab_ui.tip = None;
+        cx.notify();
+    }
+    pub(super) fn horizontal(&self, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let arrow = |left: bool| {
+            let enabled = if left {
+                self.strip.offset > 0.
+            } else {
+                self.strip.offset < self.strip.max
+            };
+            row()
+                .id(if left { "tab-left" } else { "tab-right" })
+                .w(px(24.))
+                .h_full()
+                .flex_none()
+                .justify_center()
+                .when(!enabled, |r| r.opacity(0.32))
+                .when(enabled, |r| {
+                    r.cursor_pointer()
+                        .hover(move |s| s.bg(t.soft))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.scroll_tabs(if left { -132. } else { 132. }, cx)
+                        }))
+                })
+                .child(icon(if left { "prev" } else { "next" }, 14.))
+        };
+        let overflow = self.strip.max > 0.;
+        row()
+            .h_full()
+            .flex_none()
+            .when(overflow, |r| r.child(arrow(true)))
+            .child(self.strip_view(w, cx))
+            .when(overflow, |r| r.child(arrow(false)))
+    }
+    // 捕获按下时的 id 而非活动签；抬起前不切文档，允许第三签加入已有分栏。
+    fn grab_tab(
+        &mut self,
+        id: TabId,
+        bundle: Option<GroupId>,
+        e: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.transferring.is_some() || self.closing.is_some() {
+            return;
+        }
+        if bundle.is_none()
+            && e.click_count == 2
+            && prefs(cx).double_click_close
+            && self.nav.active == Some(id)
+        {
+            self.remove(id, false, w, cx);
+            return;
+        }
+        let left = self
+            .strip
+            .tab_bounds(id)
+            .map_or(0., |r| f32::from(r.left()));
+        self.tab_ui.tip = None;
+        self.ui.detach = Default::default();
+        self.ui.dock = Default::default();
+        self.drag = Some(Drag::Tab(TabDrag {
+            id,
+            bundle,
+            p: e.position,
+            origin: e.position,
+            grab_x: (f32::from(e.position.x) - left).clamp(0., 180.),
+            started: false,
+            detach: false,
+        }));
+    }
+    fn strip_view(&self, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let target = app(cx)
+            .tab_dock
+            .filter(|d| d.column.is_none() && d.target_window == w.window_handle().window_id());
+        // 命中始终使用未移动的基准几何。预排在副本上求解，不会在两个相邻插槽间振荡。
+        let preview = target
+            .filter(|d| d.source_window == d.target_window)
+            .map(|d| {
+                let mut nav = self.nav.clone();
+                nav.apply_drop(d);
+                let mut view = self.strip.view;
+                if !self.strip.vertical {
+                    view.x = self.title_metrics.left;
+                    view.w = self.title_metrics.slots;
+                }
+                let layout = StripLayout::solve(
+                    &nav,
+                    view,
+                    self.strip.vertical,
+                    self.strip.offset,
+                    false,
+                    self.tab_ui.preview,
+                );
+                (nav, layout)
+            });
+        let (nav, layout) = preview
+            .as_ref()
+            .map_or((&self.nav, &self.strip), |(n, l)| (n, l));
+        let view = self.strip.view;
+        let vertical = layout.vertical;
+        let mut host = div()
+            .id("tabs")
+            .relative()
+            .w(px(view.w))
+            .h(px(view.h))
+            .flex_none()
+            .overflow_hidden()
+            .on_scroll(cx.listener(move |v, e: &gpui::ScrollEvent, _, cx| {
+                let d = e.delta.pixel_delta(px(32.));
+                let delta = if !vertical && d.x.abs() > d.y.abs() {
+                    d.x
+                } else {
+                    d.y
+                };
+                v.scroll_tabs(-f32::from(delta), cx);
+                cx.stop_propagation();
+            }));
+        for i in layout.visible() {
+            let s = layout.slots[i];
+            let pos = layout.position(i);
+            let width = if vertical { view.w } else { s.length };
+            let narrow = width < 64.;
+            let base = row()
+                .absolute()
+                .overflow_hidden()
+                .cursor_pointer()
+                .gap(px(4.))
+                .text_size(ui_size(12.))
+                .when(vertical, |r| {
+                    r.top(px(pos + 1.))
+                        .left(px(3.))
+                        .w(px((width - 7.).max(0.)))
+                        .h(px(32.))
+                        .rounded_md()
+                })
+                .when(!vertical, |r| {
+                    r.top(px(4.))
+                        .left(px(pos))
+                        .w(px(width))
+                        .h(px(32.))
+                        .rounded_t(px(8.))
+                })
+                .when(narrow, |r| r.justify_center())
+                .when(!narrow, |r| r.px(px(if width >= 132. { 8. } else { 5. })));
+            match s.item {
+                Item::Header(g) => {
+                    let meta = &nav.groups.live.groups[&g];
+                    let id = nav.tabs[s.index];
+                    let paint = meta.paint(t);
+                    let title = meta.title.clone();
+                    let count = s.end - s.index;
+                    let folded = meta.collapsed && self.tab_ui.preview != Some(g);
+                    let marked = target.is_some_and(|d| d.join == Some(g));
+                    host = host.child(
+                        base.id(("group", g.0 as usize))
+                            .text_color(t.ink)
+                            .bg(mix(t.chrome, paint, if marked { 0.45 } else { 0.16 }))
+                            .hover(move |r| r.bg(mix(t.chrome, paint, 0.28)))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .w(px(3.))
+                                    .h(px(22.))
+                                    .bg(paint)
+                                    .rounded_full(),
+                            )
+                            .child(icon(if folded { "next" } else { "down" }, 12.))
+                            .when(!narrow, |r| {
+                                r.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title.clone()),
+                                )
+                            })
+                            .child(count.to_string())
+                            .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, e, w, cx| v.grab_tab(id, Some(g), e, w, cx)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                                    v.edit_group(g, e.position, w, cx)
+                                }),
+                            ),
+                    );
+                }
+                Item::Tab(id) => {
+                    let entry = tab(cx, id);
+                    let active = nav.active == Some(id);
+                    let dirty = entry.dirty(&app(cx).notes);
+                    let name = entry.title();
+                    let group = nav.groups.of(id).and_then(|g| nav.groups.group(g));
+                    let mut item=base.id(("tab",id)).group("tab").bg(if active{t.surface}else{t.chrome})
+                        .text_color(if active{t.ink}else{t.muted}).when(!active,|r|r.hover(move|r|r.bg(t.elevated)))
+                        .when(vertical&&!narrow&&group.is_some(),|r|r.pl(px(19.)))
+                        .when(narrow||width>=100.,|r|r.child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
+                        .when(!narrow,|r|r.child(div().flex_1().min_w_0().truncate().child(short_label(&name,width))))
+                        .when(dirty,|r|{
+                            let dot=self.dirty_dot(t,if active{smoke::ACTIVE_DOT}else{smoke::INACTIVE_DOT},cx);
+                            r.child(if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
+                        })
+                        .when(width>=100.,|r|r.child(self.close_button(id,active,cx)))
+                        .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(group.map_or(t.accent,|g|g.paint(t)))
+                            .when(vertical,|d|d.left_0().w(px(3.)).h(px(22.)))
+                            .when(!vertical,|d|d.top_0().left(px(5.)).right(px(5.)).h(px(2.)))))
+                        .when(matches!(self.drag,Some(Drag::Tab(d)) if d.started&&(d.id==id||d.bundle.is_some()&&d.bundle==nav.groups.of(id))),|r|r.opacity(0.35))
+                        .on_mouse_down(MouseButton::Left,cx.listener(move|v,e,w,cx|v.grab_tab(id,None,e,w,cx)))
+                        .on_mouse_down(MouseButton::Middle,cx.listener(move|v,_,w,cx|v.remove(id,false,w,cx)))
+                        .on_mouse_down(MouseButton::Right,cx.listener(move|v,e:&MouseDownEvent,_,cx|{
+                            v.show_popup(overlays::context::Source::Tab(id),e.position,tab(cx,id).path(),None,cx);
+                        }));
+                    if narrow {
+                        item = item.on_hover(cx.listener(move |v, inside: &bool, _, cx| {
+                            if *inside {
+                                v.tab_ui.tip = Some(id);
+                            } else if v.tab_ui.tip == Some(id) {
+                                v.tab_ui.tip = None;
+                            }
+                            cx.notify();
+                        }));
+                    } else {
+                        let info = tab_info(entry, cx);
+                        item =
+                            item.tooltip(move |_, cx| cx.new(|_| Tip::text(info.clone())).into());
+                    }
+                    host = host.child(item);
+                }
+            }
+        }
+        for left in [true, false] {
+            if !vertical
+                && if left {
+                    layout.offset > 0.
+                } else {
+                    layout.offset < layout.max
+                }
+            {
+                let fade = gpui::linear_gradient(
+                    if left { 90. } else { 270. },
+                    gpui::linear_color_stop(t.chrome, 0.),
+                    gpui::linear_color_stop(gpui::Rgba { a: 0., ..t.chrome }, 1.),
+                );
+                host = host.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .w(px(8.))
+                        .when(left, |r| r.left_0())
+                        .when(!left, |r| r.right_0())
+                        .bg(fade),
+                );
+            }
+        }
+        let mut wrap = div().relative().flex_none().child(host);
+        if let Some(d) = target {
+            let pos = self.strip.line(d.insert_index);
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .rounded_full()
+                    .bg(t.accent)
+                    .when(vertical, |r| {
+                        r.left(px(4.)).right(px(4.)).top(px(pos - 1.5)).h(px(3.))
+                    })
+                    .when(!vertical, |r| {
+                        r.top(px(4.)).h(px(29.)).left(px(pos - 1.5)).w(px(3.))
+                    })
+                    .when(app(cx).test, |r| {
+                        r.child(self.probe_exact(smoke::DOCK_LINE))
+                    }),
+            );
+        }
+        wrap
+    }
+    fn hover_rail(&mut self, inside: bool, cx: &mut Cx) {
+        self.tab_ui.hover += 1;
+        let token = self.tab_ui.hover;
+        if self.tab_span(cx) != 44. || !prefs(cx).tabs.hover_expand {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(if inside { 150 } else { 240 }))
+                    .await;
+                if !this
+                    .update(cx, |v, cx| {
+                        if token != v.tab_ui.hover
+                            || v.tab_span(cx) != 44.
+                            || !v.preferences(cx).tabs.hover_expand
+                        {
+                            return false;
+                        }
+                        if v.drag.is_some() || v.modal != Modal::None {
+                            return !inside;
+                        }
+                        v.tab_ui.floating = inside;
+                        v.tab_ui.tip = None;
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    pub(crate) fn vertical_bar(&mut self, w: &Window, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let mut rail = self.chrome.tab_rail.unwrap();
+        let p = self.preferences(cx).tabs;
+        let floating =
+            self.tab_ui.floating && !p.pinned && p.hover_expand && self.tab_ui.width.is_none();
+        if floating {
+            rail.w = p.width.into();
+        }
+        let wide = rail.w > 44.;
+        self.solve_strip(
+            Rect {
+                y: rail.y + 36.,
+                h: (rail.h - 76.).max(0.),
+                ..rail
+            },
+            true,
+        );
+        let count = self.nav.tabs.len();
+        let pin = self.button_in(
+            anim::IconId("rail-tabs", "pin", 0),
+            if p.pinned {
+                tr("收窄标签栏")
+            } else {
+                tr("固定展开")
+            },
+            Cmd::TabPin,
+            p.pinned,
+            cx,
+        );
+        let header = row()
+            .flex_none()
+            .h(px(36.))
+            .px_1()
+            .justify_center()
+            .when(wide, |r| {
+                r.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .pl_1()
+                        .text_size(ui_size(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{} · {count}", tr("标签页"))),
+                )
+                .child(self.button_in(
+                    anim::IconId("rail-tabs", "workspace", 0),
+                    tr("智能分组"),
+                    Cmd::SmartTabs,
+                    false,
+                    cx,
+                ))
+                .child(self.button_in(
+                    anim::IconId("rail-tabs", "down", 0),
+                    tr("全部标签与整理"),
+                    Cmd::AllTabs,
+                    false,
+                    cx,
+                ))
+            })
+            .child(pin);
+        let list = self.strip_view(w, cx);
+        let add = row()
+            .id("rail-new")
+            .flex_none()
+            .h(px(40.))
+            .border_t_1()
+            .border_color(t.line)
+            .gap_2()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |r| r.bg(t.soft))
+            .child(icon("plus", 16.))
+            .when(wide, |r| r.child(tr("新建标签页")))
+            .when(app(cx).test, |r| {
+                r.relative().child(self.probe(smoke::ADD_TAB))
+            })
+            .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::NewHome, w, cx)));
+        let rail_body = col()
+            .id("tab-rail")
+            .relative()
+            .size_full()
+            .occlude()
+            .bg(t.chrome)
+            .border_r_1()
+            .border_color(t.line)
+            .on_hover(cx.listener(|v, inside: &bool, _, cx| v.hover_rail(*inside, cx)))
+            .child(header)
+            .child(list)
+            .child(add)
+            .when(wide, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(6.))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(move |r| r.bg(t.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count >= 2 {
+                                    v.pin_width(240, cx);
+                                } else {
+                                    v.drag = Some(Drag::TabWidth);
+                                }
+                            }),
+                        ),
+                )
+            });
+        rail.host()
+            .when(floating, |r| r.shadow_lg())
+            .child(rail_body)
+    }
+}
+pub(super) fn tab_info(entry: &TabEntry, cx: &App) -> String {
+    let mut name = entry.title();
+    if entry.dirty(&app(cx).notes) {
+        name.push_str(" · ");
+        name.push_str(tr("未保存"));
+    }
+    if let Some(path) = entry.path()
+        && let Some(dir) = path.parent()
+    {
+        name.push('\n');
+        name.push_str(&dir.to_string_lossy());
+    }
+    name
+}
+// 同系列保留尾部编号；按 Unicode 字符截取，避免切开多字节码点。
+fn short_label(name: &str, width: f32) -> String {
+    if width >= 145. || name.chars().count() <= 7 {
+        return name.to_owned();
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let tail = stem
+        .chars()
+        .count()
+        .saturating_sub(if width < 100. { 4 } else { 3 });
+    if tail <= 1 {
+        return stem.to_owned();
+    }
+    format!(
+        "{}…{}",
+        stem.chars().next().unwrap(),
+        &stem[stem.char_indices().nth(tail).unwrap().0..]
+    )
+}

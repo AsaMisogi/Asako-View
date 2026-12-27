@@ -4,6 +4,17 @@ use super::*;
 use asakoview_core::annotation::Color;
 use asakoview_plugin::{Anchor, Hook};
 use std::rc::Rc;
+/// 页面和 Rhai 的私有目录必须完全相同，不能从 WebMessage 接受根路径。
+pub(crate) fn private_root(a: &AppState, id: &str) -> Option<String> {
+    Some(
+        a.data_dir
+            .as_ref()?
+            .join("plugin-data")
+            .join(extensions::data_key(id))
+            .display()
+            .to_string(),
+    )
+}
 /// 每个请求只有一把取消开关。Rhai 和后台 I/O 只看到原子位；STA 还会立即
 /// 关闭登录提交门并唤醒窗口，避免关签后恰好完成的那批 Cookie 重新登录。
 #[derive(Default)]
@@ -537,14 +548,8 @@ impl WorkspaceWindow {
                 .unwrap_or_default(),
             ..Default::default()
         };
-        if m.api == 2
-            && let Some(dir) = &app(cx).data_dir
-        {
-            ctx.plugin_data_dir = dir
-                .join("plugin-data")
-                .join(extensions::data_key(&m.id))
-                .display()
-                .to_string();
+        if m.api == 2 {
+            ctx.plugin_data_dir = private_root(app(cx), &m.id).unwrap_or_default();
         }
         let checkpoint = script.session_checkpoint();
         let root = ctx.plugin_data_dir.clone();
@@ -1173,7 +1178,7 @@ fn apply_config(
     *slot = value;
     let mut next = a.config.clone();
     if local {
-        *next.prefs_mut(scope.as_deref()) = serde_json::from_value(config)?;
+        next.set_leaf(scope.as_deref(), key, slot.clone())?;
     } else {
         next = serde_json::from_value(config)?;
     }
@@ -1186,30 +1191,7 @@ fn apply_config(
         tr("配置超出有效范围")
     );
     let previous = std::mem::replace(&mut a.config, next);
-    let old = previous.prefs(scope.as_deref());
-    if old.fonts != a.config.prefs(scope.as_deref()).fonts {
-        a.invalidate_fonts();
-    }
-    let c = a.config.prefs(scope.as_deref());
-    for s in a
-        .sessions
-        .values_mut()
-        .filter(|e| a.routing.scope(e.owner) == scope.as_deref())
-        .filter_map(TabEntry::pdf_mut)
-    {
-        if (old.page_layout, old.scroll_mode, old.spread_order)
-            != (c.page_layout, c.scroll_mode, c.spread_order)
-        {
-            s.arrange(c);
-        }
-        if old.page_gap != c.page_gap {
-            s.gap(c.page_gap);
-        }
-        if old.dark_invert != c.dark_invert {
-            s.invalidate_content();
-        }
-        s.free_anchor = c.free_zoom_anchor;
-    }
+    a.sync_preferences(&previous);
     let mb = a.config.cache_limit_mb;
     let plugins = previous.disabled_plugins != a.config.disabled_plugins;
     a.save();

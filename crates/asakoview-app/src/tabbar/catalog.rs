@@ -1,0 +1,957 @@
+//! 工具栏、右键与设置编辑器共用稳定的命令名。模板只管位置，
+//! 这里负责文档能力、动态标题与触发时的目标。未知 ID 永远不当成命令。
+use super::*;
+use config::workbench::LayoutNode;
+pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static str) {
+    match id {
+        "copy_path" => (tr("复制文件路径"), "copy", 1, ""),
+        "reveal" => (tr("打开所在目录"), "open", 1, ""),
+        "rotate_left" => (tr("逆时针旋转"), "turn-left", 2, ""),
+        "rotate_right" => (tr("顺时针旋转"), "rotate", 2, ""),
+        "flip_x" => (tr("水平翻转"), "mirror-x", 2, ""),
+        "flip_y" => (tr("垂直翻转"), "mirror-y", 2, ""),
+        "image_info" => (tr("图片信息"), "details", 2, ""),
+        "fit_window" => (tr("适应整页"), "fit", 3, "Ctrl+2"),
+        "fit_width" => (tr("适应宽度"), "width", 3, "Ctrl+1"),
+        "actual_size" => (tr("实际大小 · 100%"), "actual", 3, "Ctrl+0"),
+        "zoom_out" => (tr("缩小"), "minus", 3, "Ctrl+-"),
+        "zoom_in" => (tr("放大"), "plus", 3, "Ctrl+="),
+        "single" => (tr("单页视图"), "book", 4, ""),
+        "double" => (tr("双页对开"), "pair", 4, ""),
+        "prev" => (tr("上一页"), "prev", 4, ""),
+        "next" => (tr("下一页"), "next", 4, ""),
+        "go" => (tr("快速跳页"), "book", 4, "Ctrl+G"),
+        "thumbnails" => (tr("缩略图"), "picture", 5, ""),
+        "minimap" => (tr("显示右侧缩略图条"), "minimap", 5, ""),
+        "borderless" => (tr("无边框"), "bare", 6, "F10"),
+        "lock_window" => (tr("固定窗口位置"), "padlock", 6, ""),
+        "topmost" => (tr("窗口置顶"), "top", 6, ""),
+        "split" => (tr("左右分栏对照"), "pair", 6, ""),
+        "clean" => (tr("纯净阅读"), "focus", 6, "F11"),
+        "edit" => (tr("图片编辑"), "ink", 7, ""),
+        "slides" => (tr("连续播放"), "slides", 7, ""),
+        "sort" => (tr("文件夹排序"), "sort-asc", 8, ""),
+        "reverse" => (tr("降序 ↓"), "sort-desc", 8, ""),
+        "ground" => (tr("图片背景"), "ground", 8, ""),
+        "reload" => (tr("重新加载当前页"), "refresh", 8, "F5"),
+        "external_edit" => (tr("用外部编辑器打开原图"), "tear", 8, ""),
+        "batch" => (tr("批量处理…"), "workspace", 8, ""),
+        "open" => (tr("打开文件…"), "open", 9, ""),
+        "open_directory" => (tr("打开文件夹…"), "tree", 9, ""),
+        "open_separate" => (tr("在新标签页打开"), "plus", 9, ""),
+        "new_draft" => (tr("新建 Markdown"), "markdown", 9, "Ctrl+N"),
+        "recent" => (tr("最近文件"), "file", 9, ""),
+        "favorites" => (tr("收藏夹"), "star", 9, "Ctrl+D"),
+        "workspaces" => (tr("管理工作区"), "workspace", 9, ""),
+        "settings" => (tr("阅读设置"), "settings", 9, "Ctrl+,"),
+        "extensions" => (tr("插件与 Mod"), "puzzle", 9, ""),
+        "about" => (tr("关于"), "details", 9, ""),
+        "save_pdf" => (tr("保存到 PDF"), "save", 9, "Ctrl+S"),
+        "save_text" => (tr("保存文档"), "save", 9, "Ctrl+S"),
+        "save_as" => (tr("另存为…"), "save", 9, ""),
+        "export_text" => (tr("导出纯文本…"), "file", 9, ""),
+        "copy" => (tr("复制"), "copy", 10, "Ctrl+C"),
+        "cut" => (tr("剪切"), "select", 10, "Ctrl+X"),
+        "paste" => (tr("粘贴"), "note", 10, "Ctrl+V"),
+        "undo" => (tr("撤销"), "turn-left", 10, "Ctrl+Z"),
+        "redo" => (tr("重做"), "rotate", 10, "Ctrl+Y"),
+        "pen" => (tr("手绘墨迹"), "ink", 11, "P"),
+        "highlight" => (tr("荧光高亮"), "highlight", 11, ""),
+        "underline" => (tr("添加下划线"), "underline", 11, ""),
+        "strike" => (tr("添加删除线"), "strike", 11, ""),
+        "note" => (tr("添加便签批注…"), "note", 11, ""),
+        "hand" => (tr("抓手平移"), "hand", 11, "H"),
+        "select" => (tr("划词选择"), "select", 11, "V"),
+        "search" => (tr("查找…"), "search", 12, "Ctrl+F"),
+        "outline" => (tr("大纲"), "side", 12, ""),
+        "cover_page" => (tr("双页首页独立成页"), "book", 8, ""),
+        "spread_order" => (tr("双页顺序"), "mirror-x", 8, ""),
+        "gap" => (tr("页间距"), "seam", 8, ""),
+        "invert" => (tr("夜间反色"), "night", 8, ""),
+        "mode" => (tr("切换阅读模式"), "book", 13, "Ctrl+E"),
+        "wrap" => (tr("自动换行"), "rows", 13, "Alt+Z"),
+        "line_numbers" => (tr("显示行号"), "keys", 13, ""),
+        "font_smaller" => (tr("缩小字号"), "minus", 13, ""),
+        "font_larger" => (tr("放大字号"), "plus", 13, ""),
+        "encoding" => (tr("编码与换行符…"), "keys", 8, ""),
+        "margin" => (tr("左右留白"), "seam", 8, ""),
+        "select_all" => (tr("全选"), "select", 10, "Ctrl+A"),
+        "find_selection" => (tr("在文档中查找所选文字"), "search", 12, ""),
+        "web_search" => (tr("用 Bing 搜索所选文字 ↗"), "web", 12, ""),
+        "present" => (tr("演讲者备注"), "presentation", 12, ""),
+        "first" => (tr("首页"), "prev", 8, ""),
+        "last" => (tr("末页"), "next", 8, ""),
+        "new_tab" => (tr("新建主页"), "plus", 14, "Ctrl+T"),
+        "tear" => (tr("移到独立窗口"), "tear", 14, ""),
+        "merge" => (tr("合并到其他窗口"), "pair", 14, ""),
+        "close" => (tr("关闭"), "close", 15, ""),
+        "close_others" => (tr("关闭其他标签页"), "close", 15, ""),
+        "close_right" => (tr("关闭右侧标签页"), "next", 15, ""),
+        "close_left" => (tr("关闭左侧标签页"), "prev", 15, ""),
+        "remove" => (tr("移除"), "delete", 15, ""),
+        "set_root" => (tr("设为根目录"), "tree", 8, ""),
+        "favorite" => (tr("收藏夹"), "star", 8, ""),
+        "refresh" => (tr("刷新"), "refresh", 8, ""),
+        "toolbar" => (tr("显示顶部工具栏"), "bars", 5, ""),
+        "hud" => (tr("显示底部阅读栏"), "seam", 5, ""),
+        "customize" => (tr("自定义此工具栏…"), "settings", 0, ""),
+        "more" => (tr("更多"), "more", 0, ""),
+        "save" => (tr("导出副本…"), "save", 9, ""),
+        "export" => (tr("导出副本…"), "save", 9, ""),
+        "crop" => (tr("裁剪"), "fit", 11, ""),
+        "draw" => (tr("手绘墨迹"), "ink", 11, ""),
+        "add" => (tr("添加图片"), "plus", 11, ""),
+        "output" => (tr("输出设置"), "settings", 11, ""),
+        "run" => (tr("开始批量导出"), "save", 11, ""),
+        "clear" => (tr("清空"), "delete", 8, ""),
+        "use_native" => (tr("使用内置阅读器"), "book", 8, ""),
+        "tree" => (tr("文件树"), "tree", 16, "Ctrl+Shift+E"),
+        "side" => (tr("文档侧边栏"), "side", 16, ""),
+        "theme" => (tr("主题"), "theme", 8, ""),
+        "sync" => (tr("同步滚动与移动"), "sync-scroll", 16, ""),
+        "stack" => (tr("上下分栏"), "rows", 16, ""),
+        "confine" => (tr("限制移动范围"), "pan-lock", 8, ""),
+        "svg" => (tr("预览 SVG 图片"), "picture", 13, ""),
+        "syntax" => (tr("代码语言与配色"), "code", 13, ""),
+        "palette" => (tr("命令面板"), "keys", 8, "Ctrl+K"),
+        "selection_bar" => (tr("开启划词悬浮工具条"), "selbar", 8, ""),
+        "notes" => (tr("标注"), "note", 11, ""),
+        "view" => (tr("视图与缩放"), "book", 8, ""),
+        "deselect" => (tr("取消选择"), "close", 8, ""),
+        "reading" => (tr("阅读设置"), "settings", 8, ""),
+        "group_tab" => (tr("标签分组"), "workspace", 14, ""),
+        _ => (tr("子菜单"), "more", 0, ""),
+    }
+}
+/// 模板未列出的原有宿主专属入口也允许单独调整；与内置节点共享稀疏差量。
+pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<LayoutNode> {
+    use Surface::*;
+    let mut items = a.config.resolve_surface(scope, surface);
+    let patch = a.config.prefs(scope).workbench.surfaces.get(&surface);
+    let mut extras = Vec::new();
+    match surface {
+        HomeToolbar | HomeMenu => extras.push("palette"),
+        PictureToolbar | GalleryToolbar | PictureMenu | GalleryMenu => {
+            extras.extend(["copy", "spread_order", "confine"]);
+        }
+        BatchToolbar | BatchMenu => extras.extend(["undo", "redo"]),
+        TextToolbar | TextMenu => extras.extend(["syntax", "svg"]),
+        OfficeMenu | OfficeToolbar | EbookMenu | EbookToolbar | PresentationMenu
+        | PresentationToolbar | PdfMenu | PageMenu | PdfToolbar => {
+            extras.extend(["select", "notes", "save_as", "view", "undo", "redo"]);
+        }
+        SelectionMenu => extras.extend(["deselect", "copy_path", "reveal"]),
+        _ => {}
+    }
+    let doc = matches!(
+        surface,
+        PictureToolbar
+            | GalleryToolbar
+            | PictureMenu
+            | GalleryMenu
+            | TextToolbar
+            | TextMenu
+            | OfficeMenu
+            | OfficeToolbar
+            | EbookMenu
+            | EbookToolbar
+            | PresentationMenu
+            | PresentationToolbar
+            | PdfMenu
+            | PageMenu
+            | PdfToolbar
+    );
+    if doc {
+        if matches!(
+            surface,
+            PictureToolbar | GalleryToolbar | PictureMenu | GalleryMenu
+        ) {
+            extras.extend([
+                "tree", "sync", "stack", "toolbar", "theme", "palette", "reading",
+            ]);
+        } else {
+            extras.extend([
+                "side",
+                "tree",
+                "sync",
+                "stack",
+                "toolbar",
+                "hud",
+                "theme",
+                "palette",
+                "selection_bar",
+                "reading",
+            ]);
+        }
+    }
+    for (n, &id) in extras.iter().enumerate() {
+        if items.iter().any(|item| item.id == id) {
+            continue;
+        }
+        let d = patch
+            .and_then(|p| p.nodes.get(id))
+            .cloned()
+            .unwrap_or_default();
+        let (parent, order) = match id {
+            "undo" | "redo" if matches!(surface, BatchToolbar | BatchMenu) => {
+                ("", -2048 + n as i64 * 512)
+            }
+            "palette" if matches!(surface, HomeToolbar | HomeMenu) => ("", -1024),
+            "side" | "tree" | "sync" | "stack" => ("", -8192 + n as i64 * 512),
+            "copy" => (
+                "",
+                if matches!(surface, PictureMenu | GalleryMenu) {
+                    2304
+                } else {
+                    19600
+                },
+            ),
+            // 双页方向紧跟单双页，不能把上一页、跳页、下一页拆开。
+            "spread_order" => (
+                "",
+                if matches!(surface, PictureMenu | GalleryMenu) {
+                    17440
+                } else {
+                    16400
+                },
+            ),
+            "select" => ("", 3700),
+            "syntax" | "svg" => ("", 15000 + n as i64 * 128),
+            _ => ("more", 50000 + n as i64 * 1024),
+        };
+        let parent = d.parent.unwrap_or_else(|| parent.into());
+        let parent = if items.iter().any(|i| i.id == parent && i.group) {
+            parent
+        } else {
+            String::new()
+        };
+        items.push(LayoutNode {
+            id: id.into(),
+            parent,
+            visible: d.visible.unwrap_or(true),
+            title: d.title,
+            order: d.order.unwrap_or(order),
+            collapsed: false,
+            group: false,
+        });
+    }
+
+    items.sort_by_key(|n| n.order);
+    items
+}
+
+impl WorkspaceWindow {
+    pub(crate) fn doc_surface(&self, toolbar: bool, cx: &App) -> Surface {
+        use Surface::*;
+        let choose = |a, b| if toolbar { a } else { b };
+        if self.main_surface(cx).is_some() {
+            return choose(ExtensionToolbar, ExtensionMenu);
+        }
+        let Some(e) = self.nav.reading().and_then(|i| app(cx).sessions.get(&i)) else {
+            return choose(HomeToolbar, HomeMenu);
+        };
+        if let Some(p) = e.picture() {
+            if p.editor.is_batch() {
+                return choose(BatchToolbar, BatchMenu);
+            }
+            if p.editor.active() {
+                return choose(EditorToolbar, EditorMenu);
+            }
+            return if p.is_gallery() {
+                choose(GalleryToolbar, GalleryMenu)
+            } else {
+                choose(PictureToolbar, PictureMenu)
+            };
+        }
+        if !toolbar
+            && (e.flow().is_some_and(|f| !f.range().is_empty())
+                || e.pdf()
+                    .is_some_and(|s| !s.source.active && !s.selection.lines.is_empty()))
+        {
+            return SelectionMenu;
+        }
+        if let Some(f) = e.text() {
+            return if f.file.borrow().office.is_some() {
+                choose(OfficeToolbar, OfficeMenu)
+            } else {
+                choose(TextToolbar, TextMenu)
+            };
+        }
+        match e.pdf().map(|s| s.meta.kind) {
+            Some(DocumentKind::Presentation) => choose(PresentationToolbar, PresentationMenu),
+            Some(DocumentKind::Epub) => choose(EbookToolbar, EbookMenu),
+            Some(DocumentKind::Word | DocumentKind::Workbook) => choose(OfficeToolbar, OfficeMenu),
+            Some(DocumentKind::Pdf) => choose(PdfToolbar, PdfMenu),
+            _ => choose(PdfToolbar, PageMenu),
+        }
+    }
+    pub(super) fn surface_for(&self, source: Source, cx: &App) -> Surface {
+        use Surface::*;
+        match source {
+            Source::Canvas => self.doc_surface(false, cx),
+            Source::Toolbar => ToolbarMenu,
+            Source::Home => HomeMenu,
+            Source::Tab(_) => TabMenu,
+            Source::Recent => RecentMenu,
+            Source::Tree(..) => TreeMenu,
+            Source::Favorite => FavoriteMenu,
+            Source::Workspace => WorkspaceMenu,
+            Source::Batch => BatchMenu,
+        }
+    }
+}
+pub(super) struct Build<'a> {
+    pub view: &'a WorkspaceWindow,
+    pub surface: Surface,
+    pub target: &'a CapturedTarget,
+    pub w: Option<&'a Window>,
+    pub cx: &'a Cx<'a>,
+}
+impl Build<'_> {
+    fn item(&self, id: &str) -> Option<Row> {
+        use Cmd::*;
+        use annotations::Annotate::{Highlight, Note, Strike, Underline};
+        use picture::Tool;
+        let v = self.view;
+        let cx = self.cx;
+        let c = v.preferences(cx);
+        let e = v.nav.reading().and_then(|id| app(cx).sessions.get(&id));
+        let pic = e.and_then(TabEntry::picture);
+        let step = if pic.is_some() { 1.25 } else { 1.1 };
+        let src = self.target.source;
+        let (title, glyph, mut bucket, key) = describe(id);
+        let mut label = title.to_owned();
+        let mut children = vec![];
+        let mut on = false;
+        let mut key = key;
+        let file = self.target.path.as_deref();
+        let tab = if let Source::Tab(i) = src {
+            Some(i)
+        } else {
+            None
+        };
+        let editor = matches!(
+            self.surface,
+            Surface::EditorToolbar
+                | Surface::EditorMenu
+                | Surface::BatchMenu
+                | Surface::BatchToolbar
+        );
+        let action = match id {
+            "copy_path" if file.is_some() => Action::CopyPath,
+            "reveal" if file.and_then(tree::parent_dir).is_some() => Action::Reveal,
+            "customize" => {
+                label = tr("自定义此工具栏…").into();
+                Action::Customize(v.doc_surface(true, cx))
+            }
+            "split" if tab.is_none_or(|i| v.can_pair(i, cx)) => Action::Command(Split(tab)),
+            "tear" => Action::Tear,
+            "merge" if v.merge_destination(tab?, self.w?, cx).is_some() => Action::Merge,
+            "close" => Action::Close,
+            "close_others" if v.nav.tabs.len() > 1 => Action::CloseOthers(0),
+            "close_left" if v.nav.tabs.first() != tab.as_ref() => Action::CloseOthers(-1),
+            "close_right" if v.nav.tabs.last() != tab.as_ref() => Action::CloseOthers(1),
+            "open"
+                if matches!(
+                    src,
+                    Source::Tree(_, false, false)
+                        | Source::Recent
+                        | Source::Favorite
+                        | Source::Workspace
+                ) =>
+            {
+                label = tr("打开").into();
+                Action::Open(false)
+            }
+            "open_separate" if matches!(src, Source::Tree(_, false, false) | Source::Recent) => {
+                if src == Source::Recent {
+                    label = tr("在新窗口打开").into();
+                }
+                Action::Open(true)
+            }
+            "open_directory" if matches!(src, Source::Tree(_, true, false)) => Action::Directory,
+            "set_root" if matches!(src, Source::Tree(_, true, false)) => Action::Root,
+            "refresh" if matches!(src, Source::Tree(..)) => Action::RefreshTree,
+            "remove" if src == Source::Recent => {
+                label = tr("从最近列表移除").into();
+                Action::Forget
+            }
+            "remove" if matches!(src, Source::Favorite | Source::Workspace) => Action::RemoveMember,
+            "favorite" if matches!(src, Source::Tree(..) | Source::Recent) => Action::Favorite,
+            "run" if editor => {
+                label = pic?.editor.batch_export_label()?.into();
+                Action::Editor("run")
+            }
+            "output" if self.target.output.is_some() => {
+                label = tr("定位已保存的输出").into();
+                Action::Output
+            }
+            _ if editor
+                && pic.is_some_and(|p| p.editor.active())
+                && matches!(
+                    id,
+                    "undo"
+                        | "redo"
+                        | "save"
+                        | "save_as"
+                        | "export"
+                        | "crop"
+                        | "draw"
+                        | "fit_window"
+                        | "rotate_left"
+                        | "rotate_right"
+                        | "flip_x"
+                        | "flip_y"
+                        | "add"
+                        | "remove"
+                        | "output"
+                        | "run"
+                        | "clear"
+                ) =>
+            {
+                Action::Editor(editor_key(id)?)
+            }
+            _ if editor
+                && matches!(
+                    id,
+                    "fit_width" | "actual_size" | "zoom_in" | "zoom_out" | "remove" | "image_info"
+                ) =>
+            {
+                return None;
+            }
+            "open" if !matches!(src, Source::Tree(..)) => {
+                key = "Ctrl+O";
+                Action::Command(Open)
+            }
+            "open_directory" if matches!(src, Source::Canvas | Source::Toolbar | Source::Home) => {
+                Action::Command(OpenDirectory)
+            }
+            "present" if !v.frame.bare && !v.clean => Action::Notes,
+            "save_as" => Action::Command(if e?.text().is_some() {
+                SaveText(true)
+            } else {
+                SavePdf(true)
+            }),
+            "thumbnails" if pic.is_some() && v.split.is_none() => {
+                label = if v.hud_visible(cx) {
+                    tr("隐藏底部阅读栏")
+                } else {
+                    tr("显示底部阅读栏")
+                }
+                .into();
+                Action::Command(if c.bars_collapsed {
+                    BarsToggle
+                } else {
+                    Hud(c.hud.toggle(v.clean))
+                })
+            }
+            "thumbnails" if v.split.is_none() => Action::Command(Drawer(1)),
+            "toolbar" => Action::Command(if c.bars_collapsed {
+                BarsToggle
+            } else {
+                Toolbar(c.toolbar.toggle(v.clean))
+            }),
+            "hud" if v.split.is_none() => Action::Command(if c.bars_collapsed {
+                BarsToggle
+            } else {
+                Hud(c.hud.toggle(v.clean))
+            }),
+            "spread_order" => {
+                let rtl = if pic.is_some() {
+                    c.pictures.order
+                } else {
+                    c.spread_order
+                } == SpreadOrder::RightToLeft;
+                label = if rtl {
+                    tr("双页顺序 · 左 1 右 2")
+                } else {
+                    tr("双页顺序 · 左 2 右 1")
+                }
+                .into();
+                Action::Command(Order(if rtl {
+                    SpreadOrder::LeftToRight
+                } else {
+                    SpreadOrder::RightToLeft
+                }))
+            }
+            "highlight"
+                if v.supports(Mark(Underline), cx)
+                    && e?.pdf().is_some_and(|s| !s.selection.lines.is_empty()) =>
+            {
+                bucket = 12;
+                for (color, name) in annotations::highlight_colors() {
+                    children.push(Row::simple(
+                        name,
+                        "highlight",
+                        Action::Command(Mark(Highlight(color))),
+                    ));
+                }
+                Action::Colors
+            }
+            "syntax" if e?.text().is_some_and(|s| s.file.borrow().office.is_none()) => {
+                Action::Syntax
+            }
+            "reload"
+                if matches!(
+                    self.surface,
+                    Surface::ExtensionToolbar | Surface::ExtensionMenu
+                ) =>
+            {
+                Action::ReloadView
+            }
+            "use_native" if file.is_none() => return None,
+            "sync" | "stack" if v.split.is_none() => return None,
+            "minimap" if v.split.is_some() => return None,
+            "cut" | "paste" if !writable(e?) => return None,
+            "copy" | "cut"
+                if pic.is_none()
+                    && self.surface != Surface::SelectionMenu
+                    && !e?.flow().is_some_and(|f| !f.range().is_empty())
+                    && !e?.pdf().is_some_and(|p| !p.selection.lines.is_empty()) =>
+            {
+                return None;
+            }
+            "select_all" if e?.flow().is_none() => return None,
+            "line_numbers" if e?.flow().is_none() => return None,
+            "font_larger" | "font_smaller" if e?.flow().is_none() => return None,
+            "notes" if v.split.is_some() => return None,
+            "rotate_left" => Action::Command(PictureTool(Tool::Left)),
+            "rotate_right" => Action::Command(Rotate),
+            "flip_x" => Action::Command(PictureTool(Tool::FlipX)),
+            "flip_y" => Action::Command(PictureTool(Tool::FlipY)),
+            "image_info" => Action::Command(PictureTool(Tool::Details)),
+            "fit_window" => Action::Command(Fit(false)),
+            "fit_width" => Action::Command(Fit(true)),
+            "actual_size" => Action::Command(Zoom(1.)),
+            "zoom_out" => Action::Command(Scale(1. / step)),
+            "zoom_in" => Action::Command(Scale(step)),
+            "single" => Action::Command(Layout(PageLayoutMode::Single)),
+            "double" => Action::Command(Layout(PageLayoutMode::Double)),
+            "prev" => Action::Command(Prev),
+            "next" => Action::Command(Next),
+            "go" => Action::Command(Go),
+            "minimap" => Action::Command(Minimap),
+            "borderless" => Action::Command(Borderless),
+            "lock_window" => Action::Command(LockWindow),
+            "topmost" => Action::Command(Topmost),
+            "clean" => Action::Command(Clean),
+            "edit" => Action::Command(PictureEdit),
+            "slides" => Action::Command(PictureTool(Tool::Slides)),
+            "sort" => Action::Command(PictureTool(Tool::Sort)),
+            "reverse" => Action::Command(PictureTool(Tool::Reverse)),
+            "ground" => Action::Command(PictureTool(Tool::Ground)),
+            "reload" => Action::Command(PictureReload),
+            "external_edit" => Action::Command(PictureExternal),
+            "batch" => Action::Command(PictureBatch),
+            "new_draft" => Action::Command(NewDraft("md")),
+            "recent" if c.show_recent_on_home => {
+                for (i, p) in app(cx).config.recent_files.iter().enumerate() {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    children.push(Row::simple(
+                        name.into_owned(),
+                        "file",
+                        Action::RecentFile(i),
+                    ));
+                }
+                if children.is_empty() {
+                    return None;
+                }
+                Action::Group
+            }
+            "favorites" => Action::Command(Favorites),
+            "workspaces" => Action::Command(Workspaces),
+            "settings" => Action::Command(Settings),
+            "extensions" => Action::Command(Mods),
+            "about" => Action::Command(About),
+            "save_pdf" => Action::Command(SavePdf(false)),
+            "save_text" => Action::Command(SaveText(false)),
+            "export_text" => Action::Command(ExportText),
+            "copy" => Action::Command(Copy),
+            "cut" => Action::Command(Cut),
+            "paste" => Action::Command(Paste),
+            "undo" => Action::Command(Undo(false)),
+            "redo" => Action::Command(Undo(true)),
+            "pen" => Action::Command(Pen),
+            "underline" => Action::Command(Mark(Underline)),
+            "strike" => Action::Command(Mark(Strike)),
+            "note" => Action::Command(Mark(Note(None))),
+            "hand" => Action::Command(Hand(true)),
+            "select" => Action::Command(Hand(false)),
+            "search" => Action::Command(Search),
+            "outline" => Action::Command(Drawer(0)),
+            "cover_page" => Action::Command(CoverPage),
+            "gap" => Action::Command(Seam),
+            "invert" => Action::Command(Invert),
+            "mode" => Action::Command(Mode),
+            "wrap" => Action::Command(Wrap),
+            "line_numbers" => Action::Command(LineNumbers),
+            "font_smaller" => Action::Command(Font(-1)),
+            "font_larger" => Action::Command(Font(1)),
+            "encoding" => Action::Command(Encoding(EncodingMode::Convert)),
+            "margin" => Action::Command(Reading),
+            "select_all" => Action::Command(All),
+            "find_selection" => Action::Command(FindSelection),
+            "web_search" => Action::Command(WebSearch),
+            "first" => Action::Command(Home),
+            "last" => Action::Command(End),
+            "new_tab" => Action::Command(NewHome),
+            "use_native" => Action::Command(UseNative),
+            "tree" => Action::Command(Tree),
+            "side" => Action::Command(Side),
+            "theme" => Action::Command(ThemeMenu),
+            "sync" => Action::Command(LinkPanes),
+            "stack" => Action::Command(StackPanes),
+            "confine" => Action::Command(PictureTool(Tool::Confine)),
+            "svg" => Action::Command(SvgPreview),
+            "palette" => Action::Command(Palette),
+            "selection_bar" => Action::Command(SelectionBar),
+            "notes" => Action::Command(Drawer(2)),
+            "view" => Action::Command(ViewMenu),
+            "deselect" => Action::Command(Deselect),
+            "reading" => Action::Command(Reading),
+            _ => return None,
+        };
+        // 工具栏与菜单均按同一语义组排版。缩略条与阅读切换放在一起。
+        if matches!(id, "thumbnails" | "minimap" | "spread_order") {
+            bucket = 4;
+        }
+        if let Action::Command(cmd) = action {
+            if !v.supports(cmd, cx) {
+                return None;
+            }
+            on = match cmd {
+                Clean if v.nav.home => return None,
+                Mode => {
+                    label = e?.mode_command();
+                    e?.mode() == ViewMode::Source
+                }
+                Copy if pic.is_some() => {
+                    label = tr("复制图片").into();
+                    false
+                }
+                LockWindow => {
+                    if v.frame.locked {
+                        label = tr("解除固定").into();
+                    }
+                    v.frame.locked
+                }
+                Topmost => {
+                    if v.frame.top {
+                        label = tr("取消置顶").into();
+                    }
+                    v.frame.top
+                }
+                Borderless => {
+                    if v.frame.bare {
+                        label = tr("退出无边框").into();
+                    }
+                    v.frame.bare || v.immersive_view(cx)
+                }
+                Clean => {
+                    if v.clean {
+                        label = tr("退出纯净模式").into();
+                    }
+                    v.clean
+                }
+                Split(_) => {
+                    if v.split.is_some() {
+                        label = tr("退出分栏").into();
+                    }
+                    v.split.is_some()
+                }
+                Minimap if pic.is_some() => {
+                    label = if c.pictures.minimap {
+                        tr("隐藏定位小窗")
+                    } else {
+                        tr("显示定位小窗")
+                    }
+                    .into();
+                    c.pictures.minimap
+                }
+                Minimap => {
+                    if c.minimap_rail {
+                        label = tr("切回常规滚动条").into();
+                    }
+                    c.minimap_rail
+                }
+                SelectionBar => {
+                    if c.show_selection_bar {
+                        label = tr("关闭划词悬浮工具条").into();
+                    }
+                    c.show_selection_bar
+                }
+                Hud(_) => {
+                    if v.hud_visible(cx) {
+                        label = tr("隐藏底部阅读栏").into();
+                    }
+                    if pic.is_some() {
+                        label = format!("{} · {label}", tr("缩略图条"));
+                    }
+                    v.hud_visible(cx)
+                }
+                Toolbar(_) => {
+                    if c.toolbar.visible(v.clean) {
+                        label = tr("隐藏顶部工具栏").into();
+                    }
+                    c.toolbar.visible(v.clean)
+                }
+                BarsToggle => {
+                    label = tr("展开工具栏与底栏").into();
+                    false
+                }
+                Zoom(_) => pic.is_some_and(|p| (p.zoom_percent() - 100.).abs() < 0.01),
+                Hand(h) => !v.pen && v.hand == h,
+                Pen => v.pen,
+                Invert => c.dark_invert,
+                Wrap => c.source_word_wrap,
+                LineNumbers => c.reading_line_numbers,
+                CoverPage => c.double_cover_page,
+                Layout(mode) => {
+                    mode == if pic.is_some() {
+                        c.pictures.layout
+                    } else {
+                        c.page_layout
+                    }
+                }
+                Drawer(i) => v.side && v.drawer == i && !v.clean,
+                Tree => v.side && v.tree_visible(cx) && !v.clean,
+                Side => v.side && !v.tree_visible(cx) && !v.clean,
+                Search => v.find_open(cx),
+                LinkPanes => v.split.as_ref()?.linked,
+                StackPanes => v.split.as_ref()?.stacked,
+                PictureTool(Tool::Slides) => pic?.slides.playing,
+                PictureTool(Tool::Confine) => c.pictures.confined,
+                PictureTool(Tool::Reverse) => c.pictures.descending,
+                PictureEdit => {
+                    key = picture::edit_keys(cx).0;
+                    false
+                }
+                PictureExternal => {
+                    key = picture::edit_keys(cx).1;
+                    false
+                }
+                Fit(width) => {
+                    if !width && pic.is_some() {
+                        label = tr("适应窗口").into();
+                    }
+                    pic.is_some_and(|p| p.fit_active(width))
+                }
+                _ => false,
+            };
+        }
+        Some(Row {
+            label,
+            glyph,
+            key,
+            bucket,
+            action,
+            on,
+            children,
+        })
+    }
+    pub(super) fn slots(&self, anchor: Anchor) -> Vec<Row> {
+        self.target
+            .plugin
+            .entries(anchor, self.cx)
+            .into_iter()
+            .map(|entry| Row::simple(entry.title, "puzzle", Action::Slot(anchor, entry.cmd)))
+            .collect()
+    }
+    fn level(&self, nodes: &[LayoutNode], parent: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for n in nodes.iter().filter(|n| n.visible && n.parent == parent) {
+            // group_tab 是一个可由工作台移动、收纳或隐藏的动作簇。
+            // 依据右键冻结的目标生成，不从 nav.active 猜测。
+            if n.id == "group_tab"
+                && let Source::Tab(id) = self.target.source
+            {
+                let nav = &self.view.nav;
+                let current = nav.groups.of(id);
+                rows.push(Row::simple(
+                    n.title
+                        .clone()
+                        .unwrap_or_else(|| tr("添加到新分组…").into()),
+                    "plus",
+                    Action::NewGroup,
+                ));
+                if current.is_some() {
+                    rows.push(Row::simple(
+                        tr("移出分组"),
+                        "workspace",
+                        Action::Assign(None),
+                    ));
+                }
+                let mut more = Row::simple(
+                    if current.is_some() {
+                        tr("移到其他分组")
+                    } else {
+                        tr("添加到已有分组")
+                    },
+                    "workspace",
+                    Action::Group,
+                );
+                let mut seen = HashSet::new();
+                for &t in &nav.tabs {
+                    if let Some(g) = nav.groups.of(t)
+                        && Some(g) != current
+                        && seen.insert(g)
+                    {
+                        more.children.push(Row::simple(
+                            nav.groups.live.groups[&g].title.clone(),
+                            "workspace",
+                            Action::Assign(Some(g)),
+                        ));
+                    }
+                }
+                if !more.children.is_empty() {
+                    rows.push(more);
+                }
+                continue;
+            }
+            let mut row = if n.group {
+                let mut children = self.level(nodes, &n.id);
+                if n.id == "more"
+                    && self.target.document.is_some()
+                    && (self.w.is_none() || self.target.source == Source::Canvas)
+                {
+                    children.extend(self.slots(Anchor::ReaderToolbarMore));
+                }
+                if children.is_empty() {
+                    continue;
+                }
+                let mut r = Row::simple(describe(&n.id).0, "more", Action::Group);
+                r.children = children;
+                r
+            } else if let Some(row) = self.item(&n.id) {
+                row
+            } else {
+                continue;
+            };
+            if let Some(title) = &n.title {
+                row.label.clone_from(title);
+            }
+            rows.push(row);
+        }
+        rows
+    }
+    pub(super) fn rows(&self) -> Vec<Row> {
+        let a = app(self.cx);
+        let nodes = nodes(a, a.routing.scope(self.view.entity_id), self.surface);
+        let mut rows = self.level(&nodes, "");
+        if self.w.is_some() {
+            // 不抢 WebView 内的网页右键；扩展操作从当前扩展标签或它的工具栏进入。
+            if (self.surface == Surface::ToolbarMenu
+                || self.surface == Surface::TabMenu
+                    && matches!(self.target.source,Source::Tab(id) if self.view.nav.active==Some(id)))
+                && self.view.main_surface(self.cx).is_some()
+            {
+                let extension = Build {
+                    surface: Surface::ExtensionMenu,
+                    ..*self
+                };
+                let mut group = Row::simple(tr("扩展视图"), "puzzle", Action::Group);
+                group.children = extension.rows();
+                rows.insert(0, group);
+            }
+            // 沿用工作台的弹层、悬停链与冻结目标，不改变非 Markdown 的菜单。
+            if self.target.source == Source::Canvas
+                && let Some(target) = self
+                    .target
+                    .document
+                    .and_then(|id| text_view::formatting::Target::capture(id, self.cx))
+            {
+                use text_view::formatting::{Choice, items};
+                let mut group = Row::simple(tr("格式"), "markdown", Action::Group);
+                for (_, label, choice) in items() {
+                    let mut child = Row::simple(label, "code", Action::Format(target, choice));
+                    if choice == Choice::Headings {
+                        child.action = Action::Group;
+                        child.children = (1..=6)
+                            .map(|n| {
+                                Row::simple(
+                                    format!("H{n}"),
+                                    "markdown",
+                                    Action::Format(
+                                        target,
+                                        Choice::Apply(asakoview_text::format::Format::Heading(n)),
+                                    ),
+                                )
+                            })
+                            .collect();
+                    }
+                    group.children.push(child);
+                }
+                rows.insert(0, group);
+            }
+            if self.surface == Surface::SelectionMenu {
+                rows.extend(self.slots(Anchor::SelectionContext));
+            }
+            if !matches!(
+                self.target.source,
+                Source::Home
+                    | Source::Toolbar
+                    | Source::Tree(_, true, _)
+                    | Source::Tree(_, _, true)
+            ) {
+                let children = self.slots(Anchor::FileContext);
+                if !children.is_empty() {
+                    let mut group = Row::simple(tr("扩展操作"), "puzzle", Action::Group);
+                    group.children = children;
+                    rows.push(group);
+                }
+            }
+            let (title, s) = if self.surface == Surface::ToolbarMenu {
+                (tr("自定义此工具栏…"), self.view.doc_surface(true, self.cx))
+            } else {
+                (tr("自定义此菜单…"), self.surface)
+            };
+            if !rows
+                .iter()
+                .any(|r| matches!(r.action, Action::Customize(_)))
+            {
+                rows.push(Row::simple(title, "settings", Action::Customize(s)));
+            }
+        }
+        rows
+    }
+}
+fn editor_key(id: &str) -> Option<&'static str> {
+    [
+        "undo",
+        "redo",
+        "save",
+        "save_as",
+        "export",
+        "crop",
+        "draw",
+        "fit_window",
+        "rotate_left",
+        "rotate_right",
+        "flip_x",
+        "flip_y",
+        "add",
+        "remove",
+        "output",
+        "run",
+        "clear",
+    ]
+    .into_iter()
+    .find(|&k| k == id)
+}
+/// 选区不得跨出可编辑工作表，也不能修改受保护页。
+fn writable(e: &TabEntry) -> bool {
+    let Some(f) = e.flow() else { return false };
+    e.text().is_some_and(|s| {
+        let file = s.file.borrow();
+        if file.kind != DocumentKind::Workbook {
+            return true;
+        }
+        let r = f.range();
+        file.office
+            .as_ref()
+            .and_then(|book| book.sheet(file.buf.line_of(r.start)))
+            .is_some_and(|sheet| {
+                !sheet.protected() && file.buf.line_of(r.end) < sheet.start + sheet.rows.len()
+            })
+    })
+}

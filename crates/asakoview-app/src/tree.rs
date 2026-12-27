@@ -1,7 +1,7 @@
 //! 文件树属于标签，而不是全局文件管理器。只读一层，展开某一行才异步枚举下一级。
 //! 异步结果跟随 TabEntry 的 owner，绝不能写回另一个标签或刷新后同名的文件夹。
 use super::*;
-use gpui::{ScrollStrategy, Stateful, uniform_list};
+use gpui::{ScrollStrategy, uniform_list};
 use std::{
     ops::Range,
     rc::Rc,
@@ -160,7 +160,7 @@ type Top = (PathBuf, f32);
 pub struct Tree {
     pub(crate) root: PathBuf,
     // None 仅用于没有目录来源的单文件；首次主动导航后，正文不再拥有改根的权力。
-    anchor: Option<PathBuf>,
+    pub(crate) anchor: Option<PathBuf>,
     pub(crate) serial: u64,
     request: u64,
     show_all: bool,
@@ -646,14 +646,12 @@ impl WorkspaceWindow {
             }
         }
     }
-    pub fn tree_button(&self, cx: &Cx) -> Stateful<Div> {
-        self.button(
-            "tree",
-            tr("文件树|Ctrl+Shift+E"),
-            Cmd::Tree,
-            self.side && !self.clean && self.tree_visible(cx),
-            cx,
-        )
+    pub(crate) fn refresh_tree_item(&self, id: TabId, cx: &mut Cx) {
+        if let Some(tree) = tab_mut(cx, id).tree.as_mut() {
+            let jobs = tree.refresh();
+            request(id, jobs, cx);
+            cx.notify();
+        }
     }
     pub fn tree_visible(&self, cx: &App) -> bool {
         self.drawer == DRAWER
@@ -710,6 +708,37 @@ impl WorkspaceWindow {
         tab_mut(cx, id).tree = Some(Box::new(tree));
         request(id, jobs, cx);
         cx.notify();
+    }
+    // 与普通打开共用树的异步加载；恢复两个相同目录时仍是两个独立视图。
+    pub(crate) fn restore_directory(
+        &mut self,
+        root: PathBuf,
+        activate: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> TabId {
+        let mut tree = Tree::explicit(root);
+        let jobs = tree.rebuild();
+        let owner = cx.entity_id();
+        let a = state(cx);
+        a.next_id += 1;
+        let id = a.next_id;
+        a.sessions.insert(
+            id,
+            TabEntry {
+                owner,
+                content: TabContent::Home,
+                tree: Some(Box::new(tree)),
+            },
+        );
+        self.nav.append_tab(id);
+        if activate {
+            self.drawer = DRAWER;
+            self.side = true;
+            self.activate(id, w, cx);
+        }
+        request(id, jobs, cx);
+        id
     }
     pub fn folder_home(&self, cx: &App) -> Option<TabId> {
         self.current_home(cx)
@@ -1049,7 +1078,7 @@ impl WorkspaceWindow {
         let width = if self.nav.home {
             anim::SIDE
         } else {
-            self.sidebar_width()
+            self.chrome.drawer_width()
         };
         let mut panel = col()
             .w(px(width))

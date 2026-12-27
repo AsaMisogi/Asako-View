@@ -2,10 +2,20 @@
 use crate::viewport::{ContinuousLayout, Rotation, ViewportState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+mod session;
+mod variant;
+#[cfg(test)]
+mod variant_tests;
+pub mod workbench;
+pub use session::*;
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+};
+pub use variant::*;
+pub use workbench::{
+    LayoutPatch, NodeDelta, Surface, SurfacePatch, WorkbenchLayout, resolve_surface,
 };
 
 /// 每行的页数。开启首页独立时，双页模式会将第 1 页单独成行（封面），从第 2 页起两两配对。
@@ -175,6 +185,8 @@ pub enum ColorTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PicturePrefs {
+    /// 默认贴边；开启时由布局器在适应窗口/宽度时保留 8px。
+    pub fit_margin: bool,
     pub ground: PictureGround,
     pub confined: bool,
     pub classic_bar: bool,
@@ -195,6 +207,7 @@ pub struct PicturePrefs {
 impl Default for PicturePrefs {
     fn default() -> Self {
         Self {
+            fit_margin: false,
             ground: PictureGround::default(),
             confined: false,
             classic_bar: true,
@@ -215,14 +228,6 @@ impl Default for PicturePrefs {
     }
 }
 
-/// 按标签顺序保存，活动项用下标而非路径，同一本书可在多窗重复打开。
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LastSession {
-    pub files: Vec<PathBuf>,
-    pub active: usize,
-}
-
 /// 空字体名跟随应用默认字体，避免换电脑后强行依赖原机的字体。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -233,11 +238,12 @@ pub struct FontConfig {
     pub mono_font: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 保留 1.4 宿主的三字段构造形式。id、session、overrides 由 WorkspaceState
+/// 提供，prefs 只是有效值视图；磁盘协议见 variant::WorkspaceData。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workspace {
     pub name: String,
     pub paths: Vec<PathBuf>,
-    #[serde(default = "WindowPrefs::workspace")]
     pub prefs: WindowPrefs,
 }
 
@@ -297,8 +303,10 @@ pub enum ExtensionBar {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub workspace_schema: u32,
     // 保留普通窗口原来的顶层 TOML 键，升级不改用户已经明确保存的偏好。
     #[serde(flatten)]
     pub ordinary: WindowPrefs,
@@ -326,14 +334,19 @@ pub struct AppConfig {
     pub extension_home: Option<String>,
     /// 只有用户主动设置时，扩展才优先于 PDF/图片等内置格式或另一个同后缀扩展。
     pub extension_overrides: std::collections::BTreeMap<String, String>,
-    pub extension_bar: ExtensionBar,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowPrefs {
     pub double_click_close: bool,
-    pub resume_on_start: bool,
+    #[serde(flatten)]
+    pub state: WorkspaceState,
+    pub tabs: TabPrefs,
+    pub extension_bar: ExtensionBarPolicy,
+    pub extension_bar_side: DockSide,
+    #[serde(skip_serializing_if = "WorkbenchLayout::is_empty")]
+    pub workbench: WorkbenchLayout,
     pub pictures: PicturePrefs,
     pub fonts: FontConfig,
     pub ui_font_scale: f32,
@@ -343,6 +356,9 @@ pub struct WindowPrefs {
     pub syntax_colors: std::collections::BTreeMap<String, [u32; 8]>,
     pub source_word_wrap: bool,
     pub reading_line_numbers: bool,
+    /// Markdown 阅读时限制插图默认最大高度（避免大图占满整屏）；关闭后按原比例展示。
+    #[serde(default = "yes")]
+    pub markdown_limit_images: bool,
     /// 每侧占流式视口的百分比；实际排版还要保护最小正文宽度。
     #[serde(deserialize_with = "read_margin")]
     pub reading_margin_pct: u8,
@@ -354,7 +370,6 @@ pub struct WindowPrefs {
     pub keep_open_files: bool,
     pub restore_last_session: bool,
     pub restore_reading_position: bool,
-    pub last_session: LastSession,
     pub swap_wheel_zoom: bool,
     pub free_zoom_anchor: bool,
     pub minimap_rail: bool,
@@ -396,6 +411,7 @@ fn read_margin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            workspace_schema: 2,
             ordinary: WindowPrefs::default(),
             focused_workspace: None,
             check_updates: true,
@@ -422,7 +438,6 @@ impl Default for AppConfig {
             extension_grants: vec![],
             extension_home: None,
             extension_overrides: Default::default(),
-            extension_bar: Default::default(),
         }
     }
 }
@@ -435,6 +450,9 @@ impl std::ops::Deref for AppConfig {
 }
 impl std::ops::DerefMut for AppConfig {
     fn deref_mut(&mut self) -> &mut WindowPrefs {
+        for w in &mut self.workspaces {
+            w.invalidate();
+        }
         &mut self.ordinary
     }
 }
@@ -443,7 +461,11 @@ impl Default for WindowPrefs {
     fn default() -> Self {
         Self {
             double_click_close: true,
-            resume_on_start: true,
+            state: Default::default(),
+            tabs: Default::default(),
+            extension_bar: Default::default(),
+            extension_bar_side: Default::default(),
+            workbench: Default::default(),
             fonts: FontConfig::default(),
             pictures: Default::default(),
             ui_font_scale: 1.,
@@ -451,6 +473,7 @@ impl Default for WindowPrefs {
             syntax_colors: Default::default(),
             source_word_wrap: true,
             reading_line_numbers: false,
+            markdown_limit_images: true,
             reading_margin_pct: 14,
             bars_collapsed: false,
             open_in_new_window: false,
@@ -459,7 +482,6 @@ impl Default for WindowPrefs {
             keep_open_files: false,
             restore_last_session: true,
             restore_reading_position: true,
-            last_session: LastSession::default(),
             swap_wheel_zoom: false,
             free_zoom_anchor: false,
             minimap_rail: false,
@@ -513,10 +535,11 @@ impl Workspace {
             crate::FileIssue::WorkspaceExtension
         );
         let mut workspace = self.clone();
+        workspace.prepare_export()?;
         workspace.prefs.resume_on_start = false;
         atomic_toml(
             &WorkspaceFile {
-                asakoview_workspace: 1,
+                asakoview_workspace: 2,
                 workspace,
             },
             path,
@@ -534,7 +557,8 @@ impl Workspace {
         let g = &mut file.workspace;
         g.name = g.name.trim().to_owned();
         anyhow::ensure!(
-            file.asakoview_workspace == 1
+            matches!(file.asakoview_workspace, 1 | 2)
+                && g.is_legacy() == (file.asakoview_workspace == 1)
                 && !g.name.is_empty()
                 && g.name.chars().count() <= 40
                 && !g.name.chars().any(char::is_control)
@@ -544,17 +568,22 @@ impl Workspace {
                     .all(|p| p.is_absolute()),
             crate::FileIssue::WorkspaceFormat
         );
+        g.prepare_import()
+            .context(crate::FileIssue::WorkspaceFormat)?;
         g.prefs.resume_on_start = false;
         Ok(file.workspace)
     }
 }
 impl WindowPrefs {
     pub fn workspace() -> Self {
-        Self {
+        let mut prefs = Self {
             keep_open_files: true,
-            resume_on_start: false,
             ..Self::default()
-        }
+        };
+        prefs.resume_on_start = false;
+        prefs.init_variant();
+        prefs.mark_template();
+        prefs
     }
     pub fn reset(&mut self, workspace: bool) {
         let mut defaults = if workspace {
@@ -565,15 +594,21 @@ impl WindowPrefs {
         if defaults.keep_open_files {
             defaults.last_session = std::mem::take(&mut self.last_session);
             defaults.resume_on_start = self.resume_on_start;
+            defaults.state.id.clone_from(&self.state.id);
         }
         *self = defaults;
     }
     pub fn store_session(&mut self, files: Vec<PathBuf>, active: usize) {
+        self.store_snapshot(LastSession {
+            files,
+            active,
+            ..Default::default()
+        });
+    }
+    pub fn store_snapshot(&mut self, mut snapshot: LastSession) {
         self.last_session = if self.keep_open_files {
-            LastSession {
-                active: active.min(files.len().saturating_sub(1)),
-                files,
-            }
+            snapshot.normalize();
+            snapshot
         } else {
             LastSession::default()
         };
@@ -586,6 +621,7 @@ impl WindowPrefs {
         LastSession {
             active: files.len().saturating_sub(1),
             files,
+            ..Default::default()
         }
     }
 }
@@ -594,7 +630,7 @@ impl AppConfig {
     /// flatten 下的窗口偏好；新增偏好无需再维护一张手写合并清单。
     pub fn merge_save(&self, base: &Self, path: &Path) -> Result<()> {
         let _guard = crate::storage::lock_data(path.parent().unwrap_or(Path::new(".")))?;
-        let disk = Self::load(path)?;
+        let disk = Self::load_locked(path)?;
         if self == base && path.try_exists()? {
             return Ok(());
         }
@@ -615,27 +651,64 @@ impl AppConfig {
 
     pub fn prefs(&self, name: Option<&str>) -> &WindowPrefs {
         name.and_then(|n| self.workspaces.iter().find(|g| g.name == n))
-            .map(|g| &g.prefs)
+            .map(|g| g.effective(&self.ordinary))
             .unwrap_or(&self.ordinary)
     }
     pub fn prefs_mut(&mut self, name: Option<&str>) -> &mut WindowPrefs {
-        name.and_then(|n| self.workspaces.iter_mut().find(|g| g.name == n))
-            .map(|g| &mut g.prefs)
-            .unwrap_or(&mut self.ordinary)
-    }
-    pub fn load(path: &Path) -> Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("无法解析 {}", path.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+        if let Some(name) = name
+            && let Some(i) = self.workspaces.iter().position(|w| w.name == name)
+        {
+            return self.workspaces[i].effective_mut(&self.ordinary);
         }
+        std::ops::DerefMut::deref_mut(self)
+    }
+    /// 只在确需升级时取写锁；等待其他实例后重新读取，绝不拿过期快照覆盖新设置。
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::read_settings(path, false)
+    }
+    pub(crate) fn load_locked(path: &Path) -> Result<Self> {
+        Self::read_settings(path, true)
+    }
+    fn read_settings(path: &Path, locked: bool) -> Result<Self> {
+        let source = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        // remote 派生的原始读取保留旧版本号；正常 v2 启动只解析一次 TOML。
+        let mut config = Self::deserialize(toml::de::Deserializer::parse(&source)?)
+            .with_context(|| format!("无法解析 {}", path.display()))?;
+        let upgrade = config.workspace_schema < 2;
+        if upgrade && !locked {
+            let _guard = crate::storage::lock_data(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?;
+            return Self::load_locked(path);
+        }
+        config.normalize()?;
+        if upgrade {
+            let mut table: toml::Table = toml::from_str(&source)?;
+            // 仅替换工作区分区，保留其他版本附加的顶层设置及旧主题跟随语义。
+            table.insert("workspace_schema".into(), 2.into());
+            table.insert(
+                "workspaces".into(),
+                toml::Value::try_from(&config.workspaces)?,
+            );
+            let check: Self = toml::from_str(&toml::to_string(&table)?)?;
+            anyhow::ensure!(check == config, "工作区升级回读校验失败");
+            crate::storage::backup_settings(path, &source)?;
+            atomic_toml(&table, path)?;
+        }
+        Ok(config)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         atomic_toml(self, path)
     }
 }
 /// 会话的 active 下标与文件列表必须成组替换。书签按路径，工作区和
-/// 收藏夹按名称对齐；集合先应用本地删除，再保留外部新增项。
+/// 收藏夹分别按稳定 ID 和名称对齐；集合先应用本地删除，再保留外部新增项。
 fn merge_settings(
     field: &str,
     base: &serde_json::Value,
@@ -646,15 +719,51 @@ fn merge_settings(
     if base == local {
         return;
     }
-    if !matches!(field, "last_session" | "external_image_editor")
-        && let (Value::Object(b), Value::Object(l), Value::Object(d)) = (base, local, &mut *disk)
+    if !matches!(
+        field,
+        "last_session" | "external_image_editor" | "color_target"
+    ) && let Value::Object(l) = local
     {
+        // 两个进程第一次改同一空分区时，base 没有这个对象。仍须递归到叶子。
+        let empty = serde_json::Map::new();
+        let b = base.as_object().unwrap_or(&empty);
+        if !disk.is_object() {
+            *disk = Value::Object(Default::default());
+        }
+        let d = disk.as_object_mut().unwrap();
         for key in b.keys().filter(|k| !l.contains_key(*k)) {
+            if let Some(existing) = d.get_mut(key)
+                && existing.is_object()
+                && b[key].is_object()
+                && *existing != b[key]
+            {
+                merge_settings(key, &b[key], &Value::Object(Default::default()), existing);
+                if existing.as_object().is_some_and(|v| !v.is_empty()) {
+                    continue;
+                }
+            }
             d.remove(key);
         }
         for (key, value) in l {
             let old = b.get(key).unwrap_or(&Value::Null);
             if value != old {
+                // 颜色表按主题分区，每个语法角色是一片叶子。两个进程都第一次
+                // 为同一主题选色时，缺省的 0 不能覆盖对方已填的非零值。
+                if field == "syntax_colors"
+                    && let Some(slots) = value.as_array()
+                {
+                    let empty = vec![Value::from(0); 8];
+                    let before = old.as_array().unwrap_or(&empty);
+                    let now = d.entry(key).or_insert_with(|| Value::Array(empty.clone()));
+                    if let Some(colors) = now.as_array_mut() {
+                        for (i, v) in slots.iter().enumerate() {
+                            if *v != before[i] {
+                                colors[i] = v.clone();
+                            }
+                        }
+                        continue;
+                    }
+                }
                 merge_settings(key, old, value, d.entry(key).or_insert(Value::Null));
             }
         }
@@ -683,7 +792,14 @@ fn merge_settings(
         }
         let key = match field {
             "bookmarks" | "text_bookmarks" => Some("path"),
-            "workspaces" | "favorites" => Some("name"),
+            "workspaces" => Some("id"),
+            "favorites" => Some("name"),
+            "keys" if b.len() == l.len() && l.len() == d.len() => {
+                for (i, v) in l.iter().enumerate() {
+                    merge_settings("", &b[i], v, &mut d[i]);
+                }
+                return;
+            }
             "paths" | "disabled_plugins" | "extension_grants" => None,
             _ => {
                 *d = l.clone();
@@ -699,6 +815,9 @@ fn merge_settings(
                 .find(|i| same(i, item))
                 .cloned()
                 .unwrap_or(Value::Null);
+            if old.is_some() && now.is_null() && field == "workspaces" {
+                continue;
+            }
             if old != Some(item) {
                 merge_settings("", old.unwrap_or(&Value::Null), item, &mut now);
             }
@@ -773,12 +892,17 @@ mod tests {
         let stored = Workspace::load(&file)?;
         assert!(!stored.prefs.resume_on_start);
         g.prefs.resume_on_start = false;
+        // 旧可变借用只改了视图；v2 成品还应记录同一项显式覆盖。
+        g.overrides.fields.insert("theme_id".into(), "night".into());
+        g.overrides
+            .fields
+            .insert("keep_open_files".into(), true.into());
         assert_eq!(stored, g);
         let text = fs::read_to_string(&file)?;
         assert!(!text.contains("favorites") && !text.contains("autostart"));
         fs::write(
             &file,
-            text.replace("asakoview_workspace = 1", "asakoview_workspace = 2"),
+            text.replace("asakoview_workspace = 2", "asakoview_workspace = 3"),
         )?;
         assert!(Workspace::load(&file).is_err());
         c.content_font_size = 22.;
@@ -864,7 +988,8 @@ mod tests {
             c.startup(vec![]),
             LastSession {
                 files: files.clone(),
-                active: 1
+                active: 1,
+                ..Default::default()
             }
         );
         assert_eq!(

@@ -167,6 +167,7 @@ impl Mount {
                                         return true;
                                     }
                                     "ctrl-w" => Cmd::Close,
+                                    "ctrl-shift-," => Cmd::ToggleVerticalTabs,
                                     "ctrl-," => Cmd::Reading,
                                     "ctrl-k" => Cmd::Palette,
                                     "ctrl-o" => Cmd::Open,
@@ -304,6 +305,8 @@ impl WorkspaceWindow {
             let mut caps = json!({"dynamic_gallery":true});
             if m.host.as_ref().is_some_and(WebHost::shared) {
                 caps["read_bytes"] = json!(true);
+                caps["read_asset"] =
+                    json!(plugin.api == 2 && app(cx).mods.catalog.installed[i].script().is_some());
             }
             if m.login_available(i, view, cx) {
                 caps["web_login"] = json!(true);
@@ -381,18 +384,32 @@ impl WorkspaceWindow {
         // 后台页可以读完自己的文件并更新本页的共享快照，不能接管阅读器。
         // 切回时再由 peer() 检查包和可见性，不为后台解析唤醒绘制。
         let op = msg["type"].as_str().context("missing_type")?;
-        if !matches!(op, "read" | "read_bytes" | "share") {
+        if !matches!(op, "read" | "read_bytes" | "read_asset" | "share") {
             ensure!(self.active_surface(slot, cx), "inactive");
         }
         match op {
-            "read" | "read_bytes" => {
+            "read" | "read_bytes" | "read_asset" => {
                 ensure!(!m.reading, "busy");
-                let binary = op == "read_bytes";
+                let binary = op != "read";
+                let asset = op == "read_asset";
                 ensure!(
                     !binary || m.host.as_ref().is_some_and(WebHost::shared),
                     "unsupported"
                 );
-                let path = file.context("no_file")?;
+                // 资产不依赖打开的文档，也绝不能污染 readBytes 的文件修订号。
+                let private = if asset {
+                    ensure!(
+                        manifest.api == 2 && msg.get("path").is_none(),
+                        "invalid_asset"
+                    );
+                    Some((
+                        installed.script().context("no_script")?.clone(),
+                        mods::private_root(app(cx), &manifest.id).context("invalid_asset")?,
+                        msg["assetId"].as_str().context("invalid_asset")?.to_owned(),
+                    ))
+                } else {
+                    None
+                };
                 let offset = msg["offset"].as_u64().context("invalid_offset")?;
                 let length = msg["length"].as_u64().context("invalid_length")?;
                 let rev = m.file_revision;
@@ -407,6 +424,12 @@ impl WorkspaceWindow {
                     if flag.load(std::sync::atomic::Ordering::Acquire) {
                         anyhow::bail!("cancelled");
                     }
+                    if let Some((script, root, key)) = private {
+                        return script
+                            .read_asset(&root, &key, offset, length)
+                            .map(Block::Shared);
+                    }
+                    let path = file.context("no_file")?;
                     if binary {
                         read_bytes(&path, offset, length, rev.as_ref()).map(Block::Shared)
                     } else {
@@ -427,7 +450,9 @@ impl WorkspaceWindow {
                             match result {
                                 Ok(Block::Legacy(data)) => m.respond(&id, Ok(data)),
                                 Ok(Block::Shared(block)) => {
-                                    m.file_revision = Some(block.revision);
+                                    if !asset {
+                                        m.file_revision = Some(block.revision);
+                                    }
                                     if block.bytes.is_empty() {
                                         m.respond(&id, Ok(json!({"eof":true})));
                                     } else if let Some(host) = &m.host
@@ -439,8 +464,8 @@ impl WorkspaceWindow {
                                 Err(e) => m.respond(
                                     &id,
                                     Err(match e.to_string().as_str() {
-                                        code @ ("invalid_offset" | "invalid_length"
-                                        | "file_changed") => code,
+                                        code @ ("invalid_asset" | "invalid_offset"
+                                        | "invalid_length" | "file_changed") => code,
                                         _ => "read_failed",
                                     }
                                     .into()),

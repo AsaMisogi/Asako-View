@@ -35,12 +35,18 @@ fn allowance(b: usize) -> usize {
     (b * 3 / 8).min(96 << 20)
 }
 
+// 路过层与已读层分开限额。默认 256 MiB 可容纳约 21 张 453×640 中清图，
+// 缩小全局预算时按同一比例缩减，争用时仍先让路给已读画面。
+fn passing_limit(b: usize) -> usize {
+    (3 * b / 32).min(24 << 20)
+}
+
 impl PictureCache {
     fn new(b: usize) -> Self {
         Self {
             read: LruByteBudget::new(allowance(b)),
             detail: LruByteBudget::new(b / 4),
-            passing: LruByteBudget::new(b / 16),
+            passing: LruByteBudget::new(passing_limit(b)),
         }
     }
     fn used(&self) -> usize {
@@ -51,7 +57,7 @@ impl PictureCache {
         let mut out = Evicted::default();
         out.assets.extend(self.read.set_budget(allowance(b)));
         out.tiles.extend(self.detail.set_budget(b / 4));
-        out.assets.extend(self.passing.set_budget(b / 16));
+        out.assets.extend(self.passing.set_budget(passing_limit(b)));
         // 优先让高速扫过的页让路。发生争用时，已读层归还借来的 1/8；
         // 其余标签和邻图只能使用本次结算剩下的额度。
         let spare = b.saturating_sub(other);
@@ -213,6 +219,12 @@ pub(super) fn store(id: TabId, path: PathBuf, mut a: Asset, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passing_is_bounded_even_with_a_large_cache() {
+        assert_eq!(passing_limit(128 << 20), 12 << 20);
+        assert_eq!(passing_limit(1024 << 20), 24 << 20);
+    }
+
     #[test]
     fn passing_pages_do_not_evict_read_spreads_and_budget_shrinks() {
         let mut c = PictureCache::new(4096);

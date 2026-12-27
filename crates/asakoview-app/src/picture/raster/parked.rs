@@ -105,7 +105,7 @@ pub(super) fn bytes(image: &Image) -> usize {
 impl Asset {
     pub(super) fn frame_bytes(&self) -> usize {
         self.preview.as_ref().map_or(0, |(_, im)| bytes(im))
-            + self.draft.as_ref().map_or(0, bytes)
+            + self.draft.as_ref().map_or(0, |draft| bytes(&draft.image))
             + self.reduced.as_ref().map_or(0, |(_, im)| bytes(im))
             + self.tiles.values().map(bytes).sum::<usize>()
     }

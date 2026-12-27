@@ -526,6 +526,7 @@ pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
                 .child(div().size(px(14.)).bg(fill).rounded_full())
                 .tooltip(move |_, cx| cx.new(|_| Tip::text(trf!("高亮 · {name}", [name]))).into())
                 .on_click(cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
                     this.act(Cmd::Mark(Annotate::Highlight(color)), w, cx)
                 })),
         );
@@ -800,7 +801,7 @@ impl WorkspaceWindow {
         {
             return None;
         }
-        let left = self.active_left() + self.sidebar_width() + 8.;
+        let left = self.active_left() + self.chrome.drawer_width() + 8.;
         let top = self.active_top(cx) + self.deck_top(id, cx) + 6.;
         let extensions: Vec<_> = app(cx)
             .mods
@@ -840,7 +841,7 @@ impl WorkspaceWindow {
                 Some((
                     ((x.max(0.) + (x + b.width * z).min(vw)) / 2.) as f32
                         + self.active_left()
-                        + self.sidebar_width(),
+                        + self.chrome.drawer_width(),
                     y as f32 + self.active_top(cx),
                     (y + b.height * z) as f32 + self.active_top(cx),
                 ))
@@ -855,8 +856,10 @@ impl WorkspaceWindow {
                 if y - 54. >= top { y - 54. } else { end + 8. },
             )
         };
-        let right =
-            (f32::from(screen.width) - self.rail_width() - self.find_width - width - 8.).max(8.);
+        let right = (self.active_left() + self.chrome.drawer_width() + self.content_width(id, w)
+            - width
+            - 8.)
+            .max(8.);
         let mut tools = row()
             .absolute()
             .occlude()

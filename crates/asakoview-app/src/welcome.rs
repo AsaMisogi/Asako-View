@@ -361,8 +361,7 @@ impl WorkspaceWindow {
     pub fn welcome(&self, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = prefs(cx);
-        let (left, right) = self.extensions.insets;
-        let width = (f32::from(w.viewport_size().width) - left - right - 64.).min(744.);
+        let width = (self.chrome.pane_host.w - 64.).clamp(1., 744.);
         let progress = self.ui.desk.value();
         let recent_enabled = c.show_recent_on_home && !app(cx).config.recent_files.is_empty();
         let short = w.viewport_size().height < px(650.);
@@ -534,27 +533,11 @@ impl WorkspaceWindow {
                             )
                             .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Open, w, cx))),
                     )
+                    // 主页工具行保持在拖放卡片内，不额外占用窗口标题区。
                     .child(
-                        row()
+                        self.workbench_tools((width - 16.).max(0.), cx)
                             .justify_center()
-                            .h(px(if short { 32. } else { 38. }))
-                            .child(self.shortcut(
-                                "keys",
-                                tr("命令面板"),
-                                "Ctrl+K",
-                                Cmd::Palette,
-                                cx,
-                            ))
-                            .child(line(t))
-                            .child(self.shortcut("puzzle", tr("插件与 Mod"), "", Cmd::Mods, cx))
-                            .child(line(t))
-                            .child(self.shortcut(
-                                "settings",
-                                tr("阅读设置"),
-                                "Ctrl+,",
-                                Cmd::Settings,
-                                cx,
-                            )),
+                            .border_b_0(),
                     ),
             );
         // 新建是独立操作，放在拖放区外。点击卡片不会冒泡成“打开文件”。
@@ -716,8 +699,6 @@ impl WorkspaceWindow {
         col()
             .flex_1()
             .min_h_0()
-            .pl(px(left))
-            .pr(px(right))
             .bg(mix(t.canvas, t.surface, 0.42))
             .child(self.scroll_box(scroll::Area::Books, desk, cx))
             .child(

@@ -68,6 +68,24 @@ fn fixture(path: &Path, version: u32, settings: &str, notes: &str, extra: &[&str
 }
 
 #[test]
+fn legacy_backup_publishes_the_same_workspace_ids() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("old.asakoviewbak");
+    fixture(
+        &archive,
+        1,
+        "[[workspaces]]\nname='archive'\npaths=[]\n[workspaces.prefs]\ntheme_id='sepia'",
+        "[books]\n",
+        &[],
+    )?;
+    let result = import_into(dir.path(), &archive)?;
+    let path = dir.path().join(SETTINGS);
+    assert!(fs::read_to_string(&path)?.contains("workspace_schema = 2"));
+    assert_eq!(result.config, AppConfig::load(&path)?);
+    Ok(())
+}
+
+#[test]
 fn backup_cannot_install_launch_permissions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

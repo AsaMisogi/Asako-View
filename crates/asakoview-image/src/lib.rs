@@ -3,9 +3,12 @@
 pub mod edit;
 mod embedded;
 pub use embedded::{
-    FastPreview, PreviewQuality, decode_fast_preview, embedded_preview, scaled_jpeg_preview,
+    FastPreview, PreviewQuality, decode_fast_preview, decode_mid_preview, embedded_preview,
+    scaled_jpeg_preview,
 };
 mod extra;
+mod svg;
+pub use svg::{RenderedImage, render_svg_bytes};
 mod large;
 pub use large::{Pyramid, source_region};
 mod mip;

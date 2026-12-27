@@ -11,6 +11,7 @@ mod associations;
 mod autostart;
 mod backup;
 mod canvas;
+mod chrome_layout;
 mod compat;
 mod components;
 mod diagnostics;
@@ -30,6 +31,7 @@ mod ink;
 mod input;
 #[cfg(windows)]
 mod instance;
+mod markdown_media;
 mod market;
 mod mods;
 mod motion;

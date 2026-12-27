@@ -140,9 +140,6 @@ pub struct Request {
 #[derive(Default)]
 pub struct Surfaces {
     pub side: Option<String>,
-    /// 本帧留给左右侧栏的逻辑像素。只用于可重排的原生主页和看图器，
-    /// 扩展自己的画布、分屏、编辑器等沿用各自的布局，避免两次扣除。
-    pub insets: (f32, f32),
     pub bar: bar::Bar,
     // F10 只对当前扩展页有效，不把无边框状态带给下一本书。
     pub immersive: Option<Slot>,
@@ -308,6 +305,12 @@ impl WorkspaceWindow {
         self.attach(id, activate, destination, w, cx);
         Some(id)
     }
+    pub(crate) fn reload_current_view(&mut self, cx: &mut Cx) {
+        if let Some((slot, _)) = self.main_surface(cx) {
+            self.extensions.mounts.remove(&slot);
+            cx.notify();
+        }
+    }
     pub fn open_view(&mut self, i: usize, j: usize, w: &mut Window, cx: &mut Cx) {
         let Some(key) = key(i, j, cx) else {
             return;
@@ -459,8 +462,69 @@ impl WorkspaceWindow {
             && self.pdf_drag == 0
             && !matches!(&self.drag,Some(Drag::Tab(d)) if d.started)
     }
+    /// 归属标签通常在图集背后；给仍挂载且已完成握手的同代视图投递，
+    /// 不依赖 reader 文档广播。拆窗转移不是关闭，真实关签才发送最后页。
+    pub(crate) fn gallery_event(
+        &self,
+        id: TabId,
+        kind: asakoview_plugin::GalleryEventKind,
+        cx: &mut App,
+    ) {
+        #[cfg(windows)]
+        {
+            let a = app(cx);
+            let Some(p) = a.sessions.get(&id).and_then(TabEntry::picture) else {
+                return;
+            };
+            let Some(identity) = p.gallery_identity() else {
+                return;
+            };
+            let page = p.index + 1;
+            self.deliver_gallery(identity, kind, page, cx);
+            if let Some(origin) = p
+                .gallery_origin()
+                .filter(|o| o.entity_id() != self.entity_id)
+            {
+                let identity = identity.clone();
+                // 拆窗回调可能仍在更新源窗口，延到本次 UI 事务之后再读；再核一次激活代。
+                cx.defer(move |cx| {
+                    if let Some(source) = origin.upgrade() {
+                        source.read(cx).deliver_gallery(&identity, kind, page, cx);
+                    }
+                });
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (id, kind, cx);
+    }
+    #[cfg(windows)]
+    fn deliver_gallery(
+        &self,
+        identity: &asakoview_plugin::GalleryIdentity,
+        kind: asakoview_plugin::GalleryEventKind,
+        page: usize,
+        cx: &App,
+    ) {
+        let a = app(cx);
+        for m in self
+            .extensions
+            .mounts
+            .values()
+            .filter(|m| m.ready && m.context.is_some())
+        {
+            if a.mods.view_activation(&m.key) == Some(m.activation)
+                && let Some((i, _, _)) = a.mods.catalog.view(&m.key)
+                && let Some(event) = a.mods.catalog.installed[i]
+                    .script()
+                    .and_then(|s| s.gallery_event(identity, kind, page))
+                && let Some(host) = &m.host
+                && let Ok(data) = serde_json::to_string(&event)
+            {
+                let _ = host.post(&data);
+            }
+        }
+    }
     pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
-        self.extensions.insets = (0., 0.);
         let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
         if !self.immersive_view(cx) {
             self.extensions.immersive = None;
@@ -468,10 +532,20 @@ impl WorkspaceWindow {
         if main.is_none() && self.extensions.side.is_none() && self.extensions.mounts.is_empty() {
             return (None, None);
         }
-        let side = self.extensions.side.clone().filter(|_| {
-            !self.frame.bare && !self.clean && !self.opening.visible() && !self.immersive_view(cx)
-        });
+        let panel = self.chrome.ext_l.or(self.chrome.ext_r);
+        let side = self.extensions.side.clone().filter(|_| panel.is_some());
+        // 细轨临展只遮住左侧相交的原生子窗。右侧面板继续显示，原布局和页面均不重建。
         let visible = self.surfaces_visible(cx);
+        let cover = if self.tab_ui.floating
+            && self.chrome.tab_rail.is_some()
+            && self.tab_ui.width.is_none()
+        {
+            f32::from(self.preferences(cx).tabs.width)
+        } else {
+            0.
+        };
+        let main_visible = visible && self.chrome.pane_host.x >= cover;
+        let side_visible = visible && panel.is_some_and(|r| r.x >= cover);
         self.extensions.mounts.retain(|slot, m| {
             let keep = app(cx).mods.view_activation(&m.key) == Some(m.activation)
                 && match slot {
@@ -482,84 +556,35 @@ impl WorkspaceWindow {
             #[cfg(windows)]
             if let Some(host) = &m.host
                 && (!keep
-                    || !visible
-                    || !(main.as_ref().is_some_and(|(s, _)| s == slot)
-                        || (*slot == Slot::Side && side.is_some())))
+                    || !(main_visible && main.as_ref().is_some_and(|(s, _)| s == slot)
+                        || (side_visible && *slot == Slot::Side && side.is_some())))
             {
                 host.place(w, None);
             }
             keep
         });
-        let size = w.viewport_size();
-        // 扩展画布和侧栏各有 HWND；主页、原生看图也按同一条分界线排版。
-        // 太窄时保留原来的可关闭抽屉，不把主页按钮、文件树或底栏挤成负宽。
-        let panel = side
-            .as_deref()
-            .and_then(|k| app(cx).mods.catalog.view(k))
-            .map(|(_, _, v)| v);
-        let left = panel.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left));
-        let min_content = if self.nav.home {
-            496. * prefs(cx).ui_font_scale.max(1.)
-        } else {
-            self.sidebar_width() + 300.
-        };
-        let dock = panel.is_some()
-            && main.is_none()
-            && self.split.is_none()
-            && (self.nav.home
-                || self
-                    .nav
-                    .reading()
-                    .is_some_and(|id| tab(cx, id).picture().is_some_and(|p| !p.editor.active())))
-            && size.width >= px(min_content + 240.);
-        let width = panel.map_or(px(0.), |v| {
-            let desired = v.width.map_or_else(
-                || (size.width * 0.38).clamp(px(272.), px(408.)),
-                |n| px(f32::from(n)),
-            );
-            desired.min(if main.is_some() {
-                size.width * 0.72
-            } else if dock {
-                size.width - px(min_content)
-            } else {
-                size.width
-            })
-        });
-        if dock {
-            self.extensions.insets = if left {
-                (width.into(), 0.)
-            } else {
-                (0., width.into())
-            };
-        }
-        let bounds =
-            |left, top, width| Bounds::new(point(left, top), gpui::size(width, size.height - top));
+        // 原生子窗口和加载/出错时的 GPUI 占位共用同一份矩形。
         let page = main.map(|(slot, key)| {
-            let b = bounds(
-                if left { width } else { px(0.) },
-                px(self.header(cx)),
-                size.width - width,
-            );
-            self.surface(slot, key, b, visible, w, cx)
+            self.surface(
+                slot,
+                key,
+                self.chrome.pane_host.bounds(),
+                main_visible,
+                w,
+                cx,
+            )
         });
         let drawer = side.and_then(|key| {
             let t = theme(cx);
             let title = app(cx).mods.catalog.view(&key)?.2.title.clone();
-            let top = px(self.header(cx));
-            let b = bounds(
-                if left { px(0.) } else { size.width - width },
-                top + px(38.),
-                width,
-            );
-            let view = self.surface(Slot::Side, key, b, visible, w, cx);
+            let rect = panel?;
+            let mut b = rect.bounds();
+            let caption = px(38.).min(b.size.height);
+            b.origin.y += caption;
+            b.size.height -= caption;
+            let view = self.surface(Slot::Side, key, b, side_visible, w, cx);
             Some(
-                col()
-                    .absolute()
-                    .top(top)
-                    .when(left, |d| d.left_0())
-                    .when(!left, |d| d.right_0())
-                    .bottom_0()
-                    .w(width)
+                rect.host()
                     .occlude()
                     .bg(t.surface)
                     .shadow_md()

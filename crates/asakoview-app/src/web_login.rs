@@ -493,6 +493,95 @@ impl Font {
         Ok(Self(font))
     }
 }
+
+// 先按租约和顶层导航号过滤事件，再读取完成状态。宿主拒绝资源时会先撤销
+// 租约再返回 403，因而迟到的完成事件不能让这类拒绝重新进入就绪状态。
+fn current_navigation(live: bool, submitted: bool, current: u64, id: u64) -> bool {
+    live && !submitted && current == id
+}
+
+fn allowed_origin(spec: &WebLoginSpec, uri: &str) -> Option<url::Origin> {
+    // 在规范化之前用原始地址做完整校验，不能用解析后丢失用户信息的 origin 代替。
+    if !spec.allows_navigation(uri) {
+        return None;
+    }
+    Some(url::Url::parse(uri).ok()?.origin())
+}
+
+#[derive(Clone, Copy, Default)]
+struct NavigationStatus {
+    success: bool,
+    error: COREWEBVIEW2_WEB_ERROR_STATUS,
+    http: Option<i32>,
+}
+
+/// 只判断用户能否继续操作当前页面，返回值是可显示的来源，不代表已登录。
+/// 成功的同文档导航可能没有 HTTP 状态码；失败时则必须有真正的 HTTP 响应。
+fn classify_navigation_outcome(
+    spec: &WebLoginSpec,
+    target: &str,
+    source: Option<&str>,
+    status: NavigationStatus,
+    has_document: bool,
+) -> Result<url::Origin, &'static str> {
+    if !status.success {
+        // TLS、传输和代理错误优先于 HTTP 状态。失败时 Source 可能仍指向上一页，
+        // 即使它在白名单中或同时收到了 403，也不能据此把网络故障当成验证页。
+        match status.error {
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => {
+                return Err("certificate_error");
+            }
+            COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET
+            | COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
+            | COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED => return Err("navigation_failed"),
+            COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED => {
+                return Err("authentication_failed");
+            }
+            _ if status.http == Some(407) => return Err("authentication_failed"),
+            // 这些状态也可能只是中途取消。只有本跳确实开始装入非错误文档才采信
+            // 其 4xx/5xx；普通 HTTP 响应不依赖额外事件（包括没有认证弹窗的 401）。
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+            | COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE
+                if !has_document =>
+            {
+                return Err("navigation_failed");
+            }
+            _ => {}
+        }
+        if !matches!(status.http, Some(400..=599)) {
+            return Err("navigation_failed");
+        }
+    }
+
+    // 只有上面的硬失败都已排除，才处理读取 Source 的 COM 错误。
+    let origin =
+        allowed_origin(spec, source.ok_or("browser_failed")?).ok_or("navigation_blocked")?;
+    // 重定向后只认最新批准的顶层目标。允许同源路径、查询串变化，但不能用
+    // 白名单内另一个站点的旧 Source 为本次失败响应背书。
+    if !status.success && allowed_origin(spec, target).as_ref() != Some(&origin) {
+        return Err("navigation_blocked");
+    }
+    Ok(origin)
+}
+
+fn login_hint() -> &'static str {
+    [
+        "请在网页中完成验证并登录",
+        "請在網頁中完成驗證並登入",
+        "Complete verification and sign in on the page below.",
+        "下のページで認証を完了し、ログインしてください。",
+    ][crate::i18n::column()]
+}
+
 struct Dialog {
     hwnd: HWND,
     scale: Cell<f32>,
@@ -504,6 +593,7 @@ struct Dialog {
     controller: OnceCell<Controller>,
     navigation: Cell<u64>,
     target: RefCell<String>,
+    has_document: Cell<bool>,
     loaded: Cell<bool>,
     checking: Cell<bool>,
     submitted: Cell<bool>,
@@ -660,6 +750,7 @@ impl Dialog {
                 controller: OnceCell::new(),
                 navigation: Cell::default(),
                 target: RefCell::default(),
+                has_document: Cell::default(),
                 loaded: Cell::default(),
                 checking: Cell::default(),
                 submitted: Cell::default(),
@@ -675,12 +766,13 @@ impl Dialog {
                 .take(48)
                 .collect();
             let app = format!(
-                "{}: {}   ·   {}: {}   ·   {}",
+                "{}: {}   ·   {}: {}   ·   {}\r\n{}",
                 tr("插件"),
                 id,
                 tr("登录会话"),
                 d.spec.session(),
-                label
+                label,
+                login_hint()
             );
             for (n, text) in [(1, tr("取消")), (2, app.as_str()), (3, "")] {
                 let button = n == 1;
@@ -705,7 +797,7 @@ impl Dialog {
                 ensure!(!control.is_null());
             }
             d.set_scale(scale)?;
-            d.origin(d.spec.url())?;
+            d.origin(d.spec.url().origin())?;
             ensure!(SetTimer(hwnd, 1, 1500, None) != 0);
             ShowWindow(hwnd, SW_SHOW);
             Ok(d)
@@ -727,8 +819,8 @@ impl Dialog {
         self.fonts.set(Some((body, site)));
         Ok(())
     }
-    fn origin(&self, url: &url::Url) -> Result<()> {
-        let text = url.origin().ascii_serialization();
+    fn origin(&self, origin: url::Origin) -> Result<()> {
+        let text = origin.ascii_serialization();
         if self.site.borrow().as_str() == text {
             return Ok(());
         }
@@ -995,28 +1087,45 @@ impl Dialog {
             let weak = Rc::downgrade(self);
             web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, a| {
-                    if let Some(a) = a {
-                        let mut uri = PWSTR::null();
-                        let mut id = 0;
-                        if a.Uri(&mut uri).is_err() {
-                            a.SetCancel(true)?;
-                            return Ok(());
-                        }
-                        let uri = take_pwstr(uri);
-                        if let Some(d) = weak.upgrade()
-                            && d.lease.is_current()
-                            && d.spec.allows_navigation(&uri)
-                            && a.NavigationId(&mut id).is_ok()
-                        {
-                            d.loaded.set(false);
-                            d.navigation.set(id);
-                            d.target.replace(uri);
-                        } else {
-                            a.SetCancel(true)?;
-                            if let Some(d) = weak.upgrade() {
-                                d.fail("navigation_blocked");
-                            }
-                        }
+                    let Some(a) = a else { return Ok(()) };
+                    let Some(d) = weak
+                        .upgrade()
+                        .filter(|d| d.lease.is_current() && !d.submitted.get())
+                    else {
+                        return a.SetCancel(true);
+                    };
+                    let mut uri = PWSTR::null();
+                    let mut id = 0;
+                    if let Ok(uri) = a.Uri(&mut uri).map(|_| take_pwstr(uri))
+                        && d.spec.allows_navigation(&uri)
+                        && a.NavigationId(&mut id).is_ok()
+                    {
+                        // 重定向可能沿用同一导航号，每一跳都必须重新取得文档佐证。
+                        d.loaded.set(false);
+                        d.has_document.set(false);
+                        d.navigation.set(id);
+                        d.target.replace(uri);
+                    } else {
+                        // 读不到 URI 或导航号时也要通知等待方，不能只取消后等到超时。
+                        d.fail("navigation_blocked");
+                        a.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+            let weak = Rc::downgrade(self);
+            web.add_ContentLoading(
+                &ContentLoadingEventHandler::create(Box::new(move |_, a| {
+                    // 只采信 WebView 顶层事件，不注册 FrameContentLoading，也不读取正文。
+                    let mut id = 0;
+                    let mut error_page = BOOL::default();
+                    if let (Some(d), Some(a)) = (weak.upgrade(), a)
+                        && a.NavigationId(&mut id).is_ok()
+                        && d.is_current(id)
+                        && a.IsErrorPage(&mut error_page).is_ok()
+                    {
+                        d.has_document.set(!error_page.as_bool());
                     }
                     Ok(())
                 })),
@@ -1025,8 +1134,10 @@ impl Dialog {
             let weak = Rc::downgrade(self);
             web.add_SourceChanged(
                 &SourceChangedEventHandler::create(Box::new(move |w, _| {
-                    if let Some(d) = weak.upgrade() {
-                        d.check(|| d.source(&w.context("source")?));
+                    if let Some(d) = weak.upgrade()
+                        && !d.submitted.get()
+                    {
+                        d.check(|| d.source(&w.context("source")?).map(|_| ()));
                     }
                     Ok(())
                 })),
@@ -1035,24 +1146,10 @@ impl Dialog {
             let weak = Rc::downgrade(self);
             web.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |w, a| {
-                    if let Some(d) = weak.upgrade() {
-                        d.check(|| {
-                            let a = a.context("navigation")?;
-                            let mut id = 0;
-                            a.NavigationId(&mut id)?;
-                            if id != d.navigation.get() {
-                                return Ok(());
-                            }
-                            let mut ok = BOOL::default();
-                            a.IsSuccess(&mut ok)?;
-                            if !ok.as_bool() {
-                                d.fail("navigation_failed");
-                                return Ok(());
-                            }
-                            d.source(&w.context("source")?)?;
-                            d.loaded.set(true);
-                            d.poll()
-                        });
+                    if let Some(d) = weak.upgrade()
+                        && !d.submitted.get()
+                    {
+                        d.check(|| d.completed(&a.context("navigation")?, w.as_ref()));
                     }
                     Ok(())
                 })),
@@ -1063,42 +1160,82 @@ impl Dialog {
             self.controller.get().unwrap().0.SetIsVisible(true)?;
             #[cfg(test)]
             if self.spec.url().host_str() == Some("signin.test") {
-                // 仅测试构建：为保留域返回离线空白 HTTPS 响应，实际导航、来源验证、
-                // InPrivate、轮询及 CookieManager 均仍走生产路径，不要求测试账号。
-                let env = ext.Environment()?;
-                web.AddWebResourceRequestedFilter(
-                    windows::core::w!("https://signin.test/*"),
-                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                )?;
-                web.add_WebResourceRequested(
-                    &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
-                        if let Some(a) = a {
-                            let response = env.CreateWebResourceResponse(
-                                None,
-                                200,
-                                windows::core::w!("OK"),
-                                windows::core::w!("Content-Type: text/html"),
-                            )?;
-                            a.SetResponse(&response)?;
-                        }
-                        Ok(())
-                    })),
-                    &mut 0,
-                )?;
+                tests::offline_pages(&web)?;
             }
             web.Navigate(&HSTRING::from(self.spec.url().as_str()))?;
         }
         Ok(())
     }
-    fn source(&self, web: &ICoreWebView2) -> Result<()> {
+    fn is_current(&self, id: u64) -> bool {
+        current_navigation(
+            self.lease.is_current(),
+            self.submitted.get(),
+            self.navigation.get(),
+            id,
+        )
+    }
+    fn completed(
+        self: &Rc<Self>,
+        a: &ICoreWebView2NavigationCompletedEventArgs,
+        web: Option<&ICoreWebView2>,
+    ) -> Result<()> {
+        let mut id = 0;
+        let mut ok = BOOL::default();
+        let mut status = NavigationStatus::default();
+        unsafe {
+            a.NavigationId(&mut id)?;
+            if !self.is_current(id) {
+                return Ok(());
+            }
+            a.IsSuccess(&mut ok)?;
+            status.success = ok.as_bool();
+            if !status.success {
+                a.WebErrorStatus(&mut status.error)?;
+                // 旧 Runtime 可能没有扩展接口。读不到状态就没有 HTTP 留窗例外，
+                // 但仍须按已知的证书、代理等错误返回准确原因。
+                let mut code = 0;
+                status.http = a
+                    .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                    .and_then(|args| args.HttpStatusCode(&mut code))
+                    .ok()
+                    .map(|_| code);
+            }
+        }
+        let source = web.and_then(|web| Self::read_source(web).ok());
+        let outcome = classify_navigation_outcome(
+            &self.spec,
+            &self.target.borrow(),
+            source.as_deref(),
+            status,
+            self.has_document.get(),
+        );
+        match outcome {
+            Ok(origin) => {
+                self.origin(origin)?;
+                self.loaded.set(true);
+                self.poll()
+            }
+            Err(code) => {
+                self.fail(code);
+                Ok(())
+            }
+        }
+    }
+    fn read_source(web: &ICoreWebView2) -> Result<String> {
         let mut uri = PWSTR::null();
         unsafe {
             web.Source(&mut uri)?;
         }
-        let uri = take_pwstr(uri);
-        ensure!(self.spec.allows_navigation(&uri));
-        self.origin(&url::Url::parse(&uri)?)?;
-        Ok(())
+        Ok(take_pwstr(uri))
+    }
+    // 来源越界是明确的策略拒绝，不把它当成 COM 异常交给 check 改报 browser_failed。
+    fn source(&self, web: &ICoreWebView2) -> Result<bool> {
+        let Some(origin) = allowed_origin(&self.spec, &Self::read_source(web)?) else {
+            self.fail("navigation_blocked");
+            return Ok(false);
+        };
+        self.origin(origin)?;
+        Ok(true)
     }
     fn poll(self: &Rc<Self>) -> Result<()> {
         if !self.loaded.get() || self.submitted.get() || self.checking.replace(true) {
@@ -1113,16 +1250,24 @@ impl Dialog {
                 .context("controller")?
                 .0
                 .CoreWebView2()?;
-            self.source(&web)?;
+            if !self.source(&web)? {
+                return Ok(());
+            }
             web.cast::<ICoreWebView2_2>()?.CookieManager()?.GetCookies(
                 &HSTRING::from(self.spec.cookie_url().as_str()),
                 &GetCookiesCompletedHandler::create(Box::new(move |result, list| {
                     if let Some(d) = weak.upgrade() {
                         d.checking.set(false);
-                        if d.loaded.get() && nav == d.navigation.get() && !d.submitted.get() {
+                        if d.loaded.get() && nav != d.navigation.get() {
+                            // 新文档就绪时旧轮询尚未退出：丢弃旧结果，只为最新导航补查一次。
+                            // 同一页的缺项始终等下一次 1500 ms 定时器，不在回调里自旋。
+                            d.check(|| d.poll());
+                        } else if d.loaded.get() && d.is_current(nav) {
                             d.check(|| {
                                 result?;
-                                d.source(&web)?;
+                                if !d.source(&web)? {
+                                    return Ok(());
+                                }
                                 let batch =
                                     extract(&list.context("cookies")?, d.spec.required_cookies())?;
                                 if d.lease.accepts(&batch) {
@@ -1201,7 +1346,74 @@ mod tests {
     use asakoview_plugin::{Action, Catalog, Context};
     use std::{sync::atomic::AtomicBool, time::Duration};
     use windows::Win32::System::Com::*;
+
+    // 仅测试构建：保留域上的 HTML 和 fetch 都离线响应，顶层导航、脚本执行、
+    // InPrivate、定时器及 CookieManager 仍由真实 WebView2 驱动。
+    pub(super) fn offline_pages(web: &ICoreWebView2) -> Result<()> {
+        use windows::Win32::UI::Shell::SHCreateMemStream;
+        const VERIFY: &str = r#"<!doctype html><p>Verify</p><script>
+            document.cookie = 'verification=synthetic; Secure; Path=/';
+        </script>"#;
+        const PARTIAL: &str = r#"<!doctype html><p>Sign in</p><script>
+            document.cookie = 'ipb_member_id=42; Secure; Path=/';
+            function signIn() {
+                fetch('/ajax').then(r => {
+                    if (r.ok) document.cookie = 'ipb_pass_hash=synthetic; Secure; Path=/';
+                });
+            }
+        </script>"#;
+        const FINISH: &str = r#"<!doctype html><p>Signed in</p><script>
+            document.cookie = 'ipb_pass_hash=synthetic; Secure; Path=/';
+        </script>"#;
+        unsafe {
+            let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+            web.AddWebResourceRequestedFilter(
+                windows::core::w!("https://signin.test/*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )?;
+            web.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
+                    let Some(a) = a else { return Ok(()) };
+                    let mut uri = PWSTR::null();
+                    a.Request()?.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    let (code, reason, html) = match uri.strip_prefix("https://signin.test/") {
+                        Some("403") => (403, "Forbidden", PARTIAL),
+                        Some("503") => (503, "Service Unavailable", VERIFY),
+                        Some("429") => (429, "Too Many Requests", VERIFY),
+                        // 普通 HTML 登录页，没有 WWW-Authenticate，不触发系统认证弹窗。
+                        Some("401") => (401, "Unauthorized", VERIFY),
+                        Some("200") => (200, "OK", FINISH),
+                        _ => (200, "OK", "<!doctype html><p>OK</p>"),
+                    };
+                    let body = SHCreateMemStream(Some(html.as_bytes()))
+                        .ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
+                    let response = env.CreateWebResourceResponse(
+                        &body,
+                        code,
+                        &HSTRING::from(reason),
+                        windows::core::w!(
+                            "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"
+                        ),
+                    )?;
+                    a.SetResponse(&response)
+                })),
+                &mut 0,
+            )?;
+        }
+        Ok(())
+    }
+
     fn setup(base: &Path, url: &str, proxy: &str) -> Result<(Catalog, WebLoginSpec, String)> {
+        let origin = url::Url::parse(url)?.origin().ascii_serialization();
+        setup_with_origins(base, url, proxy, &[&origin])
+    }
+    fn setup_with_origins(
+        base: &Path,
+        url: &str,
+        proxy: &str,
+        origins: &[&str],
+    ) -> Result<(Catalog, WebLoginSpec, String)> {
         let dir = base.join("test");
         fs::create_dir(&dir)?;
         fs::write(
@@ -1221,7 +1433,7 @@ mod tests {
         let root = base.join("data").display().to_string();
         let script = catalog.installed[0].script().unwrap();
         let mut message = serde_json::json!({"action":"web_login","url":url,"session":"forum","cookie_url":url,
-            "allowed_origins":[url],"required_cookies":["ipb_member_id","ipb_pass_hash"],"proxy":proxy});
+            "allowed_origins":origins,"required_cookies":["ipb_member_id","ipb_pass_hash"],"proxy":proxy});
         if proxy.is_empty() {
             message.as_object_mut().unwrap().remove("proxy");
         }
@@ -1243,6 +1455,163 @@ mod tests {
         let script = c.installed[0].script().unwrap();
         script.prepare_login(root, spec, &script.session_checkpoint(), None)
     }
+
+    #[test]
+    fn ignores_stale_submitted_and_revoked_navigation() {
+        assert!(current_navigation(true, false, 9, 9));
+        assert!(!current_navigation(true, false, 9, 8));
+        assert!(!current_navigation(true, true, 9, 9));
+        assert!(!current_navigation(false, false, 9, 9));
+    }
+
+    #[test]
+    fn http_pages_can_be_interactive_even_when_navigation_fails() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let url = "https://signin.test/";
+        let (_, spec, _) = setup(base.path(), url, "direct")?;
+        let classify = |success, http, error, document| {
+            let status = NavigationStatus {
+                success,
+                http,
+                error,
+            };
+            classify_navigation_outcome(&spec, url, Some(url), status, document)
+        };
+        let ready = Ok(spec.url().origin());
+        let failed = Err("navigation_failed");
+        let unknown = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        for http in [Some(200), Some(0), None] {
+            assert_eq!(classify(true, http, unknown, false), ready);
+        }
+        for error in [unknown, COREWEBVIEW2_WEB_ERROR_STATUS_UNEXPECTED_ERROR] {
+            for code in [400, 401, 403, 404, 429, 500, 503, 599] {
+                assert_eq!(classify(false, Some(code), error, false), ready);
+                assert_eq!(classify(false, Some(code), error, true), ready);
+            }
+            for http in [None, Some(0), Some(200), Some(399), Some(600)] {
+                assert_eq!(classify(false, http, error, true), failed);
+            }
+        }
+        assert_eq!(
+            classify(
+                false,
+                Some(401),
+                COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED,
+                false
+            ),
+            ready
+        );
+        for error in [
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE,
+        ] {
+            for code in [401, 403, 429, 500, 503] {
+                assert_eq!(classify(false, Some(code), error, false), failed);
+                assert_eq!(classify(false, Some(code), error, true), ready);
+            }
+            assert_eq!(classify(false, Some(200), error, true), failed);
+            assert_eq!(classify(false, Some(0), error, true), failed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hard_failures_override_http_status_and_document_evidence() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let url = "https://signin.test/";
+        let (_, spec, _) = setup(base.path(), url, "direct")?;
+        let classify = |error, http| {
+            let status = NavigationStatus {
+                success: false,
+                http,
+                error,
+            };
+            // 既覆盖残留的可信 Source，也覆盖硬失败时根本读不到 Source 的情况。
+            let outcome = classify_navigation_outcome(&spec, url, Some(url), status, true);
+            assert_eq!(
+                outcome,
+                classify_navigation_outcome(&spec, url, None, status, true)
+            );
+            outcome
+        };
+        for error in [
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+        ] {
+            assert_eq!(classify(error, Some(403)), Err("certificate_error"));
+            assert_eq!(classify(error, None), Err("certificate_error"));
+        }
+        for error in [
+            COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+            COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
+            COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
+            COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
+            COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED,
+        ] {
+            assert_eq!(classify(error, Some(403)), Err("navigation_failed"));
+            assert_eq!(classify(error, Some(0)), Err("navigation_failed"));
+        }
+        assert_eq!(
+            classify(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, Some(407)),
+            Err("authentication_failed")
+        );
+        assert_eq!(
+            classify(
+                COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED,
+                Some(403)
+            ),
+            Err("authentication_failed")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn http_error_requires_matching_approved_top_level_origins() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let site = "https://signin.test";
+        let other = "https://other.test";
+        let (_, spec, _) = setup_with_origins(base.path(), site, "direct", &[site, other])?;
+        let classify = |target, source, success| {
+            let status = NavigationStatus {
+                success,
+                http: Some(if success { 200 } else { 403 }),
+                ..Default::default()
+            };
+            classify_navigation_outcome(&spec, target, Some(source), status, false)
+        };
+        assert_eq!(
+            classify(
+                "https://SIGNIN.test:443/start",
+                "https://signin.test/check?a=1#step",
+                false
+            ),
+            Ok(spec.url().origin())
+        );
+        let blocked = Err("navigation_blocked");
+        assert_eq!(classify(site, other, false), blocked);
+        assert_eq!(classify(other, site, false), blocked);
+        assert_eq!(classify(other, site, true), Ok(spec.url().origin()));
+        for bad in [
+            "https://signin.test.invalid/",
+            "https://signin.test:8443/",
+            "http://signin.test/",
+            "https://user@signin.test/",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(classify(site, bad, true), blocked);
+            assert_eq!(classify(site, bad, false), blocked);
+            assert_eq!(classify(bad, site, false), blocked);
+        }
+        Ok(())
+    }
+
     #[test]
     fn cancelled_cleared_retired_and_busy_leases() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1354,6 +1723,128 @@ mod tests {
         }
         Ok(())
     }
+
+    fn interactive_login(ajax: bool) -> Result<()> {
+        let _sta = sta()?;
+        let base = tempfile::tempdir()?;
+        // 一条路径从正常页面进入验证，另一条首屏就是 403。
+        let start = if ajax {
+            "https://signin.test/"
+        } else {
+            "https://signin.test/403"
+        };
+        let (catalog, spec, root) = setup(base.path(), start, "direct")?;
+        let lease = reserve(&catalog, &spec, &root)?;
+        let profile = Profile::create(base.path())?;
+        let path = profile.path();
+        let (tx, rx) = async_channel::bounded(1);
+        let d = Dialog::new(
+            HWND::default(),
+            1.,
+            "Offline fixture",
+            "test",
+            spec.clone(),
+            lease.clone(),
+            tx,
+        )?;
+        d.start(profile, route(&spec)?)?;
+        let ready = || -> Result<()> {
+            pump(|| !rx.is_empty() || d.loaded.get() && !d.checking.get())?;
+            ensure!(
+                rx.is_empty() && !d.submitted.get() && lease.is_current(),
+                "unexpected login result"
+            );
+            Ok(())
+        };
+        ready()?;
+        let web = unsafe { d.controller.get().context("controller")?.0.CoreWebView2()? };
+        // 独立观察 Runtime 实际交付的状态码，防止拦截路径拼错而用 200 误通过。
+        let http = Rc::new(Cell::new(0));
+        let observed = http.clone();
+        unsafe {
+            web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, a| {
+                    if let Some(a) = a {
+                        let mut code = 0;
+                        a.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?
+                            .HttpStatusCode(&mut code)?;
+                        observed.set(code);
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+        }
+        let wait_for_ticks = || -> Result<()> {
+            let nav = d.navigation.get();
+            // 首次立即查询已结束。观察两次真实 WM_TIMER 发起并完成 GetCookies，
+            // 不能靠休眠、手动 poll 或只检查 HWND（测试本身还持有 Dialog）代替。
+            for _ in 0..2 {
+                pump(|| !rx.is_empty() || d.checking.get())?;
+                ready()?;
+                ensure!(d.navigation.get() == nav && unsafe { IsWindowVisible(d.hwnd.0) } != 0);
+                ensure!(d.site.borrow().as_str() == "https://signin.test");
+            }
+            Ok(())
+        };
+        if ajax {
+            for code in [503, 429, 401, 403] {
+                let nav = d.navigation.get();
+                unsafe {
+                    web.Navigate(&HSTRING::from(format!("https://signin.test/{code}")))?;
+                }
+                pump(|| !rx.is_empty() || d.navigation.get() != nav)?;
+                ready()?;
+                assert_eq!(http.get(), code);
+                wait_for_ticks()?;
+            }
+        } else {
+            wait_for_ticks()?;
+        }
+        let challenge = d.navigation.get();
+        unsafe {
+            if ajax {
+                // 仅调用测试页的同源 fetch，不导航、不读正文，也不主动触发 Cookie 检查。
+                web.ExecuteScript(windows::core::w!("signIn()"), None)?;
+            } else {
+                web.Navigate(windows::core::w!("https://signin.test/200"))?;
+            }
+        }
+        pump(|| !rx.is_empty())?;
+        let batch = rx
+            .try_recv()?
+            .map_err(|code| anyhow::anyhow!("login failed: {code}"))?;
+        ensure!(d.submitted.get() && batch.len() == 2 && lease.accepts(&batch));
+        assert_eq!(challenge == d.navigation.get(), ajax);
+        assert_eq!(http.get(), if ajax { 403 } else { 200 });
+        // 先取走消息再投递定时器，避免有界队列满掩盖重复提交。
+        unsafe { SendMessageW(d.hwnd.0, WM_TIMER, 1, 0) };
+        ensure!(!d.checking.get() && rx.is_empty());
+        ensure!(
+            lease.commit_login(
+                &batch,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false)
+            ) == LoginCommitOutcome::Committed
+        );
+        drop(web);
+        drop(d);
+        pump(|| !path.exists())?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要本机 WebView2 Runtime"]
+    fn native_http_pages_wait_for_same_document_ajax_login() -> Result<()> {
+        interactive_login(true)
+    }
+
+    #[test]
+    #[ignore = "需要本机 WebView2 Runtime"]
+    fn native_first_403_then_approved_200_commits_once() -> Result<()> {
+        interactive_login(false)
+    }
+
     #[test]
     #[ignore = "需要本机 WebView2 Runtime"]
     fn native_inprivate_commit_close_and_cleanup() -> Result<()> {
@@ -1402,6 +1893,7 @@ mod tests {
                 plugin.contains("test")
                     && plugin.contains("forum")
                     && plugin.contains("Offline fixture")
+                    && plugin.contains(login_hint())
             );
             assert_eq!(origin, "https://signin.test");
             ensure!(

@@ -417,7 +417,7 @@ impl WorkspaceWindow {
     }
     pub fn flow_rail(&self, id: TabId, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = self.flow_rail_width(id, cx);
+        let width = self.chrome.rail_width();
         let mini = width > 20.;
         let pdf = tab(cx, id).pdf().is_some();
         let dragging = matches!(self.drag, Some(Drag::FlowRail(_)));

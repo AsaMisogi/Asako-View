@@ -130,6 +130,80 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// 命令只复用原编辑器的事务入口；批量行先按路径找回下标，避免队列更新误删邻项。
+    pub(crate) fn editor_command(
+        &mut self,
+        id: TabId,
+        key: &str,
+        path: Option<&Path>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Action::*;
+        use queue::Command;
+        let e = &pic(cx, id).editor;
+        if !e.active() || key == "run" && e.batch_export_label().is_none() {
+            return;
+        }
+        let action = match key {
+            "undo" => Undo,
+            "redo" => Redo,
+            "save" | "export" | "save_as" | "run" => Export,
+            "crop" => Tool(super::Tool::Crop),
+            "draw" => Tool(super::Tool::Pen),
+            "fit_window" => Fit,
+            "rotate_left" => Rotate(false),
+            "rotate_right" => Rotate(true),
+            "flip_x" => Flip(true),
+            "flip_y" => Flip(false),
+            "output" => Queue(Command::Page(true)),
+            "remove" => {
+                let index = if let Some(path) = path {
+                    let Some(i) = e
+                        .batch
+                        .as_ref()
+                        .and_then(|b| b.items.iter().position(|i| i.path == path))
+                    else {
+                        return;
+                    };
+                    Some(i)
+                } else {
+                    None
+                };
+                Queue(Command::Remove(index))
+            }
+            "clear" => {
+                self.queue_action(id, Command::Select(Some(true)), w, cx);
+                Queue(Command::Remove(None))
+            }
+            "add" => {
+                let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: true,
+                    prompt: Some(tr("添加图片").into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = dialog.await {
+                        let _ = this.update(cx, |v, cx| {
+                            v.append_batch(
+                                id,
+                                paths
+                                    .into_iter()
+                                    .filter(|p| output::is_editable_picture(p))
+                                    .collect(),
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            _ => return,
+        };
+        self.edit_action(id, action, w, cx);
+    }
     pub(crate) fn picture_editor(
         &mut self,
         id: TabId,
@@ -139,7 +213,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let e = &pic(cx, id).editor;
         let typing = self.modal == Modal::PictureText;
-        let width = f32::from(w.viewport_size().width) / prefs(cx).ui_font_scale.max(1.);
+        let width = self.chrome.pane_host.w / prefs(cx).ui_font_scale.max(1.);
         let compact = width < 980.;
         let controls = Controls {
             id,
@@ -163,14 +237,10 @@ impl WorkspaceWindow {
             .border_color(t.line)
             .child(button(tr("返回看图"), Action::Back))
             .child(line(t))
-            .child(
-                button(tr("撤销"), Action::Undo)
-                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("撤销|Ctrl+Z"))).into()),
-            )
-            .child(
-                button(tr("重做"), Action::Redo)
-                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("重做|Ctrl+Y"))).into()),
-            )
+            .when(!typing && e.progress.is_none(), |d| {
+                let room = (width - if compact { 300. } else { 520. }).max(60.);
+                d.child(self.workbench_tools(room, cx).w(px(room)).border_b_0())
+            })
             .when(!typing, |b| b.child(div().flex_1()));
         // 输入框不能放在滚动工具栏底部：小窗点文字时可能根本看不到输入焦点。
         if typing {
@@ -231,13 +301,14 @@ impl WorkspaceWindow {
                         cx.new(|_| Tip::text(tr("按相同比例对所选图片应用当前编辑").into()))
                             .into()
                     }),
-                )
-                .child(button(tr("导出副本…"), Action::Export).tooltip(|_, cx| {
-                    cx.new(|_| Tip::action(tr("按原图分辨率导出，不覆盖原件|Ctrl+S")))
-                        .into()
-                }));
+                );
         }
-        let base = col().w_full().flex_1().min_h_0().child(toolbar);
+        let base = col()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(toolbar)
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu));
         let Some(mut dims) = e.size() else {
             let message = if e.rendering {
                 tr("正在准备编辑预览…").to_string()

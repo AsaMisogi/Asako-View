@@ -297,6 +297,7 @@ pub fn test_session() -> DocumentSession {
 }
 
 pub struct WindowSnapshot {
+    membership: tabbar::model::Membership,
     name: Option<String>,
     pub tabs: Vec<TabId>,
     pub active: Option<TabId>,
@@ -304,10 +305,52 @@ pub struct WindowSnapshot {
     restoring: bool,
 }
 
+impl WindowSnapshot {
+    /// 先过滤不可持久化的条目，再给段和组编号。跨窗口即使运行时组号完全相同也重新起段。
+    pub(crate) fn append(
+        &self,
+        out: &mut config::LastSession,
+        mut path: impl FnMut(TabId) -> Option<PathBuf>,
+    ) {
+        let first = out.files.len();
+        let mut active = None;
+        let mut last = None;
+        for &id in &self.tabs {
+            let Some(file) = path(id) else {
+                continue;
+            };
+            let ordinal = out.files.len();
+            if Some(id) == self.active {
+                active = Some(ordinal);
+                out.active = ordinal;
+            }
+            let group = self.membership.of.get(&id);
+            if let Some(meta) = group.and_then(|g| self.membership.groups.get(g)) {
+                if group == last {
+                    out.groups.last_mut().unwrap().len += 1;
+                } else {
+                    out.groups.push(meta.saved(ordinal));
+                }
+            }
+            last = group;
+            out.files.push(file);
+        }
+        let len = out.files.len() - first;
+        if len > 0 {
+            out.windows.push(config::SavedSegment {
+                first,
+                len,
+                active,
+                focused: self.focused,
+            });
+        }
+    }
+}
 impl WorkspaceWindow {
     pub fn session_snapshot(&self, focused: bool, cx: &App) -> WindowSnapshot {
         let a = app(cx);
         WindowSnapshot {
+            membership: self.nav.groups.live.clone(),
             name: a.routing.scope(self.entity_id).map(str::to_owned),
             tabs: self.nav.tabs.clone(),
             active: self.nav.active,
@@ -362,10 +405,13 @@ pub fn prefs<'a>(cx: &'a Context<WorkspaceWindow>) -> &'a WindowPrefs {
     let a = app(cx);
     a.config.prefs(a.routing.scope(cx.entity_id()))
 }
-pub fn prefs_mut<'a>(cx: &'a mut Context<WorkspaceWindow>) -> &'a mut WindowPrefs {
+/// 由调用控件的实体确定作用域，设置子窗与阅读窗走相同路径。
+pub fn set_pref_leaf(cx: &mut Context<WorkspaceWindow>, key: &str, value: impl serde::Serialize) {
     let id = cx.entity_id();
     let a = state(cx);
-    a.config.prefs_mut(a.routing.scope(id))
+    if let Err(e) = a.config.set_leaf(a.routing.scope(id), key, value) {
+        a.settings_error = Some(e.to_string());
+    }
 }
 pub fn app(cx: &App) -> &AppState {
     cx.global::<AppState>()
@@ -477,26 +523,83 @@ impl AppState {
     }
     pub fn normalize(config: &mut AppConfig) {
         config.cache_limit_mb = config.cache_limit_mb.clamp(128, 1024);
-        Self::normalize_prefs(&mut config.ordinary);
         routing::migrate(config);
-        for group in &mut config.workspaces {
-            Self::normalize_prefs(&mut group.prefs);
+        // 导入旧配置时只修正越界叶子。母版先行，变体不得把刚继承的合法值固化下来。
+        let scopes = std::iter::once(None)
+            .chain(config.workspaces.iter().map(|g| Some(g.name.clone())))
+            .collect::<Vec<_>>();
+        for scope in scopes {
+            let name = scope.as_deref();
+            let c = config.prefs(name);
+            let bounded = |v: f32, min: f32, max: f32, fallback: f32| {
+                if v.is_finite() {
+                    v.clamp(min, max)
+                } else {
+                    fallback
+                }
+            };
+            for (key, old, value) in [
+                ("page_gap", c.page_gap, c.page_gap.clamp(0., 24.)),
+                (
+                    "ui_font_scale",
+                    c.ui_font_scale.into(),
+                    bounded(c.ui_font_scale, 0.85, 1.4, 1.).into(),
+                ),
+                (
+                    "content_font_size",
+                    c.content_font_size.into(),
+                    bounded(c.content_font_size, 9., 48., 16.).into(),
+                ),
+            ] {
+                if old != value {
+                    config.set_leaf(name, key, value).expect("修正偏好范围");
+                }
+            }
         }
+        config.normalize().expect("已校验的配置须能解析工作区覆盖");
     }
-    pub fn normalize_prefs(config: &mut WindowPrefs) {
-        config.page_gap = config.page_gap.clamp(0., 24.);
-        config.ui_font_scale = if config.ui_font_scale.is_finite() {
-            config.ui_font_scale.clamp(0.85, 1.4)
-        } else {
-            1.
-        };
-        config.content_font_size = if config.content_font_size.is_finite() {
-            config.content_font_size.clamp(9., 48.)
-        } else {
-            16.
-        };
-        if !config.keep_open_files {
-            config.last_session = Default::default();
+    /// 只重排有效值确有变化的会话。母版编辑也会影响其它窗口的未覆盖字段；
+    /// 各标签使用自己的新值，不能给全部窗口套用设置页正在展示的偏好。
+    pub fn sync_preferences(&mut self, previous: &AppConfig) {
+        let mut fonts = false;
+        for entry in self.sessions.values_mut() {
+            let name = self.routing.scope(entry.owner);
+            let old = previous.prefs(name);
+            let c = self.config.prefs(name);
+            fonts |= old.fonts != c.fonts;
+            let Some(s) = entry.pdf_mut() else { continue };
+            if (
+                old.page_layout,
+                old.scroll_mode,
+                old.spread_order,
+                old.double_cover_page,
+            ) != (
+                c.page_layout,
+                c.scroll_mode,
+                c.spread_order,
+                c.double_cover_page,
+            ) && s.capabilities().paginated
+            {
+                s.arrange(c);
+            }
+            if old.page_gap != c.page_gap {
+                s.gap(c.page_gap);
+            }
+            if old.dark_invert != c.dark_invert {
+                s.invalidate_content();
+            }
+            if old.free_zoom_anchor != c.free_zoom_anchor {
+                s.freeze();
+                s.free_anchor = c.free_zoom_anchor;
+                if !s.free_anchor && s.dimensions.0 > 0. {
+                    let b = s.extent(s.view.zoom());
+                    s.view.scroll_x =
+                        b.x + motion::horizontal(s.view.scroll_x - b.x, b.width, s.dimensions.0);
+                }
+            }
+        }
+        if fonts {
+            self.invalidate_fonts();
         }
     }
     /// 备份期间断开发送端，在工作线程等待最终原子写入；两个 join 都完成后才可恢复。
@@ -592,40 +695,26 @@ impl AppState {
             }
         }
         windows.sort_by_key(|v| v.focused);
-        let mut groups: Vec<WindowSnapshot> = vec![];
+        let mut groups: HashMap<Option<String>, (config::LastSession, bool)> = HashMap::new();
         let mut seen = HashSet::new();
         for mut v in windows {
             if exiting && v.focused {
                 self.config.focused_workspace.clone_from(&v.name);
             }
             v.tabs.retain(|id| seen.insert(*id));
-            if let Some(group) = groups.iter_mut().find(|g| g.name == v.name) {
-                group.tabs.extend(v.tabs);
-                group.active = v.active.or(group.active);
-                group.restoring |= v.restoring;
-                group.focused |= v.focused;
-            } else {
-                groups.push(v);
-            }
+            let (snapshot, loading) = groups.entry(v.name.clone()).or_default();
+            *loading |= v.restoring;
+            v.append(snapshot, |id| {
+                self.sessions.get(&id).and_then(TabEntry::session_path)
+            });
+            self.remember_tabs(&v.tabs, v.active);
         }
-        groups.sort_by_key(|v| v.focused);
-        for v in groups {
-            let mut index = 0;
-            let mut files = vec![];
-            for &id in &v.tabs {
-                if let Some(path) = self.sessions.get(&id).and_then(TabEntry::session_path) {
-                    if Some(id) == v.active {
-                        index = files.len();
-                    }
-                    files.push(path);
-                }
-            }
-            let prefs = self.config.prefs_mut(v.name.as_deref());
-            if !v.restoring {
-                prefs.store_session(files, index);
+        for (name, (snapshot, restoring)) in groups {
+            let prefs = self.config.prefs_mut(name.as_deref());
+            if !restoring {
+                prefs.store_snapshot(snapshot);
             }
             prefs.resume_on_start = exiting && prefs.keep_open_files;
-            self.remember_tabs(&v.tabs, v.active);
         }
         self.save();
     }
@@ -633,6 +722,7 @@ impl AppState {
     fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
         self.record_windows(
             vec![WindowSnapshot {
+                membership: Default::default(),
                 name: None,
                 tabs: tabs.to_vec(),
                 active,
@@ -1256,6 +1346,51 @@ mod tests {
             allocate([(1, &s)].into_iter(), budget),
             [(1, a, Priority::VisibleBase), (1, c, Priority::Thumbnail)]
         );
+    }
+    #[test]
+    fn snapshot_groups_filter_slots_and_do_not_merge_across_windows() {
+        let mut result = config::LastSession::default();
+        for base in [0, 4] {
+            let mut nav = Navigation::new(Some(base));
+            for i in 1..4 {
+                nav.append_tab(base + i);
+            }
+            let g = nav.new_group(base);
+            for i in 1..4 {
+                nav.assign(base + i, Some(g));
+            }
+            let view = WindowSnapshot {
+                name: None,
+                focused: base == 4,
+                restoring: false,
+                active: Some(base + 2),
+                tabs: nav.tabs,
+                membership: nav.groups.live,
+            };
+            view.append(&mut result, |i| match i - base {
+                0 | 2 => Some("same.pdf".into()),
+                1 => None,
+                _ => Some("folder".into()),
+            });
+        }
+        assert_eq!(
+            (
+                result.files.len(),
+                result.active,
+                result.groups.len(),
+                result.windows.len()
+            ),
+            (6, 4, 2, 2)
+        );
+        assert_eq!((result.groups[1].first, result.groups[1].len), (3, 3));
+        let filtered = result.project_indices(&[1, 2, 3, 4]);
+        assert_eq!(filtered.windows[1].active, Some(3));
+        assert_eq!(filtered.groups.len(), 2);
+        let mut a = AppState::new(true);
+        a.config.keep_open_files = true;
+        a.config.store_snapshot(filtered);
+        Preference::KeepFiles.apply(&mut a, None).unwrap();
+        assert_eq!(a.config.last_session, config::LastSession::default());
     }
     #[test]
     fn restoring_cannot_replace_pending_slots_with_an_empty_snapshot() {

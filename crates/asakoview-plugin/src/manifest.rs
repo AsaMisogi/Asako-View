@@ -83,6 +83,9 @@ pub struct ContributionContext<'a> {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Contribution {
+    /// 只在本扩展创建的图集上显示；缺少归属上下文时不匹配。
+    #[serde(default)]
+    pub owns_gallery: bool,
     pub anchor: Anchor,
     pub target: ContributionTarget,
     pub title: String,
@@ -107,10 +110,14 @@ impl Contribution {
     }
 
     pub fn matches(&self, ctx: &ContributionContext<'_>) -> bool {
+        self.matches_owner(ctx, false)
+    }
+    pub(crate) fn matches_owner(&self, ctx: &ContributionContext<'_>, owns: bool) -> bool {
         let accepts = |list: &[String], value: Option<&str>| {
             list.is_empty() || value.is_some_and(|v| list.iter().any(|s| s.eq_ignore_ascii_case(v)))
         };
-        accepts(&self.kinds, ctx.kind)
+        (!self.owns_gallery || owns)
+            && accepts(&self.kinds, ctx.kind)
             && accepts(&self.extensions, ctx.extension)
             && self.has_selection.is_none_or(|b| b == ctx.has_selection)
             && self.editable.is_none_or(|b| b == ctx.editable)
@@ -172,6 +179,8 @@ pub enum Dock {
 /// 视图只登记一个本地入口。宿主决定何时创建画面，只有用户能选择默认主页。
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct View {
+    /// 同时处理文件又支持空白启动时显式声明 true；false 表示仅供内部/文件调用。
+    pub standalone: Option<bool>,
     pub id: String,
     pub title: String,
     pub page: PathBuf,
@@ -180,7 +189,7 @@ pub struct View {
     /// 侧栏的建议位置和逻辑像素宽度；实际宽度仍以窗口可用空间为准。
     pub dock: Option<Dock>,
     pub width: Option<u16>,
-    #[serde(default)]
+    #[serde(default, alias = "opens")]
     pub extensions: Vec<String>,
     /// 可选的可信 Rhai 后端。网页不能指定任意脚本函数名。
     pub handler: Option<String>,
@@ -228,6 +237,7 @@ impl Hooks {
 }
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
+    pub show_in_bar: Option<bool>,
     #[serde(default = "legacy")]
     pub api: u8,
     /// 扩展栏每包装一个主按钮。图标只接受 24 × 24 坐标系的 SVG 路径，不接受外部资源。
@@ -284,6 +294,55 @@ impl Manifest {
     pub fn requires_document(&self, command: &Command) -> bool {
         command.requires_document.unwrap_or(self.api == 1)
     }
+}
+
+/// 不启动脚本、不依赖当前文档。先认清单的明确入口，再推断独立视图和
+/// 主动命令。仅插槽、选区、文件关联及主题不是可独立启动的入口。
+pub fn resolve_bar_entry(m: &Manifest) -> Option<ContributionTarget> {
+    use ContributionTarget::{Command, View};
+    if m.show_in_bar == Some(false) {
+        return None;
+    }
+    if let Some(launcher) = m.launcher.as_deref() {
+        if let Some(id) = launcher.strip_prefix("view:")
+            && m.views
+                .iter()
+                .any(|v| v.id == id && v.standalone != Some(false))
+        {
+            return Some(View(id.into()));
+        }
+        if let Some(id) = launcher.strip_prefix("command:")
+            && m.commands.iter().any(|c| c.id == id)
+        {
+            return Some(Command(id.into()));
+        }
+    }
+    if let Some(v) = m
+        .views
+        .iter()
+        .find(|v| v.standalone.unwrap_or(v.extensions.is_empty()))
+    {
+        return Some(View(v.id.clone()));
+    }
+    m.commands
+        .iter()
+        .find(|c| {
+            !c.id.starts_with('_')
+                && !c.id.starts_with("internal.")
+                && (c
+                    .placement
+                    .iter()
+                    .any(|p| matches!(p, Placement::Palette | Placement::Toolbar))
+                    || m.contributions.iter().any(|slot| {
+                        slot.anchor == Anchor::Palette
+                            && !slot.owns_gallery
+                            && matches!(&slot.target,Command(id) if id==&c.id)
+                    }))
+        })
+        .map(|c| Command(c.id.clone()))
+}
+pub fn is_bar_eligible(m: &Manifest) -> bool {
+    resolve_bar_entry(m).is_some()
 }
 
 #[derive(Debug)]
@@ -414,6 +473,56 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_requires_an_active_entry_not_just_installation() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        for (id, visible) in [
+            ("orbit", true),
+            ("draft", true),
+            ("pulse", true),
+            ("matcha-paper-theme", false),
+        ] {
+            let m: Manifest =
+                toml::from_str(&fs::read_to_string(root.join(id).join("plugin.toml"))?)?;
+            assert_eq!(is_bar_eligible(&m), visible, "{id}");
+        }
+        let base = "api=2\nid='asako-ehentai'\nname='ASV-Hentai'\nversion='1.2.0'\n";
+        let view =
+            "[[views]]\nid='library'\ntitle='ASV-Hentai'\npage='index.html'\nhandler='handle'\n";
+        let parse = |s: &str| toml::from_str::<Manifest>(&format!("{base}{s}"));
+        let mut m = parse(&format!(
+            "launcher='view:library'\n{view}[gallery_provider]\nresolve='resolve_native'"
+        ))?;
+        assert_eq!(
+            resolve_bar_entry(&m),
+            Some(ContributionTarget::View("library".into()))
+        );
+        m.show_in_bar = Some(false);
+        assert!(!is_bar_eligible(&m));
+        for extra in ["extensions=['obj']", "opens=['dxf']", "standalone=false"] {
+            assert!(!is_bar_eligible(&parse(&format!(
+                "show_in_bar=true\n{view}{extra}"
+            ))?));
+        }
+        assert!(is_bar_eligible(&parse(&format!(
+            "{view}extensions=['obj']\nstandalone=true"
+        ))?));
+        assert!(is_bar_eligible(&parse(view)?));
+        assert!(!is_bar_eligible(&parse(
+            "show_in_bar=true\n[hooks]\non_load='go'"
+        )?));
+        assert!(!is_bar_eligible(&parse(
+            "show_in_bar=true\nlauncher='theme'\ntheme='theme.toml'"
+        )?));
+        let command = "[[commands]]\nid='run'\ntitle='Run'\nentry='run'\nplacement=['palette']";
+        assert!(is_bar_eligible(&parse(command)?));
+        assert!(!is_bar_eligible(&parse(&command.replace("run", "_run"))?));
+        assert!(!is_bar_eligible(&parse(
+            &command.replace("palette", "selection")
+        )?));
+        Ok(())
+    }
 
     #[test]
     fn activation_preserves_market_url_including_legacy_pending() -> Result<()> {

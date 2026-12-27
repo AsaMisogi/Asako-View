@@ -105,19 +105,33 @@ pub fn choose_theme(prefs: &mut WindowPrefs, id: &str, list: &[Swatch]) {
 
 pub fn restore_missing_themes(config: &mut AppConfig, list: &[Swatch]) -> bool {
     let mut changed = false;
-    for prefs in std::iter::once(&mut config.ordinary)
-        .chain(config.workspaces.iter_mut().map(|g| &mut g.prefs))
-    {
+    // 先修复母版，未指定独立主题的变体会随之刷新，不能在回退时被固化。
+    let names: Vec<_> = config
+        .workspaces
+        .iter()
+        .filter(|g| config.is_overridden(Some(&g.name), "theme_id"))
+        .map(|g| g.name.clone())
+        .collect();
+    for scope in std::iter::once(None).chain(names.iter().map(|s| Some(s.as_str()))) {
+        let prefs = config.prefs(scope);
         if list.iter().any(|t| t.id == prefs.theme_id) {
             continue;
         }
         let (id, follow) = prefs
             .theme_before_mod
-            .take()
+            .clone()
             .filter(|(id, _)| list.iter().take(4).any(|t| t.id == *id))
             .unwrap_or_else(|| ("paper".into(), false));
-        prefs.theme_id = id;
-        prefs.follow_system_theme |= follow;
+        let enable = follow && !prefs.follow_system_theme;
+        config.set_leaf(scope, "theme_id", id).expect("内置主题");
+        config
+            .set_leaf(scope, "theme_before_mod", Option::<(String, bool)>::None)
+            .expect("清理主题恢复点");
+        if enable {
+            config
+                .set_leaf(scope, "follow_system_theme", true)
+                .expect("恢复系统主题");
+        }
         changed = true;
     }
     changed

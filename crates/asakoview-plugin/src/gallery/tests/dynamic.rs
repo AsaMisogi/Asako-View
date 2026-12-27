@@ -24,6 +24,11 @@ id="login"
 title="Login"
 page="index.html"
 handler="open"
+[[contributions]]
+anchor="reader.toolbar.more"
+title="返回书库"
+target="view:login"
+owns_gallery=true
 "#,
     )?;
     fs::write(path.join("index.html"), "")?;
@@ -55,6 +60,16 @@ handler="open"
             if ctx.page==13 { return #{url:"https://cdn.test/a",headers:#{cookie:"one",Cookie:"two"}}; }
             if ctx.page==14 { return #{url:"https://@cdn.test/a"}; }
             if ctx.page==15 { return #{url:"https://cdn.test/a",expires_at:"later"}; }
+            if ctx.page==17 { return #{asset:"cache/page.jpg"}; }
+            if ctx.page==18 { return #{asset_id:register_asset("cache/page.jpg")}; }
+            if ctx.page==19 { return #{asset:"../outside.jpg"}; }
+            if ctx.page==20 { return #{asset:"cache/page.jpg",url:"https://cdn.test"}; }
+            if ctx.page==21 { return #{error:"challenge_required",login_available:true}; }
+            if ctx.page==22 { return #{error:"quota_exhausted",retry_after_secs:70}; }
+            if ctx.page==23 { return #{error:"network_error"}; }
+            if ctx.page==24 { return #{error:"forbidden",login_available:false}; }
+            if ctx.page==25 { return #{error:"rate_limited",retry_after_secs:3,retry_after_ms:4}; }
+            if ctx.page==26 { return #{asset_id:"missing"}; }
             throw "secret";
         }
     "#,
@@ -67,6 +82,210 @@ handler="open"
 fn action() -> serde_json::Value {
     json!({"action":"open_dynamic_gallery", "chapter":"opaque-secret", "count":500, "page":380,
         "title":"第七话","proxy":"direct","session":"forum"})
+}
+
+#[test]
+fn offline_assets_handle_revocation_and_structured_errors() -> Result<()> {
+    use crate::GalleryCode as Code;
+    let dir = tempfile::tempdir()?;
+    let catalog = package(dir.path())?;
+    let script = catalog.installed[0].script().unwrap();
+    let spec = open(script, dir.path(), action())?;
+    let cache = std::path::Path::new(&spec.root).join("cache");
+    fs::create_dir_all(&cache)?;
+    let path = cache.join("page.jpg");
+    let bytes = [255, 216, 255, 217];
+    fs::write(&path, bytes)?;
+    fs::write(dir.path().join("outside.jpg"), bytes)?;
+    let resolve = |n| script.resolve_gallery_page(&spec, n, Visible, Arc::default());
+    for page in [17, 18] {
+        let resolved = resolve(page)?;
+        assert!(matches!(resolved.source(), GallerySource::Asset(_)));
+        let client = GalleryClient::default();
+        let mut out = vec![];
+        assert_eq!(client.download(&resolved.image, &mut out, || true)?, 4);
+        assert_eq!(out, bytes);
+        assert!(client.0.get().is_none());
+    }
+    for page in [19, 20, 25, 26] {
+        assert_eq!(resolve(page), Err(InvalidResponse));
+    }
+    for (page, code, retry_after_secs, login_available) in [
+        (1, Code::LoginRequired, None, None),
+        (2, Code::NotFound, None, None),
+        (3, Code::RateLimited, Some(3), None),
+        (21, Code::ChallengeRequired, None, Some(true)),
+        (22, Code::QuotaExhausted, Some(70), None),
+        (23, Code::NetworkError, None, None),
+        (24, Code::Forbidden, None, Some(false)),
+    ] {
+        assert_eq!(
+            resolve(page).unwrap_err().details(),
+            GalleryFailure {
+                code,
+                retry_after_secs,
+                login_available
+            }
+        );
+    }
+    let id = script.register_asset(&spec.root, "cache/page.jpg")?;
+    assert_eq!(script.read_asset(&spec.root, &id, 1, 2)?.bytes, [216, 255]);
+    assert!(script.read_asset("other", &id, 0, 2).is_err());
+    let other = Catalog::discover(&[dir.path().into()], &[]);
+    assert!(
+        other.installed[0]
+            .script()
+            .unwrap()
+            .read_asset(&spec.root, &id, 0, 2)
+            .is_err()
+    );
+    script.release_asset(&id);
+    assert!(script.read_asset(&spec.root, &id, 0, 2).is_err());
+    let resolved = resolve(17)?;
+    let GallerySource::Asset(local) = resolved.source() else {
+        panic!()
+    };
+    assert_eq!(local.read_bytes(0, 4)?.bytes, bytes);
+    script.run(
+        "logout",
+        Context {
+            plugin_data_dir: spec.root.clone(),
+            ..Default::default()
+        },
+    )?;
+    assert!(local.read_bytes(0, 4).is_err());
+    for invalid in [
+        "../outside.jpg",
+        "cache/../cache/page.jpg",
+        "cache/page.jpg:stream",
+        "cache",
+        ".asako-session-00.dpapi",
+        "C:/outside.jpg",
+    ] {
+        assert!(script.register_asset(&spec.root, invalid).is_err());
+    }
+    let id = script.register_asset(&spec.root, "cache/page.jpg")?;
+    let outside = dir.path().join("outside.jpg");
+    fs::remove_file(&path)?;
+    fs::hard_link(&outside, &path)?;
+    assert!(script.read_asset(&spec.root, &id, 0, 2).is_err());
+    assert!(script.register_asset(&spec.root, "cache/page.jpg").is_err());
+    fs::remove_file(&path)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &path)?;
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&outside, &path) {
+        // 未开启开发者模式时普通用户无创建符号链接权限，仍以目录联接点验证重解析检查。
+        if e.raw_os_error() != Some(1314) {
+            return Err(e.into());
+        }
+        let link = cache.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(dir.path())
+            .status()?;
+        assert!(status.success());
+        assert!(
+            script
+                .register_asset(&spec.root, "cache/junction/outside.jpg")
+                .is_err()
+        );
+        fs::remove_dir(link)?;
+    }
+    assert!(script.register_asset(&spec.root, "cache/page.jpg").is_err());
+    Ok(())
+}
+
+#[test]
+fn gallery_identity_binds_slots_and_events_to_one_activation() -> Result<()> {
+    use crate::{Anchor, ContributionContext, GalleryEventKind::*};
+    let dir = tempfile::tempdir()?;
+    let mut catalog = package(dir.path())?;
+    assert_eq!(catalog.bar_entries().count(), 0);
+    catalog.installed[0].plugin.enabled = true;
+    assert_eq!(catalog.bar_entries().count(), 1);
+    let script = catalog.installed[0].script().unwrap();
+    // 无显式 galleryId 的真实旧脚本也必须保留本地图集标题。
+    let titled = script.run(
+        "open",
+        Context {
+            message: json!({"action":"open_gallery","title":"缓存卷","paths":["a.jpg"]}),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        matches!(titled.as_slice(),[Action::OpenOnlineGallery(g)] if g.title.as_deref()==Some("缓存卷") && g.gallery_id.is_some())
+    );
+    let ctx = Context {
+        message: json!({"action":"open_gallery","title":"离线卷","galleryId":"vol-1","paths":["a.png","b.jpg"]}),
+        ..Default::default()
+    };
+    let actions = script.run("open", ctx)?;
+    let [Action::OpenOnlineGallery(g)] = actions.as_slice() else {
+        panic!()
+    };
+    assert_eq!(g.title.as_deref(), Some("离线卷"));
+    assert!(g.pages.iter().all(|p| matches!(p, GalleryPage::Local(_))));
+    assert_eq!(g.gallery_id.as_deref(), Some("vol-1"));
+    assert_eq!(g.owner_plugin.as_deref(), Some("books"));
+    let mut msg = action();
+    msg["gallery_id"] = json!("vol-2");
+    let d = open(script, dir.path(), msg)?;
+    assert_eq!(d.gallery_id.as_deref(), Some("vol-2"));
+    let other = Catalog::discover(&[dir.path().into()], &[]);
+    let foreign = other.installed[0].script().unwrap();
+    let context = ContributionContext::default();
+    let slots = |g| catalog.contributions_for_gallery(Anchor::ReaderToolbarMore, &context, g);
+    assert!(slots(None).is_empty());
+    assert_eq!(slots(g.identity()).len(), 1);
+    let foreign_spec = open(foreign, dir.path(), action())?;
+    assert!(slots(Some(&foreign_spec)).is_empty());
+    for (kind, name) in [
+        (GalleryProgress, "gallery_progress"),
+        (GalleryClosed, "gallery_closed"),
+    ] {
+        let event = script.gallery_event(g, kind, 2).unwrap();
+        assert_eq!(
+            serde_json::to_value(event)?,
+            json!({"type":name,"galleryId":"vol-1","page":2,"count":2})
+        );
+        assert!(foreign.gallery_event(g, kind, 2).is_none());
+        assert!(script.gallery_event(&d, kind, 501).is_none());
+    }
+    script.revoke_sessions();
+    assert!(script.gallery_event(g, GalleryProgress, 2).is_none());
+    assert!(slots(g.identity()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn retry_date_and_http_challenge() -> Result<()> {
+    assert_eq!(retry_after_secs(" 15 ", 0), Some(15));
+    let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    assert_eq!(retry_after_secs(date, 784111770), Some(7));
+    assert_eq!(retry_after_secs(date, 784111778), Some(0));
+    for value in ["+1", "-1", "never", "Sun, 06 Nov 1994 08:49:37 CST"] {
+        assert_eq!(retry_after_secs(value, 0), None);
+    }
+    let image = RemoteImage::new("https://example.invalid")?;
+    let err = fetch(
+        &image,
+        io::sink(),
+        || true,
+        |_, _, _| {
+            Ok(Response::builder()
+                .status(403)
+                .header("cf-mitigated", "challenge")
+                .header("Retry-After", date)
+                .body(Body::builder().data(""))?)
+        },
+    )
+    .unwrap_err();
+    let info = err.downcast_ref::<GalleryError>().unwrap().details();
+    assert_eq!(info.code, GalleryCode::ChallengeRequired);
+    assert_eq!(info.retry_after_secs, Some(0));
+    Ok(())
 }
 
 fn open(

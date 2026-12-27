@@ -1,4 +1,4 @@
-//! 固定外框和七页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
+//! 固定外框和八页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
 use super::*;
 impl WorkspaceWindow {
     pub(super) fn settings(
@@ -19,7 +19,7 @@ impl WorkspaceWindow {
         }
         let index = self.settings_page as usize;
         let sheets = &self.ui.sheets;
-        // 七个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
+        // 八个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
         let step = ((dims.width - px(if self.settings_only { 32. } else { 80. }))
             / self.settings_scroll.len() as f32)
             .max(px(0.));
@@ -83,6 +83,7 @@ impl WorkspaceWindow {
             ),
             (tr("组件"), Cmd::Components),
             (tr("关于"), Cmd::About),
+            (tr("工作台"), Cmd::Workbench(self.bench.surface)),
         ]
         .into_iter()
         .enumerate()
@@ -128,7 +129,11 @@ impl WorkspaceWindow {
             SettingsPage::Appearance => self.appearance(live, cx),
             SettingsPage::Reading => self.reading_settings(
                 live,
-                f32::from(screen) - self.sidebar_width() - self.rail_width(),
+                if self.settings_only {
+                    f32::from(screen)
+                } else {
+                    self.chrome.content.w
+                },
                 cx,
             ),
             SettingsPage::System => self.system_settings(live, cx),
@@ -136,6 +141,7 @@ impl WorkspaceWindow {
             SettingsPage::Associations => self.association_page(live, cx),
             SettingsPage::Components => self.components_page(live, cx),
             SettingsPage::About => self.about_page(live, cx),
+            SettingsPage::Workbench => self.workbench_page(live, cx),
         };
         // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
         // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
@@ -146,6 +152,21 @@ impl WorkspaceWindow {
             f32::from(self.market.open) - self.market.ui.tab.value()
         } else {
             0.
+        };
+        let body = if live
+            && app(cx).routing.scope(self.entity_id).is_some()
+            && matches!(
+                self.settings_page,
+                SettingsPage::Reading
+                    | SettingsPage::System
+                    | SettingsPage::Appearance
+                    | SettingsPage::Mods
+            )
+            && !self.market.open
+        {
+            col().flex_none().child(self.variant_fields(cx)).child(body)
+        } else {
+            body
         };
         let content = body
             .relative()
@@ -173,40 +194,13 @@ impl WorkspaceWindow {
         .when(
             matches!(
                 self.settings_page,
-                SettingsPage::Appearance | SettingsPage::Reading | SettingsPage::System
+                SettingsPage::Appearance
+                    | SettingsPage::Reading
+                    | SettingsPage::System
+                    | SettingsPage::Mods
+                    | SettingsPage::Workbench
             ),
-            |r| {
-                let name = app(cx).routing.scope(self.entity_id);
-                r.child(
-                    row()
-                        .flex_none()
-                        .px_4()
-                        .h(px(42.))
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(t.line)
-                        .text_size(ui_size(13.))
-                        .child(
-                            icon(if name.is_some() { "workspace" } else { "home" }, 16.)
-                                .text_color(t.accent),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(t.accent)
-                                .child(name.unwrap_or_else(|| tr("普通窗口")).to_owned()),
-                        )
-                        .child(action(
-                            live,
-                            tr("还原默认值"),
-                            Cmd::ResetPrefs(false),
-                            false,
-                            cx,
-                        )),
-                )
-            },
+            |r| r.child(self.scope_picker(live, cx)),
         )
         .when(self.settings_page == SettingsPage::Mods, |r| {
             r.child(self.plugin_header(live, dims.width, cx).opacity(progress))
@@ -581,7 +575,7 @@ impl WorkspaceWindow {
         }
         let value = (((p.x - b.left()) / b.size.width).clamp(0., 1.) * 35.).round() as u8;
         if prefs(cx).reading_margin_pct != value {
-            prefs_mut(cx).reading_margin_pct = value;
+            set_pref_leaf(cx, "reading_margin_pct", value);
             self.margin_dirty = true;
             cx.notify();
             // 本窗立即预览；同一帧的跨窗通知只发一次。松手或失焦再复制配置送写盘线程。
@@ -790,6 +784,15 @@ impl WorkspaceWindow {
                         cx,
                     )))
                     .child(divider(t))
+                    .child(
+                        setting(tr("限制 Markdown 图片预览高度（38%）")).child(self.switch(
+                            live,
+                            Cmd::MarkdownLimitImages,
+                            c.markdown_limit_images,
+                            cx,
+                        )),
+                    )
+                    .child(divider(t))
                     .child(setting(tr("默认阅读字号")).child(self.stepper(
                         live,
                         Cmd::DefaultSize,
@@ -798,7 +801,22 @@ impl WorkspaceWindow {
                     ))),
             )
             .child(self.margins(live, viewport, cx))
-            .child(self.picture_settings(live, cx))
+            // 与看图卡片内的其它开关使用同一个命令通道；独立设置窗也按所绑定的作用域写入。
+            .child(
+                self.picture_settings(
+                    live,
+                    row()
+                        .justify_between()
+                        .child(tr("适应窗口或宽度时保留边缘留白"))
+                        .child(self.switch(
+                            live,
+                            Cmd::Prefer(Preference::FitMargin),
+                            c.pictures.fit_margin,
+                            cx,
+                        )),
+                    cx,
+                ),
+            )
             .child(section(t).child(self.reading_choices(live, false, cx)))
             .child(
                 section(t)
@@ -1048,6 +1066,15 @@ impl WorkspaceWindow {
                     ))
                     .child(divider(t))
                     .child(toggle(tr("双击关闭标签页"),DoubleClickClose,c.double_click_close))
+                    .child(heading(tr("标签页")))
+                    .child(setting(tr("垂直标签页")).child(self.switch(live,Cmd::ToggleVerticalTabs,c.tabs.axis==config::TabAxis::Vertical,cx)))
+                    .child(setting(tr("固定展开")).child(self.switch(live,Cmd::TabPin,c.tabs.pinned,cx)))
+                    .child(setting(tr("悬停临时展开")).child(self.switch(live,Cmd::TabHover,c.tabs.hover_expand,cx)))
+                    .child(setting(tr("标签栏宽度")).child(row().gap_2()
+                        .child(action(live,"−",Cmd::TabWidth(c.tabs.width-10),false,cx))
+                        .child(format!("{} px",c.tabs.width))
+                        .child(action(live,"+",Cmd::TabWidth(c.tabs.width+10),false,cx))
+                        .child(action(live,tr("还原"),Cmd::TabWidth(240),false,cx))))
                     .child(divider(t))
                     .child(toggle(
                         tr("自动在所属工作区打开文件（全局）"),
@@ -1173,6 +1200,22 @@ impl WorkspaceWindow {
                     ),
             )
     }
+    pub(crate) fn restore_preferences(&mut self, section: Option<&str>, cx: &mut Cx) {
+        let a = state(cx);
+        let scope = a.routing.scope(self.entity_id);
+        let previous = a.config.clone();
+        let result = if let Some(section) = section {
+            a.config.revert_section(scope, section)
+        } else {
+            a.config.revert_all_overrides(scope)
+        };
+        if let Err(e) = result {
+            return self.notify(e.to_string(), cx);
+        }
+        a.sync_preferences(&previous);
+        a.save();
+        cx.refresh_windows();
+    }
     pub(crate) fn confirm_reset(&mut self, global: bool, w: &mut Window, cx: &mut Context<Self>) {
         let name = app(cx).routing.name(w).map(str::to_owned);
         let prompt = w.prompt(
@@ -1214,21 +1257,18 @@ impl WorkspaceWindow {
                         return this.notify(e.to_string(), cx);
                     }
                 } else {
-                    a.config.prefs_mut(name.as_deref()).reset(name.is_some());
-                    a.invalidate_fonts();
-                    let c = a.config.prefs(name.as_deref());
-                    for entry in a
-                        .sessions
-                        .values_mut()
-                        .filter(|e| a.routing.scope(e.owner) == name.as_deref())
-                    {
-                        if let Some(s) = entry.pdf_mut() {
-                            s.free_anchor = c.free_zoom_anchor;
-                            s.arrange(c);
-                            s.gap(c.page_gap);
-                            s.invalidate_content();
-                        }
+                    this.bench = Default::default();
+                    let previous = a.config.clone();
+                    let result = if let Some(name) = name {
+                        a.config.revert_workspace(&name)
+                    } else {
+                        a.config.ordinary.reset(false);
+                        a.config.normalize()
+                    };
+                    if let Err(err) = result {
+                        return this.notify(err.to_string(), cx);
                     }
+                    a.sync_preferences(&previous);
                     a.save();
                 }
                 this.notify(tr("已还原默认值"), cx);
@@ -1262,7 +1302,7 @@ impl WorkspaceWindow {
                 (tr("保持隐藏"), Hidden),
                 (tr("隐藏，鼠标靠近时显示"), Hover),
             ] {
-                let active = app(cx).config.extension_bar == mode;
+                let active = prefs(cx).extension_bar == mode;
                 choices = choices.child(
                     action(live, label, Cmd::ExtensionBar(mode), active, cx)
                         .text_size(ui_size(12.))
@@ -1278,7 +1318,27 @@ impl WorkspaceWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr("扩展图标栏")),
                     )
-                    .child(choices),
+                    .child(choices)
+                    .child(
+                        setting(tr("扩展栏位置")).child(
+                            row()
+                                .gap_1()
+                                .child(action(
+                                    live,
+                                    tr("左侧"),
+                                    Cmd::BarSide(config::DockSide::Left),
+                                    prefs(cx).extension_bar_side == config::DockSide::Left,
+                                    cx,
+                                ))
+                                .child(action(
+                                    live,
+                                    tr("右侧"),
+                                    Cmd::BarSide(config::DockSide::Right),
+                                    prefs(cx).extension_bar_side == config::DockSide::Right,
+                                    cx,
+                                )),
+                        ),
+                    ),
             );
         }
         let card = || {

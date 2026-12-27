@@ -40,6 +40,43 @@ pub fn decode_fast_preview(
     view: Orientation,
     active: impl Fn() -> bool,
 ) -> Option<FastPreview> {
+    preview_at_least(
+        path,
+        target_max_side,
+        max_pixels,
+        view,
+        active,
+        PreviewQuality::Micro,
+    )
+}
+
+/// 主画布扫页专用。只接受 WIC 1/4、1/2；预算不足时保留上一张清晰帧，
+/// 不读 EXIF 缩略图，也不为最终会被丢弃的 1/8 分配像素。
+pub fn decode_mid_preview(
+    path: &Path,
+    target_max_side: u32,
+    max_pixels: u32,
+    view: Orientation,
+    active: impl Fn() -> bool,
+) -> Option<FastPreview> {
+    preview_at_least(
+        path,
+        target_max_side,
+        max_pixels,
+        view,
+        active,
+        PreviewQuality::Mid,
+    )
+}
+
+fn preview_at_least(
+    path: &Path,
+    target_max_side: u32,
+    max_pixels: u32,
+    view: Orientation,
+    active: impl Fn() -> bool,
+    minimum: PreviewQuality,
+) -> Option<FastPreview> {
     if target_max_side == 0 || max_pixels == 0 || !active() {
         return None;
     }
@@ -61,7 +98,7 @@ pub fn decode_fast_preview(
             quality: PreviewQuality::Micro,
         })
     };
-    let prefer_micro = target_max_side <= 320;
+    let prefer_micro = minimum == PreviewQuality::Micro && target_max_side <= 320;
     if prefer_micro && let Some(preview) = micro() {
         return Some(preview);
     }
@@ -69,6 +106,7 @@ pub fn decode_fast_preview(
     if let Some(level) = super::extra::jpeg_scaled(
         path,
         Some((target_max_side, max_pixels, view)),
+        minimum,
         &active,
         super::extra::preview_scan,
     ) {
@@ -83,7 +121,11 @@ pub fn decode_fast_preview(
             },
         });
     }
-    if prefer_micro { None } else { micro() }
+    if prefer_micro || minimum == PreviewQuality::Mid {
+        None
+    } else {
+        micro()
+    }
 }
 
 /// 只用于拖动时的临时画面，不能当作编辑、复制、导出或最终显示的来源。
@@ -187,6 +229,32 @@ mod tests {
     }
 
     #[test]
+    fn mid_only_never_returns_a_thumbnail() -> anyhow::Result<()> {
+        use Orientation::NoTransforms;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("内嵌.jpg");
+        std::fs::write(&path, fixture(16, 56))?;
+        // 预算只装得下内嵌图及 1/8，分别覆盖优先微图和兜底微图两条路径。
+        for edge in [160, 640] {
+            assert_eq!(
+                decode_fast_preview(&path, edge, 400, NoTransforms, || true)
+                    .unwrap()
+                    .quality,
+                PreviewQuality::Micro
+            );
+            assert!(decode_mid_preview(&path, edge, 400, NoTransforms, || true).is_none());
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            decode_mid_preview(&path, 320, 6000, NoTransforms, || true)
+                .unwrap()
+                .quality,
+            PreviewQuality::Mid
+        );
+        Ok(())
+    }
+
+    #[test]
     fn thumbnail_uses_original_dimensions_and_orientation() {
         let l = preview(&fixture(16, 56)).unwrap();
         assert_eq!((l.width, l.height), (32, 640));
@@ -227,6 +295,9 @@ mod tests {
         let p = decode_fast_preview(&path, 640, 100_000, NoTransforms, || true).unwrap();
         assert_eq!(p.quality, PreviewQuality::Micro);
         assert_eq!(p.pixels.dimensions(), (227, 320));
+        assert!(decode_mid_preview(&path, 640, 100_000, NoTransforms, || true).is_none());
+        let mid = decode_mid_preview(&path, 640, 500_000, NoTransforms, || true).unwrap();
+        assert_eq!(mid.pixels.dimensions(), (453, 640));
         assert!(decode_fast_preview(&path, 640, 1, NoTransforms, || true).is_none());
         assert!(decode_fast_preview(&path, 640, 500_000, NoTransforms, || false).is_none());
         let calls = std::cell::Cell::new(0);
@@ -263,6 +334,7 @@ mod tests {
                 let l = crate::extra::jpeg_scaled(
                     &path,
                     Some((edge, 1_500_000, Orientation::NoTransforms)),
+                    PreviewQuality::Micro,
                     &|| true,
                     |_| index,
                 )

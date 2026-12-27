@@ -73,7 +73,7 @@
       }
       const abort = () => cancel(signal.reason ?? new DOMException("Aborted", "AbortError"));
       const timer = setTimeout(() => cancel(new DOMException("Timeout", "TimeoutError")), timeoutMs);
-      pending.set(id, {finish, onProgress, binary:frame.type === "read_bytes"});
+      pending.set(id, {finish, onProgress, binary:frame.type === "read_bytes" || frame.type === "read_asset"});
       signal?.addEventListener("abort", abort, {once:true});
       try { port.postMessage({...frame, id, timeoutMs:Math.floor(timeoutMs), progress:typeof onProgress === "function"}); }
       catch (error) { finish(error); }
@@ -95,5 +95,16 @@
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
     return bytes.buffer;
   }
-  window.asako = Object.freeze({invoke, readBytes, get active() {return active;}});
+  // 私有资源只能使用只读 SharedBuffer；不降级到普通文件或 Base64。
+  async function readAsset(assetId, {offset = 0, length = 1048576, signal} = {}) {
+    if (!shared) throw new Error("unsupported");
+    if (typeof assetId !== "string" || !assetId) throw new TypeError("invalid_asset");
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("invalid_offset");
+    if (!Number.isInteger(length) || length < 1 || length > 1048576) throw new RangeError("invalid_length");
+    const data = await request({type:"read_asset", assetId, offset, length}, {signal});
+    if (data?.eof) return new ArrayBuffer(0);
+    if (!(data instanceof ArrayBuffer)) throw new Error("invalid_chunk");
+    return data;
+  }
+  window.asako = Object.freeze({invoke, readBytes, readAsset, get active() {return active;}});
 })();

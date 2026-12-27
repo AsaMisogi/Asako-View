@@ -5,7 +5,207 @@ use gpui::{
     ScrollEvent,
 };
 use std::{cell::Cell, rc::Rc};
-pub(crate) mod strip;
+// 既有 GUI 场景专测离散滚轮、候场菜单和整卷往返；外层再施加真实连续滚轮输入，
+// 不改动原有轨迹或其通过条件。统计在主画布实际绘制时记录，不按后台回调冒充上屏。
+#[path = "smoke/strip.rs"]
+mod strip_scenario;
+
+#[derive(Default)]
+struct DragQuality {
+    targets: usize,
+    mid: usize,
+    formal: usize,
+    partial: usize,
+    mid_hits: usize,
+    formal_hits: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct StripStats {
+    drags: [DragQuality; 2],
+    target: Option<usize>,
+    mode: usize,
+    micro_main_commits: usize,
+    mid_main_commits: usize,
+    smallest_mid: Option<(u32, u32)>,
+    pub ahead: bool,
+}
+
+impl StripStats {
+    pub fn target(&mut self, index: usize, moved: bool, down: bool, double: bool) {
+        if !down {
+            self.target = None;
+        } else if moved {
+            self.mode = usize::from(double);
+            self.target = Some(index);
+            self.drags[self.mode].targets += 1;
+        }
+    }
+
+    pub fn hit(&mut self, mid: bool, formal: bool) {
+        if self.target.is_some() {
+            let d = &mut self.drags[self.mode];
+            d.mid_hits += usize::from(mid);
+            d.formal_hits += usize::from(formal);
+        }
+    }
+
+    pub fn record(&mut self, quality: asakoview_image::PreviewQuality, size: (u32, u32)) {
+        use asakoview_image::PreviewQuality;
+        match quality {
+            PreviewQuality::Micro => self.micro_main_commits += 1,
+            PreviewQuality::Mid => {
+                self.mid_main_commits += 1;
+                if self
+                    .smallest_mid
+                    .is_none_or(|(w, h)| w * h > size.0 * size.1)
+                {
+                    self.smallest_mid = Some(size);
+                }
+            }
+        }
+    }
+
+    pub fn commit(&mut self, index: usize, mid: bool, formal: bool) {
+        // 每次移动只看第一幅目标画面，重复绘制或随后升档都不抬高命中率。
+        if self.target == Some(index) {
+            self.target = None;
+            let d = &mut self.drags[self.mode];
+            if mid {
+                d.mid += 1;
+            } else if formal {
+                d.formal += 1;
+            } else {
+                d.partial += 1;
+            }
+        }
+    }
+
+    fn report(&self) {
+        for (name, d) in ["单页", "双页"].into_iter().zip(&self.drags) {
+            println!(
+                "{name}快拖 {} 次，目标首帧 Mid={} Formal={} 正式预览待补块={} 保持上一屏={}；缓存命中 Mid={} Formal={}",
+                d.targets,
+                d.mid,
+                d.formal,
+                d.partial,
+                d.targets - d.mid - d.formal - d.partial,
+                d.mid_hits,
+                d.formal_hits
+            );
+        }
+        println!(
+            "micro_main_commits={} mid_main_commits={} 最小 Mid={:?} 第二目标并行准备={}",
+            self.micro_main_commits, self.mid_main_commits, self.smallest_mid, self.ahead
+        );
+        assert_eq!(self.micro_main_commits, 0, "主画布出现微图");
+    }
+}
+
+pub(crate) mod strip {
+    pub(crate) use super::strip_scenario::Metrics;
+    use super::*;
+    use anyhow::ensure;
+
+    pub(crate) fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
+        let root = cx.entity();
+        let handle = w.window_handle();
+        let stats = Rc::new(std::cell::RefCell::new(StripStats::default()));
+        let report = stats.clone();
+        let completed = ok.clone();
+        App::on_app_quit(cx, move |_| {
+            let measured = report.borrow();
+            measured.report();
+            if completed.get() {
+                assert!(measured.ahead, "离散两格未提前准备第二目标");
+                assert!(
+                    measured.drags.iter().all(|d| d.targets > 0),
+                    "缺少快拖实测样本"
+                );
+            }
+            std::future::ready(())
+        })
+        .detach();
+        let start = Instant::now();
+        cx.spawn(async move |_, cx| {
+            let mut since = None;
+            let mut first_frame = None;
+            let mut readable = None;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(2)).await;
+                let result = handle.update(cx, |_, w, cx| -> anyhow::Result<bool> {
+                    ensure!(start.elapsed().as_secs() < 30, "快滚测试超时");
+                    draw(w, cx);
+                    let Some(id) = root.read(cx).nav.reading() else { return Ok(false) };
+                    let p = tab(cx, id).picture().unwrap();
+                    let n = p.files.len();
+                    if let Some(at) = since {
+                        ensure!(p.index == 4, "扫页松手后仍有拖尾");
+                        if !p.strip_frame().0 { return Ok(false) }
+                        let history = &p.strip_test.as_ref().unwrap().history;
+                        ensure!(history.ends_with(&[0, 4]), "快滚中间页被补播：{history:?}");
+                        let latency = first_frame.get_or_insert_with(Instant::now).duration_since(at);
+                        if !p.smoke_readable() || readable.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(130) {
+                            return Ok(false);
+                        }
+                        println!("连续滚轮净目标第 5 页，提交 {history:?}，末次输入到首个目标画面 {:.2} ms",
+                            latency.as_secs_f64() * 1000.);
+                        // 同一事件里拖出再折回，期间后台无法提交任何新图；必须直接命中正式纹理。
+                        let old = p.smoke_draws();
+                        let g = root.read(cx).tracks.geometry(0).unwrap();
+                        let pos = |i| point(g.track.left() + g.track.size.width * (i as f32 / (n - 1) as f32), g.track.center().y);
+                        press(w, cx, pos(4), MouseButton::Left, 1);
+                        drag_tab(w, cx, pos(7));
+                        draw(w, cx);
+                        drag_tab(w, cx, pos(4));
+                        draw(w, cx);
+                        let back = tab(cx, id).picture().unwrap();
+                        ensure!(back.smoke_readable() && back.smoke_draws() == old, "折返未复用正式图");
+                        ensure!(stats.borrow().drags[0].formal_hits == 1 && stats.borrow().drags[0].formal == 1,
+                            "折返未命中 Formal");
+                        println!("已读页快速折返：当帧命中 Formal，复用 {} 个原纹理", old.len());
+                        release(w, cx, pos(4), 1);
+                        // 该短程折返单列，整卷往返仍从冷工作集开始计数。
+                        stats.borrow_mut().drags = Default::default();
+                        root.update(cx, |v, cx| {
+                            v.act(Cmd::Jump(0), w, cx);
+                            v.act(Cmd::PictureReload, w, cx);
+                            tab_mut(cx, id).picture_mut().unwrap().strip_test = Some(Box::default());
+                            strip_scenario::run(w, cx, ok.clone());
+                        });
+                        return Ok(true);
+                    }
+                    if n < 8 || !p.smoke_readable() { return Ok(false) }
+                    if p.index != 0 {
+                        root.update(cx, |v, cx| v.act(Cmd::Jump(0), w, cx));
+                        return Ok(false);
+                    }
+                    tab_mut(cx, id).picture_mut().unwrap().strip_stats = Some(stats.clone());
+                    // 同一帧连发两次 +1、折返、大步幅跨尾和逆向纠偏。逐脉冲检查光标，
+                    // 最后再查真实绘制历史，不能只检查逻辑下标。
+                    let sent = Instant::now();
+                    for (step, expected) in [(1,1), (1,2), (-1,1), (n as isize + 5,6), (-2,4)] {
+                        scroll(w, cx, true, -(step as f32));
+                        ensure!(tab(cx,id).picture().unwrap().index == expected, "快滚目标错误：{expected}");
+                    }
+                    println!("连续滚轮 5 脉冲，逻辑落点 1→2→1→6→4，输入处理 {:.2} ms", sent.elapsed().as_secs_f64()*1000.);
+                    since = Some(Instant::now());
+                    Ok(false)
+                });
+                match result {
+                    Ok(Ok(false)) => continue,
+                    Ok(Ok(true)) => break,
+                    Ok(Err(e)) | Err(e) => {
+                        eprintln!("连续滚轮冒烟失败：{e:#}");
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
+        }).detach();
+    }
+}
+
 pub const SETTINGS: usize = 0;
 pub const CLOSE: usize = 1;
 pub const PALETTE: usize = 2;
@@ -44,12 +244,19 @@ pub const FOLD: usize = 34;
 pub const HUD_COUNTER: usize = 35;
 pub const DESK: usize = 38;
 pub const MODS: usize = 39;
-pub const MOVE_TAB: usize = 36;
+
 pub const MENU_REVEAL: usize = 37;
 pub const MORE: usize = 40;
-pub const DISPLAY: usize = 41;
+
 pub const MENU_PANEL: usize = 42;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 43]>;
+pub const BENCH_VISIBLE: usize = 43;
+pub const TAB_DRAG: usize = 44;
+pub const TAB_AXIS: usize = 45;
+pub const THEME_PATH: usize = 46;
+pub const VIEW_PATH: usize = 47;
+pub const NEW_GROUP: usize = 48;
+pub const MD_ZOOM: usize = 49;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 50]>;
 fn check_title(view: &WorkspaceWindow, w: &Window) -> anyhow::Result<()> {
     let home = view.probes[DESK].get();
     let mods = view.probes[MODS].get();
@@ -68,20 +275,20 @@ fn check_popup(
     view: &WorkspaceWindow,
     path: &Path,
     w: &Window,
-    cx: &Context<WorkspaceWindow>,
+    _cx: &Context<WorkspaceWindow>,
 ) -> anyhow::Result<()> {
     let bounds = view.probes[MENU_PANEL].get();
     let item = view.probes[MENU_REVEAL].get();
     anyhow::ensure!(
-        view.popup.path.as_deref() == Some(path)
-            && view.short_popup(w, cx)
+        view.popup.path() == Some(path)
+            && view.popup_valid()
             && bounds.contains(&item.center())
             && item.size.height >= px(24.)
             && bounds.top() >= px(0.)
             && bounds.bottom() <= w.viewport_size().height
             && bounds.right() <= w.viewport_size().width,
         "菜单路径、长度或定位行异常：{:?}，预期 {path:?}，{item:?} / {bounds:?}",
-        view.popup.path
+        view.popup.path()
     );
     Ok(())
 }
@@ -268,11 +475,109 @@ impl NativeDrag {
         Ok(())
     }
 }
+/// 在同一张已解码图片上切换真实偏好，读取最后提交的画布和图像边界。
+/// 适页只要求受限的一轴贴边；另一轴保留原始比例的自然余量。
+fn check_picture_edges(
+    root: &Entity<WorkspaceWindow>,
+    id: TabId,
+    w: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let sample = |cx: &App| tab(cx, id).picture().unwrap().smoke_bounds().unwrap();
+    let motion = app(cx).config.reduce_motion;
+    state(cx).config.reduce_motion = true;
+    for collapsed in [false, true] {
+        state(cx).config.bars_collapsed = collapsed;
+        for width in [false, true] {
+            root.update(cx, |v, cx| v.act(Cmd::Fit(width), w, cx));
+            for margin in [false, true, false] {
+                if app(cx).config.pictures.fit_margin != margin {
+                    Preference::FitMargin.apply(state(cx), None)?;
+                }
+                draw(w, cx);
+                let (area, image, _) = sample(cx);
+                let x = f32::from(area.size.width - image.size.width) * 0.5;
+                let y = f32::from(area.size.height - image.size.height) * 0.5;
+                let gap = if width { x } else { x.min(y) };
+                let expected = if margin { 8. } else { 0. };
+                ensure!(
+                    (gap - expected).abs() < 0.05
+                        && (f32::from(image.left() - area.left()) - x).abs() < 0.05,
+                    "适应边距不对：{area:?} {image:?} margin={margin} width={width}"
+                );
+                if !width {
+                    ensure!((f32::from(image.top() - area.top()) - y).abs() < 0.05);
+                }
+                let ratio = f32::from(image.size.width) / f32::from(image.size.height);
+                ensure!(
+                    (ratio as f64 - tab(cx, id).picture().unwrap().aspect().unwrap()).abs()
+                        < 0.0001
+                );
+            }
+        }
+        println!(
+            "工具栏收起={collapsed}：实绘画布 {:?}，适页/适宽边距 0→8→0，比例通过",
+            sample(cx).0
+        );
+    }
+    state(cx).config.bars_collapsed = false;
+    root.update(cx, |v, cx| v.act(Cmd::Fit(false), w, cx));
+    draw(w, cx);
+    root.update(cx, |v, cx| v.act(Cmd::DismissHud, w, cx));
+    draw(w, cx);
+    let area = sample(cx).0;
+    let at = |x, d| point(x, area.bottom() - px(d));
+    for x in [area.left() + px(4.), area.right() - px(4.)] {
+        for (d, near) in [
+            (56., true),
+            (84., true),
+            (85., false),
+            (57., false),
+            (5., true),
+        ] {
+            hover(w, cx, at(x, d));
+            draw(w, cx);
+            ensure!(sample(cx).2 == near, "把手热区 x={x:?} d={d}");
+        }
+    }
+    let corner = at(area.left() + px(6.), 14.);
+    press(w, cx, corner, MouseButton::Left, 1);
+    ensure!(
+        matches!(
+            root.read(cx).drag,
+            Some(Drag::Picture(picture::Grab::Pan(..)))
+        ),
+        "底边误吞平移"
+    );
+    release(w, cx, corner, 1);
+    press(w, cx, corner, MouseButton::Right, 1);
+    ensure!(
+        matches!(root.read(cx).modal, Modal::Bars(_)),
+        "底边误吞右键"
+    );
+    draw(w, cx);
+    shortcut(w, cx, "escape");
+    let middle = at(area.center().x, 26.);
+    hover(w, cx, middle);
+    draw(w, cx);
+    click(w, cx, middle);
+    draw(w, cx);
+    ensure!(
+        root.read(cx).tracks.geometry(0).is_some(),
+        "居中把手未展开底栏"
+    );
+    state(cx).config.reduce_motion = motion;
+    println!("经典底栏左右边缘 56/84、底边平移与右键、中心展开通过");
+    Ok(())
+}
+
 /// 首图、切换、原像素层和关闭保护使用真实 GPUI 场景，不调用文件对话框。
 /// 计时起于创建隐藏窗口之后，不计测试样本复制、桌面合成或进程启动。
 pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>) {
     let root = cx.entity();
     let handle = w.window_handle();
+    let mut hover_start = Instant::now();
     let start = Instant::now();
     cx.spawn(async move |_, cx| {
         let mut stage = 0;
@@ -587,16 +892,13 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             // 滚动区域外。先滚到目标，再按本帧实际命中范围拖动，不能假定固定横坐标。
                             let width = w.viewport_size().width;
                             for (index, right, n) in [(1, false, 2), (2, true, 3)] {
-                                let bar = root.read(cx).tab_scroll.clone();
                                 let from = root.read(cx).nav.tabs[index];
-                                bar.scroll_to_item(index);
-                                draw(w, cx);
-                                let bounds = bar.bounds_for_item(index)
-                                    .ok_or_else(|| anyhow::anyhow!("缺少第 {n} 个标签"))?;
-                                let start = bounds.center() + bar.offset();
-                                ensure!(bar.bounds().contains(&start), "标签仍在视口外：{start:?}");
-                                let end =
-                                    point(if right { width - px(30.) } else { px(30.) }, px(260.));
+                                root.update(cx,|v,cx|{v.strip.offset=v.strip.max;cx.notify();});
+                                draw(w,cx);
+                                let bar=&root.read(cx).strip;
+                                let start=bar.tab_bounds(from).unwrap().center();
+                                let end=point(if right{width-px(30.)}else{px(30.)},px(260.));
+                                ensure!(bar.bounds().contains(&start),"标签仍在视口外：{start:?}");
                                 hover(w, cx, start);
                                 press(w, cx, start, MouseButton::Left, 1);
                                 drag_tab(w, cx, end);
@@ -604,7 +906,9 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 let slot = if right { n - 1 } else { 0 };
                                 ensure!(
                                     app(cx).tab_dock.is_some_and(|d| d.tab_id == from && d.column == Some(slot)),
-                                    "缺少第 {n} 栏预览"
+                                    "缺少第 {n} 栏预览，{start:?} → {end:?}，布局 {:?}，判定 {:?}，已拖 {}，命中 {:?}",
+                                    root.read(cx).chrome, root.read(cx).column_slot(from,end,w,cx),
+                                    matches!(root.read(cx).drag,Some(Drag::Tab(_))),app(cx).tab_dock.map(|d|(d.tab_id,d.column))
                                 );
                                 release(w, cx, end, 1);
                                 draw(w, cx);
@@ -769,6 +1073,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             p.files.len()
                         );
                         root.update(cx, |v, cx| v.act(Cmd::Jump(0), w, cx));
+                        check_picture_edges(root, id, w, cx)?;
                         #[cfg(windows)]
                         {
                             native_test.start(w)?;
@@ -877,7 +1182,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         );
                         root.update(cx, |v, cx| {
                             ensure!(prefs(cx).pictures.classic_bar, "首次看图应使用经典底栏");
-                            prefs_mut(cx).pictures.classic_bar = false;
+                            set_pref_leaf(cx,"pictures.classic_bar",false);
                             v.act(Cmd::Layout(PageLayoutMode::Double), w, cx);
                             // 强制从双页配置冷开，避免沿用单页已缓存的 Full，才能实测 8K 分流。
                             v.act(Cmd::PictureReload, w, cx);
@@ -927,7 +1232,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         scroll_at(w, cx, number, false, 1.);
                         ensure!(tab(cx, id).picture().unwrap().index == last, "浮动底栏双页向前未循环");
                         println!("悬停页数滚轮 · 经典单页与浮动双页切图通过");
-                        root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = true);
+                        root.update(cx, |_, cx| set_pref_leaf(cx,"pictures.classic_bar",true));
                         draw(w, cx);
                         let y = screen.height - px(46.);
                         press(w, cx, point(px(18.), y), MouseButton::Left, 1);
@@ -938,7 +1243,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             tab(cx, id).picture().unwrap().index + 1 == tab(cx, id).page_count(),
                             "经典底栏应抵达末张"
                         );
-                        root.update(cx, |_, cx| prefs_mut(cx).pictures.classic_bar = false);
+                        root.update(cx, |_, cx| set_pref_leaf(cx,"pictures.classic_bar",false));
                         shortcut(w, cx, "ctrl-e");
                         stage = 8;
                     }
@@ -1004,9 +1309,48 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         check_title(root.read(cx),w)?;
                         let path=tab(cx,id).picture().unwrap().path.clone();
                         root.update(cx,|v,cx|check_popup(v,&path,w,cx))?;
+                        let more=root.read(cx).probes[MORE].get();
+                        ensure!(more.size.height>=px(24.));
+                        hover(w,cx,more.center());
+                        hover_start=Instant::now();
+                        stage=83;
+                    }
+                    83=>{
+                        let depth=root.read(cx).menu_depth();
+                        if depth<2{
+                            ensure!(hover_start.elapsed()<Duration::from_secs(2),"悬停未展开子菜单");
+                            return Ok(false)
+                        }
+                        ensure!(hover_start.elapsed()>=Duration::from_millis(100));
+                        shortcut(w,cx,"down");shortcut(w,cx,"escape");draw(w,cx);
+                        ensure!(root.read(cx).menu_depth()==1);
+                        shortcut(w,cx,"right");draw(w,cx);
+                        ensure!(root.read(cx).menu_depth()==2);
+                        shortcut(w,cx,"left");draw(w,cx);
+                        ensure!(root.read(cx).menu_depth()==1);
+                        println!("级联菜单 · 悬停展开、键盘进入与逐层收起通过");
                         click(w, cx, point(px(45.), px(230.)));
                         ensure!(root.read(cx).modal == Modal::None, "空白点击应关闭菜单");
-                        root.update(cx, |v, _| v.toast = None);
+                        // 在同一个隐藏原生窗口里实际绘制工作台并点按首行，避免测试弹出用户窗口。
+                        let surface=config::workbench::Surface::PictureToolbar;
+                        root.update(cx,|v,cx|{
+                            v.modal=Modal::Settings;v.settings_page=SettingsPage::Workbench;
+                            v.switch_surface(surface,cx);
+                        });
+                        draw(w,cx);
+                        let toggle=root.read(cx).probes[BENCH_VISIBLE].get();
+                        ensure!(toggle.size.width>px(15.),"工作台首行未绘制");
+                        click(w,cx,toggle.center());
+                        draw(w,cx);
+                        ensure!(app(cx).config.ordinary.workbench.surfaces.contains_key(&surface),"工作台显隐未写入");
+                        shortcut(w,cx,"ctrl-z");
+                        ensure!(!app(cx).config.ordinary.workbench.surfaces.contains_key(&surface),"工作台撤销未清空覆盖");
+                        shortcut(w,cx,"ctrl-y");
+                        ensure!(app(cx).config.ordinary.workbench.surfaces.contains_key(&surface));
+                        shortcut(w,cx,"ctrl-z");
+                        root.update(cx, |v, _| {v.toast = None;v.modal=Modal::None;});
+                        draw(w,cx);
+                        println!("工作台首行显隐、撤销和重做通过");
                         Preference::ExternalImageShortcut(true).apply(state(cx), None)?;
                         shortcut(w, cx, "ctrl-e");
                         stage = 82;
@@ -1187,7 +1531,7 @@ pub fn deck_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<b
     })
     .detach();
 }
-fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
+pub(crate) fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
     w.dispatch_event(
         PlatformInput::KeyDown(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
@@ -1197,7 +1541,7 @@ fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
         cx,
     );
 }
-fn press(
+pub(crate) fn press(
     w: &mut Window,
     cx: &mut App,
     position: Point<Pixels>,
@@ -1214,7 +1558,7 @@ fn press(
         cx,
     );
 }
-fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: usize) {
+pub(crate) fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: usize) {
     w.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
             position,
@@ -1255,7 +1599,7 @@ fn drag_tab(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
         cx,
     );
 }
-fn draw(w: &mut Window, cx: &mut App) {
+pub(crate) fn draw(w: &mut Window, cx: &mut App) {
     w.refresh();
     w.draw(cx).clear(cx);
 }
@@ -1276,7 +1620,7 @@ fn check_dot(
         "活动标签脏点异常：dirty={dirty}, {dot:?}"
     );
     if dirty {
-        let bounds = root.read(cx).tab_scroll.bounds();
+        let bounds = root.read(cx).strip.bounds();
         anyhow::ensure!(
             dot.left() >= bounds.left() && dot.right() <= bounds.right(),
             "活动标签脏点被栏裁剪：{dot:?}，{bounds:?}"
@@ -1323,17 +1667,15 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
     state(cx).config.reduce_motion = true;
     source.update(cx, |_, w, cx| -> anyhow::Result<()> {
         draw(w, cx);
-        let start = src.read(cx).tab_scroll.bounds().center();
-        dst.read(cx)
-            .tab_scroll
-            .set_offset(point(px(-226. * scrolled as f32), px(0.)));
+        let start = src.read(cx).strip.bounds().center();
         main.update(cx, |_, w, cx| draw(w, cx))?;
-        // 工作区按钮和主页入口都能改变起点。以实际绘制的标签裁剪区为基准，
-        // 独立验证滚动一格后首个完整标签的右边界，不复用被测的插槽算法。
-        let left = dst.read(cx).tab_scroll.bounds().left();
-        let expected_line = left + px(226.);
+        // 按目标签真实边界验证插线；即使可用空间足够不滚动也能验证中间缝隙。
+        let prior = dst.read(cx).nav.tabs[slot - 1];
+        let cell = dst.read(cx).strip.tab_bounds(prior).unwrap();
+        let left = cell.left();
+        let expected_line = cell.right();
         let end = main.update(cx, |_, other, _| {
-            on_bar(w, other, f32::from(expected_line) + 24., 5.)
+            on_bar(w, other, f32::from(expected_line) - 5., 16.)
         })?;
         // 两扇隐藏窗由 Windows 级联放置。源窗的固定 x 可能刚好落在目标窗左侧的
         // 分栏热区，正确的分栏提示反而会被判为残留。移到目标正文中央，保留后面
@@ -1417,7 +1759,7 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
         let view = tab(cx, id).pdf().map(|s| (s.current(), s.view.clone()));
         press(w, cx, start, MouseButton::Left, 1);
         let first = main.update(cx, |_, other, _| {
-            on_bar(w, other, f32::from(left) + 45., 5.)
+            on_bar(w, other, f32::from(left) + 8., 16.)
         })?;
         drag_tab(w, cx, first);
         ensure!(app(cx).tab_dock.is_some_and(|d| d.insert_index == scrolled));
@@ -1493,14 +1835,19 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 fn scroll(w: &mut Window, cx: &mut App, control: bool, lines: f32) {
-    let p = w.viewport_size();
-    let position = point(
-        (p.width - px(rail::width(f32::from(app(cx).config.minimap_rail)))) / 2. + px(43.),
-        px(78.) + (p.height - px(78.)) / 2.,
-    );
+    // 指针必须相对本帧实际正文中心偏右 43px，不能假设只有右侧缩略图占宽。
+    let view = w.root::<WorkspaceWindow>().flatten().unwrap();
+    let view = view.read(cx);
+    let position = view.chrome.content.bounds().center() + point(px(43.), px(0.));
     scroll_at(w, cx, position, control, lines);
 }
-fn scroll_at(w: &mut Window, cx: &mut App, position: Point<Pixels>, control: bool, lines: f32) {
+pub(crate) fn scroll_at(
+    w: &mut Window,
+    cx: &mut App,
+    position: Point<Pixels>,
+    control: bool,
+    lines: f32,
+) {
     w.dispatch_event(
         PlatformInput::Scroll(ScrollEvent {
             position,
@@ -1515,6 +1862,19 @@ fn scroll_at(w: &mut Window, cx: &mut App, position: Point<Pixels>, control: boo
     );
 }
 impl Check {
+    // 工作台把低频命令移到了更多菜单；沿本帧可见入口逐层点开，不能点击上次弹出位置。
+    fn tool(&self, index: usize, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+        for _ in 0..3 {
+            draw(w, cx);
+            let b = self.root.read(cx).probes[index].get();
+            anyhow::ensure!(b.size.width > px(0.), "没有工作台入口 {index}");
+            click(w, cx, b.center());
+            if !matches!(self.root.read(cx).modal, Modal::Bars(_)) {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// 在书桌覆盖层检查标题栏，避免为测按钮而扰动既有 6400% 纸面视口。
     fn chrome(&self, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
         use anyhow::ensure;
@@ -1522,6 +1882,126 @@ impl Check {
             w.refresh();
             w.draw(cx).clear(cx);
         };
+        // 在真实两本 PDF 上走布局、组头、搜索和竖轨；不改变随后的拆窗样本。
+        let before = self.root.read(cx).nav.tabs.clone();
+        let active = self.root.read(cx).nav.active.unwrap();
+        let region = self.root.read(cx).probes[TAB_DRAG].get();
+        ensure!(
+            region.size.width == px(64.)
+                && self
+                    .root
+                    .read(cx)
+                    .strip
+                    .slots
+                    .iter()
+                    .all(|s| s.length >= 44. && s.length <= 200.),
+            "自适应/固定拖窗区异常 {region:?}"
+        );
+        // 非活动签建组、真实热区拖入，预排期间不能提前修改成员或激活文档。
+        let first = self
+            .root
+            .read(cx)
+            .strip
+            .tab_bounds(before[0])
+            .unwrap()
+            .center();
+        press(w, cx, first, MouseButton::Right, 1);
+        frame(w, cx);
+        let new_group = self.root.read(cx).probes[NEW_GROUP].get();
+        ensure!(new_group.size.width > px(0.), "标签右键缺少新建分组");
+        click(w, cx, new_group.center());
+        frame(w, cx);
+        let Modal::Group(manual) = self.root.read(cx).modal else {
+            anyhow::bail!("未进入分组编辑")
+        };
+        self.root.update(cx, |v, _| v.field.set("读书"));
+        shortcut(w, cx, "enter");
+        frame(w, cx);
+        let strip = &self.root.read(cx).strip;
+        let second = strip.tab_bounds(before[1]).unwrap().center();
+        let head = point(
+            strip.bounds().left() + px(strip.slots[0].length / 2.),
+            second.y,
+        );
+        press(w, cx, second, MouseButton::Left, 1);
+        drag_tab(w, cx, head);
+        frame(w, cx);
+        ensure!(self.root.read(cx).nav.members(manual) == before[..1]);
+        release(w, cx, head, 1);
+        frame(w, cx);
+        ensure!(
+            self.root.read(cx).nav.members(manual) == before
+                && self.root.read(cx).nav.groups.group(manual).unwrap().title == "读书"
+                && self.root.read(cx).nav.active == Some(active),
+            "拖入分组失败"
+        );
+        self.root.update(cx, |v, cx| {
+            v.nav.dissolve(None);
+            v.organize_tabs(false, false, cx);
+        });
+        frame(w, cx);
+        let g = self.root.read(cx).nav.groups.of(active).unwrap();
+        ensure!(self.root.read(cx).nav.members(g) == before);
+        let b = self.root.read(cx).strip.bounds();
+        click(w, cx, point(b.left() + px(15.), b.center().y));
+        frame(w, cx);
+        ensure!(
+            self.root.read(cx).strip.slots.len() == 2
+                && self.root.read(cx).nav.active == Some(active),
+            "折叠组未保留唯一活动代理"
+        );
+        let axis = self.root.read(cx).probes[TAB_AXIS].get().center();
+        click(w, cx, axis);
+        frame(w, cx);
+        ensure!(
+            self.root
+                .read(cx)
+                .chrome
+                .tab_rail
+                .is_some_and(|r| r.w == 240.)
+                && self.root.read(cx).strip.vertical,
+            "垂直切换入口未响应"
+        );
+        self.root.update(cx, |v, cx| v.act(Cmd::TabPin, w, cx));
+        frame(w, cx);
+        ensure!(self.root.read(cx).chrome.tab_rail.unwrap().w == 44.);
+        self.root.update(cx, |v, cx| {
+            v.act(Cmd::TabPin, w, cx);
+            v.act(Cmd::AllTabs, w, cx);
+        });
+        frame(w, cx);
+        ensure!(self.root.read(cx).modal == Modal::AllTabs);
+        shortcut(w, cx, "escape");
+        shortcut(w, cx, "ctrl-shift-,");
+        frame(w, cx);
+        ensure!(
+            !self.root.read(cx).strip.vertical
+                && self.root.read(cx).chrome.tab_rail.is_none()
+                && self.root.read(cx).probes[TAB_DRAG].get() == region
+        );
+        self.root.update(cx, |v, cx| {
+            v.nav.undo_groups();
+            let manual = v.nav.new_group(before[0]);
+            v.nav.assign(before[1], Some(manual));
+            v.organize_tabs(true, false, cx);
+            assert_eq!(v.nav.members(manual), before);
+            v.organize_tabs(true, true, cx);
+            assert_ne!(v.nav.groups.of(active), Some(manual));
+            v.nav.undo_groups();
+            assert_eq!(v.nav.members(manual), before);
+            v.nav.dissolve(None);
+            v.tab_ui.notice = None;
+            cx.notify();
+        });
+        frame(w, cx);
+        ensure!(
+            self.root.read(cx).nav.tabs == before
+                && self.root.read(cx).nav.active == Some(active)
+                && self.root.read(cx).nav.home
+        );
+        println!(
+            "右键建组与拖入、自适应、64px 拖窗区、垂直切换/收窄、折叠代理、类型与智能整理、手工保护与还原 OK"
+        );
         let logo = point(px(23.), px(17.));
         click(w, cx, logo);
         ensure!(
@@ -1543,8 +2023,7 @@ impl Check {
         click(w, cx, desk);
         frame(w, cx);
         ensure!(self.root.read(cx).nav.reading().is_some());
-        let p = self.root.read(cx).theme_anchor.get().center();
-        click(w, cx, p);
+        self.tool(THEME_PATH, w, cx)?;
         ensure!(
             self.root.read(cx).modal == Modal::ThemeMenu,
             "主题按钮未命中"
@@ -1559,7 +2038,7 @@ impl Check {
             "主题直选未生效"
         );
         frame(w, cx);
-        click(w, cx, p);
+        self.tool(THEME_PATH, w, cx)?;
         frame(w, cx);
         let follow = self.root.read(cx).probes[SYSTEM_THEME].get().center();
         click(w, cx, follow);
@@ -1970,7 +2449,7 @@ impl Check {
                 let p = root.probes[DESK].get().center();
                 // 右键非活动标签不能定位到正在读的 PDF。行类弹层共用同一入口，
                 // 在窗口最右下触发，核对面板翻转、输出定位及 Escape 返回上一层。
-                let tabs = root.tab_scroll.bounds();
+                let tabs = root.strip.bounds();
                 let index = root.nav.tabs.iter().position(|&t| t != id).unwrap();
                 let other = root.nav.tabs[index];
                 let target = tab(cx, other).path().unwrap();
@@ -2045,7 +2524,7 @@ impl Check {
                 let before = self.root.read(cx).nav.tabs.clone();
                 // 标题栏新增工作区按钮后，固定 x=300 会按到第一个标签的关闭键。
                 // 此处两个标签完整可见，按实际标签栏的四分点命中各自中心。
-                let bar = self.root.read(cx).tab_scroll.bounds();
+                let bar = self.root.read(cx).strip.bounds();
                 let first = f32::from(bar.left() + bar.size.width * 0.25);
                 let second = f32::from(bar.left() + bar.size.width * 0.75);
                 press(w, cx, point(px(second), px(19.)), button, 1);
@@ -2094,7 +2573,10 @@ impl Check {
                     );
                     let root = self.root.read(cx);
                     ensure!(
-                        root.nav.tabs[slot] == original[1]
+                        root.nav.tabs == original
+                            && app(cx)
+                                .tab_dock
+                                .is_some_and(|d| d.insert_index.min(1) == slot)
                             && matches!(root.drag, Some(Drag::Tab(d)) if d.started && !d.detach),
                         "水平重排或插入目标失效：x={x}, before={original:?}, after={:?}, drag={}",
                         root.nav.tabs,
@@ -2325,16 +2807,9 @@ impl Check {
                 // 菜单会按文档能力与可用高度重新排列，命中真实按钮而不是猜测行号。
                 let path = s.meta.path.clone();
                 self.root.update(cx, |v, cx| check_popup(v, &path, w, cx))?;
-                // 最后一行「更多」可用方向键进退；再用鼠标进入「显示」恢复栏。
-                shortcut(w, cx, "up");
-                shortcut(w, cx, "right");
-                draw(w, cx);
-                shortcut(w, cx, "left");
-                draw(w, cx);
+                // 更多仍是同级父面板，底栏开关可直接进入，不再经过“显示”翻页。
                 let probe = self.root.read(cx).probes.clone();
                 click(w, cx, probe[MORE].get().center());
-                draw(w, cx);
-                click(w, cx, probe[DISPLAY].get().center());
                 draw(w, cx);
                 let position = self.root.read(cx).probes[MENU_HUD].get().center();
                 w.dispatch_event(
@@ -2423,7 +2898,7 @@ impl Check {
                 );
                 // 在徽章正下方派发中键，必须穿透到抓手。
                 let p = point(
-                    w.viewport_size().width - px(root.rail_width() + 42.),
+                    root.chrome.content.bounds().right() - px(42.),
                     w.viewport_size().height - px(34.),
                 );
                 press(w, cx, p, MouseButton::Middle, 1);
@@ -2793,9 +3268,15 @@ impl Check {
             28 => {
                 // 点高亮行第二个圆点。标注笔记和书籍均在本次临时目录内。
                 let n = app(cx).notes.list(&s.meta).len();
-                for key in ["down", "down", "down", "right", "down", "left"] {
+                // PDF 不可剪切/粘贴：高亮紧随复制。确认真正进出色板子级，而非关闭整个菜单。
+                for key in ["down", "down", "right"] {
                     shortcut(w, cx, key);
                 }
+                ensure!(self.root.read(cx).menu_depth() == 2, "没有进入高亮色板");
+                for key in ["down", "left"] {
+                    shortcut(w, cx, key);
+                }
+                ensure!(self.root.read(cx).menu_depth() == 1);
                 draw(w, cx);
                 let p = self.root.read(cx).probes[MENU_SAGE].get().center();
                 press(w, cx, p, MouseButton::Left, 1);
@@ -2835,11 +3316,11 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    (s.dimensions.0 + 12. - f32::from(w.viewport_size().width) as f64).abs() < 1.,
+                    (s.dimensions.0 + 12. - root.chrome.pane_host.w as f64).abs() < 1.,
                     "常规轨未预留宽度"
                 );
                 let p = point(
-                    w.viewport_size().width - px(6.),
+                    root.chrome.pane_host.bounds().right() - px(6.),
                     px(root.header(cx) + s.dimensions.1 as f32 * 0.5),
                 );
                 press(w, cx, p, MouseButton::Left, 1);
@@ -2862,7 +3343,7 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    (s.dimensions.0 + 86. - f32::from(w.viewport_size().width) as f64).abs() < 1.,
+                    (s.dimensions.0 + 86. - root.chrome.pane_host.w as f64).abs() < 1.,
                     "缩略轨未预留宽度"
                 );
                 ensure!(
@@ -2870,7 +3351,7 @@ impl Check {
                         && s.rail_range.len() <= (s.dimensions.1 / 72.).ceil() as usize + 2
                 );
                 let p = point(
-                    w.viewport_size().width - px(30.),
+                    root.chrome.pane_host.bounds().right() - px(30.),
                     px(root.header(cx) + s.dimensions.1 as f32 * 0.5),
                 );
                 press(w, cx, p, MouseButton::Left, 1);
@@ -2890,7 +3371,7 @@ impl Check {
             }
             26 => {
                 let p = point(
-                    w.viewport_size().width - px(30.),
+                    root.chrome.pane_host.bounds().right() - px(30.),
                     px(root.header(cx) + s.dimensions.1 as f32 * 0.5 - 145.),
                 );
                 let mid = (s.layout.bounds(s.view.zoom()).height - s.dimensions.1) * 0.5;
@@ -2923,8 +3404,7 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    (s.dimensions.0 + 268. + 86. - f32::from(w.viewport_size().width) as f64).abs()
-                        < 1.,
+                    (s.dimensions.0 + 268. + 86. - root.chrome.pane_host.w as f64).abs() < 1.,
                     "侧栏和 Minimap 的实际占宽不正确"
                 );
                 self.root
@@ -2954,7 +3434,7 @@ impl Check {
                 }
                 let actual = [root.probes[SETTINGS].get(), root.probes[CLOSE].get()];
                 check_title(root, w)?;
-                let trigger = root.view_anchor.get();
+                let trigger = root.probes[VIEW_PATH].get();
                 ensure!(
                     trigger.size.width > px(0.) && trigger.right() < target.width,
                     "顶栏视图按钮越界：{trigger:?}"
@@ -3312,7 +3792,7 @@ impl Check {
                     "翻页未唤回默认底栏"
                 );
                 println!("开书静默、收起不改策略、移离重入、翻页开关与常显恢复 OK");
-                click(w, cx, root.view_anchor.get().center());
+                self.tool(VIEW_PATH, w, cx)?;
                 self.stage = 78;
             }
             78..=82 => {
@@ -3366,7 +3846,7 @@ impl Check {
                 if s.motion.is_some() {
                     return Ok(false);
                 }
-                click(w, cx, root.view_anchor.get().center());
+                self.tool(VIEW_PATH, w, cx)?;
                 self.stage = if self.stage == 83 { 79 } else { 80 };
             }
             85 => {
@@ -3457,7 +3937,7 @@ impl Check {
                     !self.root.read(cx).hud_dismissed && self.root.read(cx).modal == Modal::Page
                 );
                 shortcut(w, cx, "escape");
-                click(w, cx, self.root.read(cx).view_anchor.get().center());
+                self.tool(VIEW_PATH, w, cx)?;
                 self.stage = 89;
             }
             89 => {
@@ -3547,9 +4027,19 @@ impl Check {
                         .as_ref()
                         .is_some_and(|s| s.ids == [id, peer])
                 );
-                let size = w.viewport_size();
-                let mid = point(size.width * 0.5, size.height * 0.5);
-                let dest = point(size.width * 0.62, mid.y);
+                // 切换轴只重排宿主矩形，不能销毁两份独立视口。按 pane_host 实测中心抓分隔线。
+                shortcut(w, cx, "ctrl-shift-,");
+                draw(w, cx);
+                ensure!(
+                    self.root
+                        .read(cx)
+                        .split
+                        .as_ref()
+                        .is_some_and(|s| s.ids == [id, peer])
+                );
+                let host = self.root.read(cx).chrome.pane_host.bounds();
+                let mid = host.center();
+                let dest = point(host.left() + host.size.width * 0.62, mid.y);
                 hover(w, cx, mid);
                 press(w, cx, mid, MouseButton::Left, 1);
                 drag_tab(w, cx, dest);
@@ -3558,6 +4048,17 @@ impl Check {
                 ensure!(
                     doc(cx, id).dimensions.0 > doc(cx, peer).dimensions.0,
                     "两份 PDF 没有各自调整宽度"
+                );
+                shortcut(w, cx, "ctrl-shift-,");
+                draw(w, cx);
+                ensure!(
+                    self.root.read(cx).nav.active == Some(id)
+                        && self
+                            .root
+                            .read(cx)
+                            .split
+                            .as_ref()
+                            .is_some_and(|s| s.ids == [id, peer])
                 );
                 self.stage = 123;
             }
@@ -3621,11 +4122,30 @@ impl Check {
                     this.act(Cmd::Prefer(Preference::Position), w, cx);
                     this.act(Cmd::Prefer(Preference::OpenWindow(true)), w, cx);
                     state(cx).config.keep_open_files = true;
-                    state(cx)
-                        .config
-                        .store_session(vec![missing, path, other], 1);
+                    // 与前两签同路径，缺失项也位于组内。检查按原 ordinal 归组而不是按路径匹配。
+                    state(cx).config.store_snapshot(config::LastSession {
+                        files: vec![missing, path, other],
+                        active: 1,
+                        groups: vec![config::SavedRun {
+                            first: 0,
+                            len: 3,
+                            title: "恢复组".into(),
+                            collapsed: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
                     let session = app(cx).config.startup(vec![]);
-                    this.load_tabs(session.files, Some(session.active), w, cx);
+                    let mut slots = tabbar::model::Restore::default();
+                    slots.runs = session.groups;
+                    this.load_batch(
+                        session.files,
+                        Some(session.active),
+                        tree::OpenAt::Normal,
+                        slots,
+                        w,
+                        cx,
+                    );
                 });
                 self.stage = 19;
             }
@@ -3643,6 +4163,11 @@ impl Check {
                 let session = &app(cx).config.last_session;
                 ensure!(
                     session.active == 2
+                        && session.windows.len() == 1
+                        && session.groups.len() == 1
+                        && session.groups[0].first == 2
+                        && session.groups[0].len == 2
+                        && session.groups[0].collapsed
                         && session.files.len() == 4
                         && session.files[3] == self.transfer.as_ref().unwrap().1.path
                 );
@@ -3692,7 +4217,15 @@ pub fn verify_exit(path: &Path) -> anyhow::Result<()> {
     );
     let session = config.startup(vec![]);
     anyhow::ensure!(
-        config.close_to_tray && session.files.len() == 6 && session.active == 5,
+        config.close_to_tray
+            && session.files.len() == 6
+            && session.active == 5
+            && session.windows.iter().map(|w| w.len).eq([4, 1, 1])
+            && session.groups.len() == 1
+            && session.groups[0].title == "恢复组"
+            && session.groups[0].first == 2
+            && session.groups[0].len == 2
+            && session.groups[0].collapsed,
         "退出快照错误：{session:?}"
     );
     let first = &session.files[0];
@@ -3705,7 +4238,7 @@ pub fn verify_exit(path: &Path) -> anyhow::Result<()> {
                 .eq([first, first, first, second, second, first]),
         "退出标签顺序不符"
     );
-    println!("Ctrl+Q 三窗退出，6 个标签、顺序与活动项已从隔离 settings.toml 回读");
+    println!("Ctrl+Q 三窗退出，6 个标签、分组、窗口段、顺序与活动项已从隔离 settings.toml 回读");
     Ok(())
 }
 
@@ -3774,6 +4307,9 @@ impl TextCheck {
         ensure!(v.message.is_none(), "打开失败：{:?}", v.message);
         let id = v.nav.active.unwrap();
         let entry = tab(cx, id);
+        if self.stage >= 60 {
+            return text_view::smoke::step(&mut self.stage, root, id, w, cx);
+        }
         match self.stage {
             0 => {
                 ensure!(v.nav.tabs.len() == 5, "请提供一份 Markdown 长文和一本 PDF");
@@ -4272,10 +4808,13 @@ impl TextCheck {
                 root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
                 w.refresh();
                 w.draw(cx).clear(cx);
+                // Phase D 起右侧可能还有扩展启动栏，轨道只占 pane_host，不能拿整窗宽度验收。
+                let chrome = root.read(cx).chrome;
                 ensure!(
                     root.read(cx).rail_width() == 86.
+                        && chrome.rail_width() == 86.
                         && tab(cx, id).flow().unwrap().list.viewport_bounds().right()
-                            == w.viewport_size().width - px(86.)
+                            == chrome.pane_host.bounds().right() - px(86.)
                 );
                 shortcut(w, cx, "pagedown");
             }
@@ -4357,7 +4896,11 @@ impl TextCheck {
                 if self.frames.is_empty() {
                     let list = s.flow.list.clone();
                     let b = list.viewport_bounds();
-                    ensure!(b.right() == w.viewport_size().width - px(12.));
+                    ensure!(
+                        root.read(cx).chrome.rail_width() == 12.
+                            && b.right()
+                                == root.read(cx).chrome.pane_host.bounds().right() - px(12.)
+                    );
                     scroll(w, cx, false, -1.);
                     ensure!(tab(cx, id).flow().unwrap().motion.running());
                     let p = b.center();
@@ -4409,7 +4952,7 @@ impl TextCheck {
                     root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
                     w.refresh();
                     w.draw(cx).clear(cx);
-                    let mid = point(w.viewport_size().width - px(45.), p.y);
+                    let mid = point(root.read(cx).chrome.rail.unwrap().bounds().center().x, p.y);
                     press(w, cx, mid, MouseButton::Left, 1);
                     ensure!(matches!(root.read(cx).drag, Some(Drag::FlowRail(_))));
                     let dest = point(mid.x, b.top() + b.size.height * 0.2);
@@ -4553,13 +5096,27 @@ impl TextCheck {
                 );
                 let n = s.flow.hits.len();
                 let viewport = s.flow.list.viewport_bounds();
-                click(w, cx, viewport.center());
+                // 长文中间可能正好是 details、插图重试或代码操作栏；用实际可见正文做点击测试。
+                let word = s
+                    .flow
+                    .geometry
+                    .borrow()
+                    .iter()
+                    .filter(|h| h.line.len() > 4)
+                    .map(|h| h.origin + point(px(10.), h.height * 0.5))
+                    .filter(|p| viewport.contains(p))
+                    .min_by_key(|p| f32::from((p.y - viewport.center().y).abs()) as usize)
+                    .ok_or_else(|| anyhow::anyhow!("查找没有生成可点击正文"))?;
+                click(w, cx, word);
                 draw(w, cx);
                 ensure!(
                     root.read(cx).find_open(cx)
                         && root.read(cx).modal == Modal::None
                         && tab(cx, id).text().unwrap().flow.hits.len() == n,
-                    "点击正文后未保留搜索"
+                    "点击正文后未保留搜索：open={} modal={:?} hits={} / {n}",
+                    root.read(cx).find_open(cx),
+                    root.read(cx).modal,
+                    tab(cx, id).flow().unwrap().hits.len()
                 );
                 root.update(cx, |v, cx| v.act(Cmd::FindList, w, cx));
                 draw(w, cx);
@@ -4780,28 +5337,36 @@ impl TextCheck {
                     return Ok(false);
                 };
                 let p = v.probes[ACTIVE_DOT].get().center() - point(px(32.), px(0.));
-                // 隐藏 HWND 往往按系统默认步长层叠；取下缘热区，避开源窗重排区。
-                let end = other.update(cx, |_, other, _| on_bar(w, other, 130., 60.))?;
+                // 空栏同样使用本帧的 StripLayout。固定 y=60 已不在 Phase D 的水平热区内。
+                let dest = other.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
+                let bar = dest.read(cx).strip.bounds();
+                let end = other.update(cx, |_, other, _| {
+                    // 隐藏窗口由 Windows 级联，两栏重叠时本窗优先。选择目标栏露出的那一端。
+                    let x = f32::from(bar.left()) + 4.;
+                    let top = on_bar(w, other, x, f32::from(bar.top()) + 2.);
+                    let bottom = on_bar(w, other, x, 54.);
+                    if top.y < px(0.) { top } else { bottom }
+                })?;
                 press(w, cx, p, MouseButton::Left, 1);
                 drag_tab(w, cx, end);
                 ensure!(
                     app(cx)
                         .tab_dock
-                        .is_some_and(|d| d.insert_index == 0 && d.tab_id == id),
-                    "空窗未命中：{p:?} → {end:?}"
+                        .is_some_and(|d| d.target_window == other.window_id()
+                            && d.column.is_none()
+                            && d.insert_index == 0
+                            && d.tab_id == id),
+                    "空窗未命中：{p:?} → {end:?}，{:?}",
+                    app(cx).tab_dock
                 );
                 other.update(cx, |_, w, cx| draw(w, cx))?;
-                let dest = other.downcast::<WorkspaceWindow>().unwrap().entity(cx)?;
                 ensure!(dest.read(cx).probes[DOCK_LINE].get().size.width == px(3.));
                 shortcut(w, cx, "escape");
                 release(w, cx, end, 1);
                 draw(w, cx);
                 press(w, cx, p, MouseButton::Right, 1);
                 draw(w, cx);
-                let group = root.read(cx).probes[MOVE_TAB].get();
-                ensure!(group.size.height > px(0.));
-                click(w, cx, group.center());
-                draw(w, cx);
+                // 高频合并已经直出，不需要展开“移动”分组。
                 let menu = root.read(cx).probes[MERGE_TAB].get();
                 ensure!(menu.size.height > px(0.), "标签右键没有合并入口");
                 click(w, cx, menu.center());
@@ -4882,7 +5447,10 @@ impl TextCheck {
                 );
                 ensure!(std::fs::read_to_string(entry.path().unwrap())? == "替换插入完成");
                 println!("Rhai 上下文、动作队列、主题、配置、命令、三类文档钩子与日志 OK");
-                return Ok(true);
+                text_view::smoke::start(root, w, cx)?;
+                self.stage = 60;
+                self.start = Instant::now();
+                return Ok(false);
             }
         }
 

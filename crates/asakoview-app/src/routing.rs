@@ -117,47 +117,90 @@ pub fn owner(c: &AppConfig, path: &Path) -> Option<String> {
 
 // 0.12 的收藏分组只迁移一次。复制路径，之后两边编辑互不影响。
 pub fn migrate(c: &mut AppConfig) {
+    let legacy: Vec<_> = c
+        .favorites
+        .iter_mut()
+        .filter(|g| g.workspace)
+        .map(|g| {
+            g.workspace = false;
+            (g.name.clone(), g.paths.clone())
+        })
+        .collect();
     let mut upgraded = false;
-    for group in &mut c.favorites {
-        if std::mem::take(&mut group.workspace)
-            && !c.workspaces.iter().any(|s| s.name == group.name)
-        {
-            let mut prefs = c.ordinary.clone();
-            prefs.keep_open_files = true;
-            prefs.restore_last_session = true;
-            prefs.resume_on_start = false;
-            prefs.last_session = Default::default();
-            c.workspaces.push(asakoview_core::config::Workspace {
-                name: group.name.clone(),
-                paths: group.paths.clone(),
-                prefs,
-            });
-            upgraded = true;
+    for (name, paths) in legacy {
+        if c.workspaces.iter().any(|g| g.name == name) {
+            continue;
         }
+        // 旧版分组强制记住并恢复会话，母版不同才需补差；其余字段留空。
+        c.add_workspace(&name, paths);
+        for (key, enabled) in [
+            ("keep_open_files", c.keep_open_files),
+            ("restore_last_session", c.restore_last_session),
+        ] {
+            if !enabled {
+                c.set_leaf(Some(&name), key, true).expect("迁移会话开关");
+            }
+        }
+        upgraded = true;
     }
     if upgraded && c.keep_open_files {
         let previous = std::mem::take(&mut c.last_session);
-        for (index, path) in previous.files.into_iter().enumerate() {
-            let name = owner(c, &path);
+        let mut scopes: HashMap<Option<String>, Vec<usize>> = HashMap::new();
+        for (index, path) in previous.files.iter().enumerate() {
+            let name = owner(c, path);
             if index == previous.active {
                 c.focused_workspace.clone_from(&name);
             }
+            scopes.entry(name).or_default().push(index);
+        }
+        for (name, indices) in scopes {
             let prefs = c.prefs_mut(name.as_deref());
             prefs.resume_on_start = true;
-            if index == previous.active {
-                prefs.last_session.active = prefs.last_session.files.len();
-            }
-            prefs.last_session.files.push(path);
+            prefs.store_snapshot(previous.project_indices(&indices));
         }
     }
 }
 
 #[derive(Default)]
 struct Batch {
+    windows: Vec<config::SavedSegment>,
+    slots: tabbar::model::Restore,
     name: Option<String>,
     paths: Vec<PathBuf>,
     active: Option<usize>,
     separate: bool,
+}
+// 旧版无窗口段时整批恢复；段内重新编号，焦点窗最后呈现。未覆盖区间也不能丢文件。
+fn segments(name: Option<String>, saved: config::LastSession) -> Vec<Batch> {
+    let multi = !saved.windows.is_empty();
+    let mut parts = vec![];
+    let mut start = 0;
+    for w in &saved.windows {
+        if start < w.first {
+            parts.push((start, w.first, None, false));
+        }
+        start = w.first + w.len;
+        parts.push((w.first, start, w.active, w.focused));
+    }
+    if start < saved.files.len() || parts.is_empty() {
+        parts.push((start, saved.files.len(), None, false));
+    }
+    parts.sort_by_key(|p| p.3);
+    parts
+        .into_iter()
+        .map(|(a, b, active, _)| {
+            let projected = saved.project_indices(&(a..b).collect::<Vec<_>>());
+            let mut batch = Batch {
+                name: name.clone(),
+                paths: projected.files,
+                active: Some(active.map_or(projected.active, |i| i - a)),
+                separate: multi,
+                ..Default::default()
+            };
+            batch.slots.runs = projected.groups;
+            batch
+        })
+        .collect()
 }
 fn resume(c: &AppConfig) -> Vec<Batch> {
     let mut groups = vec![];
@@ -173,12 +216,7 @@ fn resume(c: &AppConfig) -> Vec<Batch> {
         if !saved.files.is_empty()
             || (name.is_some() && p.keep_open_files && p.restore_last_session)
         {
-            groups.push(Batch {
-                name,
-                paths: saved.files,
-                active: Some(saved.active),
-                ..Default::default()
-            });
+            groups.extend(segments(name, saved));
         }
     }
     groups.sort_by_key(|b| b.name == c.focused_workspace);
@@ -237,6 +275,8 @@ fn prepare(c: &AppConfig, b: &mut Batch, already_open: bool) {
     if b.paths.iter().any(|p| DocumentKind::from_path(p).is_none()) {
         return;
     }
+    b.windows = saved.windows;
+    b.slots.runs = saved.groups;
     let requested = std::mem::replace(&mut b.paths, saved.files);
     b.active = Some(saved.active);
     for path in requested {
@@ -250,6 +290,16 @@ fn prepare(c: &AppConfig, b: &mut Batch, already_open: bool) {
                 b.paths.len() - 1
             });
         b.active = Some(index);
+        if let Some(last) = b.windows.last_mut() {
+            // 用户显式打开的新文件附到最后一段；已有同路径签只改相应段的活动项。
+            last.len = b.paths.len() - last.first;
+            for segment in &mut b.windows {
+                segment.focused = (segment.first..segment.first + segment.len).contains(&index);
+                if segment.focused {
+                    segment.active = Some(index);
+                }
+            }
+        }
     }
 }
 
@@ -292,7 +342,7 @@ fn deliver(
     } else if !b.separate || r.ordinary.is_none() {
         r.ordinary = Some(id);
     }
-    for path in dirs.iter().cloned() {
+    for path in dirs.iter().filter(|_| b.active.is_none()).cloned() {
         if let Some(&tab_id) = view.nav.tabs.iter().find(|&&i| {
             let item = tab(cx, i);
             matches!(item.content, TabContent::Home)
@@ -330,7 +380,14 @@ fn deliver(
             view.activate(tab_id, w, cx);
         }
     }
-    view.load_at(b.paths, b.active, tree::OpenAt::Folders(dirs), w, cx);
+    view.load_batch(
+        b.paths,
+        b.active,
+        tree::OpenAt::Folders(dirs),
+        b.slots,
+        w,
+        cx,
+    );
     cx.notify();
 }
 
@@ -417,7 +474,7 @@ pub fn start(
                 continue;
             }
             if let Intent::Settings(page) = job.intent {
-                show_settings(job.group, page, cx).await;
+                show_settings(job.group, page, None, cx).await;
                 continue;
             }
             // 经典菜单多选可能逐张启动进程；首项不等待，后续只追加到原有且尚未操作的队列。
@@ -458,7 +515,8 @@ pub fn start(
                     batches(&app(cx).config, job)
                 }
             });
-            for mut b in groups {
+            let mut queue = std::collections::VecDeque::from(groups);
+            while let Some(mut b) = queue.pop_front() {
                 if !cx.update(|cx| {
                     let a = app(cx);
                     if let Some(name) = &b.name
@@ -472,29 +530,64 @@ pub fn start(
                 }) {
                     continue;
                 }
+                if b.windows.len() > 1 {
+                    // 手动重开多窗工作区与冷启动走同一投影；已经拆过的批次不再二次拆分。
+                    let snapshot = config::LastSession {
+                        files: b.paths,
+                        active: b.active.unwrap_or(0),
+                        windows: b.windows,
+                        groups: b.slots.runs,
+                    };
+                    for part in segments(b.name, snapshot).into_iter().rev() {
+                        queue.push_front(part);
+                    }
+                    continue;
+                }
                 let minimized = startup && hidden;
                 let dirs = if !b.paths.is_empty() {
                     let paths = std::mem::take(&mut b.paths);
                     let active = b.active;
-                    let (dirs, files, active) = cx
+                    let runs = std::mem::take(&mut b.slots.runs);
+                    let (dirs, files, positions, active, runs) = cx
                         .background_spawn(async move {
+                            // 清理确实丢失的成员时同时投影组和活动项。读盘竞态仍由 load_batch 的原序号保护。
+                            let (paths, active, runs) = if let Some(active) = active {
+                                let kept = paths
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, p)| p.exists())
+                                    .map(|(i, _)| i)
+                                    .collect::<Vec<_>>();
+                                let saved = config::LastSession {
+                                    files: paths,
+                                    active,
+                                    groups: runs,
+                                    ..Default::default()
+                                }
+                                .project_indices(&kept);
+                                (saved.files, Some(saved.active), saved.groups)
+                            } else {
+                                (paths, None, runs)
+                            };
                             let mut dirs = vec![];
                             let mut files = vec![];
-                            let mut slot = active.map(|_| 0);
+                            let mut positions = HashSet::new();
                             for (i, p) in paths.into_iter().enumerate() {
                                 if p.is_dir() {
-                                    dirs.push(p);
-                                } else {
-                                    if active == Some(i) {
-                                        slot = Some(files.len());
+                                    dirs.push(p.clone());
+                                    if active.is_none() {
+                                        continue;
                                     }
-                                    files.push(p);
+                                    positions.insert(i);
                                 }
+                                files.push(p);
                             }
-                            (dirs, files, slot)
+                            (dirs, files, positions, active, runs)
                         })
                         .await;
+                    b.slots.runs = runs;
                     b.active = active;
+                    b.slots.directories = positions;
                     b.paths = files;
                     dirs
                 } else {
@@ -589,6 +682,54 @@ mod tests {
         assert_eq!(b.paths.len(), 1);
     }
 
+    #[test]
+    fn split_duplicate_paths_into_focused_segments() {
+        let s = config::LastSession {
+            files: vec![
+                "a.pdf".into(),
+                "folder".into(),
+                "a.pdf".into(),
+                "missing".into(),
+            ],
+            active: 0,
+            groups: vec![
+                config::SavedRun {
+                    first: 0,
+                    len: 2,
+                    ..Default::default()
+                },
+                config::SavedRun {
+                    first: 2,
+                    len: 2,
+                    ..Default::default()
+                },
+            ],
+            windows: vec![
+                config::SavedSegment {
+                    first: 0,
+                    len: 2,
+                    active: Some(0),
+                    focused: true,
+                },
+                config::SavedSegment {
+                    first: 2,
+                    len: 2,
+                    active: Some(3),
+                    focused: false,
+                },
+            ],
+        };
+        let batches = segments(None, s);
+        assert_eq!(batches.len(), 2);
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.separate && b.slots.runs[0].first == 0)
+        );
+        assert_eq!(batches[0].active, Some(1));
+        assert_eq!(batches[1].active, Some(0));
+        assert_eq!(batches[1].paths[1], PathBuf::from("folder"));
+    }
     #[test]
     fn legacy_favorites_split_once_without_aliasing() {
         let mut c = AppConfig::default();

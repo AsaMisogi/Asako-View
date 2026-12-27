@@ -345,6 +345,7 @@ impl Ui {
                 update(Cmd::Prefer(Preference::FileZoom), c.pictures.keep_file_zoom);
                 update(Cmd::Wrap, c.source_word_wrap);
                 update(Cmd::LineNumbers, c.reading_line_numbers);
+                update(Cmd::MarkdownLimitImages, c.markdown_limit_images);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
                 update(Cmd::Invert, c.dark_invert);
                 update(Cmd::Swap, c.swap_wheel_zoom);
@@ -375,7 +376,10 @@ impl Ui {
                 Cmd::Update(updates::Action::AutoCheck),
                 app(cx).config.check_updates,
             ),
-            Some(SettingsPage::Components | SettingsPage::Associations) | None => {}
+            Some(
+                SettingsPage::Components | SettingsPage::Associations | SettingsPage::Workbench,
+            )
+            | None => {}
         }
         self.switches.truncate(index);
     }

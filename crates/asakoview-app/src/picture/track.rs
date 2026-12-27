@@ -15,6 +15,11 @@ impl StripGeometry {
         (controls::strip_fraction(self.fraction(x), rtl) * n.saturating_sub(1) as f32).round()
             as usize
     }
+    /// 在轨道坐标里取相对当前滑块的拖向，RTL 的向左才是前进。
+    /// 必须在切换目标之前采样，不能由缓存页或最后一次上屏的下标猜方向。
+    pub(super) fn forward(self, x: Pixels, progress: f32, rtl: bool) -> bool {
+        (x > self.thumb(progress, rtl)) != rtl
+    }
     fn thumb(self, f: f32, rtl: bool) -> Pixels {
         self.track.left() + self.track.size.width * controls::strip_fraction(f, rtl)
     }
@@ -310,8 +315,8 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let family = mono_family(cx);
         let font_px = 12.5 * prefs(cx).ui_font_scale;
-        let left = px(self.sidebar_width() + self.extensions.insets.0 + 8.);
-        let right = px(self.extensions.insets.1 + 8.);
+        let left = px(self.chrome.content.x + 8.);
+        let right = px(self.chrome.right() + 8.);
         // canvas 直接画，不创建遮挡层、tooltip 延时或鼠标命中框。
         Some(
             gpui::canvas(
@@ -419,6 +424,8 @@ mod tests {
             track: Bounds::new(point(px(186.25), px(650.)), size(px(482.5), px(20.))),
         };
         for rtl in [false, true] {
+            assert_eq!(g.forward(px(640.), 0.5, rtl), !rtl);
+            assert_eq!(g.forward(px(191.), 0.5, rtl), rtl);
             for i in 0..225 {
                 assert_eq!(g.index(g.thumb(i as f32 / 224., rtl), 225, rtl), i);
             }

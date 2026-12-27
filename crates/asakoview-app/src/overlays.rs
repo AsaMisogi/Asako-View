@@ -6,6 +6,7 @@ mod components_page;
 pub(crate) mod context;
 pub(crate) mod market_page;
 mod settings;
+pub(crate) mod workbench;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 /// 退场层只读最后一帧的内容。禁止给它注册命中、滚动、编辑器或提示。
@@ -193,28 +194,6 @@ impl<'a> Menu<'a> {
             )
             .on_click(cx.listener(catalog_click(cmd, cx)));
         self.items.push(item.into_any_element());
-    }
-    fn panel(self, p: Point<Pixels>, w: &Window) -> Div {
-        let dims = w.viewport_size();
-        let width =
-            px(262. * (w.rem_size() / px(16.)).max(1.)).min((dims.width - px(16.)).max(px(1.)));
-        let h = self.height.min((f32::from(dims.height) - 30.).max(1.));
-        panel(self.theme)
-            .absolute()
-            .w(width)
-            .p(px(6.))
-            .left(p.x.min(dims.width - width - px(8.)).max(px(8.)))
-            .top(p.y.min(dims.height - px(h + 22.)).max(px(8.)))
-            .child(
-                col()
-                    .children(self.items)
-                    .id("context-options")
-                    .when(self.owner.modal != Modal::FileMenu, |d| {
-                        d.track_scroll(&self.owner.popup.scroll)
-                    })
-                    .max_h(px(h))
-                    .overflow_y_scroll(),
-            )
     }
 }
 impl WorkspaceWindow {
@@ -659,7 +638,7 @@ impl WorkspaceWindow {
                 ))
                 .absolute()
                 .bottom(px(20.))
-                .right(px(self.rail_width() + self.find_width + 20.))
+                .right(px(self.chrome.right() + 20.))
                 .text_size(ui_size(14.))
                 .text_color(t.surface)
                 .bg(t.ink)
@@ -686,8 +665,7 @@ impl WorkspaceWindow {
             return;
         }
         let viewport = w.viewport_size();
-        let center =
-            (viewport.width + px(self.sidebar_width() - self.rail_width() - self.find_width)) / 2.;
+        let center = self.chrome.content.bounds().center().x;
         // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
         let margin = if self.hud_state.near { 32. } else { 0. };
         if self
@@ -696,11 +674,7 @@ impl WorkspaceWindow {
             .is_some_and(|id| tab(cx, id).picture().is_some())
             && !prefs(cx).pictures.classic_bar
         {
-            let (left, right) = self.extensions.insets;
-            let left = self.sidebar_width() + left;
-            let width = f32::from(viewport.width) - left - right;
-            let span = picture::floating_span(width);
-            let center = px(left + width * 0.5);
+            let span = picture::floating_span(self.chrome.content.w);
             let (start, end, top) = self.tracks.geometry(0).map_or(
                 (
                     center - px(span / 2.),
@@ -723,7 +697,7 @@ impl WorkspaceWindow {
             );
             return;
         }
-        let near = pos.x >= px(self.sidebar_width())
+        let near = pos.x >= px(self.chrome.content.x)
             && (pos.x - center).abs() < px(320. + margin)
             && pos.y >= viewport.height - px(86. + margin);
         self.set_near(near, cx);
@@ -833,6 +807,35 @@ impl WorkspaceWindow {
     pub(crate) fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
         let t = theme(cx);
         let v = self.ui.switch(cmd, on);
+        // 蓝点在实际开关旁就能还原；组合项和未展示的偏好仍可在页首按叶子还原。
+        let inherited = live
+            && self.modal == Modal::Settings
+            && app(cx).routing.scope(self.entity_id).is_some();
+        let leaf = match cmd {
+            Cmd::Prefer(p) => match p {
+                Preference::EditImageWindow => "edit_image_in_new_window",
+                Preference::RotationZoom => "pictures.keep_rotation_zoom",
+                Preference::FileZoom => "pictures.keep_file_zoom",
+                Preference::FitMargin => "pictures.fit_margin",
+                Preference::WindowShadow => "window_shadow",
+                Preference::ReduceMotion => "reduce_motion",
+                Preference::DoubleClickClose => "double_click_close",
+                Preference::Recent => "show_recent_on_home",
+                Preference::KeepFiles => "keep_open_files",
+                Preference::Restore => "restore_last_session",
+                Preference::Position => "restore_reading_position",
+                _ => "",
+            },
+            Cmd::FollowSystemTheme => "follow_system_theme",
+            Cmd::AutoHud => "show_hud_on_page_change",
+            Cmd::Swap => "swap_wheel_zoom",
+            Cmd::FreeAnchor => "free_zoom_anchor",
+            Cmd::Wrap => "source_word_wrap",
+            Cmd::LineNumbers => "reading_line_numbers",
+            Cmd::MarkdownLimitImages => "markdown_limit_images",
+            Cmd::Invert => "dark_invert",
+            _ => "",
+        };
         row()
             .relative()
             .flex_none()
@@ -841,6 +844,44 @@ impl WorkspaceWindow {
             .h(px(21.))
             .rounded_full()
             .bg(mix(mix(t.line, t.muted, 0.46), t.accent, v))
+            .when(inherited && !leaf.is_empty(), |r| {
+                let changed = prefs(cx).state.overrides.fields.contains_key(leaf);
+                r.child(
+                    row()
+                        .absolute()
+                        .id("inherit")
+                        .right(px(40.))
+                        .size(px(21.))
+                        .rounded_full()
+                        .justify_center()
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                Tip::text(
+                                    if changed {
+                                        tr("还原为跟随默认")
+                                    } else {
+                                        tr("跟随默认")
+                                    }
+                                    .into(),
+                                )
+                            })
+                            .into()
+                        })
+                        .when(changed, |d| {
+                            d.hover(move |s| s.bg(t.soft))
+                                .child(icon("restore", 14.).text_color(rgb(0x368ce6)))
+                        })
+                        .when(!changed, |d| {
+                            d.child(div().size(px(6.)).rounded_full().bg(t.line))
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            if changed {
+                                v.clear_fields(&[leaf.to_owned()], cx);
+                            }
+                        })),
+                )
+            })
             .when(live, |r| {
                 r.cursor_pointer()
                     .hover(|s| s.opacity(0.88))
@@ -858,12 +899,8 @@ impl WorkspaceWindow {
                     .shadow_sm(),
             )
     }
-    fn compact_hud(&self, w: &Window) -> bool {
-        f32::from(w.viewport_size().width)
-            - self.sidebar_width()
-            - self.rail_width()
-            - self.find_width
-            < 550.
+    fn compact_hud(&self, _: &Window) -> bool {
+        self.chrome.content.w < 550.
     }
     pub fn hud(&self, id: TabId, v: &ViewportState, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
@@ -1060,8 +1097,8 @@ impl WorkspaceWindow {
         );
         row()
             .absolute()
-            .left(px(self.sidebar_width()))
-            .right(px(self.rail_width() + self.find_width))
+            .left(px(self.chrome.content.x))
+            .right(px(self.chrome.right()))
             .bottom(px(20.))
             .justify_center()
             .child(pill)
@@ -1375,6 +1412,14 @@ impl WorkspaceWindow {
     pub fn commands(&self, cx: &App) -> Vec<Action> {
         use Cmd::*;
         let mut items = vec![
+            (
+                ToggleVerticalTabs,
+                tr("垂直标签页"),
+                "vertical tabs",
+                "Ctrl+Shift+,",
+            ),
+            (AllTabs, tr("全部标签与整理"), "search tabs", ""),
+            (SmartTabs, tr("智能分组"), "smart groups", ""),
             (Workspaces, tr("管理工作区"), "workspace", ""),
             (Favorites, tr("收藏夹"), "favorites", "Ctrl+D"),
             (Borderless, tr("切换无边框"), "borderless", "F10"),
@@ -1796,6 +1841,8 @@ impl WorkspaceWindow {
         if matches!(self.modal, Modal::Bars(_)) {
             match self.popup.parent() {
                 Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
+                Modal::Group(g) => root = root.child(self.group_panel(g, w, cx)),
+                Modal::AllTabs => root = root.child(self.tabs_panel(w, cx)),
                 Modal::Workspaces => root = root.child(self.workspace_panel(w, cx)),
                 _ => {}
             }
@@ -1803,7 +1850,9 @@ impl WorkspaceWindow {
         if dark
             || matches!(
                 self.modal,
-                Modal::Tab(..)
+                Modal::AllTabs
+                    | Modal::Group(_)
+                    | Modal::Tab(..)
                     | Modal::Bars(_)
                     | Modal::Recent(_)
                     | Modal::Presets
@@ -1835,6 +1884,15 @@ impl WorkspaceWindow {
                         }
                     }),
                 );
+            }
+            if matches!(
+                self.modal,
+                Modal::Bars(_) | Modal::Recent(_) | Modal::Tab(..)
+            ) {
+                backdrop =
+                    backdrop.on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, _, cx| {
+                        v.menu_motion(e.position, None, cx)
+                    }));
             }
             root = root.child(backdrop);
         }
@@ -1900,17 +1958,12 @@ impl WorkspaceWindow {
             Modal::WorkspaceMenu => {
                 root = root.child(self.workspace_menu(w, cx).opacity(alpha).mt(rise))
             }
+            Modal::Group(g) => root = root.child(self.group_panel(g, w, cx)),
+            Modal::AllTabs => root = root.child(self.tabs_panel(w, cx)),
             Modal::Workspaces => root = root.child(self.workspace_panel(w, cx)),
             Modal::Favorites => root = root.child(self.shelf_panel(w, cx)),
-            Modal::Recent(p) | Modal::Bars(p) => {
-                root = root.child(self.context_menu(p, w, cx).opacity(alpha).mt(rise))
-            }
-            Modal::Tab(_, x, y) => {
-                root = root.child(
-                    self.context_menu(point(px(x), px(y)), w, cx)
-                        .opacity(alpha)
-                        .mt(rise),
-                )
+            Modal::Recent(_) | Modal::Bars(_) | Modal::Tab(..) => {
+                root = root.child(self.context_menu(w, cx).opacity(alpha));
             }
             Modal::ViewMenu => {
                 if let Some(id) = self.nav.reading() {
@@ -1950,8 +2003,8 @@ impl WorkspaceWindow {
                 root = root.child(
                     row()
                         .absolute()
-                        .left(px(self.sidebar_width()))
-                        .right(px(self.rail_width() + self.find_width))
+                        .left(px(self.chrome.content.x))
+                        .right(px(self.chrome.right()))
                         .bottom(px(74.) - rise)
                         .opacity(alpha)
                         .justify_center()
@@ -1969,8 +2022,8 @@ impl WorkspaceWindow {
                     root = root.child(
                         row()
                             .absolute()
-                            .left(px(self.sidebar_width()))
-                            .right(px(self.rail_width() + self.find_width))
+                            .left(px(self.chrome.content.x))
+                            .right(px(self.chrome.right()))
                             .bottom(px(20.) - rise)
                             .opacity(alpha)
                             .justify_center()

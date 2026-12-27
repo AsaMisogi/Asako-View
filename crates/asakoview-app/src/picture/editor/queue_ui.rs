@@ -23,9 +23,9 @@ fn detail(key: &'static str, text: String, t: Theme) -> Stateful<Div> {
 }
 
 impl Controls<'_, '_> {
-    pub(super) fn batch_editor(&self, view: &WorkspaceWindow, b: &Batch, w: &Window) -> Div {
+    pub(super) fn batch_editor(&self, view: &WorkspaceWindow, b: &Batch, _w: &Window) -> Div {
         let Self { id, t, cx, e, .. } = *self;
-        let width = f32::from(w.viewport_size().width);
+        let width = view.chrome.pane_host.w;
         let scale = prefs(cx).ui_font_scale;
         let compact = width < 870. * scale;
         let files = if compact {
@@ -96,9 +96,8 @@ impl Controls<'_, '_> {
                         Action::Cancel,
                     ));
             } else {
-                bar = bar
-                    .child(self.button(tr("撤销"), Action::Undo))
-                    .child(self.button(tr("重做"), Action::Redo));
+                let room = (width - if compact { 318. } else { 538. }).max(60.);
+                bar = bar.child(view.workbench_tools(room, cx).w(px(room)).border_b_0());
                 let info = if e.rendering {
                     tr("正在准备预览…").into()
                 } else if b.finished {
@@ -112,16 +111,6 @@ impl Controls<'_, '_> {
                 };
                 bar = bar
                     .child(detail("batch-summary", info, t).mx_2().flex_1())
-                    .when(!b.finished, |r| {
-                        r.child(self.button(
-                            if b.options.overwrite {
-                                tr("覆盖原图…")
-                            } else {
-                                tr("开始批量导出")
-                            },
-                            Action::Export,
-                        ))
-                    })
                     .when(b.finished && !b.locked(), |r| {
                         r.child(self.button(tr("重新预览"), Queue(Refresh)))
                     })

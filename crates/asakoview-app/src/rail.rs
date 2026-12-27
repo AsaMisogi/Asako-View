@@ -306,7 +306,7 @@ impl WorkspaceWindow {
         let mut rail = div()
             .relative()
             .flex_none()
-            .w(px(self.rail_width()))
+            .w(px(self.chrome.rail_width()))
             .h_full()
             .child(track);
         if dragging {
@@ -321,7 +321,7 @@ impl WorkspaceWindow {
             rail = rail.child(
                 row()
                     .absolute()
-                    .right(px(self.rail_width() + 10.))
+                    .right(px(self.chrome.rail_width() + 10.))
                     .top(px(y as f32))
                     .h(px(30.))
                     .px(px(13.))

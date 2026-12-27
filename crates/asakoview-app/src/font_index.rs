@@ -170,14 +170,13 @@ impl AppState {
 }
 impl WorkspaceWindow {
     pub fn set_font(&mut self, role: Role, name: String, cx: &mut Context<Self>) {
-        let f = &mut prefs_mut(cx).fonts;
-        let target = match role {
-            Role::Ui => &mut f.ui_font,
-            Role::Reading => &mut f.reading_font,
-            Role::Heading => &mut f.heading_font,
-            Role::Mono => &mut f.mono_font,
+        let field = match role {
+            Role::Ui => "fonts.ui_font",
+            Role::Reading => "fonts.reading_font",
+            Role::Heading => "fonts.heading_font",
+            Role::Mono => "fonts.mono_font",
         };
-        *target = name;
+        set_pref_leaf(cx, field, name);
         self.font_picker = None;
         self.field = Default::default();
         self.scroll_motion = None;

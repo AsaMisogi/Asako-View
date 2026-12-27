@@ -84,13 +84,18 @@ impl Field {
 }
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
-        self.market_visible()
+        (self.modal == Modal::Settings
+            && self.settings_page == SettingsPage::Workbench
+            && self.bench.naming.is_some())
+            || self.market_visible()
             || self.font_picker.is_some()
             || matches!(
                 self.modal,
                 Modal::Favorites
                     | Modal::Workspaces
                     | Modal::Page
+                    | Modal::AllTabs
+                    | Modal::Group(_)
                     | Modal::Palette
                     | Modal::Search
                     | Modal::Note(_)
@@ -271,6 +276,12 @@ impl WorkspaceWindow {
                 }
                 self.field.insert(None, "");
                 self.choice = 0;
+                if self.modal == Modal::AllTabs {
+                    self.tab_ui.results.set_offset(Default::default());
+                }
+            }
+            "enter" | "up" | "down" if matches!(self.modal, Modal::AllTabs | Modal::Group(_)) => {
+                self.tab_panel_key(key, w, cx)
             }
             "enter" if self.market_visible() => self.explore(cx),
             "enter" if matches!(self.modal, Modal::PictureMenu(picture::Tool::Slides, _)) => {
@@ -422,6 +433,9 @@ impl EntityInputHandler for WorkspaceWindow {
         }
         self.field.insert(r, text);
         self.choice = 0;
+        if self.modal == Modal::AllTabs {
+            self.tab_ui.results.set_offset(Default::default());
+        }
         self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();
@@ -443,6 +457,9 @@ impl EntityInputHandler for WorkspaceWindow {
             self.field.selected = start + byte(text, r.start)..start + byte(text, r.end);
         }
         self.choice = 0;
+        if self.modal == Modal::AllTabs {
+            self.tab_ui.results.set_offset(Default::default());
+        }
         self.invalidate_draft(cx);
         w.notify_text_input_changed(&self.focus);
         cx.notify();

@@ -1,12 +1,15 @@
 //! 发现阶段只读取清单和小型主题；脚本、页面及重型引擎在第一次使用时才加载。
+mod assets;
 mod gallery;
+pub use assets::PrivateAsset;
 mod host;
 pub mod manifest;
 mod runtime;
 use anyhow::{Context as _, Result, ensure};
 pub use gallery::{
-    DynamicGallerySpec, GalleryClient, GalleryError, GalleryPage, GalleryPrefetch, GalleryReason,
-    OnlineGallery, RemoteImage, ResolvedGalleryPage,
+    DynamicGallerySpec, GalleryClient, GalleryCode, GalleryError, GalleryEvent, GalleryEventKind,
+    GalleryFailure, GalleryIdentity, GalleryPage, GalleryPrefetch, GalleryReason, GallerySource,
+    LocalGalleryPage, OnlineGallery, RemoteImage, ResolvedGalleryPage, retry_after_secs,
 };
 pub use host::https::{ProxyEndpoint, ProxyPlan};
 pub use host::session::{
@@ -17,7 +20,7 @@ pub use host::{ByteChunk, FileRevision, read_bytes, read_chunk};
 use manifest::Plugin;
 pub use manifest::{
     Anchor, Command, Contribution, ContributionContext, ContributionTarget, Dock, GalleryProvider,
-    Hook, Hooks, Location, Placement, Snapshot, View,
+    Hook, Hooks, Location, Placement, Snapshot, View, is_bar_eligible, resolve_bar_entry,
 };
 pub use runtime::{Action, Context, LogEntry, LogLevel, Script, WebLoginSpec};
 /// 已写入字节数和已知总量。网络线程只报告数值，不跨线程调用 UI。
@@ -257,6 +260,7 @@ fn load(plugin: Plugin) -> Result<Installed> {
             .chain(m.gallery_provider.iter().map(|g| g.resolve.clone()))
             .collect();
         Some(Script::lazy(
+            Some(m.id.clone()),
             plugin.directory.clone(),
             entry.to_owned(),
             entries,
@@ -359,6 +363,14 @@ impl Catalog {
         }
         catalog
     }
+    /// 激活状态由宿主授权流程决定，清单不能靠 show_in_bar 自行启用。
+    pub fn bar_entries(&self) -> impl Iterator<Item = (usize, ContributionTarget)> {
+        self.installed
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.plugin.enabled && !p.plugin.pending)
+            .filter_map(|(i, p)| Some((i, resolve_bar_entry(&p.plugin.manifest)?)))
+    }
     pub fn views(&self) -> impl Iterator<Item = (usize, usize, &View)> {
         self.installed
             .iter()
@@ -423,13 +435,32 @@ impl Catalog {
         anchor: Anchor,
         ctx: &ContributionContext<'_>,
     ) -> Vec<(usize, &Contribution)> {
+        self.contributions_for_gallery(anchor, ctx, None)
+    }
+    /// 归属来自宿主保存的原始动作身份，而非页面可伪造的上下文字段。
+    pub fn contributions_for_gallery(
+        &self,
+        anchor: Anchor,
+        ctx: &ContributionContext<'_>,
+        gallery: Option<&GalleryIdentity>,
+    ) -> Vec<(usize, &Contribution)> {
         let mut items: Vec<_> = self
             .installed
             .iter()
             .enumerate()
             .filter(|(_, p)| p.plugin.enabled)
             .flat_map(|(i, p)| p.plugin.manifest.contributions.iter().map(move |c| (i, c)))
-            .filter(|(_, c)| c.anchor == anchor && c.matches(ctx))
+            .filter(|(i, c)| {
+                c.anchor == anchor
+                    && c.matches_owner(
+                        ctx,
+                        gallery.is_some_and(|g| {
+                            self.installed[*i]
+                                .script()
+                                .is_some_and(|s| s.owns_gallery(g))
+                        }),
+                    )
+            })
             .collect();
         items.sort_by(|(_, a), (_, b)| a.group.cmp(&b.group).then(a.order.cmp(&b.order)));
         let mut seen = HashSet::new();

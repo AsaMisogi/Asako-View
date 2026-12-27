@@ -623,6 +623,7 @@ fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
     match (ctrl, shift, key) {
         (true, false, VK_W) => Some("ctrl-w"),
         (true, false, VK_K) => Some("ctrl-k"),
+        (true, true, VK_OEM_COMMA) => Some("ctrl-shift-,"),
         (true, false, VK_OEM_COMMA) => Some("ctrl-,"),
         (true, false, VK_TAB) => Some("ctrl-tab"),
         (true, true, VK_TAB) => Some("ctrl-shift-tab"),
@@ -718,6 +719,7 @@ mod tests {
     #[test]
     fn host_shortcuts_leave_page_editing_and_tab_order_alone() {
         assert_eq!(shortcut(VK_TAB, true, false), Some("ctrl-tab"));
+        assert_eq!(shortcut(VK_OEM_COMMA, true, true), Some("ctrl-shift-,"));
         assert_eq!(shortcut(VK_TAB, true, true), Some("ctrl-shift-tab"));
         assert_eq!(shortcut(VK_T, true, false), Some("ctrl-t"));
         assert_eq!(shortcut(VK_O, true, false), Some("ctrl-o"));
@@ -774,6 +776,10 @@ mod tests {
                     ctl.abort();
                     if (!await pending.then(()=>false,err=>err.name==="AbortError")) return;
                     const data = new Uint8Array(await asako.readBytes({offset:1,length:3}));
+                    if (e.data.capabilities.read_bytes) {
+                        const asset = new Uint8Array(await asako.readAsset("sample",{offset:1,length:2}));
+                        if(asset.length!==2 || asset[0]!==42 || asset[1]!==255) return;
+                    }
                     const ok = data.length===3 && data[0]===255 && data[1]===2 && data[2]===3;
                     data[0]=0;
                     chrome.webview.postMessage({ok:ok && data[0]===0, via:e.data.capabilities.read_bytes});
@@ -852,6 +858,7 @@ mod tests {
                     let id = m["id"].as_str().unwrap_or_default();
                     match m["type"].as_str(){
                         Some("cancel")=>{cancellations+=1;},
+                        Some("read_asset") if m["assetId"]=="sample" =>host.post_bytes(id,&[42,255])?,
                         Some("read_bytes")=>host.post_bytes(id,&[255,2,3])?,
                         Some("read")=>host.post(&serde_json::json!({"type":"reply","id":id,"data":{"offset":1,"size":4,"base64":"/wID"}}).to_string())?,
                         _ if m["via"]==true=>{

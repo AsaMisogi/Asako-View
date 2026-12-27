@@ -3,8 +3,9 @@
 use super::*;
 use anyhow::{Result, ensure};
 use asakoview_plugin::{
-    DynamicGallerySpec, GalleryClient, GalleryError, GalleryPage, GalleryPrefetch, GalleryReason,
-    OnlineGallery, RemoteImage, Script,
+    DynamicGallerySpec, GalleryClient, GalleryCode, GalleryError, GalleryFailure, GalleryIdentity,
+    GalleryPage, GalleryPrefetch, GalleryReason, GallerySource, OnlineGallery, PrivateAsset,
+    RemoteImage, Script,
 };
 use std::sync::{
     Mutex,
@@ -64,6 +65,13 @@ pub(super) struct Session {
     activation: u64,
     dynamic: Option<Arc<Dynamic>>,
     title: String,
+    // 页序拆成原生路径前保留宿主签发的身份。不能从同名卷、路径或 URL 推断归属。
+    identity: Option<GalleryIdentity>,
+    // 拖出独立窗口后仍把进度回送给发起窗口；弱句柄不延长原视图生命周期。
+    origin: Option<gpui::WeakEntity<WorkspaceWindow>>,
+    // 每页独立保留 Retry-After，翻走再回来或 F5 也不能提前发请求。
+    cooldowns: HashMap<PathBuf, Cooldown>,
+    tick: Option<gpui::Task<()>>,
     remote: HashMap<PathBuf, RemoteImage>,
     client: Arc<GalleryClient>,
     cache: Cache,
@@ -81,6 +89,7 @@ impl Session {
             reason = "SessionEpoch 的哈希与相等性只依赖不可变的会话身份"
         )]
         let mut keys = HashMap::new();
+        let identity = gallery.identity().cloned();
         let mut files = Vec::with_capacity(gallery.pages.len());
         for (index, item) in gallery.pages.into_iter().enumerate() {
             let path = match item {
@@ -109,7 +118,21 @@ impl Session {
             owner: owner.into(),
             activation: 0,
             dynamic: None,
-            title: gallery.title.unwrap_or_else(|| tr("在线图集").into()),
+            identity,
+            origin: None,
+            cooldowns: Default::default(),
+            tick: None,
+            title: gallery.title.unwrap_or_else(|| {
+                if keys.is_empty() {
+                    files[gallery.page - 1]
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    tr("在线图集").into()
+                }
+            }),
             remote: keys
                 .into_iter()
                 .map(|(image, path)| (path, image))
@@ -146,6 +169,10 @@ impl Session {
                 owner: owner.into(),
                 activation,
                 title: spec.title().to_string(),
+                identity: Some((*spec.identity).clone()),
+                origin: None,
+                cooldowns: Default::default(),
+                tick: None,
                 remote: Default::default(),
                 dynamic: Some(Arc::new(Dynamic {
                     script,
@@ -164,9 +191,68 @@ impl Session {
     pub(super) fn current(&self) -> bool {
         self.dynamic.as_ref().is_none_or(|d| d.spec.is_current())
     }
+    pub(super) fn failed(&mut self, path: &Path, error: &anyhow::Error) {
+        // 翻回冷却中的同一页只复用原先的截止时间，不能以剩余时间再启动一轮。
+        if let Some(e) = error.downcast_ref::<GalleryError>()
+            && self.cooldowns.get(path).is_none_or(|c| c.left().is_zero())
+            && !(e.details().code == GalleryCode::RateLimited
+                && self
+                    .dynamic
+                    .as_ref()
+                    .is_some_and(|d| !d.remaining().is_zero()))
+            && let Some(wait) = Cooldown::from_error(*e)
+        {
+            self.cooldowns.insert(path.to_path_buf(), wait);
+        }
+    }
+
+    /// 单页重试与 F5 共用过滤，连续按 F5 不能把“失败页正在重试”误当成“整组健康”。
+    fn retry_keys(
+        &mut self,
+        visible: &[PathBuf],
+        assets: &HashMap<PathBuf, raster::Asset>,
+        target: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        let failed = |k: &PathBuf| assets.get(k).is_some_and(|a| a.error.is_some());
+        let refresh = target.is_none()
+            && visible.iter().all(|k| {
+                assets
+                    .get(k)
+                    .is_some_and(|a| a.error.is_none() && a.preview.is_some())
+            });
+        let keys = visible
+            .iter()
+            .filter(|k| {
+                target.is_none_or(|path| path == k.as_path())
+                    && (refresh || failed(k))
+                    && self.remaining(k).is_zero()
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.cache.0.retain(|(key, _)| !keys.contains(key));
+        for path in &keys {
+            self.cooldowns.remove(path);
+        }
+        keys
+    }
+
+    fn remaining(&self, path: &Path) -> Duration {
+        let page = self
+            .cooldowns
+            .get(path)
+            .map_or(Duration::ZERO, Cooldown::left);
+        // 429 还可能来自同一章的另一个并发请求；按两个时限中较晚的一个开放重试。
+        page.max(
+            self.dynamic
+                .as_ref()
+                .map_or(Duration::ZERO, |d| d.remaining()),
+        )
+    }
+
     pub(super) fn request(&self, path: &Path) -> Option<Request> {
         Some(Request {
             client: self.client.clone(),
+            wait: self.cooldowns.get(path).copied(),
             source: if let Some(d) = &self.dynamic {
                 let n = path.file_stem()?.to_str()?.parse().ok()?;
                 Source::Dynamic(d.clone(), n)
@@ -177,38 +263,65 @@ impl Session {
     }
 }
 
+/// 只记起点和时长，不对外部给出的超长秒数做 Instant 加法。计时期间切页、
+/// 最小化或没有绘制回调都不会延长冷却；界面显示与请求判定使用同一单调时钟。
+#[derive(Clone, Copy)]
+struct Cooldown {
+    reason: GalleryError,
+    start: Instant,
+    delay: Duration,
+}
+impl Cooldown {
+    fn from_error(e: GalleryError) -> Option<Self> {
+        let details = e.details();
+        let secs = details
+            .retry_after_secs
+            .or_else(|| (details.code == GalleryCode::RateLimited).then_some(1))?;
+        (secs > 0).then(|| Self {
+            reason: e,
+            start: Instant::now(),
+            delay: Duration::from_secs(secs),
+        })
+    }
+    fn left(&self) -> Duration {
+        self.delay.saturating_sub(self.start.elapsed())
+    }
+    fn check(&self) -> Result<()> {
+        // 例如配额用尽附有 Retry-After，折返后也不得改报为“请求太频繁”。
+        ensure!(self.left().is_zero(), self.reason);
+        Ok(())
+    }
+}
+
 struct Dynamic {
     script: Script,
     spec: DynamicGallerySpec,
-    // 章内共享服务器冷却；F5、另一侧、过期续签都不能绕过。
-    cooldown: Mutex<Option<(Instant, Duration)>>,
+    // 章内共享服务器限流；F5、另一侧、过期续签都不能绕过。
+    cooldown: Mutex<Option<Cooldown>>,
 }
 impl Dynamic {
+    fn remaining(&self) -> Duration {
+        self.cooldown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Duration::ZERO, Cooldown::left)
+    }
     fn check(&self) -> Result<()> {
         ensure!(self.spec.is_current(), GalleryError::Cancelled);
-        if let Some((start, delay)) = *self.cooldown.lock().unwrap()
-            && let Some(left) = delay.checked_sub(start.elapsed())
-            && !left.is_zero()
-        {
-            return Err(GalleryError::RateLimited {
-                retry_after_ms: Some(left.as_millis() as u64),
-            }
-            .into());
-        }
-        Ok(())
+        self.cooldown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Ok(()), Cooldown::check)
     }
     fn backoff(&self, error: &GalleryError) {
-        if let GalleryError::RateLimited { retry_after_ms }
-        | GalleryError::Http {
-            status: 429,
-            retry_after_ms,
-        } = error
+        if error.details().code == GalleryCode::RateLimited
+            && let Some(wait) = Cooldown::from_error(*error)
         {
-            // 保留最长的剩余等待时间。直接算 Instant + 外部时长可能溢出并绕过限流。
             let mut cooldown = self.cooldown.lock().unwrap();
-            let delay = Duration::from_millis(retry_after_ms.unwrap_or(1000));
-            if cooldown.is_none_or(|(start, d)| d.saturating_sub(start.elapsed()) < delay) {
-                *cooldown = Some((Instant::now(), delay));
+            if cooldown.is_none_or(|old| old.left() < wait.delay) {
+                *cooldown = Some(wait);
             }
         }
     }
@@ -229,6 +342,7 @@ impl Drop for Resolving {
 }
 fn retry(e: &GalleryError, reason: GalleryReason) -> bool {
     reason != GalleryReason::Refresh
+        && e.details().retry_after_secs.unwrap_or(0) == 0
         && matches!(
             e,
             GalleryError::Expired
@@ -239,6 +353,7 @@ fn retry(e: &GalleryError, reason: GalleryReason) -> bool {
         )
 }
 pub(super) struct Request {
+    wait: Option<Cooldown>,
     client: Arc<GalleryClient>,
     source: Source,
 }
@@ -250,14 +365,32 @@ impl Request {
     ) -> Result<Encoded> {
         let mut bytes = Vec::new();
         client.download(&image, &mut bytes, active)?;
-        // 只按本体识别格式，支持没有扩展名的 CDN 地址。不让 HTML、SVG 或系统
-        // 关联文件借图集进入另一条打开路径；完整像素校验仍由原生图片引擎完成。
+        Self::validated(bytes)
+    }
+    fn validated(bytes: Vec<u8>) -> Result<Encoded> {
+        // 只按本体识别格式，私有资产同样不能将 HTML 等内容交给系统关联程序。
         use image::ImageFormat::{Gif, Jpeg, Png, WebP};
         ensure!(
             matches!(image::guess_format(&bytes), Ok(Jpeg | Png | Gif | WebP)),
-            "unsupported_image"
+            GalleryError::InvalidResponse
         );
         Ok(Arc::new(bytes))
+    }
+    fn local(asset: &PrivateAsset, stop: &AtomicBool) -> Result<Encoded> {
+        // 只取受信句柄校验后的分块。沿用图集 32 MiB 编码上限，绝不索取插件私有路径。
+        let mut bytes = Vec::new();
+        loop {
+            ensure!(!stop.load(Ordering::Acquire), GalleryError::Cancelled);
+            let chunk = asset.read_bytes(bytes.len() as u64, 1 << 20)?;
+            ensure!(
+                (1..=32 << 20).contains(&chunk.size),
+                GalleryError::InvalidResponse
+            );
+            bytes.extend_from_slice(&chunk.bytes);
+            if bytes.len() as u64 == chunk.size {
+                return Self::validated(bytes);
+            }
+        }
     }
     pub(super) fn stage(bytes: &[u8]) -> Result<Arc<Page>> {
         let mut file = tempfile::NamedTempFile::new()?;
@@ -272,6 +405,9 @@ impl Request {
         cx: &mut gpui::AsyncApp,
         visible: Arc<AtomicBool>,
     ) -> Result<Encoded> {
+        if let Some(wait) = self.wait {
+            wait.check()?;
+        }
         let Source::Dynamic(d, page) = self.source else {
             let Source::Static(image) = self.source else {
                 unreachable!()
@@ -299,9 +435,21 @@ impl Request {
                         .resolve_gallery_page(&worker.spec, page, reason, stop)
                 })
                 .await;
-            d.check()?;
+            ensure!(d.spec.is_current(), GalleryError::Cancelled);
             let result = match resolved {
-                Ok(p) => Self::download(self.client.clone(), p.image, cx).await,
+                Ok(p) => match p.source() {
+                    GallerySource::Asset(asset) => {
+                        // 直接走本地文件读取和原生解码，不申请网络信号量，也不创建连接。
+                        let asset = asset.clone();
+                        let stop = guard.0.clone();
+                        cx.background_spawn(async move { Self::local(&asset, &stop) })
+                            .await
+                    }
+                    GallerySource::Remote(_) => {
+                        d.check()?;
+                        Self::download(self.client.clone(), p.image, cx).await
+                    }
+                },
                 Err(e) => Err(e.into()),
             };
             if let Err(err) = &result
@@ -341,6 +489,12 @@ impl Picture {
     pub(crate) fn online(&self) -> bool {
         self.network.is_some()
     }
+    // 带标题的纯本地清单也有归属会话，但不能误套网络预读策略和加载提示。
+    pub(super) fn network_pages(&self) -> bool {
+        self.network
+            .as_ref()
+            .is_some_and(|s| s.dynamic.is_some() || !s.remote.is_empty())
+    }
     pub(crate) fn remote(&self) -> bool {
         self.is_remote(&self.path)
     }
@@ -349,17 +503,40 @@ impl Picture {
             .as_ref()
             .is_some_and(|s| s.dynamic.is_some() || s.remote.contains_key(path))
     }
-    /// 卡片与前台提示共用白名单，不把 URL、服务器正文或脚本错误传给界面。
-    pub(crate) fn gallery_error(&self, e: &anyhow::Error) -> &'static str {
-        use GalleryError::*;
-        match e.downcast_ref::<GalleryError>() {
-            Some(LoginRequired | Http { status: 401, .. }) => tr("需要登录才能查看此页。"),
-            Some(RateLimited { .. } | Http { status: 429, .. }) => {
-                tr("图集请求过于频繁，请稍后重试。")
-            }
-            _ => tr("网络图片加载失败，请检查网络或链接是否过期。"),
-        }
+    pub(crate) fn gallery_origin(&self) -> Option<gpui::WeakEntity<WorkspaceWindow>> {
+        self.network.as_ref()?.origin.clone()
     }
+    pub(crate) fn gallery_identity(&self) -> Option<&GalleryIdentity> {
+        self.network.as_ref()?.identity.as_ref()
+    }
+
+    // 只允许回到签发本章的、仍启用的同一激活代视图；不执行返回值里的任意命令或 URL。
+    pub(super) fn login_view(&self, mods: &mods::Mods) -> Option<(usize, usize)> {
+        let owner = self.gallery_identity()?.owner_plugin.as_deref()?;
+        if !self.gallery_current(mods) || self.network.as_ref()?.owner != owner {
+            return None;
+        }
+        // 显式声明的启动视图优先于同插件的次要面板，且仅允许独立可打开的入口。
+        if let Some(entry) = mods.catalog.bar_entries().find_map(|(i, target)| {
+            let m = &mods.catalog.installed[i].plugin.manifest;
+            if m.id == owner
+                && let asakoview_plugin::ContributionTarget::View(id) = target
+            {
+                return Some((i, m.views.iter().position(|v| v.id == id)?));
+            }
+            None
+        }) {
+            return Some(entry);
+        }
+        mods.catalog.views().find_map(|(i, j, view)| {
+            let plugin = &mods.catalog.installed[i].plugin;
+            (plugin.manifest.id == owner
+                && !plugin.pending
+                && view.standalone.unwrap_or(view.extensions.is_empty()))
+            .then_some((i, j))
+        })
+    }
+
     pub(crate) fn gallery_current(&self, mods: &mods::Mods) -> bool {
         self.network
             .as_ref()
@@ -368,12 +545,99 @@ impl Picture {
     pub(crate) fn gallery_title(&self) -> Option<&str> {
         self.network.as_ref().map(|s| s.title.as_str())
     }
-    pub(super) fn retry_online(&mut self) {
-        let end = self.index + self.visible().len();
-        if let Some(s) = &mut self.network {
-            let visible = &self.files[self.index..end];
-            s.cache.0.retain(|(key, _)| !visible.contains(key));
-        }
+    pub(super) fn retry_wait(&self, path: &Path) -> Duration {
+        self.network
+            .as_ref()
+            .map_or(Duration::ZERO, |s| s.remaining(path))
+    }
+}
+
+pub(super) fn details(e: &anyhow::Error) -> GalleryFailure {
+    e.downcast_ref::<GalleryError>()
+        .copied()
+        .unwrap_or(GalleryError::InvalidResponse)
+        .details()
+}
+
+/// UI 只显示白名单原因，不把内部句柄、请求参数或服务器正文拼到提示中。
+pub(super) fn message(code: GalleryCode) -> &'static str {
+    match code {
+        GalleryCode::ChallengeRequired => tr("需要人工验证，请在扩展中完成验证。"),
+        GalleryCode::LoginRequired => tr("需要登录才能查看此页。"),
+        GalleryCode::RateLimited => tr("图集请求过于频繁，请稍后重试。"),
+        GalleryCode::Forbidden => tr("无权访问此页（403）。"),
+        GalleryCode::NotFound => tr("此页不存在或已被移除。"),
+        GalleryCode::QuotaExhausted => tr("图集查看配额已用完。"),
+        GalleryCode::Expired => tr("图片链接已过期，请重试。"),
+        GalleryCode::Cancelled => tr("图集会话已失效，请重新登录后打开。"),
+        GalleryCode::InvalidResponse => tr("此页不是有效的图片。"),
+        GalleryCode::ResolverFailed | GalleryCode::InvalidRequest => tr("扩展未能解析此页。"),
+        GalleryCode::NetworkError => tr("网络图片加载失败，请检查网络或链接是否过期。"),
+    }
+}
+
+// 向上取整剩余秒数，并精确睡到下一次数字变化，不会显示“0 秒”却仍不能点击。
+pub(super) fn countdown(wait: Duration) -> (u64, Duration) {
+    let sub = wait.subsec_nanos();
+    if sub == 0 {
+        (wait.as_secs(), Duration::from_secs(1))
+    } else {
+        (
+            wait.as_secs().saturating_add(1),
+            Duration::from_nanos(sub.into()),
+        )
+    }
+}
+
+// 仅在可见错误卡的数字即将变化时唤醒所属窗口；不为数分钟的冷却常驻逐帧重绘。
+pub(super) fn tick(id: TabId, wake: Option<Duration>, cx: &mut Context<WorkspaceWindow>) {
+    let Some(s) = &mut pic_mut(cx, id).network else {
+        return;
+    };
+    let Some(delay) = wake else {
+        s.tick = None;
+        return;
+    };
+    if s.tick.is_none() {
+        let task = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| {
+                let Some(e) = state(cx).sessions.get_mut(&id) else {
+                    return;
+                };
+                let owner = e.owner;
+                if let Some(p) = e.picture_mut()
+                    && let Some(s) = &mut p.network
+                {
+                    s.tick = None;
+                    if !p.window_hidden {
+                        cx.notify(owner);
+                    }
+                }
+            });
+        });
+        pic_mut(cx, id).network.as_mut().unwrap().tick = Some(task);
+    }
+}
+
+/// 失败时只移走可重试的页，健康页、仍在解码的页和 PresentedSpread 继续原地显示。
+/// F5 在没有错误时仍是用户主动刷新当前跨页。
+pub(super) fn reload(id: TabId, target: Option<usize>, cx: &mut App) {
+    let p = pic_mut(cx, id);
+    let end = p.index + p.visible().len();
+    if target.is_some_and(|i| !(p.index..end).contains(&i)) {
+        return; // 按下到松开之间已经切组，旧卡片不能刷新新组。
+    }
+    let Some(session) = &mut p.network else {
+        return;
+    };
+    let keys = session.retry_keys(
+        &p.files[p.index..end],
+        &p.assets,
+        target.and_then(|i| p.files.get(i)).map(PathBuf::as_path),
+    );
+    for path in keys {
+        raster::invalidate_page(id, &path, cx);
     }
 }
 
@@ -410,17 +674,19 @@ impl WorkspaceWindow {
     fn attach_gallery(
         &mut self,
         index: usize,
-        session: Session,
+        mut session: Session,
         files: Vec<PathBuf>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let id = self.create_picture(files[index].clone(), false, w, cx);
+        session.origin = Some(cx.weak_entity());
         let p = pic_mut(cx, id);
         p.gallery = true;
         p.index = index;
         p.files = Arc::new(files);
         p.network = Some(Box::new(session));
+        self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryProgress, cx);
         self.attach(id, true, None, w, cx);
         Ok(())
     }
@@ -491,7 +757,12 @@ placement=["palette"]
             dir.join("main.rhai"),
             r#"
 fn open(ctx){#{action:"open_dynamic_gallery",chapter:"demo",count:500,title:"Lazy",session:"test"}}
-fn resolve_page(ctx){#{error:"login_required"}}
+fn resolve_page(ctx){
+    if ctx.page == 1 {return #{asset:"sample.jpg"};}
+    if ctx.page == 2 {return #{asset_id:register_asset("sample.jpg")};}
+    #{error:"login_required"}
+}
+fn local(ctx){#{action:"open_gallery",title:"Local",galleryId:"local-1",paths:[ctx.plugin_data_dir+"/sample.jpg"]}}
 fn logout(ctx){https_session_clear("test");}
 "#,
         )?;
@@ -507,6 +778,38 @@ fn logout(ctx){https_session_clear("test");}
         let Some(Action::OpenDynamicGallery(spec)) = script.run("open", ctx())?.pop() else {
             anyhow::bail!("gallery")
         };
+        // 通过真实脚本发行私有资源，不依赖外网。两种来源均须能被原生解码器识别。
+        let data = root.path().join("data");
+        std::fs::create_dir_all(&data)?;
+        let path = data.join("sample.jpg");
+        image::RgbImage::new(23, 17).save(&path)?;
+        for page in [1, 2] {
+            let resolved =
+                script.resolve_gallery_page(&spec, page, GalleryReason::Visible, Arc::default())?;
+            let GallerySource::Asset(asset) = resolved.source() else {
+                anyhow::bail!("未走本地资产")
+            };
+            let bytes = Request::local(asset, &AtomicBool::new(false))?;
+            assert!(Request::local(asset, &AtomicBool::new(true)).is_err());
+            let staged = Request::stage(&bytes)?;
+            assert!(staged.jpeg);
+            assert_eq!(
+                image::load_from_memory(&std::fs::read(&staged.file)?)?.width(),
+                23
+            );
+        }
+        let Some(Action::OpenOnlineGallery(local)) = script.run("local", ctx())?.pop() else {
+            anyhow::bail!("纯本地图集标题丢失")
+        };
+        let (offline, local_paths) = Session::new("test", local)?;
+        assert_eq!(offline.title, "Local");
+        assert_eq!(
+            offline.identity.unwrap().gallery_id.as_deref(),
+            Some("local-1")
+        );
+        assert!(offline.remote.is_empty());
+        assert_eq!(local_paths, [path]);
+
         let (mut session, paths) = Session::dynamic("test", 1, script.clone(), spec);
         assert_eq!(paths.len(), 500);
         assert_eq!(session.prefetch(), Some(GalleryPrefetch::None));
@@ -549,6 +852,65 @@ fn logout(ctx){https_session_clear("test");}
             Some(GalleryError::Cancelled)
         ));
         assert!(session.cached(&paths[379]).is_none());
+        Ok(())
+    }
+    #[test]
+    fn spread_retry_preserves_the_good_side_and_obeys_retry_after() -> Result<()> {
+        let (mut s, paths) = Session::new(
+            "owner",
+            OnlineGallery {
+                title: None,
+                page: 1,
+                pages: vec![
+                    GalleryPage::Remote(RemoteImage::new("https://example.invalid/a")?),
+                    GalleryPage::Remote(RemoteImage::new("https://example.invalid/b")?),
+                ],
+            },
+        )?;
+        let bytes = Arc::new(vec![1]);
+        s.remember(&paths[0], bytes.clone());
+        s.remember(&paths[1], Arc::new(vec![2]));
+        let mut good = raster::Asset::default();
+        good.preview = Some((1, raster::texture(image::RgbaImage::new(4, 4))));
+        let mut bad = raster::Asset::default();
+        let failure = GalleryError::Failure(GalleryFailure {
+            code: GalleryCode::QuotaExhausted,
+            retry_after_secs: Some(30),
+            login_available: Some(false),
+        });
+        let error = anyhow::Error::new(failure);
+        s.failed(&paths[1], &error);
+        bad.error = Some(error);
+        let mut assets = HashMap::from([(paths[0].clone(), good), (paths[1].clone(), bad)]);
+        let before = s.cooldowns[&paths[1]].start;
+        let bounced = s
+            .request(&paths[1])
+            .unwrap()
+            .wait
+            .unwrap()
+            .check()
+            .unwrap_err();
+        assert_eq!(details(&bounced).code, GalleryCode::QuotaExhausted);
+        s.failed(&paths[1], &bounced);
+        assert_eq!(s.cooldowns[&paths[1]].start, before);
+        assert!(s.retry_keys(&paths, &assets, None).is_empty());
+        assert!(s.retry_keys(&paths, &assets, Some(&paths[1])).is_empty());
+        s.cooldowns.get_mut(&paths[1]).unwrap().start -= Duration::from_secs(31);
+        for target in [Some(paths[1].as_path()), None] {
+            assert_eq!(s.retry_keys(&paths, &assets, target), paths[1..]);
+        }
+        assert!(Arc::ptr_eq(&s.cached(&paths[0]).unwrap(), &bytes));
+        assert!(s.cached(&paths[1]).is_none());
+        assets.remove(&paths[1]);
+        assert!(s.retry_keys(&paths, &assets, None).is_empty());
+        assert_eq!(
+            countdown(Duration::from_millis(1001)),
+            (2, Duration::from_millis(1))
+        );
+        assert_eq!(
+            countdown(Duration::from_secs(1)),
+            (1, Duration::from_secs(1))
+        );
         Ok(())
     }
     #[test]

@@ -246,6 +246,12 @@ impl WorkspaceWindow {
                 .child(caption(t,tr("本地阅读与编辑工具 · 图片、PDF、电子书、Markdown 和 Office 文档")))
                 .child(caption(t,"Rust  ·  GPUI  ·  PDFium     /     Windows x64")))
             .child(block)
+            // 直接引用离线文本，保证 Release LTO 不会移除引擎和字体的声明。
+            .child(section(t).py_3().gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("开源许可")))
+                .child(div().id("markdown-licenses").max_h(px(168.)).overflow_y_scroll()
+                    .text_size(ui_size(12.)).text_color(t.muted)
+                    .child(asakoview_text::render_svg::LICENSES)))
             .child(section(t).py_3().child(row().gap_4()
                 .child(col().flex_1().min_w_0().gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(ui_size(15.)).child(tr("支持朝禊 ASOGI")))

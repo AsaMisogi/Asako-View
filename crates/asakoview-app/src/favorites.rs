@@ -51,6 +51,27 @@ impl Shelf {
 }
 
 impl WorkspaceWindow {
+    pub(crate) fn save_favorite_path(&mut self, path: PathBuf, cx: &mut Cx) {
+        let a = state(cx);
+        if let Some(g) = a.config.favorites.first_mut() {
+            add(g, vec![path]);
+            a.save();
+            cx.refresh_windows();
+        }
+    }
+    pub(crate) fn remove_saved_path(&mut self, path: &Path, cx: &mut Cx) {
+        let a = state(cx);
+        if let Some(g) = a
+            .config
+            .favorites
+            .iter_mut()
+            .find(|g| g.name == self.shelf.group)
+        {
+            g.paths.retain(|p| p != path);
+            a.save();
+            cx.refresh_windows();
+        }
+    }
     pub fn show_shelf(&mut self, w: &mut Window, cx: &mut Cx) {
         self.toast = None;
         self.modal = Modal::Favorites;

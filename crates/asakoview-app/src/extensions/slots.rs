@@ -108,6 +108,8 @@ impl Target {
             anchor,
             context,
             e.is_some(),
+            e.and_then(TabEntry::picture)
+                .and_then(|p| p.gallery_identity()),
             ["zh-CN", "zh-TW", "en", "ja"][i18n::column()],
         )
     }
@@ -176,6 +178,7 @@ fn entries(
     anchor: Anchor,
     ctx: ContributionContext<'_>,
     document: bool,
+    gallery: Option<&asakoview_plugin::GalleryIdentity>,
     lang: &str,
 ) -> Vec<Entry> {
     let mut out = vec![];
@@ -199,12 +202,9 @@ fn entries(
             activation: mods.activations[&m.id],
         });
     };
-    for &(i, j) in mods.anchors.get(&anchor).into_iter().flatten() {
+    // 条件含 owns_gallery，绝不能仅凭文件类型或公开的 galleryId 判断归属。
+    for (i, c) in catalog.contributions_for_gallery(anchor, &ctx, gallery) {
         let m = &catalog.installed[i].plugin.manifest;
-        let c = &m.contributions[j];
-        if !c.matches(&ctx) {
-            continue;
-        }
         match &c.target {
             ContributionTarget::Command(id) => {
                 if let Some(k) = m.commands.iter().position(|x| x.id == *id) {
@@ -368,18 +368,18 @@ is_local=true
             ..Default::default()
         };
         for (_, anchor) in anchors {
-            let matched = entries(&mods, anchor, ctx, true, "ja");
+            let matched = entries(&mods, anchor, ctx, true, None, "ja");
             assert_eq!(matched.len(), 1);
             assert_eq!(matched[0].title, "図面0");
             if anchor != Anchor::Palette {
-                assert!(entries(&mods, anchor, Default::default(), true, "ja").is_empty());
+                assert!(entries(&mods, anchor, Default::default(), true, None, "ja").is_empty());
             }
         }
         assert!(!mods.catalog.installed[0].script().unwrap().activated());
         mods.catalog.installed[0].plugin.enabled = false;
         mods.index();
         assert!(mods.anchors.is_empty());
-        assert!(entries(&mods, Anchor::Palette, ctx, true, "ja").is_empty());
+        assert!(entries(&mods, Anchor::Palette, ctx, true, None, "ja").is_empty());
         mods.catalog.installed[0].plugin.enabled = true;
         mods.index();
         assert_ne!(first, mods.activations["example"]);

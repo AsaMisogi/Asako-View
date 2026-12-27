@@ -221,21 +221,22 @@ impl Flow {
     pub fn nearest(&self, p: Point<Pixels>) -> Option<(usize, Option<String>)> {
         let g = self.geometry.borrow();
         let h = g.iter().min_by_key(|h| {
-            if h.cell.is_some_and(|cell| cell.contains(&p)) {
-                return 0;
-            }
+            let inside = h.cell.is_some_and(|cell| cell.contains(&p));
             let d = p - h.origin;
             let dy = (-d.y)
                 .max(d.y - h.height * (1 + h.line.wrap_boundaries.len()) as f32)
                 .max(px(0.));
             let dx = (-d.x).max(d.x - h.line.unwrapped_layout.width).max(px(0.));
-            1 + (f32::from(dy) * 10000. + f32::from(dx)) as usize
+            (!inside, (f32::from(dy) * 10000. + f32::from(dx)) as usize)
         })?;
         let at = h.at(p);
+        let relative = p - h.origin;
+        // 仅真实字形下可点击，行尾右半个字形不能误算成下一段链接。
+        let exact = h.line.index_for_position(relative, h.height).ok();
         let link = h
             .spans
             .iter()
-            .find(|(r, _, _)| r.contains(&at))
+            .find(|(r, _, _)| exact.is_some_and(|i| r.contains(&i)))
             .and_then(|s| s.2.clone());
         Some((h.source(at), link))
     }
@@ -398,6 +399,9 @@ fn changed(
                 n - range.len() + len
             })
         };
+        if blocks.is_some() {
+            s.reading.changed(range.clone(), len);
+        }
         s.flow.clear_search();
         if other != id {
             s.flow.move_to(map(s.flow.head), true);
@@ -556,7 +560,10 @@ impl EditorInput {
             return None;
         }
         let id = view.nav.reading()?;
-        tab(cx, id).text().filter(|s| s.editable()).map(|_| id)
+        tab(cx, id)
+            .text()
+            .filter(|s| s.editable() && !s.reading.viewing())
+            .map(|_| id)
     }
     fn session<'a>(&self, cx: &'a App) -> Option<&'a TextSession> {
         tab(cx, self.id(cx)?).text()
@@ -841,19 +848,18 @@ impl WorkspaceWindow {
             (f.kind != DocumentKind::Workbook && e.position.y >= last.bottom())
                 .then(|| (f.display(s.mode).text().len(), None))
         });
-        let Some((mut pos, link)) = end.or_else(|| entry.flow().unwrap().nearest(e.position))
+        let Some((mut pos, link)) = end
+            .or_else(|| entry.text()?.media_at(e.position).map(|p| (p, None)))
+            .or_else(|| entry.flow().unwrap().nearest(e.position))
         else {
             return;
         };
-        if (e.modifiers.control || !tab(cx, id).text().is_some_and(TextSession::editable))
-            && link
-                .as_ref()
-                .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
-        {
-            cx.open_url(link.as_ref().unwrap());
-            return;
-        }
         let entry = tab_mut(cx, id);
+        if let Some(s) = entry.text_mut()
+            && let Some(n) = s.press_markdown(e, link)
+        {
+            pos = n;
+        }
         let sel = if let Some(s) = entry.text() {
             let mut f = s.file.borrow_mut();
             f.buf.end_edit_group();
@@ -899,6 +905,7 @@ impl WorkspaceWindow {
             return;
         };
         if let Some(s) = e.text() {
+            n = s.media_at(p).unwrap_or(n);
             n = s
                 .file
                 .borrow()
@@ -912,13 +919,16 @@ impl WorkspaceWindow {
     pub fn end_text_drag(
         &mut self,
         id: TabId,
-        _: Point<Pixels>,
-        _: Point<Pixels>,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
         single: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.nav.reading() != Some(id) {
+            return;
+        }
+        if single && self.release_markdown(id, from, to, w, cx) {
             return;
         }
         if !single {

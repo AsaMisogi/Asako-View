@@ -10,7 +10,6 @@ pub struct Frame {
     pub transparent: bool,
     // 贴图可以小于正常工作台的最小尺寸。退出时仅压缩界面，不改用户偏好或窗口。
     pub tiny: bool,
-    pub tool_scroll: Option<gpui::ScrollHandle>,
     // 流式文本没有固定纸张大小，记录进入时的逻辑宽高，滚轮缩放时按比例缩放字号。
     reference: (f32, f32),
     geometry: Option<(f64, bool, bool)>,
@@ -414,13 +413,6 @@ impl WorkspaceWindow {
     pub fn sync_frame(&mut self, w: &Window, cx: &mut App) {
         let size = w.viewport_size();
         self.frame.tiny = size.width < px(260.) || size.height < px(180.);
-        if !self.frame.bare && !self.frame.tiny && size.width < px(660.) {
-            self.frame
-                .tool_scroll
-                .get_or_insert_with(gpui::ScrollHandle::new);
-        } else {
-            self.frame.tool_scroll = None;
-        }
         // 普通模式始终不透明。仅在进入/退出图片贴图时切换系统合成方式，
         // 不逐帧修改 DWM，也不把棋盘或主题底色烘进图片。
         let transparent = self.frame.bare
@@ -522,15 +514,6 @@ impl WorkspaceWindow {
         #[cfg(windows)]
         native::drag(w, e.position, e.button);
         true
-    }
-    pub fn bare_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
-        self.button(
-            "bare",
-            tr("无边框 · 左键移动窗口，滚轮整体缩放|F10"),
-            Cmd::Borderless,
-            false,
-            cx,
-        )
     }
 }
 

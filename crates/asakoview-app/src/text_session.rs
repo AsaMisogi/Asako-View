@@ -251,7 +251,8 @@ pub struct Preview {
     pub md: Option<MarkdownDoc>,
     pub pretty: Option<TextBuffer>,
     pub json: JsonMap,
-    pub illustrations: std::cell::RefCell<HashMap<PathBuf, Option<bool>>>,
+    /// 每次重新加载都隔离本地资源，避免同一路径复用上一次打开的图片。
+    pub media_epoch: u64,
     pub invalid: Option<String>,
     pub outline: Vec<TextOutlineItem>,
     /// 目录按源码定位，微缩轨按渲染块定位；在解析线程完成两者的映射。
@@ -376,7 +377,10 @@ impl Preview {
             md,
             pretty,
             json: map,
-            illustrations: Default::default(),
+            media_epoch: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             invalid,
             outline,
             heading_items,
@@ -667,6 +671,7 @@ pub struct InlineEdit {
     pub range: Range<usize>,
 }
 pub struct TextSession {
+    pub reading: text_view::interaction::Reading,
     pub find: Option<Box<find::Pane>>,
     /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
     pub first_col: usize,
@@ -678,6 +683,7 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig, restore: bool) -> Self {
         let mut s = Self {
+            reading: Default::default(),
             find: None,
             first_col: 0,
             file,
@@ -917,7 +923,7 @@ impl WorkspaceWindow {
             }
             let tree = tab_mut(cx, home).tree.take();
             tab_mut(cx, id).tree = tree.or(inherited);
-            self.nav.tabs[i] = id;
+            self.nav.replace_tab(i, id);
             if self.nav.active == Some(home) {
                 self.nav.active = None;
             }
@@ -925,7 +931,7 @@ impl WorkspaceWindow {
         } else {
             // Ctrl/＋、未保存保护、转后台的书籍，均从点击瞬间的独立快照起步。
             tab_mut(cx, id).tree = inherited;
-            self.nav.tabs.push(id);
+            self.nav.append_tab(id);
             if keep {
                 self.notify(tr("已保留原标签的编辑，新文件在另一标签打开"), cx);
             }

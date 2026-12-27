@@ -1,8 +1,17 @@
-//! 右键只在按下时捕获对象。目录刷新、翻页、切换标签不能把操作重定向到同一行号的新文件。
-//! 菜单在一个面板中翻页，鼠标和键盘共用同一组已过滤的动作，不另维护快捷键序号表。
+//! 所有面板都是同一遮罩上的兄弟节点。弹出时冻结命令树与目标；
+//! 各级只持当前选中项、滚动位置和父项锚点，父菜单不会被子菜单替换。
 use super::*;
 use asakoview_plugin::Anchor;
-use extensions::slots::{Entry, Target};
+use config::workbench::Surface;
+use extensions::slots::Target;
+#[path = "catalog.rs"]
+pub(crate) mod catalog;
+use catalog::Build;
+type Pos = Point<Pixels>;
+type BoxPx = Bounds<Pixels>;
+const HOVER: u64 = 120;
+const LEAVE: u64 = 220;
+const GUARD: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Source {
@@ -17,57 +26,46 @@ pub(crate) enum Source {
     Workspace,
     Batch,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Page {
-    #[default]
-    Root,
-    File,
-    Marks,
-    Colors,
-    Selection,
-    Display,
-    Window,
-    More,
-    Transform,
-    Zoom,
-    Open,
-    Move,
-    Close,
-    Body,
-    FileActions,
-    Status,
-}
 
-#[derive(Default)]
-pub(crate) struct Popup {
+#[derive(Default, Clone)]
+struct CapturedTarget {
     source: Source,
-    target: Target,
-    pub(crate) path: Option<PathBuf>,
+    plugin: Target,
+    path: Option<PathBuf>,
     output: Option<PathBuf>,
     document: Option<TabId>,
-    page: Page,
-    stack: Vec<(Page, usize)>,
-    selected: Option<usize>,
-    pub(super) scroll: gpui::ScrollHandle,
 }
-impl Popup {
-    pub(crate) fn status(&mut self) {
-        self.page = Page::Status;
-    }
-    pub(super) fn parent(&self) -> Modal {
-        match self.source {
-            Source::Favorite => Modal::Favorites,
-            Source::Workspace => Modal::Workspaces,
-            _ => Modal::None,
+impl CapturedTarget {
+    fn capture(
+        v: &WorkspaceWindow,
+        source: Source,
+        path: Option<PathBuf>,
+        output: Option<PathBuf>,
+        cx: &App,
+    ) -> Self {
+        let document = v.nav.reading();
+        let id = match source {
+            Source::Tab(id) => Some(id),
+            Source::Canvas | Source::Toolbar => document,
+            _ => None,
+        };
+        Self {
+            source,
+            plugin: Target::capture(id, path.clone(), cx),
+            path,
+            output,
+            document,
         }
     }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Format(text_view::formatting::Target, text_view::formatting::Choice),
+    NewGroup,
+    Assign(Option<tabbar::model::GroupId>),
     Command(Cmd),
-    Group(Page),
-    Slot(Anchor, usize),
-    Back,
+    Group,
+    Slot(Anchor, Cmd),
     Reveal,
     CopyPath,
     Output,
@@ -78,594 +76,224 @@ enum Action {
     Tear,
     Merge,
     Close,
-    CloseOthers(bool),
+    CloseOthers(i8),
     Notes,
     Colors,
+    RecentFile(usize),
+    Customize(Surface),
+    Syntax,
+    RefreshTree,
+    RemoveMember,
+    Favorite,
+    ReloadView,
+    Editor(&'static str),
 }
+#[derive(Clone)]
 struct Row {
     label: String,
     glyph: &'static str,
     key: &'static str,
     action: Action,
-    divider: bool,
+    bucket: u8,
+    on: bool,
+    children: Vec<Row>,
 }
-struct Rows<'a> {
-    view: &'a WorkspaceWindow,
-    app: &'a App,
-    items: Vec<Row>,
-    divider: bool,
-}
-impl Rows<'_> {
-    fn separate(&mut self) {
-        self.divider = !self.items.is_empty();
+impl Row {
+    /// 仅给易混淆的图标配短名；完整标题和快捷键仍保留在提示中。
+    fn short(&self) -> Option<&'static str> {
+        Some(match self.action {
+            Action::Command(Cmd::Borderless) => tr("无边框"),
+            Action::Command(Cmd::Topmost) => tr("置顶"),
+            Action::Command(Cmd::LockWindow) => tr("锁定"),
+            Action::Command(Cmd::Split(_)) => tr("分栏"),
+            Action::Command(Cmd::Clean) => tr("纯净"),
+            Action::Command(Cmd::Go) => tr("跳页"),
+            Action::Command(Cmd::Order(_)) => tr("页序"),
+            Action::Command(Cmd::Layout(PageLayoutMode::Double)) => tr("双页"),
+            Action::Command(Cmd::Layout(PageLayoutMode::Single)) => tr("单页"),
+            _ => return None,
+        })
     }
-    fn add(
-        &mut self,
-        label: impl Into<String>,
-        glyph: &'static str,
-        action: Action,
-        key: &'static str,
-    ) {
-        if let Action::Command(cmd) = action
-            && !self.view.supports(cmd, self.app)
-        {
-            return;
-        }
-        self.items.push(Row {
+    fn simple(label: impl Into<String>, glyph: &'static str, action: Action) -> Self {
+        Self {
             label: label.into(),
             glyph,
-            key,
+            key: "",
+            bucket: 0,
+            on: false,
             action,
-            divider: std::mem::take(&mut self.divider),
-        });
-    }
-    fn cmd(&mut self, label: impl Into<String>, glyph: &'static str, cmd: Cmd, key: &'static str) {
-        self.add(label, glyph, Action::Command(cmd), key);
-    }
-    fn group(&mut self, label: &'static str, glyph: &'static str, page: Page) {
-        self.add(label, glyph, Action::Group(page), "›");
-    }
-    fn reveal(&mut self, copy: bool) {
-        if let Some(path) = &self.view.popup.path {
-            // 驱动器 / UNC 共享根没有可定位的父目录。
-            if tree::parent_dir(path).is_some() {
-                self.add(tr("打开所在目录"), "open", Action::Reveal, "");
-            }
-            if copy {
-                self.add(tr("复制文件路径"), "copy", Action::CopyPath, "");
-            }
-        }
-    }
-    fn window(&mut self) {
-        let v = self.view;
-        self.cmd(
-            if v.frame.locked {
-                tr("解除固定")
-            } else {
-                tr("固定窗口位置")
-            },
-            "pin",
-            Cmd::LockWindow,
-            "",
-        );
-        self.cmd(
-            if v.frame.top {
-                tr("取消置顶")
-            } else {
-                tr("窗口置顶")
-            },
-            "top",
-            Cmd::Topmost,
-            "",
-        );
-    }
-    fn controls(&mut self, c: &WindowPrefs, picture: bool) {
-        use Cmd::*;
-        let v = self.view;
-        if c.bars_collapsed {
-            self.cmd(tr("展开工具栏与底栏"), "keys", BarsToggle, "Ctrl+Shift+B");
-        } else {
-            self.cmd(
-                if c.toolbar.visible(v.clean) {
-                    tr("隐藏顶部工具栏")
-                } else {
-                    tr("显示顶部工具栏")
-                },
-                "keys",
-                Toolbar(c.toolbar.toggle(v.clean)),
-                "",
-            );
-            if v.split.is_none() {
-                self.cmd(
-                    if c.hud.visible(v.clean) {
-                        tr("隐藏底部阅读栏")
-                    } else {
-                        tr("显示底部阅读栏")
-                    },
-                    "seam",
-                    Hud(c.hud.toggle(v.clean)),
-                    "",
-                );
-            }
-        }
-        if v.split.is_none() {
-            self.cmd(
-                if picture {
-                    if c.pictures.minimap {
-                        tr("隐藏定位小窗")
-                    } else {
-                        tr("显示定位小窗")
-                    }
-                } else if c.minimap_rail {
-                    tr("切回常规滚动条")
-                } else {
-                    tr("显示右侧缩略图条")
-                },
-                "minimap",
-                Minimap,
-                "",
-            );
-        }
-        self.cmd(
-            if c.show_selection_bar {
-                tr("关闭划词悬浮工具条")
-            } else {
-                tr("开启划词悬浮工具条")
-            },
-            "selbar",
-            SelectionBar,
-            "",
-        );
-        self.separate();
-        self.cmd(
-            if v.clean {
-                tr("退出纯净模式")
-            } else {
-                tr("纯净阅读")
-            },
-            "focus",
-            Clean,
-            "F11",
-        );
-        self.cmd(
-            if v.frame.bare {
-                tr("退出无边框")
-            } else {
-                tr("无边框")
-            },
-            "bare",
-            Borderless,
-            "F10",
-        );
-        self.group(tr("窗口"), "tear", Page::Window);
-    }
-    fn slots(&mut self, anchor: Anchor) {
-        let entries = self.view.popup.target.entries(anchor, self.app);
-        for (n, Entry { title, .. }) in entries.into_iter().enumerate() {
-            self.add(title, "puzzle", Action::Slot(anchor, n), "Mod");
-        }
-    }
-    fn file_actions(&mut self) {
-        if self.view.popup.path.is_some()
-            && !self
-                .view
-                .popup
-                .target
-                .entries(Anchor::FileContext, self.app)
-                .is_empty()
-        {
-            self.group(tr("扩展操作"), "puzzle", Page::FileActions);
-        }
-    }
-    fn objects(&mut self, w: &Window) -> bool {
-        use Source::*;
-        let v = self.view;
-        match v.popup.source {
-            Canvas | Toolbar => return false,
-            Home => {
-                self.cmd(tr("打开文件…"), "open", Cmd::Open, "Ctrl+O");
-                self.cmd(tr("打开文件夹…"), "tree", Cmd::OpenDirectory, "");
-                self.cmd(
-                    tr("新建 Markdown"),
-                    "markdown",
-                    Cmd::NewDraft("md"),
-                    "Ctrl+N",
-                );
-                self.cmd(tr("阅读设置"), "settings", Cmd::Settings, "Ctrl+,");
-            }
-            Tab(id) => {
-                let dest = v.merge_destination(id, w, self.app);
-                match v.popup.page {
-                    Page::Move => {
-                        self.add(tr("移到独立窗口"), "tear", Action::Tear, "");
-                        if dest.is_some() {
-                            self.add(tr("合并到其他窗口"), "pair", Action::Merge, "");
-                        }
-                    }
-                    Page::Close => {
-                        self.add(
-                            tr("关闭其他标签页"),
-                            "close",
-                            Action::CloseOthers(false),
-                            "",
-                        );
-                        if v.nav.tabs.last() != Some(&id) {
-                            self.add(tr("关闭右侧标签页"), "close", Action::CloseOthers(true), "");
-                        }
-                    }
-                    _ => {
-                        self.reveal(true);
-                        self.separate();
-                        if v.can_pair(id, self.app) {
-                            let label = if v.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
-                                tr("退出分栏")
-                            } else if v.nav.reading() == Some(id) {
-                                tr("与相邻标签并排")
-                            } else {
-                                tr("与当前标签并排")
-                            };
-                            self.cmd(label, "pair", Cmd::Split(Some(id)), "");
-                        }
-                        self.group(tr("移动或合并"), "tear", Page::Move);
-                        self.separate();
-                        self.add(tr("关闭"), "close", Action::Close, "");
-                        if v.nav.tabs.len() > 1 {
-                            self.group(tr("关闭其他标签页"), "close", Page::Close);
-                        }
-                    }
-                }
-            }
-            Tree(_, dir, link) => {
-                if dir {
-                    if !link {
-                        self.add(tr("打开该目录"), "tree", Action::Directory, "");
-                    }
-                } else if !link {
-                    self.add(tr("打开文件"), "file", Action::Open(false), "");
-                    self.add(tr("在新标签页打开"), "plus", Action::Open(true), "");
-                }
-                self.reveal(true);
-                if dir && !link {
-                    self.separate();
-                    self.add(tr("设为根目录"), "tree", Action::Root, "");
-                }
-            }
-            Batch => {
-                self.reveal(true);
-                if v.popup.output.is_some() {
-                    self.separate();
-                    self.add(tr("定位已保存的输出"), "save", Action::Output, "");
-                }
-            }
-            Favorite | Workspace | Recent => {
-                self.add(tr("打开"), "file", Action::Open(false), "");
-                if v.popup.source == Recent {
-                    self.add(tr("在新窗口打开"), "tear", Action::Open(true), "");
-                }
-                self.reveal(true);
-                if v.popup.source == Recent {
-                    self.separate();
-                    self.add(tr("从最近列表移除"), "close", Action::Forget, "");
-                }
-            }
-        }
-        if v.popup.page == Page::Root
-            && !matches!(v.popup.source, Home | Tree(_, true, _) | Tree(_, _, true))
-        {
-            self.file_actions();
-        }
-        true
-    }
-    fn document(&mut self, id: TabId, cx: &Cx) {
-        use Cmd::*;
-        use annotations::Annotate::*;
-        use picture::Tool;
-        let v = self.view;
-        let e = tab(cx, id);
-        let c = prefs(cx);
-        let pic = e.picture();
-        let pdf = e.pdf();
-        let flow = e.flow();
-        let selected = flow.map_or_else(
-            || pdf.is_some_and(|s| !s.selection.lines.is_empty()),
-            |f| !f.range().is_empty(),
-        );
-        let page = v.popup.page;
-        match page {
-            Page::Root if v.popup.source == Source::Toolbar => self.controls(c, pic.is_some()),
-            Page::Root if v.frame.bare => {
-                self.cmd(tr("退出无边框"), "bare", Borderless, "Esc");
-                if pic.is_some() {
-                    self.cmd(tr("复制图片"), "copy", Copy, "Ctrl+C");
-                } else if selected {
-                    self.cmd(tr("复制"), "copy", Copy, "Ctrl+C");
-                }
-                self.reveal(false);
-                self.separate();
-                self.window();
-                self.group(tr("更多"), "more", Page::Body);
-            }
-            Page::Root | Page::Body => {
-                if let Some(p) = pic {
-                    self.cmd(tr("复制图片"), "copy", Copy, "Ctrl+C");
-                    if p.online() {
-                        self.cmd(tr("重新加载当前页"), "refresh", PictureReload, "F5");
-                        self.cmd(tr("快速跳页"), "book", Go, "Ctrl+G");
-                    } else {
-                        self.reveal(false);
-                        self.separate();
-                        let (builtin, external) = picture::edit_keys(cx);
-                        self.cmd(tr("图片编辑"), "ink", PictureEdit, builtin);
-                        self.cmd(
-                            tr("用外部编辑器打开原图"),
-                            "tear",
-                            PictureExternal,
-                            external,
-                        );
-                    }
-                    self.group(tr("变换与适配"), "mirror-x", Page::Transform);
-                    self.separate();
-                    if !p.online() {
-                        self.group(tr("文件"), "file", Page::File);
-                    }
-                    self.group(tr("显示"), "minimap", Page::Display);
-                } else if let Some(f) = flow {
-                    let writable = e.text().is_some_and(|s| {
-                        let file = s.file.borrow();
-                        if file.kind != DocumentKind::Workbook {
-                            return true;
-                        }
-                        let r = f.range();
-                        file.office
-                            .as_ref()
-                            .and_then(|book| book.sheet(file.buf.line_of(r.start)))
-                            .is_some_and(|sheet| {
-                                !sheet.protected()
-                                    && file.buf.line_of(r.end) < sheet.start + sheet.rows.len()
-                            })
-                    });
-                    if selected {
-                        self.cmd(tr("复制"), "copy", Copy, "Ctrl+C");
-                        if writable {
-                            self.cmd(tr("剪切"), "select", Cut, "Ctrl+X");
-                        }
-                    }
-                    if writable {
-                        self.cmd(tr("粘贴"), "note", Paste, "Ctrl+V");
-                    }
-                    self.cmd(tr("全选"), "select", All, "Ctrl+A");
-                    if selected {
-                        self.cmd(tr("在文档中查找所选文字"), "search", FindSelection, "");
-                    } else {
-                        self.cmd(tr("查找…"), "search", Search, "Ctrl+F");
-                    }
-                    self.separate();
-                    self.reveal(false);
-                    self.group(tr("文件"), "file", Page::File);
-                    if selected {
-                        self.group(tr("选区操作"), "select", Page::Selection);
-                    }
-                } else if selected {
-                    self.cmd(tr("复制"), "copy", Copy, "Ctrl+C");
-                    self.cmd(tr("在文档中查找所选文字"), "search", FindSelection, "");
-                    self.separate();
-                    if v.supports(Mark(Underline), cx) {
-                        self.add(tr("荧光高亮"), "highlight", Action::Colors, "");
-                        self.group(tr("标注"), "note", Page::Marks);
-                    }
-                    self.group(tr("搜索与扩展"), "web", Page::Selection);
-                    self.separate();
-                    self.reveal(false);
-                    self.cmd(tr("取消选择"), "close", Deselect, "");
-                } else if let Some(s) = pdf {
-                    if app(cx).notes.can_history(s.meta.id, false) {
-                        self.cmd(
-                            tr("撤销标注"),
-                            "turn-left",
-                            Mark(annotations::Annotate::Undo),
-                            "Ctrl+Z",
-                        );
-                    }
-                    if app(cx).notes.can_history(s.meta.id, true) {
-                        self.cmd(tr("重做标注"), "rotate", Mark(Redo), "Ctrl+Y");
-                    }
-                    self.separate();
-                    self.reveal(true);
-                    self.separate();
-                    self.cmd(tr("查找…"), "search", Search, "Ctrl+F");
-                    self.cmd(tr("快速跳页"), "book", Go, "Ctrl+G");
-                    self.cmd(tr("视图与缩放"), "book", ViewMenu, "");
-                    self.separate();
-                    if s.deck.is_some() {
-                        if !v.clean && !v.frame.bare {
-                            self.add(tr("演讲者备注"), "note", Action::Notes, "");
-                        }
-                        self.cmd(tr("另存为 PDF 副本"), "save", SavePdf(true), "Ctrl+Shift+S");
-                    } else if s.capabilities().canvas_annotations || s.capabilities().save_back {
-                        self.group(tr("标注与保存"), "ink", Page::Marks);
-                    }
-                    self.group(tr("更多"), "more", Page::More);
-                }
-            }
-            Page::File => {
-                if v.popup.path.is_some() {
-                    self.add(tr("复制文件路径"), "copy", Action::CopyPath, "");
-                }
-                if pic.is_some() {
-                    self.cmd(tr("批量处理…"), "save", PictureBatch, "");
-                    self.cmd(tr("图片信息"), "details", PictureTool(Tool::Details), "");
-                    self.cmd(tr("重新加载当前页"), "refresh", PictureReload, "F5");
-                } else {
-                    self.cmd(tr("保存"), "save", SaveText(false), "Ctrl+S");
-                    self.cmd(tr("另存为…"), "save", SaveText(true), "Ctrl+Shift+S");
-                    self.cmd(tr("导出纯文本…"), "save", ExportText, "");
-                    self.cmd(e.mode_command(), "book", Mode, "Ctrl+E");
-                    self.cmd(tr("预览 SVG 图片"), "picture", SvgPreview, "");
-                    self.cmd(tr("编码"), "keys", Encoding(EncodingMode::Convert), "");
-                    self.cmd(tr("自动换行"), "keys", Wrap, "Alt+Z");
-                }
-            }
-            Page::Colors if selected => {
-                for (color, name) in annotations::highlight_colors() {
-                    self.cmd(name, "highlight", Mark(Highlight(color)), "");
-                }
-            }
-            Page::Marks => {
-                if selected {
-                    self.cmd(tr("添加下划线"), "underline", Mark(Underline), "");
-                    self.cmd(tr("添加删除线"), "strike", Mark(Strike), "");
-                    self.cmd(tr("添加便签批注…"), "note", Mark(Note(None)), "");
-                } else {
-                    self.cmd(tr("手绘墨迹"), "ink", Pen, "P");
-                    self.cmd(tr("标注"), "note", Drawer(2), "");
-                    self.cmd(tr("保存"), "save", SavePdf(false), "Ctrl+S");
-                    self.cmd(tr("另存为 PDF 副本"), "copy", SavePdf(true), "Ctrl+Shift+S");
-                    self.cmd(tr("导出纯文本…"), "file", ExportText, "");
-                }
-            }
-            Page::Selection if selected => {
-                self.cmd(tr("用 Bing 搜索所选文字 ↗"), "web", WebSearch, "");
-                self.slots(Anchor::SelectionContext);
-                if flow.is_some() {
-                    self.cmd(tr("取消选择"), "close", Deselect, "");
-                }
-            }
-            Page::Transform => {
-                self.cmd(tr("适应宽度"), "width", Fit(true), "Ctrl+1");
-                self.cmd(tr("适应整页"), "fit", Fit(false), "Ctrl+2");
-                self.cmd(tr("实际大小 · 100%"), "actual", Zoom(1.), "Ctrl+0");
-                self.separate();
-                self.cmd(tr("顺时针旋转"), "rotate", Rotate, "");
-                self.cmd(tr("逆时针旋转"), "turn-left", PictureTool(Tool::Left), "");
-                self.cmd(tr("水平翻转"), "mirror-x", PictureTool(Tool::FlipX), "");
-                self.cmd(tr("垂直翻转"), "mirror-y", PictureTool(Tool::FlipY), "");
-                self.cmd(
-                    tr("限制移动范围"),
-                    "pan-lock",
-                    PictureTool(Tool::Confine),
-                    if c.pictures.confined { "✓" } else { "" },
-                );
-            }
-            Page::Zoom => {
-                if pic.is_some() {
-                    let double = c.pictures.layout == PageLayoutMode::Double;
-                    self.cmd(
-                        tr("单页视图"),
-                        "book",
-                        Layout(PageLayoutMode::Single),
-                        if double { "" } else { "✓" },
-                    );
-                    self.cmd(
-                        tr("双页对开"),
-                        "pair",
-                        Layout(PageLayoutMode::Double),
-                        if double { "✓" } else { "" },
-                    );
-                    if double {
-                        if c.pictures.order == SpreadOrder::RightToLeft {
-                            self.cmd(
-                                tr("双页顺序 · 左 1 右 2"),
-                                "book",
-                                Order(SpreadOrder::LeftToRight),
-                                "",
-                            );
-                        } else {
-                            self.cmd(
-                                tr("双页顺序 · 左 2 右 1"),
-                                "book",
-                                Order(SpreadOrder::RightToLeft),
-                                "",
-                            );
-                        }
-                    }
-                    self.separate();
-                    self.cmd(tr("适应宽度"), "width", Fit(true), "Ctrl+1");
-                    self.cmd(tr("适应整页"), "fit", Fit(false), "Ctrl+2");
-                }
-                let step = if pic.is_some() { 1.25 } else { 1.1 };
-                self.cmd(tr("放大"), "plus", Scale(step), "Ctrl+=");
-                self.cmd(tr("实际大小 · 100%"), "actual", Zoom(1.), "Ctrl+0");
-                self.cmd(tr("缩小"), "minus", Scale(1. / step), "Ctrl+-");
-            }
-            Page::Display => {
-                if pic.is_some() || flow.is_some() {
-                    self.group(tr("视图与缩放"), "fit", Page::Zoom);
-                }
-                if pic.is_some() {
-                    self.cmd(tr("快速跳页"), "book", Go, "Ctrl+G");
-                    self.cmd(tr("图片背景"), "ground", PictureTool(Tool::Ground), "");
-                } else {
-                    self.cmd(tr("自动换行"), "keys", Wrap, "Alt+Z");
-                    self.cmd(tr("阅读设置"), "settings", Reading, "");
-                }
-                self.controls(c, pic.is_some());
-            }
-            Page::Window => {
-                self.window();
-                self.cmd(
-                    if v.split.is_some() {
-                        tr("退出分栏")
-                    } else {
-                        tr("左右分栏对照")
-                    },
-                    "pair",
-                    Split(None),
-                    "Ctrl+\\",
-                );
-            }
-            Page::More => {
-                self.cmd(tr("命令面板"), "keys", Palette, "Ctrl+K");
-                if pic.is_some() {
-                    self.cmd(tr("图片信息"), "details", PictureTool(Tool::Details), "");
-                    self.cmd(tr("批量处理…"), "save", PictureBatch, "");
-                    self.cmd(tr("重新加载当前页"), "refresh", PictureReload, "F5");
-                } else {
-                    self.cmd(e.mode_command(), "book", Mode, "Ctrl+E");
-                    self.cmd(tr("导出纯文本…"), "save", ExportText, "");
-                    self.cmd(tr("阅读设置"), "settings", Reading, "Ctrl+,");
-                }
-                self.separate();
-                self.slots(Anchor::ReaderToolbarMore);
-                self.group(tr("显示"), "minimap", Page::Display);
-            }
-            Page::Open => {
-                self.cmd(tr("打开文件…"), "open", Open, "Ctrl+O");
-                self.cmd(tr("打开文件夹…"), "tree", OpenDirectory, "");
-                self.cmd(tr("在新窗口打开…"), "tear", OpenSeparate, "Ctrl+Shift+O");
-            }
-            _ => {}
-        }
-        if page == Page::Root && v.popup.source == Source::Canvas {
-            self.file_actions();
+            children: vec![],
         }
     }
 }
-
+#[derive(Default)]
+struct Level {
+    items: Vec<Row>,
+    selected: Option<usize>,
+    anchor: Option<usize>,
+    scroll: gpui::ScrollHandle,
+    bounds: BoxPx,
+    lines: Vec<usize>,
+    left: bool,
+}
+impl Level {
+    fn new(items: Vec<Row>, anchor: Option<usize>, keyboard: bool) -> Self {
+        Self {
+            items,
+            anchor,
+            selected: keyboard.then_some(0),
+            ..Default::default()
+        }
+    }
+    fn select(&mut self, key: &str) {
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        let i = match (self.selected, key) {
+            (Some(i), "up") => (i + n - 1) % n,
+            (None, "up") => n - 1,
+            (Some(i), _) => (i + 1) % n,
+            _ => 0,
+        };
+        self.selected = Some(i);
+        if let Some(line) = self.lines.get(i) {
+            self.scroll.scroll_to_item(*line);
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct MenuSession {
+    epoch: u64,
+    origin: Pos,
+    target: CapturedTarget,
+    chain: Vec<Level>,
+    focus_depth: usize,
+    pointer: Option<Pos>,
+    keyboard: bool,
+    intent: Option<(usize, Option<usize>)>,
+    timer: Option<gpui::Task<()>>,
+    status: bool,
+    guard: Option<(Pos, Instant)>,
+    recent: Vec<PathBuf>,
+    trigger: Option<BoxPx>,
+}
+impl MenuSession {
+    pub(crate) fn status(&mut self) {
+        self.status = true;
+    }
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.target.path.as_deref()
+    }
+    pub(super) fn parent(&self) -> Modal {
+        match self.target.source {
+            Source::Favorite => Modal::Favorites,
+            Source::Workspace => Modal::Workspaces,
+            _ => Modal::None,
+        }
+    }
+    fn cancel(&mut self) {
+        self.timer = None;
+        self.intent = None;
+    }
+    fn enter(&mut self, depth: usize, index: usize, keyboard: bool) {
+        self.cancel();
+        let Some(level) = self.chain.get_mut(depth) else {
+            return;
+        };
+        let Some(item) = level.items.get(index) else {
+            return;
+        };
+        level.selected = Some(index);
+        let children = item.children.clone();
+        self.chain.truncate(depth + 1);
+        self.focus_depth = depth;
+        if !children.is_empty() {
+            self.chain.push(Level::new(children, Some(index), keyboard));
+            self.focus_depth += 1;
+        }
+    }
+    fn back(&mut self) -> bool {
+        self.cancel();
+        if self.chain.len() < 2 {
+            return false;
+        }
+        self.chain.pop();
+        self.focus_depth = self.chain.len() - 1;
+        true
+    }
+}
+/// 用到子面板近边的插值判断三角形；同一顶点最长只保护 300ms，
+// 签名方向随左右翻转自动镜像，不因每个 move 刷新期限。
+fn corridor(start: Pos, p: Pos, child: BoxPx, left: bool, elapsed: Duration) -> bool {
+    let edge = if left { child.right() } else { child.left() };
+    if elapsed >= Duration::from_millis(GUARD) || (edge - start.x).abs() < px(1.) {
+        return false;
+    }
+    let k = (p.x - start.x) / (edge - start.x);
+    (0.0..=1.0).contains(&k)
+        && p.y >= start.y + (child.top() - start.y) * k - px(10.)
+        && p.y <= start.y + (child.bottom() - start.y) * k + px(10.)
+}
+fn place(
+    origin: Pos,
+    screen: gpui::Size<Pixels>,
+    dims: gpui::Size<Pixels>,
+    parent: Option<(BoxPx, bool)>,
+) -> (BoxPx, bool) {
+    let pad = px(6.);
+    let width = dims.width.min((screen.width - pad * 2.).max(px(1.)));
+    let height = dims.height.min((screen.height - pad * 2.).max(px(1.)));
+    let (x, left) = if let Some((b, prefer_left)) = parent {
+        let l = b.left() - width - px(3.);
+        let r = b.right() + px(3.);
+        let left = if l >= pad && prefer_left {
+            true
+        } else if r + width <= screen.width - pad {
+            false
+        } else {
+            l >= pad || b.left() > screen.width - b.right()
+        };
+        (if left { l } else { r }, left)
+    } else {
+        (origin.x, false)
+    };
+    (
+        Bounds::new(
+            point(
+                x.min(screen.width - width - pad).max(pad),
+                origin.y.min(screen.height - height - pad).max(pad),
+            ),
+            size(width, height),
+        ),
+        left,
+    )
+}
 impl WorkspaceWindow {
     pub(crate) fn show_popup(
         &mut self,
         source: Source,
-        pos: Point<Pixels>,
+        pos: Pos,
         path: Option<PathBuf>,
         output: Option<PathBuf>,
         cx: &mut Cx,
     ) {
-        let id = match source {
-            Source::Canvas | Source::Toolbar => self.nav.reading(),
-            Source::Tab(id) => Some(id),
-            _ => None,
+        let target = CapturedTarget::capture(self, source, path, output, cx);
+        let recent = if matches!(source, Source::Home | Source::Toolbar) && self.nav.home {
+            app(cx).config.recent_files.clone()
+        } else {
+            vec![]
         };
-        self.popup = Popup {
-            target: Target::capture(id, path.clone(), cx),
-            source,
-            path,
-            output,
-            document: self.nav.reading(),
+        self.popup = MenuSession {
+            recent,
+            origin: pos,
+            epoch: self.popup.epoch.wrapping_add(1),
+            target,
             ..Default::default()
         };
         self.modal = match source {
             Source::Recent => Modal::Recent(pos),
-            Source::Tab(id) => Modal::Tab(id, f32::from(pos.x), f32::from(pos.y)),
+            Source::Tab(id) => Modal::Tab(id, pos.x.into(), pos.y.into()),
             _ => Modal::Bars(pos),
         };
         cx.stop_propagation();
@@ -684,109 +312,125 @@ impl WorkspaceWindow {
             });
         }
     }
+
     pub(crate) fn popup_at_tree(&self, path: &Path) -> bool {
         matches!(self.modal, Modal::Bars(_))
-            && matches!(self.popup.source, Source::Tree(..))
-            && self.popup.path.as_deref() == Some(path)
+            && matches!(self.popup.target.source, Source::Tree(..))
+            && self.popup.path() == Some(path)
     }
-    pub(crate) fn tools_popup(&mut self, page: Page, w: &Window, cx: &mut Cx) {
-        let p = point(w.mouse_position().x - px(18.), px(self.header(cx) + 4.));
-        self.show_popup(Source::Toolbar, p, None, None, cx);
-        self.popup.page = page;
+    pub(crate) fn menu_depth(&self) -> usize {
+        self.popup.chain.len()
     }
-    pub(crate) fn short_popup(&self, w: &Window, cx: &Cx) -> bool {
-        let rows = self.rows(w, cx);
-        rows.len() <= 9
-            && rows.iter().any(|r| r.action == Action::Reveal)
-            && rows.iter().any(|r| r.action == Action::Output) == self.popup.output.is_some()
-            && rows.first().is_some_and(|r| !r.divider)
-    }
-    fn rows(&self, w: &Window, cx: &Cx) -> Vec<Row> {
-        let mut rows = Rows {
-            view: self,
-            app: cx,
-            items: vec![],
-            divider: false,
+    pub(crate) fn popup_valid(&self) -> bool {
+        let Some(root) = self.popup.chain.first() else {
+            return false;
         };
-        if !self.popup.stack.is_empty() {
-            rows.add(tr("返回"), "prev", Action::Back, "←");
-            rows.separate();
-        }
-        if self.popup.page == Page::FileActions {
-            rows.slots(Anchor::FileContext);
-        } else if self.popup.page == Page::Status {
-            rows.slots(Anchor::StatusTrailing);
-        } else if !rows.objects(w)
-            && let Some(id) = self.nav.reading()
-        {
-            rows.document(id, cx);
-        }
-        rows.items
+        root.items.iter().any(|r| r.action == Action::Reveal)
+            && (self.popup.target.output.is_none()
+                || root.items.iter().any(|r| r.action == Action::Output))
     }
     pub(crate) fn close_popup(&mut self, cx: &mut Cx) {
         self.modal = self.popup.parent();
-        self.popup = Default::default();
+        self.popup = MenuSession {
+            epoch: self.popup.epoch.wrapping_add(1),
+            ..Default::default()
+        };
         cx.notify();
     }
     fn invoke_popup(&mut self, action: Action, w: &mut Window, cx: &mut Cx) {
         if app(cx).blocked() || self.closing.is_some() {
             return;
         }
-        let source = self.popup.source;
-        if matches!(source, Source::Canvas | Source::Toolbar)
-            && self.popup.document != self.nav.reading()
+        let target = &self.popup.target;
+        let source = target.source;
+        if matches!(source, Source::Canvas | Source::Toolbar | Source::Batch)
+            && target.document != self.nav.reading()
+            || matches!(source,Source::Tab(id) if !self.nav.tabs.contains(&id))
+            || matches!(source,Source::Tree(id,..) if self.nav.active!=Some(id))
         {
             return self.close_popup(cx);
         }
+        self.popup.cancel();
         match action {
-            Action::Slot(anchor, n) => {
-                let target = self.popup.target.clone();
-                let entries = target.entries(anchor, cx);
+            Action::Slot(anchor, cmd) => {
+                let target = self.popup.target.plugin.clone();
                 self.close_popup(cx);
-                if let Some(entry) = entries.get(n) {
+                if let Some(entry) = target.entries(anchor, cx).iter().find(|e| e.cmd == cmd) {
                     target.execute(entry, self, w, cx);
                 }
                 return;
             }
-            Action::Group(page) => {
-                self.popup
-                    .stack
-                    .push((self.popup.page, self.popup.selected.unwrap_or(0)));
-                self.popup.page = page;
-                // 首行是返回；键盘进入后直接选中首个实际动作。
-                self.popup.selected = Some(1);
-                self.popup.scroll.set_offset(point(px(0.), px(0.)));
-                cx.notify();
-                return;
-            }
-            Action::Back => {
-                if let Some((page, index)) = self.popup.stack.pop() {
-                    self.popup.page = page;
-                    self.popup.selected = Some(index);
-                    self.popup.scroll.set_offset(point(px(0.), px(0.)));
-                    self.popup.scroll.scroll_to_item(index);
-                    cx.notify();
-                } else {
-                    self.close_popup(cx);
-                }
-                return;
-            }
             Action::Command(cmd) => {
-                if cmd == Cmd::ViewMenu
-                    && let Modal::Bars(p) = self.modal
-                {
-                    self.view_anchor.set(Bounds::new(p, size(px(1.), px(1.))));
+                // act 先取旧模态；提前 close 会使 action_hit 退回左图。
+                if cmd == Cmd::ThemeMenu {
+                    self.theme_anchor
+                        .set(Bounds::new(self.popup.origin, size(px(1.), px(1.))));
+                }
+                if cmd == Cmd::ViewMenu {
+                    self.view_anchor
+                        .set(Bounds::new(self.popup.origin, size(px(1.), px(1.))));
+                }
+                // 工具栏下拉不沿用上一次右键留下的双页命中。
+                if source == Source::Toolbar {
+                    self.close_popup(cx);
                 }
                 self.act(cmd, w, cx);
                 return;
             }
             _ => {}
         }
-        let path = self.popup.path.take();
-        let output = self.popup.output.take();
+        let path = self.popup.target.path.take();
+        let output = self.popup.target.output.take();
         let old = self.modal;
+        let recent = std::mem::take(&mut self.popup.recent);
         self.close_popup(cx);
         match (action, source) {
+            (Action::Format(target, choice), Source::Canvas) => {
+                self.format_markdown(target, choice, w, cx)
+            }
+            (Action::RecentFile(i), _) => {
+                if let Some(path) = recent.get(i) {
+                    self.open_files(vec![path.clone()], false, w, cx);
+                }
+            }
+            (Action::Customize(surface), _) => self.act(Cmd::Workbench(surface), w, cx),
+            (Action::Syntax, _) => {
+                self.finish_block(cx);
+                self.modal = Modal::Syntax(None);
+                w.focus(&self.focus, cx);
+            }
+            (Action::RefreshTree, Source::Tree(id, ..)) => self.refresh_tree_item(id, cx),
+            (Action::Favorite, _) => {
+                if let Some(path) = path {
+                    self.save_favorite_path(path, cx);
+                }
+            }
+            (Action::RemoveMember, Source::Workspace) => {
+                if let Some(path) = path {
+                    self.remove_member(&path, cx);
+                }
+            }
+            (Action::RemoveMember, Source::Favorite) => {
+                if let Some(path) = path {
+                    self.remove_saved_path(&path, cx);
+                }
+            }
+            (Action::ReloadView, _) => self.reload_current_view(cx),
+            (Action::Editor(key), _) => {
+                if let Some(id) = self.nav.reading() {
+                    self.editor_command(
+                        id,
+                        key,
+                        if source == Source::Batch {
+                            path.as_deref()
+                        } else {
+                            None
+                        },
+                        w,
+                        cx,
+                    );
+                }
+            }
             (Action::Reveal, _) => {
                 if let Some(path) = path {
                     cx.reveal_path(&path);
@@ -840,6 +484,18 @@ impl WorkspaceWindow {
                 }
             }
             (_, Source::Tab(id)) if self.nav.tabs.contains(&id) => match action {
+                Action::NewGroup => {
+                    let g = self.nav.new_group(id);
+                    self.reveal = true;
+                    self.edit_group(g, self.popup.origin, w, cx);
+                }
+                Action::Assign(group) => {
+                    if group.is_none_or(|g| self.nav.groups.group(g).is_some()) {
+                        self.nav.assign(id, group);
+                        self.reveal = true;
+                        cx.notify();
+                    }
+                }
                 Action::Tear => {
                     if let Modal::Tab(_, x, y) = old {
                         self.tear(id, point(px(x), px(y + 55.)), w, cx);
@@ -851,14 +507,22 @@ impl WorkspaceWindow {
                     }
                 }
                 Action::Close => self.remove(id, false, w, cx),
-                Action::CloseOthers(right) => {
+                Action::CloseOthers(direction) => {
+                    let current = self.nav.tabs.iter().position(|&t| t == id).unwrap();
                     let tabs = self
                         .nav
                         .tabs
                         .iter()
-                        .copied()
-                        .skip_while(|&t| right && t != id)
-                        .filter(|&t| t != id)
+                        .enumerate()
+                        .filter_map(|(i, &t)| {
+                            (t != id
+                                && match direction {
+                                    -1 => i < current,
+                                    1 => i > current,
+                                    _ => true,
+                                })
+                            .then_some(t)
+                        })
                         .collect();
                     self.close_plan(save::Target::Tabs(tabs), w, cx);
                 }
@@ -867,6 +531,7 @@ impl WorkspaceWindow {
             _ => {}
         }
     }
+
     pub(crate) fn popup_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
         if !matches!(
             self.modal,
@@ -874,135 +539,627 @@ impl WorkspaceWindow {
         ) {
             return false;
         }
-        let items = self.rows(w, cx);
-        let n = items.len();
-        let current = self.popup.selected.filter(|&i| i < n);
+        self.ensure_menu(w, cx);
+        let m = &mut self.popup;
+        m.cancel();
+        m.keyboard = true;
+        m.pointer = Some(w.mouse_position());
+        m.guard = None;
+        let d = m.focus_depth;
+        let level = &mut m.chain[d];
         match key {
-            "escape" => self.close_popup(cx),
-            "left" => self.invoke_popup(Action::Back, w, cx),
-            "up" | "down" if n > 0 => {
-                let next = match (current, key) {
-                    (Some(i), "up") => (i + n - 1) % n,
-                    (Some(i), _) => (i + 1) % n,
-                    (None, "up") => n - 1,
-                    _ => 0,
-                };
-                self.popup.selected = Some(next);
-                self.popup.scroll.scroll_to_item(next);
-                cx.notify();
+            "escape" | "left" => {
+                if !m.back() {
+                    self.close_popup(cx);
+                }
             }
-            "enter" | "right" if n > 0 => {
-                let action = match items[current.unwrap_or(0)].action {
-                    // 鼠标直接点色样；键盘进入同一组按名称排列的颜色。
-                    Action::Colors => Action::Group(Page::Colors),
-                    other => other,
-                };
-                if key == "enter" || matches!(action, Action::Group(_)) {
-                    self.invoke_popup(action, w, cx);
+            "down" | "up" => level.select(key),
+            "enter" | "right" => {
+                let index = level.selected.unwrap_or(0);
+                if let Some(row) = level.items.get(index) {
+                    if !row.children.is_empty() {
+                        m.enter(d, index, true);
+                    } else if key == "enter" {
+                        let action = row.action;
+                        self.invoke_popup(action, w, cx);
+                    }
                 }
             }
             _ => return false,
         }
+        cx.notify();
         true
     }
-    pub(super) fn context_menu(&self, p: Point<Pixels>, w: &Window, cx: &Cx) -> Div {
+    fn ensure_menu(&mut self, w: &Window, cx: &Cx) {
+        if !self.popup.chain.is_empty() {
+            return;
+        }
+        let target = &self.popup.target;
+        let surface = self.surface_for(target.source, cx);
+        let build = Build {
+            view: self,
+            surface,
+            target,
+            w: Some(w),
+            cx,
+        };
+        let items = if self.popup.status {
+            build.slots(Anchor::StatusTrailing)
+        } else {
+            build.rows()
+        };
+        self.popup.chain.push(Level::new(items, None, false));
+    }
+    /// 只有目标发生变化才排一个定时器。悬停、键盘和鼠标按下都能撤销旧意图。
+    fn menu_intent(&mut self, depth: usize, index: Option<usize>, delay: u64, cx: &mut Cx) {
+        let m = &mut self.popup;
+        let intent = (depth, index);
+        if m.intent == Some(intent) {
+            return;
+        }
+        m.intent = Some(intent);
+        let epoch = m.epoch;
+        m.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let m = &mut v.popup;
+                if m.epoch != epoch || m.intent != Some(intent) || m.keyboard {
+                    return;
+                }
+                if let Some(i) = index {
+                    m.enter(depth, i, false);
+                } else if m.trigger.is_some() {
+                    v.close_popup(cx);
+                    return;
+                } else {
+                    m.chain.truncate(1);
+                    m.focus_depth = 0;
+                    m.chain[0].selected = None;
+                    m.intent = None;
+                }
+                cx.notify();
+            });
+        }));
+    }
+    pub(super) fn menu_motion(&mut self, p: Pos, hit: Option<(usize, usize)>, cx: &mut Cx) {
+        let m = &mut self.popup;
+        if m.chain.is_empty() || m.pointer == Some(p) {
+            return;
+        }
+        m.pointer = Some(p);
+        m.keyboard = false;
+        let Some((depth, i)) = hit else {
+            if m.trigger.is_some_and(|b| b.contains(&p))
+                || m.chain.iter().any(|l| l.bounds.contains(&p))
+            {
+                m.cancel();
+                return;
+            }
+            self.menu_intent(0, None, LEAVE, cx);
+            return;
+        };
+        let Some(level) = m.chain.get(depth) else {
+            return;
+        };
+        let Some(item) = level.items.get(i) else {
+            return;
+        };
+        let child = m.chain.get(depth + 1);
+        let now = Instant::now();
+        if child.is_some_and(|c| c.anchor == Some(i)) {
+            m.cancel();
+            m.guard = Some((p, now));
+            return;
+        }
+        let group = !item.children.is_empty();
+        if let Some(c) = child
+            && let Some((start, at)) = m.guard
+            && corridor(start, p, c.bounds, c.left, now - at)
+        {
+            let remaining = GUARD.saturating_sub((now - at).as_millis() as u64);
+            self.menu_intent(depth, Some(i), remaining, cx);
+            return;
+        }
+        if level.selected == Some(i) && m.intent == Some((depth, Some(i))) {
+            return;
+        }
+        if child.is_none() && level.selected == Some(i) && m.intent.is_none() && !group {
+            return;
+        }
+        m.cancel();
+        m.guard = group.then_some((p, now));
+        m.chain.truncate(depth + 1);
+        m.focus_depth = depth;
+        m.chain[depth].selected = Some(i);
+        if group {
+            self.menu_intent(depth, Some(i), HOVER, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn context_menu(&mut self, w: &Window, cx: &Cx) -> Div {
+        self.ensure_menu(w, cx);
         let t = theme(cx);
-        let mut m = Menu::new(self, t);
-        let generation = app(cx).mods.generation;
-        let items = self.rows(w, cx);
-        let height = 30. * prefs(cx).ui_font_scale.max(1.);
-        for (index, r) in items.into_iter().enumerate() {
-            let action = r.action;
-            let mut entry = m
-                .entry(r.label, r.glyph, cx)
-                .h(px(height))
-                .cursor_pointer()
-                .when(self.popup.selected == Some(index), |d| {
-                    d.bg(t.soft).text_color(t.accent)
-                })
-                .hover(move |d| d.bg(t.soft).text_color(t.accent))
-                .active(move |d| d.bg(t.line))
-                .when(app(cx).test, |d| {
-                    let probe = match action {
-                        Action::Command(Cmd::Hud(_)) => Some(smoke::MENU_HUD),
-                        Action::Command(Cmd::FindSelection) => Some(smoke::MENU_FIND),
-                        Action::Merge => Some(smoke::MERGE_TAB),
-                        Action::Group(Page::Move) => Some(smoke::MOVE_TAB),
-                        Action::Group(Page::More) => Some(smoke::MORE),
-                        Action::Group(Page::Display) => Some(smoke::DISPLAY),
-                        Action::Forget => Some(smoke::REMOVE_RECENT),
-                        Action::Reveal => Some(smoke::MENU_REVEAL),
-                        _ => None,
+        let mut root = div().absolute().inset_0();
+        let scale = prefs(cx).ui_font_scale.max(1.);
+        let height = 32. * scale;
+        let mut origin = self.popup.origin;
+        let mut parent = None;
+        let epoch = self.popup.epoch;
+        for depth in 0..self.popup.chain.len() {
+            let l = &mut self.popup.chain[depth];
+            let mut lines: Vec<Vec<usize>> = Vec::new();
+            let mut last = None;
+            let mut offsets = Vec::new();
+            let mut total = 0.;
+            l.lines.clear();
+            // 横排热区仍逐个占据键盘序号，ScrollHandle 则按真实行号滚动。
+            for (i, r) in l.items.iter().enumerate() {
+                if last != Some(r.bucket)
+                    || !matches!(r.bucket, 2..=4 | 6 | 10 | 11 | 13)
+                    || lines.last().is_none_or(|line| line.len() >= 5)
+                {
+                    let gap = if last.is_some() && last != Some(r.bucket) {
+                        6.
+                    } else {
+                        0.
                     };
-                    d.when_some(probe, |d, i| d.relative().child(self.probe_exact(i)))
-                });
-            if action == Action::Colors {
-                entry = entry.child(annotations::swatches(self, cx));
-            } else {
-                entry = entry.child(
-                    mono(cx)
-                        .text_color(t.muted)
-                        .text_size(ui_size(12.))
-                        .child(r.key),
+                    // 窗口态一排五键，图标下直接标明动作，比只靠相近图形和提示可靠。
+                    let h = if r.bucket == 6 { 48. * scale } else { height };
+                    total += gap;
+                    offsets.push((total, gap, h));
+                    lines.push(vec![]);
+                    total += h;
+                }
+                last = Some(r.bucket);
+                l.lines.push(lines.len() - 1);
+                lines.last_mut().unwrap().push(i);
+            }
+            let (b, left) = place(
+                origin,
+                w.viewport_size(),
+                size(px(288. * scale), px(total + 14.)),
+                parent,
+            );
+            l.bounds = b;
+            l.left = left;
+            parent = Some((b, left));
+            let level = &self.popup.chain[depth];
+            if let Some(i) = self.popup.chain.get(depth + 1).and_then(|c| c.anchor) {
+                origin.y = (b.top() + px(offsets[level.lines[i]].0) + level.scroll.offset().y)
+                    .clamp(b.top(), (b.bottom() - px(height)).max(b.top()));
+            }
+            let mut content = col()
+                .id(("context-options", depth))
+                .w_full()
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(&level.scroll);
+            for (n, line) in lines.iter().enumerate() {
+                let compact = line.len() > 1;
+                let (_, gap, height) = offsets[n];
+                let mut strip = row().flex_none().w_full().h(px(height)).gap(px(2.));
+                for &i in line {
+                    let r = &level.items[i];
+                    let selected = level.selected == Some(i);
+                    let group = !r.children.is_empty();
+                    let label = r.label.clone();
+                    let hint = if r.key.is_empty() {
+                        label.clone()
+                    } else {
+                        format!("{}   {}", label, r.key)
+                    };
+                    let mut entry = row()
+                        .id(("menu-cell", i))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(height))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(t.soft).text_color(t.accent))
+                        .when(r.on && !selected, |d| {
+                            d.text_color(t.accent)
+                                .when(compact, |d| d.bg(mix(t.elevated, t.soft, 0.65)))
+                        })
+                        .active(move |s| s.bg(t.line))
+                        .when(compact, |d| d.justify_center())
+                        .when(!compact, |d| d.px(px(9.)).gap(px(9.)))
+                        .when(compact && r.bucket == 6, |d| d.flex_col().gap(px(2.)))
+                        .when(!compact || r.bucket != 4 || r.short().is_none(), |d| {
+                            d.child(
+                                icon(r.glyph, if compact && r.bucket != 6 { 18. } else { 16. })
+                                    .text_color(if selected || r.on { t.accent } else { t.muted }),
+                            )
+                        })
+                        .when(compact, |d| {
+                            d.when_some(r.short(), |d, label| {
+                                d.child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(ui_size(11.5))
+                                        .child(label),
+                                )
+                            })
+                        })
+                        .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
+                        .on_mouse_move(cx.listener(move |v, e: &gpui::MouseMoveEvent, _, cx| {
+                            if v.popup.epoch == epoch {
+                                v.menu_motion(e.position, Some((depth, i)), cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if v.popup.epoch != epoch {
+                                return;
+                            }
+                            if group {
+                                v.popup.enter(depth, i, false);
+                                cx.notify();
+                            } else if let Some(r) =
+                                v.popup.chain.get(depth).and_then(|l| l.items.get(i))
+                            {
+                                v.invoke_popup(r.action, w, cx);
+                            }
+                        }));
+                    if !compact {
+                        entry = entry.child(div().flex_1().min_w_0().truncate().child(label));
+                        if r.action == Action::Colors {
+                            entry = entry.child(annotations::swatches(self, cx));
+                        } else if group {
+                            entry = entry.child(
+                                icon(
+                                    if self
+                                        .popup
+                                        .chain
+                                        .get(depth + 1)
+                                        .is_some_and(|c| c.left && c.anchor == Some(i))
+                                    {
+                                        "prev"
+                                    } else {
+                                        "next"
+                                    },
+                                    14.,
+                                )
+                                .text_color(t.muted),
+                            );
+                        } else if r.on {
+                            entry = entry.child(icon("check", 14.).text_color(t.accent));
+                        } else {
+                            entry = entry.child(
+                                mono(cx)
+                                    .text_size(ui_size(12.))
+                                    .text_color(t.muted)
+                                    .child(r.key),
+                            );
+                        }
+                    }
+                    if app(cx).test {
+                        let probe = match r.action {
+                            Action::Command(Cmd::Hud(_)) => Some(smoke::MENU_HUD),
+                            Action::Command(Cmd::FindSelection) => Some(smoke::MENU_FIND),
+                            Action::Merge => Some(smoke::MERGE_TAB),
+                            Action::Group => Some(smoke::MORE),
+                            Action::Forget => Some(smoke::REMOVE_RECENT),
+                            Action::NewGroup => Some(smoke::NEW_GROUP),
+                            Action::Reveal => Some(smoke::MENU_REVEAL),
+                            _ => None,
+                        };
+                        entry =
+                            entry.when_some(probe, |d, k| d.relative().child(self.probe_exact(k)));
+                    }
+                    if app(cx).test {
+                        entry = self.mark_tool_path(entry, r);
+                    }
+                    strip = strip.child(entry);
+                }
+                content = content.child(
+                    col()
+                        .flex_none()
+                        .w_full()
+                        .h(px(height + gap))
+                        .when(gap > 0., |d| {
+                            d.child(divider(t).mx_2().mt(px(2.)).mb(px(3.)))
+                        })
+                        .child(strip),
                 );
             }
-            if action != Action::Colors {
-                entry = entry.on_click(cx.listener(move |v, _, w, cx| {
-                    if matches!(action, Action::Command(Cmd::Run(..)) | Action::Slot(..))
-                        && (app(cx).mods.loading || app(cx).mods.generation != generation)
-                    {
+            root = root.child(
+                panel(t)
+                    .absolute()
+                    .left(b.left())
+                    .top(b.top())
+                    .w(b.size.width)
+                    .h(b.size.height)
+                    .p(px(6.))
+                    .occlude()
+                    .child(content)
+                    .when(app(cx).test && depth == 0, |d| {
+                        d.child(self.probe_exact(smoke::MENU_PANEL))
+                    }),
+            );
+        }
+        root
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn flip_clamp_and_protect_diagonals() {
+        let p = point(px(769.), px(585.));
+        let screen = size(px(800.), px(600.));
+        let (root, _) = place(p, screen, size(px(288.), px(360.)), None);
+        let (child, left) = place(p, screen, size(px(288.), px(940.)), Some((root, false)));
+        assert!(
+            left && child.right() < root.left()
+                && child.bottom() <= screen.height
+                && child.top() >= px(0.)
+        );
+        let a = root.center();
+        let b = point(a.x - px(90.), a.y - px(60.));
+        assert!(corridor(a, b, child, left, Duration::from_millis(201)));
+        assert!(!corridor(a, b, child, left, Duration::from_millis(300)));
+        assert!(!corridor(
+            a,
+            point(a.x + px(10.), a.y),
+            child,
+            left,
+            Duration::ZERO
+        ));
+    }
+    #[test]
+    fn keyboard_retains_parent_and_target() {
+        let mut m = MenuSession::default();
+        let mut group = Row::simple("g", "more", Action::Group);
+        group
+            .children
+            .push(Row::simple("copy", "copy", Action::CopyPath));
+        m.target.source = Source::Tab(31);
+        m.chain.push(Level::new(vec![group], None, false));
+        m.chain[0].select("up");
+        m.enter(0, 0, true);
+        assert_eq!(m.focus_depth, 1);
+        assert_eq!(m.chain[1].selected, Some(0));
+        assert!(m.back() && !m.back());
+        assert_eq!(m.chain[0].selected, Some(0));
+        assert_eq!(m.target.source, Source::Tab(31));
+    }
+}
+
+// 工具栏按实际像素做一次前缀装箱，只有尾项确实放不下时才为溢出按钮留位。
+// 触发器记录最终绘制矩形，不从鼠标当前位置倒推菜单锚点。
+fn fit_count(costs: &[f32], available: f32) -> usize {
+    if costs.iter().sum::<f32>() <= available {
+        return costs.len();
+    }
+    let mut room = available - 34.;
+    costs
+        .iter()
+        .take_while(|&&cost| {
+            room -= cost;
+            room >= 0.
+        })
+        .count()
+}
+impl WorkspaceWindow {
+    // 跟随工作台布局验证真实可点击入口，含预算溢出后多出来的一级。
+    fn mark_tool_path(&self, mut button: gpui::Stateful<Div>, r: &Row) -> gpui::Stateful<Div> {
+        fn leads(r: &Row, cmd: Cmd) -> bool {
+            r.action == Action::Command(cmd) || r.children.iter().any(|c| leads(c, cmd))
+        }
+        for (cmd, k) in [
+            (Cmd::ViewMenu, smoke::VIEW_PATH),
+            (Cmd::ThemeMenu, smoke::THEME_PATH),
+        ] {
+            if leads(r, cmd) {
+                button = button.relative().child(self.probe_exact(k));
+            }
+        }
+        button
+    }
+    fn trigger_tools(&mut self, anchor: BoxPx, rows: Vec<Row>, cx: &mut Cx) {
+        if self.modal != Modal::None || self.drag.is_some() {
+            return;
+        }
+        let path = self.toolbar_path(cx);
+        self.show_popup(
+            Source::Toolbar,
+            point(anchor.left(), anchor.bottom() + px(3.)),
+            path,
+            None,
+            cx,
+        );
+        self.popup.trigger = Some(anchor);
+        self.popup.chain.push(Level::new(rows, None, false));
+    }
+    pub(crate) fn toolbar_path(&self, cx: &App) -> Option<PathBuf> {
+        let id = self.nav.active?;
+        if self.nav.reading().is_none() && !matches!(&tab(cx, id).content, TabContent::Extension(_))
+        {
+            return None;
+        }
+        tab(cx, id).path()
+    }
+    pub(crate) fn workbench_tools(&self, width: f32, cx: &Cx) -> Div {
+        let surface = self.doc_surface(true, cx);
+        let path = self.toolbar_path(cx);
+        let target = CapturedTarget::capture(self, Source::Toolbar, path, None, cx);
+        let build = Build {
+            view: self,
+            target: &target,
+            surface,
+            w: None,
+            cx,
+        };
+        let mut items = build.rows();
+        let mut costs = vec![];
+        let mut last = None;
+        let mut gaps = vec![];
+        let slot = if width < 820. { 29. } else { 33. };
+        for r in &items {
+            let gap = last.is_some() && last != Some(r.bucket);
+            gaps.push(gap);
+            last = Some(r.bucket);
+            let scale = prefs(cx).ui_font_scale.max(1.);
+            let span = match r.action {
+                Action::Command(Cmd::Mode) => 164. * scale,
+                Action::Command(Cmd::Go | Cmd::Order(_) | Cmd::Split(_)) => 48. * scale,
+                Action::Editor("save" | "run") => {
+                    (if i18n::column() == 2 { 152. } else { 122. }) * scale
+                }
+                Action::Group if r.label != tr("更多") => 94. * scale,
+                _ => slot,
+            };
+            costs.push(span + if gap { 11. } else { 0. });
+        }
+        let n = fit_count(&costs, width - 16.);
+        if n < items.len() {
+            let mut overflow = Row::simple(tr("更多操作"), "more", Action::Group);
+            overflow.children = items.split_off(n);
+            items.push(overflow);
+        }
+        let t = theme(cx);
+        let mut bar = row()
+            .w_full()
+            .h(px(42.))
+            .flex_none()
+            .px(px(8.))
+            .whitespace_nowrap()
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.line)
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::toolbar_menu));
+        for (i, r) in items.into_iter().enumerate() {
+            let gap = gaps.get(i) == Some(&true);
+            let span = if i == n {
+                slot
+            } else {
+                costs[i] - if gap { 11. } else { 0. }
+            };
+            if i == n {
+                bar = bar.child(div().flex_1());
+            } else if gap {
+                bar = bar.child(div().mx(px(5.)).w(px(1.)).h(px(18.)).flex_none().bg(t.line));
+            }
+            if r.action == Action::Command(Cmd::Mode)
+                && let Some(id) = self.nav.reading()
+            {
+                bar = bar.child(div().w(px(span)).flex_none().child(self.mode_pill(id, cx)));
+                continue;
+            }
+            let text = match r.action {
+                Action::Command(Cmd::Go | Cmd::Order(_) | Cmd::Split(_)) => {
+                    r.short().map(str::to_owned)
+                }
+                Action::Editor("save" | "run") => Some(r.label.clone()),
+                Action::Group if i != n && r.label != tr("更多") => Some(r.label.clone()),
+                _ => None,
+            };
+            let label = if r.key.is_empty() {
+                r.label.clone()
+            } else {
+                format!("{}   {}", r.label, r.key)
+            };
+            let on = r.on;
+            let mut button = row()
+                .id(("work-tool", i))
+                .flex_none()
+                .w(px(span - 2.))
+                .mr(px(2.))
+                .h(px(29.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .justify_center()
+                .when(on, |d| d.bg(t.soft).text_color(t.accent))
+                .hover(move |d| d.bg(t.soft).text_color(t.accent))
+                .active(move |d| d.bg(t.line))
+                .tooltip(move |_, cx| cx.new(|_| Tip::text(label.clone())).into())
+                .when(text.is_none(), |d| {
+                    d.child(icon(r.glyph, 17.).text_color(if on { t.accent } else { t.ink }))
+                })
+                .when_some(text, |d, text| {
+                    d.px(px(4.))
+                        .gap(px(3.))
+                        .text_size(ui_size(12.))
+                        .when(matches!(r.action, Action::Editor(_)), |d| {
+                            d.bg(t.soft)
+                                .text_color(t.accent)
+                                .child(icon("save", 15.).text_color(t.accent))
+                        })
+                        .child(div().min_w_0().truncate().child(text))
+                        .when(!r.children.is_empty(), |d| d.child(icon("down", 12.)))
+                });
+            if app(cx).test {
+                button = self.mark_tool_path(button, &r);
+            }
+            if r.children.is_empty() {
+                let action = r.action;
+                let target = target.clone();
+                button = button.on_click(cx.listener(move |v, _, w, cx| {
+                    if v.nav.reading() != target.document {
                         return;
                     }
-                    v.popup.selected = Some(index);
-                    v.invoke_popup(action, w, cx);
+                    if let Action::Command(cmd) = action {
+                        if cmd == Cmd::ThemeMenu {
+                            v.theme_anchor
+                                .set(Bounds::new(w.mouse_position(), size(px(1.), px(1.))));
+                        }
+                        v.act(cmd, w, cx);
+                    } else {
+                        v.popup.target = target.clone();
+                        v.invoke_popup(action, w, cx);
+                    }
                 }));
+            } else {
+                let bounds = std::rc::Rc::new(std::cell::Cell::new(BoxPx::default()));
+                let b = bounds.clone();
+                let hover = b.clone();
+                let group = r.children;
+                let children = group.clone();
+                button = button
+                    .relative()
+                    .child(
+                        gpui::canvas(move |rect, _, _| b.set(rect), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .on_hover(cx.listener(move |v, inside: &bool, _, cx| {
+                        if v.modal != Modal::None {
+                            return;
+                        }
+                        v.popup.cancel();
+                        if !inside {
+                            return;
+                        }
+                        let rows = children.clone();
+                        let rect = hover.get();
+                        let document = v.nav.reading();
+                        v.popup.timer = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(HOVER))
+                                .await;
+                            let _ = this.update(cx, |v, cx| {
+                                if v.nav.reading() == document {
+                                    v.trigger_tools(rect, rows, cx);
+                                }
+                            });
+                        }));
+                    }))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.trigger_tools(bounds.get(), group.clone(), cx)
+                    }));
             }
-            // 分隔线属于下一项，不占可选行号；首尾与连续空组不会画线。
-            let item = col()
-                .flex_none()
-                .when(r.divider, |d| d.child(divider(t)))
-                .child(entry);
-            m.height += height - 29. + if r.divider { 9. } else { 0. };
-            m.items.push(item.into_any_element());
+            bar = bar.child(button);
         }
-        // 同名标签保留路径提示。提示不是命令，不占键盘选择序号。
-        if let Source::Tab(id) = self.popup.source
-            && self.popup.page == Page::Root
-            && let Some(path) = &self.popup.path
-            && self.nav.tabs.iter().any(|&other| {
-                other != id
-                    && tab(cx, other)
-                        .path()
-                        .is_some_and(|p| p != *path && p.file_name() == path.file_name())
-            })
-            && let Some(parent) = path.parent()
-        {
-            m.items.push(
-                div()
-                    .px_2()
-                    .py_1()
-                    .truncate()
-                    .text_color(t.muted)
-                    .text_size(ui_size(12.))
-                    .child(parent.display().to_string())
-                    .into_any_element(),
-            );
-            m.height += 32.;
-        }
-        if self.popup.source == Source::Recent {
-            m.items.push(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(t.muted)
-                    .text_size(ui_size(12.))
-                    .child(tr("仅移除记录，不删除原文件"))
-                    .into_any_element(),
-            );
-            m.height += 32.;
-        }
-        m.panel(p, w).when(app(cx).test, |d| {
-            d.child(self.probe_exact(smoke::MENU_PANEL))
-        })
+        bar
     }
+}
+#[test]
+fn exact_fit_never_hides_the_tail() {
+    assert_eq!(fit_count(&[33., 44., 33.], 110.), 3);
+    assert_eq!(fit_count(&[33., 44., 33.], 109.), 1);
+    assert_eq!(fit_count(&[33., 44., 33.], 30.), 0);
 }

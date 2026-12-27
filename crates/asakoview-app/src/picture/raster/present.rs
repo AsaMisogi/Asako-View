@@ -65,6 +65,11 @@ impl PresentedSpread {
 }
 
 impl Picture {
+    // 验证最终提交的屏幕坐标，而非用相机算法再算一遍预期结果。
+    pub(crate) fn smoke_bounds(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>, bool)> {
+        let frame = self.presented.as_ref()?;
+        Some((frame.area, frame.hits.first()?.bounds, self.handle_near))
+    }
     pub(crate) fn smoke_readable(&self) -> bool {
         self.presented
             .as_ref()
@@ -197,11 +202,14 @@ pub(in crate::picture) fn present(
         cx.drop_image(image, None);
     }
     let mut formal = true;
+    let mut mid = false;
     for (order, (path, rect)) in layout.into_iter().enumerate() {
         let p = pic(cx, id);
         let a = &p.assets[&path];
         // 正式预览必须覆盖实际物理投影，缺口只认本级可见块，不把父块回退算已读。
         formal &= a.preview.is_some();
+        // 以跨页较低档为准；一边正式、一边 Mid 只算一次 Mid。
+        mid |= a.preview.is_none() && a.main_draft().is_some();
         let slot = if p.visible().len() == 2 && p.visible()[0] == p.visible()[1] {
             if frame.rtl { 1 - order } else { order }
         } else {
@@ -234,6 +242,11 @@ pub(in crate::picture) fn present(
         && test.history.last() != Some(&p.index)
     {
         test.history.push(p.index);
+    }
+    if let Some(stats) = &p.strip_stats
+        && !frame.draws.is_empty()
+    {
+        stats.borrow_mut().commit(p.index, mid, formal);
     }
     p.presented = Some(frame);
     // 冷图在手动翻页后可能晚于页码强调结束才解码完，再借一帧给幻灯片

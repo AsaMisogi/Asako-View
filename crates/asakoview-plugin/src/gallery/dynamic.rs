@@ -35,6 +35,7 @@ impl GalleryReason {
 /// download 保留已有 anyhow::Result 签名，调用方可 downcast_ref::<GalleryError>()。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GalleryError {
+    Failure(GalleryFailure),
     LoginRequired,
     NotFound,
     RateLimited {
@@ -54,6 +55,16 @@ pub enum GalleryError {
 impl fmt::Display for GalleryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Failure(f) => match f.code {
+                GalleryCode::ChallengeRequired => "图集需要浏览器验证",
+                GalleryCode::Forbidden => "图集拒绝访问",
+                GalleryCode::QuotaExhausted => "图集配额已用完",
+                GalleryCode::NetworkError => "网络图片请求失败",
+                GalleryCode::LoginRequired => "图集需要登录",
+                GalleryCode::NotFound => "图集页面不存在",
+                GalleryCode::RateLimited => "图集请求受限",
+                _ => "图集解析失败",
+            },
             Self::LoginRequired => "图集需要登录",
             Self::NotFound => "图集页面不存在",
             Self::RateLimited { .. } => "图集请求受限",
@@ -111,6 +122,7 @@ impl Validity {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct DynamicGallerySpec {
+    pub identity: Arc<GalleryIdentity>,
     chapter: String,
     count: usize,
     page: usize,
@@ -140,6 +152,7 @@ impl DynamicGallerySpec {
         checkpoint: &SessionCheckpoint,
         root: &str,
         activation: SessionEpoch,
+        owner: Option<&str>,
     ) -> Result<Self> {
         map.remove("action");
         let chapter = map
@@ -179,12 +192,14 @@ impl DynamicGallerySpec {
                 _ => anyhow::bail!("prefetch 应为 none 或 next"),
             },
         };
+        let identity = GalleryIdentity::parse(&mut map, owner, &activation, count)?;
         ensure!(map.is_empty(), "动态图集含未知字段");
         let epoch = session
             .as_ref()
             .map(|name| sessions.gallery_epoch(name, root, checkpoint))
             .transpose()?;
         Ok(Self {
+            identity,
             chapter,
             count,
             page,
@@ -240,6 +255,15 @@ pub struct ResolvedGalleryPage {
 }
 
 impl ResolvedGalleryPage {
+    /// 宿主应先按来源分流，本地页不占下载名额。旧调用者直接传 image 到
+    /// GalleryClient 也只会复制已验证的文件，不初始化连接池。
+    pub fn source(&self) -> GallerySource<'_> {
+        match &self.image.asset {
+            Some(asset) => GallerySource::Asset(asset),
+            None => GallerySource::Remote(&self.image),
+        }
+    }
+    /// 兼容旧远程接口。资产只返回不可联网、无路径的固定 URN。
     pub fn url(&self) -> &Url {
         &self.image.url
     }
@@ -252,30 +276,43 @@ impl ResolvedGalleryPage {
         result: Dynamic,
         spec: &DynamicGallerySpec,
         sessions: &Sessions,
+        assets: &crate::assets::Registry,
     ) -> Result<Self, GalleryError> {
         use GalleryError::*;
         let mut map = result.try_cast::<Map>().ok_or(InvalidResponse)?;
         if let Some(error) = map.remove("error") {
-            let retry_after_ms = map
-                .remove("retry_after_ms")
-                .map(|v| {
-                    v.as_int()
-                        .ok()
-                        .and_then(|n| u64::try_from(n).ok())
-                        .ok_or(InvalidResponse)
-                })
-                .transpose()?;
-            if !map.is_empty() {
-                return Err(InvalidResponse);
-            }
-            return Err(match error.into_string().ok().as_deref() {
-                Some("login_required") if retry_after_ms.is_none() => LoginRequired,
-                Some("not_found") if retry_after_ms.is_none() => NotFound,
-                Some("rate_limited") => RateLimited { retry_after_ms },
-                _ => InvalidResponse,
-            });
+            return Err(GalleryError::from_resolver(error, map));
         }
 
+        if map.contains_key("asset") || map.contains_key("asset_id") {
+            // 资产与 URL、请求头、重定向、凭据完全互斥，不能拼接成带副作用的动作。
+            if map.len() != 1 {
+                return Err(InvalidResponse);
+            }
+            spec.validity.check()?;
+            let mut asset = if let Some(v) = map.remove("asset_id") {
+                assets.get(&v.into_string().map_err(|_| InvalidResponse)?, &spec.root)
+            } else {
+                let path = map
+                    .remove("asset")
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or(InvalidResponse)?;
+                crate::PrivateAsset::new(&spec.root, &path, &spec.validity.activation)
+            }
+            .map_err(|_| InvalidResponse)?;
+            asset.session.clone_from(&spec.validity.session);
+            return Ok(Self {
+                image: RemoteImage {
+                    identity: Some(spec.identity.clone()),
+                    asset: Some(asset),
+                    url: Arc::new(Url::parse("urn:asako:private-asset").unwrap()),
+                    headers: Arc::default(),
+                    route: Route::Default,
+                    validity: Some(Arc::new(spec.validity.clone())),
+                },
+                expires_at: None,
+            });
+        }
         let raw = map
             .remove("url")
             .and_then(|v| v.into_string().ok())
@@ -328,6 +365,8 @@ impl ResolvedGalleryPage {
         }
         Ok(Self {
             image: RemoteImage {
+                identity: Some(spec.identity.clone()),
+                asset: None,
                 url: Arc::new(url),
                 headers: Arc::new(fields),
                 route: spec.proxy.clone(),
@@ -336,4 +375,9 @@ impl ResolvedGalleryPage {
             expires_at,
         })
     }
+}
+
+pub enum GallerySource<'a> {
+    Remote(&'a RemoteImage),
+    Asset(&'a crate::PrivateAsset),
 }

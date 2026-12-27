@@ -1,5 +1,5 @@
 //! 浏览器式图标栏。主入口在目录变化时解析一次；绘制只遍历当前页的少数按钮。
-//! 紧靠右侧固定的折叠柄向左展开，鼠标不必追逐移动目标，也不改变正文高度。
+//! 只分配一条竖栏，折叠柄固定在窗口边缘，不影响独立扩展内容面板。
 use super::*;
 use asakoview_core::config::ExtensionBar;
 use asakoview_plugin::Catalog;
@@ -13,35 +13,20 @@ pub fn icon_mask(d: &str) -> Vec<u8> {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{d}" stroke="black" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>"#).into_bytes()
 }
 pub fn launchers(catalog: &Catalog) -> Vec<Launcher> {
+    use asakoview_plugin::ContributionTarget::*;
     catalog
-        .installed
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.plugin.enabled)
-        .map(|(i, p)| {
-            let m = &p.plugin.manifest;
-            let target = m.launcher.as_deref();
-            let command = if let Some(j) = m
-                .views
-                .iter()
-                .position(|v| target.is_none_or(|s| s.strip_prefix("view:") == Some(&v.id)))
-            {
-                Cmd::OpenView(i, j)
-            } else if let Some(j) = m
-                .commands
-                .iter()
-                .position(|c| target.is_none_or(|s| s.strip_prefix("command:") == Some(&c.id)))
-            {
-                Cmd::Run(i, j)
-            } else {
-                Cmd::Mods
+        .bar_entries()
+        .filter_map(|(i, target)| {
+            let m = &catalog.installed[i].plugin.manifest;
+            let command = match target {
+                View(id) => Cmd::OpenView(i, m.views.iter().position(|v| v.id == id)?),
+                Command(id) => Cmd::Run(i, m.commands.iter().position(|v| v.id == id)?),
             };
-            let mask = m.icon.as_deref().map(icon_mask);
-            Launcher {
+            Some(Launcher {
                 index: i,
                 command,
-                mask,
-            }
+                mask: m.icon.as_deref().map(icon_mask),
+            })
         })
         .collect()
 }
@@ -109,20 +94,31 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub fn extension_bar(&mut self, available: f32, cx: &Cx) -> (Option<Div>, f32) {
+    /// 折叠时留下边缘可命中的整条窄轨，Hover 模式移入任意高度即可唤醒。
+    pub fn launcher_span(&mut self, cx: &Cx) -> f32 {
+        let a = app(cx);
+        let immersive = self.immersive_view(cx);
+        let bar = &mut self.extensions.bar;
+        bar.sync(prefs(cx).extension_bar);
+        if !bar.shown(a.mods.launchers.len())
+            || a.safe_mode
+            || self.frame.bare
+            || self.frame.tiny
+            || immersive
+        {
+            return 0.;
+        }
+        if bar.open() { 38. } else { 14. }
+    }
+    pub fn extension_bar(&mut self, cx: &Cx) -> Option<Div> {
+        let b = self.chrome.launcher?;
         let mods = &app(cx).mods;
         let bar = &mut self.extensions.bar;
-        bar.sync(app(cx).config.extension_bar);
         let count = mods.launchers.len();
-        // 固定柄 30 + 右间隔 8，至少再容纳一个主按钮；多包时另留一个翻页键。
-        let minimum = if count > 1 { 98. } else { 68. };
-        if !bar.shown(count) || app(cx).safe_mode || available < minimum {
-            return (None, 0.);
-        }
         let open = bar.open();
         let t = theme(cx);
-        // 每格 30px。超出容量整体翻页，不创建上百个离屏图标和事件处理器。
-        let capacity = (((available - 38.) / 30.).floor() as usize).clamp(1, 6);
+        let left = prefs(cx).extension_bar_side == config::DockSide::Left;
+        let capacity = (((b.h - 42.) / 34.).floor() as usize).max(1);
         let multiple = count > capacity;
         let page = if multiple {
             capacity.saturating_sub(1).max(1)
@@ -134,12 +130,22 @@ impl WorkspaceWindow {
         }
         bar.offset = bar.offset / page * page;
         let offset = bar.offset;
-        let mut strip = row()
+        let mut strip = col()
+            .absolute()
+            .top(px(b.y))
+            .left(px(b.x))
+            .w(px(b.w))
+            .h(px(b.h))
             .id("extension-strip")
-            .flex_none()
-            .h(px(30.))
-            .rounded(px(9.))
+            .items_center()
+            .occlude()
+            .overflow_hidden()
+            .py(px(4.))
+            .gap(px(4.))
             .bg(if open { t.surface } else { t.chrome })
+            .when(left, |d| d.border_r_1())
+            .when(!left, |d| d.border_l_1())
+            .border_color(t.line)
             .on_hover(cx.listener(|v, hover: &bool, _, cx| v.bar_hover(*hover, cx)))
             .on_mouse_down(
                 MouseButton::Right,
@@ -148,9 +154,7 @@ impl WorkspaceWindow {
                     v.act(Cmd::Mods, w, cx)
                 }),
             );
-        let mut n = 1;
         if open && count == 0 {
-            n += 1;
             strip = strip.child(self.button_in(
                 anim::IconId("extensions", "plus", 0),
                 tr("插件与 Mod"),
@@ -162,11 +166,10 @@ impl WorkspaceWindow {
         if open {
             let generation = mods.generation;
             for item in mods.launchers.iter().skip(offset).take(page) {
-                n += 1;
                 let i = item.index;
                 let plugin = &mods.catalog.installed[i];
                 let m = &plugin.plugin.manifest;
-                let mut command = item.command;
+                let command = item.command;
                 let mut active = false;
                 let mut available = true;
                 let hint = match command {
@@ -181,12 +184,6 @@ impl WorkspaceWindow {
                         let c = &m.commands[j];
                         available = self.nav.reading().is_some() || !m.requires_document(c);
                         &c.title
-                    }
-                    _ if plugin.theme().is_some() => {
-                        let swatch = plugin.theme().unwrap();
-                        command = theme_command(&swatch.id, cx);
-                        active = active_theme(cx, prefs(cx)).id == swatch.id;
-                        &swatch.name
                     }
                     _ => &m.name,
                 };
@@ -219,29 +216,6 @@ impl WorkspaceWindow {
                 let color = if active { t.accent } else { t.ink };
                 if let Some(mask) = &item.mask {
                     button = button.child(gpui::svg().data(mask).size(px(18.)).text_color(color));
-                } else if let Some(swatch) =
-                    plugin.theme().filter(|_| matches!(command, Cmd::Theme(_)))
-                {
-                    button = button.child(
-                        row()
-                            .size(px(16.))
-                            .child(
-                                div()
-                                    .w(px(8.))
-                                    .h_full()
-                                    .rounded_l_full()
-                                    .bg(rgb(swatch.colors[7])),
-                            )
-                            .child(
-                                div()
-                                    .w(px(8.))
-                                    .h_full()
-                                    .rounded_r_full()
-                                    .bg(rgb(swatch.colors[0]))
-                                    .border_1()
-                                    .border_color(t.line),
-                            ),
-                    );
                 } else {
                     let letter = m.name.trim().chars().next().unwrap_or('?').to_string();
                     button = button.child(
@@ -264,7 +238,6 @@ impl WorkspaceWindow {
                 strip = strip.child(button);
             }
             if multiple {
-                n += 1;
                 strip = strip.child(
                     row()
                         .id("more-extensions")
@@ -274,7 +247,7 @@ impl WorkspaceWindow {
                         .rounded_md()
                         .hover(move |r| r.bg(t.line))
                         .active(move |r| r.bg(mix(t.accent, t.line, 0.6)))
-                        .child(icon("next", 14.))
+                        .child(icon("down", 14.))
                         .tooltip(move |_, cx| {
                             cx.new(|_| {
                                 Tip::text(format!(
@@ -297,9 +270,9 @@ impl WorkspaceWindow {
                 );
             }
         }
-        strip = strip.child(
+        strip = strip.child(div().flex_1()).child(
             self.button_in(
-                anim::IconId("extensions", if open { "next" } else { "prev" }, 0),
+                anim::IconId("extensions", if open != left { "next" } else { "prev" }, 0),
                 if open {
                     tr("收起扩展栏 · 右键管理")
                 } else {
@@ -309,24 +282,12 @@ impl WorkspaceWindow {
                 open,
                 cx,
             )
+            .w(px(b.w.min(30.)))
             .when(app(cx).extensions_test, |b| {
                 b.relative().child(self.probe_exact(crate::smoke::FOLD))
             }),
         );
-        let width = if multiple && open {
-            30. * (page + 2) as f32
-        } else {
-            30. * n as f32
-        };
-        (
-            Some(
-                row()
-                    .flex_none()
-                    .w(px(width + 8.))
-                    .child(strip.w(px(width)).justify_end()),
-            ),
-            width + 8.,
-        )
+        Some(div().absolute().inset_0().child(strip))
     }
 }
 
@@ -346,4 +307,49 @@ fn policy_and_temporary_fold() {
     assert!(!bar.shown(2));
     bar.toggle(ExtensionBar::Hidden);
     assert!(bar.open() && bar.shown(2));
+}
+
+/// 用仓库中真正的清单校验入口解析；可用 ASAKO_EHENTAI_MANIFEST 追加外部插件，仅读取清单。
+#[test]
+fn installed_launchers_follow_activation_and_manifest() -> anyhow::Result<()> {
+    let mut catalog = Catalog::discover(
+        &[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")],
+        &[],
+    );
+    for i in &mut catalog.installed {
+        i.plugin.enabled = true;
+        i.plugin.pending = false;
+    }
+    let ids = launchers(&catalog)
+        .iter()
+        .map(|l| catalog.installed[l.index].plugin.manifest.id.clone())
+        .collect::<Vec<_>>();
+    for id in ["orbit", "pulse", "draft"] {
+        assert!(ids.iter().any(|v| v == id), "{ids:?}");
+    }
+    assert!(
+        catalog
+            .installed
+            .iter()
+            .any(|i| i.plugin.manifest.id == "matcha-paper-theme")
+    );
+    assert!(!ids.iter().any(|v| v == "matcha-paper-theme"));
+    for i in &mut catalog.installed {
+        i.plugin.pending = true;
+    }
+    assert!(launchers(&catalog).is_empty());
+    for i in &mut catalog.installed {
+        i.plugin.pending = false;
+        i.plugin.enabled = false;
+    }
+    assert!(launchers(&catalog).is_empty());
+    if let Some(file) = std::env::var_os("ASAKO_EHENTAI_MANIFEST") {
+        let m = toml::from_str::<asakoview_plugin::manifest::Manifest>(&std::fs::read_to_string(
+            file,
+        )?)?;
+        assert!(
+            matches!(asakoview_plugin::manifest::resolve_bar_entry(&m), Some(asakoview_plugin::ContributionTarget::View(id)) if id=="library")
+        );
+    }
+    Ok(())
 }

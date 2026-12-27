@@ -204,6 +204,17 @@ impl Editor {
         })
     }
 
+    /// 进行中/已完成的队列保留原专用停止或重试按钮，不再给出第二个“开始导出”。
+    pub(crate) fn batch_export_label(&self) -> Option<&'static str> {
+        let b = self.batch.as_ref()?;
+        (!b.finished && b.plan.is_none() && b.ready > 0).then(|| {
+            if b.options.overwrite {
+                tr("覆盖原图…")
+            } else {
+                tr("开始批量导出")
+            }
+        })
+    }
     pub(crate) fn is_batch(&self) -> bool {
         self.batch.is_some()
     }

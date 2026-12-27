@@ -56,6 +56,7 @@ resolve="resolve_page"
 [[contributions]]
 anchor="status.trailing"
 title="Exit"
+owns_gallery=true
 target="command:logout"
 kinds=["image"]
 is_local=false
@@ -108,6 +109,11 @@ width=280
         r#"
 fn start(ctx) { if ctx.doc_path != "" {throw "expected home";} #{action:"open_view",id:"work"} }
 fn echo(ctx) {
+    if ctx.message=="asset" {
+        fs_mkdir(ctx.plugin_data_dir);
+        fs_write(path_join(ctx.plugin_data_dir,"chunk.txt"),"abcde");
+        return #{action:"reply",data:register_asset("chunk.txt")};
+    }
     let url = env_get("ASAKOVIEW_GALLERY_SAMPLE");
     if url != "" && ctx.message=="probe" {
         fs_mkdir(ctx.plugin_data_dir);
@@ -121,7 +127,7 @@ fn gallery(ctx) {
     if ctx.plugin_data_dir == "" { throw "missing data path"; }
     let a = path_join(ctx.data_dir, "A.png");
     let b = path_join(ctx.data_dir, "B.png");
-    #{action:"open_gallery", paths:[b,a,b], page:2}
+    #{action:"open_gallery", paths:[b,a,b], title:"Owned", galleryId:"owned", page:2}
 }
 fn dynamic(ctx) {
     #{action:"open_dynamic_gallery",chapter:path_join(ctx.data_dir,"resolved.txt"),count:500,title:"Lazy",session:"test"}
@@ -150,7 +156,11 @@ app.addEventListener("message",async ({data:m})=>{
   if(m.type==="init" && m.launch?.part===42) app.postMessage({type:"set_title",title:"零件 42"});
   if(m.type==="init" && m.file) {
     if (m.file.name.endsWith("MESH")) {
-      if (!m.capabilities?.dynamic_gallery) return;
+      if (!m.capabilities?.dynamic_gallery || !m.capabilities.read_asset) return;
+      const key = await asako.invoke("asset");
+      const chunk = new Uint8Array(await asako.readAsset(key,{offset:1,length:3}));
+      if (chunk.length!==3 || String.fromCharCode(...chunk)!=="bcd") return;
+      if (await asako.readAsset("../other").then(()=>true,()=>false)) return;
       const buf = await asako.readBytes({offset:1,length:2});
       const b = new Uint8Array(buf);
       if (!(buf instanceof ArrayBuffer) || b.length!==2 || b[0]!==255 || b[1]!==2) return;
@@ -180,6 +190,12 @@ const app=window.chrome.webview;
 app.addEventListener("message",({data:m})=>{
   if(m.type==="init" && m.capabilities?.web_login) return;
   if(m.peer?.data?.part===42) app.postMessage({type:"share",data:m.peer.data});
+  if(m.type==="gallery_progress" && m.galleryId==="owned" && m.page===3 && m.count===3) {
+    app.postMessage({type:"share",data:"owned-progress"});
+  }
+  if(m.type==="gallery_closed" && m.galleryId==="owned" && m.page===3) {
+    app.postMessage({type:"share",data:"owned-closed"});
+  }
   if(m.document?.kind==="image" && m.document.count===3 && m.document.page===2) {
     app.postMessage({type:"next_page",document:m.document.id});
   }
@@ -420,7 +436,21 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(v.extensions.mounts.is_empty());
                         ensure!(!a.mods.catalog.installed[0].script().unwrap().activated());
                         ensure!(v.commands(cx).iter().any(|(cmd,..)| *cmd==Cmd::Run(0,0)));
-                        let fold=v.probes[FOLD].get();
+                        // 先核对两侧停靠与显隐；随后用真实点击验证折叠柄和悬停唤醒。
+                        let right=v.chrome.launcher.ok_or_else(||anyhow::anyhow!("缺少主动扩展栏"))?;
+                        ensure!(right.x==v.chrome.pane_host.w&&right.w==38.);
+                        let lay=|w:&mut Window,cx:&mut App|{w.refresh();w.draw(cx).clear(cx);};
+                        state(cx).config.set_leaf(None,"extension_bar_side",config::DockSide::Left)?;
+                        lay(w,cx);
+                        let left=root.read(cx).chrome;
+                        ensure!(left.launcher.is_some_and(|r|r.x==0.&&r.w==left.pane_host.x));
+                        state(cx).config.set_leaf(None,"extension_bar",ExtensionBar::Hidden)?;
+                        lay(w,cx);
+                        ensure!(root.read(cx).chrome.launcher.is_none());
+                        state(cx).config.set_leaf(None,"extension_bar_side",config::DockSide::Right)?;
+                        state(cx).config.set_leaf(None,"extension_bar",ExtensionBar::WhenAvailable)?;
+                        lay(w,cx);
+                        let fold=root.read(cx).probes[FOLD].get();
                         ensure!(fold.size.width>px(0.));
                         hover(w,cx,fold.center());
                         click(w,cx,fold.center());
@@ -428,7 +458,7 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         ensure!(!root.read(cx).extensions.bar.open(),"收起失败");
                         click(w,cx,root.read(cx).probes[FOLD].get().center());
                         ensure!(root.read(cx).extensions.bar.open(),"展开失败");
-                        state(cx).config.extension_bar=ExtensionBar::Hover;
+                        state(cx).config.set_leaf(None,"extension_bar",ExtensionBar::Hover)?;
                         hover(w,cx,point(px(40.),px(200.)));
                         w.refresh();w.draw(cx).clear(cx);
                         ensure!(!root.read(cx).extensions.bar.open(),"悬停模式应先折叠");
@@ -451,7 +481,12 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                     3=>{
                         if v.nav.tabs.len()!=2 || tab(cx,v.nav.tabs[1]).title()!="零件 42" {return Ok(false);}
                         ensure!(v.extensions.mounts.len()==3);
-                        ensure!(tab(cx,v.nav.tabs[0]).title()=="模型.MESH");
+                        let ext=v.chrome.ext_l.ok_or_else(||anyhow::anyhow!("侧面板未分配空间"))?;
+                        ensure!(ext.x+ext.w<=v.chrome.pane_host.x && v.chrome.content.w>0.);
+                        let side=v.extensions.side.clone();
+                        root.update(cx,|v,cx|v.act(Cmd::FoldExtensions,w,cx));
+                        ensure!(root.read(cx).extensions.side==side);
+                        ensure!(tab(cx,root.read(cx).nav.tabs[0]).title()=="模型.MESH");
                         root.update(cx,|v,cx| {
                             v.act(Cmd::Borderless,w,cx);
                             assert!(v.immersive_view(cx) && v.header(cx)==0.);
@@ -464,15 +499,23 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                             v.act(Cmd::Run(0,1),w,cx);
                         });
                     }
-                    4=>{
+                    4 if v.nav.reading().is_some()=>{
                         // 第二页 A 由脚本指定，第三页 B 必须由侧栏接收 reader 上下文后翻到。
                         let Some(pic)=v.nav.reading().and_then(|id|tab(cx,id).picture()) else{return Ok(false);};
-                        if pic.index!=2 {return Ok(false);}
+                        if pic.index!=2 || !v.extensions.mounts.get(&Slot::Side).is_some_and(|m|m.shared=="owned-progress"){return Ok(false);}
+                        ensure!(pic.gallery_title()==Some("Owned"));
+                        let actions=super::slots::Target::capture(v.nav.reading(),None,cx).entries(asakoview_plugin::Anchor::StatusTrailing,cx);
+                        ensure!(actions.len()==1&&actions[0].title=="Exit","本地图集未正确挂载归属命令");
                         ensure!(pic.files.len()==3 && pic.files[0]==pic.files[2] && pic.path.ends_with("B.png"));
+                        root.update(cx,|v,cx|v.act(Cmd::Close,w,cx));
+                        return Ok(false);
+                    }
+                    4 if v.nav.reading().is_none()=>{
+                        if !v.extensions.mounts.get(&Slot::Side).is_some_and(|m|m.shared=="owned-closed"){return Ok(false);}
+                        eprintln!("SharedBuffer readAsset、归属图集进度与关闭事件通过");
                         let path=a.data_dir.as_ref().unwrap().join("三角.obj");
                         root.update(cx,|v,cx|{
                             v.act(Cmd::Cancel,w,cx);v.act(Cmd::Close,w,cx);
-                            v.act(Cmd::Close,w,cx);
                             v.load_tabs(vec![path],None,w,cx);
                         });
                     }

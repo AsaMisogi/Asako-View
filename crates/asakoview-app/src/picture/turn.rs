@@ -2,6 +2,9 @@
 //! 只有画布真正画过一组才从待办里扣掉这一步，避免两格合包吞掉中间一页。
 use super::*;
 
+// 快速扫页与拖动用同一驻留期；到期后即使鼠标还没抬起也启动正式解码。
+pub(super) const DWELL: Duration = Duration::from_millis(40);
+
 #[derive(Default)]
 pub(super) struct Turns {
     // 待办相对最后已提交位置计算。保留起点才能正确撤回从偶数页开始的非标准双页。
@@ -10,6 +13,8 @@ pub(super) struct Turns {
     staged: isize,
     burst: isize,
     merged: bool,
+    // 画布提交可以清掉 staged，但不能让相邻两次脉冲之间的空档误触发反向预取。
+    swept_at: Option<Instant>,
     last: Option<Instant>,
 }
 
@@ -25,12 +30,17 @@ impl Turns {
         {
             self.burst = 0;
         }
+        let rapid = self.last.is_some_and(|t| now.duration_since(t) <= DWELL);
         self.last = Some(now);
         self.burst = self.burst.saturating_add(steps);
         self.pending = self.pending.saturating_add(steps);
         // 快扫在真正上屏前反向一格，只修正终点，不把刚合并过的中间页再拆出来播放。
         self.merged = self.pending != 0
-            && (self.merged || self.pending.unsigned_abs() >= 3 || self.burst.unsigned_abs() >= 3);
+            && (rapid
+                || self.merged
+                || self.pending.unsigned_abs() >= 3
+                || self.burst.unsigned_abs() >= 3);
+        self.swept_at = self.merged.then_some(now);
     }
 
     fn prepare(&mut self, len: usize, width: usize) -> usize {
@@ -51,6 +61,22 @@ impl Turns {
                 self.staged.unsigned_abs(),
             )
         }
+    }
+
+    // 离散两格：逻辑位置只走到第一组，解码器可同时抢跑第二组；反向修正时立即撤回。
+    pub(super) fn ahead(&self, len: usize, width: usize) -> Option<usize> {
+        (self.staged != 0 && self.pending != self.staged).then(|| {
+            cycle(
+                self.base,
+                len,
+                width,
+                self.pending > 0,
+                self.pending.unsigned_abs(),
+            )
+        })
+    }
+    pub(super) fn moving(&self) -> bool {
+        self.swept_at.is_some_and(|t| t.elapsed() < DWELL)
     }
 
     pub(super) fn presented(&mut self, index: usize) -> bool {
@@ -85,9 +111,14 @@ impl WorkspaceWindow {
     ) {
         let p = pic_mut(cx, id);
         let now = Instant::now();
+        // 输入符号才是意图：跨首尾、多圈、反向纠偏都不能由目标下标推断。
+        p.forward = steps > 0;
         p.turns.push(p.index, steps, now);
         p.counter_at = Some(now);
         self.prepare_turn(id, w, cx);
+        // 输入回调里就抢占过时的工作集，不等下一次渲染才取消预取、发起 Mid。
+        let moving = pic(cx, id).turns.moving();
+        raster::sync(id, self.split.is_none(), moving, cx);
         cx.notify();
     }
     pub(super) fn prepare_turn(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
@@ -105,12 +136,13 @@ fn two_detents_wait_for_paint_and_fast_input_has_no_tail() {
     let now = Instant::now();
     t.push(0, 2, now);
     assert_eq!(t.prepare(9, 2), 2);
+    assert_eq!(t.ahead(9, 2), Some(4));
     assert!(t.presented(2));
     assert_eq!(t.prepare(9, 2), 4);
     assert!(!t.presented(4));
     for i in 1..=3 {
         t.push(4, 1, now + Duration::from_millis(300 + 16 * i));
-        assert_eq!(t.prepare(9, 1), if i == 3 { 7 } else { 5 });
+        assert_eq!(t.prepare(9, 1), 4 + i as usize);
     }
     assert!(!t.presented(7));
     t.push(7, -2, now + Duration::from_secs(1));
@@ -147,4 +179,23 @@ fn correcting_a_sweep_does_not_requeue_pages() {
     assert!(turns.presented(3));
     assert!(!turns.presented(3));
     assert!(turns.pending());
+}
+
+#[test]
+fn rapid_second_pulse_and_wrapping_lookahead() {
+    let mut turns = Turns::default();
+    let now = Instant::now();
+    turns.push(0, -2, now);
+    assert_eq!(turns.prepare(7, 2), 6);
+    assert_eq!(turns.ahead(7, 2), Some(4));
+    turns.push(6, 1, now + DWELL);
+    assert_eq!(turns.prepare(7, 2), 6);
+    assert!(turns.sweeping());
+    assert_eq!(turns.ahead(7, 2), None);
+    assert!(!turns.presented(6));
+    turns.push(6, 1, now + Duration::from_secs(1));
+    assert_eq!(turns.prepare(7, 2), 0);
+    turns.push(0, 1, now + Duration::from_secs(1) + DWELL);
+    assert_eq!(turns.prepare(7, 2), 2);
+    assert!(!turns.presented(2));
 }

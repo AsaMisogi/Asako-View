@@ -12,7 +12,17 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+// GPUI、原始输入、IME_KEYDOWN 共用一次物理按下的闩锁。同步认领再异步派发，
+// 不是按毫秒防抖：松手后立即再按仍应响应，长按重复包则不会反复翻转。
+thread_local! {static AXIS_DOWN:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub fn claim_axis() -> bool {
+    !AXIS_DOWN.replace(true)
+}
+pub fn release_axis() {
+    AXIS_DOWN.set(false);
+}
 enum Event {
+    Axis,
     Settings,
     CaptureLost,
 }
@@ -37,9 +47,7 @@ fn shortcut(hwnd: HWND, vk: u16, scan: u16) -> bool {
         ime,
         scan,
         pressed(VK_CONTROL),
-        [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-            .into_iter()
-            .any(pressed),
+        [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(pressed),
     )
 }
 unsafe extern "system" fn dispatch(
@@ -58,6 +66,11 @@ unsafe extern "system" fn dispatch(
         } else if msg == WM_CANCELMODE || (msg == WM_CAPTURECHANGED && pressed(VK_LBUTTON)) {
             // 正常抬键也会 ReleaseCapture；只转发按住左键时被其他窗口抢走的捕获。
             let _ = (&*(data as *const Signal)).try_send(Event::CaptureLost);
+        } else if msg == WM_KILLFOCUS
+            || matches!(msg, WM_KEYUP | WM_IME_KEYUP)
+                && ((wp as u16) == VK_OEM_COMMA || ((lp >> 16) & 255) == 0x33)
+        {
+            release_axis();
         } else if GetFocus() == hwnd {
             let matched = match msg {
                 WM_INPUT if wp == RIM_INPUT as usize => {
@@ -72,6 +85,9 @@ unsafe extern "system" fn dispatch(
                     );
                     if got != u32::MAX && raw.header.dwType == RIM_TYPEKEYBOARD {
                         let key = raw.data.keyboard;
+                        if key.Message == WM_KEYUP && key.MakeCode == 0x33 {
+                            release_axis();
+                        }
                         key.Message == WM_KEYDOWN && shortcut(hwnd, key.VKey, key.MakeCode)
                     } else {
                         false
@@ -85,7 +101,14 @@ unsafe extern "system" fn dispatch(
                 _ => false,
             };
             if matched {
-                let _ = (&*(data as *const Signal)).try_send(Event::Settings);
+                let tx = &*(data as *const Signal);
+                if pressed(VK_SHIFT) {
+                    if claim_axis() {
+                        let _ = tx.try_send(Event::Axis);
+                    }
+                } else {
+                    let _ = tx.try_send(Event::Settings);
+                }
                 if msg == WM_CHAR {
                     return 0;
                 }
@@ -125,6 +148,7 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
         while let Ok(event) = rx.recv().await {
             if this
                 .update_in(cx, |this, w, cx| match event {
+                    Event::Axis if w.is_window_active() => this.act(Cmd::ToggleVerticalTabs, w, cx),
                     Event::Settings if w.is_window_active() && this.modal != Modal::Settings => {
                         this.act(Cmd::Settings, w, cx);
                     }
@@ -148,6 +172,15 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn axis_down_is_shared_until_keyup() {
+        release_axis();
+        assert!(claim_axis());
+        assert!(!claim_axis());
+        release_axis();
+        assert!(claim_axis());
+        release_axis();
+    }
     #[test]
     fn windows_comma_and_ime() {
         assert!(comma(VK_OEM_COMMA, 0, 0, true, false));

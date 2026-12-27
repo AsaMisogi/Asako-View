@@ -53,7 +53,7 @@ pub(super) struct Asset {
     pub plan: DisplayPlan,
     read: bool,
     // 未校色的拖动占位与正式预览严格分开。编辑、复制和播放只能读取 preview。
-    pub(super) draft: Option<Image>,
+    draft: Option<strip::Draft>,
     pyramid: Option<Arc<Pyramid>>,
     pub color: color::DisplayColor,
     pub error: Option<anyhow::Error>,
@@ -187,8 +187,8 @@ impl Asset {
         for (_, image) in self.tiles.drain() {
             release(image, cx);
         }
-        if all && let Some(image) = self.draft.take() {
-            release(image, cx);
+        if all && let Some(draft) = self.draft.take() {
+            release(draft.image, cx);
         }
         if all && let Some((_, image)) = self.preview.take() {
             release(image, cx);
@@ -206,6 +206,13 @@ pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), 
         return None;
     }
     Some((asset.stamp?, asset.size?, asset.preview.take()?.1))
+}
+
+// 重试不撤销整窗缓存或候场帧。release 会把仍在绘制的纹理交给旧帧托管。
+pub(super) fn invalidate_page(id: TabId, path: &Path, cx: &mut App) {
+    if let Some(mut a) = pic_mut(cx, id).assets.remove(path) {
+        a.discard(cx, true);
+    }
 }
 
 pub(super) fn clear(id: TabId, cx: &mut App) {
@@ -354,24 +361,19 @@ fn request(
             if let Err(error) = &result
                 && visible.load(Ordering::Acquire)
             {
-                use asakoview_plugin::GalleryError::*;
+                let failure = gallery::details(error);
                 if matches!(
-                    error.downcast_ref::<asakoview_plugin::GalleryError>(),
-                    Some(
-                        LoginRequired
-                            | RateLimited { .. }
-                            | Http {
-                                status: 401 | 429,
-                                ..
-                            }
-                    )
+                    failure.code,
+                    asakoview_plugin::GalleryCode::LoginRequired
+                        | asakoview_plugin::GalleryCode::RateLimited
+                        | asakoview_plugin::GalleryCode::ChallengeRequired
                 ) {
                     let _ = this.update(cx, |v, cx| {
                         if let Some(p) = app(cx).sessions.get(&id).and_then(|s| s.picture())
                             && p.gallery_current(&app(cx).mods)
                             && p.parked_at.is_none()
                         {
-                            v.notify(p.gallery_error(error), cx);
+                            v.notify(gallery::message(failure.code), cx);
                         }
                     });
                 }
@@ -399,6 +401,7 @@ fn request(
                     }
                     Err(err) => {
                         a.loading = None;
+                        p.network.as_mut()?.failed(&path, &err);
                         a.error = Some(err);
                         if visible.load(Ordering::Relaxed) && p.parked_at.is_none() {
                             cx.notify(owner);
@@ -515,7 +518,7 @@ fn request(
                         a.plan = pyramid
                             .as_ref()
                             .map_or(DisplayPlan::Full, |p| p.display_plan());
-                        stale.extend(a.draft.take());
+                        stale.extend(a.draft.take().map(|d| d.image));
                         a.pyramid = pyramid.filter(|_| show);
                         // 邻图升档时原件可能已更换，不能把新尺寸或新版本贴到旧像素上。
                         if a.preview.is_some()
@@ -557,7 +560,7 @@ fn request(
                             Err(error) => {
                                 // 原图损坏不能让嵌入的小图冒充成功解码的结果。
                                 if let Some(draft) = a.draft.take() {
-                                    stale.push(draft);
+                                    stale.push(draft.image);
                                     a.size = None;
                                     stale.extend(a.preview.take().map(|(_, image)| image));
                                     stale.extend(a.clear_reduction());
@@ -633,7 +636,36 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 预读跨越首尾。窄相册中两个方向可能指向同一路径，不重复派工。
     // 静止、缩放和拖动过程中只比较借用路径，工作集变化后才复制路径。
     let mut edges = [None, None];
-    if prefetch && p.online() {
+    // 明确输入的第二组不属于猜测性邻图。即使第一组尚未就绪也可并行解码，
+    // 但不给在线解析器额外授予预取配额；读过的纹理按原规则在真翻到时取回。
+    let ahead = p
+        .turns
+        .ahead(len, if p.double() { 2 } else { 1 })
+        .filter(|_| !p.window_hidden && !p.network_pages());
+    if let Some(index) = ahead {
+        edges[0] = Some(&p.files[index]);
+        if p.double() {
+            edges[1] = p.files.get(index + 1);
+        }
+    } else if scrubbing && !p.turns.moving() && !p.window_hidden && !p.network_pages() {
+        // 文件条按单张移动，双页也只多露出一张。先预解下一张；目标已命中时
+        // 才用第二个空槽多备一张，吸收少数慢页。折返即换向，不环绕、不碰网络或正式层。
+        let hot = paths.iter().all(|path| {
+            p.assets
+                .get(path)
+                .is_some_and(|a| a.preview.is_some() || a.main_draft().is_some())
+        });
+        for (offset, edge) in edges.iter_mut().take(if hot { 2 } else { 1 }).enumerate() {
+            *edge = if p.forward {
+                p.files.get(p.index + count + offset)
+            } else {
+                p.index.checked_sub(1 + offset).map(|i| &p.files[i])
+            }
+            .filter(|path| {
+                image::ImageFormat::from_path(path).ok() == Some(image::ImageFormat::Jpeg)
+            });
+        }
+    } else if prefetch && p.network_pages() {
         // 章节只预读相邻页。打开第一页不应顺便下载结尾，双页优先备齐下一跨页。
         let next = p.index + count;
         let back = p.index.checked_sub(1).map(|i| &p.files[i]);
@@ -701,9 +733,12 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                 .is_none_or(|a| a.visible.load(Ordering::Relaxed) != (i < count))
         });
     let double = p.double();
+    let turning = p.turns.preparing();
     let desired = desired.cloned().collect::<Vec<_>>();
     pic_mut(cx, id).remember_read();
     let mut old = std::mem::take(&mut pic_mut(cx, id).assets);
+    // 两个 Mid 先进入解码队列，避免第一个目标的全图解码抢走第二个目标的槽。
+    let mut loads = Vec::new();
     for (i, path) in desired.into_iter().enumerate() {
         // 扩展提供的图集允许同一路径重复出现。只调度一次，邻图不能覆盖正在显示的页。
         if pic(cx, id).assets.contains_key(&path) {
@@ -730,24 +765,27 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
                 a.waiting = false;
             }
         }
-        if scrubbing && show && !pic(cx, id).is_remote(&path) {
-            strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
-            if pic(cx, id)
-                .last_jump
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(22))
-            {
-                strip::upgrade(id, &path, &mut a, pic(cx, id).orientation, cx);
-            }
+        let next_target = !show && ahead.is_some();
+        if show
+            && !was
+            && let Some(stats) = &pic(cx, id).strip_stats
+        {
+            // 命中以成为当前页的那一刻为准，统计 LRU 取回和相邻预热的现成纹理。
+            stats
+                .borrow_mut()
+                .hit(a.main_draft().is_some(), a.preview.is_some());
         }
-        // JPEG 走独立微图/中档；在线页等目标停稳后再发网络请求。其余本地格式
-        // 没有内嵌首响，立即借现有槽按预读预算解码，遇到分块源只探头一次。
+        if (next_target || scrubbing || show && turning) && !pic(cx, id).is_remote(&path) {
+            strip::probe(id, &path, &mut a, pic(cx, id).orientation, cx);
+        }
+        // JPEG 立即试 Mid；在线页等目标停稳才请求。其它本地格式沿用预读预算探测。
         let local_scrub = scrubbing
             && show
             && !pic(cx, id).is_remote(&path)
             && !strip::jpeg(&path, &a)
             && !a.deferred
             && a.preview.is_none();
-        let previewing = scrubbing && show && !local_scrub;
+        let previewing = scrubbing && !local_scrub;
         if previewing && a.waiting {
             a.loading = None;
             a.waiting = false;
@@ -764,28 +802,44 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         }
         // 只加急仍在预读延迟中的任务；已经进入解码器的邻图原地升档，避免重解。
         let restart = show && !was && a.waiting;
+        // 显式的第二目标无需等第一组完成；JPEG 预热到 Mid 即止，其余格式借现有预读通道。
+        let prepare_edge = if next_target {
+            !strip::jpeg(&path, &a)
+        } else {
+            settled
+        };
         let load = a.error.is_none()
             && !previewing
             && !a.ready
             && !a.frame_only
-            && (show || (settled && !a.deferred && a.preview.is_none()))
+            && (show || (prepare_edge && !a.deferred && a.preview.is_none()))
             && (a.loading.is_none() || restart);
+        if next_target
+            && let Some(stats) = &pic(cx, id).strip_stats
+            && (a.preview.is_some()
+                || a.main_draft().is_some()
+                || a.loading.is_some()
+                || a.strip.started()
+                || load)
+        {
+            stats.borrow_mut().ahead = true;
+        }
         let play = show && a.needs_player(&path);
         pic_mut(cx, id).assets.insert(path.clone(), a);
         if load {
-            request(
-                id,
+            let delay = if fast || show || next_target {
+                0
+            } else if i == count || double {
+                30
+            } else {
+                150
+            };
+            loads.push((
                 path.clone(),
-                if fast || show {
-                    0
-                } else {
-                    // 优先读前进方向；反方向错开重型解码，只预热切图需要的快览。
-                    if i == count || double { 30 } else { 150 }
-                },
-                !fast && !double && i > count,
+                delay,
+                !next_target && !fast && !double && i > count,
                 local_scrub,
-                cx,
-            );
+            ));
         }
         if play {
             let job = playback::start(id, path.clone(), cx);
@@ -794,6 +848,9 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     }
     for (path, a) in old {
         cache::store(id, path, a, cx);
+    }
+    for (path, delay, preview_only, local_scrub) in loads {
+        request(id, path, delay, preview_only, local_scrub, cx);
     }
     if changed {
         trim_parked(app(cx).config.cache_limit_mb, cx);
@@ -1213,8 +1270,14 @@ pub(super) fn paint(
         return;
     };
     let Some((preview_scale, preview)) = &a.preview else {
-        if let Some(image) = &a.draft {
-            record(w, &mut draws, base, area, image);
+        if let Some(draft) = a.main_draft() {
+            record(w, &mut draws, base, area, &draft.image);
+            // 只在真正向主画布发出绘制命令时采样，忽略小地图和后台解码结果。
+            if !mini && let Some(stats) = &p.strip_stats {
+                stats
+                    .borrow_mut()
+                    .record(draft.quality, image_size(&draft.image));
+            }
         }
         return;
     };

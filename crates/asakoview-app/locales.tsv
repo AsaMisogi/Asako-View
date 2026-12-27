@@ -514,6 +514,7 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 重新加载图片与文件夹	重新載入圖片與資料夾	Reload images and folder	画像とフォルダーを再読み込み
 在线图集	線上圖集	Online gallery	オンラインギャラリー
 只读	唯讀	Read-only	読み取り専用
+本地图集 · 只读	本機圖集 · 唯讀	Local gallery · Read-only	ローカルギャラリー · 読み取り専用
 在线图集 · 只读	線上圖集 · 唯讀	Online gallery · Read-only	オンラインギャラリー · 読み取り専用
 在线图集为只读	線上圖集為唯讀	Online galleries are read-only	オンラインギャラリーは読み取り専用です
 正在加载网络图片…	正在載入網路圖片…	Loading online image…	オンライン画像を読み込んでいます…
@@ -1137,6 +1138,7 @@ ICC 不可用，已显示原始颜色	ICC 無法使用，已顯示原始色彩	I
 解锁底栏	解鎖底欄	Unlock bottom bar	下部バーの固定を解除
 切图与连续播放时保持缩放	切圖與連續播放時保持縮放	Keep zoom when switching images or playing a slideshow	画像切り替え・連続再生時に倍率を維持
 按住拖动窗口	按住拖動視窗	Drag window with	ウィンドウをドラッグ
+适应窗口或宽度时保留边缘留白	適應視窗或寬度時保留邊緣留白	Keep margins when fitting to window or width	ウィンドウまたは幅に合わせるときに余白を残す
 旋转时保持缩放	旋轉時保持縮放	Keep zoom on rotation	回転時に倍率を維持
 请输入 1 至 60 的整数	請輸入 1 至 60 的整數	Enter an integer from 1 to 60	1 ～ 60 の整数を入力してください
 请输入 1 至 3600 的整数	請輸入 1 至 3600 的整數	Enter an integer from 1 to 3600	1 ～ 3600 の整数を入力してください
@@ -1304,6 +1306,15 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 网页登录	網頁登入	Web sign-in	ウェブログイン
 登录会话	登入工作階段	Sign-in session	ログインセッション
 图集会话已失效，请重新登录后打开。	圖集工作階段已失效，請重新登入後開啟。	Gallery session expired. Sign in again and reopen it.	ギャラリーのセッションが切れました。再ログインして開き直してください。
+需要人工验证，请在扩展中完成验证。	需要人工驗證，請在擴充功能中完成驗證。	Human verification required. Complete it in the extension.	人による確認が必要です。拡張機能で認証を完了してください。
+无权访问此页（403）。	無權存取此頁（403）。	Access denied (403).	このページへのアクセス権がありません（403）。
+此页不存在或已被移除。	此頁不存在或已被移除。	This page is missing or has been removed.	このページは存在しないか、削除されました。
+图集查看配额已用完。	圖集檢視配額已用完。	Gallery viewing quota exhausted.	ギャラリーの閲覧上限に達しました。
+图片链接已过期，请重试。	圖片連結已過期，請重試。	The image link has expired. Try again.	画像リンクの期限が切れました。再試行してください。
+此页不是有效的图片。	此頁不是有效的圖片。	This page is not a valid image.	このページは有効な画像ではありません。
+扩展未能解析此页。	擴充功能無法解析此頁。	The extension couldn’t resolve this page.	拡張機能でこのページを取得できませんでした。
+{} 秒后可重试	{} 秒後可重試	Retry in {} s	{} 秒後に再試行できます
+返回扩展登录	返回擴充功能登入	Sign in via extension	拡張機能に戻ってログイン
 需要登录才能查看此页。	需要登入才能檢視此頁。	Sign in to view this page.	このページの表示にはログインが必要です。
 图集请求过于频繁，请稍后重试。	圖集請求過於頻繁，請稍後重試。	Too many gallery requests. Try again later.	ギャラリーへのリクエストが多すぎます。しばらくしてから再試行してください。
 扩展操作	擴充操作	Extension actions	拡張機能の操作
@@ -1315,3 +1326,160 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 清理未完成，请关闭占用文件的程序后重试。	清除未完成，請關閉使用檔案的程式後重試。	Cleanup incomplete. Close any apps using the files and try again.	消去できませんでした。ファイルを使用中のアプリを閉じて再試行してください。
 原生界面入口	原生介面入口	Native UI actions	ネイティブ UI 操作
 按需解析图集	隨需解析圖集	On-demand gallery pages	ギャラリーのページを随時取得
+上一页	上一頁	Previous page	前のページ
+上移	上移	Move up	上へ移動
+下一页	下一頁	Next page	次のページ
+下移	下移	Move down	下へ移動
+交换滚轮与缩放	交換滾輪與縮放	Swap scroll and zoom	スクロールとズームを入れ替える
+使用内置阅读器	使用內建閱讀器	Use built-in reader	内蔵リーダーを使用
+全部跟随默认	全部跟隨預設	Inherit all defaults	すべて既定値に戻す
+关闭左侧标签页	關閉左側分頁	Close tabs to the left	左側のタブを閉じる
+减少动画	減少動畫	Reduce motion	アニメーションを減らす
+切图时保留缩放	切圖時保留縮放	Keep zoom across images	画像切り替え時に倍率を保持
+切换阅读模式	切換閱讀模式	Switch reading mode	閲覧モードを切り替え
+划词悬浮工具条	選取文字浮動工具列	Selection toolbar	選択ツールバー
+删除分组，成员移回根层	刪除群組，成員移回根層	Delete group and move items to top level	グループを削除して項目を最上位に移動
+右侧	右側	Right	右
+右键菜单	右鍵選單	Context menu	右クリックメニュー
+图片布局	圖片配置	Image layout	画像レイアウト
+图集	圖集	Gallery	ギャラリー
+夜间反色	夜間反色	Invert colors	色を反転
+大纲	大綱	Outline	アウトライン
+子菜单	子選單	Submenu	サブメニュー
+子菜单名称	子選單名稱	Submenu name	サブメニュー名
+定位小窗	定位小窗	Navigator	ナビゲーター
+工作台	工作台	Workbench	ワークベンチ
+工具栏	工具列	Toolbar	ツールバー
+左侧	左側	Left	左
+快捷键	快速鍵	Shortcuts	ショートカット
+恢复上次会话	還原上次工作階段	Restore last session	前回のセッションを復元
+恢复阅读位置	還原閱讀位置	Resume reading position	前回の位置から再開
+扩展主题回退点	擴充主題還原點	Theme fallback	テーマの復元先
+扩展栏位置	擴充列位置	Extension bar side	拡張バーの位置
+扩展视图	擴充檢視	Extension view	拡張ビュー
+折叠或展开	摺疊或展開	Collapse or expand	折りたたみ・展開
+拖动排序，或点分组名称更改位置	拖曳排序，或按群組名稱變更位置	Drag to reorder or click a group name to move	ドラッグで並べ替え、グループ名をクリックして移動
+收起工具栏与底栏	收合工具列與底列	Hide both bars	上下のバーを隠す
+新建子菜单	新增子選單	New submenu	サブメニューを作成
+旋转时保留缩放	旋轉時保留縮放	Keep zoom on rotation	回転時に倍率を保持
+显示行号	顯示行號	Show line numbers	行番号を表示
+更多操作	更多操作	More actions	その他の操作
+最近文件	最近檔案	Recent files	最近のファイル
+末页	末頁	Last page	最終ページ
+本页跟随默认	本頁跟隨預設	Reset this page	このページを既定値に戻す
+标签分组	分頁群組	Tab group	タブグループ
+标签页	分頁	Tab	タブ
+标题字体	標題字型	Heading font	見出しフォント
+根层	根層	Top level	最上位
+正文字体	內文字型	Body font	本文フォント
+添加图片	新增圖片	Add images	画像を追加
+滚轮缩放	滾輪縮放	Wheel zoom	ホイールズーム
+滚轮翻页	滾輪翻頁	Wheel navigation	ホイールでページ移動
+独立窗口编辑图片	獨立視窗編輯圖片	Edit images in a new window	別ウィンドウで画像を編集
+独立覆盖	獨立覆寫	Overrides	個別設定
+界面字体	介面字型	Interface font	UI フォント
+界面字号	介面字級	Interface text size	UI 文字サイズ
+移到最前	移到最前	Move to top	先頭に移動
+移回根层	移回根層	Move to top level	最上位に移動
+窗口拖动	視窗拖曳	Window dragging	ウィンドウのドラッグ
+窗口阴影	視窗陰影	Window shadow	ウィンドウの影
+等宽字体	等寬字型	Monospace font	等幅フォント
+经典底栏	經典底列	Classic bottom bar	クラシック下部バー
+缩略图条	縮圖列	Thumbnail strip	サムネイルバー
+翻页唤醒底栏	翻頁喚醒底列	Show bottom bar on page turns	ページ移動時に下部バーを表示
+翻页方式	翻頁方式	Page navigation	ページ送り
+自定义此工具栏…	自訂此工具列…	Customize this toolbar…	このツールバーをカスタマイズ…
+自定义此菜单…	自訂此選單…	Customize this menu…	このメニューをカスタマイズ…
+自由缩放锚点	自由縮放錨點	Free zoom anchor	自由ズームの基準点
+蓝色还原键表示独立覆盖	藍色還原鍵表示獨立覆寫	Blue reset buttons mark overrides	青のリセットボタンは個別設定を示します
+记住打开的文件	記住開啟的檔案	Remember open files	開いたファイルを記憶
+跟随默认	跟隨預設	Inherited	既定値を使用
+还原为跟随默认	還原為跟隨預設	Use default	既定値に戻す
+还原字体	還原字型	Reset fonts	フォントをリセット
+还原工作台	還原工作台	Reset workbench	ワークベンチをリセット
+还原此栏	還原此列	Reset layout	配置をリセット
+还原此项	還原此項	Reset item	項目をリセット
+适应时留白	適應時留白	Margin when fitting	フィット時の余白
+选区	選取範圍	Selection	選択範囲
+隐藏	隱藏	Hide	非表示
+颜色管理	色彩管理	Color management	カラーマネジメント
+首页	首頁	First page	最初のページ
+默认窗口	預設視窗	Default window	既定のウィンドウ
+置顶	置頂	Pin	最前面
+锁定	鎖定	Lock	固定
+分栏	分欄	Split	分割
+纯净	純淨	Focus	集中
+跳页	跳頁	Go to	移動
+页序	頁序	Order	順序
+已整理为 {n} 组	已整理為 {n} 組	Organized into {n} groups	{n} グループに整理しました
+恢复标签栏默认值	還原分頁列預設值	Reset tab bar	タブバーを既定に戻す
+展开分组	展開群組	Expand group	グループを展開
+按文件类型分组	依檔案類型分組	Group by file type	ファイル種類別にグループ化
+垂直标签页	垂直分頁	Vertical tabs	垂直タブ
+取消分组	取消群組	Ungroup	グループ解除
+没有找到可合并的标签	沒有找到可合併的分頁	No matching tabs to group	まとめられるタブがありません
+还原分组前顺序	還原分組前的順序	Restore previous order	グループ化前の順序に戻す
+全部标签与整理	所有分頁與整理	Find and organize tabs	タブの一覧と整理
+搜索标签、目录或分组	搜尋分頁、目錄或群組	Search tabs, folders or groups	タブ、フォルダー、グループを検索
+取消全部分组	取消所有群組	Ungroup all	すべてのグループを解除
+折叠分组	摺疊群組	Collapse group	グループを折りたたむ
+添加到新分组…	新增至新群組…	Add to new group…	新しいグループに追加…
+文本与代码	文字與程式碼	Text and code	テキストとコード
+固定展开	固定展開	Pin expanded	展開して固定
+未保存	未儲存	Unsaved	未保存
+智能分组	智慧分組	Smart grouping	スマートグループ化
+包括手工组重新整理	重新整理時包含手動群組	Include manual groups	手動グループも整理する
+图片与漫画	圖片與漫畫	Images and comics	画像と漫画
+标签栏宽度	分頁列寬度	Tab bar width	タブバーの幅
+悬停临时展开	游標停留時暫時展開	Expand on hover	ホバーで一時展開
+PDF 与文档	PDF 與文件	PDF and documents	PDF とドキュメント
+新分组	新群組	New group	新しいグループ
+扩展页面	擴充功能頁面	Extension pages	拡張機能のページ
+关闭整组	關閉整個群組	Close group	グループを閉じる
+移出分组	移出群組	Remove from group	グループから外す
+Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と表
+组内新建标签页	在群組內新增分頁	New tab in group	グループに新しいタブを追加
+完成	完成	Done	完了
+分组名称	群組名稱	Group name	グループ名
+移到其他分组	移至其他群組	Move to another group	別のグループに移動
+收窄标签栏	縮小分頁列	Collapse tab bar	タブバーを折りたたむ
+添加到已有分组	新增至現有群組	Add to existing group	既存のグループに追加
+新建标签页	新增分頁	New tab	新しいタブ
+格式	格式	Format	書式
+粗体	粗體	Bold	太字
+斜体	斜體	Italic	斜体
+链接	連結	Link	リンク
+无序列表	項目符號清單	Bullet list	箇条書き
+有序列表	編號清單	Numbered list	番号付きリスト
+任务列表	工作清單	Task list	タスクリスト
+插入表格	插入表格	Insert table	表を挿入
+行内代码	行內程式碼	Inline code	インラインコード
+行内公式	行內公式	Inline math	行内数式
+块级公式	區塊公式	Display math	別行立て数式
+脚注	註腳	Footnote	脚注
+引用	引用	Quote	引用
+代码块	程式碼區塊	Code block	コードブロック
+所选内容超出表格范围	選取內容超出表格範圍	Selection does not fit this table	選択範囲が表に収まりません
+开源许可	開源授權	Open-source licenses	オープンソースライセンス
+标题	標題	Heading	見出し
+详细信息	詳細資訊	Details	詳細
+文档属性	文件屬性	Document properties	文書のプロパティ
+展开	展開	Expand	展開
+收起	收合	Collapse	折りたたむ
+展开全部	全部展開	Expand all	すべて展開
+预览	預覽	Preview	プレビュー
+复制源码	複製原始碼	Copy source	ソースをコピー
+已复制源码	已複製原始碼	Source copied	ソースをコピーしました
+复制 LaTeX 源码	複製 LaTeX 原始碼	Copy LaTeX	LaTeX をコピー
+复制图片引用	複製圖片引用	Copy image reference	画像参照をコピー
+不允许重解析点	不允許重新剖析點	Reparse points are blocked	再解析ポイントは使用できません
+渲染失败	算繪失敗	Rendering failed	描画できません
+图片尺寸无效	圖片尺寸無效	Invalid image size	画像のサイズが無効です
+动画超过缓存上限	動畫超過快取上限	Animation exceeds cache limit	アニメーションがキャッシュ上限を超えています
+图片超过安全限制	圖片超過安全限制	Image exceeds safety limits	画像が安全上限を超えています
+仅允许文档目录中的本地文件	僅允許文件目錄中的本機檔案	Only local files within this document’s folder are allowed	文書のフォルダー内にあるローカルファイルのみ使用できます
+文件不存在	檔案不存在	File not found	ファイルが見つかりません
+正在排版…	正在排版…	Rendering…	描画中…
+限制 Markdown 图片预览高度（38%）	限制 Markdown 圖片預覽高度（38%）	Limit Markdown image height to 38%	Markdown 画像の高さを 38% に制限
+拖动调整图片大小，双击还原	拖曳調整圖片大小，按兩下還原	Drag to resize · Double-click to reset	ドラッグで画像のサイズ変更、ダブルクリックで戻す
+图表超过 128 KiB，已显示源码	圖表超過 128 KiB，已顯示原始碼	Diagram exceeds 128 KiB. Showing source.	図が 128 KiB を超えるためソースを表示します

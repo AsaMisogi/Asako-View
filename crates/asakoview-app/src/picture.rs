@@ -113,11 +113,13 @@ pub struct Picture {
     pub files: Arc<Vec<PathBuf>>,
     // 插件交付的是有顺序的快照，可能跨目录甚至包含重复页，不参与目录重排。
     gallery: bool,
-    // 只有含 HTTPS 页的图集才创建网络会话。普通照片、目录、离线插件不创建连接池。
+    // 带标题或归属的图集也在此保留元数据；只有真正发起 HTTPS 请求才创建连接池。
     network: Option<Box<gallery::Session>>,
     pub index: usize,
     list_revision: u64,
     pub(crate) strip_test: Option<Box<smoke::strip::Metrics>>,
+    // 仅 --smoke-strip 采样，退出时仍能读出最后一次实际画布提交。
+    pub(crate) strip_stats: Option<std::rc::Rc<std::cell::RefCell<smoke::StripStats>>>,
     pub editor: editor::Editor,
     // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
     bar_open: anim::Tween,
@@ -195,6 +197,12 @@ fn wrap_both_ways_including_odd_spreads() {
     assert_eq!(cycle(0, 5, 2, false, 2), 2);
 }
 impl Picture {
+    pub(crate) fn fit_active(&self, width: bool) -> bool {
+        self.camera.fitted(width)
+    }
+    pub(crate) fn is_gallery(&self) -> bool {
+        self.gallery
+    }
     /// 双页和候场时使用右键按下时命中的页，而非已经变化的阅读位置。
     pub(crate) fn context_page(&self, path: Option<&Path>) -> Option<usize> {
         let path = path?;
@@ -298,12 +306,6 @@ impl Picture {
     }
     fn jump(&mut self, index: usize) {
         self.details = None;
-        // 首尾相邻。跨过边界后应继续沿翻页方向预热，而不是立刻反向读回旧图。
-        self.forward = if index == self.neighbour(true, 1) {
-            true
-        } else {
-            index > self.index && index != self.neighbour(false, 1)
-        };
         self.index = index;
         self.path = self.files[index].clone();
         self.camera.change_image(self.prefs.keep_file_zoom);
@@ -390,6 +392,7 @@ impl WorkspaceWindow {
             index: 0,
             list_revision: 0,
             strip_test: a.test.then(Box::default),
+            strip_stats: None,
             editor: Default::default(),
             bar_open: anim::Tween::at(1.),
             handle_near: false,
@@ -424,8 +427,19 @@ impl WorkspaceWindow {
         id
     }
 
-    fn seek_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn seek_picture(
+        &mut self,
+        id: TabId,
+        index: usize,
+        forward: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let p = pic_mut(cx, id);
+        // 所有相对动作由发起端携带输入方向。原地松手不覆盖最后一次移动的方向。
+        if index != p.index {
+            p.forward = forward;
+        }
         p.slides.cancel();
         p.turns = Default::default();
         self.move_picture(id, index, w, cx);
@@ -436,6 +450,7 @@ impl WorkspaceWindow {
             return;
         }
         p.jump(index);
+        self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryProgress, cx);
         w.set_window_title(&tab(cx, id).window_title());
         self.reveal = true;
         cx.notify();
@@ -516,7 +531,7 @@ impl WorkspaceWindow {
                     EditRequest::Images(vec![source]).open(cx);
                 } else {
                     if index != p.index {
-                        self.seek_picture(id, index, w, cx);
+                        self.seek_picture(id, index, index > p.index, w, cx);
                     }
                     self.start_picture_edit(id, w, cx);
                 }
@@ -524,20 +539,22 @@ impl WorkspaceWindow {
             PictureReload => {
                 self.tracks.reset();
                 self.drag = None;
-                pic_mut(cx, id).retry_online();
-                raster::clear(id, cx);
-                self.refresh_folder(id, w, cx);
+                if p.online() {
+                    gallery::reload(id, None, cx);
+                } else {
+                    raster::clear(id, cx);
+                    self.refresh_folder(id, w, cx);
+                }
             }
-            Prev | Next => self.seek_picture(id, p.neighbour(cmd == Next, 1), w, cx),
-            Home => self.seek_picture(id, 0, w, cx),
-            End => self.seek_picture(id, p.files.len() - 1, w, cx),
-            Jump(i) => self.seek_picture(id, i, w, cx),
+            Prev | Next => self.seek_picture(id, p.neighbour(cmd == Next, 1), cmd == Next, w, cx),
+            Home => self.seek_picture(id, 0, false, w, cx),
+            End => self.seek_picture(id, p.files.len() - 1, true, w, cx),
+            Jump(i) => self.seek_picture(id, i, i > p.index, w, cx),
             Layout(_) | Order(_) | Minimap => {
-                let prefs = &mut prefs_mut(cx).pictures;
                 match cmd {
-                    Layout(mode) => prefs.layout = mode,
-                    Order(order) => prefs.order = order,
-                    _ => prefs.minimap = !prefs.minimap,
+                    Layout(mode) => set_pref_leaf(cx, "pictures.layout", mode),
+                    Order(order) => set_pref_leaf(cx, "pictures.order", order),
+                    _ => set_pref_leaf(cx, "pictures.minimap", !prefs(cx).pictures.minimap),
                 }
                 app(cx).save();
                 cx.refresh_windows();

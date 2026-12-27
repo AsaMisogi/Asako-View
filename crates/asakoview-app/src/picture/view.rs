@@ -83,6 +83,8 @@ pub(super) struct Camera {
     screen: XY,
     origin: XY,
     dpi: f64,
+    // 画布大小不变时，切换作用域或修改留白也要重新计算适应倍率。
+    fit_margin: bool,
     confined: bool,
     mode: Fit,
     chase: Option<Chase>,
@@ -99,9 +101,16 @@ impl Camera {
             self.absolute(zoom);
         }
     }
-    fn arrange(&mut self, extent: XY, screen: XY, dpi: f64) {
+    fn arrange(&mut self, extent: XY, screen: XY, dpi: f64, fit_margin: bool) {
         let changed = self.extent != extent;
-        if !changed && self.screen == screen && self.dpi == dpi {
+        let margin_changed = self.fit_margin != fit_margin;
+        self.fit_margin = fit_margin;
+        // 自由缩放和拖动不受适应边距影响，尤其不能打断尚未结束的锚点动画。
+        if !changed
+            && self.screen == screen
+            && self.dpi == dpi
+            && (!margin_changed || self.mode == Fit::Free)
+        {
             return;
         }
         if self.extent == (0., 0.) {
@@ -130,9 +139,12 @@ impl Camera {
         if w == 0. || h == 0. {
             return;
         }
-        let zx = (self.screen.0 - 16.).max(1.) / w;
-        let zy = (self.screen.1 - 16.).max(1.) / h;
-        self.zoom = (self.dpi * if width { zx } else { zx.min(zy) }).min(64.);
+        // screen 是工具栏、底栏之外的逻辑画布；两轴共用同一倍率，DPI 只乘一次。
+        // 不套用手动缩放的上限，否则小图在高 DPI 下即使适宽也到不了边。
+        let inset = if self.fit_margin { 8. } else { 0. };
+        let zx = (self.screen.0 - inset * 2.).max(1.) / w;
+        let zy = (self.screen.1 - inset * 2.).max(1.) / h;
+        self.zoom = self.dpi * if width { zx } else { zx.min(zy) };
         self.center = (w / 2., if width { 0. } else { h / 2. });
         self.constrain();
     }
@@ -275,6 +287,42 @@ pub enum Grab {
 fn xy(p: Point<Pixels>) -> XY {
     (f32::from(p.x) as f64, f32::from(p.y) as f64)
 }
+// 直接使用 GPUI 本帧实测的画布，不依赖窗口宽度、图像投影或可能正在收起的底栏。
+type CanvasBounds = Bounds<Pixels>;
+
+fn near_bottom(area: CanvasBounds, point: Point<Pixels>, was_near: bool) -> bool {
+    let threshold = if was_near { 84. } else { 56. };
+    area.contains(&point) && area.bottom() - point.y <= px(threshold)
+}
+
+fn track_handle(id: TabId, area: CanvasBounds, w: &mut Window) {
+    // 捕获阶段只观察坐标，不插入命中层，不截断下游平移、滚轮或右键。
+    let update = move |position: Option<Point<Pixels>>, cx: &mut App| {
+        let Some(entry) = state(cx).sessions.get_mut(&id) else {
+            return;
+        };
+        let owner = entry.owner;
+        let Some(p) = entry.picture_mut() else { return };
+        let near =
+            p.bar_folded && position.is_some_and(|pos| near_bottom(area, pos, p.handle_near));
+        if near != p.handle_near {
+            p.handle_near = near;
+            cx.notify(owner);
+        }
+    };
+    w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, _, cx| {
+        if phase.capture() {
+            update(Some(e.position), cx);
+        }
+    });
+    // 从底边直接离窗不会产生位于画布外的 MouseMove。
+    w.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+        if phase.capture() {
+            update(None, cx);
+        }
+    });
+}
+
 impl Picture {
     pub(crate) fn sortable(&self) -> bool {
         !self.gallery && !self.online()
@@ -329,11 +377,20 @@ impl WorkspaceWindow {
                 if picture.files.len() == 1 {
                     return;
                 }
-                let i = g.index(p.x, picture.files.len(), picture.right_to_left());
-                let moved = i != pic(cx, id).index;
-                self.seek_picture(id, i, w, cx);
-                if moved && self.drag.is_some() {
-                    raster::strip::prime(id, cx);
+                let rtl = picture.right_to_left();
+                let progress = picture.index as f32 / (picture.files.len() - 1) as f32;
+                let forward = g.forward(p.x, progress, rtl);
+                let i = g.index(p.x, picture.files.len(), rtl);
+                let moved = i != picture.index;
+                self.seek_picture(id, i, forward, w, cx);
+                if let Some(stats) = &pic(cx, id).strip_stats {
+                    stats
+                        .borrow_mut()
+                        .target(i, moved, self.drag.is_some(), pic(cx, id).double());
+                }
+                if moved || self.drag.is_none() {
+                    // MouseUp 已取走 drag，即使松手没有再跨页也立刻升档。
+                    raster::sync(id, self.split.is_none(), self.drag.is_some(), cx);
                 }
                 return;
             }
@@ -600,18 +657,18 @@ impl WorkspaceWindow {
         {
             self.prepare_turn(id, w, cx);
         }
-        // 只在拖条还在移动的短窗口里让小图先行。停住不松手也会自动精修；
-        // MouseUp 已经取走 drag，无需再等防抖时间。键盘和普通翻页不走此分支。
-        let scrubbing = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id)
-            && pic(cx, id)
-                .last_jump
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(60));
+        // 拖动和高速滚轮只给 Mid 一段很短的独占期；停下后复用同一工作集升档。
+        let dragging = matches!(self.drag, Some(Drag::Picture(Grab::Strip(tab, ..))) if tab == id);
+        let scrubbing = pic(cx, id).turns.moving()
+            || (dragging
+                && pic(cx, id)
+                    .last_jump
+                    .is_some_and(|at| at.elapsed() < turn::DWELL));
         if scrubbing {
             w.request_animation_frame();
         }
         raster::sync(id, self.split.is_none(), scrubbing, cx);
         self.slide_tick(id, w, cx);
-        let header = self.header(cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let p = pic_mut(cx, id);
         if p.counter_at
@@ -635,29 +692,23 @@ impl WorkspaceWindow {
         let handle = p.handle_alpha.to(f32::from(p.handle_near), 135, frame);
         // 布局、相机和可点击区域共享同一进度，避免工具栏收完以后画面又跳一次。
         let bar_height = 54. * open;
-        let full = self.pane_width(id, w);
-        // 顶部工具栏仍然通栏；其下的相机、时间轴、底栏与鼠标命中共用扣除侧栏后的尺寸。
-        let (left_inset, right_inset) = self.extensions.insets;
-        let origin = self.pane_left(id) + left_inset;
-        let sidebar = self.sidebar_width();
-        let sw = (full - sidebar - left_inset - right_inset).max(1.);
+        let origin = self.pane_left(id);
+        let sidebar = self.chrome.drawer_width();
+        let sw = self.content_width(id, w);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
         let top = self.pane_top(id, cx) + track_h;
         let sh = (self.pane_height(id, w, cx) - track_h - bar_height).max(1.);
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
+        let mut failures = vec![];
         let mut system = false;
         for (offset, path) in p.visible().iter().enumerate() {
             let a = &p.assets[path];
             if let Some(e) = &a.error {
-                if p.is_remote(path) {
-                    // 服务器错误可能含跳转目标或签名参数，只给出页码和安全的失败原因。
-                    errors.push(format!(
-                        "{} · {}",
-                        trf!("第 {} 页", p.index + offset + 1),
-                        p.gallery_error(e)
-                    ));
+                if p.online() {
+                    // 错误卡绑定具体页，RTL 只改变画面顺序，不改变请求编号。
+                    failures.push((p.index + offset, gallery::details(e), p.retry_wait(path)));
                     continue;
                 }
                 errors.push(format!(
@@ -681,12 +732,14 @@ impl WorkspaceWindow {
         // 另一侧仍在读时不拿半组修改 Free 相机的中心，也不提前提交单侧错误。
         let waiting = p.visible().iter().any(|path| {
             let a = &p.assets[path];
-            a.error.is_none() && (a.size.is_none() || (a.preview.is_none() && a.draft.is_none()))
+            a.error.is_none()
+                && (a.size.is_none() || (a.preview.is_none() && a.main_draft().is_none()))
         });
         let holding = waiting && p.can_hold(w.scale_factor());
         if waiting {
             parts.clear();
             errors.clear();
+            failures.clear();
             system = false;
         }
         if p.right_to_left() {
@@ -710,7 +763,7 @@ impl WorkspaceWindow {
             c.constrain();
         }
         if self.frame.bare && height > 0. {
-            // 贴图模式直接使用客户区，舍去普通浏览相机的 8px 安全边和临时平移。
+            // 贴图模式直接使用客户区，忽略适应边距和临时平移。
             // 双页等高排版；末端对齐整窗，不将像素取整误差留作一条底色。
             // 记录贴图真实显示倍率而非进入前的旧相机。恢复工具栏只改变可见范围，
             // 不再把图片缩回适页大小。双页以最高一页为正常浏览的倍率基准。
@@ -744,6 +797,7 @@ impl WorkspaceWindow {
                 (width, height),
                 (sw as f64, sh as f64),
                 w.scale_factor() as f64,
+                p.prefs.fit_margin,
             );
             c.sample(frame.now);
             if c.chase.is_some() {
@@ -789,10 +843,7 @@ impl WorkspaceWindow {
         let ground = (!self.frame.bare).then_some(p.prefs.ground);
         let map = show_map.then(|| self.picture_map(id, layout.clone(), cx));
         let busy = waiting && !holding;
-        let mut body = col().flex_1().w_full().min_h_0();
-        if header > 36. && self.split.is_none() {
-            body = body.child(self.picture_toolbar(id, full, cx));
-        }
+        let body = col().flex_1().w_full().min_h_0();
         let mut surface = div()
             .relative()
             .w_full()
@@ -823,6 +874,9 @@ impl WorkspaceWindow {
                         if let Some(ground) = ground {
                             paint_ground(ground, area, w, t);
                         }
+                        if classic && folded {
+                            track_handle(id, area, w);
+                        }
                         raster::present(id, layout, waiting, area, w, cx);
                     },
                 )
@@ -848,7 +902,30 @@ impl WorkspaceWindow {
         // 双页只到了一半，或还在展示上一帧时也应能分辨正在加载哪一页。
         // 仅慢请求显示角标，翻过缓存页、快速拖动时不闪烁，也不常驻刷新计时器。
         let p = pic(cx, id);
-        if waiting && !busy && p.online() && !scrubbing {
+        // 滚轮切页时即便底栏已隐藏，也要让用户看见目标页码。拖动优先沿用轨道上的随鼠浮标。
+        if holding
+            && !dragging
+            && !p.network_pages()
+            && (p.turns.pending() || p.counter_at.is_some())
+        {
+            surface = surface.child(
+                row()
+                    .absolute()
+                    .bottom(px(38.))
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(t.elevated)
+                            .text_color(t.accent)
+                            .child(track::label(p.index, p.files.len(), p.double())),
+                    ),
+            );
+        }
+        if waiting && !busy && p.network_pages() && !scrubbing {
             if p.last_jump
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
             {
@@ -875,7 +952,74 @@ impl WorkspaceWindow {
                 );
             }
         }
-        let retry = p.online() && !errors.is_empty();
+        // 同一跨页可有不同的失败原因和冷却时限，分别显示和重试。不覆盖健康页中央。
+        let mut wake = None;
+        if !failures.is_empty() {
+            use asakoview_plugin::GalleryCode;
+            let mut cards = col().gap_2().max_w(px((sw - 24.).clamp(1., 460.)));
+            for (page, failure, wait) in failures {
+                let login = failure.login_available.unwrap_or(matches!(
+                    failure.code,
+                    GalleryCode::ChallengeRequired | GalleryCode::LoginRequired
+                )) && p.login_view(&app(cx).mods).is_some();
+                let mut actions = row().gap_3().justify_center().pt_2();
+                if wait.is_zero() {
+                    actions = actions.child(
+                        row()
+                            .id(("retry-gallery", page))
+                            .cursor_pointer()
+                            .text_color(t.accent)
+                            .hover(move |s| s.bg(t.soft).underline())
+                            .active(move |s| s.bg(t.line))
+                            .child(tr("点击重试"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                gallery::reload(id, Some(page), cx);
+                                cx.notify();
+                            })),
+                    );
+                } else {
+                    let (secs, delay) = gallery::countdown(wait);
+                    wake = Some(wake.map_or(delay, |d: Duration| d.min(delay)));
+                    actions = actions.child(trf!("{} 秒后可重试", secs));
+                }
+                if login {
+                    actions = actions.child(
+                        row()
+                            .id(("gallery-login", page))
+                            .cursor_pointer()
+                            .text_color(t.accent)
+                            .hover(move |s| s.bg(t.soft).underline())
+                            .child(tr("返回扩展登录"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                // 重新验证归属和激活代，防止扩展重扫后旧下标指向另一插件。
+                                if let Some((i, j)) = pic(cx, id).login_view(&app(cx).mods) {
+                                    this.act(Cmd::OpenView(i, j), w, cx);
+                                }
+                            })),
+                    );
+                }
+                cards = cards.child(
+                    panel(t)
+                        .px_4()
+                        .py_3()
+                        .child(div().text_color(t.accent).child(trf!("第 {} 页", page + 1)))
+                        .child(div().pt_1().child(gallery::message(failure.code)))
+                        .child(actions),
+                );
+            }
+            surface = surface.child(
+                row()
+                    .absolute()
+                    .w_full()
+                    .justify_center()
+                    .when(height > 0., |r| r.bottom(px(12.)))
+                    .when(height == 0., |r| r.inset_0())
+                    .child(cards),
+            );
+        }
+
         if busy || !errors.is_empty() {
             surface = surface.child(
                 row().absolute().inset_0().justify_center().child(
@@ -884,35 +1028,13 @@ impl WorkspaceWindow {
                         .py_3()
                         .text_color(t.muted)
                         .child(if busy {
-                            if p.online() {
+                            if p.network_pages() {
                                 tr("正在加载网络图片…").to_string()
                             } else {
                                 tr("正在打开图片…").to_string()
                             }
                         } else {
                             trf!("{}　·　F5 重试", errors.join(" / "))
-                        })
-                        .when(retry, |d| {
-                            d.child(
-                                row()
-                                    .id(("retry-gallery", id))
-                                    .pt_2()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_color(t.accent)
-                                    .hover(move |s| s.bg(t.soft).underline())
-                                    .active(move |s| s.bg(t.line))
-                                    .child(tr("点击重试"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |_, _, w, cx| {
-                                        pic_mut(cx, id).retry_online();
-                                        raster::clear(id, cx);
-                                        cx.notify();
-                                        w.request_animation_frame();
-                                    })),
-                            )
                         })
                         .when(system, |d| {
                             d.child(
@@ -935,48 +1057,36 @@ impl WorkspaceWindow {
                 ),
             );
         }
-        if classic && folded && open < 0.2 {
-            // 收起后不再占用布局高度。鼠标靠近底边只显露把手，只有点击才重新排版。
+        if p.online() {
+            gallery::tick(id, wake, cx);
+        }
+        if classic && folded && open < 0.2 && handle > 0. {
+            // 只有可见的 68×26 按钮响应点击；底边其它位置仍是完整画布。
             surface = surface.child(
                 row()
+                    .id(("expand-image-hud", id))
                     .absolute()
-                    .bottom_0()
-                    .left(px((sw - 220.) * 0.5))
-                    .w(px(220.))
-                    .h(px(52.))
+                    .left(px((sw - 68.) * 0.5))
+                    .bottom(px(6. + handle * 7.))
+                    .w(px(68.))
+                    .h(px(26.))
+                    .rounded_full()
                     .justify_center()
-                    .id("restore-image-hud")
-                    .on_hover(cx.listener(move |_, near: &bool, _, cx| {
-                        pic_mut(cx, id).handle_near = *near;
+                    .shadow_md()
+                    .border_1()
+                    .border_color(t.line)
+                    .bg(t.elevated)
+                    .cursor_pointer()
+                    .opacity(handle)
+                    .hover(move |s| s.bg(t.soft))
+                    .active(move |s| s.bg(t.line))
+                    .child(icon("up", 17.).text_color(t.accent))
+                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        pic_mut(cx, id).bar_folded = false;
                         cx.notify();
-                    }))
-                    .when(handle > 0., |r| {
-                        r.child(
-                            row()
-                                .id("expand-image-hud")
-                                .w(px(68.))
-                                .h(px(26.))
-                                .rounded_full()
-                                .justify_center()
-                                .shadow_md()
-                                .border_1()
-                                .border_color(t.line)
-                                .bg(t.elevated)
-                                .cursor_pointer()
-                                .relative()
-                                .top(px((1. - handle) * 7.))
-                                .opacity(handle)
-                                .hover(move |s| s.bg(t.soft))
-                                .active(move |s| s.bg(t.line))
-                                .child(icon("up", 17.).text_color(t.accent))
-                                .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    pic_mut(cx, id).bar_folded = false;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    })),
             );
         }
         if !self.frame.bare && sw > 180. && sh > 110. && pic(cx, id).files.len() > 1 {
@@ -1039,8 +1149,6 @@ impl WorkspaceWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .pl(px(left_inset))
-                .pr(px(right_inset))
                 .when(sidebar > 0., |b| b.child(self.tree_panel(id, cx)))
                 .child(picture),
         )
@@ -1051,9 +1159,43 @@ impl WorkspaceWindow {
 mod tests {
     use super::*;
     #[test]
+    fn full_width_handle_tracks_canvas_with_hysteresis() {
+        let b = Bounds::new(point(px(241.), px(78.)), size(px(1300.), px(840.)));
+        for x in [241., 891., 1540.] {
+            let at = |d| point(px(x), b.bottom() - px(d));
+            assert!(near_bottom(b, at(56.), false));
+            assert!(!near_bottom(b, at(57.), false));
+            assert!(near_bottom(b, at(84.), true));
+            assert!(!near_bottom(b, at(85.), true));
+            assert!(!near_bottom(b, at(-1.), true));
+        }
+        assert!(!near_bottom(b, point(px(240.), b.bottom() - px(1.)), true));
+    }
+
+    #[test]
+    fn fit_reacts_to_margin_alone_without_stretching() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            for extent in [(8000., 4500.), (453., 640.), (16., 16.)] {
+                let mut c = Camera::default();
+                for width in [false, true] {
+                    c.fit(width);
+                    for (margin, inset) in [(false, 0.), (true, 8.), (false, 0.)] {
+                        c.arrange(extent, (1301., 753.), dpi, margin);
+                        let r = c.rect();
+                        assert!((r.w / r.h - extent.0 / extent.1).abs() < 1e-8);
+                        let gap = if width { r.x } else { r.x.min(r.y) };
+                        assert!((gap - inset).abs() < 1e-8);
+                        assert!((r.w + 2. * r.x - 1301.).abs() < 1e-8);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn free_pan_and_return_to_bounds() {
         let mut c = Camera::default();
-        c.arrange((600., 400.), (1000., 800.), 1.);
+        c.arrange((600., 400.), (1000., 800.), 1., false);
         c.absolute(1.);
         c.center = (-100., 900.);
         c.constrain();
@@ -1066,7 +1208,7 @@ mod tests {
     fn actual_before_decode_survives_first_layout() {
         let mut c = Camera::default();
         c.absolute(1.);
-        c.arrange((8471., 4320.), (900., 720.), 2.);
+        c.arrange((8471., 4320.), (900., 720.), 2., false);
         assert_eq!(c.zoom, 1.);
         assert_eq!(c.center, (4235.5, 2160.));
     }
@@ -1076,24 +1218,24 @@ mod tests {
         assert!(defaults.classic_bar);
         assert_eq!(defaults.window_grip, WindowGrip::Middle);
         let mut c = Camera::default();
-        c.arrange((900., 500.), (600., 480.), 2.);
+        c.arrange((900., 500.), (600., 480.), 2., false);
         c.absolute(2.5);
         c.change_image(defaults.keep_rotation_zoom);
-        c.arrange((500., 900.), (600., 480.), 2.);
+        c.arrange((500., 900.), (600., 480.), 2., false);
         assert_eq!((c.zoom, c.center), (2.5, (250., 450.)));
         c.change_image(defaults.keep_file_zoom);
-        c.arrange((2400., 1200.), (600., 480.), 2.);
+        c.arrange((2400., 1200.), (600., 480.), 2., false);
         assert!(c.zoom < 1.);
         c.absolute(3.25);
         c.change_image(true);
         c.change_image(true);
-        c.arrange((2800., 1200.), (600., 480.), 1.);
+        c.arrange((2800., 1200.), (600., 480.), 1., false);
         assert_eq!(c.zoom, 3.25);
     }
     #[test]
     fn cursor_anchor_and_actual_pixels() {
         let mut c = Camera::default();
-        c.arrange((11555., 6500.), (1280., 720.), 1.5);
+        c.arrange((11555., 6500.), (1280., 720.), 1.5, false);
         c.absolute(1.);
         assert_eq!(c.rect().w * 1.5, 11555.);
         let cursor = (530., 202.);
@@ -1101,8 +1243,8 @@ mod tests {
         c.anchored(17., cursor);
         assert!((before - c.center.0 - (cursor.0 - c.mid().0) / c.factor()).abs() < 0.0001);
         c.fit(true);
-        assert!((c.rect().w - 1264.).abs() < 0.001);
+        assert!((c.rect().w - 1280.).abs() < 0.001);
         c.fit(false);
-        assert!(c.rect().h <= 704.01);
+        assert!(c.rect().h <= 720.01);
     }
 }

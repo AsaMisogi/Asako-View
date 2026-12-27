@@ -95,10 +95,10 @@ fn all_callouts_and_inline_styles() {
     assert!(p.iter().any(|i| i.style.strike));
     assert!(p.iter().any(|i| i.style.code && !i.style.highlight));
     assert!(p.iter().any(|i| i.style.link.as_deref() == Some("url")));
-    assert!(matches!(&doc.blocks[1].kind,Image {url,..} if url=="pic.png"));
+    assert!(matches!(&doc.blocks[1].kind,BlockKind::Image {url,..} if url=="pic.png"));
     assert!(matches!(doc.blocks[2].kind, Rule));
     assert!(
-        matches!(&doc.blocks[3].kind,CodeBlock {language,code} if language=="rust" && code=="let x=1;\n")
+        matches!(&doc.blocks[3].kind,CodeBlock {language,code,..} if language=="rust" && code=="let x=1;\n")
     );
     assert!(matches!(doc.blocks[4].kind, HtmlBlock(_)));
 }

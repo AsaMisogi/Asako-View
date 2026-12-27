@@ -27,7 +27,14 @@ fn staged_script_reads_binary_data_after_install() -> Result<()> {
         }
         "#,
     )?;
-    let mut script = Script::lazy(stage.clone(), entry, vec!["read".into()], vec![], None);
+    let mut script = Script::lazy(
+        None,
+        stage.clone(),
+        entry,
+        vec!["read".into()],
+        vec![],
+        None,
+    );
     fs::rename(&stage, &package)?;
     script.relocate_pending(package.clone());
     assert!(!script.activated());

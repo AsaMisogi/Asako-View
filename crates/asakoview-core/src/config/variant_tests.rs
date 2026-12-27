@@ -1,0 +1,382 @@
+//! 通过宿主实际使用的读写边界验证母版、变体、会话和文件迁移。
+use super::*;
+use Surface::*;
+
+#[test]
+fn legacy_borrows_materialize_once_and_capture_only_edits() -> Result<()> {
+    let mut c = AppConfig::default();
+    c.prefs_mut(None).theme_id = "sepia".into();
+    c.workspaces.push(Workspace {
+        name: "old".into(),
+        paths: vec![],
+        prefs: WindowPrefs::workspace(),
+    });
+    let a = Some("old");
+    assert_eq!(c.prefs(a).theme_id, "sepia");
+    assert!(!c.prefs(a).keep_open_files);
+    assert!(std::ptr::eq(c.prefs(a), c.prefs(a)));
+    c.prefs_mut(a).tabs.pinned = false;
+    assert!(c.is_overridden(a, "tabs.pinned"));
+    c.prefs_mut(None).tabs.axis = TabAxis::Vertical;
+    assert!(!c.prefs(a).tabs.pinned);
+    assert_eq!(c.prefs(a).tabs.axis, TabAxis::Vertical);
+    c.normalize()?;
+    assert_eq!(c.override_count(a, ""), 1);
+    Ok(())
+}
+
+#[test]
+fn leaf_isolation_and_explicit_same_value() -> Result<()> {
+    let mut c = AppConfig::default();
+    c.set_leaf(None, "keep_open_files", true)?;
+    c.store_session(vec!["main".into()], 0);
+    c.add_workspace("A", vec![]);
+    c.add_workspace("B", vec![]);
+    let a = Some("A");
+    assert!(c.workspaces[0].overrides.is_empty());
+    assert!(c.prefs(a).last_session.files.is_empty());
+    assert!(!c.prefs(a).resume_on_start);
+    assert_eq!(
+        c.prefs(a).tabs,
+        TabPrefs {
+            axis: TabAxis::Horizontal,
+            pinned: true,
+            width: 240,
+            hover_expand: true
+        }
+    );
+    assert_eq!(c.extension_bar_side, DockSide::Right);
+    assert!(!c.pictures.fit_margin);
+    assert!(c.markdown_limit_images);
+    c.set_leaf(a, "markdown_limit_images", false)?;
+    assert!(!c.prefs(a).markdown_limit_images && c.prefs(Some("B")).markdown_limit_images);
+    c.clear_override(a, "markdown_limit_images")?;
+    assert!(c.prefs(a).markdown_limit_images);
+    c.prefs_mut(a).store_session(vec!["A".into()], 0);
+    c.set_leaf(a, "pictures.fit_margin", false)?;
+    c.set_leaf(None, "pictures.fit_margin", true)?;
+    c.set_leaf(None, "pictures.minimap", false)?;
+    assert!(c.prefs(Some("B")).pictures.fit_margin);
+    assert!(!c.prefs(a).pictures.fit_margin && !c.prefs(a).pictures.minimap);
+    assert!(c.is_overridden(a, "pictures.fit_margin"));
+    c.set_leaf(a, "pictures.keys.1", "next")?;
+    c.set_leaf(None, "pictures.keys.0", "prev")?;
+    assert_eq!(&c.prefs(a).pictures.keys[..2], ["prev", "next"]);
+    assert_eq!(c.override_count(a, "pictures"), 2);
+    c.clear_override(a, "pictures.fit_margin")?;
+    assert!(c.prefs(a).pictures.fit_margin);
+    c.set_leaf(a, "tabs.axis", TabAxis::Vertical)?;
+    c.set_leaf(None, "tabs.width", 900)?;
+    assert_eq!(c.prefs(a).tabs.width, 360);
+    c.set_leaf(a, "tabs.width", 1)?;
+    assert_eq!(c.prefs(a).tabs.width, 180);
+    c.revert_section(a, "tabs")?;
+    assert_eq!(c.prefs(a).tabs, c.tabs);
+    c.set_leaf(a, "extension_bar_side", DockSide::Left)?;
+    c.set_leaf(None, "extension_bar", ExtensionBar::Hover)?;
+    assert_eq!(c.prefs(a).extension_bar, ExtensionBar::Hover);
+    assert_eq!(c.prefs(a).extension_bar_side, DockSide::Left);
+    assert!(c.set_leaf(a, "last_session.active", 1).is_err());
+    assert!(c.set_leaf(Some("missing"), "tabs.width", 250).is_err());
+    assert!(c.set_leaf(a, "pictures.fit_margin", 12).is_err());
+    c.revert_workspace("A")?;
+    assert!(c.workspaces[0].overrides.is_empty());
+    assert_eq!(c.prefs(a).last_session.files, [PathBuf::from("A")]);
+    c.set_leaf(None, "keep_open_files", false)?;
+    assert_eq!(c.prefs(a).last_session, LastSession::default());
+    Ok(())
+}
+
+#[test]
+fn templates_and_node_inheritance() -> Result<()> {
+    let mut c = AppConfig::default();
+    let s = PictureToolbar;
+    let a = Some("A");
+    c.add_workspace("A", vec![]);
+    for &surface in workbench::SURFACES {
+        let nodes = resolve_surface(&c.workbench, &LayoutPatch::default(), surface);
+        assert!(!nodes.is_empty());
+        if matches!(
+            surface,
+            PictureToolbar | GalleryToolbar | PictureMenu | GalleryMenu
+        ) {
+            for id in [
+                "copy_path",
+                "reveal",
+                "topmost",
+                "borderless",
+                "split",
+                "lock_window",
+                "flip_x",
+                "flip_y",
+                "image_info",
+                "fit_window",
+                "fit_width",
+                "thumbnails",
+                "minimap",
+            ] {
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|n| n.id == id && n.visible && n.parent.is_empty()),
+                    "{surface:?} {id}"
+                );
+            }
+        }
+    }
+    c.set_node_delta(
+        a,
+        s,
+        "flip_x",
+        NodeDelta {
+            order: Some(0),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        None,
+        s,
+        "flip_x",
+        NodeDelta {
+            title: Some("镜像".into()),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        None,
+        s,
+        "flip_y",
+        NodeDelta {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let nodes = resolve_surface(&c.workbench, &c.workspaces[0].overrides.workbench, s);
+    assert_eq!(nodes[0].title.as_deref(), Some("镜像"));
+    assert!(!nodes.iter().find(|n| n.id == "flip_y").unwrap().visible);
+    assert_eq!(c.override_count(a, "workbench"), 1);
+    c.set_node_delta(
+        a,
+        s,
+        "custom",
+        NodeDelta {
+            group: Some(true),
+            title: Some("变换".into()),
+            collapsed: Some(true),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        a,
+        s,
+        "flip_x",
+        NodeDelta {
+            parent: Some("custom".into()),
+            ..Default::default()
+        },
+    )?;
+    let text = toml::to_string(&c)?;
+    let mut c: AppConfig = toml::from_str(&text)?;
+    let effective = resolve_surface(&c.prefs(a).workbench, &LayoutPatch::default(), s);
+    assert_eq!(effective[0].parent, "custom");
+    c.revert_node(a, s, "flip_x")?;
+    assert_eq!(c.override_count(a, "workbench"), 1);
+    c.revert_surface(a, s)?;
+    assert_eq!(c.prefs(a).workbench, c.workbench);
+    c.revert_workbench(None)?;
+    assert!(c.prefs(a).workbench.is_empty());
+    Ok(())
+}
+
+#[test]
+fn migration_backs_up_exact_source_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let source = "theme_id='sepia'\nextension_bar='hidden'\n[syntax_colors]\nsepia=[0,1,2,3,4,5,6,7]\n[[workspaces]]\nname='A'\npaths=[]\n[workspaces.prefs]\ntheme_id='obsidian'\nkeep_open_files=true\n[workspaces.prefs.last_session]\nfiles=['book']";
+    fs::write(&path, source)?;
+    let mut c = AppConfig::load(&path)?;
+    assert_eq!(c.workspace_schema, 2);
+    let text = fs::read_to_string(&path)?;
+    assert!(!text.contains("workspaces.prefs"));
+    assert_eq!(c, AppConfig::load(&path)?);
+    let backups = fs::read_dir(dir.path().join("backups"))?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read_to_string(backups[0].path())?, source);
+    c.set_leaf(None, "follow_system_theme", true)?;
+    let p = c.prefs(Some("A"));
+    assert!(!p.follow_system_theme && p.syntax_colors.is_empty());
+    assert_eq!(p.extension_bar, ExtensionBar::Hidden);
+    assert_eq!(p.last_session.files, [PathBuf::from("book")]);
+    Ok(())
+}
+
+#[test]
+fn stale_writers_merge_new_sparse_subtrees_rename_and_revert() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let mut base = AppConfig::default();
+    base.add_workspace("A", vec![]);
+    base.add_workspace("B", vec![]);
+    base.save(&path)?;
+    let mut left = base.clone();
+    let mut right = base.clone();
+    let a = Some("A");
+    left.set_leaf(a, "pictures.fit_margin", true)?;
+    left.set_leaf(None, "syntax_colors.paper.2", 123)?;
+    left.set_node_delta(
+        a,
+        PictureMenu,
+        "rotate_left",
+        NodeDelta {
+            order: Some(5),
+            ..Default::default()
+        },
+    )?;
+    left.workspaces[0].name = "C".into();
+    left.merge_save(&base, &path)?;
+    right.set_leaf(a, "tabs.width", 220)?;
+    right.set_leaf(None, "syntax_colors.paper.5", 555)?;
+    right.set_leaf(Some("B"), "reduce_motion", true)?;
+    right.set_node_delta(
+        a,
+        PictureMenu,
+        "rotate_left",
+        NodeDelta {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )?;
+    right.merge_save(&base, &path)?;
+    let base = AppConfig::load(&path)?;
+    let scope = Some("C");
+    let view = base.prefs(scope);
+    assert_eq!(view.tabs.width, 220);
+    assert_eq!(view.syntax_colors["paper"], [0, 0, 123, 0, 0, 555, 0, 0]);
+    assert!(view.pictures.fit_margin && base.prefs(Some("B")).reduce_motion);
+    let node = &view.workbench.surfaces[&PictureMenu].nodes["rotate_left"];
+    assert_eq!((node.visible, node.order), (Some(false), Some(5)));
+    let mut local = base.clone();
+    let mut disk = base.clone();
+    disk.set_node_delta(
+        scope,
+        PictureMenu,
+        "rotate_left",
+        NodeDelta {
+            title: Some("向左".into()),
+            ..Default::default()
+        },
+    )?;
+    disk.set_node_delta(
+        scope,
+        PictureMenu,
+        "rotate_right",
+        NodeDelta {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )?;
+    disk.merge_save(&base, &path)?;
+    local.revert_workbench(scope)?;
+    local.merge_save(&base, &path)?;
+    let saved = AppConfig::load(&path)?;
+    let nodes = &saved.prefs(scope).workbench.surfaces[&PictureMenu].nodes;
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(
+        nodes["rotate_left"],
+        NodeDelta {
+            title: Some("向左".into()),
+            ..Default::default()
+        }
+    );
+    assert!(nodes.contains_key("rotate_right"));
+    Ok(())
+}
+
+fn snapshot() -> LastSession {
+    let run = |first, len| SavedRun {
+        first,
+        len,
+        title: "卷".into(),
+        ..Default::default()
+    };
+    LastSession {
+        files: (0..6).map(|i| i.to_string().into()).collect(),
+        active: 2,
+        groups: vec![
+            run(0, 2),
+            run(1, 2),
+            run(2, 2),
+            run(3, 3),
+            run(4, usize::MAX),
+        ],
+        windows: vec![
+            SavedSegment {
+                first: 0,
+                len: 3,
+                active: Some(2),
+                focused: true,
+            },
+            SavedSegment {
+                first: 1,
+                len: 5,
+                ..Default::default()
+            },
+            SavedSegment {
+                first: 3,
+                len: 3,
+                active: Some(4),
+                focused: false,
+            },
+        ],
+    }
+}
+#[test]
+fn malformed_and_projected_runs_preserve_windows() -> Result<()> {
+    let mut p = WindowPrefs::workspace();
+    p.store_snapshot(snapshot());
+    assert_eq!(p.last_session.groups.len(), 2);
+    assert_eq!(p.last_session.windows.len(), 2);
+    let mut v = serde_json::to_value(&p.last_session)?;
+    v["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"first":-1}));
+    assert_eq!(serde_json::from_value::<LastSession>(v)?, p.last_session);
+    let projected = snapshot().project_indices(&[3, 1, 5, 0, 5, 10]);
+    assert_eq!(projected.active, 1);
+    assert_eq!(projected.windows[0].active, Some(1));
+    assert_eq!(projected.windows[1].active, Some(3));
+    assert_eq!((projected.groups[1].first, projected.groups[1].len), (2, 2));
+    assert_eq!(snapshot().project_indices(&[]), LastSession::default());
+    p.store_session(vec!["book".into()], 0);
+    assert!(p.last_session.groups.is_empty() && p.last_session.windows.is_empty());
+    Ok(())
+}
+
+#[test]
+fn workspace_v1_v2_import_targets_current_parent_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("book.asakoworkspace");
+    fs::write(
+        &path,
+        "asakoview_workspace=1\n[workspace]\nname='A'\npaths=[]\n[workspace.prefs]\ntheme_id='sepia'\nkeep_open_files=true",
+    )?;
+    let mut c = AppConfig::default();
+    c.set_leaf(None, "theme_id", "sepia")?;
+    let original = c.ordinary.clone();
+    let w = c.import_workspace(&path)?;
+    assert!(!w.overrides.fields.contains_key("theme_id"));
+    let mut s = snapshot();
+    for p in &mut s.files {
+        *p = dir.path().join(&*p);
+    }
+    w.prefs.store_snapshot(s);
+    w.save_as(&path)?;
+    assert!(fs::read_to_string(&path)?.contains("asakoview_workspace = 2"));
+    let second = c.import_workspace(&path)?;
+    assert_eq!(second.session.last_session.groups.len(), 2);
+    assert_eq!(second.session.last_session.windows.len(), 2);
+    assert_ne!(c.workspaces[0].id, c.workspaces[1].id);
+    assert_eq!(c.ordinary, original);
+    Ok(())
+}

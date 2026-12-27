@@ -424,6 +424,7 @@ impl WorkspaceWindow {
         p.slides.timer = None;
         let next = p.neighbour(true, 1);
         // 自动推进沿用原节拍；手动跳转走 seek_picture，撤销旧回调并从新组重新计时。
+        p.forward = true; // 幻灯片从末页循环到首页也仍然向前预热。
         self.move_picture(id, next, w, cx);
     }
     pub(crate) fn picture_menu(

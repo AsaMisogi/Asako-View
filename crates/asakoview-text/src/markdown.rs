@@ -3,13 +3,62 @@
 //! source_range 始终指向原始 Markdown，而非去掉标记、合并实体后的显示文字。
 use crate::{TextBuffer, TextOutlineItem};
 pub use pulldown_cmark::{Alignment, BlockQuoteKind as CalloutKind};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use std::{mem, ops::Range};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::{collections::HashMap, mem, ops::Range};
+mod code;
+mod html;
+mod index;
+mod math;
+pub use code::{CodeLine, CodeMetadata, Fence, MapPiece, code_language};
+pub use html::{HtmlAlign, ScriptPosition};
+pub use index::{BlockTarget, Note, NoteIndex, github_slug};
+
+/// raw 含定界符与容器前缀；body 可直接送入 RaTeX，永远不做实体解码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Math {
+    pub raw: Range<usize>,
+    pub body: String,
+    pub display: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineBreak {
+    Soft,
+    Hard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub url: String,
+    pub alt: String,
+    pub title: String,
+    pub link: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub align: Option<HtmlAlign>,
+}
+
+/// cell_range 是两根分隔竖线之间的完整原文，包括留白；补齐格指向本行末尾。
+#[derive(Debug)]
+pub struct TableCell {
+    pub cell_range: Range<usize>,
+    pub content: Inlines,
+}
+impl std::ops::Deref for TableCell {
+    type Target = Inlines;
+    fn deref(&self) -> &Inlines {
+        &self.content
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct MarkdownDoc {
     pub blocks: Vec<Block>,
     pub outline: Vec<TextOutlineItem>,
+    pub notes: NoteIndex,
+    /// fragment 不含 #，目标使用全文 UTF-8 坐标。
+    pub anchors: HashMap<String, BlockTarget>,
+    pub definitions: Vec<Range<usize>>,
 }
 #[derive(Debug)]
 pub struct Block {
@@ -20,6 +69,22 @@ pub struct Block {
 pub enum BlockKind {
     /// 阅读器占位行。普通 Markdown 解析不会生成它，避免改变导出与目录语义。
     LiteralLine,
+    HiddenDefinition,
+    HiddenComment,
+    /// 只保存 YAML 正文范围，不展开别名或向文件写入规范化结果。
+    Frontmatter {
+        body: Range<usize>,
+    },
+    DisplayMath(Math),
+    Details {
+        open: bool,
+        summary: Inlines,
+        blocks: Vec<Block>,
+    },
+    /// 同一物理行可有多个 HTML 子块；编辑器仍只有一个顶层行容器。
+    HtmlGroup {
+        blocks: Vec<Block>,
+    },
     Heading {
         level: u8,
         content: Inlines,
@@ -28,6 +93,7 @@ pub enum BlockKind {
     CodeBlock {
         language: String,
         code: String,
+        meta: Box<CodeMetadata>,
     },
     BlockQuote {
         callout: Option<Callout>,
@@ -40,13 +106,16 @@ pub enum BlockKind {
     /// 第一行是表头。
     Table {
         alignments: Vec<Alignment>,
-        rows: Vec<Vec<Inlines>>,
+        rows: Vec<Vec<TableCell>>,
     },
     Rule,
     Image {
         url: String,
         alt: String,
         title: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        align: Option<HtmlAlign>,
     },
     HtmlBlock(String),
     Footnote {
@@ -58,6 +127,8 @@ pub enum BlockKind {
 pub struct Callout {
     pub kind: CalloutKind,
     pub title: String,
+    /// 同行 [!NOTE]+ / [!NOTE]- 指定初始开合，普通 GFM 标记由视图决定。
+    pub initially_open: Option<bool>,
 }
 #[derive(Debug)]
 pub struct ListItem {
@@ -101,7 +172,14 @@ pub struct InlineStyle {
     pub highlight: bool,
     pub link: Option<String>,
     /// 段落中的图片保留在原位置，不打断前后文字。
-    pub image: Option<(String, String)>,
+    pub image: Option<Box<Image>>,
+    pub math: Option<Box<Math>>,
+    pub line_break: Option<LineBreak>,
+    pub align: Option<HtmlAlign>,
+    pub script: Option<ScriptPosition>,
+    pub underline: bool,
+    pub kbd: bool,
+    pub hidden: bool,
     pub footnote: Option<String>,
 }
 pub fn plain_text(spans: &[Inline]) -> String {
@@ -118,7 +196,11 @@ fn highlights(input: Inlines, source: &str) -> Inlines {
     let mut open: Option<usize> = None;
     for span in input {
         let r = span.source_range.clone();
-        if span.style.code || !span.text.contains("==") || source.get(r.clone()) != Some(&span.text)
+        if span.style.code
+            || span.style.math.is_some()
+            || span.style.image.is_some()
+            || !span.text.contains("==")
+            || source.get(r.clone()) != Some(&span.text)
         {
             result.push(span);
             continue;
@@ -184,14 +266,21 @@ pub fn reveal_line(source: &str, range: Range<usize>, spans: &[Inline]) -> Inlin
             && let Some(raw) = source.get(r.clone())
         {
             r.start += raw.len() - raw.trim_start_matches('\u{60}').len();
-            r.end -= raw.len() - raw.trim_end_matches('\u{60}').len();
+            r.end = r
+                .start
+                .max(r.end - (raw.len() - raw.trim_end_matches('\u{60}').len()));
         }
         if r.start > cursor {
             append(cursor..r.start, marker());
         }
         cursor = r.end;
         let mut style = span.style.clone();
-        if style.image.take().is_some() {
+        style.hidden = false;
+        style.line_break = None;
+        if style.image.take().is_some()
+            || style.math.take().is_some()
+            || style.footnote.take().is_some()
+        {
             style.marker = true;
         }
         append(r, style);
@@ -203,15 +292,28 @@ pub fn reveal_line(source: &str, range: Range<usize>, spans: &[Inline]) -> Inlin
 }
 
 fn paragraph(content: Inlines) -> BlockKind {
-    if let [span] = content.as_slice()
-        && let Some((url, title)) = &span.style.image
-        && span.style.link.is_none()
-    {
-        return BlockKind::Image {
-            url: url.clone(),
-            alt: span.text.clone(),
-            title: title.clone(),
-        };
+    if let [span] = content.as_slice() {
+        if let Some(image) = &span.style.image
+            && image.link.is_none()
+        {
+            return BlockKind::Image {
+                url: image.url.clone(),
+                alt: image.alt.clone(),
+                title: image.title.clone(),
+                width: image.width,
+                height: image.height,
+                align: image.align,
+            };
+        }
+        if let Some(math) = &span.style.math
+            && math.display
+            && span.style.link.is_none()
+        {
+            return BlockKind::DisplayMath((**math).clone());
+        }
+        if span.style.hidden {
+            return BlockKind::HiddenComment;
+        }
     }
     BlockKind::Paragraph(content)
 }
@@ -238,7 +340,16 @@ fn callout(source: &str, range: &Range<usize>) -> Option<(Callout, usize)> {
     Some((
         Callout {
             kind,
-            title: title.trim_start_matches(['+', '-']).trim().into(),
+            initially_open: match title.as_bytes().first() {
+                Some(b'+') => Some(true),
+                Some(b'-') => Some(false),
+                _ => None,
+            },
+            title: title
+                .strip_prefix(['+', '-'])
+                .unwrap_or(title)
+                .trim()
+                .into(),
         },
         range.start + first.len(),
     ))
@@ -254,8 +365,9 @@ struct Frame<'a> {
     callout: Option<Callout>,
     items: Vec<ListItem>,
     task: Option<TaskMarker>,
-    rows: Vec<Vec<Inlines>>,
-    cells: Vec<Inlines>,
+    rows: Vec<Vec<TableCell>>,
+    cells: Vec<TableCell>,
+    html: html::InlineTags,
 }
 impl Frame<'_> {
     /// 紧凑列表的子文本没有 Paragraph 事件；遇到嵌套块前需先结算它。
@@ -267,7 +379,7 @@ impl Frame<'_> {
         }
     }
 
-    fn finish(mut self, parent: &mut Self, source: &str, doc: &mut MarkdownDoc, lines: &[usize]) {
+    fn finish(mut self, parent: &mut Self, source: &str) {
         let range = self.range.clone();
         if matches!(
             self.tag,
@@ -275,6 +387,7 @@ impl Frame<'_> {
         ) {
             self.flush(source);
         }
+        html::group_details(&mut self.blocks);
         let kind = match self.tag.unwrap() {
             Tag::Paragraph => {
                 if self.content.is_empty() {
@@ -285,27 +398,13 @@ impl Frame<'_> {
             Tag::Heading { level, .. } => {
                 let content = highlights(self.content, source);
                 let level = level as u8;
-                doc.outline.push(TextOutlineItem {
-                    title: plain_text(&content),
-                    level,
-                    byte_offset: range.start,
-                    line: lines.partition_point(|&start| start <= range.start) - 1,
-                });
                 BlockKind::Heading { level, content }
             }
-            Tag::CodeBlock(info) => {
-                let language = match info {
-                    CodeBlockKind::Indented => String::new(),
-                    CodeBlockKind::Fenced(label) => {
-                        label.split_whitespace().next().unwrap_or_default().into()
-                    }
-                };
-                BlockKind::CodeBlock {
-                    language,
-                    code: plain_text(&self.content),
-                }
+            Tag::CodeBlock(info) => code::block(source, &range, info, self.content),
+            Tag::HtmlBlock => {
+                html::expand(source, range, self.content, &mut parent.blocks);
+                return;
             }
-            Tag::HtmlBlock => BlockKind::HtmlBlock(plain_text(&self.content)),
             Tag::BlockQuote(_) => BlockKind::BlockQuote {
                 callout: self.callout,
                 blocks: self.blocks,
@@ -335,6 +434,11 @@ impl Frame<'_> {
                 return;
             }
             Tag::TableCell => {
+                let mut range = range;
+                if range.end > 0 && source.as_bytes()[range.end - 1] == b'\n' {
+                    range.end -= 1;
+                    range.start = range.start.min(range.end);
+                }
                 // 空单元格也要保留可点击的源位置，不能把输入送到文档开头。
                 if self.content.is_empty() {
                     self.content.push(Inline {
@@ -343,7 +447,10 @@ impl Frame<'_> {
                         source_range: range.start..range.start,
                     });
                 }
-                parent.cells.push(highlights(self.content, source));
+                parent.cells.push(TableCell {
+                    cell_range: range,
+                    content: highlights(self.content, source),
+                });
                 return;
             }
             _ => return,
@@ -363,15 +470,29 @@ impl Block {
             r.start = r.start.saturating_add_signed(delta);
             r.end = r.end.saturating_add_signed(delta);
         };
-        let inline = |s: &mut Inline| shift(&mut s.source_range);
+        let inline = |s: &mut Inline| {
+            shift(&mut s.source_range);
+            if let Some(m) = &mut s.style.math {
+                shift(&mut m.raw);
+            }
+        };
         shift(&mut self.source_range);
         match &mut self.kind {
             BlockKind::Heading { content, .. } | BlockKind::Paragraph(content) => {
                 content.iter_mut().for_each(inline)
             }
-            BlockKind::BlockQuote { blocks, .. } | BlockKind::Footnote { blocks, .. } => {
-                blocks.iter_mut().for_each(|b| b.shift(delta))
+            BlockKind::DisplayMath(m) => shift(&mut m.raw),
+            BlockKind::Frontmatter { body } => shift(body),
+            BlockKind::CodeBlock { meta, .. } => meta.shift(shift),
+            BlockKind::Details {
+                summary, blocks, ..
+            } => {
+                summary.iter_mut().for_each(inline);
+                blocks.iter_mut().for_each(|b| b.shift(delta));
             }
+            BlockKind::HtmlGroup { blocks }
+            | BlockKind::BlockQuote { blocks, .. }
+            | BlockKind::Footnote { blocks, .. } => blocks.iter_mut().for_each(|b| b.shift(delta)),
             BlockKind::List { items, .. } => {
                 for i in items {
                     shift(&mut i.source_range);
@@ -381,7 +502,10 @@ impl Block {
                     i.blocks.iter_mut().for_each(|b| b.shift(delta));
                 }
             }
-            BlockKind::Table { rows, .. } => rows.iter_mut().flatten().flatten().for_each(inline),
+            BlockKind::Table { rows, .. } => rows.iter_mut().flatten().for_each(|cell| {
+                shift(&mut cell.cell_range);
+                cell.content.iter_mut().for_each(inline);
+            }),
             _ => {}
         }
     }
@@ -390,18 +514,20 @@ impl Block {
 impl MarkdownDoc {
     /// 键入、撤销和重做共用的同步路径：替换覆盖到的完整块，不等防抖定时器。
     /// 一起解析前后相邻块，让刚输入的列表符、表格分隔线立即与上下文结合。
-    /// 跨文档引用、目录和统计仍由异步的完整解析统一校正。
+    /// 脚注和目录索引同步刷新，统计由上层异步完整解析统一校正。
     pub fn edit_blocks(
         &mut self,
         text: &str,
         old: Range<usize>,
         inserted: usize,
     ) -> (Range<usize>, usize) {
+        let rebuild = |doc: &mut Self| {
+            let previous = doc.blocks.len();
+            *doc = Self::for_editor(text);
+            (0..previous, doc.blocks.len())
+        };
         if self.blocks.is_empty() {
-            let full = Self::for_editor(text);
-            let count = full.blocks.len();
-            self.blocks = full.blocks;
-            return (0..0, count);
+            return rebuild(self);
         }
         let index = |n| {
             self.blocks
@@ -423,23 +549,43 @@ impl MarkdownDoc {
             None
         };
         let Some((from, slice)) = slice else {
-            let old_len = self.blocks.len();
-            let full = Self::for_editor(text);
-            let count = full.blocks.len();
-            self.blocks = full.blocks;
-            return (0..old_len, count);
+            return rebuild(self);
         };
-        let mut part = Self::for_editor(slice).blocks;
+        // 普通段落打字不重跑整篇 Markdown。仅当切片可能消费全局引用、增删定义，
+        // 或文首分隔符可能改变元数据边界时，重新解析全文核实跨块关系。
+        let old_end = self.blocks[end - 1].source_range.end;
+        let touches = |r: &Range<usize>| r.start <= old_end && r.end > from;
+        let global = !self.notes.entries.is_empty() || !self.definitions.is_empty();
+        if slice.contains("]:")
+            || (global && slice.contains('['))
+            || self.definitions.iter().any(touches)
+            || self
+                .notes
+                .entries
+                .iter()
+                .any(|n| touches(&n.definition.raw) || n.duplicates.iter().any(|t| touches(&t.raw)))
+            || (from == 0 && text.starts_with("---") && frontmatter(text).is_some())
+        {
+            return rebuild(self);
+        }
+        let mut part = Self::editor(slice, from == 0).blocks;
         let count = part.len();
         for b in &mut part {
             b.shift(from as isize);
         }
         if delta != 0 {
+            for definition in &mut self.definitions {
+                if definition.start >= old_end {
+                    definition.start = definition.start.saturating_add_signed(delta);
+                    definition.end = definition.end.saturating_add_signed(delta);
+                }
+            }
             for b in &mut self.blocks[end..] {
                 b.shift(delta);
             }
         }
         self.blocks.splice(first..end, part);
+        self.index(text);
         (first..end, count)
     }
 
@@ -447,7 +593,12 @@ impl MarkdownDoc {
     /// 将解析器没有消费的物理行也放入同一张虚拟列表。块区间不含最后的 LF，
     /// 这样 “甲\n\n” 的三个光标位置不会在后台解析后合并成一个段落。
     pub fn for_editor(source: &str) -> Self {
-        let mut doc = Self::parse(source);
+        let mut doc = Self::editor(source, true);
+        doc.index(source);
+        doc
+    }
+    fn editor(source: &str, at_start: bool) -> Self {
+        let mut doc = Self::parse_blocks(source, at_start);
         let mut rows = Vec::with_capacity(doc.blocks.len());
         let mut cursor = 0;
         let gap = |rows: &mut Vec<Block>, mut start: usize, until: usize| {
@@ -457,12 +608,41 @@ impl MarkdownDoc {
                     .map_or(source.len(), |n| start + n);
                 rows.push(Block {
                     source_range: start..end,
-                    kind: BlockKind::LiteralLine,
+                    kind: if doc
+                        .definitions
+                        .get(doc.definitions.partition_point(|r| r.end <= start))
+                        .is_some_and(|r| r.start < end)
+                    {
+                        BlockKind::HiddenDefinition
+                    } else {
+                        BlockKind::LiteralLine
+                    },
                 });
                 start = end + 1;
             }
         };
-        for mut block in doc.blocks {
+        let mut blocks = doc.blocks.into_iter().peekable();
+        while let Some(mut block) = blocks.next() {
+            // 同行的 details 尾文、HTML 标题和正文只拥有一条可编辑物理行。
+            let mut siblings = vec![];
+            let mut end = block.source_range.end;
+            while blocks.peek().is_some_and(|b| {
+                b.source_range.start >= end
+                    && !source[..end].ends_with('\n')
+                    && !source[end..b.source_range.start].contains('\n')
+            }) {
+                let next = blocks.next().unwrap();
+                end = next.source_range.end;
+                siblings.push(next);
+            }
+            if !siblings.is_empty() {
+                let start = block.source_range.start;
+                siblings.insert(0, block);
+                block = Block {
+                    source_range: start..end,
+                    kind: BlockKind::HtmlGroup { blocks: siblings },
+                };
+            }
             let r = &mut block.source_range;
             let start = source[..r.start].rfind('\n').map_or(0, |n| n + 1);
             gap(&mut rows, cursor, start);
@@ -479,20 +659,55 @@ impl MarkdownDoc {
     }
 
     pub fn parse(source: &str) -> Self {
+        let mut doc = Self::parse_blocks(source, true);
+        doc.index(source);
+        doc
+    }
+
+    fn parse_blocks(full: &str, at_start: bool) -> Self {
+        let front = at_start.then(|| frontmatter(full)).flatten();
+        let base = front.as_ref().map_or(0, |b| b.source_range.end);
+        let source = &full[base..];
         let opts = Options::ENABLE_TABLES
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_GFM;
-        let lines: Vec<_> = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        let mut doc = Self::default();
+        let masked = math::mask(source, opts);
+        let parser = Parser::new_ext(&masked, opts | Options::ENABLE_MATH);
+        let mut doc = Self {
+            definitions: parser
+                .reference_definitions()
+                .iter()
+                .map(|(_, d)| base + d.span.start..base + d.span.end)
+                .collect(),
+            ..Default::default()
+        };
+        doc.definitions.sort_unstable_by_key(|r| r.start);
         let mut stack = vec![Frame::default()];
         let mut styles = vec![InlineStyle::default()];
         let mut skip_to = 0;
-        let mut image = None;
-        for (event, range) in Parser::new_ext(source, opts).into_offset_iter() {
+        let mut images = vec![];
+        let mut skipped = 0;
+        for (event, range) in parser.into_offset_iter() {
+            // 过深子树只保留原文，限制索引、移位和析构的递归深度。
+            if skipped > 0 {
+                match event {
+                    Event::Start(_) => skipped += 1,
+                    Event::End(_) => skipped -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if stack.len() + styles.len() >= 96 && matches!(event, Event::Start(_)) {
+                skipped = 1;
+                stack.last_mut().unwrap().content.push(Inline {
+                    text: source[range.clone()].into(),
+                    source_range: range,
+                    style: Default::default(),
+                });
+                continue;
+            }
             let current = stack.last_mut().unwrap();
             match event {
                 Event::Start(
@@ -507,12 +722,27 @@ impl MarkdownDoc {
                         Tag::Strong => style.bold = true,
                         Tag::Emphasis => style.italic = true,
                         Tag::Strikethrough => style.strike = true,
-                        Tag::Link { dest_url, .. } => style.link = Some(dest_url.into_string()),
+                        Tag::Link { dest_url, .. } => {
+                            style.link = html::safe_url(&dest_url).then(|| dest_url.into_string())
+                        }
                         Tag::Image {
                             dest_url, title, ..
                         } => {
-                            style.image = Some((dest_url.into_string(), title.into_string()));
-                            image = Some((current.content.len(), range));
+                            current.html.apply(&mut style);
+                            style.image = Some(Box::new(Image {
+                                url: if html::safe_url(&dest_url) {
+                                    dest_url.into_string()
+                                } else {
+                                    String::new()
+                                },
+                                alt: String::new(),
+                                title: title.into_string(),
+                                link: style.link.clone(),
+                                width: None,
+                                height: None,
+                                align: style.align,
+                            }));
+                            images.push((current.content.len(), range));
                         }
                         _ => unreachable!(),
                     }
@@ -525,13 +755,16 @@ impl MarkdownDoc {
                     | TagEnd::Link
                     | TagEnd::Image),
                 ) => {
-                    let style = styles.pop().unwrap();
+                    let mut style = styles.pop().unwrap();
                     if end == TagEnd::Image
-                        && let Some((from, r)) = image.take()
+                        && let Some((from, r)) = images.pop()
                         && r.start >= skip_to
                     {
                         let text = plain_text(&current.content[from..]);
                         current.content.truncate(from);
+                        if let Some(image) = &mut style.image {
+                            image.alt.clone_from(&text);
+                        }
                         current.content.push(Inline {
                             text,
                             style,
@@ -550,6 +783,7 @@ impl MarkdownDoc {
                             frame.callout = kind.map(|kind| Callout {
                                 kind,
                                 title: String::new(),
+                                initially_open: None,
                             });
                         }
                     }
@@ -559,7 +793,7 @@ impl MarkdownDoc {
                 }
                 Event::End(_) => {
                     let frame = stack.pop().unwrap();
-                    frame.finish(stack.last_mut().unwrap(), source, &mut doc, &lines);
+                    frame.finish(stack.last_mut().unwrap(), source);
                 }
                 Event::Rule => {
                     current.flush(source);
@@ -583,13 +817,38 @@ impl MarkdownDoc {
                 _ if range.start < skip_to => {}
                 leaf => {
                     let mut style = styles.last().unwrap().clone();
+                    if let Event::InlineHtml(raw) = leaf {
+                        current.html.token(&raw, range, style, &mut current.content);
+                        continue;
+                    }
+                    current.html.apply(&mut style);
                     let text = match leaf {
-                        Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => s.into_string(),
+                        Event::Text(s) if masked.get(range.clone()) == Some(s.as_ref()) => {
+                            source[range.clone()].into()
+                        }
+                        Event::Text(s) | Event::Html(s) => s.into_string(),
+                        Event::InlineMath(_) | Event::DisplayMath(_) => {
+                            if !current.html.is_active() && !style.hidden {
+                                style.math = Some(Box::new(math::formula(
+                                    source,
+                                    range.clone(),
+                                    matches!(leaf, Event::DisplayMath(_)),
+                                )));
+                            }
+                            source[range.clone()].into()
+                        }
                         Event::Code(s) => {
                             style.code = true;
                             s.into_string()
                         }
-                        Event::SoftBreak | Event::HardBreak => "\n".into(),
+                        Event::SoftBreak | Event::HardBreak => {
+                            style.line_break = Some(if matches!(leaf, Event::HardBreak) {
+                                LineBreak::Hard
+                            } else {
+                                LineBreak::Soft
+                            });
+                            "\n".into()
+                        }
                         Event::FootnoteReference(label) => {
                             style.footnote = Some(label.to_string());
                             format!("[{label}]")
@@ -597,7 +856,7 @@ impl MarkdownDoc {
                         _ => continue,
                     };
                     current.content.push(Inline {
-                        text,
+                        text: if style.hidden { String::new() } else { text },
                         style,
                         source_range: range,
                     });
@@ -605,8 +864,59 @@ impl MarkdownDoc {
             }
         }
         doc.blocks = stack.pop().unwrap().blocks;
+        html::group_details(&mut doc.blocks);
+        if let Some(front) = front {
+            for block in &mut doc.blocks {
+                block.shift(base as isize);
+            }
+            doc.blocks.insert(0, front);
+        }
         doc
     }
+}
+
+/// 只接受文首单个非空 YAML 映射。事件验证不构造值树，也不递归展开锚点。
+fn frontmatter(src: &str) -> Option<Block> {
+    use granit_parser::{Event as Y, Parser as Yaml};
+    let mut lines = src.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let mut end = first.len();
+    for line in lines {
+        if end + line.len() > 64 * 1024 {
+            return None;
+        }
+        if matches!(line.trim_end(), "---" | "...") {
+            let body = first.len()..end;
+            let mut mapping = false;
+            let mut scalar = false;
+            let mut depth = 0;
+            for event in Yaml::new_from_str(&src[body.clone()]) {
+                match event.ok()?.0 {
+                    Y::MappingStart { .. } => {
+                        mapping = true;
+                        depth += 1;
+                    }
+                    Y::SequenceStart { .. } if depth > 0 => depth += 1,
+                    Y::MappingEnd { .. } | Y::SequenceEnd { .. } => depth -= 1,
+                    Y::Scalar { .. } if depth > 0 => scalar = true,
+                    Y::Scalar { .. } | Y::SequenceStart { .. } => return None,
+                    _ => {}
+                }
+                if depth > 64 {
+                    return None;
+                }
+            }
+            return (mapping && scalar).then_some(Block {
+                source_range: 0..end + line.len(),
+                kind: BlockKind::Frontmatter { body },
+            });
+        }
+        end += line.len();
+    }
+    None
 }
 #[cfg(test)]
 mod tests;

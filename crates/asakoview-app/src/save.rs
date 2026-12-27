@@ -257,6 +257,9 @@ impl WorkspaceWindow {
                     }
                     state(cx).restoring.remove(&self.entity_id);
                     state(cx).routing.closed(w.window_handle().window_id());
+                    self.nav.groups.undo = None;
+                    self.tab_ui = Default::default();
+                    self.strip = Default::default();
                     self.parked = true;
                     if tray::hide(w, cx, true) {
                         return;
@@ -865,6 +868,39 @@ mod tests {
         assert!(!Target::Tabs(vec![1]).exits_app(1));
     }
     #[test]
+    fn dirty_group_is_not_partially_closed_before_all_approvals() {
+        let mut a = AppState::new(true);
+        let mut nav = Navigation::new(Some(1));
+        nav.append_tab(2);
+        let g = nav.new_group(1);
+        nav.assign(2, Some(g));
+        for i in 1..=2 {
+            let file = Rc::new(RefCell::new(TextFile::load(None).unwrap()));
+            file.borrow_mut().buf.replace(0..0, "草稿");
+            a.sessions.insert(i, entry(&file, 1));
+        }
+        let mut plan = ClosePlan {
+            target: Target::Tabs(nav.members(g)),
+            pictures: vec![],
+            discarded: vec![],
+            ask: 0,
+            busy: false,
+            local_error: None,
+            approved: None,
+        };
+        for i in 1..=2 {
+            assert_eq!(plan.next(&nav, &a), Some(i));
+            assert_eq!(nav.members(g), [1, 2]);
+            let file = &a.sessions[&i].text().unwrap().file;
+            plan.discarded.push((
+                file.clone(),
+                file.borrow().buf.revision(),
+                file.borrow().format.clone(),
+            ));
+        }
+        assert_eq!(plan.next(&nav, &a), None);
+    }
+    #[test]
     fn quit_rechecks_discarded_revision_and_last_window() {
         let mut a = AppState::new(true);
         let file = Rc::new(RefCell::new(TextFile::load(None).unwrap()));
@@ -872,6 +908,7 @@ mod tests {
         a.sessions.insert(2, entry(&file, 2));
         file.borrow_mut().buf.replace(0..0, "草稿");
         let nav = Navigation {
+            groups: Default::default(),
             tabs: vec![1],
             active: Some(1),
             home: false,

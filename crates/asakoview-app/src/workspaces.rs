@@ -42,6 +42,29 @@ fn unique(base: &str, list: &[Workspace]) -> String {
 }
 
 impl WorkspaceWindow {
+    pub(crate) fn remove_member(&mut self, path: &Path, cx: &mut Cx) {
+        let a = state(cx);
+        if let Some(g) = a
+            .config
+            .workspaces
+            .iter_mut()
+            .find(|g| g.name == self.spaces.selected)
+        {
+            g.paths.retain(|p| p != path);
+            let keep = g
+                .prefs
+                .last_session
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p != path).then_some(i))
+                .collect::<Vec<_>>();
+            let projected = g.prefs.last_session.project_indices(&keep);
+            g.prefs.store_snapshot(projected);
+            a.save();
+            cx.refresh_windows();
+        }
+    }
     pub fn show_workspaces(&mut self, w: &mut Window, cx: &mut Cx) {
         self.modal = Modal::Workspaces;
         self.toast = None;
@@ -93,11 +116,7 @@ impl WorkspaceWindow {
             }
             a.routing.rename(old, &name);
         } else {
-            a.config.workspaces.push(Workspace {
-                name: name.clone(),
-                paths: vec![],
-                prefs: WindowPrefs::workspace(),
-            });
+            a.config.add_workspace(name.clone(), vec![]);
         }
         a.save();
         self.select_space(name, cx);
@@ -144,23 +163,29 @@ impl WorkspaceWindow {
             multiple: false,
             prompt: Some(tr("导入工作区文件").into()),
         });
+        let mut base = app(cx).config.clone();
         cx.spawn(async move |this, cx| {
             let result: anyhow::Result<Option<Workspace>> = async {
                 let Some(path) = dialog.await??.and_then(|mut v| v.pop()) else {
                     return Ok(None);
                 };
-                cx.background_spawn(async move { Workspace::load(&path) })
-                    .await
-                    .map(Some)
+                cx.background_spawn(
+                    async move { base.import_workspace(&path).map(|g| Some(g.clone())) },
+                )
+                .await
             }
             .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Some(mut g)) => {
-                    AppState::normalize_prefs(&mut g.prefs);
                     let a = state(cx);
-                    let name = unique(&g.name, &a.config.workspaces);
-                    g.name = name.clone();
+                    // 读盘期间可能改名或调整过母版。只合入新定义，按当前母版重新解析。
+                    g.name = unique(&g.name, &a.config.workspaces);
+                    let name = g.name.clone();
                     a.config.workspaces.push(g);
+                    if let Err(err) = a.config.normalize() {
+                        a.config.workspaces.pop();
+                        return this.notify(err.to_string(), cx);
+                    }
                     a.save();
                     this.select_space(name, cx);
                     cx.refresh_windows();
@@ -183,20 +208,15 @@ impl WorkspaceWindow {
             return;
         };
         // 已打开的工作区导出当前标签，而不是上一次退出时的旧副本。
-        let mut tabs = vec![];
-        let mut active = None;
+        let mut snapshot = config::LastSession::default();
         let mut open = false;
-        let mut collect = |view: &Self| {
+        let mut loading = false;
+        let mut collect = |view: &Self, focused: bool| {
             if app(cx).routing.scope(view.entity_id) == Some(name) {
                 open = true;
-                for id in &view.nav.tabs {
-                    if let Some(path) = tab(cx, *id).session_path() {
-                        if Some(*id) == view.nav.active {
-                            active = Some(tabs.len());
-                        }
-                        tabs.push(path);
-                    }
-                }
+                loading |= app(cx).restoring.contains(&view.entity_id);
+                view.session_snapshot(focused, cx)
+                    .append(&mut snapshot, |id| tab(cx, id).session_path());
             }
         };
         for h in cx
@@ -207,12 +227,15 @@ impl WorkspaceWindow {
             if let Some(h) = h.downcast::<Self>()
                 && let Ok(v) = h.read(cx)
             {
-                collect(v);
+                collect(
+                    v,
+                    app(cx).focused == Some(gpui::AnyWindowHandle::from(h).window_id()),
+                );
             }
         }
-        collect(self);
-        if open {
-            group.prefs.store_session(tabs, active.unwrap_or(0));
+        collect(self, app(cx).focused == Some(w.window_handle().window_id()));
+        if open && !loading {
+            group.prefs.store_snapshot(snapshot);
         }
         let file = format!(
             "{}.asakoworkspace",
@@ -316,7 +339,13 @@ impl WorkspaceWindow {
         }
         panel(t)
             .absolute()
-            .left(px(if self.header(cx) == 36. { 81. } else { 45. }))
+            .left(
+                self.tab_ui
+                    .badge
+                    .get()
+                    .left()
+                    .min((w.viewport_size().width - px(246.)).max(px(0.))),
+            )
             .top(px(37.))
             .w(px(246.))
             .p(px(6.))
@@ -456,18 +485,7 @@ impl WorkspaceWindow {
                             button(tr("移除"), false, t)
                                 .id(("remove-member", i))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    let a = state(cx);
-                                    if let Some(g) = a
-                                        .config
-                                        .workspaces
-                                        .iter_mut()
-                                        .find(|g| g.name == this.spaces.selected)
-                                    {
-                                        g.paths.retain(|p| p != &remove);
-                                        g.prefs.last_session.files.retain(|p| p != &remove);
-                                        a.save();
-                                        cx.refresh_windows();
-                                    }
+                                    this.remove_member(&remove, cx);
                                 })),
                         ),
                 );

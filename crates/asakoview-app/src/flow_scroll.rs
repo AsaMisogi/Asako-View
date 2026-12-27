@@ -128,6 +128,14 @@ impl WorkspaceWindow {
             self.act(Cmd::Scale(power.clamp(-0.6, 0.6).exp()), w, cx);
             return;
         }
+        if let Some(s) = tab_mut(cx, id).text_mut()
+            && s.reading.wheel(e.position, delta, e.modifiers.shift)
+        {
+            s.flow.brake();
+            cx.notify();
+            return;
+        }
+        let f = tab_mut(cx, id).flow_mut().unwrap();
         if !f.metrics.2 && e.modifiers.shift {
             f.brake();
             f.pan_x(if delta.x == px(0.) {

@@ -282,7 +282,7 @@ impl WorkspaceWindow {
         };
         let mut panel = col()
             .flex_none()
-            .w(px(self.sidebar_width()))
+            .w(px(self.chrome.drawer_width()))
             .overflow_hidden()
             .h_full()
             .bg(t.chrome)
@@ -370,10 +370,7 @@ impl WorkspaceWindow {
                                     .on_click(cx.listener(move |v, _, w, cx| {
                                         if let Some(pos) = target {
                                             if let Some(s) = tab_mut(cx, id).text_mut() {
-                                                s.finish_inline();
-                                                s.locate(pos);
-                                                let item = s.flow.list.logical_scroll_top().item_ix;
-                                                s.flow.jump = Some((item, anim::Tween::at(18.)));
+                                                s.jump_markdown(pos);
                                                 cx.notify();
                                             } else {
                                                 v.act(Cmd::Jump(pos), w, cx);

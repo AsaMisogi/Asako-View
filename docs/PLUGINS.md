@@ -2,11 +2,11 @@
 
 想把阅读器用成图纸工作台？在 **Ctrl+, → 插件与 Mod → 插件市场** 安装 **Draft**，点「定位插件」后启用。打开示例相机，点「图层」隐藏镜头，再按 **F10** 只看画布，按 **Esc** 返回。也可以把它设为主页，或直接拖入文本 DXF。想转动三维模型，试试同样能离线安装的 **Orbit** 和 OBJ 文件。
 
-这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。`dock`、`width`、`share`、`new_view`、`set_title`、本地图集与分块脚本接口从 **AsakoView 1.3** 起可用。**1.3.2** 起，Rhai 可用 `https_request` 调用外部 API，并把网络图片直接交给 `open_gallery`。**1.4.0** 起，新增原生隔离网页登录 `web_login`、按需单页解析动态图集 `open_dynamic_gallery`、WebView2 `SharedBuffer` 高速二进制通道 `window.asako.readBytes`、声明式原生 UI 插槽 `[[contributions]]`、稳定内置命令 ID 以及带二次确认的独立私有数据清理。清单仍写 `api = 2`。
+这两个示例都只用本地 HTML 和 JavaScript，不需要本机脚本。`dock`、`width`、`share`、`new_view`、`set_title`、本地图集与分块脚本接口从 **AsakoView 1.3** 起可用。**1.3.2** 起，Rhai 可用 `https_request` 调用外部 API，并把网络图片直接交给 `open_gallery`。**1.4.0** 起，新增原生隔离网页登录 `web_login`、按需单页解析动态图集 `open_dynamic_gallery`、WebView2 `SharedBuffer` 高速二进制通道 `window.asako.readBytes`、声明式原生 UI 插槽 `[[contributions]]`、稳定内置命令 ID 以及带二次确认的独立私有数据清理。**1.5.0** 起，独立扩展启动栏迁至可配置左右停靠的瘦侧栏并按 `show_in_bar` / 主动入口精准过滤；`web_login` 支持受信任来源的 HTTP 403/503/429/401 验证页留窗供用户手动验证；新增 `window.asako.readAsset` 私有资产 `SharedBuffer` 通道、动态图集本地私有 `asset` 零网络配额复用、归属图集 `gallery_progress`/`gallery_closed` 事件推送、`[[contributions]]` 的 `owns_gallery` 条件及双页失败单页重试与 `Retry-After` 倒计时。清单仍写 `api = 2`。
 
 ## 1. 使用、安装与退出
 
-- **扩展图标栏**：点图标执行主功能，拼图按钮收起或展开，右键打开管理页。放不下时用箭头翻页。设置可选「无扩展时隐藏」（默认，按已启用数）、「保持显示」、「保持隐藏」或「隐藏，鼠标靠近时显示」。手动切换只影响当前窗口；隐藏后可用文件菜单或 Ctrl+K 搜「扩展栏」找回。极窄窗口优先保留窗口控制键。
+- **右侧主动扩展侧栏**：独立停靠在窗口右侧边缘（可在设置切换至左侧，遵循工作区 Prefab 继承），仅展示已启用且具备明确主动入口的扩展（纯主题、纯 Hook 与无独立入口的纯文件处理器不入栏）。点图标执行主功能，点收起柄随时折起（不关闭已打开的扩展面板），右键打开管理页。设置可选「无扩展时隐藏」（默认）、「保持显示」、「保持隐藏」或「隐藏，鼠标靠近时显示」。手动切换只影响当前窗口；隐藏后可用文件菜单或 Ctrl+K 搜「扩展栏」找回。
 - **入口**：Ctrl+K 搜视图名或命令名。标签页可独立打开，侧栏可与原文并排使用。默认先按内置格式识别，再交给声明后缀的扩展；多个扩展支持同一格式时，先发现的生效。在管理页点「优先用此视图打开」可让它优先接管所列后缀。想临时跳过它？在扩展文件标签的文件菜单选「用内置阅读器打开」，不改偏好。
 - **本地导入**：在「本地插件 → 导入插件」选文件夹或 ZIP。文件夹里应有 `plugin.toml`；ZIP 可以直接包含这个文件，也可只包一层目录。一次一个插件，清单至多 64 KiB，压缩包和解压内容各至多 256 MiB、16,384 项。目录导入跳过 .git；拒绝链接、非法路径、保留标记和冲突的主题 ID。只复制，不移动原件。**导入和市场安装后都须手动启用**，旧版脚本也不例外。
 - **本地开发**：也可把包放进 `%APPDATA%\AsakoView\plugins\`，点「重新扫描」。程序旁的 plugins 及从本项目 Cargo 调试或发布目录运行时的仓库示例也会被发现。不要重复放同一 ID。手动放置的旧版脚本可能直接生效。新 API 2 包和版本或权限范围改变的包需重新授权。重新扫描会重建页面，请把需要跨会话恢复的状态单独保存。
@@ -97,12 +97,13 @@ button.onclick = () => host.postMessage({type:"selection", id:String(++seq), doc
 | --- | --- |
 | icon | 24 × 24 坐标系的 SVG 路径 d，M 或 m 开头，最多 2048 字节。只写路径；描边、悬停与明暗色由宿主处理。可省略，默认用主题配色或名称首字。 |
 | launcher | 每包一个主入口："view:视图ID"、"command:命令ID" 或 "theme"。省略时优先第一个视图，其次第一条命令、主题、管理页。 |
-| [[views]] | id、title、page 必填。入口是包内 .html 相对路径，资源用相对 URL。location 为 tab 或 sidebar。仅 tab 可声明 extensions：不带点和星号，大小写不敏感，同包不能重复。handler 指定可从这个页面调用的本机函数。 |
+| show_in_bar | 1.5.0+ 可选布尔值。设为 `false` 显式隐藏于侧栏启动器；省略时由宿主按是否具备主动入口（显式 `launcher`、独立 `View` 或公开主动命令）自动过滤，纯主题与纯 Hook 默认不显示。 |
+| [[views]] | id、title、page 必填。入口是包内 .html 相对路径，资源用相对 URL。location 为 tab 或 sidebar。仅 tab 可声明 extensions：不带点和星号，大小写不敏感，同包不能重复。handler 指定可从这个页面调用的本机函数。1.5.0+ 支持可选 `standalone: bool` 声明是否作为主动独立视图。 |
 | dock / width | 仅 sidebar 可设。dock 为 left 或 right（默认）；width 为 180–960 逻辑像素的整数，省略则自适应。与扩展画布并排时不超过窗口宽度的 72%；在原生阅读器上方按侧栏叠加。 |
 | capabilities | 默认省略。仅支持 ["reader"]，允许页面访问前台阅读器的标题、页码、选区和导航。无需此能力也可读取自己的文件。 |
 | theme / entry | 主题 TOML、主脚本的相对路径。声明命令、钩子或 handler 时默认为 main.rhai。纯页面不必引入脚本。 |
 | `[gallery_provider]` | 1.4.0+ 可选。设置 `resolve = "resolve_page"` 声明动态图集单页解析入口，供 `open_dynamic_gallery` 在缓存未命中时按需解析短期图片地址。 |
-| `[[contributions]]` | 1.4.0+ 可选。静态声明原生界面插槽：`anchor` 支持 `reader.toolbar.more`、`file.context`、`selection.context`、`status.trailing`、`palette`；`target` 为同包 `"command:id"` 或 `"view:id"`（纯 Web 视图包无需脚本也可挂载按钮）；支持 `title_i18n` 四语回退及 `kinds`/`extensions`/`has_selection`/`editable`/`is_local`/`group`/`order` 条件过滤。 |
+| `[[contributions]]` | 1.4.0+ 可选。静态声明原生界面插槽：`anchor` 支持 `reader.toolbar.more`、`file.context`、`selection.context`、`status.trailing`、`palette`；`target` 为同包 `"command:id"` 或 `"view:id"`（纯 Web 视图包无需脚本也可挂载按钮）；支持 `title_i18n` 四语回退及 `kinds`/`extensions`/`has_selection`/`editable`/`is_local`/`owns_gallery`（1.5.0+，仅在当前插件打开的图集上挂载）/`group`/`order` 条件过滤。 |
 | context | metadata（API 2 默认）只取元信息；selection 再取选区；document 再取文本。命令可单独覆盖；能用选区就不要复制全文。 |
 
 例如为上面的侧栏增加一个命令：把下面内容追加到清单，另建 main.rhai。只做这个命令也可以删除上面的 [[views]]、capabilities 并改用 launcher = "command:count"。

@@ -14,7 +14,7 @@ Asako-View/
 ├── crates/
 │   ├── asakoview-core/         # 格式无关核心层：DocumentKind/Capabilities、虚拟布局、瓦片 LRU、标注模型、跨进程文件锁合并配置与 ZIP 备份
 │   ├── asakoview-pdf/          # PDFium 后端：独占后台工作线程、7 级优先级队列、局部矩阵与表单光栅化、文本提取、背压流式搜索与原子写回
-│   ├── asakoview-text/         # 纯文本与 Markdown 引擎（零 GPUI 依赖）：多编码读写、行缓冲与压缩搜索索引、Markdown 块解析、语法高亮与大纲
+│   ├── asakoview-text/         # 纯文本与 Markdown 引擎（零 GPUI 依赖）：多编码读写、行缓冲与压缩搜索索引、Markdown 完整 AST（脚注/LaTeX/Mermaid/HTML/YAML/格式计划）、纯 Rust 离线 RaTeX & Merman 矢量渲染、语法高亮与大纲
 │   ├── asakoview-office/       # Word（.docx）、Excel（.xlsx）轻编辑与 PPT / PPTX 离线矢量排版引擎（零 GPUI 依赖）
 │   ├── asakoview-image/        # 图像解码、PSD / PSB 合成图直读、面积加权缩小、多级分辨率层、动图时间索引、像素编辑与全分辨率导出（零 GPUI 依赖）
 │   ├── asakoview-shell/        # Windows 11 资源管理器图片菜单：COM 命令、fOkToBeSlow 选区筛选、安全临时清单交接与子菜单枚举
@@ -64,7 +64,8 @@ Asako-View/
 ### 4. 文本、Markdown、文件树与长文档优化
 - **非标准扩展名与分段试读**：`compat.rs` 后台读取文件头并区分 ZIP/CFB 演示文稿容器，保留 SVG 源码入口。超 64 MiB、100 万行或单行超限文本按 64 KiB 分段读取，精确按 UTF-8 尾部不完整字节边界判定编码并跨块继承编码与二进制模式；PDF / Office 打开失败自动降级试读时保留明确原因提示。部分读入沿用有损写保护，不可覆盖原件。JSON 语法校验采用零分配 `IgnoredAny`，格式化坐标映射使用断点二分。
 - **高密度查找与流式导出**：`asakoview-text/src/buffer.rs` 对高密度长文查找采用分窗扫描、分段锚点与压缩差分存储（64 MiB 重复字符 6700 万命中索引仅约 14 MiB，关闭即归零）；PDF 全文搜索使用有界背压批次防阻塞前台绘制，提取文字跨页长选区按需补读缺页后原子写剪贴板，导出 `.txt` 改用同目录临时文件逐页流式写入并登记目标占用。
-- **文件树根生命周期与 Markdown 插图**：文件树区分支撑浏览的 `root` / 显式起点 `anchor` 与当前选中文件，点开深层文件仅换正文与高亮，保留父树、展开态与滚动锚点，提供常驻 `↑` 返回上级、折叠面包屑、设为根目录与定位当前文件；Windows 精确放行云盘重解析点并拦截真实符号链接/联接。Markdown 插图探测移出绘制阶段改为后台按修订缓存，并拒绝隐式远程 UNC/URL 访问。
+- **文件树根生命周期与 Markdown 完整渲染管线**：文件树区分浏览 `root` / 显式起点 `anchor` 与当前选中文件，点开深层文件仅换正文与高亮，保留父树、展开态与滚动锚点；Windows 精确放行云盘重解析点并拦截真实符号链接/联接。Markdown 阅读采用 `asakoview-text` 完整 AST 与 `markdown_media.rs` 按需有界后台媒体队列（普通无公式/图表文档零初始化开销，SVG 8 MiB / GPU 32 MiB 独立预算），通过纯 Rust 离线 `RaTeX` 渲染真基线行内/展示公式、纯 Rust 离线 `Merman` 渲染主题适配 Mermaid 矢量图表、安全内存 SVG 光栅化器禁止外部引用，并原生支持脚注往返跳转、`<details>` 开合、宽表局部横滚、长代码块折叠预览与吸顶、编辑态快捷格式栏（单次可撤销 `EditPlan`）及图片可视化拖柄缩放/共用大图查看器。
+- **统一单遍窗口几何与工作区 Prefab 继承**：`chrome_layout.rs` 每帧单遍解算标题栏、通栏工具条、左侧垂直标签栏、右侧主动扩展瘦侧栏、扩展侧边面板、分栏容器、文档侧栏、查找栏与正文区，杜绝子模块与 WebView2 HWND 二次扣减；配置层（`workspace_schema = 2`）采用普通窗口 Prefab + 工作区稀疏叶子 `WindowPatch`（含工作台工具栏/菜单 `LayoutPatch` 与多窗分组 `LastSession` 快照），支持实时继承、叶子级三方 `merge_save` 与一键还原跟随默认。
 - **电子书与虚拟化渲染**：电子书排版进程受 180 秒超时与防孤儿清理保护，阅读副本采用跨编译器版本稳定的 FNV-1a 哈希命名并兼容读取旧版缓存；长文档按可见区域虚拟化渲染，超长单行高亮采用可见折行裁剪 + 双指针求交 + 单调字形快路，进度轨缓存稀疏刻度。
 
 ### 5. 会话恢复与响应体验

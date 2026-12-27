@@ -57,7 +57,24 @@ pub(super) fn chip(
         .child(label.into())
 }
 pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
-    update(&mut prefs_mut(cx).pictures);
+    // 绑定新键会交换两项；只写变化的槽位，其余键继续跟随母版。
+    let mut next = prefs(cx).pictures.clone();
+    let before = serde_json::json!(&next);
+    update(&mut next);
+    for (key, value) in serde_json::json!(next).as_object().unwrap() {
+        if value == &before[key] {
+            continue;
+        }
+        if key == "keys" {
+            for (i, v) in value.as_array().unwrap().iter().enumerate() {
+                if v != &before[key][i] {
+                    set_pref_leaf(cx, &format!("pictures.keys.{i}"), v);
+                }
+            }
+        } else {
+            set_pref_leaf(cx, &format!("pictures.{key}"), value);
+        }
+    }
     app(cx).save();
     cx.refresh_windows();
 }
@@ -217,7 +234,7 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|_, _, _, cx| set_pref(cx, |p| p.descending = !p.descending))),
         )
     }
-    pub fn picture_settings(&self, live: bool, cx: &Cx) -> Div {
+    pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
         let p = &prefs(cx).pictures;
         let t = theme(cx);
         let mut card = col()
@@ -244,7 +261,11 @@ impl WorkspaceWindow {
                         chip("reset-picture", tr("恢复看图默认值"), false, t).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.picture_binding = None;
-                                set_pref(cx, |p| *p = PicturePrefs::default());
+                                if app(cx).routing.scope(cx.entity_id()).is_some() {
+                                    this.restore_preferences(Some("pictures"), cx);
+                                } else {
+                                    set_pref(cx, |p| *p = PicturePrefs::default());
+                                }
                             }),
                         ),
                     ),
@@ -274,6 +295,8 @@ impl WorkspaceWindow {
                     ),
             ),
         );
+        // 适应边距和保持倍率放在同一组，避免分散在颜色管理、快捷键两端。
+        card = card.child(fit_margin);
         for (title, pref, enabled) in [
             (
                 tr("旋转时保持缩放"),
@@ -380,142 +403,12 @@ impl WorkspaceWindow {
         }
         card.child(self.color_controls(cx))
     }
-    pub(crate) fn picture_toolbar(&self, id: TabId, width: f32, cx: &Cx) -> Div {
-        let p = pic(cx, id);
-        let online = p.online();
-        let t = theme(cx);
-        let mut tools = row().flex_none().gap(px(3.));
-        use Cmd::PictureTool as Action;
-        // 在线图集顺序由扩展给定。用原本的排序区标识只读状态，窄窗也保留重试入口。
-        if online {
-            tools = tools.child(
-                row()
-                    .gap_1()
-                    .px_1()
-                    .text_size(ui_size(12.))
-                    .text_color(t.muted)
-                    .child(icon("web", 15.))
-                    .child(tr("在线图集 · 只读")),
-            );
-        } else if p.sortable() {
-            let label = sorts()
-                .into_iter()
-                .find(|(v, _)| v == &p.prefs.sort)
-                .unwrap()
-                .1;
-            tools = tools
-                .child(
-                    chip("bar-sort", label, false, t)
-                        .gap_1()
-                        .child(icon("down", 13.))
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.act(Action(Tool::Sort), w, cx)),
-                        ),
-                )
-                .child(self.button(
-                    if p.prefs.descending {
-                        "sort-desc"
-                    } else {
-                        "sort-asc"
-                    },
-                    if p.prefs.descending {
-                        tr("降序 ↓")
-                    } else {
-                        tr("升序 ↑")
-                    },
-                    Action(Tool::Reverse),
-                    false,
-                    cx,
-                ));
-        }
-        if online {
-            tools = tools.child(self.button(
-                "refresh",
-                tr("重新加载当前页|F5"),
-                Cmd::PictureReload,
-                false,
-                cx,
-            ));
-        }
-        if online || p.sortable() {
-            tools = tools.child(line(t));
-        }
-        for (mode, label) in [
-            (PageLayoutMode::Single, tr("单页")),
-            (PageLayoutMode::Double, tr("双页")),
-        ] {
-            tools = tools.child(
-                chip(
-                    format!("pic-view-{label}"),
-                    label,
-                    p.prefs.layout == mode,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Layout(mode), w, cx))),
-            );
-        }
-        if p.double() {
-            let rtl = p.prefs.order == SpreadOrder::RightToLeft;
-            tools = tools.child(
-                chip(
-                    "pic-side",
-                    if rtl {
-                        tr("右 → 左")
-                    } else {
-                        tr("左 → 右")
-                    },
-                    false,
-                    t,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.act(
-                        Cmd::Order(if rtl {
-                            SpreadOrder::LeftToRight
-                        } else {
-                            SpreadOrder::RightToLeft
-                        }),
-                        w,
-                        cx,
-                    )
-                })),
-            );
-        }
-        tools = tools
-            .child(line(t))
-            .child(self.button(
-                if p.slides.playing { "pause" } else { "slides" },
-                tr("连续播放"),
-                Action(Tool::Slides),
-                p.slides.playing,
-                cx,
-            ))
-            .child(
-                chip("transform", tr("变换"), false, t)
-                    .gap_1()
-                    .child(icon("down", 13.))
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.tools_popup(overlays::context::Page::Transform, w, cx)
-                    })),
-            )
-            .child(self.button("ground", tr("图片背景"), Action(Tool::Ground), false, cx));
-        if !online {
-            tools = tools.child(
-                chip("pic-edit", tr("编辑与导出"), true, t)
-                    .gap_1()
-                    .child(icon("ink", 15.))
-                    .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::PictureEdit, w, cx))),
-            );
-        }
-        self.fit_tools(self.document_row(id, tools, width, cx), cx)
-    }
     pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
-        let (left, right) = self.extensions.insets;
-        let width = width - left - right;
         let span = track::floating_span(width);
         row()
             .absolute()
-            .left(px(self.sidebar_width() + left))
-            .right(px(right))
+            .left(px(self.chrome.content.x))
+            .right(px(self.chrome.right()))
             .justify_center()
             .child(self.picture_hud(id, span, cx))
     }

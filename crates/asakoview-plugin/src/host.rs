@@ -31,14 +31,14 @@ fn error(e: impl std::fmt::Display) -> Box<EvalAltResult> {
 
 /// 只在宿主侧保存。长度、写入时间相同的另一份文件也不能拼入当前模型。
 /// 这是文件系统级修订（不扫描或摘要整份文件），不是页面可自报的授权凭据。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileRevision {
     identity: (u64, u64),
     size: u64,
     modified: std::time::SystemTime,
 }
 
-fn revision(file: &fs::File) -> std::io::Result<FileRevision> {
+pub(crate) fn revision(file: &fs::File) -> std::io::Result<FileRevision> {
     let meta = file.metadata()?;
     #[cfg(windows)]
     let identity = {
@@ -83,15 +83,25 @@ pub fn read_bytes(
     expected: Option<&FileRevision>,
 ) -> anyhow::Result<ByteChunk> {
     anyhow::ensure!((1..=1 << 20).contains(&length), "invalid_length");
-    let mut file = fs::File::open(path)?;
-    let before = revision(&file)?;
+    read_open_bytes(&mut fs::File::open(path)?, offset, length, expected)
+}
+
+/// 私有资产必须复用刚刚通过越界检查的文件句柄，不能再按路径开一次。
+pub(crate) fn read_open_bytes(
+    file: &mut fs::File,
+    offset: u64,
+    length: u64,
+    expected: Option<&FileRevision>,
+) -> anyhow::Result<ByteChunk> {
+    anyhow::ensure!((1..=1 << 20).contains(&length), "invalid_length");
+    let before = revision(file)?;
     anyhow::ensure!(expected.is_none_or(|v| v == &before), "file_changed");
     let size = before.size;
     anyhow::ensure!(offset <= size, "invalid_offset");
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = vec![0; length.min(size - offset) as usize];
     let read = file.read_exact(&mut bytes);
-    anyhow::ensure!(revision(&file)? == before, "file_changed");
+    anyhow::ensure!(revision(file)? == before, "file_changed");
     read?;
     Ok(ByteChunk {
         bytes,

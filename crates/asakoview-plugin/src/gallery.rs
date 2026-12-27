@@ -4,7 +4,7 @@ use crate::{
     Action,
     host::https::{self, ProxyPlan as Route},
 };
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rhai::{Array, Dynamic, Map};
 use std::{
     collections::BTreeMap,
@@ -24,9 +24,14 @@ const MAX_REDIRECTS: usize = 3;
 type Headers = BTreeMap<String, HeaderValue>;
 
 mod dynamic;
+mod failure;
+mod identity;
 pub use dynamic::{
-    DynamicGallerySpec, GalleryError, GalleryPrefetch, GalleryReason, ResolvedGalleryPage,
+    DynamicGallerySpec, GalleryError, GalleryPrefetch, GalleryReason, GallerySource,
+    ResolvedGalleryPage,
 };
+pub use failure::{GalleryCode, GalleryFailure, retry_after_secs};
+pub use identity::{GalleryEvent, GalleryEventKind, GalleryIdentity, LocalGalleryPage};
 
 #[derive(Debug, PartialEq)]
 pub struct OnlineGallery {
@@ -37,7 +42,7 @@ pub struct OnlineGallery {
 
 #[derive(Debug, PartialEq)]
 pub enum GalleryPage {
-    Local(String),
+    Local(LocalGalleryPage),
     Remote(RemoteImage),
 }
 
@@ -45,6 +50,8 @@ pub enum GalleryPage {
 /// 整章复用公共头，单页覆盖时才按需复制，签名 URL 和凭据不进入 Debug。
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct RemoteImage {
+    identity: Option<Arc<GalleryIdentity>>,
+    asset: Option<crate::PrivateAsset>,
     url: Arc<Url>,
     headers: Arc<Headers>,
     route: Route,
@@ -65,6 +72,8 @@ impl RemoteImage {
 
     fn with_options(url: &str, headers: Arc<Headers>, route: Route) -> Result<Self> {
         Ok(Self {
+            identity: None,
+            asset: None,
             url: Arc::new(https::address(url, None)?),
             headers,
             route,
@@ -101,15 +110,24 @@ fn headers(value: Option<Dynamic>, page: bool) -> Result<Headers> {
     Ok(result)
 }
 
-pub(crate) fn parse(items: Array, page: usize, mut action: Map) -> Result<Action> {
+pub(crate) fn parse(
+    items: Array,
+    page: usize,
+    mut action: Map,
+    owner: Option<&str>,
+    activation: &crate::SessionEpoch,
+) -> Result<Action> {
     // 本地路径沿用旧动作，由宿主按操作系统检查绝对路径和支持的文件类型。
     // 随机签名 URL 允许没有后缀，不能用扩展名判断是否是网络页。
     let shared = Arc::new(headers(action.remove("headers"), false)?);
     let route = Route::from_dynamic(action.remove("proxy"))?;
+    let title = title(action.remove("title"))?;
+    let named = action.contains_key("gallery_id") || action.contains_key("galleryId");
+    let identity = GalleryIdentity::parse(&mut action, owner, activation, items.len())?;
     let mut pages = Vec::with_capacity(items.len());
     let mut online = false;
     for item in items {
-        let remote = if item.is_map() {
+        let mut remote = if item.is_map() {
             let mut spec = item.cast::<Map>();
             let url = spec
                 .remove("url")
@@ -129,25 +147,30 @@ pub(crate) fn parse(items: Array, page: usize, mut action: Map) -> Result<Action
             // C:\... 和 \\?\C:\... 都是本地路径。其它 URI（含 http、file、data）
             // 一律走 HTTPS 校验，不能把签名、令牌等当作出错的文件名提交给宿主。
             if std::path::Path::new(&s).is_absolute() || s.find(':').is_none_or(|i| i <= 1) {
-                pages.push(GalleryPage::Local(s));
+                pages.push(GalleryPage::Local(LocalGalleryPage {
+                    path: s,
+                    identity: identity.clone(),
+                }));
                 continue;
             }
             RemoteImage::with_options(&s, shared.clone(), route.clone())?
         };
         online = true;
+        remote.identity = Some(identity.clone());
         pages.push(GalleryPage::Remote(remote));
     }
-    if !online {
+    // 旧二元动作没有标题槽位。带标题/身份的本地清单走已有混合清单通道，
+    // 所有页仍为 Local，宿主不需要申请任何网络资源。
+    if !online && title.is_none() && !named {
         let paths = pages
             .into_iter()
             .map(|p| match p {
-                GalleryPage::Local(path) => path,
+                GalleryPage::Local(path) => path.path,
                 _ => unreachable!(),
             })
             .collect();
         return Ok(Action::OpenGallery(paths, page));
     }
-    let title = title(action.remove("title"))?;
     Ok(Action::OpenOnlineGallery(OnlineGallery {
         pages,
         page,
@@ -204,7 +227,7 @@ impl GalleryClient {
                 .timeout_global(Some(remaining))
                 .build()
                 .call()
-                .map_err(|_| anyhow!("网络图片请求失败"))
+                .map_err(|_| GalleryError::network().into())
         })
     }
 }
@@ -215,6 +238,11 @@ fn fetch(
     active: impl Fn() -> bool,
     mut get: impl FnMut(&Url, &Headers, Duration) -> Result<Response<Body>>,
 ) -> Result<u64> {
+    if let Some(asset) = &image.asset {
+        let valid = image.validity.as_ref().context("invalid_asset")?;
+        valid.check()?;
+        return asset.copy_to(output, LIMIT, || active() && valid.current());
+    }
     let start = Instant::now();
     let mut url = image.url.as_ref().clone();
     let empty = Headers::new();
@@ -226,7 +254,7 @@ fn fetch(
         }
         let remaining = Duration::from_secs(45)
             .checked_sub(start.elapsed())
-            .context("网络图片请求超时")?;
+            .ok_or_else(GalleryError::network)?;
         let fields = if same_origin {
             image.headers.as_ref()
         } else {
@@ -259,15 +287,26 @@ fn fetch(
             url = next;
             continue;
         }
-        if code != 200 {
-            let retry_after_ms = response.headers().get("retry-after").and_then(|v| {
-                v.to_str()
-                    .ok()?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()?
-                    .checked_mul(1000)
+        let challenge = response
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|v| v == "challenge");
+        if code != 200 || challenge {
+            let delay = response.headers().get("retry-after").and_then(|v| {
+                retry_after_secs(
+                    v.to_str().ok()?,
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                )
             });
+            if challenge {
+                return Err(GalleryError::Failure(GalleryFailure {
+                    code: GalleryCode::ChallengeRequired,
+                    retry_after_secs: delay,
+                    login_available: None,
+                })
+                .into());
+            }
+            let retry_after_ms = delay.and_then(|n| n.checked_mul(1000));
             return Err(GalleryError::Http {
                 status: code,
                 retry_after_ms,
@@ -290,7 +329,13 @@ fn fetch(
             );
             Ok(())
         })
-        .map_err(|_| anyhow!("网络图片传输中断或超过 32 MiB"))?;
+        .map_err(|_| {
+            if active() && image.validity.as_ref().is_none_or(|v| v.current()) {
+                GalleryError::network()
+            } else {
+                GalleryError::Cancelled
+            }
+        })?;
         ensure!(size > 0, "网络图片为空");
         if let Some(v) = &image.validity {
             ensure!(v.current() && active(), "网络图片已取消");

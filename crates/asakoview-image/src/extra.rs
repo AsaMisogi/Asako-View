@@ -3,7 +3,7 @@ use super::*;
 use std::sync::{Arc, OnceLock};
 
 /// 全局缓存 SVG 系统字体库：首次遇到 `<text>` 时扫描一次，避免每张 SVG 重复耗时数百毫秒全盘扫字体。
-fn svg_fonts() -> &'static Arc<resvg::usvg::fontdb::Database> {
+pub(super) fn svg_fonts() -> &'static Arc<resvg::usvg::fontdb::Database> {
     static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
@@ -179,7 +179,13 @@ impl Drop for Apartment {
 
 #[cfg(windows)]
 pub(super) fn jpeg_thumbnail(path: &Path) -> Option<Level> {
-    jpeg_scaled(path, None, &|| true, preview_scan)
+    jpeg_scaled(
+        path,
+        None,
+        crate::PreviewQuality::Micro,
+        &|| true,
+        preview_scan,
+    )
 }
 
 #[cfg(windows)]
@@ -198,6 +204,7 @@ pub(super) fn preview_scan(scale: u32) -> Option<u32> {
 pub(super) fn jpeg_scaled(
     path: &Path,
     request: Option<(u32, u32, image::metadata::Orientation)>,
+    minimum: crate::PreviewQuality,
     active: &dyn Fn() -> bool,
     scan: impl FnOnce(u32) -> Option<u32>,
 ) -> Option<Level> {
@@ -243,7 +250,9 @@ pub(super) fn jpeg_scaled(
         // 奇数边用向下取整请求档位，解码器实际保留边缘，必须按向上取整验收。
         // 先筛预算再协商，拒绝 WIC 提升到原图或其它比例，最后才分配缓冲。
         let (scale, w, h) = [2, 4, 8].into_iter().find_map(|scale| {
-            if request.is_none() && scale != 8 {
+            if (request.is_none() && scale != 8)
+                || (scale == 8 && minimum == crate::PreviewQuality::Mid)
+            {
                 return None;
             }
             let expected = (width.div_ceil(scale), height.div_ceil(scale));

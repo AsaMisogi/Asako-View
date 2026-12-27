@@ -206,17 +206,33 @@ fn is_document(id: TabId, cx: &App) -> bool {
     !e.is_surface() && e.picture().is_none_or(|p| !p.editor.active())
 }
 impl WorkspaceWindow {
+    // 分栏已在 pane_host 内按像素切好；单栏内容则已避开抽屉、轨道和查找结果。
+    pub fn content_width(&self, id: TabId, w: &Window) -> f32 {
+        if self.split.is_some() || self.chrome.title.w == 0. {
+            self.pane_width(id, w)
+        } else {
+            self.chrome.content.w.max(1.)
+        }
+    }
     pub fn pane_width(&self, id: TabId, w: &Window) -> f32 {
-        self.split
-            .as_ref()
-            .filter(|s| !s.stacked)
-            .map_or_else(|| f32::from(w.viewport_size().width), |s| s.bounds(id).1)
+        self.split.as_ref().filter(|s| !s.stacked).map_or_else(
+            || {
+                if self.chrome.title.w == 0. {
+                    w.viewport_size().width.into()
+                } else {
+                    self.chrome.pane_host.w
+                }
+            },
+            |s| s.bounds(id).1,
+        )
     }
     pub fn pane_left(&self, id: TabId) -> f32 {
-        self.split
-            .as_ref()
-            .filter(|s| !s.stacked)
-            .map_or(0., |s| s.bounds(id).0)
+        self.chrome.pane_host.x
+            + self
+                .split
+                .as_ref()
+                .filter(|s| !s.stacked)
+                .map_or(0., |s| s.bounds(id).0)
     }
     pub fn pane_top(&self, id: TabId, cx: &App) -> f32 {
         self.header(cx)
@@ -297,7 +313,7 @@ impl WorkspaceWindow {
         let span = if split.stacked {
             f32::from(w.viewport_size().height) - split.header
         } else {
-            w.viewport_size().width.into()
+            self.chrome.pane_host.w
         };
         split.layout(span, None);
         // 未显示过的 PDF 必须先走正常激活路径以恢复阅读位置。
@@ -337,28 +353,58 @@ impl WorkspaceWindow {
             .find(|&t| self.can_pair(t, cx))
             .map(|t| vec![t])
     }
+    // 没有既有分栏时，正文上、下沿也可启动纵向对照；角落优先左右。
+    pub fn drop_stacked(&self, p: Point<Pixels>) -> bool {
+        if let Some(s) = &self.split {
+            return s.stacked;
+        }
+        let r = self.chrome.pane_host;
+        let x = f32::from(p.x) - r.x;
+        let y = f32::from(p.y) - r.y;
+        let edge = (r.w * 0.24).min(160.);
+        x >= edge && x <= r.w - edge && (y <= 52. || y >= r.h - 64.)
+    }
     pub fn column_slot(&self, id: TabId, p: Point<Pixels>, w: &Window, cx: &App) -> Option<usize> {
         let dims = w.viewport_size();
+        // 标签跨过窄启动栏时，窗口外缘仍是顺手的插栏目标。只投影拖放命中，
+        // 不扩大正文或预览；普通点击和实际扩展面板仍由扩展处理。
+        let host = self.chrome.pane_host.bounds();
+        let p = if self
+            .chrome
+            .launcher
+            .is_some_and(|b| b.bounds().contains(&p))
+        {
+            point(
+                p.x.clamp(host.left(), (host.right() - px(0.5)).max(host.left())),
+                p.y,
+            )
+        } else {
+            p
+        };
         if self.frame.bare
             || self.closing.is_some()
             || self.transferring.is_some()
             || !matches!(self.modal, Modal::None | Modal::Search)
             || self.opening.visible()
-            || p.y < px(self.header(cx) + 22.)
+            || p.y < px(self.header(cx))
             || p.y >= dims.height
-            || p.x < px(0.)
-            || p.x >= dims.width
+            || !host.contains(&p)
             || !is_document(id, cx)
         {
             return None;
         }
         let ids = self.base_columns(id, cx)?;
+        if self.split.is_none() && self.drop_stacked(p) {
+            return Some(usize::from(
+                f32::from(p.y) > f32::from(host.top()) + self.chrome.pane_host.h * 0.5,
+            ));
+        }
         let x = if self.split.as_ref().is_some_and(|s| s.stacked) {
             f32::from(p.y) - self.header(cx)
         } else {
-            f32::from(p.x)
+            f32::from(p.x) - self.chrome.pane_host.x
         };
-        let width = f32::from(dims.width);
+        let width = self.chrome.pane_host.w;
         for (i, &t) in ids.iter().enumerate() {
             let (left, span) = self.split.as_ref().map_or((0., width), |s| s.bounds(t));
             if x < left || x > left + span {
@@ -377,7 +423,14 @@ impl WorkspaceWindow {
         }
         None
     }
-    pub fn insert_column(&mut self, id: TabId, slot: usize, w: &mut Window, cx: &mut Cx) {
+    pub fn insert_column(
+        &mut self,
+        id: TabId,
+        slot: usize,
+        stacked: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         let Some(mut ids) = self.base_columns(id, cx) else {
             return;
         };
@@ -390,6 +443,19 @@ impl WorkspaceWindow {
         }
         ids.insert(slot.min(ids.len()), id);
         self.show_columns(ids, id, w, cx);
+        if let Some(split) = &mut self.split
+            && stacked != split.stacked
+        {
+            split.stacked = stacked;
+            split.layout(
+                if stacked {
+                    self.chrome.pane_host.h
+                } else {
+                    self.chrome.pane_host.w
+                },
+                None,
+            );
+        }
     }
     pub fn drop_preview(&self, w: &Window, cx: &App) -> Option<Div> {
         let d = app(cx)
@@ -400,22 +466,22 @@ impl WorkspaceWindow {
         let from = ids.iter().position(|&t| t == d.tab_id);
         let n = ids.len() + usize::from(from.is_none());
         let slot = slot - usize::from(from.is_some_and(|i| i < slot));
-        let stacked = self.split.as_ref().is_some_and(|s| s.stacked);
+        let stacked = d.stacked;
         let height = (f32::from(w.viewport_size().height) - self.header(cx)) / n as f32;
-        let width = f32::from(w.viewport_size().width) / if stacked { 1. } else { n as f32 };
+        let width = self.chrome.pane_host.w / if stacked { 1. } else { n as f32 };
         let t = colors(cx, self.preferences(cx));
         Some(
             row()
                 .absolute()
                 .when(stacked, |d| {
                     d.top(px(self.header(cx) + slot as f32 * height + 5.))
-                        .left(px(5.))
+                        .left(px(self.chrome.pane_host.x + 5.))
                         .h(px((height - 10.).max(1.)))
                 })
                 .when(!stacked, |d| {
                     d.top(px(self.header(cx) + 5.))
                         .bottom(px(5.))
-                        .left(px(slot as f32 * width + 5.))
+                        .left(px(self.chrome.pane_host.x + slot as f32 * width + 5.))
                 })
                 .w(px((width - 10.).max(1.)))
                 .justify_center()
@@ -456,7 +522,7 @@ impl WorkspaceWindow {
         let span = if stacked {
             f32::from(w.viewport_size().height) - header
         } else {
-            w.viewport_size().width.into()
+            self.chrome.pane_host.w
         };
         let active = self.nav.reading().unwrap();
         let split = self.split.as_mut().unwrap();
@@ -467,14 +533,7 @@ impl WorkspaceWindow {
         } else {
             split.anchor = None;
         }
-        let mut root = col().w_full().flex_1().min_h_0();
-        if header > 36. {
-            root = root.child(if tab(cx, active).picture().is_some() {
-                self.picture_toolbar(active, w.viewport_size().width.into(), cx)
-            } else {
-                self.toolbar(w, cx)
-            });
-        }
+        let root = col().w_full().flex_1().min_h_0();
         let mut body = (if stacked { col() } else { row() })
             .w_full()
             .flex_1()

@@ -119,7 +119,7 @@ impl WorkspaceWindow {
             return;
         };
         let id = active_theme(cx, prefs(cx)).id.clone();
-        prefs_mut(cx).syntax_colors.entry(id).or_default()[slot] = rgb + 1;
+        set_pref_leaf(cx, &format!("syntax_colors.{id}.{slot}"), rgb + 1);
         self.modal = Modal::Syntax(None);
         app(cx).save();
         cx.refresh_windows();
@@ -263,7 +263,22 @@ impl WorkspaceWindow {
                                 .child(tr("恢复默认配色"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let id = active_theme(cx, prefs(cx)).id.clone();
-                                    prefs_mut(cx).syntax_colors.remove(&id);
+                                    let entity = cx.entity_id();
+                                    let a = state(cx);
+                                    if let Some(name) = a.routing.scope(entity) {
+                                        if let Err(e) = a.config.revert_section(
+                                            Some(name),
+                                            &format!("syntax_colors.{id}"),
+                                        ) {
+                                            this.notify(e.to_string(), cx);
+                                        }
+                                    } else {
+                                        set_pref_leaf(
+                                            cx,
+                                            &format!("syntax_colors.{id}.*"),
+                                            Vec::<u32>::new(),
+                                        );
+                                    }
                                     this.modal = Modal::Syntax(None);
                                     app(cx).save();
                                     cx.refresh_windows();
