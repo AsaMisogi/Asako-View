@@ -256,7 +256,7 @@ fn pill(key: impl Into<String>, label: impl Into<String>, active: bool, t: Theme
         .text_size(ui_size(12.))
         .text_color(if active { t.accent } else { t.ink })
         .when(active, |d| d.bg(t.soft).font_weight(FontWeight::SEMIBOLD))
-        .hover(move |s| s.bg(t.line))
+        .hover(move |s| s.bg(mix(t.surface, t.soft, 0.65)))
         .active(move |s| s.bg(t.soft))
         .child(label.into())
 }
@@ -868,6 +868,7 @@ impl WorkspaceWindow {
                 "pictures.sort",
                 "pictures.descending",
                 "pictures.layout",
+                "pictures.cover_page",
                 "pictures.order",
                 "pictures.minimap",
                 "pictures.keys.0",
@@ -1010,6 +1011,7 @@ fn leaf_title(k: &str) -> String {
         "pictures.sort" => tr("文件夹排序"),
         "pictures.descending" => tr("降序 ↓"),
         "pictures.layout" => tr("图片布局"),
+        "pictures.cover_page" => tr("双页首页独立成页"),
         "pictures.order" => tr("双页顺序"),
         "pictures.minimap" => tr("定位小窗"),
         "pictures.wheel" => tr("滚轮翻页"),

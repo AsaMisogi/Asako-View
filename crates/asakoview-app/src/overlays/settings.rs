@@ -92,8 +92,10 @@ impl WorkspaceWindow {
                 row()
                     .id(("settings-section", i))
                     .flex_none()
-                    .w(step)
-                    .h_full()
+                    .mx(px(3.))
+                    .w((step - px(6.)).max(px(0.)))
+                    .h(px(28.))
+                    .rounded_full()
                     .justify_center()
                     .text_color(if index == i { t.accent } else { t.muted })
                     .when(index == i, |r| r.font_weight(FontWeight::SEMIBOLD))
@@ -102,8 +104,10 @@ impl WorkspaceWindow {
                     })
                     .when(live, |r| {
                         r.cursor_pointer()
-                            .hover(move |s| s.text_color(t.ink))
-                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .when(index != i, |r| {
+                                r.hover(move |s| s.bg(t.soft).text_color(t.ink))
+                            })
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                     })
                     .child(label),
@@ -249,7 +253,7 @@ impl WorkspaceWindow {
                             self.icon_events(b, id, cx)
                                 .cursor_pointer()
                                 .hover(move |r| r.bg(t.chrome))
-                                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                                .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if cmd == Cmd::Reload {
                                         this.ui.icons.get_mut().kick(id);
@@ -392,7 +396,7 @@ impl WorkspaceWindow {
                         self.icon_events(r, check_id, cx)
                             .cursor_pointer()
                             .hover(move |s| s.border_color(t.accent).shadow_sm())
-                            .active(move |s| s.bg(t.canvas))
+                            .active(move |s| s.bg(t.soft))
                             .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
                             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                     })
@@ -817,7 +821,9 @@ impl WorkspaceWindow {
                     cx,
                 ),
             )
-            .child(section(t).child(self.reading_choices(live, false, cx)))
+            .child(section(t).child(self.reading_choices(live, None, cx))
+                .child(divider(t))
+                .child(setting(tr("双页首页独立成页")).child(self.switch(live, Cmd::CoverPage, c.double_cover_page, cx))))
             .child(
                 section(t)
                     .child(policies(tr("顶部工具栏"), c.toolbar, Cmd::Toolbar))
@@ -834,7 +840,7 @@ impl WorkspaceWindow {
                                 .child(col().gap(px(3.)).child(tr("翻页时自动显示底部栏")).child(
                                     caption(
                                         t,
-                                        tr("默认模式下短暂显示页码。纯净阅读或始终隐藏时不弹出。"),
+                                        tr("默认模式下短暂显示页码。收起工具栏或始终隐藏时不弹出。"),
                                     ),
                                 ))
                                 .child(self.switch(
@@ -1017,7 +1023,7 @@ impl WorkspaceWindow {
                     self.icon_events(r, id, cx)
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.chrome))
-                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                         .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                 })
                 .child(
@@ -1612,8 +1618,8 @@ impl WorkspaceWindow {
                                     .child(label)
                                     .when(live, |r| {
                                         r.cursor_pointer()
-                                            .hover(move |r| r.bg(t.line))
-                                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                                            .hover(move |r| r.bg(t.soft))
+                                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 match n {
                                                     0 => this.console = (!open).then(|| id.clone()),

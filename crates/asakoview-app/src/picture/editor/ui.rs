@@ -14,6 +14,7 @@ pub(super) enum Action {
     Redo,
     Fit,
     Export,
+    SaveAs,
     Queue(queue::Command),
     ChooseBatch,
     Cancel,
@@ -40,7 +41,7 @@ impl Editor {
                 && (self.original()
                     || !matches!(
                         action,
-                        Action::Export | Action::Quality(_) | Action::Lossless
+                        Action::Export | Action::SaveAs | Action::Quality(_) | Action::Lossless
                     ))
     }
 }
@@ -92,6 +93,7 @@ impl WorkspaceWindow {
             Action::Undo => self.preview_step(id, Step::Undo, cx),
             Action::Redo => self.preview_step(id, Step::Redo, cx),
             Action::Export => self.choose_output(id, w, cx),
+            Action::SaveAs => self.choose_named_output(id, false, w, cx),
             Action::ChooseBatch => self.choose_batch(id, pic(cx, id).path.clone(), w, cx),
             Action::Fit => e.stage.reset(),
             Action::Tool(tool) => e.tool = tool,
@@ -148,7 +150,8 @@ impl WorkspaceWindow {
         let action = match key {
             "undo" => Undo,
             "redo" => Redo,
-            "save" | "export" | "save_as" | "run" => Export,
+            "save_as" => SaveAs,
+            "export" | "run" => Export,
             "crop" => Tool(super::Tool::Crop),
             "draw" => Tool(super::Tool::Pen),
             "fit_window" => Fit,
@@ -215,6 +218,7 @@ impl WorkspaceWindow {
         let typing = self.modal == Modal::PictureText;
         let width = self.chrome.pane_host.w / prefs(cx).ui_font_scale.max(1.);
         let compact = width < 980.;
+        let stacked = width < 580. && !typing && e.progress.is_none();
         let controls = Controls {
             id,
             t,
@@ -237,8 +241,9 @@ impl WorkspaceWindow {
             .border_color(t.line)
             .child(button(tr("返回看图"), Action::Back))
             .child(line(t))
-            .when(!typing && e.progress.is_none(), |d| {
-                let room = (width - if compact { 300. } else { 520. }).max(60.);
+            .when(!stacked && !typing && e.progress.is_none(), |d| {
+                let room =
+                    (width - if compact { 300. } else { 520. }) * prefs(cx).ui_font_scale.max(1.);
                 d.child(self.workbench_tools(room, cx).w(px(room)).border_b_0())
             })
             .when(!typing, |b| b.child(div().flex_1()));
@@ -308,6 +313,9 @@ impl WorkspaceWindow {
             .flex_1()
             .min_h_0()
             .child(toolbar)
+            .when(stacked, |d| {
+                d.child(self.workbench_tools(self.chrome.pane_host.w, cx))
+            })
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu));
         let Some(mut dims) = e.size() else {
             let message = if e.rendering {

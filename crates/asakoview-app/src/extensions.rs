@@ -259,6 +259,10 @@ impl WorkspaceWindow {
         {
             return Some((Slot::Tab(id), &page.key));
         }
+        // 分栏的空白页属于本栏，不能让全窗默认扩展覆盖其余文档。
+        if self.split.is_some() {
+            return None;
+        }
         let key = app(cx).config.extension_home.as_deref()?;
         if self.folder_home(cx).is_some()
             || self.loading > 0
@@ -422,9 +426,6 @@ impl WorkspaceWindow {
             })
             .collect();
         for id in stale {
-            if self.split.as_ref().is_some_and(|s| s.ids.contains(&id)) {
-                self.leave_split(w, cx);
-            }
             if tab(cx, id).picture().is_some() {
                 if self.nav.active == Some(id) {
                     self.cancel_interaction(cx);
@@ -568,7 +569,9 @@ impl WorkspaceWindow {
             self.surface(
                 slot,
                 key,
-                self.chrome.pane_host.bounds(),
+                self.split
+                    .as_ref()
+                    .map_or_else(|| self.chrome.pane_host.bounds(), |s| s.content(s.active)),
                 main_visible,
                 w,
                 cx,

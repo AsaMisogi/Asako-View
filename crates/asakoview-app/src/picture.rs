@@ -132,6 +132,7 @@ pub struct Picture {
     parked_at: Option<Instant>,
     window_hidden: bool,
     prefs: PicturePrefs,
+    pub(crate) spread: Spread,
     scan: Option<gpui::Task<()>>,
     assets: HashMap<PathBuf, raster::Asset>,
     presented: Option<Box<raster::PresentedSpread>>,
@@ -153,6 +154,39 @@ fn pic(cx: &App, id: TabId) -> &Picture {
 }
 fn pic_mut(cx: &mut App, id: TabId) -> &mut Picture {
     tab_mut(cx, id).picture_mut().expect("图片会话")
+}
+impl Spread {
+    fn cycle(self, index: usize, len: usize, forward: bool, count: usize) -> usize {
+        if self.mode == PageLayoutMode::Single {
+            return cycle(index, len, 1, forward, count);
+        }
+        if !self.cover {
+            return cycle(index, len, 2, forward, count);
+        }
+        // 虚拟组 0 只有封面，之后为 1+2、3+4……。拖条可落到组内任一页。
+        let groups = 1 + (len - 1).div_ceil(2);
+        let group = index.div_ceil(2);
+        let next = cycle(group, groups, 1, forward, count);
+        (next * 2).saturating_sub(1)
+    }
+}
+#[test]
+fn isolated_cover_cycles_in_both_directions() {
+    let spread = Spread {
+        mode: PageLayoutMode::Double,
+        order: SpreadOrder::RightToLeft,
+        cover: true,
+    };
+    for len in 1usize..=10 {
+        let starts = std::iter::once(0)
+            .chain((1..len).step_by(2))
+            .collect::<Vec<_>>();
+        for count in 1..=2 * starts.len() {
+            let at = spread.cycle(0, len, true, count);
+            assert_eq!(at, starts[count % starts.len()]);
+            assert_eq!(spread.cycle(at, len, false, count), 0);
+        }
+    }
 }
 /// 按“组”循环，而不是把双页简单地加二取模：奇数张时最后一组只有一张。
 /// 进度条或跳转允许落在任意一张；下一步先保留当前位置，跨过首尾才回到标准分组。
@@ -291,18 +325,21 @@ impl Picture {
         })
     }
     fn double(&self) -> bool {
-        self.prefs.layout == PageLayoutMode::Double
+        self.spread.mode == PageLayoutMode::Double
     }
     fn right_to_left(&self) -> bool {
-        self.double() && self.prefs.order == SpreadOrder::RightToLeft
+        self.double() && self.spread.order == SpreadOrder::RightToLeft
+    }
+    fn paired(&self, index: usize) -> bool {
+        self.double() && !(self.spread.cover && index == 0)
     }
     fn visible(&self) -> &[PathBuf] {
-        let n = if self.double() { 2 } else { 1 };
+        let n = if self.paired(self.index) { 2 } else { 1 };
         &self.files[self.index..(self.index + n).min(self.files.len())]
     }
     pub(crate) fn neighbour(&self, forward: bool, count: usize) -> usize {
-        let step = if self.double() { 2 } else { 1 };
-        cycle(self.index, self.files.len(), step, forward, count)
+        self.spread
+            .cycle(self.index, self.files.len(), forward, count)
     }
     fn jump(&mut self, index: usize) {
         self.details = None;
@@ -365,6 +402,11 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let id = self.create_picture(path, recent, w, cx);
+        if prefs(cx).restore_reading_position
+            && let Some(spread) = Spread::saved(&app(cx).config, &pic(cx, id).path)
+        {
+            pic_mut(cx, id).spread = spread;
+        }
         self.attach(id, activate, destination, w, cx);
         // 看图需要邻图；资源管理器直接进入编辑时等返回看图再扫描。
         self.refresh_folder(id, w, cx);
@@ -384,6 +426,7 @@ impl WorkspaceWindow {
         if recent {
             a.recent(path.clone());
         }
+        let prefs = &a.config.prefs(a.routing.scope(owner)).pictures;
         let session = Picture {
             files: Arc::new(vec![path.clone()]),
             gallery: false,
@@ -402,7 +445,12 @@ impl WorkspaceWindow {
             orientation: Orientation::default(),
             parked_at: None,
             window_hidden: !w.is_visible() && !a.test,
-            prefs: a.config.prefs(a.routing.scope(owner)).pictures.clone(),
+            prefs: prefs.clone(),
+            spread: Spread {
+                mode: prefs.layout,
+                order: prefs.order,
+                cover: prefs.cover_page,
+            },
             scan: None,
             assets: Default::default(),
             presented: None,
@@ -451,8 +499,11 @@ impl WorkspaceWindow {
         }
         p.jump(index);
         self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryProgress, cx);
-        w.set_window_title(&tab(cx, id).window_title());
-        self.reveal = true;
+        // 同步翻图的跟随栏不能覆盖焦点栏标题。
+        if self.nav.active == Some(id) {
+            w.set_window_title(&tab(cx, id).window_title());
+            self.reveal = true;
+        }
         cx.notify();
     }
 
@@ -488,6 +539,7 @@ impl WorkspaceWindow {
                     | Go
                     | Layout(_)
                     | Order(_)
+                    | CoverPage
                     | Minimap
             );
         }
@@ -550,12 +602,22 @@ impl WorkspaceWindow {
             Home => self.seek_picture(id, 0, false, w, cx),
             End => self.seek_picture(id, p.files.len() - 1, true, w, cx),
             Jump(i) => self.seek_picture(id, i, i > p.index, w, cx),
-            Layout(_) | Order(_) | Minimap => {
-                match cmd {
-                    Layout(mode) => set_pref_leaf(cx, "pictures.layout", mode),
-                    Order(order) => set_pref_leaf(cx, "pictures.order", order),
-                    _ => set_pref_leaf(cx, "pictures.minimap", !prefs(cx).pictures.minimap),
+            Layout(_) | Order(_) | CoverPage => {
+                let p = pic_mut(cx, id);
+                p.spread.apply(cmd);
+                p.camera.reset();
+                p.turns = Default::default();
+                p.slides.cancel();
+                if !p.gallery {
+                    let (spread, path) = (p.spread, p.path.clone());
+                    if prefs(cx).restore_reading_position {
+                        spread.remember(path, &mut state(cx).config);
+                        app(cx).save();
+                    }
                 }
+            }
+            Minimap => {
+                set_pref_leaf(cx, "pictures.minimap", !prefs(cx).pictures.minimap);
                 app(cx).save();
                 cx.refresh_windows();
             }

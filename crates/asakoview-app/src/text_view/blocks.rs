@@ -364,37 +364,6 @@ impl Painter<'_> {
                             )
                     }))
             }));
-        let table = self.scroll_box(b, width, total, grid);
-        if total <= width + 0.5 {
-            return table;
-        }
-        let offset = self
-            .reading()
-            .local(b.source_range.start)
-            .x
-            .min(total - width);
-        let thumb = (width * width / total).clamp(24., width);
-        let left = (width - thumb) * offset / (total - width);
-        // 横向滚动位置与实际单元格偏移共用同一比例，避免把截断的表格误当成只有几列。
-        col()
-            .gap_1()
-            .child(table)
-            .child(
-                div().rounded_full().bg(t.chrome).h(px(5.)).child(
-                    div()
-                        .ml(px(left))
-                        .w(px(thumb))
-                        .h_full()
-                        .rounded_full()
-                        .bg(mix(t.muted, t.accent, 0.35)),
-                ),
-            )
-            .child(
-                row()
-                    .justify_center()
-                    .text_size(ui_size(12.))
-                    .text_color(t.muted)
-                    .child("↔  Shift + 滚轮横向滚动"),
-            )
+        self.scroll_box(b, width, total, grid)
     }
 }

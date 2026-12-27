@@ -157,7 +157,6 @@ impl Row {
             Action::Command(Cmd::Topmost) => tr("置顶"),
             Action::Command(Cmd::LockWindow) => tr("锁定"),
             Action::Command(Cmd::Split(_)) => tr("分栏"),
-            Action::Command(Cmd::Clean) => tr("纯净"),
             Action::Command(Cmd::Go) => tr("跳页"),
             Action::Command(Cmd::Order(_)) => tr("页序"),
             Action::Command(Cmd::Layout(PageLayoutMode::Double)) => tr("双页"),
@@ -184,10 +183,15 @@ impl Row {
     }
     fn toolbar_text(&self, surface: Surface, compact: bool) -> Option<&str> {
         use Surface::*;
-        if self.is_more() {
+        if self.is_more() || self.mode_tool() {
             return None;
         }
-        if self.custom || matches!(self.action, Action::Group | Action::Editor("save" | "run")) {
+        if self.custom
+            || matches!(
+                self.action,
+                Action::Group | Action::Editor("save_as" | "export" | "run")
+            )
+        {
             return Some(&self.label);
         }
         // 与 1.3.3 一样，状态和模式用文字胶囊，紧邻的快捷动作保留图标和完整提示。
@@ -195,6 +199,7 @@ impl Row {
             PictureToolbar | GalleryToolbar => match self.action {
                 Action::Command(Cmd::PictureTool(picture::Tool::Sort)) => Some(&self.label),
                 Action::Command(Cmd::Layout(_)) => self.short(),
+                Action::Command(Cmd::CoverPage) => Some(tr("首页独立成页")),
                 // Order 携带的是下一次切换的方向，胶囊显示当前方向。
                 Action::Command(Cmd::Order(SpreadOrder::RightToLeft)) => Some(tr("左 → 右")),
                 Action::Command(Cmd::Order(SpreadOrder::LeftToRight)) => Some(tr("右 → 左")),
@@ -217,19 +222,27 @@ impl Row {
                     | Action::Command(
                         Cmd::Font(_) | Cmd::Search | Cmd::SvgPreview | Cmd::ExportText,
                     ) => self.short(),
-                    Action::Command(
-                        Cmd::SavePdf(_) | Cmd::SaveText(_) | Cmd::Pen | Cmd::Hand(_),
-                    ) if !compact => self.short(),
+                    Action::Command(Cmd::SavePdf(_) | Cmd::SaveText(_)) if !compact => self.short(),
                     _ => None,
                 }
             }
             _ => self.short(),
         }
     }
+    fn mode_tool(&self) -> bool {
+        matches!(self.action, Action::Command(Cmd::Hand(_) | Cmd::Pen))
+    }
+    fn text_only(&self, surface: Surface) -> bool {
+        matches!(self.action, Action::Command(Cmd::Font(_)))
+            || matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar)
+                && matches!(
+                    self.action,
+                    Action::Command(
+                        Cmd::Order(_) | Cmd::CoverPage | Cmd::PictureTool(picture::Tool::Sort)
+                    )
+                )
+    }
     fn toolbar_span(&self, surface: Surface, compact: bool, scale: f32) -> f32 {
-        if self.action == Action::Command(Cmd::Mode) {
-            return 164. * scale;
-        }
         let Some(text) = self.toolbar_text(surface, compact) else {
             return if compact { 29. } else { 33. };
         };
@@ -237,11 +250,7 @@ impl Row {
             .chars()
             .map(|c| if c.is_ascii() { 7.5 } else { 13. })
             .sum();
-        let padding = if matches!(self.action, Action::Command(Cmd::Font(_))) {
-            16.
-        } else {
-            35.
-        };
+        let padding = if self.text_only(surface) { 16. } else { 35. };
         padding + label.min(156.) * scale + if self.dropdown() { 14. } else { 0. }
     }
     fn simple(label: impl Into<String>, glyph: &'static str, action: Action) -> Self {
@@ -639,10 +648,10 @@ impl WorkspaceWindow {
                 }
                 Action::Close => self.remove(id, false, w, cx),
                 Action::CloseOthers(direction) => {
-                    let current = self.nav.tabs.iter().position(|&t| t == id).unwrap();
-                    let tabs = self
-                        .nav
-                        .tabs
+                    // 右键可以作用于非焦点栏，不能误关另一栏的文件。
+                    let local = self.tabs_for(id);
+                    let current = local.iter().position(|&t| t == id).unwrap();
+                    let tabs = local
                         .iter()
                         .enumerate()
                         .filter_map(|(i, &t)| {
@@ -813,7 +822,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let mut root = div().absolute().inset_0();
         let scale = prefs(cx).ui_font_scale.max(1.);
-        let height = 32. * scale;
+        let height = 26. * scale;
         let mut origin = self.popup.origin;
         let mut parent = None;
         let epoch = self.popup.epoch;
@@ -824,29 +833,22 @@ impl WorkspaceWindow {
             let mut offsets = Vec::new();
             let mut total = 0.;
             l.lines.clear();
-            // 只把有短名的动作拼成快捷行；四字标签减少列数，避免翻转和旋转难以区分。
+            // 变换和窗口快捷行按四等分，能容下“水平翻转”而不拆行。
             let mut cells = 0;
             // 横排热区仍逐个占据键盘序号，ScrollHandle 则按真实行号滚动。
             for (i, r) in l.items.iter().enumerate() {
                 let compact = matches!(r.bucket, 2..=4 | 6 | 10 | 11 | 13)
                     && r.children.is_empty()
                     && r.short().is_some();
-                let cost = if !compact {
-                    6
-                } else if r.short().is_some_and(|s| s.chars().count() > 3) {
-                    2
-                } else {
-                    1
-                };
-                if last != Some(r.bucket) || cells + cost > 5 {
+                let cost = if compact { 1 } else { 5 };
+                if last != Some(r.bucket) || cells + cost > 4 {
                     cells = 0;
                     let gap = if last.is_some() && last != Some(r.bucket) {
-                        6.
+                        4.
                     } else {
                         0.
                     };
-                    // 窗口态一排五键，图标下直接标明动作，比只靠相近图形和提示可靠。
-                    let h = if compact { 48. * scale } else { height };
+                    let h = if compact { 38. * scale } else { height };
                     total += gap;
                     offsets.push((total, gap, h));
                     lines.push(vec![]);
@@ -910,10 +912,10 @@ impl WorkspaceWindow {
                             d.text_color(t.accent)
                                 .when(compact, |d| d.bg(mix(t.elevated, t.soft, 0.65)))
                         })
-                        .active(move |s| s.bg(t.line))
+                        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                         .when(compact, |d| d.justify_center())
                         .when(!compact, |d| d.px(px(9.)).gap(px(9.)))
-                        .when(compact, |d| d.flex_col().gap(px(2.)))
+                        .when(compact, |d| d.flex_col().gap(px(1.)))
                         .child(icon(r.glyph, 16.).text_color(if selected || r.on {
                             t.accent
                         } else {
@@ -1006,7 +1008,7 @@ impl WorkspaceWindow {
                         .w_full()
                         .h(px(height + gap))
                         .when(gap > 0., |d| {
-                            d.child(divider(t).mx_2().mt(px(2.)).mb(px(3.)))
+                            d.child(divider(t).mx_2().mt(px(1.)).mb(px(2.)))
                         })
                         .child(strip),
                 );
@@ -1150,7 +1152,70 @@ impl WorkspaceWindow {
         }
         tab(cx, id).path()
     }
+    fn mode_tools(&self, start: usize, tools: &[Row], cx: &Cx) -> Div {
+        let t = theme(cx);
+        let mut pill = row()
+            .relative()
+            .flex_none()
+            .p(px(2.))
+            .bg(t.chrome)
+            .rounded(px(11.));
+        if let Some(active) = tools.iter().position(|r| r.on) {
+            // 默认顺序沿用旧版滑块；用户重排或隐藏工具时以实际选中槽为准。
+            let standard =
+                tools
+                    .iter()
+                    .map(|r| r.action)
+                    .eq([Cmd::Hand(false), Cmd::Hand(true), Cmd::Pen]
+                        .into_iter()
+                        .filter(|&cmd| self.supports(cmd, cx))
+                        .map(Action::Command));
+            let offset = if standard {
+                self.ui.mode.value()
+            } else {
+                active as f32
+            };
+            pill = pill.child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .left(px(2. + 30. * offset))
+                    .h(px(28.))
+                    .w(px(30.))
+                    .bg(t.elevated)
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(9.))
+                    .shadow_sm(),
+            );
+        }
+        for (i, r) in tools.iter().enumerate() {
+            let Action::Command(cmd) = r.action else {
+                unreachable!()
+            };
+            let hint = r.label.clone();
+            let key = r.key;
+            pill = pill.child(
+                row()
+                    .id(("work-tool", start + i))
+                    .w(px(30.))
+                    .h(px(28.))
+                    .justify_center()
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .when(!r.on, |b| b.hover(move |d| d.bg(t.soft)))
+                    .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
+                    .child(icon(r.glyph, 16.).text_color(if r.on { t.accent } else { t.ink }))
+                    .tooltip(move |_, cx| cx.new(|_| Tip::shortcut(hint.clone(), key)).into())
+                    .on_click(cx.listener(move |v, _, w, cx| v.act(cmd, w, cx))),
+            );
+        }
+        pill
+    }
     pub(crate) fn workbench_tools(&self, width: f32, cx: &Cx) -> Div {
+        self.build_tools(width, None, cx)
+    }
+    pub(crate) fn build_tools(&self, width: f32, window: Option<&Window>, cx: &Cx) -> Div {
         let surface = self.doc_surface(true, cx);
         let path = self.toolbar_path(cx);
         let target = CapturedTarget::capture(self, Source::Toolbar, path, None, cx);
@@ -1165,6 +1230,20 @@ impl WorkspaceWindow {
         let scale = prefs(cx).ui_font_scale.max(1.);
         let compact = width / scale < 820.;
         let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
+        let editor = surface == Surface::EditorToolbar;
+        let read_only = picture
+            && target
+                .document
+                .is_some_and(|id| tab(cx, id).picture().is_some_and(|p| p.online()));
+        let badge = if read_only && width >= 520. * scale {
+            if width >= 900. * scale {
+                Some((tr("在线图集 · 只读"), 145. * scale))
+            } else {
+                Some((tr("只读"), 86. * scale))
+            }
+        } else {
+            None
+        };
         let (_, right) = flex_breaks(&items, surface);
         let mut last = None;
         let costs = items
@@ -1172,17 +1251,68 @@ impl WorkspaceWindow {
             .map(|r| {
                 let gap = last.is_some() && last != Some(r.bucket);
                 last = Some(r.bucket);
-                r.toolbar_span(surface, compact, scale) + if gap { 11. } else { 0. }
+                // 仅用于溢出预算；实际绘制直接用 mode_pill 的两个固有宽度，不包定宽容器。
+                let span = if r.action == Action::Command(Cmd::Mode)
+                    && let (Some(w), Some(id)) = (window, target.document)
+                {
+                    let e = tab(cx, id);
+                    let mut total = 6.;
+                    let scale = prefs(cx).ui_font_scale;
+                    for (i, label) in e.mode_labels().into_iter().enumerate() {
+                        let mut font = gpui::font(ui_family(cx));
+                        if (i == 0) == (e.mode() == ViewMode::Reading) {
+                            font.weight = gpui::FontWeight::SEMIBOLD;
+                        }
+                        let run = gpui::TextRun {
+                            len: label.len(),
+                            font,
+                            color: theme(cx).ink.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line =
+                            w.text_system()
+                                .shape_line(label.into(), px(12. * scale), &[run], None);
+                        total += (f32::from(line.width) + 16. * scale).max(46.);
+                    }
+                    total
+                } else if r.mode_tool() {
+                    32.
+                } else {
+                    r.toolbar_span(surface, compact, scale)
+                };
+                span + if gap { 11. } else { 0. }
             })
             .collect::<Vec<_>>();
         // 为两区之间留一小段净空。窄窗优先保留编辑与导出，不让它最先掉进“更多”。
-        let available = width - 16. - if picture { 20. } else { 0. };
+        let available = width - 16. - if picture { 20. } else { 0. } - badge.map_or(0., |(_, w)| w);
         let more = items.last().is_some_and(Row::is_more);
         let end = items.len() - usize::from(more);
-        let keep_right =
-            picture && right < end && costs[right..end].iter().sum::<f32>() + 110. <= available;
-        let boundary = if keep_right { right } else { end };
-        let n = fit_count(&costs, available, boundary..end);
+        let pinned = if picture {
+            right
+        } else {
+            items
+                .iter()
+                .position(|r| r.action == Action::Command(Cmd::ViewMenu))
+                .unwrap_or(end)
+        };
+        let boundary = if pinned < end && costs[pinned..end].iter().sum::<f32>() + 76. <= available
+        {
+            pinned
+        } else {
+            end
+        };
+        let mut n = fit_count(&costs, available, boundary..end);
+        if editor {
+            // 两个输出入口在最前，窄窗也不把它们移动到溢出菜单。
+            n = n.max(
+                items
+                    .iter()
+                    .take_while(|r| matches!(r.action, Action::Editor("save_as" | "export")))
+                    .count(),
+            );
+        }
         if n < items.len() {
             let mut overflow = if more {
                 items.pop().unwrap()
@@ -1202,10 +1332,26 @@ impl WorkspaceWindow {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::toolbar_menu));
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::toolbar_menu))
+            .when_some(badge, |bar, (name, width)| {
+                bar.child(
+                    row()
+                        .flex_none()
+                        .max_w(px(width))
+                        .mr_1()
+                        .px_2()
+                        .h(px(26.))
+                        .rounded_full()
+                        .bg(t.chrome)
+                        .text_color(t.muted)
+                        .text_size(ui_size(12.))
+                        .child(div().min_w_0().truncate().child(name)),
+                )
+            });
         let (middle, right) = flex_breaks(&items, surface);
         let mut last = None;
-        for (i, r) in items.into_iter().enumerate() {
+        let mut items = items.into_iter().enumerate().peekable();
+        while let Some((i, r)) = items.next() {
             let gap = last.is_some() && last != Some(r.bucket);
             last = Some(r.bucket);
             let span = r.toolbar_span(surface, compact, scale);
@@ -1217,7 +1363,15 @@ impl WorkspaceWindow {
             if r.action == Action::Command(Cmd::Mode)
                 && let Some(id) = self.nav.reading()
             {
-                bar = bar.child(div().w(px(span)).flex_none().child(self.mode_pill(id, cx)));
+                bar = bar.child(self.mode_pill(id, cx));
+                continue;
+            }
+            if r.mode_tool() {
+                let mut tools = vec![r];
+                while items.peek().is_some_and(|(_, next)| next.mode_tool()) {
+                    tools.push(items.next().unwrap().1);
+                }
+                bar = bar.child(self.mode_tools(i, &tools, cx));
                 continue;
             }
             let text = r.toolbar_text(surface, compact).map(str::to_owned);
@@ -1243,18 +1397,11 @@ impl WorkspaceWindow {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                 })
                 .hover(move |d| d.bg(t.soft).text_color(t.accent))
-                .active(move |d| d.bg(t.line))
+                .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
                 .tooltip(move |_, cx| cx.new(|_| Tip::text(label.clone())).into())
-                .when(
-                    !matches!(r.action, Action::Command(Cmd::Font(_))) || text.is_none(),
-                    |d| {
-                        d.child(icon(r.glyph, 16.).text_color(if accent {
-                            t.accent
-                        } else {
-                            t.ink
-                        }))
-                    },
-                )
+                .when(!r.text_only(surface) || text.is_none(), |d| {
+                    d.child(icon(r.glyph, 16.).text_color(if accent { t.accent } else { t.ink }))
+                })
                 .when_some(text, |d, text| {
                     d.px(px(4.))
                         .gap(px(3.))
@@ -1342,4 +1489,35 @@ fn reader_spacers_keep_the_editor_on_the_right() {
     assert_eq!(flex_breaks(&doc, Surface::PdfToolbar), (Some(2), 4));
     // 右区预留 100 + 33，另给溢出按钮留 34；剩下 83 只够放前两项。
     assert_eq!(fit_count(&[33., 44., 33., 100., 33., 33.], 250., 3..5), 2);
+}
+
+#[test]
+fn toolbar_uses_text_only_for_sort_and_direction_and_icons_for_modes() {
+    let picture = Surface::PictureToolbar;
+    let sort = Row::simple(
+        "名称",
+        "sort-asc",
+        Action::Command(Cmd::PictureTool(picture::Tool::Sort)),
+    );
+    assert!(sort.text_only(picture) && sort.dropdown());
+    let order = Row::simple(
+        "",
+        "pair",
+        Action::Command(Cmd::Order(SpreadOrder::RightToLeft)),
+    );
+    let cover = Row::simple("", "book", Action::Command(Cmd::CoverPage));
+    assert!(cover.text_only(picture) && !cover.dropdown());
+    assert_eq!(cover.toolbar_text(picture, true), Some(tr("首页独立成页")));
+    assert!(order.text_only(picture) && !order.dropdown());
+    assert_eq!(order.toolbar_text(picture, false), Some(tr("左 → 右")));
+    for cmd in [Cmd::Hand(false), Cmd::Hand(true), Cmd::Pen] {
+        let row = Row::simple("", "", Action::Command(cmd));
+        for s in [
+            Surface::PdfToolbar,
+            Surface::OfficeToolbar,
+            Surface::EbookToolbar,
+        ] {
+            assert!(row.mode_tool() && row.toolbar_text(s, false).is_none());
+        }
+    }
 }

@@ -719,19 +719,9 @@ impl WorkspaceWindow {
     ) -> TabId {
         let mut tree = Tree::explicit(root);
         let jobs = tree.rebuild();
-        let owner = cx.entity_id();
-        let a = state(cx);
-        a.next_id += 1;
-        let id = a.next_id;
-        a.sessions.insert(
-            id,
-            TabEntry {
-                owner,
-                content: TabContent::Home,
-                tree: Some(Box::new(tree)),
-            },
-        );
-        self.nav.append_tab(id);
+        // 文件夹也是可原位打开文档的主页，必须登记到当前栏。
+        let id = self.append_home(cx);
+        tab_mut(cx, id).tree = Some(Box::new(tree));
         if activate {
             self.drawer = DRAWER;
             self.side = true;

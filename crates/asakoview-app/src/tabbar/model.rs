@@ -132,6 +132,37 @@ impl Navigation {
         runs.len() == self.groups.live.groups.len()
             && self.groups.live.of.keys().all(|t| seen.contains(t))
     }
+    /// 分栏期间窗口列表仍保留所有会话；合回单栏时才按可见栏序展平。
+    /// 若手动拖放切断一个颜色组，为后续连续段复制组元数据，避免把无关标签吞进组。
+    pub fn merge_panes(&mut self, split: split::Split) {
+        let order: Vec<_> = split.panes.into_iter().flat_map(|p| p.tabs).collect();
+        debug_assert_eq!(order.len(), self.tabs.len());
+        debug_assert_eq!(
+            order.iter().collect::<HashSet<_>>(),
+            self.tabs.iter().collect()
+        );
+        self.tabs = order;
+        let mut seen = HashSet::new();
+        let mut previous = None;
+        let mut run = None;
+        for &id in &self.tabs {
+            let group = self.groups.of(id);
+            if group != previous {
+                previous = group;
+                run = group.map(|g| {
+                    if seen.insert(g) {
+                        g
+                    } else {
+                        self.groups.create(self.groups.group(g).unwrap().saved(0))
+                    }
+                });
+            }
+            if let Some(g) = run {
+                self.groups.live.of.insert(id, g);
+            }
+        }
+        self.changed();
+    }
     pub fn append_tab(&mut self, id: TabId) {
         self.tabs.push(id);
         self.changed();

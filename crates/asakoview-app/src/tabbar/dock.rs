@@ -7,6 +7,8 @@ pub struct TabDockTarget {
     pub source_window: WindowId,
     pub target_window: WindowId,
     pub insert_index: usize,
+    /// Some 表示现有栏的局部缝隙，区别于正文边缘的新增栏 column。
+    pub pane: Option<usize>,
     // None：目标标签栏插槽。Some：保留原活动内容，在正文插入指定栏。
     pub column: Option<usize>,
     pub tab_id: TabId,
@@ -123,14 +125,29 @@ impl WorkspaceWindow {
             && self.transferring.is_none()
             && !self.nav.tabs.contains(&id)
     }
-    fn bar_slot(&self, p: Point<Pixels>, bundle: bool) -> Option<Placement> {
+    fn bar_slot(&self, p: Point<Pixels>, bundle: bool) -> Option<(Placement, Option<usize>)> {
+        if let Some(split) = &self.split {
+            if self.frame.bare {
+                return None;
+            }
+            let (i, index) = if self.strip.vertical && self.strip.bounds().contains(&p) {
+                self.strip.pane_hit(p, None)?
+            } else {
+                let i = split
+                    .rects
+                    .iter()
+                    .position(|b| b.contains(&p) && p.y < b.top() + px(split.bar))?;
+                self.tab_ui.panes.get(i)?.pane_hit(p, Some(i))?
+            };
+            return Some((Placement { index, join: None }, Some(i)));
+        }
         if self.frame.bare
             || self.chrome.title.h == 0.
             || self.title_metrics.compact && !self.strip.vertical
         {
             return None;
         }
-        self.strip.hit(&self.nav, p, bundle)
+        self.strip.hit(&self.nav, p, bundle).map(|at| (at, None))
     }
     // 每个目标窗口用自己的 DPI 和几何，屏幕坐标只用于换窗。
     fn dock_at(
@@ -144,11 +161,12 @@ impl WorkspaceWindow {
         let p = d.p;
         let id = d.id;
         let bundle = d.bundle.is_some();
-        let make = |target_window, at: Placement, column, stacked| TabDockTarget {
+        let make = |target_window, at: Placement, pane, column, stacked| TabDockTarget {
             source_window,
             target_window,
             tab_id: id,
             insert_index: at.index,
+            pane,
             join: at.join,
             column,
             bundle: d.bundle,
@@ -157,10 +175,10 @@ impl WorkspaceWindow {
         // 邻窗的容差区不得抢走指针已经离开源窗的真实目标。
         if p.x >= px(0.)
             && p.y >= px(0.)
-            && let Some(at) = self.bar_slot(p, bundle)
+            && let Some((at, pane)) = self.bar_slot(p, bundle)
         {
-            self.dock_hover(p, at, tick, cx);
-            return Some(make(source_window, at, None, false));
+            self.dock_hover(p, at, pane, tick, cx);
+            return Some(make(source_window, at, pane, None, false));
         }
         let screen = origin(w)? + p.map(f32::from) * scale(w);
         for h in others(w, cx) {
@@ -175,9 +193,9 @@ impl WorkspaceWindow {
                     return None;
                 }
                 let window = other.window_handle().window_id();
-                if let Some(at) = target.bar_slot(pos, bundle) {
-                    target.dock_hover(pos, at, tick, cx);
-                    return Some(make(window, at, None, false));
+                if let Some((at, pane)) = target.bar_slot(pos, bundle) {
+                    target.dock_hover(pos, at, pane, tick, cx);
+                    return Some(make(window, at, pane, None, false));
                 }
                 if bundle {
                     return None;
@@ -189,6 +207,7 @@ impl WorkspaceWindow {
                         index: target.nav.tabs.len(),
                         join: None,
                     },
+                    None,
                     Some(slot),
                     target.drop_stacked(pos),
                 ))
@@ -204,19 +223,31 @@ impl WorkspaceWindow {
             make(
                 source_window,
                 Placement::default(),
+                None,
                 Some(slot),
                 self.drop_stacked(p),
             )
         })
     }
-    fn dock_hover(&mut self, p: Point<Pixels>, at: Placement, tick: bool, cx: &mut Context<Self>) {
+    fn dock_hover(
+        &mut self,
+        p: Point<Pixels>,
+        at: Placement,
+        pane: Option<usize>,
+        tick: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // 边缘自动滚动只驱动指针所在栏，不改变另一栏的标签位置。
+        let strip = pane
+            .and_then(|i| self.tab_ui.panes.get_mut(i))
+            .unwrap_or(&mut self.strip);
         if tick {
-            let a = self.strip.coord(p);
+            let a = strip.coord(p);
             let speed =
-                ((a - 28.).min(0.) + (28. + a - self.strip.span()).max(0.)).clamp(-28., 28.) * 0.45;
-            let offset = (self.strip.offset + speed).clamp(0., self.strip.max);
-            if offset != self.strip.offset {
-                self.strip.offset = offset;
+                ((a - 28.).min(0.) + (28. + a - strip.span()).max(0.)).clamp(-28., 28.) * 0.45;
+            let offset = (strip.offset + speed).clamp(0., strip.max);
+            if offset != strip.offset {
+                strip.offset = offset;
                 cx.notify();
             }
         }
@@ -298,6 +329,8 @@ impl WorkspaceWindow {
                 self.merge_tab(dest, w, cx);
             } else if let Some(slot) = dest.column {
                 self.insert_column(d.id, slot, dest.stacked, w, cx);
+            } else if let Some(i) = dest.pane {
+                self.move_to_pane(d.id, i, dest.insert_index, w, cx);
             } else {
                 self.nav.apply_drop(dest);
             }
@@ -313,6 +346,7 @@ impl WorkspaceWindow {
                 target_window: gpui::AnyWindowHandle::from(h).window_id(),
                 insert_index: target.nav.tabs.len(),
                 column: None,
+                pane: target.split.as_ref().map(|s| s.active),
                 tab_id: id,
                 bundle: None,
                 join: None,
@@ -363,7 +397,12 @@ impl WorkspaceWindow {
             target.nav.place(
                 &ids,
                 Placement {
-                    index: d.insert_index,
+                    // 分栏停靠的序号是局部序号，全窗登记先追加，归并时才按栏序排列。
+                    index: if target.split.is_some() {
+                        target.nav.tabs.len()
+                    } else {
+                        d.insert_index
+                    },
                     join: d.join,
                 },
                 group.as_ref(),
@@ -382,6 +421,13 @@ impl WorkspaceWindow {
                     pdf.visible = false;
                     pdf.plan.clear();
                 }
+            }
+            // 跨窗先转移所有权，再把整批标签一次插入目标栏，避免分组成员遗漏。
+            if let Some(s) = &mut target.split {
+                let i = d.pane.unwrap_or(s.active);
+                let tabs = &mut s.panes[i].tabs;
+                let at = d.insert_index.min(tabs.len());
+                tabs.splice(at..at, ids.iter().copied());
             }
             if let Some(slot) = d.column {
                 target.insert_column(focus, slot, d.stacked, other, cx);

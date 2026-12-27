@@ -315,12 +315,13 @@ impl Controls<'_, '_> {
                             .gap_2()
                             .cursor_pointer()
                             .hover(move |r| r.bg(if selected { t.soft } else { t.chrome }))
-                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .child(
                                 row()
                                     .id(("batch-check", i))
+                                    .rounded_md()
                                     .hover(move |s| s.bg(t.soft))
-                                    .active(move |s| s.bg(t.line))
+                                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                                     .h_full()
                                     .w(px(22.))
                                     .flex_none()
@@ -383,8 +384,8 @@ impl Controls<'_, '_> {
                                         .justify_center()
                                         .rounded_md()
                                         .text_color(t.muted)
-                                        .hover(move |d| d.bg(t.line))
-                                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                                        .hover(move |d| d.bg(t.soft))
+                                        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                                         .child("×")
                                         .tooltip(|_, cx| {
                                             cx.new(|_| Tip::text(tr("仅从列表移除").into())).into()
@@ -688,7 +689,7 @@ impl Controls<'_, '_> {
                     input
                         .cursor_text()
                         .hover(move |r| r.border_color(t.accent))
-                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.queue_action(id, Name(field), w, cx)
                         }));
@@ -776,7 +777,7 @@ impl Controls<'_, '_> {
                 line =
                     line.cursor_pointer()
                         .hover(move |s| s.border_color(t.accent))
-                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.queue_action(id, Name(field), w, cx)
                         }));

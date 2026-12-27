@@ -371,7 +371,7 @@ impl WorkspaceWindow {
             return r.width / r.height;
         }
         let (w, h) = self.frame.reference;
-        let n = self.split.as_ref().map_or(1, |s| s.ids.len());
+        let n = self.split.as_ref().map_or(1, |s| s.panes.len());
         (w as f64 / h.max(1.) as f64)
             * if self.split.as_ref().is_some_and(|s| s.stacked) {
                 n as f64
@@ -439,13 +439,12 @@ impl WorkspaceWindow {
                 || self.content_ratio(id, cx),
                 |s| {
                     if s.stacked {
-                        s.ids
-                            .iter()
-                            .map(|&i| self.content_ratio(i, cx).recip())
+                        s.visible_ids()
+                            .map(|i| self.content_ratio(i, cx).recip())
                             .sum::<f64>()
                             .recip()
                     } else {
-                        s.ids.iter().map(|&i| self.content_ratio(i, cx)).sum()
+                        s.visible_ids().map(|i| self.content_ratio(i, cx)).sum()
                     }
                 },
             );

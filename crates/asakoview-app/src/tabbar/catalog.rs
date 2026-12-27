@@ -27,7 +27,6 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "lock_window" => (tr("固定窗口位置"), "padlock", 6, ""),
         "topmost" => (tr("窗口置顶"), "top", 6, ""),
         "split" => (tr("左右分栏对照"), "pair", 6, ""),
-        "clean" => (tr("纯净阅读"), "focus", 6, "F11"),
         "edit" => (tr("图片编辑"), "ink", 7, ""),
         "slides" => (tr("连续播放"), "slides", 7, ""),
         "sort" => (tr("文件夹排序"), "sort-asc", 8, ""),
@@ -65,7 +64,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "search" => (tr("查找…"), "search", 12, "Ctrl+F"),
         "outline" => (tr("大纲"), "side", 12, ""),
         "cover_page" => (tr("双页首页独立成页"), "book", 8, ""),
-        "spread_order" => (tr("双页顺序"), "mirror-x", 8, ""),
+        "spread_order" => (tr("双页顺序"), "pair", 8, ""),
         "gap" => (tr("页间距"), "seam", 8, ""),
         "invert" => (tr("夜间反色"), "night", 8, ""),
         "mode" => (tr("切换阅读模式"), "book", 13, "Ctrl+E"),
@@ -96,8 +95,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "hud" => (tr("显示底部阅读栏"), "seam", 5, ""),
         "customize" => (tr("自定义此工具栏…"), "settings", 0, ""),
         "more" => (tr("更多"), "more", 0, ""),
-        "save" => (tr("导出副本…"), "save", 9, ""),
-        "export" => (tr("导出副本…"), "save", 9, ""),
+        "export" => (tr("导出副本…"), "copy", 9, ""),
         "crop" => (tr("裁剪"), "fit", 11, ""),
         "draw" => (tr("手绘墨迹"), "ink", 11, ""),
         "add" => (tr("添加图片"), "plus", 11, ""),
@@ -118,7 +116,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "notes" => (tr("标注"), "note", 11, ""),
         "view" => (tr("视图与缩放"), "book", 8, ""),
         "deselect" => (tr("取消选择"), "close", 8, ""),
-        "reading" => (tr("阅读设置"), "settings", 8, ""),
+        "reading" => (tr("阅读设置"), "settings", 8, "Ctrl+,"),
         "group_tab" => (tr("标签分组"), "workspace", 14, ""),
         _ => (tr("子菜单"), "more", 0, ""),
     }
@@ -131,12 +129,13 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     let mut extras = Vec::new();
     match surface {
         HomeToolbar | HomeMenu => extras.push("palette"),
+        TabMenu => extras.extend(["sync", "stack"]),
         BatchToolbar | BatchMenu => extras.extend(["undo", "redo"]),
         OfficeMenu | OfficeToolbar | EbookMenu | EbookToolbar | PresentationMenu
         | PresentationToolbar | PdfMenu | PageMenu | PdfToolbar => {
             extras.extend(["select", "notes", "save_as", "view", "undo", "redo"]);
         }
-        SelectionMenu => extras.extend(["deselect", "copy_path", "reveal"]),
+        SelectionMenu => extras.extend(["deselect", "copy_path", "reveal", "undo", "redo"]),
         _ => {}
     }
     let doc = matches!(
@@ -177,6 +176,7 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
                 "palette",
                 "selection_bar",
                 "reading",
+                "open_separate",
             ]);
         }
     }
@@ -191,6 +191,22 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
         let (parent, order) = match id {
             "undo" | "redo" if matches!(surface, BatchToolbar | BatchMenu) => {
                 ("", -2048 + n as i64 * 512)
+            }
+            "sync" | "stack"
+                if matches!(
+                    surface,
+                    TabMenu
+                        | PdfMenu
+                        | PageMenu
+                        | TextMenu
+                        | PictureMenu
+                        | GalleryMenu
+                        | OfficeMenu
+                        | EbookMenu
+                        | PresentationMenu
+                ) =>
+            {
+                ("", 48000 + n as i64 * 512)
             }
             "palette" if matches!(surface, HomeToolbar | HomeMenu) => ("", -1024),
             _ => ("more", 50000 + n as i64 * 1024),
@@ -212,7 +228,9 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
         });
     }
 
-    items.sort_by_key(|n| n.order);
+    if surface != EditorToolbar {
+        items.sort_by_key(|n| n.order);
+    }
     items
 }
 
@@ -293,6 +311,7 @@ impl Build<'_> {
         let c = v.preferences(cx);
         let e = v.nav.reading().and_then(|id| app(cx).sessions.get(&id));
         let pic = e.and_then(TabEntry::picture);
+        let spread = pic.map(|p| p.spread).or_else(|| e?.pdf().map(|s| s.spread));
         let step = if pic.is_some() { 1.25 } else { 1.1 };
         let src = self.target.source;
         let (title, mut glyph, mut bucket, key) = describe(id);
@@ -320,13 +339,13 @@ impl Build<'_> {
                 label = tr("自定义此工具栏…").into();
                 Action::Customize(v.doc_surface(true, cx))
             }
-            "split" if tab.is_none_or(|i| v.can_pair(i, cx)) => Action::Command(Split(tab)),
+            "split" => Action::Command(Split(tab)),
             "tear" => Action::Tear,
             "merge" if v.merge_destination(tab?, self.w?, cx).is_some() => Action::Merge,
             "close" => Action::Close,
-            "close_others" if v.nav.tabs.len() > 1 => Action::CloseOthers(0),
-            "close_left" if v.nav.tabs.first() != tab.as_ref() => Action::CloseOthers(-1),
-            "close_right" if v.nav.tabs.last() != tab.as_ref() => Action::CloseOthers(1),
+            "close_others" if v.tabs_for(tab?).len() > 1 => Action::CloseOthers(0),
+            "close_left" if v.tabs_for(tab?).first() != tab.as_ref() => Action::CloseOthers(-1),
+            "close_right" if v.tabs_for(tab?).last() != tab.as_ref() => Action::CloseOthers(1),
             "open"
                 if matches!(
                     src,
@@ -368,7 +387,6 @@ impl Build<'_> {
                     id,
                     "undo"
                         | "redo"
-                        | "save"
                         | "save_as"
                         | "export"
                         | "crop"
@@ -395,6 +413,11 @@ impl Build<'_> {
             {
                 return None;
             }
+            "open_separate" if matches!(src, Source::Canvas | Source::Toolbar) => {
+                key = "Ctrl+Shift+O";
+                label = tr("在新窗口打开…").into();
+                Action::Command(OpenSeparate)
+            }
             "open" if !matches!(src, Source::Tree(..)) => {
                 key = "Ctrl+O";
                 Action::Command(Open)
@@ -412,11 +435,16 @@ impl Build<'_> {
             "export_text" if e?.flow().is_none() => return None,
             "save_text" if e?.text().is_none() => return None,
             "save_pdf" if e?.pdf().is_none() => return None,
-            "save_as" => Action::Command(if e?.text().is_some() {
-                SaveText(true)
-            } else {
-                SavePdf(true)
-            }),
+            "save_as" => {
+                key = "Ctrl+Shift+S";
+                Action::Command(if e?.text().is_some() {
+                    SaveText(true)
+                } else {
+                    SavePdf(true)
+                })
+            }
+            "thumbnails" if pic.is_some() && c.bars_collapsed => return None,
+            "hud" if c.bars_collapsed => return None,
             "thumbnails" if pic.is_some() && v.split.is_none() => {
                 label = if v.hud_visible(cx) {
                     tr("隐藏底部阅读栏")
@@ -424,11 +452,7 @@ impl Build<'_> {
                     tr("显示底部阅读栏")
                 }
                 .into();
-                Action::Command(if c.bars_collapsed {
-                    BarsToggle
-                } else {
-                    Hud(c.hud.toggle(v.clean))
-                })
+                Action::Command(Hud(c.hud.toggle(v.clean)))
             }
             "thumbnails" if v.split.is_none() => Action::Command(Drawer(1)),
             "toolbar" => Action::Command(if c.bars_collapsed {
@@ -436,35 +460,11 @@ impl Build<'_> {
             } else {
                 Toolbar(c.toolbar.toggle(v.clean))
             }),
-            "hud" if v.split.is_none() => Action::Command(if c.bars_collapsed {
-                BarsToggle
-            } else {
-                Hud(c.hud.toggle(v.clean))
-            }),
-            // 单页时没有左右页序。切到双页才展示，和旧版一致。
-            "spread_order"
-                if pic.map_or(c.page_layout, |_| c.pictures.layout) != PageLayoutMode::Double =>
-            {
-                return None;
-            }
+            "hud" if v.split.is_none() => Action::Command(Hud(c.hud.toggle(v.clean))),
+            "spread_order" | "cover_page" if spread?.mode != PageLayoutMode::Double => return None,
             "spread_order" => {
-                let rtl = if pic.is_some() {
-                    c.pictures.order
-                } else {
-                    c.spread_order
-                } == SpreadOrder::RightToLeft;
-                if self.w.is_none() {
-                    // 只对工具栏展开方向选择；右键菜单沿用直接切换。
-                    for (name, order) in [
-                        (tr("左 1 右 2"), SpreadOrder::LeftToRight),
-                        (tr("左 2 右 1"), SpreadOrder::RightToLeft),
-                    ] {
-                        let mut choice = Row::simple(name, "pair", Action::Command(Order(order)));
-                        choice.on = rtl == (order == SpreadOrder::RightToLeft);
-                        children.push(choice);
-                    }
-                    label = tr("双页顺序").into();
-                } else {
+                let rtl = spread?.order == SpreadOrder::RightToLeft;
+                if self.w.is_some() {
                     label = if rtl {
                         tr("双页顺序 · 左 1 右 2")
                     } else {
@@ -517,7 +517,19 @@ impl Build<'_> {
             }
             "select_all" if e?.flow().is_none() => return None,
             "line_numbers" if e?.flow().is_none() => return None,
-            "font_larger" | "font_smaller" if e?.flow().is_none() => return None,
+            "font_larger" | "font_smaller" if e?.flow().is_none() => {
+                let larger = id == "font_larger";
+                let hint = if larger {
+                    tr("纸面等比放大 · 提取文字后可单独调字号|Ctrl+Alt+=")
+                } else {
+                    tr("纸面等比缩小 · 提取文字后可单独调字号|Ctrl+Alt+-")
+                };
+                let (name, shortcut) = hint.split_once('|')?;
+                label = name.into();
+                key = shortcut;
+                Action::Command(Font(if larger { 1 } else { -1 }))
+            }
+            "cover_page" | "invert" if e?.flow().is_some() => return None,
             "notes" if v.split.is_some() => return None,
             "rotate_left" => Action::Command(PictureTool(Tool::Left)),
             "rotate_right" => Action::Command(Rotate),
@@ -538,7 +550,6 @@ impl Build<'_> {
             "borderless" => Action::Command(Borderless),
             "lock_window" => Action::Command(LockWindow),
             "topmost" => Action::Command(Topmost),
-            "clean" => Action::Command(Clean),
             "edit" => Action::Command(PictureEdit),
             "slides" => Action::Command(PictureTool(Tool::Slides)),
             "sort" => Action::Command(PictureTool(Tool::Sort)),
@@ -624,10 +635,24 @@ impl Build<'_> {
                 return None;
             }
             on = match cmd {
-                Clean if v.nav.home => return None,
                 Mode => {
                     label = e?.mode_command();
                     e?.mode() == ViewMode::Source
+                }
+                SavePdf(false) => {
+                    label = if e?.pdf()?.meta.kind == DocumentKind::Pdf {
+                        tr("写回保存到 PDF|Ctrl+S")
+                    } else {
+                        tr("保存标注到阅读副本|Ctrl+S")
+                    }
+                    .split('|')
+                    .next()?
+                    .into();
+                    false
+                }
+                SavePdf(true) if e?.pdf()?.deck.is_some() => {
+                    label = tr("另存为 PDF 副本").into();
+                    false
                 }
                 Copy if pic.is_some() => {
                     label = tr("复制图片").into();
@@ -650,12 +675,6 @@ impl Build<'_> {
                         label = tr("退出无边框").into();
                     }
                     v.frame.bare || v.immersive_view(cx)
-                }
-                Clean => {
-                    if v.clean {
-                        label = tr("退出纯净模式").into();
-                    }
-                    v.clean
                 }
                 Split(_) => {
                     if v.split.is_some() {
@@ -704,25 +723,26 @@ impl Build<'_> {
                     false
                 }
                 Zoom(_) => pic.is_some_and(|p| (p.zoom_percent() - 100.).abs() < 0.01),
-                Hand(h) => !v.pen && v.hand == h,
+                Hand(h) => !v.pen && (v.hand == h || h && !v.supports(Hand(false), cx)),
                 Pen => v.pen,
                 Invert => c.dark_invert,
                 Wrap => c.source_word_wrap,
                 LineNumbers => c.reading_line_numbers,
-                CoverPage => c.double_cover_page,
-                Layout(mode) => {
-                    mode == if pic.is_some() {
-                        c.pictures.layout
-                    } else {
-                        c.page_layout
-                    }
-                }
+                CoverPage => spread?.cover,
+                Layout(mode) => mode == spread?.mode,
                 Drawer(i) => v.side && v.drawer == i && !v.clean,
                 Tree => v.side && v.tree_visible(cx) && !v.clean,
                 Side => v.side && !v.tree_visible(cx) && !v.clean,
                 Search => v.find_open(cx),
                 LinkPanes => v.split.as_ref()?.linked,
-                StackPanes => v.split.as_ref()?.stacked,
+                StackPanes => {
+                    let stacked = v.split.as_ref()?.stacked;
+                    if stacked {
+                        label = tr("左右分栏").into();
+                        glyph = "pair";
+                    }
+                    stacked
+                }
                 PictureTool(Tool::Sort) => {
                     if self.w.is_none() {
                         label = picture::Picture::sort_label(c.pictures.sort).into();
@@ -767,18 +787,23 @@ impl Build<'_> {
                 _ => false,
             };
         }
-        if id == "copy" && pic.is_some() {
-            bucket = 1;
+        if pic.is_some() {
+            bucket = match id {
+                "copy" => 1,
+                "image_info" | "edit" | "batch" => 7,
+                _ => bucket,
+            };
         }
         // 复用 v1.3.3 的分隔线，不对用户排序做二次重排。右键另用原有快捷行分组。
         if self.w.is_none() {
             bucket = match id {
                 "side" | "tree" | "open" | "save_text" | "save_pdf" | "syntax" | "svg" => 16,
                 "sort" | "reverse" | "reload" => 8,
-                "single" | "double" | "spread_order" => 4,
+                "single" | "double" | "spread_order" | "cover_page" => 4,
                 "slides" | "flip_x" | "flip_y" | "ground" | "confine" | "image_info" => 2,
                 "minimap" if pic.is_some() => 2,
-                "edit" => 7,
+                "copy" | "batch" | "edit" if pic.is_some() => 7,
+                "save_as" | "export" if editor => 9,
                 "view" | "minimap" | "search" => 12,
                 "theme" | "sync" | "stack" => 6,
                 "select" | "hand" | "pen" | "highlight" | "underline" | "note" | "present" => 11,
@@ -878,6 +903,37 @@ impl Build<'_> {
                 row.label.clone_from(title);
                 row.custom = true;
             }
+            // 跟随用户自定义的分栏入口位置；右键使用冻结目标，不依赖当前焦点。
+            if n.id == "split"
+                && self.w.is_some()
+                && let Some(id) = (match self.target.source {
+                    Source::Tab(id) => Some(id),
+                    Source::Canvas => self.target.document,
+                    _ => None,
+                })
+            {
+                if self.view.split.is_some() {
+                    rows.push(Row::simple(
+                        tr("移至另一栏"),
+                        "pair",
+                        Action::Command(Cmd::MovePane(id)),
+                    ));
+                } else {
+                    if !row.custom {
+                        row.label = tr("向右分栏").into();
+                    }
+                    rows.push(Row::simple(
+                        tr("向左分栏"),
+                        "pair",
+                        Action::Command(Cmd::SplitLeft(id)),
+                    ));
+                    rows.push(Row::simple(
+                        tr("向下分栏"),
+                        "rows",
+                        Action::Command(Cmd::SplitDown(id)),
+                    ));
+                }
+            }
             rows.push(row);
         }
         rows
@@ -957,7 +1013,14 @@ impl Build<'_> {
                 .iter()
                 .any(|r| matches!(r.action, Action::Customize(_)))
             {
-                rows.push(Row::simple(title, "settings", Action::Customize(s)));
+                let customize = Row::simple(title, "settings", Action::Customize(s));
+                if self.target.source == Source::Canvas
+                    && let Some(more) = rows.iter_mut().find(|r| r.is_more())
+                {
+                    more.children.push(customize);
+                } else {
+                    rows.push(customize);
+                }
             }
         }
         rows
@@ -967,7 +1030,6 @@ fn editor_key(id: &str) -> Option<&'static str> {
     [
         "undo",
         "redo",
-        "save",
         "save_as",
         "export",
         "crop",
@@ -1022,7 +1084,7 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
     for s in [PictureToolbar, GalleryToolbar] {
         assert_eq!(
             direct(s, &a).join(" "),
-            "tree open sort reverse reload single double spread_order slides flip_x flip_y ground confine image_info minimap edit theme borderless more"
+            "tree open sort reverse reload single double spread_order cover_page slides flip_x flip_y ground confine image_info minimap copy batch edit theme borderless more"
         );
     }
     for s in [
@@ -1065,8 +1127,8 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
         "topmost",
         "rotate_left",
         "rotate_right",
-        "thumbnails",
-        "minimap",
+        "reading",
+        "batch",
     ] {
         assert!(direct(PictureMenu, &a).iter().any(|n| n == id));
     }

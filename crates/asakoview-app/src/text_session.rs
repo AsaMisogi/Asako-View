@@ -911,7 +911,10 @@ impl WorkspaceWindow {
             self.nav.tabs.contains(old)
                 && (activate
                     || (self.nav.active != Some(*old)
-                        && !self.split.as_ref().is_some_and(|s| s.ids.contains(old))))
+                        && !self
+                            .split
+                            .as_ref()
+                            .is_some_and(|s| s.visible_ids().any(|t| t == *old))))
         });
         let keep = home.is_some_and(|old| {
             let entry = tab(cx, old);
@@ -926,11 +929,13 @@ impl WorkspaceWindow {
             // 只提交到原槽，不结束另一份正文的编辑，也不退出它所在的分栏。
             if self.nav.active == Some(home) {
                 self.finish_block(cx);
-                self.leave_split(w, cx);
             }
             let tree = tab_mut(cx, home).tree.take();
             tab_mut(cx, id).tree = tree.or(inherited);
             self.nav.replace_tab(i, id);
+            if let Some(s) = &mut self.split {
+                s.attach(id, Some(home));
+            }
             if self.nav.active == Some(home) {
                 self.nav.active = None;
             }
@@ -939,6 +944,9 @@ impl WorkspaceWindow {
             // Ctrl/＋、未保存保护、转后台的书籍，均从点击瞬间的独立快照起步。
             tab_mut(cx, id).tree = inherited;
             self.nav.append_tab(id);
+            if let Some(s) = &mut self.split {
+                s.attach(id, None);
+            }
             if keep {
                 self.notify(tr("已保留原标签的编辑，新文件在另一标签打开"), cx);
             }

@@ -150,7 +150,6 @@ impl<'a> Menu<'a> {
                 match glyph {
                     "minimap" => prefs(cx).minimap_rail,
                     "selbar" => prefs(cx).show_selection_bar,
-                    "focus" => self.owner.clean,
                     _ => false,
                 },
                 self.theme.muted,
@@ -185,7 +184,7 @@ impl<'a> Menu<'a> {
             )
             .cursor_pointer()
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
-            .active(move |d| d.bg(t.line))
+            .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
             .child(
                 mono(cx)
                     .text_color(t.muted)
@@ -245,7 +244,7 @@ impl WorkspaceWindow {
                     )
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .on_mouse_down(
                         MouseButton::Right,
                         Self::popup_row(context::Source::Recent, path.clone(), None, cx),
@@ -283,7 +282,7 @@ impl WorkspaceWindow {
                     .entry(tr("以文本打开"), "file", cx)
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.load_at(vec![path.clone()], None, tree::OpenAt::ExplicitText, w, cx)
                     }));
@@ -439,7 +438,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .when(selected, |r| r.bg(t.soft).text_color(t.accent))
                     .hover(move |r| r.bg(t.chrome))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .child(row().children(dots))
                     .child(
                         div()
@@ -776,8 +775,8 @@ fn action(
         .child(label)
         .when(live, |r| {
             r.cursor_pointer()
-                .hover(move |s| s.bg(t.canvas))
-                .active(move |s| s.bg(t.line))
+                .hover(move |s| s.bg(t.soft))
+                .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                 .on_click(cx.listener(catalog_click(cmd, cx)))
         })
 }
@@ -814,6 +813,7 @@ impl WorkspaceWindow {
         let leaf = match cmd {
             Cmd::Prefer(p) => match p {
                 Preference::EditImageWindow => "edit_image_in_new_window",
+                Preference::PictureCover => "pictures.cover_page",
                 Preference::RotationZoom => "pictures.keep_rotation_zoom",
                 Preference::FileZoom => "pictures.keep_file_zoom",
                 Preference::FitMargin => "pictures.fit_margin",
@@ -827,6 +827,7 @@ impl WorkspaceWindow {
                 _ => "",
             },
             Cmd::FollowSystemTheme => "follow_system_theme",
+            Cmd::CoverPage => "double_cover_page",
             Cmd::AutoHud => "show_hud_on_page_change",
             Cmd::Swap => "swap_wheel_zoom",
             Cmd::FreeAnchor => "free_zoom_anchor",
@@ -1110,11 +1111,13 @@ impl WorkspaceWindow {
             .child(pill)
     }
     /// 两处界面共用分段文案、状态及命令。设置的退场副本只画外观，不再接收点击。
-    fn reading_choices(&self, live: bool, compact: bool, cx: &Cx) -> Div {
+    fn reading_choices(&self, live: bool, session: Option<Spread>, cx: &Cx) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let c = prefs(cx);
         let mut rows = col().flex_none();
+        let compact = session.is_some();
+        let spread = session.unwrap_or_else(|| Spread::pages(c));
         let choices = [
             (
                 if compact {
@@ -1122,30 +1125,16 @@ impl WorkspaceWindow {
                 } else {
                     tr("PDF / 电子书排布")
                 },
-                Layout(c.page_layout),
+                Layout(spread.mode),
                 [
-                    (
-                        if compact {
-                            tr("单页视图")
-                        } else {
-                            tr("单页")
-                        },
-                        Layout(PageLayoutMode::Single),
-                    ),
-                    (
-                        if compact {
-                            tr("双页对开")
-                        } else {
-                            tr("双页")
-                        },
-                        Layout(PageLayoutMode::Double),
-                    ),
+                    (tr("单页"), Layout(PageLayoutMode::Single)),
+                    (tr("双页"), Layout(PageLayoutMode::Double)),
                 ],
                 smoke::DOUBLE,
             ),
             (
                 tr("双页顺序"),
-                Order(c.spread_order),
+                Order(spread.order),
                 [
                     (tr("左 1 右 2"), Order(SpreadOrder::LeftToRight)),
                     (tr("左 2 右 1"), Order(SpreadOrder::RightToLeft)),
@@ -1228,8 +1217,52 @@ impl WorkspaceWindow {
             .id("view-controls")
             .max_h(dims.height - top - px(26.))
             .overflow_y_scroll();
-        if caps.canvas_zoom {
+        if caps.paginated || caps.spread_layout {
+            body = body.child(self.reading_choices(true, Some(s.spread), cx).px(px(8.)));
+        }
+        if caps.spread_layout {
             body = body.child(
+                setting(tr("双页首页独立成页"))
+                    .px(px(8.))
+                    .flex_none()
+                    .h(px(34.))
+                    .child(self.switch(true, CoverPage, s.spread.cover, cx)),
+            );
+        }
+        if caps.paginated {
+            let mut gap = row().gap(px(4.));
+            for n in [0, 4, 8, 12, 16, 24] {
+                gap = gap.child(
+                    action(
+                        true,
+                        n.to_string(),
+                        Gap(n as f64),
+                        c.page_gap == n as f64,
+                        cx,
+                    )
+                    .px(px(5.))
+                    .min_w(px(26.)),
+                );
+            }
+            body = body.child(
+                setting(tr("页间距"))
+                    .px(px(8.))
+                    .flex_none()
+                    .h(px(34.))
+                    .child(gap),
+            );
+        }
+        if caps.paper_invert {
+            body = body.child(
+                setting(tr("夜间反色"))
+                    .px(px(8.))
+                    .flex_none()
+                    .h(px(34.))
+                    .child(self.switch(true, Invert, c.dark_invert, cx)),
+            );
+        }
+        if caps.canvas_zoom {
+            body = body.child(divider(t).my(px(6.))).child(
                 caption(t, tr("缩放与适配"))
                     .pl(px(8.))
                     .h(px(22.))
@@ -1271,7 +1304,7 @@ impl WorkspaceWindow {
                     .rounded(px(7.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.chrome))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .child(self.glyph(icon_id, 16., on, t.muted, cx))
                     .child(label)
                     .when(on, |r| {
@@ -1311,29 +1344,6 @@ impl WorkspaceWindow {
             }
             body = body.child(presets);
         }
-        if caps.paginated || caps.spread_layout {
-            body = body
-                .child(divider(t).my(px(6.)))
-                .child(self.reading_choices(true, true, cx).px(px(8.)));
-        }
-        if caps.spread_layout && c.page_layout == PageLayoutMode::Double {
-            body = body.child(
-                setting(tr("首页独立成页"))
-                    .px(px(8.))
-                    .flex_none()
-                    .h(px(34.))
-                    .child(self.switch(true, CoverPage, c.double_cover_page, cx)),
-            );
-        }
-        if caps.paginated {
-            body = body.child(
-                setting(tr("无缝拼接"))
-                    .px(px(8.))
-                    .flex_none()
-                    .h(px(34.))
-                    .child(self.switch(true, Seam, c.page_gap == 0., cx)),
-            );
-        }
         if caps.rotate {
             let glyph = anim::IconId("view", "rotate", 0);
             let rotate = row()
@@ -1345,7 +1355,7 @@ impl WorkspaceWindow {
                 .cursor_pointer()
                 .rounded(px(7.))
                 .hover(move |r| r.bg(t.chrome))
-                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                 .child(self.glyph(glyph, 16., false, t.muted, cx))
                 .child(tr("顺时针旋转 90°"))
                 .on_click(cx.listener(|this, _, w, cx| this.act(Rotate, w, cx)));
@@ -1373,17 +1383,6 @@ impl WorkspaceWindow {
                 SelectionBar,
                 c.show_selection_bar,
             ),
-            (tr("夜间纸面"), "night", Invert, c.dark_invert),
-            (
-                if self.clean {
-                    tr("退出纯净模式")
-                } else {
-                    tr("纯净阅读")
-                },
-                "focus",
-                Clean,
-                self.clean,
-            ),
             (tr("无边框"), "bare", Borderless, self.frame.bare),
         ] {
             if !self.supports(cmd, cx) || (cmd == Minimap && self.split.is_some()) {
@@ -1399,7 +1398,7 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.soft))
-                    .active(move |s| s.bg(t.line))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .child(icon(glyph, 16.))
                     .child(label)
                     .child(div().flex_1())
@@ -1429,7 +1428,16 @@ impl WorkspaceWindow {
             (Workspaces, tr("管理工作区"), "workspace", ""),
             (Favorites, tr("收藏夹"), "favorites", "Ctrl+D"),
             (Borderless, tr("切换无边框"), "borderless", "F10"),
-            (Split(None), tr("切换分栏对照"), "split", "Ctrl+\\"),
+            (
+                Split(None),
+                if self.split.is_some() {
+                    tr("退出分栏")
+                } else {
+                    tr("向右分栏")
+                },
+                "split",
+                "Ctrl+\\",
+            ),
             (LockWindow, tr("切换固定窗口位置"), "lock", ""),
             (Topmost, tr("切换窗口置顶"), "topmost", ""),
             (SvgPreview, tr("预览 SVG 图片"), "svg preview", ""),
@@ -1500,8 +1508,8 @@ impl WorkspaceWindow {
             (
                 BarsToggle,
                 tr("收起 / 展开工具栏与底栏"),
-                "bars",
-                "Ctrl+Shift+B",
+                "bars F11",
+                "Ctrl+Shift+B / F11",
             ),
             (Swap, tr("反转滚轮行为"), "swap wheel zoom", ""),
             (Mods, tr("管理插件 / Mod"), "plugin manager", ""),
@@ -1516,6 +1524,30 @@ impl WorkspaceWindow {
             (Invert, tr("切换夜间纸面"), "night invert", ""),
             (Seam, tr("切换无缝拼接"), "gap seamless", ""),
         ];
+        // 分栏命令是窗口操作，空白主页也必须能退出、换向或移到另一栏。
+        if let Some(id) = self.nav.active {
+            if let Some(s) = &self.split {
+                items.extend([
+                    (MovePane(id), tr("移至另一栏"), "move pane", ""),
+                    (LinkPanes, tr("同步滚动"), "sync scroll", ""),
+                    (
+                        StackPanes,
+                        if s.stacked {
+                            tr("左右分栏")
+                        } else {
+                            tr("上下分栏")
+                        },
+                        "stack panes",
+                        "",
+                    ),
+                ]);
+            } else {
+                items.extend([
+                    (SplitLeft(id), tr("向左分栏"), "split left", ""),
+                    (SplitDown(id), tr("向下分栏"), "split down", ""),
+                ]);
+            }
+        }
         let mode;
         if let Some(id) = self.nav.reading() {
             mode = tab(cx, id).mode_command();
@@ -1655,7 +1687,6 @@ impl WorkspaceWindow {
                     "",
                 ),
                 (Side, tr("切换侧边栏"), "sidebar", ""),
-                (Clean, tr("纯净阅读"), "focus", "F11"),
                 (Hand(true), tr("抓手平移"), "hand", "H"),
                 (Hand(false), tr("划词选择"), "select", "V"),
             ]);
@@ -1767,8 +1798,8 @@ impl WorkspaceWindow {
                     .when(snapshot.choice == i, |r| r.bg(t.soft).text_color(t.accent))
                     .when(live, |r| {
                         r.cursor_pointer()
-                            .hover(move |s| s.bg(t.canvas))
-                            .active(move |s| s.bg(t.line))
+                            .hover(move |s| s.bg(t.soft))
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .on_click(cx.listener({
                                 let target = target.clone();
                                 let run = catalog_click(cmd, cx);

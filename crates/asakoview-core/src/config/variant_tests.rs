@@ -107,10 +107,9 @@ fn templates_and_node_inheritance() -> Result<()> {
                 "flip_x",
                 "flip_y",
                 "image_info",
-                "fit_window",
-                "fit_width",
-                "thumbnails",
-                "minimap",
+                "edit",
+                "batch",
+                "reading",
             ] {
                 assert!(
                     nodes
@@ -137,6 +136,8 @@ fn templates_and_node_inheritance() -> Result<()> {
                 "image_info",
                 "minimap",
                 "edit",
+                "copy",
+                "batch",
                 "theme",
                 "borderless",
             ] {
@@ -430,4 +431,39 @@ fn workspace_v1_v2_import_targets_current_parent_only() -> Result<()> {
     assert_ne!(c.workspaces[0].id, c.workspaces[1].id);
     assert_eq!(c.ordinary, original);
     Ok(())
+}
+
+#[test]
+fn reader_defaults_keep_explicit_minimap_and_compact_menus() {
+    let fresh: PicturePrefs = serde_json::from_str("{}").unwrap();
+    let old: PicturePrefs = serde_json::from_str(r#"{"minimap":false}"#).unwrap();
+    assert!(fresh.minimap && !old.minimap && !old.cover_page);
+    for &surface in workbench::SURFACES {
+        let nodes = resolve_surface(&Default::default(), &Default::default(), surface);
+        assert!(!nodes.iter().any(|n| n.id == "clean"));
+        let direct = |id| {
+            nodes
+                .iter()
+                .any(|n| n.id == id && n.visible && n.parent.is_empty())
+        };
+        if matches!(surface, PictureMenu | GalleryMenu) {
+            for id in ["minimap", "thumbnails", "fit_window", "fit_width"] {
+                assert!(nodes.iter().any(|n| n.id == id && n.parent == "more"));
+            }
+        }
+        if matches!(
+            surface,
+            PdfMenu | PageMenu | TextMenu | OfficeMenu | EbookMenu | PresentationMenu
+        ) {
+            assert!(direct("reading"));
+        }
+        if surface == EditorToolbar {
+            assert!(direct("save_as") && direct("export"));
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|n| matches!(n.id.as_str(), "topmost" | "lock_window" | "save"))
+            );
+        }
+    }
 }

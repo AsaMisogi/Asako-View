@@ -37,6 +37,7 @@ pub struct Reading {
     pub(super) menu: Option<formatting::Menu>,
     pub(super) code_layouts: RefCell<HashMap<usize, code::Layout>>,
     pressed: Option<(u64, Follow)>,
+    vertical_gesture: Option<(usize, Instant)>,
     pub(super) focused: Option<usize>,
     returns: HashMap<usize, usize>,
     pub(super) flash: Option<(usize, Instant)>,
@@ -70,6 +71,7 @@ impl Reading {
         self.menu = None;
         self.viewer = None;
         self.pressed = None;
+        self.vertical_gesture = None;
         self.focused = None;
         self.target = None;
         self.regions.borrow_mut().clear();
@@ -127,31 +129,46 @@ impl Reading {
             .scale(power.clamp(-0.6, 0.6).exp(), p - center);
         true
     }
-    pub fn wheel(&mut self, p: Point<Pixels>, delta: Point<Pixels>, shift: bool) -> bool {
+    pub fn wheel(
+        &mut self,
+        p: Point<Pixels>,
+        delta: Point<Pixels>,
+        shift: bool,
+        now: Instant,
+    ) -> bool {
+        const EDGE_PAUSE: Duration = Duration::from_millis(240);
         let regions = self.regions.borrow();
         let Some(hit) = regions
             .iter()
             .rev()
-            .find(|r| r.action.is_none() && r.bounds.contains(&p))
+            .find(|r| r.action.is_none() && r.limit != (0., 0.) && r.bounds.contains(&p))
         else {
+            self.vertical_gesture = None;
             return false;
         };
         let at = hit.raw.start;
         let (x, y) = hit.limit;
-        let dx = if shift && delta.x == px(0.) {
-            delta.y
-        } else {
-            delta.x
-        };
-        let item = self.local.entry(at).or_default();
-        if x > 0. && dx != px(0.) {
-            item.x = (item.x - f32::from(dx)).clamp(0., x);
+        // 同一次惯性滚动中可能夹着零位移或纯横向事件，它们不延长也不打断保护。
+        self.vertical_gesture = self.vertical_gesture.filter(|(block, last)| {
+            *block == at && y > 0. && now.saturating_duration_since(*last) < EDGE_PAUSE
+        });
+        let dx = f32::from(delta.x);
+        let dy = f32::from(delta.y);
+        // 触控板常同时发两轴；微小横向抖动不能劫持竖滚。横向到头仍消费整包。
+        if x > 0. && (shift || dx != 0. && dx.abs() >= dy.abs()) {
+            let dx = if shift && dy.abs() > dx.abs() { dy } else { dx };
+            let item = self.local.entry(at).or_default();
+            item.x = (item.x.min(x) - dx).clamp(0., x);
             return true;
         }
-        if !shift && y > 0. && self.focused == Some(at) {
-            let next = (item.y - f32::from(delta.y)).clamp(0., y);
-            if next != item.y {
+        if !shift && y > 0. && dy != 0. {
+            let item = self.local.entry(at).or_default();
+            let current = item.y.min(y);
+            let next = (current - dy).clamp(0., y);
+            // 只保护刚刚滚到边界的同一手势；每个惯性尾包续期，停顿后立即交还整页。
+            if next != current || self.vertical_gesture.is_some() {
                 item.y = next;
+                self.vertical_gesture = Some((at, now));
                 return true;
             }
         }
@@ -431,6 +448,26 @@ impl Painter<'_> {
             .w(px(width))
             .overflow_hidden()
             .child(child.flex_none().w(px(total)).ml(px(-offset)));
+        let d = if limit > 0.5 && matches!(b.kind, BlockKind::Table { .. }) {
+            col()
+                .child(d)
+                .child(self.scrollbar(
+                    b.source_range.start,
+                    gpui::Axis::Horizontal,
+                    width,
+                    limit,
+                    offset,
+                ))
+                .child(
+                    row()
+                        .justify_center()
+                        .text_size(ui_size(12.))
+                        .text_color(self.fmt.t.muted)
+                        .child("↔  Shift + 滚轮横向滚动"),
+                )
+        } else {
+            d
+        };
         self.region(d, b.source_range.clone(), None, (limit, 0.))
     }
 }
@@ -550,22 +587,60 @@ mod tests {
         assert_eq!(d.pan, Point::default());
         assert!(!state.local(5).source);
     }
-    #[test]
-    fn focused_wheel_and_edges() {
-        let mut state = Reading::default();
-        let p = point(px(8.), px(8.));
+    fn scroll_region(limit: (f32, f32)) -> Reading {
+        let state = Reading::default();
         state.regions.borrow_mut().push(Region {
             bounds: Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
             raw: 5..25,
             action: None,
-            limit: (50., 60.),
+            limit,
         });
+        state
+    }
+    #[test]
+    fn hover_scroll_absorbs_inertia_until_a_pause_at_either_edge() {
+        let mut state = scroll_region((50., 60.));
+        let p = point(px(8.), px(8.));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let down = point(px(0.5), px(-30.5));
+        assert!(state.wheel(p, down, false, start));
+        assert_eq!(state.focused, None);
+        assert_eq!(state.local(5).y, 30.5);
+        assert_eq!(state.local(5).x, 0.);
+        for ms in [20, 80, 200, 410, 640] {
+            assert!(state.wheel(p, down, false, time(ms)));
+            assert_eq!(state.local(5).y, 60.);
+            state.wheel(p, Point::default(), false, time(ms + 1));
+        }
+        assert!(!state.wheel(p, down, false, time(880)));
+        let up = point(px(0.), px(100.));
+        assert!(state.wheel(p, up, false, time(890)));
+        assert_eq!(state.local(5).y, 0.);
+        assert!(state.wheel(p, up, false, time(900)));
+        assert!(!state.wheel(point(px(101.), px(8.)), up, false, time(901)));
+        assert!(!state.wheel(p, up, false, time(902)));
+    }
+    #[test]
+    fn short_and_expanded_blocks_pass_vertical_wheels_but_keep_horizontal_edges() {
+        let p = point(px(8.), px(8.));
+        let now = Instant::now();
         let down = point(px(0.), px(-60.));
-        assert!(!state.wheel(p, down, false));
-        assert!(state.wheel(p, down, true));
-        assert_eq!(state.local(5).x, 50.);
-        state.focused = Some(5);
-        assert!(state.wheel(p, down, false));
-        assert!(!state.wheel(p, down, false));
+        assert!(!scroll_region((0., 0.)).wheel(p, down, false, now));
+        for height in [0., 100.] {
+            let mut state = scroll_region((50., height));
+            if height == 0. {
+                assert!(!state.wheel(p, down, false, now));
+            }
+            for _ in 0..2 {
+                assert!(state.wheel(p, down, true, now));
+                assert_eq!(state.local(5).x, 50.);
+                assert!(state.wheel(p, point(px(-1.), px(0.)), false, now));
+                assert_eq!(state.local(5).y, 0.);
+            }
+            assert!(state.wheel(p, point(px(12.5), px(-1.)), false, now));
+            assert_eq!(state.local(5).x, 37.5);
+            assert_eq!(state.local(5).y, 0.);
+        }
     }
 }

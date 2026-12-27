@@ -6,7 +6,7 @@ use md::{CodeLine, CodeMetadata};
 
 #[derive(Default)]
 pub(super) struct Layout {
-    spec: (u32, u32, bool),
+    spec: (u32, u32, bool, gpui::SharedString),
     /// 前缀行高只记录实际发生折行的逻辑行。未测量行先按一行，占位不丢文字。
     extra: std::collections::BTreeMap<usize, usize>,
     width: f32,
@@ -38,6 +38,21 @@ fn preview(lines: usize, h: f32, viewport: f32) -> usize {
 }
 fn sticky(top: Pixels, bottom: Pixels, viewport: Pixels, h: Pixels) -> Pixels {
     viewport.max(top).min((bottom - h).max(top))
+}
+fn reveal_x(current: f32, view: f32, limit: f32, start: f32, end: f32) -> f32 {
+    let left = start.min(end);
+    let right = start.max(end);
+    if left >= current && right <= current + view {
+        return current;
+    }
+    // 保留命中前的一小段上下文，跨整屏的选区优先显示开头。
+    let context = (view * 0.15).min(48.);
+    let next = if left < current {
+        (left - context).max(right - view)
+    } else {
+        right + context - view
+    };
+    next.min(left).clamp(0., limit)
 }
 fn map(line: &CodeLine) -> Spans {
     line.pieces
@@ -227,7 +242,11 @@ impl Painter<'_> {
                             .button(
                                 "mermaid-zoom",
                                 at,
-                                if width < 400. { "⤢" } else { tr("全屏放大") },
+                                if width < 400. {
+                                    "⤢"
+                                } else {
+                                    tr("全屏放大")
+                                },
                                 move |s| s.reading.viewer = Some(media::Viewer::new(zoom.clone())),
                             )
                             .tooltip(|_, cx| cx.new(|_| Tip::text(tr("全屏放大").into())).into());
@@ -305,15 +324,59 @@ impl Painter<'_> {
                 .children(zoom_row)
                 .child(d);
         }
+        let mut reveal = None;
         let (rows, full_width) = {
             let mut cache = self.reading().code_layouts.borrow_mut();
             let layout = cache.entry(at).or_default();
-            let spec = (inner.to_bits(), em.to_bits(), prefs.wrap);
+            let measure = |line: &CodeLine| {
+                let text = &code[line.code.clone()];
+                let runs = syntax(text, lang, &mut HighlightState::default(), &fmt.mono, t);
+                self.w
+                    .text_system()
+                    .shape_line(text.to_owned().into(), px(em), &runs, None)
+            };
+            let spec = (inner.to_bits(), em.to_bits(), prefs.wrap, fmt.mono.clone());
             if spec != layout.spec {
                 *layout = Layout {
                     spec,
                     ..Default::default()
                 };
+                // 长行可能在预览之外。只预量一个候选，混排字体由实际经过的行继续校正。
+                if !prefs.wrap
+                    && let Some(line) = meta.lines.iter().max_by_key(|line| line.code.len())
+                    && !line.code.is_empty()
+                {
+                    layout.width = f32::from(measure(line).width) + 2.;
+                }
+            }
+            // 外层列表只负责纵向定位；尚未进入虚拟绘制区的查找目标也要横向可见。
+            if self.flow.reveal && !prefs.wrap && (hit || self.editing) {
+                let range = self.flow.range();
+                let i = meta
+                    .lines
+                    .partition_point(|line| line.raw.end < range.start);
+                if let Some(line) = meta.lines.get(i).filter(|l| l.raw.start <= range.start) {
+                    let shaped = measure(line);
+                    let pos = |byte: usize| {
+                        let index = line.pieces.iter().find(|p| byte <= p.raw.end).map_or(
+                            line.code.len(),
+                            |p| {
+                                p.code.start - line.code.start
+                                    + byte.saturating_sub(p.raw.start).min(p.code.len())
+                            },
+                        );
+                        f32::from(shaped.x_for_index(index))
+                    };
+                    layout.width = layout.width.max(f32::from(shaped.width) + 2.);
+                    let limit = (layout.width - inner).max(0.);
+                    reveal = Some(reveal_x(
+                        prefs.x.min(limit),
+                        inner,
+                        limit,
+                        pos(range.start),
+                        pos(range.end),
+                    ));
+                }
             }
             (layout.row(meta.lines.len()).max(1), layout.width)
         };
@@ -338,16 +401,11 @@ impl Painter<'_> {
         } else {
             shown as f32 * h
         };
-        let y = if open {
-            0.
-        } else {
-            (prefs.y / h).round().min((rows - shown) as f32) * h
-        };
-        let x = if prefs.wrap {
-            0.
-        } else {
-            prefs.x.min((full_width - inner).max(0.))
-        };
+        let max_y = (rows - shown) as f32 * h;
+        let max_x = (full_width - inner).max(0.);
+        // 与滑块保持同一个像素坐标；触控板的小步长不能吸附到整行。
+        let y = prefs.y.min(max_y);
+        let x = reveal.unwrap_or_else(|| prefs.x.min(max_x));
         let wrap = prefs.wrap;
         header = header.child(
             self.button(
@@ -425,11 +483,13 @@ impl Painter<'_> {
                     .first((visible / h) as usize, meta.lines.len())
                     .saturating_sub(1);
                 let offset = h * layout.row(first) as f32 - y;
-                let mut remaining = if open {
-                    f32::from(viewport.size.height).max(720.) + 3. * h
+                // 上一逻辑行可能自身折了几百行，不能把它占用的离屏高度算进可见预算。
+                let end = if open {
+                    visible + f32::from(viewport.size.height).max(720.) + 2. * h
                 } else {
-                    h * (shown + 2) as f32
+                    y + height + h
                 };
+                let mut remaining = end - h * layout.row(first) as f32;
                 let painter = Painter {
                     fmt: &fmt,
                     flow: &s.flow,
@@ -518,6 +578,12 @@ impl Painter<'_> {
                 }
                 if let Some((mut el, changed, target)) = view {
                     el.paint(w, cx);
+                    if reveal.is_some()
+                        && x != prefs.x
+                        && let Some(s) = tab_mut(cx, id).text_mut()
+                    {
+                        s.reading.local.entry(at).or_default().x = x;
+                    }
                     if changed {
                         w.refresh();
                     }
@@ -535,23 +601,36 @@ impl Painter<'_> {
         )
         .w(px(inner))
         .h(px(height));
+        // 两条轨道只占原有内边距，不覆盖末行、折叠按钮或彼此的点击区域。
         card = card.child(
             div()
-                .mx(px(13.))
-                .my(px(12.))
-                .overflow_hidden()
-                .flex_none()
                 .relative()
-                .child(body)
-                .when(!open, |d| {
-                    let bg = mix(t.chrome, t.surface, 0.32);
-                    d.child(div().absolute().bottom_0().w_full().h(px(h * 1.15)).bg(
-                        gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(gpui::Rgba { a: 0., ..bg }, 0.),
-                            gpui::linear_color_stop(gpui::Rgba { a: 0.88, ..bg }, 1.),
-                        ),
-                    ))
+                .flex_none()
+                .w_full()
+                .px(px(13.))
+                .py(px(12.))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .w(px(inner))
+                        .h(px(height))
+                        .child(body),
+                )
+                .when(max_y > 0., |d| {
+                    d.child(
+                        self.scrollbar(at, gpui::Axis::Vertical, height, max_y, y)
+                            .absolute()
+                            .right_0()
+                            .top(px(12.)),
+                    )
+                })
+                .when(max_x > 0., |d| {
+                    d.child(
+                        self.scrollbar(at, gpui::Axis::Horizontal, inner, max_x, x)
+                            .absolute()
+                            .bottom_0()
+                            .left(px(13.)),
+                    )
                 }),
         );
         if active && let Some(end) = meta.fence.as_ref().and_then(|f| f.closing.clone()) {
@@ -614,12 +693,7 @@ impl Painter<'_> {
             .absolute()
             .inset_0(),
         );
-        self.region(
-            card,
-            b.source_range.clone(),
-            None,
-            ((full_width - inner).max(0.), (rows - shown) as f32 * h),
-        )
+        self.region(card, b.source_range.clone(), None, (max_x, max_y))
     }
 }
 
@@ -630,4 +704,12 @@ fn preview_and_sticky() {
     assert_eq!(preview(20_000, 24., 400.), 5);
     assert_eq!(sticky(px(-210.), px(92.), px(0.), px(36.)), px(0.));
     assert_eq!(sticky(px(-210.), px(20.), px(0.), px(36.)), px(-16.));
+}
+
+#[test]
+fn search_scrolls_only_as_far_as_needed_inside_wide_code() {
+    assert_eq!(reveal_x(100., 320., 800., 130., 220.), 100.);
+    assert_eq!(reveal_x(0., 320., 800., 1050., 1118.), 800.);
+    assert_eq!(reveal_x(800., 320., 800., 4., 32.), 0.);
+    assert_eq!(reveal_x(0., 320., 800., 400., 930.), 400.);
 }

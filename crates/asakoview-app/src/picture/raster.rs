@@ -657,11 +657,11 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
     // 但不给在线解析器额外授予预取配额；读过的纹理按原规则在真翻到时取回。
     let ahead = p
         .turns
-        .ahead(len, if p.double() { 2 } else { 1 })
+        .ahead(len, p.spread)
         .filter(|_| !p.window_hidden && !p.network_pages());
     if let Some(index) = ahead {
         edges[0] = Some(&p.files[index]);
-        if p.double() {
+        if p.paired(index) {
             edges[1] = p.files.get(index + 1);
         }
     } else if prefetch && p.network_pages() {
@@ -688,7 +688,8 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         };
     } else if prefetch && p.double() && count < len {
         let next = p.neighbour(p.forward || fast, 1);
-        edges = next_pair(next, len).map(|i| i.map(|i| &p.files[i]));
+        edges = next_pair(next, if p.paired(next) { len } else { next + 1 })
+            .map(|i| i.map(|i| &p.files[i]));
     } else if prefetch && count < len {
         let next = (p.index + count) % len;
         let other = if fast {

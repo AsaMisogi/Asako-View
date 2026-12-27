@@ -98,7 +98,7 @@ impl WorkspaceWindow {
             .when(enabled, |b| {
                 b.cursor_pointer()
                     .hover(move |s| s.bg(mix(t.chrome, t.ink, 0.09)))
-                    .active(move |s| s.bg(t.line))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.open_external_image(id, pic(cx, id).path.clone(), w, cx)
                     }))

@@ -2,6 +2,9 @@
 //! 悬浮活动签只改变显示位置，逻辑序号永远指向原始 tabs。
 use super::*;
 use chrome_layout::Rect;
+pub(super) const DRAG_WIDTH: f32 = 80.;
+pub(super) const TAB_TOP: f32 = 10.;
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct TitleMetrics {
     pub left: f32,
@@ -14,20 +17,35 @@ pub(crate) struct TitleMetrics {
     pub workspace: f32,
 }
 impl TitleMetrics {
+    // 紧凑标题优先保留系统按钮和原生拖窗区，其余按净预算逐个加入。
+    pub fn compact_system(width: f32) -> (usize, f32) {
+        if width < 160. {
+            (2, ((width - 64.) / 2.).clamp(24., 32.))
+        } else if width < 390. {
+            (3, 32.)
+        } else {
+            (3, 46.)
+        }
+    }
+    pub fn compact_budget(width: f32) -> f32 {
+        let (count, key) = Self::compact_system(width);
+        (width - key * count as f32 - DRAG_WIDTH).max(0.)
+    }
+
     pub fn measure(width: f32, named: bool, update: bool, trial: bool) -> Self {
         let k = ((width - 660.) / 240.).clamp(0., 1.);
         let key = 26. + 4. * k;
         let system = 30. + 16. * k;
         let extras = (u8::from(update) + u8::from(trial)) as f32;
-        let base = width - (key * 3. + 48.) - (6. * key + 6. + system * 3. + 64.);
+        let base = width - (key * 3. + 48.) - (6. * key + 6. + system * 3. + DRAG_WIDTH);
         // 更新/试读在预算吃紧时先缩为图标；工作区名称不能挤掉活动签。
         let named = named && width >= 900. && base - 78. - extras * 24. >= 204.;
         let badge = (24. + 88. * k)
             .min(((base - if named { 78. } else { 0. } - 204.) / extras.max(1.)).max(24.));
         let workspace = if named { 120. } else { 42. };
         let left = key * 3. + workspace + 6.;
-        // 加号、全部标签、四个固定动作、系统键与两个可选徽标之外始终留足 64。
-        let right = 6. * key + 6. + system * 3. + badge * extras + 64.;
+        // 加号、全部标签、四个固定动作、系统键与两个可选徽标之外始终留足 80。
+        let right = 6. * key + 6. + system * 3. + badge * extras + DRAG_WIDTH;
         Self {
             left,
             slots: (width - left - right).max(0.),
@@ -44,6 +62,7 @@ impl TitleMetrics {
 pub enum Item {
     Tab(TabId),
     Header(GroupId),
+    Pane(usize),
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
@@ -116,8 +135,10 @@ impl StripLayout {
             i = end;
         }
         if !vertical && minimum > view.w {
-            view.x += 24.;
-            view.w = (view.w - 48.).max(0.);
+            // 双徽标与极窄横栏同时出现时，箭头先让出几像素，活动签始终保留 112。
+            let arrow = ((view.w - 112.) / 2.).clamp(0., 24.);
+            view.x += arrow;
+            view.w -= 2. * arrow;
         }
         // 先按同一水位压缩普通签，活动签保底。组头在 52..112 之间参与分配。
         let span = if vertical { view.h } else { view.w };
@@ -176,6 +197,112 @@ impl StripLayout {
             max,
             active,
         }
+    }
+    /// 分栏的横签与竖签仍复用同一套槽位、裁剪和滚轮逻辑。横签保留关闭键的
+    /// 最小空间；竖签使用同一滚动容器，栏头不占标签序号，也不改变已有颜色组。
+    pub fn pane_strip(
+        split: &split::Split,
+        pane: Option<usize>,
+        view: Rect,
+        offset: f32,
+        reveal: bool,
+    ) -> Self {
+        let vertical = pane.is_none();
+        let span = if vertical { view.h } else { view.w };
+        let mut start = 0.;
+        let mut slots = Vec::new();
+        let mut selected = None;
+        for (i, p) in split.panes.iter().enumerate() {
+            if pane.is_some_and(|n| n != i) {
+                continue;
+            }
+            if vertical {
+                slots.push(Slot {
+                    item: Item::Pane(i),
+                    start,
+                    length: 28.,
+                    index: 0,
+                    end: 0,
+                });
+                start += 28.;
+            }
+            let length = if vertical {
+                34.
+            } else {
+                (span / p.tabs.len() as f32)
+                    .clamp(104., 200.)
+                    .min(span.max(1.))
+            };
+            for (index, &id) in p.tabs.iter().enumerate() {
+                if id == p.active && (!vertical || split.active == i) {
+                    selected = Some((start, length));
+                }
+                slots.push(Slot {
+                    item: Item::Tab(id),
+                    start,
+                    length,
+                    index,
+                    end: index + 1,
+                });
+                start += length;
+            }
+        }
+        let max = (start - span).max(0.);
+        let mut offset = offset.clamp(0., max);
+        if reveal && let Some((x, len)) = selected {
+            offset = offset.min(x).max(x + len - span).clamp(0., max);
+        }
+        Self {
+            view,
+            vertical,
+            slots,
+            offset,
+            max,
+            active: None,
+        }
+    }
+    /// 横签的栏号由外框确定，竖签取所在栏头。返回的缝隙是栏内下标，
+    /// 不能用窗口全局下标（左栏末尾和右栏开头在全局会重合）。
+    pub fn pane_hit(&self, p: Point<Pixels>, pane: Option<usize>) -> Option<(usize, usize)> {
+        let a = self.coord(p) + self.offset;
+        let slot = self.slots.partition_point(|s| s.start + s.length <= a);
+        let s = self.slots.get(slot).or_else(|| self.slots.last())?;
+        let i = pane.or_else(|| {
+            self.slots[..(slot + 1).min(self.slots.len())]
+                .iter()
+                .rev()
+                .find_map(|s| {
+                    if let Item::Pane(i) = s.item {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+        })?;
+        Some((
+            i,
+            if a < s.start + s.length * 0.5 {
+                s.index
+            } else {
+                s.end
+            },
+        ))
+    }
+    pub fn pane_line(&self, pane: usize, index: usize) -> f32 {
+        let first = if self.vertical {
+            self.slots
+                .iter()
+                .position(|s| s.item == Item::Pane(pane))
+                .unwrap_or_default()
+                + 1
+        } else {
+            0
+        };
+        let pos = self.slots.get(first + index).map_or_else(
+            || self.slots.last().map_or(0., |s| s.start + s.length),
+            |s| s.start,
+        );
+        (pos - self.offset).clamp(0., self.span())
     }
     pub fn span(&self) -> f32 {
         if self.vertical {
@@ -298,6 +425,15 @@ impl StripLayout {
 mod tests {
     use super::*;
     #[test]
+    fn compact_controls_leave_native_drag_space() {
+        for width in 112..660 {
+            let w = width as f32;
+            let (n, key) = TitleMetrics::compact_system(w);
+            let space = w - n as f32 * key - TitleMetrics::compact_budget(w);
+            assert!(space >= if w >= 176. { DRAG_WIDTH } else { 64. });
+        }
+    }
+    #[test]
     fn pressure_matrix_keeps_drag_region_and_sticky_close() {
         for width in [660., 720., 899., 900., 1024., 1160., 1280., 1440., 1920.] {
             for n in [0, 1, 5, 10, 25, 50, 100] {
@@ -310,7 +446,7 @@ mod tests {
                         - 6.
                         - 3. * m.system
                         - if badges { 2. * m.badge } else { 0. };
-                    assert!((drag - 64.).abs() < 0.01);
+                    assert!((drag - DRAG_WIDTH).abs() < 0.01);
                     let mut nav = Navigation::new(None);
                     for i in 0..n {
                         nav.append_tab(i);
@@ -340,6 +476,7 @@ mod tests {
                             assert!(l.view.w >= 0. && l.view.w <= m.slots);
                             for s in &l.slots {
                                 match s.item {
+                                    Item::Pane(_) => unreachable!(),
                                     Item::Header(_) => assert!((52.0..=112.0).contains(&s.length)),
                                     Item::Tab(id) => assert!(
                                         s.length >= if nav.active == Some(id) { 112. } else { 44. }
@@ -405,4 +542,35 @@ mod tests {
         assert_eq!(l.hit(&nav, p, true).unwrap().join, None);
         assert_eq!(l.tab_bounds(4).unwrap().top(), px(148.));
     }
+}
+
+#[test]
+fn split_horizontal_and_vertical_hits_are_pane_local() {
+    let mut nav = Navigation::new(Some(1));
+    nav.tabs.extend([2, 3, 4]);
+    let mut split = split::Split::from_nav(&nav);
+    split.insert_column(1, 1, false);
+    let view = Rect {
+        x: 44.,
+        y: 78.,
+        w: 360.,
+        h: 32.,
+    };
+    let left = StripLayout::pane_strip(&split, Some(0), view, 0., true);
+    let right = StripLayout::pane_strip(&split, Some(1), Rect { x: 450., ..view }, 0., true);
+    assert_eq!(
+        left.pane_hit(point(px(400.), px(91.)), Some(0)),
+        Some((0, 3))
+    );
+    assert_eq!(
+        right.pane_hit(point(px(456.), px(91.)), Some(1)),
+        Some((1, 0))
+    );
+    assert!(left.tab_bounds(1).is_none() && right.tab_bounds(2).is_none());
+    let rail = StripLayout::pane_strip(&split, None, Rect { h: 350., ..view }, 0., true);
+    assert_eq!(rail.slots[0].item, Item::Pane(0));
+    assert_eq!(rail.slots[4].item, Item::Pane(1));
+    assert_eq!(rail.pane_hit(point(px(80.), px(220.)), None), Some((1, 0)));
+    assert_eq!(rail.pane_line(0, 3), 130.);
+    assert_eq!(rail.pane_line(1, 0), 158.);
 }

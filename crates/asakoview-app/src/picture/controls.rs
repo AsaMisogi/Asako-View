@@ -71,7 +71,7 @@ pub(super) fn chip(
         .text_color(if selected { t.accent } else { t.ink })
         .when(selected, |b| b.bg(t.soft).font_weight(FontWeight::SEMIBOLD))
         .hover(move |s| s.bg(t.chrome).text_color(t.accent))
-        .active(move |s| s.bg(t.line))
+        .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
         .child(label.into())
 }
 pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
@@ -100,7 +100,6 @@ pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
 fn reserved(key: &str) -> Option<&'static str> {
     Some(match key {
         "f10" => tr("切换无边框"),
-        "f11" | "ctrl+shift+f" => tr("纯净阅读"),
         "f5" => tr("重新加载图片与文件夹"),
         "space" => tr("播放或暂停动图"),
         "ctrl+k" => tr("命令面板"),
@@ -117,7 +116,7 @@ fn reserved(key: &str) -> Option<&'static str> {
         "ctrl+c" => tr("复制图片"),
         "ctrl+d" => tr("收藏夹"),
         "ctrl+\\" | "ctrl+backslash" => tr("切换分栏"),
-        "ctrl+shift+b" => tr("收起或展开工具栏与底栏"),
+        "f11" | "ctrl+shift+f" | "ctrl+shift+b" => tr("收起或展开工具栏与底栏"),
         "ctrl+shift+e" => tr("文件树"),
         "ctrl+g" => tr("跳转页码"),
         "ctrl+f" => tr("查找"),
@@ -313,9 +312,47 @@ impl WorkspaceWindow {
                     ),
             ),
         );
-        // 适应边距和保持倍率放在同一组，避免分散在颜色管理、快捷键两端。
-        card = card.child(fit_margin);
+        // 这里只改新标签的默认排布；工具栏切换只影响正在阅读的那份。
+        let mut layout = row().gap_1();
+        for (mode, label) in [
+            (PageLayoutMode::Single, tr("单页")),
+            (PageLayoutMode::Double, tr("双页")),
+        ] {
+            layout = layout.child(
+                chip(format!("picture-{mode:?}"), label, mode == p.layout, t).when(live, |r| {
+                    r.on_click(cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.layout = mode)))
+                }),
+            );
+        }
+        let mut order = row().gap_1();
+        for (direction, label) in [
+            (SpreadOrder::LeftToRight, tr("左 → 右")),
+            (SpreadOrder::RightToLeft, tr("右 → 左")),
+        ] {
+            order = order.child(
+                chip(
+                    format!("picture-{direction:?}"),
+                    label,
+                    direction == p.order,
+                    t,
+                )
+                .when(live, |r| {
+                    r.on_click(
+                        cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.order = direction)),
+                    )
+                }),
+            );
+        }
+        card = card
+            .child(fit_margin)
+            .child(row().justify_between().child(tr("图片布局")).child(layout))
+            .child(row().justify_between().child(tr("双页顺序")).child(order));
         for (title, pref, enabled) in [
+            (
+                tr("双页首页独立成页"),
+                Preference::PictureCover,
+                p.cover_page,
+            ),
             (
                 tr("旋转时保持缩放"),
                 Preference::RotationZoom,
@@ -439,7 +476,7 @@ impl WorkspaceWindow {
         let r = p.index as f32 / n.saturating_sub(1).max(1) as f32;
         let rtl = p.right_to_left();
         let strip = self.picture_track(id, 0, r, rtl, cx);
-        let index = track::label(p.index, n, p.double());
+        let index = track::label(p.index, n, p.paired(p.index));
         let digits = n.ilog10() + 1;
         let chars = if p.double() {
             3 * digits + 4

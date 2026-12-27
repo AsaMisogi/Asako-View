@@ -1,4 +1,4 @@
-//! 每栏引用一个现有标签；调整宽度只改相邻两栏，不复制正文、历史、动画或缓存。
+//! 每栏独立管理标签顺序及当前页，文档仍由窗口统一持有；调整宽度只改相邻两栏，不复制正文、历史、动画或缓存。
 use super::*;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 const GAP: f32 = 6.;
@@ -9,7 +9,8 @@ struct Position {
     x: f64,
     y: f64,
     zoom: f64,
-    page: Option<usize>,
+    // 翻页模式同时记录页码和总页数，给连续滚动的另一侧换算比例。
+    page: Option<(usize, usize)>,
     picture: bool,
 }
 impl Position {
@@ -34,31 +35,226 @@ impl Position {
                 picture: false,
             });
         }
-        let s = e.pdf()?;
+        Some(Self::pdf(e.pdf()?))
+    }
+    fn pdf(s: &DocumentSession) -> Self {
         let v = s.displayed();
         let b = s.extent(v.zoom());
         let (min, span) = motion::limits(b.height, s.dimensions.1);
-        Some(Self {
+        Self {
             x: (v.scroll_x - b.x) / b.width.max(1.),
             y: (v.scroll_y - b.y - min) / span.max(1.),
             zoom: v.zoom(),
-            page: s.paged,
+            page: s.paged.map(|i| (i, s.meta.pages.len())),
             picture: false,
-        })
+        }
     }
 }
+
+/// 用增量而非强制对齐绝对位置，允许两份文档从不同章节开始对照。
+struct Movement {
+    dx: f64,
+    dy: f64,
+    pages: isize,
+    page_fraction: f64,
+    // 连续文档驱动逐页 PDF 时，对两端位置分别取整，不能把每帧小位移都舍为零。
+    progress: Option<(f64, f64)>,
+    scale: f64,
+}
+impl Movement {
+    fn between(last: Position, pos: Position) -> Option<Self> {
+        if last.picture != pos.picture || last.page.is_some() != pos.page.is_some() {
+            return None;
+        }
+        let pages = pos
+            .page
+            .zip(last.page)
+            .map_or(0, |((a, _), (b, _))| a as isize - b as isize);
+        // 翻页后页内纵坐标会从底部回到顶部，不能把这个跳变解释成反向滚动。
+        let dx = pos.x - last.x;
+        let dy = if pages == 0 { pos.y - last.y } else { 0. };
+        let scale = if pos.picture {
+            pos.zoom / last.zoom
+        } else {
+            1.
+        };
+        (dx.abs() + dy.abs() >= 1e-9 || (scale - 1.).abs() >= 1e-9 || pages != 0).then_some(Self {
+            dx,
+            dy,
+            pages,
+            page_fraction: pos.page.map_or(0., |(_, n)| {
+                pages as f64 / n.saturating_sub(1).max(1) as f64
+            }),
+            progress: (pos.page.is_none() && !pos.picture).then_some((last.y, pos.y)),
+            scale,
+        })
+    }
+    fn follow_pdf(&self, s: &mut DocumentSession) {
+        s.freeze();
+        let mut pages = self.pages;
+        let mut dy = self.dy;
+        if let Some((start, end)) = self.progress
+            && s.paged.is_some()
+        {
+            let count = s.meta.pages.len().saturating_sub(1) as f64;
+            pages = (end * count).round() as isize - (start * count).round() as isize;
+            dy = 0.;
+        }
+        if pages != 0 {
+            s.jump(s.current().saturating_add_signed(pages));
+        }
+        if self.dx != 0. || dy != 0. {
+            let b = s.extent(s.view.zoom());
+            let (_, span) = motion::limits(b.height, s.dimensions.1);
+            s.pixels((self.dx * b.width, dy * span));
+        }
+        s.advance();
+    }
+    fn follow_flow(&self, f: &mut text_editor::Flow) {
+        if self.dy != 0. || self.pages != 0 {
+            flow_rail::linked_move(f, self.dy + self.page_fraction);
+        }
+        if self.dx != 0. {
+            f.pan_x(px(self.dx as f32 * f.metrics.0));
+        }
+    }
+}
+/// 标签只能属于一栏；最后一个标签离开时整栏一同移除，永不渲染空栏。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pane {
+    pub tabs: Vec<TabId>,
+    pub active: TabId,
+}
+impl Pane {
+    fn single(id: TabId) -> Self {
+        Self {
+            tabs: vec![id],
+            active: id,
+        }
+    }
+}
+
 pub struct Split {
-    pub ids: Vec<TabId>,
+    pub panes: Vec<Pane>,
+    pub active: usize,
     weights: Vec<f32>,
     pub stacked: bool,
     pub linked: bool,
     anchor: Option<(TabId, Position)>,
-    // 主轴坐标相对正文，分隔条和拖放预览共用，不包含标题栏。
-    header: f32,
-    // 已应用最小宽度及像素对齐的本帧几何，供命中、绘制和插槽预览共用。
-    rects: Vec<(f32, f32)>,
+    // 栏外框用窗口逻辑坐标；标签条从外框内部扣除，不改隔条分配的权重。
+    pub rects: Vec<Bounds<Pixels>>,
+    pub bar: f32,
 }
 impl Split {
+    /// 只在拆分事务内短暂存在一个栏，初始顺序取自窗口而非最近访问历史。
+    pub(crate) fn from_nav(nav: &Navigation) -> Self {
+        Self {
+            panes: vec![Pane {
+                tabs: nav.tabs.clone(),
+                active: nav.active.unwrap_or(nav.tabs[0]),
+            }],
+            active: 0,
+            weights: vec![1.],
+            stacked: false,
+            linked: false,
+            anchor: None,
+            rects: vec![],
+            bar: 0.,
+        }
+    }
+    pub fn visible_ids(&self) -> impl Iterator<Item = TabId> + '_ {
+        self.panes.iter().map(|p| p.active)
+    }
+    pub fn pane_of(&self, id: TabId) -> Option<usize> {
+        self.panes.iter().position(|p| p.tabs.contains(&id))
+    }
+    pub fn active_id(&self) -> TabId {
+        self.panes[self.active].active
+    }
+    /// 返回被遮住的旧页；只换焦点时不暂停另一栏，也不回收它的缓存。
+    pub fn select(&mut self, id: TabId) -> Option<TabId> {
+        let i = self.pane_of(id).expect("标签必须先加入分栏");
+        if self.active_id() != id {
+            self.reset_sync();
+        }
+        self.active = i;
+        let old = std::mem::replace(&mut self.panes[i].active, id);
+        (old != id).then_some(old)
+    }
+    /// 新开与树内原位替换共用入口，后台加载不能抢焦点。
+    pub fn attach(&mut self, id: TabId, old: Option<TabId>) {
+        if let Some(old) = old {
+            let i = self.pane_of(old).unwrap();
+            let p = &mut self.panes[i];
+            let j = p.tabs.iter().position(|&t| t == old).unwrap();
+            p.tabs[j] = id;
+            if p.active == old {
+                p.active = id;
+                self.reset_sync();
+            }
+        } else {
+            self.panes[self.active].tabs.push(id);
+        }
+    }
+    /// 优先右邻，再退回左邻。删除焦点前面的整栏时仅平移下标。
+    pub fn remove(&mut self, id: TabId) {
+        let i = self.pane_of(id).unwrap();
+        let p = &mut self.panes[i];
+        let j = p.tabs.iter().position(|&t| t == id).unwrap();
+        p.tabs.remove(j);
+        if p.tabs.is_empty() {
+            self.panes.remove(i);
+            self.weights.remove(i);
+            self.rects.clear();
+            if self.active > i || self.active == self.panes.len() {
+                self.active -= 1;
+            }
+        } else if p.active == id {
+            p.active = p.tabs[j.min(p.tabs.len() - 1)];
+        }
+        self.reset_sync();
+    }
+    /// 落点是移除前的缝隙。移动独占栏时复用原权重，拆出新栏时按平均宽度加入。
+    pub(crate) fn insert_column(&mut self, id: TabId, mut slot: usize, stacked: bool) {
+        let i = self.pane_of(id).unwrap();
+        let weight = if self.panes[i].tabs.len() == 1 {
+            slot -= usize::from(i < slot);
+            self.weights[i]
+        } else {
+            self.weights.iter().sum::<f32>() / self.weights.len() as f32
+        };
+        self.remove(id);
+        self.active = slot.min(self.panes.len());
+        self.panes.insert(self.active, Pane::single(id));
+        self.weights.insert(self.active, weight);
+        self.stacked = stacked;
+        self.rects.clear();
+    }
+    /// 转移前记住目标栏的身份；源栏消失后，目标下标可能左移一位。
+    pub fn move_tab(&mut self, id: TabId, target: usize, mut at: usize) {
+        let from = self.pane_of(id).unwrap();
+        if from == target {
+            let tabs = &mut self.panes[from].tabs;
+            let i = tabs.iter().position(|&t| t == id).unwrap();
+            tabs.remove(i);
+            at -= usize::from(i < at);
+            tabs.insert(at.min(tabs.len()), id);
+        } else {
+            let peer = self.panes[target].active;
+            self.remove(id);
+            let i = self.pane_of(peer).unwrap();
+            let tabs = &mut self.panes[i].tabs;
+            tabs.insert(at.min(tabs.len()), id);
+        }
+    }
+    pub fn toggle(&mut self, stack: bool) {
+        if stack {
+            self.stacked = !self.stacked;
+        } else {
+            self.linked = !self.linked;
+        }
+        self.reset_sync();
+    }
     pub fn reset_sync(&mut self) {
         self.anchor = None;
     }
@@ -70,65 +266,34 @@ impl Split {
         let Some((id, last)) = self.anchor.replace((active, pos)) else {
             return;
         };
-        if id != active || last.picture != pos.picture {
+        if id != active {
             return;
         }
-        let (dx, dy) = (pos.x - last.x, pos.y - last.y);
-        let scale = pos.zoom / last.zoom;
-        let pages = pos
-            .page
-            .zip(last.page)
-            .map_or(0, |(a, b)| a as isize - b as isize);
-        if dx.abs() + dy.abs() < 1e-9 && (scale - 1.).abs() < 1e-9 && pages == 0 {
+        let Some(delta) = Movement::between(last, pos) else {
             return;
-        }
-        for &other in &self.ids {
+        };
+        for other in self.visible_ids() {
             if other == active {
                 continue;
             }
             let e = tab_mut(cx, other);
             if let Some(p) = e.picture_mut() {
-                p.linked_move(dx, dy, if pos.picture { scale } else { 1. });
+                p.linked_move(delta.dx, delta.dy, delta.scale);
             } else if let Some(f) = e.flow_mut() {
-                if dy != 0. || pages != 0 {
-                    let page_step = pages as f64 / f.list.item_count().max(1) as f64;
-                    flow_rail::linked_move(f, dy + page_step);
-                }
-                if dx != 0. {
-                    f.pan_x(px(dx as f32 * f.metrics.0));
-                }
+                delta.follow_flow(f);
             } else if let Some(s) = e.pdf_mut() {
-                s.freeze();
-                if pages != 0 {
-                    s.jump(s.current().saturating_add_signed(pages));
-                    if dx != 0. {
-                        let b = s.extent(s.view.zoom());
-                        s.pixels((dx * b.width, 0.));
-                    }
-                } else {
-                    let b = s.extent(s.view.zoom());
-                    let (_, span) = motion::limits(b.height, s.dimensions.1);
-                    s.pixels((dx * b.width, dy * span));
-                }
-                s.advance();
+                delta.follow_pdf(s);
             }
         }
         // 列表的最终高度在绘制时才可知，最后一帧也要有机会同步修正。
         w.request_animation_frame();
     }
-    fn new(ids: Vec<TabId>) -> Self {
-        let n = ids.len();
-        Self {
-            ids,
-            stacked: false,
-            linked: false,
-            anchor: None,
-            header: 0.,
-            weights: vec![1.; n],
-            rects: Vec::with_capacity(n),
-        }
-    }
-    fn layout(&mut self, width: f32, aspects: Option<&[f32]>) {
+    pub fn layout(&mut self, host: chrome_layout::Rect, bar: f32, aspects: Option<&[f32]>) {
+        let width = if self.stacked { host.h } else { host.w };
+        // 隔条拖动、轴向切换和窗口缩放产生的是重排，不是用户在滚动。
+        let previous = self.rects.get(self.active).copied();
+        let old_bar = self.bar;
+        self.bar = bar;
         let gap = if aspects.is_some() { 0. } else { GAP };
         let weights = aspects.unwrap_or(&self.weights);
         let n = weights.len();
@@ -154,58 +319,73 @@ impl Split {
                 };
                 ideal.clamp(min, (space - min * after).max(min))
             };
-            self.rects.push((left, w));
+            let rect = if self.stacked {
+                chrome_layout::Rect {
+                    y: host.y + left,
+                    h: w,
+                    ..host
+                }
+            } else {
+                chrome_layout::Rect {
+                    x: host.x + left,
+                    w,
+                    ..host
+                }
+            };
+            self.rects.push(rect.bounds());
             left += w + gap;
             space -= w;
             total -= weight;
         }
+        if previous != self.rects.get(self.active).copied() || old_bar != bar {
+            self.reset_sync();
+        }
     }
-    fn bounds(&self, id: TabId) -> (f32, f32) {
-        self.ids
-            .iter()
-            .position(|&t| t == id)
-            .and_then(|i| self.rects.get(i))
-            .copied()
-            .unwrap_or_default()
+    fn axis(&self, i: usize) -> (f32, f32) {
+        let b = self.rects[i];
+        if self.stacked {
+            (b.top().into(), b.size.height.into())
+        } else {
+            (b.left().into(), b.size.width.into())
+        }
+    }
+    /// PDF、文本和图片共用这一个正文框，绘制、选字、墨迹、缩放不可分别补偏移。
+    pub fn content(&self, i: usize) -> Bounds<Pixels> {
+        let mut b = self.rects[i];
+        b.origin.y += px(self.bar);
+        b.size.height = (b.size.height - px(self.bar)).max(px(1.));
+        b
+    }
+    fn viewport(&self, id: TabId) -> Option<Bounds<Pixels>> {
+        let i = self.pane_of(id)?;
+        self.rects.get(i).map(|_| self.content(i))
     }
     pub fn resize_at(&mut self, i: usize, pos: Point<Pixels>) {
-        self.resize(
-            i,
-            if self.stacked {
-                f32::from(pos.y) - self.header
-            } else {
-                pos.x.into()
-            },
-        );
-    }
-    pub fn resize(&mut self, i: usize, x: f32) {
         if i + 1 >= self.rects.len() {
             return;
         }
-        let (left, w) = self.rects[i];
-        let sum = w + self.rects[i + 1].1;
+        let x = f32::from(if self.stacked { pos.y } else { pos.x });
+        let (left, w) = self.axis(i);
+        let sum = w + self.axis(i + 1).1;
         let min = (if self.stacked { 120f32 } else { 240f32 }).min(sum * 0.5);
         let a = (x - left - GAP * 0.5).clamp(min, (sum - min).max(min));
-        for (weight, &(_, w)) in self.weights.iter_mut().zip(&self.rects) {
-            *weight = w;
+        for j in 0..self.weights.len() {
+            self.weights[j] = self.axis(j).1;
         }
         self.weights[i] = a;
         self.weights[i + 1] = sum - a;
-    }
-    pub fn remove(&mut self, id: TabId) -> Option<TabId> {
-        let i = self.ids.iter().position(|&t| t == id)?;
-        self.ids.remove(i);
-        self.weights.remove(i);
-        self.rects.remove(i);
-        self.ids.get(i).or_else(|| self.ids.last()).copied()
+        self.reset_sync();
     }
 }
 
-fn is_document(id: TabId, cx: &App) -> bool {
-    let e = tab(cx, id);
-    !e.is_surface() && e.picture().is_none_or(|p| !p.editor.active())
-}
 impl WorkspaceWindow {
+    /// 关闭左侧/右侧/其他标签和 Ctrl+Tab 均以目标栏为界。
+    pub fn tabs_for(&self, id: TabId) -> &[TabId] {
+        self.split
+            .as_ref()
+            .and_then(|s| s.pane_of(id).map(|i| &s.panes[i].tabs))
+            .unwrap_or(&self.nav.tabs)
+    }
     // 分栏已在 pane_host 内按像素切好；单栏内容则已避开抽屉、轨道和查找结果。
     pub fn content_width(&self, id: TabId, w: &Window) -> f32 {
         if self.split.is_some() || self.chrome.title.w == 0. {
@@ -215,32 +395,31 @@ impl WorkspaceWindow {
         }
     }
     pub fn pane_width(&self, id: TabId, w: &Window) -> f32 {
-        self.split.as_ref().filter(|s| !s.stacked).map_or_else(
-            || {
-                if self.chrome.title.w == 0. {
-                    w.viewport_size().width.into()
-                } else {
-                    self.chrome.pane_host.w
-                }
-            },
-            |s| s.bounds(id).1,
-        )
+        self.split
+            .as_ref()
+            .and_then(|s| s.viewport(id))
+            .map_or_else(
+                || {
+                    if self.chrome.title.w == 0. {
+                        w.viewport_size().width.into()
+                    } else {
+                        self.chrome.pane_host.w
+                    }
+                },
+                |b| b.size.width.into(),
+            )
     }
     pub fn pane_left(&self, id: TabId) -> f32 {
-        self.chrome.pane_host.x
-            + self
-                .split
-                .as_ref()
-                .filter(|s| !s.stacked)
-                .map_or(0., |s| s.bounds(id).0)
+        self.split
+            .as_ref()
+            .and_then(|s| s.viewport(id))
+            .map_or(self.chrome.pane_host.x, |b| b.left().into())
     }
     pub fn pane_top(&self, id: TabId, cx: &App) -> f32 {
-        self.header(cx)
-            + self
-                .split
-                .as_ref()
-                .filter(|s| s.stacked)
-                .map_or(0., |s| s.bounds(id).0)
+        self.split
+            .as_ref()
+            .and_then(|s| s.viewport(id))
+            .map_or_else(|| self.header(cx), |b| b.top().into())
     }
     pub fn active_top(&self, cx: &App) -> f32 {
         self.nav
@@ -250,108 +429,93 @@ impl WorkspaceWindow {
     pub fn pane_height(&self, id: TabId, w: &Window, cx: &App) -> f32 {
         self.split
             .as_ref()
-            .filter(|s| s.stacked)
+            .and_then(|s| s.viewport(id))
             .map_or_else(
-                || f32::from(w.viewport_size().height) - self.header(cx),
-                |s| s.bounds(id).1,
+                || (f32::from(w.viewport_size().height) - self.header(cx)).max(1.),
+                |b| b.size.height.into(),
             )
-            .max(1.)
     }
     pub fn active_left(&self) -> f32 {
         self.nav.reading().map_or(0., |id| self.pane_left(id))
     }
+    /// 先解出本帧外框，再切标签和内容。贴图模式没有标签、隔条，按内容比例分配。
+    pub fn arrange_panes(&mut self, cx: &App) {
+        let Some(s) = &self.split else { return };
+        let ratios = self.frame.bare.then(|| {
+            s.visible_ids()
+                .map(|id| {
+                    let r = self.content_ratio(id, cx) as f32;
+                    if s.stacked { r.recip() } else { r }
+                })
+                .collect::<Vec<_>>()
+        });
+        let bar = if self.frame.bare || self.immersive_view(cx) || self.chrome.tab_rail.is_some() {
+            0.
+        } else {
+            32.
+        };
+        self.split
+            .as_mut()
+            .unwrap()
+            .layout(self.chrome.pane_host, bar, ratios.as_deref());
+    }
     pub fn leave_split(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Some(split) = self.split.take() {
-            for id in split.ids {
-                if Some(id) != self.nav.active && self.nav.tabs.contains(&id) {
+            for id in split.visible_ids() {
+                if Some(id) != self.nav.active {
                     AppState::retire(id, false, Some(w), cx);
                 }
             }
+            self.nav.merge_panes(split);
+            self.tab_ui.panes.clear();
+            self.reveal = true;
+        }
+    }
+    /// 空栏被回收后，最后一栏的局部顺序就是新的窗口顺序。
+    pub fn collapse_single(&mut self) {
+        if self.nav.merge_single(&mut self.split) {
+            self.tab_ui.panes.clear();
+            self.reveal = true;
         }
     }
     pub fn can_pair(&self, id: TabId, cx: &App) -> bool {
-        self.nav.tabs.contains(&id) && is_document(id, cx)
+        self.nav.tabs.contains(&id) && tab(cx, id).picture().is_none_or(|p| !p.editor.active())
     }
     pub fn pair(&mut self, other: Option<TabId>, w: &mut Window, cx: &mut Cx) {
-        let Some(active) = self.nav.reading().filter(|&i| self.can_pair(i, cx)) else {
-            return;
-        };
-        if let Some(split) = &self.split
-            && other.is_none_or(|id| split.ids.contains(&id))
-        {
+        if self.split.is_some() {
             self.leave_split(w, cx);
-            return;
+        } else if let Some(id) = other.or(self.nav.active) {
+            // 显式指定其他标签做对照时，保持原文档焦点；默认把当前文档送到右边。
+            let focus = self.nav.active.unwrap_or(id);
+            self.insert_column(id, 1, false, w, cx);
+            if focus != id {
+                self.activate(focus, w, cx);
+            }
         }
-        let Some(other) = other
-            .filter(|&id| id != active && self.can_pair(id, cx))
-            .or_else(|| {
-                let i = self.nav.tabs.iter().position(|&t| t == active)?;
-                self.nav.tabs[i + 1..]
-                    .iter()
-                    .chain(self.nav.tabs[..i].iter().rev())
-                    .copied()
-                    .find(|&id| self.can_pair(id, cx))
-            })
-        else {
-            self.notify(tr("再打开一个文档或图片标签，就能左右对照"), cx);
-            return;
-        };
-        let mut ids = self
-            .split
-            .as_ref()
-            .map_or_else(|| vec![active], |s| s.ids.clone());
-        ids.push(other);
-        self.show_columns(ids, active, w, cx);
     }
-    fn show_columns(&mut self, ids: Vec<TabId>, focus: TabId, w: &mut Window, cx: &mut Cx) {
-        let mut split = Split::new(ids);
-        if let Some(old) = &self.split {
-            split.stacked = old.stacked;
-            split.linked = old.linked;
-        }
-        split.header = self.header(cx);
-        let span = if split.stacked {
-            f32::from(w.viewport_size().height) - split.header
-        } else {
-            self.chrome.pane_host.w
-        };
-        split.layout(span, None);
-        // 未显示过的 PDF 必须先走正常激活路径以恢复阅读位置。
-        let unopened: Vec<_> = split
-            .ids
-            .iter()
-            .copied()
-            .filter(|&i| {
-                i != focus
-                    && !self.split.as_ref().is_some_and(|s| s.ids.contains(&i))
-                    && Some(i) != self.nav.reading()
-            })
-            .collect();
-        self.split = Some(split);
-        for id in unopened {
-            self.activate(id, w, cx);
-        }
-        self.activate(focus, w, cx);
-    }
-    // 先取已有栏；拖当前唯一的活动标签时，选一个相邻标签留在原位。
-    fn base_columns(&self, id: TabId, cx: &App) -> Option<Vec<TabId>> {
+    /// 结构操作可能同时露出后台文档。只恢复这些会话，不依次抢焦点或重置工具栏。
+    pub fn prepare_panes(&mut self, w: &Window, cx: &mut Cx) {
+        self.arrange_panes(cx);
         if let Some(s) = &self.split {
-            return Some(s.ids.clone());
+            for id in s.visible_ids() {
+                picture::resume(id, cx);
+                self.prepare_visible(id, w, cx);
+            }
         }
-        let active = self.nav.reading()?;
-        if !self.can_pair(active, cx) {
-            return None;
-        }
-        if id != active {
-            return Some(vec![active]);
-        }
-        let i = self.nav.tabs.iter().position(|&t| t == id)?;
-        self.nav.tabs[i + 1..]
-            .iter()
-            .chain(self.nav.tabs[..i].iter().rev())
-            .copied()
-            .find(|&t| self.can_pair(t, cx))
-            .map(|t| vec![t])
+    }
+    pub fn move_to_pane(
+        &mut self,
+        id: TabId,
+        target: usize,
+        at: usize,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(s) = &mut self.split else { return };
+        s.move_tab(id, target, at);
+        self.activate(id, w, cx);
+        self.collapse_single();
+        self.prepare_panes(w, cx);
     }
     // 没有既有分栏时，正文上、下沿也可启动纵向对照；角落优先左右。
     pub fn drop_stacked(&self, p: Point<Pixels>) -> bool {
@@ -389,24 +553,36 @@ impl WorkspaceWindow {
             || p.y < px(self.header(cx))
             || p.y >= dims.height
             || !host.contains(&p)
-            || !is_document(id, cx)
+            || tab(cx, id).picture().is_some_and(|p| p.editor.active())
+            || self.nav.active.is_none()
         {
             return None;
         }
-        let ids = self.base_columns(id, cx)?;
+        // 横向标签条优先命中停靠，不把条内拖动当成新增栏。
+        if self.split.as_ref().is_some_and(|s| {
+            s.rects
+                .iter()
+                .any(|r| r.contains(&p) && p.y < r.top() + px(s.bar))
+        }) {
+            return None;
+        }
         if self.split.is_none() && self.drop_stacked(p) {
             return Some(usize::from(
                 f32::from(p.y) > f32::from(host.top()) + self.chrome.pane_host.h * 0.5,
             ));
         }
         let x = if self.split.as_ref().is_some_and(|s| s.stacked) {
-            f32::from(p.y) - self.header(cx)
+            f32::from(p.y)
         } else {
-            f32::from(p.x) - self.chrome.pane_host.x
+            f32::from(p.x)
         };
-        let width = self.chrome.pane_host.w;
-        for (i, &t) in ids.iter().enumerate() {
-            let (left, span) = self.split.as_ref().map_or((0., width), |s| s.bounds(t));
+        for i in 0..self.split.as_ref().map_or(1, |s| s.rects.len()) {
+            let (left, span) = self
+                .split
+                .as_ref()
+                .map_or((self.chrome.pane_host.x, self.chrome.pane_host.w), |s| {
+                    s.axis(i)
+                });
             if x < left || x > left + span {
                 continue;
             }
@@ -431,40 +607,28 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(mut ids) = self.base_columns(id, cx) else {
+        if !self.can_pair(id, cx) {
             return;
-        };
-        let mut slot = slot;
-        if let Some(i) = ids.iter().position(|&t| t == id) {
-            ids.remove(i);
-            if i < slot {
-                slot -= 1;
-            }
         }
-        ids.insert(slot.min(ids.len()), id);
-        self.show_columns(ids, id, w, cx);
-        if let Some(split) = &mut self.split
-            && stacked != split.stacked
-        {
-            split.stacked = stacked;
-            split.layout(
-                if stacked {
-                    self.chrome.pane_host.h
-                } else {
-                    self.chrome.pane_host.w
-                },
-                None,
-            );
+        if self.nav.tabs.len() == 1 {
+            // 真正的主页标签可原位打开文档；不要复制当前文件或创建虚假的第二个会话。
+            self.append_home(cx);
         }
+        let s = self.split.get_or_insert_with(|| Split::from_nav(&self.nav));
+        s.insert_column(id, slot, stacked);
+        self.prepare_panes(w, cx);
+        self.activate(id, w, cx);
     }
     pub fn drop_preview(&self, w: &Window, cx: &App) -> Option<Div> {
         let d = app(cx)
             .tab_dock
             .filter(|d| d.target_window == w.window_handle().window_id())?;
         let slot = d.column?;
-        let ids = self.base_columns(d.tab_id, cx)?;
-        let from = ids.iter().position(|&t| t == d.tab_id);
-        let n = ids.len() + usize::from(from.is_none());
+        let from = self
+            .split
+            .as_ref()
+            .and_then(|s| s.panes.iter().position(|p| p.tabs.as_slice() == [d.tab_id]));
+        let n = self.split.as_ref().map_or(1, |s| s.panes.len()) + usize::from(from.is_none());
         let slot = slot - usize::from(from.is_some_and(|i| i < slot));
         let stacked = d.stacked;
         let height = (f32::from(w.viewport_size().height) - self.header(cx)) / n as f32;
@@ -506,29 +670,22 @@ impl WorkspaceWindow {
                 ),
         )
     }
-    pub fn split_body(&mut self, w: &mut Window, cx: &mut Cx, frame: &mut anim::Frame) -> Div {
+    pub fn split_body(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Cx,
+        frame: &mut anim::Frame,
+        mut main_view: Option<Div>,
+    ) -> (Div, Option<Div>) {
         let t = theme(cx);
-        let ids = self.split.as_ref().unwrap().ids.clone();
-        let stacked = self.split.as_ref().unwrap().stacked;
-        let ratios = self.frame.bare.then(|| {
-            ids.iter()
-                .map(|&id| {
-                    let r = self.content_ratio(id, cx) as f32;
-                    if stacked { r.recip() } else { r }
-                })
-                .collect::<Vec<_>>()
-        });
-        let header = self.header(cx);
-        let span = if stacked {
-            f32::from(w.viewport_size().height) - header
-        } else {
-            self.chrome.pane_host.w
-        };
-        let active = self.nav.reading().unwrap();
         let split = self.split.as_mut().unwrap();
-        split.header = header;
-        split.layout(span, ratios.as_deref());
-        if split.linked && !self.frame.bare {
+        let ids = split.visible_ids().collect::<Vec<_>>();
+        let stacked = split.stacked;
+        let bar = split.bar;
+        let active = split.active_id();
+        debug_assert_eq!(self.nav.active, Some(active));
+        let linking = split.linked && !self.frame.bare;
+        if linking && split.anchor.is_some() {
             split.synchronize(active, w, cx);
         } else {
             split.anchor = None;
@@ -542,7 +699,15 @@ impl WorkspaceWindow {
         for (index, &id) in ids.iter().enumerate() {
             let width = self.pane_width(id, w);
             let height = self.pane_height(id, w, cx);
-            let content = if tab(cx, id).picture().is_some() {
+            let content = if tab(cx, id).is_surface() {
+                if id == active && main_view.is_some() {
+                    main_view.take().unwrap()
+                } else if tab(cx, id).tree.is_some() {
+                    self.folder_body(id, cx)
+                } else {
+                    self.pane_home(id, cx)
+                }
+            } else if tab(cx, id).picture().is_some() {
                 self.picture_body(id, w, cx, frame)
             } else if tab(cx, id).flow().is_some() {
                 self.flow_body(id, w, cx, frame)
@@ -601,10 +766,19 @@ impl WorkspaceWindow {
                 .relative()
                 .flex_none()
                 .w(px(width))
-                .h(px(height))
+                .h(px(height + bar))
                 .overflow_hidden()
-                .child(focus)
-                .child(content)
+                .when(bar > 0., |p| p.child(self.pane_bar(index, w, cx)))
+                .child(
+                    col()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(focus)
+                        .child(content),
+                )
                 .when(active == id && !self.frame.bare, |p| {
                     p.child(
                         div()
@@ -647,11 +821,54 @@ impl WorkspaceWindow {
                 );
             }
         }
-        root.child(body).children(tools)
+        // 重排时等图片相机和 PDF 视口完成适配再立锚，避免下一帧跟随栏被误缩放。
+        if linking
+            && let Some(s) = &mut self.split
+            && s.anchor.is_none()
+        {
+            s.anchor = Position::read(active, cx).map(|p| (active, p));
+        }
+        // 划词浮条使用窗口坐标，由外层挂载，避免重复叠加 pane_host 的左、上偏移。
+        (root.child(body), tools)
+    }
+    /// 空白主页只提供本栏的高频入口，不复用依赖全窗宽度和全局滚动状态的书桌。
+    fn pane_home(&self, id: TabId, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let extension = matches!(tab(cx, id).content, TabContent::Extension(_));
+        col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(icon(if extension { "puzzle" } else { "open" }, 32.).text_color(t.muted))
+            .child(
+                row()
+                    .id(("pane-open", id))
+                    .px_3()
+                    .h(px(32.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(t.soft)
+                    .text_color(t.accent)
+                    .hover(move |r| r.bg(t.elevated))
+                    .child(if extension {
+                        tab(cx, id).title()
+                    } else {
+                        tr("打开文件").to_owned()
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if !extension {
+                            v.act(Cmd::Open, w, cx);
+                        }
+                    })),
+            )
     }
     fn focus_pane(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
-        if self.nav.reading() != Some(id)
-            && self.split.as_ref().is_some_and(|s| s.ids.contains(&id))
+        if self.nav.active != Some(id)
+            && self
+                .split
+                .as_ref()
+                .is_some_and(|s| s.visible_ids().any(|t| t == id))
             && matches!(self.modal, Modal::None | Modal::Search)
             && self.drag.is_none()
             && self.closing.is_none()
@@ -667,26 +884,193 @@ impl WorkspaceWindow {
         }
     }
 }
-#[test]
-fn narrow_split_does_not_forget_ratio() {
-    let mut s = Split::new(vec![5, 12]);
-    s.weights = vec![7., 3.];
-    s.layout(666., None);
-    assert_eq!(s.bounds(12), (426., 240.));
-    s.layout(1006., None);
-    assert_eq!(s.bounds(12), (706., 300.));
-}
-#[test]
-fn three_columns_have_independent_dividers() {
-    let mut s = Split::new(vec![1, 2, 3]);
-    s.layout(1212., None);
-    s.resize(1, 909.);
-    s.layout(1212., None);
-    assert_eq!(s.bounds(1), (0., 400.));
-    assert_eq!(s.bounds(2), (406., 500.));
-    assert_eq!(s.bounds(3), (912., 300.));
-    s.layout(1200., Some(&[1., 2., 1.]));
-    assert_eq!(s.bounds(3), (900., 300.));
-    assert_eq!(s.remove(2), Some(3));
-    assert_eq!(s.ids, [1, 3]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrome_layout::Rect;
+    fn opened(ids: &[TabId]) -> (Navigation, Split) {
+        let mut nav = Navigation::new(Some(ids[0]));
+        nav.tabs.extend_from_slice(&ids[1..]);
+        let mut s = Split::from_nav(&nav);
+        s.insert_column(ids[0], 1, false);
+        (nav, s)
+    }
+    fn host(w: f32, h: f32) -> Rect {
+        // 模拟竖轨和工具栏，防止测试只在原点恰好通过。
+        Rect {
+            x: 44.,
+            y: 78.,
+            w,
+            h,
+        }
+    }
+    #[test]
+    fn split_current_then_switch_left_preserves_right() {
+        let (_, mut s) = opened(&[1, 2, 3, 4]);
+        assert_eq!(s.panes[0].tabs, [2, 3, 4]);
+        assert_eq!(s.panes[1], Pane::single(1));
+        assert_eq!(s.active_id(), 1);
+        assert_eq!(s.select(3), Some(2));
+        assert!(s.visible_ids().eq([3, 1]));
+        assert_eq!(s.active, 0);
+        s.attach(5, None);
+        assert_eq!(s.active_id(), 3);
+        s.attach(6, Some(5));
+        assert_eq!(s.panes[0].tabs, [2, 3, 4, 6]);
+        s.remove(3);
+        assert!(s.visible_ids().eq([4, 1]));
+        s.select(6);
+        s.remove(6);
+        assert!(s.visible_ids().eq([4, 1]));
+    }
+    #[test]
+    fn move_reorder_and_merge_do_not_close_or_duplicate() {
+        let (mut nav, mut s) = opened(&[1, 2, 3, 4]);
+        s.move_tab(2, 0, 3);
+        assert_eq!(s.panes[0].tabs, [3, 4, 2]);
+        s.move_tab(4, 1, 0);
+        assert_eq!(s.select(4), Some(1));
+        assert_eq!(s.panes[1].tabs, [4, 1]);
+        // 移走后台 4 不能改变原来正在阅读的 2。
+        assert!(s.visible_ids().eq([2, 4]));
+        nav.merge_panes(s);
+        assert_eq!(nav.tabs, [3, 2, 4, 1]);
+    }
+    #[test]
+    fn moving_visible_tab_reveals_its_neighbour_only() {
+        let (_, mut s) = opened(&[1, 2, 3, 4]);
+        s.select(3);
+        s.move_tab(3, 1, 1);
+        assert_eq!(s.select(3), Some(1));
+        assert!(s.visible_ids().eq([4, 3]));
+        assert_eq!(s.panes[0].tabs, [2, 4]);
+        assert_eq!(s.panes[1].tabs, [1, 3]);
+    }
+    #[test]
+    fn moving_last_tab_to_later_pane_shifts_destination_once() {
+        let (mut nav, mut s) = opened(&[1, 2, 3]);
+        s.insert_column(2, 0, true);
+        assert!(s.visible_ids().eq([2, 3, 1]));
+        s.move_tab(2, 2, 1);
+        assert_eq!(s.panes[1].tabs, [1, 2]);
+        s.move_tab(3, 1, 1);
+        let mut panes = Some(s);
+        assert!(nav.merge_single(&mut panes));
+        assert_eq!(nav.tabs, [1, 3, 2]);
+    }
+    #[test]
+    fn narrow_split_does_not_forget_ratio() {
+        let (_, mut s) = opened(&[12, 5]);
+        s.weights = vec![7., 3.];
+        s.layout(host(666., 700.), 32., None);
+        assert_eq!(s.axis(1), (470., 240.));
+        s.layout(host(1006., 700.), 32., None);
+        assert_eq!(s.axis(1), (750., 300.));
+    }
+    #[test]
+    fn three_columns_have_independent_dividers() {
+        let (_, mut s) = opened(&[3, 1, 2]);
+        s.insert_column(2, 1, false);
+        s.layout(host(1212., 700.), 32., None);
+        s.resize_at(1, point(px(953.), px(350.)));
+        s.layout(host(1212., 700.), 32., None);
+        assert_eq!(s.axis(0), (44., 400.));
+        assert_eq!(s.axis(1), (450., 500.));
+        assert_eq!(s.axis(2), (956., 300.));
+        s.layout(host(1200., 700.), 0., Some(&[1., 2., 1.]));
+        assert_eq!(s.axis(2), (944., 300.));
+        s.remove(2);
+        assert!(s.visible_ids().eq([1, 3]));
+    }
+    #[test]
+    fn stacked_content_subtracts_each_strip_once_and_keeps_link() {
+        let (_, mut s) = opened(&[1, 2, 3]);
+        let original = s.panes.clone();
+        let area = host(1006., 806.);
+        s.layout(area, 32., None);
+        assert_eq!(s.content(1).origin, point(px(550.), px(110.)));
+        assert_eq!(s.content(1).size, size(px(500.), px(774.)));
+        s.toggle(false);
+        s.anchor = Some((1, Position::pdf(&test_session())));
+        s.toggle(true);
+        assert!(s.linked && s.stacked && s.anchor.is_none());
+        s.layout(area, 32., None);
+        assert_eq!(s.content(1).origin, point(px(44.), px(516.)));
+        assert_eq!(s.content(1).size.height, px(368.));
+        s.resize_at(0, point(px(236.), px(581.)));
+        s.layout(area, 0., None);
+        assert_eq!(s.content(1).origin, point(px(44.), px(584.)));
+        assert_eq!(s.content(1).size.height, px(300.));
+        s.toggle(false);
+        s.toggle(true);
+        assert!(!s.linked && !s.stacked);
+        assert_eq!(s.panes, original);
+    }
+    #[test]
+    fn linked_pdf_and_flow_use_relative_scroll_not_pixels() {
+        let mut pdf = test_session();
+        pdf.paged = None;
+        let mut peer = test_session();
+        peer.paged = None;
+        peer.dimensions.1 = 400.;
+        peer.jump(150);
+        let before = Position::pdf(&pdf);
+        let other = Position::pdf(&peer);
+        let mut flow = text_editor::Flow::default();
+        flow.list.reset(100);
+        pdf.jump(95);
+        let delta = Movement::between(before, Position::pdf(&pdf)).unwrap();
+        delta.follow_pdf(&mut peer);
+        delta.follow_flow(&mut flow);
+        assert!((Position::pdf(&peer).y - other.y - delta.dy).abs() < 1e-8);
+        assert_eq!(
+            flow.list.logical_scroll_top().item_ix,
+            (delta.dy * 100.) as usize
+        );
+        let start = Position::pdf(&peer);
+        let pos = Position {
+            y: flow_rail::linked_position(&flow),
+            ..before
+        };
+        let next = Position {
+            y: pos.y + 0.025,
+            ..pos
+        };
+        Movement::between(pos, next).unwrap().follow_pdf(&mut peer);
+        assert!((Position::pdf(&peer).y - start.y - 0.025).abs() < 1e-8);
+        peer.paged = Some(100);
+        peer.jump(100);
+        // 微小滚动分帧后累计 2.5% 进度，521 页中正好前进 13 页。
+        for i in 0..100 {
+            let a = Position {
+                y: i as f64 * 0.00025,
+                ..pos
+            };
+            let b = Position {
+                y: (i + 1) as f64 * 0.00025,
+                ..pos
+            };
+            Movement::between(a, b).unwrap().follow_pdf(&mut peer);
+        }
+        assert_eq!(peer.paged, Some(113));
+    }
+    #[test]
+    fn linked_page_turn_does_not_apply_reverse_scroll_at_page_boundary() {
+        let mut pdf = test_session();
+        pdf.paged = Some(40);
+        let old = Position {
+            y: 1.,
+            ..Position::pdf(&pdf)
+        };
+        let new = Position {
+            y: 0.,
+            page: Some((41, pdf.meta.pages.len())),
+            ..old
+        };
+        let delta = Movement::between(old, new).unwrap();
+        assert_eq!((delta.pages, delta.dy), (1, 0.));
+        delta.follow_pdf(&mut pdf);
+        assert_eq!(pdf.paged, Some(41));
+    }
 }

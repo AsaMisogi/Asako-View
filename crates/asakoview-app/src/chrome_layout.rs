@@ -168,6 +168,8 @@ impl WorkspaceWindow {
                 .and_then(|i| tab(cx, i).find())
                 .is_some_and(|p| p.expanded),
         });
+        // 分栏和原生扩展在绘制前就要拿到同一份绝对正文框。
+        self.arrange_panes(cx);
         self.find_width = self.chrome.find.map_or(0., |r| r.w);
         debug_assert!(self.chrome.below.y == self.chrome.content.y);
     }

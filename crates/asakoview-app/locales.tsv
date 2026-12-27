@@ -318,7 +318,7 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 顶部工具栏	頂部工具欄	Top toolbar	上部ツールバー
 底部阅读栏	底部閱讀欄	Reading bar	下部バー
 翻页时自动显示底部栏	翻頁時自動顯示底部欄	Show reading bar on page turn	ページ移動時に下部バーを表示
-默认模式下短暂显示页码。纯净阅读或始终隐藏时不弹出。	預設模式下短暫顯示頁碼。純淨閱讀或始終隱藏時不彈出。	Briefly shows the page number unless in focus mode or set to Hide.	通常はページ番号を一時表示します。集中モードと非表示時は表示しません。
+默认模式下短暂显示页码。收起工具栏或始终隐藏时不弹出。	預設模式下短暫顯示頁碼。收起工具列或始終隱藏時不彈出。	Briefly shows the page number unless the bars are collapsed or set to Hide.	通常はページ番号を一時表示します。バーを折りたたんだときや非表示時は表示しません。
 夜间纸面	夜間紙面	Night pages	夜間表示
 文档滚轮行为反转（不含图片）	文件滾輪行為反轉（不含圖片）	Swap scroll and zoom (except images)	ホイール操作を入れ替える（画像以外）
 滚轮缩放，Ctrl + 滚轮滚动	滾輪縮放，Ctrl + 滾輪滾動	Wheel zooms · Ctrl + wheel scrolls	ホイールで拡大縮小、Ctrl 併用でスクロール
@@ -1502,3 +1502,9 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 显示语法	顯示語法	Show syntax	構文を表示
 查看源码	檢視原始碼	View source	ソースを表示
 全屏放大	全螢幕放大	View full screen	全画面で表示
+同步滚动	同步捲動	Sync scrolling	スクロール同期
+分栏 {}	分欄 {}	Pane {}	ペイン {}
+移至另一栏	移至另一欄	Move to other pane	別のペインに移動
+向右分栏	向右分欄	Split right	右に分割
+向左分栏	向左分欄	Split left	左に分割
+向下分栏	向下分欄	Split down	下に分割

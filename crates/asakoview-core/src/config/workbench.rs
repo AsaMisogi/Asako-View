@@ -180,14 +180,14 @@ pub struct LayoutNode {
 // 工具栏按阅读步骤排，右键从当前文件开始。! 表示仍注册在可选仓库，
 // 但不在默认菜单中显示；先装模板再叠差量，旧版本无需回写整份配置。
 const FILE: &str = "copy_path reveal";
-const WINDOW: &str = "borderless topmost lock_window split clean";
+const WINDOW: &str = "borderless topmost lock_window split";
 const FIT: &str = "fit_window fit_width";
 const NAV: &str = "!prev !go !next !actual_size !zoom_out !zoom_in";
 const IMAGE: &str = "rotate_left rotate_right flip_x flip_y image_info";
-const READER: &str = "minimap view search theme borderless clean";
+const READER: &str = "minimap view search theme borderless";
 // 文件和窗口操作由右键直出；仅在用户显式开启后进入工具栏。
 const OPTIONAL_WINDOW: &str = "!copy_path !reveal !lock_window !topmost !split !sync !stack";
-const PAGE_MENU: &str = "copy search rotate_right thumbnails minimap";
+const PAGE_MENU: &str = "copy search view";
 fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
     use Surface::*;
     match surface {
@@ -202,47 +202,46 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             &[
                 "tree open",
                 "sort reverse reload",
-                "single double spread_order",
+                "single double spread_order cover_page",
                 "slides flip_x flip_y ground confine image_info minimap",
-                "edit theme borderless",
+                "copy batch edit theme borderless",
                 "!rotate_left !rotate_right !fit_window !fit_width !thumbnails",
                 OPTIONAL_WINDOW,
                 NAV,
             ],
-            "copy external_edit batch clean",
+            "external_edit",
         ),
         PictureMenu | GalleryMenu => (
             &[
-                FILE,
                 "copy",
-                IMAGE,
-                "thumbnails minimap",
-                FIT,
+                FILE,
+                "rotate_left rotate_right flip_x flip_y",
+                "image_info edit batch",
                 WINDOW,
-                "edit",
+                "reading",
                 NAV,
             ],
-            "single double spread_order slides sort reverse ground confine reload external_edit batch",
+            "single double spread_order cover_page slides sort reverse ground confine reload minimap thumbnails fit_window fit_width external_edit",
         ),
         PdfToolbar => (
             &[
                 "side tree open save_pdf mode select hand pen highlight underline note",
-                "!single !double !spread_order",
+                "!single !double !spread_order !cover_page !gap !invert",
                 READER,
                 OPTIONAL_WINDOW,
                 NAV,
             ],
-            "copy outline thumbnails rotate_right fit_window fit_width cover_page gap invert save_as export_text font_smaller font_larger",
+            "copy outline thumbnails rotate_right fit_window fit_width save_as export_text font_smaller font_larger",
         ),
         PdfMenu | PageMenu => (
-            &[FILE, PAGE_MENU, "select hand pen highlight", WINDOW, NAV],
-            "open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
+            &[FILE, PAGE_MENU, WINDOW, "reading", NAV],
+            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
         ),
         TextToolbar => (
             &[
                 "side tree open save_text syntax svg",
                 "mode font_smaller font_larger",
-                "search minimap theme borderless clean",
+                "search minimap theme borderless",
                 OPTIONAL_WINDOW,
             ],
             "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin",
@@ -250,24 +249,25 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         TextMenu => (
             &[
                 FILE,
-                "copy cut paste select_all search wrap minimap save_text",
+                "copy cut paste select_all search save_text",
                 WINDOW,
+                "reading",
             ],
-            "open undo redo mode syntax svg line_numbers font_smaller font_larger save_as encoding margin",
+            "open undo redo wrap minimap mode syntax svg line_numbers font_smaller font_larger save_as encoding margin",
         ),
         OfficeToolbar | EbookToolbar => (
             &[
                 "side tree open save_text save_pdf mode select hand pen font_smaller font_larger",
-                "!single !double !spread_order",
+                "!single !double !spread_order !cover_page !gap !invert",
                 READER,
                 OPTIONAL_WINDOW,
                 NAV,
             ],
-            "copy outline thumbnails rotate_right fit_window fit_width export_text cover_page gap invert",
+            "copy outline thumbnails rotate_right fit_window fit_width export_text",
         ),
         OfficeMenu | EbookMenu => (
-            &[FILE, PAGE_MENU, "mode", WINDOW, NAV],
-            "save_text save_pdf export_text font_smaller font_larger outline select hand single double fit_window fit_width cover_page spread_order gap invert",
+            &[FILE, PAGE_MENU, "mode", WINDOW, "reading", NAV],
+            "rotate_right thumbnails minimap save_text save_pdf export_text font_smaller font_larger outline select hand single double fit_window fit_width cover_page spread_order gap invert",
         ),
         PresentationToolbar => (
             &[
@@ -280,19 +280,38 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             "copy thumbnails outline fit_window fit_width single double rotate_right invert export_text font_smaller font_larger",
         ),
         PresentationMenu => (
-            &[FILE, PAGE_MENU, "present", WINDOW, NAV, "!first !last"],
-            "select hand outline single double fit_window fit_width invert",
-        ),
-        EditorToolbar | EditorMenu => (
             &[
-                "save undo redo crop draw",
+                FILE,
+                PAGE_MENU,
+                "present",
+                WINDOW,
+                "reading",
+                NAV,
+                "!first !last",
+            ],
+            "rotate_right thumbnails minimap select hand outline single double fit_window fit_width invert",
+        ),
+        EditorToolbar => (
+            &[
+                "save_as export undo redo crop draw",
+                IMAGE,
+                FIT,
+                "!actual_size !zoom_out !zoom_in",
+                FILE,
+                "borderless split",
+            ],
+            "",
+        ),
+        EditorMenu => (
+            &[
+                "save_as export undo redo crop draw",
                 IMAGE,
                 FIT,
                 "!actual_size !zoom_out !zoom_in",
                 FILE,
                 WINDOW,
             ],
-            "save_as export",
+            "",
         ),
         BatchToolbar | BatchMenu => (&["add remove output run", FILE, WINDOW], "clear"),
         ExtensionToolbar | ExtensionMenu => {
@@ -380,6 +399,13 @@ pub fn resolve_surface(
             }
         }
     }
+    // 老预设可把输出项挂在“更多”下；保留用户标题和可见性，但固定在编辑栏起点。
+    if surface == Surface::EditorToolbar {
+        for id in ["save_as", "export"] {
+            let output = nodes.get_mut(id).unwrap();
+            output.parent.clear();
+        }
+    }
     let mut valid = BTreeSet::new();
     valid.insert(String::new());
     for id in nodes.keys().cloned().collect::<Vec<_>>() {
@@ -401,13 +427,35 @@ pub fn resolve_surface(
         valid.extend(chain);
     }
     let mut result: Vec<_> = nodes.into_values().collect();
-    result.sort_by_key(|n| n.order);
+    result.sort_by_key(|n| {
+        let output =
+            surface == Surface::EditorToolbar && matches!(n.id.as_str(), "save_as" | "export");
+        (!output, n.order)
+    });
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_outputs_stay_direct_even_with_legacy_overflow() {
+        let mut patch = LayoutPatch::default();
+        patch.set_node_delta(
+            Surface::EditorToolbar,
+            "export",
+            NodeDelta {
+                parent: Some("more".into()),
+                order: Some(i64::MAX),
+                ..Default::default()
+            },
+        );
+        let nodes = resolve_surface(&patch, &Default::default(), Surface::EditorToolbar);
+        assert_eq!(nodes[0].id, "save_as");
+        assert_eq!(nodes[1].id, "export");
+        assert!(nodes[1].parent.is_empty());
+    }
 
     #[test]
     fn picture_toolbar_keeps_only_reader_controls_in_original_order() {
@@ -421,7 +469,7 @@ mod tests {
                 .join(" ");
             assert_eq!(
                 direct,
-                "tree open sort reverse reload single double spread_order slides flip_x flip_y ground confine image_info minimap edit theme borderless"
+                "tree open sort reverse reload single double spread_order cover_page slides flip_x flip_y ground confine image_info minimap copy batch edit theme borderless"
             );
         }
     }

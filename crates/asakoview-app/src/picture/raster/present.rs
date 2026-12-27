@@ -52,7 +52,7 @@ impl PresentedSpread {
     pub(in crate::picture) fn matches(&self, p: &Picture) -> bool {
         Arc::ptr_eq(&self.files, &p.files)
             && self.index == p.index
-            && self.double == p.double()
+            && self.double == p.paired(p.index)
             && self.rtl == p.right_to_left()
     }
     fn replay(&self, area: Bounds<Pixels>, w: &mut Window) {
@@ -175,7 +175,7 @@ pub(in crate::picture) fn present(
         Box::new(PresentedSpread {
             files: p.files.clone(),
             index: p.index,
-            double: p.double(),
+            double: p.paired(p.index),
             rtl: p.right_to_left(),
             area,
             dpi: w.scale_factor(),
@@ -190,7 +190,7 @@ pub(in crate::picture) fn present(
         frame.readable_since = None;
         frame.files = p.files.clone();
         frame.index = p.index;
-        frame.double = p.double();
+        frame.double = p.paired(p.index);
         frame.rtl = p.right_to_left();
     }
     frame.area = area;

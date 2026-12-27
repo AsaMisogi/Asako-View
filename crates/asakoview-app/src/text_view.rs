@@ -16,6 +16,7 @@ mod inline;
 pub mod interaction;
 pub(crate) mod media;
 pub mod office;
+mod scrollbar;
 pub(crate) mod smoke;
 use crate::markdown_media as mm;
 use asakoview_text::markdown as md;
@@ -51,6 +52,7 @@ pub struct Format {
     limit_images: bool,
     sizing: Option<usize>,
     panning: Option<usize>,
+    scrolling: Option<(usize, gpui::Axis)>,
     pub id: TabId,
     pub width: f32,
     pub size: f32,
@@ -1504,6 +1506,14 @@ impl WorkspaceWindow {
             viewport: list.viewport_bounds(),
             still: c.reduce_motion || cx.reduce_motion(),
             limit_images: c.markdown_limit_images,
+            scrolling: match self.drag {
+                Some(Drag::MarkdownMedia(media::Grab::Scroll { tab, at, axis, .. }))
+                    if tab == id =>
+                {
+                    Some((at, axis))
+                }
+                _ => None,
+            },
             panning: match self.drag {
                 Some(Drag::MarkdownMedia(media::Grab::Diagram { tab, at, .. })) if tab == id => {
                     Some(at)

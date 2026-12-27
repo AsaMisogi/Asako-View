@@ -309,6 +309,16 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn choose_output(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.choose_named_output(id, true, w, cx);
+    }
+
+    pub(super) fn choose_named_output(
+        &mut self,
+        id: TabId,
+        suggest_copy: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let p = pic(cx, id);
         let e = &p.editor;
         if e.busy() || self.modal != Modal::None || e.original() {
@@ -327,10 +337,12 @@ impl WorkspaceWindow {
         let stamp = preview.source;
         let input = p.path.clone();
         let format = e.format;
-        let name = engine::suggested_name_with_suffix(&input, format, tr("-副本"));
+        let name =
+            suggest_copy.then(|| engine::suggested_name_with_suffix(&input, format, tr("-副本")));
         // 打开系统保存框期间锁定编辑操作，防止重复弹窗或修改修订号后静默丢弃保存。
         pic_mut(cx, id).editor.confirming = true;
-        let save = cx.prompt_for_new_path(input.parent().unwrap_or(Path::new(".")), Some(&name));
+        let save =
+            cx.prompt_for_new_path(input.parent().unwrap_or(Path::new(".")), name.as_deref());
         cx.spawn_in(w, async move |this, cx| {
             let result = save.await.map_err(anyhow::Error::from).and_then(|v| v);
             let _ = this.update_in(cx, |this, _, cx| {

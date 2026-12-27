@@ -3,10 +3,15 @@ use super::*;
 use inline::Boxed;
 use mm::{Content, Key, Metrics, Ready, Source};
 
-/// 窗口现有的指针捕获负责拖到图外和在别处抬手。只写分栏视图的显示宽度，
-/// 从不把 HTML width、alt 或专用标记写回文档。
+/// 复用窗口指针捕获，拖出控件仍能移动和松手。只改分栏视图，不写回文档。
 #[derive(Clone, Copy)]
 pub enum Grab {
+    Scroll {
+        tab: TabId,
+        at: usize,
+        axis: gpui::Axis,
+        drag: scrollbar::DragOffset,
+    },
     Diagram {
         tab: TabId,
         at: usize,
@@ -29,6 +34,21 @@ pub enum Grab {
 impl Grab {
     pub fn apply(self, p: Point<Pixels>, cx: &mut Context<WorkspaceWindow>) {
         match self {
+            Self::Scroll {
+                tab,
+                at,
+                axis,
+                drag,
+            } => {
+                if let Some(s) = state(cx)
+                    .sessions
+                    .get_mut(&tab)
+                    .and_then(TabEntry::text_mut)
+                {
+                    let local = s.reading.local.entry(at).or_default();
+                    drag.apply(local, axis, p);
+                }
+            }
             Self::Diagram {
                 tab,
                 at,

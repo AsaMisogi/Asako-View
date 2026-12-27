@@ -215,14 +215,25 @@ impl DocumentSession {
         self.advance();
     }
     pub fn arrange(&mut self, c: &WindowPrefs) {
+        if !self.local_spread {
+            self.spread = Spread::pages(c);
+        }
+        self.rearrange(c.scroll_mode);
+    }
+    pub fn change_spread(&mut self, cmd: Cmd, scroll: ScrollMode) {
+        self.local_spread = true;
+        self.spread.apply(cmd);
+        self.rearrange(scroll);
+    }
+    pub fn rearrange(&mut self, scroll: ScrollMode) {
         self.reflow(|s, i| {
             let caps = s.capabilities();
             if caps.spread_layout {
-                s.layout.arrange(c.page_layout, c.spread_order);
-                s.layout.set_cover_page(c.double_cover_page);
+                s.layout.arrange(s.spread.mode, s.spread.order);
+                s.layout.set_cover_page(s.spread.cover);
             }
             s.paged = (s.meta.kind == DocumentKind::Presentation
-                || caps.paginated && c.scroll_mode == ScrollMode::Paged)
+                || caps.paginated && scroll == ScrollMode::Paged)
                 .then_some(i);
         });
     }
@@ -1032,6 +1043,24 @@ impl DocumentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spread_changes_are_local_and_survive_reflow() {
+        let mut a = test_session();
+        let b = test_session();
+        let c = WindowPrefs::default();
+        for cmd in [
+            Cmd::Layout(PageLayoutMode::Double),
+            Cmd::Order(SpreadOrder::RightToLeft),
+            Cmd::CoverPage,
+        ] {
+            a.change_spread(cmd, c.scroll_mode);
+        }
+        a.arrange(&c);
+        assert!(a.layout.rtl());
+        assert_ne!(a.layout.cover_page(), b.layout.cover_page());
+        assert_eq!(b.spread, Spread::pages(&c));
+        assert!(!b.layout.rtl());
+    }
     #[test]
     fn spread_fit_hit_highlight_and_last_page_follow_the_same_paper() {
         let mut s = test_session();

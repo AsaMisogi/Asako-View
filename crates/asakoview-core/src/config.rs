@@ -78,6 +78,15 @@ impl BarPolicy {
     }
 }
 
+/// 仅记录用户亲自调整过的本地文件。看图没有 PDF 页码、缩放书签，单独按路径合并。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadBookmark {
+    pub path: PathBuf,
+    pub mode: PageLayoutMode,
+    pub order: SpreadOrder,
+    pub cover: bool,
+}
+
 /// 与 recent_files 分开保存，旧版仅含路径的历史记录仍能直接打开。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -199,6 +208,7 @@ pub struct PicturePrefs {
     pub descending: bool,
     pub layout: PageLayoutMode,
     pub order: SpreadOrder,
+    pub cover_page: bool,
     pub minimap: bool,
     pub keys: [String; 4],
     pub wheel: String,
@@ -220,6 +230,7 @@ impl Default for PicturePrefs {
             descending: false,
             layout: PageLayoutMode::Single,
             order: SpreadOrder::LeftToRight,
+            cover_page: false,
             minimap: true,
             keys: ["left", "right", "up", "down"].map(String::from),
             wheel: "ctrl+wheel".into(),
@@ -327,6 +338,7 @@ pub struct AppConfig {
     pub cache_limit_mb: usize,
     pub recent_files: Vec<PathBuf>,
     pub bookmarks: Vec<Bookmark>,
+    pub spread_bookmarks: Vec<SpreadBookmark>,
     pub disabled_plugins: Vec<String>,
     /// v2 需要显式启用。许可绑定清单版本与权限，不能靠覆盖清单静默新增本机能力。
     pub extension_grants: Vec<String>,
@@ -434,6 +446,7 @@ impl Default for AppConfig {
             cache_limit_mb: 256,
             recent_files: vec![],
             bookmarks: vec![],
+            spread_bookmarks: vec![],
             disabled_plugins: vec![],
             extension_grants: vec![],
             extension_home: None,
@@ -791,7 +804,7 @@ fn merge_settings(
             return;
         }
         let key = match field {
-            "bookmarks" | "text_bookmarks" => Some("path"),
+            "bookmarks" | "text_bookmarks" | "spread_bookmarks" => Some("path"),
             "workspaces" => Some("id"),
             "favorites" => Some("name"),
             "keys" if b.len() == l.len() && l.len() == d.len() => {
@@ -1072,6 +1085,12 @@ mod tests {
         c.toolbar = BarPolicy::Hidden;
         c.hud = BarPolicy::Shown;
         c.recent_files.push("书架/戏剧.pdf".into());
+        c.spread_bookmarks.push(SpreadBookmark {
+            path: "书架/封面.png".into(),
+            mode: PageLayoutMode::Double,
+            order: SpreadOrder::RightToLeft,
+            cover: true,
+        });
         c.bookmarks.push(Bookmark {
             path: c.recent_files[0].clone(),
             page: 379,

@@ -618,7 +618,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         root.read(cx)
                             .split
                             .as_ref()
-                            .is_some_and(|s| s.ids.len() == 3)
+                            .is_some_and(|s| s.panes.len() == 3)
                             && tab(cx, unsaved).dirty(&app(cx).notes)
                             && !root.read(cx).has_image_editor(cx),
                         "批量编辑影响了原窗口"
@@ -835,7 +835,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                 root.read(cx)
                                     .split
                                     .as_ref()
-                                    .is_some_and(|s| s.ids == [id, first])
+                                    .is_some_and(|s| s.visible_ids().eq([id, first]))
                             );
                             shortcut(w, cx, "ctrl-f");
                             draw(w, cx);
@@ -893,12 +893,12 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             let width = w.viewport_size().width;
                             for (index, right, n) in [(1, false, 2), (2, true, 3)] {
                                 let from = root.read(cx).nav.tabs[index];
-                                root.update(cx,|v,cx|{v.strip.offset=v.strip.max;cx.notify();});
+                                root.update(cx,|v,cx|{v.activate(from,w,cx);});
                                 draw(w,cx);
-                                let bar=&root.read(cx).strip;
-                                let start=bar.tab_bounds(from).unwrap().center();
+                                let view = root.read(cx);
+                                let start=view.tab_bounds(from).unwrap().center();
                                 let end=point(if right{width-px(30.)}else{px(30.)},px(260.));
-                                ensure!(bar.bounds().contains(&start),"标签仍在视口外：{start:?}");
+                                ensure!(start.x >= px(0.) && start.x < width,"标签仍在视口外：{start:?}");
                                 hover(w, cx, start);
                                 press(w, cx, start, MouseButton::Left, 1);
                                 drag_tab(w, cx, end);
@@ -916,7 +916,7 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                                     root.read(cx)
                                         .split
                                         .as_ref()
-                                        .is_some_and(|s| s.ids.len() == n && s.ids[slot] == from),
+                                        .is_some_and(|s| s.panes.len() == n && s.panes[slot].active == from),
                                     "第 {n} 栏未落地"
                                 );
                             }
@@ -1791,10 +1791,10 @@ fn dock_back(main: gpui::AnyWindowHandle, cx: &mut App) -> anyhow::Result<()> {
                 dst.read(cx)
                     .split
                     .as_ref()
-                    .is_some_and(|s| s.ids.last() == Some(&id)),
+                    .is_some_and(|s| s.visible_ids().last() == Some(id)),
                 "跨窗未并排，松键 {drop:?}，目标标签 {:?} / {:?} 源窗 {:?}",
                 dst.read(cx).nav.tabs,
-                dst.read(cx).split.as_ref().map(|s| &s.ids),
+                dst.read(cx).split.as_ref().map(|s| s.visible_ids().collect::<Vec<_>>()),
                 src.read(cx).nav.tabs
             );
             main.update(cx, |_, other, cx| shortcut(other, cx, "ctrl-\\"))?;
@@ -4025,7 +4025,7 @@ impl Check {
                         .read(cx)
                         .split
                         .as_ref()
-                        .is_some_and(|s| s.ids == [id, peer])
+                        .is_some_and(|s| s.visible_ids().eq([peer, id]))
                 );
                 // 切换轴只重排宿主矩形，不能销毁两份独立视口。按 pane_host 实测中心抓分隔线。
                 shortcut(w, cx, "ctrl-shift-,");
@@ -4035,7 +4035,7 @@ impl Check {
                         .read(cx)
                         .split
                         .as_ref()
-                        .is_some_and(|s| s.ids == [id, peer])
+                        .is_some_and(|s| s.visible_ids().eq([peer, id]))
                 );
                 let host = self.root.read(cx).chrome.pane_host.bounds();
                 let mid = host.center();
@@ -4046,7 +4046,7 @@ impl Check {
                 release(w, cx, dest, 1);
                 draw(w, cx);
                 ensure!(
-                    doc(cx, id).dimensions.0 > doc(cx, peer).dimensions.0,
+                    doc(cx, peer).dimensions.0 > doc(cx, id).dimensions.0,
                     "两份 PDF 没有各自调整宽度"
                 );
                 shortcut(w, cx, "ctrl-shift-,");
@@ -4058,7 +4058,7 @@ impl Check {
                             .read(cx)
                             .split
                             .as_ref()
-                            .is_some_and(|s| s.ids == [id, peer])
+                            .is_some_and(|s| s.visible_ids().eq([peer, id]))
                 );
                 self.stage = 123;
             }

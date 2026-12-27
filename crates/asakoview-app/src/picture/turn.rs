@@ -43,7 +43,7 @@ impl Turns {
         self.swept_at = self.merged.then_some(now);
     }
 
-    fn prepare(&mut self, len: usize, width: usize) -> usize {
+    fn prepare(&mut self, len: usize, spread: Spread) -> usize {
         // 连续扫动只留净终点；不能把中间组排成长队，在用户松手后补播。
         self.staged = if self.merged {
             self.pending
@@ -53,23 +53,16 @@ impl Turns {
         if self.staged == 0 {
             self.base
         } else {
-            cycle(
-                self.base,
-                len,
-                width,
-                self.staged > 0,
-                self.staged.unsigned_abs(),
-            )
+            spread.cycle(self.base, len, self.staged > 0, self.staged.unsigned_abs())
         }
     }
 
     // 离散两格：逻辑位置只走到第一组，解码器可同时抢跑第二组；反向修正时立即撤回。
-    pub(super) fn ahead(&self, len: usize, width: usize) -> Option<usize> {
+    pub(super) fn ahead(&self, len: usize, spread: Spread) -> Option<usize> {
         (self.staged != 0 && self.pending != self.staged).then(|| {
-            cycle(
+            spread.cycle(
                 self.base,
                 len,
-                width,
                 self.pending > 0,
                 self.pending.unsigned_abs(),
             )
@@ -123,34 +116,45 @@ impl WorkspaceWindow {
     }
     pub(super) fn prepare_turn(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         let p = pic_mut(cx, id);
-        let width = if p.double() { 2 } else { 1 };
-        let index = p.turns.prepare(p.files.len(), width);
+        let index = p.turns.prepare(p.files.len(), p.spread);
         p.slides.cancel();
         self.move_picture(id, index, w, cx);
     }
 }
 
+#[cfg(test)]
+fn spread(width: usize) -> Spread {
+    Spread {
+        mode: if width == 2 {
+            PageLayoutMode::Double
+        } else {
+            PageLayoutMode::Single
+        },
+        order: Default::default(),
+        cover: false,
+    }
+}
 #[test]
 fn two_detents_wait_for_paint_and_fast_input_has_no_tail() {
     let mut t = Turns::default();
     let now = Instant::now();
     t.push(0, 2, now);
-    assert_eq!(t.prepare(9, 2), 2);
-    assert_eq!(t.ahead(9, 2), Some(4));
+    assert_eq!(t.prepare(9, spread(2)), 2);
+    assert_eq!(t.ahead(9, spread(2)), Some(4));
     assert!(t.presented(2));
-    assert_eq!(t.prepare(9, 2), 4);
+    assert_eq!(t.prepare(9, spread(2)), 4);
     assert!(!t.presented(4));
     for i in 1..=3 {
         t.push(4, 1, now + Duration::from_millis(300 + 16 * i));
-        assert_eq!(t.prepare(9, 1), 4 + i as usize);
+        assert_eq!(t.prepare(9, spread(1)), 4 + i as usize);
     }
     assert!(!t.presented(7));
     t.push(7, -2, now + Duration::from_secs(1));
-    assert_eq!(t.prepare(9, 1), 6);
+    assert_eq!(t.prepare(9, spread(1)), 6);
     t.push(6, 1, now + Duration::from_secs(1));
-    assert_eq!(t.prepare(9, 1), 6);
+    assert_eq!(t.prepare(9, spread(1)), 6);
     t.push(6, 1, now + Duration::from_secs(1));
-    assert_eq!(t.prepare(9, 1), 7);
+    assert_eq!(t.prepare(9, spread(1)), 7);
     assert!(!t.pending());
 }
 
@@ -159,9 +163,9 @@ fn reverse_before_commit_restores_unaligned_spread() {
     let mut t = Turns::default();
     let now = Instant::now();
     t.push(1, -1, now);
-    assert_eq!(t.prepare(5, 2), 0);
+    assert_eq!(t.prepare(5, spread(2)), 0);
     t.push(0, 1, now);
-    assert_eq!(t.prepare(5, 2), 1);
+    assert_eq!(t.prepare(5, spread(2)), 1);
 }
 
 #[test]
@@ -169,13 +173,13 @@ fn correcting_a_sweep_does_not_requeue_pages() {
     let mut turns = Turns::default();
     let now = Instant::now();
     turns.push(0, 3, now);
-    assert_eq!(turns.prepare(9, 1), 3);
+    assert_eq!(turns.prepare(9, spread(1)), 3);
     turns.push(3, -1, now);
-    assert_eq!(turns.prepare(9, 1), 2);
+    assert_eq!(turns.prepare(9, spread(1)), 2);
     assert!(!turns.presented(2));
     assert!(!turns.pending());
     turns.push(2, 2, now + Duration::from_secs(1));
-    assert_eq!(turns.prepare(9, 1), 3);
+    assert_eq!(turns.prepare(9, spread(1)), 3);
     assert!(turns.presented(3));
     assert!(!turns.presented(3));
     assert!(turns.pending());
@@ -186,16 +190,16 @@ fn rapid_second_pulse_and_wrapping_lookahead() {
     let mut turns = Turns::default();
     let now = Instant::now();
     turns.push(0, -2, now);
-    assert_eq!(turns.prepare(7, 2), 6);
-    assert_eq!(turns.ahead(7, 2), Some(4));
+    assert_eq!(turns.prepare(7, spread(2)), 6);
+    assert_eq!(turns.ahead(7, spread(2)), Some(4));
     turns.push(6, 1, now + DWELL);
-    assert_eq!(turns.prepare(7, 2), 6);
+    assert_eq!(turns.prepare(7, spread(2)), 6);
     assert!(turns.sweeping());
-    assert_eq!(turns.ahead(7, 2), None);
+    assert_eq!(turns.ahead(7, spread(2)), None);
     assert!(!turns.presented(6));
     turns.push(6, 1, now + Duration::from_secs(1));
-    assert_eq!(turns.prepare(7, 2), 0);
+    assert_eq!(turns.prepare(7, spread(2)), 0);
     turns.push(0, 1, now + Duration::from_secs(1) + DWELL);
-    assert_eq!(turns.prepare(7, 2), 2);
+    assert_eq!(turns.prepare(7, spread(2)), 2);
     assert!(!turns.presented(2));
 }

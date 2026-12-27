@@ -77,7 +77,7 @@ impl WorkspaceWindow {
                             .when(live, |r| {
                                 r.cursor_pointer()
                                     .hover(move |s| s.underline().bg(t.soft))
-                                    .active(move |s| s.text_color(t.ink).bg(t.line))
+                                    .active(move |s| s.text_color(t.ink).bg(t.soft))
                                     .on_click(|_, _, cx| cx.open_url(asakoview_update::RELEASES))
                             }),
                     )

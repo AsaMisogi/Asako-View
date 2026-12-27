@@ -30,7 +30,7 @@ fn button(label: &'static str, live: bool, primary: bool, t: Theme) -> Stateful<
         .child(label)
         .when(live, |r| {
             r.cursor_pointer()
-                .hover(move |s| s.bg(t.line))
+                .hover(move |s| s.bg(t.soft))
                 .active(move |s| s.opacity(0.75))
         })
 }
@@ -46,7 +46,7 @@ fn dismiss(live: bool, t: Theme) -> Stateful<Div> {
         .when(live, |r| {
             r.cursor_pointer()
                 .hover(move |s| s.bg(t.chrome))
-                .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
         })
 }
 
@@ -211,7 +211,7 @@ impl WorkspaceWindow {
                     .when(live && !selected, |d| {
                         d.cursor_pointer()
                             .hover(move |s| s.bg(t.chrome))
-                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .on_click(
                                 cx.listener(move |v, _, w, cx| v.switch_market(market, w, cx)),
                             )
@@ -428,6 +428,7 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .id(("source", index))
+                    .rounded_md()
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -435,7 +436,7 @@ impl WorkspaceWindow {
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(move |d| d.text_color(t.accent))
-                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .tooltip(move |_, cx| cx.new(|_| Tip::text(path.clone())).into())
                             .on_click(move |_, _, cx| cx.reveal_path(&directory))
                     }),
@@ -747,6 +748,7 @@ impl WorkspaceWindow {
         };
         row()
             .id(("installed-plugin", index))
+            .rounded_md()
             .min_w_0()
             .h(px(28.))
             .gap_1()
@@ -758,7 +760,7 @@ impl WorkspaceWindow {
                 let tip = format!("{}   ·   {source}", tr("定位插件"));
                 r.cursor_pointer()
                     .hover(move |s| s.text_color(t.ink))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
                     .on_click(cx.listener(move |v, _, w, cx| v.locate_plugin(id.clone(), w, cx)))
             })

@@ -264,16 +264,21 @@ impl Picture {
             .then(|| (c.center.0 / c.extent.0, c.center.1 / c.extent.1, c.zoom))
     }
     pub(crate) fn linked_move(&mut self, dx: f64, dy: f64, scale: f64) {
-        let c = &mut self.camera;
-        if c.zoom <= 0. {
+        self.camera.follow(dx, dy, scale);
+    }
+}
+impl Camera {
+    /// 同步量以原图宽高为单位，保留两边各自的起始缩放和中心。
+    fn follow(&mut self, dx: f64, dy: f64, scale: f64) {
+        if self.zoom <= 0. || self.extent.0 <= 0. || self.extent.1 <= 0. {
             return;
         }
-        c.chase = None;
-        c.mode = Fit::Free;
-        c.zoom = (c.zoom * scale).clamp(0.001, 64.);
-        c.center.0 += dx * c.extent.0;
-        c.center.1 += dy * c.extent.1;
-        c.constrain();
+        self.chase = None;
+        self.mode = Fit::Free;
+        self.zoom = (self.zoom * scale).clamp(0.001, 64.);
+        self.center.0 += dx * self.extent.0;
+        self.center.1 += dy * self.extent.1;
+        self.constrain();
     }
 }
 /// 捕获在窗口上；光标移出小地图或进度条仍能持续追踪到释放。
@@ -488,7 +493,20 @@ impl WorkspaceWindow {
                 let next = p.wheel < 0.;
                 p.wheel = p.wheel.fract();
                 let steps = n.min(isize::MAX as usize) as isize;
-                self.picture_steps(id, if next { steps } else { -steps }, w, cx);
+                let steps = if next { steps } else { -steps };
+                // 看图默认滚轮是翻图，不会产生相机位移。只广播原始格数一次，
+                // 每栏按自己的单双页、封面和首尾规则消费，不从图片下标反推方向。
+                if let Some(s) = self.split.as_mut().filter(|s| s.linked) {
+                    s.reset_sync();
+                    let peers: Vec<_> = s
+                        .visible_ids()
+                        .filter(|&i| i != id && tab(cx, i).picture().is_some())
+                        .collect();
+                    for peer in peers {
+                        self.picture_steps(peer, steps, w, cx);
+                    }
+                }
+                self.picture_steps(id, steps, w, cx);
             }
         } else if key == p.prefs.zoom_wheel {
             let (x, y) = xy(e.position);
@@ -622,16 +640,11 @@ impl WorkspaceWindow {
         let previous = &pic(cx, id).prefs;
         if previous != prefs {
             let rescan = previous.sort != prefs.sort || previous.descending != prefs.descending;
-            let reset = previous.layout != prefs.layout || previous.order != prefs.order;
             let prefs = prefs.clone();
             if previous.color_target != prefs.color_target {
                 raster::clear(id, cx);
             }
             let p = pic_mut(cx, id);
-            if reset {
-                p.camera.reset();
-                p.turns = Default::default();
-            }
             if p.prefs.classic_bar != prefs.classic_bar {
                 p.bar_folded = false;
             }
@@ -652,7 +665,11 @@ impl WorkspaceWindow {
         if p.turns.pending()
             && !p.turns.preparing()
             && !hidden
-            && self.nav.reading() == Some(id)
+            && (self.nav.reading() == Some(id)
+                || self
+                    .split
+                    .as_ref()
+                    .is_some_and(|s| s.visible_ids().any(|i| i == id)))
             && self.modal == Modal::None
         {
             self.prepare_turn(id, w, cx);
@@ -922,7 +939,7 @@ impl WorkspaceWindow {
                             .rounded_full()
                             .bg(t.elevated)
                             .text_color(t.accent)
-                            .child(track::label(p.index, p.files.len(), p.double())),
+                            .child(track::label(p.index, p.files.len(), p.paired(p.index))),
                     ),
             );
         }
@@ -968,10 +985,11 @@ impl WorkspaceWindow {
                     actions = actions.child(
                         row()
                             .id(("retry-gallery", page))
+                            .rounded_md()
                             .cursor_pointer()
                             .text_color(t.accent)
                             .hover(move |s| s.bg(t.soft).underline())
-                            .active(move |s| s.bg(t.line))
+                            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .child(tr("点击重试"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1041,11 +1059,12 @@ impl WorkspaceWindow {
                             d.child(
                                 row()
                                     .id("image-codecs")
+                                    .rounded_md()
                                     .cursor_pointer()
                                     .pt_2()
                                     .text_color(t.accent)
                                     .hover(move |s| s.bg(t.soft).underline())
-                                    .active(move |s| s.bg(t.line))
+                                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                                     .child(tr("获取 Windows 图像扩展"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
@@ -1080,7 +1099,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .opacity(handle)
                     .hover(move |s| s.bg(t.soft))
-                    .active(move |s| s.bg(t.line))
+                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                     .child(icon("up", 17.).text_color(t.accent))
                     .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1159,6 +1178,15 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_linked_cameras_keep_relative_pan_and_zoom() {
+        let mut c = Camera::default();
+        c.arrange((2000., 1000.), (400., 300.), 1., false);
+        c.absolute(1.);
+        c.follow(0.1, -0.2, 1.5);
+        assert_eq!(c.center, (1200., 300.));
+        assert_eq!(c.zoom, 1.5);
+    }
     #[test]
     fn full_width_handle_tracks_canvas_with_hysteresis() {
         let b = Bounds::new(point(px(241.), px(78.)), size(px(1300.), px(840.)));

@@ -34,6 +34,7 @@ pub enum Preference {
     StartHidden,
     ReduceMotion,
     WindowShadow,
+    PictureCover,
     RotationZoom,
     FileZoom,
     FitMargin,
@@ -83,6 +84,10 @@ impl Preference {
                 if let Some(editor) = &mut a.config.external_image_editor {
                     editor.ctrl_e = enabled;
                 }
+            }
+            Self::PictureCover => {
+                a.config
+                    .set_leaf(name, "pictures.cover_page", !c.pictures.cover_page)?
             }
             Self::RotationZoom => a.config.set_leaf(
                 name,
@@ -184,6 +189,27 @@ mod tests {
         }
     }
     #[test]
+    fn split_focus_close_and_collapse_keep_window_inventory() {
+        let mut nav = Navigation::new(Some(1));
+        nav.tabs.extend([2, 3, 4]);
+        let mut s = split::Split::from_nav(&nav);
+        s.insert_column(1, 1, false);
+        let mut panes = Some(s);
+        // 左栏已有 2，换焦点时右栏 1 仍可见，切签才让左栏 2 休眠。
+        assert_eq!(nav.focus_tab(panes.as_mut(), 2), None);
+        assert_eq!(nav.focus_tab(panes.as_mut(), 3), Some(2));
+        assert_eq!(nav.active, Some(3));
+        assert_eq!(nav.tabs, [1, 2, 3, 4]);
+        assert!(panes.as_ref().unwrap().visible_ids().eq([3, 1]));
+        assert!(!nav.merge_single(&mut panes));
+        panes.as_mut().unwrap().remove(1);
+        nav.remove_tab(0);
+        assert!(nav.merge_single(&mut panes));
+        assert!(panes.is_none());
+        assert_eq!(nav.tabs, [2, 3, 4]);
+        assert_eq!(nav.active, Some(3));
+    }
+    #[test]
     fn desk_retains_tabs_and_returns_to_same_session() {
         let mut nav = Navigation::new(None);
         nav.toggle_home();
@@ -263,6 +289,10 @@ pub enum Cmd {
     StackPanes,
     LinkPanes,
     Split(Option<TabId>),
+    // 右键冻结目标标签；命令面板使用调用时的活动标签。
+    SplitLeft(TabId),
+    SplitDown(TabId),
+    MovePane(TabId),
     Favorites,
     Workspaces,
     WorkspaceMenu,
@@ -563,6 +593,24 @@ impl Navigation {
     pub fn reading(&self) -> Option<TabId> {
         self.active.filter(|_| !self.home)
     }
+    /// 在同一步提交两份焦点状态。返回真正被覆盖的文档，跨栏聚焦时不回收另一栏。
+    fn focus_tab(&mut self, split: Option<&mut split::Split>, id: TabId) -> Option<TabId> {
+        let hidden = match split {
+            Some(s) => s.select(id),
+            None => self.active.filter(|&old| old != id),
+        };
+        self.select(id);
+        hidden
+    }
+    /// 关闭与跨栏转移共享退栏逻辑，只回收布局，不触发任何关闭请求。
+    pub fn merge_single(&mut self, split: &mut Option<split::Split>) -> bool {
+        if split.as_ref().is_some_and(|s| s.panes.len() == 1) {
+            self.merge_panes(split.take().unwrap());
+            true
+        } else {
+            false
+        }
+    }
     fn toggle_home(&mut self) {
         self.home = !self.home || self.active.is_none();
     }
@@ -855,10 +903,9 @@ fn build_view(
                         } else if let Some(s) = e.pdf_mut() {
                             s.visible = !hidden
                                 && (this.nav.reading() == Some(*id)
-                                    || this
-                                        .split
-                                        .as_ref()
-                                        .is_some_and(|split| split.ids.contains(id)));
+                                    || this.split.as_ref().is_some_and(|split| {
+                                        split.visible_ids().any(|t| t == *id)
+                                    }));
                             if !s.visible {
                                 s.plan.clear();
                             }
@@ -1062,7 +1109,9 @@ impl WorkspaceWindow {
                 .workbench
                 .surfaces
                 .contains_key(&config::workbench::Surface::ExtensionToolbar));
-        if !extension
+        // 分栏中的主页使用主页工具栏，切换焦点时保持两侧正文的起点不动。
+        if self.split.is_none()
+            && !extension
             && (self.nav.reading().is_none()
                 || self
                     .nav
@@ -1617,7 +1666,15 @@ impl WorkspaceWindow {
                             let activate = focus && foreground
                                 && (restore.is_none_or(|i| i == index)
                                     || this.nav.active.is_none());
-                            let mut session = DocumentSession::new(meta, owner, a.config.prefs(a.routing.scope(owner)));
+                            let prefs = a.config.prefs(a.routing.scope(owner));
+                            let mut session = DocumentSession::new(meta, owner, prefs);
+                            if prefs.restore_reading_position && session.capabilities().spread_layout
+                                && let Some(spread) = Spread::saved(&a.config, &session.meta.path)
+                            {
+                                session.spread = spread;
+                                session.local_spread = true;
+                                session.rearrange(prefs.scroll_mode);
+                            }
                             session.deck=deck.map(presentation::Reader::new);
                             session.visible = activate;
                             a.sessions.insert(
@@ -1660,23 +1717,14 @@ impl WorkspaceWindow {
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         self.extensions.immersive = None;
-        // 先把即将显示的标签移出回收队列，避免 A、B 往返时互相挤掉对方。
+        // 切签前先唤醒目标，避免休眠旧签时恰好挤掉目标纹理。
         picture::resume(id, cx);
-        if self.split.as_ref().is_some_and(|s| !s.ids.contains(&id)) {
-            self.leave_split(w, cx);
-        }
         self.opening.activate(id, w, cx);
         self.cancel_tab_drag(cx);
         if self.nav.active != Some(id) {
             self.brake_flow(cx);
             self.space_tap = None;
             self.finish_block(cx);
-        }
-        if let Some(old) = self.nav.active
-            && old != id
-            && self.split.is_none()
-        {
-            AppState::retire(old, false, Some(w), cx);
         }
         self.finish_ink(cx);
         if self.nav.reading() != Some(id) {
@@ -1688,7 +1736,9 @@ impl WorkspaceWindow {
         self.drag = None;
         self.drag_button = MouseButton::Left;
         self.font_picker = None;
-        self.nav.select(id);
+        if let Some(old) = self.nav.focus_tab(self.split.as_mut(), id) {
+            AppState::retire(old, false, Some(w), cx);
+        }
         self.nav.home = tab(cx, id).is_surface();
         if self.nav.home || tab(cx, id).picture().is_some_and(|p| p.editor.active()) {
             self.frame.bare = false;
@@ -1708,6 +1758,17 @@ impl WorkspaceWindow {
                 self.side = false;
             }
         }
+        self.prepare_visible(id, w, cx);
+        if self.modal != Modal::Settings {
+            self.modal = Modal::None;
+        }
+        self.reveal = true;
+        self.list_page = None;
+        w.set_window_title(&tab(cx, id).window_title());
+        cx.notify();
+    }
+    /// 后台栏首次露出也要恢复书签，但不能改窗口标题、工具栏或键盘焦点。
+    pub fn prepare_visible(&self, id: TabId, w: &Window, cx: &mut App) {
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (self.content_width(id, w), self.pane_height(id, w, cx));
@@ -1743,13 +1804,26 @@ impl WorkspaceWindow {
                 }
             }
         }
-        if self.modal != Modal::Settings {
-            self.modal = Modal::None;
+    }
+    /// 主页和实际文件遵循同一套标签归属规则。
+    pub fn append_home(&mut self, cx: &mut Context<Self>) -> TabId {
+        let owner = cx.entity_id();
+        let a = state(cx);
+        a.next_id += 1;
+        let id = a.next_id;
+        a.sessions.insert(
+            id,
+            TabEntry {
+                owner,
+                tree: None,
+                content: TabContent::Home,
+            },
+        );
+        self.nav.append_tab(id);
+        if let Some(s) = &mut self.split {
+            s.attach(id, None);
         }
-        self.reveal = true;
-        self.list_page = None;
-        w.set_window_title(&tab(cx, id).window_title());
-        cx.notify();
+        id
     }
     pub fn remove(&mut self, id: TabId, moving: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !moving {
@@ -1775,11 +1849,13 @@ impl WorkspaceWindow {
         // 在书桌上按下标签不立即激活；确实拆走后，原窗应露出剩余文档，才能拖回并排。
         let desk =
             !moving && self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
-        let peer = self.split.as_mut().and_then(|s| s.remove(id));
-        if self.split.as_ref().is_some_and(|s| s.ids.len() < 2) {
-            self.split = None;
-        }
+        let peer = self.split.as_mut().map(|s| {
+            s.remove(id);
+            s.active_id()
+        });
         self.nav.remove_tab(i);
+        self.collapse_single();
+        self.prepare_panes(w, cx);
         // 关闭或拆窗须先断开原生子窗口，不能等下一帧：排队中的 Ready、快捷键
         // 和脚本结果可能在两帧之间抵达，此时旧的 TabId 已不再属于本窗口。
         self.extensions.detach(id);
@@ -1815,7 +1891,22 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn toggle_home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.leave_split(w, cx);
+        // 分栏内主页是普通标签，不能用全窗书桌盖住另一栏。
+        if let Some(s) = &self.split {
+            let pane = &s.panes[s.active];
+            let home = self.nav.home;
+            if let Some(&id) = pane
+                .tabs
+                .iter()
+                .rev()
+                .find(|&&i| tab(cx, i).is_surface() != home)
+            {
+                self.activate(id, w, cx);
+            } else if !home {
+                self.act(Cmd::NewHome, w, cx);
+            }
+            return;
+        }
         self.finish_block(cx);
         if self
             .nav
@@ -1898,8 +1989,19 @@ impl WorkspaceWindow {
                     })
             });
         }
-        if matches!(cmd, Cmd::Split(_)) {
-            return self.nav.reading().is_some_and(|i| self.can_pair(i, cx));
+        match cmd {
+            Cmd::Split(id) => {
+                return self.split.is_some()
+                    || id.or(self.nav.active).is_some_and(|i| self.can_pair(i, cx));
+            }
+            Cmd::SplitLeft(id) | Cmd::SplitDown(id) => {
+                return self.split.is_none() && self.can_pair(id, cx);
+            }
+            Cmd::MovePane(id) => {
+                return self.split.as_ref().is_some_and(|s| s.pane_of(id).is_some());
+            }
+            Cmd::LinkPanes | Cmd::StackPanes => return self.split.is_some(),
+            _ => {}
         }
         if cmd == Cmd::Borderless {
             return self.frame.bare
@@ -2213,6 +2315,16 @@ impl WorkspaceWindow {
                 }
             }
             Split(id) => self.pair(id, w, cx),
+            SplitLeft(id) => self.insert_column(id, 0, false, w, cx),
+            SplitDown(id) => self.insert_column(id, 1, true, w, cx),
+            MovePane(id) => {
+                if let Some(s) = &self.split
+                    && let Some(i) = s.pane_of(id)
+                {
+                    let target = (i + 1) % s.panes.len();
+                    self.move_to_pane(id, target, s.panes[target].tabs.len(), w, cx);
+                }
+            }
             Borderless if self.main_surface(cx).is_some() => {
                 self.extensions.immersive = if self.immersive_view(cx) {
                     None
@@ -2289,7 +2401,7 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            BarsToggle => {
+            Clean | BarsToggle => {
                 set_pref_leaf(cx, "bars_collapsed", !prefs(cx).bars_collapsed);
                 app(cx).save();
                 if self.hud_visible(cx) {
@@ -2299,19 +2411,7 @@ impl WorkspaceWindow {
                 cx.refresh_windows();
             }
             NewHome => {
-                let owner = cx.entity_id();
-                let a = state(cx);
-                a.next_id += 1;
-                let id = a.next_id;
-                a.sessions.insert(
-                    id,
-                    TabEntry {
-                        owner,
-                        tree: None,
-                        content: TabContent::Home,
-                    },
-                );
-                self.nav.append_tab(id);
+                let id = self.append_home(cx);
                 self.activate(id, w, cx);
             }
             NewDraft(ext) => {
@@ -2505,14 +2605,13 @@ impl WorkspaceWindow {
                 }
             }
             NextTab(back) => {
-                if let Some(i) = self
-                    .nav
-                    .tabs
-                    .iter()
-                    .position(|id| Some(*id) == self.nav.active)
-                {
-                    let n = self.nav.tabs.len();
-                    self.activate(self.nav.tabs[(i + if back { n - 1 } else { 1 }) % n], w, cx);
+                // 快捷键和栏内点击使用相同顺序，不越过隔条改变另一栏。
+                if let Some(id) = self.nav.active {
+                    let tabs = self.tabs_for(id);
+                    if let Some(i) = tabs.iter().position(|&t| t == id) {
+                        let n = tabs.len();
+                        self.activate(tabs[(i + if back { n - 1 } else { 1 }) % n], w, cx);
+                    }
                 }
             }
             Tear => {
@@ -2610,7 +2709,6 @@ impl WorkspaceWindow {
                 self.drawer = i;
                 self.list_page = None;
             }
-            Clean => self.clean = !self.clean,
             Settings | Reading => {
                 if old != Modal::Settings
                     || self.settings_page != SettingsPage::Reading
@@ -2647,12 +2745,7 @@ impl WorkspaceWindow {
             ViewMenu => self.modal = Modal::ViewMenu,
             StackPanes | LinkPanes => {
                 if let Some(s) = self.split.as_mut() {
-                    if cmd == StackPanes {
-                        s.stacked = !s.stacked;
-                    } else {
-                        s.linked = !s.linked;
-                    }
-                    s.reset_sync();
+                    s.toggle(cmd == StackPanes);
                 }
             }
             DismissHud => self.dismiss_hud(),
@@ -2671,6 +2764,24 @@ impl WorkspaceWindow {
             FindList => {
                 self.modal = old;
                 self.toggle_find(cx);
+            }
+            Layout(_) | CoverPage | Order(_) if old != Modal::Settings => {
+                if let Some(id) = self.nav.reading() {
+                    let prefs = self.preferences(cx);
+                    let (scroll, remember) = (prefs.scroll_mode, prefs.restore_reading_position);
+                    if let Some(s) = tab_mut(cx, id).pdf_mut() {
+                        s.change_spread(cmd, scroll);
+                        if remember {
+                            let path = s.meta.path.clone();
+                            s.spread.remember(path, &mut state(cx).config);
+                            app(cx).save();
+                        }
+                        self.last_hud_page = None;
+                        if old == Modal::ViewMenu {
+                            self.modal = old;
+                        }
+                    }
+                }
             }
             Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
             | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | FollowSystemTheme
@@ -2752,7 +2863,10 @@ impl WorkspaceWindow {
                 }
                 if old == Modal::Settings
                     || (old == Modal::ViewMenu
-                        && matches!(cmd, Layout(_) | CoverPage | Order(_) | Scroll(_) | Seam))
+                        && matches!(
+                            cmd,
+                            Layout(_) | CoverPage | Order(_) | Scroll(_) | Seam | Gap(_) | Invert
+                        ))
                 {
                     self.modal = old;
                 }
@@ -2838,7 +2952,7 @@ impl WorkspaceWindow {
             && let Some(id) = self.nav.reading()
         {
             self.zoom_feedback(id, cx);
-        } else if matches!(cmd, Hud(_) | Clean | Go) {
+        } else if matches!(cmd, Hud(_) | Go) {
             self.pulse_hud(cx);
         }
         cx.notify();
@@ -3018,7 +3132,7 @@ impl WorkspaceWindow {
                 "," | "，" | "comma" if !shift && !k.modifiers.alt && !k.modifiers.platform => {
                     Reading
                 }
-                "f" if shift => Clean,
+                "f" if shift => BarsToggle,
                 "f" => Search,
                 "+" | "=" | "plus" | "add" => Scale(1.25),
                 "-" | "minus" | "subtract" => Scale(0.8),
@@ -3045,7 +3159,7 @@ impl WorkspaceWindow {
                 "p" => Pen,
                 "h" => Hand(true),
                 "f10" => Borderless,
-                "f11" => Clean,
+                "f11" => BarsToggle,
                 "up" | "down" | "left" | "right" => Arrow {
                     horizontal: matches!(key, "left" | "right"),
                     positive: matches!(key, "down" | "right"),
@@ -3100,7 +3214,7 @@ impl Render for WorkspaceWindow {
             .nav
             .reading()
             .into_iter()
-            .chain(self.split.iter().flat_map(|s| s.ids.iter().copied()))
+            .chain(self.split.iter().flat_map(|s| s.visible_ids()))
             .any(|id| {
                 app(cx)
                     .sessions
@@ -3267,10 +3381,11 @@ impl Render for WorkspaceWindow {
             }
             if let Some(preview) = self.book_preview(cx) {
                 root = root.child(host.host().child(preview));
+            } else if self.split.is_some() {
+                let (body, tools) = self.split_body(w, cx, &mut frame, main_view);
+                root = root.child(host.host().child(body)).children(tools);
             } else if let Some(view) = main_view {
                 root = root.child(host.host().child(view));
-            } else if self.split.is_some() {
-                root = root.child(host.host().child(self.split_body(w, cx, &mut frame)));
             } else if let Some(id) = self.nav.reading() {
                 if let Some(p) = tab(cx, id).picture() {
                     if p.editor.active() {

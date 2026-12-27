@@ -147,7 +147,68 @@ impl Selection {
         self.lines.clear();
     }
 }
+/// 阅读中的跨页状态不回写工作区。PDF 与看图共用命令，但初始值来自各自的偏好。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spread {
+    pub mode: PageLayoutMode,
+    pub order: SpreadOrder,
+    pub cover: bool,
+}
+impl Spread {
+    pub fn pages(c: &WindowPrefs) -> Self {
+        Self {
+            mode: c.page_layout,
+            order: c.spread_order,
+            cover: c.double_cover_page,
+        }
+    }
+    pub fn saved(config: &AppConfig, path: &Path) -> Option<Self> {
+        let b = config.spread_bookmarks.iter().find(|b| b.path == path)?;
+        Some(Self {
+            mode: b.mode,
+            order: b.order,
+            cover: b.cover,
+        })
+    }
+    pub fn remember(self, path: PathBuf, config: &mut AppConfig) {
+        config.spread_bookmarks.retain(|b| b.path != path);
+        config.spread_bookmarks.insert(
+            0,
+            config::SpreadBookmark {
+                path,
+                mode: self.mode,
+                order: self.order,
+                cover: self.cover,
+            },
+        );
+        config.spread_bookmarks.truncate(1000);
+    }
+    pub fn apply(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Layout(mode) => self.mode = mode,
+            Cmd::Order(order) => self.order = order,
+            Cmd::CoverPage => self.cover = !self.cover,
+            _ => unreachable!(),
+        }
+    }
+}
+#[test]
+fn explicit_layout_is_remembered_by_path_without_changing_defaults() {
+    let mut c = AppConfig::default();
+    let mut a = Spread::pages(&c);
+    let b = a;
+    a.apply(Cmd::Layout(PageLayoutMode::Double));
+    a.remember("one.pdf".into(), &mut c);
+    a.apply(Cmd::CoverPage);
+    a.remember("one.pdf".into(), &mut c);
+    assert_eq!(Spread::saved(&c, Path::new("one.pdf")), Some(a));
+    assert_eq!(Spread::saved(&c, Path::new("two.pdf")), None);
+    assert_eq!(c.spread_bookmarks.len(), 1);
+    assert_eq!(Spread::pages(&c), b);
+}
 pub struct DocumentSession {
+    pub spread: Spread,
+    pub local_spread: bool,
     pub deck: Option<presentation::Reader>,
     pub source: pdf_source_view::PdfSource,
     pub meta: Arc<DocumentMetadata>,
@@ -236,6 +297,8 @@ impl DocumentSession {
             || caps.paginated && config.scroll_mode == ScrollMode::Paged)
             .then_some(0);
         Self {
+            spread: Spread::pages(config),
+            local_spread: false,
             deck: None,
             source: Default::default(),
             meta,
@@ -568,19 +631,8 @@ impl AppState {
             let c = self.config.prefs(name);
             fonts |= old.fonts != c.fonts;
             let Some(s) = entry.pdf_mut() else { continue };
-            if (
-                old.page_layout,
-                old.scroll_mode,
-                old.spread_order,
-                old.double_cover_page,
-            ) != (
-                c.page_layout,
-                c.scroll_mode,
-                c.spread_order,
-                c.double_cover_page,
-            ) && s.capabilities().paginated
-            {
-                s.arrange(c);
+            if old.scroll_mode != c.scroll_mode && s.capabilities().paginated {
+                s.rearrange(c.scroll_mode);
             }
             if old.page_gap != c.page_gap {
                 s.gap(c.page_gap);

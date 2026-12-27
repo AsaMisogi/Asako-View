@@ -361,7 +361,7 @@ impl WorkspaceWindow {
         }
         let t = theme(cx);
         if let Some(id) = self.tab_ui.tip
-            && let Some(rect) = self.strip.tab_bounds(id)
+            && let Some(rect) = self.tab_bounds(id)
         {
             let left = if self.strip.vertical {
                 rect.right()

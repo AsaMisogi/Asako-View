@@ -326,7 +326,7 @@ impl WorkspaceWindow {
                     let p = pic(cx, id);
                     let (text, current) = if slot == 0 {
                         let i = g.index(x, p.files.len(), p.right_to_left());
-                        (label(i, p.files.len(), p.double()), i == p.index)
+                        (label(i, p.files.len(), p.paired(i)), i == p.index)
                     } else {
                         let Some(player) = p
                             .visible()

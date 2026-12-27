@@ -138,7 +138,8 @@ impl WorkspaceWindow {
             return;
         }
         if let Some(s) = tab_mut(cx, id).text_mut()
-            && s.reading.wheel(e.position, delta, e.modifiers.shift)
+            && s.reading
+                .wheel(e.position, delta, e.modifiers.shift, Instant::now())
         {
             s.flow.brake();
             cx.notify();

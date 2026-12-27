@@ -62,7 +62,7 @@ impl WorkspaceWindow {
             .justify_center()
             .cursor_pointer()
             .when(on, |r| r.bg(t.soft))
-            .hover(move |r| r.bg(t.line))
+            .hover(move |r| r.bg(t.soft))
             .child(
                 div()
                     .size(px(16.))
@@ -123,8 +123,8 @@ impl WorkspaceWindow {
             .when(!active, |r| {
                 r.opacity(0.).group_hover("tab", |r| r.opacity(1.))
             })
-            .hover(move |r| r.bg(t.line))
-            .active(move |r| r.bg(t.canvas))
+            .hover(move |r| r.bg(t.soft))
+            .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
             .tooltip(move |_, cx| {
                 cx.new(|_| {
                     Tip::action(if active {
@@ -141,6 +141,10 @@ impl WorkspaceWindow {
     }
     pub(super) fn solve_strip(&mut self, view: Rect, vertical: bool) {
         let reveal = std::mem::take(&mut self.reveal) || vertical != self.strip.vertical;
+        if vertical && let Some(s) = &self.split {
+            self.strip = StripLayout::pane_strip(s, None, view, self.strip.offset, reveal);
+            return;
+        }
         self.strip = StripLayout::solve(
             &self.nav,
             view,
@@ -150,8 +154,11 @@ impl WorkspaceWindow {
             self.tab_ui.preview,
         );
     }
-    fn scroll_tabs(&mut self, delta: f32, cx: &mut Cx) {
-        self.strip.offset = (self.strip.offset + delta).clamp(0., self.strip.max);
+    fn scroll_tabs(&mut self, pane: Option<usize>, delta: f32, cx: &mut Cx) {
+        let strip = pane
+            .and_then(|i| self.tab_ui.panes.get_mut(i))
+            .unwrap_or(&mut self.strip);
+        strip.offset = (strip.offset + delta).clamp(0., strip.max);
         self.tab_ui.tip = None;
         cx.notify();
     }
@@ -165,7 +172,7 @@ impl WorkspaceWindow {
             };
             row()
                 .id(if left { "tab-left" } else { "tab-right" })
-                .w(px(24.))
+                .w(px(self.strip.view.x - self.title_metrics.left))
                 .h_full()
                 .flex_none()
                 .justify_center()
@@ -174,7 +181,7 @@ impl WorkspaceWindow {
                     r.cursor_pointer()
                         .hover(move |s| s.bg(t.soft))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.scroll_tabs(if left { -132. } else { 132. }, cx)
+                            v.scroll_tabs(None, if left { -132. } else { 132. }, cx)
                         }))
                 })
                 .child(icon(if left { "prev" } else { "next" }, 14.))
@@ -184,7 +191,7 @@ impl WorkspaceWindow {
             .h_full()
             .flex_none()
             .when(overflow, |r| r.child(arrow(true)))
-            .child(self.strip_view(w, cx))
+            .child(self.strip_view(None, w, cx))
             .when(overflow, |r| r.child(arrow(false)))
     }
     // 捕获按下时的 id 而非活动签；抬起前不切文档，允许第三签加入已有分栏。
@@ -207,10 +214,7 @@ impl WorkspaceWindow {
             self.remove(id, false, w, cx);
             return;
         }
-        let left = self
-            .strip
-            .tab_bounds(id)
-            .map_or(0., |r| f32::from(r.left()));
+        let left = self.tab_bounds(id).map_or(0., |r| f32::from(r.left()));
         self.tab_ui.tip = None;
         self.ui.detach = Default::default();
         self.ui.dock = Default::default();
@@ -224,39 +228,79 @@ impl WorkspaceWindow {
             detach: false,
         }));
     }
-    fn strip_view(&self, w: &Window, cx: &Cx) -> Div {
+    /// 拖动起点和提示必须来自标签所在的条，而不是旧的全窗标题栏。
+    pub(crate) fn tab_bounds(&self, id: TabId) -> Option<Bounds<Pixels>> {
+        self.tab_ui
+            .panes
+            .iter()
+            .find_map(|s| s.tab_bounds(id))
+            .or_else(|| self.strip.tab_bounds(id))
+    }
+    /// 栏内加号先聚焦再新建；空白区单击只聚焦，不抢走标签的拖动捕获。
+    pub(crate) fn pane_bar(&self, i: usize, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let target = app(cx)
-            .tab_dock
-            .filter(|d| d.column.is_none() && d.target_window == w.window_handle().window_id());
+        let split = self.split.as_ref().unwrap();
+        let id = split.panes[i].active;
+        row()
+            .flex_none()
+            .w_full()
+            .h(px(split.bar))
+            .bg(t.chrome)
+            .child(self.strip_view(Some(i), w, cx))
+            .child(
+                row()
+                    .id(("pane-add", i))
+                    .size(px(26.))
+                    .mx(px(3.))
+                    .rounded_md()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(t.muted)
+                    .hover(move |r| r.bg(t.elevated).text_color(t.accent))
+                    .child(icon("plus", 15.))
+                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("新建主页标签|Ctrl+T"))).into())
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if v.nav.active != Some(id) {
+                            v.activate(id, w, cx);
+                        }
+                        v.act(Cmd::NewHome, w, cx);
+                    })),
+            )
+    }
+    fn strip_view(&self, pane: Option<usize>, w: &Window, cx: &Cx) -> Div {
+        let strip = pane.map_or(&self.strip, |i| &self.tab_ui.panes[i]);
+        let t = theme(cx);
+        let target = app(cx).tab_dock.filter(|d| {
+            d.column.is_none()
+                && (strip.vertical || d.pane == pane)
+                && d.target_window == w.window_handle().window_id()
+        });
         // 命中始终使用未移动的基准几何。预排在副本上求解，不会在两个相邻插槽间振荡。
         let preview = target
-            .filter(|d| d.source_window == d.target_window)
+            .filter(|d| self.split.is_none() && d.source_window == d.target_window)
             .map(|d| {
                 let mut nav = self.nav.clone();
                 nav.apply_drop(d);
-                let mut view = self.strip.view;
-                if !self.strip.vertical {
+                let mut view = strip.view;
+                if !strip.vertical {
                     view.x = self.title_metrics.left;
                     view.w = self.title_metrics.slots;
                 }
                 let layout = StripLayout::solve(
                     &nav,
                     view,
-                    self.strip.vertical,
-                    self.strip.offset,
+                    strip.vertical,
+                    strip.offset,
                     false,
                     self.tab_ui.preview,
                 );
                 (nav, layout)
             });
-        let (nav, layout) = preview
-            .as_ref()
-            .map_or((&self.nav, &self.strip), |(n, l)| (n, l));
-        let view = self.strip.view;
+        let (nav, layout) = preview.as_ref().map_or((&self.nav, strip), |(n, l)| (n, l));
+        let view = strip.view;
         let vertical = layout.vertical;
         let mut host = div()
-            .id("tabs")
+            .id(("tabs", pane.unwrap_or(usize::MAX)))
             .relative()
             .w(px(view.w))
             .h(px(view.h))
@@ -269,9 +313,20 @@ impl WorkspaceWindow {
                 } else {
                     d.y
                 };
-                v.scroll_tabs(-f32::from(delta), cx);
+                v.scroll_tabs(pane, -f32::from(delta), cx);
                 cx.stop_propagation();
             }));
+        if let Some(i) = pane {
+            let id = self.split.as_ref().unwrap().panes[i].active;
+            host = host.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, w, cx| {
+                    if v.drag.is_none() && v.nav.active != Some(id) {
+                        v.activate(id, w, cx);
+                    }
+                }),
+            );
+        }
         for i in layout.visible() {
             let s = layout.slots[i];
             let pos = layout.position(i);
@@ -291,15 +346,43 @@ impl WorkspaceWindow {
                         .rounded_md()
                 })
                 .when(!vertical, |r| {
-                    r.top(px(4.))
+                    r.top(px(if pane.is_some() { 3. } else { layout::TAB_TOP }))
                         .left(px(pos))
                         .w(px(width))
-                        .h(px(32.))
+                        .h(px(if pane.is_some() {
+                            29.
+                        } else {
+                            36. - layout::TAB_TOP
+                        }))
                         .rounded_t(px(8.))
                 })
                 .when(narrow, |r| r.justify_center())
                 .when(!narrow, |r| r.px(px(if width >= 132. { 8. } else { 5. })));
             match s.item {
+                Item::Pane(index) => {
+                    // 细轨仅显示编号，展开后显示完整栏名；两种状态均可点栏头切换焦点。
+                    let split = self.split.as_ref().unwrap();
+                    let id = split.panes[index].active;
+                    let title = trf!("分栏 {}", index + 1);
+                    host = host.child(
+                        base.id(("pane-label", index))
+                            .h(px(26.))
+                            .text_color(if index == split.active {
+                                t.accent
+                            } else {
+                                t.muted
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .hover(move |r| r.bg(t.soft))
+                            .child(if narrow {
+                                (index + 1).to_string()
+                            } else {
+                                title.clone()
+                            })
+                            .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
+                            .on_click(cx.listener(move |v, _, w, cx| v.activate(id, w, cx))),
+                    );
+                }
                 Item::Header(g) => {
                     let meta = &nav.groups.live.groups[&g];
                     let id = nav.tabs[s.index];
@@ -349,7 +432,12 @@ impl WorkspaceWindow {
                 }
                 Item::Tab(id) => {
                     let entry = tab(cx, id);
-                    let active = nav.active == Some(id);
+                    let focused = nav.active == Some(id);
+                    let active = focused
+                        || self
+                            .split
+                            .as_ref()
+                            .is_some_and(|s| s.visible_ids().any(|t| t == id));
                     let dirty = entry.dirty(&app(cx).notes);
                     let name = entry.title();
                     let group = nav.groups.of(id).and_then(|g| nav.groups.group(g));
@@ -363,7 +451,7 @@ impl WorkspaceWindow {
                             r.child(if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
                         })
                         .when(width>=100.,|r|r.child(self.close_button(id,active,cx)))
-                        .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(group.map_or(t.accent,|g|g.paint(t)))
+                        .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(if self.split.is_some() && active { if focused { t.accent } else { t.muted } } else { group.map_or(t.accent,|g|g.paint(t)) })
                             .when(vertical,|d|d.left_0().w(px(3.)).h(px(22.)))
                             .when(!vertical,|d|d.top_0().left(px(5.)).right(px(5.)).h(px(2.)))))
                         .when(matches!(self.drag,Some(Drag::Tab(d)) if d.started&&(d.id==id||d.bundle.is_some()&&d.bundle==nav.groups.of(id))),|r|r.opacity(0.35))
@@ -417,7 +505,10 @@ impl WorkspaceWindow {
         }
         let mut wrap = div().relative().flex_none().child(host);
         if let Some(d) = target {
-            let pos = self.strip.line(d.insert_index);
+            let pos = d.pane.map_or_else(
+                || strip.line(d.insert_index),
+                |i| strip.pane_line(i, d.insert_index),
+            );
             wrap = wrap.child(
                 div()
                     .absolute()
@@ -533,7 +624,7 @@ impl WorkspaceWindow {
                 ))
             })
             .child(pin);
-        let list = self.strip_view(w, cx);
+        let list = self.strip_view(None, w, cx);
         let add = row()
             .id("rail-new")
             .flex_none()
