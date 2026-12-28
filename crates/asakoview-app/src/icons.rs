@@ -1,5 +1,5 @@
 //! 24×24 光学网格。一个零件只有一个资源名，线、底色是独立的 alpha 蒙版。
-//! 不走 Svg::data（每次都会复制字节、计算键）；GPUI 只在首次光栅化时读取静态表。
+//! 内置图标走静态表；扩展自带路径由扩展模块缓存 SVG 蒙版。
 //! 新增图标时先画静息构件，再在 compose 中编排局部铰链、颜色和笔画。
 use super::*;
 use anim::Pose;
@@ -278,6 +278,10 @@ macro_rules! catalog {
             fn lookup(name:&str)->Self {
                 match name { $($name=>Self::$id,)* _=>unreachable!("未注册的图标 {name}") }
             }
+        }
+        // 外部名字必须先查表；不能把任意字符串传给要求穷尽的 lookup 或泄漏为静态字符串。
+        pub(crate) fn builtin(name: &str) -> Option<&'static str> {
+            match name { $($name=>Some($name),)* _=>None }
         }
         #[cfg(test)]
         const NAMES:&[&str]=&[$($name),*];
@@ -862,16 +866,21 @@ pub fn format(kind: DocumentKind) -> &'static str {
 pub fn path_icon(path: &Path) -> &'static str {
     format(DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText))
 }
-impl TabEntry {
-    pub fn icon(&self) -> &'static str {
-        match &self.content {
-            TabContent::Home if self.tree.is_some() => "open",
+impl WorkspaceWindow {
+    /// 所有标签投影（含分栏、拖拽、搜索）按同一窗口、同一 TabId 查找样式。
+    pub(crate) fn tab_look(&self, id: TabId, cx: &App) -> extensions::TabLook {
+        let entry = tab(cx, id);
+        let name = match &entry.content {
+            TabContent::Home if entry.tree.is_some() => "open",
             TabContent::Home => "home",
-            TabContent::Extension(_) => "puzzle",
+            TabContent::Extension(page) => {
+                return self.extensions.tab_look(id, &page.key, &app(cx).mods);
+            }
             TabContent::Picture(_) => "picture",
             TabContent::Pdf(s) => format(s.meta.kind),
             TabContent::Text(s) => format(s.file.borrow().kind),
-        }
+        };
+        extensions::TabLook::named(name)
     }
 }
 

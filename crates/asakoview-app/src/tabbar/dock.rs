@@ -12,6 +12,8 @@ pub struct TabDockTarget {
     // None：目标标签栏插槽。Some：保留原活动内容，在正文插入指定栏。
     pub column: Option<usize>,
     pub tab_id: TabId,
+    // 跨窗只传插入线颜色；目标窗不借用源窗的 Mount，也不把临时样式带到新页面。
+    pub accent: Option<u32>,
     pub join: Option<GroupId>,
     pub bundle: Option<GroupId>,
     pub stacked: bool,
@@ -161,10 +163,12 @@ impl WorkspaceWindow {
         let p = d.p;
         let id = d.id;
         let bundle = d.bundle.is_some();
+        let accent = self.tab_look(id, cx).accent.map(u32::from);
         let make = |target_window, at: Placement, pane, column, stacked| TabDockTarget {
             source_window,
             target_window,
             tab_id: id,
+            accent,
             insert_index: at.index,
             pane,
             join: at.join,
@@ -348,6 +352,7 @@ impl WorkspaceWindow {
                 column: None,
                 pane: target.split.as_ref().map(|s| s.active),
                 tab_id: id,
+                accent: None,
                 bundle: None,
                 join: None,
                 stacked: false,

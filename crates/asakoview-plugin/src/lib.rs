@@ -20,7 +20,7 @@ pub use host::{ByteChunk, FileRevision, read_bytes, read_chunk};
 use manifest::Plugin;
 pub use manifest::{
     Anchor, Command, Contribution, ContributionContext, ContributionTarget, Dock, GalleryProvider,
-    Hook, Hooks, Location, Placement, Snapshot, View, is_bar_eligible, resolve_bar_entry,
+    Hook, Hooks, Location, Placement, Snapshot, TabStyle, View, is_bar_eligible, resolve_bar_entry,
 };
 pub use runtime::{Action, Context, LogEntry, LogLevel, Script, WebLoginSpec};
 /// 已写入字节数和已知总量。网络线程只报告数值，不跨线程调用 UI。
@@ -191,6 +191,23 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
                 "无效或重复的后缀 {ext}"
             );
         }
+        if let Some(icon) = &v.icon {
+            ensure!(manifest::valid_tab_icon(icon), "视图 {} 的图标无效", v.id);
+        }
+        if let Some(style) = &v.tab_style {
+            for (key, value) in [
+                ("accent", &style.accent),
+                ("tint", &style.tint),
+                ("dot", &style.dot),
+            ] {
+                if let Some(value) = value {
+                    ensure!(
+                        manifest::tab_color(value).is_some(),
+                        "tab_style.{key} 应为 #RRGGBB"
+                    );
+                }
+            }
+        }
     }
     ensure!(
         m.theme.is_some() || !m.views.is_empty() || m.scripted(),
@@ -213,12 +230,7 @@ pub fn validate(m: &manifest::Manifest) -> Result<()> {
     }
     if let Some(icon) = &m.icon {
         ensure!(
-            !icon.is_empty()
-                && icon.len() <= 2048
-                && icon.starts_with(['m', 'M'])
-                && icon
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b"mMlLhHvVcCsSqQtTaAzZeE., +-".contains(&b)),
+            manifest::valid_icon_path(icon),
             "icon 需要 24×24 SVG 路径数据"
         );
     }

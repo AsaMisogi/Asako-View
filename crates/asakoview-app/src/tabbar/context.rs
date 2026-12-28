@@ -224,6 +224,7 @@ impl Row {
             },
             PdfToolbar | TextToolbar | OfficeToolbar | EbookToolbar | PresentationToolbar => {
                 match self.action {
+                    Action::Command(Cmd::SwitchBook) if !compact => Some(&self.label),
                     Action::Command(Cmd::ViewMenu) => Some(if compact {
                         tr("布局")
                     } else {
@@ -1099,23 +1100,96 @@ mod tests {
     }
 }
 
-// 只在连续分区的边界插入弹性留白。拖拽重排后不按分区强行搬回按钮。
-fn flex_breaks(items: &[Row], surface: Surface) -> (Option<usize>, usize) {
-    use Surface::*;
-    let picture = matches!(surface, PictureToolbar | GalleryToolbar);
-    let document = matches!(
-        surface,
-        PdfToolbar | TextToolbar | OfficeToolbar | EbookToolbar | PresentationToolbar
-    );
-    let right = items
+// 只在右侧动作前留一个弹性空白。原来的两块 flex 各分一半剩余宽度，
+// 标注等上下文按钮消失时会把刚点过的胶囊推向窗口中央。
+fn right_start(items: &[Row], surface: Surface) -> usize {
+    let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
+    items
         .iter()
         .rposition(|r| !(matches!(r.bucket, 0 | 6 | 12) || picture && r.bucket == 7))
-        .map_or(0, |i| i + 1);
-    let left = items.iter().take_while(|r| r.bucket == 16).count();
-    (
-        (document && left > 0 && left < right).then_some(left),
-        right,
-    )
+        .map_or(0, |i| i + 1)
+}
+
+fn picture_pair(items: &[Row]) -> Option<usize> {
+    items.windows(2).position(|pair| {
+        matches!((pair[0].action, pair[1].action),
+        (Action::Command(Cmd::Layout(a)), Action::Command(Cmd::Layout(b))) if a != b)
+    })
+}
+
+struct ToolGroup {
+    rows: Vec<Row>,
+    span: f32,
+    widths: Option<[f32; 2]>,
+    divider: bool,
+    right: bool,
+}
+
+impl ToolGroup {
+    fn matches(&self, other: &Self) -> bool {
+        self.rows
+            .iter()
+            .map(|r| r.action)
+            .eq(other.rows.iter().map(|r| r.action))
+    }
+    // 外层只裁剪槽位，文字与图标一直按终态尺寸排版。退场副本无点击、菜单或快捷入口。
+    fn wrap(&self, child: impl IntoElement, alpha: f32, live: bool, t: Theme) -> Div {
+        let mut slot = row().relative().flex_none().h(px(40.));
+        if self.divider {
+            slot = slot.child(div().mx(px(5.)).w(px(1.)).h(px(18.)).flex_none().bg(t.line));
+        }
+        slot.child(child)
+            .when(alpha < 1., |d| {
+                d.w(px((self.span + if self.divider { 11. } else { 0. }) * alpha))
+                    .overflow_hidden()
+                    .opacity(alpha)
+            })
+            .when(!live, |d| d.child(div().absolute().inset_0().occlude()))
+    }
+}
+
+/// 只保留同一标签最近两种模式的可见按钮描述，不缓存 GPUI 元素和事件闭包。
+/// 共有按钮只绘制一次；反向连点沿同一条 segment 轨道折返，不重播首帧。
+#[derive(Default)]
+pub(crate) struct ToolbarTransition {
+    sides: [Vec<ToolGroup>; 2],
+}
+impl ToolbarTransition {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn sample(
+        &mut self,
+        groups: Vec<ToolGroup>,
+        second: bool,
+        phase: f32,
+    ) -> Vec<(&ToolGroup, f32, bool)> {
+        let side = usize::from(second);
+        let alpha = if second { phase } else { 1. - phase };
+        // 每帧仅搬入新描述并借用两侧条目，不深拷贝“更多”里的菜单树。
+        self.sides[side] = groups;
+        let groups = &self.sides[side];
+        let old = &self.sides[1 - side];
+        let mut result = vec![];
+        if alpha == 1. || old.is_empty() {
+            result.extend(groups.iter().map(|g| (g, 1., true)));
+        } else {
+            // 菜单顺序在模式间保持不变。按下一个共有动作合并，保留退场组原来的位置。
+            let mut i = 0;
+            for group in groups {
+                if let Some(next) = old[i..].iter().position(|g| g.matches(group)) {
+                    result.extend(old[i..i + next].iter().map(|g| (g, 1. - alpha, false)));
+                    result.push((group, 1., true));
+                    i += next + 1;
+                } else {
+                    result.push((group, alpha, true));
+                }
+            }
+            result.extend(old[i..].iter().map(|g| (g, 1. - alpha, false)));
+        }
+        result
+    }
 }
 
 // 工具栏按实际像素做一次前缀装箱，只有尾项确实放不下时才为溢出按钮留位。
@@ -1183,21 +1257,28 @@ impl WorkspaceWindow {
             .p(px(2.))
             .bg(t.chrome)
             .rounded(px(11.));
+        let mut slider = None;
         if let Some(active) = tools.iter().position(|r| r.on) {
-            // 默认顺序沿用旧版滑块；用户重排或隐藏工具时以实际选中槽为准。
-            let standard =
+            // 将语义轨道投到自定义菜单的真实槽序，反向排列也能自然滑动。
+            let has_select = self.supports(Cmd::Hand(false), cx);
+            let pos = |cmd| {
                 tools
                     .iter()
-                    .map(|r| r.action)
-                    .eq([Cmd::Hand(false), Cmd::Hand(true), Cmd::Pen]
-                        .into_iter()
-                        .filter(|&cmd| self.supports(cmd, cx))
-                        .map(Action::Command));
-            let offset = if standard {
-                self.ui.mode.value()
-            } else {
-                active as f32
+                    .position(|r| r.action == Action::Command(cmd))
+                    .unwrap_or(active) as f32
             };
+            let phase = self.ui.mode.value();
+            let (from, to, k) = if has_select && phase <= 1. {
+                (pos(Cmd::Hand(false)), pos(Cmd::Hand(true)), phase)
+            } else {
+                (
+                    pos(Cmd::Hand(true)),
+                    pos(Cmd::Pen),
+                    phase - f32::from(has_select),
+                )
+            };
+            let offset = from + (to - from) * k;
+            slider = Some(offset);
             pill = pill.child(
                 div()
                     .absolute()
@@ -1220,7 +1301,7 @@ impl WorkspaceWindow {
             let key = r.key;
             pill = pill.child(
                 row()
-                    .id(("work-tool", start + i))
+                    .id(("work-mode-tool", start * 3 + i))
                     .w(px(30.))
                     .h(px(28.))
                     .justify_center()
@@ -1228,7 +1309,11 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .when(!r.on, |b| b.hover(move |d| d.bg(t.soft)))
                     .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
-                    .child(icon(r.glyph, 16.).text_color(if r.on { t.accent } else { t.ink }))
+                    .child(icon(r.glyph, 16.).text_color(mix(
+                        t.ink,
+                        t.accent,
+                        slider.map_or(0., |x| (1. - (x - i as f32).abs()).max(0.)),
+                    )))
                     .tooltip(move |_, cx| cx.new(|_| Tip::shortcut(hint.clone(), key)).into())
                     .on_click(cx.listener(move |v, _, w, cx| v.act(cmd, w, cx))),
             );
@@ -1267,39 +1352,46 @@ impl WorkspaceWindow {
         } else {
             None
         };
-        let (_, right) = flex_breaks(&items, surface);
+        // 保存/编辑 PDF 在提取文字时不可用，默认放到胶囊之后，保持左端锚点不变。
+        // 只移动默认前缀，用户手动重排、隐藏、分组的菜单不改写。
+        if !prefs(cx).workbench.surfaces.contains_key(&surface)
+            && let Some(mode) = items
+                .iter()
+                .position(|r| r.action == Action::Command(Cmd::Mode))
+            && let Some(save) = items[..mode]
+                .iter()
+                .position(|r| matches!(r.action, Action::Command(Cmd::SavePdf(_) | Cmd::PdfEdit)))
+        {
+            items[save..=mode].rotate_right(1);
+        }
+        let right = right_start(&items, surface);
+        // 仅配对相邻的单双页；被自定义分开、隐藏或移入下拉菜单的指令仍按原路径工作。
+        let pair = picture.then(|| picture_pair(&items)).flatten();
+        let mut widths = None;
+        if let (Some(w), Some(id)) = (window, target.document) {
+            if let Some(i) = pair {
+                widths = Some(Self::mode_widths(
+                    [items[i].short().unwrap(), items[i + 1].short().unwrap()],
+                    w,
+                    cx,
+                ));
+            } else if items.iter().any(|r| r.action == Action::Command(Cmd::Mode)) {
+                widths = Some(Self::mode_widths(tab(cx, id).mode_labels(), w, cx));
+            }
+        }
         let mut last = None;
         let costs = items
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(i, r)| {
                 let gap = last.is_some() && last != Some(r.bucket);
                 last = Some(r.bucket);
-                // 仅用于溢出预算；实际绘制直接用 mode_pill 的两个固有宽度，不包定宽容器。
-                let span = if r.action == Action::Command(Cmd::Mode)
-                    && let (Some(w), Some(id)) = (window, target.document)
+                let span = if let Some([a, b]) = widths
+                    && (r.action == Action::Command(Cmd::Mode) || pair == Some(i))
                 {
-                    let e = tab(cx, id);
-                    let mut total = 6.;
-                    let scale = prefs(cx).ui_font_scale;
-                    for (i, label) in e.mode_labels().into_iter().enumerate() {
-                        let mut font = gpui::font(ui_family(cx));
-                        if (i == 0) == (e.mode() == ViewMode::Reading) {
-                            font.weight = gpui::FontWeight::SEMIBOLD;
-                        }
-                        let run = gpui::TextRun {
-                            len: label.len(),
-                            font,
-                            color: theme(cx).ink.into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let line =
-                            w.text_system()
-                                .shape_line(label.into(), px(12. * scale), &[run], None);
-                        total += (f32::from(line.width) + 16. * scale).max(46.);
-                    }
-                    total
+                    a + b + 6.
+                } else if pair.is_some_and(|p| i == p + 1) {
+                    0.
                 } else if r.mode_tool() {
                     32.
                 } else {
@@ -1320,13 +1412,28 @@ impl WorkspaceWindow {
                 .position(|r| r.action == Action::Command(Cmd::ViewMenu))
                 .unwrap_or(end)
         };
-        let boundary = if pinned < end && costs[pinned..end].iter().sum::<f32>() + 76. <= available
-        {
-            pinned
-        } else {
-            end
-        };
+        // 两种模式都先预留到胶囊末端（含“更多”），否则切回页面时右边多出的
+        // 固定按钮可能挤掉刚刚点过的胶囊。自定义顺序仍以实际可见前缀为准。
+        let core = pair.map(|i| i + 1).or_else(|| {
+            items
+                .iter()
+                .position(|r| r.action == Action::Command(Cmd::Mode))
+        });
+        let reserve = core
+            .filter(|&i| i < pinned)
+            .map_or(76., |i| costs[..=i].iter().sum::<f32>() + 34.);
+        let boundary =
+            if pinned < end && costs[pinned..end].iter().sum::<f32>() + reserve <= available {
+                pinned
+            } else {
+                end
+            };
         let mut n = fit_count(&costs, available, boundary..end);
+        if let Some(start) = pair
+            && n == start + 1
+        {
+            n = start;
+        }
         if editor {
             // 两个输出入口在最前，窄窗也不把它们移动到溢出菜单。
             n = n.max(
@@ -1371,30 +1478,87 @@ impl WorkspaceWindow {
                         .child(div().min_w_0().truncate().child(name)),
                 )
             });
-        let (middle, right) = flex_breaks(&items, surface);
+        let right = right_start(&items, surface);
+        let pair = picture.then(|| picture_pair(&items)).flatten();
         let mut last = None;
+        let mut groups = vec![];
         let mut items = items.into_iter().enumerate().peekable();
         while let Some((i, r)) = items.next() {
-            let gap = last.is_some() && last != Some(r.bucket);
+            let divider = i != right && !r.is_more() && last.is_some_and(|prev| prev != r.bucket);
             last = Some(r.bucket);
-            let span = r.toolbar_span(surface, compact, scale);
-            if i == right || Some(i) == middle {
-                bar = bar.child(div().flex_1());
-            } else if gap && !r.is_more() {
-                bar = bar.child(div().mx(px(5.)).w(px(1.)).h(px(18.)).flex_none().bg(t.line));
+            let mut span = r.toolbar_span(surface, compact, scale);
+            let tools = r.mode_tool();
+            let mode = r.action == Action::Command(Cmd::Mode) || pair == Some(i);
+            let mut rows = vec![r];
+            if pair == Some(i) {
+                rows.push(items.next().unwrap().1);
             }
-            if r.action == Action::Command(Cmd::Mode)
-                && let Some(id) = self.nav.reading()
+            if tools {
+                while items.peek().is_some_and(|(_, next)| next.mode_tool()) {
+                    rows.push(items.next().unwrap().1);
+                }
+                span = rows.len() as f32 * 30. + 4.;
+            }
+            let measured = widths.filter(|_| mode);
+            if let Some([a, b]) = measured {
+                span = a + b + 6.;
+            }
+            groups.push(ToolGroup {
+                rows,
+                span,
+                widths: measured,
+                divider,
+                right: i >= right,
+            });
+        }
+        let mut motion = self.ui.toolbar.borrow_mut();
+        let groups = if window.is_some()
+            && let Some(id) = target.document
+        {
+            let entry = tab(cx, id);
+            let second = entry.picture().map_or_else(
+                || entry.mode() == ViewMode::Source,
+                |p| p.spread.mode == PageLayoutMode::Double,
+            );
+            motion.sample(groups, second, self.ui.segment.value())
+        } else {
+            groups.iter().map(|g| (g, 1., true)).collect()
+        };
+        let mut right = false;
+        for (i, (group, alpha, live)) in groups.into_iter().enumerate() {
+            if group.right && !right {
+                bar = bar.child(div().flex_1());
+                right = true;
+            }
+            if alpha <= 0. {
+                continue;
+            }
+            let span = group.span;
+            let r = &group.rows[0];
+            if let Some(widths) = group.widths
+                && let Some(id) = target.document
             {
-                bar = bar.child(self.mode_pill(id, cx));
+                let pill = if group.rows.len() == 2 {
+                    let b = &group.rows[1];
+                    let [a_cmd, b_cmd] = [r, b].map(|row| match row.action {
+                        Action::Command(cmd) => cmd,
+                        _ => unreachable!(),
+                    });
+                    self.mode_pill(
+                        [r.short().unwrap(), b.short().unwrap()],
+                        widths,
+                        [a_cmd, b_cmd],
+                        b.on,
+                        cx,
+                    )
+                } else {
+                    self.mode_pill(tab(cx, id).mode_labels(), widths, [Cmd::Mode; 2], r.on, cx)
+                };
+                bar = bar.child(group.wrap(pill, alpha, live, t));
                 continue;
             }
             if r.mode_tool() {
-                let mut tools = vec![r];
-                while items.peek().is_some_and(|(_, next)| next.mode_tool()) {
-                    tools.push(items.next().unwrap().1);
-                }
-                bar = bar.child(self.mode_tools(i, &tools, cx));
+                bar = bar.child(group.wrap(self.mode_tools(i, &group.rows, cx), alpha, live, t));
                 continue;
             }
             let text = r.toolbar_text(surface, compact).map(str::to_owned);
@@ -1435,8 +1599,12 @@ impl WorkspaceWindow {
                         .child(div().min_w_0().truncate().child(text))
                         .when(r.dropdown(), |d| d.child(icon("down", 11.)))
                 });
+            if !live {
+                bar = bar.child(group.wrap(button, alpha, false, t));
+                continue;
+            }
             if app(cx).test {
-                button = self.mark_tool_path(button, &r);
+                button = self.mark_tool_path(button, r);
             }
             if !r.group() {
                 let action = r.action;
@@ -1469,7 +1637,7 @@ impl WorkspaceWindow {
                 let bounds = std::rc::Rc::new(std::cell::Cell::new(BoxPx::default()));
                 let b = bounds.clone();
                 let recent = r.action == Action::RecentGroup;
-                let group = r.children;
+                let group = r.children.clone();
                 button = button
                     .relative()
                     .child(
@@ -1491,7 +1659,7 @@ impl WorkspaceWindow {
                         )
                     }));
             }
-            bar = bar.child(button);
+            bar = bar.child(group.wrap(button, alpha, true, t));
         }
         bar
     }
@@ -1516,9 +1684,9 @@ fn reader_spacers_keep_the_editor_on_the_right() {
             .collect::<Vec<_>>()
     };
     let pictures = rows(&[16, 8, 4, 2, 7, 6, 0]);
-    assert_eq!(flex_breaks(&pictures, Surface::PictureToolbar), (None, 4));
+    assert_eq!(right_start(&pictures, Surface::PictureToolbar), 4);
     let doc = rows(&[16, 16, 13, 11, 12, 6, 0]);
-    assert_eq!(flex_breaks(&doc, Surface::PdfToolbar), (Some(2), 4));
+    assert_eq!(right_start(&doc, Surface::PdfToolbar), 4);
     // 右区预留 100 + 33，另给溢出按钮留 34；剩下 83 只够放前两项。
     assert_eq!(fit_count(&[33., 44., 33., 100., 33., 33.], 250., 3..5), 2);
 }
@@ -1552,4 +1720,36 @@ fn toolbar_uses_text_only_for_sort_and_direction_and_icons_for_modes() {
             assert!(row.mode_tool() && row.toolbar_text(s, false).is_none());
         }
     }
+}
+
+#[test]
+fn toolbar_transition_retains_only_inert_exits_and_reverses() {
+    let make = |cmd| ToolGroup {
+        rows: vec![Row::simple("", "", Action::Command(cmd))],
+        span: 32.,
+        widths: None,
+        divider: false,
+        right: false,
+    };
+    let reading = || vec![make(Cmd::Mode), make(Cmd::Pen), make(Cmd::Search)];
+    let source = || vec![make(Cmd::Mode), make(Cmd::Wrap), make(Cmd::Search)];
+    let mut motion = ToolbarTransition::default();
+    motion.sample(reading(), false, 0.);
+    let mids = motion.sample(source(), true, 0.25);
+    assert_eq!(mids.len(), 4);
+    assert!(mids[0].0.matches(&make(Cmd::Mode)) && mids[0].1 == 1.);
+    assert!(
+        mids.iter()
+            .any(|(g, a, live)| g.matches(&make(Cmd::Pen)) && *a == 0.75 && !live)
+    );
+    let back = motion.sample(reading(), false, 0.25);
+    assert!(
+        back.iter()
+            .any(|(g, a, live)| g.matches(&make(Cmd::Pen)) && *a == 0.75 && *live)
+    );
+    assert_eq!(motion.sample(reading(), false, 0.).len(), 3);
+    let pair = [PageLayoutMode::Double, PageLayoutMode::Single]
+        .map(|m| Row::simple("", "", Action::Command(Cmd::Layout(m))));
+    assert_eq!(picture_pair(&pair), Some(0));
+    assert_eq!(picture_pair(&pair[..1]), None);
 }

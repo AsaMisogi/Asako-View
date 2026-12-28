@@ -1566,3 +1566,33 @@ PDF 已写入，请关闭后重新打开	PDF 已寫入，請關閉後重新開�
 增大字号	增大字型大小	Increase font size	文字を大きく
 放弃备注草稿	放棄備註草稿	Discard note draft	メモの下書きを破棄
 文档已修改，请重新选择要插入的文件	文件已修改，請重新選擇要插入的檔案	Document changed. Choose the file to insert again.	文書が変更されました。挿入するファイルを選び直してください
+输入文字…	輸入文字…	Type text…	文字を入力…
+新建文本框	新增文字方塊	New text box	テキストボックスを追加
+编辑原文	編輯原文	Edit text	本文を編集
+拖动顶部把手移动 · 右侧手柄调宽 · Esc 取消	拖曳頂部把手移動 · 右側手柄調寬 · Esc 取消	Drag top handle to move · Right handle to resize · Esc to cancel	上部ハンドルで移動・右端で幅調整・Esc でキャンセル
+确认修改 · Ctrl+Enter	確認修改 · Ctrl+Enter	Apply changes · Ctrl+Enter	変更を確定 · Ctrl+Enter
+自动	自動	Auto	自動
+原生引擎	原生引擎	Native	内蔵
+Calibre 排版	Calibre 排版	Calibre layout	Calibre 組版
+电子书引擎	電子書引擎	E-book engine	電子書籍エンジン
+打开新书时优先用 Calibre，未安装时用原生引擎。	開啟新書時優先用 Calibre，未安裝時用原生引擎。	Use Calibre for new books when installed. Otherwise, use the native reader.	新しく開く本には Calibre を優先し、未導入なら内蔵リーダーを使います。
+无需安装，正文随窗口重排。支持目录、插图和全文查找。	無需安裝，內文隨視窗重排。支援目錄、插圖和全文搜尋。	No installation needed. Text reflows to fit the window, with contents, images and full-text search.	追加のインストールは不要。画面幅に合わせて本文を表示し、目次・挿絵・全文検索に対応します。
+固定分页，支持手绘和高亮。首次排版需要 Calibre。	固定分頁，支援手繪和螢光標記。首次排版需要 Calibre。	Fixed pages with ink and highlights. Calibre is required for the first conversion.	手書きとハイライトに対応した固定ページ。初回の組版には Calibre が必要です。
+电子书记录损坏	電子書記錄損毀	Damaged e-book record	電子書籍のレコードが壊れています
+正文受 DRM 保护，请用授权阅读器打开。	內文受 DRM 保護，請用授權閱讀器開啟。	This book is protected by DRM. Open it in an authorized reader.	本文は DRM で保護されています。認証済みのリーダーで開いてください。
+原生引擎不支持此压缩方式（如 HUFF/CDIC），请改用 Calibre 排版。	原生引擎不支援此壓縮方式（如 HUFF/CDIC），請改用 Calibre 排版。	The native reader cannot decode this compression (e.g. HUFF/CDIC). Try Calibre layout.	この圧縮形式（HUFF/CDIC など）は内蔵リーダーで開けません。Calibre 組版をお試しください。
+无法识别电子书编码，请改用 Calibre 排版。	無法辨識電子書編碼，請改用 Calibre 排版。	Unknown book encoding. Try Calibre layout.	文字コードを認識できません。Calibre 組版をお試しください。
+此格式需使用 Calibre 排版。	此格式需使用 Calibre 排版。	This format requires Calibre layout.	この形式には Calibre 組版が必要です。
+没有找到可阅读的正文。	沒有找到可閱讀的內文。	No readable book content found.	読める本文が見つかりません。
+EPUB 缺少包描述	EPUB 缺少套件描述	EPUB package description missing	EPUB のパッケージ情報がありません
+EPUB 缺少阅读顺序	EPUB 缺少閱讀順序	EPUB reading order missing	EPUB の読み順がありません
+EPUB 缺少章节文件	EPUB 缺少章節檔案	Missing EPUB chapter file	EPUB の章ファイルがありません
+EPUB 缺少章节：{}	EPUB 缺少章節：{}	Missing EPUB chapter: {}	EPUB の章がありません：{}
+第 {} 章	第 {} 章	Chapter {}	第 {} 章
+切换至 Calibre 排版	切換至 Calibre 排版	Switch to Calibre layout	Calibre 組版に切り替え
+切换至原生阅读	切換至原生閱讀	Switch to native reader	内蔵リーダーに切り替え
+使用原生引擎立即阅读	使用原生引擎立即閱讀	Read now with the native reader	内蔵リーダーで今すぐ読む
+原生阅读 · 只读	原生閱讀 · 唯讀	Native reader · Read-only	内蔵リーダー · 読み取り専用
+切换阅读引擎	切換閱讀引擎	Switch reader	リーダーを切り替え
+请先保存标注，再切换阅读引擎。	請先儲存標註，再切換閱讀引擎。	Save annotations before switching readers.	注釈を保存してからリーダーを切り替えてください。
+排版失败，可在阅读设置中改用原生引擎：{e:#}	排版失敗，可在閱讀設定中改用原生引擎：{e:#}	Layout failed. Try the native engine in Reading settings: {e:#}	組版できません。閲覧設定で内蔵リーダーをお試しください：{e:#}

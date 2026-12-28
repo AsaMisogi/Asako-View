@@ -851,7 +851,9 @@ impl WorkspaceWindow {
                 "restore_reading_position",
             ]),
             SettingsPage::Mods => fields.extend(["extension_bar", "extension_bar_side"]),
+            SettingsPage::Components => fields.push("ebook_engine"),
             _ => fields.extend([
+                "ebook_engine",
                 "source_word_wrap",
                 "reading_line_numbers",
                 "content_font_size",
@@ -999,6 +1001,7 @@ fn leaf_title(k: &str) -> String {
         "reading_line_numbers" => tr("阅览模式显示行号"),
         "content_font_size" => tr("默认阅读字号"),
         "reading_margin_pct" => tr("左右留白"),
+        "ebook_engine" => tr("电子书引擎"),
         "pictures.fit_margin" => tr("适应时留白"),
         "pictures.ground" => tr("图片背景"),
         "pictures.confined" => tr("限制移动范围"),

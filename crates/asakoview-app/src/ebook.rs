@@ -1,9 +1,11 @@
 //! 电子书只在打开边界转换。书签、最近文件、标注和插件都看原路径；
-//! PDFium 得到的却始终是版式副本，因此连 Ctrl+S 也绝不会改写 EPUB 容器。
+//! 原生阅读使用只读的流式投影；PDFium 只接触版式副本，绝不改写电子书容器。
 use crate::tr;
+use asakoview_core::config::EbookEngine;
 mod comic;
 mod excerpt;
 mod kindle;
+pub(crate) mod native;
 mod preview;
 pub use preview::Opening;
 
@@ -170,9 +172,33 @@ pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn is_comic(path: &Path) -> bool {
+pub(crate) fn is_comic(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
+}
+
+/// 只有本次打开的目标决定引擎。CBZ 和其它仅排版器支持的格式保留原有入口。
+pub(crate) fn use_native(path: &Path, pref: EbookEngine, installed: bool) -> bool {
+    !is_comic(path)
+        && match pref {
+            EbookEngine::Native => true,
+            EbookEngine::Auto => !installed && native::supports(path),
+            EbookEngine::Calibre => false,
+        }
+}
+
+impl crate::TabEntry {
+    pub fn other_book_engine(&self) -> Option<EbookEngine> {
+        if self.text().is_some_and(|s| s.file.borrow().native_ebook()) {
+            Some(EbookEngine::Calibre)
+        } else if self.pdf().is_some_and(|s| {
+            s.meta.kind == crate::DocumentKind::Epub && native::supports(&s.meta.path)
+        }) {
+            Some(EbookEngine::Native)
+        } else {
+            None
+        }
+    }
 }
 
 fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {

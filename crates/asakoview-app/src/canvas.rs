@@ -1,5 +1,5 @@
 //! 连续阅读绘制。所有布局计算保持 f64，到减去滚动偏移之后才转为 GPUI 逻辑像素。
-//! 物理 DPI 只影响瓦片层级；每一对相邻瓦片共享同一条边，而不是分别四舍五入宽度。
+//! 物理 DPI 参与底图与瓦片选档；每一对相邻瓦片共享同一条边，而不是分别四舍五入宽度。
 use super::*;
 use gpui::{BoxShadow, MouseDownEvent, ScrollDelta, ScrollEvent, TouchPhase, canvas, fill};
 use std::ops::Range;
@@ -549,7 +549,12 @@ fn paint(
     let night = !app(cx).notes.edits.contains_key(&s.meta.id)
         && s.capabilities().paper_invert
         && window_prefs(w, cx).dark_invert;
-    let gap = window_prefs(w, cx).page_gap;
+    let framed = window_prefs(w, cx).page_gap > 0.;
+    let outline = if gpui::Hsla::from(colors(cx, window_prefs(w, cx)).canvas).l < 0.5 {
+        rgba(0xffffff58)
+    } else {
+        rgba(0x252a354d)
+    };
     let highlights = s.highlights(v, &app(cx).notes);
     dispatch(cx);
     let test = app(cx).test;
@@ -592,7 +597,7 @@ fn paint(
         let page = key.0.page;
         if base {
             let b = bounds(r, area.origin);
-            if gap > 0. {
+            if framed {
                 w.paint_drop_shadows(
                     b,
                     Default::default(),
@@ -610,7 +615,7 @@ fn paint(
                 continue;
             }
             w.paint_quad(fill(b, paper));
-            // 只替换长边，严守文档、页、旋转和滤镜；旧底图优先于侧栏小图。
+            // 先借同页相邻档，再退到侧栏缩略图。只替换长边，严守文档、页、旋转和滤镜。
             let thumb = thumbnail_for(&s.layout, key.0.document, page, night);
             for old in other_bases(key).chain([thumb]) {
                 if let Some(img) = cache.get(&old) {
@@ -660,6 +665,21 @@ fn paint(
             }
         }
     }
+    // 高清瓦片会覆盖纸面，描边要最后画；向外扩 1 个逻辑像素，不吃掉满版页的内容。
+    // 无缝拼接时连同阴影一起省掉，避免连续长图中出现横线。
+    if framed {
+        for page in pages {
+            let paper = bounds(relative(&s.layout, page, v), area.origin);
+            w.paint_quad(gpui::quad(
+                paper.dilate(px(1.)),
+                px(0.),
+                rgba(0),
+                px(1.),
+                outline,
+                gpui::BorderStyle::Solid,
+            ));
+        }
+    }
     pdf_edit::paint(id, v, area, w, cx);
     for (r, color) in highlights {
         w.paint_quad(fill(bounds(r, area.origin), rgba(color)));
@@ -705,6 +725,21 @@ impl WorkspaceWindow {
             && prefs(cx).toolbar != BarPolicy::Hidden;
         let cursor = if matches!(self.drag, Some(Drag::Pan(_))) {
             CursorStyle::ClosedHand
+        } else if self.nav.reading() == Some(id)
+            && let Some(book) = self.editing_pdf(cx)
+        {
+            match pdf_edit::cursor(cx, book) {
+                pdf_edit::CursorHint::IBeam => CursorStyle::IBeam,
+                pdf_edit::CursorHint::Move => {
+                    if matches!(self.drag, Some(Drag::Pdf(pdf_edit::Grab::Move(..)))) {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    }
+                }
+                pdf_edit::CursorHint::ResizeEW => CursorStyle::ResizeLeftRight,
+                pdf_edit::CursorHint::Default => CursorStyle::Arrow,
+            }
         } else if self.hand
             || self.space
             || (!doc(cx, id).capabilities().text_selection && !self.pen)
@@ -1308,6 +1343,22 @@ mod tests {
         s.zoom(0.1);
         s.jump(520);
         assert_eq!(s.current_at(&s.view), 520);
+    }
+
+    #[test]
+    fn base_relay_prefers_neighbors_and_keeps_the_page_identity() {
+        let s = test_session();
+        let mut key = thumbnail(&s, 0, true);
+        key.0.layer = Layer::Base { long_edge: 720 };
+        let candidates: Vec<_> = other_bases(key).collect();
+        assert_eq!(candidates.len(), BASE_TIERS.len() - 1);
+        assert_eq!(candidates[0].0.layer, Layer::Base { long_edge: 864 });
+        assert_eq!(candidates[1].0.layer, Layer::Base { long_edge: 608 });
+        for mut old in candidates {
+            assert_ne!(old, key);
+            old.0.layer = key.0.layer;
+            assert_eq!(old, key);
+        }
     }
 
     #[test]

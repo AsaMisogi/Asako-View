@@ -91,10 +91,17 @@ impl Tracks {
 
 impl WorkspaceWindow {
     pub(crate) fn prepare_tracks(&mut self, frame: &mut anim::Frame, w: &Window, cx: &App) {
-        let id = self.nav.reading();
+        // 悬停指示跟随鼠标，不要求先激活分栏；按下时则由捕获阶段选定唯一拖动目标。
+        let hovered = self.tracks.target.map(|(id, _)| id).filter(|&id| {
+            self.drag.is_none()
+                && self
+                    .split
+                    .as_ref()
+                    .is_some_and(|s| s.viewport(id).is_some())
+        });
+        let id = hovered.or(self.nav.reading());
         let picture = id.and_then(|id| tab(cx, id).picture());
         let blocked = self.modal != Modal::None
-            || self.split.is_some()
             || self.frame.bare
             || self.closing.is_some()
             || app(cx).blocked()
@@ -105,7 +112,7 @@ impl WorkspaceWindow {
                 if p.prefs.classic_bar {
                     p.bar_folded
                 } else {
-                    self.hud_dismissed
+                    id.is_some_and(|id| self.hud_for(id).dismissed)
                 }
             });
         let pressed = match self.drag {
@@ -186,7 +193,21 @@ impl WorkspaceWindow {
             0.
         };
         let x = self.tracks.x;
-        let measure = self.tracks.measured[slot].clone();
+        // 相邻图片栏的 prepaint 会依次运行。只有鼠标当前所在栏能更新浮标坐标，
+        // 其它栏保留局部测量，首次移入或按下后立即接管，不必再等一帧。
+        let tracked = self
+            .tracks
+            .target
+            .map(|(tab, _)| tab)
+            .or(self.nav.reading());
+        let local = if tracked == Some(id) {
+            self.tracks.measured[slot].clone()
+        } else {
+            Rc::new(Cell::new(None))
+        };
+        let measure = local.clone();
+        let hover = local.clone();
+        let moved = local.clone();
         let pad = if file { 18. } else { 2. };
         div()
             .relative()
@@ -271,6 +292,7 @@ impl WorkspaceWindow {
                     )
                     .on_hover(cx.listener(move |this, inside: &bool, w, cx| {
                         if *inside && this.drag.is_none() {
+                            this.tracks.measured[slot].set(hover.get());
                             this.tracks.point(id, slot, w.mouse_position().x);
                         } else if this.tracks.target == Some((id, slot)) {
                             this.tracks.leave();
@@ -279,6 +301,7 @@ impl WorkspaceWindow {
                     }))
                     .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                         if this.drag.is_none() && e.pressed_button.is_none() {
+                            this.tracks.measured[slot].set(moved.get());
                             this.tracks.point(id, slot, e.position.x);
                             cx.notify();
                         }
@@ -290,6 +313,7 @@ impl WorkspaceWindow {
                                 && this.modal == Modal::None
                                 && this.nav.reading() == Some(id)
                             {
+                                this.tracks.measured[slot].set(local.get());
                                 this.drag = Some(Drag::Picture(grab));
                                 this.picture_drag(grab, e.position, w, cx);
                                 cx.notify();
@@ -316,6 +340,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let family = mono_family(cx);
         let font_px = 12.5 * prefs(cx).ui_font_scale;
+        let pane = self.split.as_ref().and_then(|s| s.viewport(id));
         let left = px(self.chrome.content.x + 8.);
         let right = px(self.chrome.right() + 8.);
         // canvas 直接画，不创建遮挡层、tooltip 延时或鼠标命中框。
@@ -348,7 +373,9 @@ impl WorkspaceWindow {
                         )
                     };
                     let screen = w.viewport_size();
-                    let mut safe = (left, screen.width - right);
+                    let mut safe = pane.map_or((left, screen.width - right), |b| {
+                        (b.left() + px(8.), b.right() - px(8.))
+                    });
                     if safe.1 - safe.0 < px(44.) {
                         safe = (px(2.), screen.width - px(2.));
                     }

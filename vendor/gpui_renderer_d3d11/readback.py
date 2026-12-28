@@ -123,4 +123,16 @@ row = [(g, g, g, 255) for x in range(258) for g in [222 if ((x + 15) // 16) % 2 
 ground = draw(516, row * 258, bg=0, height=258, pad=2)
 print('checker', ground[:4], ground[-4:])
 assert ground[2:4] == [(227,) * 3, (222,) * 3] and ground[-4:-2] == [(242,) * 3, (237,) * 3]
-print('PASS: 1:1, atlas, alpha, glyphs, opacity, corners, checker guard')
+# 4:1 时旧的中心双线性会把两侧笔画完全跳过；四格应保留每条线 1/4 的覆盖率。
+black = (0, 0, 0, 255)
+for line in range(4):
+    for axis in (0, 1):
+        pixels = [black if (x, y)[axis] == line else white for y in range(4) for x in range(4)]
+        assert draw(1, pixels, height=4, dst_h=1) == [(191,) * 3]
+# 透明格隐藏绿色，只有左上角四分之一白色应参与合成；单行图的上下边界也不能越界。
+hidden = (0, 255, 0, 0)
+tile = [white if x < 2 and y < 2 else hidden for y in range(4) for x in range(4)]
+assert draw(1, tile, bg=0, height=4, dst_h=1) == [(64,) * 3]
+assert draw(1, [white, hidden, hidden, hidden], bg=0) == [(64,) * 3]
+assert draw(3, [black, white, white, black])[1] == (255,) * 3
+print('PASS: 1:1, atlas, alpha, glyphs, opacity, corners, checker guard, minification')

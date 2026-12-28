@@ -10,6 +10,8 @@ pub mod bar;
 mod bridge;
 pub(crate) mod slots;
 pub mod smoke;
+mod tab_style;
+pub(crate) use tab_style::TabLook;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 
 /// 脚本数据和 WebView 使用不同的根目录、相同的 ID 编码。避免大小写、
@@ -149,6 +151,8 @@ pub struct Surfaces {
 struct Mount {
     key: String,
     serial: usize,
+    // 只随本次挂载存活：关签、拆窗、停用、重扫都走现有 Mount 销毁路径。
+    tab_style: Option<TabLook>,
     #[cfg(windows)]
     host: Option<webhost::WebHost>,
     ready: bool,
@@ -176,6 +180,7 @@ impl Mount {
             key,
             serial,
             activation,
+            tab_style: None,
             ready: false,
             error: None,
             tasks: vec![],
@@ -545,8 +550,10 @@ impl WorkspaceWindow {
         let side = self.extensions.side.clone().filter(|_| panel.is_some());
         // 细轨临展只遮住左侧相交的原生子窗。右侧面板继续显示，原布局和页面均不重建。
         let visible = self.surfaces_visible(cx);
+        // 扩展集成测试的父窗刻意隐藏，仍需挂载沙箱中的真实 WebView 并收发消息。
+        // 普通窗口最小化或收进托盘时仍暂停显示，不启动隐藏页面。
         #[cfg(windows)]
-        let visible = visible && !tray::hidden(w);
+        let visible = visible && (app(cx).extensions_test || !tray::hidden(w));
         let main_rect = self
             .split
             .as_ref()

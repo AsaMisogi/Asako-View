@@ -503,6 +503,9 @@ impl WorkspaceWindow {
             let (left, top) = p.camera.origin;
             p.camera
                 .wheel(2f64.powf(count / 4.6), (x - left, y - top), instant);
+            if self.split.is_some() {
+                self.pulse_tab(id, cx);
+            }
             cx.notify();
         }
         cx.stop_propagation();
@@ -706,6 +709,9 @@ impl WorkspaceWindow {
         let folded = p.bar_folded;
         let bar_height = if self.split.is_none() {
             self.chrome.reader.bottom
+        } else if classic {
+            // 分栏没有全窗 reader.bottom 占位；按照本栏自己的折叠动画让出相机高度。
+            54. * p.bar_fraction(false) * self.frame.open()
         } else {
             0.
         };
@@ -899,11 +905,14 @@ impl WorkspaceWindow {
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::picture_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_scroll(cx.listener(Self::picture_scroll))
-            .on_pinch(cx.listener(move |_, e: &gpui::PinchEvent, _, cx| {
+            .on_pinch(cx.listener(move |this, e: &gpui::PinchEvent, _, cx| {
                 if e.phase == gpui::TouchPhase::Moved {
                     let (x, y) = xy(e.position);
                     let c = &mut pic_mut(cx, id).camera;
                     c.wheel(1. + e.delta as f64, (x - c.origin.0, y - c.origin.1), true);
+                    if this.split.is_some() {
+                        this.pulse_tab(id, cx);
+                    }
                     cx.notify();
                 }
             }))

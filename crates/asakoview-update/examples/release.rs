@@ -11,15 +11,17 @@ fn main() -> Result<()> {
         Some("finalize") => return publish::finalize(&path()?, &path()?),
         Some("verify") => (None, path()?),
         _ => bail!(
-            "release pack 源目录 发行目录 [上一版] [--scan 目录] [--base 目录]… / finalize 发行目录 签名目录 / verify 发行目录 [同 pack 基线参数]"
+            "release pack 源目录 发行目录 [上一版] [--scan 目录] [--base 目录]… / finalize 发行目录 签名目录 / verify 发行目录 [--compact] [同 pack 基线参数]"
         ),
     };
+    let mut compact = false;
     let mut previous = None;
     let mut scan = None;
     let mut extra = vec![];
     while let Some(arg) = args.next() {
         let mut dir = || args.next().map(PathBuf::from).context("基线参数缺少路径");
         match arg.to_str() {
+            Some("--compact") if root.is_none() => compact = true,
             Some("--scan") => scan = Some(dir()?),
             Some("--base") => extra.push(dir()?),
             _ if previous.is_none() => previous = Some(PathBuf::from(arg)),
@@ -35,6 +37,11 @@ fn main() -> Result<()> {
             &extra,
             scan.as_deref(),
         )
+    } else if compact {
+        if scan.is_some() {
+            bail!("常规发布不能扫描历史目录");
+        }
+        publish::verify_release(&out, previous.as_deref(), &extra)
     } else if previous.is_none() && scan.is_none() && extra.is_empty() {
         publish::verify(&out)
     } else {

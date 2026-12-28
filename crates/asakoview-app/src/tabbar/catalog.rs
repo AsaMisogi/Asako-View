@@ -69,6 +69,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "gap" => (tr("页间距"), "seam", 8, ""),
         "invert" => (tr("夜间反色"), "night", 8, ""),
         "mode" => (tr("切换阅读模式"), "book", 13, "Ctrl+E"),
+        "book_engine" => (tr("切换阅读引擎"), "book", 13, ""),
         "wrap" => (tr("自动换行"), "rows", 13, "Alt+Z"),
         "line_numbers" => (tr("显示行号"), "keys", 13, ""),
         "font_smaller" => (tr("缩小字号"), "minus", 13, ""),
@@ -181,6 +182,9 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
             ]);
         }
     }
+    if matches!(surface, TextToolbar | TextMenu | EbookToolbar | EbookMenu) {
+        extras.push("book_engine");
+    }
     for (n, &id) in extras.iter().enumerate() {
         if items.iter().any(|item| item.id == id) {
             continue;
@@ -190,6 +194,7 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
             .cloned()
             .unwrap_or_default();
         let (parent, order) = match id {
+            "book_engine" => ("", 3584),
             "undo" | "redo" if matches!(surface, BatchToolbar | BatchMenu) => {
                 ("", -2048 + n as i64 * 512)
             }
@@ -493,9 +498,16 @@ impl Build<'_> {
                 }
                 Action::Colors
             }
-            "syntax" if e?.text().is_some_and(|s| s.file.borrow().office.is_none()) => {
-                Action::Syntax
+            "book_engine" => {
+                label = if e?.other_book_engine()? == config::EbookEngine::Native {
+                    tr("切换至原生阅读")
+                } else {
+                    tr("切换至 Calibre 排版")
+                }
+                .into();
+                Action::Command(SwitchBook)
             }
+            "syntax" if e?.text().is_some() && e?.capabilities().text_encoding => Action::Syntax,
             "reload"
                 if matches!(
                     self.surface,

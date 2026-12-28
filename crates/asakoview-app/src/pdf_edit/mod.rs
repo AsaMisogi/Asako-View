@@ -8,8 +8,8 @@ use asakoview_core::{
 use gpui::{Entity, FocusHandle, MouseDownEvent};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod input;
-pub use bar::Menu;
-pub use input::{Grab, paint};
+pub use bar::{KeyOutcome, Menu};
+pub use input::{CursorHint, Grab, cursor, paint};
 mod bar;
 mod output;
 use bar::Action;
@@ -85,10 +85,9 @@ pub struct PdfEditSession {
     active: Option<Active>,
     add: bool,
     hover: Option<(TabId, PageId, usize)>,
+    cursor: CursorHint,
     probe: Option<PdfEditProbe>,
     probing: Option<(PageId, gpui::Task<()>)>,
-    pub(crate) preview: Option<Image>,
-    timer: Option<gpui::Task<()>>,
     error: Option<String>,
     saving: bool,
     exporting: Option<Arc<AtomicBool>>,
@@ -117,10 +116,9 @@ impl PdfEditSession {
             active: None,
             add: false,
             hover: None,
+            cursor: CursorHint::Default,
             probe: None,
             probing: None,
-            preview: None,
-            timer: None,
             error: None,
             saving: false,
             exporting: None,
@@ -318,27 +316,24 @@ fn project(
     };
     invalidate(book, changed, cx);
 }
-fn clear_live(book: DocumentId, cx: &mut App) {
-    let e = session_mut(cx, book);
-    e.timer = None;
-    if let Some(img) = e.preview.take() {
-        release(vec![img], None, cx)
-    }
-}
 fn accept(book: DocumentId, delete: bool, cx: &mut App) {
-    clear_live(book, cx);
-    let e = session_mut(cx, book);
-    let Some(active) = e.active.take() else {
+    let Some(active) = session_mut(cx, book).active.take() else {
         return;
     };
+    session_mut(cx, book).cursor = CursorHint::Default;
     if !delete && !active.changed() {
         return;
     }
     let id = active.item.bx.page_id;
+    // 草稿按文档共享，提交时最初编辑它的标签可能已经关闭。用 PDF 点作测量单位，
+    // 使同一段文字从不同缩放比例的标签保存时得到同一份布局。
+    let text = gpui::WindowTextSystem::new(cx.text_system().clone());
+    let e = session_mut(cx, book);
     let before = e.snapshot.changes.get(&id).cloned();
     let page = e.page(id).unwrap();
     let snapshot = Arc::make_mut(&mut e.snapshot);
-    active.apply(snapshot, delete);
+    let rect = active.layout(snapshot.pages[page].base_size, 1., &text).0;
+    active.apply(snapshot, delete, rect);
     let after = snapshot.changes.get(&id).cloned();
     e.history.record(Edit {
         before: Change::Text(id, before),
@@ -408,7 +403,6 @@ impl WorkspaceWindow {
         if !app(cx).notes.edits.contains_key(&book) {
             return;
         }
-        clear_live(book, cx);
         let old = session(cx, book).snapshot.clone();
         project(book, &old, None, true, cx);
         state(cx).notes.edits.remove(&book);

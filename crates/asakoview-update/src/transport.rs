@@ -620,12 +620,12 @@ pub fn offline_patch(release: &Path) -> Result<Ready> {
     offline(release, DownloadChoice::Recommended)
 }
 #[cfg(feature = "publisher")]
-pub fn offline(release: &Path, choice: DownloadChoice) -> Result<Ready> {
+pub fn offline_offer(release: &Path) -> Result<Offer> {
     let root = install::root()?;
     ensure!(install::replaceable(&root), "未在可更新的隔离目录");
     let key = option_env!("ASAKOVIEW_UPDATE_KEY").context("缺少测试公钥")?;
     let kind = install::install_kind();
-    let offer = if release.join(MANIFEST_V2).is_file() {
+    if release.join(MANIFEST_V2).is_file() {
         let raw = fs::read(release.join(MANIFEST_V2))?;
         offer_v2(
             ManifestV2::verify(&raw, key)?,
@@ -646,7 +646,12 @@ pub fn offline(release: &Path, choice: DownloadChoice) -> Result<Ready> {
             kind,
         )?
     }
-    .context("目标并非新版")?;
+    .context("目标并非新版")
+}
+#[cfg(feature = "publisher")]
+pub fn offline(release: &Path, choice: DownloadChoice) -> Result<Ready> {
+    let root = install::root()?;
+    let offer = offline_offer(release)?;
     ensure!(
         choice == DownloadChoice::Full || offer.patch_size.is_some(),
         "差分补丁不可用"

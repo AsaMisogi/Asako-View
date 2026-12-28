@@ -136,6 +136,7 @@ impl Pane {
 
 pub struct Split {
     pub panes: Vec<Pane>,
+    pub(crate) huds: HashMap<TabId, overlays::HudState>,
     pub active: usize,
     weights: Vec<f32>,
     pub stacked: bool,
@@ -149,6 +150,7 @@ impl Split {
     /// 只在拆分事务内短暂存在一个栏，初始顺序取自窗口而非最近访问历史。
     pub(crate) fn from_nav(nav: &Navigation) -> Self {
         Self {
+            huds: HashMap::new(),
             panes: vec![Pane {
                 tabs: nav.tabs.clone(),
                 active: nav.active.unwrap_or(nav.tabs[0]),
@@ -375,7 +377,7 @@ impl Split {
         b.size.height = (b.size.height - px(self.bar)).max(px(1.));
         b
     }
-    fn viewport(&self, id: TabId) -> Option<Bounds<Pixels>> {
+    pub(crate) fn viewport(&self, id: TabId) -> Option<Bounds<Pixels>> {
         let i = self.pane_of(id)?;
         self.rects.get(i).map(|_| self.content(i))
     }
@@ -521,6 +523,8 @@ impl WorkspaceWindow {
     pub fn prepare_panes(&mut self, w: &Window, cx: &mut Cx) {
         self.arrange_panes(cx);
         if let Some(s) = &self.split {
+            // 分栏接管后撤销单栏的唤醒定时器，避免它到期时清掉同一标签的新反馈。
+            self.hud_state = Default::default();
             for id in s.visible_ids() {
                 picture::resume(id, cx);
                 self.prepare_visible(id, w, cx);
@@ -716,6 +720,10 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let split = self.split.as_mut().unwrap();
         let ids = split.visible_ids().collect::<Vec<_>>();
+        split.huds.retain(|id, _| ids.contains(id));
+        for &id in &ids {
+            split.huds.entry(id).or_default();
+        }
         let stacked = split.stacked;
         let bar = split.bar;
         let active = split.active_id();
@@ -735,6 +743,7 @@ impl WorkspaceWindow {
         for (index, &id) in ids.iter().enumerate() {
             let width = self.pane_width(id, w);
             let height = self.pane_height(id, w, cx);
+            let mut floating = None;
             let content = if tab(cx, id).is_surface() {
                 if id == active && main_view.is_some() {
                     main_view.take().unwrap()
@@ -744,7 +753,22 @@ impl WorkspaceWindow {
                     self.pane_home(id, cx)
                 }
             } else if tab(cx, id).picture().is_some() {
-                self.picture_body(id, w, cx, frame)
+                let picture = self.picture_body(id, w, cx, frame);
+                let p = tab(cx, id).picture().unwrap();
+                if !prefs(cx).pictures.classic_bar && !p.editor.active() {
+                    if !p.slides.playing {
+                        self.track_hud_page(id, p.index, cx);
+                    }
+                    let alpha = self.hud_opacity(id, frame, cx);
+                    if alpha > 0. {
+                        floating = Some(
+                            self.floating_picture_hud(id, width, cx)
+                                .opacity(alpha)
+                                .bottom(px(10. + 10. * alpha)),
+                        );
+                    }
+                }
+                picture
             } else if tab(cx, id).flow().is_some() {
                 self.flow_body(id, w, cx, frame)
             } else {
@@ -765,6 +789,17 @@ impl WorkspaceWindow {
                 if doc(cx, id).motion.is_some() {
                     w.request_animation_frame();
                 }
+                let s = doc(cx, id);
+                let page = s.layout.spread_range(s.current_at(&v)).start;
+                self.track_hud_page(id, page, cx);
+                let alpha = self.hud_opacity(id, frame, cx);
+                if alpha > 0. && Cmd::ViewMenu.supported(tab(cx, id).capabilities()) {
+                    floating = Some(
+                        self.hud(id, &v, w, cx)
+                            .opacity(alpha)
+                            .bottom(px(10. + 10. * alpha + self.deck_bottom(id, cx))),
+                    );
+                }
                 if id == active {
                     tools = self.selection_tools(id, &v, w, cx);
                 }
@@ -776,6 +811,10 @@ impl WorkspaceWindow {
             };
             // 先注册捕获再绘制正文。首次滚轮、单击和右键就交给指针所在栏，
             // 不必先点一次；已捕获的拖选跨过分隔线时则保持原标签。
+            // HUD 自带 occlude，不能依赖被它挡住的画布 hitbox。捕获按下时按分栏矩形
+            // 激活目标，按钮在同一次点击的冒泡阶段才派发命令。只悬停不改变活动文档。
+            let interactive = self.hud_interactive(id, cx);
+            let has_overlay = floating.is_some() && interactive;
             let entity = cx.weak_entity();
             let focus = gpui::canvas(
                 |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
@@ -783,7 +822,10 @@ impl WorkspaceWindow {
                     let hit = hit.id;
                     let down = entity.clone();
                     w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
-                        if phase.capture() && b.contains(&e.position) && hit.is_hovered(w) {
+                        if phase.capture()
+                            && b.contains(&e.position)
+                            && (hit.is_hovered(w) || has_overlay)
+                        {
                             let _ = down.update(cx, |this, cx| this.focus_pane(id, w, cx));
                         }
                     });
@@ -813,7 +855,13 @@ impl WorkspaceWindow {
                         .min_h_0()
                         .overflow_hidden()
                         .child(focus)
-                        .child(content),
+                        .child(content)
+                        .children(floating.map(|bar| {
+                            bar.when(!interactive, |r| {
+                                r.child(div().absolute().inset_0().occlude())
+                            })
+                        }))
+                        .children(self.track_hint(id, cx)),
                 )
                 .when(active == id && !self.frame.bare, |p| {
                     p.child(
@@ -872,12 +920,17 @@ impl WorkspaceWindow {
     fn pane_home(&self, id: TabId, cx: &Cx) -> Div {
         let t = theme(cx);
         let extension = matches!(tab(cx, id).content, TabContent::Extension(_));
+        let look = self.tab_look(id, cx);
         col()
             .size_full()
             .items_center()
             .justify_center()
             .gap_3()
-            .child(icon(if extension { "puzzle" } else { "open" }, 32.).text_color(t.muted))
+            .child(if extension {
+                look.icon(32., t.muted)
+            } else {
+                icon("open", 32.).text_color(t.muted)
+            })
             .child(
                 row()
                     .id(("pane-open", id))
@@ -889,7 +942,7 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .hover(move |r| r.bg(t.elevated))
                     .child(if extension {
-                        tab(cx, id).title()
+                        look.title(tab(cx, id))
                     } else {
                         tr("打开文件").to_owned()
                     })
@@ -900,7 +953,7 @@ impl WorkspaceWindow {
                     })),
             )
     }
-    fn focus_pane(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
+    pub(crate) fn focus_pane(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) {
         if self.nav.active != Some(id)
             && self
                 .split

@@ -134,8 +134,12 @@ fn paint_into(
         Rotation::R270 => PdfMatrix::new(0., -s, s, 0., -x, w - y),
     };
     let (bw, bh) = (width as Pixels, height as Pixels);
+    // 整页与瓦片共用灰度字形覆盖率。图片还会缩放、旋转或做夜读映射，
+    // 不能把 LCD 的 RGB 子像素排列烘进 BGRA；图像和路径平滑沿用开启的默认值。
     let config = PdfRenderConfig::new()
         .set_format(PdfBitmapFormat::BGRA)
+        .set_text_smoothing(true)
+        .use_lcd_text_rendering(false)
         .set_reverse_byte_order(false)
         .clear_before_rendering(false)
         .render_annotations(true);

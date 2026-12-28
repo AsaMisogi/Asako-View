@@ -51,11 +51,14 @@ impl Picture {
 
 impl WorkspaceWindow {
     pub(crate) fn sample_picture_bar(&self, frame: &mut anim::Frame, cx: &mut Context<Self>) {
-        if let Some(p) = self
-            .nav
-            .reading()
-            .and_then(|i| tab_mut(cx, i).picture_mut())
+        let single = self.nav.reading().filter(|_| self.split.is_none());
+        for id in single
+            .into_iter()
+            .chain(self.split.iter().flat_map(|s| s.visible_ids()))
         {
+            let Some(p) = tab_mut(cx, id).picture_mut() else {
+                continue;
+            };
             p.bar_open.to(
                 f32::from(!p.bar_folded),
                 if p.bar_folded { 165 } else { 195 },

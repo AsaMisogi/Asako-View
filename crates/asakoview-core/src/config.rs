@@ -45,6 +45,18 @@ pub enum ScrollMode {
     Paged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EbookEngine {
+    /// 已安装 Calibre 时优先固定版面，否则使用内置全本阅读。
+    #[default]
+    Auto,
+    /// 只用内置流式阅读器，不依赖外部组件。
+    Native,
+    /// 优先 Calibre 固定版面，支持手绘和高亮标注。
+    Calibre,
+}
+
 fn yes() -> bool {
     true
 }
@@ -369,6 +381,8 @@ pub struct WindowPrefs {
     pub syntax_colors: std::collections::BTreeMap<String, [u32; 8]>,
     pub source_word_wrap: bool,
     pub reading_line_numbers: bool,
+    #[serde(default)]
+    pub ebook_engine: EbookEngine,
     /// Markdown 阅读时限制插图默认最大高度（避免大图占满整屏）；关闭后按原比例展示。
     #[serde(default = "yes")]
     pub markdown_limit_images: bool,
@@ -487,6 +501,7 @@ impl Default for WindowPrefs {
             syntax_colors: Default::default(),
             source_word_wrap: true,
             reading_line_numbers: false,
+            ebook_engine: EbookEngine::Auto,
             markdown_limit_images: true,
             reading_margin_pct: 14,
             bars_collapsed: false,
@@ -505,7 +520,8 @@ impl Default for WindowPrefs {
             double_cover_page: true,
             spread_order: Default::default(),
             scroll_mode: Default::default(),
-            page_gap: 0.,
+            // 旧配置以 0 表示无缝拼接（没有独立开关），不能把已存的 0 当作缺省值迁移。
+            page_gap: 12.,
             theme_id: "paper".into(),
             theme_before_mod: None,
             follow_system_theme: true,
@@ -864,6 +880,19 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_page_gap_preserves_explicit_seamless() -> anyhow::Result<()> {
+        assert_eq!(WindowPrefs::default().page_gap, 12.);
+        assert_eq!(WindowPrefs::workspace().page_gap, 12.);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        for (settings, gap) in [("", 12.), ("page_gap = 0.0", 0.), ("page_gap = 7.5", 7.5)] {
+            std::fs::write(&path, settings)?;
+            assert_eq!(AppConfig::load(&path)?.page_gap, gap);
+        }
+        Ok(())
+    }
+
     #[test]
     fn system_theme_defaults_only_for_new_profiles() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

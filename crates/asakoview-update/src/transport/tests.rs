@@ -71,7 +71,7 @@ fn binary_delta_and_full_converge_and_preserve_user_files() -> Result<()> {
     data.splice(112..149, "新增功能".bytes());
     fs::write(next.path().join(EXE), &data)?;
     let baseline = publish::pack(root, out.path(), "1.0.0", None)?;
-    let m = publish::pack(next.path(), out.path(), "1.0.1", Some((baseline, root)))?;
+    let m = publish::pack(next.path(), out.path(), "1.0.1", Some(baseline))?;
     assert!(
         offer(
             m.clone(),

@@ -4,12 +4,12 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[\w.-]+/[\w.-]+$')][string] $Repository,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string] $Thumbprint,
-    [string] $BaseRelease,
+    [ValidateNotNullOrEmpty()][string] $BaseRelease,
     # 指定 ISCC 路径时额外生成系统安装版；不改变仅制作便携包的已有调用。
     [string] $Iscc,
     # 可选：受 Windows 信任的代码签名证书（与应用更新公钥分开）。
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate,
-    # 保留旧参数的位置和含义；指定的单基线优先用于 v1。其余同钥目录全部参与 v2。
+    # 显式历史验收：只核验额外旧版签名与便携包，不把它们加入候选补丁。
     [string[]] $BaseReleases = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +42,9 @@ try {
     $tool = "$target/release/examples/release.exe"
     $staging = (New-Item -Type Directory -Path "$target/pack-$([guid]::NewGuid().ToString('N'))").FullName
     Copy-Item -LiteralPath "$target/release/asako-view.exe", 'runtime/pdfium.dll' -Destination $staging
+    if ((Get-Item -LiteralPath "$staging/asako-view.exe").VersionInfo.FileVersionRaw -ne [version]"$version.0") {
+        throw '主程序 PE 版本与发行版本不符'
+    }
     Copy-Item -LiteralPath 'runtime/PDFium' -Destination $staging -Recurse
     $candidate = (New-Item -Type Directory -Path "$staging/candidate").FullName
     if ($Iscc) {
@@ -56,11 +59,10 @@ try {
         if ($ShellCertificate) { $shellArgs.ShellCertificate = $ShellCertificate }
         & "$PSScriptRoot/build-explorer.ps1" @shellArgs
     }
-    $bases = @('--scan', (Join-Path $PWD 'target/packages'))
-    if ($BaseRelease) { $bases += $BaseRelease }
-    foreach ($base in $BaseReleases) { $bases += @('--base', $base) }
-    & $tool pack $staging $candidate @bases
-    if ($LASTEXITCODE) { throw '制作或回读历史直达补丁失败' }
+    $previous = @()
+    if ($BaseRelease) { $previous += $BaseRelease }
+    & $tool pack $staging $candidate @previous
+    if ($LASTEXITCODE) { throw '制作完整包或验证上一版补丁失败' }
     if ($Iscc) {
         & $Iscc /Q "/DVersion=$version" "/DOutput=$candidate" "/DSource=$staging" "$PSScriptRoot/AsakoView.iss"
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
@@ -72,8 +74,10 @@ try {
     if ($LASTEXITCODE) { throw '生成 v2 清单失败' }
     Write-UpdateManifest $rsa $signing
     Move-Item -LiteralPath "$signing/update.json" -Destination "$candidate/update-v2.json"
-    & $tool verify $candidate @bases
-    if ($LASTEXITCODE) { throw '签名、安装包或直达路线终检失败' }
+    $history = @()
+    foreach ($base in $BaseReleases) { $history += @('--base', $base) }
+    & $tool verify $candidate --compact @previous @history
+    if ($LASTEXITCODE) { throw '签名、附件清单或补丁还原终检失败' }
     Write-Host "安装器回归输入：$staging"
     $null = New-Item -Type Directory -Path 'target/packages' -Force
     $dest = Join-Path $PWD.Path $output

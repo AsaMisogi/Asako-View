@@ -1,5 +1,5 @@
-//! 只读取无加密的 PalmDOC 前几个文本记录。图片、目录索引、字体都留在文件里。
-//! HUFF/CDIC、需要还原复杂排版的 KF8 等仍由正式排版器处理，不影响副本内容。
+//! 试读与全本共享记录解码器，只有试读有预算。图片通过记录表按需寻址。
+use crate::tr;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
@@ -59,68 +59,250 @@ fn unpack(mut data: &[u8], out: &mut Vec<u8>) -> Option<()> {
             }
             _ => out.extend_from_slice(&[b' ', n ^ 128]),
         }
-        if out.len() - start > 65536 {
-            return None;
-        }
     }
     Some(())
 }
 
-pub(super) fn read(mut file: File) -> Result<String> {
+pub(super) struct Images {
+    file: File,
+    offsets: Vec<usize>,
+    first: usize,
+}
+
+impl Images {
+    pub fn get(&mut self, recindex: usize) -> Option<impl Read + '_> {
+        let index = self.first.checked_add(recindex.checked_sub(1)?)?;
+        let &start = self.offsets.get(index)?;
+        let len = self.offsets.get(index + 1)?.checked_sub(start)?;
+        self.file.seek(SeekFrom::Start(start as u64)).ok()?;
+        Some((&mut self.file).take(len as u64))
+    }
+}
+
+pub(super) fn read(file: File) -> Result<String> {
+    decode(file, true).map(|(text, _)| text)
+}
+
+pub(super) fn full(file: File) -> Result<(String, Images)> {
+    decode(file, false)
+}
+
+fn decode(mut file: File, preview: bool) -> Result<(String, Images)> {
     let mut head = [0; 78];
     file.read_exact(&mut head)?;
     let records = short(&head, 76);
-    ensure!(&head[60..68] == b"BOOKMOBI" && records > 1);
-    // 只读目录开头，不为整本书所有记录分配内存。最后一个边界来自下一条记录
-    // 或文件长度，因此即使首章超大，预览的磁盘读取量也与总书长无关。
-    let mut table = vec![0; records.min(18) * 8];
+    let palm = &head[60..68] == b"TEXtREAd";
+    ensure!(
+        (palm || &head[60..68] == b"BOOKMOBI") && records > 1,
+        tr("电子书记录损坏")
+    );
+    let mut table = vec![0; records * 8];
     file.read_exact(&mut table)?;
     let mut offsets: Vec<_> = (0..table.len())
         .step_by(8)
         .map(|n| long(&table, n))
         .collect();
     offsets.push(file.metadata()?.len() as usize);
-    ensure!(offsets[1].saturating_sub(offsets[0]) >= 40);
+    ensure!(
+        offsets.is_sorted() && offsets[1] - offsets[0] >= if palm { 16 } else { 40 },
+        tr("电子书记录损坏")
+    );
     file.seek(SeekFrom::Start(offsets[0] as u64))?;
     let mut header = [0; 244];
     let size = header.len().min(offsets[1] - offsets[0]);
     file.read_exact(&mut header[..size])?;
-    ensure!(&header[16..20] == b"MOBI" && short(&header, 12) == 0);
+    ensure!(palm || &header[16..20] == b"MOBI", tr("电子书记录损坏"));
+    ensure!(
+        short(&header, 12) == 0,
+        tr("正文受 DRM 保护，请用授权阅读器打开。")
+    );
     let compression = short(&header, 0);
-    ensure!(matches!(compression, 1 | 2));
-    let flags = if long(&header, 20) >= 228 {
+    ensure!(
+        matches!(compression, 1 | 2),
+        tr("原生引擎不支持此压缩方式（如 HUFF/CDIC），请改用 Calibre 排版。")
+    );
+    let flags = if !palm && long(&header, 20) >= 228 {
         short(&header, 242)
     } else {
         0
     };
+    let count = short(&header, 8);
+    ensure!(count > 0 && count < records, tr("电子书记录损坏"));
     let mut text = Vec::new();
-    for pair in offsets[1..].windows(2).take(short(&header, 8).min(16)) {
-        let count = pair[1].saturating_sub(pair[0]);
-        ensure!((1..=65536).contains(&count));
-        let mut record = vec![0; count];
-        file.seek(SeekFrom::Start(pair[0] as u64))?;
+    let mut record = Vec::new();
+    file.seek(SeekFrom::Start(offsets[1] as u64))?;
+    for (i, pair) in offsets[1..=count + 1].windows(2).enumerate() {
+        let len = pair[1] - pair[0];
+        if preview && (i == 16 || text.len() >= 64 << 10 || len > 65536) {
+            break;
+        }
+        record.resize(len, 0);
         file.read_exact(&mut record)?;
-        let bytes = body(&record, flags).context("无效的文本尾注")?;
+        let bytes = body(&record, flags).context(tr("电子书记录损坏"))?;
         if compression == 1 {
             text.extend_from_slice(bytes);
         } else {
-            unpack(bytes, &mut text).context("无效的 PalmDOC 记录")?;
-        }
-        if text.len() >= 64 << 10 {
-            break;
+            unpack(bytes, &mut text).context(tr("电子书记录损坏"))?;
         }
     }
-    text.truncate(long(&header, 4));
-    Ok(match long(&header, 28) {
-        1252 => encoding_rs::WINDOWS_1252.decode(&text).0.into_owned(),
-        65001 => String::from_utf8_lossy(&text).into_owned(),
-        _ => anyhow::bail!("其他 Kindle 编码交给排版器"),
-    })
+    // PalmDOC 的最后一条记录可能有对齐填充，声明长度以字节计，先拼接再转码。
+    let size = long(&header, 4);
+    if size != 0 {
+        ensure!(preview || text.len() >= size, tr("电子书记录损坏"));
+        text.truncate(size);
+    }
+    // KF8 先存完整 HTML 流（包含 body 骨架后的碎片），接着存独立 CSS / SVG 流。
+    // 只用 FDST 给出的真实边界分离资源，不能靠猜最后一个 </body> 的位置剪正文。
+    let fdst = long(&header, 192);
+    let flows = long(&header, 196);
+    if !palm
+        && long(&header, 36) == 8
+        && flows > 1
+        && fdst > count
+        && fdst < records
+        && offsets[fdst + 1] - offsets[fdst] >= 12 + 8 * flows
+    {
+        let mut directory = [0; 24];
+        file.seek(SeekFrom::Start(offsets[fdst] as u64))?;
+        file.read_exact(&mut directory)?;
+        let end = long(&directory, 16);
+        if &directory[..4] == b"FDST"
+            && long(&directory, 4) == 12
+            && long(&directory, 8) == flows
+            && long(&directory, 12) == 0
+            && end > 0
+            && end == long(&directory, 20)
+        {
+            text.truncate(end);
+        }
+    }
+    let encoding = match if palm { 0 } else { long(&header, 28) } {
+        1252 => encoding_rs::WINDOWS_1252,
+        936 | 54936 => encoding_rs::GB18030,
+        950 => encoding_rs::BIG5,
+        932 => encoding_rs::SHIFT_JIS,
+        1251 => encoding_rs::WINDOWS_1251,
+        65001 => encoding_rs::UTF_8,
+        0 if std::str::from_utf8(&text).is_ok() => encoding_rs::UTF_8,
+        0 => encoding_rs::WINDOWS_1252,
+        _ => anyhow::bail!(tr("无法识别电子书编码，请改用 Calibre 排版。")),
+    };
+    let text = if encoding == encoding_rs::UTF_8 {
+        String::from_utf8(text)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    } else {
+        encoding.decode(&text).0.into_owned()
+    };
+    let first = long(&header, 108);
+    let first = if !palm && first > count && first < records {
+        first
+    } else {
+        count + 1
+    };
+    Ok((
+        text,
+        Images {
+            file,
+            offsets,
+            first,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::Path};
+
+    fn book(
+        path: &Path,
+        compression: u16,
+        codepage: u32,
+        records: &[Vec<u8>],
+        size: usize,
+        drm: bool,
+    ) -> Result<()> {
+        let mut palm = vec![0; 78 + 8 * (records.len() + 2)];
+        palm[60..68].copy_from_slice(b"BOOKMOBI");
+        palm[76..78].copy_from_slice(&((records.len() + 2) as u16).to_be_bytes());
+        let mut header = vec![0; 244];
+        header[..2].copy_from_slice(&compression.to_be_bytes());
+        header[4..8].copy_from_slice(&(size as u32).to_be_bytes());
+        header[8..10].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        header[10..12].copy_from_slice(&4096u16.to_be_bytes());
+        header[13] = u8::from(drm);
+        header[16..20].copy_from_slice(b"MOBI");
+        header[20..24].copy_from_slice(&228u32.to_be_bytes());
+        header[28..32].copy_from_slice(&codepage.to_be_bytes());
+        header[108..112].copy_from_slice(&((records.len() + 1) as u32).to_be_bytes());
+        let png = b"\x89PNG\r\n\x1a\nrecord";
+        for (i, r) in std::iter::once(header.as_slice())
+            .chain(records.iter().map(Vec::as_slice))
+            .chain(std::iter::once(png.as_slice()))
+            .enumerate()
+        {
+            let start = palm.len() as u32;
+            palm[78 + 8 * i..82 + 8 * i].copy_from_slice(&start.to_be_bytes());
+            palm.extend_from_slice(r);
+        }
+        fs::write(path, palm)?;
+        Ok(())
+    }
+
+    #[test]
+    fn full_palmdoc_lz77_past_record_16_and_64k_with_image() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long.mobi");
+        let first = b"<h1>Book</h1><p>".to_vec();
+        let mut blocks = vec![first.clone()];
+        // 每条独立记录用向后 1 字节、长度 10 的重叠引用还原 4001 字节。
+        let mut block = vec![b'a'];
+        block.extend([0x80, 15].repeat(400));
+        blocks.extend(vec![block; 20]);
+        let last = b"</p><p>FINISH</p><img recindex=00001>".to_vec();
+        blocks.push(last.clone());
+        let len = first.len() + 4001 * 20 + last.len();
+        book(&path, 2, 65001, &blocks, len, false)?;
+        let (html, mut images) = full(File::open(&path)?)?;
+        assert_eq!(html.len(), len);
+        assert!(html.ends_with(std::str::from_utf8(&last)?));
+        assert!(!read(File::open(&path)?)?.contains("FINISH"));
+        let mut png = vec![];
+        images.get(1).unwrap().read_to_end(&mut png)?;
+        assert_eq!(png, b"\x89PNG\r\n\x1a\nrecord");
+        let (md, media) = super::super::native::read(&path, dir.path())?;
+        assert!(md.contains("# Book") && md.contains("FINISH") && md.contains("![]("));
+        assert_eq!(fs::read(fs::read_dir(media)?.next().unwrap()?.path())?, png);
+        Ok(())
+    }
+
+    #[test]
+    fn split_characters_and_unsupported_kindle_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("novel.azw3");
+        for (codepage, data, expected) in [
+            (936, vec![0xd6, 0xd0], "中"),
+            (54936, vec![0xd6, 0xd0], "中"),
+            (1252, vec![0x93, 0x94], "“”"),
+            (65001, "花".as_bytes().to_vec(), "花"),
+        ] {
+            let records = [data[..1].to_vec(), data[1..].to_vec()];
+            book(&path, 1, codepage, &records, data.len(), false)?;
+            assert_eq!(full(File::open(&path)?)?.0, expected);
+        }
+        for (compression, drm, why) in [(1, true, "DRM"), (17480, false, "HUFF/CDIC")] {
+            book(&path, compression, 65001, &[vec![65]], 1, drm)?;
+            assert!(
+                full(File::open(&path)?)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(why)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn records_are_independent_and_have_bounded_trailers() {
         let mut out = vec![];

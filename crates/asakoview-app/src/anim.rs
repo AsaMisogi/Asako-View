@@ -315,6 +315,14 @@ pub struct Ui {
     pub drawer: Tween,
     pub rail: Tween,
     pub mode: Tween,
+    // 当前标签共用一条连续进度：0 为阅览/单页，1 为源码/双页。切签本身不播放模式动画。
+    pub segment: Tween,
+    // 页面布局弹层和设置使用独立进度，不把当前书的单双页写进新文档默认值。
+    pub page_choices: [Tween; 3],
+    pub image_choices: [Tween; 3],
+    pub ebook_choice: Tween,
+    segment_tab: Option<TabId>,
+    pub toolbar: std::cell::RefCell<overlays::context::ToolbarTransition>,
     pub tool_pop: Tween,
     pub pdf_tools: Tween,
     pub desk: Tween,
@@ -442,7 +450,60 @@ impl WorkspaceWindow {
         let launcher = self.launcher_span(cx);
         let expand = !self.preferences(cx).bars_collapsed;
         let editing_pdf = self.editing_pdf(cx).is_some();
+        let target = active.map_or(0., |id| {
+            let e = tab(cx, id);
+            f32::from(e.picture().map_or_else(
+                || e.mode() == ViewMode::Source,
+                |p| p.spread.mode == PageLayoutMode::Double,
+            ))
+        });
         let ui = &mut self.ui;
+        if active != ui.segment_tab {
+            ui.segment_tab = active;
+            ui.segment = Tween::at(target);
+            ui.toolbar.get_mut().reset();
+        }
+        ui.segment.to(target, 175, frame);
+        let c = prefs(cx);
+        let menu = self.modal == Modal::ViewMenu;
+        ui.ebook_choice.to(
+            c.ebook_engine as u8 as f32,
+            if ui.last_modal == Some(Modal::Settings) {
+                175
+            } else {
+                0
+            },
+            frame,
+        );
+        let spread = active
+            .filter(|_| menu)
+            .and_then(|id| tab(cx, id).pdf())
+            .map_or_else(|| Spread::pages(c), |s| s.spread);
+        let page = [
+            spread.mode == PageLayoutMode::Double,
+            spread.order == SpreadOrder::RightToLeft,
+            c.scroll_mode == ScrollMode::Paged,
+        ];
+        let image = [
+            c.pictures.classic_bar,
+            c.pictures.layout == PageLayoutMode::Double,
+            c.pictures.order == SpreadOrder::RightToLeft,
+        ];
+        // 弹层第一次出现即就位，避免将默认排布与当前文档之间的差异误演成一次点击。
+        let settings = self.modal == Modal::Settings && self.settings_page == SettingsPage::Reading;
+        let duration = if ui.last_modal == Some(self.modal) && (menu || settings) {
+            175
+        } else {
+            0
+        };
+        for (track, second) in ui
+            .page_choices
+            .iter_mut()
+            .zip(page)
+            .chain(ui.image_choices.iter_mut().zip(image))
+        {
+            track.to(f32::from(second), duration, frame);
+        }
         ui.pdf_tools.enter(editing_pdf, 145, frame);
         ui.tab_rail.sample(
             reserved,
@@ -485,7 +546,7 @@ impl WorkspaceWindow {
         if ui.mode.target != mode {
             ui.tool_pop = Tween::default();
         }
-        ui.mode.to(mode, 150, frame);
+        ui.mode.to(mode, 175, frame);
         ui.tool_pop.sample(1., 150, frame, |t| t);
         ui.desk.enter(!reading, 160, frame);
         ui.icons.get_mut().begin(frame);

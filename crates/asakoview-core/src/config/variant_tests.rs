@@ -3,6 +3,30 @@ use super::*;
 use Surface::*;
 
 #[test]
+fn ebook_engine_inherits_and_roundtrips() -> Result<()> {
+    use EbookEngine::*;
+    let mut c: AppConfig = toml::from_str("")?;
+    assert_eq!(c.ebook_engine, Auto);
+    c.add_workspace("Books", vec![]);
+    let scope = Some("Books");
+    c.set_leaf(None, "ebook_engine", Native)?;
+    assert_eq!(c.prefs(scope).ebook_engine, Native);
+    c.set_leaf(scope, "ebook_engine", Calibre)?;
+    let serialized = toml::to_string(&c)?;
+    assert!(serialized.contains("native") && serialized.contains("calibre"));
+    let mut c: AppConfig = toml::from_str(&serialized)?;
+    c.normalize()?;
+    assert!(c.is_overridden(scope, "ebook_engine"));
+    assert_eq!(c.prefs(scope).ebook_engine, Calibre);
+    c.clear_override(scope, "ebook_engine")?;
+    assert_eq!(c.prefs(scope).ebook_engine, Native);
+    c.set_leaf(None, "ebook_engine", Auto)?;
+    assert_eq!(c.prefs(scope).ebook_engine, Auto);
+    assert!(!c.is_overridden(scope, "ebook_engine"));
+    Ok(())
+}
+
+#[test]
 fn legacy_borrows_materialize_once_and_capture_only_edits() -> Result<()> {
     let mut c = AppConfig::default();
     c.prefs_mut(None).theme_id = "sepia".into();

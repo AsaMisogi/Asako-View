@@ -1422,6 +1422,16 @@ float4 covered_texel(int2 coord, int4 bounds) {
     return c;
 }
 
+// 返回预乘色，不在每个子样本上还原。即使整个子格透明，也不会把调色板中
+// 隐藏的 RGB 混入邻格。covered_texel 对每次 Load 单独限界，边角只复制本块。
+float4 covered_bilinear(float2 pos, int4 b) {
+    int2 q = int2(floor(pos));
+    float2 t = frac(pos);
+    float4 top = lerp(covered_texel(q, b), covered_texel(q + int2(1, 0), b), t.x);
+    float4 bottom = lerp(covered_texel(q + int2(0, 1), b), covered_texel(q + int2(1, 1), b), t.x);
+    return lerp(top, bottom, t.y);
+}
+
 float4 sample_sprite(PolychromeSpriteFragmentInput input) {
     [branch] if (input.image_mode == 0u)
         return t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
@@ -1429,14 +1439,23 @@ float4 sample_sprite(PolychromeSpriteFragmentInput input) {
     [branch] if (input.image_mode == 1u)
         return t_sprite.Load(int3(clamp(int2(input.tile_position), b.xy, b.zw), 0));
 
-    // 只在浮点寄存器中预乘：透明调色板色不贡献亮度，低 alpha 不损失精度。
-    // 四个邻点分别限界，避免零间距共享图集串色。混合器仍接收直通色。
+    // 图片坐标已是图集像素，先在同一图元内取导数，再按足迹分流。
+    // 比较长度平方省去开方。轻缩、非整数平移和放大仍只读四个邻点。
+    float2 dx = ddx(input.tile_position);
+    float2 dy = ddy(input.tile_position);
+    float footprint2 = max(dot(dx, dx), dot(dy, dy));
     float2 pos = input.tile_position - 0.5;
-    int2 q = int2(floor(pos));
-    float2 t = frac(pos);
-    float4 top = lerp(covered_texel(q, b), covered_texel(q + int2(1, 0), b), t.x);
-    float4 bottom = lerp(covered_texel(q + int2(0, 1), b), covered_texel(q + int2(1, 1), b), t.x);
-    float4 color = lerp(top, bottom, t.y);
+    float4 color;
+    [branch] if (footprint2 <= 1.35 * 1.35) {
+        color = covered_bilinear(pos, b);
+    } else {
+        // 把一个屏幕像素的足迹等分为四格，在各格中心采样（±1/4 步长）。
+        // 四格等面积，最多读 16 个 texel；合并后只还原一次直通色给混合器。
+        float2 a = (dx + dy) * 0.25;
+        float2 d = (dx - dy) * 0.25;
+        color = (covered_bilinear(pos - a, b) + covered_bilinear(pos + a, b)
+               + covered_bilinear(pos - d, b) + covered_bilinear(pos + d, b)) * 0.25;
+    }
     if (color.a > 0.0) color.rgb /= color.a;
     return color;
 }

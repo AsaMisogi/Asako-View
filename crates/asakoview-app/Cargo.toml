@@ -17,7 +17,7 @@ time = "0.3"
 zune-jpeg = "0.5"
 zune-core = "0.5"
 asakoview-image = { path = "../asakoview-image" }
-quick-xml = "0.41"
+quick-xml = { version = "0.41", features = ["escape-html"] }
 roxmltree = "0.21"
 percent-encoding = "2"
 url = "2"

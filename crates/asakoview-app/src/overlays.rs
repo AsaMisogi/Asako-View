@@ -33,6 +33,8 @@ type Action = (Cmd, String, &'static str, &'static str);
 /// 只在淡入淡出期间申请帧；静止阅读不轮询，也不留透明热区抢走滚轮与选词事件。
 #[derive(Default)]
 pub struct HudState {
+    pub(crate) page: Option<(TabId, usize)>,
+    pub(crate) dismissed: bool,
     near: bool,
     counter_wheel: CounterWheel,
     pulse: Option<gpui::Task<()>>,
@@ -84,6 +86,11 @@ impl CounterWheel {
         }
         steps as isize
     }
+}
+/// 分栏按窗口逻辑坐标判断，不能用全窗中心或全窗底边。演示文稿底部备注占位
+/// 也属于本栏；鼠标从备注栏移到浮条不能穿过一段立即使它关闭的空白。
+fn near_pane_bottom(b: Bounds<Pixels>, pos: Point<Pixels>, bottom: f32, near: bool) -> bool {
+    b.contains(&pos) && b.bottom() - pos.y <= px(bottom + if near { 118. } else { 86. })
 }
 impl HudState {
     pub fn zooming(&self, id: TabId) -> bool {
@@ -497,25 +504,26 @@ impl WorkspaceWindow {
                 cx.new(|_| Tip::action(tr("点击页码跳转，滚轮翻页|Ctrl+G")))
                     .into()
             })
-            .on_hover(cx.listener(|this, inside: &bool, _, _| {
+            .on_hover(cx.listener(move |this, inside: &bool, _, _| {
                 if !inside {
-                    this.hud_state.counter_wheel = Default::default();
+                    this.hud_mut(id).counter_wheel = Default::default();
                 }
             }))
             .on_scroll(cx.listener(move |this, e, w, cx| {
                 cx.stop_propagation();
+                this.focus_pane(id, w, cx);
                 if this.nav.reading() != Some(id)
                     || this.modal != Modal::None
                     || this.drag.is_some()
                     || this.closing.is_some()
                     || app(cx).blocked()
                     || !this.hud_visible(cx)
-                    || (tab(cx, id).pdf().is_some() && !this.hud_interactive(cx))
+                    || (tab(cx, id).pdf().is_some() && !this.hud_interactive(id, cx))
                 {
-                    this.hud_state.counter_wheel = Default::default();
+                    this.hud_mut(id).counter_wheel = Default::default();
                     return;
                 }
-                let steps = this.hud_state.counter_wheel.steps(e, Instant::now());
+                let steps = this.hud_mut(id).counter_wheel.steps(e, Instant::now());
                 if steps == 0 {
                     return;
                 }
@@ -533,12 +541,33 @@ impl WorkspaceWindow {
                 }
             }))
     }
+    /// 单栏沿用窗口状态，分栏按可见 TabId 保存。切换主栏不重置隔壁正在淡入的底栏。
+    pub(crate) fn hud_for(&self, id: TabId) -> &HudState {
+        self.split
+            .as_ref()
+            .and_then(|s| s.huds.get(&id))
+            .unwrap_or(&self.hud_state)
+    }
+    pub(crate) fn hud_mut(&mut self, id: TabId) -> &mut HudState {
+        match &mut self.split {
+            Some(s) => s.huds.entry(id).or_default(),
+            None => &mut self.hud_state,
+        }
+    }
+    pub(crate) fn reset_hud_page(&mut self) {
+        if let Some(id) = self.nav.reading() {
+            self.hud_mut(id).page = None;
+        }
+    }
     /// 不向配置写入任何状态。保留 near，指针必须先离开再进入才能唤回。
     pub fn dismiss_hud(&mut self) {
-        self.hud_state.near = true;
-        self.hud_state.until = None;
-        self.hud_state.pulse = None;
-        self.hud_dismissed = true;
+        if let Some(id) = self.nav.reading() {
+            let h = self.hud_mut(id);
+            h.near = true;
+            h.until = None;
+            h.pulse = None;
+            h.dismissed = true;
+        }
     }
     fn blocks_hud(&self) -> bool {
         matches!(
@@ -548,7 +577,7 @@ impl WorkspaceWindow {
     }
     pub fn track_hud_page(&mut self, id: TabId, page: usize, cx: &Context<Self>) {
         // 即使被遮住也记录基线，避免关闭设置时补弹一次旧翻页。
-        let prev = self.last_hud_page.replace((id, page));
+        let prev = self.hud_mut(id).page.replace((id, page));
         let c = prefs(cx);
         if prev.is_some_and(|(old, p)| old == id && p != page)
             && c.show_hud_on_page_change
@@ -556,44 +585,50 @@ impl WorkspaceWindow {
             && !self.clean
             && !self.blocks_hud()
         {
-            self.pulse_hud(cx);
+            self.pulse_tab(id, cx);
         }
     }
     pub fn pulse_hud(&mut self, cx: &Context<Self>) {
-        self.hud_dismissed = false;
+        if let Some(id) = self.nav.reading() {
+            self.pulse_tab(id, cx);
+        }
+    }
+    pub(crate) fn pulse_tab(&mut self, id: TabId, cx: &Context<Self>) {
+        self.hud_mut(id).dismissed = false;
         if !self.hud_visible(cx) || prefs(cx).hud != BarPolicy::Default || self.clean {
             return;
         }
-        self.pulse_until(None, 1850, cx);
+        self.pulse_until(id, None, 1850, cx);
     }
     pub fn zoom_feedback(&mut self, id: TabId, cx: &Context<Self>) {
-        self.hud_dismissed = false;
         if tab(cx, id).flow().is_some() || !self.hud_visible(cx) {
-            self.pulse_until(Some(id), 900, cx);
+            self.hud_mut(id).dismissed = false;
+            self.pulse_until(id, Some(id), 900, cx);
         } else {
-            self.pulse_hud(cx);
+            self.pulse_tab(id, cx);
         }
     }
-    /// 事件只更新截止时间。每个窗口最多一个休眠任务，醒来若仍在捏合就
-    /// 继续等剩余时间，不创建一串互相取消的计时器，也不让静止徽章空跑帧。
-    fn pulse_until(&mut self, badge: Option<TabId>, ms: u64, cx: &Context<Self>) {
+    /// 每个正在反馈的视口只挂一个休眠任务。连续滚动延长截止时间，切签或合栏
+    /// 丢弃对应状态时自动撤销任务；不轮询，也不借用另一个标签的截止时间。
+    fn pulse_until(&mut self, id: TabId, badge: Option<TabId>, ms: u64, cx: &Context<Self>) {
+        let h = self.hud_mut(id);
         let mut deadline = Instant::now() + Duration::from_millis(ms);
         // 从 1850ms 胶囊切到 900ms 徽章时换一次计时器，避免等到旧期限才醒来。
-        if self.hud_state.badge != badge {
-            self.hud_state.pulse = None;
+        if h.badge != badge {
+            h.pulse = None;
         }
-        self.hud_state.until = Some(deadline);
-        self.hud_state.badge = badge;
-        if self.hud_state.pulse.is_some() {
+        h.until = Some(deadline);
+        h.badge = badge;
+        if h.pulse.is_some() {
             return;
         }
-        self.hud_state.pulse = Some(cx.spawn(async move |this, cx| {
+        h.pulse = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(deadline.saturating_duration_since(Instant::now()))
                     .await;
                 let Ok(Some(next)) = this.update(cx, |this, cx| {
-                    let h = &mut this.hud_state;
+                    let h = this.hud_mut(id);
                     if let Some(until) = h.until
                         && until > Instant::now()
                     {
@@ -619,7 +654,7 @@ impl WorkspaceWindow {
         cx: &App,
     ) -> Option<Div> {
         let visible = self.hud_visible(cx);
-        let h = &mut self.hud_state;
+        let h = self.hud_mut(id);
         if h.badge != Some(id) || visible {
             h.badge_alpha = Default::default();
             return None;
@@ -648,21 +683,52 @@ impl WorkspaceWindow {
                 .child(format!("{:.0}%", v.zoom() * 100.)),
         )
     }
-    pub fn set_near(&mut self, near: bool, cx: &mut Context<Self>) {
-        if self.hud_state.near != near {
-            self.hud_state.near = near;
+    fn set_near(&mut self, id: TabId, near: bool, cx: &mut Context<Self>) {
+        let h = self.hud_mut(id);
+        if h.near != near {
+            h.near = near;
             if near {
-                self.hud_dismissed = false;
-            } else if !self.hud_dismissed {
-                self.pulse_hud(cx);
+                h.dismissed = false;
+            } else if !h.dismissed {
+                self.pulse_tab(id, cx);
             }
             cx.notify();
         }
     }
+    pub fn hud_exit(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = &self.split {
+            for id in s.visible_ids().collect::<Vec<_>>() {
+                self.set_near(id, false, cx);
+            }
+        } else if let Some(id) = self.nav.reading() {
+            self.set_near(id, false, cx);
+        }
+    }
     pub fn hud_pointer(&mut self, pos: Point<Pixels>, w: &Window, cx: &mut Context<Self>) {
-        if self.nav.reading().is_none() {
+        if let Some(s) = &self.split {
+            let mut next = vec![];
+            for id in s.visible_ids() {
+                let e = tab(cx, id);
+                if e.flow().is_some()
+                    || e.is_surface()
+                    || (e.picture().is_some() && prefs(cx).pictures.classic_bar)
+                {
+                    continue;
+                }
+                let near = self.hud_for(id).near;
+                if let Some(b) = s.viewport(id) {
+                    let inside = near_pane_bottom(b, pos, self.deck_bottom(id, cx), near);
+                    if inside != near {
+                        next.push((id, inside));
+                    }
+                }
+            }
+            for (id, near) in next {
+                self.set_near(id, near, cx);
+            }
             return;
         }
+        let Some(id) = self.nav.reading() else { return };
         let viewport = w.viewport_size();
         let center = self.chrome.content.bounds().center().x;
         // 进入与离开用不同阈值。允许沿下沿横移，防止在按钮边缘来回闪烁。
@@ -689,6 +755,7 @@ impl WorkspaceWindow {
                 },
             );
             self.set_near(
+                id,
                 pos.x >= start - px(margin)
                     && pos.x <= end + px(margin)
                     && pos.y >= top - px(margin),
@@ -698,48 +765,48 @@ impl WorkspaceWindow {
         }
         let near = pos.x >= px(self.chrome.content.x)
             && (pos.x - center).abs() < px(320. + margin)
-            && pos.y >= viewport.height - px(86. + margin);
-        self.set_near(near, cx);
+            && pos.y >= viewport.height - px(86. + margin + self.deck_bottom(id, cx));
+        self.set_near(id, near, cx);
     }
-    fn hud_should_show(&self, cx: &App) -> bool {
-        let mode = self.preferences(cx).hud;
-
-        let blocked = self.blocks_hud() || self.hud_dismissed;
-        let pinned = self
-            .nav
-            .reading()
-            .is_some_and(|id| tab(cx, id).picture().is_some())
+    fn hud_should_show(&self, id: TabId, cx: &App) -> bool {
+        let h = self.hud_for(id);
+        let active = self.nav.reading() == Some(id);
+        let pinned = tab(cx, id).picture().is_some()
             && (self.preferences(cx).pictures.pinned_bar
-                || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
-        let h = &self.hud_state;
+                || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(tab, _))) if tab == id));
         self.hud_visible(cx)
-            && !blocked
+            && !self.blocks_hud()
+            && !h.dismissed
             && (pinned
-                || mode == BarPolicy::Shown
+                || self.preferences(cx).hud == BarPolicy::Shown
                 || h.near
                 || (h.badge.is_none() && h.until.is_some())
-                || matches!(self.modal, Modal::Page | Modal::Presets))
+                || (active && matches!(self.modal, Modal::Page | Modal::Presets)))
     }
-    pub fn hud_interactive(&self, cx: &App) -> bool {
-        self.hud_should_show(cx) && self.hud_state.opacity() > 0.
+    pub fn hud_interactive(&self, id: TabId, cx: &App) -> bool {
+        // 页码/倍率弹层只允许发起它的栏继续交互；其它栏此时不能切焦点，
+        // 也就不能把点击误派发给正在输入的标签。
+        (self.nav.reading() == Some(id) || matches!(self.modal, Modal::None | Modal::Search))
+            && self.hud_should_show(id, cx)
+            && self.hud_for(id).opacity() > 0.
     }
-    pub fn hud_opacity(&mut self, frame: &mut anim::Frame, cx: &App) -> f32 {
+    pub fn hud_opacity(&mut self, id: TabId, frame: &mut anim::Frame, cx: &App) -> f32 {
         // 尺寸、分栏、偏好等硬限制与 Ctrl+G 共用同一判定；软退场立即停止接收滚轮。
         if !self.hud_visible(cx) {
-            self.hud_state.counter_wheel = Default::default();
+            self.hud_mut(id).counter_wheel = Default::default();
             if self.split.is_none()
                 && !self.frame.tiny
                 && self.preferences(cx).hud.visible(self.clean)
             {
-                return self.hud_state.alpha.value()
+                return self.hud_mut(id).alpha.value()
                     * self.ui.bars_open.value()
                     * self.frame.open();
             }
-            self.hud_state.alpha = Default::default();
+            self.hud_mut(id).alpha = Default::default();
             return 0.;
         }
-        let show = self.hud_should_show(cx);
-        self.hud_state.alpha.to(f32::from(show), 180, frame)
+        let show = self.hud_should_show(id, cx);
+        self.hud_mut(id).alpha.to(f32::from(show), 180, frame)
             * self.ui.bars_open.value()
             * self.frame.open()
     }
@@ -789,6 +856,26 @@ fn action(
                 .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                 .on_click(cx.listener(catalog_click(cmd, cx)))
         })
+}
+/// 等宽分段用于弹层和设置；轨道宽度与两块实际命中区一致，滑块本身不截获点击。
+pub(crate) fn fixed_segment(width: f32, phase: f32, t: Theme) -> Div {
+    row()
+        .flex_none()
+        .relative()
+        .rounded(px(9.))
+        .bg(t.chrome)
+        .p(px(2.))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .left(px(2. + width * phase))
+                .h(px(28.))
+                .w(px(width))
+                .rounded(px(7.))
+                .bg(t.elevated)
+                .shadow_sm(),
+        )
 }
 fn setting(name: &'static str) -> Div {
     row().h(px(48.)).justify_between().child(name)
@@ -910,13 +997,29 @@ impl WorkspaceWindow {
                     .shadow_sm(),
             )
     }
-    fn compact_hud(&self, _: &Window) -> bool {
-        self.chrome.content.w < 550.
+    // 页面内的控件相对分栏摆放；菜单是窗口级浮层，须用同一个分栏反算外边距。
+    fn hud_popup(&self, w: &Window, bottom: Pixels, cx: &App) -> Div {
+        let mut panel = row().absolute().justify_center();
+        if let Some(id) = self.nav.reading()
+            && let Some(b) = self.split.as_ref().and_then(|s| s.viewport(id))
+        {
+            panel = panel.left(b.left()).w(b.size.width).bottom(
+                w.viewport_size().height - b.bottom() + bottom + px(self.deck_bottom(id, cx)),
+            );
+        } else {
+            panel = panel
+                .left(px(self.chrome.content.x))
+                .right(px(self.chrome.right()))
+                .bottom(bottom);
+        }
+        panel
     }
     pub fn hud(&self, id: TabId, v: &ViewportState, w: &Window, cx: &Cx) -> Div {
         use Cmd::*;
         let t = theme(cx);
         let s = doc(cx, id);
+        // 图标动效的键独立于 GPUI 的父元素 id，分屏时也要带上对应栏的标签。
+        let icon_scope = if self.split.is_some() { id } else { 0 };
         let caps = s.capabilities();
         let pages = s.layout.spread_range(s.current_at(v));
         let page = if pages.len() == 2 {
@@ -925,11 +1028,14 @@ impl WorkspaceWindow {
             (pages.start + 1).to_string()
         };
         // 在最窄的 306px 画布里按实际位数分配宽度，所有翻页、缩放和收起按钮仍可直接点击。
-        let narrow = s.dimensions.0 < 365.;
+        let width = self.content_width(id, w) / prefs(cx).ui_font_scale.max(1.);
+        let narrow = width < 365.;
+        let tiny = width < 284.;
+        let editing = self.nav.reading() == Some(id) && self.modal == Modal::Page;
         let slot = if narrow { 24. } else { 30. };
         let sep = || line(t).mx(px(if narrow { 2. } else { 6. }));
         let gap = prefs(cx).page_gap;
-        let compact = self.compact_hud(w);
+        let compact = width < 550.;
         let mut pill = row()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .bg(t.elevated)
@@ -943,7 +1049,7 @@ impl WorkspaceWindow {
         if caps.paginated {
             pill = pill.child(
                 self.button_in(
-                    anim::IconId("hud", "prev", 0),
+                    anim::IconId("hud", "prev", icon_scope),
                     tr("上一页|PageUp"),
                     Prev,
                     false,
@@ -952,7 +1058,7 @@ impl WorkspaceWindow {
                 .w(px(slot)),
             );
             let mut counter = row().id("hud-counter");
-            if self.modal == Modal::Page {
+            if editing {
                 counter = counter
                     .on_mouse_down_out(cx.listener(|this, _: &gpui::MouseDownEvent, w, cx| {
                         if this.modal == Modal::Page {
@@ -997,14 +1103,14 @@ impl WorkspaceWindow {
                     .child(format!("/ {}", s.meta.pages.len())),
             );
             // 当前页与总页数之间不留死区；输入页码时则把整个区域交回编辑器。
-            pill = pill.child(if self.modal == Modal::Page {
+            pill = pill.child(if editing {
                 counter
             } else {
                 self.page_counter(id, counter, cx)
             });
             pill = pill.child(
                 self.button_in(
-                    anim::IconId("hud", "next", 0),
+                    anim::IconId("hud", "next", icon_scope),
                     tr("下一页|PageDown"),
                     Next,
                     false,
@@ -1013,13 +1119,13 @@ impl WorkspaceWindow {
                 .w(px(slot)),
             );
         }
-        if caps.canvas_zoom {
+        if caps.canvas_zoom && (!tiny || !editing) {
             if caps.paginated {
                 pill = pill.child(sep());
             }
             pill = pill.child(
                 self.button_in(
-                    anim::IconId("hud", "minus", 0),
+                    anim::IconId("hud", "minus", icon_scope),
                     tr("缩小|Ctrl+-"),
                     Scale(0.8),
                     false,
@@ -1027,37 +1133,39 @@ impl WorkspaceWindow {
                 )
                 .w(px(slot)),
             );
-            pill = pill.child(
-                action(
-                    true,
-                    format!("{:.0}%", v.zoom() * 100.),
-                    Presets,
-                    self.modal == Modal::Presets,
-                    cx,
-                )
-                .id("hud-scale")
-                .whitespace_nowrap()
-                .w(px(if narrow { 46. } else { 65. }))
-                .px(px(3.))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        Tip::text(
-                            if compact {
-                                tr("缩放与页面工具")
-                            } else {
-                                tr("选择缩放比例")
-                            }
-                            .into(),
-                        )
+            if !tiny {
+                pill = pill.child(
+                    action(
+                        true,
+                        format!("{:.0}%", v.zoom() * 100.),
+                        Presets,
+                        self.nav.reading() == Some(id) && self.modal == Modal::Presets,
+                        cx,
+                    )
+                    .id("hud-scale")
+                    .whitespace_nowrap()
+                    .w(px(if narrow { 46. } else { 65. }))
+                    .px(px(3.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Tip::text(
+                                if compact {
+                                    tr("缩放与页面工具")
+                                } else {
+                                    tr("选择缩放比例")
+                                }
+                                .into(),
+                            )
+                        })
+                        .into()
                     })
-                    .into()
-                })
-                .font_family(mono_family(cx))
-                .text_size(ui_size(if narrow { 12. } else { 14. })),
-            );
+                    .font_family(mono_family(cx))
+                    .text_size(ui_size(if narrow { 12. } else { 14. })),
+                );
+            }
             pill = pill.child(
                 self.button_in(
-                    anim::IconId("hud", "plus", 0),
+                    anim::IconId("hud", "plus", icon_scope),
                     tr("放大|Ctrl++"),
                     Scale(1.25),
                     false,
@@ -1085,7 +1193,7 @@ impl WorkspaceWindow {
             ] {
                 if cmd.supported(caps) {
                     pill = pill.child(self.button_in(
-                        anim::IconId("hud", glyph, 0),
+                        anim::IconId("hud", glyph, icon_scope),
                         hint,
                         cmd,
                         matches!(cmd, Fit(w) if s.fitted == Some(w)) || (cmd == Seam && gap == 0.),
@@ -1094,28 +1202,34 @@ impl WorkspaceWindow {
                 }
             }
         }
-        if s.dimensions.0 > 720.
+        if width > 720.
+            && self.nav.reading() == Some(id)
             && let Some(action) = self.status_action(id, cx)
         {
             pill = pill.child(sep()).child(action);
         }
-        pill = pill.child(sep()).child(
-            self.button_in(
-                anim::IconId("hud", "collapse", 0),
-                tr("收起底栏"),
-                DismissHud,
-                false,
-                cx,
-            )
-            .w(px(slot))
-            .when(app(cx).test, |r| {
-                r.relative().child(self.probe(smoke::COLLAPSE))
-            }),
-        );
+        if !tiny {
+            pill = pill.child(sep()).child(
+                self.button_in(
+                    anim::IconId("hud", "collapse", icon_scope),
+                    tr("收起底栏"),
+                    DismissHud,
+                    false,
+                    cx,
+                )
+                .w(px(slot))
+                .when(app(cx).test, |r| {
+                    r.relative().child(self.probe(smoke::COLLAPSE))
+                }),
+            );
+        }
         row()
             .absolute()
-            .left(px(self.chrome.content.x))
-            .right(px(self.chrome.right()))
+            .when(self.split.is_some(), |r| r.left_0().right_0())
+            .when(self.split.is_none(), |r| {
+                r.left(px(self.chrome.content.x))
+                    .right(px(self.chrome.right()))
+            })
             .bottom(px(20.))
             .justify_center()
             .child(pill)
@@ -1162,11 +1276,15 @@ impl WorkspaceWindow {
             ),
         ];
         let mut first = true;
-        for (title, current, options, probe) in choices {
+        for ((title, current, options, probe), track) in
+            choices.into_iter().zip(&self.ui.page_choices)
+        {
             if compact && !self.supports(current, cx) {
                 continue;
             }
-            let mut segment = row().flex_none().rounded(px(9.)).bg(t.chrome).p(px(2.));
+            let width = if compact { 88. } else { 122. };
+            let phase = track.value();
+            let mut segment = fixed_segment(width, phase, t);
             for (index, (name, cmd)) in options.into_iter().enumerate() {
                 let on = current == cmd;
                 // 紧凑菜单只有 88 px；英文完整说明留在提示里，以免两侧按钮互相遮挡。
@@ -1177,22 +1295,23 @@ impl WorkspaceWindow {
                     _ => name,
                 };
                 segment = segment.child(
-                    action(live, label, cmd, on, cx)
+                    action(live, label, cmd, false, cx)
                         .when(live && label != name, |r| {
                             r.tooltip(move |_, cx| cx.new(|_| Tip::text(name.into())).into())
                         })
                         .id(gpui::SharedString::from(format!(
                             "layout-{compact}-{cmd:?}"
                         )))
-                        .w(px(if compact { 88. } else { 122. }))
+                        .w(px(width))
+                        .flex_none()
                         .px(px(3.))
                         .text_size(ui_size(12.))
-                        .when(on, |r| {
-                            r.bg(t.elevated)
-                                .shadow_sm()
-                                .text_color(t.accent)
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
+                        .text_color(mix(
+                            t.ink,
+                            t.accent,
+                            if index == 1 { phase } else { 1. - phase },
+                        ))
+                        .when(on, |r| r.font_weight(FontWeight::SEMIBOLD))
                         .when(compact && index == 1 && app(cx).test, |r| {
                             r.relative().child(self.probe(probe))
                         }),
@@ -2064,7 +2183,9 @@ impl WorkspaceWindow {
                 }
             }
             Modal::Presets => {
-                let compact = self.compact_hud(w);
+                let compact = self.nav.reading().is_some_and(|id| {
+                    self.content_width(id, w) / prefs(cx).ui_font_scale.max(1.) < 550.
+                });
                 let mut menu = panel(t).w(px(if compact { 172. } else { 118. })).p(px(6.));
                 if compact {
                     let mut strip = row().justify_center();
@@ -2094,13 +2215,8 @@ impl WorkspaceWindow {
                     );
                 }
                 root = root.child(
-                    row()
-                        .absolute()
-                        .left(px(self.chrome.content.x))
-                        .right(px(self.chrome.right()))
-                        .bottom(px(74.) - rise)
+                    self.hud_popup(w, px(74.) - rise, cx)
                         .opacity(alpha)
-                        .justify_center()
                         .child(menu),
                 );
             }
@@ -2108,26 +2224,19 @@ impl WorkspaceWindow {
                 if let Some(id) = self.nav.reading() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
                     root = root.child(
-                        row()
-                            .absolute()
-                            .left(px(self.chrome.content.x))
-                            .right(px(self.chrome.right()))
-                            .bottom(px(20.) - rise)
-                            .opacity(alpha)
-                            .justify_center()
-                            .child(
-                                panel(t).w(px(200.)).px_3().py_2().child(
-                                    row()
-                                        .gap_2()
-                                        .child(tr("跳至"))
-                                        .child(self.editor(tr("页码"), cx))
-                                        .child(
-                                            mono(cx)
-                                                .text_color(t.muted)
-                                                .child(format!("/ {}", tab(cx, id).page_count())),
-                                        ),
-                                ),
+                        self.hud_popup(w, px(20.) - rise, cx).opacity(alpha).child(
+                            panel(t).w(px(200.)).px_3().py_2().child(
+                                row()
+                                    .gap_2()
+                                    .child(tr("跳至"))
+                                    .child(self.editor(tr("页码"), cx))
+                                    .child(
+                                        mono(cx)
+                                            .text_color(t.muted)
+                                            .child(format!("/ {}", tab(cx, id).page_count())),
+                                    ),
                             ),
+                        ),
                     );
                 }
             }
@@ -2243,4 +2352,16 @@ mod geometry {
             assert!((f32::from(palette_top(px(h))) - top).abs() < 0.001);
         }
     }
+}
+
+#[test]
+fn pane_bottom_wake_respects_both_axes_and_notes() {
+    let b = Bounds::new(point(px(510.), px(80.)), size(px(490.), px(340.)));
+    let near = |x, y, bottom, was| near_pane_bottom(b, point(px(x), px(y)), bottom, was);
+    assert!(near(511., 419., 0., false));
+    assert!(!near(508., 419., 0., false)); // 左边相邻的 Markdown
+    assert!(!near(705., 424., 0., true)); // 纵向下栏
+    assert!(!near(705., 314., 0., false));
+    assert!(near(705., 314., 0., true));
+    assert!(near(705., 314., 34., false)); // PPT 备注栏上方
 }

@@ -14,6 +14,8 @@ use url::Url;
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Reference {
     File(PathBuf),
+    /// 由原生电子书提取的单张图片，不允许 SVG 再引用本地文件或网络。
+    Embedded(PathBuf),
     Http(Url),
     Data(Arc<str>),
     Protocol(String),
@@ -138,7 +140,7 @@ impl<T: BufRead + Seek> Reader for T {}
 impl Input {
     pub fn load(r: &Reference, net: &Network, cancel: &Cancel) -> Result<Self> {
         Ok(match r {
-            Reference::File(p) => Self::Local(p.clone()),
+            Reference::File(p) | Reference::Embedded(p) => Self::Local(p.clone()),
             Reference::Http(url) => Self::Cached(net.get(url, cancel)?),
             Reference::Data(data) => {
                 let (meta, payload) = data

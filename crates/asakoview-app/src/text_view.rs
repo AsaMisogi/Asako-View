@@ -1140,9 +1140,23 @@ impl TabEntry {
         !self.can_wrap() || pref
     }
 }
+fn slider([left, right]: [f32; 2], phase: f32) -> (f32, f32) {
+    (left * phase, left + (right - left) * phase)
+}
+
+#[test]
+fn mode_pill_interpolates_both_edges() {
+    assert_eq!(slider([46., 74.], 0.), (0., 46.));
+    assert_eq!(slider([46., 74.], 0.5), (23., 60.));
+    assert_eq!(slider([46., 74.], 1.), (46., 74.));
+}
+
 impl WorkspaceWindow {
     pub fn toggle_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
+        if !tab(cx, id).capabilities().dual_mode {
+            return;
+        }
         self.cancel_ink(cx);
         self.pen = false;
         self.drag = None;
@@ -1205,8 +1219,7 @@ impl WorkspaceWindow {
                 }
             }
         }
-        self.last_hud_page = None;
-        self.hud_state = Default::default();
+        *self.hud_mut(id) = Default::default();
         state(cx).cache.dirty = true;
         dispatch(cx);
         self.hook(id, asakoview_plugin::Hook::ModeChange, w, cx);
@@ -1409,37 +1422,85 @@ impl WorkspaceWindow {
             .child(label)
             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
     }
-    pub fn mode_pill(&self, id: TabId, cx: &Context<Self>) -> Div {
+    /// 两段固定按较粗字重测量，一次布局同时用于装箱、命中区与滑块。
+    /// 即使切换后两段粗细对调，控件的总宽与左端坐标也完全不变。
+    pub(crate) fn mode_widths(labels: [&str; 2], w: &Window, cx: &Context<Self>) -> [f32; 2] {
+        let scale = prefs(cx).ui_font_scale;
+        labels.map(|label| {
+            let mut font = gpui::font(ui_family(cx));
+            font.weight = FontWeight::SEMIBOLD;
+            let run = gpui::TextRun {
+                len: label.len(),
+                font,
+                color: theme(cx).ink.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line =
+                w.text_system()
+                    .shape_line(label.to_owned().into(), px(12. * scale), &[run], None);
+            (f32::from(line.width).ceil() + 16. * scale).max(46.)
+        })
+    }
+    pub(crate) fn mode_pill(
+        &self,
+        labels: [&str; 2],
+        widths: [f32; 2],
+        commands: [Cmd; 2],
+        second: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let t = theme(cx);
-        let reading = tab(cx, id).mode() == ViewMode::Reading;
-        let mut pill = row().flex_none().bg(t.chrome).p(px(3.)).rounded(px(11.));
-        let labels = tab(cx, id).mode_labels();
-        for (label, on) in [(labels[0], reading), (labels[1], !reading)] {
+        let reverse = commands[0] == Cmd::Layout(PageLayoutMode::Double);
+        let phase = self.ui.segment.value();
+        let phase = if reverse { 1. - phase } else { phase };
+        let (x, width) = slider(widths, phase);
+        let mut pill = row()
+            .relative()
+            .flex_none()
+            .bg(t.chrome)
+            .p(px(3.))
+            .rounded(px(11.))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3. + x))
+                    .w(px(width))
+                    .h(px(26.))
+                    .bg(t.elevated)
+                    .rounded(px(8.))
+                    .shadow_sm(),
+            );
+        for (i, label) in labels.into_iter().enumerate() {
+            let on = (i == 1) == second;
+            let cmd = commands[i];
             let button = row()
-                .id(label)
-                .min_w(px(46.))
-                .px_2()
+                .id(("mode-segment", i))
+                .w(px(widths[i]))
+                .flex_none()
                 .whitespace_nowrap()
                 .h(px(26.))
                 .rounded(px(8.))
                 .text_size(ui_size(12.))
                 .justify_center()
-                .text_color(if on { t.accent } else { t.muted })
-                .when(on, |d| {
-                    d.bg(t.elevated)
-                        .shadow_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
+                .text_color(mix(
+                    t.muted,
+                    t.accent,
+                    if i == 1 { phase } else { 1. - phase },
+                ))
+                .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |d| {
                     d.cursor_pointer()
                         .hover(move |d| d.text_color(t.ink))
                         .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                        .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Mode, w, cx)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                 })
                 .role(gpui::Role::Button)
-                .aria_label(label)
-                .aria_keyshortcuts("Ctrl+E")
-                .child(label);
+                .aria_label(label.to_owned())
+                .when(cmd == Cmd::Mode, |d| d.aria_keyshortcuts("Ctrl+E"))
+                .child(label.to_owned());
             pill = pill.child(button);
         }
         pill
@@ -1452,8 +1513,15 @@ impl WorkspaceWindow {
         let (status, extra) = if let Some(s) = e.text() {
             let file = s.file.borrow();
             let st = &file.preview.stats;
-            let (r, col) = file.display(s.mode).byte_to_line_col(f.head);
-            if let Some(book) = &file.office
+            if file.native_ebook() {
+                let top = f.list.logical_scroll_top().item_ix;
+                let current = file.preview.heading_items.partition_point(|&i| i <= top);
+                let title = current
+                    .checked_sub(1)
+                    .and_then(|i| file.preview.outline.get(i))
+                    .map_or_else(String::new, |o| o.title.clone());
+                (tr("原生阅读 · 只读").to_owned(), title)
+            } else if let Some(book) = &file.office
                 && file.kind == DocumentKind::Workbook
             {
                 (
@@ -1461,6 +1529,7 @@ impl WorkspaceWindow {
                     tr("Tab 换列 · Enter 换行").into(),
                 )
             } else {
+                let (r, col) = file.display(s.mode).byte_to_line_col(f.head);
                 (
                     format!("{}:{} ", r + 1, col + 1),
                     trf!("{} 字符 · {} 汉字", st.chars, st.han),
@@ -1504,7 +1573,7 @@ impl WorkspaceWindow {
                     .border_color(t.line)
                     .text_color(t.muted)
                     .text_size(ui_size(12.))
-                    .when(width > 630., |d| {
+                    .when(width > 630. && e.capabilities().dual_mode, |d| {
                         d.child(self.text_chip(
                             e.mode_labels()[usize::from(e.mode() == ViewMode::Source)],
                             Cmd::Mode,
@@ -1512,9 +1581,11 @@ impl WorkspaceWindow {
                             cx,
                         ))
                     })
-                    .when(width > 840., |d| d.child(div().px_2().child(extra)))
+                    .when(width > 840., |d| {
+                        d.child(div().max_w(px(270.)).truncate().px_2().child(extra))
+                    })
                     .when_some(
-                        e.text().filter(|s| s.file.borrow().office.is_none()),
+                        e.text().filter(|_| e.capabilities().text_encoding),
                         |d, s| {
                             let file = s.file.borrow();
                             let format = &file.format;
@@ -1617,7 +1688,7 @@ impl WorkspaceWindow {
                 && c.reading_margin_pct != 0
                 && tab(cx, id)
                     .text()
-                    .is_some_and(|s| s.file.borrow().kind == DocumentKind::Markdown)
+                    .is_some_and(|s| s.file.borrow().preview.md.is_some())
             {
                 // 中文约 52 字一行；小屏先让出页边距，大屏避免视线横跨整块显示器。
                 available
@@ -2072,7 +2143,7 @@ impl WorkspaceWindow {
                     }),
             );
         }
-        if self.hud_state.zooming(id) {
+        if self.hud_for(id).zooming(id) {
             let flow = tab(cx, id).flow().unwrap();
             page = page.child(
                 row()

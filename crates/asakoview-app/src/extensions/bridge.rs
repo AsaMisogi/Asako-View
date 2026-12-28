@@ -54,6 +54,7 @@ impl Document {
             ("image", p.index, p.zoom_percent())
         } else {
             let kind = match e.text().map(|s| s.file.borrow().kind) {
+                Some(DocumentKind::Epub) => "ebook",
                 Some(DocumentKind::Markdown) => "markdown",
                 Some(DocumentKind::Code) => "code",
                 Some(DocumentKind::Word) => "word",
@@ -168,10 +169,12 @@ impl Mount {
                             Event::Ready => {
                                 m.ready = true;
                                 m.context = None;
+                                m.tab_style = None;
                                 cx.notify();
                             }
                             Event::Failed(error) => {
                                 m.cancel_tasks();
+                                m.tab_style = None;
                                 m.host = None;
                                 m.error = Some(error);
                                 m.ready = false;
@@ -325,6 +328,9 @@ impl WorkspaceWindow {
         });
         if old.is_none() {
             let mut caps = json!({"dynamic_gallery":true});
+            if matches!(slot, Slot::Tab(_)) {
+                caps["tab_style"] = json!(true);
+            }
             // 只收会话是 Rhai 的 HTTPS 能力，不依赖 SharedBuffer 或独立登录窗口。
             if m.has_active_api2_handler(i, view, cx)
                 && mods::private_root(app(cx), &plugin.id).is_some()
@@ -404,6 +410,29 @@ impl WorkspaceWindow {
             !app(cx).blocked() && self.closing.is_none() && !app(cx).safe_mode,
             "busy"
         );
+        // 后台标签也可报告自己的进度。上游已核对回调的挂载序号；这里再核对
+        // 宿主会话的窗口与页面，绝不以当前焦点或网页传来的标签编号作为目标。
+        if msg["type"] == "tab_style" {
+            let Slot::Tab(t) = slot else {
+                anyhow::bail!("not_a_tab")
+            };
+            let entry = app(cx).sessions.get(&t).context("inactive")?;
+            ensure!(
+                entry.owner == cx.entity_id() && m.context.is_some(),
+                "inactive"
+            );
+            let TabContent::Extension(page) = &entry.content else {
+                anyhow::bail!("inactive")
+            };
+            let patch = msg.get("style").context("invalid_tab_style")?;
+            if self
+                .extensions
+                .set_tab_style(slot, &page.key, patch, &app(cx).mods)?
+            {
+                cx.notify();
+            }
+            return Ok(());
+        }
         let catalog = &app(cx).mods.catalog;
         let (i, _, view) = catalog.view(&m.key).context("view_not_found")?;
         let installed = &catalog.installed[i];
@@ -574,6 +603,17 @@ impl WorkspaceWindow {
                 );
                 if let TabContent::Extension(page) = &mut tab_mut(cx, t).content {
                     page.title = title.to_owned();
+                    // 旧接口仍修改非文件页的基础标题及窗口标题，后一次显式改名优先。
+                    if let Some(style) = self
+                        .extensions
+                        .mounts
+                        .get_mut(&slot)
+                        .unwrap()
+                        .tab_style
+                        .as_mut()
+                    {
+                        style.title = None;
+                    }
                     w.set_window_title(&tab(cx, t).window_title());
                     cx.notify();
                 }

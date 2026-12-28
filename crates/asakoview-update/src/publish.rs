@@ -1,11 +1,11 @@
 //! 只在发布与隔离测试中编译。先冻结附件，再编译安装器，最后依次签 v1 原件和引用它的 v2。
 //! 制包和终检都走客户端的还原器，不用重编的历史源码冒充已发布字节。
 #[cfg(feature = "publisher")]
-pub use crate::transport::{offline, offline_patch};
+pub use crate::transport::{offline, offline_offer, offline_patch};
 use crate::{REPO, package::*, v2::*};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -57,19 +57,15 @@ fn complete(root: &Path, out: &Path, v: &str, roles: &[String]) -> Result<(Manif
     version(v)?;
     let mut zip = ZipWriter::new(File::create_new(out.join(full_name(v)))?);
     let mut targets = vec![];
-    for (i, role) in roles.iter().enumerate() {
+    for role in roles {
         let path = root.join(role);
         let blob = Blob::file(&path)?;
         ensure!(blob.valid(), "无效的 {role}");
         entry(&mut zip, role, &path)?;
-        let name = format!("AsakoView-v{v}-file-{i}.zip");
-        let mut single = ZipWriter::new(File::create_new(out.join(&name))?);
-        entry(&mut single, role, &path)?;
-        single.finish()?;
         targets.push(Target {
             role: role.clone(),
             blob,
-            archive: Some(asset(out, name)?),
+            archive: None,
         });
     }
     zip.finish()?;
@@ -97,111 +93,130 @@ fn complete(root: &Path, out: &Path, v: &str, roles: &[String]) -> Result<(Manif
     Ok((m, v2))
 }
 
+/// 旧 v2 不能让两个角色共用一个附件。v1 只列出双核心，声明要从已认证的便携包比对。
+fn changed_role(
+    m: &Manifest,
+    v2: &ManifestV2,
+    old: &Manifest,
+    dir: &Path,
+) -> Result<Option<usize>> {
+    let index = match (old.files[0] != m.files[0], old.files[1] != m.files[1]) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return Ok(None),
+    };
+    let mut zip = ZipArchive::new(File::open(dir.join(full_name(&old.version)))?)?;
+    if zip.len() != v2.targets.len() {
+        return Ok(None);
+    }
+    for t in &v2.targets {
+        if FILES.contains(&t.role.as_str()) {
+            continue;
+        }
+        let Some(i) = zip.index_for_name(&t.role) else {
+            return Ok(None);
+        };
+        let entry = zip.by_index(i)?;
+        if entry.size() != t.blob.size || Blob::stream(entry)? != t.blob {
+            return Ok(None);
+        }
+    }
+    Ok(Some(index))
+}
+
+fn write_patch(file: &mut File, role: &str, base: &[u8], new: &[u8]) -> Result<()> {
+    let mut zip = ZipWriter::new(file);
+    zip.start_file(
+        format!("{role}.bsdiff"),
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )?;
+    qbsdiff::Bsdiff::new(base, new).compare(&mut zip)?;
+    zip.finish()?;
+    Ok(())
+}
+
+fn make_patch(
+    file: &mut File,
+    i: usize,
+    old: &Manifest,
+    source: &Path,
+    m: &Manifest,
+    root: &Path,
+) -> Result<u64> {
+    let role = FILES[i];
+    write_patch(
+        file,
+        role,
+        &baseline(&source.join(role), &old.files[i], &mut || true)?,
+        &baseline(&root.join(role), &m.files[i], &mut || true)?,
+    )?;
+    Ok(file.metadata()?.len())
+}
+
 fn add_base(
     out: &Path,
     root: &Path,
     m: &mut Manifest,
     v2: &mut ManifestV2,
-    older: &Manifest,
-    source: &Path,
-    legacy: bool,
+    old: &Manifest,
+    dir: &Path,
 ) -> Result<()> {
-    ensure!(
-        version(&older.version)? < version(&m.version)?,
-        "基线必须是更早的版本"
+    let Some(i) = changed_role(m, v2, old, dir)? else {
+        println!("没有单一核心变更或许可文件有变化，仅发布完整包");
+        return Ok(());
+    };
+    let source = original(old, dir)?;
+    let role = FILES[i];
+    let mut candidate = tempfile::NamedTempFile::new_in(out)?;
+    if make_patch(candidate.as_file_mut(), i, old, source.path(), m, root)? >= m.full.size {
+        println!("差分不小于便携包，仅发布完整包");
+        return Ok(());
+    }
+    let name = patch_name(&old.version, &m.version);
+    let delta = Delta {
+        from: old.version.clone(),
+        base: old.files.clone(),
+        archive: Blob::file(candidate.path())?,
+    };
+    // v1 还原器会重建被打补丁的一项，同时复验复用的另一项。
+    stage(
+        candidate.path(),
+        m,
+        Some(&delta),
+        source.path(),
+        tempfile::tempdir()?.path(),
+        &mut || true,
+    )?;
+    candidate.persist_noclobber(out.join(&name))?;
+    println!(
+        "v{} → v{} {role}：{} B，已还原",
+        old.version, m.version, delta.archive.size
     );
-    let verify = tempfile::tempdir()?;
-    let mut patches = vec![];
-    for (i, role) in FILES.iter().enumerate() {
-        let goal = &m.files[i];
-        let old = &older.files[i];
-        if old == goal {
-            continue;
-        }
-        let base = baseline(&source.join(role), old, &mut || true)?;
-        let new = baseline(&root.join(role), goal, &mut || true)?;
-        let name = format!("AsakoView-v{}-to-v{}-{i}.zip", older.version, m.version);
-        let mut zip = ZipWriter::new(File::create_new(out.join(&name))?);
-        let member = format!("{role}.bsdiff");
-        zip.start_file(
-            &member,
-            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-        )?;
-        qbsdiff::Bsdiff::new(&base, &new).compare(&mut zip)?;
-        zip.finish()?;
-        let mut zip = ZipArchive::new(File::open(out.join(&name))?)?;
-        patch(
-            &mut zip,
-            role,
-            &base,
-            &verify.path().join(role),
-            goal,
-            &mut || true,
-        )?;
-        patches.push((name.clone(), member));
-        let archive = asset(out, name)?;
-        println!(
-            "v{} → v{} {role}：{} B，已还原",
-            older.version, m.version, archive.blob.size
-        );
-        v2.deltas.push(DeltaV2 {
-            role: role.to_string(),
-            from_version: older.version.clone(),
-            source_size: old.size,
-            source_sha256: old.sha256.clone(),
-            target_sha256: goal.sha256.clone(),
-            archive,
-        });
-    }
-    if legacy && !patches.is_empty() {
-        // 仅一个文件变化时复用同一份附件；两文件均变时按旧协议合成双条目 ZIP。
-        let name = patch_name(&older.version, &m.version);
-        let path = out.join(&name);
-        if patches.len() == 1 {
-            fs::rename(out.join(&patches[0].0), &path)?;
-            v2.deltas.last_mut().unwrap().archive.filename = name;
-        } else {
-            let mut zip = ZipWriter::new(File::create_new(&path)?);
-            for (file, member) in patches {
-                let mut src = ZipArchive::new(File::open(out.join(file))?)?;
-                zip.raw_copy_file(src.by_name(&member)?)?;
-            }
-            zip.finish()?;
-        }
-        let archive = Blob::file(&path)?;
-        if archive.size < m.full.size {
-            let delta = Delta {
-                from: older.version.clone(),
-                base: older.files.clone(),
-                archive,
-            };
-            stage(
-                &path,
-                m,
-                Some(&delta),
-                source,
-                tempfile::tempdir()?.path(),
-                &mut || true,
-            )?;
-            m.delta = Some(delta);
-        } else if !v2
-            .deltas
-            .iter()
-            .any(|d| out.join(&d.archive.filename) == path)
-        {
-            fs::remove_file(path)?;
-        }
-    }
+    v2.deltas.push(DeltaV2 {
+        role: role.into(),
+        from_version: old.version.clone(),
+        source_size: old.files[i].size,
+        source_sha256: old.files[i].sha256.clone(),
+        target_sha256: m.files[i].sha256.clone(),
+        archive: Asset {
+            filename: name,
+            blob: delta.archive.clone(),
+        },
+    });
+    m.delta = Some(delta);
     Ok(())
 }
 
-/// 明确点名的目录出错必须失败；扫描时跳过其他仓库/密钥，已认证基线的 ZIP 损坏则停止。
+type Bases = BTreeMap<semver::Version, (Manifest, PathBuf)>;
+
+/// 点名的目录逐一认证；历史终检扫描时只需要清单引用的原始 ZIP。
 fn bases(
     v: &str,
     preferred: Option<&Path>,
     extra: &[PathBuf],
     scan: Option<&Path>,
-) -> Result<BTreeMap<semver::Version, (Manifest, PathBuf)>> {
+    needed: impl Fn(&str) -> bool,
+) -> Result<Bases> {
     let mut bases = BTreeMap::new();
     let target = version(v)?;
     let mut insert = |dir: &Path, explicit: bool| -> Result<()> {
@@ -215,7 +230,7 @@ fn bases(
             Err(e) => return Err(e),
         };
         let old = version(&m.version)?;
-        if !explicit && old >= target {
+        if !explicit && (old >= target || !needed(&m.version)) {
             return Ok(());
         }
         ensure!(old < target, "基线 {} 不早于目标", m.version);
@@ -230,7 +245,8 @@ fn bases(
             }
         }
         m.full.check(&dir.join(full_name(&m.version)))?;
-        bases.insert(old, (m, dir.to_path_buf()));
+        // 同一版可能在显式目录和扫描目录同时出现，保留最先点名的原件。
+        bases.entry(old).or_insert_with(|| (m, dir.to_path_buf()));
         Ok(())
     };
     for dir in preferred
@@ -251,6 +267,14 @@ fn bases(
     }
     Ok(bases)
 }
+
+fn selected<'a>(bases: &'a Bases, dir: &Path) -> Result<&'a (Manifest, PathBuf)> {
+    bases
+        .values()
+        .find(|(_, path)| path == dir)
+        .context("缺少指定基线")
+}
+
 fn original(m: &Manifest, dir: &Path) -> Result<tempfile::TempDir> {
     let temp = tempfile::tempdir()?;
     stage(
@@ -277,23 +301,15 @@ pub fn build_many(
     extra: &[PathBuf],
     scan: Option<&Path>,
 ) -> Result<()> {
-    let bases = bases(v, preferred, extra, scan)?;
+    let bases = bases(v, preferred, extra, scan, |_| true)?;
+    // 只有显式使用旧 CLI 的 --base / --scan 才从候选中挑最高版，绝不批量制包。
     let primary = match preferred {
-        Some(d) => Some(read(d)?.version),
-        None => bases.last_key_value().map(|(k, _)| k.to_string()),
+        Some(path) => Some(selected(&bases, path)?),
+        None => bases.last_key_value().map(|(_, base)| base),
     };
     let (mut m, mut v2) = complete(root, out, v, &files(root)?)?;
-    for (old, dir) in bases.values() {
-        let temp = original(old, dir)?;
-        add_base(
-            out,
-            root,
-            &mut m,
-            &mut v2,
-            old,
-            temp.path(),
-            Some(&old.version) == primary.as_ref(),
-        )?;
+    if let Some((old, dir)) = primary {
+        add_base(out, root, &mut m, &mut v2, old, dir)?;
     }
     v2.validate()?;
     json(&out.join("payload.json"), &m)?;
@@ -320,24 +336,44 @@ pub fn finalize(out: &Path, signing: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_many(
-    out: &Path,
-    preferred: Option<&Path>,
-    extra: &[PathBuf],
-    scan: Option<&Path>,
-) -> Result<()> {
-    let m = read(out)?;
-    let v2 = ManifestV2::verify(&fs::read(out.join(MANIFEST_V2))?, key()?)?;
-    ensure!(v2.compatible(&m), "两份清单目标不一致");
+/// 两个签名协议引用同一份 ZIP 时只算一个附件。目录内也不能残留草稿、旧补丁或单件。
+fn check_names(out: &Path, m: &Manifest, v2: &ManifestV2) -> Result<()> {
+    let mut expected = BTreeSet::from([
+        MANIFEST.to_owned(),
+        MANIFEST_V2.to_owned(),
+        v2.full.portable.filename.clone(),
+    ]);
+    for a in v2
+        .full
+        .setup
+        .iter()
+        .chain(v2.targets.iter().filter_map(|t| t.archive.as_ref()))
+        .chain(v2.deltas.iter().map(|d| &d.archive))
+    {
+        expected.insert(a.filename.clone());
+    }
+    if let Some(d) = &m.delta {
+        expected.insert(patch_name(&d.from, &m.version));
+    }
+    for item in fs::read_dir(out)? {
+        let item = item?;
+        let name = item.file_name();
+        ensure!(
+            item.file_type()?.is_file() && expected.remove(name.to_str().context("附件名无效")?),
+            "多余或非法的发行附件：{}",
+            name.to_string_lossy()
+        );
+    }
+    ensure!(expected.is_empty(), "缺少发行附件：{expected:?}");
+    Ok(())
+}
+
+fn check_targets(out: &Path, v2: &ManifestV2) -> Result<()> {
     v2.legacy_manifest
         .as_ref()
         .context("缺少旧协议入口")?
         .blob
         .check(&out.join(MANIFEST))?;
-    ensure!(
-        out.join(setup_name(&m.version)).try_exists()? == v2.full.setup.is_some(),
-        "安装包未纳入签名"
-    );
     if let Some(setup) = &v2.full.setup {
         setup.blob.check(&out.join(&setup.filename))?;
     }
@@ -352,74 +388,184 @@ pub fn verify_many(
             &t.blob,
             &mut || true,
         )?;
-        let a = t.archive.as_ref().context("缺少单件")?;
-        a.blob.check(&out.join(&a.filename))?;
-        let mut single = ZipArchive::new(File::open(out.join(&a.filename))?)?;
-        extract(
-            &mut single,
-            &t.role,
-            &temp.path().join("single"),
-            &t.blob,
-            &mut || true,
-        )?;
-    }
-    let bases = bases(&m.version, preferred, extra, scan)?;
-    let mut verified = 0;
-    for (old, dir) in bases.values() {
-        let source = original(old, dir)?;
-        let check = tempfile::tempdir()?;
-        for (i, role) in FILES.iter().enumerate() {
-            if m.files[i] == old.files[i] {
-                continue;
-            }
-            let d = v2
-                .deltas
-                .iter()
-                .find(|d| {
-                    d.role == *role && d.from_version == old.version && d.source() == old.files[i]
-                })
-                .context("历史版本缺少直达补丁")?;
-            let path = out.join(&d.archive.filename);
-            d.archive.blob.check(&path)?;
-            let base = baseline(&source.path().join(role), &old.files[i], &mut || true)?;
-            patch(
-                &mut ZipArchive::new(File::open(path)?)?,
-                role,
-                &base,
-                &check.path().join(role),
-                &m.files[i],
+        if let Some(a) = &t.archive {
+            a.blob.check(&out.join(&a.filename))?;
+            let mut single = ZipArchive::new(File::open(out.join(&a.filename))?)?;
+            ensure!(single.len() == 1, "单件内容不匹配");
+            extract(
+                &mut single,
+                &t.role,
+                &temp.path().join("single"),
+                &t.blob,
                 &mut || true,
             )?;
-            verified += 1;
         }
+    }
+    Ok(())
+}
+
+fn check_compact(m: &Manifest, v2: &ManifestV2, old: &Manifest, dir: &Path) -> Result<()> {
+    let delta = m.delta.as_ref().context("v1 缺少共用补丁")?;
+    let [d] = v2.deltas.as_slice() else {
+        anyhow::bail!("v2 必须恰有一个共用补丁");
+    };
+    let i = changed_role(m, v2, old, dir)?.context("多文件变化或没有变化，不应发布增量")?;
+    ensure!(
+        delta.from == old.version
+            && delta.base == old.files
+            && delta.archive.size < m.full.size
+            && d.from_version == old.version
+            && d.role == FILES[i]
+            && d.source() == old.files[i]
+            && d.archive.filename == patch_name(&old.version, &m.version)
+            && d.archive.blob == delta.archive,
+        "双清单未共用指定基线的有效补丁"
+    );
+    Ok(())
+}
+
+/// 仅还原清单声明的路线。历史发布可能有多条 v2 补丁，以及一个单独的 v1 双条目包。
+fn check_deltas(out: &Path, m: &Manifest, v2: &ManifestV2, bases: &Bases) -> Result<()> {
+    let compact = v2.targets.iter().all(|t| t.archive.is_none());
+    let versions = v2
+        .deltas
+        .iter()
+        .map(|d| &d.from_version)
+        .chain(m.delta.iter().map(|d| &d.from))
+        .collect::<BTreeSet<_>>();
+    for from in versions {
+        let (old, dir) = bases
+            .get(&version(from)?)
+            .with_context(|| format!("终检缺少原始基线：v{from}"))?;
+        if compact {
+            check_compact(m, v2, old, dir)?;
+        }
+        let source = original(old, dir)?;
         if let Some(d) = &m.delta
-            && d.from == old.version
+            && &d.from == from
         {
-            let path = out.join(patch_name(&d.from, &m.version));
+            ensure!(d.base == old.files, "v1 补丁基线不匹配");
+            let path = out.join(patch_name(from, &m.version));
             d.archive.check(&path)?;
             stage(
                 &path,
-                &m,
+                m,
                 Some(d),
                 source.path(),
                 tempfile::tempdir()?.path(),
                 &mut || true,
             )?;
+            if compact {
+                // 已核对两份清单同源、同目标、同归档，stage 已调用同一个客户端 patch。
+                ensure!(
+                    ZipArchive::new(File::open(path)?)?.len() == 1,
+                    "共用补丁含多余条目"
+                );
+                continue;
+            }
+        }
+        for d in v2.deltas.iter().filter(|d| &d.from_version == from) {
+            let i = FILES
+                .iter()
+                .position(|&r| r == d.role)
+                .context("未知补丁角色")?;
+            ensure!(d.source() == old.files[i], "v2 补丁基线不匹配");
+            let path = out.join(&d.archive.filename);
+            d.archive.blob.check(&path)?;
+            let base = baseline(&source.path().join(&d.role), &old.files[i], &mut || true)?;
+            patch(
+                &mut ZipArchive::new(File::open(path)?)?,
+                &d.role,
+                &base,
+                &tempfile::tempdir()?.path().join(&d.role),
+                &m.files[i],
+                &mut || true,
+            )?;
         }
     }
+    Ok(())
+}
+
+/// 对照发布者点名的上一版，防止签名和附件一起遗漏了本该提供的补丁。
+fn check_release(
+    out: &Path,
+    m: &Manifest,
+    v2: &ManifestV2,
+    previous: Option<&(Manifest, PathBuf)>,
+) -> Result<()> {
     ensure!(
-        verified == v2.deltas.len()
-            && m.delta
-                .as_ref()
-                .is_none_or(|d| bases.values().any(|(o, _)| o.version == d.from)),
-        "终检缺少原始基线"
+        v2.targets.iter().all(|t| t.archive.is_none()),
+        "常规发布禁止单件附件"
     );
+    let Some((old, dir)) = previous else {
+        ensure!(
+            m.delta.is_none() && v2.deltas.is_empty(),
+            "未指定上一版，不能发布增量"
+        );
+        return Ok(());
+    };
+    if let Some(d) = &m.delta {
+        ensure!(d.from == old.version, "增量补丁不属于指定的上一版");
+    } else if let Some(i) = changed_role(m, v2, old, dir)? {
+        // 只有“可做单项差分却选择全量”的特例需要重新测量，普通发布不重复计算。
+        let source = original(old, dir)?;
+        let target = original(m, out)?;
+        let size = make_patch(
+            &mut tempfile::tempfile()?,
+            i,
+            old,
+            source.path(),
+            m,
+            target.path(),
+        )?;
+        ensure!(size >= m.full.size, "遗漏了有收益的上一版补丁");
+    }
+    Ok(())
+}
+
+fn verify_inner(
+    out: &Path,
+    preferred: Option<&Path>,
+    extra: &[PathBuf],
+    scan: Option<&Path>,
+    production: bool,
+) -> Result<()> {
+    let m = read(out)?;
+    let v2 = ManifestV2::verify(&fs::read(out.join(MANIFEST_V2))?, key()?)?;
+    ensure!(v2.compatible(&m), "两份清单目标不一致");
+    check_names(out, &m, &v2)?;
+    check_targets(out, &v2)?;
+    let scan = scan.filter(|_| m.delta.is_some() || !v2.deltas.is_empty());
+    let bases = bases(&m.version, preferred, extra, scan, |v| {
+        m.delta.as_ref().is_some_and(|d| d.from == v)
+            || v2.deltas.iter().any(|d| d.from_version == v)
+    })?;
+    let singles = v2.targets.iter().filter(|t| t.archive.is_some()).count();
+    if production {
+        let previous = preferred.map(|dir| selected(&bases, dir)).transpose()?;
+        check_release(out, &m, &v2, previous)?;
+    }
+    check_deltas(out, &m, &v2, &bases)?;
     println!(
-        "已验签并复核 {} 个历史版本、{verified} 个直达补丁和 {} 份单件",
-        bases.len(),
-        v2.targets.len()
+        "已验签并复核 {} 个受管文件、{} 个 v2 补丁和 {singles} 份单件",
+        v2.targets.len(),
+        v2.deltas.len()
     );
     Ok(())
+}
+
+/// 发布通道即使不指定基线也要求双清单，不自动搜索目录或退到 v1 单清单验收。
+pub fn verify_release(out: &Path, previous: Option<&Path>, history: &[PathBuf]) -> Result<()> {
+    verify_inner(out, previous, history, None, true)
+}
+
+pub fn verify_many(
+    out: &Path,
+    preferred: Option<&Path>,
+    extra: &[PathBuf],
+    scan: Option<&Path>,
+) -> Result<()> {
+    verify_inner(out, preferred, extra, scan, false)
 }
 
 pub fn verify(dir: &Path) -> Result<()> {
@@ -427,6 +573,11 @@ pub fn verify(dir: &Path) -> Result<()> {
         return verify_many(dir, None, &[], dir.parent());
     }
     let m = read(dir)?;
+    // 仅 v2 发布之前的历史原件允许单清单，避免把漏传 v2 的新版当成旧包放行。
+    ensure!(
+        version(&m.version)? < semver::Version::new(1, 4, 0),
+        "缺少 update-v2.json"
+    );
     if let Some(d) = m.delta {
         d.archive
             .check(&dir.join(patch_name(&d.from, &m.version)))?;
@@ -435,100 +586,13 @@ pub fn verify(dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn pack(
-    root: &Path,
-    out: &Path,
-    v: &str,
-    old: Option<(Manifest, &Path)>,
-) -> Result<Manifest> {
+pub(crate) fn pack(root: &Path, out: &Path, v: &str, old: Option<Manifest>) -> Result<Manifest> {
     let (mut m, mut v2) = complete(root, out, v, &FILES.map(String::from))?;
-    if let Some((older, path)) = old {
-        add_base(out, root, &mut m, &mut v2, &older, path, true)?;
+    if let Some(older) = old {
+        add_base(out, root, &mut m, &mut v2, &older, out)?;
     }
     Ok(m)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn multiple_historical_archives_are_reconstructed_directly() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let out = temp.path();
-        let root = out.join("new");
-        fs::create_dir_all(root.join("PDFium/licenses"))?;
-        fs::write(root.join("PDFium/LICENSE"), "license")?;
-        fs::write(root.join(FILES[1]), "stable")?;
-        let new = (0..8192u64)
-            .flat_map(|i| i.wrapping_mul(0x9e3779b97f4a7c15).to_le_bytes())
-            .collect::<Vec<_>>();
-        fs::write(root.join(EXE), &new)?;
-        let (mut current, mut m) = complete(&root, out, "3.0.0", &files(&root)?)?;
-        for (i, v) in ["1.0.0", "1.2.0", "2.4.0"].iter().enumerate() {
-            let source = out.join(v);
-            fs::create_dir(&source)?;
-            let mut data = new.clone();
-            data.splice(i..i + 5, v.bytes());
-            fs::write(source.join(EXE), &data)?;
-            fs::write(source.join(FILES[1]), "stable")?;
-            let old = pack(&source, out, v, None)?;
-            let original = original(&old, out)?;
-            add_base(
-                out,
-                &root,
-                &mut current,
-                &mut m,
-                &old,
-                original.path(),
-                i == 2,
-            )?;
-            let d = m.deltas.last().unwrap();
-            let mut zip = ZipArchive::new(File::open(out.join(&d.archive.filename))?)?;
-            let path = out.join(format!("{i}.bin"));
-            patch(&mut zip, EXE, &data, &path, &m.targets[0].blob, &mut || {
-                true
-            })?;
-            assert_eq!(fs::read(path)?, new);
-        }
-        m.validate()?;
-        assert_eq!(m.deltas.len(), 3);
-        assert_eq!(current.delta.unwrap().from, "2.4.0");
-        Ok(())
-    }
-
-    #[test]
-    fn streaming_patch_cancel_and_bad_digest_do_not_leave_partial_exe() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let dir = tmp.path();
-        let base = vec![1; 512 * 1024];
-        let target = vec![2; 512 * 1024];
-        let mut archive = ZipWriter::new(File::create_new(dir.join("patch.zip"))?);
-        archive.start_file(format!("{EXE}.bsdiff"), SimpleFileOptions::default())?;
-        qbsdiff::Bsdiff::new(&base, &target).compare(&mut archive)?;
-        archive.finish()?;
-        let mut zip = ZipArchive::new(File::open(dir.join("patch.zip"))?)?;
-        let path = dir.join("result.bin");
-        let mut count = 0;
-        let error = patch(
-            &mut zip,
-            EXE,
-            &base,
-            &path,
-            &Blob::read(&target),
-            &mut || {
-                count += 1;
-                count < 5
-            },
-        )
-        .unwrap_err();
-        assert!(error.is::<crate::Cancelled>() && !path.exists());
-        assert!(
-            patch(&mut zip, EXE, &base, &path, &Blob::read(&base), &mut || {
-                true
-            })
-            .is_err()
-        );
-        assert_eq!(fs::read_dir(dir)?.count(), 1);
-        Ok(())
-    }
-}
+mod tests;

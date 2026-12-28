@@ -99,6 +99,7 @@ button.onclick = () => host.postMessage({type:"selection", id:String(++seq), doc
 | launcher | 每包一个主入口："view:视图ID"、"command:命令ID" 或 "theme"。省略时优先第一个视图，其次第一条命令、主题、管理页。 |
 | show_in_bar | 1.5.0+ 可选布尔值。设为 `false` 显式隐藏于侧栏启动器；省略时由宿主按是否具备主动入口（显式 `launcher`、独立 `View` 或公开主动命令）自动过滤，纯主题与纯 Hook 默认不显示。 |
 | [[views]] | id、title、page 必填。入口是包内 .html 相对路径，资源用相对 URL。location 为 tab 或 sidebar。仅 tab 可声明 extensions：不带点和星号，大小写不敏感，同包不能重复。handler 指定可从这个页面调用的本机函数。1.5.0+ 支持可选 `standalone: bool` 声明是否作为主动独立视图。 |
+| `[[views]].icon` / `tab_style` | 可选的[标签页图标与样式](#标签页图标与样式)。留空时沿用插件图标和宿主主题。 |
 | dock / width | 仅 sidebar 可设。dock 为 left 或 right（默认）；width 为 180–960 逻辑像素的整数，省略则自适应。与扩展画布并排时不超过窗口宽度的 72%；在原生阅读器上方按侧栏叠加。 |
 | capabilities | 默认省略。仅支持 ["reader"]，允许页面访问前台阅读器的标题、页码、选区和导航。无需此能力也可读取自己的文件。 |
 | theme / entry | 主题 TOML、主脚本的相对路径。声明命令、钩子或 handler 时默认为 main.rhai。纯页面不必引入脚本。 |
@@ -128,9 +129,51 @@ fn count(ctx) {
 - 发现时仅登记入口、读取主题；第一次执行才编译脚本，同包复用编译结果。调试时改完文件点「重新扫描」，在本地插件页查看 Console 或「停止运行」。停止是协作式的，阻塞中的操作可能需要等到超时。
 - 未写 api 的旧包按 API 1 读取，默认要求打开文档并复制文本。迁移时显式写 api = 2、所需的 context 和 requires_document，重新启用后再测试。
 
+### 标签页图标与样式
+
+如果只想让标签和扩展栏使用同一图标，保留顶层 `icon` 即可。要区分同一插件的多个视图，可在对应的 `[[views]]` 内设置：
+
+```toml
+[[views]]
+id = "shelf"
+title = "书架"
+page = "shelf.html"
+icon = "book"
+
+[views.tab_style]
+accent = "#3374BD"
+tint = "#589BE8"
+badge = "EX"
+dot = "#259B76"
+```
+
+图标按 **运行时 icon → 视图 icon → 插件顶层 icon → puzzle** 选取。视图和运行时支持 24 × 24 的 SVG 路径数据（同顶层规则）或内置图标名，如 `book`、`picture`、`star`、`search`。不要传完整 SVG、文件路径或网址。
+
+四个样式字段都可省略。`accent` 用于图标和活动签指示线，`tint` 只给主题底色轻微染色，`dot` 是 6 像素状态点；颜色均为 `#RRGGBB`。`badge` 最多保留 12 个字符，细轨建议使用两三个字符。
+
 ## 5. 页面与宿主怎样通信？
 
 页面在首次可见时才创建，需要 Windows WebView2 Runtime。使用本地 HTML、CSS 和 JS，可按需选用 Canvas、WebGL、WebAssembly。页面来源为包目录的虚拟 HTTPS 主机；不支持跳转外站、弹窗、嵌套框架或浏览器下载。跨域请求仍受浏览器限制。要做网络书库，可用页面展示目录、按需载入内容；需要本机缓存或不支持跨域的服务时再添加可信脚本。
+
+### 动态更新当前标签
+
+收到 `init` 后检测 `capabilities.tab_style`。只有标签页实例有此能力，主页和侧栏没有；无需在清单的 `capabilities` 中添加权限。以下示例在同步时更新标题、图标和进度：
+
+```js
+window.chrome.webview.addEventListener("message", ({data: m}) => {
+  if (m.type !== "init" || !m.capabilities?.tab_style) return;
+  window.asako.setTabStyle({
+    title: "书架 · 同步中", icon: "refresh", badge: "12",
+    accent: "#3374BD", tint: "#589BE8", dot: "#259B76"
+  });
+});
+
+// 同步完成时只恢复标题、图标和徽章，保留其他动态值：
+// window.asako.setTabStyle({title: null, icon: null, badge: null});
+// 全部恢复：window.asako.setTabStyle(null);  // 或 setTabStyle({})
+```
+
+`setTabStyle(style)` 是单向消息。未传的字段保持现状，字段值为 `null` 时恢复对应默认值；空标题也恢复默认标题。`title` 是最多 100 个字符的单行显示名，标签搜索与拖拽预览同步更新，不会改文件名或窗口标题。无效颜色、图标或控制字符会使整次更新失效。每个标签独立，关闭、停用、重扫或拆窗重挂后清除动态值，需要时在新一轮 `init` 中重设。
 
 ### 实时显示外部数据（1.3.2+）
 
@@ -204,6 +247,7 @@ CAD、3D 模型等大文件视图推荐调用 `await window.asako.readBytes({off
 | {type:"open_view", view:"inspector"} | 打开本包视图；同一侧栏再次调用则收起。 |
 | {type:"new_view", view:"detail", data:{part:42}} | 为本包 tab 创建独立实例，启动参数从 init.launch 读取。拆窗重建时保留，关闭后不再保存。 |
 | {type:"set_title", title:"零件 42"} | 改当前非文件标签的标题，限 1–100 个字符。主页、侧栏及文件名不可改。 |
+| `{type:"tab_style", style:{badge:"12"}}` | 等同于 `window.asako.setTabStyle({badge:"12"})`，仅更新发送页面自己的标签，无需等待回复。 |
 | {type:"share", data:{layer:"轮廓"}} | 将本页最新状态交给本窗口同包的另一侧。share 和 new_view 的 data 分别最多 64 KiB（序列化的 UTF-8 JSON）。 |
 | {type:"read", id:"p1", offset:0, length:524288} | 只读这个文件标签对应的文件，字节偏移从 0 开始。每次 1 至 1,048,576 字节，一次只发一个。返回 {base64,offset,size}，size 为文件总字节数；按实际解码长度移动偏移，读完即停。 |
 | {type:"selection", id:"s1", document:doc.id} | 需要 reader，返回当前选区文本。 |

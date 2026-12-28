@@ -194,6 +194,13 @@ impl TabEntry {
     }
     pub fn capabilities(&self) -> DocumentCapabilities {
         match &self.content {
+            TabContent::Text(s) if s.file.borrow().native_ebook() => DocumentCapabilities {
+                dual_mode: false,
+                editable: false,
+                save_back: false,
+                text_encoding: false,
+                ..DocumentKind::Markdown.capabilities()
+            },
             TabContent::Text(s) => s.file.borrow().kind.capabilities(),
             TabContent::Pdf(s) if s.source.active => DocumentCapabilities {
                 paginated: true,
@@ -230,6 +237,8 @@ impl TabEntry {
 pub type SharedFile = Rc<RefCell<TextFile>>;
 pub struct TextFile {
     draft_name: String,
+    /// 只有原生电子书才有隔离的媒体根目录。正文只引用缓存中的扁平文件名。
+    pub book_media: Option<PathBuf>,
     /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
     pub office: Option<Arc<asakoview_office::OfficeFile>>,
     pub stamp: Option<SourceStamp>,
@@ -312,7 +321,21 @@ impl Preview {
         revision: u64,
         markdown: bool,
     ) -> Self {
-        let mut md = markdown.then(|| MarkdownDoc::for_editor(text));
+        Self::project(
+            text,
+            lang,
+            json,
+            revision,
+            markdown.then(|| MarkdownDoc::for_editor(text)),
+        )
+    }
+    fn project(
+        text: &str,
+        lang: SyntaxLang,
+        json: bool,
+        revision: u64,
+        mut md: Option<MarkdownDoc>,
+    ) -> Self {
         let mut invalid = None;
         let mut map = JsonMap::default();
         let pretty = if json {
@@ -502,6 +525,30 @@ pub fn file_key(path: &Path) -> PathBuf {
     absolute
 }
 impl TextFile {
+    /// Text 会话里的 Epub 是只读投影，不冒充可改写的 .md；分页副本属于 Pdf 会话。
+    pub fn native_ebook(&self) -> bool {
+        self.book_media.is_some()
+    }
+    pub fn book(path: PathBuf, cache: &Path) -> anyhow::Result<Self> {
+        let (text, media) = ebook::native::read(&path, cache)?;
+        // 阅读无需补齐可编辑空行或构建逐行语法状态，正文所有权直接交给缓冲区。
+        let md = MarkdownDoc::parse(&text);
+        let preview = Preview::project(&text, SyntaxLang::Plain, false, 0, Some(md));
+        let decoded = asakoview_text::DecodedText {
+            text,
+            format: FileFormat::default(),
+        };
+        let mut file = Self::ready(
+            Some(path),
+            String::new(),
+            DocumentKind::Epub,
+            SyntaxLang::Plain,
+            decoded.into_buffer(),
+            preview,
+        );
+        file.book_media = Some(media);
+        Ok(file)
+    }
     pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
         Self::load_with(path, None)
     }
@@ -611,14 +658,29 @@ impl TextFile {
         if let Some(o) = &office {
             preview.office_outline(o, &buf);
         }
-        Ok(Self {
-            office,
-            stamp,
-            key: file_key(p),
+        let mut file = Self::ready(path, draft_name, kind, lang, (buf, format), preview);
+        file.office = office;
+        file.stamp = stamp;
+        file.block = block;
+        Ok(file)
+    }
+    fn ready(
+        path: Option<PathBuf>,
+        draft_name: String,
+        kind: DocumentKind,
+        lang: SyntaxLang,
+        (buf, format): (TextBuffer, FileFormat),
+        preview: Preview,
+    ) -> Self {
+        Self {
+            office: None,
+            book_media: None,
+            stamp: None,
+            key: file_key(path.as_deref().unwrap_or(Path::new(&draft_name))),
             draft_name,
             kind,
             lang,
-            block,
+            block: None,
             fallback: None,
             manual_lang: None,
             saved_format: format.clone(),
@@ -631,7 +693,7 @@ impl TextFile {
             saving: false,
             queued: false,
             parse: None,
-        })
+        }
     }
     pub fn title(&self) -> String {
         self.path
@@ -707,7 +769,9 @@ impl TextSession {
                 .iter()
                 .find(|b| f.path.is_some() && file_key(&b.path) == f.key)
         {
-            s.mode = mark.view_mode;
+            if !f.native_ebook() {
+                s.mode = mark.view_mode;
+            }
             let buf = f.display(s.mode);
             let offset = if mark.byte_offset <= buf.text().len() {
                 mark.byte_offset
@@ -825,7 +889,7 @@ impl TextSession {
         Some(f.buf.line_col_to_byte(row, col).clamp(r.start, r.end))
     }
     pub fn bind_inline(&mut self, f: &TextFile) {
-        if self.mode != ViewMode::Reading {
+        if f.native_ebook() || self.mode != ViewMode::Reading {
             return;
         }
         let p = self.flow.head;
@@ -914,10 +978,12 @@ impl WorkspaceWindow {
         let tree::Destination {
             slot,
             tree: inherited,
+            switch_book,
         } = destination.unwrap_or_default();
         let home = slot.filter(|old| {
             self.nav.tabs.contains(old)
                 && (activate
+                    || switch_book
                     || (self.nav.active != Some(*old)
                         && !self
                             .split
@@ -945,7 +1011,7 @@ impl WorkspaceWindow {
                 s.attach(id, Some(home));
             }
             if self.nav.active == Some(home) {
-                self.nav.active = None;
+                self.nav.active = (!activate && switch_book).then_some(id);
             }
             AppState::retire(home, true, Some(w), cx);
         } else {
@@ -961,6 +1027,13 @@ impl WorkspaceWindow {
         }
         if activate {
             self.activate(id, w, cx);
+        } else if switch_book
+            && self
+                .split
+                .as_ref()
+                .is_some_and(|s| s.visible_ids().any(|t| t == id))
+        {
+            self.prepare_visible(id, w, cx);
         }
         if !tab(cx, id).is_surface() {
             self.hook(id, asakoview_plugin::Hook::OpenDocument, w, cx);

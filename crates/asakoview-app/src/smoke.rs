@@ -2172,7 +2172,7 @@ impl Check {
                     self.start.elapsed().as_secs_f64() * 1000.
                 );
                 ensure!(
-                    !root.hud_dismissed && root.hud_state.opacity() == 0.,
+                    !root.hud_state.dismissed && root.hud_state.opacity() == 0.,
                     "首次打开误弹底栏"
                 );
                 // 在 GPUI 内派发带小数的触控板输入，验证没有复用鼠标步进或延迟插值。
@@ -2757,6 +2757,12 @@ impl Check {
                 );
                 let page = s.current();
                 let eye = s.view.clone();
+                let size = s.layout.size(page);
+                let expected = base_edge(
+                    1.,
+                    size.width.max(size.height) * s.dimensions.2,
+                    s.base_edges.get(&page).copied(),
+                );
                 let s = edit(cx, id);
                 s.zoom(1.);
                 s.jump(page);
@@ -2764,7 +2770,7 @@ impl Check {
                 draw(w, cx);
                 let s = doc(cx, id);
                 ensure!(
-                    s.base_edges.get(&page) == Some(&BASE_LONG_EDGE)
+                    s.base_edges.get(&page) == Some(&expected)
                         && s.painted
                             .iter()
                             .any(|k| k.0.page == page && matches!(k.0.layer, Layer::Base { .. })),
@@ -3753,7 +3759,8 @@ impl Check {
                 hover(w, cx, p);
                 click(w, cx, p);
                 ensure!(
-                    self.root.read(cx).hud_dismissed && app(cx).config.hud == BarPolicy::Shown,
+                    self.root.read(cx).hud_state.dismissed
+                        && app(cx).config.hud == BarPolicy::Shown,
                     "收起键未命中或写坏策略"
                 );
                 hover(w, cx, p);
@@ -3763,12 +3770,12 @@ impl Check {
                 if root.hud_state.opacity() != 0. {
                     return Ok(false);
                 }
-                ensure!(root.hud_dismissed, "指针未离开就重新弹出");
+                ensure!(root.hud_state.dismissed, "指针未离开就重新弹出");
                 let p = root.probes[COLLAPSE].get().center();
                 hover(w, cx, point(px(100.), px(140.)));
-                ensure!(self.root.read(cx).hud_dismissed);
+                ensure!(self.root.read(cx).hud_state.dismissed);
                 hover(w, cx, p);
-                ensure!(!self.root.read(cx).hud_dismissed);
+                ensure!(!self.root.read(cx).hud_state.dismissed);
                 self.stage = 74;
             }
             74 => {
@@ -3785,7 +3792,10 @@ impl Check {
                 if s.motion.is_some() || root.hud_state.opacity() != 1. {
                     return Ok(false);
                 }
-                ensure!(s.current() == 21 && !root.hud_dismissed, "翻页未恢复常显");
+                ensure!(
+                    s.current() == 21 && !root.hud_state.dismissed,
+                    "翻页未恢复常显"
+                );
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Hud(BarPolicy::Default), w, cx);
                     this.act(Cmd::AutoHud, w, cx);
@@ -3800,7 +3810,7 @@ impl Check {
                 }
                 ensure!(
                     s.current() == 22
-                        && root.hud_dismissed
+                        && root.hud_state.dismissed
                         && app(cx).config.hud == BarPolicy::Default,
                     "关闭唤醒后误弹"
                 );
@@ -3814,7 +3824,7 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    s.current() == 23 && !root.hud_dismissed,
+                    s.current() == 23 && !root.hud_state.dismissed,
                     "翻页未唤回默认底栏"
                 );
                 println!("开书静默、收起不改策略、移离重入、翻页开关与常显恢复 OK");
@@ -3957,10 +3967,11 @@ impl Check {
                 shortcut(w, cx, "escape");
                 println!("PDF 页码滚轮 · 窄窗、双页、连续及合并滚动和输入框保护通过");
                 click(w, cx, collapse.center());
-                ensure!(self.root.read(cx).hud_dismissed);
+                ensure!(self.root.read(cx).hud_state.dismissed);
                 shortcut(w, cx, "ctrl-g");
                 ensure!(
-                    !self.root.read(cx).hud_dismissed && self.root.read(cx).modal == Modal::Page
+                    !self.root.read(cx).hud_state.dismissed
+                        && self.root.read(cx).modal == Modal::Page
                 );
                 shortcut(w, cx, "escape");
                 self.tool(VIEW_PATH, w, cx)?;
@@ -5229,7 +5240,9 @@ impl TextCheck {
                 let v = root.read(cx);
                 let home = v.nav.active.unwrap();
                 ensure!(
-                    v.nav.home && v.nav.tabs.len() == prior + 1 && tab(cx, home).icon() == "home",
+                    v.nav.home
+                        && v.nav.tabs.len() == prior + 1
+                        && v.tab_look(home, cx) == extensions::TabLook::named("home"),
                     "加号未创建主页"
                 );
                 // 模拟另一窗口在菜单打开后重排历史，仍只移除原本右击的记录。

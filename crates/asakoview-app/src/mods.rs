@@ -57,6 +57,7 @@ pub struct Mods {
     pending: Vec<(TabId, Hook)>,
     pub catalog: Catalog,
     pub launchers: Vec<extensions::bar::Launcher>,
+    pub tab_styles: HashMap<String, (u64, extensions::TabLook)>,
     pub themes: Vec<Swatch>,
     // 命令可跨帧存活，保留只增不改的 ID 表，绝不以本轮扫描的位置代表主题。
     pub theme_ids: Vec<String>,
@@ -104,6 +105,7 @@ impl Mods {
     pub(crate) fn index(&mut self) {
         let mut old = std::mem::take(&mut self.activations);
         self.anchors.clear();
+        self.tab_styles.clear();
         for (i, item) in self
             .catalog
             .installed
@@ -119,6 +121,7 @@ impl Mods {
                     self.next_activation
                 }),
             );
+            extensions::TabLook::index(m, self.activations[&m.id], &mut self.tab_styles);
             for (j, c) in m.contributions.iter().enumerate() {
                 self.anchors.entry(c.anchor).or_default().push((i, j));
             }
@@ -144,6 +147,7 @@ impl Default for Mods {
             pending: vec![],
             catalog: Catalog::default(),
             launchers: Vec::new(),
+            tab_styles: HashMap::new(),
             themes: themes().into(),
             theme_ids: themes().map(|t| t.id).into(),
             generation: 0,
@@ -642,6 +646,7 @@ impl WorkspaceWindow {
             } else if let Some(s) = e.text() {
                 let f = s.file.borrow();
                 ctx.doc_kind = match f.kind {
+                    DocumentKind::Epub => "ebook",
                     DocumentKind::Markdown => "markdown",
                     DocumentKind::Code => "code",
                     DocumentKind::Word => "word",

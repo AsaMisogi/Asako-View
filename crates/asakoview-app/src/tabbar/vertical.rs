@@ -91,15 +91,17 @@ impl WorkspaceWindow {
         let id = self.nav.active;
         if let Some(id) = id {
             let entry = tab(cx, id);
+            let look = self.tab_look(id, cx);
             title = title
-                .child(icon(entry.icon(), 15.))
+                .child(look.icon(15., t.ink))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(ui_size(12.))
-                        .child(entry.title()),
+                        .child(look.title(entry)),
                 )
+                .children(look.badge(t, 64., false))
                 .when(entry.dirty(&app(cx).notes), |d| {
                     d.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx))
                 });
@@ -250,7 +252,12 @@ impl WorkspaceWindow {
                 .overflow_hidden()
                 .bg(t.chrome)
                 .opacity(1. - self.ui.tab_rail.axis_mix.value())
-                .child(div().pl_2().truncate().child(tab(cx, id).title()));
+                .child(
+                    div()
+                        .pl_2()
+                        .truncate()
+                        .child(self.tab_look(id, cx).title(tab(cx, id))),
+                );
         }
         row()
             .flex_none()
@@ -454,30 +461,49 @@ impl WorkspaceWindow {
                             .as_ref()
                             .is_some_and(|s| s.visible_ids().any(|t| t == id));
                     let dirty = entry.dirty(&app(cx).notes);
-                    let name = entry.title();
+                    let look = self.tab_look(id, cx);
+                    let name = look.title(entry);
                     let group = nav.groups.of(id).and_then(|g| nav.groups.group(g));
-                    let mut item=base.id(("tab",id)).group("tab").bg(if active{t.surface}else{t.chrome})
-                        .text_color(if active{t.ink}else{t.muted}).when(!active,|r|r.hover(move|r|r.bg(t.elevated)))
+                    let compact = width < 100.;
+                    let hover = look.background(t.elevated);
+                    let badge_width = (width * 0.25).min(72.);
+                    let indicator = if self.split.is_some() && active {
+                        if focused { t.accent } else { t.muted }
+                    } else {
+                        group.map_or(t.accent, |g| g.paint(t))
+                    };
+                    // 扩展活动签可自定义强调色；未激活的分组色和普通标签保持原样。
+                    let accent = look.accent.filter(|_| active);
+                    let mut item = base.id(("tab", id)).group("tab")
+                        .bg(look.background(if active { t.surface } else { t.chrome }))
+                        .text_color(if active { t.ink } else { t.muted })
+                        .when(!active, |r| r.hover(move |r| r.bg(hover)))
                         // 图标中心固定在 x=22，标题从锚列右边渐显。宽度跨过 64/100 时
                         // 不卸载图标，也不让组缩进和关闭键参与锚列的伸缩。
-                        .when(vertical, |r|r.justify_start().gap_0()
+                        .when(vertical, |r| r.justify_start().gap_0()
                             .child(row().flex_none().justify_center().w(px(38.))
-                                .child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
+                                .child(look.strip_icon(t, active, compact)))
                             .child(div().flex_1().min_w_0().truncate().opacity(reveal)
-                                .when(group.is_some(), |d|d.pl(px(6.))).child(name.clone()))
-                            .when(close>0.,|r|r.child(row().flex_none().w(px(25.)).opacity(close)
-                                .child(self.close_button(id,active,cx)))))
-                        .when(!vertical,|r|r
-                            .when(narrow||width>=100.,|r|r.child(icon(entry.icon(),15.).text_color(if active{t.accent}else{t.muted})))
-                            .when(!narrow,|r|r.child(div().flex_1().min_w_0().truncate().child(short_label(&name,width))))
-                            .when(width>=100.,|r|r.child(self.close_button(id,active,cx))))
+                                .when(group.is_some(), |d| d.pl(px(6.))).child(name.clone()))
+                            .when(!compact, |r| r.children(look.badge(t, badge_width, false)
+                                .map(|badge| badge.mx(px(4.)).opacity(reveal))))
+                            .when(close > 0., |r| r.child(row().flex_none().w(px(25.)).opacity(close)
+                                .child(self.close_button(id, active, cx)))))
+                        .when(!vertical, |r| r
+                            .when(narrow || !compact || matches!(entry.content, TabContent::Extension(_)),
+                                |r| r.child(look.strip_icon(t, active, compact)))
+                            .when(!narrow, |r| r.child(div().flex_1().min_w_0().truncate().child(short_label(&name, width))))
+                            .when(!compact, |r| r.children(look.badge(t, badge_width, false))
+                                .child(self.close_button(id, active, cx))))
                         .when(dirty,|r|{
                             let dot=self.dirty_dot(t,if active{smoke::ACTIVE_DOT}else{smoke::INACTIVE_DOT},cx);
                             r.child(if vertical{dot.absolute().left(px(28.)).top(px(3.))}else if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
                         })
-                        .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(if self.split.is_some() && active { if focused { t.accent } else { t.muted } } else { group.map_or(t.accent,|g|g.paint(t)) })
+                        .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(accent.unwrap_or(indicator))
                             .when(vertical,|d|d.left_0().w(px(3.)).h(px(22.)))
-                            .when(!vertical,|d|d.top_0().left(px(5.)).right(px(5.)).h(px(2.)))))
+                            .when(!vertical,|d|d.left(px(5.)).right(px(5.)).h(px(2.))
+                                .when(accent.is_some(), |d| d.bottom_0())
+                                .when(accent.is_none(), |d| d.top_0()))))
                         .when(matches!(self.drag,Some(Drag::Tab(d)) if d.started&&(d.id==id||d.bundle.is_some()&&d.bundle==nav.groups.of(id))),|r|r.opacity(0.35))
                         .on_mouse_down(MouseButton::Left,cx.listener(move|v,e,w,cx|v.grab_tab(id,None,e,w,cx)))
                         .on_mouse_down(MouseButton::Middle,cx.listener(move|v,_,w,cx|v.remove(id,false,w,cx)))
@@ -494,7 +520,7 @@ impl WorkspaceWindow {
                             cx.notify();
                         }));
                     } else {
-                        let info = tab_info(entry, cx);
+                        let info = tab_info(entry, &look, cx);
                         item =
                             item.tooltip(move |_, cx| cx.new(|_| Tip::text(info.clone())).into());
                     }
@@ -537,7 +563,7 @@ impl WorkspaceWindow {
                 div()
                     .absolute()
                     .rounded_full()
-                    .bg(t.accent)
+                    .bg(d.accent.map_or(t.accent, rgba))
                     .when(vertical, |r| {
                         r.left(px(4.)).right(px(4.)).top(px(pos - 1.5)).h(px(3.))
                     })
@@ -717,8 +743,12 @@ impl WorkspaceWindow {
             .child(rail_body)
     }
 }
-pub(super) fn tab_info(entry: &TabEntry, cx: &App) -> String {
-    let mut name = entry.title();
+pub(super) fn tab_info(entry: &TabEntry, look: &extensions::TabLook, cx: &App) -> String {
+    let mut name = look.title(entry);
+    if let Some(badge) = &look.badge {
+        name.push_str(" · ");
+        name.push_str(badge);
+    }
     if entry.dirty(&app(cx).notes) {
         name.push_str(" · ");
         name.push_str(tr("未保存"));

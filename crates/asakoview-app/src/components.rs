@@ -137,7 +137,7 @@ pub fn start(cx: &mut App) {
         {
             let _ = h.update(cx, |v, w, cx| {
                 if !v.retry_books.is_empty() && !v.parked && v.closing.is_none() {
-                    v.retry_books(w, cx);
+                    v.retry_books(config::EbookEngine::Calibre, w, cx);
                 }
             });
         }
@@ -164,15 +164,47 @@ impl WorkspaceWindow {
                 })
             })
     }
-    pub fn retry_books(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn retry_books(
+        &mut self,
+        engine: config::EbookEngine,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_only {
             if let Some(h) = self.pending_reader(cx) {
-                let _ = h.update(cx, |v, w, cx| v.retry_books(w, cx));
+                let _ = h.update(cx, |v, w, cx| {
+                    v.retry_books(engine, w, cx);
+                    w.activate_window();
+                });
             }
             cx.notify();
             return;
         }
-        let books = std::mem::take(&mut self.retry_books);
-        self.load_tabs(books, None, w, cx);
+        let mut books = vec![];
+        for (path, tab_id) in std::mem::take(&mut self.retry_books) {
+            if engine == config::EbookEngine::Native && !ebook::native::supports(&path) {
+                self.retry_books.push((path, tab_id));
+            } else if let Some(id) = tab_id {
+                // 等待安装时原签仍可阅读。已关闭的标签不复活，继续原生阅读不重新解析。
+                if self.nav.tabs.contains(&id) && tab(cx, id).path().as_ref() == Some(&path) {
+                    if engine == config::EbookEngine::Native {
+                        self.activate(id, w, cx);
+                    } else {
+                        self.load_at(
+                            vec![path],
+                            None,
+                            tree::OpenAt::Book(Some(id), engine),
+                            w,
+                            cx,
+                        );
+                    }
+                }
+            } else {
+                books.push(path);
+            }
+        }
+        if !books.is_empty() {
+            self.load_at(books, None, tree::OpenAt::Book(None, engine), w, cx);
+        }
     }
 }

@@ -623,6 +623,7 @@ impl WorkspaceWindow {
         };
         let (target, fragment) = mm::resolve(s.file.borrow().path.as_deref(), url);
         match target {
+            mm::Reference::Embedded(_) => return,
             mm::Reference::Anchor => {
                 if let Some(slug) = fragment {
                     s.follow_anchor(&slug)
@@ -706,6 +707,9 @@ impl WorkspaceWindow {
 impl Painter<'_> {
     /// 进入下一段马上移交标记；跨过空隙时给指针 85ms，旧计时器不能清掉新段。
     pub(super) fn indicated(&self, at: usize, body: Div) -> Div {
+        if self.file().native_ebook() {
+            return body;
+        }
         let (id, view, t) = (self.fmt.id, self.fmt.view.clone(), self.fmt.t);
         let lit = self.reading().indicator.is_some_and(|v| v.0 == at);
         div().child(

@@ -32,7 +32,7 @@ impl Target {
     fn for_bar(id: TabId, cx: &App) -> Option<Self> {
         let s = app(cx).sessions.get(&id)?.text()?;
         let f = s.file.borrow();
-        if f.preview.md.is_none() || f.format.lossy || f.block.is_some() {
+        if f.native_ebook() || f.preview.md.is_none() || f.format.lossy || f.block.is_some() {
             return None;
         }
         Some(Self {
@@ -233,20 +233,39 @@ impl WorkspaceWindow {
         let syntax = target.mode == ViewMode::Reading;
         let compact = width / scale < 420.;
         let actions = items();
-        let n = capacity(width, scale, syntax, actions.len());
-        let slot = px(38. * scale);
+        // 显示语法这一组占的空间会改变可见按钮数。左右两端都按同一进度分配
+        // 实际宽度，既不让“更多”突然挪位，也不把未退完的按钮挤到分栏外。
+        let reading = capacity(width, scale, true, actions.len());
+        let source = capacity(width, scale, false, actions.len());
+        let n = if syntax { reading } else { source };
+        let phase = self.ui.segment.value();
+        let slot = |button: gpui::Stateful<Div>, alpha: f32, live: bool| {
+            row()
+                .relative()
+                .flex_none()
+                .w(px(40. * scale * alpha))
+                .when(alpha < 1., |r| r.overflow_hidden().opacity(alpha))
+                .child(button.flex_none().w(px(38. * scale)).px_0())
+                .when(!live, |r| r.child(div().absolute().inset_0().occlude()))
+        };
         let mut bar = row()
             .w_full()
             .flex_none()
             .justify_center()
-            .gap(px(2. * scale))
             .py(px(5.))
             .border_t_1()
             .border_color(t.line)
             .bg(mix(t.surface, t.chrome, 0.46))
             .when(s.flow.marked.is_some(), |d| d.opacity(0.52));
-        if syntax {
-            bar = bar
+        let fade = 1. - phase;
+        if fade > 0. {
+            let width = if compact { 38. } else { 92. } * scale;
+            let syntax_group = row()
+                .flex_none()
+                .relative()
+                .overflow_hidden()
+                .opacity(fade)
+                .w(px((width + 5. + 2. * scale) * fade))
                 .child(
                     self.format_button(
                         target,
@@ -261,12 +280,19 @@ impl WorkspaceWindow {
                         Choice::Syntax,
                         cx,
                     )
-                    .w(px(if compact { 38. } else { 92. } * scale)),
+                    .w(px(width))
+                    .flex_none(),
                 )
-                .child(div().h(px(16.)).w(px(1.)).bg(t.line).mx(px(2.)));
+                .child(div().h(px(16.)).w(px(1.)).bg(t.line).mx(px(2.)))
+                .when(!syntax, |d| d.child(div().absolute().inset_0().occlude()));
+            bar = bar.child(syntax_group);
         }
-        for &(label, tip, cmd) in &actions[..n] {
-            bar = bar.child(
+        for (i, &(label, tip, cmd)) in actions[..source].iter().enumerate() {
+            let alpha = if i < reading { 1. } else { phase };
+            if alpha == 0. {
+                break;
+            }
+            bar = bar.child(slot(
                 self.format_button(
                     target,
                     match cmd {
@@ -279,17 +305,18 @@ impl WorkspaceWindow {
                     tip,
                     cmd,
                     cx,
-                )
-                .w(slot)
-                .px_0(),
-            );
+                ),
+                alpha,
+                i < n,
+            ));
         }
-        if n < actions.len() {
-            bar = bar.child(
-                self.format_button(target, "…", tr("更多"), Choice::Overflow(n), cx)
-                    .w(slot)
-                    .px_0(),
-            );
+        let more = if source < actions.len() { 1. } else { fade };
+        if reading < actions.len() && more > 0. {
+            bar = bar.child(slot(
+                self.format_button(target, "…", tr("更多"), Choice::Overflow(n), cx),
+                more,
+                n < actions.len(),
+            ));
         }
         Some(bar)
     }

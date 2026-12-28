@@ -322,7 +322,12 @@ fn work(
             Some(v) => v,
             None => external_svg(&input)?,
         };
-        let _ = send.send_blocking(vector(key, v, &|href| input.child(href, net, cancel)));
+        let _ = send.send_blocking(vector(key, v, &|href| {
+            if matches!(reference, Reference::Embedded(_)) && !href.starts_with("data:") {
+                return None;
+            }
+            input.child(href, net, cancel)
+        }));
         return Ok(());
     }
     let fmt = image::guess_format(head)?;

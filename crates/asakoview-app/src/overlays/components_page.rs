@@ -21,12 +21,16 @@ impl WorkspaceWindow {
                 .child(label)
         };
         let status = &app(cx).components;
-        let mut book = section(t).py_4().gap_3();
+        let mut book = section(t)
+            .py_4()
+            .gap_3()
+            .child(self.ebook_choice(live, cx))
+            .child(divider(t));
         let next = self
             .retry_books
             .first()
             .or_else(|| self.pending_reader(cx)?.read(cx).ok()?.retry_books.first());
-        if let Some(path) = next {
+        if let Some((path, _)) = next {
             book = book.child(
                 div()
                     .bg(t.soft)
@@ -74,7 +78,9 @@ impl WorkspaceWindow {
                         r.cursor_pointer()
                             .hover(|s| s.opacity(0.88))
                             .active(|s| s.opacity(0.68))
-                            .on_click(cx.listener(|this, _, w, cx| this.retry_books(w, cx)))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.retry_books(config::EbookEngine::Calibre, w, cx)
+                            }))
                     }));
                 }
             }
@@ -92,6 +98,22 @@ impl WorkspaceWindow {
                         .on_click(|_, _, cx| components::start(cx))
                 }));
             }
+        }
+        if next.is_some_and(|(path, _)| ebook::native::supports(path)) {
+            controls = controls.child(
+                primary(tr("使用原生引擎立即阅读"))
+                    .id("native-read-now")
+                    .bg(t.soft)
+                    .text_color(t.accent)
+                    .when(live, |r| {
+                        r.cursor_pointer()
+                            .hover(|s| s.bg(t.accent).text_color(t.elevated))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.retry_books(config::EbookEngine::Native, w, cx)
+                            }))
+                    }),
+            );
         }
         if !matches!(status, State::Installing) {
             controls = controls.child(action(live, tr("重新检测"), Cmd::Components, false, cx));

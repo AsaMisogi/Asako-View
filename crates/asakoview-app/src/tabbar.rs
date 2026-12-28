@@ -14,6 +14,55 @@ pub(crate) use layout::{StripLayout, TitleMetrics};
 pub const SETTINGS_TITLE: f32 = 36.;
 const LEFT: f32 = 45.;
 const GHOST: f32 = 200.;
+
+impl extensions::TabLook {
+    /// 只轻染当前状态的底色，保留主题原有的正文、悬停和选中对比。
+    fn background(&self, base: gpui::Rgba) -> gpui::Rgba {
+        self.tint.map_or(base, |tint| {
+            let dark = gpui::Hsla::from(base).l < 0.5;
+            mix(base, tint, if dark { 0.13 } else { 0.08 })
+        })
+    }
+
+    /// 徽章只占分配给它的宽度。字形特别宽时由 GPUI 截断，不挤压关闭热区。
+    fn badge(&self, t: Theme, width: f32, compact: bool) -> Option<Div> {
+        let text = self.badge.as_ref()?;
+        let accent = self.accent.unwrap_or(t.accent);
+        let height = if compact { 12. } else { 16. };
+        Some(
+            row()
+                .flex_none()
+                .justify_center()
+                .h(px(height))
+                .max_w(px(width))
+                .px(px(if compact { 3. } else { 4. }))
+                .rounded(px(5.))
+                .bg(mix(t.surface, accent, 0.16))
+                .text_color(t.ink)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(if compact { 9. } else { 10. }))
+                .line_height(px(height))
+                .child(div().min_w_0().truncate().child(text.clone())),
+        )
+    }
+
+    /// 44px 细轨和拥挤的横签将徽章移到图标正下方，右上角留给 6px 状态点。
+    fn strip_icon(&self, t: Theme, active: bool, compact: bool) -> Div {
+        let color = if active { t.accent } else { t.muted };
+        if compact && let Some(badge) = self.badge(t, 30., true) {
+            return col()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(30.))
+                .gap(px(1.))
+                .child(self.icon(13., color))
+                .child(badge);
+        }
+        self.icon(15., color)
+    }
+}
+
 #[derive(Default)]
 pub struct TabUi {
     // 每个水平栏保留自己的滚动位置；竖签仍用窗口唯一的 strip。
@@ -128,6 +177,7 @@ impl WorkspaceWindow {
     ) -> Div {
         let t = colors(cx, self.preferences(cx));
         let tab = tab(cx, d.id);
+        let look = self.tab_look(d.id, cx);
         let v = self.ui.detach.to(f32::from(d.detach), 125, frame);
         let target = app(cx).tab_dock.filter(|target| target.tab_id == d.id);
         let column = target.and_then(|t| t.column);
@@ -145,9 +195,9 @@ impl WorkspaceWindow {
             })
             .w(px(GHOST))
             .h(px(if column.is_some() { 34. } else { 34. + 32. * v }))
-            .bg(t.elevated)
+            .bg(look.background(t.elevated))
             .border_1()
-            .border_color(mix(t.line, t.accent, 0.7))
+            .border_color(mix(t.line, look.accent.unwrap_or(t.accent), 0.7))
             .rounded(px(9.))
             .shadow_lg()
             .opacity(0.96)
@@ -158,14 +208,15 @@ impl WorkspaceWindow {
                     .h(px(32.))
                     .px(px(12.))
                     .gap(px(8.))
-                    .child(icon(tab.icon(), 16.).text_color(t.accent))
+                    .child(look.icon(16., t.accent))
                     .child(
                         div().flex_1().min_w_0().truncate().child(
                             d.bundle
                                 .and_then(|g| self.nav.groups.group(g))
-                                .map_or_else(|| tab.title(), |g| g.title.clone()),
+                                .map_or_else(|| look.title(tab), |g| g.title.clone()),
                         ),
                     )
+                    .children(look.badge(t, 54., false))
                     .when(tab.dirty(&app(cx).notes), |row| {
                         row.child(self.dirty_dot(t, smoke::GHOST_DOT, cx))
                     }),
@@ -694,7 +745,7 @@ impl WorkspaceWindow {
                     .min_w_0()
                     .truncate()
                     .text_size(ui_size(12.))
-                    .child(s.title()),
+                    .child(self.tab_look(id, cx).title(s)),
             );
             if s.dirty(&app(cx).notes) {
                 name = name.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx));

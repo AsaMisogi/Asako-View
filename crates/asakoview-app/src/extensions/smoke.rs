@@ -79,6 +79,7 @@ title="Surface"
 page="index.html"
 extensions=["mesh","txt"]
 handler="echo"
+tab_style={badge="EX"}
 [[views]]
 id="side"
 title="Inspector"
@@ -153,7 +154,12 @@ fn online(ctx) {
 const app=window.chrome.webview;
 let opened=false;
 app.addEventListener("message",async ({data:m})=>{
-  if(m.type==="init" && m.launch?.part===42) app.postMessage({type:"set_title",title:"零件 42"});
+  if(m.type==="init" && m.launch?.part===42) {
+    if(!m.capabilities?.tab_style) return;
+    app.postMessage({type:"set_title",title:"零件 42"});
+    asako.setTabStyle({title:"图纸 · 42",icon:"book",accent:'#306AC5',tint:'#5296EC',badge:"12",dot:'#16A472'});
+    asako.setTabStyle({icon:null});
+  }
   if(m.type==="init" && m.file) {
     if (m.file.name.endsWith("MESH")) {
       if (!m.capabilities?.dynamic_gallery || !m.capabilities.read_asset) return;
@@ -484,6 +490,17 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                     }
                     3=>{
                         if v.nav.tabs.len()!=2 || tab(cx,v.nav.tabs[1]).title()!="零件 42" {return Ok(false);}
+                        let look = v.tab_look(v.nav.tabs[1],cx);
+                        let original = v.tab_look(v.nav.tabs[0],cx);
+                        ensure!(original.badge.as_deref()==Some("EX") && original.accent.is_none());
+                        // 第二签的 icon:null 必须恢复同一插件的路径，不能丢掉上一帧的其他字段。
+                        let mut expected = original;
+                        expected.title = Some("图纸 · 42".into());
+                        expected.badge = Some("12".into());
+                        expected.accent = Some(rgb(0x306AC5));
+                        expected.dot = Some(rgb(0x16A472));
+                        expected.tint = Some(rgb(0x5296EC));
+                        if look != expected {return Ok(false);}
                         ensure!(v.extensions.mounts.len()==3);
                         let ext=v.chrome.ext_l.ok_or_else(||anyhow::anyhow!("侧面板未分配空间"))?;
                         ensure!(ext.x+ext.w<=v.chrome.pane_host.x && v.chrome.content.w>0.);

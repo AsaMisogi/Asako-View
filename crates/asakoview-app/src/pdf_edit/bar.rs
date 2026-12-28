@@ -9,6 +9,49 @@ pub enum Menu {
     Color,
     Fill,
 }
+/// PDF 编辑键位分发结果：Consumed 拦截传播；PassToIme 放行给系统字符/IME 输入且不落入下层单键快捷键；Ignored 交还窗口。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyOutcome {
+    Consumed,
+    PassToIme,
+    Ignored,
+}
+/// 文本框和导出页码框走同一个分流。Windows GPUI 0.3 在 KeyDown 返回 propagate 后
+/// 才 TranslateMessage → WM_CHAR → replace_text_in_range。不要在这里再插入 key_char；
+/// 即使小键盘/死键没有 key_char，字符也只能由系统提交。AltGr 可能表现为 Ctrl+Alt。
+pub(super) fn box_key(k: &Keystroke, composing: bool) -> KeyOutcome {
+    use KeyOutcome::*;
+    let key = k.key.as_str();
+    if composing || (k.modifiers.alt && k.key_char.is_some()) {
+        PassToIme
+    } else if k.modifiers.platform || k.modifiers.alt {
+        Ignored
+    } else if k.modifiers.control {
+        if matches!(key, "a" | "c" | "v" | "x" | "enter" | "z" | "y" | "s") {
+            Consumed
+        } else {
+            Ignored
+        }
+    } else if matches!(
+        key,
+        "escape"
+            | "enter"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "up"
+            | "down"
+    ) {
+        Consumed
+    } else {
+        PassToIme
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
     Done,
@@ -53,6 +96,7 @@ fn button(
         Action::History(false) => tr("撤销"),
         Action::History(true) => tr("重做"),
         Action::Save => tr("保存"),
+        Action::Accept => tr("确认修改 · Ctrl+Enter"),
         Action::Blank(0) => tr("空白页 · 同当前尺寸"),
         Action::Move(-1) => tr("上移一页"),
         Action::Move(_) => tr("下移一页"),
@@ -122,7 +166,7 @@ impl WorkspaceWindow {
         let slim = f32::from(w.viewport_size().width) < 800.;
         let mut bar = row().h(px(42.)).px_2().gap(px(3.)).flex_none();
         let actions = [
-            (tr("完成"), "check", Done, true),
+            (tr("返回"), "prev", Done, false),
             (tr("选择/改字"), "select", Tool(false), !e.add),
             (tr("添加文字"), "plus", Tool(true), e.add),
             (tr("页面"), "file", Menu(self::Menu::Pages), false),
@@ -155,7 +199,7 @@ impl WorkspaceWindow {
                 let tiny = slim && matches!(i, 4..=6);
                 let b = button(
                     if tiny { "" } else { label },
-                    if !tiny && slim { "" } else { glyph },
+                    if !tiny && slim && i != 0 { "" } else { glyph },
                     act,
                     on,
                     cx,
@@ -178,6 +222,14 @@ impl WorkspaceWindow {
         if let Some(a) = &e.active {
             let b = &a.item.bx;
             let style = &b.style;
+            let cover = matches!(a.item.mode, PdfReplaceMode::OverlayCover { .. });
+            let tag = if a.item.anchor.is_none() {
+                tr("新建文本框")
+            } else if cover {
+                tr("覆盖改字")
+            } else {
+                tr("编辑原文")
+            };
             let mut p = row()
                 .id("pdf-box-tools")
                 .overflow_x_scroll()
@@ -186,7 +238,23 @@ impl WorkspaceWindow {
                 .px_2()
                 .gap_1()
                 .bg(t.chrome)
+                .border_t_1()
+                .border_color(t.line)
+                .child(
+                    row()
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .mr_1()
+                        .rounded_full()
+                        .bg(t.soft)
+                        .text_color(t.accent)
+                        .text_size(ui_size(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tag),
+                )
                 .child(button(tr("确认"), "check", Accept, true, cx))
+                .child(line(t))
                 .child(button(
                     style.family.clone(),
                     "",
@@ -197,6 +265,7 @@ impl WorkspaceWindow {
                 .child(button("", "minus", Size(-1), false, cx))
                 .child(format!("{:.1} pt", style.size_pt))
                 .child(button("", "plus", Size(1), false, cx))
+                .child(line(t))
                 .child(button("B", "", Bold, style.bold, cx).font_weight(FontWeight::BOLD))
                 .child(
                     button(tr("文字颜色"), "", Menu(self::Menu::Color), false, cx).child(
@@ -218,8 +287,9 @@ impl WorkspaceWindow {
                     cx,
                 ));
             if a.item.anchor.is_some() {
-                let cover = matches!(a.item.mode, PdfReplaceMode::OverlayCover { .. });
-                p = p.child(button(tr("覆盖改字"), "", Cover, cover, cx));
+                p = p
+                    .child(line(t))
+                    .child(button(tr("覆盖改字"), "", Cover, cover, cx));
                 if cover {
                     p = p.child(button(
                         tr("遮罩底色"),
@@ -230,7 +300,13 @@ impl WorkspaceWindow {
                     ));
                 }
             }
-            out = out.child(p.child(button(tr("删除框"), "delete", Delete, false, cx)));
+            out = out.child(p.child(line(t)).child(button(
+                tr("删除框"),
+                "delete",
+                Delete,
+                false,
+                cx,
+            )));
         }
         out.opacity(0.5 + 0.5 * self.ui.pdf_tools.value())
     }
@@ -263,7 +339,7 @@ impl WorkspaceWindow {
         {
             tr("覆盖仅遮住原文，原文仍可能被搜索")
         } else if e.active.as_ref().is_some_and(|a| a.item.anchor.is_none()) {
-            tr("拖动上边线移动文本框 · Esc 取消本次修改")
+            tr("拖动顶部把手移动 · 右侧手柄调宽 · Esc 取消")
         } else if !e.add && e.probe.as_ref().is_some_and(|p| p.overlay_recommended) {
             tr("未找到可安全修改的文字。点击页面使用覆盖改字，原文仍可能被搜索。")
         } else {
@@ -516,6 +592,7 @@ impl WorkspaceWindow {
                 if m == self::Menu::Export {
                     self.field = Default::default();
                     self.field.set(&e.page_range);
+                    w.focus(&self.focus, cx);
                     accept(book, false, cx);
                 }
                 self.modal = Modal::PdfPanel(m);
@@ -602,48 +679,66 @@ impl WorkspaceWindow {
         self.pdf_action(action, w, cx);
         true
     }
-    pub fn pdf_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn pdf_key(&mut self, k: &Keystroke, w: &mut Window, cx: &mut Context<Self>) -> KeyOutcome {
         let Some(book) = self.editing_pdf(cx) else {
-            return false;
+            return KeyOutcome::Ignored;
         };
         let key = k.key.as_str();
         if matches!(self.modal, Modal::PdfPanel(_)) {
+            if self.typing() && box_key(k, self.field.is_composing()) == KeyOutcome::PassToIme {
+                return KeyOutcome::PassToIme;
+            }
             if key == "escape" {
                 self.modal = Modal::None;
                 cx.notify();
-                return true;
+                return KeyOutcome::Consumed;
             }
             if !self.typing() {
-                return true;
+                return KeyOutcome::Consumed;
             }
-            if key == "enter" && !self.field.is_composing() {
+            if key == "enter" {
                 self.pdf_action(Action::Export, w, cx);
-                return true;
+                return KeyOutcome::Consumed;
             }
             self.edit_key(key, k.modifiers.control, w, cx);
-            return true;
+            return KeyOutcome::Consumed;
         }
         if self.modal != Modal::None {
-            return false;
+            return KeyOutcome::Ignored;
         }
         let e = session(cx, book);
         if e.busy() {
-            return !k.modifiers.control;
+            return if k.modifiers.control {
+                KeyOutcome::Ignored
+            } else {
+                KeyOutcome::Consumed
+            };
         }
-        if e.active.as_ref().is_some_and(Active::composing) {
-            return true;
+        if let Some(a) = e
+            .active
+            .as_ref()
+            .filter(|a| Some(a.owner) == self.nav.reading())
+        {
+            let outcome = box_key(k, a.composing());
+            if outcome != KeyOutcome::Consumed {
+                return outcome;
+            }
+            if k.modifiers.control && !k.modifiers.alt && key == "enter" {
+                self.pdf_action(Action::Accept, w, cx);
+                return KeyOutcome::Consumed;
+            }
         }
         if key == "escape" {
             if e.active.is_some() {
-                clear_live(book, cx);
                 let e = session_mut(cx, book);
                 e.active = None;
+                e.cursor = CursorHint::Default;
                 e.touch();
                 cx.refresh_windows()
             } else {
                 self.pdf_action(Action::Done, w, cx)
             }
-            return true;
+            return KeyOutcome::Consumed;
         }
         if k.modifiers.control && matches!(key, "z" | "y" | "s") {
             let act = match key {
@@ -652,8 +747,8 @@ impl WorkspaceWindow {
                 _ => Action::History(key == "y" || k.modifiers.shift),
             };
             self.pdf_action(act, w, cx);
-            return true;
+            return KeyOutcome::Consumed;
         }
-        self.box_key(book, k, w, cx)
+        self.edit_box_key(book, k, w, cx)
     }
 }

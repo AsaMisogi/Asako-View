@@ -38,7 +38,7 @@ impl WorkspaceWindow {
             .iter()
             .filter_map(|&id| {
                 let item = tab(cx, id);
-                let title = item.title();
+                let title = self.tab_look(id, cx).title(item);
                 let group = self
                     .nav
                     .groups
@@ -299,6 +299,8 @@ impl WorkspaceWindow {
             .border_color(t.line);
         for (i, (id, title, detail)) in self.matches_tabs(cx).into_iter().enumerate() {
             let entry = tab(cx, id);
+            let look = self.tab_look(id, cx);
+            let hover = look.background(t.line);
             let color = self
                 .nav
                 .groups
@@ -314,9 +316,10 @@ impl WorkspaceWindow {
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(i == self.choice, |r| r.bg(t.soft))
-                    .hover(move |r| r.bg(t.line))
-                    .child(icon(entry.icon(), 16.).text_color(color))
+                    .when(look.tint.is_some(), |r| r.bg(look.background(t.elevated)))
+                    .when(i == self.choice, |r| r.bg(look.background(t.soft)))
+                    .hover(move |r| r.bg(hover))
+                    .child(look.icon(16., color))
                     .child(
                         col()
                             .flex_1()
@@ -332,6 +335,7 @@ impl WorkspaceWindow {
                                 )
                             }),
                     )
+                    .children(look.badge(t, 90., false))
                     .when(entry.dirty(&app(cx).notes), |r| {
                         r.child(div().size(px(7.)).rounded_full().bg(t.accent))
                     })
@@ -383,7 +387,7 @@ impl WorkspaceWindow {
                     .max_w(px(380.))
                     .p_2()
                     .text_size(ui_size(12.))
-                    .child(vertical::tab_info(tab(cx, id), cx)),
+                    .child(vertical::tab_info(tab(cx, id), &self.tab_look(id, cx), cx)),
             );
         }
         let (n, _) = self.tab_ui.notice?;

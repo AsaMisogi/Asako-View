@@ -989,15 +989,7 @@ impl AppState {
                 .filter_map(TabEntry::pdf)
                 .any(|s| s.meta.id == document)
         {
-            let mut images = a.cache.lru.remove_where(|k| k.0.document == document);
-            if let Some(img) = a
-                .notes
-                .edits
-                .get_mut(&document)
-                .and_then(|e| e.preview.take())
-            {
-                images.push(img);
-            }
+            let images = a.cache.lru.remove_where(|k| k.0.document == document);
             a.notes.close(document);
             drop(a.engine.as_ref().unwrap().close(document));
             release(images, w, cx);
@@ -1036,10 +1028,20 @@ pub(crate) fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
 
 /// 同页不同档共用纸面；用与画布相同的顺序保护切档期间的旧底图。
 pub fn other_bases(key: Key) -> impl Iterator<Item = Key> {
-    BASE_TIERS
-        .into_iter()
-        .rev()
-        .map(move |long_edge| {
+    // 从目标档向两侧探测，同距离优先大一档；不为一次缺图分配或排序候选表。
+    let pivot = BASE_TIERS
+        .iter()
+        .position(|&long_edge| key.0.layer == Layer::Base { long_edge })
+        .unwrap_or(BASE_TIERS.len());
+    (1..=BASE_TIERS.len())
+        .flat_map(move |step| {
+            [
+                BASE_TIERS.get(pivot + step),
+                pivot.checked_sub(step).map(|i| &BASE_TIERS[i]),
+            ]
+        })
+        .flatten()
+        .map(move |&long_edge| {
             Key(
                 RasterKey {
                     layer: Layer::Base { long_edge },
@@ -1048,7 +1050,6 @@ pub fn other_bases(key: Key) -> impl Iterator<Item = Key> {
                 key.1,
             )
         })
-        .filter(move |k| *k != key)
 }
 
 /// 各窗保留最后一次实际显示的计划。同级按各栏的中心距离名次轮流取，

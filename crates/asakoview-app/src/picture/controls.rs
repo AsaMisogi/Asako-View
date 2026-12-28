@@ -298,57 +298,67 @@ impl WorkspaceWindow {
             .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
                 "时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。",
             )));
-        card = card.child(
-            row().justify_between().child(tr("图片底栏")).child(
-                row()
-                    .gap_1()
-                    .child(
-                        chip("picture-floating", tr("悬浮"), !p.classic_bar, t).on_click(
-                            cx.listener(|_, _, _, cx| set_pref(cx, |p| p.classic_bar = false)),
-                        ),
-                    )
-                    .child(
-                        chip("picture-classic", tr("经典"), p.classic_bar, t).on_click(
-                            cx.listener(|_, _, _, cx| set_pref(cx, |p| p.classic_bar = true)),
-                        ),
-                    ),
+        // 只改新标签的默认排布。三个分段共用渲染和动画，点击仍经过设置继承逻辑。
+        let mut margin = Some(fit_margin);
+        let options = [
+            (tr("图片底栏"), [tr("悬浮"), tr("经典")], p.classic_bar),
+            (
+                tr("图片布局"),
+                [tr("单页"), tr("双页")],
+                p.layout == PageLayoutMode::Double,
             ),
-        );
-        // 这里只改新标签的默认排布；工具栏切换只影响正在阅读的那份。
-        let mut layout = row().gap_1();
-        for (mode, label) in [
-            (PageLayoutMode::Single, tr("单页")),
-            (PageLayoutMode::Double, tr("双页")),
-        ] {
-            layout = layout.child(
-                chip(format!("picture-{mode:?}"), label, mode == p.layout, t).when(live, |r| {
-                    r.on_click(cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.layout = mode)))
-                }),
-            );
+            (
+                tr("双页顺序"),
+                [tr("左 → 右"), tr("右 → 左")],
+                p.order == SpreadOrder::RightToLeft,
+            ),
+        ];
+        for (i, (title, labels, second)) in options.into_iter().enumerate() {
+            let phase = self.ui.image_choices[i].value();
+            let mut segment = overlays::fixed_segment(96., phase, t);
+            for (k, label) in labels.into_iter().enumerate() {
+                let on = second == (k == 1);
+                segment = segment.child(
+                    row()
+                        .id(("picture-pref", i * 2 + k))
+                        .w(px(96.))
+                        .h(px(28.))
+                        .flex_none()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .text_size(ui_size(12.))
+                        .text_color(mix(
+                            t.ink,
+                            t.accent,
+                            if k == 0 { 1. - phase } else { phase },
+                        ))
+                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(label)
+                        .when(live && !on, |b| {
+                            b.cursor_pointer()
+                                .hover(move |d| d.text_color(t.accent))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    set_pref(cx, |p| match i {
+                                        0 => p.classic_bar = k == 1,
+                                        1 => {
+                                            p.layout =
+                                                [PageLayoutMode::Single, PageLayoutMode::Double][k]
+                                        }
+                                        _ => {
+                                            p.order =
+                                                [SpreadOrder::LeftToRight, SpreadOrder::RightToLeft]
+                                                    [k]
+                                        }
+                                    })
+                                }))
+                        }),
+                );
+            }
+            card = card.child(row().justify_between().child(title).child(segment));
+            if i == 0 {
+                card = card.children(margin.take());
+            }
         }
-        let mut order = row().gap_1();
-        for (direction, label) in [
-            (SpreadOrder::LeftToRight, tr("左 → 右")),
-            (SpreadOrder::RightToLeft, tr("右 → 左")),
-        ] {
-            order = order.child(
-                chip(
-                    format!("picture-{direction:?}"),
-                    label,
-                    direction == p.order,
-                    t,
-                )
-                .when(live, |r| {
-                    r.on_click(
-                        cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.order = direction)),
-                    )
-                }),
-            );
-        }
-        card = card
-            .child(fit_margin)
-            .child(row().justify_between().child(tr("图片布局")).child(layout))
-            .child(row().justify_between().child(tr("双页顺序")).child(order));
         for (title, pref, enabled) in [
             (
                 tr("双页首页独立成页"),
@@ -464,8 +474,11 @@ impl WorkspaceWindow {
         let span = track::floating_span(width);
         row()
             .absolute()
-            .left(px(self.chrome.content.x))
-            .right(px(self.chrome.right()))
+            .when(self.split.is_some(), |r| r.left_0().right_0())
+            .when(self.split.is_none(), |r| {
+                r.left(px(self.chrome.content.x))
+                    .right(px(self.chrome.right()))
+            })
             .justify_center()
             .child(self.picture_hud(id, span, cx))
     }
@@ -492,6 +505,14 @@ impl WorkspaceWindow {
         let arrows = span >= chip_width + 94.;
         // 两侧各占剩余宽度的一半。无论尺寸标签、缩放按钮是否可见，
         // 中间翻页组的几何中心始终对准内容视口（不含文件树）。
+        let button = |glyph, hint, cmd, on, cx: &Cx| {
+            let key = if self.split.is_some() {
+                anim::IconId("picture-hud", glyph, id)
+            } else {
+                anim::IconId("toolbar", glyph, 0)
+            };
+            self.button_in(key, hint, cmd, on, cx)
+        };
         let navigation = row()
             .flex_none()
             .gap_1()
@@ -499,9 +520,9 @@ impl WorkspaceWindow {
             .rounded(px(14.))
             .when(arrows, |b| {
                 b.child(if rtl {
-                    self.button("prev", tr("下一张"), Cmd::Next, false, cx)
+                    button("prev", tr("下一张"), Cmd::Next, false, cx)
                 } else {
-                    self.button("prev", tr("上一张"), Cmd::Prev, false, cx)
+                    button("prev", tr("上一张"), Cmd::Prev, false, cx)
                 })
             })
             .child(
@@ -532,9 +553,9 @@ impl WorkspaceWindow {
             )
             .when(arrows, |b| {
                 b.child(if rtl {
-                    self.button("next", tr("上一张"), Cmd::Prev, false, cx)
+                    button("next", tr("上一张"), Cmd::Prev, false, cx)
                 } else {
-                    self.button("next", tr("下一张"), Cmd::Next, false, cx)
+                    button("next", tr("下一张"), Cmd::Next, false, cx)
                 })
             });
         let mut left = row()
@@ -542,14 +563,14 @@ impl WorkspaceWindow {
             .min_w_0()
             .gap(px(3.))
             .when(width > 330., |b| {
-                b.child(self.button(
+                b.child(button(
                     "turn-left",
                     tr("逆时针旋转视图"),
                     Cmd::PictureTool(Tool::Left),
                     false,
                     cx,
                 ))
-                .child(self.button(
+                .child(button(
                     "rotate",
                     tr("顺时针旋转视图"),
                     Cmd::Rotate,
@@ -569,7 +590,7 @@ impl WorkspaceWindow {
         }
         left = left
             .when(width > 410., |b| {
-                b.child(line(t)).child(self.button(
+                b.child(line(t)).child(button(
                     "fit",
                     tr("适应窗口|Ctrl+2"),
                     Cmd::Fit(false),
@@ -578,7 +599,7 @@ impl WorkspaceWindow {
                 ))
             })
             .when(width > 495., |b| {
-                b.child(self.button(
+                b.child(button(
                     "width",
                     tr("适应宽度|Ctrl+1"),
                     Cmd::Fit(true),
@@ -587,7 +608,7 @@ impl WorkspaceWindow {
                 ))
             })
             .when(width > 555., |b| {
-                b.child(self.button(
+                b.child(button(
                     "actual",
                     tr("实际大小|Ctrl+0"),
                     Cmd::Zoom(1.),
@@ -602,7 +623,7 @@ impl WorkspaceWindow {
         };
         // 悬浮栏最多 628px。状态入口只用空余宽度，优先保证翻页组几何中心；
         // 有贡献时缩放值仍可点击，收起两侧另有快捷键的加减按钮。
-        let status = (width >= 580.)
+        let status = (width >= 580. && self.nav.reading() == Some(id))
             .then(|| self.status_action(id, cx))
             .flatten();
         let steps = width
@@ -619,7 +640,13 @@ impl WorkspaceWindow {
             .justify_end()
             .gap(px(2.))
             .when(steps, |b| {
-                b.child(self.button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8), false, cx))
+                b.child(button(
+                    "minus",
+                    tr("缩小|Ctrl+-"),
+                    Cmd::Scale(0.8),
+                    false,
+                    cx,
+                ))
             })
             .when(width > 490., |b| {
                 b.child(
@@ -630,14 +657,20 @@ impl WorkspaceWindow {
                 )
             })
             .when(steps, |b| {
-                b.child(self.button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25), false, cx))
+                b.child(button(
+                    "plus",
+                    tr("放大|Ctrl+="),
+                    Cmd::Scale(1.25),
+                    false,
+                    cx,
+                ))
             });
         if let Some(action) = status {
             right = right.child(action);
         }
         if !classic && !compact {
             let pinned = p.prefs.pinned_bar;
-            right = right.child(self.button(
+            right = right.child(button(
                 if pinned { "padlock" } else { "unlocked" },
                 if pinned {
                     tr("解锁底栏")
@@ -650,8 +683,13 @@ impl WorkspaceWindow {
             ));
         }
         if !compact {
-            right =
-                right.child(self.button("collapse", tr("收起底栏"), Cmd::DismissHud, false, cx));
+            right = right.child(button(
+                "collapse",
+                tr("收起底栏"),
+                Cmd::DismissHud,
+                false,
+                cx,
+            ));
         }
         let bar = row()
             .w_full()

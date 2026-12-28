@@ -1,6 +1,8 @@
 //! 仅供隔离测试。真实签名、PE 版本、进程交接和回执均走发布实现，不读取阅读器偏好。
 use anyhow::{Context, Result, ensure};
-use asakoview_update::{DownloadChoice, ReadyKind, publish, run_helper, started};
+use asakoview_update::{
+    DownloadChoice, InstallKind, ReadyKind, UpdatePlan, publish, run_helper, started,
+};
 use std::{env, fs, path::PathBuf};
 
 fn main() -> Result<()> {
@@ -14,14 +16,41 @@ fn main() -> Result<()> {
     let command = args.next();
     let mut path = || args.next().map(PathBuf::from).context("缺少测试路径");
     match command.as_deref().and_then(|s| s.to_str()) {
-        Some("pack") => {
-            let bases = args.map(PathBuf::from).collect::<Vec<_>>();
-            publish::build_many(&root, &root.join("package"), v, None, &bases, None)?;
+        Some(mode @ ("pack" | "verify")) => {
+            let base = args.next().map(PathBuf::from);
+            ensure!(args.next().is_none(), "仅允许指定一个上一版");
+            let package = root.join("package");
+            if mode == "pack" {
+                publish::build(&root, &package, v, base.as_deref())?;
+            } else {
+                publish::verify_release(&package, base.as_deref(), &[])?;
+            }
         }
         Some("finalize") => publish::finalize(&root.join("package"), &path()?)?,
-        Some("verify") => {
-            let bases = args.map(PathBuf::from).collect::<Vec<_>>();
-            publish::verify_many(&root.join("package"), None, &bases, None)?;
+        Some(mode @ ("expect-portable" | "expect-setup" | "expect-manual")) => {
+            // 只查看下载前的推荐计划，不能强选 Full 来掩盖错误的增量报价。
+            let offer = publish::offline_offer(&path()?)?;
+            let plan = offer.plan(DownloadChoice::Recommended);
+            ensure!(
+                offer.patch_size.is_none()
+                    && matches!(
+                        (mode, offer.kind, plan),
+                        (
+                            "expect-portable",
+                            InstallKind::PortableWritable,
+                            Some(UpdatePlan::FullPortable(_))
+                        ) | (
+                            "expect-setup",
+                            InstallKind::Installed,
+                            Some(UpdatePlan::FullSetup(_))
+                        ) | (
+                            "expect-manual",
+                            InstallKind::Installed,
+                            Some(UpdatePlan::ManualDownload(_))
+                        )
+                    ),
+                "下载前未按预期选中完整包：{plan:?}"
+            );
         }
         Some(mode @ ("upgrade" | "full" | "check-setup")) => {
             let choice = if mode == "upgrade" {

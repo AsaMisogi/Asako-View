@@ -1,4 +1,4 @@
-//! 缩放只改变贴图在屏幕上的大小，缓存键只在跨过半个倍频程时变化。
+//! 缩放时复用贴图。底图按屏幕物理长边分档，高清瓦片每半个倍频程换级。
 //! 网格坐标是物理像素；切勿将按 DPI 放大的整页尺寸当作待分配的位图尺寸。
 use crate::{DocumentId, PageMetrics, TextRect, viewport::Rotation};
 use lru::LruCache;
@@ -13,21 +13,22 @@ use std::{
 
 pub const TILE: u32 = 512;
 pub const BASE_LONG_EDGE: u32 = 1440;
-pub const BASE_TIERS: [u32; 3] = [512, 960, BASE_LONG_EDGE];
+// 在 360 / 512 / 720 / 1024 / 1440 之间各加一档。相邻比最多 1.2，
+// 即使降档要等 10% 回差，区间内最大缩小比也只有 1.2 × 1.05 / 0.9 = 1.4。
+pub const BASE_TIERS: [u32; 9] = [360, 432, 512, 608, 720, 864, 1024, 1216, BASE_LONG_EDGE];
 
-/// 只在缩略阅读时分档。升档严格守住两倍物理采样，降档另留 10% 回差，
-/// 防止缩放动画或跨 DPI 时反复换图；正常倍率不改变原底图与高清瓦片阈值。
-pub fn base_edge(zoom: f64, physical_long: f64, previous: Option<u32>) -> u32 {
-    if zoom >= 0.5 || previous == Some(BASE_LONG_EDGE) && zoom > 0.45 {
-        return BASE_LONG_EDGE;
-    }
-    for edge in [512, 960] {
+/// physical_long 已含 zoom 和 DPI，不能再按倍率单独设门槛。只申请满足
+/// 5% 余量的最小一档；缩小时须再越过回差线，避免动画在边界反复派工。
+/// 低于最小档仍复用 360，超过底图上限的细节交给 visible_tiles。
+pub fn base_edge(_zoom: f64, physical_long: f64, previous: Option<u32>) -> u32 {
+    let target = physical_long * 1.05;
+    for edge in BASE_TIERS {
         let margin = if previous.is_some_and(|old| old > edge) {
             0.9
         } else {
             1.
         };
-        if physical_long * 2. <= edge as f64 * margin {
+        if target <= edge as f64 * margin {
             return edge;
         }
     }
@@ -36,15 +37,28 @@ pub fn base_edge(zoom: f64, physical_long: f64, previous: Option<u32>) -> u32 {
 
 #[test]
 fn tiny_base_has_sampling_margin_and_hysteresis() {
-    assert_eq!(base_edge(0.1, 90., None), 512);
-    assert_eq!(base_edge(0.3, 256., Some(512)), 512);
-    assert_eq!(base_edge(0.3, 257., Some(512)), 960);
-    assert_eq!(base_edge(0.3, 250., Some(960)), 960);
-    assert_eq!(base_edge(0.3, 226., Some(960)), 512);
-    assert_eq!(base_edge(0.35, 481., Some(960)), 1440);
-    assert_eq!(base_edge(0.35, 450., Some(1440)), 1440);
-    assert_eq!(base_edge(0.35, 410., Some(1440)), 960);
-    assert_eq!(base_edge(1., 200., Some(512)), 1440);
+    assert_eq!(base_edge(0.1, 90., None), 360);
+    assert_eq!(base_edge(0.5, 450., None), 512);
+    assert_eq!(base_edge(0.85, 800., None), 864);
+    assert_eq!(base_edge(1., 800., None), 864);
+    assert_eq!(base_edge(0.3, 2000., None), BASE_LONG_EDGE);
+    for pair in BASE_TIERS.windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        let up = f64::from(lo) / 1.05;
+        let down = up * 0.9;
+        assert_eq!(base_edge(0.6, up - 1., Some(lo)), lo);
+        assert_eq!(base_edge(0.6, up + 1., Some(lo)), hi);
+        assert_eq!(base_edge(0.6, up - 1., Some(hi)), hi);
+        assert_eq!(base_edge(0.6, down + 1., Some(hi)), hi);
+        assert_eq!(base_edge(0.6, down - 1., Some(hi)), lo);
+    }
+    for previous in [None, Some(360), Some(1440)] {
+        for px in 360..=1440 {
+            let physical = f64::from(px);
+            let ratio = f64::from(base_edge(0.5, physical, previous)) / physical;
+            assert!((1.0..=1.42).contains(&ratio), "{px} {previous:?}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

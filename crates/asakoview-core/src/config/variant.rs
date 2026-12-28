@@ -427,6 +427,7 @@ impl Workspace {
             self.prefs.tabs = ordinary.tabs;
             self.prefs.pictures.fit_margin = ordinary.pictures.fit_margin;
             self.prefs.markdown_limit_images = ordinary.markdown_limit_images;
+            self.prefs.ebook_engine = ordinary.ebook_engine;
             self.prefs.workbench.clone_from(&ordinary.workbench);
             let old = Snapshot::read(&self.prefs)?;
             let parent = Snapshot::read(ordinary)?;

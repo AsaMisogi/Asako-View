@@ -10,7 +10,7 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 
 - **启动自动检查与一键提醒**：常规启动 2 秒后会在后台静默检查一次是否有新版本（可在设置中关闭「启动时检查更新」，随时手动点击「检查更新」；`--safe-mode` 安全模式下不自动检查；历史旧更新目录的本地清理与联网开关解耦，关闭自动检查仍会清理已完成或过期的本地暂存）。若发现新版本，**首页**与**窗口标题栏**会直接出现醒目的「查看更新」按钮，点击即可一键跳转到「设置 → 关于」更新界面；检查只拉取版本信息，**不会未经允许自动下载或替换程序**。
 - **自由选择下载线路**：支持 **国内优先**（默认优先通过公开加速代理 `gh-proxy.org` 下载，连接或校验失败自动切回 GitHub）、**仅国内镜像** 和 **仅 GitHub** 三种策略。
-- **任意版本签名增量更新（1.4.0 起）**：采用独立签名的新版清单 `update-v2.json`（同时保留 `update.json` 兼容 1.3.3 等老版本），每次发布自动为全部同钥历史正式版本生成直达最新版的 BSDIFF40 补丁。客户端按**单文件哈希**独立决策「原样复用 / 打补丁 / 补单件」，未变动的运行库免重复下载，也不再因单个文件差异导致主程序失去增量更新能力；重建采用流式落盘并在全链路保留取消检查点。
+- **上一版优先增量，跨版也能直接升级**：从上一正式版更新时，如果本地文件与补丁基线匹配且更省流量，程序只下载一份补丁。跳过了上一版、缺少 DLL 或许可文件、补丁不适用时，程序会在下载前推荐完整包，不必逐版升级。仍可主动选择完整更新。
 - **安装版与便携版完整包清晰分流**：
   - **安装版**：选择完整更新时直接下载并核验签名清单绑定的官方 `AsakoView-vX.Y.Z-Setup-x64.exe` 安装包，就绪后提供 **重启并安装更新**（通过受控无冲突升级模式锁定现有安装目录、保留自启与关联偏好并完成安全退出握手）与 **在资源管理器中显示安装包**，绝不再向用户暴露解压出来的临时本体目录。
   - **便携版**：选择完整更新或增量更新后均经流式校验与同卷备份，点击 **退出并原位更新** 安全替换原目录受管文件，不触碰个人设置、插件或文档。
@@ -76,36 +76,46 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 
 ### 私密开发，公开发布
 
-可以在私密仓库阶段完成打包、签名、验签和本地更新演练（`.\scripts\test-update.ps1` 验证便携版，`.\scripts\test-update.ps1 -Installed` 验证系统安装版，后者可能触发 UAC）。正式客户端不带账户、令牌或私钥，默认读取 [最新 Release 的 update.json](https://github.com/AsaMisogi/Asako-View/releases/latest/download/update.json)。未公开、没有正式 Release 或缺少清单时，匿名客户端拿不到更新。不要把私有仓库令牌嵌进程序。
+**要下载哪个？** Release 说明顶部只放两个指向该版本的下载链接：**安装版（推荐）｜便携版**。已安装的用户请到 **设置 → 关于** 检查更新，补丁和 JSON 由程序使用。
 
-**0.12.0 是本签名序列的首个完整基线**，旧的无签名版本需手动换一次。仓库公开后，发布新版本 `vX.Y.Z` 正式 Release 时上传下列附件并设为 Latest（不要用草稿或预发布，不要改文件名）：
+正式 Windows x64 Release 常规上传 **5 个附件**，其中 `P` 是上一公开正式版，`X.Y.Z` 是新版本：
 
-- `AsakoView-vX.Y.Z-Setup-x64.exe`：含系统更新助手的官方安装程序（受 `update-v2.json` 签名校验）。
-- `AsakoView-vX.Y.Z-win64.zip`：便携版完整归档。
-- `update.json`：v1 兼容签名清单（供 1.3.3 及更早同钥客户端升级）。
-- `update-v2.json`：v2 签名清单（含 Setup、便携包、受管文件表、多历史基线直达补丁清单及独立单件）。
-- 全部由 `build-release.ps1` 生成的 `AsakoView-v<Base>-to-vX.Y.Z-*.zip` 多历史基线补丁与受管单件附件。
+| 附件 | 用途 |
+| --- | --- |
+| `AsakoView-vX.Y.Z-Setup-x64.exe` | Windows 安装版，含系统更新助手 |
+| `AsakoView-vX.Y.Z-win64.zip` | Windows 便携版，含完整 PDFium 许可声明 |
+| `AsakoView-vP-to-vX.Y.Z-win64.zip` | 上一版直达的唯一增量包，v1 和 v2 共用 |
+| `update-v2.json` | 签名清单，绑定安装包、便携包、补丁和原始 v1 清单；保留所有受管文件的长度和摘要（当前 23 项），各项 `archive: null`，不再上传单文件 ZIP |
+| `update.json` | v1 兼容签名清单，供旧客户端和旧维护助手使用 |
 
-发布后，用无登录状态访问最新 Release 的 `update-v2.json` 与 `update.json`；在客户端中选「仅 GitHub」检查更新。脚本会自动扫描 `target/packages/` 中所有同钥历史正式目录并生成全部直达补丁（也可通过 `-BaseRelease` 指定 v1 优先基线、通过 `-BaseReleases` 补充额外历史基线目录），且先完成 Inno Setup 编译后再对最终字节统一签名与全路线终检。
+**只发 4 件的情况**：不指定基线、两个核心文件都变了或都没变、许可文件有增删改名或内容变更、差分不小于便携包时，省去补丁（v1 `delta: null`，v2 `deltas: []`）。如本次必须更新安装器组件或维护助手，也请省略基线，并提示用户运行完整安装包。许可变更时，只支持 v1 的老客户端需完整安装或把便携包解压到新目录，旧双文件更新不能替换许可。
+
+1.4.0 起，正式客户端优先读取 [update-v2.json](https://github.com/AsaMisogi/Asako-View/releases/latest/download/update-v2.json)，仅在清单不存在时尝试 [update.json](https://github.com/AsaMisogi/Asako-View/releases/latest/download/update.json)，不会因验签失败降级。v2 按实际文件内容匹配补丁，不只看版本号。0.12.0 是本签名序列的首个完整基线，更早的无签名版本需手动升级一次。私有仓库可以本地演练；正式客户端匿名读取公开发布，不要嵌入令牌或私钥。
+
+### 本地演练
+
+用 `.\scripts\test-update.ps1` 验证便携版，加 `-Installed` 验证安装版，再加 `-Iscc $iscc` 验证完整安装包和五附件（安装版演练可能触发 UAC）。脚本用临时密钥和隔离目录，检查干净的相邻升级、跨版或缺件时的推荐方案，以及升级后的启动回执。
 
 ### 正式签名发布（Windows x64 / PowerShell 7.2+）
-1. 首次在发布机当前用户「个人」证书库准备独立的 RSA 3072 签名证书（用于校验 `update.json` 清单，不同于 Windows Authenticode），并离线妥善备份导出的 PFX 私钥：
+1. 首次在发布机当前用户「个人」证书库准备独立的 RSA 3072 签名证书（用于签署两份更新清单，不同于 Windows Authenticode），并离线妥善备份导出的 PFX 私钥：
    ```powershell
    $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=AsakoView Update Signing v1' `
      -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 `
      -KeyUsage DigitalSignature -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(10)
    $cert.Thumbprint
    ```
-2. 执行 `.\scripts\fetch-pdfium.ps1` 确保 `runtime/pdfium.dll` 和 `runtime/PDFium` 许可证齐备。需要 EXE 安装版时使用 Inno Setup 7（含简中、繁中和日文语言文件），按实际位置指定 ISCC.exe；省略 `-Iscc` 则只打便携和更新包。
+2. 执行 `.\scripts\fetch-pdfium.ps1` 确保 `runtime/pdfium.dll` 和 `runtime/PDFium` 许可证齐备。正式发布使用 Inno Setup 7（含简中、繁中和日文语言文件），按实际位置指定 ISCC.exe；本地只制作便携版时可省略 `-Iscc`，不会生成 Setup。
    ```powershell
    $repo = 'AsaMisogi/Asako-View'
    $iscc = 'C:\Program Files\Inno Setup 7\ISCC.exe'
    $thumb = '证书40位指纹'
-   # 首次基线完整包
+   # 二选一：首次或仅完整发布（4 件）
    .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc
-   # 后续版本（生成完整包 + 与上一版基线的 BSDIFF 增量补丁 + 签名 update.json）
-   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc -BaseRelease 'target/packages/1.0.0'
+   # 后续版本：指定上一公开正式版的原始目录（有收益时 5 件）
+   .\scripts\build-release.ps1 -Repository $repo -Thumbprint $thumb -Iscc $iscc -BaseRelease 'target/packages/1.6.0'
    ```
+   脚本不扫描 `target/packages/`。只有 `-BaseRelease` 用于制作增量，需提供同仓同钥的原始签名清单与便携 ZIP；不要重编旧源码代替。路径错误或验签、校验失败会停止打包。`-BaseReleases` 仅用于额外核验点名的历史签名和便携包，不增加补丁，也不代替 `-BaseRelease`。
+
    **Windows 11 新右键菜单**：正式安装包另传 `-ShellCertificate <代码签名证书指纹>`。构建机需要 Windows 10/11 SDK，证书位于 `Cert:\CurrentUser\My`，应受目标 Windows 信任。脚本用 MakeAppx 和 SignTool 制作并验证 Edit / Batch 两个稀疏包，共用安装目录中的 `asakoview_shell-X.Y.Z.dll`。不同版本保留各自的 DLL，不抢写旧的 COM 宿主正在使用的文件。应用内增量更新不会更换它，阅读器按已安装的清单定位组件。应用更新清单的签名密钥不用于此用途。
 
    不传此参数时，仅附带开发用清单，适用于已开启开发者模式的本机。安装程序不会启用开发者模式或安装证书。若注册不可用，自动保留经典菜单。首次添加或更新扩展请运行完整安装包；便携 ZIP 和增量更新不包含扩展。
@@ -118,6 +128,7 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 
    回归脚本使用隔离目录，不写入系统安装信息或关联。覆盖首次安装、锁定主程序/维护助手/PDFium、释放后重试，以及 Windows 11 右键组件的新旧版本并存、复用与修复。静默部署前应先退出目标版本；`/VERYSILENT /SUPPRESSMSGBOXES` 遇到占用会在写入前返回退出码 7。测试同时检查重启退出码和安装日志。
 
-3. 产物位于 `target/packages/X.Y.Z/`（含 `AsakoView-vX.Y.Z-win64.zip`、可选安装包、可选差分包及 `update.json`），核验后上传至对应 `vX.Y.Z` GitHub Release。
+3. 脚本先构建最终安装包，依次签署 v1 和绑定其原件的 v2，再验签、逐项解包、还原已声明的补丁并核对目录是否多件或漏件。通过后才移交到 `target/packages/X.Y.Z/`，不会自动上传。
+4. 先在对应 `vX.Y.Z` 的 Release 草稿上传该目录内的全部附件，不改名。核对齐全后发布为正式 Latest；GitHub 自动提供的两份源码归档不计入自上传件数。用未登录窗口确认两份清单及其引用可下载，并在客户端选「仅 GitHub」检查更新。**不要回删历史 Release 的附件**，旧客户端可能仍在按旧清单下载。
 
 </details>

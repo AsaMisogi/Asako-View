@@ -176,6 +176,58 @@ pub enum Dock {
     Right,
 }
 
+/// 与扩展栏共用同一条路径白名单。宿主只把 d 嵌进自己的 SVG，不能传入标签、
+/// 属性或外部资源。内置图标名在宿主的图标表中查找，不作为文件名加载。
+pub fn valid_icon_path(icon: &str) -> bool {
+    icon.len() <= 2048
+        && icon.starts_with(['m', 'M'])
+        && icon
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"mMlLhHvVcCsSqQtTaAzZeE., +-".contains(&b))
+}
+
+pub fn valid_tab_icon(icon: &str) -> bool {
+    valid_icon_path(icon)
+        || (icon.len() <= 96
+            && icon.starts_with(|c: char| c.is_ascii_lowercase())
+            && icon
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+/// 标签不接收 CSS、透明度或主题变量；由宿主根据当前主题决定混色比例。
+pub fn tab_color(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// 按字符截断而不是按 UTF-8 字节切片，清单和页面消息使用同一个上限。
+pub fn tab_badge(value: &str) -> Result<String> {
+    ensure!(!value.contains(char::is_control), "invalid_badge");
+    Ok(value.trim().chars().take(12).collect())
+}
+
+fn deserialize_badge<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| tab_badge(&s).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct TabStyle {
+    #[serde(default)]
+    pub accent: Option<String>,
+    #[serde(default)]
+    pub tint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_badge")]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub dot: Option<String>,
+}
+
 /// 视图只登记一个本地入口。宿主决定何时创建画面，只有用户能选择默认主页。
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct View {
@@ -184,6 +236,11 @@ pub struct View {
     pub id: String,
     pub title: String,
     pub page: PathBuf,
+    /// 不写则继承插件图标，不影响扩展栏的主按钮。
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub tab_style: Option<TabStyle>,
     #[serde(default)]
     pub location: Location,
     /// 侧栏的建议位置和逻辑像素宽度；实际宽度仍以窗口可用空间为准。
@@ -473,6 +530,39 @@ pub fn scan(root: &Path, disabled: &[String]) -> Result<Vec<Result<Plugin>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_icon_and_tab_style_are_optional_and_bounded() -> Result<()> {
+        let parse = |extra: &str| -> Result<Manifest> {
+            let m = toml::from_str(&format!(
+                "api=2\nid='probe'\nname='Probe'\nversion='1'\n[[views]]\nid='a'\ntitle='A'\npage='a.html'\n{extra}"
+            ))?;
+            crate::validate(&m)?;
+            Ok(m)
+        };
+        let old = parse("")?;
+        assert!(old.views[0].icon.is_none() && old.views[0].tab_style.is_none());
+        let m = parse(
+            "icon='book'\n[views.tab_style]\naccent='#127AcF'\ntint='#ddecff'\ndot='#22AA55'\nbadge='一二三四五六七八九十甲乙丙'",
+        )?;
+        let view = &m.views[0];
+        assert_eq!(view.icon.as_deref(), Some("book"));
+        let style = view.tab_style.as_ref().unwrap();
+        assert_eq!(style.badge.as_deref(), Some("一二三四五六七八九十甲乙"));
+        assert_eq!(style.accent.as_deref().and_then(tab_color), Some(0x127acf));
+        assert!(parse("icon='M4 4H20V20H4Z'\ntab_style={badge='EX'}").is_ok());
+        for bad in [
+            "icon='M0 0\" onload=\"x'",
+            "icon='../bad.svg'",
+            "tab_style={accent='112233'}",
+            "tab_style={dot='#12345g'}",
+            "tab_style={tint='#ffffffff'}",
+            "tab_style={badge=\"x\\ny\"}",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn bar_requires_an_active_entry_not_just_installation() -> Result<()> {

@@ -174,6 +174,7 @@ impl WorkspaceWindow {
             && matches!(
                 self.settings_page,
                 SettingsPage::Reading
+                    | SettingsPage::Components
                     | SettingsPage::System
                     | SettingsPage::Appearance
                     | SettingsPage::Mods
@@ -212,6 +213,7 @@ impl WorkspaceWindow {
                 self.settings_page,
                 SettingsPage::Appearance
                     | SettingsPage::Reading
+                    | SettingsPage::Components
                     | SettingsPage::System
                     | SettingsPage::Mods
                     | SettingsPage::Workbench
@@ -742,6 +744,66 @@ impl WorkspaceWindow {
                 tr("适用于文本阅览和 PDF 提取文字　 Ctrl+Alt+[ / ] 微调"),
             ))
     }
+    pub(super) fn ebook_choice(&self, live: bool, cx: &Cx) -> Div {
+        use config::EbookEngine::*;
+        let t = theme(cx);
+        let c = prefs(cx);
+        let phase = self.ui.ebook_choice.value();
+        let width = 108. * c.ui_font_scale.max(1.);
+        let mut choices = fixed_segment(width, phase, t);
+        for (engine, label) in [
+            (Auto, tr("自动")),
+            (Native, tr("原生引擎")),
+            (Calibre, tr("Calibre 排版")),
+        ] {
+            let i = engine as usize;
+            let selected = engine == c.ebook_engine;
+            choices = choices.child(
+                row()
+                    .id(("ebook-engine", i))
+                    .flex_none()
+                    .w(px(width))
+                    .h(px(28.))
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_size(ui_size(12.))
+                    .text_color(mix(
+                        t.ink,
+                        t.accent,
+                        (1. - (phase - i as f32).abs()).max(0.),
+                    ))
+                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(label)
+                    .when(live && !selected, |d| {
+                        d.cursor_pointer()
+                            .hover(move |b| b.text_color(t.accent))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                set_pref_leaf(cx, "ebook_engine", engine);
+                                state(cx).save();
+                                cx.refresh_windows();
+                            }))
+                    }),
+            );
+        }
+        col()
+            .gap_2()
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(tr("电子书引擎"))
+                    .child(choices),
+            )
+            .child(caption(
+                t,
+                match c.ebook_engine {
+                    Auto => tr("打开新书时优先用 Calibre，未安装时用原生引擎。"),
+                    Native => tr("无需安装，正文随窗口重排。支持目录、插图和全文查找。"),
+                    Calibre => tr("固定分页，支持手绘和高亮。首次排版需要 Calibre。"),
+                },
+            ))
+    }
     fn reading_settings(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = prefs(cx);
@@ -817,6 +879,7 @@ impl WorkspaceWindow {
                     ))),
             )
             .child(self.margins(live, viewport, cx))
+            .child(section(t).py_3().child(self.ebook_choice(live, cx)))
             // 与看图卡片内的其它开关使用同一个命令通道；独立设置窗也按所绑定的作用域写入。
             .child(
                 self.picture_settings(

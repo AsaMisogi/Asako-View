@@ -720,6 +720,9 @@ impl WorkspaceWindow {
         else {
             return;
         };
+        if file.borrow().native_ebook() {
+            return;
+        }
         let path = file.borrow().path.clone();
         if file.borrow().saving {
             if !copy {
@@ -807,7 +810,7 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if app(cx).blocked() {
+        if app(cx).blocked() || file.borrow().native_ebook() {
             return;
         }
         let key = file_key(&path);

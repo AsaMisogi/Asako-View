@@ -106,5 +106,9 @@
     if (!(data instanceof ArrayBuffer)) throw new Error("invalid_chunk");
     return data;
   }
-  window.asako = Object.freeze({invoke, readBytes, readAsset, get active() {return active;}});
+  // 单向更新本页，不占用 invoke 配额。空对象或 null 恢复全部，字段为 null 只恢复该字段。
+  function setTabStyle(style) {
+    port.postMessage({type:"tab_style", style});
+  }
+  window.asako = Object.freeze({invoke, readBytes, readAsset, setTabStyle, get active() {return active;}});
 })();

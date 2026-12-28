@@ -42,7 +42,8 @@ impl WorkspaceWindow {
     // 普通窗口的政策尺寸供 ChromeSpec 反求；命中与绘制均消费原生提交的同一进度。
     pub(crate) fn deck_insets(&self, id: TabId, cx: &App) -> (f32, f32) {
         self.deck_bar(id, cx).map_or((0., 0.), |r| {
-            let top = if warning(r, doc(cx, id).current()).is_some() {
+            let s = doc(cx, id);
+            let top = if warning(r, s.current_at(&s.displayed())).is_some() {
                 BAR
             } else {
                 0.
@@ -52,6 +53,9 @@ impl WorkspaceWindow {
     }
     pub fn deck_top(&self, id: TabId, cx: &App) -> f32 {
         self.deck_insets(id, cx).0 * self.frame.open()
+    }
+    pub(crate) fn deck_bottom(&self, id: TabId, cx: &App) -> f32 {
+        self.deck_insets(id, cx).1 * self.frame.open()
     }
     pub fn deck_height(&self, id: TabId, cx: &App) -> f32 {
         let (top, bottom) = self.deck_insets(id, cx);
@@ -87,7 +91,31 @@ impl WorkspaceWindow {
         buttons
     }
     pub fn deck_reader(&self, id: TabId, v: &ViewportState, cx: &Cx) -> Div {
-        let paper = self.reader(id, v, cx);
+        let s = doc(cx, id);
+        let page = s.current_at(v);
+        let count = s.meta.pages.len();
+        let progress = format!("{} / {count}", page + 1);
+        let mut paper = self.reader(id, v, cx);
+        // 备注栏折叠、隐藏或分屏时也能对照课件页码。浮条占用底边时才让开，
+        // 没有额外命中层，拖动画布经过读数不会被截断。
+        if s.deck.is_some() && !s.source.active {
+            let rise = self.hud_for(id).opacity() * 64.;
+            paper = paper.child(
+                row()
+                    .absolute()
+                    .bottom(px(12. + rise))
+                    .right(px(14.))
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded_full()
+                    .bg(rgba(0x18202bc4))
+                    .font_family(mono_family(cx))
+                    .text_size(ui_size(12.))
+                    .text_color(rgb(0xffffff))
+                    .whitespace_nowrap()
+                    .child(progress.clone()),
+            );
+        }
         let open = self.frame.open();
         if open == 0. {
             return paper;
@@ -96,7 +124,6 @@ impl WorkspaceWindow {
             return paper;
         };
         let t = theme(cx);
-        let page = doc(cx, id).current();
         let slide = &reader.copy.info.slides[page];
         let message = warning(reader, page);
         let mut content = div()
@@ -127,6 +154,27 @@ impl WorkspaceWindow {
         }
         let notes = &slide.notes;
         let has = !notes.is_empty();
+        let nav = |cmd, glyph, hint, enabled: bool| {
+            row()
+                .id((glyph, id))
+                .size(px(24.))
+                .flex_none()
+                .rounded_md()
+                .justify_center()
+                .child(icon(glyph, 14.))
+                .aria_label(hint)
+                .when(!enabled, |r| r.opacity(0.35))
+                .when(enabled, |r| {
+                    r.cursor_pointer()
+                        .hover(move |d| d.bg(t.soft))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.focus_pane(id, w, cx);
+                            if this.nav.reading() == Some(id) {
+                                this.act(cmd, w, cx);
+                            }
+                        }))
+                })
+        };
         let mut bar = row()
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .px_2()
@@ -138,6 +186,43 @@ impl WorkspaceWindow {
             .border_color(t.line)
             .bg(t.surface)
             .gap_2()
+            .child(
+                row()
+                    .flex_none()
+                    .text_color(t.ink)
+                    .child(nav(Cmd::Prev, "prev", tr("上一页|PageUp"), page > 0))
+                    .child(
+                        row()
+                            .id(("deck-page", id))
+                            .h(px(24.))
+                            .px_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .font_family(mono_family(cx))
+                            .text_size(ui_size(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .hover(move |d| d.bg(t.soft))
+                            .child(progress)
+                            .tooltip(|_, cx| {
+                                cx.new(|_| Tip::text(format!("{} · Ctrl+G", tr("跳页"))))
+                                    .into()
+                            })
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.focus_pane(id, w, cx);
+                                if this.nav.reading() == Some(id) {
+                                    this.act(Cmd::Go, w, cx);
+                                }
+                            })),
+                    )
+                    .child(nav(
+                        Cmd::Next,
+                        "next",
+                        tr("下一页|PageDown"),
+                        page + 1 < count,
+                    )),
+            )
             .child(
                 row()
                     .id(("speaker", id))
@@ -156,7 +241,8 @@ impl WorkspaceWindow {
                     } else {
                         t.line
                     }))
-                    .child(tr("演讲者备注"))
+                    .min_w_0()
+                    .child(div().truncate().child(tr("演讲者备注")))
                     .child(if reader.open { "⌄" } else { "⌃" })
                     .on_click(cx.listener(move |v, _, _, cx| v.toggle_notes(id, cx))),
             )

@@ -280,11 +280,20 @@ fn picture(asset: &Asset, r: &Ready, width: f32, height: f32, viewer: bool) -> D
     )
 }
 fn source(f: &TextFile, url: &str, t: Theme) -> Source {
-    Source::new(
-        Content::External(mm::resolve(f.path.as_deref(), url).0, f.preview.media_epoch),
-        t,
-        1.,
-    )
+    let reference = if let Some(root) = &f.book_media {
+        if url.split_once('.').is_some_and(|(id, ext)| {
+            id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        }) {
+            mm::Reference::Embedded(root.join(url))
+        } else {
+            mm::Reference::Anchor
+        }
+    } else {
+        mm::resolve(f.path.as_deref(), url).0
+    };
+    Source::new(Content::External(reference, f.preview.media_epoch), t, 1.)
 }
 /// 默认只限制阅读高度，不放大小图；手调宽度优先于预览上限，但不会挤出当前单元格。
 fn dimensions(

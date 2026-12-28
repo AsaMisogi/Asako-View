@@ -24,6 +24,8 @@ pub enum OpenAt {
     ExplicitText,
     /// 用户要求用内置引擎重新打开这一次，不修改后缀偏好。
     Native,
+    /// 仅本次指定电子书引擎。切换时保留原槽位，首次安装后重试也走同一入口。
+    Book(Option<TabId>, config::EbookEngine),
     Folders(Vec<PathBuf>),
     New(TabId),
     Replace(TabId, u64),
@@ -35,12 +37,14 @@ pub enum OpenAt {
 pub struct Destination {
     pub slot: Option<TabId>,
     pub tree: Option<Box<Tree>>,
+    pub switch_book: bool,
 }
 
 impl OpenAt {
     // 连续点了几行，先前较慢的 PDF / 电子书不能替换新的文档。
     pub fn valid(&self, view: &WorkspaceWindow, cx: &App) -> bool {
         match *self {
+            Self::Book(Some(id), _) => view.nav.tabs.contains(&id),
             Self::As(id, _) | Self::Block(id, _) => view.nav.reading() == Some(id),
             Self::Replace(id, serial) => {
                 view.nav.tabs.contains(&id)
@@ -55,7 +59,12 @@ impl OpenAt {
     pub fn slot(&self, view: &WorkspaceWindow, cx: &App) -> Option<TabId> {
         match *self {
             // 菜单或外部打开只复用空白主页。目录主页只有点树内文件才会原位交接。
-            Self::Normal | Self::Native | Self::ExplicitText | Self::Folders(_) => view
+            Self::Book(Some(id), _) => Some(id),
+            Self::Normal
+            | Self::Native
+            | Self::Book(None, _)
+            | Self::ExplicitText
+            | Self::Folders(_) => view
                 .current_home(cx)
                 .filter(|&id| tab(cx, id).tree.is_none()),
             Self::New(_) => None,
@@ -64,6 +73,7 @@ impl OpenAt {
     }
     fn source(&self) -> Option<TabId> {
         match *self {
+            Self::Book(id, _) => id,
             Self::Normal | Self::Native | Self::ExplicitText | Self::Folders(_) => None,
             Self::New(id) | Self::Replace(id, _) | Self::As(id, _) | Self::Block(id, _) => Some(id),
         }

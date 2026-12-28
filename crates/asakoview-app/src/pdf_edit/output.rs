@@ -342,6 +342,7 @@ impl WorkspaceWindow {
 }
 #[test]
 fn export_ranges_are_one_based_and_ordered() {
+    assert_eq!(ranges("1-3,5", 5).unwrap(), [0..=2, 4..=4]);
     assert_eq!(ranges("5,1-3", 5).unwrap(), [4..=4, 0..=2]);
     assert!(ranges("1-3,3", 5).is_none() && ranges("0", 5).is_none() && ranges("1-6", 5).is_none());
 }

@@ -13,7 +13,7 @@
 # 1. 首次运行需下载预编译 pdfium.dll 到 runtime/pdfium.dll
 .\scripts\fetch-pdfium.ps1
 
-# 可选：需要打开流式电子书或复杂漫画时安装便携版 Calibre（已有系统版可跳过）
+# 可选：需要电子书固定分页、手绘标注或复杂漫画转换时安装 Calibre（已有系统版可跳过）
 .\scripts\fetch-calibre.ps1
 
 # 2. 编译 Release 版本
@@ -24,6 +24,8 @@ cargo build --release -p asakoview-app
 ```
 
 仓库根目录的 `启动AsakoView.bat` 可用于快速启动已编译好的本地 Release 构建，支持将文档直接拖到脚本图标上打开。
+
+EPUB / KEPUB、FB2 和未加密的 PalmDOC / MOBI / AZW / AZW3 / PRC 可直接用原生引擎阅读。默认在检测到 Calibre 后优先使用固定版面。在“设置 → 阅读与编辑”或“设置 → 组件”可修改新开书籍的偏好；书内工具栏只切换当前标签。两种引擎分别记忆流式位置和固定页码。HUFF/CDIC 压缩请用 Calibre，受 DRM 保护的书请使用授权阅读器。
 
 ## 维护界面和系统集成
 

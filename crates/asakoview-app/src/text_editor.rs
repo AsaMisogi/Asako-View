@@ -520,7 +520,7 @@ pub fn toggle_task(id: TabId, task: &asakoview_text::markdown::TaskMarker, cx: &
     }
     let file = s.file.clone();
     let mut f = file.borrow_mut();
-    if f.format.lossy || f.block.is_some() || !task.toggle(&mut f.buf) {
+    if f.native_ebook() || f.format.lossy || f.block.is_some() || !task.toggle(&mut f.buf) {
         return;
     }
     drop(f);
@@ -536,6 +536,9 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
         return false;
     };
     let mut f = file.borrow_mut();
+    if f.native_ebook() {
+        return false;
+    }
     let grid;
     let mut caret = None;
     let (r, text) = if f.kind == DocumentKind::Workbook {
@@ -609,6 +612,9 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
         return;
     };
     let mut f = file.borrow_mut();
+    if f.native_ebook() {
+        return;
+    }
     let Some((start, removed, inserted)) = f.buf.history_change(redo) else {
         return;
     };

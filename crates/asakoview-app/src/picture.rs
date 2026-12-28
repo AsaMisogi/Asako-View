@@ -682,6 +682,9 @@ impl WorkspaceWindow {
             PictureTool(tool) => self.use_picture_tool(id, tool, w, cx),
             _ => return false,
         }
+        if self.split.is_some() && matches!(cmd, Fit(_) | Zoom(_) | Scale(_)) {
+            self.pulse_tab(id, cx);
+        }
         true
     }
 }

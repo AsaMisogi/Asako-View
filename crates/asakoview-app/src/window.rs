@@ -313,6 +313,7 @@ pub enum Cmd {
     NewDraft(&'static str),
     NewHome,
     Mode,
+    SwitchBook,
     Wrap,
     Font(i8),
     UiFont(i8),
@@ -425,7 +426,8 @@ impl Cmd {
         use annotations::Annotate::*;
         match self {
             // 文本也能原地保存，但不能走 PDF 写回管线。
-            Mode | Font(_) => c.dual_mode,
+            Mode => c.dual_mode,
+            Font(_) => c.font_scale,
             Encoding(_) => c.editable && c.text_encoding,
             SaveText(_) | Cut | Paste => c.editable,
             Cmd::Undo(_) => c.editable || c.canvas_annotations,
@@ -693,7 +695,7 @@ pub struct WorkspaceWindow {
     pub settings_page: SettingsPage,
     pub market: market::Panel,
     pub extensions: extensions::Surfaces,
-    pub retry_books: Vec<PathBuf>,
+    pub retry_books: Vec<(PathBuf, Option<TabId>)>,
     pub settings_scroll: [gpui::ScrollHandle; 8],
     pub associations: associations::Page,
     pub books_scroll: gpui::ScrollHandle,
@@ -730,9 +732,6 @@ pub struct WorkspaceWindow {
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
     pub tracks: picture::Tracks,
-    /// 每个窗口独立记录显示帧，不把短暂收起或菜单定位写入偏好。
-    pub last_hud_page: Option<(TabId, usize)>,
-    pub hud_dismissed: bool,
     pub encoding_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub theme_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub view_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -1079,8 +1078,6 @@ fn build_view(
             transferring: None,
             hud_state: Default::default(),
             tracks: Default::default(),
-            last_hud_page: None,
-            hud_dismissed: false,
             encoding_anchor: Default::default(),
             theme_anchor: Default::default(),
             view_anchor: Default::default(),
@@ -1113,11 +1110,7 @@ impl WorkspaceWindow {
     }
     pub fn hud_visible(&self, cx: &App) -> bool {
         let c = self.preferences(cx);
-        !self.frame.bare
-            && !self.frame.tiny
-            && self.split.is_none()
-            && !c.bars_collapsed
-            && c.hud.visible(self.clean)
+        !self.frame.bare && !self.frame.tiny && !c.bars_collapsed && c.hud.visible(self.clean)
     }
     pub fn header(&self, _cx: &App) -> f32 {
         self.chrome.below.y
@@ -1356,6 +1349,10 @@ impl WorkspaceWindow {
         // 慢结果仍可交付，但不能跳回原签、抢占后来打开的目录主页或弹出试读。
         let mut expected = (self.nav.active, self.nav.home, self.folder_home(cx));
         let mut inherited: Vec<_> = paths.iter().map(|p| target.inherit(p, self, cx)).collect();
+        let (switch, book_pref) = match target {
+            tree::OpenAt::Book(id, pref) => (id, pref),
+            _ => (None, self.preferences(cx).ebook_engine),
+        };
         let batch = self.opening.new_batch(w, cx);
         let epoch = self.load_epoch;
         self.loading += paths.len();
@@ -1378,15 +1375,19 @@ impl WorkspaceWindow {
                     .or_else(|| paths.next().map(|(i, p)| (i, p, false, None)))
                 else { break };
                 let front = expected;
-                let foreground = |v: &Self, cx: &App| front == (v.nav.active, v.nav.home, v.folder_home(cx));
+                let foreground = |v: &Self, cx: &App| switch.map_or_else(
+                    || front == (v.nav.active, v.nav.home, v.folder_home(cx)),
+                    |id| v.nav.reading() == Some(id),
+                );
                 let mut destination = |id, activate, occupy, surface| {
                     if activate {
                         expected = (Some(id), surface, None);
                     }
-                    let replace = matches!(target, tree::OpenAt::Replace(..));
+                    let replace = switch.is_some() || matches!(target, tree::OpenAt::Replace(..));
                     Some(tree::Destination {
                         slot: home.take().filter(|_| occupy && (activate || replace)),
                         tree: inherited[index].take(),
+                        switch_book: switch.is_some(),
                     })
                 };
                 if this.read_with(cx, |v,_| v.load_epoch!=epoch).unwrap_or(true) {break;}
@@ -1405,6 +1406,7 @@ impl WorkspaceWindow {
                 }
                 let prepared = if try_text { None } else { ahead.take() };
                 let forced = match target {
+                    tree::OpenAt::Book(..) => Some(DocumentKind::Epub),
                     tree::OpenAt::As(_, module) => Some(module),
                     tree::OpenAt::ExplicitText | tree::OpenAt::Block(..) => Some(DocumentKind::PlainText),
                     _ => try_text.then_some(DocumentKind::PlainText),
@@ -1482,17 +1484,25 @@ impl WorkspaceWindow {
                     });
                     continue;
                 }
-                if !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation)) {
+                let book = kind == Some(DocumentKind::Epub);
+                let installed = book && book_pref != config::EbookEngine::Native
+                    && !ebook::is_comic(&path)
+                    && cx.background_spawn(async { ebook::converter().is_ok() }).await;
+                let native = book && ebook::use_native(&path, book_pref, installed);
+                if native || !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation)) {
                     let key = file_key(&path);
                     let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
-                    let share=|cx:&App|app(cx).shared(&key).filter(|s|s.borrow().block.is_none() && block.is_none());
-                    let Ok((shared, fallback)) = cx.update(|_, cx| {
+                    let share=|cx:&App|app(cx).shared(&key).filter(|s|{
+                        let f = s.borrow();
+                        f.native_ebook() == native && f.block.is_none() && block.is_none()
+                    });
+                    let Ok((shared, fallback, cache)) = cx.update(|_, cx| {
                         // 分段切换继续携带第一次失败的诊断；显式“以文本打开”不制造失败提示。
                         let fallback = if let tree::OpenAt::Block(id, _) = target {
                             app(cx).sessions.get(&id).and_then(TabEntry::text)
                                 .and_then(|s| s.file.borrow().fallback.clone())
                         } else { fallback };
-                        (share(cx), fallback)
+                        (share(cx), fallback, app(cx).data_dir.clone())
                     }) else {
                         break;
                     };
@@ -1501,7 +1511,10 @@ impl WorkspaceWindow {
                             if restore.is_some() && !path.is_file() {
                                 return Ok(None);
                             }
-                            if kind.is_none() || forced.is_some(){
+                            if native {
+                                let dir = cache.ok_or_else(|| anyhow::anyhow!(tr("无法创建电子书阅读副本")))?;
+                                TextFile::book(path, &dir.join("books")).map(Some)
+                            } else if kind.is_none() || forced.is_some(){
                                 if let Some(mode)=block {TextFile::open_block(path,mode).map(Some)}else{TextFile::try_text(path,None).map(Some)}
                             }else{
                                 // 错误扩展名的 Office/漫画容器也允许检查原始内容。
@@ -1572,11 +1585,14 @@ impl WorkspaceWindow {
                     break;
                 };
                 let preview = existing.is_none()
-                    && kind == Some(DocumentKind::Epub)
+                    && book && switch.is_none()
                     && restore.is_none_or(|i| i == index);
                 let ticket = (batch, index);
                 let original = path.clone();
-                let result = if let Some(meta) = existing {
+                let result = if book && !installed && !ebook::is_comic(&path)
+                    && book_pref == config::EbookEngine::Calibre {
+                    Err(ebook::MissingConverter.into())
+                } else if let Some(meta) = existing {
                     Ok(Some((None, meta,None)))
                 } else {
                     let Ok((layer, cache)) =
@@ -1600,6 +1616,7 @@ impl WorkspaceWindow {
                         && let Some((_, next)) = paths.peek()
                         && next != &path
                         && DocumentKind::from_path(next) == Some(DocumentKind::Epub)
+                        && !ebook::use_native(next, book_pref, installed)
                         && let Some(dir) = cache.as_ref().map(|d| d.join("books"))
                     {
                         let next = next.clone();
@@ -1662,8 +1679,8 @@ impl WorkspaceWindow {
                             this.failed_deck=Some((original,message));
                         }
                         Err(e) if e.is::<ebook::MissingConverter>() => {
-                            if !this.retry_books.contains(&original) {
-                                this.retry_books.push(original);
+                            if !this.retry_books.iter().any(|(path, tab)| *path == original && *tab == switch) {
+                                this.retry_books.push((original, switch));
                             }
                             if foreground(this, cx) && this.closing.is_none() && this.modal == Modal::None && !app(cx).test
                             {
@@ -1671,6 +1688,9 @@ impl WorkspaceWindow {
                             } else {
                                 this.message = Some(tr("请在设置 → 组件中安装电子书排版器").into());
                             }
+                        }
+                        Err(e) if book && ebook::native::supports(&original) => {
+                            this.message = Some(trf!("排版失败，可在阅读设置中改用原生引擎：{e:#}", [e]));
                         }
                         Err(e) => {
                             if forced.is_none() && restore.is_none(){
@@ -1782,10 +1802,8 @@ impl WorkspaceWindow {
         }
         self.finish_ink(cx);
         if self.nav.reading() != Some(id) {
-            self.last_hud_page = None;
             self.hud_state = Default::default();
             self.tracks.reset();
-            self.hud_dismissed = false;
         }
         self.drag = None;
         self.drag_button = MouseButton::Left;
@@ -1904,6 +1922,7 @@ impl WorkspaceWindow {
             return;
         }
         self.finish_ink(cx);
+        self.retry_books.retain(|(_, slot)| *slot != Some(id));
         // 在书桌上按下标签不立即激活；确实拆走后，原窗应露出剩余文档，才能拖回并排。
         let desk =
             !moving && self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
@@ -2550,6 +2569,7 @@ impl WorkspaceWindow {
                         self.current_home(cx).map(|home| tree::Destination {
                             slot: Some(home),
                             tree: None,
+                            switch_book: false,
                         }),
                         w,
                         cx,
@@ -2558,6 +2578,23 @@ impl WorkspaceWindow {
                 }
             }
             Mode => self.toggle_mode(w, cx),
+            SwitchBook => {
+                if let Some(id) = self.nav.reading()
+                    && let Some(engine) = tab(cx, id).other_book_engine()
+                    && let Some(path) = tab(cx, id).path()
+                {
+                    if tab(cx, id).dirty(&app(cx).notes) {
+                        return self.notify(tr("请先保存标注，再切换阅读引擎。"), cx);
+                    }
+                    self.load_at(
+                        vec![path],
+                        None,
+                        tree::OpenAt::Book(Some(id), engine),
+                        w,
+                        cx,
+                    );
+                }
+            }
             Encoding(mode) => self.modal = Modal::EncodingMenu(mode),
             LineNumbers | Margin(_) | Wrap | MarkdownLimitImages => {
                 match cmd {
@@ -2912,7 +2949,7 @@ impl WorkspaceWindow {
                             s.spread.remember(path, &mut state(cx).config);
                             app(cx).save();
                         }
-                        self.last_hud_page = None;
+                        self.reset_hud_page();
                         if old == Modal::ViewMenu {
                             self.modal = old;
                         }
@@ -2992,7 +3029,7 @@ impl WorkspaceWindow {
                 }
                 a.sync_preferences(&previous);
                 if matches!(cmd, Layout(_) | CoverPage | Order(_) | Scroll(_)) {
-                    self.last_hud_page = None;
+                    self.reset_hud_page();
                 }
                 if let Budget(mb) = cmd {
                     TextureCache::resize(mb, w, cx);
@@ -3117,9 +3154,18 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        if self.jump_key(k, cx) || self.pdf_key(k, w, cx) {
+        if self.jump_key(k, cx) {
             cx.stop_propagation();
             return;
+        }
+        match self.pdf_key(k, w, cx) {
+            pdf_edit::KeyOutcome::Consumed => {
+                cx.stop_propagation();
+                return;
+            }
+            // 放行字符键给 EntityInputHandler，避免被下方阅读单键快捷键截断。
+            pdf_edit::KeyOutcome::PassToIme => return,
+            pdf_edit::KeyOutcome::Ignored => {}
         }
         if self.modal == Modal::None && self.markdown_key(key, k.modifiers.control, w, cx) {
             w.prevent_default();
@@ -3394,7 +3440,7 @@ impl Render for WorkspaceWindow {
             self.sync_frame(w, cx, &mut frame);
             self.sync_tree(cx);
             self.prepare_find(cx);
-            self.bind_pdf_input(cx);
+            self.bind_pdf_input(w, cx);
             if w.is_window_active() || app(cx).test {
                 self.probe_pdf(cx);
             }
@@ -3430,7 +3476,7 @@ impl Render for WorkspaceWindow {
             .on_mouse_exit(cx.listener(|this, _, _, cx| {
                 this.ui.icons.get_mut().leave();
                 this.tracks.leave();
-                this.set_near(false, cx);
+                this.hud_exit(cx);
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::key))
@@ -3564,20 +3610,20 @@ impl Render for WorkspaceWindow {
                             root.child(host.host().child(self.picture_body(id, w, cx, &mut frame)));
                         if self.split.is_none() && !prefs(cx).pictures.classic_bar {
                             let p = tab(cx, id).picture().unwrap();
-                            let first = self.last_hud_page.is_none();
+                            let first = self.hud_state.page.is_none();
                             if !p.slides.playing {
                                 self.track_hud_page(id, p.index, cx);
                                 if first {
                                     self.pulse_hud(cx);
                                 }
                             }
-                            let alpha = self.hud_opacity(&mut frame, cx);
+                            let alpha = self.hud_opacity(id, &mut frame, cx);
                             if alpha > 0. {
                                 let width = self.chrome.content.w;
                                 root = root.child(
                                     self.floating_picture_hud(id, width, cx)
                                         .opacity(alpha)
-                                        .when(!self.hud_interactive(cx), |r| {
+                                        .when(!self.hud_interactive(id, cx), |r| {
                                             r.child(div().absolute().inset_0().occlude())
                                         })
                                         .bottom(px(10. + 10. * alpha)),
@@ -3642,10 +3688,12 @@ impl Render for WorkspaceWindow {
                         let s = edit(cx, id);
                         s.rail_range = 0..0;
                         s.thumb_range = 0..0;
-                        root =
-                            root.child(host.host().child(
-                                body.child(self.reader(id, &v, cx)).child(self.find_space()),
-                            ));
+                        root = root.child(
+                            host.host().child(
+                                body.child(self.deck_reader(id, &v, cx))
+                                    .child(self.find_space()),
+                            ),
+                        );
                     } else {
                         let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
                         root = root.child(
@@ -3666,15 +3714,15 @@ impl Render for WorkspaceWindow {
                         };
                         root = root.child(tools.opacity(progress).mt(px(5. * (1. - progress))));
                     }
-                    let opacity = self.hud_opacity(&mut frame, cx);
+                    let opacity = self.hud_opacity(id, &mut frame, cx);
                     if opacity > 0. && self.supports(Cmd::ViewMenu, cx) {
                         root = root.child(
                             self.hud(id, &v, w, cx)
                                 .opacity(opacity)
-                                .when(!self.hud_interactive(cx), |r| {
+                                .when(!self.hud_interactive(id, cx), |r| {
                                     r.child(div().absolute().inset_0().occlude())
                                 })
-                                .bottom(px(10. + 10. * opacity + self.deck_height(id, cx))),
+                                .bottom(px(10. + 10. * opacity + self.deck_bottom(id, cx))),
                         );
                     }
                     if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
