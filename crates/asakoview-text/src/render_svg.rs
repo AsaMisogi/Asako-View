@@ -105,29 +105,57 @@ pub fn render_math(
     ink_rgb: u32,
     font_size_px: f32,
 ) -> Result<MathSvg, RenderError> {
+    render_math_on_paper(tex, display, ink_rgb, font_size_px, None)
+}
+
+/// 普通排版传 None，保留作者指定的颜色。高对比放大版传入已配对的纸色：
+/// 仅替换显示列表的颜料，不改写 LaTeX、字形、几何尺寸和字形抗锯齿遮罩。
+pub fn render_math_on_paper(
+    tex: &str,
+    display: bool,
+    ink_rgb: u32,
+    font_size_px: f32,
+    paper_rgb: Option<u32>,
+) -> Result<MathSvg, RenderError> {
     check_tex(tex)?;
     if !(1.0..=1024.).contains(&font_size_px) {
         return Err(RenderError::Limit("字号应在 1..=1024 px"));
     }
     let ast = ratex_parser::parse(tex).map_err(|e| RenderError::Formula(e.to_string()))?;
-    let channel = |n: u32| ((ink_rgb >> n) & 255) as f32 / 255.;
+    // 纸墨均使用相同的 sRGB 字节转换，避免单独对某一种颜色进行伽马变换。
+    let pigment = |rgb: u32| {
+        let channel = |n: u32| ((rgb >> n) & 255) as f32 / 255.;
+        Color::rgb(channel(16), channel(8), channel(0))
+    };
     let options = LayoutOptions {
         style: if display {
             MathStyle::Display
         } else {
             MathStyle::Text
         },
-        color: Color::rgb(channel(16), channel(8), channel(0)),
+        color: pigment(ink_rgb),
         ..Default::default()
     };
     let tree = layout(&ast, &options);
     validate_layout(&tree).map_err(RenderError::Formula)?;
-    let list = to_display_list(&tree);
+    let mut list = to_display_list(&tree);
     if list.items.len() > 16384 {
         return Err(RenderError::Limit("公式绘制项超过 16384"));
     }
     if list.items.is_empty() || list.width <= 0. || list.height + list.depth <= 0. {
         return Err(RenderError::Formula("没有可见内容".into()));
+    }
+    if let Some(paper) = paper_rgb {
+        use ratex_types::display_item::DisplayItem::*;
+        // 分数线、根号与字符同为墨色；色盒是底而不是实心字块，不能一起染黑。
+        for item in &mut list.items {
+            match item {
+                GlyphPath { color, .. } | Line { color, .. } | Path { color, .. } => {
+                    *color = options.color;
+                }
+                Rect { color, .. } => *color = pigment(paper),
+            }
+        }
     }
     let svg = ratex_svg::render_to_svg_with_color_syntax(
         &list,

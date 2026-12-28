@@ -541,21 +541,27 @@ impl WorkspaceWindow {
         self.window_controls(bar, w, cx)
     }
 
-    fn window_controls(&self, mut bar: Div, w: &Window, cx: &Context<Self>) -> Div {
+    fn window_controls(&self, bar: Div, w: &Window, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let settings = self.settings_only;
         let width = f32::from(w.viewport_size().width);
         let (count, system) = TitleMetrics::compact_system(width);
+        // 以整组实绘边界保护三个自绘按钮，不猜测侧栏、标签和拖带分别占了多少宽。
+        let mut buttons = row().relative().h_full().flex_none();
         for name in [
             "minus",
-            if w.is_maximized() { "restore" } else { "max" },
+            if frame::maximized(w) {
+                "restore"
+            } else {
+                "max"
+            },
             "close",
         ] {
             // 极窄的竖图退出后至少留出放大与关闭，避免窗口只能靠快捷键找回。
             if count == 2 && name == "minus" {
                 continue;
             }
-            bar = bar.child(
+            buttons = buttons.child(
                 row()
                     .id(gpui::SharedString::from(format!("win-{name}")))
                     .h_full()
@@ -591,6 +597,12 @@ impl WorkspaceWindow {
                     })
                     .map(|r| self.icon_events(r, anim::IconId("system", name, 0), cx))
                     .child(self.glyph(anim::IconId("system", name, 0), 15., false, t.ink, cx))
+                    .map(|button| {
+                        // 只在真窗回归中记录实际绘制的图标与热区，不从 HWND 反推按钮状态。
+                        #[cfg(all(test, windows))]
+                        let button = window::native_tests::probe(button, name);
+                        button
+                    })
                     .on_click(cx.listener(move |this, _, w, cx| {
                         #[cfg(windows)]
                         if !settings && name == "minus" && tray::hide(w, cx, false) {
@@ -600,13 +612,22 @@ impl WorkspaceWindow {
                             "minus" => w.minimize_window(),
                             "close" if settings => w.remove_window(),
                             "close" => this.close_plan(save::Target::Window, w, cx),
-                            _ if !this.frame.locked => w.zoom_window(),
+                            // 系统双击、贴边和还原都可能发生在上次绘制之后，点击时重新取状态。
+                            _ if !this.frame.locked && !this.frame.moving() => {
+                                frame::toggle_maximized(w)
+                            }
                             _ => {}
                         }
                     })),
             );
         }
-        bar
+        #[cfg(windows)]
+        let buttons = buttons.child(
+            gpui::canvas(|_, _, _| (), |b, _, w, _| frame::title_buttons(b, w))
+                .absolute()
+                .inset_0(),
+        );
+        bar.child(buttons)
     }
     /// 工作台入口独立于扩展启动栏的启用情况，窄窗优先保留主页和拼图。
     fn fixed_actions(&self, mut bar: Div, width: f32, cx: &Context<Self>) -> Div {

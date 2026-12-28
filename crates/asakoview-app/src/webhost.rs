@@ -691,6 +691,23 @@ fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
     }
 }
 
+/// 仅文档预览转发阅读器的编辑模式和保存命令，保留 Shift 与主窗口的语义。
+/// Ctrl+Z 等输入框编辑键不在此映射中，仍由网页的原生撤销栈处理。
+fn document_shortcut(key: u16, shift: bool) -> Option<&'static str> {
+    match (key, shift) {
+        (VK_E, false) => Some("ctrl-e"),
+        (VK_E, true) => Some("ctrl-shift-e"),
+        (VK_S, false) => Some("ctrl-s"),
+        (VK_S, true) => Some("ctrl-shift-s"),
+        (VK_F, false) => Some("ctrl-f"),
+        (VK_F, true) => Some("ctrl-shift-f"),
+        (VK_OEM_PLUS | VK_ADD, _) => Some("ctrl-="),
+        (VK_OEM_MINUS | VK_SUBTRACT, _) => Some("ctrl--"),
+        (VK_0 | VK_NUMPAD0, _) => Some("ctrl-0"),
+        _ => None,
+    }
+}
+
 /// AcceleratorKeyPressed 阻塞浏览器的输入线程，先告知已消费，再通过通道异步派发。
 fn accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
@@ -715,15 +732,7 @@ fn accelerator(
             return Ok(());
         }
         let action = if document && down(VK_CONTROL) {
-            match key as u16 {
-                VK_E => Some("ctrl-e"),
-                VK_S => Some("ctrl-s"),
-                VK_F => Some("ctrl-f"),
-                VK_OEM_PLUS | VK_ADD => Some("ctrl-="),
-                VK_OEM_MINUS | VK_SUBTRACT => Some("ctrl--"),
-                VK_0 | VK_NUMPAD0 => Some("ctrl-0"),
-                _ => None,
-            }
+            document_shortcut(key as u16, down(VK_SHIFT))
         } else {
             None
         };
@@ -790,6 +799,15 @@ mod tests {
 
     #[test]
     fn host_shortcuts_leave_page_editing_and_tab_order_alone() {
+        // 焦点在子 HWND 时也必须区分“保存/另存为”和“切视图/文件树”。
+        for (key, plain, shifted) in [
+            (VK_S, "ctrl-s", "ctrl-shift-s"),
+            (VK_E, "ctrl-e", "ctrl-shift-e"),
+            (VK_F, "ctrl-f", "ctrl-shift-f"),
+        ] {
+            assert_eq!(document_shortcut(key, false), Some(plain));
+            assert_eq!(document_shortcut(key, true), Some(shifted));
+        }
         assert_eq!(shortcut(VK_TAB, true, false), Some("ctrl-tab"));
         assert_eq!(shortcut(VK_OEM_COMMA, true, true), Some("ctrl-shift-,"));
         assert_eq!(shortcut(VK_TAB, true, true), Some("ctrl-shift-tab"));
@@ -801,6 +819,7 @@ mod tests {
             assert_eq!(shortcut(VK_TAB, false, shift), None);
             for key in [VK_C, VK_V, VK_X, VK_Z, VK_Y] {
                 assert_eq!(shortcut(key, true, shift), None);
+                assert_eq!(document_shortcut(key, shift), None);
             }
         }
         assert_eq!(shortcut(VK_W, true, true), None);

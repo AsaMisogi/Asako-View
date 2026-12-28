@@ -28,6 +28,8 @@ pub struct Source {
     pub content: Content,
     colors: [u32; 9],
     is_dark: bool,
+    // 同色板下，正文尊重作者显式配色，放大版还会保护标签反差，两者不能共用 SVG。
+    on_paper: bool,
     em: u32,
 }
 impl Source {
@@ -38,6 +40,7 @@ impl Source {
                 content,
                 colors: [0; 9],
                 is_dark: false,
+                on_paper: false,
                 em: 0,
             };
         }
@@ -46,6 +49,7 @@ impl Source {
             // 取实际色板而非家族名：同一 ID 下的调色也会取消过期排版。
             colors: t.palette(),
             is_dark: t.is_dark,
+            on_paper: false,
             em: em.to_bits(),
         }
     }
@@ -54,6 +58,13 @@ impl Source {
     }
     pub fn themed(&self, t: Theme) -> Self {
         Self::new(self.content.clone(), t, f32::from_bits(self.em))
+    }
+    /// 从本帧的纸墨色重建请求，不能把打开灯箱时的正文缓存带到新主题。
+    /// 外部图片只换衬底，仍复用原解码结果、动画时钟和下载任务。
+    pub fn on_paper(&self, paper: Theme) -> Self {
+        let mut src = self.themed(paper);
+        src.on_paper = !matches!(src.content, Content::External(..));
+        src
     }
     pub fn request(&self, width: f32, dpi: f32) -> Key {
         // 量化到物理像素，避免 GPUI 布局的亚像素波动制造重复作业。
@@ -182,7 +193,14 @@ fn layout(src: &Source) -> Result<Vector> {
     let em = f32::from_bits(src.em);
     match &src.content {
         Content::Formula(body, display) => {
-            let out = render_svg::render_math(body, *display, ink, em)?;
+            // 只有放大版需要约束显式的局部字色和色块；正文及编辑内容保持原貌。
+            let out = render_svg::render_math_on_paper(
+                body,
+                *display,
+                ink,
+                em,
+                src.on_paper.then_some(src.colors[2]),
+            )?;
             Ok(Vector {
                 svg: out.svg.into(),
                 metrics: Metrics {
@@ -193,7 +211,8 @@ fn layout(src: &Source) -> Result<Vector> {
             })
         }
         Content::Diagram(code) => {
-            let out = crate::mermaid_host::render_mermaid(code, src.is_dark, src.colors)?;
+            let out =
+                crate::mermaid_host::render_mermaid(code, src.is_dark, src.colors, src.on_paper)?;
             Ok(Vector {
                 svg: out.svg.into(),
                 metrics: Metrics {
@@ -1005,6 +1024,62 @@ mod tests {
         let large = load(key.source.request(0., 2.), vector).unwrap().ready;
         assert!(large.image.size(0).width > ready.image.size(0).width);
         assert!(load(formula(r"\frac{"), None).is_err());
+    }
+    #[test]
+    fn viewer_paper_and_pixels_follow_the_active_face() {
+        // 不用“有非透明像素”代替可读性：真实调用 RaTeX、离线 Mermaid 和
+        // SVG 光栅器，查验字形内部实色像素。单节点没有连线，不能拿箭头冒充字。
+        let samples = [
+            Content::Formula(
+                r"\sum_{i=1}^{n} \frac{\textcolor{white}{x_i}}{n}".into(),
+                true,
+            ),
+            Content::Diagram("flowchart LR\n A[阅读 123]".into()),
+        ];
+        let original = themes()[0].face(false);
+        let faces = themes()
+            .into_iter()
+            .flat_map(|f| [f.face(false), f.face(true)])
+            .chain([
+                Theme::from_palette([0x777777; 9], false),
+                Theme::from_palette([0x414141; 9], true),
+            ]);
+        for t in faces {
+            let p = t.media_paper();
+            for bg in [p.surface, p.chrome, p.elevated, p.soft, p.canvas] {
+                assert!(contrast(p.ink, bg) >= 13., "背景槽反差不足：{bg:?}");
+            }
+            for content in &samples {
+                let origin = Source::new(content.clone(), original, 20.);
+                let source = origin.on_paper(p);
+                assert_ne!(source, origin);
+                let ready = load(source.request(640., 1.), None).unwrap().ready;
+                let pixels = ready.image.as_bytes(0).unwrap().as_chunks::<4>().0;
+                let [r, g, b, _] = u32::from(p.ink).to_be_bytes();
+                let ink = pixels
+                    .iter()
+                    .filter(|px| {
+                        px[3] == 255
+                            && px[0].abs_diff(b) <= 1
+                            && px[1].abs_diff(g) <= 1
+                            && px[2].abs_diff(r) <= 1
+                    })
+                    .count();
+                assert!(
+                    ink > 40,
+                    "未找到足够的实色笔画：{content:?} {ink} / {:?}",
+                    p.palette()
+                );
+                assert!(pixels.iter().any(|px| px[3] == 0), "透明留白丢失");
+                eprintln!(
+                    "{} {:06x}/{:06x} 对比度 {:.2}:1，实色笔画 {ink} px",
+                    if source.diagram() { "Mermaid" } else { "LaTeX" },
+                    p.palette()[5],
+                    p.palette()[2],
+                    contrast(p.ink, p.surface)
+                );
+            }
+        }
     }
     #[test]
     fn mermaid_all_themes() {

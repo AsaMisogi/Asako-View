@@ -57,7 +57,8 @@ pub(super) fn badge(label: impl Into<gpui::SharedString>, t: Theme) -> Div {
 }
 
 fn amber(t: Theme) -> gpui::Rgba {
-    mix(t.ink, rgb(0xd48b19), 0.60)
+    // 警告和错误沿用各自色相，在自定义底色上也保留正文反差。
+    readable(mix(t.ink, rgb(0xd48b19), 0.60), t.elevated)
 }
 
 pub(super) fn plugin_icon(svg: Option<&str>, theme_only: bool, t: Theme) -> Div {
@@ -594,7 +595,7 @@ impl WorkspaceWindow {
                 actions = actions.child(
                     div()
                         .id(("check-error", index))
-                        .text_color(mix(t.ink, rgb(0xcf5644), 0.75))
+                        .text_color(readable(mix(t.ink, rgb(0xcf5644), 0.75), t.elevated))
                         .child(tr("检查失败"))
                         .when(live, |d| {
                             let error = error.to_owned();
@@ -766,7 +767,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let m = &self.market;
         let mods = &app(cx).mods;
-        let danger = mix(t.ink, rgb(0xcf5644), 0.75);
+        let danger = readable(mix(t.ink, rgb(0xcf5644), 0.75), t.elevated);
         let entry = row().w_full().gap(px(10.)).py(px(9.));
         // 指定插件时选包入口跟随底栏，明确这一次要更新谁；市场中也不必跳回本地页。
         if m.import_open
@@ -894,7 +895,9 @@ impl WorkspaceWindow {
                     .child(
                         button(confirm, enabled, true, t)
                             .when(uninstall, |b| {
-                                b.bg(mix(t.elevated, color, 0.14)).text_color(color)
+                                // 卸载键有独立的红色衬底，不能直接沿用白底上的字色。
+                                let fill = mix(t.elevated, color, 0.14);
+                                b.bg(fill).text_color(readable(color, fill))
                             })
                             .when(!enabled, |b| b.opacity(0.5))
                             .when(enabled, |b| {

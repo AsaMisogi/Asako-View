@@ -4729,6 +4729,13 @@ impl TextCheck {
                 ensure!(s.file.borrow().preview.outline.len() == 2 && s.flow.list.item_count() > 2);
                 let file = s.file.clone();
                 let input = v.text_input.clone();
+                // JSON 阅读态现在是结构树，只有切到源码后才有可落笔的正文几何。
+                // 先确认树已打开，再经真正的快捷键切换，不直接改状态或绕开点击。
+                ensure!(s.mode == ViewMode::Reading);
+                shortcut(w, cx, "ctrl-e");
+                draw(w, cx);
+                let s = tab(cx, id).text().unwrap();
+                ensure!(s.mode == ViewMode::Source);
                 let p = s
                     .flow
                     .geometry
@@ -4738,9 +4745,9 @@ impl TextCheck {
                         let at = h.line.text.find("书")?;
                         Some(h.caret(h.start + at)?.center())
                     })
-                    .unwrap();
+                    .ok_or_else(|| anyhow::anyhow!("JSON 源码中未找到“书”的光标位置"))?;
                 click(w, cx, p);
-                ensure!(tab(cx, id).text().unwrap().mode == ViewMode::Reading);
+                ensure!(tab(cx, id).text().unwrap().mode == ViewMode::Source);
                 state(cx).restart_gate(true);
                 input.update(cx, |input, cx| {
                     input.replace_and_mark_text_in_range(None, "锁定", None, w, cx)
@@ -4776,11 +4783,25 @@ impl TextCheck {
                 draw(w, cx);
                 println!("文本正文菜单定位原文件及键盘关闭 OK");
                 shortcut(w, cx, "ctrl-z");
+                // 两个视图共用单行原文，不再用虚构的多行格式化文本判断树是否恢复。
+                // 同时核对撤销、原文逐字还原、切回树后的真实行数及再次返回源码。
                 ensure!(
                     !file.borrow().is_dirty()
-                        && file.borrow().display(ViewMode::Reading).line_count() > 2
+                        && file.borrow().buf.text() == r#"{"标题":"书","a":[1,2]}"#
                 );
                 shortcut(w, cx, "ctrl-e");
+                // 撤销已提交字节，结构索引在后台重建，下一阶段等待对应修订。
+                self.stage = 32;
+                return Ok(false);
+            }
+            32 => {
+                let tree = entry.text().unwrap();
+                if !tree.file.borrow().fresh() {
+                    return Ok(false);
+                }
+                ensure!(tree.mode == ViewMode::Reading && tree.flow.list.item_count() > 2);
+                shortcut(w, cx, "ctrl-e");
+                ensure!(tab(cx, id).text().unwrap().mode == ViewMode::Source);
                 shortcut(w, cx, "alt-z");
                 ensure!(!app(cx).config.source_word_wrap);
                 shortcut(w, cx, "ctrl-=");
@@ -4831,7 +4852,7 @@ impl TextCheck {
                 root.update(cx, |v, cx| v.act(Cmd::Minimap, w, cx));
                 shortcut(w, cx, "ctrl-e");
                 ensure!(doc(cx, id).current() == self.page + 1, "文字版返回页码错误");
-                println!("JSON 美化、大纲、自动换行、两种缩放、PDF 懒加载及双向页码 OK");
+                println!("JSON 树与源码、大纲、自动换行、两种缩放、PDF 懒加载及双向页码 OK");
                 // 只碰 main 创建的独立测试目录。用同名目录模拟最后一笔原子替换失败。
                 use asakoview_core::annotation::{Annotation, Color, Mark};
                 let a = state(cx);

@@ -1,7 +1,10 @@
 //! 行内、表格和查看器共用内容键。查看器只改变屏幕坐标，不触动列表、焦点或缓冲。
 use super::*;
+use config::PictureGround;
 use inline::Boxed;
 use mm::{Content, Key, Metrics, Ready, Source};
+#[cfg(all(test, windows))]
+mod tests;
 
 /// 复用窗口指针捕获，拖出控件仍能移动和松手。只改分栏视图，不写回文档。
 #[derive(Clone, Copy)]
@@ -183,6 +186,8 @@ pub(super) struct Asset {
 }
 pub(super) struct Viewer {
     asset: Asset,
+    // 只属于这一次灯箱会话，不改全局看图设置，也不写入复制出来的图片。
+    ground: PictureGround,
     pub(super) zoom: Option<f32>,
     pan: Point<Pixels>,
     drag: Option<Point<Pixels>>,
@@ -191,9 +196,58 @@ pub(super) struct Viewer {
     scale: std::cell::Cell<f32>,
 }
 fn fit(m: Metrics, b: Bounds<Pixels>) -> f32 {
-    ((f32::from(b.size.width) - 44.).max(24.) / m.width)
-        .min((f32::from(b.size.height) - 124.).max(24.) / m.height)
-        .min(1.)
+    // 左右给纸边和阴影留气口；底部给浮动工具条留出空间，不遮住公式下标。
+    ((f32::from(b.size.width) - 68.).max(24.) / m.width)
+        .min((f32::from(b.size.height) - 152.).max(24.) / m.height)
+}
+
+/// 标签描述当前状态，轻点一次进入下一种。棋盘按昼夜选纹理，所以切主题时
+/// 不需要篡改用户选择，也不必在循环中连续点两种棋盘才能到达纯色。
+fn background(ground: PictureGround) -> (&'static str, PictureGround) {
+    use PictureGround::*;
+    match ground {
+        Theme => (tr("主题底"), Transparent),
+        Transparent | DarkTransparent => (tr("棋盘格"), White),
+        White => (tr("浅底"), Black),
+        Black => (tr("深底"), Theme),
+    }
+}
+
+/// 图和底使用同一父元素。外图只在图片矩形内铺底，超大图只提交屏幕内的格子；
+/// 公式和图表的留白在内容框之外，不参与缩放倍率和复制像素的计算。
+fn mounted_picture(image: Div, ground: Option<PictureGround>, paper: Theme) -> (Div, f32, f32) {
+    if let Some(ground) = ground {
+        let ground = if ground == PictureGround::Transparent && paper.is_dark {
+            PictureGround::DarkTransparent
+        } else {
+            ground
+        };
+        let backing = gpui::canvas(
+            |_, _, _| (),
+            move |b, _, w, _| {
+                let visible = b.intersect(&w.content_mask().bounds);
+                if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                    w.with_content_mask(Some(gpui::ContentMask { bounds: visible }), |w| {
+                        picture::paint_ground(ground, visible, w, paper);
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        return (div().child(backing).child(image), 0., 0.);
+    }
+    let (x, y) = (20., 16.);
+    let card = div()
+        .rounded(px(14.))
+        .bg(paper.surface)
+        .border_1()
+        .border_color(paper.line)
+        .shadow_md()
+        .px(px(x - 1.))
+        .py(px(y - 1.))
+        .child(image);
+    (card, x, y)
 }
 fn zoom_pan(old: Point<Pixels>, at: Point<Pixels>, ratio: f32) -> Point<Pixels> {
     at - (at - old) * ratio
@@ -249,6 +303,7 @@ impl Viewer {
     pub fn new(asset: Asset) -> Self {
         Self {
             asset,
+            ground: PictureGround::Theme,
             zoom: None,
             pan: Point::default(),
             drag: None,
@@ -360,7 +415,8 @@ impl Painter<'_> {
             .active(move |d| d.bg(t.line))
             .child(
                 icon(if copied { "check" } else { "copy" }, 13.).text_color(if copied {
-                    rgb(0x279969)
+                    // 与代码块复制按钮保持相同的图标反馈。
+                    readable(rgb(0x279969), t.chrome)
                 } else {
                     t.muted
                 }),
@@ -839,12 +895,15 @@ fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
         return;
     };
     let (raw, url) = &refs[(i as isize + step).rem_euclid(refs.len() as isize) as usize];
-    s.reading.viewer = Some(Viewer::new(Asset {
+    // 连续查看一组透明图时沿用本次选择，关闭再打开才恢复主题底。
+    let mut next = Viewer::new(Asset {
         key: source(&f, url, t).request(0., 1.),
         raw: raw.clone(),
         photo: None,
         copy: Arc::from(f.buf.text().get(raw.clone()).unwrap_or(url)),
-    }));
+    });
+    next.ground = v.ground;
+    s.reading.viewer = Some(next);
 }
 #[derive(Debug, PartialEq)]
 enum ViewerKey {
@@ -1056,8 +1115,12 @@ impl WorkspaceWindow {
         let v = s.reading.viewer.as_ref()?;
         let b = s.flow.list.viewport_bounds();
         let asset = v.asset.clone();
-        let source = asset.key.source.themed(t);
-        let external = matches!(source.content, Content::External(..));
+        let external = matches!(asset.key.source.content, Content::External(..));
+        // 同一帧的纸色同时用于卡片和后台排版；换肤未完成时宁可显示进度，
+        // 也不沿用上一张深色/浅色位图。外部图片的内容键不受背景按钮影响。
+        let paper = if external { t } else { t.media_paper() };
+        let source = asset.key.source.on_paper(paper);
+        let ground = v.ground;
         let turns = v.turns;
         let zoom = v.zoom;
         let pan = v.pan;
@@ -1080,7 +1143,11 @@ impl WorkspaceWindow {
                 m
             };
             // zoom 是物理像素倍率，逻辑宽度需除以 DPI。1:1 取源像素而非正文缩略图宽度。
-            scale = zoom.unwrap_or_else(|| (fit(rotated, b) * dpi).min(1.));
+            // 原图不自动插值放大。矢量排版按逻辑字号放大并按屏幕 DPI 重采样，
+            // 否则在 200% 显示器上点开公式反而只有正文的一半大。
+            scale = zoom.unwrap_or_else(|| {
+                (fit(rotated, b) * dpi).min(if external { 1. } else { 2. * dpi })
+            });
             let target_width = if scale == 1. && external || scale >= 1. && !preview.scalable {
                 0.
             } else {
@@ -1108,12 +1175,16 @@ impl WorkspaceWindow {
         for k in marks {
             mm::mark(cx, owner, k.clone(), k == key);
         }
+        let control_ink = readable(t.ink, t.elevated);
         let mut btns = row()
             .gap_1()
             .px_2()
             .py_1()
             .rounded_lg()
             .bg(t.elevated)
+            .border_1()
+            .border_color(t.line)
+            .text_color(control_ink)
             .shadow_md()
             .max_w_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -1122,7 +1193,11 @@ impl WorkspaceWindow {
             .inset_0()
             .occlude()
             .overflow_hidden()
-            .bg(rgba(0x10131be6))
+            // 高不透明度保留一点文档轮廓；深色使用当前画布的冷暖色而非固定蓝黑。
+            .bg(gpui::Rgba {
+                a: if t.is_dark { 0.92 } else { 0.94 },
+                ..t.canvas
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, w, cx| {
@@ -1130,9 +1205,7 @@ impl WorkspaceWindow {
                     cx.stop_propagation();
                 }),
             );
-        if result.as_ref().is_none_or(|r| r.is_err()) {
-            btns = btns.child(div().w(px(166.)).flex_none());
-        }
+        // 排版中和失败时不为尚不可用的滑杆预留空白，让其余操作保持居中。
         match result {
             Some(Ok(r)) => {
                 let m = r.metrics;
@@ -1144,12 +1217,19 @@ impl WorkspaceWindow {
                 let (width, height) = (sw * scale / dpi, sh * scale / dpi);
                 let center = b.center() + pan;
                 let snap = |p: Pixels| px((f32::from(p) * dpi).round() / dpi);
+                let (mounted, pad_x, pad_y) = mounted_picture(
+                    picture(&asset, &r, width, height, true),
+                    external.then_some(ground),
+                    paper,
+                );
                 layer = layer
                     .child(
-                        picture(&asset, &r, width, height, true)
+                        mounted
                             .absolute()
-                            .left(snap(center.x - px(width / 2.)) - b.left())
-                            .top(snap(center.y - px(height / 2.)) - b.top())
+                            .w(px(width + 2. * pad_x))
+                            .h(px(height + 2. * pad_y))
+                            .left(snap(center.x - px(width / 2.)) - b.left() - px(pad_x))
+                            .top(snap(center.y - px(height / 2.)) - b.top() - px(pad_y))
                             .cursor(CursorStyle::OpenHand)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1206,7 +1286,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .text_size(ui_size(12.))
-                            .text_color(t.muted)
+                            .text_color(readable(t.muted, t.elevated))
                             .child(format!("{:.0}%", scale * 100.)),
                     );
             }
@@ -1217,14 +1297,14 @@ impl WorkspaceWindow {
                         .max_w_full()
                         .rounded_lg()
                         .bg(t.elevated)
-                        .text_color(t.ink)
+                        .text_color(control_ink)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(msg)
                         .child(
                             div()
                                 .id("viewer-retry")
                                 .cursor_pointer()
-                                .text_color(t.accent)
+                                .text_color(readable(t.accent, t.elevated))
                                 .child(tr("重试"))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     mm::retry(cx, &key);
@@ -1238,9 +1318,49 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(0xffffff))
-                    .child(tr("正在排版…"))
+                    // 独立的不透明纸面避免正文图案从提示文字后透出。
+                    .child(
+                        panel(t)
+                            .rounded_full()
+                            .px_4()
+                            .py_2()
+                            .text_color(control_ink)
+                            .child(tr("正在排版…")),
+                    )
             }
+        }
+        if external {
+            let (label, next) = background(ground);
+            btns = btns.child(
+                row()
+                    .id("viewer-background")
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{} · {label}", tr("切换图片背景")))
+                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("切换图片背景"))).into())
+                    .h(px(30.))
+                    .flex_none()
+                    .gap_1()
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(ui_size(12.))
+                    .hover(move |d| d.bg(t.soft))
+                    .active(move |d| d.bg(t.line))
+                    .child(icon("ground", 15.).text_color(control_ink))
+                    .child(label)
+                    .map(|button| {
+                        // 只给真窗测试留下按钮中心，不能靠直接赋值代替实际点击。
+                        #[cfg(all(test, windows))]
+                        let button = button.relative().child(tests::probe());
+                        button
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(v) = viewer(cx, id) {
+                            v.ground = next;
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         for (i, (label, key)) in [
             ("‹", "left"),
@@ -1280,7 +1400,7 @@ impl WorkspaceWindow {
                         _ => label,
                     })
                     .text_size(ui_size(if matches!(i, 0 | 1 | 4 | 7) { 18. } else { 12. }))
-                    .text_color(t.ink)
+                    .text_color(control_ink)
                     .hover(move |d| d.bg(t.soft))
                     .active(move |d| d.bg(t.line))
                     .child(label)
@@ -1303,6 +1423,22 @@ impl WorkspaceWindow {
                     .child(btns.flex_wrap()),
             ),
         )
+    }
+}
+#[test]
+fn transparent_background_cycles_without_redecoding() {
+    use PictureGround::*;
+    let source = Source::new(
+        Content::External(mm::Reference::Anchor, Default::default()),
+        themes()[0].face(false),
+        1.,
+    );
+    let mut ground = Theme;
+    // 亮暗切换和四种底色都不改变媒体键，避免 GIF 重播、SVG 再下载。
+    for expected in [Transparent, White, Black, Theme] {
+        ground = background(ground).1;
+        assert_eq!(ground, expected);
+        assert_eq!(source, source.on_paper(themes()[3].face(true)));
     }
 }
 #[test]

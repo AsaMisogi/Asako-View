@@ -151,6 +151,34 @@ async fn exercise(
     ensure!(fs::read_to_string(&svg)? == changed, "没有保存 XML");
     window.update(cx, |v, w, cx| v.activate(style, w, cx))?;
     frame(cx);
+    // 临时列表和取色草稿各消费一次 Esc；切源码必须清掉两者且不改文件。
+    for switch in [false, true] {
+        window.update(cx, |_, _, cx| {
+            let f = files[1].borrow();
+            let hit = &f.preview.css.as_ref().unwrap().palette[0].hits[1];
+            session_mut(cx, style).page.selecting = true;
+            open_picker(style, f.parse_key(), hit.span.clone(), [255, 0, 0, 255], cx);
+        })?;
+        frame(cx);
+        if switch {
+            key("ctrl-e", cx);
+            key("ctrl-e", cx);
+        } else {
+            key("escape", cx);
+            window.update(cx, |_, _, cx| {
+                assert!(
+                    session(cx, style).css.picker.is_none() && session(cx, style).page.selecting
+                );
+            })?;
+            key("escape", cx);
+        }
+        window.update(cx, |_, _, cx| {
+            let s = session(cx, style);
+            assert!(!s.page.selecting && s.css.picker.is_none());
+            assert_eq!(s.mode, ViewMode::Reading);
+            assert_eq!(s.file.borrow().buf.text(), sheet);
+        })?;
+    }
     window.update(cx, |_, _, cx| {
         let f = files[1].borrow();
         let hit = &f.preview.css.as_ref().unwrap().palette[0].hits[1];

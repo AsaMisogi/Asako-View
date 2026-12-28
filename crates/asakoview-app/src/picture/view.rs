@@ -20,7 +20,7 @@ fn camera_mut(e: &mut TabEntry) -> &mut Camera {
     }
 }
 /// 两种棋盘各只生成一块可重复贴图，避免高分屏每帧创建成千上万个小矩形。
-fn paint_ground(
+pub(crate) fn paint_ground(
     ground: asakoview_core::config::PictureGround,
     area: Bounds<Pixels>,
     w: &mut Window,

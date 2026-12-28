@@ -15,6 +15,18 @@ fn eight_faces_have_readable_text_and_controls() {
                 }
             }
             assert!(contrast(t.accent, t.on_accent()) >= 4.5);
+            // 覆盖复制、批处理失败、插件警告和确认按钮的实色背景。
+            for fg in [0x279969, 0xcb5746, 0xc56651, 0xd48b19, 0xcf5644].map(rgb) {
+                for bg in [
+                    t.chrome,
+                    t.surface,
+                    t.soft,
+                    t.elevated,
+                    mix(t.elevated, fg, 0.14),
+                ] {
+                    assert!(contrast(readable(fg, bg), bg) >= 4.5);
+                }
+            }
         }
     }
     for v in 0..=255 {

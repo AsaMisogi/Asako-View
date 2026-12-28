@@ -35,6 +35,12 @@ impl Page {
     pub(crate) fn bounds(&self) -> Option<windows::Win32::Foundation::RECT> {
         self.mount.as_ref()?.0.bounds()
     }
+    /// 同时核对本帧裁剪结果与原生子窗口，避免最大化后只更新了 GPUI 布局。
+    #[cfg(all(windows, test))]
+    pub(crate) fn live_bounds(&self) -> Option<windows::Win32::Foundation::RECT> {
+        let rect = self.mount.as_ref()?.0.live_bounds()?;
+        (self.bounds() == Some(rect)).then_some(rect)
+    }
     pub fn zoom(&self) -> f64 {
         if self.zoom == 0. { 1. } else { self.zoom }
     }
@@ -282,7 +288,8 @@ impl WorkspaceWindow {
         if let Some((host, _)) = &p.mount
             && !p.blocked
         {
-            host.sync(zoom, t.surface);
+            // HTML/CSS 使用网页自己的画布与文字色，宿主只提供系统式的明暗信号。
+            host.sync(zoom, t.is_dark);
             let host = host.clone();
             let mask = self.chrome.tab_overlay_rect.map(|r| r.bounds());
             return body.child(
@@ -529,8 +536,12 @@ impl WorkspaceWindow {
                                 }
                                 let cmd = match key {
                                     "ctrl-e" => Cmd::Mode,
+                                    // Shift 组合与正文同路由，尤其不能把“另存为”降为覆盖原件。
+                                    "ctrl-shift-e" => Cmd::Tree,
                                     "ctrl-s" => Cmd::SaveText(false),
+                                    "ctrl-shift-s" => Cmd::SaveText(true),
                                     "ctrl-f" => Cmd::Search,
+                                    "ctrl-shift-f" => Cmd::BarsToggle,
                                     "ctrl-=" => Cmd::Scale(1.2),
                                     "ctrl--" => Cmd::Scale(1. / 1.2),
                                     "ctrl-0" => Cmd::Zoom(1.),

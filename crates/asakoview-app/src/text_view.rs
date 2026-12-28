@@ -1295,6 +1295,8 @@ impl WorkspaceWindow {
         let entry = tab_mut(cx, id);
         if let Some(s) = entry.text_mut() {
             s.file.borrow_mut().buf.end_edit_group();
+            // 已离开的 CSS 取色器和关联列表不能在下次返回阅读视图时遮住网页。
+            s.reset_css_layers();
             let f = s.file.borrow();
             let markdown = f.preview.md.is_some();
             let (mut top, dy) = if markdown {

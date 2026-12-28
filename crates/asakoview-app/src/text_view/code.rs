@@ -304,7 +304,8 @@ impl Painter<'_> {
                 .active(move |d| d.bg(t.line))
                 .child(
                     icon(if copied { "check" } else { "copy" }, 13.).text_color(if copied {
-                        rgb(0x279969)
+                        // 复制成功仍以绿色反馈，浅色主题上加深到能辨认的程度。
+                        readable(rgb(0x279969), t.chrome)
                     } else {
                         t.muted
                     }),

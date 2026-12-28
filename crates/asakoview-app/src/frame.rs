@@ -151,6 +151,46 @@ impl Frame {
 
 #[cfg(windows)]
 pub use crate::tray::native as hwnd;
+#[cfg(windows)]
+pub(crate) use native::title_buttons;
+
+/// 标题栏和点击都查询当前 HWND，不以是否铺满工作区来推断状态：
+/// 贴边窗口、手工拉满的普通窗都不是最大化窗口，下一步应当是最大化。
+pub(crate) fn maximized(w: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(h) = hwnd(w) {
+        // HWND 只借用到本次 UI 线程查询结束；完整屏幕模式另由 GPUI 管理。
+        return !w.is_fullscreen()
+            && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(h) != 0 };
+    }
+    w.is_maximized()
+}
+
+/// GPUI 0.3.0 的 WindowsWindow::zoom 对可见窗只发 SW_MAXIMIZE。这里保留
+/// 自绘按钮的客户区点击路径，不再叠加 HTMAXBUTTON，避免一次抬手切换两次。
+pub(crate) fn toggle_maximized(w: &Window) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+        };
+        if let Some(h) = hwnd(w) {
+            // 不能在 GPUI 的 on_click 借用窗口期间同步触发 WM_SIZE。异步版本把
+            // 显示请求交回窗口消息队列，由系统维护贴边和最大化前的正常位置。
+            let command = if maximized(w) {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            unsafe {
+                ShowWindowAsync(h, command);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    w.zoom_window();
+}
+
 /// 原生冒烟用当前工作区验证外扩后允许的最小平移。
 #[cfg(windows)]
 #[cfg(feature = "smoke")]
@@ -270,7 +310,7 @@ mod native {
     use windows_sys::Win32::{
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow,
+            MonitorFromWindow, ScreenToClient,
         },
         UI::{
             Input::KeyboardAndMouse::{GetKeyState, VK_MENU},
@@ -282,6 +322,11 @@ mod native {
     #[derive(Default)]
     struct Host {
         aspect: Cell<Option<f64>>,
+        // 只记录该 HWND 最后画出的系统按钮区，不共用其他窗口的 DPI 或按钮宽度。
+        buttons: Cell<Option<BoxPx>>,
+        // 只有从最大化进入贴图时才保存；普通窗退出贴图仍按用户调整后的纸面外扩。
+        // WINDOWPLACEMENT 的正常矩形是工作区坐标，必须原样交还系统，不能当屏幕坐标。
+        zoomed: Cell<Option<WINDOWPLACEMENT>>,
         // 只保留下一次边界提交。绘制中直接 SetWindowPos 会同步重入 GPUI 的 WM_SIZE。
         moving: Cell<bool>,
         pending: Cell<Option<(BoxPx, f32)>>,
@@ -294,6 +339,21 @@ mod native {
         grip: Cell<Option<POINT>>,
         grip_mask: Cell<usize>,
         posted: Cell<bool>,
+    }
+
+    /// 从最终布局取得物理客户区矩形，适应独立设置窗、窄窗双按钮及不同缩放比例。
+    /// 在 paint 中只更新 Cell，不向 GPUI 反向派发鼠标消息。
+    pub(crate) fn title_buttons(b: Bounds<Pixels>, w: &Window) {
+        let Some(h) = hwnd(w) else { return };
+        let physical = |p: Pixels| (f32::from(p) * w.scale_factor()).round() as i32;
+        with_host(h, |host| {
+            host.buttons.set(Some(BoxPx {
+                l: physical(b.left()),
+                t: physical(b.top()),
+                r: physical(b.right()),
+                b: physical(b.bottom()),
+            }))
+        });
     }
 
     fn measure(h: HWND) -> Option<Screen> {
@@ -371,6 +431,13 @@ mod native {
                 host.moving.set(false);
                 host.pending.set(None);
                 host.aspect.set(ratio);
+                // 动画末帧仍在 render 内，和普通 REFIT 一样延后恢复；若立即反向进入
+                // 无边框，消息处理时会重查 moving 和 aspect，不中断新动画。
+                if ratio.is_none() && host.zoomed.get().is_some() && !host.posted.replace(true) {
+                    unsafe {
+                        PostMessageW(h, REFIT, 0, 0);
+                    }
+                }
                 host.envelope.set(
                     ratio
                         .and_then(|_| measure(h))
@@ -448,6 +515,24 @@ mod native {
         }
     }
 
+    /// 第一次 SetWindowPos 就会覆盖 Windows 记住的正常矩形。先保存最大化时的
+    /// 整份放置信息（含原窗口位置、尺寸及显示状态），快速反转动画时只保存一次。
+    fn unzoom_for_paper(h: HWND, host: &Host) {
+        unsafe {
+            if IsZoomed(h) == 0 {
+                return;
+            }
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if host.zoomed.get().is_none() && GetWindowPlacement(h, &mut placement) != 0 {
+                host.zoomed.set(Some(placement));
+            }
+            ShowWindow(h, SW_RESTORE);
+        }
+    }
+
     unsafe extern "system" fn surface(
         h: HWND,
         msg: u32,
@@ -466,9 +551,7 @@ mod native {
                 }
                 MORPH => {
                     if let Some((client, open)) = host.pending.take() {
-                        if IsZoomed(h) != 0 {
-                            ShowWindow(h, SW_RESTORE);
-                        }
+                        unzoom_for_paper(h, host);
                         if let Some(s) = measure(h) {
                             let o = s.outer_for(client);
                             host.applied.set(open);
@@ -496,13 +579,18 @@ mod native {
                         if IsIconic(h) != 0 {
                             return 0;
                         }
-                        if host.envelope.get().is_none() && IsZoomed(h) != 0 {
-                            ShowWindow(h, SW_RESTORE);
+                        if host.envelope.get().is_none() {
+                            unzoom_for_paper(h, host);
                         }
                         fit(h, ratio, None, host);
                     } else {
                         // 普通窗口不再使用贴图翻页包络。
                         host.envelope.set(None);
+                        // 不用“外扩至整个工作区”冒充最大化，否则 IsZoomed 仍为假，
+                        // 按钮显示单框，而且下一次还原只能回到同样大的矩形。
+                        if let Some(placement) = host.zoomed.take() {
+                            SetWindowPlacement(h, &placement);
+                        }
                     }
                     return 0;
                 }
@@ -513,6 +601,29 @@ mod native {
                     return result;
                 }
                 WM_NCHITTEST if aspect.is_some() || host.moving.get() => return HTCLIENT as isize,
+                WM_NCHITTEST => {
+                    // Windows 先问命中再发 MouseMove。GPUI 0.3 按上一次悬停判定拖带，
+                    // 快速从空白区移到按钮时首击会落在 HTCAPTION，被系统拿去拖窗。
+                    // 仅纠正实际按钮内错误的拖带结果，顶边缩放、标题双击和贴边仍走原路。
+                    let buttons = host.buttons.get();
+                    let hit = DefSubclassProc(h, msg, wp, lp);
+                    if hit == HTCAPTION as isize
+                        && let Some(b) = buttons
+                    {
+                        // lParam 的两个分量都是有符号屏幕坐标，左侧副屏可能为负。
+                        let mut p = POINT {
+                            x: lp as i16 as i32,
+                            y: (lp >> 16) as i16 as i32,
+                        };
+                        if ScreenToClient(h, &mut p) != 0
+                            && (b.l..b.r).contains(&p.x)
+                            && (b.t..b.b).contains(&p.y)
+                        {
+                            return HTCLIENT as isize;
+                        }
+                    }
+                    return hit;
+                }
                 WM_SYSCOMMAND
                     if (aspect.is_some() || host.moving.get())
                         && matches!(wp as u32 & 0xfff0, SC_SIZE | SC_MAXIMIZE) =>

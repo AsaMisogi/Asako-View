@@ -1090,6 +1090,14 @@ pub(crate) fn exercise(
     }
     ensure!(active_theme(cx, &app(cx).config).palette[7] == 0x12ab34);
     ensure!(app(cx).config == unchanged);
+    // 模拟内嵌设置下输入框已失焦的状态，正文快捷键不能使草稿消失。
+    panel.update(cx, |v, _| {
+        v.settings_only = false;
+        v.studio.as_mut().unwrap().input = None;
+    });
+    test_input::shortcut(w, cx, "ctrl-e");
+    ensure!(panel.read(cx).modal == Modal::Settings && panel.read(cx).studio.is_some());
+    panel.update(cx, |v, _| v.settings_only = true);
     test_input::shortcut(w, cx, "escape");
     ensure!(app(cx).theme_preview.is_none() && app(cx).config == unchanged);
     panel.update(cx, |v, cx| {

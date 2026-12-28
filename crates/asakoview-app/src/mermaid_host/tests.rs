@@ -78,6 +78,7 @@ fn diagrams() {
                 source,
                 dark,
                 palette_for_test(dark, DiagramPalette::for_theme(dark)),
+                false, // 原始配色回归覆盖正文；灯箱另测最终像素和主题切换。
             ) {
                 Ok(d) => {
                     let svg_ms = start.elapsed();
@@ -132,13 +133,13 @@ fn diagrams() {
     }
     // 语法错误走源码卡片；同一引擎紧接着应能正常处理下一张图。
     let palette = palette_for_test(false, DiagramPalette::for_theme(false));
-    let error = render_mermaid("flowchart LR\nA[未闭合", false, palette).unwrap_err();
+    let error = render_mermaid("flowchart LR\nA[未闭合", false, palette, false).unwrap_err();
     eprintln!("语法错误：{error}");
     assert!(matches!(error, RenderError::Diagram(_)));
     let sample = "flowchart LR\nA[恢复] --> B[正常]";
     for i in 1..=2 {
         let start = Instant::now();
-        let d = render_mermaid(sample, false, palette).unwrap();
+        let d = render_mermaid(sample, false, palette, false).unwrap();
         eprintln!("恢复 #{i}: {:?}", start.elapsed());
         assert!(d.svg.contains("恢复"));
     }
@@ -151,7 +152,7 @@ fn diagrams() {
     };
     let diagram = render_mermaid(
         "---\nconfig:\n theme: default\n themeVariables:\n  primaryColor: '#ff0000'\n---\nflowchart LR\n A[甲] -->|测试| B[乙]",
-        true, palette_for_test(true,custom),
+        true, palette_for_test(true,custom), false,
     ).unwrap();
     for value in ["#170f22", "#433363", "#bcaff7", "#f2ede1"] {
         assert!(diagram.svg.contains(value), "未应用自定义颜色 {value}");

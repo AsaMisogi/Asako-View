@@ -43,7 +43,55 @@ pub fn on_color(c: Rgba) -> Rgba {
         rgb(0xffffff)
     }
 }
+
+/// 仅在原色不够清楚时才向有足够反差的端点收敛。逐次折半找最小改动量；
+/// 每一步都用实际写入 SVG 和 GPUI 的 8 位色检查，避免临界值取整后跌破目标。
+fn tint_until(from: Rgba, to: Rgba, against: Rgba, minimum: f32) -> Rgba {
+    if contrast(from, against) >= minimum {
+        return from;
+    }
+    let (mut low, mut high, mut best) = (0., 1., to);
+    for _ in 0..8 {
+        let weight = (low + high) * 0.5;
+        let color = rgb(u32::from(mix(from, to, weight)) >> 8);
+        if contrast(color, against) >= minimum {
+            high = weight;
+            best = color;
+        } else {
+            low = weight;
+        }
+    }
+    best
+}
+
+/// 状态文字和图标保留原本的红、绿色相；遇到近似底色时达到正文可读性。
+pub(crate) fn readable(fg: Rgba, bg: Rgba) -> Rgba {
+    tint_until(fg, on_color(bg), bg, 4.5)
+}
+
 impl Theme {
+    /// 放大阅览独享的色板副本。先保纸色，只有纯黑或纯白墨水也不达标时，
+    /// 才把纸面推向另一端。中灰纸或纸墨同色的自定义主题也能得到足够反差。
+    pub(crate) fn media_paper(mut self) -> Self {
+        // 留一点余量给 SVG 光栅化和 GPU 的通道取整；判据针对实色而非抗锯齿边缘。
+        const MIN: f32 = 13.25;
+        let ink = on_color(self.surface);
+        self.surface = tint_until(self.surface, on_color(ink), ink, MIN);
+        self.ink = tint_until(self.ink, ink, self.surface, MIN);
+        // Mermaid 还会把文字画在节点、分组、说明和边标签上，不能只校正卡片外框。
+        for bg in [
+            &mut self.canvas,
+            &mut self.chrome,
+            &mut self.elevated,
+            &mut self.soft,
+        ] {
+            *bg = tint_until(*bg, self.surface, self.ink, MIN);
+        }
+        self.accent = readable(self.accent, self.surface);
+        self.muted = readable(self.muted, self.surface);
+        self
+    }
+
     pub fn from_palette(palette: [u32; 9], is_dark: bool) -> Self {
         let [
             canvas,

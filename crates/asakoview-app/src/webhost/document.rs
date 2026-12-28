@@ -20,7 +20,8 @@ struct Document {
     allowed: Cell<bool>,
     ratio: Cell<f64>,
     zoom: Cell<f64>,
-    background: Cell<COREWEBVIEW2_COLOR>,
+    // 只通知独立文档配置的明暗偏好，不能用阅读器的深色纸替换网页默认白底。
+    dark: Cell<bool>,
 }
 impl Drop for Document {
     fn drop(&mut self) {
@@ -69,7 +70,7 @@ impl DocumentPreview {
             allowed: Default::default(),
             ratio: Default::default(),
             zoom: Cell::new(1.),
-            background: Default::default(),
+            dark: Cell::new(false),
         });
         let weak = Rc::downgrade(&doc);
         unsafe {
@@ -97,6 +98,20 @@ impl DocumentPreview {
     pub(crate) fn bounds(&self) -> Option<RECT> {
         self.0.surface.bounds.get()
     }
+    /// 测试须从 WebView2 控制器读回位置，不能只检查宿主上次请求的缓存值。
+    #[cfg(test)]
+    pub(crate) fn live_bounds(&self) -> Option<RECT> {
+        let surface = &self.0.surface;
+        let controller = &surface.controller.get()?.0;
+        let mut rect = RECT::default();
+        let mut visible = BOOL::default();
+        // 控制器只在创建它的窗口 STA 上访问，读不到或页面尚未显示时继续等待。
+        unsafe {
+            controller.Bounds(&mut rect).ok()?;
+            controller.IsVisible(&mut visible).ok()?;
+        }
+        visible.as_bool().then_some(rect)
+    }
     pub fn visible(&self) -> bool {
         self.0.surface.bounds.get().is_some()
     }
@@ -105,25 +120,18 @@ impl DocumentPreview {
             return_focus(self.0.surface.parent.get());
         }
     }
-    pub fn sync(&self, zoom: f64, bg: gpui::Rgba) {
+    pub fn sync(&self, zoom: f64, dark: bool) {
         let d = &self.0;
-        let color = COREWEBVIEW2_COLOR {
-            A: 255,
-            R: (bg.r * 255.) as u8,
-            G: (bg.g * 255.) as u8,
-            B: (bg.b * 255.) as u8,
-        };
         let zoomed = d.zoom.replace(zoom) != zoom;
-        let changed = d.background.replace(color) != color;
+        let changed = d.dark.replace(dark) != dark;
         if let Some(ctrl) = d.surface.controller.get() {
             d.surface.check(|| unsafe {
                 if zoomed {
                     ctrl.0.SetZoomFactor(zoom)?;
                 }
                 if changed {
-                    ctrl.0
-                        .cast::<ICoreWebView2Controller2>()?
-                        .SetDefaultBackgroundColor(color)?;
+                    // 原地触发媒体查询更新，不重新导航，保留滚动位置和表单输入。
+                    d.apply_scheme(&ctrl.0);
                 }
                 Ok(())
             });
@@ -206,6 +214,28 @@ impl DocumentPreview {
     }
 }
 impl Document {
+    /// WebView2 的默认背景位于透明网页背后，并不会改变网页本身的文字颜色。
+    /// 保留浏览器默认画布，支持明暗的作者样式通过 prefers-color-scheme 自行切换。
+    /// InPrivate 的 Profile 写入成功也不保证已打开页面收到通知；只覆盖此文档的
+    /// 媒体特性，不开启调试端口，不依赖网页脚本，也不影响登录窗口或系统浏览器。
+    fn apply_scheme(&self, ctrl: &ICoreWebView2Controller) {
+        let value = if self.dark.get() { "dark" } else { "light" };
+        let params = serde_json::json!({
+            "features": [{"name": "prefers-color-scheme", "value": value}]
+        });
+        // 偏好只是提示。若运行时不接受该特性，让浏览器继续使用其默认配色，
+        // 不能令整个文档进入不可恢复的 Failed，也不该触发重载而清空表单。
+        unsafe {
+            if let Ok(web) = ctrl.CoreWebView2() {
+                let _ = web.CallDevToolsProtocolMethod(
+                    w!("Emulation.setEmulatedMedia"),
+                    &HSTRING::from(params.to_string()),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
+            }
+        }
+    }
+
     fn web(&self) -> Result<ICoreWebView2> {
         Ok(unsafe {
             self.surface
@@ -243,9 +273,8 @@ impl Document {
                                 ctrl.0.SetBounds(b)?;
                             }
                             ctrl.0.SetZoomFactor(d.zoom.get())?;
-                            ctrl.0
-                                .cast::<ICoreWebView2Controller2>()?
-                                .SetDefaultBackgroundColor(d.background.get())?;
+                            // 异步建窗期间用户可能已切换主题，首航前使用最新值。
+                            d.apply_scheme(&ctrl.0);
                             ctrl.0
                                 .cast::<ICoreWebView2Controller4>()?
                                 .SetAllowExternalDrop(false)?;

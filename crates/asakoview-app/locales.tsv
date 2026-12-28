@@ -1132,6 +1132,11 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 悬浮	懸浮	Floating	フローティング
 连续播放	連續播放	Slideshow	スライドショー
 图片背景	圖片背景	Image background	画像の背景
+主题底	主題底	Theme	テーマ背景
+棋盘格	棋盤格	Checkerboard	市松模様
+浅底	淺底	Light	明るい背景
+深底	深底	Dark	暗い背景
+切换图片背景	切換圖片背景	Switch image background	画像の背景を切り替え
 经典	經典	Classic	クラシック
 锁定底栏	鎖定底欄	Pin controls	下部バーを固定
 透明底	透明底	Transparency grid	透明グリッド

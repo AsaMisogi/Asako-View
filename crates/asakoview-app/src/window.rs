@@ -5,6 +5,9 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions,
 };
 use input::Field;
+// GPUI 消息循环在同一进程只能启动一次；独立真窗场景通过 --ignored 单独运行。
+#[cfg(all(test, windows))]
+pub(crate) mod native_tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     Appearance,
@@ -1048,6 +1051,20 @@ fn build_view(
 ) -> gpui::Entity<WorkspaceWindow> {
     cx.new(|cx| {
         observe_system_theme(w, cx);
+        // 三种窗口都用这一个构造器。WM_SIZE 会触发 GPUI 的 bounds_changed；
+        // 即使前后客户区尺寸相同，最大化状态改变也要让根实体重画图标和提示。
+        #[cfg(windows)]
+        {
+            let mut zoomed = frame::maximized(w);
+            cx.observe_window_bounds(w, move |_, w, cx| {
+                let current = frame::maximized(w);
+                if zoomed != current {
+                    zoomed = current;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         #[cfg(windows)]
         if !app(cx).isolated() {
             tray::apply_window_icon(w);
@@ -3381,6 +3398,18 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        // 内嵌工作室没有独立 HWND。即使刚拖完色盘、输入框已失焦，也不能让
+        // Ctrl+E 等阅读器命令穿透、切换底层文件并清掉正在预览的主题。
+        if self.studio.is_some() {
+            let ctrl = k.modifiers.control && !k.modifiers.alt;
+            if ctrl && key == "w" {
+                self.act(Cancel, w, cx);
+                cx.stop_propagation();
+            } else if self.studio_typing() {
+                self.edit_key(key, ctrl, w, cx);
+            }
+            return;
+        }
         if self.jump_key(k, cx) {
             cx.stop_propagation();
             return;
@@ -3393,6 +3422,18 @@ impl WorkspaceWindow {
             // 放行字符键给 EntityInputHandler，避免被下方阅读单键快捷键截断。
             pdf_edit::KeyOutcome::PassToIme => return,
             pdf_edit::KeyOutcome::Ignored => {}
+        }
+        // 只在阅读态且没有更高层窗口菜单时消费 Esc，避免误关设置或吞掉源码输入。
+        if self.modal == Modal::None
+            && key == "escape"
+            && let Some(id) = self.nav.reading()
+            && let Some(s) = tab_mut(cx, id).text_mut()
+            && s.mode == ViewMode::Reading
+            && s.dismiss_css_layer()
+        {
+            cx.notify();
+            cx.stop_propagation();
+            return;
         }
         if self.modal == Modal::None && self.markdown_key(key, k.modifiers.control, w, cx) {
             w.prevent_default();

@@ -142,6 +142,52 @@ fn document_native_roundtrip() -> Result<()> {
             )? == "1"
         );
         ensure!(fs::read_to_string(&html)? == "saved");
+
+        // 无样式网页仍由浏览器配对黑字白底；支持媒体查询的页面则原地跟随明暗。
+        // 同时覆盖禁脚本与开脚本，确认没有为切色重载页面或丢掉用户输入。
+        let mut plain = site.clone();
+        plain.css = None;
+        plain.sheet = None;
+        plain.page = std::sync::Arc::from("<!doctype html><style>@media (prefers-color-scheme:dark){h2{color:orange}}</style><body>Plain<h2>CSS</h2><input>".as_bytes());
+        host.update(plain, vec![], false);
+        ready()?;
+        evaluate(&host, "document.querySelector('input').value='still here'")?;
+        for dark in [true, false] {
+            host.sync(1., dark);
+            let expected = if dark {
+                "rgb(255, 165, 0)"
+            } else {
+                "rgb(0, 0, 0)"
+            };
+            // 失败时保留网页实际报告的偏好和色值，区分媒体查询未触发与样式未应用。
+            let mut last = String::new();
+            if let Err(err) = pump(|| {
+                last = evaluate(&host, "[matchMedia('(prefers-color-scheme:dark)').matches,getComputedStyle(document.querySelector('h2')).color]").ok()?;
+                (last == format!(r#"[{dark},"{expected}"]"#)).then_some(())
+            }) {
+                anyhow::bail!("切换 dark={dark}，脚本={scripts}，网页={last}：{err}");
+            }
+            let text = evaluate(
+                &host,
+                "[getComputedStyle(document.body).color,document.querySelector('input').value]",
+            )?;
+            ensure!(
+                text == r#"["rgb(0, 0, 0)","still here"]"#,
+                "默认字色或表单异常：{text}"
+            );
+            let mut bg = COREWEBVIEW2_COLOR::default();
+            unsafe {
+                host.0
+                    .surface
+                    .controller
+                    .get()
+                    .unwrap()
+                    .0
+                    .cast::<ICoreWebView2Controller2>()?
+                    .DefaultBackgroundColor(&mut bg)?;
+            }
+            ensure!([bg.A, bg.R, bg.G, bg.B] == [255; 4], "默认黑字页面失去白底");
+        }
     }
     Ok(())
 }

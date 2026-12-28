@@ -11,6 +11,7 @@ pub(crate) fn render_mermaid(
     source: &str,
     dark: bool,
     palette: [u32; 9],
+    on_paper: bool,
 ) -> Result<DiagramSvg, RenderError> {
     check_diagram(source)?;
     #[cfg(windows)]
@@ -30,7 +31,8 @@ pub(crate) fn render_mermaid(
             node,
         ] = palette.map(rgb);
         let request = serde_json::json!({
-            "source": source, "dark": dark,
+            // 只由宿主决定是否使用放大版标签，文档自身不能覆盖此开关。
+            "source": source, "dark": dark, "onPaper": on_paper,
             "canvas":canvas,"chrome":chrome,"surface":surface,"elevated":elevated,"line":line,
             "ink":ink,"muted":muted,"accent":accent,"node":node
         });
@@ -41,7 +43,7 @@ pub(crate) fn render_mermaid(
     }
     #[cfg(not(windows))]
     {
-        let _ = (dark, palette);
+        let _ = (dark, palette, on_paper);
         Err(RenderError::Unsupported(
             "图表排版需要 Windows WebView2 运行时",
         ))

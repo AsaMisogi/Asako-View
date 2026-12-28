@@ -72,13 +72,21 @@ pub(crate) fn step(
                 return Ok(false);
             }
             let before = s.flow.list.logical_scroll_top();
+            let already_open = s.reading.viewing();
             drop(fixture);
-            click(w, cx, p);
+            // 首次打开要异步生成高对比 SVG，等待灯箱自己的滑杆上屏再操作。
+            // 不重复点击：第二次点击同一位置可能命中灯箱外侧而把它关闭。
+            if !already_open {
+                click(w, cx, p);
+            }
             draw(w, cx);
             ensure!(
                 tab(cx, id).text().unwrap().reading.viewing(),
                 "图表点击未放大"
             );
+            if root.read(cx).probes[crate::smoke::MD_ZOOM].get().size.width <= px(0.) {
+                return Ok(false);
+            }
             scroll_at(w, cx, p, false, 1.);
             draw(w, cx);
             ensure!(

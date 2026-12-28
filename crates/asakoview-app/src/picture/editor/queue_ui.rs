@@ -288,7 +288,8 @@ impl Controls<'_, '_> {
                             thumb.child(icon("picture", 17.).text_color(t.muted))
                         };
                         let accent = if item.checked && b.plan.is_none() && item.error().is_some() {
-                            rgb(0xcb5746)
+                            // 选中行和普通行的底色不同，错误文字按实际背景调明暗。
+                            readable(rgb(0xcb5746), if selected { t.soft } else { t.surface })
                         } else if selected || working || item.saved() {
                             t.accent
                         } else {
@@ -701,7 +702,7 @@ impl Controls<'_, '_> {
             if b.folder_error {
                 panel = panel.child(
                     div()
-                        .text_color(rgb(0xcb5746))
+                        .text_color(readable(rgb(0xcb5746), t.surface))
                         .child(tr("文件夹不存在或不可访问")),
                 );
             }

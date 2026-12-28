@@ -1741,7 +1741,8 @@ impl WorkspaceWindow {
                 card()
                     .child(
                         div()
-                            .text_color(rgb(0xc56651))
+                            // 插件错误路径使用卡片实底校正，不能让浅红字融入浅纸。
+                            .text_color(readable(rgb(0xc56651), t.elevated))
                             .child(trf!("异常  ·  {}", err.path.display())),
                     )
                     .child(caption().child(err.message.clone())),

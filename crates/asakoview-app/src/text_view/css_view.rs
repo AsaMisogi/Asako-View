@@ -33,6 +33,20 @@ struct Picker {
     alpha: u8,
     drag: Option<usize>,
 }
+
+impl TextSession {
+    /// 先撤销最上层的临时操作，再允许 Esc 退出无边框或查找。
+    /// 取色只改草稿，取消绝不产生文档撤销记录；收起列表后允许重新挂载原生预览。
+    pub(crate) fn dismiss_css_layer(&mut self) -> bool {
+        self.css.picker.take().is_some() || std::mem::take(&mut self.page.selecting)
+    }
+
+    /// 切换源码时丢弃尚未确认的临时交互，保留已选网页、面板和滚动状态。
+    pub(super) fn reset_css_layers(&mut self) {
+        self.css.picker = None;
+        self.page.selecting = false;
+    }
+}
 #[derive(Clone, Copy)]
 enum Item {
     Color(usize),
@@ -845,7 +859,8 @@ fn picker(id: TabId, d: &Picker, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
     let value = d.value();
     let hsv = d.hsv;
-    let mut body = col().gap_2().p_3().bg(t.surface);
+    // 保留每个滑轨的实际触控高度；矮窗由外层滚动，不把色盘压成零高。
+    let mut body = col().flex_none().gap_2().p_3().bg(t.surface);
     for k in 0..3 {
         let owner = cx.entity_id();
         body = body.child(
@@ -873,13 +888,17 @@ fn picker(id: TabId, d: &Picker, cx: &Context<WorkspaceWindow>) -> Div {
                                     ),
                                 ));
                                 let x = b.left() + b.size.width * (value[3] as f32 / 255.);
-                                w.paint_quad(gpui::fill(
-                                    Bounds::new(
-                                        point(x - px(2.), b.top()),
-                                        size(px(4.), b.size.height),
-                                    ),
-                                    t.ink,
-                                ));
+                                // 滑块下的实际颜色由用户选择，单色游标会在同色端消失。
+                                // 黑白双线在任意亮度都保留轮廓，端点也能看到一半标记。
+                                for (half, ink) in [(3., rgb(0)), (1.5, rgb(0xffffff))] {
+                                    w.paint_quad(gpui::fill(
+                                        Bounds::new(
+                                            point(x - px(half), b.top()),
+                                            size(px(2. * half), b.size.height),
+                                        ),
+                                        ink,
+                                    ));
+                                }
                             }
                             w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, w, cx| {
                                 if phase.capture()
@@ -935,18 +954,26 @@ fn picker(id: TabId, d: &Picker, cx: &Context<WorkspaceWindow>) -> Div {
                 commit_color(id, cx)
             })),
     );
-    div()
-        .absolute()
-        .left_3()
-        .bottom(px(83.))
+    // 关联网页在窄窗中上下分屏，原来固定的 83px 底边距会把色盘顶出裁剪区。
+    // 面板限制在本栏之内，既不能被 WebView2 遮住，也不能挡住相邻栏的输入。
+    let sheet = col()
+        .id(("css-color-picker", id as usize))
         .w(px(275.))
+        .max_w_full()
+        .max_h_full()
         .rounded_lg()
         .border_1()
         .border_color(t.line)
         .shadow_lg()
-        .overflow_hidden()
+        .overflow_y_scroll()
         .occlude()
-        .child(body)
+        .child(body);
+    col()
+        .absolute()
+        .inset_0()
+        .p_2()
+        .justify_center()
+        .child(sheet)
 }
 /// 拖动只改草稿；确认时执行一次非合并替换，撤销精确恢复原始写法和空白。
 pub(super) fn commit_color(id: TabId, cx: &mut App) {

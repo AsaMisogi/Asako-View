@@ -65,7 +65,7 @@
     return v;
   }
 
-  function normalize(result, ink) {
+  function normalize(result, {ink, surface, node, onPaper}) {
     const doc = new DOMParser().parseFromString(result.svg, "image/svg+xml");
     const svg = doc.documentElement;
     if (svg.localName !== "svg" || doc.querySelector("parsererror")) throw Error("SVG 格式错误");
@@ -87,6 +87,19 @@
           element.setAttribute(key, ink);
       }
     }
+    if (onPaper) {
+      // 派生图种和作者的 classDef 可绕过主题变量，文字可能落在任意色块上。
+      // 先画纸色细衬线再填墨，保留节点配色与连线语义；不要把衬线盖在字面上。
+      // SVG 只在脱离页面的文档中处理，标签和尺寸不变，不触发浏览器再排版。
+      for (const label of svg.querySelectorAll("text, tspan, textPath")) {
+        label.style.setProperty("fill", ink, "important");
+        // 普通节点直接用已达标的节点底色作衬线，放大后不会出现贴纸般的白边。
+        label.style.setProperty("stroke", label.closest(".node") ? node : surface, "important");
+        label.style.setProperty("stroke-width", "1.5px", "important");
+        label.style.setProperty("stroke-linejoin", "round");
+        label.style.setProperty("paint-order", "stroke fill", "important");
+      }
+    }
     return new XMLSerializer().serializeToString(svg);
   }
 
@@ -94,7 +107,7 @@
     try {
       engine.initialize({...fixed, themeVariables: variables(data)});
       const result = await engine.render("asako", data.source);
-      const svg = normalize(result, data.ink);
+      const svg = normalize(result, data);
       if (svg.length > 32 * 1024 * 1024) throw Error("SVG 超过 32 MiB");
       bridge.postMessage(svg);
     } catch (e) {

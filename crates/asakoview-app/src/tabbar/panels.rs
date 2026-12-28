@@ -121,16 +121,18 @@ impl WorkspaceWindow {
         for (i, color) in COLORS.into_iter().enumerate() {
             let mut swatch = meta.clone();
             swatch.color = color;
+            // 色组在暗色模式会提亮，白色勾在浅橙和浅绿上几乎不可见。
+            let fill = swatch.paint(t);
             palette = palette.child(
                 row()
                     .id(("group-color", i))
                     .size(px(23.))
                     .justify_center()
                     .rounded_full()
-                    .bg(swatch.paint(t))
+                    .bg(fill)
                     .cursor_pointer()
                     .when(meta.color == color, |r| {
-                        r.child(icon("check", 14.).text_color(rgb(0xffffff)))
+                        r.child(icon("check", 14.).text_color(on_color(fill)))
                     })
                     .hover(move |r| r.border_2().border_color(t.ink))
                     .on_click(cx.listener(move |v, _, _, cx| {
