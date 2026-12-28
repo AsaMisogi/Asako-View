@@ -198,7 +198,7 @@ impl<'a> Menu<'a> {
                 mono(cx)
                     .text_color(t.muted)
                     .text_size(ui_size(12.))
-                    .child(key),
+                    .child(keymap::hint(key)),
             )
             .on_click(cx.listener(catalog_click(cmd, cx)));
         self.items.push(item.into_any_element());
@@ -297,6 +297,7 @@ impl WorkspaceWindow {
                     }));
                 m.items.push(text.into_any_element());
             }
+            m.item(tr("打印…"), "print", Print, "Ctrl+P", cx);
             m.item(tr("保存"), "save", save(false), "Ctrl+S", cx);
             m.item(
                 if tab(cx, id).pdf().is_some_and(|s| s.deck.is_some()) {
@@ -870,8 +871,8 @@ pub(crate) fn fixed_segment(width: f32, phase: f32, t: Theme) -> Div {
                 .shadow_sm(),
         )
 }
-fn setting(name: &'static str) -> Div {
-    row().h(px(48.)).justify_between().child(name)
+fn setting(name: impl Into<gpui::SharedString>) -> Div {
+    row().h(px(48.)).justify_between().child(name.into())
 }
 fn section(t: Theme) -> Div {
     col()
@@ -886,11 +887,11 @@ fn section(t: Theme) -> Div {
 fn divider(t: Theme) -> Div {
     div().h(px(1.)).flex_none().bg(t.line)
 }
-fn caption(t: Theme, label: &'static str) -> Div {
+fn caption(t: Theme, label: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_size(ui_size(12.))
         .text_color(t.muted)
-        .child(label)
+        .child(label.into())
 }
 impl WorkspaceWindow {
     pub(crate) fn switch(&self, live: bool, cmd: Cmd, on: bool, cx: &Cx) -> Stateful<Div> {
@@ -1440,7 +1441,7 @@ impl WorkspaceWindow {
                             .rounded(px(5.))
                             .px(px(6.))
                             .bg(t.chrome)
-                            .child(key),
+                            .child(keymap::hint(key)),
                     )
                     .map(smoke_ui!(
                         app(cx).isolated() && !matches!(cmd, Fit(false)),
@@ -1594,6 +1595,8 @@ impl WorkspaceWindow {
             (UiFont(-1), tr("缩小界面字号"), "ui font down", ""),
             (UiFont(0), tr("还原界面字号"), "ui font reset", ""),
             (Open, tr("打开文档"), "open file", "Ctrl+O"),
+            (Print, tr("打印…"), "print", "Ctrl+P"),
+            (Shortcuts, tr("快捷键"), "shortcuts keymap", ""),
             (
                 OpenSeparate,
                 tr("在新独立窗口打开…"),
@@ -1876,7 +1879,7 @@ impl WorkspaceWindow {
         }
         let q = self.field.value.to_lowercase();
         items.retain(|(_, name, en, key)| {
-            format!("{name} {en} {key}")
+            format!("{name} {en} {}", keymap::hint(key))
                 .to_lowercase()
                 .contains(q.trim())
         });
@@ -1913,7 +1916,7 @@ impl WorkspaceWindow {
                         mono(cx)
                             .text_size(ui_size(12.))
                             .text_color(t.muted)
-                            .child("Esc"),
+                            .child(keymap::hint("Esc")),
                     ),
             )
             .child(div().h(px(1.)).mb_1().bg(t.line));
@@ -1957,7 +1960,7 @@ impl WorkspaceWindow {
                             .when(key == "Mod", |d| {
                                 d.bg(t.soft).text_color(t.accent).px_2().py_1().rounded_md()
                             })
-                            .child(key),
+                            .child(keymap::hint(key)),
                     ),
             );
         }

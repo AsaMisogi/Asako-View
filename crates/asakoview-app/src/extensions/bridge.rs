@@ -205,38 +205,26 @@ impl Mount {
                                 cx.notify();
                                 return false;
                             }
-                            Event::Shortcut(s) => {
+                            Event::DocumentFocus | Event::StyleInjected(_) => {}
+                            Event::Shortcut(cmd) => {
                                 if let Some(host) = &m.host {
                                     host.blur();
                                 }
-                                let cmd = match s {
-                                    "ctrl-w" if slot == Slot::Side => {
+                                // 子窗口只转发宿主命令。保留扩展侧栏自己的返回/关闭语义。
+                                match cmd {
+                                    Cmd::Close if slot == Slot::Side => {
                                         v.extensions.side = None;
                                         cx.notify();
-                                        return true;
                                     }
-                                    "ctrl-w" => Cmd::Close,
-                                    "ctrl-shift-," => Cmd::ToggleVerticalTabs,
-                                    "ctrl-," => Cmd::Reading,
-                                    "ctrl-k" => Cmd::Palette,
-                                    "ctrl-o" => Cmd::Open,
-                                    "ctrl-t" => Cmd::NewHome,
-                                    "ctrl-tab" => Cmd::NextTab(false),
-                                    "ctrl-shift-tab" => Cmd::NextTab(true),
-                                    "f10" if v.main_surface(cx).is_some() => Cmd::Borderless,
-                                    "escape" if v.immersive_view(cx) => Cmd::Cancel,
-                                    "escape" if slot == Slot::Side => {
+                                    Cmd::Borderless if v.main_surface(cx).is_none() => {}
+                                    Cmd::Cancel if v.immersive_view(cx) => v.act(cmd, w, cx),
+                                    Cmd::Cancel if slot == Slot::Side => {
                                         v.extensions.side = None;
                                         cx.notify();
-                                        return true;
                                     }
-                                    "escape" => {
-                                        w.focus(&v.focus, cx);
-                                        return true;
-                                    }
-                                    _ => return true,
-                                };
-                                v.act(cmd, w, cx);
+                                    Cmd::Cancel => w.focus(&v.focus, cx),
+                                    _ => v.act(cmd, w, cx),
+                                }
                             }
                             Event::Message(raw) => {
                                 if let Ok(msg) = serde_json::from_str::<Value>(&raw) {

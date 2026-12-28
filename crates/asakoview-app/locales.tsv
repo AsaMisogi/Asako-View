@@ -1781,3 +1781,56 @@ XML 标签或属性无效	XML 標籤或屬性無效	Invalid XML tag or attribute
 作用域 / 解析值	範圍 / 解析值	Scope / resolved value	スコープ / 解決値
 SVGZ 只能作为压缩图片打开	SVGZ 只能作為壓縮圖片開啟	SVGZ can only be opened as a compressed image.	SVGZ は圧縮画像としてのみ開けます。
 引用位置	引用位置	References	参照箇所
+请先保存 PDF 修改和批注，再打印。	請先儲存 PDF 修改和註解，再列印。	Save PDF edits and annotations before printing.	PDF の編集と注釈を保存してから印刷してください。
+当前文档不支持打印。	目前文件不支援列印。	Printing is not available for this document.	この文書は印刷できません。
+已有打印任务正在处理。	已有列印工作正在處理。	A print job is already in progress.	印刷ジョブを処理中です。
+已发送到打印队列	已送往列印佇列	Sent to the print queue	印刷キューに送信しました
+打印失败：{}	列印失敗：{}	Printing failed: {}	印刷できませんでした：{}
+此 PDF 不允许打印。	此 PDF 不允許列印。	This PDF does not allow printing.	この PDF は印刷が許可されていません。
+PDF 原件已更改，请重新打开。	PDF 原件已變更，請重新開啟。	The PDF has changed. Reopen it to print.	元の PDF が変更されました。開き直してください。
+无法获取打印机或纸张尺寸，请检查打印机设置。	無法取得印表機或紙張尺寸，請檢查印表機設定。	Check the printer and paper settings.	プリンターと用紙の設定を確認してください。
+请选择有效的打印页码。	請選擇有效的列印頁碼。	Choose a valid page range.	有効なページ範囲を指定してください。
+没有可打印的文字。	沒有可列印的文字。	There is no text to print.	印刷するテキストがありません。
+网页预览尚未就绪，请稍后再试	網頁預覽尚未就緒，請稍後再試	The page preview isn’t ready. Try again shortly.	プレビューの準備ができていません。しばらくしてからお試しください。
+将这张图片移到回收站？	要將這張圖片移到資源回收筒嗎？	Move this image to the Recycle Bin?	この画像をごみ箱に移動しますか？
+移到回收站	移到資源回收筒	Move to Recycle Bin	ごみ箱に移動
+只可删除文件夹里的本地图片	只可刪除資料夾裡的本機圖片	Only local images in a folder can be deleted.	フォルダー内のローカル画像のみ削除できます
+请等图片显示后再删除	請等圖片顯示後再刪除	Wait for the image to load before deleting it.	画像が表示されてから削除してください
+无法移到回收站，请检查文件和回收站设置	無法移到資源回收筒，請檢查檔案和資源回收筒設定	Could not recycle the image. Check the file and Recycle Bin settings.	ごみ箱に移動できません。ファイルとごみ箱の設定をご確認ください
+打印…	列印…	Print…	印刷…
+退出看图或关闭当前浮层	結束看圖或關閉目前浮層	Exit image or dismiss overlay	画像表示を終了 / パネルを閉じる
+下一个标签页	下一個分頁	Next tab	次のタブ
+上一个标签页	上一個分頁	Previous tab	前のタブ
+工具栏与底栏 · 备用 1	工具列與底欄 · 備用 1	Toggle bars · alternate 1	バーの切り替え · 予備 1
+工具栏与底栏 · 备用 2	工具列與底欄 · 備用 2	Toggle bars · alternate 2	バーの切り替え · 予備 2
+下一处	下一處	Next match	次の検索結果
+上一处	上一處	Previous match	前の検索結果
+后退	上一頁	Back	戻る
+前进	下一頁	Forward	進む
+向上	向上	Up	上へ
+向下	向下	Down	下へ
+向左	向左	Left	左へ
+向右	向右	Right	右へ
+按住平移 / 轻按翻屏	按住平移 / 輕按翻頁	Hold to pan / tap to scroll	長押しで移動 / 短押しでスクロール
+切换视图 / 编辑图片	切換檢視 / 編輯圖片	Switch view / edit image	表示切替 / 画像編集
+重做 · 备用	重做 · 備用	Redo · alternate	やり直し · 予備
+加粗	粗體	Bold	太字
+减小左右留白	減少左右留白	Decrease side margins	左右の余白を減らす
+增大左右留白	增加左右留白	Increase side margins	左右の余白を増やす
+确认 PDF 文字修改	確認 PDF 文字修改	Apply PDF text edit	PDF の文字編集を確定
+编辑单元格	編輯儲存格	Edit cell	セルを編集
+勾选批量队列项	勾選批次佇列項目	Check batch item	一括処理の項目を選択
+连续勾选批量队列项	連續勾選批次佇列項目	Check batch range	一括処理の範囲を選択
+上一项	上一項	Previous item	前の項目
+下一项	下一項	Next item	次の項目
+文件与窗口	檔案與視窗	Files & windows	ファイルとウィンドウ
+标签与布局	分頁與版面	Tabs & layout	タブと配置
+阅读与缩放	閱讀與縮放	Reading & zoom	閲覧と拡大縮小
+编辑与标注	編輯與註解	Editing & notes	編集と注釈
+文内图片查看器	文件內圖片檢視器	Inline images	文中の画像
+图片翻页	圖片翻頁	Image navigation	画像の切り替え
+这是系统或输入保留键，请换一个组合。	這是系統或輸入保留鍵，請換一個組合。	Reserved for system or text input. Try another shortcut.	システムまたは入力用のキーです。別の組み合わせをお試しください。
+还原全部命令快捷键？	還原全部命令快速鍵？	Reset all command shortcuts?	コマンドのショートカットをすべてリセットしますか？
+各工作区的图片翻页键和滚轮设置将保留。	各工作區的圖片翻頁鍵與滾輪設定將保留。	Each workspace keeps its image navigation keys and mouse wheel settings.	各ワークスペースの画像切り替えキーとホイール設定は保持されます。
+点击键位后按新组合，退格清空，Esc 取消。命令快捷键在所有窗口生效。	點選鍵位後按新組合，退格清空，Esc 取消。命令快速鍵在所有視窗生效。	Click a shortcut and press new keys. Backspace clears, Esc cancels. Commands apply to all windows.	キーをクリックして新しい組み合わせを入力。Backspace で解除、Esc でキャンセル。全ウィンドウ共通です。
+全部还原	全部還原	Reset all	すべて戻す

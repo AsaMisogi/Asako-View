@@ -89,6 +89,8 @@ impl WorkspaceWindow {
                 let Some(p) = entry.picture_mut() else {
                     return;
                 };
+                // 标识本轮扫描已经交付；回收文件时只需重启尚在读旧目录的任务。
+                p.scan = None;
                 if let Ok(mut files) = result {
                     // 扫描完成前可能又切过一张；始终跟住“现在”在看的文件。
                     let index = files

@@ -105,7 +105,11 @@ fn document_native_roundtrip() -> Result<()> {
                 _ => None,
             })?
         };
+        ensure!(!host.printable());
         ready()?;
+        // 验证实际控制器具有系统打印接口，但自动测试绝不弹出对话框或提交纸张。
+        ensure!(host.printable());
+        host.0.web()?.cast::<ICoreWebView2_16>()?;
         let js = "[!!window.ran,typeof window.asako,getComputedStyle(document.body).color]";
         let data = evaluate(&host, js)?;
         ensure!(
@@ -119,7 +123,9 @@ fn document_native_roundtrip() -> Result<()> {
         let mut changed = site.clone();
         changed.sheet = Some(std::sync::Arc::from("body{color:blue}".as_bytes()));
         host.update(changed, vec![], true);
+        ensure!(!host.printable(), "样式热换时不应打印旧版");
         ready()?;
+        ensure!(host.printable());
         pump(|| {
             evaluate(&host, "getComputedStyle(document.body).color")
                 .ok()

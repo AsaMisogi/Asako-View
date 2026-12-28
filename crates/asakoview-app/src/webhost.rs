@@ -1,6 +1,7 @@
 //! 扩展与文档共用无特权 WebSurface；WebHost 只负责扩展策略。GPUI 已在窗口线程 OleInitialize，复用其 STA 消息循环；
 //! 创建环境、创建控制器、导航都是异步的。回调只发消息，不在 COM 回调里重入 GPUI。
 //! 不保留全局浏览器：同一插件的视图共享独立的 profile，最后一个视图释放后允许进程退出。
+use crate::{Cmd, keymap};
 use anyhow::{Context as _, Result, ensure};
 use async_channel::Sender;
 use gpui::{Bounds, Pixels, Window};
@@ -21,7 +22,10 @@ pub enum Event {
     Ready,
     Message(String),
     Failed(String),
-    Shortcut(&'static str),
+    // 仅来自控制器的原生按键事件。焦点和样式通知不再冒充快捷键。
+    Shortcut(Cmd),
+    DocumentFocus,
+    StyleInjected(bool),
 }
 
 pub(crate) mod document;
@@ -673,39 +677,98 @@ pub(crate) fn restrict(web: &ICoreWebView2) -> Result<()> {
     Ok(())
 }
 
-/// 子窗口取得焦点后，只接管宿主的标签、文件与返回通道。单独的 Tab、Shift+Tab
-/// 要留给页面切换控件，复制、撤销等编辑快捷键也由页面处理。
-fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
-    match (ctrl, shift, key) {
-        (true, false, VK_W) => Some("ctrl-w"),
-        (true, false, VK_K) => Some("ctrl-k"),
-        (true, true, VK_OEM_COMMA) => Some("ctrl-shift-,"),
-        (true, false, VK_OEM_COMMA) => Some("ctrl-,"),
-        (true, false, VK_TAB) => Some("ctrl-tab"),
-        (true, true, VK_TAB) => Some("ctrl-shift-tab"),
-        (true, false, VK_T) => Some("ctrl-t"),
-        (true, false, VK_O) => Some("ctrl-o"),
-        (false, false, VK_ESCAPE) => Some("escape"),
-        (false, false, VK_F10) => Some("f10"),
-        _ => None,
+/// 子 HWND 不经过 GPUI 的键盘解析器。按同一键盘布局取键名，再复用录制时的规范化规则，
+/// 不把用户的键位翻译成美式键盘上的物理位置。普通输入、Tab 焦点导航等留给网页。
+fn web_chord(key: u16, mut m: gpui::Modifiers) -> Option<String> {
+    if m.platform || (!m.control && !m.alt && !matches!(key, VK_ESCAPE | VK_F1..=VK_F24)) {
+        return None;
     }
+    let name = match key {
+        VK_ESCAPE => "escape",
+        VK_TAB => "tab",
+        VK_BACK => "backspace",
+        VK_DELETE => "delete",
+        VK_INSERT => "insert",
+        VK_RETURN => "enter",
+        VK_SPACE => "space",
+        VK_HOME => "home",
+        VK_END => "end",
+        VK_PRIOR => "pageup",
+        VK_NEXT => "pagedown",
+        VK_UP => "up",
+        VK_DOWN => "down",
+        VK_LEFT => "left",
+        VK_RIGHT => "right",
+        VK_APPS => "menu",
+        VK_BROWSER_BACK => "back",
+        VK_BROWSER_FORWARD => "forward",
+        VK_ADD => "=",
+        VK_SUBTRACT => "-",
+        VK_NUMPAD0 => "0",
+        VK_F1..=VK_F24 => return Some(keymap::chord(&m, &format!("f{}", key - VK_F1 + 1))),
+        // GPUI 0.3 将 Shift + 数字或标点折成一个字符（例如 Ctrl+Shift+, → Ctrl+<）。
+        // ToUnicode 的 0x04 位保证不改变输入法/死键状态；这里只模拟 Shift，不带 Ctrl/Alt。
+        VK_0..=VK_9 | VK_OEM_1..=VK_OEM_3 | VK_OEM_4..=VK_OEM_8 | VK_OEM_102 | VK_ABNT_C1
+            if m.shift =>
+        {
+            let mut state = [0u8; 256];
+            state[VK_SHIFT as usize] = 0x80;
+            let mut chars = [0u16; 8];
+            let len = unsafe {
+                let scan = MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC);
+                ToUnicode(
+                    key.into(),
+                    scan,
+                    state.as_ptr(),
+                    chars.as_mut_ptr(),
+                    chars.len() as i32,
+                    0x05,
+                )
+            };
+            if len == 0 {
+                return None;
+            }
+            m.shift = false;
+            let name = String::from_utf16(chars.get(..len.unsigned_abs() as usize)?).ok()?;
+            return Some(keymap::chord(&m, &name));
+        }
+        _ => {
+            // 高位可能携带死键标志，低 16 位才是未按 Shift 时的字符。
+            let code = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_CHAR) } & 0xffff;
+            let ch = char::from_u32(code)?.to_ascii_lowercase();
+            return (!ch.is_control()).then(|| keymap::chord(&m, ch.encode_utf8(&mut [0; 4])));
+        }
+    };
+    Some(keymap::chord(&m, name))
 }
 
-/// 仅文档预览转发阅读器的编辑模式和保存命令，保留 Shift 与主窗口的语义。
-/// Ctrl+Z 等输入框编辑键不在此映射中，仍由网页的原生撤销栈处理。
-fn document_shortcut(key: u16, shift: bool) -> Option<&'static str> {
-    match (key, shift) {
-        (VK_E, false) => Some("ctrl-e"),
-        (VK_E, true) => Some("ctrl-shift-e"),
-        (VK_S, false) => Some("ctrl-s"),
-        (VK_S, true) => Some("ctrl-shift-s"),
-        (VK_F, false) => Some("ctrl-f"),
-        (VK_F, true) => Some("ctrl-shift-f"),
-        (VK_OEM_PLUS | VK_ADD, _) => Some("ctrl-="),
-        (VK_OEM_MINUS | VK_SUBTRACT, _) => Some("ctrl--"),
-        (VK_0 | VK_NUMPAD0, _) => Some("ctrl-0"),
-        _ => None,
-    }
+/// 控制器和 GPUI 共用 STA，读取最新绑定后只转发原有宿主命令。扩展不能触发底层文档的
+/// 编辑、保存或打印；Ctrl+Z 等页面编辑命令仍交给页面。两种宿主统一在这里解析一次。
+fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
+    Some(match keymap::resolve_web(raw)? {
+        "ctrl+w" => Cmd::Close,
+        "ctrl+k" => Cmd::Palette,
+        "ctrl+shift+," => Cmd::ToggleVerticalTabs,
+        "ctrl+," => Cmd::Reading,
+        "ctrl+tab" => Cmd::NextTab(false),
+        "ctrl+shift+tab" => Cmd::NextTab(true),
+        "ctrl+t" => Cmd::NewHome,
+        "ctrl+o" => Cmd::Open,
+        "escape" => Cmd::Cancel,
+        "f10" => Cmd::Borderless,
+        _ if !document => return None,
+        "ctrl+e" => Cmd::Mode,
+        "ctrl+shift+e" => Cmd::Tree,
+        "ctrl+s" => Cmd::SaveText(false),
+        "ctrl+shift+s" => Cmd::SaveText(true),
+        "ctrl+p" => Cmd::Print,
+        "ctrl+f" => Cmd::Search,
+        "ctrl+shift+f" | "ctrl+shift+b" | "f11" => Cmd::BarsToggle,
+        "ctrl+=" => Cmd::Scale(1.2),
+        "ctrl+-" => Cmd::Scale(1. / 1.2),
+        "ctrl+0" => Cmd::Zoom(1.),
+        _ => return None,
+    })
 }
 
 /// AcceleratorKeyPressed 阻塞浏览器的输入线程，先告知已消费，再通过通道异步派发。
@@ -718,26 +781,24 @@ fn accelerator(
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
         args.KeyEventKind(&mut kind)?;
         let down = |key| GetKeyState(i32::from(key)) < 0;
-        // Windows 也可能把未带修饰键的 F10 投递为 WM_SYSKEYDOWN。
+        // 不丢弃整个 SYSKEYDOWN：除 F10 外，用户也能录制 Alt 组合。AltGr 输入优先。
         if !matches!(
             kind,
             COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN | COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-        ) || [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down)
+        ) || (down(VK_CONTROL) && down(VK_RMENU))
         {
             return Ok(());
         }
         let mut key = 0;
         args.VirtualKey(&mut key)?;
-        if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && key != u32::from(VK_F10) {
-            return Ok(());
-        }
-        let action = if document && down(VK_CONTROL) {
-            document_shortcut(key as u16, down(VK_SHIFT))
-        } else {
-            None
+        let mods = gpui::Modifiers {
+            control: down(VK_CONTROL),
+            shift: down(VK_SHIFT),
+            alt: down(VK_MENU),
+            platform: down(VK_LWIN) || down(VK_RWIN),
+            ..Default::default()
         };
-        let Some(action) =
-            action.or_else(|| shortcut(key as u16, down(VK_CONTROL), down(VK_SHIFT)))
+        let Some(action) = web_chord(key as u16, mods).and_then(|raw| shortcut(&raw, document))
         else {
             return Ok(());
         };
@@ -799,30 +860,71 @@ mod tests {
 
     #[test]
     fn host_shortcuts_leave_page_editing_and_tab_order_alone() {
+        keymap::sync(&crate::AppConfig::default());
         // 焦点在子 HWND 时也必须区分“保存/另存为”和“切视图/文件树”。
-        for (key, plain, shifted) in [
-            (VK_S, "ctrl-s", "ctrl-shift-s"),
-            (VK_E, "ctrl-e", "ctrl-shift-e"),
-            (VK_F, "ctrl-f", "ctrl-shift-f"),
+        for (key, cmd) in [
+            ("ctrl+s", Cmd::SaveText(false)),
+            ("ctrl+shift+s", Cmd::SaveText(true)),
+            ("ctrl+e", Cmd::Mode),
+            ("ctrl+shift+e", Cmd::Tree),
+            ("ctrl+f", Cmd::Search),
+            ("ctrl+shift+f", Cmd::BarsToggle),
+            ("ctrl+p", Cmd::Print),
         ] {
-            assert_eq!(document_shortcut(key, false), Some(plain));
-            assert_eq!(document_shortcut(key, true), Some(shifted));
+            assert_eq!(shortcut(key, true), Some(cmd));
+            assert_eq!(shortcut(key, false), None);
         }
-        assert_eq!(shortcut(VK_TAB, true, false), Some("ctrl-tab"));
-        assert_eq!(shortcut(VK_OEM_COMMA, true, true), Some("ctrl-shift-,"));
-        assert_eq!(shortcut(VK_TAB, true, true), Some("ctrl-shift-tab"));
-        assert_eq!(shortcut(VK_T, true, false), Some("ctrl-t"));
-        assert_eq!(shortcut(VK_O, true, false), Some("ctrl-o"));
-        assert_eq!(shortcut(VK_ESCAPE, false, false), Some("escape"));
-        assert_eq!(shortcut(VK_F10, false, false), Some("f10"));
-        for shift in [false, true] {
-            assert_eq!(shortcut(VK_TAB, false, shift), None);
-            for key in [VK_C, VK_V, VK_X, VK_Z, VK_Y] {
-                assert_eq!(shortcut(key, true, shift), None);
-                assert_eq!(document_shortcut(key, shift), None);
+        for document in [false, true] {
+            for (key, cmd) in [
+                ("ctrl+tab", Cmd::NextTab(false)),
+                ("ctrl+shift+tab", Cmd::NextTab(true)),
+                ("ctrl+shift+,", Cmd::ToggleVerticalTabs),
+                ("ctrl+t", Cmd::NewHome),
+                ("ctrl+o", Cmd::Open),
+                ("escape", Cmd::Cancel),
+                ("f10", Cmd::Borderless),
+            ] {
+                assert_eq!(shortcut(key, document), Some(cmd));
+            }
+            for key in [
+                "ctrl+c",
+                "ctrl+v",
+                "ctrl+x",
+                "ctrl+z",
+                "ctrl+y",
+                "ctrl+shift+z",
+                "ctrl+shift+w",
+            ] {
+                assert_eq!(shortcut(key, document), None);
             }
         }
-        assert_eq!(shortcut(VK_W, true, true), None);
+        for shift in [false, true] {
+            let m = gpui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            assert_eq!(web_chord(VK_TAB, m), None);
+            assert_eq!(web_chord(VK_P, m), None);
+        }
+    }
+
+    #[test]
+    fn document_print_follows_rebinding_without_giving_extensions_print_access() {
+        let mut config = crate::AppConfig::default();
+        config
+            .shortcuts
+            .insert("print".into(), "ctrl+shift+p".into());
+        keymap::sync(&config);
+        let mods = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        let raw = web_chord(VK_P, mods).unwrap();
+        assert_eq!(shortcut(&raw, true), Some(Cmd::Print));
+        assert_eq!(shortcut(&raw, false), None);
+        assert_eq!(shortcut("ctrl+p", true), None);
+        keymap::sync(&crate::AppConfig::default());
     }
 
     /// 独立 STA 测试线程自带唯一消息循环，不在 GPUI 或 WebView 回调中嵌套等待。

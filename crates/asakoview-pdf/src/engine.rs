@@ -139,6 +139,8 @@ enum Job {
     ),
     Rebind(DocumentId, Option<NativeLayer>, Tx<()>),
     Close(DocumentId, Tx<()>),
+    PrintCopy(DocumentId, Tx<Option<(DocumentId, usize)>>),
+    PrintPage(DocumentId, usize, (u32, u32), Tx<Raster>),
     Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
     Text(DocumentId, usize, bool, Tx<PageText>),
     Search {
@@ -302,6 +304,18 @@ impl PdfEngine {
     /// 低优先级文本提取（专供后台全文导出），不抢占前台翻页渲染且不污染热页缓存。
     pub fn page_text_low(&self, id: DocumentId, page: usize) -> Reply<PageText> {
         self.submit(Priority::Search, |tx| Job::Text(id, page, false, tx))
+    }
+    /// 打印必须重新打开同一版本的磁盘文件：阅读句柄可能已隐藏本地批注镜像，
+    /// 而用户刚保存的标注又只存在于新文件。复用引擎记录的真实路径也能处理
+    /// 电子书和幻灯片的 PDF 阅读副本。返回 None 表示文档权限不允许打印。
+    /// 调用者在结束、取消或失败时都要像普通会话一样 close 返回的独立句柄。
+    pub fn print_copy(&self, id: DocumentId) -> Reply<Option<(DocumentId, usize)>> {
+        self.submit(Priority::Search, |tx| Job::PrintCopy(id, tx))
+    }
+
+    /// 打印尺寸取决于纸张而不是屏幕；逐页以最低优先级排队，不驱逐阅读热页。
+    pub fn print_page(&self, id: DocumentId, page: usize, bounds: (u32, u32)) -> Reply<Raster> {
+        self.submit(Priority::Search, |tx| Job::PrintPage(id, page, bounds, tx))
     }
     fn submit<T>(&self, p: Priority, build: impl FnOnce(Tx<T>) -> Job) -> Reply<T> {
         let (tx, rx) = async_channel::bounded(1);
@@ -748,6 +762,64 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 books.remove(&id);
                 let _ = reply.try_send(Ok(()));
             }
+            Job::PrintCopy(id, reply) if !reply.is_closed() => {
+                let result = (|| {
+                    let source = books.get(&id).context("文档已关闭")?;
+                    let book = Book::begin_open(pdfium, source.path.clone(), None)?;
+                    ensure!(book.stamp == source.stamp, FileIssue::PdfChanged);
+                    let permissions = book.doc.permissions();
+                    if !permissions.can_print_high_quality()?
+                        && !permissions.can_print_only_low_quality()?
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(book))
+                })();
+                match result {
+                    Ok(Some(book)) => {
+                        let id = DocumentId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+                        let count = book.doc.pages().len() as usize;
+                        if reply.try_send(Ok(Some((id, count)))).is_ok() {
+                            books.insert(id, book);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply.try_send(Ok(None));
+                    }
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                    }
+                }
+            }
+            Job::PrintPage(id, i, (w, h), reply) if !reply.is_closed() => {
+                let result = (|| {
+                    let book = books.get(&id).context("文档已关闭")?;
+                    let page = book.doc.pages().get(i.try_into()?)?;
+                    let width = f64::from(page.width().value);
+                    let height = f64::from(page.height().value);
+                    let mut scale = (f64::from(w) / width).min(f64::from(h) / height);
+                    // 低清打印权限只允许输出低分辨率的栅格图，不走文本提取或矢量复制。
+                    if !book.doc.permissions().can_print_high_quality()? {
+                        ensure!(
+                            book.doc.permissions().can_print_only_low_quality()?,
+                            "此 PDF 禁止打印"
+                        );
+                        scale = scale.min(150. / 72.);
+                    }
+                    renderer::region(
+                        &page,
+                        Region {
+                            scale,
+                            x: 0,
+                            y: 0,
+                            width: (width * scale).round().max(1.) as u32,
+                            height: (height * scale).round().max(1.) as u32,
+                        },
+                    )
+                })();
+                let _ = reply.try_send(result);
+            }
+            Job::PrintCopy(..) | Job::PrintPage(..) => {}
             Job::Paint(key, generation, ticket, reply) => {
                 if reply.is_closed() {
                     continue;

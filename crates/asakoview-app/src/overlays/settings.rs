@@ -1,4 +1,4 @@
-//! 固定外框和八页设置。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
+//! 固定外框和设置分页。Live 与 ExitPaint 共用一套排版；悬停、滚动、命中只装在 Live。
 use super::*;
 impl WorkspaceWindow {
     pub(super) fn settings(
@@ -19,12 +19,12 @@ impl WorkspaceWindow {
         }
         let index = self.settings_page as usize;
         let sheets = &self.ui.sheets;
-        // 八个等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
+        // 等宽热区；窄窗和大字号优先缩短标题而非缩小点击面积。
         let step = ((dims.width - px(if self.settings_only { 32. } else { 80. }))
             / self.settings_scroll.len() as f32)
             .max(px(0.));
         let compact = i18n::column() >= 2 || step < px(85. * prefs(cx).ui_font_scale);
-        // 极窄或大字号下，八个页签保留原热区和完整提示，避免相邻标题互相遮挡。
+        // 极窄或大字号下，各页签保留原热区和完整提示，避免相邻标题互相遮挡。
         let icon_tabs = step
             < px(match i18n::column() {
                 2 => 68.,
@@ -32,7 +32,7 @@ impl WorkspaceWindow {
                 _ => 42.,
             } * prefs(cx).ui_font_scale);
         let glyphs = [
-            "theme", "book", "settings", "puzzle", "file", "bars", "details", "rows",
+            "theme", "book", "settings", "puzzle", "file", "bars", "details", "rows", "keys",
         ];
         let mut tabs = row()
             .relative()
@@ -94,6 +94,7 @@ impl WorkspaceWindow {
             (tr("组件"), Cmd::Components),
             (tr("关于"), Cmd::About),
             (tr("自定义菜单"), Cmd::Workbench(self.bench.surface)),
+            (tr("快捷键"), Cmd::Shortcuts),
         ]
         .into_iter()
         .enumerate()
@@ -184,6 +185,7 @@ impl WorkspaceWindow {
             SettingsPage::Components => self.components_page(live, cx),
             SettingsPage::About => self.about_page(live, cx),
             SettingsPage::Workbench => self.workbench_page(live, cx),
+            SettingsPage::Shortcuts => self.shortcut_page(live, cx),
         };
         // GPUI 在 prepaint 按内容重新夹紧 track_scroll 的 offset。退出时不挂载
         // ScrollHandle，只在相同的矩形裁剪区内复现最后已夹紧的负偏移。
@@ -656,7 +658,8 @@ impl WorkspaceWindow {
             .child(presets)
             .child(caption(
                 t,
-                tr("适用于文本阅览和 PDF 提取文字　 Ctrl+Alt+[ / ] 微调"),
+                tr("适用于文本阅览和 PDF 提取文字　 Ctrl+Alt+[ / ] 微调")
+                    .replace("Ctrl+Alt+[ / ]", &keymap::hint("Ctrl+Alt+[ / Ctrl+Alt+]")),
             ))
     }
     pub(super) fn ebook_choice(&self, live: bool, cx: &Cx) -> Div {
@@ -762,7 +765,7 @@ impl WorkspaceWindow {
             .child(
                 section(t)
                     .child(
-                        setting(tr("源码模式超出宽度自动换行　 Alt+Z")).child(self.switch(
+                        setting(keymap::inline(tr("源码模式超出宽度自动换行　 Alt+Z"), "Alt+Z")).child(self.switch(
                             live,
                             Cmd::Wrap,
                             c.source_word_wrap,
@@ -974,7 +977,11 @@ impl WorkspaceWindow {
                 )
             })
             .child(divider(t))
-            .child(setting(tr("看图时按 Ctrl+E")).px_2().child(choices))
+            .child(
+                setting(keymap::inline(tr("看图时按 Ctrl+E"), "Ctrl+E"))
+                    .px_2()
+                    .child(choices),
+            )
     }
     fn system_settings(&self, live: bool, cx: &Cx) -> Div {
         use Preference::*;
@@ -1146,7 +1153,7 @@ impl WorkspaceWindow {
                             .px_2()
                             .text_color(t.muted)
                             .text_size(ui_size(12.))
-                            .child(tr("关闭会释放标签，按上方设置记忆会话。最小化保留全部标签。Ctrl+Q 完全退出。")),
+                            .child(keymap::inline(tr("关闭会释放标签，按上方设置记忆会话。最小化保留全部标签。Ctrl+Q 完全退出。"), "Ctrl+Q")),
                     ),
             )
             .child(

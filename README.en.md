@@ -279,10 +279,18 @@ Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/r
 > - Document reading, editing, and annotation run **locally**, with personal data stored in `%APPDATA%\AsakoView\` (third-party script plugins run with your Windows account permissions).
 > - By default, the app performs one silent version check 2 seconds after launch using the default **Mirror first** route (tries public proxy `gh-proxy.org` and falls back to GitHub) and displays a **View update** button on the Home screen and Titlebar when a new version is available. You can switch to **GitHub only** or disable automatic checks in **Settings → About**; it never auto-downloads or auto-installs. Plugin discovery, component downloads, and Bing selection lookup only occur when explicitly triggered by you.
 
+### Printing and shortcut settings
+
+Press **Ctrl+P** to print the active pane. For PDFs, fixed-layout books and converted slides, select the current page or a page range. Save PDF edits and annotations first. Images print from the local original, web previews keep their web layout, and Markdown/Office content prints as paginated text. Use **Microsoft Print to PDF** to save a file without a physical printer.
+
+In **Settings → Shortcuts**, click a binding and press the new keys. Backspace clears it and Esc cancels recording. Command bindings apply across windows; image navigation keys remain per workspace. Text fields keep their normal typing and deletion behavior.
+
 ### Essential Shortcuts
 
 | Shortcut / Action | Description |
 | :--- | :--- |
+| `Delete` / `Esc` (images) | Confirm recycling the current local image / close its tab. Delete in batch editing only removes a queue item. |
+| `Ctrl + P` | Open the system print dialog |
 | `Ctrl + \` / Drag tab to edge | Split view / dock multiple panes |
 | `F10` / `Esc` | Toggle borderless content window / close overlays or exit borderless |
 | `F11` / `Ctrl + Shift + B` | Immersive mode / toggle toolbars |

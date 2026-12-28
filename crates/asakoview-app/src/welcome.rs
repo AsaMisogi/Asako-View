@@ -120,7 +120,7 @@ impl WorkspaceWindow {
                         .text_size(ui_size(12.))
                         .text_color(if primary { t.on_accent() } else { t.muted })
                         .opacity(0.9)
-                        .child(key),
+                        .child(keymap::hint(key)),
                 )
             })
             .on_click(cx.listener(move |this, _, w, cx| {
@@ -566,12 +566,14 @@ impl WorkspaceWindow {
                             .child(tr("新建文件")),
                     )
                     .child(div().h(px(1.)).bg(t.line).flex_1())
-                    .child(
-                        mono(cx)
-                            .text_color(t.muted)
-                            .text_size(ui_size(12.))
-                            .child("Ctrl+N  ·  Markdown"),
-                    ),
+                    .child(mono(cx).text_color(t.muted).text_size(ui_size(12.)).child({
+                        let key = keymap::hint("Ctrl+N");
+                        if key.is_empty() {
+                            "Markdown".to_owned()
+                        } else {
+                            format!("{key}  ·  Markdown")
+                        }
+                    })),
             )
             .child(col().gap_2().children(formats.chunks(columns).map(|chunk| {
                 row()

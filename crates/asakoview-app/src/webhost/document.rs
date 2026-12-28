@@ -17,6 +17,8 @@ struct Document {
     site: RefCell<Site>,
     vars: RefCell<Vec<(String, String)>>,
     serial: Cell<u64>,
+    // 取得滚动量再导航、热换样式都是异步的；仅 surface.ready 为真时仍可能显示上一版。
+    applied: Cell<u64>,
     allowed: Cell<bool>,
     ratio: Cell<f64>,
     zoom: Cell<f64>,
@@ -66,6 +68,7 @@ impl DocumentPreview {
             profile: Some(profile),
             site: RefCell::new(site),
             serial: Cell::new(1),
+            applied: Cell::new(0),
             vars: Default::default(),
             allowed: Default::default(),
             ratio: Default::default(),
@@ -114,6 +117,24 @@ impl DocumentPreview {
     }
     pub fn visible(&self) -> bool {
         self.0.surface.bounds.get().is_some()
+    }
+    pub fn printable(&self) -> bool {
+        let d = &self.0;
+        self.visible()
+            && d.surface.ready.get()
+            && !d.surface.failed.get()
+            && d.applied.get() == d.serial.get()
+    }
+    /// 让当前 WebView2 按网页的打印样式排版，保留表单和本地样式，不重载、不开浏览器。
+    /// 控制器只在所属 STA 上调用。系统面板没有完工回调，返回成功仅代表请求已提交。
+    pub fn show_print_dialog(&self) -> Result<()> {
+        unsafe {
+            self.0
+                .web()?
+                .cast::<ICoreWebView2_16>()?
+                .ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM)?;
+        }
+        Ok(())
     }
     pub fn blur(&self) {
         if self.0.surface.focused.get() {
@@ -427,7 +448,7 @@ impl Document {
                     if let Some(d) = weak.upgrade() {
                         d.surface.focused.set(on);
                         if on {
-                            let _ = d.surface.events.try_send(Event::Shortcut("focus"));
+                            let _ = d.surface.events.try_send(Event::DocumentFocus);
                         }
                     }
                     Ok(())
@@ -484,15 +505,17 @@ impl Document {
         unsafe {
             self.web()?.ExecuteScript(
                 &HSTRING::from(js),
-                &ExecuteScriptCompletedHandler::create(Box::new(move |_, raw| {
+                &ExecuteScriptCompletedHandler::create(Box::new(move |hr, raw| {
                     if let Some(d) = weak.upgrade()
                         && serial == d.serial.get()
                     {
-                        let _ = d.surface.events.try_send(Event::Shortcut(if raw == "true" {
-                            "injected"
-                        } else {
-                            "linked"
-                        }));
+                        if hr.is_ok() {
+                            d.applied.set(serial);
+                        }
+                        let _ = d
+                            .surface
+                            .events
+                            .try_send(Event::StyleInjected(raw == "true"));
                         let _ = d.surface.events.try_send(Event::Ready);
                     }
                     Ok(())

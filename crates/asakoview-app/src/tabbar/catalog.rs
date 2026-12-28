@@ -46,6 +46,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "extensions" => (tr("插件与 Mod"), "puzzle", 9, ""),
         "about" => (tr("关于"), "details", 9, ""),
         "pdf_edit" => (tr("编辑 PDF"), "ink", 9, ""),
+        "print" => (tr("打印…"), "print", 9, "Ctrl+P"),
         "save_pdf" => (tr("保存到 PDF"), "save", 9, "Ctrl+S"),
         "save_text" => (tr("保存文档"), "save", 9, "Ctrl+S"),
         "save_as" => (tr("另存为…"), "save", 9, ""),
@@ -185,6 +186,10 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     if matches!(surface, TextToolbar | TextMenu | EbookToolbar | EbookMenu) {
         extras.push("book_engine");
     }
+    // 放在已有项之后，新增节点不改变旧菜单的排序基数和用户的稀疏自定义位置。
+    if doc && !matches!(surface, GalleryToolbar | GalleryMenu) {
+        extras.push("print");
+    }
     for (n, &id) in extras.iter().enumerate() {
         if items.iter().any(|item| item.id == id) {
             continue;
@@ -194,6 +199,20 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
             .cloned()
             .unwrap_or_default();
         let (parent, order) = match id {
+            "print"
+                if matches!(
+                    surface,
+                    PictureMenu
+                        | TextMenu
+                        | PdfMenu
+                        | PageMenu
+                        | OfficeMenu
+                        | EbookMenu
+                        | PresentationMenu
+                ) =>
+            {
+                ("", 46080)
+            }
             "book_engine" => ("", 3584),
             "undo" | "redo" if matches!(surface, BatchToolbar | BatchMenu) => {
                 ("", -2048 + n as i64 * 512)
@@ -584,6 +603,7 @@ impl Build<'_> {
             "extensions" => Action::Command(Mods),
             "about" => Action::Command(About),
             "pdf_edit" => Action::Command(PdfEdit),
+            "print" => Action::Command(Print),
             "save_pdf" => Action::Command(SavePdf(false)),
             "save_text" => Action::Command(SaveText(false)),
             "export_text" => Action::Command(ExportText),
@@ -1151,6 +1171,7 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
         "rotate_left",
         "rotate_right",
         "reading",
+        "print",
         "batch",
     ] {
         assert!(direct(PictureMenu, &a).iter().any(|n| n == id));

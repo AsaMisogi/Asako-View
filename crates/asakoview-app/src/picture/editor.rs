@@ -220,6 +220,12 @@ impl Editor {
     pub(crate) fn is_batch(&self) -> bool {
         self.batch.is_some()
     }
+    /// 队列里非焦点行也可能正等待覆盖原图；其它窗口不能在这时回收它。
+    pub(super) fn uses_batch_path(&self, key: &Path) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|b| b.items.iter().any(|i| file_key(&i.path) == key))
+    }
     pub fn active(&self) -> bool {
         self.revision != 0
     }

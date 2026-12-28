@@ -924,7 +924,7 @@ impl WorkspaceWindow {
                     let hint = if r.key.is_empty() {
                         label.clone()
                     } else {
-                        format!("{}   {}", label, r.key)
+                        format!("{}   {}", label, keymap::hint(r.key))
                     };
                     let mut entry = row()
                         .id(("menu-cell", i))
@@ -1005,7 +1005,7 @@ impl WorkspaceWindow {
                                 mono(cx)
                                     .text_size(ui_size(12.))
                                     .text_color(t.muted)
-                                    .child(r.key),
+                                    .child(keymap::hint(r.key)),
                             );
                         }
                     }
@@ -1570,7 +1570,7 @@ impl WorkspaceWindow {
             let label = if r.key.is_empty() {
                 r.label.clone()
             } else {
-                format!("{}   {}", r.label, r.key)
+                format!("{}   {}", r.label, keymap::hint(r.key))
             };
             let accent = r.on || r.action == Action::Command(Cmd::PictureEdit);
             let mut button = row()

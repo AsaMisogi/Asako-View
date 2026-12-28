@@ -6,8 +6,8 @@ pub(crate) mod cache;
 mod present;
 use asakoview_image::edit::SourceStamp;
 use image::RgbaImage;
-pub(super) use present::{Hit, PresentedSpread, present};
-use present::{forget_frame, record, release};
+pub(super) use present::{Hit, PresentedSpread, forget_frame, present};
+use present::{record, release};
 use rayon::prelude::*;
 use std::sync::{
     LazyLock,

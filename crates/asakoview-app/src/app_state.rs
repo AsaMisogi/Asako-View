@@ -577,6 +577,7 @@ impl AppState {
             .map(|p| annotations::Notes::load(p.with_file_name("annotations.toml")))
             .unwrap_or_default();
         Self::normalize(&mut config);
+        keymap::sync(&config);
         let cache = TextureCache::new(config.cache_limit_mb);
         let mut a = Self {
             theme_preview: None,

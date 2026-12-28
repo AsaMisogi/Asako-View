@@ -1341,13 +1341,18 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             return Ok(false)
                         }
                         ensure!(hover_start.elapsed()>=Duration::from_millis(100));
-                        shortcut(w,cx,"down");shortcut(w,cx,"escape");draw(w,cx);
+                        // 左键退一级，Esc 则关闭整组菜单；这一次 Esc 不能再穿透到图片标签。
+                        shortcut(w,cx,"down");shortcut(w,cx,"left");draw(w,cx);
                         ensure!(root.read(cx).menu_depth()==1);
                         shortcut(w,cx,"right");draw(w,cx);
                         ensure!(root.read(cx).menu_depth()==2);
-                        shortcut(w,cx,"left");draw(w,cx);
+                        shortcut(w,cx,"escape");draw(w,cx);
+                        ensure!(root.read(cx).modal == Modal::None && root.read(cx).menu_depth()==0);
+                        ensure!(root.read(cx).nav.reading()==Some(id), "菜单 Esc 不应关闭图片");
+                        press(w, cx, point(px(400.), px(250.)), MouseButton::Right, 1);
+                        draw(w,cx);
                         ensure!(root.read(cx).menu_depth()==1);
-                        println!("级联菜单 · 悬停展开、键盘进入与逐层收起通过");
+                        println!("级联菜单 · 悬停展开、键盘进退与 Esc 只关菜单通过");
                         click(w, cx, point(px(45.), px(230.)));
                         ensure!(root.read(cx).modal == Modal::None, "空白点击应关闭菜单");
                         // 在同一个隐藏原生窗口里实际绘制工作台并点按首行，避免测试弹出用户窗口。

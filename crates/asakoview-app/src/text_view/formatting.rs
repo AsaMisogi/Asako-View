@@ -469,13 +469,13 @@ impl WorkspaceWindow {
                             })
                             .map(|(_, label, choice)| {
                                 let shortcut = match choice {
-                                    Choice::Apply(F::Bold) => "  Ctrl+B",
-                                    Choice::Apply(F::Italic) => "  Ctrl+I",
+                                    Choice::Apply(F::Bold) => "Ctrl+B",
+                                    Choice::Apply(F::Italic) => "Ctrl+I",
                                     _ => "",
                                 };
                                 self.format_button(
                                     target,
-                                    format!("{label}{shortcut}"),
+                                    format!("{label}  {}", keymap::hint(shortcut)),
                                     label,
                                     choice,
                                     cx,

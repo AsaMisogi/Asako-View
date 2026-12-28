@@ -422,7 +422,10 @@ impl Ui {
                 app(cx).config.check_updates,
             ),
             Some(
-                SettingsPage::Components | SettingsPage::Associations | SettingsPage::Workbench,
+                SettingsPage::Components
+                | SettingsPage::Associations
+                | SettingsPage::Workbench
+                | SettingsPage::Shortcuts,
             )
             | None => {}
         }

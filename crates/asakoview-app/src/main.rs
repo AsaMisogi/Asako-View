@@ -45,6 +45,7 @@ mod input;
 #[cfg(windows)]
 mod instance;
 mod jumps;
+mod keymap;
 mod markdown_media;
 mod market;
 mod mermaid_host;
@@ -55,6 +56,7 @@ mod pdf_edit;
 mod pdf_source_view;
 mod picture;
 mod presentation;
+mod printing;
 mod rail;
 mod routing;
 mod save;

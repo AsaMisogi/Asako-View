@@ -96,7 +96,7 @@ fn button(
         Action::History(false) => tr("撤销"),
         Action::History(true) => tr("重做"),
         Action::Save => tr("保存"),
-        Action::Accept => tr("确认修改 · Ctrl+Enter"),
+        Action::Accept => tr("确认 PDF 文字修改"),
         Action::Blank(0) => tr("空白页 · 同当前尺寸"),
         Action::Move(-1) => tr("上移一页"),
         Action::Move(_) => tr("下移一页"),
@@ -133,7 +133,16 @@ fn button(
         .when(matches!(action, Action::Menu(_)), |d| {
             d.child(icon("down", 11.))
         })
-        .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
+        .tooltip(move |_, cx| {
+            cx.new(|_| {
+                if action == Action::Accept {
+                    Tip::shortcut(hint.clone(), "Ctrl+Enter")
+                } else {
+                    Tip::text(hint.clone())
+                }
+            })
+            .into()
+        })
         .on_click(cx.listener(move |v, _, w, cx| {
             if matches!(action, Action::Menu(_)) {
                 v.pdf_menu_x = Some((f32::from(w.mouse_position().x) - 42.).max(6.))

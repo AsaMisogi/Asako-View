@@ -84,6 +84,7 @@ impl AppState {
         config.autostart = self.config.autostart;
         config.autostart_minimized = self.config.autostart_minimized;
         self.config = config;
+        keymap::sync(&self.config);
         self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();

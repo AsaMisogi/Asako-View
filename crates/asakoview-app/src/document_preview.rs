@@ -81,6 +81,49 @@ fn allowed(visible: bool, reading: bool, enabled: bool, overlay: bool) -> bool {
 }
 
 impl WorkspaceWindow {
+    /// 文件菜单和命令面板会临时隐藏、挂起 WebView2。GPUI 的下一帧回调在绘制前执行，
+    /// 先让菜单收起并完成一帧布局，再在下一次回调中打开系统打印框，不用定时猜测。
+    #[cfg(windows)]
+    pub(crate) fn print_html(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = tab(cx, id).text() else { return };
+        let key = s.file.borrow().parse_key();
+        let serial = s.page.serial;
+        cx.notify();
+        cx.on_next_frame(w, move |_, w, cx| {
+            cx.on_next_frame(w, move |this, _, cx| {
+                // 等待期间切签、切视图或重载了文件，均不把请求转给另一份内容。
+                if this.nav.reading() != Some(id) || !this.surfaces_visible(cx) {
+                    return;
+                }
+                let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::text) else {
+                    return;
+                };
+                let p = &s.page;
+                if s.mode != ViewMode::Reading
+                    || p.serial != serial
+                    || s.file.borrow().parse_key() != key
+                {
+                    return;
+                }
+                let Some((host, _)) = p
+                    .mount
+                    .as_ref()
+                    .filter(|(h, _)| !p.blocked && p.loaded == Some(key) && h.printable())
+                else {
+                    this.notify(
+                        p.error
+                            .unwrap_or_else(|| tr("网页预览尚未就绪，请稍后再试")),
+                        cx,
+                    );
+                    return;
+                };
+                if let Err(e) = host.show_print_dialog() {
+                    this.notify(trf!("打印失败：{}", diagnostics::reason(&e)), cx);
+                }
+            });
+        });
+    }
+
     #[cfg(windows)]
     pub(crate) fn hide_documents(&self, w: &Window, cx: &App) {
         for id in &self.nav.tabs {
@@ -522,42 +565,20 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 }
                             }
-                            Event::Shortcut("linked" | "injected") => {
-                                p.injected = matches!(event, Event::Shortcut("injected"));
+                            Event::StyleInjected(injected) => {
+                                p.injected = injected;
                                 cx.notify();
                             }
-                            Event::Shortcut(key) if host.visible() && !p.blocked => {
-                                if key != "focus" {
-                                    host.blur();
-                                }
+                            Event::DocumentFocus if host.visible() && !p.blocked => {
                                 v.focus_pane(id, w, cx);
-                                if v.nav.reading() != Some(id) {
-                                    return true;
+                            }
+                            Event::Shortcut(cmd) if host.visible() && !p.blocked => {
+                                // 只把键盘命令交给实际发起它的可见分栏，避免保存或打印到另一份文档。
+                                host.blur();
+                                v.focus_pane(id, w, cx);
+                                if v.nav.reading() == Some(id) {
+                                    v.act(cmd, w, cx);
                                 }
-                                let cmd = match key {
-                                    "ctrl-e" => Cmd::Mode,
-                                    // Shift 组合与正文同路由，尤其不能把“另存为”降为覆盖原件。
-                                    "ctrl-shift-e" => Cmd::Tree,
-                                    "ctrl-s" => Cmd::SaveText(false),
-                                    "ctrl-shift-s" => Cmd::SaveText(true),
-                                    "ctrl-f" => Cmd::Search,
-                                    "ctrl-shift-f" => Cmd::BarsToggle,
-                                    "ctrl-=" => Cmd::Scale(1.2),
-                                    "ctrl--" => Cmd::Scale(1. / 1.2),
-                                    "ctrl-0" => Cmd::Zoom(1.),
-                                    "ctrl-w" => Cmd::Close,
-                                    "ctrl-t" => Cmd::NewHome,
-                                    "ctrl-o" => Cmd::Open,
-                                    "ctrl-k" => Cmd::Palette,
-                                    "ctrl-tab" => Cmd::NextTab(false),
-                                    "ctrl-shift-tab" => Cmd::NextTab(true),
-                                    "ctrl-," => Cmd::Reading,
-                                    "ctrl-shift-," => Cmd::ToggleVerticalTabs,
-                                    "escape" => Cmd::Cancel,
-                                    "f10" => Cmd::Borderless,
-                                    _ => return true,
-                                };
-                                v.act(cmd, w, cx);
                             }
                             _ => {}
                         }

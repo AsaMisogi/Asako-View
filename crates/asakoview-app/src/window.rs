@@ -18,6 +18,7 @@ pub enum SettingsPage {
     Components,
     About,
     Workbench,
+    Shortcuts,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preference {
@@ -280,6 +281,8 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     ToggleVerticalTabs,
+    Print,
+    Shortcuts,
     AllTabs,
     TabPin,
     TabHover,
@@ -669,6 +672,7 @@ pub struct WorkspaceWindow {
     pub find_width: f32,
     pub copying: bool,
     pub picture_binding: Option<usize>,
+    pub shortcut_ui: keymap::ShortcutUi,
     pub closing: Option<ClosePlan>,
     /// 保存确认期间只允许安装发起确认时的那份更新。
     pub pending_update: Option<PathBuf>,
@@ -699,7 +703,7 @@ pub struct WorkspaceWindow {
     pub market: market::Panel,
     pub extensions: extensions::Surfaces,
     pub retry_books: Vec<(PathBuf, Option<TabId>)>,
-    pub settings_scroll: [gpui::ScrollHandle; 8],
+    pub settings_scroll: [gpui::ScrollHandle; 9],
     pub associations: associations::Page,
     pub books_scroll: gpui::ScrollHandle,
     pub fonts_scroll: gpui::ScrollHandle,
@@ -807,6 +811,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
         };
         // 复用真窗键盘环境，避免同一进程启动第二个 GPUI 消息循环。
         overlays::studio::exercise(&panel, w, cx)?;
+        keymap::exercise(&panel, w, cx)?;
         for standalone in [true, false] {
             panel.update(cx, |v, cx| {
                 v.settings_only = standalone;
@@ -933,6 +938,19 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
                 }
                 .await;
                 *done.borrow_mut() = Some(result);
+                // 真窗内连续派发了大量输入。先让 Windows UIA 读完最后一帧的控件位置，
+                // 再像 native_tests 一样在 STA 消息泵仍工作时释放窗口；直接 quit 会让
+                // AccessKit 对已销毁的 HWND 调用 ClientToScreen（ERROR_INVALID_WINDOW_HANDLE）。
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                cx.update(AppState::shutdown);
+                for window in cx.update(|cx| cx.windows()) {
+                    let _ = window.update(cx, |_, w, _| w.remove_window());
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -955,6 +973,7 @@ pub async fn show_settings(
     cx: &mut gpui::AsyncApp,
 ) {
     let cmd = match page {
+        SettingsPage::Shortcuts => Cmd::Shortcuts,
         SettingsPage::Reading => Cmd::Reading,
         SettingsPage::Appearance => Cmd::Appearance,
         SettingsPage::System => Cmd::System,
@@ -1144,6 +1163,8 @@ fn build_view(
                 this.finish_block(cx);
                 this.space = false;
                 this.space_tap = None;
+                this.shortcut_ui.cancel();
+                this.picture_binding = None;
                 this.brake_flow(cx);
                 this.ui.icons.get_mut().leave();
                 this.tracks.reset();
@@ -1228,6 +1249,7 @@ fn build_view(
             find_width: 0.,
             copying: false,
             picture_binding: None,
+            shortcut_ui: Default::default(),
             recent_target: PathBuf::new(),
             chrome: Default::default(),
             popup: Default::default(),
@@ -2229,6 +2251,9 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if cmd == Cmd::Print {
+            return self.can_print(cx);
+        }
         if matches!(
             cmd,
             Cmd::PdfEdit
@@ -2439,6 +2464,7 @@ impl WorkspaceWindow {
             && matches!(
                 cmd,
                 Cancel
+                    | Shortcuts
                     | Reading
                     | Settings
                     | System
@@ -2496,6 +2522,9 @@ impl WorkspaceWindow {
             return;
         }
         if !self.supports(cmd, cx) {
+            if cmd == Print && self.nav.reading().is_some() {
+                self.notify(tr("当前文档不支持打印。"), cx);
+            }
             return;
         }
         // 插件也走同一个文档命令入口。只读的“提取文字”和演示文稿已由
@@ -2516,6 +2545,7 @@ impl WorkspaceWindow {
             _ => cmd,
         };
         self.picture_binding = None;
+        self.shortcut_ui.cancel();
         // 保留当前会话并不意味着可在主页用 Ctrl+W、Ctrl+S 等修改它。
         if self.nav.home
             && matches!(
@@ -2589,6 +2619,7 @@ impl WorkspaceWindow {
                 | Components
                 | About
                 | Associations
+                | Shortcuts
                 | Settings
                 | Reading
                 | Mods
@@ -2611,6 +2642,7 @@ impl WorkspaceWindow {
                 return;
             }
             let page = match cmd {
+                Shortcuts => Some(SettingsPage::Shortcuts),
                 Reading | Settings => Some(SettingsPage::Reading),
                 Appearance => Some(SettingsPage::Appearance),
                 System => Some(SettingsPage::System),
@@ -2641,6 +2673,7 @@ impl WorkspaceWindow {
         if matches!(
             cmd,
             Settings
+                | Shortcuts
                 | Reading
                 | System
                 | Components
@@ -2970,6 +3003,9 @@ impl WorkspaceWindow {
                 }
             }
             Cancel => {
+                if old == Modal::None && self.exit_picture(w, cx) {
+                    return;
+                }
                 self.cancel_ink(cx);
                 self.drag = None;
                 self.drag_button = MouseButton::Left;
@@ -2985,6 +3021,11 @@ impl WorkspaceWindow {
                     }
                 }
             }
+            Shortcuts => {
+                self.settings_page = SettingsPage::Shortcuts;
+                self.modal = Modal::Settings;
+            }
+            Print => self.print_document(w, cx),
             Open | OpenSeparate => self.choose(cmd == OpenSeparate, w, cx),
             OpenDirectory => self.choose_directory(w, cx),
             Tree => self.toggle_tree(cx),
@@ -3374,6 +3415,57 @@ impl WorkspaceWindow {
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if app(cx).blocked() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let k = &e.keystroke;
+            if !self.settings_only
+                && !app(cx).isolated()
+                && k.modifiers.control
+                && !k.modifiers.alt
+                && !k.modifiers.platform
+                && matches!(k.key.as_str(), "," | "，" | "comma" | "<" | "＜")
+                && (e.is_held || !shortcut::claim_axis())
+            {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        self.physical_key(e, w, cx);
+    }
+
+    pub(crate) fn physical_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if app(cx).blocked() {
+            return;
+        }
+        // 录制和看图翻页都读取物理键。先于改键映射，避免把刚换掉的旧键再解释一次。
+        if self.closing.is_none()
+            && (self.capture_shortcut(e, cx) || self.picture_physical_key(e, w, cx))
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        let Some(logical) = self.logical_key(e, cx) else {
+            cx.stop_propagation();
+            return;
+        };
+        let mapped = matches!(logical, std::borrow::Cow::Owned(_));
+        if mapped {
+            // 自定义字母键只在非输入态接管，不得再次作为 WM_CHAR 写入文档。
+            w.prevent_default();
+        }
+        self.dispatch_key(&logical, w, cx);
+    }
+
+    fn dispatch_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
         let k = &e.keystroke;
         let key = k.key.as_str();
@@ -3392,6 +3484,11 @@ impl WorkspaceWindow {
         }
         // 输入法组词期间由系统处理候选、回车与 Esc；不能顺手关掉设置或执行搜索。
         if self.modal == Modal::Settings && self.typing() && self.field.is_composing() {
+            return;
+        }
+        // 按住 Esc 关闭菜单后不能顺带关闭下面的一个或多个图片标签。
+        if key == "escape" && e.is_held {
+            cx.stop_propagation();
             return;
         }
         if self.studio_key(k, w, cx) {
@@ -3442,16 +3539,12 @@ impl WorkspaceWindow {
         }
         if !self.settings_only
             && k.modifiers.control
-            && shift
+            && (shift || matches!(key, "<" | "＜"))
             && !k.modifiers.alt
             && !k.modifiers.platform
             && matches!(key, "," | "，" | "comma" | "<" | "＜")
         {
-            #[cfg(windows)]
-            let first = app(cx).isolated() || shortcut::claim_axis();
-            #[cfg(not(windows))]
-            let first = true;
-            if first && !e.is_held {
+            if !e.is_held {
                 self.act(ToggleVerticalTabs, w, cx);
             }
             cx.stop_propagation();
@@ -3569,6 +3662,7 @@ impl WorkspaceWindow {
                 "b" if shift => BarsToggle,
                 "o" if shift => OpenSeparate,
                 "o" => Open,
+                "p" if !shift && self.modal == Modal::None => Print,
                 "q" => {
                     cx.stop_propagation();
                     self.close_plan(save::Target::Quit, w, cx);
@@ -3760,7 +3854,7 @@ impl Render for WorkspaceWindow {
                 if matches!(e.keystroke.key.as_str(), "," | "，" | "comma" | "<" | "＜") {
                     shortcut::release_axis();
                 }
-                if e.keystroke.key == "space" {
+                if this.space && this.pan_key_up(&e.keystroke) {
                     this.finish_space(w, cx);
                     this.space = false;
                     cx.notify();

@@ -3,20 +3,7 @@
 use super::*;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
-pub(super) fn chord(m: &gpui::Modifiers, key: &str) -> String {
-    let mut s = String::new();
-    if m.control {
-        s.push_str("ctrl+");
-    }
-    if m.alt {
-        s.push_str("alt+");
-    }
-    if m.shift {
-        s.push_str("shift+");
-    }
-    s.push_str(key);
-    s
-}
+pub(super) use crate::keymap::chord;
 fn display(key: &str) -> String {
     match key {
         "" => tr("未设置").into(),
@@ -97,42 +84,7 @@ pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
     cx.refresh_windows();
 }
 /// 录制和派发共用冲突表；旧配置即使已有冲突，也不抢走窗口命令。
-fn reserved(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "f10" => tr("切换无边框"),
-        "f5" => tr("重新加载图片与文件夹"),
-        "space" => tr("播放或暂停动图"),
-        "ctrl+k" => tr("命令面板"),
-        "ctrl+n" => tr("新建 Markdown 草稿"),
-        "ctrl+t" => tr("新建主页"),
-        "ctrl+o" => tr("打开文件"),
-        "ctrl+shift+o" => tr("在新窗口打开"),
-        "ctrl+w" => tr("关闭标签页"),
-        "ctrl+q" => tr("退出应用"),
-        "ctrl+shift+," | "ctrl+shift+，" | "ctrl+shift+comma" | "ctrl+shift+<"
-        | "ctrl+shift+＜" => tr("垂直标签页"),
-        "ctrl+," | "ctrl+，" | "ctrl+comma" => tr("阅读设置"),
-        "alt+home" => tr("切换主页"),
-        "ctrl+tab" | "ctrl+shift+tab" => tr("切换标签页"),
-        "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => tr("编辑图片与导出"),
-        "ctrl+c" => tr("复制图片"),
-        "ctrl+d" => tr("收藏夹"),
-        "ctrl+\\" | "ctrl+backslash" => tr("切换分栏"),
-        "f11" | "ctrl+shift+f" | "ctrl+shift+b" => tr("收起或展开工具栏与底栏"),
-        "ctrl+shift+e" => tr("文件树"),
-        "ctrl+g" => tr("跳转页码"),
-        "ctrl+f" => tr("查找"),
-        "ctrl++" | "ctrl+=" | "ctrl+shift++" | "ctrl+shift+=" | "ctrl+plus" | "ctrl+add" => {
-            tr("放大")
-        }
-        "ctrl+-" | "ctrl+minus" | "ctrl+subtract" => tr("缩小"),
-        "ctrl+0" => tr("实际大小"),
-        "ctrl+1" => tr("适应宽度"),
-        "ctrl+2" => tr("适应窗口"),
-        _ => return None,
-    })
-}
-
+use crate::keymap::picture_reserved as reserved;
 fn bind(prefs: &mut PicturePrefs, slot: usize, key: String) {
     for k in &mut prefs.keys {
         if *k == key {
@@ -146,7 +98,12 @@ pub(super) fn strip_fraction(r: f32, rtl: bool) -> f32 {
     if rtl { 1. - r } else { r }
 }
 impl WorkspaceWindow {
-    pub fn picture_key(&mut self, e: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Cx) -> bool {
+    pub fn picture_physical_key(
+        &mut self,
+        e: &gpui::KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> bool {
         let k = &e.keystroke;
         let name = k.key.as_str();
         if self.modal == Modal::Settings
@@ -158,28 +115,40 @@ impl WorkspaceWindow {
                 let key = chord(&k.modifiers, name);
                 if k.modifiers.platform {
                     self.notify(tr("系统快捷键不能用来翻页，请换一个"), cx);
+                } else if matches!(key.as_str(), "backspace" | "delete") {
+                    set_pref(cx, |p| bind(p, slot, String::new()));
                 } else if let Some(usage) = reserved(&key) {
                     self.notify(
                         trf!("{} 已用于「{usage}」，请换一个键", [usage], display(&key)),
                         cx,
                     );
                 } else {
-                    set_pref(cx, |p| {
-                        bind(
-                            p,
-                            slot,
-                            if name == "backspace" || name == "delete" {
-                                String::new()
-                            } else {
-                                key
-                            },
-                        )
-                    });
+                    set_pref(cx, |p| bind(p, slot, key));
                 }
             }
             cx.notify();
             return true;
         }
+        if self.modal == Modal::None
+            && !k.modifiers.platform
+            && let Some(id) = self.nav.reading()
+            && let Some(p) = tab(cx, id).picture().filter(|p| !p.editor.active())
+        {
+            let key = chord(&k.modifiers, name);
+            // 旧版允许把 Ctrl+P 设为翻页。升级不能突然把它变成打印：
+            // 仅沿用已有的显式配置，移除该槽位后立即回到默认打印行为。
+            if let Some(i) = p.prefs.keys.iter().position(|binding| binding == &key)
+                && (reserved(&key).is_none() || key == "ctrl+p")
+            {
+                self.act(if i % 2 == 0 { Cmd::Prev } else { Cmd::Next }, w, cx);
+                return true;
+            }
+        }
+        false
+    }
+    pub fn picture_key(&mut self, e: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Cx) -> bool {
+        let k = &e.keystroke;
+        let name = k.key.as_str();
         if !matches!(
             self.modal,
             Modal::None | Modal::PictureText | Modal::BatchName(_)
@@ -196,12 +165,6 @@ impl WorkspaceWindow {
             return self.picture_editor_key(id, e, w, cx);
         }
         let key = chord(&k.modifiers, name);
-        if reserved(&key).is_none()
-            && let Some(i) = p.prefs.keys.iter().position(|binding| binding == &key)
-        {
-            self.act(if i % 2 == 0 { Cmd::Prev } else { Cmd::Next }, w, cx);
-            return true;
-        }
         match key.as_str() {
             "ctrl+e" | "ctrl+s" | "ctrl+shift+s" => {
                 if !e.is_held {
@@ -211,6 +174,11 @@ impl WorkspaceWindow {
                         // 本地看图只委托 Ctrl+E；Ctrl+S 仍然进入内置编辑器。
                         self.act(external::edit_command(&key, &app(cx).config), w, cx);
                     }
+                }
+            }
+            "delete" if self.modal == Modal::None && !k.modifiers.platform => {
+                if !e.is_held {
+                    self.delete_picture(w, cx);
                 }
             }
             "f5" if !e.is_held => self.act(Cmd::PictureReload, w, cx),
@@ -252,6 +220,41 @@ impl WorkspaceWindow {
             )
             .on_click(cx.listener(|_, _, _, cx| set_pref(cx, |p| p.descending = !p.descending))),
         )
+    }
+    pub(crate) fn picture_bindings(&self, live: bool, cx: &Cx) -> Div {
+        let p = &prefs(cx).pictures;
+        let t = theme(cx);
+        let mut bindings = row().justify_between();
+        for (i, label) in [tr("上一张"), tr("下一张")].into_iter().enumerate() {
+            let mut keys = row().gap_1().child(label);
+            for slot in [i, i + 2] {
+                let active = self.picture_binding == Some(slot);
+                let name = if active {
+                    tr("请按键…").into()
+                } else {
+                    display(&p.keys[slot])
+                };
+                keys = keys.child(
+                    chip(format!("pic-key-{slot}"), name, active, t)
+                        .min_w(px(52.))
+                        .max_w(px(108.))
+                        .truncate()
+                        .border_1()
+                        .border_color(t.line)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if !live {
+                                return;
+                            }
+                            this.shortcut_ui.cancel();
+                            this.picture_binding = (!active).then_some(slot);
+                            w.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            bindings = bindings.child(keys);
+        }
+        bindings
     }
     pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
         let p = &prefs(cx).pictures;
@@ -408,36 +411,7 @@ impl WorkspaceWindow {
                     .text_color(t.muted)
                     .child(tr("另一键平移图片，按住 Alt 可临时切回平移。")),
             );
-        let mut bindings = row().justify_between();
-        for (i, label) in [tr("上一张"), tr("下一张")].into_iter().enumerate() {
-            let mut keys = row().gap_1().child(label);
-            for slot in [i, i + 2] {
-                let active = self.picture_binding == Some(slot);
-                let name = if active {
-                    tr("请按键…").into()
-                } else {
-                    display(&p.keys[slot])
-                };
-                keys = keys.child(
-                    chip(format!("pic-key-{slot}"), name, active, t)
-                        .min_w(px(52.))
-                        .max_w(px(108.))
-                        .truncate()
-                        .border_1()
-                        .border_color(t.line)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if !live {
-                                return;
-                            }
-                            this.picture_binding = (!active).then_some(slot);
-                            w.focus(&this.focus, cx);
-                            cx.notify();
-                        })),
-                );
-            }
-            bindings = bindings.child(keys);
-        }
-        card = card.child(bindings);
+        card = card.child(self.picture_bindings(live, cx));
         for (i, label) in [tr("切换图片"), tr("缩放图片")].into_iter().enumerate() {
             let mut buttons = row().gap_1();
             for key in ["wheel", "ctrl+wheel", "shift+wheel", "alt+wheel"] {

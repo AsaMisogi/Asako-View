@@ -62,6 +62,8 @@ parts! {
     SHACKLE_OPEN line "M7.5 10V7a4.5 4.5 0 0 1 9 0";
     MIRROR_AXIS line "M12 2v3m0 3v3m0 3v3m0 3v2";
     MIRROR_SIDES line "M8 5 2 18h6ZM16 5l6 13h-6Z";
+    PRINTER line "M6 8V3h12v5M6 17H3v-7q0-2 2-2h14q2 0 2 2v7h-3M17 11h1";
+    PRINT_SHEET line "M6 14h12v7H6zM9 17.5h6";
     GLYPH_PANLOCK line "M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5";
     GLYPH_PANLOCK_MARK line "M9 12h6m-3-3v6";
     GLYPH_SLIDES line "M3 5h18v14H3z";
@@ -308,6 +310,7 @@ catalog! {
         Minimap => "minimap",
         Home => "home",
         Open => "open",
+        Print => "print",
         Save => "save",
         Tear => "tear",
         Search => "search",
@@ -497,6 +500,10 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
             for layer in [glow(FLAP_BG), part(FLAP)] {
                 draw(layer.about(12., 19.5).stretch(1., 1. - 0.24 * v));
             }
+        }
+        Glyph::Print => {
+            draw(part(PRINTER));
+            draw(part(PRINT_SHEET).shift(0., 1.2 * v));
         }
         Glyph::Save => {
             // 只由成功写回触发；对勾停留片刻，再把箭头交还给常态。
@@ -970,6 +977,7 @@ mod tests {
             "keys",
             "check",
             "save",
+            "print",
             "puzzle",
             "refresh",
             "turn-left",

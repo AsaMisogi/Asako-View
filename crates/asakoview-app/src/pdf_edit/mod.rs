@@ -343,6 +343,12 @@ fn accept(book: DocumentId, delete: bool, cx: &mut App) {
     invalidate(book, page..page + 1, cx);
 }
 impl WorkspaceWindow {
+    /// 只保护真正接收文字的编辑框，不妨碍在 PDF 页面上使用自定义单键。
+    pub(crate) fn pdf_input_active(&self, cx: &App) -> bool {
+        self.editing_pdf(cx)
+            .and_then(|book| session(cx, book).active.as_ref())
+            .is_some_and(|a| Some(a.owner) == self.nav.reading())
+    }
     pub fn editing_pdf(&self, cx: &App) -> Option<DocumentId> {
         let s = app(cx).sessions.get(&self.nav.reading()?)?.pdf()?;
         (!s.source.active && app(cx).notes.edits.contains_key(&s.meta.id)).then_some(s.meta.id)

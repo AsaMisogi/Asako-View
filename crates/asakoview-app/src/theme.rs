@@ -524,19 +524,22 @@ impl Render for Tip {
             .text_size(ui_size(12.))
             .font_family(text_view::family(&c.fonts.ui_font, "Microsoft YaHei UI"))
             .child(div().min_w_0().child(self.label.clone()))
-            .when_some(self.key, |r, key| {
-                r.child(
-                    div()
-                        .font_family(text_view::family(&c.fonts.mono_font, "Consolas"))
-                        .flex_none()
-                        .text_size(ui_size(12.))
-                        .border_1()
-                        .border_color(t.muted)
-                        .px_1()
-                        .rounded_sm()
-                        .child(key),
-                )
-            })
+            .when_some(
+                self.key.map(keymap::hint).filter(|k| !k.is_empty()),
+                |r, key| {
+                    r.child(
+                        div()
+                            .font_family(text_view::family(&c.fonts.mono_font, "Consolas"))
+                            .flex_none()
+                            .text_size(ui_size(12.))
+                            .border_1()
+                            .border_color(t.muted)
+                            .px_1()
+                            .rounded_sm()
+                            .child(key),
+                    )
+                },
+            )
     }
 }
 /// GPUI 命中与动效槽共享完整实例键，不能让两个区域的同名图标共用悬停状态。

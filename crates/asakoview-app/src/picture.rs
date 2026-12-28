@@ -18,6 +18,7 @@ use tools::Slides;
 pub use tools::Tool;
 mod controls;
 mod playback;
+mod recycle;
 pub(crate) use raster::cache::PictureCache;
 pub(super) use raster::parked::{resume, trim_parked};
 mod raster;
@@ -257,6 +258,21 @@ impl Picture {
             .as_ref()
             .filter(|h| h.path == path)
             .map(|h| h.index + 1)
+    }
+    /// 打印只取本地已呈现的原图，不能用翻页队列中尚未画出的目标路径。
+    /// 右键可指向双页的第二张；把同一命中对象的文件戳交给后台做变更检查。
+    #[cfg(windows)]
+    pub(crate) fn print_source(
+        &self,
+    ) -> Option<(PathBuf, Option<asakoview_image::edit::SourceStamp>)> {
+        if self.online() || self.editor.active() {
+            return None;
+        }
+        let hit = self
+            .menu_hit
+            .clone()
+            .or_else(|| self.action_hit(Modal::None))?;
+        Some((hit.path, hit.stamp))
     }
     /// 也记住播放器尚未创建时的可见性，避免后台完成索引后在隐藏窗口启动。
     pub fn set_window_hidden(&mut self, hidden: bool) {

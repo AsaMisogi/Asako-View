@@ -1690,7 +1690,9 @@ impl WorkspaceWindow {
                 })
                 .role(gpui::Role::Button)
                 .aria_label(label.to_owned())
-                .when(cmd == Cmd::Mode, |d| d.aria_keyshortcuts("Ctrl+E"))
+                .when(cmd == Cmd::Mode, |d| {
+                    d.aria_keyshortcuts(keymap::hint("Ctrl+E"))
+                })
                 .child(label.to_owned());
             pill = pill.child(button);
         }

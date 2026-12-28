@@ -329,6 +329,10 @@ pub enum ExtensionBar {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct AppConfig {
+    /// 全部窗口共用命令键。只存用户改动的稳定命令 ID，空串表示解除绑定；
+    /// 看图翻页的四个旧槽位仍在 PicturePrefs 中，保留各工作区的继承关系。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
     /// 家族目录全局共享；工作区只覆盖稳定 ID，继承者无须复制两份调色板。
     pub custom_themes: Vec<CustomTheme>,
     #[serde(default)]
@@ -476,6 +480,7 @@ impl Default for AppConfig {
             extension_grants: vec![],
             extension_home: None,
             extension_overrides: Default::default(),
+            shortcuts: Default::default(),
         }
     }
 }

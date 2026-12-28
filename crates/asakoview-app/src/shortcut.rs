@@ -22,8 +22,7 @@ pub fn release_axis() {
     AXIS_DOWN.set(false);
 }
 enum Event {
-    Axis,
-    Settings,
+    Comma(bool),
     CaptureLost,
 }
 type Signal = async_channel::Sender<Event>;
@@ -102,12 +101,8 @@ unsafe extern "system" fn dispatch(
             };
             if matched {
                 let tx = &*(data as *const Signal);
-                if pressed(VK_SHIFT) {
-                    if claim_axis() {
-                        let _ = tx.try_send(Event::Axis);
-                    }
-                } else {
-                    let _ = tx.try_send(Event::Settings);
+                if claim_axis() {
+                    let _ = tx.try_send(Event::Comma(pressed(VK_SHIFT)));
                 }
                 if msg == WM_CHAR {
                     return 0;
@@ -148,9 +143,23 @@ pub fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
         while let Ok(event) = rx.recv().await {
             if this
                 .update_in(cx, |this, w, cx| match event {
-                    Event::Axis if w.is_window_active() => this.act(Cmd::ToggleVerticalTabs, w, cx),
-                    Event::Settings if w.is_window_active() && this.modal != Modal::Settings => {
-                        this.act(Cmd::Settings, w, cx);
+                    Event::Comma(shift) if w.is_window_active() => {
+                        // 原始桥只上报物理组合，不能凭旧默认键绕过用户改键或录制态。
+                        let mut keystroke = gpui::Keystroke {
+                            key: ",".into(),
+                            ..Default::default()
+                        };
+                        keystroke.modifiers.control = true;
+                        keystroke.modifiers.shift = shift;
+                        this.physical_key(
+                            &gpui::KeyDownEvent {
+                                keystroke,
+                                is_held: false,
+                                prefer_character_input: false,
+                            },
+                            w,
+                            cx,
+                        );
                     }
                     Event::CaptureLost => {
                         // 没收到 MouseUp 的笔迹仍要能保存、撤销；不能只处理标签拖动。
