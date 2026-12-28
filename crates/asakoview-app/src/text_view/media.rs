@@ -293,7 +293,11 @@ fn source(f: &TextFile, url: &str, t: Theme) -> Source {
     } else {
         mm::resolve(f.path.as_deref(), url).0
     };
-    Source::new(Content::External(reference, f.preview.media_epoch), t, 1.)
+    Source::new(
+        Content::External(reference, f.preview.media_epoch.clone()),
+        t,
+        1.,
+    )
 }
 /// 默认只限制阅读高度，不放大小图；手调宽度优先于预览上限，但不会挤出当前单元格。
 fn dimensions(
@@ -1194,9 +1198,11 @@ impl WorkspaceWindow {
                         }),
                     );
                 btns = btns
-                    .child(slider(id, scale, t, cx).when(app(cx).test, |d| {
-                        d.child(self.probe_exact(crate::smoke::MD_ZOOM))
-                    }))
+                    .child(
+                        slider(id, scale, t, cx).map(smoke_ui!(app(cx).isolated(), |d| {
+                            d.child(self.probe_exact(crate::smoke::MD_ZOOM))
+                        })),
+                    )
                     .child(
                         div()
                             .text_size(ui_size(12.))

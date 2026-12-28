@@ -6,9 +6,33 @@ use asakoview_plugin::{ByteChunk, read_bytes, read_chunk};
 use std::cell::RefCell;
 use webhost::{Event, WebHost};
 
+/// 同名家族的两个面、拖动当中的改色都需要下发，静止帧则不分配字符串。
+#[derive(PartialEq)]
+struct ThemeStamp {
+    id: String,
+    palette: [u32; 9],
+    is_dark: bool,
+    revision: u64,
+}
+impl ThemeStamp {
+    fn capture(t: &ResolvedTheme) -> Self {
+        Self {
+            id: t.family.id.clone(),
+            palette: t.palette,
+            is_dark: t.is_dark,
+            revision: t.revision,
+        }
+    }
+    fn matches(&self, t: &ResolvedTheme) -> bool {
+        self.id == t.family.id
+            && self.palette == t.palette
+            && self.is_dark == t.is_dark
+            && self.revision == t.revision
+    }
+}
 #[derive(PartialEq)]
 pub(super) struct Stamp {
-    theme: String,
+    theme: ThemeStamp,
     language: usize,
     doc: Option<Document>,
     selection_version: u64,
@@ -243,6 +267,26 @@ impl Mount {
     }
 }
 impl WorkspaceWindow {
+    /// 非当前标签页的 WebView 仍驻留。只在其调色板过期时补发一次上下文，
+    /// 不在每个滚动帧给后台页发送文档事件，也不唤醒还没初始化的页面。
+    pub(super) fn sync_mounted_themes(&mut self, cx: &Cx) {
+        let current = active_theme(cx, prefs(cx));
+        let stale: Vec<_> = self
+            .extensions
+            .mounts
+            .iter()
+            .filter(|(_, m)| {
+                m.ready
+                    && m.context
+                        .as_ref()
+                        .is_some_and(|s| !s.theme.matches(&current))
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in stale {
+            self.update_context(slot, cx);
+        }
+    }
     pub(super) fn active_surface(&self, slot: Slot, cx: &App) -> bool {
         let Some(m) = self.extensions.mounts.get(&slot) else {
             return false;
@@ -295,7 +339,7 @@ impl WorkspaceWindow {
         let old = m.context.as_ref();
         if old.is_some_and(|s| {
             s.doc == doc
-                && s.theme == swatch.id
+                && s.theme.matches(&swatch)
                 && s.language == language
                 && s.immersive == immersive
                 && s.peer == peer_stamp
@@ -306,7 +350,7 @@ impl WorkspaceWindow {
             let token = |d: &Document| (d.id, d.selection);
             s.selection_version + u64::from(s.doc.as_ref().map(token) != doc.as_ref().map(token))
         });
-        let t = swatch.colors;
+        let t = swatch.colors();
         let file = if let Slot::Tab(id) = slot {
             tab(cx, id)
                 .path()
@@ -319,7 +363,7 @@ impl WorkspaceWindow {
             "immersive":immersive,
             "peer":peer.map(|p| json!({"view":p.key.split_once('/').unwrap().1,
                 "instance":p.serial, "revision":p.revision, "data":p.shared})),
-            "view":view.id,"theme":swatch.id,"language":(["zh-CN","zh-TW","en","ja"][language]),"file":file,
+            "view":view.id,"theme":swatch.family.id,"themeVariant":swatch.variant(),"isDark":swatch.is_dark,"themeRevision":swatch.revision,"language":(["zh-CN","zh-TW","en","ja"][language]),"file":file,
             "colors":{"canvas":hex(t.canvas),"chrome":hex(t.chrome),"surface":hex(t.surface),"elevated":hex(t.elevated),
                 "line":hex(t.line),"ink":hex(t.ink),"muted":hex(t.muted),"accent":hex(t.accent),"soft":hex(t.soft)},
             "document":doc.as_ref().map(|d|json!({"id":d.id,"kind":d.kind,"title":tab(cx,d.id).title(),
@@ -359,7 +403,7 @@ impl WorkspaceWindow {
         {
             let context = &mut self.extensions.mounts.get_mut(&slot).unwrap().context;
             *context = Some(Stamp {
-                theme: swatch.id.clone(),
+                theme: ThemeStamp::capture(&swatch),
                 language,
                 doc,
                 selection_version,
@@ -700,4 +744,28 @@ fn chunks_are_binary_bounded_and_seekable() -> Result<()> {
         "file_changed"
     );
     Ok(())
+}
+
+#[test]
+fn stamp_tracks_palette_face_and_revision_even_with_one_id() {
+    let family = themes().into_iter().next().unwrap();
+    let mut t = ResolvedTheme {
+        family: &family,
+        palette: family.light,
+        is_dark: false,
+        syntax: [0; 8],
+        revision: 1,
+    };
+    let stamp = ThemeStamp::capture(&t);
+    assert!(stamp.matches(&t));
+    t.is_dark = true;
+    assert!(!stamp.matches(&t));
+    t.is_dark = false;
+    for i in 0..9 {
+        t.palette[i] ^= 1;
+        assert!(!stamp.matches(&t));
+        t.palette[i] ^= 1;
+    }
+    t.revision += 1;
+    assert!(!stamp.matches(&t));
 }

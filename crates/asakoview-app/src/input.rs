@@ -40,6 +40,7 @@ pub(crate) fn byte(text: &str, n: usize) -> usize {
 }
 impl Field {
     /// 冒烟使用本帧真正排出的文字坐标，而非猜输入框相对于窗口的固定位置。
+    #[cfg(any(test, feature = "smoke"))]
     pub fn field_point(&self, byte: usize) -> Option<Point<Pixels>> {
         let (line, origin) = self.line.as_ref()?;
         Some(*origin + point(line.x_for_index(byte), px(11.)))
@@ -98,9 +99,10 @@ impl Field {
 }
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
-        (self.modal == Modal::Settings
-            && self.settings_page == SettingsPage::Workbench
-            && self.bench.naming.is_some())
+        self.studio_typing()
+            || (self.modal == Modal::Settings
+                && self.settings_page == SettingsPage::Workbench
+                && self.bench.naming.is_some())
             || self.market_visible()
             || self.font_picker.is_some()
             || matches!(
@@ -342,6 +344,7 @@ impl WorkspaceWindow {
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
     fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
+        self.studio_input(cx);
         self.stage_note(cx);
         if self.font_picker.is_some() {
             self.scroll_motion = None;

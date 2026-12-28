@@ -18,6 +18,13 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#Output}
 OutputBaseFilename=AsakoView-v{#Version}-Setup-x64
+#ifdef SignToolCmd
+; 编译器在嵌入卸载器前调用同一验签入口，缓存与发布附件分开存放。
+SignTool={#SignToolCmd}
+SignedUninstaller=yes
+SignedUninstallerDir={#Source}\inno-cache
+SignToolRetryCount=0
+#endif
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\asako-view.exe
 UninstallDisplayName=AsakoView
@@ -159,6 +166,11 @@ Name: "epub"; Description: "EPUB  (.epub)"; GroupDescription: "{cm:Books}"
 Name: "cbz"; Description: "CBZ  (.cbz)"; GroupDescription: "{cm:Books}"
 Name: "txt"; Description: "Text  (.txt)"; GroupDescription: "{cm:Books}"
 Name: "md"; Description: "Markdown  (.md)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "html"; Description: "HTML  (.html / .htm)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "svg"; Description: "SVG  (.svg)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "csv"; Description: "CSV / TSV  (.csv / .tsv)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "css"; Description: "CSS  (.css)"; GroupDescription: "{cm:Books}"; Flags: unchecked
+Name: "json"; Description: "JSON / XML  (.json / .xml)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 Name: "presentation"; Description: "PowerPoint  (.pptx / .ppt / .pps / .pot …)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 Name: "office"; Description: "Word / Excel  (.docx / .xlsx)"; GroupDescription: "{cm:Books}"; Flags: unchecked
 Name: "kindle"; Description: "Kindle  (.mobi / .azw / .azw3)"; GroupDescription: "{cm:Books}"; Flags: unchecked
@@ -353,6 +365,11 @@ begin
   AddFormat('cbz', 'cbz');
   AddFormat('txt', 'txt');
   AddFormat('md', 'md');
+  AddFormat('html', 'html,htm');
+  AddFormat('svg', 'svg');
+  AddFormat('csv', 'csv,tsv');
+  AddFormat('css', 'css');
+  AddFormat('json', 'json,xml');
   AddFormat('jpg', 'jpg,jpeg');
   AddFormat('png', 'png');
   AddFormat('gif', 'gif');

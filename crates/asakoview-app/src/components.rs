@@ -109,7 +109,7 @@ fn install() -> Result<()> {
 }
 
 pub fn start(cx: &mut App) {
-    if app(cx).test || matches!(app(cx).components, State::Installing) {
+    if app(cx).isolated() || matches!(app(cx).components, State::Installing) {
         return;
     }
     state(cx).components = State::Installing;

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" alt="AsakoView Icon" width="92" height="92" />
+  <img src="assets/icon.svg" alt="AsakoView double-page icon" width="92" height="92" />
   <h1>AsakoView</h1>
   <p>
     <a href="README.md">简体中文</a> ·
@@ -14,6 +14,7 @@
     <a href="https://view.asogi.fun"><strong>Official Website (view.asogi.fun)</strong></a> ·
     <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>Video Demo (Bilibili)</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>QQ Channel</strong></a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk Mirror (Code: avvv)</a>
   </p>
   <p>
@@ -38,6 +39,8 @@
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView split-view workspace: PDF reading and annotations on the left, live Markdown notes on the right" width="100%" />
 </p>
+
+**[v1.7.0 · One file, two views](CHANGELOG.md#170---2026-12-28)** · Press **Ctrl+E** to move between source and a web page, vector image, spreadsheet, CSS palette, or document tree. Each theme now has light and dark variants, and Theme Studio lets you design your own.
 
 ---
 
@@ -97,7 +100,7 @@ Click the **Workspace switcher ▾** in the top-left corner to jump between dedi
 - **Command Palette (`Ctrl+K`)**: Search commands, themes, plugins, or quick drafts by keywords in Chinese or English.
 
 <p align="center">
-  <img src="docs/media/14-palette.png" alt="Ctrl+K global command palette searching commands and shortcuts" width="92%" />
+  <img src="docs/media/14-palette.png" alt="Commands and shortcuts in the Ctrl+K palette" width="92%" />
 </p>
 
 </details>
@@ -120,7 +123,7 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
 - **Safe write-back & text extraction**: Annotations save continuously to a local notebook without modifying the source PDF; press `Ctrl+S` to write back atomically (with zero flicker) or `Ctrl+Shift+S` to save an annotated copy. Press `Ctrl+E` to inspect extracted page text and export `.txt` in the background.
 
 <p align="center">
-  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF annotations panel, 4-color highlights, underlines, strikethroughs, ink, notes, and thumbnail rail" width="96%" />
+  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF annotation list with highlights, an underline, a strikethrough, and a note" width="96%" />
 </p>
 
 The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Turn on **Night pages** to invert PDF page colors independently of the app theme.
@@ -174,11 +177,25 @@ Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with 
   <img src="docs/media/05-markdown-dual.png" alt="Markdown live view and source mode side by side" width="96%" />
 </p>
 
+#### From a rendered view to the source
+
+Use **`Ctrl+E`** to switch views and **`Ctrl+S`** to save. Switching alone leaves the file untouched. Edit a price in a CSV grid, for example, then switch back to see the exact change in the text.
+
+| File | Try this |
+| :--- | :--- |
+| HTML / HTM | Preview a local page with its styles, images, and fonts. Scripts and network access are off by default. Enable or revoke either separately. |
+| SVG | Zoom, pan, rotate, or flip on a checkerboard. Details sharpen when you stop zooming. Switch to source to edit a path or color. |
+| CSV / TSV | Adjust the delimiter and header, edit multiline cells, paste a rectangle, or add and remove rows and columns. Untouched fields retain their quoting. |
+| CSS | Jump from a swatch to a declaration, change a color, trace a variable, or browse the selector outline. Choose an HTML file in the same folder for live feedback. |
+| JSON / XML | Search expands matching branches. Follow breadcrumbs, copy a value, JSON Pointer, or XPath, and undo formatting or minification in one step. |
+
+**Offline diagrams:** Open the [Markdown showcase](docs/MARKDOWN_SHOWCASE.md) and zoom in on a flowchart. The lightweight, bundled Mermaid.js engine uses the system WebView2 runtime locally, without downloading scripts. HTML previews also use WebView2. RaTeX still renders math in Rust.
+
 - **Unknown & huge files**: Header sniffing automatically detects images, PDFs, and text even without extensions, with a **Compatibility trial** switcher. Binary files display hex + ASCII columns; massive files (>64 MiB) read cleanly in 64 KiB chunks with automatic UTF-8 / GB18030 detection and read-only overwrite protection.
 - **Code, JSON & 9 encodings**: Multi-language syntax highlighting with 8 customizable per-theme color slots, zero-DOM-overhead JSON validation & pretty-printing, structure outline, and instant encoding/line-ending switching (**UTF-8, UTF-8 BOM, UTF-16 LE/BE, GB18030/GBK, Big5, Shift-JIS, EUC-KR, Windows-1252**, **LF / CRLF**) to fix garbled text or transcode safely.
 
 <p align="center">
-  <img src="docs/media/06-code-encoding.png" alt="Code and JSON syntax highlighting, minimap rail, and 9-encoding selector menu" width="96%" />
+  <img src="docs/media/06-code-encoding.png" alt="JSON tree beside syntax-highlighted source" width="96%" />
 </p>
 
 ---
@@ -189,7 +206,7 @@ Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with 
 - **E-books & Comics (Native + Optional Calibre)**: Open `.epub`, `.kepub`, `.fb2`, and non-DRM `.mobi`, `.azw`, `.azw3`, `.prc` directly out of the box with AsakoView's built-in Rust full-book reader—no Calibre download required—with real multi-level TOC, cover/inline images, full-text search, and smooth low-memory reading. Prefer advanced typography or legacy formats (`.djvu`, `.chm`, `.cbr`, `.cb7`, `.rtf`, `.odt`)? Install the optional local Calibre component anytime from **Settings → Add-ons**, and switch your **E-book engine** preference (`Auto` / `Built-in native` / `Calibre`) in Settings or directly in the toolbar. Standard JPEG **CBZ** comics paginate natively at original quality. Original e-books are strictly read-only.
 
 <p align="center">
-  <img src="docs/media/10-ebook-comic.png" alt="EPUB e-book paginated with outline on the left, CBZ comic in double-page spread on the right" width="96%" />
+  <img src="docs/media/10-ebook-comic.png" alt="An EPUB on the left and a CBZ collection on the right" width="96%" />
 </p>
 
 - **Word & Excel without Microsoft Office**: Open, lightly edit, and safely save `.docx` documents and multi-sheet `.xlsx` workbooks (sheet tabs, `Tab`/`Enter` grid navigation, multi-cell paste, formulas, and conflict checking while preserving untouched archive parts). Legacy `.doc` / `.xls` files can be imported when local Office converters are present.
@@ -202,12 +219,18 @@ Renders H1–H6 headings, callouts, tables, syntax-highlighted code blocks with 
 
 ### 7. Four Built-in Themes, Bilingual Font Search, Plugins & System Integration
 
-New profiles follow Windows app mode by default, switching between **Paper** (light) and **Obsidian** (dark) without a restart. Upgrades keep your previous theme. Enable **Follow system theme** in the theme menu or **Settings → Appearance & fonts** separately for ordinary windows and each workspace. Picking a theme manually, including **Sepia** or **Midnight (OLED)**, turns off automatic switching.
+Pick **Paper, Sepia, Obsidian, or Midnight**, then choose **System, Light, or Dark**. Each family has both variants. Want Sepia to darken when Windows does? Keep it set to follow Windows. Choosing another family keeps that setting intact. PDF night paper is independent.
+
+In **Settings → Appearance & fonts**, create a custom theme or duplicate one. Theme Studio lets you adjust nine colors for each variant with a picker or HEX values, preview the entire window, and check contrast as you go. Undo a change, reset a single color, rename or delete a theme, or exchange themes as JSON or TOML. Custom themes are part of your `.asakoviewbak` backup.
 
 In Settings (`Ctrl+,`), customize four font roles with bilingual font search, adjust `85%–140%` global UI scaling, toggle **Reduce motion**, and switch between **简体中文, 繁體中文, English, and 日本語**.
 
 <p align="center">
-  <img src="docs/media/16-themes-4grid.png" alt="Four built-in themes: Paper, Sepia, Obsidian, and Midnight" width="96%" />
+  <img src="docs/media/16-themes-4grid.png" alt="Light and dark variants of Paper, Sepia, Obsidian, and Midnight" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/media/17-theme-studio.png" alt="Theme Studio with light and dark palettes, color picker, and live contrast checks" width="68%" />
 </p>
 
 <details>
@@ -215,7 +238,7 @@ In Settings (`Ctrl+,`), customize four font roles with bilingual font search, ad
 
 <br />
 
-- **Extension bar and views**: Try the five offline examples in **Settings → Plugins → Marketplace**. Inspect layers and measure distances in supported 2D text DXF drawings with **Draft**, or rotate an OBJ model with **Orbit**. Set either as Home, press F10 to focus on the canvas and Esc to return. Interactive views load WebView2 on demand; native reading, themes and scripts do not require it.
+- **Extension bar and views**: Try the five offline examples in **Settings → Plugins → Marketplace**. Inspect layers and measure distances in supported 2D text DXF drawings with **Draft**, or rotate an OBJ model with **Orbit**. Set either as Home, press F10 to focus on the canvas and Esc to return. Interactive views load WebView2 on demand. Themes and Rhai scripts themselves do not require it.
 - **Local plugins**: Import a plugin folder or ZIP and enable it when ready. Uninstall removes the installed copy, keeping the original and separately stored plugin data. Click the puzzle icon to fold the bar, right-click to manage it, or choose always visible, hidden, hover or hide when empty.
 - **Plugin updates**: Check one plugin or click **Check all** from either Local plugins or Marketplace. Confirm a newer marketplace version, or choose **Import update** for a local folder or ZIP. Importing a newer package with the same ID replaces the installed copy and keeps separate data. Verify the source and re-enable the plugin.
 - **[Plugin development and discovery](docs/PLUGINS.md)**: Paste a public GitHub repository or discover projects tagged `asakoview-plugin`. Marketplace installs and new API 2 plugins start disabled. Views can access the network. Rhai scripts run with your Windows account's permissions, including file and process access. Only enable trusted plugins; use `--safe-mode` to skip them at startup.
@@ -234,7 +257,7 @@ AsakoView recognizes **331 file extensions** (plus 37 common extensionless filen
 | :--- | :--- | :--- |
 | **PDF** | `.pdf` | Built-in PDFium engine with zooming, spreads, AcroForm rendering, search, annotations, and atomic write-back |
 | **Presentations (PPT)** | `.pptx` `.ppsx` `.potx` `.ppt` `.pps` `.pot` `.pptm` `.ppsm` `.potm` | Built-in offline vector layout & legacy preview with search and speaker notes; optional local PowerPoint / LibreOffice layout view; macros never run |
-| **Built-in Images & Animations** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | Works out of the box; PSD/PSB read 8/16-bit RGB & grayscale composites; `.svg` opens in source mode with one-click image preview |
+| **Built-in Images & Animations** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | Works out of the box; PSD/PSB read 8/16-bit RGB & grayscale composites; `.svg` switches between a vector preview and source in the same tab |
 | **Windows System Codecs** | `.heic` `.heif` `.avif` `.jxl` `.jp2` `.jxr` and Camera RAW (`.dng` `.arw` `.cr2` `.cr3` `.nef` `.orf` `.raf` `.rw2`, etc.) | Uses installed Windows WIC codecs with EXIF orientation and ICC profile support |
 | **E-books & Comics** | `.cbz` `.epub` `.kepub` `.mobi` `.azw` `.azw3` `.prc` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` | Built-in Calibre-free native reader for EPUB/KEPUB/FB2/non-DRM MOBI/AZW/AZW3/PRC & native CBZ; optional local Calibre with selectable preference |
 | **Markdown** | `.md` `.mdx` `.markdown` | Live in-place view + full source editor |
@@ -263,7 +286,7 @@ Grab a release package from [Releases](https://github.com/AsaMisogi/Asako-View/r
 | `Ctrl + \` / Drag tab to edge | Split view / dock multiple panes |
 | `F10` / `Esc` | Toggle borderless content window / close overlays or exit borderless |
 | `F11` / `Ctrl + Shift + B` | Immersive mode / toggle toolbars |
-| `Ctrl + E` | Toggle View / Source (or Extracted Text); for images, open the built-in editor by default or your chosen external editor |
+| `Ctrl + E` | Toggle View / Source (or Extracted Text); for raster images, open the built-in editor by default or your chosen external editor |
 | `Ctrl + O` / `Ctrl + Shift + O` | Open file / open in a new window |
 | `Ctrl + N` / `Ctrl + T` / `Alt + Home` | New Markdown draft / new Desk Home tab / jump to Desk Home |
 | `Ctrl + Shift + E` / `Ctrl + D` | Toggle File Tree / open Favorites |
@@ -294,7 +317,7 @@ Requires Windows x64 and the Rust toolchain specified in `rust-toolchain.toml`:
 .\scripts\fetch-calibre.ps1
 
 # 2. Build Release binary
-cargo build --release -p asakoview-app
+cargo build --locked --release -p asakoview-app --no-default-features
 
 # 3. Launch (accepts one or more file paths, --minimized, --safe-mode)
 .\target\release\asako-view.exe
@@ -322,6 +345,17 @@ You can also double-click [启动AsakoView.bat](启动AsakoView.bat) or drag fil
   [Architecture Overview](docs/ARCHITECTURE.md) ·
   [Changelog](CHANGELOG.md) ·
   [MIT License](LICENSE)
+
+---
+
+## Community & feedback
+
+Join our **QQ Channel** to share tips, send feedback, and get release announcements. Follow the link or scan the code with QQ.
+
+<p align="center">
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>朝禊的实验工坊</strong> · <code>AsaMisogi01</code></a><br />
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><img src="docs/media/qq-channel.jpg" width="260" alt="QQ Channel QR code for 朝禊的实验工坊, ID AsaMisogi01" /></a>
+</p>
 
 ---
 

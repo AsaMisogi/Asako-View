@@ -184,7 +184,7 @@ impl WorkspaceWindow {
                     .px(px(10.))
                     .rounded(px(7.))
                     .bg(t.accent)
-                    .text_color(t.elevated)
+                    .text_color(t.on_accent())
                     .cursor_pointer()
                     .hover(move |s| s.bg(mix(t.accent, t.ink, 0.2)))
                     .active(move |s| s.bg(mix(t.accent, t.ink, 0.34)))

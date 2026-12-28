@@ -375,7 +375,7 @@ fn million_han() -> Result<()> {
 #[test]
 #[ignore = "在独立进程中运行 GPUI；已安装 Calibre 时验证真实往返，否则验证缺组件回退"]
 fn reader_roundtrip() -> Result<()> {
-    use crate::{AppState, app, icons, open_window, smoke, state, tab};
+    use crate::{AppState, app, icons, open_window, state, tab, test_input};
     use std::{
         cell::Cell,
         time::{Duration, Instant},
@@ -416,7 +416,7 @@ fn reader_roundtrip() -> Result<()> {
                     cx.background_executor()
                         .timer(Duration::from_millis(16))
                         .await;
-                    wh.update(cx, |_, w, cx| smoke::draw(w, cx)).unwrap();
+                    wh.update(cx, |_, w, cx| test_input::draw(w, cx)).unwrap();
                     let result = h.update(cx, |v, w, cx| -> Result<bool> {
                         ensure!(start.elapsed().as_secs() < 60, "timeout");
                         if v.loading > 0 {

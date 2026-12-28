@@ -280,7 +280,7 @@ impl WorkspaceWindow {
                         .border_color(t.muted)
                         .when(self.tab_ui.include, |r| {
                             r.bg(t.accent)
-                                .child(icon("check", 13.).text_color(t.elevated))
+                                .child(icon("check", 13.).text_color(t.on_accent()))
                         }),
                 )
                 .child(tr("包括手工组重新整理"))

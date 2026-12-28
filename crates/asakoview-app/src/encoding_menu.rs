@@ -76,9 +76,10 @@ impl WorkspaceWindow {
                     .px_3()
                     .rounded(px(7.))
                     .when(selected, |d| d.bg(t.soft).text_color(t.accent))
-                    .when(app(cx).test && encoding == TextEncoding::Utf16Be, |d| {
-                        d.relative().child(self.probe(smoke::UTF16))
-                    })
+                    .map(smoke_ui!(
+                        app(cx).isolated() && encoding == TextEncoding::Utf16Be,
+                        |d| { d.relative().child(self.probe(smoke::UTF16)) }
+                    ))
                     .child(tr(encoding.label()))
                     .child(div().flex_1())
                     .when(selected, |d| d.child(icon("check", 14.)))
@@ -122,9 +123,10 @@ impl WorkspaceWindow {
                             .when(selected, |r| r.bg(t.soft).text_color(t.accent))
                             .hover(move |r| r.bg(t.chrome))
                             .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                            .when(app(cx).test && ending == LineEnding::CrLf, |d| {
-                                d.relative().child(self.probe(smoke::CRLF))
-                            })
+                            .map(smoke_ui!(
+                                app(cx).isolated() && ending == LineEnding::CrLf,
+                                |d| { d.relative().child(self.probe(smoke::CRLF)) }
+                            ))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.set_ending(id, ending, cx)),
                             )
@@ -178,7 +180,8 @@ impl WorkspaceWindow {
                 if f.saving {
                     return self.notify(tr("请等待保存完成后再重新打开"), cx);
                 }
-                let revision = f.buf.revision();
+                let revision = f.parse_key();
+                let forced = f.forced_text;
                 let format = f.format.clone();
                 let saved = f.saved_format.clone();
                 let confirm = f.is_dirty().then(|| {
@@ -201,9 +204,7 @@ impl WorkspaceWindow {
                     }
                     let target = path.clone();
                     let result = cx
-                        .background_spawn(async move {
-                            TextFile::load_with(Some(target), Some(encoding))
-                        })
+                        .background_spawn(async move { TextFile::reload(target, encoding, forced) })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let new = match result {
@@ -213,7 +214,7 @@ impl WorkspaceWindow {
                         // 等待确认或后台解码时，共享窗口可能继续打字、保存或另存。
                         let f = file.borrow();
                         if f.saving
-                            || f.buf.revision() != revision
+                            || f.parse_key() != revision
                             || f.format != format
                             || f.saved_format != saved
                             || f.path.as_ref() != Some(&path)
@@ -233,7 +234,8 @@ impl WorkspaceWindow {
                                 s.flow.x = 0.;
                                 s.flow.reveal = false;
                                 s.flow.geometry.borrow_mut().clear();
-                                s.flow.reset(s.count(&file.borrow()), top);
+                                s.reset_route();
+                                s.flow.scroll(top);
                             }
                         }
                         this.notify(trf!("已按 {} 重新打开", encoding.short_label()), cx);

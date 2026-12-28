@@ -101,36 +101,7 @@ impl Painter<'_> {
             local.open = Some(!open);
             local.toggled = Some(Instant::now());
         })
-        .child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |b, _, w, _| {
-                    let progress = if still {
-                        1.
-                    } else {
-                        start.map_or(1., |t| (t.elapsed().as_secs_f32() / 0.14).min(1.))
-                    };
-                    if progress < 1. {
-                        w.request_animation_frame();
-                    }
-                    let k = anim::ease_out_cubic(progress);
-                    let angle = if open { k } else { 1. - k } * std::f32::consts::FRAC_PI_2;
-                    let (sin, cos) = angle.sin_cos();
-                    let p = |x: f32, y: f32| {
-                        b.center() + point(px(x * cos - y * sin), px(x * sin + y * cos))
-                    };
-                    let mut path = gpui::PathBuilder::stroke(px(1.65));
-                    path.move_to(p(-2., -4.));
-                    path.line_to(p(2., 0.));
-                    path.line_to(p(-2., 4.));
-                    if let Ok(arrow) = path.build() {
-                        w.paint_path(arrow, color);
-                    }
-                },
-            )
-            .size(px(14.))
-            .flex_none(),
-        )
+        .child(super::disclosure_arrow(open, start, still, color))
         .gap_2()
         .flex_1()
         .justify_start()

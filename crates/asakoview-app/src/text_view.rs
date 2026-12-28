@@ -11,17 +11,102 @@ use syntax_theme::{run, syntax};
 use text_editor::{Flow, Hit};
 mod blocks;
 mod code;
+pub(crate) mod css_view;
 pub mod formatting;
+pub mod grid;
 mod inline;
 pub mod interaction;
 pub(crate) mod media;
 pub mod office;
 mod scrollbar;
+#[cfg(feature = "smoke")]
 pub(crate) mod smoke;
+#[cfg(all(test, windows))]
+mod structured_tests;
+mod tree_view;
 use crate::markdown_media as mm;
 use asakoview_text::markdown as md;
 use interaction::Follow;
 
+/// 树与网格共用可横向滚动的次工具栏；窄分栏也能访问全部命令。
+pub(crate) fn strip(id: &'static str, t: Theme) -> gpui::Stateful<Div> {
+    row()
+        .id(id)
+        .w_full()
+        .overflow_x_scroll()
+        .flex_none()
+        .h(px(39.))
+        .px_2()
+        .gap_1()
+        .border_b_1()
+        .border_color(t.line)
+        .bg(mix(t.surface, t.chrome, 0.48))
+        .text_size(ui_size(12.))
+        .text_color(t.muted)
+        .whitespace_nowrap()
+}
+pub(crate) fn tool(
+    label: &'static str,
+    active: bool,
+    cx: &Context<WorkspaceWindow>,
+    action: impl Fn(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>) + 'static,
+) -> gpui::Stateful<Div> {
+    let t = theme(cx);
+    row()
+        .id(label)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .flex_none()
+        .h(px(26.))
+        .px_2()
+        .rounded_md()
+        .justify_center()
+        .child(label)
+        .text_color(if active { t.accent } else { t.ink })
+        .when(active, |b| b.bg(t.soft).font_weight(FontWeight::SEMIBOLD))
+        .hover(move |b| b.bg(mix(t.surface, t.accent, 0.12)).text_color(t.accent))
+        .active(move |b| b.bg(mix(t.surface, t.accent, 0.22)))
+        .on_click(cx.listener(move |this, _, w, cx| {
+            action(this, w, cx);
+            cx.notify();
+        }))
+}
+/// Markdown 和结构树使用相同的箭头动效及减少动态效果设置。
+fn disclosure_arrow(
+    open: bool,
+    start: Option<Instant>,
+    still: bool,
+    color: gpui::Rgba,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |b, _, w, _| {
+            let progress = if still {
+                1.
+            } else {
+                start.map_or(1., |t| (t.elapsed().as_secs_f32() / 0.14).min(1.))
+            };
+            if progress < 1. {
+                w.request_animation_frame();
+            }
+            let k = anim::ease_out_cubic(progress);
+            let angle = if open { k } else { 1. - k } * std::f32::consts::FRAC_PI_2;
+            let (sin, cos) = angle.sin_cos();
+            let p =
+                |x: f32, y: f32| b.center() + point(px(x * cos - y * sin), px(x * sin + y * cos));
+            let mut path = gpui::PathBuilder::stroke(px(1.65));
+            path.move_to(p(-2., -4.));
+            path.line_to(p(2., 0.));
+            path.line_to(p(-2., 4.));
+            if let Ok(arrow) = path.build() {
+                w.paint_path(arrow, color);
+            }
+        },
+    )
+    .size(px(14.))
+    .flex_none()
+}
 /// 留白按已扣除侧栏和导航轨的可视宽度算；窄窗优先保证正文宽度。
 pub fn reading_width(viewport: f32, pct: u8) -> f32 {
     let viewport = viewport.max(1.);
@@ -70,7 +155,17 @@ impl Typography {
         ][i];
         (
             FontWeight(weight),
-            mix(tint, t.ink, if i < 3 { 0.18 } else { 0.45 }),
+            mix(
+                tint,
+                t.ink,
+                if i < 3 {
+                    0.18
+                } else if t.is_dark {
+                    0.36
+                } else {
+                    0.48
+                },
+            ),
         )
     }
 }
@@ -828,7 +923,8 @@ impl Painter<'_> {
                                             .justify_center()
                                             .when(task.checked, |r| {
                                                 r.bg(t.accent).child(
-                                                    icon("check", em * 0.78).text_color(t.elevated),
+                                                    icon("check", em * 0.78)
+                                                        .text_color(t.on_accent()),
                                                 )
                                             }),
                                     )
@@ -993,6 +1089,19 @@ impl Painter<'_> {
     }
     fn text_item(&mut self, s: &TextSession, i: usize) -> Div {
         let f = s.file.borrow();
+        if s.mode == ViewMode::Reading {
+            if let Some(table) = &f.preview.table {
+                return s
+                    .grid_row_number(i)
+                    .map_or_else(div, |row| self.delimited_row(s, &f, table, row, false));
+            }
+            if let Some(doc) = &f.preview.tree {
+                return self.tree_row(s, &f, doc, i);
+            }
+            if f.rich.structured() && !f.fresh() {
+                return div();
+            }
+        }
         let fmt = self.fmt;
         let b = f.display(s.mode);
         let prose = prose_view(s, &f);
@@ -1133,7 +1242,7 @@ impl TabEntry {
     pub fn can_wrap(&self) -> bool {
         self.text().map_or_else(
             || self.flow().is_some(),
-            |s| !prose_view(s, &s.file.borrow()),
+            |s| !s.structured() && !prose_view(s, &s.file.borrow()),
         )
     }
     fn effective_wrap(&self, pref: bool) -> bool {
@@ -1152,17 +1261,40 @@ fn mode_pill_interpolates_both_edges() {
 }
 
 impl WorkspaceWindow {
+    /// 视觉投影提供 UTF-8 字节偏移；先切到归属分栏，再走原有模式和光标逻辑。
+    pub(crate) fn show_source_at(
+        &mut self,
+        id: TabId,
+        byte: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav.reading() != Some(id) {
+            self.focus_pane(id, w, cx);
+        }
+        if tab(cx, id).mode() == ViewMode::Reading {
+            self.toggle_mode(w, cx);
+        }
+        let s = tab_mut(cx, id).text_mut().unwrap();
+        s.locate(byte);
+        s.flow.reveal = true;
+        w.focus(&self.focus, cx);
+        cx.notify();
+    }
     pub fn toggle_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
         if !tab(cx, id).capabilities().dual_mode {
             return;
         }
         self.cancel_ink(cx);
+        self.finish_block(cx);
+        w.notify_text_input_changed(&self.focus);
         self.pen = false;
         self.drag = None;
         self.modal = Modal::None;
         let entry = tab_mut(cx, id);
         if let Some(s) = entry.text_mut() {
+            s.file.borrow_mut().buf.end_edit_group();
             let f = s.file.borrow();
             let markdown = f.preview.md.is_some();
             let (mut top, dy) = if markdown {
@@ -1182,12 +1314,25 @@ impl WorkspaceWindow {
             s.reading.reset_transient();
             s.flow.marked = None;
             s.flow.clear_search();
-            if f.preview.pretty.is_some() && (f.fresh() || f.projecting) {
-                let convert = |i| f.preview.json.map(i, s.mode == ViewMode::Source);
-                top = convert(top);
-                s.flow.head = convert(s.flow.head);
-                s.flow.anchor = convert(s.flow.anchor);
+            let structured = f.rich.structured();
+            if structured {
+                if s.mode == ViewMode::Reading {
+                    top = s.flow.head;
+                } else {
+                    s.flow.move_to(top, false);
+                }
+                s.flow.x = 0.;
+                s.structured.hits.clear();
+                s.structured.filtered = false;
+                s.structured.matched_rows.clear();
+                s.flow.geometry.borrow_mut().clear();
             }
+            drop(f);
+            if structured {
+                s.sync_structure(true);
+            }
+            let f = s.file.borrow();
+            s.flow.reveal = structured;
             s.flow.reset(s.count(&f), s.item(&f, top));
             if markdown {
                 s.flow.reveal = false;
@@ -1228,7 +1373,13 @@ impl WorkspaceWindow {
     }
     pub fn font_step(&mut self, delta: i8, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
-        if tab(cx, id).flow().is_none() {
+        // SVG/网页的工具栏加减作用于本标签倍率，不能悄悄改掉所有文档的字体偏好。
+        if tab(cx, id).flow().is_none()
+            || tab(cx, id).text().is_some_and(|s| {
+                let rich = s.file.borrow().rich;
+                s.mode == ViewMode::Reading && (rich == RichViewKind::Svg || s.page.enabled(rich))
+            })
+        {
             let cmd = if delta == 0 {
                 Cmd::Zoom(1.)
             } else {
@@ -1259,6 +1410,44 @@ impl WorkspaceWindow {
         };
         if tab(cx, id).flow().is_none() {
             return false;
+        }
+        if tab(cx, id)
+            .text()
+            .is_some_and(|s| s.mode == ViewMode::Reading && s.file.borrow().rich.visual())
+        {
+            if matches!(cmd, Cut | Paste | All) {
+                return true;
+            }
+            if matches!(cmd, Scale(_) | Zoom(_))
+                && tab(cx, id)
+                    .text()
+                    .is_some_and(|s| s.page.enabled(s.file.borrow().rich))
+            {
+                let page = &mut tab_mut(cx, id).text_mut().unwrap().page;
+                page.zoom = match cmd {
+                    Scale(k) => page.zoom() * k,
+                    Zoom(z) => z,
+                    _ => 1.,
+                }
+                .clamp(0.25, 5.);
+                cx.notify();
+                return true;
+            }
+            if tab(cx, id).text().unwrap().file.borrow().rich == RichViewKind::Svg
+                && self.vector_command(id, cmd, cx)
+            {
+                return true;
+            }
+        }
+        if tab(cx, id).text().is_some_and(TextSession::structured) {
+            if tab(cx, id).text().is_some_and(TextSession::grid) {
+                if self.grid_command(id, cmd, w, cx) {
+                    return true;
+                }
+            } else if matches!(cmd, Cut | Paste | All) {
+                // 树的节点范围不是可编辑选区；编辑只经过源码或显式排版。
+                return true;
+            }
         }
         match cmd {
             Cancel => {
@@ -1521,6 +1710,24 @@ impl WorkspaceWindow {
                     .and_then(|i| file.preview.outline.get(i))
                     .map_or_else(String::new, |o| o.title.clone());
                 (tr("原生阅读 · 只读").to_owned(), title)
+            } else if s.mode == ViewMode::Reading
+                && let Some(table) = &file.preview.table
+            {
+                (
+                    grid::address(s.structured.cell),
+                    trf!("{} 行 · {} 列", table.rows.len(), table.columns),
+                )
+            } else if s.mode == ViewMode::Reading
+                && let Some(doc) = &file.preview.tree
+            {
+                (
+                    trf!("{} 个节点", doc.nodes.len()),
+                    if doc.is_xml() {
+                        "XML".into()
+                    } else {
+                        "JSON".into()
+                    },
+                )
             } else if let Some(book) = &file.office
                 && file.kind == DocumentKind::Workbook
             {
@@ -1633,6 +1840,41 @@ impl WorkspaceWindow {
         frame: &mut anim::Frame,
     ) -> Div {
         let width = self.content_width(id, w);
+        // 保留文本标签、侧栏和书签，只替换阅览的中心画布。
+        let route = tab(cx, id)
+            .text()
+            .filter(|s| s.mode == ViewMode::Reading)
+            .map(|s| s.file.borrow().rich);
+        let body = match route {
+            Some(RichViewKind::Svg) => Some(self.vector_body(id, w, cx, frame)),
+            Some(RichViewKind::Html) => Some(self.document_body(id, w, cx)),
+            Some(RichViewKind::Css) => Some(self.css_body(id, width, w, cx)),
+            _ => None,
+        };
+        if let Some(body) = body {
+            return row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .when(self.chrome.drawer_width() > 0., |r| {
+                    r.child(if self.drawer == tree::DRAWER {
+                        self.tree_panel(id, cx)
+                    } else {
+                        self.flow_sidebar(id, cx)
+                    })
+                })
+                .child(
+                    div()
+                        .id(("visual-view", id))
+                        .flex()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex_1()
+                        .h_full()
+                        .child(body),
+                )
+                .child(self.find_space());
+        }
         let tools = self.image_tools(id, cx);
         let still = cx.reduce_motion() || prefs(cx).reduce_motion;
         if let Some(s) = tab_mut(cx, id).text_mut() {
@@ -1680,8 +1922,9 @@ impl WorkspaceWindow {
             && tab(cx, id)
                 .text()
                 .is_some_and(|s| s.file.borrow().kind == DocumentKind::Workbook);
-        let numbers = reading && !grid && c.reading_line_numbers;
-        let column = if pdf || reading && !grid {
+        let structured = tab(cx, id).text().is_some_and(TextSession::structured);
+        let numbers = reading && !grid && !structured && c.reading_line_numbers;
+        let column = if pdf || reading && !grid && !structured {
             let available = column_width(width, c.reading_margin_pct, numbers);
             // 0% 是用户明确选择铺满；其它档位仍按舒适行长收窄。
             if reading
@@ -1739,6 +1982,9 @@ impl WorkspaceWindow {
             && !pdf
             && self.modal == Modal::None
             && self.closing.is_none();
+        if structured {
+            grid::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
+        }
         if grid {
             office::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
         }
@@ -1780,7 +2026,8 @@ impl WorkspaceWindow {
         // 才提取选区文本。滚动、拖选和输入法组合期间不遮挡正文。
         let format_target = formatting::Target::capture(id, cx);
         let selection = tab(cx, id).flow().and_then(|flow| {
-            if tools.is_some()
+            if structured
+                || tools.is_some()
                 || viewing
                 || self.nav.reading() != Some(id)
                 || self.modal != Modal::None
@@ -1870,6 +2117,27 @@ impl WorkspaceWindow {
             .bg(t.surface);
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
+            if structured {
+                if let Some(table) = &f.preview.table {
+                    page = page.child(grid::controls(id, s, table, column, size, cx));
+                    let mut painter = Painter {
+                        fmt: &fmt,
+                        flow: &s.flow,
+                        requests: Default::default(),
+                        session: Some(s),
+                        cx,
+                        w,
+                        editing: false,
+                        show_caret: false,
+                        live: false,
+                    };
+                    page = page.child(painter.delimited_row(s, &f, table, 0, true));
+                } else if let Some(doc) = &f.preview.tree {
+                    page = page.child(tree_view::controls(id, s, &f, doc, cx));
+                } else if !f.fresh() {
+                    page = page.child(div().p_3().text_color(t.muted).child(tr("正在解析…")));
+                }
+            }
             if grid && let Some(book) = &f.office {
                 page = page.child(office::controls(id, s, book, column, size, cx));
             }
@@ -1898,12 +2166,39 @@ impl WorkspaceWindow {
                 Some(tr(
                     "解码存在替换字符，原文件已保护。请点击底栏编码重新打开，或另存副本。",
                 ))
-            } else if reading && f.preview.pretty.is_some() {
-                // JSON 还在输入、暂缺引号或逗号时保持原有版面。离开编辑且仍无效才展示原文提示。
-                None
             } else {
-                f.preview.invalid.as_deref()
+                None
             };
+            if let Some(error) = &f.preview.problem {
+                let byte = error.byte;
+                let message = trf!(
+                    "第 {} 行，第 {} 列 · {}　定位源码",
+                    error.line,
+                    error.column,
+                    tr(error.message)
+                );
+                page = page.child(
+                    row()
+                        .id("parse-error")
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(t.soft)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .child(message)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if tab(cx, id).mode() == ViewMode::Reading {
+                                this.toggle_mode(w, cx);
+                            }
+                            let s = tab_mut(cx, id).text_mut().unwrap();
+                            s.locate(byte);
+                            s.flow.reveal = true;
+                            w.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                );
+            }
             if let Some(hint) = hint {
                 page = page.child(
                     div()
@@ -1931,6 +2226,8 @@ impl WorkspaceWindow {
                     Some(Drag::FlowPan(..) | Drag::MarkdownMedia(media::Grab::Pan { .. }))
                 ) {
                     CursorStyle::ClosedHand
+                } else if structured {
+                    CursorStyle::Arrow
                 } else if self.space {
                     CursorStyle::OpenHand
                 } else {
@@ -1957,7 +2254,11 @@ impl WorkspaceWindow {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e, w, cx| this.press_text(id, e, w, cx)),
+                cx.listener(move |this, e, w, cx| {
+                    if !structured {
+                        this.press_text(id, e, w, cx)
+                    }
+                }),
             )
             .child(
                 gpui::list(list, move |i, w, cx| {

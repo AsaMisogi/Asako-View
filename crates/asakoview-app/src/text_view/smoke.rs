@@ -235,14 +235,14 @@ pub(crate) fn step(
                 "宽表横滚未生效"
             );
             println!("Markdown · details 和 2 万行代码命中展开，宽表局部横滚，浏览未修改原文件");
-            let pos = file.borrow().buf.text().find("![星笺]").unwrap();
+            let pos = file.borrow().buf.text().find("![双笺]").unwrap();
             s.jump_markdown(pos);
         }
         67 => {
             if s.flow.jump.is_some() {
                 return Ok(false);
             }
-            let pos = text.find("![星笺]").unwrap();
+            let pos = text.find("![双笺]").unwrap();
             let rect = |cx: &App| {
                 tab(cx, id)
                     .text()

@@ -264,7 +264,7 @@ impl WorkspaceWindow {
                 this.copying = false;
                 match dib.and_then(|(data, label)| {
                     // 隐藏窗口回归也准备完整的系统数据块，但不覆盖用户的剪贴板。
-                    if !app(cx).test {
+                    if !app(cx).isolated() {
                         native::publish(data, owner)?;
                     }
                     Ok(label)
@@ -313,7 +313,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                if !app(cx).test {
+                if !app(cx).isolated() {
                     match result.and_then(|data| native::publish(data, owner)) {
                         Ok(()) => this.notify(tr("已复制图片画面"), cx),
                         Err(e) => this.notify(e.to_string(), cx),

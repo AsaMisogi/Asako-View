@@ -198,6 +198,7 @@ pub(super) fn take(id: TabId, path: &Path, cx: &mut App) -> Option<Asset> {
             cx,
         );
     }
+    #[cfg(feature = "smoke")]
     if a.read
         && let Some(test) = &mut pic_mut(cx, id).strip_test
     {

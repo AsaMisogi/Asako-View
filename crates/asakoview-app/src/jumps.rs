@@ -103,8 +103,15 @@ impl TextSession {
         };
         let file = self.file.borrow();
         let pos = file.display(self.mode).text().floor_char_boundary(byte);
-        let item_ix = self.item(&file, pos);
+        drop(file);
+        self.end_cell();
         self.flow.move_to(pos, false);
+        self.sync_structure(false);
+        let file = self.file.borrow();
+        let item_ix = self.item(&file, pos);
+        if self.flow.list.item_count() != self.count(&file) {
+            self.flow.list.reset(self.count(&file));
+        }
         self.flow.reveal = false;
         self.flow.jump = None;
         self.flow.x = x;

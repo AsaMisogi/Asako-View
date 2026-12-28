@@ -117,7 +117,7 @@ pub fn grid_change(
     })
 }
 
-const GUTTER: f32 = 54.;
+use super::grid::{Columns, GUTTER, visible};
 
 #[test]
 fn paste_grid_preserves_neighbors() {
@@ -137,9 +137,6 @@ fn paste_grid_preserves_neighbors() {
     assert_eq!(b.text(), format!("日期{empty}"));
 }
 
-fn visible(width: f32, em: f32) -> usize {
-    ((width - GUTTER) / (em * 8.).max(110.)).floor().max(1.) as usize
-}
 pub fn follow(s: &mut TextSession, width: f32, em: f32) {
     let file = s.file.borrow();
     let (i, j) = position(&file.buf, s.flow.head);
@@ -223,9 +220,11 @@ impl Painter<'_> {
     ) -> Div {
         let t = self.fmt.t;
         let em = self.fmt.size;
-        let count = visible(self.fmt.width, em).min(sheet.cols.len());
-        let first = s.first_col.min(sheet.cols.len() - count);
-        let width = ((self.fmt.width - GUTTER) / count as f32).max(12.);
+        let Columns {
+            first,
+            count,
+            width,
+        } = Columns::new(self.fmt.width, em, s.first_col, sheet.cols.len());
         let row_number = sheet.rows[i - sheet.start];
         let current = (start..=start + line.len()).contains(&self.flow.head);
         let label = |value: String, w: f32| {
@@ -282,13 +281,16 @@ impl Painter<'_> {
                     .text_color(if current { t.accent } else { t.muted })
                     .child(row_number.to_string()),
             );
-        let mut at = start;
-        for (j, value) in line.split('\t').enumerate().take(first + count) {
+        // 宽表从最近的稀疏检查点起扫，不再逐帧 split 到第 first 列。
+        let offset =
+            s.structured
+                .offsets
+                .borrow_mut()
+                .at(self.file().buf.revision(), i, line, first);
+        let mut at = start + offset;
+        for value in line[offset..].split('\t').take(count) {
             let from = at;
             at += value.len() + 1;
-            if j < first {
-                continue;
-            }
             let active = (from..at).contains(&self.flow.head);
             let color = if value.starts_with('=') {
                 t.accent

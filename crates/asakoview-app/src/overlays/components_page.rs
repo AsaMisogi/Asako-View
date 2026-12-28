@@ -67,7 +67,7 @@ impl WorkspaceWindow {
                 .px_3()
                 .rounded_md()
                 .bg(t.accent)
-                .text_color(t.elevated)
+                .text_color(t.on_accent())
                 .child(label)
         };
         match status {
@@ -107,7 +107,7 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .when(live, |r| {
                         r.cursor_pointer()
-                            .hover(|s| s.bg(t.accent).text_color(t.elevated))
+                            .hover(|s| s.bg(t.accent).text_color(t.on_accent()))
                             .active(|s| s.opacity(0.75))
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.retry_books(config::EbookEngine::Native, w, cx)

@@ -459,7 +459,7 @@ impl WorkspaceWindow {
                         let _ = handle.update(cx, |target, other, cx| {
                             target.activate(id, other, cx);
                             other.focus(&target.focus, cx);
-                            if !app(cx).test {
+                            if !app(cx).isolated() {
                                 #[cfg(windows)]
                                 tray::reveal(other);
                                 other.activate_window();
@@ -605,7 +605,7 @@ impl WorkspaceWindow {
                     .px_4()
                     .rounded(px(9.))
                     .bg(if n == 2 { t.accent } else { t.chrome })
-                    .text_color(if n == 2 { t.elevated } else { t.ink })
+                    .text_color(if n == 2 { t.on_accent() } else { t.ink })
                     .when(disabled, |b| b.opacity(0.4))
                     .when(!disabled, |b| {
                         b.cursor_pointer()
@@ -844,6 +844,12 @@ impl WorkspaceWindow {
             return self.save_error(tr("另一个文档正在使用这个路径"), cx);
         }
         let mut f = file.borrow_mut();
+        if let RichViewKind::Delimited(old) = f.rich
+            && let RichViewKind::Delimited(new) = RichViewKind::classify(&path, f.kind, false)
+            && old != new
+        {
+            self.notify(tr("仅更改扩展名，保留原分隔符和内容"), cx);
+        }
         let original = (export.is_some() || f.format.lossy)
             && f.path
                 .as_deref()
@@ -916,7 +922,7 @@ impl WorkspaceWindow {
                         f.manual_lang
                             .unwrap_or_else(|| SyntaxLang::detect(&path, f.buf.text()))
                     };
-                    f.kind = DocumentKind::from_path(&path).unwrap_or(DocumentKind::PlainText);
+
                     if changed {
                         f.block = None;
                         f.fallback = None;
@@ -926,10 +932,20 @@ impl WorkspaceWindow {
                     if f.format.lossy {
                         f.format = format.clone();
                     }
+                    if changed {
+                        // 另存副本仍按原始字节写出，不暗中把逗号换成 Tab 或反向改写。
+                        f.forced_text = false;
+                        f.reclassify(&path);
+                    }
                     f.saved_format = format;
                     let recolor = f.lang != old_lang;
                     drop(f);
                     if changed {
+                        for e in state(cx).sessions.values_mut() {
+                            if let Some(s) = e.text_mut().filter(|s| Rc::ptr_eq(&s.file, &file)) {
+                                s.reset_route();
+                            }
+                        }
                         state(cx).recent(path);
                     }
                     if changed || recolor || office.is_some() {

@@ -8,7 +8,9 @@ pub use embedded::{
 };
 mod extra;
 mod svg;
-pub use svg::{RenderedImage, SvgResolver, render_svg_bytes, render_svg_bytes_with_resolver};
+pub use svg::{
+    RenderedImage, SvgDocument, SvgResolver, render_svg_bytes, render_svg_bytes_with_resolver,
+};
 mod large;
 pub use large::{Pyramid, source_region};
 mod mip;

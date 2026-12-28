@@ -46,6 +46,7 @@ impl Reader {
             lo: Mode::LibreOffice.available(),
         }
     }
+    #[cfg(feature = "smoke")]
     pub fn notes_page(&self) -> Option<usize> {
         self.copy
             .info

@@ -58,7 +58,7 @@ pub struct Mods {
     pub catalog: Catalog,
     pub launchers: Vec<extensions::bar::Launcher>,
     pub tab_styles: HashMap<String, (u64, extensions::TabLook)>,
-    pub themes: Vec<Swatch>,
+    pub themes: Vec<ThemeFamily>,
     // 命令可跨帧存活，保留只增不改的 ID 表，绝不以本轮扫描的位置代表主题。
     pub theme_ids: Vec<String>,
     pub generation: usize,
@@ -225,18 +225,7 @@ fn sync(a: &mut AppState) -> bool {
     }) {
         a.config.extension_home = None;
     }
-    mods.themes = themes().into();
-    mods.themes.extend(
-        mods.catalog
-            .themes()
-            .map(|t| tokens(&t.id, &t.name, t.colors)),
-    );
-    for swatch in &mods.themes {
-        if !mods.theme_ids.contains(&swatch.id) {
-            mods.theme_ids.push(swatch.id.clone());
-        }
-    }
-    theme::restore_missing_themes(&mut a.config, &mods.themes)
+    a.refresh_themes()
 }
 pub fn reload(cx: &mut App) {
     let a = state(cx);
@@ -249,7 +238,7 @@ pub fn reload(cx: &mut App) {
     a.mods.discovery = Some(wait);
     let user = a.data_dir.clone();
     let disabled = a.config.disabled_plugins.clone();
-    let isolated = a.test && a.extensions_test;
+    let isolated = a.isolated() && a.testing_extensions();
     let task = cx.background_spawn(async move {
         let dirs = if isolated {
             user.map(|p| p.join("plugins")).into_iter().collect()
@@ -543,8 +532,10 @@ impl WorkspaceWindow {
             return;
         }
         let m = &app(cx).mods.catalog.installed[i].plugin.manifest;
+        let resolved = active_theme(cx, prefs(cx));
         let mut ctx = asakoview_plugin::Context {
-            theme_id: active_theme(cx, prefs(cx)).id.clone(),
+            theme_id: resolved.family.id.clone(),
+            theme_variant: resolved.variant().into(),
             data_dir: app(cx)
                 .data_dir
                 .as_ref()
@@ -934,7 +925,7 @@ impl WorkspaceWindow {
                     url.starts_with("http://") || url.starts_with("https://"),
                     tr("仅支持打开 http 或 https 链接")
                 );
-                if !app(cx).test {
+                if !app(cx).isolated() {
                     cx.open_url(&url);
                 }
                 return Ok(());
@@ -1065,7 +1056,7 @@ impl WorkspaceWindow {
                 return Ok(());
             }
             Action::Copy(text, msg) => {
-                if !app(cx).test {
+                if !app(cx).isolated() {
                     state(cx).next_copy();
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }
@@ -1158,7 +1149,8 @@ fn apply_config(
         !matches!(
             key.split('.').next(),
             Some(
-                "theme_before_mod"
+                "custom_themes"
+                    | "theme_before_mod"
                     | "extension_grants"
                     | "extension_home"
                     | "extension_overrides"
@@ -1182,7 +1174,13 @@ fn apply_config(
     }
     *slot = value;
     let mut next = a.config.clone();
-    if local {
+    if key == "theme_id" {
+        choose_theme(
+            &mut next,
+            scope.as_deref(),
+            slot.as_str().context(tr("配置超出有效范围"))?,
+        )?;
+    } else if local {
         next.set_leaf(scope.as_deref(), key, slot.clone())?;
     } else {
         next = serde_json::from_value(config)?;
@@ -1247,6 +1245,13 @@ mod tests {
             m.plugin.enabled = false;
         }
         sync(&mut a);
-        assert_eq!(a.config.theme_id, "paper");
+        assert_eq!(a.config.theme_id, "matcha-paper");
+        assert_eq!(theme::resolve_theme(&a, &a.config).family.id, "paper");
+        assert!(!a.mods.themes.iter().any(|t| t.id == "matcha-paper"));
+        for m in &mut a.mods.catalog.installed {
+            m.plugin.enabled = true;
+        }
+        sync(&mut a);
+        assert!(a.mods.themes.iter().any(|t| t.id == a.config.theme_id));
     }
 }

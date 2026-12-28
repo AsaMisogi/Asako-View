@@ -32,7 +32,7 @@ flowchart LR
 | :--- | :---: | ---: | :--- | --- | --- | --- | --- | --- | --- | --- |
 | [链接](README.md) | 中间这一列的内容会自动换行并保持居中不偏移。 | $x_1$ | [^a] | 文学 | 3.14159 | | 米每秒 | 保留空格 | ![图](assets/icon.svg) | 曲线 |
 
-[<img src="assets/icon.svg" width="42" title="原文" />](README.md) 和 ![星笺](assets/icon.svg?small#mark "AsakoView")
+[<img src="assets/icon.svg" width="42" title="原文" />](README.md) 和 ![双笺](assets/icon.svg?small#mark "AsakoView")
 
 ## 术语
 

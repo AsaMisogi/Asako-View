@@ -227,7 +227,8 @@ impl WorkspaceWindow {
                 row()
                     .id(("speaker", id))
                     .relative()
-                    .when(app(cx).test, |r| r.child(self.probe_exact(smoke::SPEAKER)))
+                    .map(smoke_ui!(app(cx).isolated(), |r| r
+                        .child(self.probe_exact(smoke::SPEAKER))))
                     .gap_2()
                     .h(px(26.))
                     .px_2()
@@ -318,7 +319,8 @@ impl WorkspaceWindow {
                 div()
                     .id(("notes-scroll", id * 4096 + page))
                     .relative()
-                    .when(app(cx).test, |r| r.child(self.probe_exact(smoke::NOTES)))
+                    .map(smoke_ui!(app(cx).isolated(), |r| r
+                        .child(self.probe_exact(smoke::NOTES))))
                     .h(px(NOTES * open))
                     .opacity(open)
                     .flex_none()

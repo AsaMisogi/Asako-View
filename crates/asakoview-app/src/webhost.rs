@@ -1,4 +1,4 @@
-//! HTML 扩展专用的原生子窗口。GPUI 已在窗口线程 OleInitialize，复用其 STA 消息循环；
+//! 扩展与文档共用无特权 WebSurface；WebHost 只负责扩展策略。GPUI 已在窗口线程 OleInitialize，复用其 STA 消息循环；
 //! 创建环境、创建控制器、导航都是异步的。回调只发消息，不在 COM 回调里重入 GPUI。
 //! 不保留全局浏览器：同一插件的视图共享独立的 profile，最后一个视图释放后允许进程退出。
 use anyhow::{Context as _, Result, ensure};
@@ -24,20 +24,32 @@ pub enum Event {
     Shortcut(&'static str),
 }
 
+pub(crate) mod document;
 pub struct WebHost(Rc<State>);
 struct State {
-    events: Sender<Event>,
     entry: String,
+    shared: Cell<bool>,
+    login: OnceCell<bool>,
+    surface: WebSurface,
+}
+impl std::ops::Deref for State {
+    type Target = WebSurface;
+    fn deref(&self) -> &WebSurface {
+        &self.surface
+    }
+}
+/// 纯机械层。不含插件目录映射、SDK、登录或文件能力。
+struct WebSurface {
+    events: Sender<Event>,
+    extension: bool,
     parent: Cell<HWND>,
     origin: Cell<gpui::Point<Pixels>>,
     bounds: Cell<Option<RECT>>,
     controller: OnceCell<Controller>,
-    navigation: OnceCell<u64>,
+    navigation: Cell<Option<u64>>,
     focused: Cell<bool>,
     ready: Cell<bool>,
     failed: Cell<bool>,
-    shared: Cell<bool>,
-    login: OnceCell<bool>,
 }
 
 /// 控制器创建成功就接管所有权，即使用户已经关签或后续初始化失败也会 Close。
@@ -127,16 +139,8 @@ impl WebHost {
             "WebView2: path"
         );
         let state = Rc::new(State {
-            events,
             entry: entry_url(entry)?,
-            parent: Cell::new(parent),
-            origin: Cell::default(),
-            bounds: Cell::new(None),
-            controller: OnceCell::new(),
-            navigation: OnceCell::new(),
-            focused: Cell::new(false),
-            ready: Cell::new(false),
-            failed: Cell::new(false),
+            surface: WebSurface::new(parent, events, true),
             shared: Cell::default(),
             login: OnceCell::default(),
         });
@@ -164,6 +168,29 @@ impl WebHost {
         Ok(Self(state))
     }
 
+    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
+        self.0.place(w, bounds);
+    }
+    #[cfg(test)]
+    fn place_native(&self, parent: HWND, origin: gpui::Point<Pixels>, rect: Option<RECT>) {
+        self.0.place_native(parent, origin, rect);
+    }
+}
+impl WebSurface {
+    fn new(parent: HWND, events: Sender<Event>, extension: bool) -> Self {
+        Self {
+            parent: Cell::new(parent),
+            events,
+            extension,
+            origin: Cell::default(),
+            bounds: Cell::default(),
+            controller: OnceCell::new(),
+            navigation: Cell::default(),
+            focused: Cell::default(),
+            ready: Cell::default(),
+            failed: Cell::default(),
+        }
+    }
     /// GPUI 的遮罩画不到原生子窗口之上。打开菜单或切到别签时，调用方传 None。
     /// 创建尚未完成时也记录最后一次布局，避免首帧闪到原父窗口或覆盖菜单。
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
@@ -175,7 +202,7 @@ impl WebHost {
     }
 
     fn place_native(&self, parent: HWND, origin: gpui::Point<Pixels>, rect: Option<RECT>) {
-        let state = &self.0;
+        let state = self;
         let old_parent = state.parent.replace(parent);
         let moved = state.origin.replace(origin) != origin;
         let old_rect = state.bounds.replace(rect);
@@ -200,13 +227,14 @@ impl WebHost {
                     }
                 }
                 if old_rect.is_some() != rect.is_some() && (state.ready.get() || rect.is_none()) {
-                    visibility(&controller.0, rect.is_some())?;
+                    visibility(&controller.0, rect.is_some(), state.extension)?;
                 }
                 Ok(())
             });
         }
     }
-
+}
+impl WebHost {
     /// 纯 Web 视图和未声明 handler 的包无需探测登录策略。
     pub fn can_login(&self, root: &Path, id: &str) -> bool {
         *self.0.login.get_or_init(|| {
@@ -295,17 +323,35 @@ fn return_focus(hwnd: HWND) {
     }
 }
 
-fn visibility(controller: &ICoreWebView2Controller, visible: bool) -> Result<()> {
+fn visibility(controller: &ICoreWebView2Controller, visible: bool, extension: bool) -> Result<()> {
     unsafe {
         controller.SetIsVisible(visible)?;
         // 只在子窗口真正显示或收起时通知 SDK。遮罩和切签不一定改变顶层窗口焦点。
-        controller
-            .CoreWebView2()?
-            .PostWebMessageAsJson(if visible {
-                w!(r#"{"type":"asako:visibility","active":true}"#)
+        if extension {
+            controller
+                .CoreWebView2()?
+                .PostWebMessageAsJson(if visible {
+                    w!(r#"{"type":"asako:visibility","active":true}"#)
+                } else {
+                    w!(r#"{"type":"asako:visibility","active":false}"#)
+                })?;
+        } else if let Ok(web) = controller.CoreWebView2()?.cast::<ICoreWebView2_3>() {
+            // 文档被遮挡时挂起脚本；快速往返时由完成回调补一次恢复。
+            if visible {
+                let _ = web.Resume();
             } else {
-                w!(r#"{"type":"asako:visibility","active":false}"#)
-            })?;
+                let ctrl = controller.clone();
+                let _ = web.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                    move |_, _| {
+                        let mut shown = BOOL::default();
+                        if ctrl.IsVisible(&mut shown).is_ok() && shown.as_bool() {
+                            let _ = ctrl.CoreWebView2()?.cast::<ICoreWebView2_3>()?.Resume();
+                        }
+                        Ok(())
+                    },
+                )));
+            }
+        }
         // 低内存目标只是提示；不挂起脚本，切回标签时不用重建 DOM、重跑下载。
         if let Ok(web) = controller.CoreWebView2()?.cast::<ICoreWebView2_19>() {
             let _ = web.SetMemoryUsageTargetLevel(if visible {
@@ -318,7 +364,7 @@ fn visibility(controller: &ICoreWebView2Controller, visible: bool) -> Result<()>
     Ok(())
 }
 
-impl State {
+impl WebSurface {
     fn check(&self, f: impl FnOnce() -> Result<()>) {
         if !self.failed.get()
             && let Err(error) = f()
@@ -328,6 +374,16 @@ impl State {
         }
     }
 
+    /// 每次宿主主动发起导航前清空代数，拒绝同页脚本、链接和重定向抢占。
+    fn accept(&self, id: u64) -> bool {
+        if self.navigation.get().is_some() {
+            return false;
+        }
+        self.navigation.set(Some(id));
+        true
+    }
+}
+impl State {
     fn create_controller(
         self: &Rc<Self>,
         env: ICoreWebView2Environment,
@@ -434,7 +490,7 @@ impl State {
                         && args.NavigationId(&mut id).is_ok()
                         && args.Uri(&mut url).is_ok()
                         && take_pwstr(url) == state.entry
-                        && state.navigation.set(id).is_ok()
+                        && state.accept(id)
                     {
                         return Ok(());
                     }
@@ -450,7 +506,7 @@ impl State {
                             // 被拦截的后续导航仍可能产生完成事件；其取消不代表初次加载失败。
                             let mut id = 0;
                             args.NavigationId(&mut id)?;
-                            if state.navigation.get() != Some(&id) || state.ready.get() {
+                            if state.navigation.get() != Some(id) || state.ready.get() {
                                 return Ok(());
                             }
                             let mut success = BOOL::default();
@@ -467,7 +523,7 @@ impl State {
                             ensure!(status < 400, "WebView2: HTTP {status}");
                             ensure!(trusted(&web, &state.entry), "WebView2: origin");
                             let ctrl = state.controller.get().context("WebView2: controller")?;
-                            visibility(&ctrl.0, state.bounds.get().is_some())?;
+                            visibility(&ctrl.0, state.bounds.get().is_some(), true)?;
                             state.ready.set(true);
                             let _ = state.events.try_send(Event::Ready);
                             Ok(())
@@ -530,7 +586,7 @@ impl State {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(state), Some(args)) = (weak.upgrade(), args) {
-                        accelerator(&args, &state.events)?;
+                        accelerator(&args, &state.events, false)?;
                     }
                     Ok(())
                 })),
@@ -555,7 +611,7 @@ impl State {
 
 /// 不授予页面本机对象、浏览器弹窗、下载或设备权限；与阅读器的通信只走 JSON。
 /// 拒绝外部协议和框架导航，避免其他页面借本地页面的身份与宿主交互。
-fn restrict(web: &ICoreWebView2) -> Result<()> {
+pub(crate) fn restrict(web: &ICoreWebView2) -> Result<()> {
     unsafe {
         let settings = web.Settings()?.cast::<ICoreWebView2Settings4>()?;
         settings.SetAreHostObjectsAllowed(false)?;
@@ -639,6 +695,7 @@ fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<&'static str> {
 fn accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
     tx: &Sender<Event>,
+    document: bool,
 ) -> windows::core::Result<()> {
     unsafe {
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
@@ -657,7 +714,22 @@ fn accelerator(
         if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN && key != u32::from(VK_F10) {
             return Ok(());
         }
-        let Some(action) = shortcut(key as u16, down(VK_CONTROL), down(VK_SHIFT)) else {
+        let action = if document && down(VK_CONTROL) {
+            match key as u16 {
+                VK_E => Some("ctrl-e"),
+                VK_S => Some("ctrl-s"),
+                VK_F => Some("ctrl-f"),
+                VK_OEM_PLUS | VK_ADD => Some("ctrl-="),
+                VK_OEM_MINUS | VK_SUBTRACT => Some("ctrl--"),
+                VK_0 | VK_NUMPAD0 => Some("ctrl-0"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(action) =
+            action.or_else(|| shortcut(key as u16, down(VK_CONTROL), down(VK_SHIFT)))
+        else {
             return Ok(());
         };
         args.SetHandled(true)?;

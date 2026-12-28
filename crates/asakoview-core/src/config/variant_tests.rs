@@ -504,3 +504,73 @@ fn cover_defaults_only_for_missing_keys() -> Result<()> {
     assert!(!disabled.double_cover_page && !disabled.pictures.cover_page);
     Ok(())
 }
+
+#[test]
+fn legacy_family_keeps_its_face_but_new_family_only_patch_inherits() -> Result<()> {
+    for (id, dark) in [
+        ("paper", false),
+        ("sepia", false),
+        ("obsidian", true),
+        ("midnight", true),
+    ] {
+        for follow in [false, true] {
+            let raw = format!(
+                "theme_id='{id}'\nfollow_system_theme={follow}\n[[workspaces]]\nname='A'\npaths=[]\nid='a'\n[workspaces.overrides]\ntheme_id='obsidian'\nfollow_system_theme=false\n[[workspaces]]\nname='B'\npaths=[]\n[workspaces.prefs]\ntheme_id='sepia'"
+            );
+            let mut config: AppConfig = toml::from_str(&raw)?;
+            assert_eq!(config.dark_mode, Some(dark));
+            assert_eq!(config.follow_system_theme, follow);
+            assert_eq!(config.prefs(Some("A")).dark_mode, Some(true));
+            assert_eq!(config.prefs(Some("B")).dark_mode, Some(false));
+            config.add_workspace("New", vec![]);
+            config.set_leaf(Some("New"), "theme_id", "midnight")?;
+            let mut after: AppConfig = toml::from_str(&toml::to_string(&config)?)?;
+            assert!(!after.is_overridden(Some("New"), "dark_mode"));
+            after.set_leaf(None, "dark_mode", false)?;
+            assert_eq!(after.prefs(Some("New")).dark_mode, Some(false));
+            assert_eq!(after.prefs(Some("A")).dark_mode, Some(true));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn theme_directory_merges_by_id_and_color_without_resurrecting_deletions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("settings.toml");
+    let mut base = AppConfig::default();
+    let t = CustomTheme::new("原名".into(), [1; 9], [2; 9]);
+    let id = t.id.clone();
+    base.custom_themes.push(t);
+    base.save(&file)?;
+    let mut a = base.clone();
+    let mut b = base.clone();
+    a.custom_themes[0].light[1] = 0;
+    a.custom_themes[0].dark[6] = 3;
+    b.custom_themes[0].light[8] = 4;
+    b.custom_themes[0].name = "改名".into();
+    a.custom_themes
+        .push(CustomTheme::new("同名".into(), [4; 9], [5; 9]));
+    b.custom_themes
+        .push(CustomTheme::new("同名".into(), [6; 9], [7; 9]));
+    a.merge_save(&base, &file)?;
+    b.merge_save(&base, &file)?;
+    let result = AppConfig::load(&file)?;
+    assert_eq!(result.custom_themes.len(), 3);
+    let first = &result.custom_themes[0];
+    assert_eq!(first.id, id);
+    assert_eq!(first.name, "改名");
+    assert_eq!((first.light[1], first.light[8], first.dark[6]), (0, 4, 3));
+    let mut removed = result.clone();
+    removed.custom_themes.remove(0);
+    removed.merge_save(&result, &file)?;
+    b.custom_themes[0].dark[2] = 8;
+    b.merge_save(&base, &file)?;
+    assert!(
+        !AppConfig::load(&file)?
+            .custom_themes
+            .iter()
+            .any(|x| x.id == id)
+    );
+    Ok(())
+}

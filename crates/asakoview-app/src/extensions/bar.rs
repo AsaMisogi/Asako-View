@@ -262,7 +262,8 @@ impl WorkspaceWindow {
                             .child(letter),
                     );
                 }
-                if app(cx).extensions_test && i == 0 {
+                #[cfg(feature = "smoke")]
+                if app(cx).testing_extensions() && i == 0 {
                     button = button
                         .relative()
                         .child(self.probe_exact(crate::smoke::LAUNCH));

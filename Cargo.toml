@@ -3,7 +3,7 @@ members = ["crates/asakoview-core", "crates/asakoview-text", "crates/asakoview-o
 resolver = "3"
 
 [workspace.package]
-version = "1.6.2"
+version = "1.7.0"
 edition = "2024"
 rust-version = "1.100.1"
 
@@ -17,7 +17,6 @@ ratex-parser = { version = "=0.1.16", default-features = false }
 ratex-layout = { version = "=0.1.16", default-features = false }
 ratex-types = { version = "=0.1.16", default-features = false }
 ratex-svg = { version = "=0.1.16", default-features = false, features = ["embed-fonts"] }
-merman = { version = "=0.14.0", default-features = false, features = ["all-diagrams", "svg", "layout-shoal", "native-compact"] }
 encoding_rs = "0.8"
 serde_json = "1"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -35,6 +34,8 @@ gpui_platform = { version = "=0.3.0", default-features = false }
 pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 
 [profile.release]
+# 插件异常由 catch_unwind 隔离；渲染、解码和排版继续以速度优先。
+panic = "unwind"
 opt-level = 3
 lto = "thin"
 codegen-units = 1

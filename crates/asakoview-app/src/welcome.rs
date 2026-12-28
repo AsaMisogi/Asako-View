@@ -76,8 +76,8 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let t = theme(cx);
         let primary = cmd == Cmd::Open;
-        let fg = if primary { t.elevated } else { t.ink };
-        let color = if primary { t.elevated } else { t.accent };
+        let fg = if primary { t.on_accent() } else { t.ink };
+        let color = if primary { t.on_accent() } else { t.accent };
         let open = primary || matches!(cmd, Cmd::OpenSeparate | Cmd::OpenDirectory);
         row()
             .id(label)
@@ -118,7 +118,7 @@ impl WorkspaceWindow {
                 r.child(
                     mono(cx)
                         .text_size(ui_size(12.))
-                        .text_color(if primary { t.elevated } else { t.muted })
+                        .text_color(if primary { t.on_accent() } else { t.muted })
                         .opacity(0.9)
                         .child(key),
                 )
@@ -179,9 +179,9 @@ impl WorkspaceWindow {
         };
         row()
             .id(("book", i))
-            .when(app(cx).test && i == 0, |r| {
+            .map(smoke_ui!(app(cx).isolated() && i == 0, |r| {
                 r.relative().child(self.probe_exact(smoke::FIRST_RECENT))
-            })
+            }))
             .map(|r| self.icon_events(r, anim::IconId("recent", glyph, i), cx))
             .flex_none()
             .gap(px(14.))
@@ -240,8 +240,10 @@ impl WorkspaceWindow {
             )
             .when_some(text.filter(|_| glyph != "pdf"), |r, b| {
                 let progress = b.scroll_ratio.clamp(0., 1.) as f32;
-                let labels =
-                    mode_labels(DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText));
+                let labels = {
+                    let kind = DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText);
+                    RichViewKind::classify(path, kind, false).labels(kind)
+                };
                 let mode = labels[usize::from(b.view_mode == ViewMode::Source)];
                 r.child(
                     col()

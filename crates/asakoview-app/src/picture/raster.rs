@@ -121,6 +121,7 @@ fn bgra_texture(pixels: RgbaImage) -> Image {
 
 impl Picture {
     /// 真窗口回归用纹理身份判断是否重新上传，而非只看画布上是否存在像素。
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_tile(&self) -> Option<&Image> {
         self.assets
             .get(&self.path)?
@@ -600,6 +601,7 @@ fn request(
         }
     });
     let p = pic_mut(cx, id);
+    #[cfg(feature = "smoke")]
     if let Some(test) = &mut p.strip_test {
         test.requests += 1;
     }
@@ -844,6 +846,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             }
         }
         let next_target = !show && ahead.is_some();
+        #[cfg(feature = "smoke")]
         if show
             && !was
             && let Some(stats) = &pic(cx, id).strip_stats
@@ -900,6 +903,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
             && !a.frame_only
             && (show || (prepare_edge && !a.deferred && a.preview.is_none()))
             && (a.loading.is_none() || restart);
+        #[cfg(feature = "smoke")]
         if next_target
             && let Some(stats) = &pic(cx, id).strip_stats
             && (a.preview.is_some()
@@ -1359,6 +1363,7 @@ pub(super) fn paint(
         if let Some(draft) = a.main_draft() {
             record(w, &mut draws, base, area, &draft.image);
             // 只在真正向主画布发出绘制命令时采样，忽略小地图和后台解码结果。
+            #[cfg(feature = "smoke")]
             if !mini && let Some(stats) = &p.strip_stats {
                 stats
                     .borrow_mut()

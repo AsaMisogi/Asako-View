@@ -557,7 +557,8 @@ fn paint(
     };
     let highlights = s.highlights(v, &app(cx).notes);
     dispatch(cx);
-    let test = app(cx).test;
+    #[cfg(feature = "smoke")]
+    let test = app(cx).isolated();
     let paper = if night {
         rgb(0x1d2025)
     } else {
@@ -566,9 +567,10 @@ fn paint(
     let a = state(cx);
     let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
     let cache = &mut a.cache.lru;
+    #[cfg(feature = "smoke")]
     s.painted.clear();
     let pages = s.pages(v);
-    let mut draw = |key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
+    let draw = |_key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
         let b = bounds(rect, area.origin);
         // 用内容遮罩裁掉缺口以外的部分。直接裁源纹理会把 UV 取整到旧倍率的
         // 整像素，高倍下会在网格边界产生可见接缝。
@@ -578,11 +580,16 @@ fn paint(
         w.with_content_mask(Some(mask), |w| {
             if let Err(e) = w.paint_image(b, b, Default::default(), image, 0, false) {
                 eprintln!("图集绘制失败：{e}");
-            } else if test {
-                s.painted.push(key);
+                return;
+            }
+            #[cfg(feature = "smoke")]
+            if test {
+                s.painted.push(_key);
             }
         });
     };
+    #[cfg(feature = "smoke")]
+    let mut draw = draw;
     let screen = TextRect {
         x: 0.,
         y: 0.,

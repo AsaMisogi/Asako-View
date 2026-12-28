@@ -41,6 +41,7 @@ impl Default for Slides {
     }
 }
 impl Slides {
+    #[cfg(feature = "smoke")]
     pub(crate) fn scheduled(&self) -> bool {
         self.scheduled.is_some() && self.deadline.is_some()
     }

@@ -626,9 +626,10 @@ impl WorkspaceWindow {
                         true,
                     )
                     .when(n.visible, |d| d.bg(t.soft).text_color(t.accent))
-                    .when(app(cx).test && depth == 0 && pos == 0, |b| {
-                        b.relative().child(self.probe_exact(smoke::BENCH_VISIBLE))
-                    }),
+                    .map(smoke_ui!(
+                        app(cx).isolated() && depth == 0 && pos == 0,
+                        |b| { b.relative().child(self.probe_exact(smoke::BENCH_VISIBLE)) }
+                    )),
                 )
                 .child(
                     icon_btn(
@@ -828,6 +829,7 @@ impl WorkspaceWindow {
             SettingsPage::Appearance => fields.extend([
                 "theme_id",
                 "follow_system_theme",
+                "dark_mode",
                 "theme_before_mod",
                 "ui_font_scale",
                 "fonts.ui_font",
@@ -976,6 +978,7 @@ fn leaf_title(k: &str) -> String {
     match k {
         "theme_id" => tr("主题"),
         "follow_system_theme" => tr("跟随系统主题"),
+        "dark_mode" => tr("手动深色"),
         "theme_before_mod" => tr("扩展主题回退点"),
         "ui_font_scale" => tr("界面字号"),
         "fonts.ui_font" => tr("界面字体"),

@@ -211,6 +211,7 @@ impl WorkspaceWindow {
         let down = p.strip.is_none();
         let moved = p.indicator() != index;
         let held = self.drag.is_some();
+        #[cfg(feature = "smoke")]
         if let Some(stats) = &p.strip_stats {
             stats.borrow_mut().target(index, moved, held, p.double());
         }

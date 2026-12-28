@@ -87,9 +87,9 @@ impl WorkspaceWindow {
             .bg(t.chrome)
             .text_color(t.ink)
             .child(icon("tear", 15.))
-            .when(app(cx).test, |b| {
+            .map(smoke_ui!(app(cx).isolated(), |b| {
                 b.relative().child(self.probe_exact(smoke::EXTERNAL_EDITOR))
-            })
+            }))
             .when(!compact, |b| {
                 b.child(div().max_w(px(138.)).truncate().child(label))
             })

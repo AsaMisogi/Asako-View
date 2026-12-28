@@ -1,5 +1,7 @@
 //! 隐藏 HWND，内部派发 GPUI 事件。只操作入口准备的临时书籍，不修改用户配置或系统剪贴板。
 use super::*;
+pub(crate) use crate::test_input::{click, draw, hover, press, release, shortcut};
+pub(crate) mod launch;
 use gpui::{
     Entity, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
     ScrollEvent,
@@ -1548,63 +1550,11 @@ pub fn deck_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<b
     })
     .detach();
 }
-pub(crate) fn shortcut(w: &mut Window, cx: &mut App, key: &'static str) {
-    w.dispatch_event(
-        PlatformInput::KeyDown(gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(key).unwrap(),
-            is_held: false,
-            prefer_character_input: false,
-        }),
-        cx,
-    );
-}
-pub(crate) fn press(
-    w: &mut Window,
-    cx: &mut App,
-    position: Point<Pixels>,
-    button: MouseButton,
-    click_count: usize,
-) {
-    w.dispatch_event(
-        PlatformInput::MouseDown(MouseDownEvent {
-            position,
-            button,
-            click_count,
-            ..Default::default()
-        }),
-        cx,
-    );
-}
-pub(crate) fn release(w: &mut Window, cx: &mut App, position: Point<Pixels>, click_count: usize) {
-    w.dispatch_event(
-        PlatformInput::MouseUp(MouseUpEvent {
-            position,
-            button: MouseButton::Left,
-            click_count,
-            ..Default::default()
-        }),
-        cx,
-    );
-}
-/// 通过真实 prepaint 热区派发按下与抬起，不能用直接调用命令替代菜单命中测试。
-pub(crate) fn click(w: &mut Window, cx: &mut App, p: Point<Pixels>) {
-    press(w, cx, p, MouseButton::Left, 1);
-    release(w, cx, p, 1);
-}
 /// 通过实际热区走完整指针序列，供扩展图集与原生阅读器共用。
 pub(crate) fn drag_strip(w: &mut Window, cx: &mut App, from: Point<Pixels>, to: Point<Pixels>) {
     press(w, cx, from, MouseButton::Left, 1);
     drag_tab(w, cx, to);
     release(w, cx, to, 1);
-}
-pub(crate) fn hover(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
-    w.dispatch_event(
-        PlatformInput::MouseMove(MouseMoveEvent {
-            position,
-            ..Default::default()
-        }),
-        cx,
-    );
 }
 fn drag_tab(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
     w.dispatch_event(
@@ -1615,10 +1565,6 @@ fn drag_tab(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
         }),
         cx,
     );
-}
-pub(crate) fn draw(w: &mut Window, cx: &mut App) {
-    w.refresh();
-    w.draw(cx).clear(cx);
 }
 // 主动清空上一帧读数，确保消失测试不是拿缓存的脏状态作判断。
 fn check_dot(
@@ -2056,7 +2002,7 @@ impl Check {
         click(w, cx, sepia);
         ensure!(
             app(cx).config.theme_id == "sepia"
-                && !app(cx).config.follow_system_theme
+                && app(cx).config.follow_system_theme
                 && self.root.read(cx).modal == Modal::None,
             "主题直选未生效"
         );
@@ -2069,17 +2015,18 @@ impl Check {
         // 仅替换测试进程的 GPUI 外观快照，不改系统主题或用户配置。
         let initial = app(cx).system_appearance;
         for (appearance, expected) in [
-            (gpui::WindowAppearance::Dark, "obsidian"),
-            (gpui::WindowAppearance::Light, "paper"),
+            (gpui::WindowAppearance::Dark, true),
+            (gpui::WindowAppearance::Light, false),
         ] {
             state(cx).system_appearance = appearance;
             frame(w, cx);
-            ensure!(active_theme(cx, &app(cx).config).id == expected);
+            let current = active_theme(cx, &app(cx).config);
+            ensure!(current.family.id == "sepia" && current.is_dark == expected);
         }
         state(cx).system_appearance = initial;
         self.root
             .update(cx, |v, cx| v.act(Cmd::FollowSystemTheme, w, cx));
-        ensure!(active_theme(cx, &app(cx).config).id == "sepia");
+        ensure!(active_theme(cx, &app(cx).config).family.id == "sepia");
         self.root
             .update(cx, |v, cx| v.act(theme_command("paper", cx), w, cx));
         frame(w, cx);
@@ -2786,7 +2733,7 @@ impl Check {
                     this.act(Cmd::Invert, w, cx);
                     this.act(Cmd::Toolbar(BarPolicy::Hidden), w, cx);
                     this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
-                    this.act(Cmd::Clean, w, cx);
+                    this.act(Cmd::BarsToggle, w, cx);
                 });
                 self.stage = 6;
             }
@@ -2803,7 +2750,7 @@ impl Check {
                     return Ok(false);
                 }
                 self.root.update(cx, |this, cx| {
-                    this.act(Cmd::Clean, w, cx);
+                    this.act(Cmd::BarsToggle, w, cx);
                     this.act(Cmd::Hud(BarPolicy::Hidden), w, cx);
                     this.act(Cmd::Go, w, cx);
                     this.field.set("1");

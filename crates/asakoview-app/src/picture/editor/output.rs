@@ -16,10 +16,7 @@ struct Job {
 }
 
 pub(super) fn is_editable_picture(path: &Path) -> bool {
-    DocumentKind::from_path(path) == Some(DocumentKind::Image)
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    crate::picture::candidate(path)
 }
 
 fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>>> + use<> {
@@ -44,6 +41,7 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
 /// 独立窗口只接收路径和编辑参数。预览纹理、任务、进度和撤销栈不在两扇窗口间共享。
 pub(crate) enum EditRequest {
     Images(Vec<PathBuf>),
+    Snapshot(PathBuf, tempfile::TempDir, PathBuf),
     Batch(PathBuf, Box<Editor>),
 }
 
@@ -114,7 +112,7 @@ impl WorkspaceWindow {
         self.leave_split(w, cx);
         // 系统菜单一次传入多张单图时，只在这扇新窗内开标签。批量始终只有一个队列。
         let mut attach = |path: PathBuf, mut editor: Editor| {
-            let has_source = !path.as_os_str().is_empty();
+            let has_source = !path.as_os_str().is_empty() && editor.snapshot.is_none();
             let id = self.create_picture(path, has_source, w, cx);
             editor.detached = true;
             pic_mut(cx, id).editor = editor;
@@ -123,6 +121,11 @@ impl WorkspaceWindow {
             id
         };
         match request {
+            EditRequest::Snapshot(path, dir, folder) => {
+                let mut editor = Editor::fresh();
+                editor.snapshot = Some((dir, folder));
+                Some(attach(path, editor))
+            }
             EditRequest::Batch(source, editor) => {
                 let id = attach(source, *editor);
                 batch::replan(id, cx);
@@ -337,12 +340,17 @@ impl WorkspaceWindow {
         let stamp = preview.source;
         let input = p.path.clone();
         let format = e.format;
+        // 快照目录会随窗口回收，导出对话框必须指向真实项目目录。
+        let folder = e
+            .snapshot
+            .as_ref()
+            .map(|(_, folder)| folder.clone())
+            .unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")).to_owned());
         let name =
             suggest_copy.then(|| engine::suggested_name_with_suffix(&input, format, tr("-副本")));
         // 打开系统保存框期间锁定编辑操作，防止重复弹窗或修改修订号后静默丢弃保存。
         pic_mut(cx, id).editor.confirming = true;
-        let save =
-            cx.prompt_for_new_path(input.parent().unwrap_or(Path::new(".")), name.as_deref());
+        let save = cx.prompt_for_new_path(&folder, name.as_deref());
         cx.spawn_in(w, async move |this, cx| {
             let result = save.await.map_err(anyhow::Error::from).and_then(|v| v);
             let _ = this.update_in(cx, |this, _, cx| {

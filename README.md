@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" alt="AsakoView 图标" width="92" height="92" />
+  <img src="assets/icon.svg" alt="AsakoView 双笺图标" width="92" height="92" />
   <h1>AsakoView</h1>
   <p>
     <strong>简体中文</strong> ·
@@ -14,6 +14,7 @@
     <a href="https://view.asogi.fun"><strong>官方网站（view.asogi.fun）</strong></a> ·
     <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>B 站视频演示</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>QQ 频道</strong></a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">百度网盘下载（提取码：avvv）</a>
   </p>
   <p>
@@ -38,6 +39,8 @@
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView 多栏对照主界面：左侧 PDF 标注阅读与右侧 Markdown 实时阅览笔记" width="100%" />
 </p>
+
+**[v1.7.0 · 同一份文件，两种看法](CHANGELOG.md#170---2026-12-28)**　用 **Ctrl+E** 在网页、矢量图、表格、样式或结构树与源码之间切换。四套主题都有昼夜两面，也可以在主题工作室调出自己的配色。
 
 ---
 
@@ -100,7 +103,7 @@
 按 **`Ctrl+K`** 呼出**命令面板**，输入中英文关键词即可快速执行功能、切换主题、触发插件或新建 HTML / Python 等草稿：
 
 <p align="center">
-  <img src="docs/media/14-palette.png" alt="Ctrl+K 全局命令面板按关键词检索命令与快捷键" width="92%" />
+  <img src="docs/media/14-palette.png" alt="Ctrl+K 命令面板与快捷键" width="92%" />
 </p>
 
 </details>
@@ -123,13 +126,13 @@
 - **安全保存与文字提取**：平时标注自动保存在本机笔记库，不惊动原文件；按 `Ctrl+S` 安全写回原 PDF，`Ctrl+Shift+S` 另存带标注副本。按 `Ctrl+E` 可切到按页提取的只读纯文本视图，并支持一键导出 `.txt`（扫描件无文字层时不内置 OCR）。
 
 <p align="center">
-  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF 标注列表、四色高亮、下划线、删除线、手绘墨迹、便签与右侧缩略导航轨" width="96%" />
+  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF 标注列表、高亮、下划线、删除线和便签" width="96%" />
 </p>
 
 顶栏「页面布局」下拉菜单一站集合**单页 / 双页对开**（支持左 1 右 2 / 左 2 右 1 与**首页独立成页**）、**连续滚动 / 传统切页**、**无缝拼接**、**旋转**与各种适配方式；支持正常渲染 PDF 表单与电子发票内容。**夜间纸面**可单独开启，切换界面主题不会改变 PDF 纸面颜色。
 
 <p align="center">
-  <img src="docs/media/04-pdf-double-night.png" alt="PDF 曜石暗色主题下的夜间护眼纸面、双页对开与展开的页面布局下拉菜单" width="96%" />
+  <img src="docs/media/04-pdf-double-night.png" alt="PDF 曜石主题深色模式下的夜间护眼纸面、双页对开与展开的页面布局下拉菜单" width="96%" />
 </p>
 
 ---
@@ -182,15 +185,29 @@
   <img src="docs/media/05-markdown-dual.png" alt="Markdown 实时阅览模式与源码模式对照展示" width="96%" />
 </p>
 
+#### 网页、图形和数据文件也能看源码
+
+**`Ctrl+E` 切换视图，`Ctrl+S` 保存修改。** 只切换视图不会改写文件。比如把 CSV 切成表格，改完价格再切回源码，就能看见究竟改了哪一格。
+
+| 打开 | 试试看 |
+| :--- | :--- |
+| HTML / HTM | 直接看本地网页和目录内的样式、图片、字体。脚本和联网默认关闭，可按需分别允许或撤回。 |
+| SVG | 在棋盘格上缩放、平移、旋转或翻转，停下后细节重新变清晰；切回源码改路径或颜色。 |
+| CSV / TSV | 确认分隔符和表头，编辑多行单元格、粘贴矩形区域或增删行列。未改动的字段保留原来的引号。 |
+| CSS | 从调色板定位并替换颜色，追踪变量引用，展开选择器大纲，选同目录的 HTML 看样式变化。 |
+| JSON / XML | 搜索会展开命中节点。用面包屑定位，复制值、JSON Pointer 或 XPath；格式化和压缩都能一步撤销。 |
+
+**离线图表**：打开 [Markdown 示例](docs/MARKDOWN_SHOWCASE.md)，试试放大流程图或换成深色。轻量化的 Mermaid.js 随程序提供，借助系统 WebView2 在本地排版，不下载脚本。公式仍由 Rust 版 RaTeX 绘制。网页预览也使用 WebView2。
+
 **遇到陌生文件？** 不用先改名。拖入或按 `Ctrl+O`，阅读器会检查文件头，尝试识别图片、PDF 和文本。特殊后缀的普通文本也能编辑和保存。显示不对时，点标题栏的 **兼容试读**，可改用纯文本、图片或 PDF 再试。能打开文件不代表能还原它的专有排版。
 
 - 二进制文件可查看十六进制和右侧可打印字符。超过 64 MiB、行数太多或单行过长的文本改为分段读取。点 **分段试读** 跳到首尾、相邻段或指定进度；搜索和编辑只针对当前段。分段或有损解码的内容只能另存副本，不能覆盖原件。
 - **想换高亮？** 点击工具栏的语言名，选「自动识别」、纯文本或相应语言。工具会参考扩展名和文件开头的内容。点击下方的色块可输入 `#RRGGBB`，分别调整关键字、字符串、注释等 8 类颜色。颜色按主题保存，可一键恢复。切换语言不改变文件名、编码和内容。
 
-打开代码、JSON 或历史编码文本时，支持多语言语法高亮、JSON 自动美化与结构大纲；点击底栏编码胶囊即可在 **UTF-8 / UTF-8 BOM / UTF-16 LE·BE / GB18030·GBK / Big5 / Shift-JIS / EUC-KR / Windows-1252** 与 **LF / CRLF** 之间自由**以指定编码重开（秒修乱码）、原地转码保存或另存副本**。
+打开代码、JSON 或历史编码文本时，支持多语言语法高亮、JSON 按需格式化与结构大纲；点击底栏编码胶囊即可在 **UTF-8 / UTF-8 BOM / UTF-16 LE·BE / GB18030·GBK / Big5 / Shift-JIS / EUC-KR / Windows-1252** 与 **LF / CRLF** 之间自由**以指定编码重开（秒修乱码）、原地转码保存或另存副本**。
 
 <p align="center">
-  <img src="docs/media/06-code-encoding.png" alt="代码与 JSON 语法高亮、右侧微缩导航及底部 9 种编码与换行符切换菜单" width="96%" />
+  <img src="docs/media/06-code-encoding.png" alt="JSON 结构树与语法高亮源码并排显示" width="96%" />
 </p>
 
 ---
@@ -201,11 +218,11 @@
 - **电子书与漫画**：内置纯 Rust 零外部依赖原生全本电子书引擎，**无需安装 Calibre** 即可直接毫秒级流畅阅读 **EPUB 2/3、KEPUB、FB2** 及无 DRM 的 **MOBI / AZW / AZW3 / PRC** 全本（支持真实多级目录、封面与内嵌插图、全书查找、极低内存与只读保护）；常见 JPEG 漫画 **CBZ** 同样免组件原画质直出。若本机已安装 Calibre 组件，默认「自动」模式优先启用 Calibre 固定版面排版（支持完整 PDF 手绘与高亮标注），并可在 **设置 → 阅读与编辑 / 组件** 及书内工具栏随时在「自动 / 原生引擎 / Calibre 排版」间自由切换。详见 [电子书与漫画阅读](docs/EBOOK.md)。
 
 <p align="center">
-  <img src="docs/media/22-components.png" alt="打开电子书时按需安装排版器" width="90%" />
+  <img src="docs/media/22-components.png" alt="组件管理：电子书引擎、演示文稿与系统图像解码扩展" width="90%" />
 </p>
 
 <p align="center">
-  <img src="docs/media/10-ebook-comic.png" alt="左侧 EPUB 电子书全本分页与目录，右侧 CBZ 漫画双页浏览" width="96%" />
+  <img src="docs/media/10-ebook-comic.png" alt="左侧阅读 EPUB，右侧查看 CBZ 画集" width="96%" />
 </p>
 
 - **Word 与 Excel 免装 Office 轻编辑**：无需安装 Microsoft Office，直接打开、修改并保存 `.docx` 正文与 `.xlsx` 多工作表（支持工作表切换、`Tab`/`Enter` 网格移动、多行多列粘贴，展示原始值与公式，保存时保留原包未改动部分并做冲突校验）。旧版 `.doc` / `.xls` 可在装有 Office 转换器时导入并另存为新版格式。*注：定位为快速查看与轻量文字/数据编辑，复杂版式排版与公式重算仍建议使用专业办公软件。*
@@ -218,10 +235,16 @@
 
 ### 7. 四套内置主题、双语字体搜索、插件与系统集成
 
-新配置默认跟随 Windows 的应用颜色，浅色用 **宣纸（Paper）**，深色用 **曜石暗色（Obsidian）**，无需重启。升级会沿用原主题；在工具栏主题菜单或 **设置 → 外观与字体** 打开 **跟随系统主题** 即可自动切换。普通窗口和各工作区可分别设置。手动选定任一主题（包括 **护眼纸感 Sepia** 和 **深夜 OLED Midnight**）会停止跟随。
+先选 **宣纸 Paper、护眼纸感 Sepia、曜石 Obsidian 或深夜 Midnight**，再选 **跟随系统、浅色或深色**。每套都有昼夜两面。选了护眼纸感又想让它随 Windows 一起变暗？保留「跟随系统」就行，换主题不会关掉它。PDF 夜间纸面仍单独控制。
+
+在 **设置 → 外观与字体 → 新建自定义主题** 打开主题工作室。可以复制现有配色，用取色器或 HEX 分别调整日间、夜间各 9 个颜色，边看整窗预览边检查对比度。可撤销、重置单色、重命名、删除，或通过 JSON / TOML 导入导出；自定义主题也随 `.asakoviewbak` 备份。
 
 <p align="center">
-  <img src="docs/media/16-themes-4grid.png" alt="四套内置配色主题（宣纸、护眼纸感、曜石暗色、深夜 OLED）同文档实拍对比" width="96%" />
+  <img src="docs/media/16-themes-4grid.png" alt="宣纸、护眼纸感、曜石、深夜四套主题的浅色与深色对照" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/media/17-theme-studio.png" alt="主题工作室：昼夜色板、取色器与实时对比度" width="68%" />
 </p>
 
 按 **`Ctrl+,`** 打开设置中心。界面语言默认跟随系统，也可在 **外观与字体** 即时切换简体中文、繁體中文、English、日本語。可分别为**界面默认、文档正文、文档标题、等宽源码**四个角色通过中英文别名搜索本机任意字体并实时预览，还可调整 `85%–140%` 全局界面字号与「减弱界面动效」：
@@ -235,7 +258,7 @@
 
 <br />
 
-- **扩展图标栏和独立视图**（[插件开发与市场收录指南](docs/PLUGINS.md)）：在 **设置 → 插件与 Mod → 插件市场** 离线试装五款示例。用 **Draft** 查看二维文本 DXF、切换图层和测距，或用 **Orbit** 转动 OBJ 模型。两者都能设为主页，按 F10 聚焦画布、Esc 返回。左键点击顶栏拼图平滑展开/收起右侧插件栏，右键拼图或点击栏底设置按钮直达插件管理；扩展栏支持默认展开、手动展开、悬停展开和无扩展时隐藏。交互视图按需启动 WebView2，普通阅读、脚本和主题不依赖它。
+- **扩展图标栏和独立视图**（[插件开发与市场收录指南](docs/PLUGINS.md)）：在 **设置 → 插件与 Mod → 插件市场** 离线试装五款示例。用 **Draft** 查看二维文本 DXF、切换图层和测距，或用 **Orbit** 转动 OBJ 模型。两者都能设为主页，按 F10 聚焦画布、Esc 返回。左键点击顶栏拼图平滑展开/收起右侧插件栏，右键拼图或点击栏底设置按钮直达插件管理；扩展栏支持默认展开、手动展开、悬停展开和无扩展时隐藏。交互视图按需启动 WebView2；主题与 Rhai 脚本本身不依赖它。
 - **联网扩展**：试试 [Pulse · 发布动态](plugins/pulse/)，点「连接 GitHub」才联网。扩展可以调用外部 API，按需刷新页面，或把一章 HTTPS 图片直接交给原生单页、双页阅读器，边读边加载。
 - **插件更新**：在「本地插件」或「插件市场」点「检查全部更新」，也可以只查一个。市场插件确认版本后即可更新；纯本地插件点「导入更新」，也可以直接导入同 ID 的新版 ZIP 或文件夹。更新保留独立数据，不会装出第二份；确认来源后请重新启用。
 - **安装与信任**：「本地插件」可导入文件夹或 ZIP，也可确认卸载用户插件。市场可探索带 `asakoview-plugin` 主题的 GitHub 公开仓库，或直接粘贴仓库地址。导入和安装后须手动启用。网页可联网；Rhai 脚本有本机权限，能执行程序和读写文件。只使用可信插件，启动异常可加 `--safe-mode` 跳过扩展：
@@ -266,9 +289,9 @@ AsakoView 共可识别 **331 个扩展名**（及 `README`、`Makefile`、`Docke
 | :--- | :--- | :--- |
 | **PDF** | `.pdf` | 内置 PDFium 引擎，支持缩放、双页、AcroForm 表单渲染、搜索、完整标注与写回 |
 | **演示文稿（PPT）** | `.pptx` `.ppsx` `.potx` `.ppt` `.pps` `.pot` `.pptm` `.ppsm` `.potm` | 内置纯离线矢量排版与旧版基础预览，支持选字搜索与讲稿面板；可选本机 PowerPoint / LibreOffice 查看原版式，绝不执行宏 |
-| **内置图像与动图** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` 等 | 开箱即用；PSD / PSB 读取 8 位或 16 位 RGB、灰度兼容合成图；`.svg` 默认源码编辑并支持一键预览图片 |
+| **内置图像与动图** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` 等 | 开箱即用；PSD / PSB 读取 8 位或 16 位 RGB、灰度兼容合成图；`.svg` 在同一标签内切换阅览与源码 |
 | **系统解码图像** | `.heic` `.heif` `.avif` `.jxl` `.jp2` `.jxr` 及相机 RAW（`.dng` `.arw` `.cr2` `.cr3` `.nef` `.orf` `.raf` `.rw2` 等） | 依赖 Windows 本机已安装的图像解码扩展，建议先试开样片再关联 |
-| **电子书与漫画** | `.cbz` `.epub` `.mobi` `.azw` `.azw3` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` 等 | 普通 JPEG 漫画 `.cbz` 直接排页；其余流式书与复杂格式依赖可选的本机 Calibre 排版 |
+| **电子书与漫画** | `.cbz` `.epub` `.mobi` `.azw` `.azw3` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` 等 | 原生阅读 EPUB、FB2、无 DRM 的 Kindle 图书和 JPEG 漫画 CBZ；复杂格式可选用本机 Calibre 排版 |
 | **Markdown** | `.md` `.mdx` `.markdown` 等 | 实时阅览原位编辑 + 源码双模式 |
 | **Word / Excel** | `.docx` `.xlsx`（以及经本机 Office 转换器导入的 `.doc` `.xls`） | 免装 Office 轻量读写正文与工作表；保留原包其余部件 |
 | **纯文本** | `.txt` `.log` `.csv` `.tsv` `.srt` `.ass` `.lrc` `.tex` `.diff` 等 | 支持 9 种编码切换、换行符管理与大文件流畅浏览 |
@@ -301,7 +324,7 @@ AsakoView 共可识别 **331 个扩展名**（及 `README`、`Makefile`、`Docke
 | `Ctrl + \` / 拖标签到正文边缘 | 并排对照 / 插入多栏（再按 `Ctrl+\` 返回单栏） |
 | `F10` / `Esc` | 切换无边框纯内容窗口 / 关闭浮层或退出无边框 |
 | `F11` / `Ctrl + Shift + B` | 纯净阅读模式 / 一键收起或展开上下工具栏 |
-| `Ctrl + E` | 切换「阅览 / 源码（或提取文字）」；看图时默认进入内置编辑器，可改为外部编辑器 |
+| `Ctrl + E` | 切换内容视图与源码（或提取文字）；普通图片默认进入内置编辑器，可改为外部编辑器 |
 | `Ctrl + O` / `Ctrl + Shift + O` | 打开文件 / 在新独立窗口打开 |
 | `Ctrl + N` / `Ctrl + T` / `Alt + Home` | 新建 Markdown 草稿 / 新建主页标签 / 临时切回主页 |
 | `Ctrl + Shift + E` / `Ctrl + D` | 展开或关闭左侧文件树 / 打开收藏夹 |
@@ -332,7 +355,7 @@ AsakoView 共可识别 **331 个扩展名**（及 `README`、`Makefile`、`Docke
 .\scripts\fetch-calibre.ps1
 
 # 2. 编译 Release 版本
-cargo build --release -p asakoview-app
+cargo build --locked --release -p asakoview-app --no-default-features
 
 # 3. 启动（支持传入一个或多个文件路径，支持 --minimized 和 --safe-mode）
 .\target\release\asako-view.exe
@@ -360,6 +383,17 @@ cargo build --release -p asakoview-app
   [项目架构与技术说明](docs/ARCHITECTURE.md) ·
   [更新日志（CHANGELOG）](CHANGELOG.md) ·
   [开源协议（MIT License）](LICENSE)
+
+---
+
+## 交流与反馈
+
+欢迎扫码或点击下方链接加入 **QQ 频道**。在这里交流用法、反馈问题，也能第一时间看到版本更新。
+
+<p align="center">
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>朝禊的实验工坊</strong> · <code>AsaMisogi01</code></a><br />
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><img src="docs/media/qq-channel.jpg" width="260" alt="用 QQ 扫码加入朝禊的实验工坊，频道号 AsaMisogi01" /></a>
+</p>
 
 ---
 

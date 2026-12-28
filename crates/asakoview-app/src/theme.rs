@@ -1,10 +1,13 @@
-//! 颜色顺序与 DESIGN_SYSTEM 表格逐行对齐。排版、图标线宽、提示和点击热区在这里统一。
+//! 昼夜家族、实际色板与控件通用样式。九个颜色槽与插件及主题交换文件共用语义顺序。
 use super::*;
 use anim::IconId;
+use config::CustomTheme;
 use gpui::{Rgba, Stateful, WindowAppearance};
 pub use icons::{icon, logo};
+
 #[derive(Clone, Copy)]
 pub struct Theme {
+    pub is_dark: bool,
     pub syntax: [u32; 8],
     pub canvas: Rgba,
     pub chrome: Rgba,
@@ -16,27 +19,45 @@ pub struct Theme {
     pub accent: Rgba,
     pub soft: Rgba,
 }
-pub struct Swatch {
-    pub id: String,
-    pub name: String,
-    pub colors: Theme,
+
+/// WCAG 使用线性光，不是直接对 sRGB 字节加权。工作室与按钮共用这一个判据。
+fn luminance(c: Rgba) -> f32 {
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
 }
-pub fn tokens(id: &str, name: &str, colors: [u32; 9]) -> Swatch {
-    let [
-        canvas,
-        chrome,
-        surface,
-        elevated,
-        line,
-        ink,
-        muted,
-        accent,
-        soft,
-    ] = colors.map(rgb);
-    Swatch {
-        id: id.into(),
-        name: name.into(),
-        colors: Theme {
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+pub fn on_color(c: Rgba) -> Rgba {
+    // 黑白对比度相等的分界点：(L+0.05)^2 = 0.05 * 1.05。
+    if luminance(c) > 0.17912878 {
+        rgb(0)
+    } else {
+        rgb(0xffffff)
+    }
+}
+impl Theme {
+    pub fn from_palette(palette: [u32; 9], is_dark: bool) -> Self {
+        let [
+            canvas,
+            chrome,
+            surface,
+            elevated,
+            line,
+            ink,
+            muted,
+            accent,
+            soft,
+        ] = palette.map(rgb);
+        Self {
+            is_dark,
             syntax: [0; 8],
             canvas,
             chrome,
@@ -47,186 +68,319 @@ pub fn tokens(id: &str, name: &str, colors: [u32; 9]) -> Swatch {
             muted,
             accent,
             soft,
-        },
+        }
+    }
+    pub fn palette(self) -> [u32; 9] {
+        [
+            self.canvas,
+            self.chrome,
+            self.surface,
+            self.elevated,
+            self.line,
+            self.ink,
+            self.muted,
+            self.accent,
+            self.soft,
+        ]
+        .map(|c| u32::from(c) >> 8)
+    }
+    pub fn on_accent(self) -> Rgba {
+        on_color(self.accent)
     }
 }
-pub fn themes() -> [Swatch; 4] {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Builtin,
+    Custom,
+    Plugin,
+}
+pub struct ThemeFamily {
+    pub id: String,
+    pub name: String,
+    pub origin: Origin,
+    pub light: [u32; 9],
+    pub dark: [u32; 9],
+    original_dark: bool,
+    // 原面继续读写旧版家族键；另一面独立存储。解析热路径不拼接字符串。
+    other_key: String,
+}
+impl ThemeFamily {
+    fn new(
+        id: &str,
+        name: &str,
+        origin: Origin,
+        light: [u32; 9],
+        dark: [u32; 9],
+        original_dark: bool,
+    ) -> Self {
+        let other_key = format!("{}@{}", id, if original_dark { "light" } else { "dark" });
+        Self {
+            id: id.into(),
+            name: name.into(),
+            origin,
+            light,
+            dark,
+            original_dark,
+            other_key,
+        }
+    }
+    pub fn custom(t: &CustomTheme) -> Self {
+        Self::new(&t.id, &t.name, Origin::Custom, t.light, t.dark, false)
+    }
+    pub fn face(&self, dark: bool) -> Theme {
+        Theme::from_palette(if dark { self.dark } else { self.light }, dark)
+    }
+    fn key(&self, dark: bool) -> &str {
+        if dark == self.original_dark {
+            &self.id
+        } else {
+            &self.other_key
+        }
+    }
+}
+
+pub fn themes() -> [ThemeFamily; 4] {
+    // 画布、顶栏、纸面、浮层、边框、正文、次文、强调、高亮。次文也须能在画布上阅读。
     [
-        tokens(
+        ThemeFamily::new(
             "paper",
             tr("宣纸 Paper"),
+            Origin::Builtin,
             [
-                0xece9e2, 0xf4f2ec, 0xfaf9f5, 0xffffff, 0xe2ddd2, 0x1e1d1a, 0x6a655d, 0x2b627a,
-                0xe3eef3,
+                0xece9e2, 0xf4f2ec, 0xfaf9f5, 0xffffff, 0xd7d2c8, 0x20221f, 0x605e55, 0x285f78,
+                0xe0edf2,
             ],
+            [
+                0x191b1b, 0x202323, 0x242827, 0x2d3230, 0x424945, 0xe8e7dd, 0xb2b5ac, 0x8cc9dc,
+                0x293e45,
+            ],
+            false,
         ),
-        tokens(
+        ThemeFamily::new(
             "sepia",
             tr("护眼纸感 Sepia"),
+            Origin::Builtin,
             [
-                0xe6dec8, 0xefe8d7, 0xf7f2e6, 0xfcf9f0, 0xd9cfb9, 0x2c241b, 0x6e614e, 0x8c5327,
-                0xefe2d1,
+                0xe7dec9, 0xefe8d7, 0xf7f2e6, 0xfcf9f0, 0xd9cbb0, 0x302419, 0x64553c, 0x84471e,
+                0xeee1cd,
             ],
-        ),
-        tokens(
-            "obsidian",
-            tr("曜石暗色"),
             [
-                0x131417, 0x191b20, 0x1f2229, 0x262a33, 0x2b2f3a, 0xecebe6, 0x9298a6, 0x5b9ec2,
+                0x1e1914, 0x28211b, 0x30271f, 0x392e24, 0x564637, 0xf0e3c9, 0xbfae97, 0xeab47f,
+                0x493322,
+            ],
+            false,
+        ),
+        ThemeFamily::new(
+            "obsidian",
+            tr("曜石 Obsidian"),
+            Origin::Builtin,
+            [
+                0xe3e8ee, 0xebf0f5, 0xf5f8fc, 0xffffff, 0xcbd4de, 0x192430, 0x4d5e71, 0x1f5b87,
+                0xdceaf6,
+            ],
+            [
+                0x131417, 0x191b20, 0x1f2229, 0x272b34, 0x3a414c, 0xecebe6, 0xa1aab9, 0x78b9e0,
                 0x213340,
             ],
+            true,
         ),
-        tokens(
+        ThemeFamily::new(
             "midnight",
-            tr("深夜 OLED Midnight"),
+            tr("深夜 Midnight"),
+            Origin::Builtin,
             [
-                0x090a0c, 0x101115, 0x15171c, 0x1c1f26, 0x232731, 0xf0efea, 0x858b99, 0x6aaed4,
-                0x1b2b36,
+                0xe9e8f0, 0xf1f1f7, 0xfafaff, 0xffffff, 0xd5d6e2, 0x191c2e, 0x565d75, 0x414fa0,
+                0xe5e8fa,
             ],
+            [
+                0x030406, 0x0b0d12, 0x10131a, 0x191d27, 0x2a3040, 0xf0f1f8, 0x9ea5bb, 0x9bb9ff,
+                0x202c47,
+            ],
+            true,
         ),
     ]
 }
-pub fn theme(cx: &Context<WorkspaceWindow>) -> Theme {
-    colors(cx, prefs(cx))
-}
 
-/// 主题列表始终以内置配色开头。只有显式选择扩展主题时建立恢复点，
-/// 之后若用户改用内置配色或主动跟随系统，以用户最后一次选择为准。
-pub fn choose_theme(prefs: &mut WindowPrefs, id: &str, list: &[Swatch]) {
-    let builtin = |name: &str| list.iter().take(4).any(|t| t.id == name);
-    if builtin(id) {
-        prefs.theme_before_mod = None;
-    } else if builtin(&prefs.theme_id) {
-        prefs.theme_before_mod = Some((prefs.theme_id.clone(), prefs.follow_system_theme));
+/// 预览属于发起它的设置实体；它不会出现在 AppConfig、后台写队列或导出的备份中。
+pub struct ThemePreview {
+    pub owner: gpui::EntityId,
+    pub family: ThemeFamily,
+    pub dark: bool,
+}
+pub struct ResolvedTheme<'a> {
+    pub family: &'a ThemeFamily,
+    pub is_dark: bool,
+    pub palette: [u32; 9],
+    pub syntax: [u32; 8],
+    pub revision: u64,
+}
+impl<'a> ResolvedTheme<'a> {
+    pub fn variant(&self) -> &'static str {
+        if self.is_dark { "dark" } else { "light" }
     }
-    prefs.follow_system_theme = false;
-    prefs.theme_id = id.to_owned();
+    pub fn syntax_key(&self) -> &'a str {
+        self.family.key(self.is_dark)
+    }
+    pub fn colors(&self) -> Theme {
+        Theme {
+            syntax: self.syntax,
+            ..Theme::from_palette(self.palette, self.is_dark)
+        }
+    }
 }
 
-pub fn restore_missing_themes(config: &mut AppConfig, list: &[Swatch]) -> bool {
-    let mut changed = false;
-    // 先修复母版，未指定独立主题的变体会随之刷新，不能在回退时被固化。
+impl AppState {
+    /// 启动、备份恢复、插件重扫和工作室提交共用目录。旧命令只根据稳定 ID 查找，
+    /// 不会因中途删除/加入一张卡片而把点击发给另一套主题。
+    pub fn refresh_themes(&mut self) -> bool {
+        let mods = &mut self.mods;
+        mods.themes = themes().into();
+        mods.themes.extend(mods.catalog.themes().map(|t| {
+            ThemeFamily::new(
+                &t.id,
+                &t.name,
+                Origin::Plugin,
+                t.light,
+                t.dark,
+                t.original_dark,
+            )
+        }));
+        mods.themes
+            .extend(self.config.custom_themes.iter().map(ThemeFamily::custom));
+        for t in &mods.themes {
+            if !mods.theme_ids.contains(&t.id) {
+                mods.theme_ids.push(t.id.clone());
+            }
+        }
+        self.theme_revision += 1;
+        migrate_plugin_faces(&mut self.config, &mods.themes)
+    }
+}
+
+/// 异步发现前先保留未知 ID；只有能取得作者原面时才完成旧插件迁移。
+/// 先处理独立覆盖，再处理母版，否则会把母版的迁移误当作工作区的决定。
+fn migrate_plugin_faces(config: &mut AppConfig, list: &[ThemeFamily]) -> bool {
     let names: Vec<_> = config
         .workspaces
         .iter()
-        .filter(|g| config.is_overridden(Some(&g.name), "theme_id"))
-        .map(|g| g.name.clone())
+        .filter(|w| config.is_overridden(Some(&w.name), "dark_mode"))
+        .map(|w| w.name.clone())
         .collect();
-    for scope in std::iter::once(None).chain(names.iter().map(|s| Some(s.as_str()))) {
-        let prefs = config.prefs(scope);
-        if list.iter().any(|t| t.id == prefs.theme_id) {
-            continue;
-        }
-        let (id, follow) = prefs
-            .theme_before_mod
-            .clone()
-            .filter(|(id, _)| list.iter().take(4).any(|t| t.id == *id))
-            .unwrap_or_else(|| ("paper".into(), false));
-        let enable = follow && !prefs.follow_system_theme;
-        config.set_leaf(scope, "theme_id", id).expect("内置主题");
-        config
-            .set_leaf(scope, "theme_before_mod", Option::<(String, bool)>::None)
-            .expect("清理主题恢复点");
-        if enable {
+    let mut changed = false;
+    for scope in names.iter().map(|n| Some(n.as_str())).chain([None]) {
+        let p = config.prefs(scope);
+        if p.dark_mode.is_none()
+            && let Some(t) = list.iter().find(|t| t.id == p.theme_id)
+        {
             config
-                .set_leaf(scope, "follow_system_theme", true)
-                .expect("恢复系统主题");
+                .set_leaf(scope, "dark_mode", t.original_dark)
+                .expect("明暗偏好");
+            changed = true;
         }
-        changed = true;
     }
     changed
 }
 
-#[test]
-fn mod_theme_restores_the_original_choice_across_restarts() -> anyhow::Result<()> {
-    let mut c = AppConfig::default();
-    let mut list = Vec::from(themes());
-    list.push(tokens("a", "A", [0; 9]));
-    list.push(tokens("b", "B", [0; 9]));
-    for system in [false, true] {
-        choose_theme(&mut c, "midnight", &list);
-        c.follow_system_theme = system;
-        choose_theme(&mut c, "a", &list);
-        choose_theme(&mut c, "b", &list);
-        c = toml::from_str(&toml::to_string(&c)?)?;
-        assert!(!restore_missing_themes(&mut c, &list));
-        assert!(restore_missing_themes(&mut c, &themes()));
-        assert_eq!(c.theme_id, "midnight");
-        assert_eq!(c.follow_system_theme, system);
-        assert!(c.theme_before_mod.is_none());
+/// 入口只动家族，不把跟随或手动面固化成工作区覆盖。旧恢复点仅供插件缺席时
+/// 临时着色，绝不把它记录的历史开关写回；选择新家族后旧记录即过期。
+pub fn choose_theme(config: &mut AppConfig, scope: Option<&str>, id: &str) -> anyhow::Result<()> {
+    let p = config.prefs(scope);
+    if p.theme_id != id && p.theme_before_mod.is_some() {
+        config.set_leaf(scope, "theme_before_mod", Option::<(String, bool)>::None)?;
     }
-    Ok(())
+    config.set_leaf(scope, "theme_id", id)
+}
+
+/// 外观胶囊与命令面板共用。切回跟随不抹掉手动偏好，也不切换家族。
+pub fn choose_mode(
+    config: &mut AppConfig,
+    scope: Option<&str>,
+    dark: Option<bool>,
+) -> anyhow::Result<()> {
+    if let Some(dark) = dark {
+        config.set_leaf(scope, "dark_mode", dark)?;
+    }
+    config.set_leaf(scope, "follow_system_theme", dark.is_none())
+}
+pub fn mode_index(p: &WindowPrefs) -> usize {
+    if p.follow_system_theme {
+        0
+    } else if p.dark_mode == Some(true) {
+        2
+    } else {
+        1
+    }
 }
 pub fn window_prefs<'a>(w: &Window, cx: &'a App) -> &'a WindowPrefs {
     let a = app(cx);
     a.config.prefs(a.routing.name(w))
 }
-/// Windows 已由 GPUI 监听 WM_SETTINGCHANGE。每个窗口用自己的初始外观启动，
-/// 后续随系统通知更新，避免绘制每个图标时都去查询 Windows UISettings。
-pub fn observe_system_theme(w: &mut Window, cx: &mut Context<WorkspaceWindow>) {
-    state(cx).system_appearance = w.appearance();
-    cx.observe_window_appearance(w, |_, w, cx| {
-        state(cx).system_appearance = w.appearance();
-        // 同一轮系统广播会送达各个窗口，只重绘跟随系统的窗口和设置页。
-        if prefs(cx).follow_system_theme {
-            cx.notify();
-        }
-    })
-    .detach();
+/// Windows 的窗口外观快照可能错过休眠/托盘期间的广播；激活时直接查询平台。
+/// 只在缓存改变时通知全局，包含以 SettingsHost 挂载的面板和扩展宿主。
+pub fn sample_system_theme(cx: &mut App) {
+    let now = cx.window_appearance();
+    if app(cx).system_appearance != now {
+        let a = state(cx);
+        a.system_appearance = now;
+        a.theme_revision += 1;
+        cx.refresh_windows();
+    }
 }
-
-/// 始终解析到可用的具体主题：语法色、扩展上下文与预览都与当前画面一致。
-/// 系统主题不占用扩展的 ID，也不与独立的 PDF 纸面反色开关联动。
-pub fn active_theme<'a>(cx: &'a App, prefs: &WindowPrefs) -> &'a Swatch {
+pub fn observe_system_theme(w: &mut Window, cx: &mut Context<WorkspaceWindow>) {
+    sample_system_theme(cx);
+    cx.observe_window_appearance(w, |_, _, cx| sample_system_theme(cx))
+        .detach();
+}
+pub fn active_theme<'a>(cx: &'a App, prefs: &WindowPrefs) -> ResolvedTheme<'a> {
     resolve_theme(app(cx), prefs)
 }
-fn resolve_theme<'a>(a: &'a AppState, prefs: &WindowPrefs) -> &'a Swatch {
-    let id = if prefs.follow_system_theme {
-        match a.system_appearance {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => "obsidian",
-            WindowAppearance::Light | WindowAppearance::VibrantLight => "paper",
-        }
-    } else {
-        &prefs.theme_id
-    };
+pub(crate) fn resolve_theme<'a>(a: &'a AppState, p: &WindowPrefs) -> ResolvedTheme<'a> {
     let list = &a.mods.themes;
-    list.iter().find(|t| t.id == id).unwrap_or(&list[0])
+    let (family, is_dark) = if let Some(preview) = &a.theme_preview {
+        (&preview.family, preview.dark)
+    } else {
+        let family = list
+            .iter()
+            .find(|t| t.id == p.theme_id)
+            .or_else(|| {
+                p.theme_before_mod.as_ref().and_then(|(id, _)| {
+                    list.iter()
+                        .find(|t| t.origin != Origin::Plugin && t.id == *id)
+                })
+            })
+            .unwrap_or(&list[0]);
+        let dark = if p.follow_system_theme {
+            matches!(
+                a.system_appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            )
+        } else {
+            p.dark_mode.unwrap_or(family.original_dark)
+        };
+        (family, dark)
+    };
+    ResolvedTheme {
+        family,
+        is_dark,
+        palette: if is_dark { family.dark } else { family.light },
+        syntax: p
+            .syntax_colors
+            .get(family.key(is_dark))
+            .copied()
+            .unwrap_or_default(),
+        revision: a.theme_revision,
+    }
 }
 pub fn colors(cx: &App, prefs: &WindowPrefs) -> Theme {
-    let swatch = active_theme(cx, prefs);
-    let mut theme = swatch.colors;
-    if let Some(palette) = prefs.syntax_colors.get(&swatch.id) {
-        theme.syntax = *palette;
-    }
-    theme
+    active_theme(cx, prefs).colors()
+}
+pub fn theme(cx: &Context<WorkspaceWindow>) -> Theme {
+    colors(cx, prefs(cx))
 }
 
-#[test]
-fn following_system_preserves_manual_theme_and_inversion() {
-    use WindowAppearance::*;
-    let mut a = AppState::new(true);
-    a.mods.themes.push(tokens("user-theme", "测试", [0; 9]));
-    a.config.theme_id = "user-theme".into();
-    a.config.dark_invert = true;
-    let mut pinned = WindowPrefs::workspace();
-    pinned.theme_id = "midnight".into();
-    pinned.follow_system_theme = false;
-    for (appearance, expected) in [
-        (Light, "paper"),
-        (Dark, "obsidian"),
-        (VibrantDark, "obsidian"),
-        (VibrantLight, "paper"),
-    ] {
-        a.system_appearance = appearance;
-        assert_eq!(resolve_theme(&a, &a.config).id, expected);
-        assert_eq!(resolve_theme(&a, &pinned).id, "midnight");
-    }
-    a.config.follow_system_theme = false;
-    assert_eq!(resolve_theme(&a, &a.config).id, "user-theme");
-    assert!(a.config.dark_invert);
-    a.mods.themes.pop();
-    assert_eq!(resolve_theme(&a, &a.config).id, "paper");
-}
+#[cfg(test)]
+mod tests;
 pub fn row() -> Div {
     div().flex().items_center()
 }

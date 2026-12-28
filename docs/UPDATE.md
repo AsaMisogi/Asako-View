@@ -97,13 +97,7 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
 用 `.\scripts\test-update.ps1` 验证便携版，加 `-Installed` 验证安装版，再加 `-Iscc $iscc` 验证完整安装包和五附件（安装版演练可能触发 UAC）。脚本用临时密钥和隔离目录，检查干净的相邻升级、跨版或缺件时的推荐方案，以及升级后的启动回执。
 
 ### 正式签名发布（Windows x64 / PowerShell 7.2+）
-1. 首次在发布机当前用户「个人」证书库准备独立的 RSA 3072 签名证书（用于签署两份更新清单，不同于 Windows Authenticode），并离线妥善备份导出的 PFX 私钥：
-   ```powershell
-   $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=AsakoView Update Signing v1' `
-     -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 `
-     -KeyUsage DigitalSignature -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(10)
-   $cert.Thumbprint
-   ```
+1. `-Thumbprint` 指向发布机当前用户「个人」证书库中用于更新清单的 RSA 证书。已有发布序列沿用同一把密钥，让已安装的客户端能验证两份清单。该证书与 Windows Authenticode 代码签名证书分开管理。
 2. 执行 `.\scripts\fetch-pdfium.ps1` 确保 `runtime/pdfium.dll` 和 `runtime/PDFium` 许可证齐备。正式发布使用 Inno Setup 7（含简中、繁中和日文语言文件），按实际位置指定 ISCC.exe；本地只制作便携版时可省略 `-Iscc`，不会生成 Setup。
    ```powershell
    $repo = 'AsaMisogi/Asako-View'
@@ -116,7 +110,11 @@ AsakoView 把程序本体和你的个人设置、阅读进度、收藏夹、本�
    ```
    脚本不扫描 `target/packages/`。只有 `-BaseRelease` 用于制作增量，需提供同仓同钥的原始签名清单与便携 ZIP；不要重编旧源码代替。路径错误或验签、校验失败会停止打包。`-BaseReleases` 仅用于额外核验点名的历史签名和便携包，不增加补丁，也不代替 `-BaseRelease`。
 
-   **Windows 11 新右键菜单**：正式安装包另传 `-ShellCertificate <代码签名证书指纹>`。构建机需要 Windows 10/11 SDK，证书位于 `Cert:\CurrentUser\My`，应受目标 Windows 信任。脚本用 MakeAppx 和 SignTool 制作并验证 Edit / Batch 两个稀疏包，共用安装目录中的 `asakoview_shell-X.Y.Z.dll`。不同版本保留各自的 DLL，不抢写旧的 COM 宿主正在使用的文件。应用内增量更新不会更换它，阅读器按已安装的清单定位组件。应用更新清单的签名密钥不用于此用途。
+   **代码签名参数**：`-CodeSignCertificate` 接受当前用户个人证书库中受信任的代码签名证书指纹（40 位十六进制）；也可用 `-CodeSignCommand` 指定外部可执行程序和参数模板，两者互斥。模板用单引号包围，`$f` 表示待签文件，`$t` 表示 `-CodeSignTimestampUrl` 指定的 RFC 3161 服务（默认 `http://timestamp.digicert.com`）。工具需原地完成 SHA-256 签名和 SHA-256 时间戳，成功返回 0。不要把凭据写进命令行。
+
+   脚本只处理暂存副本：先签主程序，再签安装版助手与右键 DLL，然后复制版本化 DLL、打包。Inno Setup 在嵌入卸载器前和生成 Setup 时调用同一签名与校验入口。Windows SDK SignTool 以 `verify /pa /all /tw` 核验，警告和错误均停止发布。最后才生成并签署更新清单。
+
+   **Windows 11 新右键菜单**：正式安装包另传 `-ShellCertificate <代码签名证书指纹>`。构建机需要 Windows 10/11 SDK，证书位于 `Cert:\CurrentUser\My`，应受目标 Windows 信任。脚本用 MakeAppx 和 SignTool 制作并验证 Edit / Batch 两个稀疏包，时间戳沿用 `-CodeSignTimestampUrl`，两包共用安装目录中的 `asakoview_shell-X.Y.Z.dll`。不同版本保留各自的 DLL，不抢写旧的 COM 宿主正在使用的文件。应用内增量更新不会更换它，阅读器按已安装的清单定位组件。应用更新清单的签名密钥不用于此用途。
 
    不传此参数时，仅附带开发用清单，适用于已开启开发者模式的本机。安装程序不会启用开发者模式或安装证书。若注册不可用，自动保留经典菜单。首次添加或更新扩展请运行完整安装包；便携 ZIP 和增量更新不包含扩展。
 

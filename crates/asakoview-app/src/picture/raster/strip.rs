@@ -89,6 +89,7 @@ fn start(
     reserved: Option<Permit>,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Flight {
+    #[cfg(feature = "smoke")]
     if let Some(test) = &mut pic_mut(cx, id).strip_test {
         test.probes += 1;
     }
@@ -151,6 +152,7 @@ fn start(
                 return;
             };
             a.strip = Probe::Idle;
+            #[cfg(feature = "smoke")]
             if let Some(test) = &mut p.strip_test {
                 test.mid += 1;
             }

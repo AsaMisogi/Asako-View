@@ -4,19 +4,19 @@
 param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
-    [ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$ShellCertificate
+    [ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$ShellCertificate,
+    [string]$CodeSignTimestampUrl = 'http://timestamp.digicert.com'
 )
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..'
 $template = Get-Content -LiteralPath "$root/crates/asakoview-shell/AppxManifest.xml.in" -Raw -Encoding UTF8
 $publisher = 'CN=AsakoView'
 if ($ShellCertificate) {
-    # Use a trusted Windows code signing identity, not the application's update key.
-    $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$ShellCertificate"
-    $publisher = [Security.SecurityElement]::Escape($cert.Subject)
-    $sdk = Get-Item "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
-        Sort-Object { [Version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-    if (!$sdk) { throw 'Install the Windows SDK to build the signed Explorer packages.' }
+    # Windows 用证书主题匹配包发布者，两个动作必须写入同一身份。
+    . "$PSScriptRoot/code-sign.ps1"
+    $signer = New-CodeSigner -Fingerprint $ShellCertificate -TimestampUrl $CodeSignTimestampUrl
+    $publisher = [Security.SecurityElement]::Escape($signer.Certificate.Subject)
+    $makeAppx = Find-SdkTool 'makeappx'
 }
 # 资源管理器的 COM 宿主可以比阅读器活得更久。新包指向同目录新文件，
 # 不抢写正在使用的 DLL；外部位置始终与 asako-view.exe 同级。
@@ -29,12 +29,9 @@ foreach ($action in 'Edit','Batch') {
     Copy-Item -LiteralPath "$root/assets/icon.png" -Destination "$sub/AsakoView.png"
     if ($ShellCertificate) {
         $msix = "$Source/Explorer/$action.msix"
-        & $sdk.FullName pack /o /nv /d $sub /p $msix
+        & $makeAppx pack /o /nv /d $sub /p $msix
         if ($LASTEXITCODE) { throw "MakeAppx failed: $action" }
-        & "$($sdk.DirectoryName)\signtool.exe" sign /fd SHA256 /sha1 $ShellCertificate $msix
-        if ($LASTEXITCODE) { throw "SignTool failed: $action" }
-        & "$($sdk.DirectoryName)\signtool.exe" verify /pa $msix
-        if ($LASTEXITCODE) { throw "Untrusted Explorer package: $action" }
+        Invoke-CodeSign $signer $msix
         Move-Item -LiteralPath $msix -Destination "$sub/AsakoView.msix"
     }
 }

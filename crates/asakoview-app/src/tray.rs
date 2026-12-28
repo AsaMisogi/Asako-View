@@ -203,7 +203,7 @@ pub fn request_exit(
 }
 
 pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
-    anyhow::ensure!(!app(cx).test && !cfg!(test), "测试模式禁用托盘");
+    anyhow::ensure!(!app(cx).isolated() && !cfg!(test), "测试模式禁用托盘");
     let (tx, rx) = async_channel::unbounded();
     // 隐藏顶层窗口可收到 Explorer 重启后的 TaskbarCreated，HWND_MESSAGE 则收不到。
     let tray = unsafe {
@@ -258,7 +258,10 @@ pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
     };
     cx.spawn(async move |cx| {
         while let Ok(action) = rx.recv().await {
-            if cx.update(|cx| app(cx).updates.restarting) {
+            if cx.update(|cx| {
+                crate::theme::sample_system_theme(cx);
+                app(cx).updates.restarting
+            }) {
                 continue;
             }
             match action {

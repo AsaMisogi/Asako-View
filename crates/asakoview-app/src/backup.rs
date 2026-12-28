@@ -100,7 +100,7 @@ impl AppState {
 }
 impl WorkspaceWindow {
     pub fn choose_backup(&mut self, import: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if app(cx).test {
+        if app(cx).isolated() {
             return;
         }
         let dialog = if import {
@@ -336,6 +336,9 @@ mod tests {
         let path = base.join(suggested_name());
         a.config.language = config::Language::Ja;
         a.config.update_source = config::UpdateSource::GitHub;
+        let custom =
+            config::CustomTheme::new("备份主题".into(), themes()[0].light, themes()[1].dark);
+        a.config.custom_themes.push(custom.clone());
         a.config.theme_id = "sepia".into();
         a.config.fonts.heading_font = "示例标题".into();
         a.notes.commit(
@@ -370,6 +373,7 @@ mod tests {
         a.config.language = config::Language::ZhHans;
         a.config.update_source = config::UpdateSource::Mirror;
         assert_eq!(a.update_source(), asakoview_update::Source::Mirror);
+        a.config.custom_themes.clear();
         a.config.theme_id = "paper".into();
         a.config.fonts.heading_font.clear();
         a.notes
@@ -383,6 +387,13 @@ mod tests {
         assert_eq!(a.update_source(), asakoview_update::Source::GitHub);
         assert_eq!(i18n::column(), 3);
         a.resume_writers();
+        assert_eq!(a.config.custom_themes, [custom.clone()]);
+        assert!(
+            a.mods
+                .themes
+                .iter()
+                .any(|f| f.id == custom.id && f.dark == custom.dark)
+        );
         assert_eq!(a.config.theme_id, "sepia");
         assert_eq!(a.config.fonts.heading_font, "示例标题");
         assert_eq!(a.notes.list(&s.meta).len(), 1);

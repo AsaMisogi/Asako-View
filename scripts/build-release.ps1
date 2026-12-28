@@ -10,10 +10,22 @@ param(
     # 可选：受 Windows 信任的代码签名证书（与应用更新公钥分开）。
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $ShellCertificate,
     # 显式历史验收：只核验额外旧版签名与便携包，不把它们加入候选补丁。
-    [string[]] $BaseReleases = @()
+    [string[]] $BaseReleases = @(),
+    # Authenticode：当前用户个人证书库指纹或外部签名程序（二选一）。
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string] $CodeSignCertificate,
+    [string] $CodeSignTimestampUrl = 'http://timestamp.digicert.com',
+    # 命令模板用单引号包围；$f 为待签文件，$t 为 RFC 3161 时间戳服务地址。
+    [ValidateNotNullOrEmpty()][string] $CodeSignCommand
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sign-release.ps1"
+. "$PSScriptRoot/code-sign.ps1"
+$signer = $null
+if ($Thumbprint -in @($CodeSignCertificate, $ShellCertificate)) { throw '更新清单与代码签名必须使用独立证书' }
+if ($CodeSignCertificate -or $CodeSignCommand) {
+    $options = @{ Fingerprint = $CodeSignCertificate; Command = $CodeSignCommand; TimestampUrl = $CodeSignTimestampUrl }
+    $signer = New-CodeSigner @options
+}
 if ($BaseRelease) { $BaseRelease = (Resolve-Path -LiteralPath $BaseRelease).Path }
 $BaseReleases = @($BaseReleases | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
 $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint"
@@ -35,7 +47,7 @@ try {
     if (Test-Path -LiteralPath $output) { throw "已有 $output，请先检查，不可覆盖正式附件" }
     # 同一次构建固定仓库名和公钥。旧版本 ZIP 和签名清单会由 release 工具验签再使用。
     $target = 'target/publish-build'
-    cargo build --locked --release -p asakoview-app --target-dir $target
+    cargo build --locked --release -p asakoview-app --no-default-features --target-dir $target
     if ($LASTEXITCODE) { throw '编译客户端失败' }
     cargo build --locked --release -p asakoview-update --features publisher --example release --target-dir $target
     if ($LASTEXITCODE) { throw '编译发布工具失败' }
@@ -45,6 +57,8 @@ try {
     if ((Get-Item -LiteralPath "$staging/asako-view.exe").VersionInfo.FileVersionRaw -ne [version]"$version.0") {
         throw '主程序 PE 版本与发行版本不符'
     }
+    # 只签暂存件。便携包和安装器从这里读取相同的最终字节，绝不修改 Cargo 构建缓存。
+    if ($signer) { Invoke-CodeSign $signer "$staging/asako-view.exe" }
     Copy-Item -LiteralPath 'runtime/PDFium' -Destination $staging -Recurse
     $candidate = (New-Item -Type Directory -Path "$staging/candidate").FullName
     if ($Iscc) {
@@ -55,17 +69,38 @@ try {
         cargo build --locked --release -p asakoview-shell --target-dir $target
         if ($LASTEXITCODE) { throw '编译资源管理器扩展失败' }
         Copy-Item -LiteralPath "$target/release/asakoview_shell.dll" -Destination $staging
-        $shellArgs = @{ Source = $staging; Version = $version }
+        if ($signer) {
+            Invoke-CodeSign $signer "$staging/asakoview-maintenance.exe"
+            Invoke-CodeSign $signer "$staging/asakoview_shell.dll"
+        }
+        $shellArgs = @{ Source = $staging; Version = $version; CodeSignTimestampUrl = $CodeSignTimestampUrl }
         if ($ShellCertificate) { $shellArgs.ShellCertificate = $ShellCertificate }
         & "$PSScriptRoot/build-explorer.ps1" @shellArgs
+        if ($signer) { Assert-CodeSignature $signer "$staging/asakoview_shell-$version.dll" }
     }
     $previous = @()
     if ($BaseRelease) { $previous += $BaseRelease }
     & $tool pack $staging $candidate @previous
     if ($LASTEXITCODE) { throw '制作完整包或验证上一版补丁失败' }
     if ($Iscc) {
-        & $Iscc /Q "/DVersion=$version" "/DOutput=$candidate" "/DSource=$staging" "$PSScriptRoot/AsakoView.iss"
-        if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$candidate/AsakoView-v$version-Setup-x64.exe")) { throw '生成 Windows 安装程序失败' }
+        $setup = "$candidate/AsakoView-v$version-Setup-x64.exe"
+        $compiler = @('/Q', "/DVersion=$version", "/DOutput=$candidate", "/DSource=$staging")
+        $oldSign = $env:ASAKOVIEW_INNO_SIGN
+        try {
+            if ($signer) {
+                $null = New-Item -Type Directory -Path "$staging/inno-cache"
+                # $q 和 $f 由 Inno 展开。路径中的普通美元符需先转义，模板不进入编译参数。
+                $callback = '$q{0}\pwsh.exe$q -NoProfile -NonInteractive -File $q{1}\code-sign.ps1$q -InnoFile $f' -f
+                    $PSHOME.Replace('$', '$$'), $PSScriptRoot.Replace('$', '$$')
+                $compiler += @('/DSignToolCmd=AsakoSign', "/SAsakoSign=$callback")
+                $env:ASAKOVIEW_INNO_SIGN = $options | ConvertTo-Json -Compress
+            }
+            & $Iscc @compiler "$PSScriptRoot/AsakoView.iss"
+            if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup -PathType Leaf)) { throw '生成 Windows 安装程序失败' }
+        } finally {
+            $env:ASAKOVIEW_INNO_SIGN = $oldSign
+        }
+        if ($signer) { Assert-CodeSignature $signer $setup }
     }
     # 安装器已是最终字节后再签名；复用原来的签名函数，不改写 v1 封套中的任何字节。
     Write-UpdateManifest $rsa $candidate

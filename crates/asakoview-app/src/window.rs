@@ -43,16 +43,14 @@ impl AppState {
     /// 普通切换、还原默认值和导入备份共用此入口。更新状态保留语义，在绘制时翻译。
     pub(crate) fn refresh_language(&mut self) -> anyhow::Result<()> {
         i18n::apply(self.config.language);
-        for (target, builtin) in self.mods.themes.iter_mut().zip(themes()) {
-            target.name = builtin.name;
-        }
+        self.refresh_themes();
         for entry in self.sessions.values_mut() {
             if let Some(p) = entry.picture_mut() {
                 p.clear_details();
             }
         }
         #[cfg(windows)]
-        if !self.test && !cfg!(test) {
+        if !self.isolated() && !cfg!(test) {
             associations::refresh_menu_titles().map_err(|e| {
                 anyhow::anyhow!(trf!(
                     "语言已切换，右键菜单标题未刷新。请重选语言重试：{e}",
@@ -229,7 +227,7 @@ mod tests {
     #[test]
     fn repeat_only_navigation_and_edits() {
         for cmd in [
-            Cmd::Clean,
+            Cmd::BarsToggle,
             Cmd::Pen,
             Cmd::Reading,
             Cmd::Settings,
@@ -360,7 +358,6 @@ pub enum Cmd {
     UseNative,
     ExtensionBar(config::ExtensionBar),
     FoldExtensions,
-    Clean,
     Settings,
     Palette,
     Search,
@@ -396,6 +393,7 @@ pub enum Cmd {
     Swap,
     Theme(usize),
     FollowSystemTheme,
+    ThemeMode(Option<bool>),
     ThemeMenu,
     FileMenu,
     BarsToggle,
@@ -674,6 +672,7 @@ pub struct WorkspaceWindow {
     pub text_input: gpui::Entity<text_editor::EditorInput>,
     pub nav: Navigation,
     pub ui: anim::Ui,
+    #[cfg(feature = "smoke")]
     pub probes: smoke::Probes,
     pub focus: FocusHandle,
     pub side: bool,
@@ -681,6 +680,7 @@ pub struct WorkspaceWindow {
     pub shelf: favorites::Shelf,
     pub spaces: workspaces::Manager,
     pub(crate) bench: overlays::workbench::Editor,
+    pub(crate) studio: Option<overlays::studio::Draft>,
     pub(crate) title_metrics: tabbar::TitleMetrics,
     pub recent_target: PathBuf,
     pub(crate) popup: overlays::context::MenuSession,
@@ -759,8 +759,8 @@ pub fn open_window(
         low_power_frame_interval: None,
         thermal_frame_interval: None,
         // 冒烟的主窗和拆窗都不能展示或激活；测试只走内部事件派发。
-        show: !app(cx).test && !minimized,
-        focus: !app(cx).test && !minimized,
+        show: !app(cx).isolated() && !minimized,
+        focus: !app(cx).isolated() && !minimized,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(660.), px(470.))),
         titlebar: Some(TitlebarOptions {
@@ -802,6 +802,8 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
         let key = |w: &mut Window, cx: &mut App, name: &'static str| {
             w.dispatch_keystroke(Keystroke::parse(name).unwrap(), cx);
         };
+        // 复用真窗键盘环境，避免同一进程启动第二个 GPUI 消息循环。
+        overlays::studio::exercise(&panel, w, cx)?;
         for standalone in [true, false] {
             panel.update(cx, |v, cx| {
                 v.settings_only = standalone;
@@ -809,18 +811,18 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
                 v.market.ui.query.clear();
                 v.switch_market(true, w, cx);
             });
-            smoke::draw(w, cx);
+            test_input::draw(w, cx);
             w.blur(cx);
-            smoke::draw(w, cx);
+            test_input::draw(w, cx);
             let start = panel
                 .read(cx)
                 .field
                 .field_point(0)
                 .context("市场未绘制搜索框")?;
             let edge = start - point(px(12.), px(0.));
-            smoke::hover(w, cx, edge);
-            smoke::click(w, cx, edge);
-            smoke::draw(w, cx);
+            test_input::hover(w, cx, edge);
+            test_input::click(w, cx, edge);
+            test_input::draw(w, cx);
             ensure!(
                 panel.read(cx).focus.is_focused(w),
                 "点击搜索框边缘未聚焦: {standalone} {edge:?} {:?}",
@@ -834,8 +836,8 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
             panel.update(cx, |v, cx| {
                 v.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
             });
-            smoke::shortcut(w, cx, "enter");
-            smoke::shortcut(w, cx, "escape");
+            test_input::shortcut(w, cx, "enter");
+            test_input::shortcut(w, cx, "escape");
             ensure!(panel.read(cx).field.is_composing());
             panel.update(cx, |v, cx| {
                 v.replace_text_in_range(None, "中", w, cx);
@@ -854,7 +856,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
             panel.update(cx, |v, cx| v.act(Cmd::Mods, w, cx));
             ensure!(panel.read(cx).market_visible(), "切回插件设置应恢复市场");
             ensure!(!panel.read(cx).market.busy, "测试模式重入不应联网");
-            smoke::draw(w, cx);
+            test_input::draw(w, cx);
             ensure!(panel.read(cx).field.value == "aB7. 中文");
             key(w, cx, "z");
             ensure!(panel.read(cx).field.value == "z");
@@ -870,7 +872,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
                     v.act(Cmd::Appearance, w, cx);
                     v.font_picker = Some(font_index::Role::Ui);
                 });
-                smoke::draw(w, cx);
+                test_input::draw(w, cx);
                 key(w, cx, "f");
                 ensure!(panel.read(cx).field.value == "f");
                 key(w, cx, "escape");
@@ -878,7 +880,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
                     v.act(Cmd::Workbench(v.bench.surface), w, cx);
                     v.bench.naming = Some(String::new());
                 });
-                smoke::draw(w, cx);
+                test_input::draw(w, cx);
                 key(w, cx, "m");
                 ensure!(panel.read(cx).field.value == "m");
                 key(w, cx, "escape");
@@ -1047,11 +1049,11 @@ fn build_view(
     cx.new(|cx| {
         observe_system_theme(w, cx);
         #[cfg(windows)]
-        if !app(cx).test {
+        if !app(cx).isolated() {
             tray::apply_window_icon(w);
         }
         #[cfg(windows)]
-        if !settings_only && !app(cx).test {
+        if !settings_only && !app(cx).isolated() {
             shortcut::install(w, cx);
             // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
             let weak = cx.weak_entity();
@@ -1062,7 +1064,7 @@ fn build_view(
                 false
             });
         }
-        if !settings_only && !app(cx).test {
+        if !settings_only && !app(cx).isolated() {
             cx.observe_window_visibility(w, |this: &mut WorkspaceWindow, _, w, cx| {
                 #[cfg(windows)]
                 let hidden = tray::hidden(w);
@@ -1088,6 +1090,7 @@ fn build_view(
                 #[cfg(windows)]
                 if hidden {
                     this.hide_extensions(w);
+                    this.hide_documents(w, cx);
                 }
                 #[cfg(windows)]
                 if tray::minimized(w) {
@@ -1107,6 +1110,7 @@ fn build_view(
         }
         cx.observe_window_activation(w, move |this: &mut WorkspaceWindow, w, cx| {
             if w.is_window_active() {
+                sample_system_theme(cx);
                 if !this.settings_only {
                     state(cx).focused = Some(window_id);
                 }
@@ -1115,6 +1119,9 @@ fn build_view(
                     this.refresh_associations(cx);
                 }
             } else {
+                if let Some(d) = &mut this.studio {
+                    d.end_drag();
+                }
                 this.end_typing(cx);
                 this.cancel_interaction(cx);
                 this.finish_block(cx);
@@ -1134,6 +1141,7 @@ fn build_view(
         w.focus(&focus, cx);
         let entity = cx.entity_id();
         cx.on_release(move |this: &mut WorkspaceWindow, cx| {
+            this.stop_studio(cx);
             crate::markdown_media::forget(cx, entity);
             this.commit_margin(cx);
             // 恢复窗口在中途关闭时，不能让其它窗口的退出快照永久被拦住。
@@ -1171,6 +1179,7 @@ fn build_view(
             text_input,
 
             ui: anim::Ui::new(prefs(cx)),
+            #[cfg(feature = "smoke")]
             probes: std::rc::Rc::new(std::array::from_fn(|_| Default::default())),
             focus,
             side: false,
@@ -1178,6 +1187,7 @@ fn build_view(
             shelf: Default::default(),
             spaces: Default::default(),
             bench: Default::default(),
+            studio: None,
             title_metrics: Default::default(),
             split: None,
             frame: Default::default(),
@@ -1366,7 +1376,7 @@ impl WorkspaceWindow {
         );
     }
     fn choose(&mut self, explicit: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if app(cx).test {
+        if app(cx).isolated() {
             return;
         }
         let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -1399,7 +1409,7 @@ impl WorkspaceWindow {
     ) {
         let a = app(cx);
         if !explicit
-            && !a.test
+            && !a.isolated()
             && (self.has_image_editor(cx)
                 || a.routing.name(w).is_some()
                 || paths.iter().any(|p| routing::owner(&a.config, p).is_some()))
@@ -1653,7 +1663,10 @@ impl WorkspaceWindow {
                     let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
                     let share=|cx:&App|app(cx).shared(&key).filter(|s|{
                         let f = s.borrow();
+                        // 同一路径可能已经以常规富视图打开。强制试读不能借用它越过
+                        // 纯文本边界，常规打开也不能继承试读实例的受限路由。
                         f.native_ebook() == native && f.block.is_none() && block.is_none()
+                            && (kind.is_none() || forced.is_some())==f.forced_text
                     });
                     let Ok((shared, fallback, cache)) = cx.update(|_, cx| {
                         // 分段切换继续携带第一次失败的诊断；显式“以文本打开”不制造失败提示。
@@ -1841,7 +1854,7 @@ impl WorkspaceWindow {
                             if !this.retry_books.iter().any(|(path, tab)| *path == original && *tab == switch) {
                                 this.retry_books.push((original, switch));
                             }
-                            if foreground(this, cx) && this.closing.is_none() && this.modal == Modal::None && !app(cx).test
+                            if foreground(this, cx) && this.closing.is_none() && this.modal == Modal::None && !app(cx).isolated()
                             {
                                 this.act(Cmd::Components, w, cx);
                             } else {
@@ -2241,6 +2254,22 @@ impl WorkspaceWindow {
                 .and_then(|i| tab(cx, i).pdf())
                 .is_some_and(|s| s.meta.kind == DocumentKind::Pdf && !s.source.active);
         }
+        if self.nav.reading().is_some_and(|id| {
+            tab(cx, id).text().is_some_and(|s| {
+                s.mode == ViewMode::Reading && s.file.borrow().rich == RichViewKind::Svg
+            })
+        }) && matches!(
+            cmd,
+            Cmd::Fit(_)
+                | Cmd::Rotate
+                | Cmd::PictureEdit
+                | Cmd::Minimap
+                | Cmd::PictureTool(
+                    picture::Tool::Left | picture::Tool::FlipX | picture::Tool::FlipY
+                )
+        ) {
+            return true;
+        }
         let picture = self.nav.reading().and_then(|id| tab(cx, id).picture());
         // 菜单、命令面板与快捷键共用此处。混排也按整组只读处理，避免双页时
         // 由本地页打开的命令对另一侧的网络图片执行文件操作。
@@ -2261,10 +2290,9 @@ impl WorkspaceWindow {
         }
         if cmd == Cmd::SvgPreview {
             return self.nav.reading().is_some_and(|id| {
-                tab(cx, id).text().is_some()
-                    && tab(cx, id).path().is_some_and(|p| {
-                        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-                    })
+                tab(cx, id).text().is_some_and(|s| {
+                    s.mode == ViewMode::Source && s.file.borrow().rich == RichViewKind::Svg
+                })
             });
         }
         match cmd {
@@ -2290,6 +2318,17 @@ impl WorkspaceWindow {
             && let Some(p) = picture
         {
             return !p.editor.active();
+        }
+        // 树形阅览没有可写选区；保留保存、撤销和源码编辑，菜单与快捷键能力一致。
+        if matches!(cmd, Cmd::Cut | Cmd::Paste | Cmd::All)
+            && self.modal != Modal::Settings
+            && self
+                .nav
+                .reading()
+                .and_then(|id| tab(cx, id).text())
+                .is_some_and(|s| s.structured() && !s.grid())
+        {
+            return false;
         }
         if cmd == Cmd::Wrap && self.modal != Modal::Settings {
             return self.nav.reading().is_some_and(|id| tab(cx, id).can_wrap());
@@ -2379,6 +2418,26 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        if self.studio.is_some()
+            && matches!(
+                cmd,
+                Cancel
+                    | Reading
+                    | Settings
+                    | System
+                    | Components
+                    | Associations
+                    | Mods
+                    | About
+                    | Workbench(_)
+            )
+        {
+            self.stop_studio(cx);
+            if cmd == Cancel {
+                cx.notify();
+                return;
+            }
+        }
         if self.modal.triggered_by(cmd) {
             self.modal = Modal::None;
             cx.notify();
@@ -2464,7 +2523,6 @@ impl WorkspaceWindow {
                     | Search
                     | Go
                     | Side
-                    | Clean
                     | Copy
                     | NextHit(_)
                     | Presets
@@ -2629,15 +2687,7 @@ impl WorkspaceWindow {
                 self.extensions.immersive = None;
             }
             Borderless | LockWindow | Topmost => self.toggle_window(cmd, w, cx),
-            SvgPreview => {
-                if let Some(id) = self.nav.reading() {
-                    if tab(cx, id).dirty(&app(cx).notes) {
-                        self.notify(tr("请先保存 SVG，再预览最新画面"), cx);
-                    } else if let Some(path) = tab(cx, id).path() {
-                        self.add_picture(path, true, false, None, w, cx);
-                    }
-                }
-            }
+            SvgPreview => self.toggle_mode(w, cx),
             WebSearch => {
                 if let Some(id) = self.nav.reading() {
                     let selection = tab(cx, id).selection();
@@ -2694,7 +2744,7 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            Clean | BarsToggle => {
+            BarsToggle => {
                 set_pref_leaf(cx, "bars_collapsed", !prefs(cx).bars_collapsed);
                 app(cx).save();
                 if self.hud_visible(cx) {
@@ -3069,6 +3119,15 @@ impl WorkspaceWindow {
                 if cmd == Search
                     && let Some(id) = self.nav.reading()
                 {
+                    if tab(cx, id).text().is_some_and(|s| {
+                        s.mode == ViewMode::Reading
+                            && matches!(
+                                s.file.borrow().rich,
+                                RichViewKind::Svg | RichViewKind::Html
+                            )
+                    }) {
+                        self.toggle_mode(w, cx);
+                    }
                     self.focus_find(id, w, cx);
                 } else {
                     self.modal = if cmd == Go {
@@ -3124,7 +3183,7 @@ impl WorkspaceWindow {
             }
             Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
             | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | FollowSystemTheme
-            | Invert | Toolbar(_) | Hud(_) => {
+            | ThemeMode(_) | Invert | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
                 let scope = a.routing.name(w);
                 let previous = a.config.clone();
@@ -3165,6 +3224,7 @@ impl WorkspaceWindow {
                         Ok(())
                     }
                     Invert => a.config.set_leaf(scope, "dark_invert", !c.dark_invert),
+                    ThemeMode(mode) => choose_mode(&mut a.config, scope, mode),
                     FollowSystemTheme => {
                         a.config
                             .set_leaf(scope, "follow_system_theme", !c.follow_system_theme)
@@ -3178,15 +3238,7 @@ impl WorkspaceWindow {
                         else {
                             return;
                         };
-                        let mut next = c.clone();
-                        choose_theme(&mut next, id, &a.mods.themes);
-                        a.config
-                            .set_leaf(scope, "theme_id", id)
-                            .and_then(|_| a.config.set_leaf(scope, "follow_system_theme", false))
-                            .and_then(|_| {
-                                a.config
-                                    .set_leaf(scope, "theme_before_mod", next.theme_before_mod)
-                            })
+                        choose_theme(&mut a.config, scope, id)
                     }
                     _ => unreachable!(),
                 };
@@ -3201,6 +3253,7 @@ impl WorkspaceWindow {
                     TextureCache::resize(mb, w, cx);
                 }
                 if old == Modal::Settings
+                    || (old == Modal::ThemeMenu && matches!(cmd, ThemeMode(_)))
                     || (old == Modal::ViewMenu
                         && matches!(
                             cmd,
@@ -3324,6 +3377,10 @@ impl WorkspaceWindow {
         if self.modal == Modal::Settings && self.typing() && self.field.is_composing() {
             return;
         }
+        if self.studio_key(k, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.jump_key(k, cx) {
             cx.stop_propagation();
             return;
@@ -3350,7 +3407,7 @@ impl WorkspaceWindow {
             && matches!(key, "," | "，" | "comma" | "<" | "＜")
         {
             #[cfg(windows)]
-            let first = app(cx).test || shortcut::claim_axis();
+            let first = app(cx).isolated() || shortcut::claim_axis();
             #[cfg(not(windows))]
             let first = true;
             if first && !e.is_held {
@@ -3425,6 +3482,7 @@ impl WorkspaceWindow {
             && !k.modifiers.alt
             && let Some(id) = self.nav.reading()
             && tab(cx, id).flow().is_some_and(|f| f.marked.is_none())
+            && !tab(cx, id).text().is_some_and(TextSession::grid)
         {
             // 按下先预备抓手，松开且未拖动才执行原来的翻屏或空格输入。
             if !self.space {
@@ -3593,6 +3651,12 @@ impl Render for WorkspaceWindow {
             state(cx).notes.memory_warning = None;
             self.notify(warning, cx);
         }
+        // 设置也可以从托盘、插件和快捷键退出；不让销毁前的一帧继续占用全局预览。
+        if self.studio.is_some()
+            && (self.modal != Modal::Settings || self.settings_page != SettingsPage::Appearance)
+        {
+            self.stop_studio(cx);
+        }
         w.set_rem_size(px(16. * prefs(cx).ui_font_scale));
         let t = theme(cx);
         let now = Instant::now();
@@ -3611,7 +3675,7 @@ impl Render for WorkspaceWindow {
             self.sync_tree(cx);
             self.prepare_find(cx);
             self.bind_pdf_input(w, cx);
-            if w.is_window_active() || app(cx).test {
+            if w.is_window_active() || app(cx).isolated() {
                 self.probe_pdf(cx);
             }
         }
@@ -3689,7 +3753,8 @@ impl Render for WorkspaceWindow {
                                     // 包括误改后缀的图片在内，识别全部在后台完成。
                                     let (images, rest): (Vec<_>, Vec<_>) = if batch.is_some() {
                                         files.into_iter().partition(|p| {
-                                            compat::detect(p) == Some(DocumentKind::Image)
+                                            picture::candidate(p)
+                                                || compat::detect(p) == Some(DocumentKind::Image)
                                         })
                                     } else {
                                         (vec![], files)
@@ -3714,7 +3779,10 @@ impl Render for WorkspaceWindow {
                                     return;
                                 }
                                 // 拖放包含目录时也要先分流，不能在编辑窗口插入文件树或普通标签。
-                                if this.has_image_editor(cx) && !app(cx).test && !dirs.is_empty() {
+                                if this.has_image_editor(cx)
+                                    && !app(cx).isolated()
+                                    && !dirs.is_empty()
+                                {
                                     files.extend(dirs);
                                     app(cx).routing.request(files, None);
                                     return;
@@ -3748,6 +3816,7 @@ impl Render for WorkspaceWindow {
                             .child(self.tabbar(w, cx).absolute().bottom_0()),
                     )
                 });
+            self.sync_documents(w, cx);
             let (main_view, side_view) = self.render_extensions(w, cx);
             let host = self.chrome.pane_host;
             if let Some(b) = self.chrome.toolbar {
@@ -3971,9 +4040,14 @@ impl Render for WorkspaceWindow {
                     ),
             );
         }
+        let toast_was_visible = self.toast.is_some();
         let root = self
             .paint_toast(root, &mut frame, cx)
             .child(self.capture(cx));
+        // 消息消退的最后一帧仍按遮挡处理，再排一帧恢复 HWND，减少动态效果时也不留白。
+        if toast_was_visible && self.toast.is_none() {
+            w.request_animation_frame();
+        }
         let root = self.confirm_layer(root, cx);
         let root = root.when(app(cx).blocked(), |r| {
             r.child(

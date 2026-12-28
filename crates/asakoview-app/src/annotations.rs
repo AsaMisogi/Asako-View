@@ -522,7 +522,7 @@ pub(crate) fn highlight_colors() -> [(Color, &'static str); 4] {
     ]
 }
 
-pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
+pub fn swatches(_view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
     let mut tools = row();
     for (i, (color, name)) in highlight_colors().into_iter().enumerate() {
@@ -530,9 +530,9 @@ pub fn swatches(view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
         tools = tools.child(
             row()
                 .id(("swatch", i))
-                .when(i == 1 && app(cx).test, |r| {
-                    r.relative().child(view.probe_exact(smoke::MENU_SAGE))
-                })
+                .map(smoke_ui!(i == 1 && app(cx).isolated(), |r| {
+                    r.relative().child(_view.probe_exact(smoke::MENU_SAGE))
+                }))
                 .justify_center()
                 .size(px(23.))
                 .rounded_full()

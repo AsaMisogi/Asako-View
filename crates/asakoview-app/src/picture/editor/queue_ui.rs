@@ -120,9 +120,12 @@ impl Controls<'_, '_> {
                         } else {
                             tr("重试失败项")
                         };
-                        r.child(self.button(label, Queue(Retry)).when(app(cx).test, |b| {
-                            b.relative().child(view.probe_exact(smoke::BATCH_RETRY))
-                        }))
+                        r.child(
+                            self.button(label, Queue(Retry))
+                                .map(smoke_ui!(app(cx).isolated(), |b| {
+                                    b.relative().child(view.probe_exact(smoke::BATCH_RETRY))
+                                })),
+                        )
                     });
             }
         }
@@ -205,7 +208,7 @@ impl Controls<'_, '_> {
                     t.line
                 })
             })
-            .text_color(if apply { t.elevated } else { t.ink })
+            .text_color(if apply { t.on_accent() } else { t.ink })
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if apply {
@@ -338,7 +341,7 @@ impl Controls<'_, '_> {
                                                 t.muted
                                             })
                                             .bg(if item.checked { t.accent } else { t.surface })
-                                            .text_color(t.elevated)
+                                            .text_color(t.on_accent())
                                             .text_size(px(12.))
                                             .when(item.checked, |d| d.child("✓")),
                                     )

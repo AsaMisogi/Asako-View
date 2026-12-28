@@ -152,6 +152,43 @@ fn new_id() -> String {
     )
 }
 
+/// 与工作区共用跨进程唯一的本地 ID 生成器。改名、导入副本都不靠显示名对齐。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub light: [u32; 9],
+    pub dark: [u32; 9],
+}
+impl CustomTheme {
+    pub fn new(name: String, light: [u32; 9], dark: [u32; 9]) -> Self {
+        Self {
+            id: format!("custom:{}", new_id()),
+            name,
+            light,
+            dark,
+        }
+    }
+    pub fn valid(&self) -> bool {
+        self.id.strip_prefix("custom:").is_some_and(|key| {
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) && !self.name.trim().is_empty()
+            && self.light.iter().chain(&self.dark).all(|&v| v <= 0xffffff)
+    }
+}
+
+/// 旧主题仅有一面。未知 ID 必须等插件目录就绪，不能提前猜成浅色。
+fn original_dark(id: &str) -> Option<bool> {
+    match id {
+        "obsidian" | "midnight" => Some(true),
+        "paper" | "sepia" => Some(false),
+        _ => None,
+    }
+}
+
 fn preference_json(prefs: &WindowPrefs) -> Result<Value> {
     let mut values = serde_json::to_value(prefs)?;
     let obj = values.as_object_mut().unwrap();
@@ -205,7 +242,9 @@ fn assign(values: &mut Value, path: &str, value: Value) -> Result<()> {
             invalid()
         );
         *values.get_mut(path).ok_or_else(invalid)? =
-            if path == "theme_before_mod" && value.as_array().is_some_and(Vec::is_empty) {
+            if matches!(path, "theme_before_mod" | "dark_mode")
+                && value.as_array().is_some_and(Vec::is_empty)
+            {
                 Value::Null
             } else {
                 value
@@ -309,6 +348,9 @@ impl WindowPrefs {
 
 #[derive(Serialize, Deserialize)]
 struct WorkspaceData {
+    // 新版即使单独导出工作区，也要区分“仅选家族、明暗继承”和旧版单面主题。
+    #[serde(default)]
+    independent_appearance: bool,
     name: String,
     paths: Vec<PathBuf>,
     #[serde(default)]
@@ -324,6 +366,7 @@ struct WorkspaceData {
 impl Serialize for Workspace {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         WorkspaceData {
+            independent_appearance: true,
             name: self.name.clone(),
             paths: self.paths.clone(),
             id: self.id.clone(),
@@ -336,10 +379,20 @@ impl Serialize for Workspace {
 }
 impl<'de> Deserialize<'de> for Workspace {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let data = WorkspaceData::deserialize(d)?;
+        let mut data = WorkspaceData::deserialize(d)?;
         let legacy = data.id.is_empty() && data.session.is_none() && data.overrides.is_none();
         if !legacy && (data.prefs.is_some() || data.id.trim().is_empty()) {
             return Err(D::Error::custom("工作区格式混用或缺少 ID"));
+        }
+        if !data.independent_appearance
+            && let Some(patch) = &mut data.overrides
+            && let Some(id) = patch.fields.get("theme_id").and_then(Value::as_str)
+            && !patch.fields.contains_key("dark_mode")
+        {
+            let mode = original_dark(id)
+                .map(Value::Bool)
+                .unwrap_or_else(|| Value::Array(vec![]));
+            patch.fields.insert("dark_mode".into(), mode);
         }
         let mut prefs = if legacy {
             data.prefs.unwrap_or_else(WindowPrefs::workspace)
@@ -420,6 +473,9 @@ impl Workspace {
                 // 只持有克隆，须让 base、local 两次序列化都得到相同的初始身份。
                 self.id = format!("legacy:{}", self.name);
             }
+            if self.prefs.dark_mode.is_none() {
+                self.prefs.dark_mode = original_dark(&self.prefs.theme_id);
+            }
             self.prefs.normalize();
             // 1.4 中扩展栏为全局项，其余新增项也不应凭空固定到出厂值。
             self.prefs.extension_bar = ordinary.extension_bar;
@@ -438,6 +494,9 @@ impl Workspace {
                 self.overrides
                     .fields
                     .insert("follow_system_theme".into(), Value::Bool(false));
+                self.overrides
+                    .fields
+                    .insert("dark_mode".into(), old.fields["dark_mode"].clone());
             }
             let check = self.overrides.resolve(ordinary, self.session.clone())?;
             let resolved = Snapshot::read(&check)?;
@@ -509,6 +568,16 @@ impl AppConfig {
     /// 旧宿主直接修改公开字段后调用；显式写入接口自动同步。读帧不做序列化或克隆。
     pub fn normalize(&mut self) -> Result<()> {
         ensure!(self.workspace_schema <= 2, "不支持的工作区版本");
+        let mut families = BTreeSet::new();
+        for family in &self.custom_themes {
+            ensure!(
+                family.valid() && families.insert(&family.id),
+                "自定义主题无效或 ID 重复"
+            );
+        }
+        if self.ordinary.dark_mode.is_none() {
+            self.ordinary.dark_mode = original_dark(&self.ordinary.theme_id);
+        }
         self.ordinary.normalize();
         let mut ids = BTreeSet::new();
         for w in &mut self.workspaces {

@@ -976,8 +976,8 @@ mod tests {
         let rect = Bounds::new(point(px(10.), px(10.)), size(px(200.), px(100.)));
         let asset = media::Asset {
             key: mm::Source::new(
-                mm::Content::External(mm::Reference::File("COMP.png".into()), 1),
-                themes()[0].colors,
+                mm::Content::External(mm::Reference::File("COMP.png".into()), Default::default()),
+                themes()[0].face(false),
                 12.,
             )
             .request(200., 1.),

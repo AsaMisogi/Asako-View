@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" alt="AsakoView アイコン" width="92" height="92" />
+  <img src="assets/icon.svg" alt="AsakoView の双笺アイコン" width="92" height="92" />
   <h1>AsakoView</h1>
   <p>
     <a href="README.md">简体中文</a> ·
@@ -14,6 +14,7 @@
     <a href="https://view.asogi.fun"><strong>公式サイト（view.asogi.fun）</strong></a> ·
     <a href="https://www.bilibili.com/video/BV1qNSEzxESa/"><strong>実機デモ動画（Bilibili）</strong></a> ·
     <a href="https://github.com/AsaMisogi/Asako-View/releases">GitHub Releases</a> ·
+    <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>QQ チャンネル</strong></a> ·
     <a href="https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv">Baidu Netdisk（抽出コード：avvv）</a>
   </p>
   <p>
@@ -38,6 +39,8 @@
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView の分割表示メイン画面：左に PDF 注釈閲覧、右に Markdown ライブプレビューノート" width="100%" />
 </p>
+
+**[v1.7.0 · ひとつのファイルを、ふたつの見方で](CHANGELOG.md#170---2026-12-28)**　**Ctrl+E** で Web ページ、ベクター画像、表、配色、ツリーとソースを切り替えられます。4 つのテーマすべてにライトとダークが加わり、テーマスタジオで自分だけの配色も作れます。
 
 ---
 
@@ -97,7 +100,7 @@
 - **コマンドパレット（`Ctrl+K`）**：キーワード検索でコマンド実行、テーマ切替、プラグイン起動、新規下書き作成を素早く呼び出せます。
 
 <p align="center">
-  <img src="docs/media/14-palette.png" alt="Ctrl+K グローバルコマンドパレットによるコマンド・ショートカット検索" width="92%" />
+  <img src="docs/media/14-palette.png" alt="Ctrl+K のコマンドパレットとショートカット" width="92%" />
 </p>
 
 </details>
@@ -120,7 +123,7 @@
 - **安全な書き戻しとテキスト抽出**：通常時の注釈はローカルノートに自動保存され原本に触れません。`Ctrl+S` で原本 PDF へちらつきなく安全に書き戻し、`Ctrl+Shift+S` で注釈付きコピーを別名保存できます。`Ctrl+E` でページごとのテキスト抽出ビューへ切り替え、バックグラウンドで `.txt` 書き出しも可能です。
 
 <p align="center">
-  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF 注釈一覧、4 色ハイライト、下線、取り消し線、手書きインク、付箋メモと右ミニマップ" width="96%" />
+  <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF の注釈一覧、ハイライト、下線、取り消し線、付箋" width="96%" />
 </p>
 
 ツールバーの「ページレイアウト」から**単ページ／見開き表示**（**左 1 右 2・左 2 右 1** および**表紙を単独表示**に対応）、**連続スクロール／ページ送り**、**シームレス連結**、回転、フィット表示をまとめて操作可能。PDF の色を反転する**夜間表示**は、画面のテーマとは別に切り替えられます。
@@ -174,11 +177,25 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
   <img src="docs/media/05-markdown-dual.png" alt="Markdown ライブ閲覧モードとソースモードの並列表示" width="96%" />
 </p>
 
+#### プレビューとソースを行き来する
+
+**`Ctrl+E`** で表示を切り替え、**`Ctrl+S`** で保存します。表示を変えるだけではファイルは書き換わりません。CSV の表で価格を直してからソースに戻ると、変更した箇所を確認できます。
+
+| 形式 | できること |
+| :--- | :--- |
+| HTML / HTM | ローカルのスタイル、画像、フォントを含めてプレビュー。スクリプトとネットワーク接続は初期状態では無効で、個別に許可・解除できます。 |
+| SVG | 市松模様の背景で拡大・移動・回転・反転。ズームが止まると細部を描き直します。パスや色はソースで編集できます。 |
+| CSV / TSV | 区切り文字や見出しを選び、複数行のセルを編集。範囲の貼り付けや行列の追加・削除もでき、未編集の項目の引用符は保持されます。 |
+| CSS | 色見本から宣言に移動して色を変更。変数の参照先やセレクターの一覧を確認し、同じフォルダーの HTML に変更を反映できます。 |
+| JSON / XML | 検索結果の枝を自動展開。パンくずで位置を確認し、値・JSON Pointer・XPath をコピーできます。整形・圧縮は一度で元に戻せます。 |
+
+**オフラインの図表**：[Markdown サンプル](docs/MARKDOWN_SHOWCASE.md) でフローチャートを拡大してみてください。同梱の軽量な Mermaid.js が、システムの WebView2 を使ってローカルで作図します。スクリプトのダウンロードは不要です。HTML のプレビューにも WebView2 を使い、数式は引き続き Rust 製の RaTeX で描画します。
+
 - **未知の拡張子・巨大ファイル**：拡張子に頼らずファイルヘッダーから画像・PDF・テキストを自動判別し、**互換プレビュー**で切替可能。バイナリは 16 進ダンプ＋ASCII 表示、64 MiB 超の巨大ファイルは 64 KiB 単位の分割読み込み（UTF-8 / GB18030 自動判定・誤上書き防止付き）に対応します。
-- **コード・JSON・9 種の文字コード**：多言語シンタックスハイライト（テーマ別に 8 種の配色をカスタム可能）、低メモリ JSON 構文検証＆自動整形、シンボルアウトラインに加え、下部バーから **UTF-8 / UTF-8 BOM / UTF-16 LE·BE / GB18030·GBK / Big5 / Shift-JIS / EUC-KR / Windows-1252** と **LF / CRLF** を自在に切り替え（文字化けの即座な再読み込み・変換保存・コピー保存）できます。
+- **コード・JSON・9 種の文字コード**：多言語シンタックスハイライト（テーマ別に 8 種の配色をカスタム可能）、JSON の構文チェックと手動整形、シンボルアウトラインに加え、下部バーから **UTF-8 / UTF-8 BOM / UTF-16 LE·BE / GB18030·GBK / Big5 / Shift-JIS / EUC-KR / Windows-1252** と **LF / CRLF** を自在に切り替え（文字化けの即座な再読み込み・変換保存・コピー保存）できます。
 
 <p align="center">
-  <img src="docs/media/06-code-encoding.png" alt="コードと JSON の構文ハイライト、ミニマップ、9 種の文字コード・改行コード選択メニュー" width="96%" />
+  <img src="docs/media/06-code-encoding.png" alt="JSON のツリーと色分けされたソースを並べて表示" width="96%" />
 </p>
 
 ---
@@ -189,7 +206,7 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
 - **電子書籍とコミック（内蔵ネイティブ＋任意 Calibre）**：Calibre を追加導入しなくても、内蔵 Rust 電子書籍エンジンで `.epub`・`.kepub`・`.fb2` および非 DRM の `.mobi`・`.azw`・`.azw3`・`.prc` をそのまま全編閲覧できます（多階層目次・表紙／挿絵・全文検索・低メモリ高速表示に対応）。より高度な組版や `.djvu`・`.chm`・`.cbr`・`.cb7` 等を使いたい場合は、**設定 → 追加機能**から任意コンポーネントの Calibre を導入可能。**設定**および閲覧ツールバーから「自動（Calibre 優先）／内蔵ネイティブ／Calibre」をいつでも切り替えられます。標準 JPEG の **CBZ** は外部ツール不要で原画質のまま直接ページ化され、元の電子書籍ファイルは一切変更しません。
 
 <p align="center">
-  <img src="docs/media/10-ebook-comic.png" alt="左に目次付き EPUB 電子書籍、右に見開き表示の CBZ コミック" width="96%" />
+  <img src="docs/media/10-ebook-comic.png" alt="左に EPUB 電子書籍、右に CBZ 画集" width="96%" />
 </p>
 
 - **Microsoft Office 不要の Word / Excel 軽編集**：`.docx` 本文と `.xlsx` 複数シートを直接開いて軽く編集・安全保存できます（シート切替、`Tab`/`Enter` セル移動、複数セル貼り付け、数式表示、未変更パーツ保持と競合チェック）。旧 `.doc` / `.xls` もローカルの Office コンバーターがあればインポート可能です。
@@ -202,12 +219,18 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
 
 ### 7. 4 種の内蔵テーマ・バイリンガルフォント検索・プラグイン・システム統合
 
-初期設定では Windows のアプリモードに合わせて、ライトなら **和紙 Paper**、ダークなら **黒曜石** に再起動なしで切り替わります。アップデート時は以前のテーマを維持します。テーマメニューまたは **設定 → 外観とフォント** で **システムのテーマに合わせる** を通常ウィンドウと各ワークスペースで個別に設定できます。**セピア Sepia** や **深夜 OLED Midnight** などのテーマを手動で選ぶと自動切り替えがオフになります。
+**Paper・Sepia・Obsidian・Midnight** の配色と、**システムに合わせる・ライト・ダーク** の表示モードを別々に選べます。たとえば Sepia を選んでも、Windows がダークに変わると Sepia のまま暗い配色になります。テーマを選び直しても自動切り替えは解除されません。PDF の夜間表示は独立しています。
+
+**設定 → 外観とフォント** からテーマを新規作成したり、既存の配色を複製したりできます。テーマスタジオでは昼夜それぞれ 9 色をカラーピッカーまたは HEX で調整し、ウィンドウ全体のプレビューとコントラスト比を確認できます。取り消し、1 色だけのリセット、名前の変更、削除、JSON / TOML での入出力に対応し、カスタムテーマは `.asakoviewbak` にも保存されます。
 
 設定センター（`Ctrl+,`）では **简体中文・繁體中文・English・日本語** をリアルタイムに切り替えでき、4 つのフォント役割の検索・プレビュー、`85%–140%` の UI スケール調整、アニメーション軽減設定を行えます。
 
 <p align="center">
-  <img src="docs/media/16-themes-4grid.png" alt="4 種の内蔵テーマ（Paper・Sepia・Obsidian・Midnight）の比較" width="96%" />
+  <img src="docs/media/16-themes-4grid.png" alt="4 種の内蔵テーマ（Paper・Sepia・Obsidian・Midnight）のライトとダークの比較" width="96%" />
+</p>
+
+<p align="center">
+  <img src="docs/media/17-theme-studio.png" alt="テーマスタジオの昼夜の配色、カラーピッカー、コントラスト比" width="68%" />
 </p>
 
 <details>
@@ -215,7 +238,7 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
 
 <br />
 
-- **拡張アイコンバーとビュー**：**設定 → プラグイン → マーケット** から 5 つのサンプルをオフラインで試せます。**Draft** ではテキスト形式の 2D DXF 図面のレイヤー切り替えと距離測定、**Orbit** では OBJ モデルの回転ができます。どちらもホームに設定でき、F10 でキャンバスに集中し、Esc で戻れます。WebView2 は対話型ビューを開くときだけ必要です。
+- **拡張アイコンバーとビュー**：**設定 → プラグイン → マーケット** から 5 つのサンプルをオフラインで試せます。**Draft** ではテキスト形式の 2D DXF 図面のレイヤー切り替えと距離測定、**Orbit** では OBJ モデルの回転ができます。どちらもホームに設定でき、F10 でキャンバスに集中し、Esc で戻れます。対話型ビューは必要に応じて WebView2 を起動します。
 - **ローカルプラグイン**：フォルダーまたは ZIP からインポートし、手動で有効にします。アンインストールしても、元のファイルと別途保存されたデータは残ります。パズルのアイコンで折りたたみ、右クリックで管理できます。常時表示・非表示・マウスを近づけたときに表示・空のとき非表示から選べます。
 - **プラグインの更新**：ローカル一覧とマーケットのどちらでも、個別に確認するか「すべて確認」を選べます。ローカル版は「更新を取り込む」から新版のフォルダーまたは ZIP を選択します。同じ ID の新版を直接取り込んでも重複せず、別途保存したデータは残ります。配布元を確認し、更新後に再度有効にしてください。
 - **[開発とマーケットへの掲載](docs/PLUGINS.md)**：GitHub の公開リポジトリを指定するか、トピック `asakoview-plugin` で検索できます。マーケットからの導入時と新規 API 2 プラグインは初期状態では無効です。ビューは通信が可能で、Rhai スクリプトは Windows ユーザー権限でファイルの読み書きやプログラムの実行ができます。信頼できるものだけを有効にしてください。起動時に `--safe-mode` を指定するとプラグインを読み込みません。
@@ -234,7 +257,7 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
 | :--- | :--- | :--- |
 | **PDF** | `.pdf` | 内蔵 PDFium エンジン（ズーム、見開き、AcroForm フォーム描画、検索、注釈、安全な書き戻し） |
 | **プレゼンテーション（PPT）** | `.pptx` `.ppsx` `.potx` `.ppt` `.pps` `.pot` `.pptm` `.ppsm` `.potm` | 内蔵オフライン組版＆旧版プレビュー（文字検索・発表者ノート対応）、任意で PowerPoint / LibreOffice レイアウト表示、マクロ非実行 |
-| **内蔵画像・アニメーション** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | 追加不要で即利用可能。PSD/PSB は 8/16 bit RGB・グレースケール合成画像に対応、`.svg` はソース編集＋ワンクリック画像プレビュー |
+| **内蔵画像・アニメーション** | `.png` `.apng` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` `.tif` `.tiff` `.ico` `.psd` `.psb` `.tga` `.qoi` `.pnm` `.dds` `.hdr` `.svgz` | 追加不要で即利用可能。PSD/PSB は 8/16 bit RGB・グレースケール合成画像に対応、`.svg` は同じタブでプレビューとソースを切り替え可能 |
 | **Windows システムコーデック画像** | `.heic` `.heif` `.avif` `.jxl` `.jp2` `.jxr` およびカメラ RAW（`.dng` `.arw` `.cr2` `.cr3` `.nef` `.orf` `.raf` `.rw2` 等） | Windows WIC 拡張を利用（EXIF 向き・ICC プロファイル対応） |
 | **電子書籍・コミック** | `.cbz` `.epub` `.kepub` `.mobi` `.azw` `.azw3` `.prc` `.fb2` `.cbr` `.cb7` `.djvu` `.chm` `.rtf` `.odt` | EPUB/KEPUB/FB2/非 DRM MOBI/AZW/AZW3/PRC と CBZ は内蔵ネイティブ対応、Calibre は任意でエンジン優先設定を切替可能 |
 | **Markdown** | `.md` `.mdx` `.markdown` | ライブインライン編集＋ソース編集のデュアルモード |
@@ -263,7 +286,7 @@ H1–H6 見出し、コールアウト、表、ワンクリックコピー付き
 | `Ctrl + \` / タブを画面端へドラッグ | 分割表示／マルチペイン配置 |
 | `F10` / `Esc` | 枠なし純コンテンツウィンドウ切替／ポップアップや枠なし終了 |
 | `F11` / `Ctrl + Shift + B` | 没入閲覧モード／上下ツールバー一括開閉 |
-| `Ctrl + E` | 閲覧／ソース（または抽出テキスト）切替。画像表示中は内蔵エディター（既定）または指定した外部エディターを開く |
+| `Ctrl + E` | 閲覧／ソース（または抽出テキスト）切替。ラスター画像では内蔵エディター（既定）または指定した外部エディターを開く |
 | `Ctrl + O` / `Ctrl + Shift + O` | ファイルを開く／新しいウィンドウで開く |
 | `Ctrl + N` / `Ctrl + T` / `Alt + Home` | 新規 Markdown 下書き／新規ホームタブ／ホームへ戻る |
 | `Ctrl + Shift + E` / `Ctrl + D` | 左ファイルツリー開閉／お気に入りを開く |
@@ -294,7 +317,7 @@ Windows x64 と `rust-toolchain.toml` に記載の Rust ツールチェーンが
 .\scripts\fetch-calibre.ps1
 
 # 2. Release ビルド
-cargo build --release -p asakoview-app
+cargo build --locked --release -p asakoview-app --no-default-features
 
 # 3. 起動（複数ファイルパス、--minimized、--safe-mode 指定可）
 .\target\release\asako-view.exe
@@ -322,6 +345,17 @@ cargo build --release -p asakoview-app
   [アーキテクチャ解説](docs/ARCHITECTURE.md) ·
   [変更履歴（CHANGELOG）](CHANGELOG.md) ·
   [MIT ライセンス](LICENSE)
+
+---
+
+## コミュニティとフィードバック
+
+**QQ チャンネル** で使い方の相談や不具合の報告を受け付けています。アップデートのお知らせもこちらで配信します。下のリンクまたは QR コードからご参加ください。
+
+<p align="center">
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><strong>朝禊的实验工坊</strong> · <code>AsaMisogi01</code></a><br />
+  <a href="https://pd.qq.com/s/4ewp1j3x4u?b=5"><img src="docs/media/qq-channel.jpg" width="260" alt="朝禊的实验工坊 の QQ チャンネル QR コード（ID：AsaMisogi01）" /></a>
+</p>
 
 ---
 

@@ -47,13 +47,24 @@ impl TabEntry {
             s.remember_jump();
             s.flow.index = n;
             s.flow.move_to(from, false);
+            if s.structured() {
+                s.end_cell();
+                s.sync_structure(false);
+                let count = s.count(&s.file.borrow());
+                if count != s.flow.list.item_count() {
+                    s.flow.list.reset(count);
+                }
+            }
             let list = &s.flow.list;
             // 留少量上文，防止长行的命中恰好落在右上角悬浮查找框下面。
             list.scroll_to(gpui::ListOffset {
                 item_ix: s.item(&s.file.borrow(), from),
                 offset_in_item: -(list.viewport_bounds().size.height * 0.25).min(px(128.)),
             });
-            s.flow.head = to;
+            // 结构命中的末尾可能恰好是下个节点的起点；始终按起点选中。
+            if !s.structured() {
+                s.flow.head = to;
+            }
             s.flow.reveal = true;
         }
         if let Some(p) = self.find().filter(|p| p.expanded) {
@@ -92,6 +103,11 @@ impl WorkspaceWindow {
                 s.flow.anchor = s.flow.head;
             }
             s.flow.close_search();
+            s.structured.hits.clear();
+            s.structured.matched_rows.clear();
+            if std::mem::take(&mut s.structured.filtered) {
+                s.refresh_grid();
+            }
         }
         self.modal = Modal::None;
         self.field = Default::default();
@@ -154,6 +170,15 @@ impl WorkspaceWindow {
             state(cx).remember(id);
         }
     }
+    /// 匹配方式是标签内偏好。重用通用面板的请求代次，旧的模糊结果不能覆盖精确查询。
+    pub(crate) fn toggle_tree_match(&self, id: TabId, cx: &mut Context<Self>) {
+        let s = tab_mut(cx, id).text_mut().unwrap();
+        s.structured.exact = !s.structured.exact;
+        let query = s.flow.query.clone();
+        if !query.is_empty() {
+            self.run_find(id, query, Some(false), false, cx);
+        }
+    }
     fn run_find(
         &self,
         id: TabId,
@@ -172,19 +197,26 @@ impl WorkspaceWindow {
                 s.flow.anchor = s.flow.head;
             }
             s.flow.clear_search();
+            s.structured.hits.clear();
+            s.structured.matched_rows.clear();
             if query.is_empty() {
+                s.structured.filtered = false;
+                s.refresh_grid();
                 return;
             }
             s.flow.query.clone_from(&query);
             s.flow.cancel = Default::default();
             let cancel = s.flow.cancel.clone();
+            let generation = s.flow.search_generation;
+            let file = std::rc::Rc::downgrade(&s.file);
+            let key = s.file.borrow().parse_key();
             let pending = cx.spawn(async move |_, cx| {
                 if debounce {
                     cx.background_executor()
                         .timer(Duration::from_millis(120))
                         .await;
                 }
-                let Some((text, blocks)) = cx.update(|cx| {
+                let Some((text, blocks, tree, table, exact)) = cx.update(|cx| {
                     let s = app(cx).sessions.get(&id)?.text()?;
                     let f = s.file.borrow();
                     let blocks = s.markdown(&f).map(|m| {
@@ -193,12 +225,30 @@ impl WorkspaceWindow {
                             .map(|b| b.source_range.start)
                             .collect::<Vec<_>>()
                     });
-                    Some((f.display(s.mode).text().to_owned(), blocks))
+                    if s.flow.search_generation != generation || f.parse_key() != key {
+                        return None;
+                    }
+                    let reading = s.mode == ViewMode::Reading;
+                    Some((
+                        f.display(s.mode).text().to_owned(),
+                        blocks,
+                        f.preview.tree.clone().filter(|_| reading),
+                        f.preview.table.clone().filter(|_| reading),
+                        s.structured.exact,
+                    ))
                 }) else {
                     return;
                 };
-                let Some((hits, items, query)) = cx
+                let Some((hits, items, query, structured_hits)) = cx
                     .background_spawn(async move {
+                        if let Some(doc) = tree {
+                            let (hits, ids) = doc.search(&text, &query, exact, &cancel)?;
+                            return Some((hits, vec![], query, ids));
+                        }
+                        if let Some(t) = table {
+                            let (hits, rows, starts) = t.search(&text, &query, &cancel)?;
+                            return Some((hits, rows, query, starts));
+                        }
                         // 命中和块按原文顺序递增，一次扫描映射到缩略轨，不在 UI 线程逐项二分。
                         let mut items = Vec::new();
                         let mut i = 0;
@@ -221,7 +271,7 @@ impl WorkspaceWindow {
                                 }
                             },
                         )?;
-                        Some((hits, items, query))
+                        Some((hits, items, query, vec![]))
                     })
                     .await
                 else {
@@ -231,11 +281,38 @@ impl WorkspaceWindow {
                     let Some(e) = state(cx).sessions.get_mut(&id) else {
                         return;
                     };
-                    let Some(s) = e.text_mut().filter(|s| s.flow.query == query) else {
+                    let Some(s) = e.text_mut().filter(|s| {
+                        s.flow.query == query
+                            && s.flow.search_generation == generation
+                            && file
+                                .upgrade()
+                                .is_some_and(|f| std::rc::Rc::ptr_eq(&s.file, &f))
+                            && s.file.borrow().parse_key() == key
+                    }) else {
                         return;
                     };
                     s.flow.pending = None;
                     s.flow.hit_items = items;
+                    s.structured.hits = structured_hits;
+                    if s.grid() {
+                        s.structured.matched_rows = std::mem::take(&mut s.flow.hit_items);
+                        s.refresh_grid();
+                    }
+                    if s.mode == ViewMode::Reading
+                        && let Some(doc) = &s.file.borrow().preview.tree
+                    {
+                        let p = &mut s.structured.projection;
+                        p.reveal(doc, &s.structured.hits);
+                        s.flow.hit_items = s
+                            .structured
+                            .hits
+                            .iter()
+                            .map(|&id| p.index(doc, id))
+                            .collect();
+                        if p.rows.len() != s.flow.list.item_count() {
+                            s.flow.list.reset(p.rows.len());
+                        }
+                    }
                     let n = hits.len();
                     s.flow.hits = hits;
                     if let Some(back) = jump

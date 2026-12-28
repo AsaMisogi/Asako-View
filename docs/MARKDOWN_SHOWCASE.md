@@ -1,7 +1,7 @@
 ---
-title: AsakoView v1.5.0 Markdown 渲染与交互全功能验收样例
+title: AsakoView v1.7.0 Markdown 渲染与交互全功能验收样例
 author: AsakoView Team
-version: 1.5.0
+version: 1.7.0
 tags:
   - Markdown
   - LaTeX
@@ -14,13 +14,13 @@ tags:
 [asako-logo]: ../assets/icon-small.png "AsakoView 图标"
 [asako-repo]: https://github.com/AsaMisogi/Asako-View "AsakoView GitHub 仓库"
 
-# AsakoView v1.5.0 Markdown 全面渲染测试文档
+# AsakoView v1.7.0 Markdown 全面渲染测试文档
 
-欢迎直接用 **AsakoView v1.5.0** 打开本文档[^intro]！本文档覆盖了本次全新支持与深度修复的所有 Markdown 语法、离线公式、离线图表、图片缩放、长代码折叠、HTML 容错及编辑辅助能力，纯离线开箱即可逐项验收[^guide]。
+欢迎直接用 **AsakoView v1.7.0** 打开本文档[^intro]！本文档覆盖了本次全新支持与深度修复的所有 Markdown 语法、离线公式、离线图表、图片缩放、长代码折叠、HTML 容错及编辑辅助能力，纯离线开箱即可逐项验收[^guide]。
 
 > [!TIP]
 > **建议这样测试本文档**：
-> 1. 尝试在浅色（Paper / Sepia）与深色（Obsidian / Midnight）主题之间切换，观察公式、Mermaid 图表、表格与提示块的自动配色适配；
+> 1. 选择 Paper、Sepia、Obsidian 或 Midnight，再切换浅色与深色。打开 **设置 → 外观与字体 → 新建自定义主题**，预览强调色变化，观察公式、Mermaid、表格与提示块如何跟随；
 > 2. 按 `Ctrl+E` 在「阅读模式」与「源码模式」间切换，体验 Markdown 快捷编辑格式栏与 8×10 网格与自定义行列插表；
 > 3. 纯浏览、展开/折叠代码块、拖动调整图片大小或切换主题时，顶部标签不会出现未保存圆点（完全非破坏性，绝不改写原文件）。
 
@@ -101,7 +101,7 @@ $$\frac{1}{$$
 
 ## 3. Mermaid 离线矢量图表
 
-所有图表均由内置纯 Rust `Merman` 引擎在本地毫秒级离线渲染，**不启动 WebView2、无需联网**，自动适配当前浅色/深色主题。点击任意图表可打开放大查看器，顶部可切换「源码 / 预览」或一键复制源码。
+图表由随程序压缩内置的 **Mermaid.js** 在本地排版。首次使用时会启动独立隐藏的系统 WebView2；它没有扩展权限，也不访问网络。静态 SVG 校验后由 resvg 与 GPUI 绘制，颜色跟随当前主题。点击任意图表可打开放大查看器，顶部可切换「源码 / 预览」或一键复制源码。
 
 ### 3.1 流程图（Flowchart）
 
@@ -110,7 +110,7 @@ flowchart LR
   A[打开 Markdown 文档] --> B{包含公式或图表？}
   B -->|否| C[零媒体初始化 · 极速直出]
   B -->|是| D[按需后台离线排版]
-  D --> E[RaTeX 公式 / Merman 图表]
+  D --> E[RaTeX 公式 / Mermaid.js 图表]
   E --> F[安全光栅化与 GPU 缓存]
   F --> G[GPUI 原生流畅渲染]
 ```
@@ -125,7 +125,10 @@ sequenceDiagram
   participant Q as 离线渲染队列
   U->>UI: 滚动至 Mermaid 图表
   UI->>Q: 提交按需渲染任务（去重）
-  Q-->>UI: 返回主题适配矢量纹理
+  participant M as 离线 Mermaid.js
+  Q->>M: 发送源码和当前配色
+  M-->>Q: 返回静态 SVG
+  Q-->>UI: 校验后渲染到当前倍率
   UI-->>U: 原生无缝呈现（支持点击放大）
 ```
 
@@ -170,7 +173,7 @@ pie showData
 
 ```mermaid
 mindmap
-  root((AsakoView v1.5))
+  root((AsakoView v1.7))
     标签体验
       浏览器自适应宽度
       Edge 垂直标签页
@@ -182,12 +185,12 @@ mindmap
     Markdown 升级
       脚注往返
       RaTeX 公式
-      Merman 图表
+      Mermaid.js 图表
 ```
 
 ```mermaid
 gantt
-  title v1.5.0 迭代里程碑
+  title 阅读器验收计划（示例）
   dateFormat YYYY-MM-DD
   section 底层架构
   Prefab工作区继承与扩展接口 :done, a1, 2026-12-24, 1d
@@ -197,7 +200,20 @@ gantt
   Markdown 全特性打通 :active, e1, after d1, 1d
 ```
 
-### 3.5 错误 Mermaid 诊断回退测试
+### 3.5 用流程图对照五类双视图
+
+```mermaid
+flowchart LR
+  A[共享文本] --> B[HTML 网页]
+  A --> C[SVG 画布]
+  A --> D[CSV 与 TSV 表格]
+  A --> E[CSS 色板与变量]
+  A --> F[JSON 与 XML 结构树]
+```
+
+试着在另一个标签打开 [SVG 图标](../assets/icon.svg)，用 `Ctrl+E` 在图形与源码之间切换，再回来检查本文。切换不应产生未保存标记。此示例使用正常阅读入口，开发用的 `smoke` 功能只在测试构建中启用。
+
+### 3.6 错误 Mermaid 诊断回退测试
 
 ```mermaid
 flowchart LR
@@ -244,7 +260,7 @@ flowchart LR
 | :--- | :---: | ---: | :---: | :--- | :---: | :--- |
 | 脚注引擎 | 居中对齐 | `0.1 ms` | `[^id]` \| 转义管道 | 按首次引用自动编号，支持多处引用精准返回原位[^intro] | ✅ 完成 | UniCase 匹配 |
 | 公式引擎 | 居中对齐 | `0.5 ms` | $\frac{a+b}{c}$ | 纯 Rust `RaTeX` 离线渲染，共享文字基线，支持中文 | ✅ 完成 | 零 WebView2 |
-| 图表引擎 | 居中对齐 | `4.5 ms` | `mermaid` | 纯 Rust `Merman` 离线渲染，浅深双主题自动适配 | ✅ 完成 | 点击可放大 |
+| 图表引擎 | 居中对齐 | 按需 | `mermaid` | 内置 Mermaid.js 离线排版，随昼夜色板更新 | ✅ 完成 | 点击可放大 |
 | 代码折叠 | 居中对齐 | `1.5 ms` | `min(8行, 38%)` | 短块直出，长块预览折叠，展开吸顶，搜索自动展开 | ✅ 完成 | 默认不抢纵轮 |
 
 ---
@@ -284,7 +300,7 @@ flowchart LR
 
 ```rust
 fn greet(name: &str) -> String {
-    format!("你好，{name}！欢迎体验 AsakoView v1.5.0")
+    format!("你好，{name}！欢迎体验 AsakoView v1.7.0")
 }
 ```
 
@@ -349,7 +365,7 @@ impl ReaderStats {
 
 ## 脚注定义区
 
-[^intro]: **AsakoView v1.5.0 Markdown 引擎**：基于纯 Rust 离线架构，保留 GPUI 原生高速滚动、划词选字与可撤销编辑体验，不引入常驻浏览器进程。点击右侧 `↩` 可精准回到你刚刚点击的那一处引用！
+[^intro]: **AsakoView v1.7.0 Markdown 引擎**：正文、选字与撤销由原生阅读器处理。RaTeX 离线绘制公式，Mermaid.js 只负责图表排版。点击右侧 `↩` 可精准回到你刚刚点击的那一处引用！
 
 [^guide]: **验证建议**：试着在「编辑模式」中选中任意文字，使用划词浮条或顶部快捷格式栏一键加粗、插链接、或通过 8×10 可视网格插入表格，然后按 `Ctrl+Z` 验证一步干净撤销。
 

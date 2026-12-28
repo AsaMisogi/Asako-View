@@ -1,4 +1,4 @@
-//! 不依赖主题名称。先按纸面亮度选取色相，再向当前墨色收敛，
+//! 不依赖主题名称。先按实际昼夜面选取色相，再向当前墨色收敛，
 //! 让用户主题也保有自己的色温；词法状态由 asakoview-text 跨行维护。
 use super::*;
 use asakoview_text::{HighlightState, SyntaxLang, TokenKind};
@@ -18,7 +18,7 @@ pub fn pigment(t: Theme, kind: TokenKind) -> Rgba {
     if let Some(value) = t.syntax[slot].checked_sub(1) {
         return rgb(value & 0xffffff);
     }
-    let dark = t.surface.r * 0.213 + t.surface.g * 0.715 + t.surface.b * 0.072 < 0.48;
+    let dark = t.is_dark;
     let (a, b) = match kind {
         Keyword | Markup => (0x91416d, 0xf2a8ca),
         String | Code => (0x38704e, 0x99d4a9),
@@ -118,7 +118,7 @@ impl WorkspaceWindow {
             self.notify(tr("请输入六位色值，例如 #38704E"), cx);
             return;
         };
-        let id = active_theme(cx, prefs(cx)).id.clone();
+        let id = active_theme(cx, prefs(cx)).syntax_key().to_owned();
         set_pref_leaf(cx, &format!("syntax_colors.{id}.{slot}"), rgb + 1);
         self.modal = Modal::Syntax(None);
         app(cx).save();
@@ -262,7 +262,7 @@ impl WorkspaceWindow {
                                 .text_color(t.accent)
                                 .child(tr("恢复默认配色"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let id = active_theme(cx, prefs(cx)).id.clone();
+                                    let id = active_theme(cx, prefs(cx)).syntax_key().to_owned();
                                     let entity = cx.entity_id();
                                     let a = state(cx);
                                     if let Some(name) = a.routing.scope(entity) {

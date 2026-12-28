@@ -1,37 +1,47 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
-  <title>AsakoView · 星笺</title>
+  <title>AsakoView · 双笺</title>
   <defs>
-    <!-- 墨紫底衬。外缘留透明区，不绘制依赖系统主题的投影。 -->
-    <linearGradient id="ink" x1=".2" y1="0" x2=".72" y2="1">
-      <stop stop-color="#504e6a"/><stop offset=".57" stop-color="#302d48"/><stop offset="1" stop-color="#201e35"/>
+    <linearGradient id="left-cover" gradientUnits="userSpaceOnUse" x1="17" y1="151" x2="119" y2="225">
+      <stop stop-color="#00a5bb"/>
+      <stop offset=".53" stop-color="#156eb6"/>
+      <stop offset="1" stop-color="#3043ac"/>
     </linearGradient>
-    <linearGradient id="rim" x2="0" y2="1">
-      <stop stop-color="#77738e"/><stop offset=".45" stop-color="#383550"/><stop offset="1" stop-color="#1b192f"/>
+    <radialGradient id="right-cover" gradientUnits="userSpaceOnUse" cx="156" cy="110" r="118">
+      <stop stop-color="#3d248f"/>
+      <stop offset=".37" stop-color="#4c30b0"/>
+      <stop offset=".71" stop-color="#6a40d8"/>
+      <stop offset="1" stop-color="#9057fa"/>
+    </radialGradient>
+    <linearGradient id="mint" gradientUnits="userSpaceOnUse" x1="40" y1="48" x2="101" y2="221">
+      <stop stop-color="#54edb8"/>
+      <stop offset=".29" stop-color="#0ad0ab"/>
+      <stop offset=".55" stop-color="#00b6b3"/>
+      <stop offset=".78" stop-color="#108bbe"/>
+      <stop offset="1" stop-color="#3866d2"/>
     </linearGradient>
-    <linearGradient id="mint" x1="0" y1="0" x2=".91" y2=".78">
-      <stop stop-color="#d7fff4"/><stop offset=".4" stop-color="#9df9df"/><stop offset=".79" stop-color="#61dbbd"/><stop offset="1" stop-color="#39bba8"/>
+    <linearGradient id="iris" gradientUnits="userSpaceOnUse" x1="193" y1="19" x2="142" y2="227">
+      <stop stop-color="#e1a4ff"/>
+      <stop offset=".22" stop-color="#b884ff"/>
+      <stop offset=".48" stop-color="#8d70ff"/>
+      <stop offset=".71" stop-color="#6968fc"/>
+      <stop offset="1" stop-color="#405cde"/>
     </linearGradient>
-    <linearGradient id="lilac" x1="1" y1="0" x2=".1" y2=".84">
-      <stop stop-color="#f9ebff"/><stop offset=".45" stop-color="#e2c4ff"/><stop offset="1" stop-color="#a082ec"/>
+    <linearGradient id="clip-mint">
+      <stop stop-color="#f3fffb"/>
+      <stop offset="1" stop-color="#abffe2"/>
     </linearGradient>
-    <linearGradient id="a" x2="1" y2=".12">
-      <stop stop-color="#56d7bc"/><stop offset="1" stop-color="#22787d"/>
-    </linearGradient>
-    <linearGradient id="b" x1="1" y1=".1" x2="0" y2="1">
-      <stop stop-color="#b69afc"/><stop offset="1" stop-color="#6648aa"/>
-    </linearGradient>
-    <linearGradient id="dawn" x1=".4" x2=".6" y2="1">
-      <stop stop-color="#fff"/><stop offset=".55" stop-color="#ffeafa"/><stop offset="1" stop-color="#ffabd9"/>
+    <linearGradient id="clip-lilac">
+      <stop stop-color="#fff1ff"/>
+      <stop offset="1" stop-color="#e2bcff"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#rim)"/>
-  <rect x="7.5" y="8" width="241" height="238" rx="56.5" fill="url(#ink)"/>
-  <!-- 两片向内回折的缎带。下层既是书封，也承担 V 的轮廓。 -->
-  <path fill="url(#a)" d="M34 103 Q34 96 41 98 L94 118 L124 201 Q124 206 119 203 C93 187 72 181 42 178 Q34 177 34 169Z"/>
-  <path fill="url(#b)" d="M222 103 Q222 96 215 98 L162 118 L132 201 Q132 206 137 203 C163 187 184 181 214 178 Q222 177 222 169Z"/>
-  <path fill="url(#mint)" d="M124 202 C111 176 89 159 59 149 Q52 147 52 139 V70 Q52 62 60 65 C99 79 124 106 124 141Z"/>
-  <path fill="url(#lilac)" d="M132 202 C145 176 167 159 197 149 Q204 147 204 139 V70 Q204 62 196 65 C157 79 132 106 132 141Z"/>
-  <path fill="#fff" opacity=".5" d="M52 90 V70 Q52 62 60 65 C99 79 124 106 124 141 C121 108 99 83 60 68 Q54 66 54 73Z M204 90 V70 Q204 62 196 65 C157 79 132 106 132 141 C135 108 157 83 196 68 Q202 66 202 73Z"/>
-  <!-- 领结的四角星置于页间留白，纵轴与书脊重合。 -->
-  <path fill="url(#dawn)" d="M126 36 Q128 30 130 36 C135 55 140 61 157 66 Q163 68 157 70 C140 75 135 81 130 100 Q128 106 126 100 C121 81 116 75 99 70 Q93 68 99 66 C116 61 121 55 126 36Z"/>
+  <!-- 书脊和画布四周都留空，不依赖桌面底色。 -->
+  <path fill="url(#left-cover)" d="M12 140V183C12 194 17 199 28 200C60 203 84 211 109 225Q114 228 116 228L119 215L41 117H26Q12 117 12 140Z"/>
+  <path fill="url(#right-cover)" d="M139 141Q151 88 226 76C238 74 244 79 244 91V183C244 194 239 199 228 200C196 203 172 211 147 225Q142 228 140 228L137 215Z"/>
+  <path fill="url(#mint)" d="M122 220V114C122 101 118 94 108 85C88 68 61 56 30 51Q12 48 12 65V140C12 153 17 159 30 162C74 172 104 192 116 228Q122 228 122 220Z"/>
+  <path fill="url(#iris)" d="M134 220V111C134 79 163 44 206 25Q223 17 220 36L207 126Q205 140 192 148C165 165 147 190 140 228Q134 228 134 220Z"/>
+  <path fill="#fff" opacity=".22" d="M12 79V65Q12 48 30 51C61 56 88 68 108 85C118 94 122 101 122 114C121 102 116 94 107 87C88 72 61 59 30 54Q13 51 12 68ZM134 117V111C134 79 163 44 206 25Q223 17 220 36L216 64L218 36Q220 21 206 28C163 48 135 83 134 117Z"/>
+  <!-- 两枚发夹，也是两行文字。 -->
+  <rect fill="url(#clip-mint)" x="35" y="84" width="61" height="16" rx="8" transform="rotate(20 43 92)"/>
+  <rect fill="url(#clip-lilac)" x="35" y="115" width="47" height="16" rx="8" transform="rotate(20 43 123)"/>
 </svg>

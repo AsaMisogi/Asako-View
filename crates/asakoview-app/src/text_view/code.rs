@@ -170,7 +170,7 @@ impl Painter<'_> {
                 .px_2()
                 .text_color(t.ink)
                 .text_size(ui_size(12.))
-                .child(tr("图表超过 128 KiB，已显示源码"))
+                .child(tr("图表超过 1 MiB，已显示源码"))
         });
         let copy = if mermaid && !oversized {
             let asset = self.asset(

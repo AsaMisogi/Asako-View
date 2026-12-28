@@ -6,6 +6,7 @@ mod components_page;
 pub(crate) mod context;
 pub(crate) mod market_page;
 mod settings;
+pub(crate) mod studio;
 pub(crate) mod workbench;
 use gpui::Stateful;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
@@ -96,6 +97,7 @@ impl HudState {
     pub fn zooming(&self, id: TabId) -> bool {
         self.badge == Some(id) && self.until.is_some()
     }
+    #[cfg(feature = "smoke")]
     pub fn badge_opacity(&self) -> f32 {
         self.badge_alpha.value()
     }
@@ -178,8 +180,8 @@ impl<'a> Menu<'a> {
         let t = self.theme;
         let item = self
             .entry(label, glyph, cx)
-            .when(
-                app(cx).test && matches!(cmd, Cmd::Hud(_) | Cmd::FindSelection),
+            .map(smoke_ui!(
+                app(cx).isolated() && matches!(cmd, Cmd::Hud(_) | Cmd::FindSelection),
                 |r| {
                     r.relative()
                         .child(self.owner.probe_exact(if cmd == Cmd::FindSelection {
@@ -188,7 +190,7 @@ impl<'a> Menu<'a> {
                             smoke::MENU_HUD
                         }))
                 },
-            )
+            ))
             .cursor_pointer()
             .hover(move |d| d.bg(t.soft).text_color(t.accent))
             .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
@@ -391,7 +393,7 @@ impl WorkspaceWindow {
         let c = prefs(cx);
         let a = self.theme_anchor.get();
         let dims = w.viewport_size();
-        let width = px(264. * c.ui_font_scale.max(1.));
+        let width = px(288. * c.ui_font_scale.max(1.)).min(dims.width - px(16.));
         let top = if self.header(cx) > 36. {
             a.bottom() + px(7.)
         } else {
@@ -407,21 +409,12 @@ impl WorkspaceWindow {
             .id("theme-options")
             .max_h(dims.height - top - px(82.))
             .overflow_y_scroll()
-            .child(
-                setting(tr("跟随系统主题"))
-                    .px(px(10.))
-                    .flex_none()
-                    .h(px(38.))
-                    .child(
-                        self.switch(true, Cmd::FollowSystemTheme, c.follow_system_theme, cx)
-                            .when(app(cx).test, |r| r.child(self.probe(smoke::SYSTEM_THEME))),
-                    ),
-            )
+            .child(self.appearance_policy(true, true, cx))
             .child(divider(t).mb(px(4.)));
         for (i, swatch) in app(cx).mods.themes.iter().enumerate() {
             let cmd = theme_command(&swatch.id, cx);
-            let selected = current.id == swatch.id;
-            let colors = swatch.colors;
+            let selected = c.theme_id == swatch.id;
+            let colors = swatch.face(current.is_dark);
             let dots = [colors.canvas, colors.surface, colors.accent].map(|color| {
                 div()
                     .size(px(13.))
@@ -434,9 +427,9 @@ impl WorkspaceWindow {
             list = list.child(
                 row()
                     .id(("choose-theme", i))
-                    .when(app(cx).test && swatch.id == "sepia", |r| {
+                    .map(smoke_ui!(app(cx).isolated() && swatch.id == "sepia", |r| {
                         r.relative().child(self.probe(smoke::SEPIA))
-                    })
+                    }))
                     .h(px(38.))
                     .flex_none()
                     .gap(px(9.))
@@ -454,7 +447,7 @@ impl WorkspaceWindow {
                             .truncate()
                             .child(swatch.name.clone()),
                     )
-                    .when(i >= 4, |r| {
+                    .when(swatch.origin == Origin::Plugin, |r| {
                         r.child(
                             mono(cx)
                                 .text_size(ui_size(11.))
@@ -497,9 +490,9 @@ impl WorkspaceWindow {
     /// 避免翻页的同时又触发看图缩放或 PDF 连续滚动。点击仍使用 Ctrl+G 的原入口。
     pub(crate) fn page_counter(&self, id: TabId, control: Stateful<Div>, cx: &Cx) -> Stateful<Div> {
         control
-            .when(app(cx).test, |r| {
+            .map(smoke_ui!(app(cx).isolated(), |r| {
                 r.relative().child(self.probe_exact(smoke::HUD_COUNTER))
-            })
+            }))
             .tooltip(|_, cx| {
                 cx.new(|_| Tip::action(tr("点击页码跳转，滚轮翻页|Ctrl+G")))
                     .into()
@@ -993,7 +986,7 @@ impl WorkspaceWindow {
                     .left(px(3. + 15. * v))
                     .size(px(15.))
                     .rounded_full()
-                    .bg(rgb(0xffffff))
+                    .bg(on_color(mix(mix(t.line, t.muted, 0.46), t.accent, v)))
                     .shadow_sm(),
             )
     }
@@ -1218,9 +1211,9 @@ impl WorkspaceWindow {
                     cx,
                 )
                 .w(px(slot))
-                .when(app(cx).test, |r| {
+                .map(smoke_ui!(app(cx).isolated(), |r| {
                     r.relative().child(self.probe(smoke::COLLAPSE))
-                }),
+                })),
             );
         }
         row()
@@ -1254,7 +1247,6 @@ impl WorkspaceWindow {
                     (tr("单页"), Layout(PageLayoutMode::Single)),
                     (tr("双页"), Layout(PageLayoutMode::Double)),
                 ],
-                smoke::DOUBLE,
             ),
             (
                 tr("双页顺序"),
@@ -1263,7 +1255,6 @@ impl WorkspaceWindow {
                     (tr("左 1 右 2"), Order(SpreadOrder::LeftToRight)),
                     (tr("左 2 右 1"), Order(SpreadOrder::RightToLeft)),
                 ],
-                smoke::RTL,
             ),
             (
                 tr("翻阅方式"),
@@ -1272,13 +1263,10 @@ impl WorkspaceWindow {
                     (tr("连续滚动"), Scroll(ScrollMode::Continuous)),
                     (tr("传统切页"), Scroll(ScrollMode::Paged)),
                 ],
-                smoke::PAGED,
             ),
         ];
         let mut first = true;
-        for ((title, current, options, probe), track) in
-            choices.into_iter().zip(&self.ui.page_choices)
-        {
+        for ((title, current, options), track) in choices.into_iter().zip(&self.ui.page_choices) {
             if compact && !self.supports(current, cx) {
                 continue;
             }
@@ -1312,9 +1300,16 @@ impl WorkspaceWindow {
                             if index == 1 { phase } else { 1. - phase },
                         ))
                         .when(on, |r| r.font_weight(FontWeight::SEMIBOLD))
-                        .when(compact && index == 1 && app(cx).test, |r| {
-                            r.relative().child(self.probe(probe))
-                        }),
+                        .map(smoke_ui!(
+                            compact && index == 1 && app(cx).isolated(),
+                            |r| {
+                                r.relative().child(self.probe(match current {
+                                    Layout(_) => smoke::DOUBLE,
+                                    Order(_) => smoke::RTL,
+                                    _ => smoke::PAGED,
+                                }))
+                            }
+                        )),
                 );
             }
             if !first && !compact {
@@ -1397,14 +1392,13 @@ impl WorkspaceWindow {
                     .h(px(22.))
                     .flex_none(),
             );
-            for (label, glyph, key, cmd, on, probe) in [
+            for (label, glyph, key, cmd, on) in [
                 (
                     tr("适配宽度"),
                     "width",
                     "Ctrl+1",
                     Fit(true),
                     s.fitted == Some(true),
-                    Some(smoke::FIT_WIDTH),
                 ),
                 (
                     tr("适配整页"),
@@ -1412,7 +1406,6 @@ impl WorkspaceWindow {
                     "Ctrl+2",
                     Fit(false),
                     s.fitted == Some(false),
-                    None,
                 ),
                 (
                     tr("实际大小 100%"),
@@ -1420,7 +1413,6 @@ impl WorkspaceWindow {
                     "Ctrl+0",
                     Zoom(1.),
                     s.fitted.is_none() && s.view.zoom() == 1.,
-                    Some(smoke::ACTUAL),
                 ),
             ] {
                 let icon_id = anim::IconId("view", glyph, 0);
@@ -1450,9 +1442,17 @@ impl WorkspaceWindow {
                             .bg(t.chrome)
                             .child(key),
                     )
-                    .when_some(probe.filter(|_| app(cx).test), |r, i| {
-                        r.relative().child(self.probe(i))
-                    })
+                    .map(smoke_ui!(
+                        app(cx).isolated() && !matches!(cmd, Fit(false)),
+                        |r| {
+                            let key = if matches!(cmd, Fit(true)) {
+                                smoke::FIT_WIDTH
+                            } else {
+                                smoke::ACTUAL
+                            };
+                            r.relative().child(self.probe(key))
+                        }
+                    ))
                     .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)));
                 body = body.child(self.icon_events(item, icon_id, cx));
             }
@@ -1624,6 +1624,8 @@ impl WorkspaceWindow {
                 "",
             ),
             (ThemeMenu, tr("切换主题"), "theme", ""),
+            (ThemeMode(Some(false)), tr("浅色"), "theme light", ""),
+            (ThemeMode(Some(true)), tr("深色"), "theme dark", ""),
             (
                 FollowSystemTheme,
                 if self.preferences(cx).follow_system_theme {
@@ -1826,12 +1828,16 @@ impl WorkspaceWindow {
             .filter(|(cmd, ..)| self.supports(*cmd, cx))
             .map(|(cmd, label, tag, key)| (cmd, label.to_string(), tag, key))
             .collect();
-        for (i, t) in app(cx).mods.themes.iter().enumerate() {
+        for t in &app(cx).mods.themes {
             items.push((
                 theme_command(&t.id, cx),
                 t.name.clone(),
                 tr("主题 theme asakoview"),
-                if i >= 4 { "Mod" } else { "" },
+                if t.origin == Origin::Plugin {
+                    "Mod"
+                } else {
+                    ""
+                },
             ));
         }
         if self.placement.is_some() {
@@ -1880,7 +1886,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let live = mode == Paint::Live;
         let mut list = sheet_panel(t, live)
-            .when(app(cx).test, |r| r.child(self.probe(smoke::PALETTE)))
+            .map(smoke_ui!(app(cx).isolated(), |r| r.child(self.probe(smoke::PALETTE))))
             .w(px(508.))
             .p(px(7.))
             .child(

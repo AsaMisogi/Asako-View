@@ -210,8 +210,8 @@ mod windows {
     fn image_keys() -> impl Iterator<Item = (String, &'static str, &'static str)> {
         DocumentKind::EXTENSIONS
             .iter()
-            .filter(|(kind, _)| *kind == DocumentKind::Image)
             .flat_map(|(_, exts)| exts.iter())
+            .filter(|ext| crate::picture::candidate(std::path::Path::new(&format!("image.{ext}"))))
             .flat_map(|ext| {
                 [
                     ("Edit", "通过AsakoView编辑", "--edit-image"),
@@ -687,13 +687,13 @@ fn mark(selected: bool, t: Theme) -> Div {
         .border_color(if selected { t.accent } else { t.muted })
         .when(selected, |d| {
             d.bg(t.accent)
-                .child(icon("check", 12.).text_color(t.elevated))
+                .child(icon("check", 12.).text_color(t.on_accent()))
         })
 }
 impl WorkspaceWindow {
     #[cfg(windows)]
     fn set_image_menu(&mut self, enable: bool, grouped: bool, cx: &mut Cx) {
-        if self.associations.loading || app(cx).test {
+        if self.associations.loading || app(cx).isolated() {
             return;
         }
         self.associations.loading = true;
@@ -712,7 +712,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn refresh_associations(&mut self, cx: &mut Cx) {
-        if self.associations.loading || app(cx).test {
+        if self.associations.loading || app(cx).isolated() {
             return;
         }
         self.associations.loading = true;
@@ -740,7 +740,7 @@ impl WorkspaceWindow {
         }
     }
     fn register_types(&mut self, exts: Vec<Ext>, cx: &mut Cx) {
-        if app(cx).test || exts.is_empty() || self.associations.loading {
+        if app(cx).isolated() || exts.is_empty() || self.associations.loading {
             return;
         }
         self.associations.loading = true;
@@ -774,7 +774,7 @@ impl WorkspaceWindow {
     }
     #[cfg(windows)]
     fn unregister_types(&mut self, cx: &mut Cx) {
-        if app(cx).test || self.associations.loading {
+        if app(cx).isolated() || self.associations.loading {
             return;
         }
         self.associations.confirm_remove = false;
@@ -887,7 +887,7 @@ impl WorkspaceWindow {
                 button(false, label, false, cx)
                     .border_1()
                     .border_color(t.line)
-                    .when(!all_types, |d| d.bg(t.accent).text_color(t.elevated))
+                    .when(!all_types, |d| d.bg(t.accent).text_color(t.on_accent()))
                     .when(!active, |d| d.opacity(0.55))
                     .when(active, |d| {
                         d.cursor_pointer()

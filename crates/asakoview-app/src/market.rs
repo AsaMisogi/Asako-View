@@ -493,7 +493,7 @@ fn plugin_root(a: &AppState) -> Result<&Path> {
             && !a.blocked()
             && !a.mods.loading
             && a.mods.cleaning.is_empty()
-            && (!a.test || a.extensions_test),
+            && (!a.isolated() || a.testing_extensions()),
         tr("插件列表已改变，请重试")
     );
     a.data_dir
@@ -511,7 +511,7 @@ impl WorkspaceWindow {
     /// 即便上次粘贴的是仓库地址，自动刷新也不把它当作用户新提交的请求。
     pub fn auto_refresh_market(&mut self, cx: &mut Context<Self>) {
         let a = app(cx);
-        if a.test || !a.config.market_auto_refresh || self.market.discovering {
+        if a.isolated() || !a.config.market_auto_refresh || self.market.discovering {
             return;
         }
         let installed = !a.mods.catalog.installed.is_empty();
@@ -522,7 +522,7 @@ impl WorkspaceWindow {
     }
 
     pub fn explore(&mut self, cx: &mut Context<Self>) {
-        if !self.market.can_explore() || app(cx).test {
+        if !self.market.can_explore() || app(cx).isolated() {
             return;
         }
         let query = self.field.value.trim();
@@ -559,7 +559,7 @@ impl WorkspaceWindow {
     }
 
     fn start_discovery(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        if !self.market.can_explore() || app(cx).test {
+        if !self.market.can_explore() || app(cx).isolated() {
             return;
         }
         let query = self.field.value.trim().to_owned();
@@ -644,7 +644,7 @@ impl WorkspaceWindow {
     }
 
     pub fn import_plugin(&mut self, folder: bool, cx: &mut Context<Self>) {
-        if self.market.busy || app(cx).test {
+        if self.market.busy || app(cx).isolated() {
             return;
         }
         let prompt = if folder {

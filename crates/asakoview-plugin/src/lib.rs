@@ -30,43 +30,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub struct Theme {
-    pub id: String,
-    pub name: String,
-    pub colors: [u32; 9],
-}
-impl Theme {
-    fn parse(source: &str) -> Result<Self> {
-        let table = source.parse::<toml::Table>()?;
-        let string = |key: &str| {
-            table
-                .get(key)
-                .and_then(toml::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .with_context(|| format!("缺少主题字段 {key}"))
-        };
-        let mut colors = [0; 9];
-        for (i, key) in [
-            "canvas", "chrome", "surface", "elevated", "line", "ink", "muted", "accent", "soft",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let value = string(key)?;
-            let hex = value.strip_prefix('#').unwrap_or(value);
-            ensure!(
-                hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-                "{key} 应为 #RRGGBB"
-            );
-            colors[i] = u32::from_str_radix(hex, 16)?;
-        }
-        Ok(Self {
-            id: string("id")?.into(),
-            name: string("name")?.into(),
-            colors,
-        })
-    }
-}
+mod theme;
+pub use theme::Theme;
 
 /// 贡献彼此独立；同一个插件可以同时提供主题、脚本和多个视图。
 pub struct Installed {
@@ -328,7 +293,8 @@ impl Catalog {
         );
         if let Some(t) = item.theme() {
             ensure!(
-                !["paper", "sepia", "obsidian", "midnight"].contains(&t.id.as_str())
+                !t.id.starts_with("custom:")
+                    && !["paper", "sepia", "obsidian", "midnight"].contains(&t.id.as_str())
                     && !others.any(|other| other.theme().is_some_and(|x| x.id == t.id)),
                 "重复的主题 ID"
             );

@@ -21,6 +21,8 @@ struct Edit {
     removed: String,
     removed_endings: Vec<LineEnding>,
     inserted: String,
+    // 离散修改（例如逐行插列）重放时也要恢复夹在修改之间的原始行尾。
+    inserted_endings: Vec<LineEnding>,
     before: u64,
     after: u64,
 }
@@ -235,6 +237,51 @@ impl TextBuffer {
         self.merging = false;
     }
     fn edit(&mut self, range: Range<usize>, text: &str, merge: bool) -> bool {
+        self.edit_with_endings(range, text, merge, Vec::new())
+    }
+
+    /// 按源码顺序拼成一次替换。未改区间直接借用原文，并复制其物理行尾；
+    /// 不能对十万行逐次调用 replace（会反复平移后缀并产生十万次撤销）。
+    pub fn replace_parts(&mut self, parts: &[(Range<usize>, String)]) -> bool {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return false;
+        };
+        let mut at = first.0.start;
+        let mut text = String::new();
+        let mut endings = Vec::new();
+        let mixed = self
+            .mixed
+            .as_ref()
+            .and_then(|(default, rows)| Some((*default, rows.snapshot()?)));
+        for (range, value) in parts {
+            let Some(gap) = self.text.get(at..range.start) else {
+                return false;
+            };
+            if self.text.get(range.clone()).is_none() {
+                return false;
+            }
+            text.push_str(gap);
+            text.push_str(value);
+            if let Some((default, rows)) = &mixed {
+                endings.extend_from_slice(&rows[self.line_of(at)..self.line_of(range.start)]);
+                let count = normalize(value).matches('\n').count();
+                let row = self.line_of(range.start);
+                let keep = count.min(self.line_of(range.end) - row);
+                endings.extend_from_slice(&rows[row..row + keep]);
+                endings.extend(std::iter::repeat_n(*default, count - keep));
+            }
+            at = range.end;
+        }
+        self.edit_with_endings(first.0.start..last.0.end, &text, false, endings)
+    }
+
+    fn edit_with_endings(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        merge: bool,
+        inserted_endings: Vec<LineEnding>,
+    ) -> bool {
         let Some(old) = self.text.get(range.clone()) else {
             return false;
         };
@@ -245,13 +292,14 @@ impl TextBuffer {
         self.serial += 1;
         let mut edit = Edit {
             removed_endings: vec![],
+            inserted_endings,
             start: range.start,
             removed: old.to_owned(),
             inserted,
             before: self.revision,
             after: self.serial,
         };
-        edit.removed_endings = self.apply(range, &edit.inserted, None);
+        edit.removed_endings = self.apply(range, &edit.inserted, Some(&edit.inserted_endings));
         self.revision = self.serial;
         self.redo.clear();
         if !(merge && self.merging && self.undo.last_mut().is_some_and(|prev| prev.merge(&edit))) {
@@ -281,7 +329,7 @@ impl TextBuffer {
         self.apply(
             edit.start..edit.start + edit.removed.len(),
             &edit.inserted,
-            None,
+            Some(&edit.inserted_endings),
         );
         self.revision = edit.after;
         self.undo.push(edit);

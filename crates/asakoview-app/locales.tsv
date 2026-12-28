@@ -1529,7 +1529,7 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 文件不存在	檔案不存在	File not found	ファイルが見つかりません
 正在排版…	正在排版…	Rendering…	描画中…
 限制 Markdown 图片预览高度（38%）	限制 Markdown 圖片預覽高度（38%）	Limit Markdown image height to 38%	Markdown 画像の高さを 38% に制限
-图表超过 128 KiB，已显示源码	圖表超過 128 KiB，已顯示原始碼	Diagram exceeds 128 KiB. Showing source.	図が 128 KiB を超えるためソースを表示します
+图表超过 1 MiB，已显示源码	圖表超過 1 MiB，已顯示原始碼	Diagram exceeds 1 MiB. Showing source.	図が 1 MiB を超えるためソースを表示します
 背景	背景	Background	背景
 右旋	右旋	Rotate R	右回転
 左旋	左旋	Rotate L	左回転
@@ -1650,3 +1650,129 @@ EPUB 缺少章节：{}	EPUB 缺少章節：{}	Missing EPUB chapter: {}	EPUB の�
 切换阅读引擎	切換閱讀引擎	Switch reader	リーダーを切り替え
 请先保存标注，再切换阅读引擎。	請先儲存標註，再切換閱讀引擎。	Save annotations before switching readers.	注釈を保存してからリーダーを切り替えてください。
 排版失败，可在阅读设置中改用原生引擎：{e:#}	排版失敗，可在閱讀設定中改用原生引擎：{e:#}	Layout failed. Try the native engine in Reading settings: {e:#}	組版できません。閲覧設定で内蔵リーダーをお試しください：{e:#}
+曜石 Obsidian	曜石 Obsidian	Obsidian	黒曜石
+深夜 Midnight	深夜 Midnight	Midnight	深夜
+浅色	淺色	Light	ライト
+深色	深色	Dark	ダーク
+手动深色	手動深色	Manual dark mode	手動ダークモード
+临时回退	暫時回退	Temporary fallback	一時的な代替
+继承	繼承	Inherited	継承
+覆盖	覆寫	Override	上書き
+主题工作室	主題工作室	Theme studio	テーマスタジオ
+主题已保存	主題已儲存	Theme saved	テーマを保存しました
+主题已导出	主題已匯出	Theme exported	テーマを書き出しました
+使用它的工作区将恢复继承。	使用它的工作區將恢復繼承。	Workspaces using this theme will inherit the default theme.	このテーマを使うワークスペースは既定のテーマを継承します。
+删除	刪除	Delete	削除
+删除主题「{name}」？	刪除主題「{name}」？	Delete “{name}”?	テーマ「{name}」を削除しますか？
+副本	副本	Copy	コピー
+同名主题文件已存在，请指定完整文件名	同名主題檔案已存在，請指定完整檔名	A theme file with this name exists. Enter the full filename.	同名のテーマファイルがあります。拡張子を含めて指定してください。
+夜间配色	夜間配色	Dark colors	夜の配色
+对比度	對比度	Contrast	コントラスト
+导入…	匯入…	Import…	読み込む…
+导出…	匯出…	Export…	書き出す…
+导入主题（JSON / TOML）	匯入主題（JSON / TOML）	Import theme (JSON / TOML)	テーマを読み込む（JSON / TOML）
+导出主题（JSON / TOML）	匯出主題（JSON / TOML）	Export theme (JSON / TOML)	テーマを書き出す（JSON / TOML）
+强调色	強調色	Accent	アクセント
+我的配色	我的配色	My colors	マイカラー
+文字与强调	文字與強調	Text & accents	文字とアクセント
+新建自定义主题	新增自訂主題	New custom theme	カスタムテーマを作成
+无法导入主题：{e:#}	無法匯入主題：{e:#}	Could not import theme: {e:#}	テーマを読み込めません：{e:#}
+无法导出主题：{e:#}	無法匯出主題：{e:#}	Could not export theme: {e:#}	テーマを書き出せません：{e:#}
+日间配色	日間配色	Light colors	昼の配色
+柔和高亮	柔和醒目提示	Highlight	ハイライト
+次文	次要文字	Muted	補助文字
+浮层	浮層	Overlay	ポップアップ
+画布	畫布	Canvas	キャンバス
+纸面	紙面	Paper	紙面
+背景层级	背景層級	Backgrounds	背景
+请使用 .json 或 .toml 扩展名	請使用 .json 或 .toml 副檔名	Use the .json or .toml extension.	拡張子は .json または .toml にしてください。
+请先保存或取消另一窗口中的主题草稿	請先儲存或取消另一視窗中的主題草稿	Save or cancel the theme draft in the other window first.	別のウィンドウで編集中のテーマを先に保存またはキャンセルしてください。
+请填写主题名称	請填寫主題名稱	Enter a theme name.	テーマ名を入力してください。
+边框	邊框	Border	境界線
+重命名	重新命名	Rename	名前の変更
+重置当前面	重設目前配色	Reset this palette	この配色をリセット
+顶栏	頂端列	Top bar	上部バー
+设置暂时无法写入，请先导出主题	設定暫時無法寫入，請先匯出主題	Settings are read-only. Export the theme first.	設定を書き込めません。先にテーマを書き出してください。
+树形	樹狀	Tree	ツリー
+仅更改扩展名，保留原分隔符和内容	僅變更副檔名，保留原分隔符號和內容	Only the extension changes. Delimiter and content are kept.	拡張子のみ変更し、元の区切り文字と内容を保持します
+正在解析…	正在解析…	Parsing…	解析中…
+第 {} 行，第 {} 列 · {}　定位源码	第 {} 行，第 {} 欄 · {}　定位原始碼	Line {}, column {} · {}   Go to source	{} 行 {} 列 · {}　ソースへ
+{} 行 · {} 列	{} 列 · {} 欄	{} rows · {} columns	{} 行 · {} 列
+{} 个节点	{} 個節點	{} nodes	{} ノード
+分隔符	分隔符號	Delimiter	区切り
+首行表头	首列標題	Header row	先頭行を見出しに
+上插行	上方插入列	Row above	上に行を挿入
+下插行	下方插入列	Row below	下に行を挿入
+删行	刪除列	Delete row	行を削除
+左插列	左側插入欄	Column left	左に列を挿入
+右插列	右側插入欄	Column right	右に列を挿入
+删列	刪除欄	Delete column	列を削除
+引号异常	引號異常	Invalid quoting	引用符が不正です
+列数不一致	欄數不一致	Inconsistent column count	列数が一致しません
+第 {} 行 · {}　定位源码	第 {} 行 · {}　定位原始碼	Line {} · {}   Go to source	{} 行 · {}　ソースへ
+文档已变化，未应用排版	文件已變更，未套用排版	Document changed. Formatting skipped.	文書が変更されたため、整形を適用しませんでした
+折叠全部	全部摺疊	Collapse all	すべて折りたたむ
+1 层	1 層	1 level	1 階層
+2 层	2 層	2 levels	2 階層
+3 层	3 層	3 levels	3 階層
+格式化	格式化	Format	整形
+压缩	壓縮	Minify	圧縮
+复制值	複製值	Copy value	値をコピー
+复制路径	複製路徑	Copy path	パスをコピー
+定位源码	定位原始碼	Go to source	ソースへ
+结构过深或节点过多	結構過深或節點過多	Depth or node limit exceeded	階層またはノード数の上限を超えました
+排版结果过大	排版結果過大	Formatted output exceeds the size limit	整形後のサイズが大きすぎます
+需要带双引号的键	需要雙引號括住的鍵	Expected a double-quoted key	二重引用符付きのキーが必要です
+字符串未闭合或转义无效	字串未閉合或跳脫無效	Unterminated string or invalid escape	文字列が閉じていないかエスケープが不正です
+数字格式错误	數字格式錯誤	Invalid number	数値の形式が不正です
+需要 JSON 值	需要 JSON 值	Expected a JSON value	JSON 値が必要です
+需要逗号或结束括号	需要逗號或結束括號	Expected a comma or closing bracket	カンマまたは閉じ括弧が必要です
+键后需要冒号	鍵後需要冒號	Expected a colon after the key	キーの後にコロンが必要です
+根节点后有多余内容	根節點後有多餘內容	Unexpected content after the root	ルートの後に余分な内容があります
+XML 标签或属性无效	XML 標籤或屬性無效	Invalid XML tag or attribute	XML タグまたは属性が不正です
+不允许 DTD 或外部实体	不允許 DTD 或外部實體	DTDs and external entities are disabled	DTD と外部実体は使用できません
+无效的 XML 实体或文本	無效的 XML 實體或文字	Invalid XML entity or text	XML の実体またはテキストが不正です
+只看命中行	只看符合列	Matching rows only	一致する行のみ
+精确匹配	精確比對	Exact match	完全一致
+没有匹配项	沒有符合項目	No matches	一致する項目はありません
+编辑副本	編輯副本	Edit a copy	コピーを編集
+变量	變數	Variables	変数
+此预览需要 WebView2 运行时，仍可编辑和保存源码	此預覽需要 WebView2 執行階段，仍可編輯和儲存原始碼	WebView2 Runtime is required for this preview. You can still edit and save the source.	プレビューには WebView2 ランタイムが必要です。ソースの編集と保存は引き続き可能です。
+调色	調色	Adjust color	色を調整
+调色板	調色盤	Palette	パレット
+动态颜色	動態色彩	Dynamic colors	動的な色
+关联网页	關聯網頁	Link page	ページを関連付け
+脚本：关	指令碼：關	Scripts: off	スクリプト：オフ
+脚本：开	指令碼：開	Scripts: on	スクリプト：オン
+联网：关	網路：關	Network: off	ネット接続：オフ
+联网：开	網路：開	Network: on	ネット接続：オン
+没有匹配的内容	沒有符合的內容	No matching content	該当する内容がありません
+请先保存文件以确定项目根目录	請先儲存檔案以確定專案根目錄	Save the file to set its project root.	プロジェクトのルートを決めるにはファイルを保存してください。
+请选择 HTML 网页	請選擇 HTML 網頁	Choose an HTML page.	HTML ページを選択してください。
+全部展开	全部展開	Expand all	すべて展開
+全部折叠	全部摺疊	Collapse all	すべて折りたたむ
+使用频率	使用頻率	Most used	使用頻度
+适应页面	符合頁面	Fit page	全体表示
+搜索	搜尋	Search	検索
+网页：关	網頁：關	Page: off	ページ：オフ
+网页：开	網頁：開	Page: on	ページ：オン
+网页未引用此样式表，已在预览中追加	網頁未引用此樣式表，已在預覽中加入	Page does not link this stylesheet. Added for preview only.	参照されていないスタイルシートをプレビューにのみ追加しました。
+未定义	未定義	Undefined	未定義
+未找到同目录网页	同一目錄中找不到網頁	No pages in this folder	同じフォルダーにページがありません
+无法读取关联网页	無法讀取關聯網頁	Could not read the linked page.	関連ページを読み込めません。
+无法解析静态 SVG	無法解析靜態 SVG	Invalid or unsupported static SVG	静的 SVG を解析できません
+向右旋转	向右旋轉	Rotate right	右に回転
+向左旋转	向左旋轉	Rotate left	左に回転
+项目根目录	專案根目錄	Project root	プロジェクトルート
+项目根目录必须包含网页	專案根目錄必須包含網頁	The project root must contain the page.	ページを含むプロジェクトルートを選択してください。
+选择 HTML 文件…	選擇 HTML 檔案…	Choose HTML file…	HTML ファイルを選択…
+选择器	選擇器	Selectors	セレクター
+循环引用	循環參照	Circular reference	循環参照
+颜色	色彩	Colors	色
+已引用	已引用	Linked	参照あり
+由页面上下文决定	由頁面上下文決定	Resolved by the page	ページに依存
+原值	原值	Original	元の値
+源码顺序	原始碼順序	Source order	ソース順
+作用域 / 解析值	範圍 / 解析值	Scope / resolved value	スコープ / 解決値
+SVGZ 只能作为压缩图片打开	SVGZ 只能作為壓縮圖片開啟	SVGZ can only be opened as a compressed image.	SVGZ は圧縮画像としてのみ開けます。
+引用位置	引用位置	References	参照箇所

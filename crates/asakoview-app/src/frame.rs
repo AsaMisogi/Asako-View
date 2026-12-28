@@ -153,6 +153,7 @@ impl Frame {
 pub use crate::tray::native as hwnd;
 /// 原生冒烟用当前工作区验证外扩后允许的最小平移。
 #[cfg(windows)]
+#[cfg(feature = "smoke")]
 pub(crate) fn unclipped_origin(
     w: &Window,
     before: (i32, i32),

@@ -1,4 +1,4 @@
-//! 离线、无窗口的 Markdown 媒体后端。仅在调用时初始化引擎；应在后台线程执行。
+//! 离线公式排版与静态 SVG 边界。图表宿主留在应用层，文本库不依赖桌面或浏览器。
 //! 图与公式的缓存分别由源码、主题和字号决定，错误也属于当前修订，不要覆盖原文。
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_types::{color::Color, math_style::MathStyle};
@@ -8,8 +8,8 @@ use std::fmt;
 pub const LICENSES: &str = concat!(
     "RaTeX 0.1.16\n",
     include_str!("../licenses/RaTeX-MIT.txt"),
-    "\nMerman 0.14.0\n",
-    include_str!("../licenses/Merman-MIT.txt"),
+    "\n",
+    include_str!("../licenses/Mermaid-MIT.txt"),
     "\n",
     include_str!("../licenses/FONT_NOTICE.txt"),
     "\n",
@@ -184,7 +184,8 @@ impl DiagramPalette {
     }
 }
 
-fn check_diagram(source: &str) -> Result<(), RenderError> {
+/// 在分配渲染任务、启动任何浏览器进程之前检查源码。
+pub fn check_diagram(source: &str) -> Result<(), RenderError> {
     if source.len() > MAX_DIAGRAM_BYTES {
         return Err(RenderError::Limit("图表超过 1 MiB"));
     }
@@ -204,7 +205,7 @@ fn check_diagram(source: &str) -> Result<(), RenderError> {
 }
 
 /// 统一检查实际输出的元素和属性，不因标签文字、CSS 或静态子图而拒绝整张图。
-fn static_svg(svg: &str) -> Result<roxmltree::Document<'_>, RenderError> {
+pub fn static_svg(svg: &str) -> Result<roxmltree::Document<'_>, RenderError> {
     if svg.len() > 32 << 20 {
         return Err(RenderError::Limit("SVG 超过 32 MiB"));
     }
@@ -216,99 +217,65 @@ fn static_svg(svg: &str) -> Result<roxmltree::Document<'_>, RenderError> {
         },
     )
     .map_err(|e| RenderError::InvalidSvg(e.to_string()))?;
+    if !xml.root_element().has_tag_name("svg") {
+        return Err(RenderError::InvalidSvg("根元素不是 SVG".into()));
+    }
     for node in xml.descendants().filter(|n| n.is_element()) {
-        if node.tag_name().name().eq_ignore_ascii_case("script")
+        // 只保留静态绘制。按 XML 局部名检查，不能用命名空间前缀绕过；
+        // href 允许普通静态链接，但浏览器会忽略协议中的制表符和换行。
+        if [
+            "script",
+            "foreignObject",
+            "animate",
+            "animateTransform",
+            "animateMotion",
+            "set",
+        ]
+        .iter()
+        .any(|tag| node.tag_name().name().eq_ignore_ascii_case(tag))
             || node.attributes().any(|a| {
                 a.name()
                     .get(..2)
                     .is_some_and(|p| p.eq_ignore_ascii_case("on"))
-                    || (a.name() == "href"
+                    || (a.name().eq_ignore_ascii_case("href")
                         && a.value()
                             .trim_start()
-                            .get(..11)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("javascript:")))
+                            .bytes()
+                            .filter(|c| !c.is_ascii_whitespace())
+                            .map(|c| c.to_ascii_lowercase())
+                            .take(11)
+                            .eq(b"javascript:".iter().copied()))
             })
         {
-            return Err(RenderError::Unsupported("SVG 脚本或事件"));
+            return Err(RenderError::Unsupported("SVG 脚本、动态元素或事件"));
         }
     }
     Ok(xml)
 }
 
-/// 优先紧凑输出；交互链接或复杂样式走 Merman 的兼容 SVG，仍只做静态绘制。
-pub fn render_mermaid(
-    source: &str,
-    dark: bool,
-    palette: DiagramPalette,
-) -> Result<DiagramSvg, RenderError> {
-    check_diagram(source)?;
-    let rgb = |n: u32| format!("#{:06x}", n & 0xffffff);
-    // Auto 会把默认渐变的类图、状态图、ER 图与脑图送入 parity 分支。
-    // 显式使用经典实色材质，使这些图也在 NativeCompact 内完成。
-    let mut config = serde_json::json!({
-        "theme":if dark {"dark"}else{"base"},
-        "securityLevel":"strict","look":"classic","htmlLabels":false,
-        "themeVariables":{
-            "darkMode":dark,"background":rgb(palette.surface),"useGradient":false,
-            "git0":rgb(palette.accent),"gitBranchLabel0":rgb(palette.surface),
-            "mainBkg":rgb(palette.node),"nodeBorder":rgb(palette.accent),
-            "primaryColor":rgb(palette.node),"primaryBorderColor":rgb(palette.accent),
-            "primaryTextColor":rgb(palette.ink),"textColor":rgb(palette.ink),
-            "lineColor":rgb(palette.ink),"edgeLabelBackground":rgb(palette.surface)
-        }
-    });
-    // 上游 dark 的部分色阶仍配黑字，脑图和时间轴需同时设置底色、文字和连线。
-    let theme = &mut config["themeVariables"];
-    for i in 0..12 {
-        let tones = if dark {
-            [palette.node, 0x354944, 0x55415b, 0x534333]
-        } else {
-            [palette.node, 0xd5f0e8, 0xece0f4, 0xffebd3]
+impl DiagramSvg {
+    /// 不信任 WebView 报回的尺寸。复用校验得到的同一份 XML，避免重复解析大图；
+    /// viewBox 原点可以为负，但四个值必须有限，且宽高为正。
+    pub fn from_svg(svg: String) -> Result<Self, RenderError> {
+        let xml = static_svg(&svg)?;
+        let mut values = xml
+            .root_element()
+            .attribute("viewBox")
+            .unwrap_or("")
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty());
+        let invalid = || RenderError::InvalidSvg("缺少有效的 viewBox".into());
+        let mut number = || {
+            values
+                .next()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+                .ok_or_else(invalid)
         };
-        theme[format!("cScale{i}")] = rgb(tones[i % 4]).into();
-        theme[format!("cScaleLabel{i}")] = rgb(palette.ink).into();
-        theme[format!("cScaleInv{i}")] = rgb(palette.accent).into();
+        let (_, _, width, height) = (number()?, number()?, number()?, number()?);
+        if width <= 0. || height <= 0. || values.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self { width, height, svg })
     }
-    let config = merman::MermaidConfig::from_value(config);
-    // 语义模型可能比输入行数大得多（例如 A & B --> C & D 的笛卡尔积）。
-    // 排版前再检查展开后的模型，不只依赖近似的输入计数。
-    use merman::model::resources::{InputResourceLimitId as Limit, InputResourcePolicy};
-    let budget = InputResourcePolicy::default()
-        .with_limit(Limit::MaxModelItems, 16384)
-        .and_then(|p| p.with_limit(Limit::MaxModelNestingDepth, 96))
-        .and_then(|p| p.with_limit(Limit::MaxModelTextBytes, 2 << 20))
-        .map_err(|e| RenderError::Diagram(e.to_string()))?;
-    let renderer = merman::Renderer::builder()
-        .with_input_resource_policy(budget)
-        .with_site_config(config)
-        .with_auto_output_profile()
-        .build()
-        .map_err(|e| RenderError::Diagram(e.to_string()))?;
-    let output = renderer
-        .render_svg_with(
-            source,
-            renderer.default_svg_request(),
-            // 合作式中断：密集拓扑即使没碰到输入上限，也不能长期占用媒体工作线程。
-            merman::OperationControl::new().with_deadline(std::time::Duration::from_secs(3)),
-        )
-        .map_err(|e| RenderError::Diagram(e.to_string()))?;
-    let svg = output.svg();
-    let xml = static_svg(svg)?;
-    let mut view = xml
-        .root_element()
-        .attribute("viewBox")
-        .unwrap_or("")
-        .split_ascii_whitespace()
-        .skip(2);
-    let mut dimension = || {
-        view.next()
-            .and_then(|n| n.parse::<f32>().ok())
-            .filter(|n| n.is_finite() && *n > 0.)
-            .ok_or_else(|| RenderError::InvalidSvg("缺少有效的 viewBox".into()))
-    };
-    Ok(DiagramSvg {
-        width: dimension()?,
-        height: dimension()?,
-        svg: svg.to_owned(),
-    })
 }

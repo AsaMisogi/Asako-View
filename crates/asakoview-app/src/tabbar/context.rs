@@ -479,9 +479,11 @@ impl WorkspaceWindow {
             && matches!(self.popup.target.source, Source::Tree(..))
             && self.popup.path() == Some(path)
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn menu_depth(&self) -> usize {
         self.popup.chain.len()
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn popup_valid(&self) -> bool {
         let Some(root) = self.popup.chain.first() else {
             return false;
@@ -1007,7 +1009,8 @@ impl WorkspaceWindow {
                             );
                         }
                     }
-                    if app(cx).test {
+                    #[cfg(feature = "smoke")]
+                    if app(cx).isolated() {
                         let probe = match r.action {
                             Action::Command(Cmd::Hud(_)) => Some(smoke::MENU_HUD),
                             Action::Command(Cmd::FindSelection) => Some(smoke::MENU_FIND),
@@ -1021,7 +1024,8 @@ impl WorkspaceWindow {
                         entry =
                             entry.when_some(probe, |d, k| d.relative().child(self.probe_exact(k)));
                     }
-                    if app(cx).test {
+                    #[cfg(feature = "smoke")]
+                    if app(cx).isolated() {
                         entry = self.mark_tool_path(entry, r);
                     }
                     strip = strip.child(entry);
@@ -1047,9 +1051,9 @@ impl WorkspaceWindow {
                     .p(px(6.))
                     .occlude()
                     .child(content)
-                    .when(app(cx).test && depth == 0, |d| {
+                    .map(smoke_ui!(app(cx).isolated() && depth == 0, |d| {
                         d.child(self.probe_exact(smoke::MENU_PANEL))
-                    }),
+                    })),
             );
         }
         root
@@ -1209,6 +1213,7 @@ fn fit_count(costs: &[f32], available: f32, pinned: std::ops::Range<usize>) -> u
 }
 impl WorkspaceWindow {
     // 跟随自定义菜单布局验证真实可点击入口，含预算溢出后多出来的一级。
+    #[cfg(feature = "smoke")]
     fn mark_tool_path(&self, mut button: gpui::Stateful<Div>, r: &Row) -> gpui::Stateful<Div> {
         fn leads(r: &Row, cmd: Cmd) -> bool {
             r.action == Action::Command(cmd) || r.children.iter().any(|c| leads(c, cmd))
@@ -1603,7 +1608,8 @@ impl WorkspaceWindow {
                 bar = bar.child(group.wrap(button, alpha, false, t));
                 continue;
             }
-            if app(cx).test {
+            #[cfg(feature = "smoke")]
+            if app(cx).isolated() {
                 button = self.mark_tool_path(button, r);
             }
             if !r.group() {

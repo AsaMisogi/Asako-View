@@ -172,7 +172,7 @@ fn commit(
     Ok(())
 }
 pub fn change(a: &mut AppState, enabled: bool, minimized: bool) -> io::Result<()> {
-    if a.test || cfg!(test) {
+    if a.isolated() || cfg!(test) {
         return Err(io::Error::other(tr("隔离模式禁止修改开机启动项")));
     }
     commit(&mut a.config, enabled, minimized, write)

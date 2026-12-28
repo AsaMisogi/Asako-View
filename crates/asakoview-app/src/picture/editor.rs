@@ -158,6 +158,8 @@ impl History {
 pub struct Editor {
     // 独立编辑的原图不属于阅读会话，退出时不要用它替换上次正在阅读的文档。
     pub(crate) detached: bool,
+    // SVG 文本转入编辑器时只给独立快照；快照随编辑窗口销毁，源路径从不进入写盘计划。
+    snapshot: Option<(tempfile::TempDir, PathBuf)>,
     // 0 表示浏览中；后台任务通过唯一修订号识别已关闭、取消或重新进入的会话。
     revision: u64,
     preview: Option<Preview>,
@@ -222,6 +224,7 @@ impl Editor {
         self.revision != 0
     }
     /// 隐藏窗口测试也等实际后台预览和文件规划完成，不能靠固定延时猜测。
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_batch(&self) -> Option<(usize, usize)> {
         let b = self.batch.as_ref()?;
         (!self.busy() && b.plan.is_none()).then_some((b.count, b.items.len()))
@@ -321,7 +324,9 @@ impl WorkspaceWindow {
         candidate: Option<(SourceStamp, Dimensions, Image)>,
         cx: &mut Context<Self>,
     ) {
-        let started = app(cx).test.then(Instant::now);
+        #[cfg(feature = "smoke")]
+        let started = app(cx).isolated().then(Instant::now);
+        #[cfg(feature = "smoke")]
         let transfer = candidate.is_some();
         let p = pic_mut(cx, id);
         let e = &mut p.editor;
@@ -386,6 +391,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |_, cx| {
             let (result, stale) = work.await;
             cx.update(|cx| {
+                #[cfg(feature = "smoke")]
                 if let Some(started) = started
                     && result.is_ok()
                 {

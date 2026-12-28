@@ -227,7 +227,7 @@ impl WorkspaceWindow {
             return;
         }
         self.market.checks.pending = jobs.iter().map(|job| job.index).collect();
-        let (rx, agent) = check_batch(jobs, a.test, cx);
+        let (rx, agent) = check_batch(jobs, a.isolated(), cx);
         self.market.checks.active = Some((rx.clone(), agent));
         self.market.check_status(tr("正在检查…").into(), false);
         let mut updates = 0;

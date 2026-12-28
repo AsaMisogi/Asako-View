@@ -495,6 +495,7 @@ impl Picture {
             .as_ref()
             .is_some_and(|s| s.dynamic.is_some() || !s.remote.is_empty())
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn remote(&self) -> bool {
         self.is_remote(&self.path)
     }

@@ -193,7 +193,7 @@ impl WorkspaceWindow {
                 let base = origin(other)?;
                 let pos = local(screen, base, scale(other));
                 #[cfg(windows)]
-                if !app(cx).test && !exposed(other, screen, base) {
+                if !app(cx).isolated() && !exposed(other, screen, base) {
                     return None;
                 }
                 let window = other.window_handle().window_id();
@@ -440,7 +440,7 @@ impl WorkspaceWindow {
                 target.activate(focus, other, cx);
             }
             other.focus(&target.focus, cx);
-            if !app(cx).test {
+            if !app(cx).isolated() {
                 other.activate_window();
             }
             true

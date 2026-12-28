@@ -398,7 +398,7 @@ impl WorkspaceWindow {
                     .text_color(t.accent)
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.line))
-                    .active(move |s| s.bg(t.accent).text_color(t.surface))
+                    .active(move |s| s.bg(t.accent).text_color(t.on_accent()))
                     .child(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.modal = Modal::None;
@@ -477,7 +477,7 @@ impl WorkspaceWindow {
                                 .cursor_pointer()
                                 .bg(t.soft)
                                 .hover(move |s| s.bg(t.line))
-                                .active(move |s| s.bg(t.accent).text_color(t.surface))
+                                .active(move |s| s.bg(t.accent).text_color(t.on_accent()))
                                 .child(label)
                                 .on_click(
                                     cx.listener(move |this, _, w, cx| this.open_block(n, w, cx)),

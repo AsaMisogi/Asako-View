@@ -9,6 +9,7 @@ pub mod bar;
 #[cfg(windows)]
 mod bridge;
 pub(crate) mod slots;
+#[cfg(feature = "smoke")]
 pub mod smoke;
 mod tab_style;
 pub(crate) use tab_style::TabLook;
@@ -468,7 +469,7 @@ impl WorkspaceWindow {
             }
         }
     }
-    fn surfaces_visible(&self, cx: &App) -> bool {
+    pub(crate) fn surfaces_visible(&self, cx: &App) -> bool {
         self.modal == Modal::None
             && self.closing.is_none()
             && !self.parked
@@ -553,7 +554,7 @@ impl WorkspaceWindow {
         // 扩展集成测试的父窗刻意隐藏，仍需挂载沙箱中的真实 WebView 并收发消息。
         // 普通窗口最小化或收进托盘时仍暂停显示，不启动隐藏页面。
         #[cfg(windows)]
-        let visible = visible && (app(cx).extensions_test || !tray::hidden(w));
+        let visible = visible && (app(cx).testing_extensions() || !tray::hidden(w));
         let main_rect = self
             .split
             .as_ref()
@@ -595,6 +596,8 @@ impl WorkspaceWindow {
             }
             keep
         });
+        #[cfg(windows)]
+        self.sync_mounted_themes(cx);
         // 原生子窗口和加载/出错时的 GPUI 占位共用同一份矩形。
         let page = main.map(|(slot, key)| self.surface(slot, key, main_rect, main_visible, w, cx));
         let drawer = side.and_then(|key| {

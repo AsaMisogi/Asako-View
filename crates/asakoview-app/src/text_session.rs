@@ -5,8 +5,83 @@ use asakoview_text::encoding::SourceStamp;
 use asakoview_text::{
     FileFormat, HighlightState, MarkdownDoc, SyntaxLang, TextBuffer, TextOutlineItem,
 };
+use asakoview_text::{
+    delimited::{Table, detect},
+    tree_doc::{Problem, Projection, TreeDoc},
+};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use text_editor::Flow;
+
+/// 与持久化 DocumentKind、可手选的 SyntaxLang 解耦。后续 HTML/CSS/SVG
+/// 只在此处精确匹配扩展名；试读策略先于任何富视图判断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RichViewKind {
+    Text,
+    Trial,
+    Markdown,
+    Office,
+    Delimited(u8),
+    JsonTree,
+    XmlTree,
+    Svg,
+    Html,
+    Css,
+}
+impl RichViewKind {
+    pub fn classify(path: &Path, kind: DocumentKind, trial: bool) -> Self {
+        if trial {
+            return Self::Trial;
+        }
+        match kind {
+            DocumentKind::Markdown | DocumentKind::Epub => Self::Markdown,
+            DocumentKind::Word | DocumentKind::Workbook => Self::Office,
+            _ => match path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "csv" => Self::Delimited(b','),
+                "tsv" => Self::Delimited(b'\t'),
+                "json" => Self::JsonTree,
+                "xml" => Self::XmlTree,
+                "svg" => Self::Svg,
+                "html" | "htm" | "xhtml" => Self::Html,
+                "css" => Self::Css,
+                _ => Self::Text,
+            },
+        }
+    }
+    /// 专用画布不接受普通文本的隐式行内编辑。
+    pub fn visual(self) -> bool {
+        matches!(self, Self::Svg | Self::Html | Self::Css)
+    }
+    pub fn structured(self) -> bool {
+        matches!(self, Self::Delimited(_) | Self::JsonTree | Self::XmlTree)
+    }
+    pub fn labels(self, kind: DocumentKind) -> [&'static str; 2] {
+        match self {
+            Self::Delimited(_) => [tr("表格"), tr("源码")],
+            Self::JsonTree | Self::XmlTree => [tr("树形"), tr("源码")],
+            _ => mode_labels(kind),
+        }
+    }
+}
+/// 替换同一个 Rc 内的文件也会换代；相同路径、相同修订 0 不代表同一个实例。
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ParseKey {
+    generation: u64,
+    pub rich: RichViewKind,
+    pub lang: SyntaxLang,
+    pub revision: u64,
+    pub sep: Option<u8>,
+}
 
 pub struct TabEntry {
     pub owner: gpui::EntityId,
@@ -49,7 +124,10 @@ impl TabEntry {
     pub fn mode_labels(&self) -> [&'static str; 2] {
         mode_labels(match &self.content {
             TabContent::Pdf(s) => s.meta.kind,
-            TabContent::Text(s) => s.file.borrow().kind,
+            TabContent::Text(s) => {
+                let f = s.file.borrow();
+                return f.rich.labels(f.kind);
+            }
             _ => DocumentKind::PlainText,
         })
     }
@@ -60,6 +138,13 @@ impl TabEntry {
     }
 
     pub fn transfer_to(&mut self, owner: gpui::EntityId, prefs: &WindowPrefs) {
+        if let Some(s) = self.text_mut() {
+            s.end_cell();
+            s.page.detach();
+            s.flow.brake();
+            s.flow.marked = None;
+            s.flow.geometry.borrow_mut().clear();
+        }
         self.owner = owner;
         if let Some(s) = self.pdf_mut() {
             s.owner = owner;
@@ -201,7 +286,15 @@ impl TabEntry {
                 text_encoding: false,
                 ..DocumentKind::Markdown.capabilities()
             },
-            TabContent::Text(s) => s.file.borrow().kind.capabilities(),
+            TabContent::Text(s) => {
+                let f = s.file.borrow();
+                let mut caps = f.kind.capabilities();
+                // 强制试读保持普通文本的阅览/源码契约，不能继承原扩展名的命令。
+                if f.rich == RichViewKind::Trial {
+                    caps = DocumentKind::PlainText.capabilities();
+                }
+                caps
+            }
             TabContent::Pdf(s) if s.source.active => DocumentCapabilities {
                 paginated: true,
                 editable: false,
@@ -253,7 +346,11 @@ pub struct TextFile {
     pub saved_format: FileFormat,
     pub buf: TextBuffer,
     pub preview: Preview,
-    pub projecting: bool,
+    pub rich: RichViewKind,
+    pub forced_text: bool,
+    generation: u64,
+    /// 手工覆盖只属于当前文件，不修改扩展名、语法或写盘格式。
+    pub separator: Option<u8>,
     pub last_typing: Option<(TabId, gpui::EntityId, Instant)>,
     pub saving: bool,
     pub queued: bool,
@@ -261,17 +358,20 @@ pub struct TextFile {
     pub key: PathBuf,
 }
 pub struct Preview {
+    /// 文件修订拥有不可变矢量树，窗口只持相机和显存纹理。
+    pub svg: Option<Arc<picture::Vector>>,
+    pub css: Option<Arc<asakoview_text::css_doc::CssDoc>>,
+
     pub revision: u64,
     pub md: Option<MarkdownDoc>,
-    pub pretty: Option<TextBuffer>,
-    pub json: JsonMap,
+    pub table: Option<Arc<Table>>,
+    pub tree: Option<Arc<TreeDoc>>,
+    pub problem: Option<Problem>,
     /// 每次重新加载都隔离本地资源，避免同一路径复用上一次打开的图片。
-    pub media_epoch: u64,
-    pub invalid: Option<String>,
+    pub media_epoch: markdown_media::MediaEpoch,
     pub outline: Vec<TextOutlineItem>,
     /// 目录按源码定位，微缩轨按渲染块定位；在解析线程完成两者的映射。
     pub heading_items: Vec<usize>,
-    pub source_outline: Option<Vec<TextOutlineItem>>,
     pub stats: asakoview_text::TextStats,
     pub states: Vec<HighlightState>,
     // 微缩条使用后台解析阶段提取的主色，不在滚轮帧中重跑词法器。
@@ -311,43 +411,68 @@ impl Preview {
     }
     #[cfg(test)]
     pub fn build(text: &str, lang: SyntaxLang, json: bool, revision: u64) -> Self {
-        Self::build_as(text, lang, json, revision, lang == SyntaxLang::Markdown)
+        Self::build_as(
+            text,
+            lang,
+            revision,
+            if json {
+                RichViewKind::JsonTree
+            } else if lang == SyntaxLang::Markdown {
+                RichViewKind::Markdown
+            } else {
+                RichViewKind::Text
+            },
+            None,
+        )
     }
-    /// 语言选择只影响词法分析，不能把纯文本的阅读视图切换成另一种文档结构。
+    /// 所有重建走同一路由。无需复制一份 pretty 缓冲，树和表都只引用源码。
     pub fn build_as(
         text: &str,
         lang: SyntaxLang,
-        json: bool,
         revision: u64,
-        markdown: bool,
+        rich: RichViewKind,
+        separator: Option<u8>,
     ) -> Self {
         Self::project(
             text,
             lang,
-            json,
             revision,
-            markdown.then(|| MarkdownDoc::for_editor(text)),
+            rich,
+            separator,
+            (rich == RichViewKind::Markdown).then(|| MarkdownDoc::for_editor(text)),
         )
     }
     fn project(
         text: &str,
         lang: SyntaxLang,
-        json: bool,
         revision: u64,
+        rich: RichViewKind,
+        separator: Option<u8>,
         mut md: Option<MarkdownDoc>,
     ) -> Self {
-        let mut invalid = None;
-        let mut map = JsonMap::default();
-        let pretty = if json {
-            // 使用零分配的 IgnoredAny 校验 JSON 语法，避免大 JSON 额外构建完整 Value DOM 树。
-            match serde_json::from_str::<serde::de::IgnoredAny>(text) {
-                Ok(_) => Some(TextBuffer::new(&format_json(text, &mut map))),
+        let table = if let RichViewKind::Delimited(preferred) = rich {
+            Some(Table::parse(
+                text,
+                separator.unwrap_or_else(|| detect(text, preferred)),
+            ))
+        } else {
+            None
+        };
+        let result = match rich {
+            RichViewKind::JsonTree => Some(TreeDoc::json(text)),
+            RichViewKind::XmlTree => Some(TreeDoc::xml(text)),
+            _ => None,
+        };
+        let (tree, mut problem) = match result {
+            Some(Ok(d)) => (Some(Arc::new(d)), None),
+            Some(Err(e)) => (None, Some(e)),
+            None => (None, None),
+        };
+        let svg = if rich == RichViewKind::Svg {
+            match picture::Vector::parse(text) {
+                Ok(svg) => Some(Arc::new(svg)),
                 Err(e) => {
-                    invalid = Some(trf!(
-                        "JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文",
-                        e.line(),
-                        e.column()
-                    ));
+                    problem = Some(e);
                     None
                 }
             }
@@ -356,8 +481,29 @@ impl Preview {
         };
         let outline = if let Some(m) = &mut md {
             std::mem::take(&mut m.outline)
+        } else if table.is_some() || problem.is_some() {
+            vec![]
+        } else if let Some(doc) = &tree
+            && !doc.is_xml()
+        {
+            // 顶层键已有范围；不为超长压缩 JSON 再生成整行词法 token。
+            let (mut line, mut prev) = (0, 0);
+            doc.children(0)
+                .filter(|&id| !doc.nodes[id].name_span.is_empty())
+                .map(|id| {
+                    let byte_offset = doc.nodes[id].name_span.start;
+                    line += text[prev..byte_offset].matches('\n').count();
+                    prev = byte_offset;
+                    TextOutlineItem {
+                        title: doc.name(text, id).into_owned(),
+                        level: 1,
+                        line,
+                        byte_offset,
+                    }
+                })
+                .collect()
         } else {
-            asakoview_text::extract_outline(pretty.as_ref().map_or(text, TextBuffer::text), lang)
+            asakoview_text::extract_outline(text, lang)
         };
         let heading_items = md.as_ref().map_or_else(Vec::new, |doc| {
             outline
@@ -369,20 +515,19 @@ impl Preview {
                 })
                 .collect()
         });
-        let source_outline = pretty
-            .as_ref()
-            .map(|_| asakoview_text::extract_outline(text, lang));
         let mut state = HighlightState::default();
         let mut tones = vec![];
         let states = if lang == SyntaxLang::Plain {
             vec![]
         } else {
-            pretty
-                .as_ref()
-                .map_or(text, TextBuffer::text)
-                .split('\n')
+            text.split('\n')
                 .map(|line| {
                     let before = state;
+                    // 长行在源码画布也走统一色；JSON 字符串不能跨物理行。
+                    if lang == SyntaxLang::Json && line.len() > 32768 {
+                        tones.push(asakoview_text::TokenKind::Plain);
+                        return before;
+                    }
                     let tokens = state.line(lang, line);
                     tones.push(
                         tokens
@@ -402,112 +547,20 @@ impl Preview {
         };
         Self {
             revision,
+            svg,
+            css: (rich == RichViewKind::Css)
+                .then(|| Arc::new(asakoview_text::css_doc::CssDoc::parse(text))),
             md,
-            pretty,
-            json: map,
-            media_epoch: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
-            invalid,
+            tree,
+            table: table.map(Arc::new),
+            problem,
+            media_epoch: Default::default(),
             outline,
             heading_items,
-            source_outline,
             states,
             tones,
             stats: asakoview_text::statistics(text),
         }
-    }
-}
-// 格式化只更改字符串外部空白，避免 Value 重排键、合并重复键或舍入长数字。
-fn format_json(s: &str, map: &mut JsonMap) -> String {
-    let mut out = String::with_capacity(s.len() + s.len() / 4);
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut prev = ' ';
-    let mut last = (0, 0);
-    for (at, ch) in s.char_indices() {
-        if quoted {
-            out.push(ch);
-            last = (at + ch.len_utf8(), out.len());
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            continue;
-        }
-        let closing = matches!(ch, ']' | '}');
-        let opening = matches!(prev, '[' | '{');
-        if closing {
-            depth = depth.saturating_sub(1);
-        }
-        if (opening != closing) || prev == ',' {
-            out.push('\n');
-            for _ in 0..depth {
-                out.push_str("  ");
-            }
-        }
-        if ch == '"' {
-            quoted = true;
-        }
-        if matches!(ch, '[' | '{') {
-            depth += 1;
-        }
-        map.gap(last, (at, out.len()));
-        out.push(ch);
-        last = (at + ch.len_utf8(), out.len());
-        if ch == ':' {
-            out.push(' ');
-        }
-        prev = ch;
-    }
-    map.gap(last, (s.len(), out.len()));
-    out
-}
-/// 只为长度变化的空白段记录前后坐标。两个方向都单调，二分找到左断点，
-/// 段内等距前进且不越过右断点。字符串内的空格、转义和多字节字符原样映射。
-#[derive(Default)]
-pub struct JsonMap(Vec<(usize, usize)>);
-impl JsonMap {
-    fn gap(&mut self, start: (usize, usize), end: (usize, usize)) {
-        if end.0 - start.0 != end.1 - start.1 {
-            self.0.extend([start, end]);
-        }
-    }
-    pub fn map(&self, at: usize, pretty: bool) -> usize {
-        let pair = |(raw, view)| if pretty { (view, raw) } else { (raw, view) };
-        let n = self.0.partition_point(|&p| pair(p).0 <= at);
-        let (x, y) = if n == 0 { (0, 0) } else { pair(self.0[n - 1]) };
-        let pos = y + (at - x);
-        self.0.get(n).map_or(pos, |&p| pos.min(pair(p).1))
-    }
-    // 即时投影和源码应用相同输入。只裁掉被替换段覆盖的断点，后段整体平移；
-    // 后台重新排版前连续输入、撤销仍可沿用同一映射。
-    pub fn edit(&mut self, raw: Range<usize>, view: Range<usize>, inserted: usize) {
-        let left = self
-            .0
-            .partition_point(|&(x, y)| x < raw.start || y < view.start);
-        let right = self
-            .0
-            .partition_point(|&(x, y)| x <= raw.end && y <= view.end);
-        for (x, y) in &mut self.0[right..] {
-            *x = x.saturating_sub(raw.len()) + inserted;
-            *y = y.saturating_sub(view.len()) + inserted;
-        }
-        self.0.splice(
-            left..right,
-            [
-                (raw.start, view.start),
-                (raw.start + inserted, view.start + inserted),
-            ],
-        );
     }
 }
 pub fn file_key(path: &Path) -> PathBuf {
@@ -533,7 +586,14 @@ impl TextFile {
         let (text, media) = ebook::native::read(&path, cache)?;
         // 阅读无需补齐可编辑空行或构建逐行语法状态，正文所有权直接交给缓冲区。
         let md = MarkdownDoc::parse(&text);
-        let preview = Preview::project(&text, SyntaxLang::Plain, false, 0, Some(md));
+        let preview = Preview::project(
+            &text,
+            SyntaxLang::Plain,
+            0,
+            RichViewKind::Markdown,
+            None,
+            Some(md),
+        );
         let decoded = asakoview_text::DecodedText {
             text,
             format: FileFormat::default(),
@@ -569,6 +629,13 @@ impl TextFile {
     pub fn draft(name: String) -> anyhow::Result<Self> {
         Self::open(None, None, name, false, None)
     }
+    pub fn reload(
+        path: PathBuf,
+        encoding: asakoview_text::TextEncoding,
+        trial: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open(Some(path), Some(encoding), String::new(), trial, None)
+    }
     pub fn try_text(path: PathBuf, page: Option<u64>) -> anyhow::Result<Self> {
         Self::open(
             Some(path),
@@ -595,6 +662,12 @@ impl TextFile {
         page: Option<(u64, Option<compat::Block>)>,
     ) -> anyhow::Result<Self> {
         let p = path.as_deref().unwrap_or(Path::new(&draft_name));
+        // 连试读和手选编码也不能把 gzip 当可保存文本。另存目标另由 write_text 的格式能力保护。
+        anyhow::ensure!(
+            !p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("svgz")),
+            tr("SVGZ 只能作为压缩图片打开")
+        );
 
         let mut block = None;
         let mut kind = if trial {
@@ -643,12 +716,9 @@ impl TextFile {
         } else {
             SyntaxLang::detect(p, &decoded.text)
         };
-        let json = !trial
-            && block.is_none()
-            && p.extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("json"));
-        let mut preview =
-            Preview::build_as(&decoded.text, lang, json, 0, kind == DocumentKind::Markdown);
+        let rich =
+            RichViewKind::classify(p, kind, trial || block.is_some() || decoded.format.lossy);
+        let mut preview = Preview::build_as(&decoded.text, lang, 0, rich, None);
         // Office 的提取结果仍需规范化；纯文本解码器已经处理过换行。
         let (buf, format) = if office.is_some() {
             (TextBuffer::new(&decoded.text), decoded.format)
@@ -659,6 +729,8 @@ impl TextFile {
             preview.office_outline(o, &buf);
         }
         let mut file = Self::ready(path, draft_name, kind, lang, (buf, format), preview);
+        file.forced_text = trial;
+        file.rich = rich;
         file.office = office;
         file.stamp = stamp;
         file.block = block;
@@ -686,9 +758,12 @@ impl TextFile {
             saved_format: format.clone(),
             format,
             buf,
-            path,
             preview,
-            projecting: false,
+            rich: RichViewKind::classify(path.as_deref().unwrap_or(Path::new("")), kind, false),
+            path,
+            generation: next_generation(),
+            forced_text: false,
+            separator: None,
             last_typing: None,
             saving: false,
             queued: false,
@@ -708,14 +783,41 @@ impl TextFile {
     pub fn fresh(&self) -> bool {
         self.buf.revision() == self.preview.revision
     }
-    pub fn outline(&self, mode: ViewMode) -> &[TextOutlineItem] {
-        if mode == ViewMode::Source
-            && let Some(entries) = &self.preview.source_outline
-        {
-            entries
-        } else {
-            &self.preview.outline
+    pub fn parse_key(&self) -> ParseKey {
+        ParseKey {
+            generation: self.generation,
+            revision: self.buf.revision(),
+            lang: self.lang,
+            rich: self.rich,
+            sep: self.separator,
         }
+    }
+    /// 文件名变化后同步撤下旧投影，不能等防抖结束后才清空旧的字节范围。
+    pub fn reclassify(&mut self, path: &Path) {
+        self.kind = DocumentKind::from_path(path).unwrap_or(DocumentKind::PlainText);
+        self.rich = RichViewKind::classify(
+            path,
+            self.kind,
+            self.forced_text || self.block.is_some() || self.format.lossy,
+        );
+        self.separator = None;
+        self.invalidate();
+    }
+    pub fn invalidate(&mut self) {
+        self.generation = next_generation();
+        self.parse = None;
+        self.preview.md = None;
+        self.preview.svg = None;
+        self.preview.css = None;
+        self.preview.tree = None;
+        self.preview.table = None;
+        self.preview.problem = None;
+        self.preview.outline.clear();
+        self.preview.heading_items.clear();
+        self.preview.revision = u64::MAX;
+    }
+    pub fn outline(&self, _: ViewMode) -> &[TextOutlineItem] {
+        &self.preview.outline
     }
     pub fn block_range(&self, index: usize) -> Range<usize> {
         let Some(block) = self.preview.md.as_ref().and_then(|m| m.blocks.get(index)) else {
@@ -723,27 +825,42 @@ impl TextFile {
         };
         block.source_range.clone()
     }
-    pub fn display(&self, mode: ViewMode) -> &TextBuffer {
-        if mode == ViewMode::Reading
-            && (self.fresh() || self.projecting)
-            && let Some(b) = &self.preview.pretty
-        {
-            b
-        } else {
-            &self.buf
-        }
+    /// 两种视图共用同一字节坐标，保存、搜索、撤销绝不读展示字符串。
+    pub fn display(&self, _: ViewMode) -> &TextBuffer {
+        &self.buf
     }
 }
 pub struct InlineEdit {
     pub index: usize,
+    #[cfg(any(test, feature = "smoke"))]
     pub range: Range<usize>,
 }
+/// 展开和选中状态只属于标签；共享文件只保留解析索引。
+#[derive(Default)]
+pub struct StructuredState {
+    pub projection: Projection,
+    pub hits: Vec<usize>,
+    pub cell: (usize, usize),
+    pub header: bool,
+    /// 过滤只投影原始逻辑行号，绝不构造一份过滤后的 CSV 正文。
+    pub filtered: bool,
+    pub matched_rows: Vec<usize>,
+    pub exact: bool,
+    pub draft: Option<text_view::grid::Draft>,
+    pub arrow: Option<(asakoview_text::tree_doc::Row, Instant)>,
+    /// XLSX 按需缓存访问过的宽行的列检查点；修订变化后整体失效。
+    pub offsets: std::cell::RefCell<text_view::grid::Offsets>,
+}
 pub struct TextSession {
+    pub vector: Box<picture::VectorView>,
+    pub page: Box<document_preview::Page>,
+    pub css: Box<text_view::css_view::Browser>,
     pub jumps: jumps::Trail,
     pub reading: text_view::interaction::Reading,
     pub find: Option<Box<find::Pane>>,
     /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
     pub first_col: usize,
+    pub structured: StructuredState,
     pub file: SharedFile,
     pub mode: ViewMode,
     pub flow: Flow,
@@ -752,10 +869,14 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig, restore: bool) -> Self {
         let mut s = Self {
+            vector: Default::default(),
+            page: Default::default(),
+            css: Default::default(),
             jumps: Default::default(),
             reading: Default::default(),
             find: None,
             first_col: 0,
+            structured: Default::default(),
             file,
             mode: ViewMode::Reading,
             flow: Flow::default(),
@@ -781,9 +902,57 @@ impl TextSession {
             s.flow
                 .move_to(buf.text().floor_char_boundary(offset), false);
         }
+        drop(f);
+        s.sync_structure(true);
+        let f = s.file.borrow();
         s.flow.reset(s.count(&f), s.item(&f, s.flow.head));
         drop(f);
         s
+    }
+    pub fn structured(&self) -> bool {
+        self.mode == ViewMode::Reading && self.file.borrow().rich.structured()
+    }
+    pub fn grid(&self) -> bool {
+        self.mode == ViewMode::Reading && self.file.borrow().preview.table.is_some()
+    }
+    /// 双向定位永远以源码 head 为基准；投影索引不进入书签和历史。
+    pub fn sync_structure(&mut self, rebuild: bool) {
+        let f = self.file.borrow();
+        if self.mode != ViewMode::Reading || !f.rich.structured() {
+            return;
+        }
+        if let Some(table) = &f.preview.table {
+            self.structured.cell = table.position(f.buf.text(), self.flow.head);
+            self.flow.reveal = true;
+        }
+        if let Some(doc) = &f.preview.tree {
+            let p = &mut self.structured.projection;
+            if rebuild {
+                p.refresh(doc);
+            }
+            p.reveal(doc, &[doc.at(self.flow.head)]);
+        }
+    }
+    pub fn reset_route(&mut self) {
+        self.flow.brake();
+        self.flow.clear_search();
+        self.flow.rail = Default::default();
+        self.reading = Default::default();
+        self.flow.geometry.borrow_mut().clear();
+        self.inline = None;
+        self.structured = Default::default();
+        self.page.detach();
+        // 换代不能复用旧权限、页面回调或颜色字节范围。
+        self.page = Default::default();
+        self.css = Default::default();
+        self.vector = Default::default();
+        self.first_col = 0;
+        self.flow.marked = None;
+        self.flow.x = 0.;
+        self.sync_structure(true);
+        let f = self.file.borrow();
+        self.flow
+            .reset(self.count(&f), self.item(&f, self.flow.head));
     }
     pub fn markdown<'a>(&'a self, f: &'a TextFile) -> Option<&'a MarkdownDoc> {
         if self.mode != ViewMode::Reading {
@@ -803,12 +972,34 @@ impl TextSession {
         self.mode == ViewMode::Source || self.inline.is_some()
     }
     pub fn count(&self, f: &TextFile) -> usize {
+        if self.mode == ViewMode::Reading {
+            if f.rich.structured() && !f.fresh() {
+                return 1;
+            }
+            if let Some(t) = &f.preview.table {
+                return self.grid_count(t);
+            }
+            if f.preview.tree.is_some() {
+                return self.structured.projection.rows.len().max(1);
+            }
+        }
         self.markdown(f).map_or_else(
             || f.display(self.mode).line_count(),
             |m| m.blocks.len().max(1),
         )
     }
     pub fn item(&self, f: &TextFile, byte: usize) -> usize {
+        if self.mode == ViewMode::Reading {
+            if f.rich.structured() && !f.fresh() {
+                return 0;
+            }
+            if let Some(t) = &f.preview.table {
+                return self.grid_index(t.position(f.buf.text(), byte).0);
+            }
+            if let Some(doc) = &f.preview.tree {
+                return self.structured.projection.index(doc, doc.at(byte));
+            }
+        }
         if let Some(m) = self.markdown(f) {
             m.blocks
                 .partition_point(|b| b.source_range.start <= byte)
@@ -817,8 +1008,44 @@ impl TextSession {
             f.display(self.mode).line_of(byte)
         }
     }
+    /// 书签和缩略轨不能把逻辑行当物理行。宽表记录当前列，折叠组映射到组首。
+    pub fn structure_byte(&self, f: &TextFile, row: usize) -> Option<usize> {
+        if self.mode != ViewMode::Reading {
+            return None;
+        }
+        if let Some(table) = &f.preview.table {
+            let i = self.grid_row_number(row)?;
+            let r = table.rows.get(i)?;
+            return Some(
+                table
+                    .cell(f.buf.text(), i, self.first_col.min(r.columns - 1))
+                    .start,
+            );
+        }
+        let doc = f.preview.tree.as_ref()?;
+        let i = self.structured.projection.node_at(doc, row)?;
+        Some(doc.nodes.get(i)?.source_span.start)
+    }
     pub fn top(&self, f: &TextFile) -> usize {
         let i = self.flow.list.logical_scroll_top().item_ix;
+        if self.mode == ViewMode::Reading && f.rich.structured() {
+            // 用户只滚动、没有点击时，记住已滚到的屏，而不是永远回到初始 A1 或根节点。
+            let selected = self.item(f, self.flow.head);
+            let viewport = self.flow.list.viewport_bounds();
+            let visible = self
+                .flow
+                .list
+                .bounds_for_item(selected)
+                .is_some_and(|b| b.bottom() > viewport.top() && b.top() < viewport.bottom());
+            if !visible
+                && !self.flow.reveal
+                && viewport.size.height > px(0.)
+                && let Some(byte) = self.structure_byte(f, i)
+            {
+                return byte;
+            }
+            return self.flow.head;
+        }
         if let Some(m) = self.markdown(f) {
             m.blocks.get(i).map_or(0, |b| b.source_range.start)
         } else {
@@ -861,6 +1088,15 @@ impl TextSession {
     }
     pub fn selected(&self) -> String {
         let f = self.file.borrow();
+        if self.mode == ViewMode::Reading {
+            if let Some(table) = &f.preview.table {
+                let (i, j) = self.structured.cell;
+                return Table::value(&f.buf.text()[table.cell(f.buf.text(), i, j)]).into_owned();
+            }
+            if let Some(doc) = &f.preview.tree {
+                return doc.value(f.buf.text(), doc.at(self.flow.head)).into_owned();
+            }
+        }
         let range = self.flow.range();
         f.display(self.mode)
             .text()
@@ -872,6 +1108,12 @@ impl TextSession {
         let f = self.file.borrow();
         let p = f.display(self.mode).text().floor_char_boundary(byte);
         self.flow.move_to(p, false);
+        drop(f);
+        self.sync_structure(false);
+        let f = self.file.borrow();
+        if self.flow.list.item_count() != self.count(&f) {
+            self.flow.list.reset(self.count(&f));
+        }
         self.flow.scroll(self.item(&f, p));
     }
     /// 相邻项未进入绘制区时直接查块表，空白行也有独立的源码坐标。
@@ -889,11 +1131,16 @@ impl TextSession {
         Some(f.buf.line_col_to_byte(row, col).clamp(r.start, r.end))
     }
     pub fn bind_inline(&mut self, f: &TextFile) {
-        if f.native_ebook() || self.mode != ViewMode::Reading {
+        if f.native_ebook()
+            || f.rich.visual()
+            || f.rich.structured()
+            || self.mode != ViewMode::Reading
+        {
             return;
         }
         let p = self.flow.head;
         let index = self.item(f, p);
+        #[cfg(any(test, feature = "smoke"))]
         let range = if self.markdown(f).is_some() {
             let mut r = f.block_range(index);
             // 末尾刚按过 Enter 时，解析器尚未产出空白段，也需要可落笔的一行。
@@ -903,7 +1150,11 @@ impl TextSession {
         } else {
             f.display(self.mode).line_range(index).unwrap_or_default()
         };
-        self.inline = Some(InlineEdit { index, range });
+        self.inline = Some(InlineEdit {
+            index,
+            #[cfg(any(test, feature = "smoke"))]
+            range,
+        });
     }
     pub fn finish_inline(&mut self) {
         if let Some(edit) = self.inline.take() {
@@ -943,7 +1194,7 @@ impl WorkspaceWindow {
             let file = s.file.clone();
             if file.borrow().office.is_some() {
                 s.bind_inline(&file.borrow());
-            } else {
+            } else if !s.grid() {
                 s.mode = ViewMode::Source;
             }
         }
@@ -1077,14 +1328,16 @@ mod tests {
         }
     }
     #[test]
-    fn json_projection_has_independent_anchors_and_invalid_fallback() {
-        let source = r#"{"文":[1,2],"标题":"草稿"}"#;
-        let valid = Preview::build(source, SyntaxLang::Json, true, 0);
-        assert_eq!(valid.outline.len(), 2);
-        assert!(valid.outline[1].line > 0);
-        assert_eq!(valid.source_outline.unwrap()[1].line, 0);
-        let invalid = Preview::build(&source[1..], SyntaxLang::Json, true, 1);
-        assert!(invalid.pretty.is_none() && invalid.invalid.is_some());
+    fn json_uses_raw_offsets_and_diagnostics() {
+        let raw = r#"{"文":[1,2],"标题":"草稿"}"#;
+        let valid = Preview::build(raw, SyntaxLang::Json, true, 0);
+        assert_eq!(valid.tree.unwrap().nodes.len(), 5);
+        assert_eq!(valid.outline[1].line, 0);
+        assert!(
+            Preview::build(&raw[1..], SyntaxLang::Json, true, 0)
+                .problem
+                .is_some()
+        );
     }
     #[test]
     fn roam_during_reparse_keeps_utf8_and_blank_lines() {
@@ -1114,40 +1367,62 @@ mod tests {
         assert_eq!(s.mode, ViewMode::Reading);
     }
     #[test]
-    fn pretty_edits_project_quoted_spaces_and_utf8() {
-        let raw = r#"{"标题":"中 文","n":2}"#;
-        let mut map = JsonMap::default();
-        let view = format_json(raw, &mut map);
-        for ch in ["文", "中", "2", " 文"] {
-            let a = view.find(ch).unwrap();
-            let b = raw.find(ch).unwrap();
-            assert_eq!(map.map(a, true), b);
-            assert_eq!(map.map(b, false), a);
+    fn forced_read_and_reload_never_promote_to_tree() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("doc.json");
+        std::fs::write(&path, r#"{"a":{"b":1}}"#)?;
+        let trial = TextFile::try_text(path.clone(), None)?;
+        let reloaded = TextFile::reload(
+            path.clone(),
+            asakoview_text::TextEncoding::Utf8,
+            trial.forced_text,
+        )?;
+        for file in [trial, reloaded] {
+            assert_eq!(file.rich, RichViewKind::Trial);
+            assert!(file.preview.tree.is_none());
         }
+        let normal = TextFile::load(Some(path.clone()))?;
+        let other = TextFile::load(Some(path))?;
+        assert!(normal.parse_key() != other.parse_key());
+        let file = Rc::new(RefCell::new(normal));
+        let mut config = AppConfig::default();
+        let mut s = TextSession::new(file.clone(), &config, false);
+        let at = file.borrow().buf.text().find("\"b\"").unwrap();
+        s.locate(at);
+        assert!(s.remember(&mut config));
+        let restored = TextSession::new(file, &config, true);
+        assert_eq!(restored.flow.head, at);
+        assert_eq!(restored.mode, ViewMode::Reading);
+        Ok(())
     }
     #[test]
-    fn pretty_keeps_keys_numbers_and_escapes() {
-        let s = r#"{"z":1.234567890123456789,"a":"\",:","z":[]}"#;
-        assert_eq!(
-            format_json(s, &mut JsonMap::default()),
-            "{\n  \"z\": 1.234567890123456789,\n  \"a\": \"\\\",:\",\n  \"z\": []\n}"
-        );
+    fn routing_is_not_highlighting() {
+        for ext in ["jsonl", "ndjson", "jsonc", "svgz", "vue", "scss"] {
+            assert_eq!(
+                RichViewKind::classify(Path::new(&format!("a.{ext}")), DocumentKind::Code, false),
+                RichViewKind::Text
+            );
+        }
+        let mut f = TextFile::draft("x.txt".into()).unwrap();
+        for (name, route) in [
+            ("f.CSV", RichViewKind::Delimited(b',')),
+            ("f.txt", RichViewKind::Text),
+            ("a.json", RichViewKind::JsonTree),
+            ("a.xml", RichViewKind::XmlTree),
+            ("a.SVG", RichViewKind::Svg),
+            ("a.Html", RichViewKind::Html),
+            ("a.htm", RichViewKind::Html),
+            ("a.XHTML", RichViewKind::Html),
+            ("a.CSS", RichViewKind::Css),
+        ] {
+            let old = f.parse_key();
+            f.reclassify(Path::new(name));
+            assert!(old != f.parse_key());
+            assert_eq!(f.rich, route);
+            assert_eq!(
+                RichViewKind::classify(Path::new(name), f.kind, true),
+                RichViewKind::Trial
+            );
+        }
     }
-}
-
-#[test]
-fn json_breakpoints_survive_inline_insert_and_undo() {
-    let raw = r#"{"标题":"中 文","n":2}"#;
-    let mut map = JsonMap::default();
-    let view = format_json(raw, &mut map);
-    let a = raw.find('中').unwrap();
-    let b = view.find('中').unwrap();
-    let n = raw.find('2').unwrap();
-    let m = view.find('2').unwrap();
-    map.edit(a..a, b..b, 3);
-    assert_eq!(map.map(m + 3, true), n + 3);
-    assert_eq!(map.map(n + 3, false), m + 3);
-    map.edit(a..a + 3, b..b + 3, 0);
-    assert_eq!(map.map(m, true), n);
-    assert_eq!(map.map(n, false), m);
 }

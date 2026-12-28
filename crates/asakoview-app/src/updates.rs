@@ -292,7 +292,7 @@ fn check(cx: &mut Cx) {
 }
 fn check_app(notify_target: Option<gpui::WeakEntity<WorkspaceWindow>>, cx: &mut App) {
     let a = state(cx);
-    if a.test || a.updates.busy() || a.updates.ready.is_some() {
+    if a.isolated() || a.updates.busy() || a.updates.ready.is_some() {
         return;
     }
     let source = a.update_source();
@@ -331,7 +331,7 @@ fn check_app(notify_target: Option<gpui::WeakEntity<WorkspaceWindow>>, cx: &mut 
 
 fn download(choice: DownloadChoice, cx: &mut Cx) {
     let a = state(cx);
-    if a.test || a.updates.busy() || a.updates.ready.is_some() {
+    if a.isolated() || a.updates.busy() || a.updates.ready.is_some() {
         return;
     }
     let Some(offer) = a.updates.offer.clone() else {

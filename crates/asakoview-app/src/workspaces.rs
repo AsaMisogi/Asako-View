@@ -22,7 +22,7 @@ fn button(label: &'static str, primary: bool, t: Theme) -> gpui::Stateful<Div> {
         .gap_1()
         .text_size(ui_size(13.))
         .cursor_pointer()
-        .when(primary, |r| r.bg(t.accent).text_color(t.elevated))
+        .when(primary, |r| r.bg(t.accent).text_color(t.on_accent()))
         .when(!primary, |r| {
             r.text_color(t.ink).hover(move |r| r.bg(t.line))
         })

@@ -270,6 +270,20 @@ fn draw_rail(
             let buf = file.display(s.mode);
             let md = s.markdown(&file);
             for i in first..end {
+                if let Some(byte) = s.structure_byte(&file, i) {
+                    let y = i as f32 * map.step - map.offset + 0.6;
+                    let hit = s.flow.hit_items.binary_search(&i).is_ok();
+                    let tail = &buf.text()[byte..];
+                    // 同一物理行可能容纳十万节点，截断后才寻找换行。
+                    let sample = &tail[..tail.floor_char_boundary(256)];
+                    micro(
+                        sample.lines().next().unwrap_or_default(),
+                        y,
+                        TokenKind::Key,
+                        hit,
+                    );
+                    continue;
+                }
                 let block = md.and_then(|doc| doc.blocks.get(i));
                 let row = block.map_or(i, |b| buf.line_of(b.source_range.start));
                 let rows = block.map_or(1, |b| {

@@ -66,61 +66,47 @@ fn math() {
         }
     }
 }
+// 文本库独立覆盖渲染器的输入和输出契约，不要求安装 WebView2。
 #[test]
-fn diagrams() {
-    let mut failures = vec![];
-    for source in [
-        "flowchart LR\nA[https://example.org] --- B[style]\nclassDef red fill:red\nstyle A fill:#ccc\nlinkStyle 0 stroke:blue\nclick A \"https://example.org/link\"",
-        "flowchart LR\n A[开始] -->|确认| B{完成吗}\n B --> C[结束]",
-        "sequenceDiagram\n participant A as 读者\n participant B as 书库\n A->>B: 查询\n B-->>A: 返回图书",
-        "classDiagram\n class Book {\n +String title\n }\n Reader --> Book : 阅读",
-        "stateDiagram-v2\n [*] --> 运行\n 运行 --> 停止 : 暂停\n 停止 --> [*]",
-        "erDiagram\n READER ||--o{ BOOK : \"借阅\"",
-        "gantt\n title 开发计划\n dateFormat YYYY-MM-DD\n section 研发\n 设计 :a1, 2026-01-01, 3d\n 测试 :after a1, 2d",
-        "pie title 书籍\n \"小说\" : 40\n \"散文\" : 60",
-        "mindmap\n  root((阅读))\n    历史\n    科学",
-        "gitGraph\n commit id: \"初版\"\n branch dev\n checkout dev\n commit\n checkout main\n merge dev",
-        "timeline\n title 版本\n 2025 : 起步\n 2026 : 完成",
+fn static_diagram_contract() {
+    let source = "flowchart LR\n 开始 --> 结束\n click A \"https://example.org\"";
+    check_diagram(source).unwrap();
+    check_diagram(&"a".repeat(MAX_DIAGRAM_BYTES)).unwrap();
+    let raw = r#"<svg viewBox="-4, -2, 10.5, 20"><text>开始</text></svg>"#;
+    let diagram = DiagramSvg::from_svg(raw.into()).unwrap();
+    assert_eq!((diagram.width, diagram.height), (10.5, 20.));
+    assert_eq!(diagram.svg, raw);
+    for invalid in [
+        "",
+        "0 0 1",
+        "NaN 0 5 5",
+        "0 0 inf 2",
+        "0 1 2 0",
+        "0 0 1 -1",
+        "0 0 1 2 3",
     ] {
-        let mut light = None;
-        for dark in [false, true] {
-            let name = format!("{}-{dark}", source.split_whitespace().next().unwrap());
-            let start = Instant::now();
-            match render_mermaid(source, dark, DiagramPalette::for_theme(dark)) {
-                Ok(d) => {
-                    let svg_ms = start.elapsed();
-                    let visible = pixels(&name, &d.svg, d.width, d.height);
-                    eprintln!(
-                        "{name}: SVG {svg_ms:?}, total {:?}, {visible} px",
-                        start.elapsed()
-                    );
-                    if let Some(svg) = &light {
-                        assert_ne!(svg, &d.svg, "{name}: 未响应主题切换");
-                    }
-                    if source.contains("click A") {
-                        assert!(d.svg.contains("https://example.org/link"));
-                    }
-                    if source.contains("开始") {
-                        assert!(d.svg.contains("开始") && d.svg.contains("确认"));
-                    }
-                    if source.contains("借阅") {
-                        assert!(d.svg.contains("借阅"));
-                    }
-                    if source.starts_with("mindmap") || source.starts_with("timeline") {
-                        assert!(d.svg.to_ascii_lowercase().contains(if dark {
-                            "#e4eaf2"
-                        } else {
-                            "#20334b"
-                        }));
-                    }
-                    light = Some(d.svg);
-                }
-                Err(e) => failures.push(format!("{name}: {e}")),
-            }
-        }
+        assert!(DiagramSvg::from_svg(format!(r#"<svg viewBox="{invalid}"/>"#)).is_err());
     }
-    assert!(failures.is_empty(), "{failures:#?}");
+    for payload in [
+        "<html/>",
+        "<svg><script/></svg>",
+        "<svg onLoad='x'/>",
+        "<svg><foreignObject/></svg>",
+        "<svg><animate/></svg>",
+        "<svg xmlns:x='urn:test'><a x:href='Java&#x9;Script:foo'/></svg>",
+        "<!DOCTYPE svg [<!ENTITY ext 'bad'>]><svg>&ext;</svg>",
+    ] {
+        assert!(static_svg(payload).is_err(), "{payload}");
+    }
+    for dark in [false, true] {
+        let p = DiagramPalette::for_theme(dark);
+        assert_eq!(p.ink > p.surface, dark);
+        assert_eq!(p.ink > p.node, dark);
+        assert_ne!(p.accent, p.surface);
+    }
+    assert!(LICENSES.contains("Mermaid 13.0.0"));
 }
+
 #[test]
 fn limits() {
     for tex in [
@@ -136,6 +122,6 @@ fn limits() {
         "a".repeat(MAX_DIAGRAM_BYTES + 1),
         "graph LR\n click A callback".into(),
     ] {
-        assert!(render_mermaid(&s, false, DiagramPalette::for_theme(false)).is_err());
+        assert!(check_diagram(&s).is_err());
     }
 }

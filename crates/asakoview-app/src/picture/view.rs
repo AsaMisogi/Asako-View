@@ -2,6 +2,23 @@
 //! 定位框都从同一份屏幕快照投影，避免高 DPI 下的 100% 变成 150%。
 use super::*;
 use raster::Rect;
+mod vector;
+pub(crate) use vector::{Vector, VectorView};
+/// 相机统一访问点：SVG 属于文本，不能把它伪装成 Picture（否则保存/关闭会路由到图像编辑器）。
+fn camera(e: &TabEntry) -> &Camera {
+    match &e.content {
+        TabContent::Text(s) => &s.vector.camera,
+        TabContent::Picture(p) => &p.camera,
+        _ => unreachable!(),
+    }
+}
+fn camera_mut(e: &mut TabEntry) -> &mut Camera {
+    match &mut e.content {
+        TabContent::Text(s) => &mut s.vector.camera,
+        TabContent::Picture(p) => &mut p.camera,
+        _ => unreachable!(),
+    }
+}
 /// 两种棋盘各只生成一块可重复贴图，避免高分屏每帧创建成千上万个小矩形。
 fn paint_ground(
     ground: asakoview_core::config::PictureGround,
@@ -390,14 +407,14 @@ impl WorkspaceWindow {
                 return;
             }
             Grab::Map(tab, b, off) if tab == id => {
-                let c = &mut pic_mut(cx, id).camera;
+                let c = camera_mut(tab_mut(cx, id));
                 c.center = (
                     (x - b.x - off.0) / b.w * c.extent.0,
                     (y - b.y - off.1) / b.h * c.extent.1,
                 );
             }
             Grab::Pan(tab, origin, center) if tab == id => {
-                let c = &mut pic_mut(cx, id).camera;
+                let c = camera_mut(tab_mut(cx, id));
                 let (dx, dy) = xy(origin - p);
                 if c.factor() <= 0. {
                     return;
@@ -406,7 +423,7 @@ impl WorkspaceWindow {
             }
             _ => return,
         }
-        let c = &mut pic_mut(cx, id).camera;
+        let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
         c.mode = Fit::Free;
         c.constrain();
@@ -419,7 +436,7 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else {
             return;
         };
-        let grip = pic(cx, id).prefs.window_grip;
+        let grip = prefs(cx).pictures.window_grip;
         let moving = matches!(
             (grip, e.button),
             (WindowGrip::Left, MouseButton::Left) | (WindowGrip::Middle, MouseButton::Middle)
@@ -429,7 +446,7 @@ impl WorkspaceWindow {
         {
             return;
         }
-        let c = &mut pic_mut(cx, id).camera;
+        let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
         if e.click_count == 2 {
             if c.zoom == 1. {
@@ -467,6 +484,24 @@ impl WorkspaceWindow {
             return;
         }
         let instant = precise || cx.reduce_motion() || prefs(cx).reduce_motion;
+        // 单文件没有翻页动作；普通滚轮和配置的缩放滚轮都锚定光标。
+        if tab(cx, id).text().is_some() {
+            if key == "wheel"
+                || key == prefs(cx).pictures.zoom_wheel
+                || key == prefs(cx).pictures.wheel
+            {
+                let (x, y) = xy(e.position);
+                let c = camera_mut(tab_mut(cx, id));
+                c.wheel(
+                    2f64.powf(count / 4.6),
+                    (x - c.origin.0, y - c.origin.1),
+                    instant,
+                );
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let p = pic_mut(cx, id);
         if key == p.prefs.wheel {
             let now = Instant::now();
@@ -511,7 +546,7 @@ impl WorkspaceWindow {
         cx.stop_propagation();
     }
     fn picture_map(&self, id: TabId, layout: Vec<(PathBuf, Rect)>, cx: &Context<Self>) -> Div {
-        let c = &pic(cx, id).camera;
+        let c = camera(tab(cx, id));
         let t = theme(cx);
         let k = (172. / c.extent.0).min(126. / c.extent.1);
         let (mw, mh) = (c.extent.0 * k, c.extent.1 * k);
@@ -549,6 +584,19 @@ impl WorkspaceWindow {
                         gpui::canvas(
                             |_, _, _| (),
                             move |area, _, w, cx| {
+                                if let Some(s) = tab(cx, id).text() {
+                                    if let Some(image) = s.vector.overview() {
+                                        let _ = w.paint_image(
+                                            area,
+                                            area,
+                                            Default::default(),
+                                            image.clone(),
+                                            0,
+                                            false,
+                                        );
+                                    }
+                                    return;
+                                }
                                 for (path, b) in &layout {
                                     raster::paint(
                                         id,
@@ -647,7 +695,7 @@ impl WorkspaceWindow {
             }
         }
         // 标签可拆到另一扇窗口；用新宿主的可见性接力。
-        let hidden = !app(cx).test && !w.is_visible();
+        let hidden = !app(cx).isolated() && !w.is_visible();
         // 新增分栏不一定切换焦点，也需要从后台缓存接回画面。
         if pic(cx, id).parked_at.is_some() {
             super::resume(id, cx);
@@ -908,7 +956,7 @@ impl WorkspaceWindow {
             .on_pinch(cx.listener(move |this, e: &gpui::PinchEvent, _, cx| {
                 if e.phase == gpui::TouchPhase::Moved {
                     let (x, y) = xy(e.position);
-                    let c = &mut pic_mut(cx, id).camera;
+                    let c = camera_mut(tab_mut(cx, id));
                     c.wheel(1. + e.delta as f64, (x - c.origin.0, y - c.origin.1), true);
                     if this.split.is_some() {
                         this.pulse_tab(id, cx);
@@ -1165,11 +1213,9 @@ impl WorkspaceWindow {
                                 .group_hover(key, |s| s.opacity(1.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0x111820de)))
-                                .active(move |s| s.bg(t.accent))
-                                .child(
-                                    icon(if left { "prev" } else { "next" }, 19.)
-                                        .text_color(rgb(0xffffff)),
-                                )
+                                .text_color(rgb(0xffffff))
+                                .active(move |s| s.bg(t.accent).text_color(t.on_accent()))
+                                .child(icon(if left { "prev" } else { "next" }, 19.))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.act(if forward { Cmd::Next } else { Cmd::Prev }, w, cx)

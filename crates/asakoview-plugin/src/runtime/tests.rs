@@ -327,7 +327,7 @@ fn actions_keep_types_and_empty_edits() -> Result<()> {
           #{action:"insert_text",text:ctx.doc_kind},
           #{action:"set_document_text",text:ctx.document_text},
           #{action:"save_document"},
-          #{action:"set_theme",theme_id:ctx.theme_id},
+          #{action:"set_theme",theme_id:ctx.theme_id + ":" + ctx.theme_variant},
           #{action:"set_view_mode",mode:ctx.view_mode},
           #{action:"set_config",key:"source_word_wrap",value:false},
           #{action:"run_command",command:"search"}
@@ -345,6 +345,7 @@ fn actions_keep_types_and_empty_edits() -> Result<()> {
             view_mode: "source".into(),
             document_text: "文".into(),
             theme_id: "paper".into(),
+            theme_variant: "dark".into(),
             ..Default::default()
         },
     )?;
@@ -360,7 +361,7 @@ fn actions_keep_types_and_empty_edits() -> Result<()> {
             Action::InsertText("markdown".into()),
             Action::SetDocumentText("文".into()),
             Action::SaveDocument,
-            Action::SetTheme("paper".into()),
+            Action::SetTheme("paper:dark".into()),
             Action::SetViewMode("source".into()),
             Action::SetConfig("source_word_wrap".into(), false.into()),
             Action::RunCommand("search".into()),

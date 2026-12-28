@@ -15,13 +15,55 @@
     <linearGradient id="lake" x1=".5" y1="0" x2=".5" y2="1">
       <stop stop-color="#c29dc6"/><stop offset=".37" stop-color="#5a5586"/><stop offset="1" stop-color="#23223e"/>
     </linearGradient>
-    <linearGradient id="mint" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#edfff7"/><stop offset=".6" stop-color="#a1f5e3"/><stop offset="1" stop-color="#62cbbd"/></linearGradient>
-    <linearGradient id="iris" x1="1" y1="0" x2=".3" y2="1"><stop stop-color="#fff6fc"/><stop offset=".65" stop-color="#dfc2ff"/><stop offset="1" stop-color="#ac8ee9"/></linearGradient>
     <path id="star" d="M0-12Q2-2 10 0Q2 2 0 12Q-2 2-10 0Q-2-2 0-12"/>
-    <path id="leaf" d="M-4 0Q-22-31-70-46V-113Q-4-91-4-46Z"/>
+    <!-- 双笺：保留 icon.svg 的坐标和色标，向导单独绘制页后的柔光。 -->
+    <radialGradient id="book-glow-left">
+      <stop stop-color="#b4fff2" stop-opacity=".55"/><stop offset="1" stop-color="#86efff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="book-glow-right">
+      <stop stop-color="#ffe7ff" stop-opacity=".6"/><stop offset="1" stop-color="#e5bfff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="book-shadow" x="-30%" y="-30%" width="160%" height="170%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="7" stdDeviation="9" flood-color="#241b62" flood-opacity=".28"/>
+    </filter>
+    <linearGradient id="book-left-cover" gradientUnits="userSpaceOnUse" x1="17" y1="151" x2="119" y2="225">
+      <stop stop-color="#00a5bb"/>
+      <stop offset=".53" stop-color="#156eb6"/>
+      <stop offset="1" stop-color="#3043ac"/>
+    </linearGradient>
+    <radialGradient id="book-right-cover" gradientUnits="userSpaceOnUse" cx="156" cy="110" r="118">
+      <stop stop-color="#3d248f"/>
+      <stop offset=".37" stop-color="#4c30b0"/>
+      <stop offset=".71" stop-color="#6a40d8"/>
+      <stop offset="1" stop-color="#9057fa"/>
+    </radialGradient>
+    <linearGradient id="book-mint" gradientUnits="userSpaceOnUse" x1="40" y1="48" x2="101" y2="221">
+      <stop stop-color="#54edb8"/>
+      <stop offset=".29" stop-color="#0ad0ab"/>
+      <stop offset=".55" stop-color="#00b6b3"/>
+      <stop offset=".78" stop-color="#108bbe"/>
+      <stop offset="1" stop-color="#3866d2"/>
+    </linearGradient>
+    <linearGradient id="book-iris" gradientUnits="userSpaceOnUse" x1="193" y1="19" x2="142" y2="227">
+      <stop stop-color="#e1a4ff"/>
+      <stop offset=".22" stop-color="#b884ff"/>
+      <stop offset=".48" stop-color="#8d70ff"/>
+      <stop offset=".71" stop-color="#6968fc"/>
+      <stop offset="1" stop-color="#405cde"/>
+    </linearGradient>
+    <linearGradient id="book-clip-mint">
+      <stop stop-color="#f3fffb"/>
+      <stop offset="1" stop-color="#abffe2"/>
+    </linearGradient>
+    <linearGradient id="book-clip-lilac">
+      <stop stop-color="#fff1ff"/>
+      <stop offset="1" stop-color="#e2bcff"/>
+    </linearGradient>
   </defs>
   <rect width="328" height="476" fill="url(#sky)"/>
   <circle cx="164" cy="227" r="172" fill="url(#halo)"/>
+  <ellipse cx="122" cy="223" rx="89" ry="94" fill="url(#book-glow-left)"/>
+  <ellipse cx="206" cy="212" rx="91" ry="101" fill="url(#book-glow-right)"/>
   <g fill="#fffaf3">
     <use href="#star" transform="translate(74 93) scale(.48)"/>
     <use href="#star" transform="translate(249 139) scale(.7)"/>
@@ -35,11 +77,15 @@
     <circle cx="164" cy="242" r="110"/>
     <path d="M-14 338Q48 325 128 272M206 175Q289 106 359 90M80 376Q181 357 294 226"/>
   </g>
-  <g transform="translate(164 307)">
-    <path fill="#53b3ab" d="M-5 1Q-31-17-91-22V-87L-5-49Z"/>
-    <path fill="#987cdd" d="M5 1Q31-17 91-22V-87L5-49Z"/>
-    <use href="#leaf" fill="url(#mint)"/><use href="#leaf" transform="scale(-1 1)" fill="url(#iris)"/>
-    <use href="#star" transform="translate(0 -111) scale(2.3)" fill="#fff3ed"/>
+  <!-- 书脊中线与书页的视觉重心对齐轨道圆心。 -->
+  <g transform="translate(164 242) scale(.72) translate(-128 -134)" filter="url(#book-shadow)">
+    <path fill="url(#book-left-cover)" d="M12 140V183C12 194 17 199 28 200C60 203 84 211 109 225Q114 228 116 228L119 215L41 117H26Q12 117 12 140Z"/>
+    <path fill="url(#book-right-cover)" d="M139 141Q151 88 226 76C238 74 244 79 244 91V183C244 194 239 199 228 200C196 203 172 211 147 225Q142 228 140 228L137 215Z"/>
+    <path fill="url(#book-mint)" d="M122 220V114C122 101 118 94 108 85C88 68 61 56 30 51Q12 48 12 65V140C12 153 17 159 30 162C74 172 104 192 116 228Q122 228 122 220Z"/>
+    <path fill="url(#book-iris)" d="M134 220V111C134 79 163 44 206 25Q223 17 220 36L207 126Q205 140 192 148C165 165 147 190 140 228Q134 228 134 220Z"/>
+    <path fill="#fff" opacity=".22" d="M12 79V65Q12 48 30 51C61 56 88 68 108 85C118 94 122 101 122 114C121 102 116 94 107 87C88 72 61 59 30 54Q13 51 12 68ZM134 117V111C134 79 163 44 206 25Q223 17 220 36L216 64L218 36Q220 21 206 28C163 48 135 83 134 117Z"/>
+    <rect fill="url(#book-clip-mint)" x="35" y="84" width="61" height="16" rx="8" transform="rotate(20 43 92)"/>
+    <rect fill="url(#book-clip-lilac)" x="35" y="115" width="47" height="16" rx="8" transform="rotate(20 43 123)"/>
   </g>
   <circle fill="#ffdfc5" cx="164" cy="457" r="39"/>
   <path fill="url(#mist)" d="M0 384L64 412L79 409L139 446L195 457L244 432L254 435L328 398V478H0Z"/>

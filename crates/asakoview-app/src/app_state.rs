@@ -253,6 +253,7 @@ pub struct DocumentSession {
     bookmark_task: Option<(Instant, gpui::Task<()>)>,
     pub free_anchor: bool,
     // 仅冒烟检查记录实际送入场景的键；不保存或重放旧屏幕坐标。
+    #[cfg(feature = "smoke")]
     pub painted: Vec<Key>,
 }
 impl DocumentSession {
@@ -269,9 +270,11 @@ impl DocumentSession {
             self.plan.clear();
         }
     }
+    #[cfg(any(test, feature = "smoke"))]
     pub fn pending(&self, key: &Key) -> Option<&PaintTicket> {
         self.issued.get(key)
     }
+    #[cfg(feature = "smoke")]
     pub fn pending_tiles(&self) -> impl Iterator<Item = (&Key, &PaintTicket)> {
         self.issued
             .iter()
@@ -283,6 +286,7 @@ impl DocumentSession {
         self.failures.clear();
         self.plan.clear();
         self.wanted.clear();
+        #[cfg(feature = "smoke")]
         self.painted.clear();
     }
     /// 只撤回离开并集且尚未开工的键。已开工的离屏工作保留到完成，
@@ -339,6 +343,7 @@ impl DocumentSession {
             input: Default::default(),
             bookmark_task: None,
             free_anchor: config.free_zoom_anchor,
+            #[cfg(feature = "smoke")]
             painted: vec![],
         }
     }
@@ -446,7 +451,9 @@ pub struct AppState {
     pub backup_busy: bool,
     pub draining_notes: bool,
     pub font_index: font_index::Index,
+    #[cfg(any(test, feature = "smoke"))]
     pub test: bool,
+    #[cfg(feature = "smoke")]
     pub extensions_test: bool,
     pub focused: Option<gpui::WindowId>,
     pub tab_dock: Option<tabbar::TabDockTarget>,
@@ -461,6 +468,8 @@ pub struct AppState {
     pub config: AppConfig,
     /// GPUI 窗口的系统外观只缓存在内存；设置与备份保存用户偏好，不保存今天的明暗。
     pub system_appearance: gpui::WindowAppearance,
+    pub theme_preview: Option<ThemePreview>,
+    pub theme_revision: u64,
     writer: Option<Writer>,
     pub(crate) settings_base: Arc<std::sync::Mutex<AppConfig>>,
     pub warning: Option<String>,
@@ -508,7 +517,30 @@ pub fn edit(cx: &mut App, id: TabId) -> &mut DocumentSession {
 }
 
 impl AppState {
-    pub fn new(test: bool) -> Self {
+    /// 正式版没有测试标志；调用方仍可用同一方法判定是否需要隔离系统写入。
+    pub fn isolated(&self) -> bool {
+        #[cfg(any(test, feature = "smoke"))]
+        {
+            self.test
+        }
+        #[cfg(not(any(test, feature = "smoke")))]
+        {
+            false
+        }
+    }
+    pub fn testing_extensions(&self) -> bool {
+        #[cfg(feature = "smoke")]
+        {
+            self.extensions_test
+        }
+        #[cfg(not(feature = "smoke"))]
+        {
+            false
+        }
+    }
+    pub fn new(#[cfg(any(test, feature = "smoke"))] test: bool) -> Self {
+        #[cfg(not(any(test, feature = "smoke")))]
+        let test = false;
         let root = (!test).then(storage::data_dir).transpose();
         let data_dir = root.as_ref().ok().cloned().flatten();
         let path = data_dir.as_ref().map(|d| d.join("settings.toml"));
@@ -546,13 +578,17 @@ impl AppState {
             .unwrap_or_default();
         Self::normalize(&mut config);
         let cache = TextureCache::new(config.cache_limit_mb);
-        Self {
+        let mut a = Self {
+            theme_preview: None,
+            theme_revision: 0,
             config,
             system_appearance: Default::default(),
             settings_base,
             updates: Default::default(),
             components: Default::default(),
+            #[cfg(any(test, feature = "smoke"))]
             test,
+            #[cfg(feature = "smoke")]
             extensions_test: false,
             data_dir,
             backup_busy: false,
@@ -579,7 +615,9 @@ impl AppState {
             sessions: HashMap::new(),
             next_id: 0,
             opens: 0,
-        }
+        };
+        a.refresh_themes();
+        a
     }
     /// 只在失败或恢复时唤醒界面，不依赖发起保存的窗口还开着。
     pub fn observe_writers(cx: &mut App) {
@@ -657,6 +695,9 @@ impl AppState {
     /// 只重排有效值确有变化的会话。母版编辑也会影响其它窗口的未覆盖字段；
     /// 各标签使用自己的新值，不能给全部窗口套用设置页正在展示的偏好。
     pub fn sync_preferences(&mut self, previous: &AppConfig) {
+        if previous.custom_themes != self.config.custom_themes {
+            self.refresh_themes();
+        }
         let mut fonts = false;
         for entry in self.sessions.values_mut() {
             let name = self.routing.scope(entry.owner);
@@ -753,8 +794,9 @@ impl AppState {
             let _ = tx.send(self.config.clone());
         }
     }
+    #[cfg(any(test, feature = "smoke"))]
     pub fn smoke_writer(&mut self, path: PathBuf) {
-        assert!(self.test);
+        assert!(self.isolated());
         self.data_dir = path.parent().map(Path::to_owned);
         self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
         self.writer = Some(Writer::start(path, self.settings_base.clone()));
@@ -849,6 +891,12 @@ impl AppState {
             .collect();
         let a = state(cx);
         a.shutting_down = true;
+        // STA 消息泵仍在时关闭页面。不能等线程局部状态销毁后再让 COM 回调清理窗口。
+        for e in a.sessions.values_mut() {
+            if let Some(s) = e.text_mut() {
+                s.page.detach();
+            }
+        }
         for run in a.mods.running.values() {
             run.cancel.stop();
         }
@@ -953,11 +1001,23 @@ impl AppState {
             return;
         };
         if entry.pdf().is_none() {
+            // 挂起/关闭时释放 GPU 纹理；保留相机与文件共享的矢量树。
             if !a.shutting_down {
                 a.remember(id);
             }
+            let mut vector = a
+                .sessions
+                .get_mut(&id)
+                .and_then(TabEntry::text_mut)
+                .map(|s| std::mem::take(&mut s.vector));
             if close {
                 a.sessions.remove(&id);
+            }
+            if let Some(ref mut v) = vector {
+                v.release(cx);
+            }
+            if !close && let Some(v) = vector {
+                tab_mut(cx, id).text_mut().unwrap().vector = v;
             }
             return;
         }
@@ -975,6 +1035,7 @@ impl AppState {
         } else {
             s.plan.clear();
             // 先清本栏计划，等全局分配后再撤票，避免撤掉另一窗仍在等的同一页。
+            #[cfg(feature = "smoke")]
             s.painted.clear();
         }
         s.stop_input();

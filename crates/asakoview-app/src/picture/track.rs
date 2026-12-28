@@ -105,7 +105,7 @@ impl WorkspaceWindow {
             || self.frame.bare
             || self.closing.is_some()
             || app(cx).blocked()
-            || (!app(cx).test && !w.is_window_active())
+            || (!app(cx).isolated() && !w.is_window_active())
             || picture.is_none_or(|p| p.editor.active());
         let hide_strip = !self.hud_visible(cx)
             || picture.is_none_or(|p| {

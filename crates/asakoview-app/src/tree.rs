@@ -300,10 +300,12 @@ impl Tree {
         }
         Box::new(tree)
     }
+    #[cfg(any(test, feature = "smoke"))]
     pub(crate) fn index_of(&self, path: &Path) -> Option<usize> {
         let key = file_key(path);
         self.rows.iter().position(|row| row.entry.key == key)
     }
+    #[cfg(any(test, feature = "smoke"))]
     pub(crate) fn expanded(&self, path: &Path) -> bool {
         self.branches.contains_key(&file_key(path))
     }
@@ -649,7 +651,7 @@ impl WorkspaceWindow {
         self.clean = false;
     }
     pub fn choose_directory(&mut self, w: &mut Window, cx: &mut Cx) {
-        if app(cx).test {
+        if app(cx).isolated() {
             return;
         }
         let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -857,9 +859,9 @@ impl WorkspaceWindow {
         if let Some(path) = path {
             heading = heading.child(
                 tool("tree-locate", "focus", tr("定位当前文件"))
-                    .when(app(cx).test, |r| {
+                    .map(smoke_ui!(app(cx).isolated(), |r| {
                         r.relative().child(self.probe_exact(smoke::TREE_LOCATE))
-                    })
+                    }))
                     .when(outside, |r| {
                         r.flex_1()
                             .min_w_0()
@@ -922,9 +924,9 @@ impl WorkspaceWindow {
         let parent = parent_dir(&tree.root).map(Path::to_owned);
         let up = row()
             .id("tree-up")
-            .when(app(cx).test, |r| {
+            .map(smoke_ui!(app(cx).isolated(), |r| {
                 r.relative().child(self.probe_exact(smoke::TREE_UP))
-            })
+            }))
             .size(px(26.))
             .flex_none()
             .justify_center()
@@ -1152,10 +1154,10 @@ impl WorkspaceWindow {
                                         r.child(
                                             row()
                                                 .id(("file-root", i))
-                                                .when(i == 0 && app(cx).test, |r| {
+                                                .map(smoke_ui!(i == 0 && app(cx).isolated(), |r| {
                                                     r.relative()
                                                         .child(this.probe_exact(smoke::TREE_ROOT))
-                                                })
+                                                }))
                                                 .flex_none()
                                                 .size(px(23.))
                                                 .rounded_md()

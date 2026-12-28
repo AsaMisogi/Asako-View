@@ -107,6 +107,70 @@ pub(super) fn parse(
     usvg::Tree::from_xmltree(&doc, &opts).context("静态 SVG 解析失败")
 }
 
+/// 文本 SVG 一次解析，多次按物理像素窗口绘制。不给 usvg 任何目录或网络解析器，
+/// 也不对压缩流走文本入口；返回的是和看图、编辑器完全相同的直通 RGBA。
+pub struct SvgDocument(usvg::Tree);
+impl SvgDocument {
+    pub fn read(xml: &str) -> Result<Self> {
+        parse(xml.as_bytes(), None, 0).map(Self)
+    }
+    pub fn size(&self) -> (f64, f64) {
+        let s = self.0.size();
+        (s.width().into(), s.height().into())
+    }
+    /// 矩阵从 SVG 本征坐标直接投影到局部画布。旋转和翻转也在矢量阶段完成，
+    /// 不分配放大后的整图。外围的滤镜保护边只参与采样，不进入最后的纹理。
+    pub fn region(
+        &self,
+        [a, b, c, d, x, y]: [f32; 6],
+        width: u32,
+        height: u32,
+        guard: u32,
+    ) -> Result<image::RgbaImage> {
+        let w = width.saturating_add(guard.saturating_mul(2));
+        let h = height.saturating_add(guard.saturating_mul(2));
+        ensure!(
+            width > 0 && height > 0 && u64::from(w) * u64::from(h) <= super::MAX_BYTES / 4,
+            "SVG 输出尺寸超限"
+        );
+        let mut pix = tiny_skia::Pixmap::new(w, h).context("SVG 画布分配失败")?;
+        let transform =
+            tiny_skia::Transform::from_row(a, b, c, d, x + guard as f32, y + guard as f32);
+        resvg::render(&self.0, transform, &mut pix.as_mut());
+        // tiny-skia 内部是预乘色，GPUI Windows 图集与图片库使用直通色。只解一次预乘。
+        Ok(image::RgbaImage::from_fn(width, height, |i, j| {
+            let p = pix.pixels()[((j + guard) * w + i + guard) as usize].demultiply();
+            image::Rgba([p.red(), p.green(), p.blue(), p.alpha()])
+        }))
+    }
+}
+
+#[test]
+fn vector_window_is_not_a_scaled_bitmap() -> Result<()> {
+    let tree = SvgDocument::read(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="10000"><rect x="9000.5" y="20" width=".25" height="1" fill="red" opacity=".5"/></svg>"#,
+    )?;
+    let p = tree.region([16., 0., 0., 16., -144000., -320.], 16, 16, 24)?;
+    for x in 0..16 {
+        assert_eq!(
+            p[(x, 8)].0,
+            if (8..12).contains(&x) {
+                [255, 0, 0, 128]
+            } else {
+                [0; 4]
+            }
+        );
+    }
+    for bad in [
+        r#"<!DOCTYPE svg [<!ENTITY a "bad">]><svg>&a;</svg>"#,
+        "<svg><script/></svg>",
+        "<svg onload='x'/>",
+    ] {
+        assert!(SvgDocument::read(bad).is_err());
+    }
+    Ok(())
+}
+
 /// 默认只加载内嵌数据和内部引用，不自动访问文件系统或网络。
 pub fn render_svg_bytes(
     svg: &[u8],

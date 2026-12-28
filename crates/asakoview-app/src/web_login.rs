@@ -376,17 +376,21 @@ pub(crate) fn valid_root(base: &Path, id: &str) -> bool {
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         })
 }
-struct Profile {
+pub(crate) struct Profile {
     lock: fs::File,
     dir: tempfile::TempDir,
 }
 impl Profile {
     fn create(base: &Path) -> Result<Self> {
-        let root = base.join("login-temp");
-        fs::create_dir_all(&root)?;
-        ensure!(real_dir(&root));
+        Self::create_in(&base.join("login-temp"), "login-")
+    }
+
+    /// 只共享临时目录的锁与回收协议。不同用途传入不同根目录，每次新建独占的 UDF。
+    pub(crate) fn create_in(root: &Path, prefix: &str) -> Result<Self> {
+        fs::create_dir_all(root)?;
+        ensure!(real_dir(root));
         let dir = tempfile::Builder::new()
-            .prefix("login-")
+            .prefix(prefix)
             .rand_bytes(20)
             .tempdir_in(root)?;
         let lock = fs::OpenOptions::new()
@@ -397,10 +401,10 @@ impl Profile {
         fs::create_dir(dir.path().join("profile"))?;
         Ok(Self { lock, dir })
     }
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.dir.path().join("profile")
     }
-    fn release(self) {
+    pub(crate) fn release(self) {
         // WebView 偶尔仍在收尾文件。删不掉时下次启动仍可回收。
         let _ = std::thread::Builder::new()
             .name("login-clean".into())
@@ -417,8 +421,14 @@ impl Profile {
     }
 }
 pub fn sweep(base: &Path) {
-    let root = base.join("login-temp");
-    if !real_dir(base) || !real_dir(&root) {
+    if real_dir(base) {
+        sweep_in(&base.join("login-temp"), "login-");
+    }
+}
+
+/// 只清理自身前缀、随机名长度和独占锁均符合协议的临时目录。
+pub(crate) fn sweep_in(root: &Path, prefix: &str) {
+    if !real_dir(root) {
         return;
     }
     let Ok(dirs) = fs::read_dir(root) else { return };
@@ -428,7 +438,7 @@ pub fn sweep(base: &Path) {
             || !item
                 .file_name()
                 .to_str()
-                .and_then(|n| n.strip_prefix("login-"))
+                .and_then(|n| n.strip_prefix(prefix))
                 .is_some_and(|n| n.len() == 20 && n.bytes().all(|c| c.is_ascii_alphanumeric()))
         {
             continue;

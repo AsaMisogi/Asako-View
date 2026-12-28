@@ -256,8 +256,8 @@ impl WorkspaceWindow {
                     .py_1()
                     .text_color(t.accent)
                     .bg(t.soft)
-                    .hover(|b| b.bg(t.accent).text_color(t.surface))
-                    .active(move |s| s.bg(mix(t.accent, t.ink, 0.23)).text_color(t.surface))
+                    .hover(|b| b.bg(t.accent).text_color(t.on_accent()))
+                    .active(move |s| s.bg(mix(t.accent, t.ink, 0.23)).text_color(t.on_accent()))
                     .child(if ready {
                         tr("进入全本  ↵")
                     } else {

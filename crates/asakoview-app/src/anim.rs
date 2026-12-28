@@ -321,6 +321,8 @@ pub struct Ui {
     pub page_choices: [Tween; 3],
     pub image_choices: [Tween; 3],
     pub ebook_choice: Tween,
+    pub appearance: Tween,
+    pub studio_face: Tween,
     segment_tab: Option<TabId>,
     pub toolbar: std::cell::RefCell<overlays::context::ToolbarTransition>,
     pub tool_pop: Tween,
@@ -377,7 +379,6 @@ impl Ui {
         };
         match page {
             Some(SettingsPage::Appearance) => {
-                update(Cmd::FollowSystemTheme, c.follow_system_theme);
                 update(Cmd::Prefer(Preference::WindowShadow), c.window_shadow);
                 update(Cmd::Prefer(Preference::ReduceMotion), c.reduce_motion)
             }
@@ -465,6 +466,22 @@ impl WorkspaceWindow {
         }
         ui.segment.to(target, 175, frame);
         let c = prefs(cx);
+        // 两格跨度时压低回弹，避免越过胶囊边界；快速连点从当前采样值掉头。
+        let duration = if ui.last_modal == Some(self.modal) {
+            175
+        } else {
+            0
+        };
+        let spring = |t: f32| {
+            let x = t - 1.;
+            1. + x * x * (1.54 * x + 0.54)
+        };
+        ui.appearance
+            .sample(mode_index(c) as f32, duration, frame, spring);
+        if let Some(draft) = &self.studio {
+            ui.studio_face
+                .sample(f32::from(draft.dark), duration, frame, spring);
+        }
         let menu = self.modal == Modal::ViewMenu;
         ui.ebook_choice.to(
             c.ebook_engine as u8 as f32,

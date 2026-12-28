@@ -153,9 +153,9 @@ impl WorkspaceWindow {
         }
         let close = self
             .settings_button(live, "close", tr("关闭设置|Esc"), Cmd::Cancel, cx)
-            .when(app(cx).test, |r| {
+            .map(smoke_ui!(app(cx).isolated(), |r| {
                 r.relative().child(self.probe(smoke::CLOSE))
-            });
+            }));
         let header = row()
             .flex_none()
             .px(px(16.))
@@ -201,6 +201,7 @@ impl WorkspaceWindow {
             0.
         };
         let body = if live
+            && self.studio.is_none()
             && app(cx).routing.scope(self.entity_id).is_some()
             && matches!(
                 self.settings_page,
@@ -237,18 +238,19 @@ impl WorkspaceWindow {
         .h(dims.height)
         .flex_none()
         .bg(t.surface)
-        .when(app(cx).test, |r| r.child(self.probe(smoke::SETTINGS)))
+        .map(smoke_ui!(app(cx).isolated(), |r| r.child(self.probe(smoke::SETTINGS))))
         .child(header)
         .when(
-            matches!(
-                self.settings_page,
-                SettingsPage::Appearance
-                    | SettingsPage::Reading
-                    | SettingsPage::Components
-                    | SettingsPage::System
-                    | SettingsPage::Mods
-                    | SettingsPage::Workbench
-            ),
+            self.studio.is_none()
+                && matches!(
+                    self.settings_page,
+                    SettingsPage::Appearance
+                        | SettingsPage::Reading
+                        | SettingsPage::Components
+                        | SettingsPage::System
+                        | SettingsPage::Mods
+                        | SettingsPage::Workbench
+                ),
             |r| r.child(self.scope_picker(live, cx)),
         )
         .when(self.settings_page == SettingsPage::Mods, |r| {
@@ -378,108 +380,8 @@ impl WorkspaceWindow {
     fn appearance(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = prefs(cx);
-        let all = &app(cx).mods.themes;
-        let current = active_theme(cx, c);
-        let mut cards = row().flex_wrap().gap(px(8.)).mb(px(6.));
-        for (i, entry) in all.iter().enumerate() {
-            let swatch = entry.colors;
-            let selected = current.id == entry.id;
-            let title = entry.name.clone();
-            let cmd = theme_command(&entry.id, cx);
-            // 双语主题在卡面优先使用完整中文名；上方标题和悬停仍给出原名。
-            let short = title
-                .split_once(' ')
-                .filter(|(name, _)| !name.is_ascii())
-                .map_or(title.as_str(), |(name, _)| name)
-                .to_owned();
-            // 预览完全取自同一组 Theme token，插件不需要额外缩略图或特殊分支。
-            let preview = col()
-                .rounded(px(6.))
-                .overflow_hidden()
-                .h(px(62.))
-                .bg(swatch.canvas)
-                .child(
-                    row()
-                        .h(px(13.))
-                        .bg(swatch.chrome)
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .child(div().size(px(5.)).rounded_full().bg(swatch.accent))
-                        .child(div().h(px(3.)).w(px(24.)).rounded_full().bg(swatch.muted)),
-                )
-                .child(
-                    row().flex_1().justify_center().child(
-                        row()
-                            .w(px(61.))
-                            .h(px(36.))
-                            .rounded(px(4.))
-                            .bg(swatch.surface)
-                            .justify_center()
-                            .gap(px(5.))
-                            .shadow_sm()
-                            .child(
-                                div()
-                                    .font_family(font_index::Role::Heading.resolved(c))
-                                    .text_size(ui_size(18.))
-                                    .text_color(swatch.ink)
-                                    .child("Aa"),
-                            )
-                            .child(
-                                col()
-                                    .gap(px(4.))
-                                    .child(div().w(px(17.)).h(px(2.)).bg(swatch.muted))
-                                    .child(div().w(px(12.)).h(px(2.)).bg(swatch.accent)),
-                            ),
-                    ),
-                );
-            let check_id = anim::IconId("theme-card", "check", i);
-            let check = if live {
-                self.glyph(check_id, 12., selected, t.elevated, cx)
-            } else {
-                icon("check", 12.).text_color(t.elevated)
-            };
-            cards = cards.child(
-                col()
-                    .id(("theme", i))
-                    .relative()
-                    .flex_none()
-                    .w(px(108.))
-                    .p(px(4.))
-                    .border_1()
-                    .rounded(px(10.))
-                    .border_color(if selected { t.accent } else { t.line })
-                    .when(selected, |r| r.bg(t.soft).text_color(t.accent))
-                    .when(live, |r| {
-                        self.icon_events(r, check_id, cx)
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(t.accent).shadow_sm())
-                            .active(move |s| s.bg(t.soft))
-                            .tooltip(move |_, cx| cx.new(|_| Tip::text(title.clone())).into())
-                            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
-                    })
-                    .child(preview)
-                    .child(
-                        row()
-                            .justify_center()
-                            .h(px(26.))
-                            .text_size(ui_size(12.))
-                            .child(div().min_w_0().truncate().child(short)),
-                    )
-                    .when(selected, |r| {
-                        r.child(
-                            row()
-                                .absolute()
-                                .top(px(7.))
-                                .right(px(7.))
-                                .justify_center()
-                                .size(px(17.))
-                                .rounded_full()
-                                .bg(t.accent)
-                                .shadow_sm()
-                                .child(check),
-                        )
-                    }),
-            );
+        if let Some(draft) = &self.studio {
+            return self.studio_editor(draft, cx);
         }
         let mut roles = section(t);
         for (i, role) in font_index::Role::ALL.into_iter().enumerate() {
@@ -563,37 +465,7 @@ impl WorkspaceWindow {
                         .child(languages),
                 ),
             )
-            .child(
-                section(t)
-                    .child(
-                        row()
-                            .h(px(33.))
-                            .mb(px(6.))
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(tr("界面主题")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(ui_size(12.))
-                                    .text_color(t.muted)
-                                    .truncate()
-                                    .child(current.name.clone()),
-                            )
-                            .child(div().flex_none().child(tr("跟随系统主题")))
-                            .child(self.switch(
-                                live,
-                                Cmd::FollowSystemTheme,
-                                c.follow_system_theme,
-                                cx,
-                            )),
-                    )
-                    .child(cards),
-            )
+            .child(self.theme_gallery(live, cx))
             .child(roles)
             .child(
                 section(t)
@@ -701,7 +573,7 @@ impl WorkspaceWindow {
                 };
                 for (r, color) in [
                     (radius, t.accent),
-                    (if pressed { 3. } else { 4.5 }, t.elevated),
+                    (if pressed { 3. } else { 4.5 }, t.on_accent()),
                 ] {
                     w.paint_quad(
                         gpui::fill(
@@ -772,9 +644,9 @@ impl WorkspaceWindow {
                             .flex_1()
                             .when(live, |d| d.cursor_pointer())
                             .child(slider)
-                            .when(app(cx).test, |d| {
+                            .map(smoke_ui!(app(cx).isolated(), |d| {
                                 d.relative().child(self.probe(smoke::MARGIN))
-                            }),
+                            })),
                     )
                     .child(
                         action(live, "+", Cmd::Margin((pct + 1).min(35)), false, cx)
@@ -1126,9 +998,9 @@ impl WorkspaceWindow {
             let cmd = Cmd::Prefer(pref);
             let id = anim::IconId(label, "check", 0);
             let check = if live && enabled {
-                self.glyph(id, 13., on, t.elevated, cx)
+                self.glyph(id, 13., on, t.on_accent(), cx)
             } else {
-                icon("check", 13.).text_color(t.elevated)
+                icon("check", 13.).text_color(t.on_accent())
             };
             row()
                 .id(label)
@@ -1598,7 +1470,9 @@ impl WorkspaceWindow {
                                 .children(badges)
                                 .when(available.is_some(), |d| {
                                     d.child(
-                                        badge(tr("可更新"), t).bg(t.accent).text_color(t.surface),
+                                        badge(tr("可更新"), t)
+                                            .bg(t.accent)
+                                            .text_color(t.on_accent()),
                                     )
                                 }),
                         )
@@ -1613,12 +1487,11 @@ impl WorkspaceWindow {
                 );
             if let Some(theme) = item.theme() {
                 for index in [0, 6, 7] {
-                    head = head.child(
-                        div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .bg(rgb(theme.colors[index])),
-                    );
+                    head = head.child(div().size(px(12.)).rounded_full().bg(rgb(if t.is_dark {
+                        theme.dark[index]
+                    } else {
+                        theme.light[index]
+                    })));
                 }
             }
             let (anchor, emphasis) = self.plugin_target(&m.id);

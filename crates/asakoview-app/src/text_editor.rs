@@ -326,41 +326,38 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
             .timer(Duration::from_millis(105))
             .await;
         let Some(file) = weak.upgrade() else { return };
-        let (text, lang, json, revision, markdown) = {
+        let (text, key, separator) = {
             let f = file.borrow();
+            let key = f.parse_key();
+            // 编辑已识别的表时锁定方言，不能因某格恰好含分号而翻转整张表。
             (
                 f.buf.text().to_owned(),
-                f.lang,
-                f.block.is_none()
-                    && f.kind == DocumentKind::Code
-                    && f.title().to_ascii_lowercase().ends_with(".json"),
-                f.buf.revision(),
-                f.kind == DocumentKind::Markdown,
+                key,
+                f.separator
+                    .or_else(|| f.preview.table.as_ref().map(|t| t.sep)),
             )
         };
         let preview = cx
-            .background_spawn(
-                async move { Preview::build_as(&text, lang, json, revision, markdown) },
-            )
+            .background_spawn(async move {
+                Preview::build_as(&text, key.lang, key.revision, key.rich, separator)
+            })
             .await;
         cx.update(|cx| {
-            if file.borrow().buf.revision() != revision || file.borrow().lang != lang {
+            if file.borrow().parse_key() != key
+                || !app(cx)
+                    .sessions
+                    .values()
+                    .any(|e| e.text().is_some_and(|s| Rc::ptr_eq(&s.file, &file)))
+            {
                 return;
             }
             let mut f = file.borrow_mut();
             let mut preview = preview;
             // 原文件未重新加载。保持媒体键和格式菜单目标有效，避免每次停笔都重载图片。
-            preview.media_epoch = f.preview.media_epoch;
+            preview.media_epoch = f.preview.media_epoch.clone();
             if let Some(o) = &f.office {
                 preview.office_outline(o, &f.buf);
             }
-            let editing = app(cx)
-                .sessions
-                .values()
-                .filter_map(TabEntry::text)
-                .any(|s| Rc::ptr_eq(&s.file, &file) && s.inline.is_some());
-            // 必须先记录投影里的滚动锚点，再取走旧投影。否则会把显示坐标二次转换。
-            let keep_projection = editing && f.projecting;
             let anchors = app(cx)
                 .sessions
                 .iter()
@@ -375,34 +372,23 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                     ))
                 })
                 .collect::<Vec<_>>();
-            if keep_projection {
-                preview.pretty = f.preview.pretty.take();
-                preview.json = std::mem::take(&mut f.preview.json);
+            // 不完整的 XML 在逐字输入时很常见。只继承同一代的画面，
+            // 错误范围与源码统计仍来自本次修订，另存/重载不会借用旧图。
+            if key.rich == RichViewKind::Svg && preview.problem.is_some() {
+                preview.svg = f.preview.svg.take();
             }
-            let old = std::mem::replace(&mut f.preview, preview);
-            f.projecting = false;
-            for (id, mut byte, offset) in anchors {
+            f.preview = preview;
+            drop(f);
+            for (id, byte, offset) in anchors {
                 let s = tab_mut(cx, id).text_mut().unwrap();
-                if !keep_projection && (f.preview.pretty.is_some() || old.pretty.is_some()) {
-                    {
-                        s.flow.clear_search();
-                        let convert = |p| {
-                            let raw = if old.pretty.is_some() {
-                                old.json.map(p, true)
-                            } else {
-                                p
-                            };
-                            if f.preview.pretty.is_some() {
-                                f.preview.json.map(raw, false)
-                            } else {
-                                raw
-                            }
-                        };
-                        byte = convert(byte);
-                        s.flow.head = convert(s.flow.head);
-                        s.flow.anchor = convert(s.flow.anchor);
-                    }
+                if s.structured() {
+                    s.sync_structure(true);
+                    s.flow.clear_search();
+                    s.structured.hits.clear();
+                    s.structured.filtered = false;
+                    s.structured.matched_rows.clear();
                 }
+                let f = file.borrow();
                 if s.inline.is_some() {
                     s.bind_inline(&f);
                 }
@@ -422,7 +408,6 @@ pub fn rebuild(file: &SharedFile, cx: &mut App) {
                     });
                 }
             }
-            drop(f);
             notify_file(&file, cx);
         });
     });
@@ -434,11 +419,20 @@ fn changed(
     file: &SharedFile,
     range: Range<usize>,
     len: usize,
-    displayed: Option<Range<usize>>,
+    grid: bool,
     cx: &mut App,
 ) {
     let blocks = {
         let f = &mut *file.borrow_mut();
+        if !grid {
+            // 任何源码修改都使旧只读索引失效，不能再用旧范围读取新的 UTF-8。
+            if f.rich.structured() {
+                f.preview.revision = u64::MAX;
+            }
+            f.preview.tree = None;
+            f.preview.table = None;
+            f.preview.problem = None;
+        }
         f.preview
             .md
             .as_mut()
@@ -450,11 +444,13 @@ fn changed(
             continue;
         };
         let b = f.display(s.mode);
-        let range = if s.mode == ViewMode::Reading {
-            displayed.as_ref().unwrap_or(&range)
-        } else {
-            &range
-        };
+        let range = &range;
+        s.structured.hits.clear();
+        s.structured.filtered = false;
+        s.structured.matched_rows.clear();
+        if !grid || editor != Some(other) {
+            s.structured.draft = None;
+        }
         let map = |n: usize| {
             b.text().floor_char_boundary(if n <= range.start {
                 n
@@ -483,6 +479,20 @@ fn changed(
             }
             s.flow.reveal = s.editable();
         }
+        if grid
+            && s.mode == ViewMode::Reading
+            && let Some(t) = &f.preview.table
+        {
+            if editor == Some(other) {
+                let (i, j) = s.structured.cell;
+                s.structured.cell = (i.min(t.rows.len() - 1), j.min(t.columns - 1));
+                let (i, j) = s.structured.cell;
+                s.flow.move_to(t.cell(f.buf.text(), i, j).start, false);
+                s.flow.reveal = true;
+            } else {
+                s.structured.cell = t.position(f.buf.text(), s.flow.head);
+            }
+        }
         let list = &s.flow.list;
         let n = s.count(&f);
         if s.mode == ViewMode::Reading
@@ -506,7 +516,9 @@ fn changed(
         }
     }
     drop(f);
-    rebuild(file, cx);
+    if !grid {
+        rebuild(file, cx);
+    }
     notify_file(file, cx);
 }
 /// 直接使用解析器校验过的任务标记，不经普通输入的光标迁移路径。
@@ -525,7 +537,7 @@ pub fn toggle_task(id: TabId, task: &asakoview_text::markdown::TaskMarker, cx: &
     }
     drop(f);
     let at = task.source_range.start + 1;
-    changed(None, &file, at..at + 1, 1, None, cx);
+    changed(None, &file, at..at + 1, 1, false, cx);
 }
 
 pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App) -> bool {
@@ -553,16 +565,10 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
     } else {
         (r, text)
     };
-    let projected = tab(cx, id).mode() == ViewMode::Reading
-        && (f.fresh() || f.projecting)
-        && f.preview.pretty.is_some();
-    let displayed = projected.then(|| r.clone());
-    let r = if projected {
-        let convert = |p| f.preview.json.map(p, true);
-        convert(r.start)..convert(r.end)
-    } else {
-        r
-    };
+    // 结构视图只可通过字段事务或显式格式化落笔，禁止普通粘贴覆盖结构。
+    if f.rich.structured() && tab(cx, id).mode() == ViewMode::Reading {
+        return false;
+    }
     let old = f.buf.text().len();
     // 共享文件的合并边界也必须共享。IME 组词由输入法自己结束，不按停顿拆字。
     let owner = tab(cx, id).owner;
@@ -582,16 +588,8 @@ pub fn replace(id: TabId, r: Range<usize>, text: &str, merge: bool, cx: &mut App
     };
     if applied {
         let len = f.buf.text().len() - (old - r.len());
-        f.projecting = projected;
-        if !projected {
-            f.preview.pretty = None;
-        }
-        if let Some(p) = &displayed {
-            f.preview.json.edit(r.clone(), p.clone(), len);
-            f.preview.pretty.as_mut().unwrap().replace(p.clone(), text);
-        }
         drop(f);
-        changed(Some(id), &file, r, len, displayed, cx);
+        changed(Some(id), &file, r, len, false, cx);
     } else {
         // 即使粘贴的是相同内容，下面重新定位单元格也需要借用文件。
         drop(f);
@@ -618,37 +616,81 @@ pub fn history(id: TabId, redo: bool, cx: &mut App) {
     let Some((start, removed, inserted)) = f.buf.history_change(redo) else {
         return;
     };
-    // 撤销也要同步显示投影，否则压缩 JSON 会短暂退回一条超长源码行。
-    let displayed = f.preview.pretty.as_ref().map(|_| {
-        let convert = |p| f.preview.json.map(p, false);
-        convert(start)..convert(start + removed)
-    });
+    let sep = f.preview.table.as_ref().map(|t| t.sep);
     if redo {
         f.buf.redo();
     } else {
         f.buf.undo();
     }
-    if let Some(p) = &displayed {
-        f.preview
-            .json
-            .edit(start..start + removed, p.clone(), inserted);
-        let value = f.buf.text()[start..start + inserted].to_owned();
-        f.preview
-            .pretty
-            .as_mut()
-            .unwrap()
-            .replace(p.clone(), &value);
-        f.projecting = true;
+    if let Some(sep) = sep {
+        f.preview.table = Some(Arc::new(asakoview_text::delimited::Table::parse(
+            f.buf.text(),
+            sep,
+        )));
+        f.preview.revision = f.buf.revision();
     }
     drop(f);
+    tab_mut(cx, id).text_mut().unwrap().structured.draft = None;
     changed(
         Some(id),
         &file,
         start..start + removed,
         inserted,
-        displayed,
+        sep.is_some(),
         cx,
     );
+}
+
+/// 表格输入在每次 IME 更新时就同步写回字段；合成期间整格替换合并成一次撤销。
+/// 结构操作走同一个广播路径，其他分栏即时获得新索引，不会读到悬空范围。
+pub fn grid_edit(id: TabId, parts: asakoview_text::delimited::Parts, typing: bool, cx: &mut App) {
+    if app(cx).blocked() || parts.is_empty() {
+        return;
+    }
+    let s = tab(cx, id).text().unwrap();
+    let row = s.structured.cell.0;
+    let file = s.file.clone();
+    let mut borrow = file.borrow_mut();
+    let f = &mut *borrow;
+    let Some(table) = &mut f.preview.table else {
+        return;
+    };
+    let range = parts[0].0.start..parts.last().unwrap().0.end;
+    let before = f.buf.text().len();
+    let ok = if typing {
+        f.buf.replace_merged(range.clone(), &parts[0].1)
+    } else {
+        f.buf.replace_parts(&parts)
+    };
+    if !ok {
+        return;
+    }
+    f.parse = None;
+    f.last_typing = None;
+    let added = f.buf.text().len() - (before - range.len());
+    let table = Arc::make_mut(table);
+    if typing {
+        table.edited(f.buf.text(), row, range.len(), added);
+    } else {
+        *table = asakoview_text::delimited::Table::parse(f.buf.text(), table.sep);
+    }
+    f.preview.revision = f.buf.revision();
+    drop(borrow);
+    changed(Some(id), &file, range, added, true, cx);
+}
+
+/// 排版在后台完成后再核验文件代次；正文变更或标签迁移时绝不覆盖新输入。
+pub fn apply_format(id: TabId, text: &str, caret: usize, cx: &mut App) {
+    let file = tab(cx, id).text().unwrap().file.clone();
+    let mut f = file.borrow_mut();
+    let range = 0..f.buf.text().len();
+    if app(cx).blocked() || !f.buf.replace(range.clone(), text) {
+        return;
+    }
+    let len = f.buf.text().len();
+    drop(f);
+    changed(Some(id), &file, range, len, false, cx);
+    tab_mut(cx, id).flow_mut().unwrap().move_to(caret, false);
 }
 fn units(b: &TextBuffer, r: Range<usize>) -> Range<usize> {
     b.byte_to_utf16(r.start)..b.byte_to_utf16(r.end)
@@ -673,7 +715,7 @@ impl EditorInput {
         let id = view.nav.reading()?;
         tab(cx, id)
             .text()
-            .filter(|s| s.editable() && !s.reading.viewing())
+            .filter(|s| (s.editable() || s.grid()) && !s.reading.viewing())
             .map(|_| id)
     }
     fn session<'a>(&self, cx: &'a App) -> Option<&'a TextSession> {
@@ -690,6 +732,11 @@ impl EditorInput {
     ) {
         let Some(id) = self.id(cx) else { return };
         let s = tab(cx, id).text().unwrap();
+        if s.grid() {
+            text_view::grid::input(id, r, text, mark, selection, cx);
+            w.notify_text_input_changed(&self.focus);
+            return;
+        }
         let file = s.file.clone();
         let mode = s.mode;
         if text == " "
@@ -741,7 +788,7 @@ impl EntityInputHandler for EditorInput {
     ) -> Option<String> {
         let s = self.session(cx)?;
         let file = s.file.borrow();
-        let b = file.display(s.mode);
+        let b = s.input_buffer(&file);
         let r = bytes(b, r);
         *actual = Some(units(b, r.clone()));
         b.text().get(r).map(str::to_owned)
@@ -754,16 +801,16 @@ impl EntityInputHandler for EditorInput {
     ) -> Option<UTF16Selection> {
         let s = self.session(cx)?;
         Some(UTF16Selection {
-            range: units(s.file.borrow().display(s.mode), s.flow.range()),
-            reversed: s.flow.head < s.flow.anchor,
+            range: units(s.input_buffer(&s.file.borrow()), s.input_flow().range()),
+            reversed: s.input_flow().head < s.input_flow().anchor,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.id(cx) {
             let s = tab_mut(cx, id).text_mut().unwrap();
-            let r = bytes(s.file.borrow().display(s.mode), r);
-            s.flow.anchor = r.start;
-            s.flow.head = r.end;
+            let r = bytes(s.input_buffer(&s.file.borrow()), r);
+            s.input_flow_mut().anchor = r.start;
+            s.input_flow_mut().head = r.end;
             w.notify_text_selection_changed(&self.focus);
             let owner = tab(cx, id).owner;
             App::notify(cx, owner);
@@ -772,21 +819,24 @@ impl EntityInputHandler for EditorInput {
     fn text_length_utf16(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         let s = self.session(cx)?;
         let file = s.file.borrow();
-        let b = file.display(s.mode);
+        let b = s.input_buffer(&file);
         Some(b.byte_to_utf16(b.text().len()))
     }
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
         let s = self.session(cx)?;
         Some(units(
-            s.file.borrow().display(s.mode),
-            s.flow.marked.clone()?,
+            s.input_buffer(&s.file.borrow()),
+            s.input_flow().marked.clone()?,
         ))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.id(cx) {
             let s = tab_mut(cx, id).text_mut().unwrap();
-            s.flow.marked = None;
-            s.file.borrow_mut().buf.end_edit_group();
+            s.input_flow_mut().marked = None;
+            // 多次中文选词仍是一次整格编辑；只有离开单元格才切分撤销。
+            if !s.grid() {
+                s.file.borrow_mut().buf.end_edit_group();
+            }
             w.notify_text_input_changed(&self.focus);
             let owner = tab(cx, id).owner;
             App::notify(cx, owner);
@@ -819,9 +869,9 @@ impl EntityInputHandler for EditorInput {
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let s = self.session(cx)?;
-        s.flow
-            .caret(s.file.borrow().display(s.mode).utf16_to_byte(r.start))
-            .or_else(|| s.flow.caret(s.flow.head))
+        s.input_flow()
+            .caret(s.input_buffer(&s.file.borrow()).utf16_to_byte(r.start))
+            .or_else(|| s.input_flow().caret(s.input_flow().head))
     }
     fn character_index_for_point(
         &mut self,
@@ -831,10 +881,8 @@ impl EntityInputHandler for EditorInput {
     ) -> Option<usize> {
         let s = self.session(cx)?;
         Some(
-            s.file
-                .borrow()
-                .display(s.mode)
-                .byte_to_utf16(s.flow.nearest(p)?.0),
+            s.input_buffer(&s.file.borrow())
+                .byte_to_utf16(s.input_flow().nearest(p)?.0),
         )
     }
 }
@@ -917,16 +965,8 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading()
             && let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut)
         {
-            let file = s.file.clone();
-            let reflow = s.inline.is_some() && {
-                let f = file.borrow();
-                f.preview.pretty.is_some() && f.preview.invalid.is_some()
-            };
             s.finish_inline();
-            if reflow {
-                // 编辑中出现语法错误时不突然收掉 JSON 缩进，离开光标态后再回到原文。
-                rebuild(&file, cx);
-            }
+            s.end_cell();
         }
     }
     pub fn press_text(
@@ -1113,7 +1153,10 @@ impl WorkspaceWindow {
         let Some(flow) = tab(cx, id).flow() else {
             return false;
         };
-        if flow.marked.is_some() {
+        if tab(cx, id).text().is_some_and(TextSession::grid) {
+            return self.grid_key(id, k, w, cx);
+        }
+        if flow.marked.is_some() && !(k.modifiers.control && k.key == "e") {
             return true;
         }
         let shift = k.modifiers.shift;

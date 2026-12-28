@@ -159,14 +159,13 @@ impl WorkspaceWindow {
         self.reveal = true;
         true
     }
-    fn dirty_dot(&self, t: Theme, probe: usize, cx: &App) -> Div {
+    fn dirty_dot(&self, t: Theme) -> Div {
         div()
             .relative()
             .flex_none()
             .size(px(7.))
             .rounded_full()
             .bg(t.accent)
-            .when(app(cx).test, |d| d.child(self.probe_exact(probe)))
     }
     pub fn tab_ghost(
         &mut self,
@@ -218,7 +217,9 @@ impl WorkspaceWindow {
                     )
                     .children(look.badge(t, 54., false))
                     .when(tab.dirty(&app(cx).notes), |row| {
-                        row.child(self.dirty_dot(t, smoke::GHOST_DOT, cx))
+                        row.child(self.dirty_dot(t).map(smoke_ui!(app(cx).isolated(), |d| {
+                            d.child(self.probe_exact(smoke::GHOST_DOT))
+                        })))
                     }),
             )
             .when(v > 0. && column.is_none(), |d| {
@@ -506,9 +507,9 @@ impl WorkspaceWindow {
             self.nav.home,
             cx,
         )
-        .when(app(cx).test, |r| {
+        .map(smoke_ui!(app(cx).isolated(), |r| {
             r.relative().child(self.probe_exact(smoke::DESK))
-        })
+        }))
     }
     /// 设置与正文共用窗口控件；标题区交给原生命中测试，保留拖动、双击和贴边布局。
     pub fn settings_titlebar(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -641,12 +642,12 @@ impl WorkspaceWindow {
                         v.act(Cmd::Mods, w, cx);
                     }),
                 )
-                .when(app(cx).extensions_test, |r| {
+                .map(smoke_ui!(app(cx).testing_extensions(), |r| {
                     r.relative().child(self.probe_exact(smoke::FOLD))
-                })
-                .when(app(cx).test, |r| {
+                }))
+                .map(smoke_ui!(app(cx).isolated(), |r| {
                     r.relative().child(self.probe_exact(smoke::MODS))
-                }),
+                })),
             );
         }
         if budget >= 90. {
@@ -676,9 +677,9 @@ impl WorkspaceWindow {
                     cx,
                 )
                 .w(px(key))
-                .when(app(cx).test, |r| {
+                .map(smoke_ui!(app(cx).isolated(), |r| {
                     r.relative().child(self.probe(smoke::BARS))
-                })
+                }))
                 .mr(px(if width < 660. { 4. } else { 6. })),
             );
         }
@@ -748,7 +749,9 @@ impl WorkspaceWindow {
                     .child(self.tab_look(id, cx).title(s)),
             );
             if s.dirty(&app(cx).notes) {
-                name = name.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx));
+                name = name.child(self.dirty_dot(t).map(smoke_ui!(app(cx).isolated(), |d| {
+                    d.child(self.probe_exact(smoke::ACTIVE_DOT))
+                })));
             }
         }
         bar = bar.child(name.child(div().flex_none().w(px(64.))).child(drag));
@@ -1030,9 +1033,9 @@ impl WorkspaceWindow {
                         cx,
                     )
                     .w(px(m.key))
-                    .when(app(cx).test, |r| {
+                    .map(smoke_ui!(app(cx).isolated(), |r| {
                         r.relative().child(self.probe(smoke::ADD_TAB))
-                    }),
+                    })),
                 )
             })
             .child(
@@ -1060,7 +1063,8 @@ impl WorkspaceWindow {
                     .w(px(drag_width))
                     .h_full()
                     .window_control_area(WindowControlArea::Drag)
-                    .when(app(cx).test, |r| r.child(self.probe_exact(smoke::TAB_DRAG))),
+                    .map(smoke_ui!(app(cx).isolated(), |r| r
+                        .child(self.probe_exact(smoke::TAB_DRAG)))),
             )
             // 让出系统顶边缩放区，拖带和标签热区不重叠，也不盖住垂直标题的关闭键。
             .when(!vertical && !split, |bar| {

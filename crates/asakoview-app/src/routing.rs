@@ -422,7 +422,8 @@ fn present(h: Handle, cx: &mut gpui::AsyncApp) {
     // ShowWindow 会同步派发 WM_SIZE / WM_ACTIVATE，在 GPUI 的 update 借用结束后再调用。
     #[cfg(windows)]
     if let Ok(Some(hwnd)) = h.update(cx, |_, w, cx| {
-        (!app(cx).test).then(|| tray::native(w)).flatten()
+        sample_system_theme(cx);
+        (!app(cx).isolated()).then(|| tray::native(w)).flatten()
     }) {
         tray::present(hwnd, true);
     }

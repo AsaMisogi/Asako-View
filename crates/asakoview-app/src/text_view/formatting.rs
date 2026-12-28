@@ -38,7 +38,7 @@ impl Target {
         Some(Self {
             id,
             revision: f.buf.revision(),
-            epoch: f.preview.media_epoch,
+            epoch: f.preview.media_epoch.id(),
             mode: s.mode,
             anchor: s.flow.anchor,
             head: s.flow.head,

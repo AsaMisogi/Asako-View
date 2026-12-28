@@ -1,10 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 32 32">
-  <title>星笺 · 小尺寸光学校正</title>
-  <!-- 16 像素时书脊保留一个整像素的暗缝，省去封面内侧阴影。 -->
-  <rect x=".5" y=".5" width="31" height="31" rx="7" fill="#343149"/>
-  <path d="M4 12 L11 14 L15 26 Q10 23 5 23 Q4 23 4 22Z" fill="#46bcaa"/>
-  <path d="M28 12 L21 14 L17 26 Q22 23 27 23 Q28 23 28 22Z" fill="#9c83dc"/>
-  <path d="M6 8 Q15 11 15 18 V26 Q12 20 6 19Z" fill="#99f8dd"/>
-  <path d="M26 8 Q17 11 17 18 V26 Q20 20 26 19Z" fill="#e3c6ff"/>
-  <path d="M16 3 Q17 7 20.5 8.5 Q17 10 16 14 Q15 10 11.5 8.5 Q15 7 16 3" fill="#ffe6f7"/>
+  <title>AsakoView · 双笺（小尺寸）</title>
+  <defs>
+    <linearGradient id="mint" x1=".15" y1="0" x2=".74" y2="1">
+      <stop stop-color="#21dca6"/>
+      <stop offset=".46" stop-color="#00b9ae"/>
+      <stop offset="1" stop-color="#197fc4"/>
+    </linearGradient>
+    <linearGradient id="iris" x1=".8" y1="0" x2=".25" y2="1">
+      <stop stop-color="#ce8cff"/>
+      <stop offset=".54" stop-color="#8971ff"/>
+      <stop offset="1" stop-color="#4660eb"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="0" y1=".5" x2="1" y2=".7">
+      <stop stop-color="#4933b3"/>
+      <stop offset="1" stop-color="#8047ee"/>
+    </linearGradient>
+  </defs>
+  <!-- 16–32 px：外缘对齐双数网格，放宽页缝、加粗文字，省去页缘高光。 -->
+  <path fill="#1475b2" d="M2 14V23Q2 25 4 25Q9 25.5 13.25 28Q14.5 28.75 14.5 27V14Z"/>
+  <path fill="url(#violet)" d="M17.5 14Q22 10.5 28 10Q30 9.7 30 12V23Q30 25 28 25Q23 25.5 18.75 28Q17.5 28.75 17.5 27Z"/>
+  <path fill="url(#mint)" d="M2 8Q2 6 4 6.25C10 7.5 14.5 10 14.5 14V27Q14.5 29 13.5 27C11.5 23 8 21.5 4 20.5Q2 20 2 18Z"/>
+  <path fill="url(#iris)" d="M17.5 27V13.75Q17.5 7.5 25.5 3Q28 1.75 27.5 4.5L26 15.5Q25.75 17.5 24 18.5Q20 21.25 18.5 27Q17.5 29 17.5 27Z"/>
+  <rect fill="#e3fff6" x="4.25" y="9" width="8.2" height="2.4" rx="1.2" transform="rotate(14 5.45 10.2)"/>
+  <rect fill="#fae6ff" x="4.25" y="13.25" width="6.35" height="2.4" rx="1.2" transform="rotate(14 5.45 14.45)"/>
 </svg>

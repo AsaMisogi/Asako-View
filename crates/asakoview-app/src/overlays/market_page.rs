@@ -98,7 +98,7 @@ pub(super) fn filter_pill(
         .when(updates.is_some(), |r| r.bg(t.soft).text_color(t.accent))
         .when(selected, |r| {
             r.bg(t.accent)
-                .text_color(t.surface)
+                .text_color(t.on_accent())
                 .font_weight(FontWeight::MEDIUM)
         })
         .when(live && !selected, |r| {
@@ -458,7 +458,7 @@ impl WorkspaceWindow {
                                 .px(px(6.))
                                 .py_0()
                                 .bg(t.accent)
-                                .text_color(t.surface),
+                                .text_color(t.on_accent()),
                         )
                     })
                     .when(live && !selected, |d| {
@@ -1117,7 +1117,7 @@ impl WorkspaceWindow {
                     .rounded(px(11.))
                     .when(ready, |b| {
                         b.bg(t.accent)
-                            .text_color(t.surface)
+                            .text_color(t.on_accent())
                             .cursor_pointer()
                             .active(|s| s.opacity(0.82))
                             .hover(move |s| s.bg(mix(t.accent, t.ink, 0.13)))
@@ -1273,7 +1273,7 @@ impl WorkspaceWindow {
                     .when(auto, |d| {
                         d.bg(t.accent)
                             .border_color(t.accent)
-                            .child(icon("check", 13.).text_color(t.surface))
+                            .child(icon("check", 13.).text_color(t.on_accent()))
                     }),
             )
             .child(tr("进入市场时自动探索与检查更新"))
@@ -1591,7 +1591,7 @@ impl WorkspaceWindow {
                     .max_w(px(185.))
                     .truncate()
                     .bg(t.accent)
-                    .text_color(t.surface),
+                    .text_color(t.on_accent()),
             );
         } else if local.is_some() {
             title = title.child(badge(tr("已安装"), t).bg(t.soft).text_color(t.accent));

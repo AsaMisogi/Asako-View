@@ -6,15 +6,15 @@
 
 ## 一、技术栈与 Workspace 结构
 
-AsakoView 使用 **Rust + GPUI + PDFium** 构建为原生 Windows 桌面应用（无内嵌浏览器内核），主程序输出为 `asako-view.exe`，内部 9 个 Cargo 包按职责正交解耦：
+AsakoView 使用 **Rust + GPUI + PDFium** 构建为原生 Windows 桌面应用（不捆绑浏览器内核，网页预览、离线 Mermaid 排版与交互式扩展按需使用系统 WebView2），主程序输出为 `asako-view.exe`，内部 9 个 Cargo 包按职责正交解耦：
 
 ```text
 Asako-View/
-├── assets/                     # 应用矢量图标（星笺主稿/小尺寸稿）与多分辨率 icon.ico
+├── assets/                     # 双笺应用图标（SVG、PNG、多尺寸 ICO）与安装向导侧图（SVG、PNG）
 ├── crates/
 │   ├── asakoview-core/         # 格式无关核心层：DocumentKind/Capabilities、虚拟布局、瓦片 LRU、标注模型、跨进程文件锁合并配置与 ZIP 备份
 │   ├── asakoview-pdf/          # PDFium 后端：独占后台工作线程、7 级优先级队列、局部矩阵与表单光栅化、文本提取、背压流式搜索与原子写回
-│   ├── asakoview-text/         # 纯文本与 Markdown 引擎（零 GPUI 依赖）：多编码读写、行缓冲与压缩搜索索引、Markdown 完整 AST（脚注/LaTeX/Mermaid/HTML/YAML/格式计划）、纯 Rust 离线 RaTeX & Merman 矢量渲染、语法高亮与大纲
+│   ├── asakoview-text/         # 纯文本与 Markdown 引擎（零 GPUI 依赖）：多编码读写、行缓冲与压缩搜索索引、Markdown 完整 AST（脚注/LaTeX/Mermaid/HTML/YAML/格式计划）、RaTeX 公式、静态 SVG 校验、分隔文本索引、CSS 分析和 JSON/XML 结构树
 │   ├── asakoview-office/       # Word（.docx）、Excel（.xlsx）轻编辑与 PPT / PPTX 离线矢量排版引擎（零 GPUI 依赖）
 │   ├── asakoview-image/        # 图像解码、PSD / PSB 合成图直读、面积加权缩小、多级分辨率层、动图时间索引、像素编辑与全分辨率导出（零 GPUI 依赖）
 │   ├── asakoview-shell/        # Windows 11 资源管理器图片菜单：COM 命令、fOkToBeSlow 选区筛选、安全临时清单交接与子菜单枚举
@@ -24,9 +24,14 @@ Asako-View/
 ├── vendor/
 │   └── gpui_renderer_d3d11/    # 锁定 GPUI 0.3.0 的最小受控本地补丁：修复直通透明图采样顺序与共享图集零间距越界
 ├── plugins/                    # 仓库内置示例插件（抹茶宣纸主题、Markdown 摘录、Orbit 模型工作台）
-├── scripts/                    # PDFium/Calibre 获取脚本、图标生成、安装器与正式发布打包脚本
+├── scripts/                    # PDFium/Calibre 获取脚本、安装器与正式发布打包脚本
 └── docs/                       # 用户指南、架构说明与演示媒体资源（docs/media/）
 ```
+
+### 应用图标与安装向导
+
+- **双笺图标**：青蓝渐变左页带两条短线，紫罗兰右页向上卷折。`assets/` 中的 `icon.svg`、`icon-small.svg`、`icon.png`、`icon-small.png`、`icon.ico` 是用户交付的规范成品。GPUI 内嵌两张 PNG，显示尺寸不超过 32 px 时选用小尺寸版；Windows 可执行文件与安装器使用多尺寸 ICO。不要运行 `scripts/generate-icon.py` 或不带 `--wizard` 的 `app_icon`，它们会覆盖 PNG 和 ICO 成品。
+- **向导侧图**：`assets/setup.svg` 内嵌双笺的矢量图形，书页渐变和滤镜使用 `book-` 前缀。仅在重绘侧图时，从仓库根目录运行 `cargo run --locked -p asakoview-image --example app_icon -- --wizard`。该分支通过 resvg 只生成 `assets/setup.png`（656 × 1256，RGBA），供 Inno Setup 的浅色和深色向导共用。
 
 ---
 
@@ -63,14 +68,33 @@ Asako-View/
 - **会话复用与可选增强**：演示文稿以 `DocumentKind::Presentation` 复用 PDFium + GPUI 固定版面会话，默认单张适页、保留原色、只读保护原件，并在底部提供独立可折叠「演讲者备注」面板；阅读副本隔离存放在 `%APPDATA%\AsakoView\presentations\`；用户主动请求时，可通过 Windows STA COM（强制 `AutomationSecurity = 3` 禁宏、不关闭用户已有文稿）调用本机 PowerPoint 或以隔离 `UserInstallation` 调用 LibreOffice 导出原版式 PDF。
 
 ### 4. 文本、Markdown、文件树与长文档优化
-- **非标准扩展名与分段试读**：`compat.rs` 后台读取文件头并区分 ZIP/CFB 演示文稿容器，保留 SVG 源码入口。超 64 MiB、100 万行或单行超限文本按 64 KiB 分段读取，精确按 UTF-8 尾部不完整字节边界判定编码并跨块继承编码与二进制模式；PDF / Office 打开失败自动降级试读时保留明确原因提示。部分读入沿用有损写保护，不可覆盖原件。JSON 语法校验采用零分配 `IgnoredAny`，格式化坐标映射使用断点二分。
+- **非标准扩展名与分段试读**：`compat.rs` 后台读取文件头并区分 ZIP/CFB 演示文稿容器，保留 SVG 源码入口。超 64 MiB、100 万行或单行超限文本按 64 KiB 分段读取，精确按 UTF-8 尾部不完整字节边界判定编码并跨块继承编码与二进制模式；PDF / Office 打开失败自动降级试读时保留明确原因提示。部分读入沿用有损写保护，不可覆盖原件。JSON 格式化时在写入前计算缩进预算，防止深层嵌套造成输出膨胀。
 - **高密度查找与流式导出**：`asakoview-text/src/buffer.rs` 对高密度长文查找采用分窗扫描、分段锚点与压缩差分存储（64 MiB 重复字符 6700 万命中索引仅约 14 MiB，关闭即归零）；PDF 全文搜索使用有界背压批次防阻塞前台绘制，提取文字跨页长选区按需补读缺页后原子写剪贴板，导出 `.txt` 改用同目录临时文件逐页流式写入并登记目标占用。
-- **文件树根生命周期与 Markdown 完整渲染管线**：文件树区分浏览 `root` / 显式起点 `anchor` 与当前选中文件，点开深层文件仅换正文与高亮，保留父树、展开态与滚动锚点，放行合法符号链接与目录联接并按祖先链防环。Markdown 阅读采用 `asakoview-text` 完整 AST 与 `markdown_media/` 按需有界后台管线，全面支持目录外本地相对/绝对/UNC 路径、Obsidian `![[图|宽]]`、`data:` URI 与独立客户端静默缓存加载的 HTTP/HTTPS 网络图片；通过纯 Rust 离线 `RaTeX` 渲染行内/展示公式、离线 `Merman` 渲染 Mermaid 图表、统一静态 SVG/SVGZ 管线支持外部子图解析；动图 GIF/WebP 采用首帧优先 + 有界流式帧窗口与单调时钟定时唤醒（不再受整段展开缓存与 600 帧上限限制）；代码块与宽表接入与 PDF 同源的指数平滑滚轮与抓手平移。
+- **文件树根生命周期与 Markdown 完整渲染管线**：文件树区分浏览 `root` / 显式起点 `anchor` 与当前选中文件，点开深层文件仅换正文与高亮，保留父树、展开态与滚动锚点，放行合法符号链接与目录联接并按祖先链防环。Markdown 阅读采用 `asakoview-text` 完整 AST 与 `markdown_media/` 按需有界后台管线，全面支持目录外本地相对/绝对/UNC 路径、Obsidian `![[图|宽]]`、`data:` URI 与独立客户端静默缓存加载的 HTTP/HTTPS 网络图片；通过纯 Rust 离线 `RaTeX` 渲染行内/展示公式、Mermaid 图表走下述隔离排版器；普通 SVG/SVGZ 图片可按资源策略解析子图，下载按实际读取量计入单项和共享字节预算；动图 GIF/WebP 采用首帧优先 + 有界流式帧窗口与单调时钟定时唤醒（不再受整段展开缓存与 600 帧上限限制）；代码块与宽表接入与 PDF 同源的指数平滑滚轮与抓手平移。
 - **统一单遍窗口几何与工作区 Prefab 继承**：`chrome_layout.rs` 每帧单遍解算标题栏、通栏工具条、左侧垂直标签栏、右侧主动扩展瘦侧栏、扩展侧边面板、分栏容器、文档侧栏、查找栏与正文区，杜绝子模块与 WebView2 HWND 二次扣减；配置层（`workspace_schema = 2`）采用普通窗口 Prefab + 工作区稀疏叶子 `WindowPatch`（含工作台工具栏/菜单 `LayoutPatch` 与多窗分组 `LastSession` 快照），支持实时继承、叶子级三方 `merge_save` 与一键还原跟随默认。
 - **电子书免 Calibre 原生全本与虚拟化渲染**：内置纯 Rust 原生电子书引擎（`ebook/native.rs`）完整解析 EPUB 2/3（NCX/Nav 多级目录与按需缓存内嵌图）、FB2 及非 DRM MOBI/AZW/AZW3（含 KF8 `FDST` 独立样式流剥离），以只读流式虚拟化视图实现毫秒级全本打开与极低内存占用；通过 `WindowPrefs.ebook_engine`（`Auto / Native / Calibre`）支持有组件优先 Calibre、无组件直开原生及书内原地切换。Calibre 排版进程受 180 秒超时与防孤儿清理保护，阅读副本采用跨编译器版本稳定的 FNV-1a 哈希命名。长文档按可见区域虚拟化渲染，超长单行高亮采用可见折行裁剪 + 双指针求交 + 单调字形快路，进度轨缓存稀疏刻度。
 
+#### 离线图表：浏览器只做排版
+
+`mermaid_host/sta.rs` 在首次请求时启动独立 STA 上的隐藏 WebView2。官方 Mermaid.js 13.0.0 以 `mermaid.min.js.gz` 嵌入程序，由 `flate2` 解压到内存。虚拟来源 `https://mermaid.asako.invalid/` 只提供入口页与脚本；不访问外网，也不注入扩展 SDK 或文件访问接口。
+
+媒体工作线程把源码与当前九色调色板作为 JSON 数据发送。固定 `securityLevel: "strict"`、`htmlLabels: false`，图表不加载外部子资源。结果经过 `static_svg` 校验，再交给 resvg 光栅化；GPUI 负责滚动、放大、平移与全屏。配色变化会重新生成相应的图。公式由 RaTeX 处理，不启动这一宿主。
+
+#### 五类文本视图：一个源文件，两种操作方式
+
+`TabContent::Text` 和 `SharedFile` 保存共享文本。工具栏或 `Ctrl+E` 只改变视图；网页、像素、表格与树是从文本生成的显示结果。编辑以源码范围回写，沿用编码、换行、撤销和外部修改检测，不把预览结果写进文件。
+
+| 入口 | 数据与显示边界 |
+| :--- | :--- |
+| HTML / HTM | `document_preview` 按标签维护站点、缩放与权限。`DocumentPreview` 复用 `WebSurface` 的窗口和事件机制，不开放扩展桥。默认仅映射文档目录内的本地资源，脚本和网络分别授权、可撤回。合并连续修订，刷新时恢复滚动比例与缩放。 |
+| SVG | 阅览复用 `Picture` 的相机、锚点、棋盘格、旋转翻转与定位小窗。缩放期间先复用现有位图，停稳后按物理视口重新栅格化；源码修改触发新画面。 |
+| CSV / TSV | `delimited.rs` 按逻辑记录建立稀疏索引，识别引号、转义和字段内换行。`text_view/grid.rs` 与工作表共用虚拟网格。矩形粘贴、行列操作按一次编辑提交，保留未改动字段的原始写法。 |
+| CSS | `css_doc` 用 cssparser 标注声明范围、颜色和变量依赖；`css_view` 将色板、变量和大纲映射回源码。可自动匹配或手选同目录 HTML，更新样式表时保留页面状态。 |
+| JSON / XML | `tree_doc` 按 UTF-8 字节范围保存扁平节点。JSON 保持原顺序与重复键，XML 使用 quick-xml 并拒绝 DTD 和外部实体。虚拟列表按搜索展开祖先，面包屑、JSON Pointer、XPath 源自节点路径；格式化和压缩须显式触发。 |
+
 ### 5. 会话恢复与响应体验
-- **系统主题**：`theme.rs` 通过 GPUI 的窗口外观通知更新浅色或深色状态，无需轮询。`WindowPrefs.follow_system_theme` 开启时使用 `paper` 或 `obsidian`，不改手动选择的 `theme_id` 和纸面反色设置。新配置默认开启；旧配置缺少该字段时按关闭读取，保留普通窗口和各工作区的原主题。
+- **配色与明暗分开**：`WindowPrefs.theme_id` 指向家族，`follow_system_theme` 与 `dark_mode` 决定取哪一面。旧设置缺少明暗字段时按原配色迁移，换家族不改跟随策略。监听 `observe_window_appearance`，在窗口激活、托盘恢复时补读 `App::window_appearance()`。扩展桥按实际色板变化通知页面，PDF 纸面反色独立。
+- **主题工作室**：`overlays/studio.rs` 将草稿绑定到发起预览的设置窗口；预览不写入配置队列。保存后，`AppConfig.custom_themes` 按稳定 ID 共享两组九色值，工作区仅覆盖选择。设置参与跨进程合并和 `.asakoviewbak` 备份。高亮键兼容原有配色，另一面独立存储。
 - **设置窗口**：路由队列按工作区创建或激活独立的 `SettingsHost`。共享面板和偏好，但不作为文档根实体，不参与文件分流、标签合并、会话快照和阅读窗口计数。托盘只唤醒设置宿主；安装组件后仍由原阅读窗口重试打开。
 - **分栏同步**：`split.rs` 共用一套水平和垂直主轴分配。只采样活动栏，按各栏可滚动范围或图内坐标传递增量，不反向派发滚轮事件。切换活动栏、改变排列时重新确定起点。
 - **活动标签优先恢复**：启动恢复多标签会话时保留原有标签顺序占位，优先加载并展示上次正在阅读的活动标签，其余标签（尤其是需要排版的电子书）后台低并发依次补齐。
@@ -103,3 +127,11 @@ Asako-View/
 - **页面生命周期**：`TabContent::Extension` 保存视图键、标题、可选路径与少量启动参数；窗口的 `Surfaces` 按主页、标签、侧栏拥有 WebView2。首次显示才创建，弹窗或切签时隐藏；拆窗时重建，关闭或停用时释放。就绪事件不直接访问文档；只有可见帧推送最新上下文。页面发起的异步任务绑定挂载序号，避免把回复发给重开的同名标签。纯页面只能分块读取用户交给本标签的文件，不接受页面传入的本机路径。
 - **协作与原生复用**：每个挂载至多保留一份 64 KiB 的共享状态。只在同一窗口、同包、可见主画布与侧栏之间配对，用实例号和修订号判变，不做全局广播。原生阅读状态仅向声明 reader 的视图推送，正文和选区不随帧复制。脚本的 `open_gallery` 直接创建原生 Picture 会话，以有序快照代替目录扫描，复用原来的图片解码与纹理缓存。
 - **恢复入口**：窗口、原生菜单、撤销栈和保存流程始终由宿主管理。无效的扩展标签回退为主页而不销毁其他文档。若页面运行环境不可用，用户可重试、管理插件或切回内置阅读器。协议与市场要求见 [扩展指南](PLUGINS.md)。
+
+## 五、正式构建与 Windows 集成
+
+- `scripts/build-release.ps1` 以 `cargo build --locked --release -p asakoview-app --no-default-features` 构建阅读器。六个冒烟场景、样本文档和 UI 探针仅在显式启用 `smoke` 时编译。正式版在单实例转交和打开文件之前拒绝 `--smoke` 与 `--smoke-*`。
+- 运行 `cargo test --workspace --locked` 检查工作区；用 `cargo check --locked -p asakoview-app --features smoke` 检查自动化入口。要实跑场景，可执行 `cargo run --locked -p asakoview-app --features smoke -- --smoke-extensions`。
+- 安装向导通过 `--register-formats=` 注册用户选择的「打开方式」。HTML、SVG、CSV/TSV、CSS、JSON/XML 默认不勾选。应用内更新不重放这些安装任务。
+- Windows 11 的 Edit / Batch 分别核对当前用户的包名、四段版本、发布者和外部安装目录。存在 MSIX 时归档清单还要与同目录清单相符。以安装器提供的版本为准，避免阅读器单独更新后误判右键组件。
+- 发布包的签名与清单生成顺序见[更新说明](UPDATE.md)。插件使用 `catch_unwind` 隔离异常，发布配置保留 `panic = "unwind"`，渲染路径保持 `opt-level = 3`。

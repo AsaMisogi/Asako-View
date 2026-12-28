@@ -329,6 +329,8 @@ pub enum ExtensionBar {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct AppConfig {
+    /// 家族目录全局共享；工作区只覆盖稳定 ID，继承者无须复制两份调色板。
+    pub custom_themes: Vec<CustomTheme>,
     #[serde(default)]
     pub workspace_schema: u32,
     // 保留普通窗口原来的顶层 TOML 键，升级不改用户已经明确保存的偏好。
@@ -419,14 +421,17 @@ pub struct WindowPrefs {
     pub page_gap: f64,
     /// 只保存手动选择。系统变色时不改这里，关掉跟随后还能恢复原来的主题。
     pub theme_id: String,
-    /// 选用扩展主题前的内置主题与跟随开关。连续切换多个 Mod 也只记一个回退点，
-    /// 随普通窗口或对应工作区持久化；停用、卸载后不把其它窗口强制改成浅色。
+    /// 兼容旧设置中的扩展回退点。仅借用家族 ID；历史开关不能覆盖当前策略。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme_before_mod: Option<(String, bool)>,
     /// 全新配置用 Default 的 true；旧 TOML 缺少此字段时按 bool::default() 读取，
     /// 保留升级前普通窗口、各工作区分别选定的内置或扩展主题。
     #[serde(default)]
     pub follow_system_theme: bool,
+    /// 新配置总是写入布尔值。仅旧版插件在尚未完成异步发现时为 None，
+    /// 与显式浅色区分，避免启动时一次无关保存永久盖掉插件原本的深色。
+    #[serde(default)]
+    pub dark_mode: Option<bool>,
     pub dark_invert: bool,
     /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
     pub reduce_motion: bool,
@@ -442,6 +447,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             workspace_schema: 2,
+            custom_themes: vec![],
             ordinary: WindowPrefs::default(),
             focused_workspace: None,
             check_updates: true,
@@ -529,6 +535,7 @@ impl Default for WindowPrefs {
             theme_id: "paper".into(),
             theme_before_mod: None,
             follow_system_theme: true,
+            dark_mode: Some(false),
             dark_invert: false,
             reduce_motion: false,
             window_shadow: true,
@@ -826,9 +833,9 @@ fn merge_settings(
         }
         let key = match field {
             "bookmarks" | "text_bookmarks" | "spread_bookmarks" => Some("path"),
-            "workspaces" => Some("id"),
+            "workspaces" | "custom_themes" => Some("id"),
             "favorites" => Some("name"),
-            "keys" if b.len() == l.len() && l.len() == d.len() => {
+            "keys" | "light" | "dark" if b.len() == l.len() && l.len() == d.len() => {
                 for (i, v) in l.iter().enumerate() {
                     merge_settings("", &b[i], v, &mut d[i]);
                 }
@@ -849,7 +856,7 @@ fn merge_settings(
                 .find(|i| same(i, item))
                 .cloned()
                 .unwrap_or(Value::Null);
-            if old.is_some() && now.is_null() && field == "workspaces" {
+            if old.is_some() && now.is_null() && matches!(field, "workspaces" | "custom_themes") {
                 continue;
             }
             if old != Some(item) {

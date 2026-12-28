@@ -26,6 +26,8 @@ pub struct Context {
     pub view_mode: String,
     pub document_text: String,
     pub theme_id: String,
+    /// 配色家族不因系统外观变化而改变；另传当前使用的实际一面。
+    pub theme_variant: String,
     pub plugin_dir: String,
     /// API 2 的可写数据目录，与会被卸载的插件代码分离。宿主只给出路径，
     /// 脚本第一次写入时自行创建；用户数据目录不可用或旧版脚本时为空。

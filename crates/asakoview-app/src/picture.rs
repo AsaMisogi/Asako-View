@@ -26,6 +26,14 @@ mod track;
 mod turn;
 pub(crate) use track::{Tracks, floating_span};
 mod view;
+pub(crate) use view::{Vector, VectorView};
+/// 经典菜单、选择器、批量拖放同一份扩展名判定；不改变文本打开路由。
+pub(crate) fn candidate(path: &Path) -> bool {
+    DocumentKind::from_path(path) == Some(DocumentKind::Image)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
 use view::Camera;
 pub use view::Grab;
 
@@ -117,8 +125,10 @@ pub struct Picture {
     network: Option<Box<gallery::Session>>,
     pub index: usize,
     list_revision: u64,
+    #[cfg(feature = "smoke")]
     pub(crate) strip_test: Option<Box<smoke::strip::Metrics>>,
     // 仅 --smoke-strip 采样，退出时仍能读出最后一次实际画布提交。
+    #[cfg(feature = "smoke")]
     pub(crate) strip_stats: Option<std::rc::Rc<std::cell::RefCell<smoke::StripStats>>>,
     pub editor: editor::Editor,
     // 每个标签独立保存收放状态。动画只随重绘采样，不另开常驻计时器。
@@ -267,12 +277,14 @@ impl Picture {
         }
     }
     /// 离线冒烟用已下载的编码字节填充冷缓存。解码、呈现和淘汰仍经正式工作集。
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_cached_page(&mut self, index: usize, bytes: Vec<u8>) {
         self.network
             .as_mut()
             .unwrap()
             .remember(&self.files[index], Arc::new(bytes));
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_state(&self) -> (bool, bool, bool) {
         let available = self
             .visible()
@@ -281,6 +293,7 @@ impl Picture {
         (available, self.double(), self.smoke_tile().is_some())
     }
     /// 不能只看页码或加载标志。快拖时上一幅可能仍在候场，检查真正交给画布的所有路径。
+    #[cfg(feature = "smoke")]
     pub(crate) fn strip_frame(&self) -> (bool, bool) {
         let visible = self.visible();
         let shown = self
@@ -296,12 +309,14 @@ impl Picture {
                 }),
         )
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_draws(&self) -> Vec<gpui::ImageId> {
         self.presented
             .iter()
             .flat_map(|f| f.draws.iter().map(|d| d.image.id))
             .collect()
     }
+    #[cfg(feature = "smoke")]
     pub(crate) fn smoke_plans(&self) -> Vec<asakoview_image::DisplayPlan> {
         self.visible()
             .iter()
@@ -442,7 +457,9 @@ impl WorkspaceWindow {
             path,
             index: 0,
             list_revision: 0,
-            strip_test: a.test.then(Box::default),
+            #[cfg(feature = "smoke")]
+            strip_test: a.isolated().then(Box::default),
+            #[cfg(feature = "smoke")]
             strip_stats: None,
             editor: Default::default(),
             bar_open: anim::Tween::at(1.),
@@ -452,7 +469,7 @@ impl WorkspaceWindow {
             camera: Default::default(),
             orientation: Orientation::default(),
             parked_at: None,
-            window_hidden: !w.is_visible() && !a.test,
+            window_hidden: !w.is_visible() && !a.isolated(),
             prefs: prefs.clone(),
             spread: Spread {
                 mode: prefs.layout,

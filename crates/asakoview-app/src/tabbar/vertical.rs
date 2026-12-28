@@ -55,7 +55,8 @@ impl WorkspaceWindow {
         row()
             .id("tab-axis")
             .relative()
-            .when(app(cx).test, |r| r.child(self.probe_exact(smoke::TAB_AXIS)))
+            .map(smoke_ui!(app(cx).isolated(), |r| r
+                .child(self.probe_exact(smoke::TAB_AXIS))))
             .flex_none()
             .h(px(28.))
             .rounded_md()
@@ -103,7 +104,9 @@ impl WorkspaceWindow {
                 )
                 .children(look.badge(t, 64., false))
                 .when(entry.dirty(&app(cx).notes), |d| {
-                    d.child(self.dirty_dot(t, smoke::ACTIVE_DOT, cx))
+                    d.child(self.dirty_dot(t).map(smoke_ui!(app(cx).isolated(), |d| {
+                        d.child(self.probe_exact(smoke::ACTIVE_DOT))
+                    })))
                 });
         }
         row()
@@ -496,7 +499,7 @@ impl WorkspaceWindow {
                             .when(!compact, |r| r.children(look.badge(t, badge_width, false))
                                 .child(self.close_button(id, active, cx))))
                         .when(dirty,|r|{
-                            let dot=self.dirty_dot(t,if active{smoke::ACTIVE_DOT}else{smoke::INACTIVE_DOT},cx);
+                            let dot=self.dirty_dot(t).map(smoke_ui!(app(cx).isolated(), |d| d.child(self.probe_exact(if active{smoke::ACTIVE_DOT}else{smoke::INACTIVE_DOT}))));
                             r.child(if vertical{dot.absolute().left(px(28.)).top(px(3.))}else if narrow{dot.absolute().right(px(3.)).top(px(3.))}else{dot})
                         })
                         .when(active||group.is_some(),|r|r.child(div().absolute().rounded_full().bg(accent.unwrap_or(indicator))
@@ -570,9 +573,9 @@ impl WorkspaceWindow {
                     .when(!vertical, |r| {
                         r.top(px(4.)).h(px(29.)).left(px(pos - 1.5)).w(px(3.))
                     })
-                    .when(app(cx).test, |r| {
+                    .map(smoke_ui!(app(cx).isolated(), |r| {
                         r.child(self.probe_exact(smoke::DOCK_LINE))
-                    }),
+                    })),
             );
         }
         wrap
@@ -699,9 +702,9 @@ impl WorkspaceWindow {
             .when(wide, |r| {
                 r.child(div().truncate().opacity(reveal).child(tr("新建标签页")))
             })
-            .when(app(cx).test, |r| {
+            .map(smoke_ui!(app(cx).isolated(), |r| {
                 r.relative().child(self.probe(smoke::ADD_TAB))
-            })
+            }))
             .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::NewHome, w, cx)));
         let rail_body = col()
             .id("tab-rail")

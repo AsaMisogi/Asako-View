@@ -107,7 +107,7 @@ impl From<Vec<LineEnding>> for MixedEndings {
     }
 }
 impl MixedEndings {
-    fn snapshot(&self) -> Option<Endings> {
+    pub(crate) fn snapshot(&self) -> Option<Endings> {
         self.0.as_ref().map(|rows| rows.lock().unwrap().clone())
     }
     pub fn is_empty(&self) -> bool {

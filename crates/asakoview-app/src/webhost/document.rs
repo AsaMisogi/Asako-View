@@ -1,0 +1,475 @@
+//! 私密文档宿主。与扩展共享的只有 HWND/STA、事件转发和拒绝策略。
+//! 不注册消息接收器，不放开宿主对象、权限、弹窗、下载或真实目录映射。
+use super::*;
+#[cfg(test)]
+mod tests;
+use crate::{
+    document_preview::resources::{Route, Site},
+    web_login::Profile,
+};
+use std::{cell::RefCell, path::PathBuf};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+#[derive(Clone)]
+pub(crate) struct DocumentPreview(Rc<Document>);
+struct Document {
+    surface: WebSurface,
+    profile: Option<Profile>,
+    site: RefCell<Site>,
+    vars: RefCell<Vec<(String, String)>>,
+    serial: Cell<u64>,
+    allowed: Cell<bool>,
+    ratio: Cell<f64>,
+    zoom: Cell<f64>,
+    background: Cell<COREWEBVIEW2_COLOR>,
+}
+impl Drop for Document {
+    fn drop(&mut self) {
+        if self.surface.focused.get() {
+            return_focus(self.surface.parent.get());
+        }
+        drop(self.surface.controller.take());
+        if let Some(p) = self.profile.take() {
+            p.release();
+        }
+    }
+}
+impl DocumentPreview {
+    pub fn new(w: &Window, site: Site, events: Sender<Event>) -> Result<Self> {
+        Self::start(HWND(crate::tray::native(w).context("HWND")?), site, events)
+    }
+    fn start(parent: HWND, site: Site, events: Sender<Event>) -> Result<Self> {
+        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?)
+            .join("AsakoView/webview-documents");
+        ensure!(root.is_absolute());
+        crate::web_login::sweep_in(&root, "document-");
+        let profile = Profile::create_in(&root, "document-")?;
+        let path = HSTRING::from(profile.path().as_os_str());
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            options.set_exclusive_user_data_folder_access(true);
+        }
+        let mut flags = String::from(
+            "--disable-background-networking --disable-quic --dns-prefetch-disable --disable-features=SpeculationRulesPrefetch,Prerender2 --force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        );
+        if !site.policy.network {
+            flags.push_str(
+                r#" --host-resolver-rules="MAP * ~NOTFOUND" --proxy-server="127.0.0.1:0""#,
+            );
+        }
+        unsafe {
+            options.set_additional_browser_arguments(flags);
+        }
+        let options: ICoreWebView2EnvironmentOptions = options.into();
+        let doc = Rc::new(Document {
+            surface: WebSurface::new(parent, events, false),
+            profile: Some(profile),
+            site: RefCell::new(site),
+            serial: Cell::new(1),
+            vars: Default::default(),
+            allowed: Default::default(),
+            ratio: Default::default(),
+            zoom: Cell::new(1.),
+            background: Default::default(),
+        });
+        let weak = Rc::downgrade(&doc);
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &path,
+                &options,
+                &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+                    if let Some(d) = weak.upgrade() {
+                        d.surface.check(|| {
+                            hr?;
+                            d.controller(env.context("WebView2")?)
+                        });
+                    }
+                    Ok(())
+                })),
+            )?;
+        }
+        Ok(Self(doc))
+    }
+    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
+        self.0.surface.place(w, bounds);
+    }
+    #[cfg(test)]
+    pub(crate) fn bounds(&self) -> Option<RECT> {
+        self.0.surface.bounds.get()
+    }
+    pub fn visible(&self) -> bool {
+        self.0.surface.bounds.get().is_some()
+    }
+    pub fn blur(&self) {
+        if self.0.surface.focused.get() {
+            return_focus(self.0.surface.parent.get());
+        }
+    }
+    pub fn sync(&self, zoom: f64, bg: gpui::Rgba) {
+        let d = &self.0;
+        let color = COREWEBVIEW2_COLOR {
+            A: 255,
+            R: (bg.r * 255.) as u8,
+            G: (bg.g * 255.) as u8,
+            B: (bg.b * 255.) as u8,
+        };
+        let zoomed = d.zoom.replace(zoom) != zoom;
+        let changed = d.background.replace(color) != color;
+        if let Some(ctrl) = d.surface.controller.get() {
+            d.surface.check(|| unsafe {
+                if zoomed {
+                    ctrl.0.SetZoomFactor(zoom)?;
+                }
+                if changed {
+                    ctrl.0
+                        .cast::<ICoreWebView2Controller2>()?
+                        .SetDefaultBackgroundColor(color)?;
+                }
+                Ok(())
+            });
+        }
+    }
+    /// 样式热更新绝不重新导航。HTML 则在旧页获取滚动比例，回调必须仍属当前代。
+    pub fn update(&self, site: Site, vars: Vec<(String, String)>, sheet_only: bool) {
+        let d = &self.0;
+        d.site.replace(site);
+        d.vars.replace(vars);
+        let serial = d.serial.get() + 1;
+        d.serial.set(serial);
+        if d.surface.controller.get().is_none() {
+            return;
+        }
+        d.surface.check(|| {
+            if sheet_only {
+                if d.surface.ready.get() {
+                    d.apply(true)?;
+                }
+                return Ok(());
+            }
+            if !d.surface.ready.get() {
+                return d.navigate();
+            }
+            let weak = Rc::downgrade(d);
+            unsafe {
+                d.web()?.ExecuteScript(
+                    w!("scrollY / Math.max(1,document.documentElement.scrollHeight-innerHeight)"),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |_, raw| {
+                        if let Some(d) = weak.upgrade()
+                            && d.serial.get() == serial
+                        {
+                            d.ratio.set(raw.parse::<f64>().unwrap_or(0.).clamp(0., 1.));
+                            d.surface.check(|| d.navigate());
+                        }
+                        Ok(())
+                    })),
+                )?;
+            }
+            Ok(())
+        });
+    }
+    pub fn computed(&self) {
+        let d = &self.0;
+        if !d.surface.ready.get() {
+            return;
+        }
+        d.surface.check(|| {
+            let serial = d.serial.get();
+            // 数据经 JSON 编码，不把变量名/选择器直接拼成 JS 表达式。作用域在
+            // 当前 DOM 没有实例时返回空值，不能冒用 :root 计算结果。
+            let args = serde_json::to_string(&*d.vars.borrow())?;
+            let js = format!(
+                r#"(()=>{{
+                const rows={args};
+                return rows.map(([scope,key])=>{{
+                    try {{
+                        const el=document.querySelector(scope);
+                        return el ? getComputedStyle(el).getPropertyValue(key).trim() : "";
+                    }} catch {{ return "" }}
+                }})
+            }})()"#
+            );
+            let weak = Rc::downgrade(d);
+            let completed = ExecuteScriptCompletedHandler::create(Box::new(move |hr, value| {
+                if let Some(d) = weak.upgrade()
+                    && hr.is_ok()
+                    && serial == d.serial.get()
+                {
+                    let _ = d.surface.events.try_send(Event::Message(value));
+                }
+                Ok(())
+            }));
+            unsafe {
+                d.web()?.ExecuteScript(&HSTRING::from(js), &completed)?;
+            }
+            Ok(())
+        });
+    }
+}
+impl Document {
+    fn web(&self) -> Result<ICoreWebView2> {
+        Ok(unsafe {
+            self.surface
+                .controller
+                .get()
+                .context("WebView2")?
+                .0
+                .CoreWebView2()?
+        })
+    }
+    fn controller(self: &Rc<Self>, env: ICoreWebView2Environment) -> Result<()> {
+        let weak = Rc::downgrade(self);
+        unsafe {
+            let env = env.cast::<ICoreWebView2Environment10>()?;
+            let mut path = PWSTR::null();
+            env.UserDataFolder(&mut path)?;
+            ensure!(
+                PathBuf::from(take_pwstr(path)).canonicalize()?
+                    == self.profile.as_ref().unwrap().path().canonicalize()?
+            );
+            let private = env.CreateCoreWebView2ControllerOptions()?;
+            private.SetIsInPrivateModeEnabled(true)?;
+            env.CreateCoreWebView2ControllerWithOptions(
+                self.surface.parent.get(),
+                &private,
+                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, ctrl| {
+                    let ctrl = ctrl.map(Controller);
+                    if let Some(d) = weak.upgrade() {
+                        d.surface.check(|| {
+                            hr?;
+                            let ctrl = ctrl.context("WebView2")?;
+                            ctrl.0.SetIsVisible(false)?;
+                            ctrl.0.SetParentWindow(d.surface.parent.get())?;
+                            if let Some(b) = d.surface.bounds.get() {
+                                ctrl.0.SetBounds(b)?;
+                            }
+                            ctrl.0.SetZoomFactor(d.zoom.get())?;
+                            ctrl.0
+                                .cast::<ICoreWebView2Controller2>()?
+                                .SetDefaultBackgroundColor(d.background.get())?;
+                            ctrl.0
+                                .cast::<ICoreWebView2Controller4>()?
+                                .SetAllowExternalDrop(false)?;
+                            d.install(&ctrl.0)?;
+                            let _ = d.surface.controller.set(ctrl);
+                            d.navigate()
+                        });
+                    }
+                    Ok(())
+                })),
+            )?;
+        }
+        Ok(())
+    }
+    fn navigate(&self) -> Result<()> {
+        self.surface.navigation.set(None);
+        self.surface.ready.set(false);
+        self.allowed.set(true);
+        unsafe {
+            self.web()?
+                .Navigate(&HSTRING::from(self.site.borrow().entry.as_str()))?;
+        }
+        Ok(())
+    }
+    fn install(self: &Rc<Self>, ctrl: &ICoreWebView2Controller) -> Result<()> {
+        unsafe {
+            let web = ctrl.CoreWebView2()?;
+            restrict(&web)?;
+            let settings = web.Settings()?;
+            settings.SetIsWebMessageEnabled(false)?;
+            settings.SetIsScriptEnabled(self.site.borrow().policy.scripts)?;
+            settings.SetIsZoomControlEnabled(false)?;
+            let web = web.cast::<ICoreWebView2_22>()?;
+            let env = web.Environment()?;
+            web.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?;
+            let weak = Rc::downgrade(self);
+            let handle = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(a) = args else { return Ok(()) };
+                let reject = || {
+                    a.SetResponse(&env.CreateWebResourceResponse(
+                        None,
+                        403,
+                        w!("Forbidden"),
+                        PCWSTR::null(),
+                    )?)
+                };
+                let Some(d) = weak.upgrade() else {
+                    return reject();
+                };
+                // 即使 COM 未能提供请求元数据也须拒绝，不能把失败解释为“交给网络”。
+                let mut uri = PWSTR::null();
+                let mut method = PWSTR::null();
+                let Ok(request) = a.Request() else {
+                    return reject();
+                };
+                if request.Uri(&mut uri).is_err() {
+                    return reject();
+                }
+                let uri = take_pwstr(uri);
+                if request.Method(&mut method).is_err() {
+                    return reject();
+                }
+                let method = take_pwstr(method);
+                let site = d.site.borrow();
+                match site.route(&uri) {
+                    Route::Network => Ok(()),
+                    Route::Local(r) if method == "GET" => {
+                        // 在创建流之前设置缺省拒绝；内存分配失败时不回落到网络。
+                        reject()?;
+                        let Some(stream) = SHCreateMemStream(Some(&r.bytes)) else {
+                            return Ok(());
+                        };
+                        let headers = HSTRING::from(format!(
+                            concat!(
+                                "Content-Type: {}\r\nCache-Control: no-store\r\n",
+                                "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+                                "Content-Security-Policy: {}"
+                            ),
+                            r.mime,
+                            site.policy.csp()
+                        ));
+                        let response =
+                            env.CreateWebResourceResponse(&stream, 200, w!("OK"), &headers)?;
+                        a.SetResponse(&response)
+                    }
+                    _ => reject(),
+                }
+            }));
+            web.add_WebResourceRequested(&handle, &mut 0)?;
+            let weak = Rc::downgrade(self);
+            web.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(a) = args else { return Ok(()) };
+                    let mut id = 0;
+                    let mut uri = PWSTR::null();
+                    if let Some(d) = weak.upgrade()
+                        && d.allowed.get()
+                        && a.NavigationId(&mut id).is_ok()
+                        && a.Uri(&mut uri).is_ok()
+                        && take_pwstr(uri) == d.site.borrow().entry.as_str()
+                        && d.surface.accept(id)
+                    {
+                        d.allowed.set(false);
+                        return Ok(());
+                    }
+                    a.SetCancel(true)
+                })),
+                &mut 0,
+            )?;
+            let weak = Rc::downgrade(self);
+            web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    if let (Some(d), Some(a)) = (weak.upgrade(), args) {
+                        d.surface.check(|| {
+                            let mut id = 0;
+                            a.NavigationId(&mut id)?;
+                            if Some(id) != d.surface.navigation.get() {
+                                return Ok(());
+                            }
+                            let mut ok = BOOL::default();
+                            a.IsSuccess(&mut ok)?;
+                            ensure!(ok.as_bool(), "WebView2 navigation");
+                            let ctrl = &d.surface.controller.get().context("WebView2")?.0;
+                            d.surface.ready.set(true);
+                            visibility(ctrl, d.surface.bounds.get().is_some(), false)?;
+                            d.apply(false)
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+            let weak = Rc::downgrade(self);
+            ctrl.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    if let (Some(d), Some(a)) = (weak.upgrade(), args) {
+                        accelerator(&a, &d.surface.events, true)?;
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+            let focus = |on| {
+                let weak = Rc::downgrade(self);
+                FocusChangedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(d) = weak.upgrade() {
+                        d.surface.focused.set(on);
+                        if on {
+                            let _ = d.surface.events.try_send(Event::Shortcut("focus"));
+                        }
+                    }
+                    Ok(())
+                }))
+            };
+            ctrl.add_GotFocus(&focus(true), &mut 0)?;
+            ctrl.add_LostFocus(&focus(false), &mut 0)?;
+            let weak = Rc::downgrade(self);
+            web.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                    if let Some(d) = weak.upgrade() {
+                        d.surface.check(|| anyhow::bail!("WebView2 process"));
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+        }
+        Ok(())
+    }
+    fn apply(self: &Rc<Self>, hot: bool) -> Result<()> {
+        let site = self.site.borrow();
+        let serial = self.serial.get();
+        let css = serde_json::to_string(&site.css.as_ref().map(|u| u.as_str()))?;
+        // 保留 link 所在层级、media 与相对 url 基准；新版加载成功才移除旧表，表单/滚动不动。
+        let js = format!(
+            r#"(()=>{{
+            const target={css}, rev={serial}, hot={hot};
+            if(!hot)scrollTo(0,Math.max(0,document.documentElement.scrollHeight-innerHeight)*{ratio});
+            if(!target)return false;
+            const url=new URL(target);
+            const links=[...document.querySelectorAll('link[rel~="stylesheet" i]')].filter(l=>{{
+                try{{const u=new URL(l.href);return u.origin===url.origin&&decodeURI(u.pathname).toLowerCase()===decodeURI(url.pathname).toLowerCase()}}catch{{return false}}
+            }});
+            const injected=!links.length || links.some(l=>l.hasAttribute('data-asako-preview'));
+            if(!links.length){{
+                const l=document.createElementNS('http://www.w3.org/1999/xhtml','link');
+                l.rel='stylesheet';l.href=target;l.dataset.asakoPreview='';document.head.append(l);
+            }}else if(hot){{
+                for(const old of links){{
+                    if(old.dataset.asakoPending){{old.remove();continue}}
+                    const l=old.cloneNode(false),u=new URL(old.href);
+                    u.searchParams.set('__asako',rev);
+                    l.removeAttribute('integrity');l.dataset.asakoPending='1';
+                    l.onload=()=>{{delete l.dataset.asakoPending;old.remove()}};
+                    l.onerror=()=>l.remove();l.href=u.href;old.after(l);
+                }}
+            }}
+            return injected;
+        }})()"#,
+            ratio = self.ratio.get()
+        );
+        let weak = Rc::downgrade(self);
+        unsafe {
+            self.web()?.ExecuteScript(
+                &HSTRING::from(js),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |_, raw| {
+                    if let Some(d) = weak.upgrade()
+                        && serial == d.serial.get()
+                    {
+                        let _ = d.surface.events.try_send(Event::Shortcut(if raw == "true" {
+                            "injected"
+                        } else {
+                            "linked"
+                        }));
+                        let _ = d.surface.events.try_send(Event::Ready);
+                    }
+                    Ok(())
+                })),
+            )?;
+        }
+        Ok(())
+    }
+}

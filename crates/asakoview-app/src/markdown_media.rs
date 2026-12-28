@@ -2,7 +2,7 @@
 //! 加载器只接收不可变内容，永远不能持有文件缓冲或向已换签的视图塞回旧图。
 use super::*;
 use anyhow::{Result, ensure};
-use asakoview_text::render_svg::{self, DiagramPalette};
+use asakoview_text::render_svg;
 use std::{
     cell::Cell,
     io::BufRead,
@@ -11,7 +11,7 @@ use std::{
 };
 mod reference;
 use reference::{Cancel, Input, Network};
-pub use reference::{Reference, resolve};
+pub use reference::{MediaEpoch, Reference, resolve};
 
 const VECTORS: usize = 8 << 20;
 const PIXELS: usize = 32 << 20;
@@ -21,12 +21,13 @@ const MAX_IMAGE: u64 = 134_217_728;
 pub enum Content {
     Formula(Arc<str>, bool),
     Diagram(Arc<str>),
-    External(Reference, u64),
+    External(Reference, MediaEpoch),
 }
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Source {
     pub content: Content,
-    colors: [u32; 4],
+    colors: [u32; 9],
+    is_dark: bool,
     em: u32,
 }
 impl Source {
@@ -35,13 +36,16 @@ impl Source {
         if matches!(content, Content::External(..)) {
             return Self {
                 content,
-                colors: [0; 4],
+                colors: [0; 9],
+                is_dark: false,
                 em: 0,
             };
         }
         Self {
             content,
-            colors: [t.surface, t.ink, t.accent, t.soft].map(|c| u32::from(c) >> 8),
+            // 取实际色板而非家族名：同一 ID 下的调色也会取消过期排版。
+            colors: t.palette(),
+            is_dark: t.is_dark,
             em: em.to_bits(),
         }
     }
@@ -121,11 +125,17 @@ fn external_svg(input: &Input) -> Result<Vector> {
     let mut svg = String::new();
     if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         flate2::read::GzDecoder::new(reader)
-            .take((32 << 20) + 1)
+            .take(reference::RESOURCE + 1)
             .read_to_string(&mut svg)?;
     } else {
-        reader.read_to_string(&mut svg)?;
+        reader
+            .take(reference::RESOURCE + 1)
+            .read_to_string(&mut svg)?;
     }
+    ensure!(
+        svg.len() as u64 <= reference::RESOURCE,
+        "SVG 解压后超过 32 MiB"
+    );
     let xml = roxmltree::Document::parse_with_options(
         &svg,
         roxmltree::ParsingOptions {
@@ -168,7 +178,7 @@ fn external_svg(input: &Input) -> Result<Vector> {
 }
 
 fn layout(src: &Source) -> Result<Vector> {
-    let [surface, ink, accent, node] = src.colors;
+    let ink = src.colors[5];
     let em = f32::from_bits(src.em);
     match &src.content {
         Content::Formula(body, display) => {
@@ -183,17 +193,7 @@ fn layout(src: &Source) -> Result<Vector> {
             })
         }
         Content::Diagram(code) => {
-            let light = |v: u32| (v >> 16) * 299 + ((v >> 8) & 255) * 587 + (v & 255) * 114;
-            let out = render_svg::render_mermaid(
-                code,
-                light(surface) < light(ink),
-                DiagramPalette {
-                    surface,
-                    ink,
-                    accent,
-                    node,
-                },
-            )?;
+            let out = crate::mermaid_host::render_mermaid(code, src.is_dark, src.colors)?;
             Ok(Vector {
                 svg: out.svg.into(),
                 metrics: Metrics {
@@ -302,7 +302,7 @@ fn work(
     cancel: &Cancel,
     send: &async_channel::Sender<Result<Loaded>>,
 ) -> Result<()> {
-    let Content::External(reference, _) = &key.source.content else {
+    let Content::External(reference, epoch) = &key.source.content else {
         let v = match previous {
             Some(v) => v,
             None => layout(&key.source)?,
@@ -310,7 +310,7 @@ fn work(
         let _ = send.send_blocking(vector(key, v, &|_| None));
         return Ok(());
     };
-    let input = Input::load(reference, net, cancel)?;
+    let input = Input::load(reference, net, epoch, cancel)?;
     let mut reader = input.reader()?;
     let head = reader.fill_buf()?;
     if previous.is_some()
@@ -322,11 +322,12 @@ fn work(
             Some(v) => v,
             None => external_svg(&input)?,
         };
+        let children = std::sync::atomic::AtomicU64::new(reference::DOCUMENT);
         let _ = send.send_blocking(vector(key, v, &|href| {
             if matches!(reference, Reference::Embedded(_)) && !href.starts_with("data:") {
                 return None;
             }
-            input.child(href, net, cancel)
+            input.child(href, net, epoch, cancel, &children)
         }));
         return Ok(());
     }
@@ -784,10 +785,32 @@ mod tests {
     fn formula(body: &str) -> Key {
         Source::new(
             Content::Formula(body.into(), false),
-            themes()[0].colors,
+            themes()[0].face(false),
             22.,
         )
         .request(0., 1.)
+    }
+    #[test]
+    fn colors_invalidate_diagrams_and_math() {
+        let paper = themes()[0].face(false);
+        for content in [
+            Content::Diagram("A".into()),
+            Content::Formula("b".into(), false),
+        ] {
+            let key = Source::new(content, paper, 18.);
+            assert_ne!(
+                key,
+                key.themed(Theme {
+                    is_dark: true,
+                    ..paper
+                })
+            );
+            for i in 0..9 {
+                let mut colors = paper.palette();
+                colors[i] ^= 1;
+                assert_ne!(key, key.themed(Theme::from_palette(colors, false)));
+            }
+        }
     }
     #[test]
     fn isolated_content_and_two_workers() {
@@ -796,9 +819,9 @@ mod tests {
         let a = formula("a");
         let b = formula("b");
         assert_ne!(a, a.source.request(0., 2.));
-        assert_ne!(a, a.source.themed(t[2].colors).request(0., 1.));
+        assert_ne!(a, a.source.themed(t[2].face(true)).request(0., 1.));
         let diagram = |body: &str| {
-            Source::new(Content::Diagram(body.into()), t[0].colors, 18.).request(480., 1.)
+            Source::new(Content::Diagram(body.into()), t[0].face(false), 18.).request(480., 1.)
         };
         for k in [a.clone(), b.clone(), b.clone(), diagram("A"), diagram("B")] {
             c.enqueue(k);
@@ -843,7 +866,12 @@ mod tests {
         rx.recv_blocking()?
     }
     fn external(r: Reference) -> Key {
-        Source::new(Content::External(r, 1), themes()[0].colors, 12.).request(160., 1.)
+        Source::new(
+            Content::External(r, MediaEpoch::default()),
+            themes()[0].face(false),
+            12.,
+        )
+        .request(160., 1.)
     }
     #[test]
     fn long_gif_streams_first_next_and_loop() {
@@ -858,7 +886,7 @@ mod tests {
             }
         }
         let k = external(resolve(Some(&dir.path().join("book.md")), "COMP.gif").0);
-        assert_eq!(k.source, k.source.themed(themes()[2].colors));
+        assert_eq!(k.source, k.source.themed(themes()[2].face(true)));
         let first = load(k, None).unwrap();
         assert_eq!(first.ready.image.frame_count(), 1);
         assert_eq!(first.ready.metrics.width, 400.);
@@ -879,17 +907,13 @@ mod tests {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/start", listener.local_addr().unwrap());
+        const MAIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="red.svg" width="2" height="2"/></svg>"#;
+        const CHILD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#;
         let server = std::thread::spawn(move || {
             for (path, body) in [
                 ("/start", ""),
-                (
-                    "/img/a.svg",
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="red.svg" width="2" height="2"/></svg>"#,
-                ),
-                (
-                    "/img/red.svg",
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,
-                ),
+                ("/img/a.svg", MAIN),
+                ("/img/red.svg", CHILD),
             ] {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut reader = std::io::BufReader::new(&s);
@@ -904,20 +928,29 @@ mod tests {
                 } else {
                     "200 OK"
                 };
-                write!(
-                    s,
+                // 重定向客户端看到 Location 后即可关闭连接；不要把一条短响应分成
+                // 多次格式化写入，避免在 Windows 上与客户端主动断开竞速。
+                let response = format!(
                     "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
-                )
-                .unwrap();
+                );
+                s.write_all(response.as_bytes()).unwrap();
             }
         });
         let net = Network::default();
         let key = external(resolve(None, &url).0);
+        let Content::External(_, epoch) = &key.source.content else {
+            unreachable!()
+        };
         for _ in 0..2 {
             let (tx, rx) = async_channel::bounded(1);
             work(&key, None, &net, &Cancel::default(), &tx).unwrap();
             let first = rx.recv_blocking().unwrap().unwrap();
+            // 首次应同时计入主图与跳转后的相对子图，第二次缓存命中不再下载。
+            assert_eq!(
+                reference::DOCUMENT - epoch.remaining(),
+                (MAIN.len() + CHILD.len()) as u64
+            );
             assert_eq!(
                 &first.ready.image.as_bytes(0).unwrap()[..4],
                 &[0, 0, 255, 255]
@@ -975,10 +1008,10 @@ mod tests {
     }
     #[test]
     fn mermaid_all_themes() {
-        for t in themes() {
+        for t in themes().iter().flat_map(|f| [f.face(false), f.face(true)]) {
             let key = Source::new(
                 Content::Diagram("flowchart LR\n A[阅读] --> B[写作]".into()),
-                t.colors,
+                t,
                 16.,
             )
             .request(528., 1.);
