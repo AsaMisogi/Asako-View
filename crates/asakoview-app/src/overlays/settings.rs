@@ -24,6 +24,16 @@ impl WorkspaceWindow {
             / self.settings_scroll.len() as f32)
             .max(px(0.));
         let compact = i18n::column() >= 2 || step < px(85. * prefs(cx).ui_font_scale);
+        // 极窄或大字号下，八个页签保留原热区和完整提示，避免相邻标题互相遮挡。
+        let icon_tabs = step
+            < px(match i18n::column() {
+                2 => 68.,
+                3 => 78.,
+                _ => 42.,
+            } * prefs(cx).ui_font_scale);
+        let glyphs = [
+            "theme", "book", "settings", "puzzle", "file", "bars", "details", "rows",
+        ];
         let mut tabs = row()
             .relative()
             .h(px(34.))
@@ -106,8 +116,16 @@ impl WorkspaceWindow {
                             0.26 * (1. - self.ui.mods_entry.value()),
                         ))
                     })
-                    .when(live && compact && cmd == Cmd::Appearance, |r| {
-                        r.tooltip(|_, cx| cx.new(|_| Tip::text(tr("外观与字体").into())).into())
+                    .when(live && compact, |r| {
+                        let full = match cmd {
+                            Cmd::Appearance => tr("外观与字体"),
+                            Cmd::Reading => tr("阅读与编辑"),
+                            Cmd::System => tr("系统与数据"),
+                            Cmd::Mods => tr("插件与 Mod"),
+                            Cmd::Associations => tr("文件关联"),
+                            _ => label,
+                        };
+                        r.tooltip(move |_, cx| cx.new(|_| Tip::text(full.into())).into())
                     })
                     .when(live, |r| {
                         r.cursor_pointer()
@@ -117,7 +135,20 @@ impl WorkspaceWindow {
                             .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
                             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
                     })
-                    .child(label),
+                    .when(icon_tabs, |r| {
+                        r.child(icon(glyphs[i], 16.).text_color(if index == i {
+                            t.accent
+                        } else {
+                            t.muted
+                        }))
+                    })
+                    .when(!icon_tabs, |r| {
+                        r.child(if compact && matches!(cmd, Cmd::Workbench(_)) {
+                            tr("菜单")
+                        } else {
+                            label
+                        })
+                    }),
             );
         }
         let close = self
@@ -148,7 +179,7 @@ impl WorkspaceWindow {
                 cx,
             ),
             SettingsPage::System => self.system_settings(live, cx),
-            SettingsPage::Mods => self.mod_manager(live, cx),
+            SettingsPage::Mods => self.mod_manager(live, dims.width, cx),
             SettingsPage::Associations => self.association_page(live, cx),
             SettingsPage::Components => self.components_page(live, cx),
             SettingsPage::About => self.about_page(live, cx),
@@ -179,7 +210,7 @@ impl WorkspaceWindow {
                     | SettingsPage::Appearance
                     | SettingsPage::Mods
             )
-            && !self.market.open
+            && !self.market_visible()
         {
             col().flex_none().child(self.variant_fields(cx)).child(body)
         } else {
@@ -250,6 +281,18 @@ impl WorkspaceWindow {
                     Cmd::Reload,
                 ),
             ] {
+                if cmd == Cmd::Folder && !self.market.open {
+                    // 目录入口在本地筛选条上；底部留给常驻统计和重扫。
+                    let installed = &app(cx).mods.catalog.installed;
+                    footer = footer.child(div().text_color(t.muted).text_size(ui_size(12.)).child(
+                        trf!(
+                            "已启用 {} / {}",
+                            installed.iter().filter(|p| p.plugin.enabled).count(),
+                            installed.len()
+                        ),
+                    ));
+                    continue;
+                }
                 let id = anim::IconId("settings", name, 0);
                 let b = row()
                     .id(name)
@@ -1330,6 +1373,7 @@ impl WorkspaceWindow {
                     a.config.close_to_tray = defaults.close_to_tray;
                     a.config.minimize_to_tray = defaults.minimize_to_tray;
                     a.config.check_updates = defaults.check_updates;
+                    a.config.market_auto_refresh = defaults.market_auto_refresh;
                     a.config.update_source = defaults.update_source;
                     a.config.cache_limit_mb = defaults.cache_limit_mb;
                     let refreshed = Preference::Language(defaults.language).apply(a, None);
@@ -1359,70 +1403,129 @@ impl WorkspaceWindow {
         })
         .detach();
     }
-    fn mod_manager(&self, live: bool, cx: &Cx) -> Div {
+    fn extension_bar_settings(&self, live: bool, cx: &Cx) -> Div {
+        use config::{DockSide, ExtensionBar::*};
+        let t = theme(cx);
+        let mut choices = row().flex_wrap().gap_1();
+        for (label, mode) in [
+            (tr("无扩展时隐藏"), WhenAvailable),
+            (tr("保持显示"), Always),
+            (tr("保持隐藏"), Hidden),
+            (tr("隐藏，鼠标靠近时显示"), Hover),
+        ] {
+            let active = prefs(cx).extension_bar == mode;
+            choices = choices.child(
+                action(live, label, Cmd::ExtensionBar(mode), active, cx)
+                    .rounded_full()
+                    .flex_none()
+                    .when(!active, |b| b.text_color(t.muted)),
+            );
+        }
+        let mut side = row().flex_none().rounded_full().bg(t.chrome).p(px(2.));
+        for (label, mode) in [(tr("左侧"), DockSide::Left), (tr("右侧"), DockSide::Right)] {
+            let active = prefs(cx).extension_bar_side == mode;
+            side = side.child(
+                action(live, label, Cmd::BarSide(mode), active, cx)
+                    .rounded_full()
+                    .h(px(26.))
+                    .when(active, |b| b.bg(t.elevated).shadow_sm())
+                    .when(!active, |b| b.text_color(t.muted)),
+            );
+        }
+        section(t)
+            .mb_3()
+            .gap_1()
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("扩展图标栏")),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_size(ui_size(12.))
+                            .child(caption(t, tr("扩展栏位置")))
+                            .child(side),
+                    ),
+            )
+            .child(choices.text_size(ui_size(12.)))
+    }
+
+    fn local_plugin_tools(&self, live: bool, cx: &Cx) -> Div {
+        use market_page::{LocalFilter::*, filter_pill};
+        let t = theme(cx);
+        let m = &self.market;
+        let mut filters = row().gap_1().flex_wrap();
+        for (key, label) in [
+            (All, tr("全部")),
+            (Enabled, tr("已启用")),
+            (Disabled, tr("已停用")),
+            (Updates, tr("可更新")),
+        ] {
+            let count = (key == Updates).then_some(m.ui.updates);
+            let selected = m.ui.local_filter == key;
+            if count == Some(0) && !selected {
+                continue;
+            }
+            filters = filters.child(filter_pill(label, selected, count, live, t).when(
+                live && !selected,
+                |b| {
+                    b.on_click(cx.listener(move |v, _, _, cx| {
+                        v.market.ui.local_filter = key;
+                        cx.notify();
+                    }))
+                },
+            ));
+        }
+        row()
+            .flex_wrap()
+            .justify_between()
+            .gap_2()
+            .mb_3()
+            .child(filters)
+            .child(
+                action(live, tr("打开插件目录"), Cmd::Folder, false, cx)
+                    .flex_none()
+                    .text_size(ui_size(12.))
+                    .text_color(t.accent)
+                    .gap_2()
+                    .child(icon("open", 15.).text_color(t.accent)),
+            )
+    }
+
+    fn mod_manager(&self, live: bool, width: Pixels, cx: &Cx) -> Div {
         use asakoview_plugin::Hook::*;
+        use market_page::{LocalFilter, badge, plugin_icon};
         let t = theme(cx);
         let mods = &app(cx).mods;
         let catalog = &mods.catalog;
         if self.market.open {
-            return self.market_panel(live, cx);
+            return self.market_panel(live, width, cx);
         }
-        let mut list = col().flex_none().p(px(16.));
-        list = list.child(
-            caption(
-                t,
-                if app(cx).safe_mode{tr("安全模式 · 本次启动未加载插件。正常启动即可恢复。")}else{tr("只启用信任的扩展。交互视图可联网，本机脚本能读写文件、执行命令。启动异常时用 --safe-mode 跳过扩展。")},
+        let warning = if app(cx).safe_mode {
+            tr("安全模式 · 本次启动未加载插件。正常启动即可恢复。")
+        } else {
+            tr(
+                "只启用信任的扩展。交互视图可联网，本机脚本能读写文件、执行命令。启动异常时用 --safe-mode 跳过扩展。",
             )
-            .p(px(12.)).rounded(px(9.)).bg(t.soft).text_color(t.ink).mb_3(),
-        );
-        {
-            use config::ExtensionBar::*;
-            let mut choices = row().flex_wrap().gap_1().mt_1();
-            for (label, mode) in [
-                (tr("无扩展时隐藏"), WhenAvailable),
-                (tr("保持显示"), Always),
-                (tr("保持隐藏"), Hidden),
-                (tr("隐藏，鼠标靠近时显示"), Hover),
-            ] {
-                let active = prefs(cx).extension_bar == mode;
-                choices = choices.child(
-                    action(live, label, Cmd::ExtensionBar(mode), active, cx)
-                        .text_size(ui_size(12.))
-                        .when(!active, |b| b.text_color(t.muted)),
-                );
-            }
-            list = list.child(
-                section(t)
+        };
+        let mut list = col()
+            .flex_none()
+            .p(px(16.))
+            .child(
+                row()
+                    .gap_2()
                     .mb_3()
-                    .child(
-                        div()
-                            .px_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr("扩展图标栏")),
-                    )
-                    .child(choices)
-                    .child(
-                        setting(tr("扩展栏位置")).child(
-                            row()
-                                .gap_1()
-                                .child(action(
-                                    live,
-                                    tr("左侧"),
-                                    Cmd::BarSide(config::DockSide::Left),
-                                    prefs(cx).extension_bar_side == config::DockSide::Left,
-                                    cx,
-                                ))
-                                .child(action(
-                                    live,
-                                    tr("右侧"),
-                                    Cmd::BarSide(config::DockSide::Right),
-                                    prefs(cx).extension_bar_side == config::DockSide::Right,
-                                    cx,
-                                )),
-                        ),
-                    ),
-            );
-        }
+                    .child(icon("details", 16.).text_color(t.accent))
+                    .child(caption(t, warning).min_w_0().text_color(t.ink)),
+            )
+            .child(self.extension_bar_settings(live, cx))
+            .child(self.local_plugin_tools(live, cx));
         let card = || {
             col()
                 .flex_none()
@@ -1435,54 +1538,41 @@ impl WorkspaceWindow {
                 .gap_2()
         };
         let caption = || div().text_size(ui_size(12.)).text_color(t.muted);
+        let mut shown = 0;
         for (i, item) in catalog.installed.iter().enumerate() {
             let p = &item.plugin;
             let m = &p.manifest;
-            let script = item.script();
-            let glyph = if script.is_some() || !m.views.is_empty() {
-                "puzzle"
-            } else {
-                "theme"
+            let available = self.market.available(i, cx);
+            let visible = match self.market.ui.local_filter {
+                LocalFilter::All => true,
+                LocalFilter::Disabled => !p.enabled,
+                LocalFilter::Enabled => p.enabled,
+                LocalFilter::Updates => available.is_some(),
             };
+            if !visible {
+                continue;
+            }
+            shown += 1;
+            let script = item.script();
             let hooks = [Load, OpenDocument, SaveDocument, Selection, ModeChange]
                 .into_iter()
                 .any(|h| m.hooks.entry(h).is_some());
             let badges = [
-                (tr("主题"), item.theme().is_some()),
-                (tr("脚本"), script.is_some()),
+                (tr("交互视图"), !m.views.is_empty()),
+                (tr("主题"), m.theme.is_some()),
+                (tr("脚本"), m.scripted()),
                 (tr("钩子"), hooks),
             ]
             .into_iter()
             .filter(|(_, show)| *show)
-            .map(|(label, _)| {
-                div()
-                    .flex_none()
-                    .rounded(px(5.))
-                    .bg(t.soft)
-                    .text_color(t.accent)
-                    .text_size(ui_size(11.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .child(label)
-            });
+            .map(|(label, _)| badge(label, t));
             let mut head = row()
-                .gap_3()
-                .child(
-                    row()
-                        .size(px(36.))
-                        .bg(t.soft)
-                        .rounded(px(10.))
-                        .justify_center()
-                        .child(if let Some(d) = &m.icon {
-                            gpui::svg()
-                                .data(&extensions::bar::icon_mask(d))
-                                .size(px(19.))
-                                .text_color(t.accent)
-                                .into_any_element()
-                        } else {
-                            icon(glyph, 19.).text_color(t.accent).into_any_element()
-                        }),
-                )
+                .gap_2()
+                .child(plugin_icon(
+                    m.icon.as_deref(),
+                    !m.scripted() && m.views.is_empty(),
+                    t,
+                ))
                 .child(
                     col()
                         .flex_1()
@@ -1490,14 +1580,27 @@ impl WorkspaceWindow {
                         .gap_1()
                         .child(
                             row()
-                                .gap_2()
+                                .flex_wrap()
+                                .gap(px(6.))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
+                                        .text_size(ui_size(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(m.name.clone()),
                                 )
-                                .children(badges),
+                                .child(
+                                    badge(market::source_label(i, cx), t)
+                                        .bg(t.soft)
+                                        .text_color(t.accent),
+                                )
+                                .children(badges)
+                                .when(available.is_some(), |d| {
+                                    d.child(
+                                        badge(tr("可更新"), t).bg(t.accent).text_color(t.surface),
+                                    )
+                                }),
                         )
                         .child(caption().truncate().child({
                             let version = market::version_text(&m.version);
@@ -1537,7 +1640,7 @@ impl WorkspaceWindow {
                     })
                     // 操作行紧随简介，不让多个视图、命令和控制台把更新入口推到屏外。
                     .child(self.plugin_source(i, live, cx))
-                    .when(m.api == 2 || script.is_some(), |d| {
+                    .when(m.api == 2 || m.scripted(), |d| {
                         let mut permissions = vec![];
                         if !m.views.is_empty() {
                             permissions.push(tr("交互视图 · 可联网"));
@@ -1551,15 +1654,17 @@ impl WorkspaceWindow {
                         if m.gallery_provider.is_some() {
                             permissions.push(tr("按需解析图集"));
                         }
-                        if script.is_some() {
+                        if m.scripted() {
                             permissions.push(tr("本机脚本 · 完整用户权限"));
                         }
                         d.when(!permissions.is_empty(), |d| {
-                            d.child(
-                                caption()
-                                    .text_color(t.accent)
-                                    .child(permissions.join("   /   ")),
-                            )
+                            d.child(row().flex_wrap().gap(px(5.)).children(
+                                permissions.into_iter().map(|label| {
+                                    badge(label, t)
+                                        .bg(mix(t.elevated, t.soft, 0.7))
+                                        .text_color(t.accent)
+                                }),
+                            ))
                         })
                     })
                     .children(m.views.iter().enumerate().map(|(j, v)| {
@@ -1658,7 +1763,7 @@ impl WorkspaceWindow {
                             .collect::<Vec<_>>();
                         let open = self.console.as_ref() == Some(&m.id);
                         let id = m.id.clone();
-                        let mut tools = row().gap(px(6.));
+                        let mut tools = row().flex_wrap().gap(px(6.));
                         for (n, label) in [
                             (
                                 0,
@@ -1736,6 +1841,28 @@ impl WorkspaceWindow {
                     }),
             );
         }
+        if shown == 0 && self.market.ui.local_filter != LocalFilter::All {
+            list = list.child(
+                card().child(
+                    row()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_2()
+                        .child(tr("没有符合筛选条件的本地插件"))
+                        .child(
+                            market_page::filter_pill(tr("清空筛选"), false, None, live, t)
+                                .text_color(t.accent)
+                                .bg(t.soft)
+                                .when(live, |b| {
+                                    b.on_click(cx.listener(|v, _, _, cx| {
+                                        v.market.ui.local_filter = LocalFilter::All;
+                                        cx.notify();
+                                    }))
+                                }),
+                        ),
+                ),
+            );
+        }
         for err in &catalog.errors {
             list = list.child(
                 card()
@@ -1747,7 +1874,11 @@ impl WorkspaceWindow {
                     .child(caption().child(err.message.clone())),
             );
         }
-        if catalog.installed.is_empty() && catalog.errors.is_empty() && !app(cx).safe_mode {
+        if self.market.ui.local_filter == LocalFilter::All
+            && catalog.installed.is_empty()
+            && catalog.errors.is_empty()
+            && !app(cx).safe_mode
+        {
             list = list.child(
                 card()
                     .items_center()

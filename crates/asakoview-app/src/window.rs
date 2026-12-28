@@ -783,6 +783,158 @@ impl Render for SettingsHost {
     }
 }
 
+/// 隐藏真窗：dispatch_keystroke 只有在 KeyDown 未被消费且绘制时注册了
+/// input_handler 才会提交文字，直接调用 Field::insert 不能发现吞键回归。
+#[cfg(all(test, windows))]
+#[test]
+fn input_settings_market_keyboard() -> anyhow::Result<()> {
+    use anyhow::{Context as _, ensure};
+    use gpui::{EntityInputHandler, Keystroke};
+
+    fn exercise(_: gpui::AnyView, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+        let panel = w
+            .root::<SettingsHost>()
+            .flatten()
+            .unwrap()
+            .read(cx)
+            .panel
+            .clone();
+        let key = |w: &mut Window, cx: &mut App, name: &'static str| {
+            w.dispatch_keystroke(Keystroke::parse(name).unwrap(), cx);
+        };
+        for standalone in [true, false] {
+            panel.update(cx, |v, cx| {
+                v.settings_only = standalone;
+                v.act(Cmd::Mods, w, cx);
+                v.market.ui.query.clear();
+                v.switch_market(true, w, cx);
+            });
+            smoke::draw(w, cx);
+            w.blur(cx);
+            smoke::draw(w, cx);
+            let start = panel
+                .read(cx)
+                .field
+                .field_point(0)
+                .context("市场未绘制搜索框")?;
+            let edge = start - point(px(12.), px(0.));
+            smoke::hover(w, cx, edge);
+            smoke::click(w, cx, edge);
+            smoke::draw(w, cx);
+            ensure!(
+                panel.read(cx).focus.is_focused(w),
+                "点击搜索框边缘未聚焦: {standalone} {edge:?} {:?}",
+                w.viewport_size()
+            );
+            ensure!(!panel.read(cx).market.busy, "测试模式不应自动联网");
+            for k in ["a", "shift-b", "7", ".", "space"] {
+                key(w, cx, k);
+            }
+            ensure!(panel.read(cx).field.value == "aB7. ", "字符键没有提交");
+            panel.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+            });
+            smoke::shortcut(w, cx, "enter");
+            smoke::shortcut(w, cx, "escape");
+            ensure!(panel.read(cx).field.is_composing());
+            panel.update(cx, |v, cx| {
+                v.replace_text_in_range(None, "中", w, cx);
+            });
+            for k in ["ctrl-v", "left", "delete", "backspace", "enter"] {
+                key(w, cx, k);
+            }
+            ensure!(panel.read(cx).field.value == "aB7. 中文");
+            panel.update(cx, |v, _| v.market.confirm = Some(0));
+            key(w, cx, "enter");
+            ensure!(panel.read(cx).market.confirm.is_none() && panel.read(cx).market_visible());
+            panel.update(cx, |v, cx| {
+                v.act(Cmd::System, w, cx);
+            });
+            ensure!(!panel.read(cx).market_visible() && panel.read(cx).field.value.is_empty());
+            panel.update(cx, |v, cx| v.act(Cmd::Mods, w, cx));
+            ensure!(panel.read(cx).market_visible(), "切回插件设置应恢复市场");
+            ensure!(!panel.read(cx).market.busy, "测试模式重入不应联网");
+            smoke::draw(w, cx);
+            ensure!(panel.read(cx).field.value == "aB7. 中文");
+            key(w, cx, "z");
+            ensure!(panel.read(cx).field.value == "z");
+            panel.update(cx, |v, cx| v.act(Cmd::Mods, w, cx));
+            key(w, cx, "y");
+            ensure!(
+                panel.read(cx).field.value == "zy",
+                "当前标签重复点击不能覆盖输入"
+            );
+            panel.update(cx, |v, cx| v.switch_market(false, w, cx));
+            if standalone {
+                panel.update(cx, |v, cx| {
+                    v.act(Cmd::Appearance, w, cx);
+                    v.font_picker = Some(font_index::Role::Ui);
+                });
+                smoke::draw(w, cx);
+                key(w, cx, "f");
+                ensure!(panel.read(cx).field.value == "f");
+                key(w, cx, "escape");
+                panel.update(cx, |v, cx| {
+                    v.act(Cmd::Workbench(v.bench.surface), w, cx);
+                    v.bench.naming = Some(String::new());
+                });
+                smoke::draw(w, cx);
+                key(w, cx, "m");
+                ensure!(panel.read(cx).field.value == "m");
+                key(w, cx, "escape");
+            }
+        }
+        Ok(())
+    }
+
+    let result = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let done = result.clone();
+    gpui_platform::application()
+        .with_assets(icons::Assets)
+        .run(move |cx| {
+            cx.set_global(AppState::new(true));
+            cx.set_global(input::TestClipboard("文\r\nXY"));
+            state(cx).config.reduce_motion = true;
+            let open = cx.open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(900.), px(720.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                |w, cx| {
+                    let panel = build_view(w, cx, None, true);
+                    cx.new(|_| SettingsHost { panel })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let result = async {
+                    let h = open.await?;
+                    // 隐藏窗口可能停在 CW_USEDEFAULT，显式请求布局，等 WM_SIZE 后再命中测试。
+                    h.update(cx, |_, w, _| w.resize(size(px(880.), px(700.))))?;
+                    let start = Instant::now();
+                    while h.update(cx, |_, w, _| w.viewport_size().width <= px(0.))? {
+                        ensure!(start.elapsed() < Duration::from_secs(3), "窗口布局超时");
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+
+                    cx.update_window(h.into(), exercise)?
+                }
+                .await;
+                *done.borrow_mut() = Some(result);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    result.take().context("隐藏设置窗口未完成输入测试")?
+}
+
 pub fn reader_count(cx: &App) -> usize {
     cx.windows()
         .into_iter()
@@ -818,7 +970,14 @@ pub async fn show_settings(
     });
     if let Some(h) = existing {
         let _ = h.update(cx, |host, w, cx| {
-            host.panel.update(cx, |v, cx| v.act(cmd, w, cx));
+            host.panel.update(cx, |v, cx| {
+                // 从阅读器重新唤起已停留在市场的独立窗口，不等于在窗口内重复点当前页签。
+                let resume = cmd == Cmd::Mods && v.market_visible() && !w.is_window_active();
+                v.act(cmd, w, cx);
+                if resume && !v.market.awaiting_confirmation() {
+                    v.auto_refresh_market(cx);
+                }
+            });
             #[cfg(not(windows))]
             w.activate_window();
         });
@@ -2799,8 +2958,12 @@ impl WorkspaceWindow {
             SavePdf(copy) => self.save_pdf(copy, w, cx),
             Mods | System => {
                 // show_settings 新建和复用都经此入口；同一页再次被唤起也给出定位反馈。
+                let entering = cmd == Mods
+                    && self.market.open
+                    && (old != Modal::Settings || self.settings_page != SettingsPage::Mods);
                 if cmd == Mods {
                     self.ui.mods_entry = Default::default();
+                    w.focus(&self.focus, cx);
                 }
                 self.modal = Modal::Settings;
                 self.settings_page = if cmd == Mods {
@@ -2808,6 +2971,9 @@ impl WorkspaceWindow {
                 } else {
                     SettingsPage::System
                 };
+                if entering {
+                    self.enter_market(w, cx);
+                }
             }
             ResetPrefs(global) => {
                 self.modal = Modal::Settings;
@@ -3154,6 +3320,10 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        // 输入法组词期间由系统处理候选、回车与 Esc；不能顺手关掉设置或执行搜索。
+        if self.modal == Modal::Settings && self.typing() && self.field.is_composing() {
+            return;
+        }
         if self.jump_key(k, cx) {
             cx.stop_propagation();
             return;
@@ -3223,16 +3393,16 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        if self.settings_only {
-            // 不让阅读器的 Ctrl+O、Ctrl+T 等在设置中意外新建不可见标签。
-            if key == "escape" || (key == "w" && k.modifiers.control) {
+        if self.settings_only || (self.modal == Modal::Settings && self.typing()) {
+            // 只截断已处理的按键。普通字符（含 Shift 和 AltGr）须继续交给
+            // GPUI/WM_CHAR；同时不让 Ctrl+O、Ctrl+T 落到阅读器快捷键。
+            let ctrl = k.modifiers.control && !k.modifiers.alt;
+            if key == "escape" || (key == "w" && ctrl) {
                 self.act(Cancel, w, cx);
+                cx.stop_propagation();
             } else if self.typing() {
-                self.edit_key(key, k.modifiers.control, w, cx);
-            } else {
-                return;
+                self.edit_key(key, ctrl, w, cx);
             }
-            cx.stop_propagation();
             return;
         }
         self.brake_flow(cx);

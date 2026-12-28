@@ -1,15 +1,50 @@
 //! 本地导入和市场下载共用安装事务。搜索词只在本地过滤；清单不是信任凭据，
 //! 安装时重新核对实际内容，禁用标识随目录一起发布，绝不运行安装脚本。
+mod catalog;
+mod discovery;
+mod net;
 mod package;
+mod proxy;
 mod upgrade;
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use asakoview_plugin::manifest::Manifest;
+pub use catalog::{SkipReason, SkippedRepo, SortBy, SortOrder, sort_items};
+use discovery::{Discovery, Scope, discover, metadata};
+use net::{Client, client};
 use package::{Removal, Source};
 pub use upgrade::{UpdateStatus, Upgrade, newer};
 const TOPIC: &str = "https://github.com/topics/asakoview-plugin";
 const MAX: u64 = 16 << 20;
 const OFFICIAL: &str = "AsaMisogi/Asako-View";
+const SAMPLE_IDS: [&str; 5] = [
+    "draft",
+    "orbit",
+    "pulse",
+    "matcha-paper-theme",
+    "markdown-quote",
+];
+
+/// 来源由安装时记录的地址决定，不能仅凭同名 ID 给本地包贴上内置标记。
+pub fn source_label(index: usize, cx: &App) -> &'static str {
+    let p = &app(cx).mods.catalog.installed[index].plugin;
+    if !removable(index, cx) {
+        return tr("外部目录");
+    }
+    let id = p.manifest.id.as_str();
+    match &p.origin {
+        Some(url)
+            if SAMPLE_IDS.contains(&id)
+                && url.eq_ignore_ascii_case(&format!(
+                    "https://github.com/{OFFICIAL}/tree/main/plugins/{id}"
+                )) =>
+        {
+            tr("内置示例")
+        }
+        Some(_) => tr("社区插件"),
+        None => tr("本地导入"),
+    }
+}
 
 /// 兼容清单作者写入的 v1.2、V1.2；按钮和译文自带 v 前缀，非数字版本名保留原文。
 pub fn version_text(raw: &str) -> &str {
@@ -29,11 +64,23 @@ pub struct Item {
     pub version: String,
     pub script: bool,
     pub views: bool,
+    pub theme: bool,
     pub icon: Option<String>,
     sample: bool,
+    pub created_at: Option<String>,
+    pub created_ts: Option<i64>,
+    pub updated_at: Option<String>,
+    pub updated_ts: Option<i64>,
+    pub stars: Option<u64>,
+    pub archived: bool,
+    pub default_branch: Option<String>,
 }
 
 impl Item {
+    pub fn is_sample(&self) -> bool {
+        self.sample
+    }
+
     pub fn matches(&self, term: &str) -> bool {
         // 列表动效会连续重绘；没有关键词时无需为每个仓库拼接并转换整段简介。
         if term.trim().is_empty() {
@@ -90,7 +137,21 @@ fn sample(id: &str) -> (&'static str, SampleFiles) {
 pub struct Panel {
     pub ui: crate::overlays::market_page::PanelUi,
     pub open: bool,
+    /// 汇总状态沿用旧的变更操作互斥语义；只读入口分别用 can_explore / can_check。
     pub busy: bool,
+    pub discovering: bool,
+    explore_client: Option<Arc<Client>>,
+    pub explore_note: String,
+    pub check_note: String,
+    explore_failed: bool,
+    // 仅让报错取代当次搜索的空态，输入新关键词后仍可清空筛选或识别新地址。
+    explore_query: String,
+    check_failed: bool,
+    pub skipped: Vec<SkippedRepo>,
+    retry_info: HashMap<String, discovery::Repo>,
+    pub rate_limited: bool,
+    pub sort_by: SortBy,
+    pub sort_order: SortOrder,
     pub failed: bool,
     pub note: String,
     pub items: Vec<Item>,
@@ -108,7 +169,34 @@ pub struct Panel {
     removal: Option<Removal>,
 }
 
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // 关闭整个窗口时终止后台枚举；仅切回本地页不取消。
+        if let Some(agent) = &self.explore_client {
+            agent.cancel();
+        }
+        self.checks.cancel();
+    }
+}
+
 impl Panel {
+    pub fn discovery_error(&self, query: &str) -> Option<&str> {
+        (self.explore_failed && self.explore_query == query.trim()).then_some(&self.explore_note)
+    }
+
+    pub fn available(&self, index: usize, cx: &App) -> Option<&str> {
+        match self.update_status(index, cx) {
+            UpdateStatus::Available(version) => Some(version),
+            _ => None,
+        }
+    }
+
+    pub fn update_count(&self, cx: &App) -> usize {
+        (0..app(cx).mods.catalog.installed.len())
+            .filter(|&i| self.available(i, cx).is_some())
+            .count()
+    }
+
     pub fn import_target(&self) -> Option<usize> {
         self.selection.as_ref().map(|target| target.index)
     }
@@ -132,10 +220,35 @@ impl Panel {
         visible
     }
 
-    /// 底栏同一时刻只显示一个操作。新任务不沿用上一次的成功标记或危险操作确认。
+    pub fn can_explore(&self) -> bool {
+        !self.discovering && (!self.busy || self.checking())
+    }
+
+    pub fn can_check(&self) -> bool {
+        !self.checking() && (!self.busy || self.discovering)
+    }
+
+    fn retryable_repos(&self) -> Vec<discovery::Repo> {
+        self.skipped
+            .iter()
+            .filter(|s| s.retryable)
+            .map(|s| {
+                self.retry_info
+                    .get(&s.repo.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| discovery::Repo::bare(s.repo.clone()))
+            })
+            .collect()
+    }
+
+    /// 新一批任务不沿用上一次的成功标记或危险操作确认。
     fn begin(&mut self, note: &str) {
         self.busy = true;
         self.failed = false;
+        self.explore_note.clear();
+        self.check_note.clear();
+        self.explore_failed = false;
+        self.check_failed = false;
         self.dismiss_choices();
         self.completed = None;
         self.note = note.into();
@@ -147,6 +260,79 @@ impl Panel {
         self.installing = None;
         self.failed = failed;
         self.note = note;
+    }
+
+    /// 并行任务只写自己的进度。旧底栏仍读 note；后结束的一方不会抹掉前一方。
+    fn read_status(&mut self) {
+        self.busy = self.discovering || self.checking();
+        self.failed = self.explore_failed || self.check_failed;
+        self.note = [self.explore_note.as_str(), self.check_note.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+    }
+
+    fn start_explore(&mut self) -> Arc<Client> {
+        if !self.busy {
+            self.begin("");
+        }
+        let agent = Arc::new(client(30));
+        self.explore_client = Some(agent.clone());
+        self.discovering = true;
+        self.explore_failed = false;
+        self.explore_note = tr("正在检查 GitHub 仓库…").into();
+        self.read_status();
+        agent
+    }
+
+    fn finish_explore(&mut self, message: String, failed: bool) {
+        self.explore_client = None;
+        self.discovering = false;
+        self.explore_failed = failed;
+        self.explore_note = message;
+        self.read_status();
+    }
+
+    fn apply_discovery(&mut self, scope: &Scope, result: Discovery) {
+        let Discovery {
+            items,
+            skipped,
+            rate_limited,
+            retry_info,
+        } = result;
+        let count = items.len();
+        let skipped_count = skipped.len();
+        let direct_error = matches!(scope, Scope::Direct(_))
+            .then(|| skipped.first())
+            .flatten();
+        let failed = direct_error.is_some();
+        let note = direct_error.map_or_else(
+            || trf!("找到 {} 个社区插件 · 跳过 {} 个仓库", count, skipped_count),
+            ToString::to_string,
+        );
+        if matches!(scope, Scope::Catalog) {
+            self.items = examples();
+            self.skipped.clear();
+            self.retry_info.clear();
+            self.rate_limited = rate_limited;
+        } else {
+            // 单查/重试仅更新目标仓库。相同 ID 的其它来源及不参与重试的记录保持原样。
+            let mut visited: HashSet<_> =
+                items.iter().map(|i| i.repo.to_ascii_lowercase()).collect();
+            self.items
+                .retain(|i| i.sample || !visited.contains(&i.repo.to_ascii_lowercase()));
+            visited.extend(skipped.iter().map(|s| s.repo.to_ascii_lowercase()));
+            self.skipped
+                .retain(|s| !visited.contains(&s.repo.to_ascii_lowercase()));
+            self.retry_info.retain(|key, _| !visited.contains(key));
+            self.rate_limited |= rate_limited;
+        }
+        self.skipped.extend(skipped);
+        self.retry_info.extend(retry_info);
+        self.items.extend(items);
+        sort_items(&mut self.items, self.sort_by, self.sort_order);
+        self.finish_explore(note, failed);
     }
 }
 
@@ -218,51 +404,36 @@ fn candidates(html: &str) -> Vec<String> {
     repos
 }
 
-fn client(timeout: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .user_agent(concat!("AsakoView/", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
-        .max_redirects(3)
-        .timeout_global(Some(Duration::from_secs(timeout)))
-        .timeout_connect(Some(Duration::from_secs(6)))
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .new_agent()
-}
-
-fn fetch(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>> {
-    let res = agent.get(url).call()?;
-    ensure!(res.status().as_u16() == 200, "HTTP {}", res.status());
-    Ok(res.into_body().with_config().limit(limit).read_to_vec()?)
-}
-
 fn valid_path(path: &str) -> bool {
     path.len() <= 220 && path.split('/').all(storage::valid_component)
 }
 
 fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
-    let m: Manifest = toml::from_str(std::str::from_utf8(data)?)?;
+    let m: Manifest = toml::from_str(std::str::from_utf8(data)?)
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     asakoview_plugin::validate(&m)?;
+    let invalid = tr("字段无效或过长");
     ensure!(
-        storage::valid_component(&m.id)
-            && !m.id.contains('/')
-            && !m.id.trim().is_empty()
-            && m.id.len() <= 96
-            && !m.version.trim().is_empty()
-            && !m.name.trim().is_empty()
-            && [&m.id, &m.version, &m.name, &m.author]
-                .iter()
-                .all(|s| s.len() <= 240 && !s.chars().any(char::is_control))
-            && m.description.len() <= 4096,
-        "plugin.toml"
+        storage::valid_component(&m.id) && !m.id.contains('/'),
+        "id · {invalid}"
     );
+    for (field, value, max) in [
+        ("id", &m.id, 96),
+        ("version", &m.version, 240),
+        ("name", &m.name, 240),
+        ("author", &m.author, 240),
+    ] {
+        ensure!(
+            (field == "author" || !value.trim().is_empty())
+                && value.len() <= max
+                && !value.chars().any(char::is_control),
+            "{field} · {invalid}"
+        );
+    }
+    ensure!(m.description.len() <= 4096, "description · {invalid}");
     let script = m.scripted();
     let views = !m.views.is_empty();
+    let theme = m.theme.is_some();
     let mut files: Vec<PathBuf> = m.views.iter().map(|v| v.page.clone()).collect();
     if let Some(p) = m.theme {
         files.push(p);
@@ -274,10 +445,10 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
         .into_iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect::<Vec<_>>();
-    ensure!(
-        !files.is_empty() && files.iter().all(|p| valid_path(p)),
-        "plugin.toml"
-    );
+    ensure!(!files.is_empty(), tr("未找到插件入口"));
+    for file in &files {
+        ensure!(valid_path(file), "{} · {file}", tr("插件路径无效或重复"));
+    }
     Ok((
         Item {
             repo: repo.into(),
@@ -289,99 +460,29 @@ fn parse(repo: &str, data: &[u8], sample: bool) -> Result<(Item, Vec<String>)> {
             icon: m.icon,
             script,
             views,
+            theme,
             sample,
+            created_at: None,
+            created_ts: None,
+            updated_at: None,
+            updated_ts: None,
+            stars: None,
+            archived: false,
+            default_branch: None,
         },
         files,
     ))
 }
 
 pub fn examples() -> Vec<Item> {
-    [
-        "draft",
-        "orbit",
-        "pulse",
-        "matcha-paper-theme",
-        "markdown-quote",
-    ]
-    .into_iter()
-    .map(|id| {
-        parse(OFFICIAL, sample(id).0.as_bytes(), true)
-            .expect("内置示例清单")
-            .0
-    })
-    .collect()
-}
-
-fn metadata(agent: &ureq::Agent, repo: &str) -> Result<(Item, Vec<String>)> {
-    let url = format!("https://raw.githubusercontent.com/{repo}/HEAD");
-    parse(
-        repo,
-        &fetch(agent, &format!("{url}/plugin.toml"), 65536)?,
-        false,
-    )
-}
-
-fn inspect(agent: &ureq::Agent, repo: &str) -> Result<Item> {
-    let url = format!("https://raw.githubusercontent.com/{repo}/HEAD");
-    let (item, files) = metadata(agent, repo)?;
-    for file in files {
-        let path = file
-            .split('/')
-            .map(|s| {
-                const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-                    .remove(b'.')
-                    .remove(b'-')
-                    .remove(b'_');
-                percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        let r = agent.head(format!("{url}/{path}")).call()?;
-        ensure!(r.status().is_success(), "HTTP {}", r.status());
-    }
-    Ok(item)
-}
-
-fn discover(direct: Option<String>) -> Result<(Vec<Item>, usize)> {
-    let agent = client(30);
-    if let Some(repo) = direct {
-        return Ok((vec![inspect(&agent, &repo)?], 0));
-    }
-    let mut entries = Vec::new();
-    let mut skipped = 0;
-    let mut seen = HashSet::new();
-    for page in 1..=20 {
-        let html = String::from_utf8(fetch(&agent, &format!("{TOPIC}?page={page}"), 5 << 20)?)?;
-        let mut repos = candidates(&html);
-        ensure!(
-            !repos.is_empty() || !html.contains("<article"),
-            "GitHub Topic"
-        );
-        let more = repos.len() >= 20 || html.contains("Load more");
-        repos.retain(|s| seen.insert(s.to_ascii_lowercase()));
-        if repos.is_empty() {
-            break;
-        }
-        // 限制并发，不为每个候选启动常驻任务；单个坏仓库不遮住其它结果。
-        for chunk in repos.chunks(4) {
-            std::thread::scope(|scope| {
-                let jobs: Vec<_> = chunk
-                    .iter()
-                    .map(|repo| scope.spawn(|| inspect(&agent, repo)))
-                    .collect();
-                for job in jobs {
-                    match job.join() {
-                        Ok(Ok(item)) => entries.push(item),
-                        _ => skipped += 1,
-                    }
-                }
-            });
-        }
-        if !more {
-            break;
-        }
-    }
-    Ok((entries, skipped))
+    SAMPLE_IDS
+        .into_iter()
+        .map(|id| {
+            parse(OFFICIAL, sample(id).0.as_bytes(), true)
+                .expect("内置示例清单")
+                .0
+        })
+        .collect()
 }
 
 /// 除隔离的扩展测试外，测试路径不允许触碰真实插件。恢复备份和重扫期间
@@ -406,48 +507,95 @@ impl WorkspaceWindow {
             && self.modal == Modal::Settings
             && self.settings_page == SettingsPage::Mods
     }
-    pub fn explore(&mut self, cx: &mut Context<Self>) {
-        if self.market.busy || app(cx).test {
+    /// 由真实的进页动作调用一次，不在 render 中触发。恢复的搜索词只用来过滤，
+    /// 即便上次粘贴的是仓库地址，自动刷新也不把它当作用户新提交的请求。
+    pub fn auto_refresh_market(&mut self, cx: &mut Context<Self>) {
+        let a = app(cx);
+        if a.test || !a.config.market_auto_refresh || self.market.discovering {
             return;
         }
-        self.market.begin(tr("正在检查 GitHub 仓库…"));
-        let query = self.field.value.trim().to_string();
-        let direct = repository(&query);
-        if direct.is_none() && query.contains('/') {
+        let installed = !a.mods.catalog.installed.is_empty();
+        self.start_discovery(Scope::Catalog, cx);
+        if installed {
+            self.check_plugins(None, cx);
+        }
+    }
+
+    pub fn explore(&mut self, cx: &mut Context<Self>) {
+        if !self.market.can_explore() || app(cx).test {
+            return;
+        }
+        let query = self.field.value.trim();
+        let scope = if let Some(repo) = repository(query) {
+            Scope::Direct(repo)
+        } else if query.contains('/') {
+            if !self.market.busy {
+                self.market.begin("");
+            }
+            self.market.explore_query = query.to_owned();
             self.market
-                .finish(tr("请输入公开的 GitHub 仓库地址").into(), true);
+                .finish_explore(tr("请输入公开的 GitHub 仓库地址").into(), true);
             cx.notify();
             return;
+        } else {
+            Scope::Catalog
+        };
+        self.start_discovery(scope, cx);
+    }
+
+    pub fn retry_skipped(&mut self, cx: &mut Context<Self>) {
+        let repos = self.market.retryable_repos();
+        if !repos.is_empty() {
+            self.start_discovery(Scope::Retry(repos), cx);
         }
-        let specific = direct.is_some();
-        let job = cx.background_spawn(async move { discover(direct) });
+    }
+
+    pub fn cancel_explore(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = self.market.explore_client.take() {
+            agent.cancel();
+            self.market.finish_explore(tr("已取消探索").into(), false);
+            cx.notify();
+        }
+    }
+
+    fn start_discovery(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if !self.market.can_explore() || app(cx).test {
+            return;
+        }
+        let query = self.field.value.trim().to_owned();
+        let agent = self.market.start_explore();
+        self.market.explore_query.clone_from(&query);
+        let job = cx.background_spawn(async move {
+            let result = discover(&agent, &scope);
+            (agent, scope, result)
+        });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (agent, scope, result) = job.await;
             let _ = this.update(cx, |v, cx| {
+                // 取消后允许立即重启，不等旧 socket 超时，也不接收上一轮的迟到回调。
+                if !v
+                    .market
+                    .explore_client
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &agent))
+                {
+                    return;
+                }
                 match result {
-                    Ok((items, skipped)) => {
-                        if !specific {
-                            v.market.items = examples();
-                        }
-                        let n = items.len();
-                        for item in items {
-                            v.market.record(item);
-                        }
-                        // 请求在途时用户可能已经切到别的输入框，不能清空新的文字。
-                        if specific {
-                            if v.market_visible() && v.field.value.trim() == query {
+                    Ok(result) => {
+                        if matches!(scope, Scope::Direct(_)) && !result.items.is_empty() {
+                            if v.market_visible()
+                                && !v.field.is_composing()
+                                && v.field.value.trim() == query
+                            {
                                 v.field = Default::default();
-                            } else if !v.market.open && v.market.ui.query.trim() == query {
-                                // 切回本地时会暂存搜索文字。下次进入不能让旧 URL 过滤掉新结果。
+                            } else if !v.market_visible() && v.market.ui.query.trim() == query {
                                 v.market.ui.query.clear();
                             }
                         }
-                        v.market.finish(
-                            trf!("找到 {} 个社区插件 · 跳过 {} 个仓库", n, skipped),
-                            false,
-                        );
+                        v.market.apply_discovery(&scope, result);
                     }
-                    Err(e) => v.market.finish(
+                    Err(e) => v.market.finish_explore(
                         format!("{} · {e}", tr("无法读取目录或插件，请检查网络和仓库格式")),
                         true,
                     ),
@@ -675,6 +823,56 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_state_only_reports_failure_for_the_submitted_query() {
+        let mut panel = Panel::default();
+        panel.explore_query = "owner/plugin".to_owned();
+        panel.finish_explore("HTTP 503".into(), true);
+        assert_eq!(panel.discovery_error("owner/plugin "), Some("HTTP 503"));
+        assert_eq!(panel.discovery_error("owner/other"), None);
+        panel.finish_explore("ok".into(), false);
+        assert_eq!(panel.discovery_error("owner/plugin"), None);
+    }
+
+    #[test]
+    fn targeted_retry_keeps_permanent_skips_and_other_sources() {
+        let mut panel = Panel::default();
+        let mut original = examples().remove(0);
+        original.sample = false;
+        original.repo = "u/ok".into();
+        let mut retry = original.clone();
+        retry.repo = "u/retry".into();
+        panel.apply_discovery(
+            &Scope::Catalog,
+            Discovery {
+                items: vec![original],
+                skipped: vec![
+                    SkippedRepo::new("u/bad", SkipReason::InvalidManifest, "version"),
+                    SkippedRepo::new("u/retry", SkipReason::Network, "timeout"),
+                ],
+                rate_limited: true,
+                ..Default::default()
+            },
+        );
+        let pending = panel.retryable_repos();
+        assert_eq!(pending.len(), 1);
+        panel.apply_discovery(
+            &Scope::Retry(pending),
+            Discovery {
+                items: vec![retry],
+                ..Default::default()
+            },
+        );
+        assert_eq!(panel.items.iter().filter(|i| !i.is_sample()).count(), 2);
+        assert_eq!(panel.skipped.len(), 1);
+        assert_eq!(panel.skipped[0].repo, "u/bad");
+        assert!(panel.rate_limited && !panel.skipped[0].retryable);
+        assert!(panel.retryable_repos().is_empty());
+        panel.apply_discovery(&Scope::Catalog, Discovery::default());
+        assert!(panel.skipped.is_empty() && !panel.rate_limited);
+        assert!(panel.items.iter().all(Item::is_sample));
+    }
+
     #[test]
     fn topic_and_untrusted_paths() {
         let cards = r#"<a data-hovercard-type='repository' data-hovercard-url='/user/one/hovercard'>

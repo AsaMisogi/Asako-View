@@ -900,6 +900,60 @@ B站空间	B站空間	Bilibili	Bilibili
 暂未找到公开发行包	尚無公開發行版	No public release found	公開リリースが見つかりません
 无法读取开机启动项：{e}	無法讀取啟動項目：{e}	Cannot read startup setting: {e}	起動設定を読み込めません：{e}
 插件市场	外掛市集	Marketplace	マーケット
+全部	全部	All	すべて
+菜单	選單	Menus	メニュー
+本地	本機	Local	ローカル
+搜索插件	搜尋外掛	Search plugins	プラグインを検索
+搜索插件或粘贴 GitHub 地址	搜尋外掛或貼上 GitHub 網址	Search or paste a GitHub URL	検索 / GitHub URL を貼り付け
+可更新	可更新	Updates	更新あり
+已启用	已啟用	Enabled	有効
+已停用	已停用	Disabled	無効
+本地导入	本機匯入	Local import	ローカルから追加
+社区插件	社群外掛	Community plugins	コミュニティプラグイン
+搜索名称、作者、仓库，或粘贴 GitHub 仓库地址	搜尋名稱、作者、儲存庫，或貼上 GitHub 儲存庫網址	Search by name, author or repo, or paste a GitHub URL	名前・作者・リポジトリを検索、または GitHub の URL を貼り付け
+探索中…	探索中…	Discovering…	検索中…
+最新发布	最新發布	Newest	公開日
+最近更新	最近更新	Updated	更新日
+最热门	最熱門	Popular	人気順
+↓ 降序	↓ 降序	↓ Desc	↓ 降順
+↑ 升序	↑ 升序	↑ Asc	↑ 昇順
+进入市场时自动探索与检查更新	進入市集時自動探索與檢查更新	Discover plugins and check for updates on entry	開いたときにプラグインを検索し、更新を確認
+GitHub 接口限流，已改用网页发现	GitHub API 達到上限，已改用網頁探索	GitHub API limit reached · Using web results	GitHub API の制限によりウェブ検索に切り替えました
+部分仓库的星标数和时间可能暂缺。	部分儲存庫的星號數和時間可能暫缺。	Star counts and dates may be unavailable for some repositories.	一部のリポジトリではスター数や日時が表示されない場合があります。
+跳过 {} 个仓库 · 收起原因 ▴	略過 {} 個儲存庫 · 收合原因 ▴	Skipped {} · Hide reasons ▴	{} 件スキップ · 理由を隠す ▴
+跳过 {} 个仓库 · 查看原因 ▾	略過 {} 個儲存庫 · 查看原因 ▾	Skipped {} · Show reasons ▾	{} 件スキップ · 理由を表示 ▾
+重试网络失败项 ({})	重試網路失敗項目 ({})	Retry network failures ({})	通信エラーを再試行 ({})
+已归档	已封存	Archived	アーカイブ済み
+可更新 v{}	可更新 v{}	v{} available	v{} に更新可能
+定位管理	定位管理	Manage	管理画面へ
+发布于 {}	發布於 {}	Published {}	公開：{}
+更新于 {}	更新於 {}	Updated {}	更新：{}
+{} 天前	{} 天前	{} days ago	{} 日前
+1 天前	1 天前	1 day ago	1 日前
+正在连接 GitHub 探索社区插件…	正在連線至 GitHub 探索社群外掛…	Connecting to GitHub to find community plugins…	GitHub に接続してコミュニティプラグインを検索中…
+探索未完成	探索未完成	Discovery failed	検索できませんでした
+清空筛选	清除篩選	Clear filters	絞り込みを解除
+按 Enter 识别仓库	按 Enter 識別儲存庫	Press Enter to inspect this repository	Enter でリポジトリを確認
+没有匹配的社区插件	沒有符合的社群外掛	No matching community plugins	条件に合うコミュニティプラグインはありません
+暂无社区插件，可探索 GitHub 或试用下方离线示例。	暫無社群外掛，可探索 GitHub 或試用下方離線範例。	Find plugins on GitHub or try the offline examples below.	GitHub で検索するか、下のオフラインサンプルをお試しください。
+内置离线示例	內建離線範例	Offline examples	内蔵オフラインサンプル
+随软件自带 · 无需联网即可体验	隨軟體附帶 · 無需連線即可體驗	Included with the app · No network required	アプリに同梱 · オフラインで試せます
+收起 ▾	收合 ▾	Collapse ▾	折りたたむ ▾
+展开 ▸	展開 ▸	Expand ▸	展開 ▸
+其他已安装插件	其他已安裝外掛	Other installed plugins	その他の導入済みプラグイン
+没有符合筛选条件的本地插件	沒有符合篩選條件的本機外掛	No local plugins match this filter	条件に合うローカルプラグインはありません
+内置示例	內建範例	Bundled example	内蔵サンプル
+跳过详情	略過詳情	Skipped repositories	スキップの詳細
+取消探索	取消探索	Cancel discovery	検索を中止
+取消检查	取消檢查	Cancel check	確認を中止
+已取消探索	已取消探索	Discovery canceled	検索を中止しました
+根目录未找到 plugin.toml	根目錄找不到 plugin.toml	No plugin.toml at the repository root	ルートに plugin.toml がありません
+plugin.toml 校验未通过	plugin.toml 驗證失敗	Invalid plugin.toml	plugin.toml の検証に失敗しました
+缺少清单声明的入口文件	缺少資訊清單宣告的進入點檔案	Entry file listed in the manifest is missing	マニフェストに記載されたエントリーファイルがありません
+网络连接失败或超时	網路連線失敗或逾時	Network connection failed or timed out	接続失敗またはタイムアウト
+GitHub 接口限流或访问受限	GitHub API 流量或存取受限	GitHub rate limit or access restriction	GitHub の利用回数またはアクセスの制限
+无法读取仓库内容	無法讀取儲存庫內容	Could not read repository contents	リポジトリの内容を読み込めません
+字段无效或过长	欄位無效或過長	Invalid or overly long field	フィールドが無効または長すぎます
 导入插件	匯入外掛	Import plugin	プラグインを追加
 文件夹	資料夾	Folder	フォルダー
 卸载	解除安裝	Uninstall	削除

@@ -4,6 +4,20 @@ use super::*;
 use gpui::{ClipboardItem, ElementInputHandler, EntityInputHandler, TextRun, UTF16Selection, fill};
 use std::ops::Range;
 
+// 隐藏窗测试注入文本，不碰系统剪贴板，也不绕过 Ctrl+V 的按键路由。
+#[cfg(test)]
+pub(crate) struct TestClipboard(pub &'static str);
+#[cfg(test)]
+impl gpui::Global for TestClipboard {}
+
+fn clipboard_text(cx: &App) -> Option<String> {
+    #[cfg(test)]
+    if let Some(value) = cx.try_global::<TestClipboard>() {
+        return Some(value.0.into());
+    }
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
 #[derive(Default)]
 pub struct Field {
     pub value: String,
@@ -128,6 +142,7 @@ impl WorkspaceWindow {
                         this.finish_block(cx);
                         this.modal = Modal::Search;
                     }
+                    w.focus(&this.focus, cx);
                     if !this.field.is_composing()
                         && let Some(pos) = this.field.at(e.position)
                     {
@@ -142,11 +157,10 @@ impl WorkspaceWindow {
                             this.field.select(anchor, pos);
                             this.drag = Some(Drag::Field(anchor));
                         }
-                        w.focus(&this.focus, cx);
                         w.notify_text_selection_changed(&this.focus);
-                        cx.notify();
-                        cx.stop_propagation();
                     }
+                    cx.notify();
+                    cx.stop_propagation();
                 }),
             )
             .child(
@@ -246,7 +260,7 @@ impl WorkspaceWindow {
                 }
             }
             "v" if ctrl => {
-                if let Some(s) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some(s) = clipboard_text(cx) {
                     self.field.insert(None, &s.replace(['\n', '\r'], ""));
                 }
             }

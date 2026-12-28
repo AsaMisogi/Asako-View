@@ -1,11 +1,37 @@
 //! 插件页共用一个固定导航、一个滚动视口和一个操作栏。查找和筛选不联网；
-//! 仅用户主动发现、检查或安装更新时才需要访问仓库。分页切换不重建目录，也不取消下载。
+//! 自动刷新仅在进入市场时触发；重绘、输入和本地过滤不联网。
 use super::*;
-use market::version_text;
+use market::{SortBy, SortOrder, UpdateStatus, version_text};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Views,
+    Scripts,
+    Themes,
+    Installed,
+    Updates,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum LocalFilter {
+    #[default]
+    All,
+    Enabled,
+    Disabled,
+    Updates,
+}
 
 #[derive(Default)]
 pub(crate) struct PanelUi {
     pub(super) tab: anim::Tween,
+    sort: anim::Tween,
+    focused: bool,
+    pub(super) updates: usize,
+    filter: Filter,
+    pub(super) local_filter: LocalFilter,
+    samples_collapsed: bool,
     import: anim::Tween,
     prompt: anim::Tween,
     result: anim::Tween,
@@ -13,8 +39,168 @@ pub(crate) struct PanelUi {
     sweep: f32,
     other_y: Pixels,
     pub(crate) query: String,
+    show_skipped: bool,
     target: Option<(String, gpui::ScrollAnchor)>,
     highlight: anim::Tween,
+}
+
+pub(super) fn badge(label: impl Into<gpui::SharedString>, t: Theme) -> Div {
+    div()
+        .flex_none()
+        .rounded_full()
+        .px(px(8.))
+        .py(px(2.))
+        .text_size(ui_size(11.5))
+        .bg(t.chrome)
+        .text_color(t.muted)
+        .child(label.into())
+}
+
+fn amber(t: Theme) -> gpui::Rgba {
+    mix(t.ink, rgb(0xd48b19), 0.60)
+}
+
+pub(super) fn plugin_icon(svg: Option<&str>, theme_only: bool, t: Theme) -> Div {
+    row()
+        .flex_none()
+        .size(px(38.))
+        .rounded(px(11.))
+        .bg(t.soft)
+        .justify_center()
+        .child(if let Some(d) = svg {
+            gpui::svg()
+                .data(&extensions::bar::icon_mask(d))
+                .size(px(20.))
+                .text_color(t.accent)
+                .into_any_element()
+        } else {
+            icon(if theme_only { "theme" } else { "puzzle" }, 19.)
+                .text_color(t.accent)
+                .into_any_element()
+        })
+}
+
+pub(super) fn filter_pill(
+    label: &'static str,
+    selected: bool,
+    updates: Option<usize>,
+    live: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    row()
+        .id(label)
+        .flex_none()
+        .h(px(29.))
+        .rounded_full()
+        .px(px(9.))
+        .text_size(ui_size(12.))
+        .text_color(t.muted)
+        .when(updates.is_some(), |r| r.bg(t.soft).text_color(t.accent))
+        .when(selected, |r| {
+            r.bg(t.accent)
+                .text_color(t.surface)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(live && !selected, |r| {
+            r.cursor_pointer()
+                .hover(move |s| s.bg(mix(t.soft, t.accent, 0.09)).text_color(t.accent))
+                .active(|s| s.opacity(0.75))
+        })
+        .child(label)
+        .when_some(updates, |r, n| r.child(format!(" ({n})")))
+}
+
+fn repo_link(
+    id: (&'static str, usize),
+    repo: &str,
+    url: String,
+    live: bool,
+    t: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .text_color(t.accent)
+        .child(format!("{repo} ↗"))
+        .when(live, |d| {
+            let tip = url.clone();
+            d.cursor_pointer()
+                .hover(|s| s.underline())
+                .active(move |s| s.text_color(t.ink))
+                .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        })
+}
+
+fn section_title(title: &'static str, hits: usize, total: usize, filtered: bool, t: Theme) -> Div {
+    let count = if filtered {
+        format!("{hits} / {total}")
+    } else {
+        total.to_string()
+    };
+    row()
+        .flex_none()
+        .gap_2()
+        .min_h(px(28.))
+        .child(
+            div()
+                .text_size(ui_size(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(badge(count, t).bg(t.soft).text_color(t.accent))
+}
+
+fn item_date(item: &market::Item, by: SortBy, now: i64) -> Option<(String, String)> {
+    let published = item.created_at.as_ref().map(|s| trf!("发布于 {}", s));
+    let updated = item.updated_at.as_ref().map(|s| trf!("更新于 {}", s));
+    let tip = [published, updated]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    // 网页降级时可能只有其中一个时间，始终用实际字段的名称，不拿更新日冒充发布日。
+    let use_updated =
+        item.updated_ts.is_some() && (by == SortBy::Updated || item.created_ts.is_none());
+    let stamp = if use_updated {
+        item.updated_ts
+    } else {
+        item.created_ts
+    }?;
+    let days = (now - stamp) / 86400;
+    let date = if days == 1 {
+        tr("1 天前").to_owned()
+    } else if (2..7).contains(&days) {
+        trf!("{} 天前", days)
+    } else {
+        time::OffsetDateTime::from_unix_timestamp(stamp)
+            .ok()?
+            .date()
+            .to_string()
+    };
+    let label = if use_updated {
+        trf!("更新于 {}", date)
+    } else {
+        trf!("发布于 {}", date)
+    };
+    Some((label, tip))
+}
+
+#[test]
+fn market_dates_use_the_selected_metric_and_keep_exact_times() {
+    let mut item = market::examples().remove(0);
+    assert!(item_date(&item, SortBy::Newest, 0).is_none());
+    item.created_at = Some("2026-01-01T00:00:00Z".into());
+    item.created_ts = Some(1767225600);
+    item.updated_at = Some("2026-01-09T00:00:00Z".into());
+    item.updated_ts = Some(1767916800);
+    let now = 1768176000;
+    let (label, tip) = item_date(&item, SortBy::Newest, now).unwrap();
+    assert_eq!(label, trf!("发布于 {}", "2026-01-01"));
+    assert!(tip.contains("2026-01-01T00:00:00Z") && tip.contains("2026-01-09T00:00:00Z"));
+    let (label, _) = item_date(&item, SortBy::Updated, now).unwrap();
+    assert_eq!(label, trf!("更新于 {}", trf!("{} 天前", 3)));
 }
 
 fn button(label: &'static str, live: bool, primary: bool, t: Theme) -> Stateful<Div> {
@@ -30,7 +216,7 @@ fn button(label: &'static str, live: bool, primary: bool, t: Theme) -> Stateful<
         .child(label)
         .when(live, |r| {
             r.cursor_pointer()
-                .hover(move |s| s.bg(t.soft))
+                .hover(move |s| s.bg(mix(t.soft, t.accent, if primary { 0.11 } else { 0. })))
                 .active(move |s| s.opacity(0.75))
         })
 }
@@ -65,8 +251,24 @@ impl WorkspaceWindow {
     pub(crate) fn animate_market(&mut self, frame: &mut anim::Frame, w: &mut Window, cx: &mut Cx) {
         let m = &mut self.market;
         let confirming = m.awaiting_confirmation();
+        // 标签角标和两个筛选条共用本帧统计；检查期间的短暂归零不打断筛选。
+        let updates = m.update_count(cx);
+        let checking = m.checking();
         let ui = &mut m.ui;
+        ui.updates = updates;
+        if updates == 0 && !checking {
+            if ui.filter == Filter::Updates {
+                ui.filter = Filter::All;
+            }
+            if ui.local_filter == LocalFilter::Updates {
+                ui.local_filter = LocalFilter::All;
+            }
+        }
         ui.tab.to(f32::from(m.open), 185, frame);
+        if m.open {
+            ui.focused = self.focus.is_focused(w);
+            ui.sort.to(m.sort_by as usize as f32, 210, frame);
+        }
         ui.import.enter(m.import_open, 145, frame);
         ui.prompt.enter(confirming, 160, frame);
         ui.result.enter(!m.busy && !m.note.is_empty(), 240, frame);
@@ -114,6 +316,7 @@ impl WorkspaceWindow {
             return;
         }
         self.switch_market(false, w, cx);
+        self.market.ui.local_filter = LocalFilter::All;
         self.market.dismiss_result();
         self.scroll_motion = None;
         let handle = self.settings_scroll[SettingsPage::Mods as usize].clone();
@@ -122,7 +325,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn switch_market(&mut self, market: bool, w: &mut Window, cx: &mut Cx) {
+    pub(crate) fn switch_market(&mut self, market: bool, w: &mut Window, cx: &mut Cx) {
         let m = &mut self.market;
         if m.open == market {
             return;
@@ -137,20 +340,37 @@ impl WorkspaceWindow {
         m.ui.target = None;
         m.open = market;
         if market {
-            if m.items.is_empty() {
-                m.items = market::examples();
-            }
-            self.field.set(&m.ui.query);
-        } else {
-            m.ui.query = std::mem::take(&mut self.field.value);
-            self.field = Default::default();
+            return self.enter_market(w, cx);
         }
+        self.stash_market(w, cx);
         w.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn enter_market(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.market.items.is_empty() {
+            self.market.items = market::examples();
+        }
+        self.field.set(&self.market.ui.query);
+        w.focus(&self.focus, cx);
+        w.notify_text_input_changed(&self.focus);
+        self.auto_refresh_market(cx);
+        cx.notify();
+    }
+
+    fn stash_market(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.market.ui.query = std::mem::take(&mut self.field).value;
+        self.scroll_motion = None;
+        self.drag = None;
+        w.notify_text_input_changed(&self.focus);
         cx.notify();
     }
 
     /// Esc 只退出当前一层：先取消确认/导入，再从市场回本地，最后才关闭设置。
     pub(crate) fn plugin_page_command(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Cx) -> bool {
+        if self.market.open && cmd == Cmd::Mods {
+            return true;
+        }
         if self.market.dismiss_choices() && cmd == Cmd::Cancel {
             cx.notify();
             return true;
@@ -159,6 +379,21 @@ impl WorkspaceWindow {
             self.market.dismiss_result();
         }
         if self.market.open && !matches!(cmd, Cmd::Reload | Cmd::Folder) {
+            // 切大页只收起编辑器，保留子页与滚动位置；显式返回本地才交换两页的滚动条。
+            if matches!(
+                cmd,
+                Cmd::Appearance
+                    | Cmd::Reading
+                    | Cmd::Settings
+                    | Cmd::System
+                    | Cmd::Components
+                    | Cmd::About
+                    | Cmd::Associations
+                    | Cmd::Workbench(_)
+            ) {
+                self.stash_market(w, cx);
+                return false;
+            }
             self.switch_market(false, w, cx);
             return cmd == Cmd::Cancel;
         }
@@ -171,14 +406,19 @@ impl WorkspaceWindow {
         let a = app(cx);
         let ready = live && !m.busy && !a.safe_mode && !a.mods.loading && a.data_dir.is_some();
         let scale = prefs(cx).ui_font_scale;
-        // 先收起统计，再将整批检查收成图标。日文标签较长，按界面字号给按钮留足空间。
-        let compact = width < px(if i18n::column() >= 2 { 655. } else { 535. } * scale);
+        let updates = m.ui.updates;
+        // 窄窗将整批检查收成图标。日文标签较长，按界面字号给按钮留足空间。
+        let compact = width < px(if i18n::column() >= 2 { 680. } else { 555. } * scale);
+        let minimal = width < px(if i18n::column() >= 2 { 530. } else { 420. } * scale);
         let step = px(match i18n::column() {
-            2 => 116.,
-            3 if compact => 127.,
-            3 => 152.,
-            _ => 96.,
-        } * scale);
+            2 if compact => 112.,
+            2 => 140.,
+            3 if compact => 136.,
+            3 => 158.,
+            _ if compact => 85.,
+            _ => 110.,
+        } * scale)
+        .min((width - px(if minimal { 121. } else { 171. })) / 2.);
         let pos = m.ui.tab.value();
         let mut tabs = row().relative().flex_none().h_full().child(
             div()
@@ -207,7 +447,20 @@ impl WorkspaceWindow {
                     .text_color(color)
                     .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!compact, |d| d.child(icon(name, 16.).text_color(color)))
-                    .child(label)
+                    .child(if compact && !market && i18n::column() >= 2 {
+                        tr("本地")
+                    } else {
+                        label
+                    })
+                    .when(!market && updates > 0, |r| {
+                        r.child(
+                            badge(updates.to_string(), t)
+                                .px(px(6.))
+                                .py_0()
+                                .bg(t.accent)
+                                .text_color(t.surface),
+                        )
+                    })
                     .when(live && !selected, |d| {
                         d.cursor_pointer()
                             .hover(move |s| s.bg(t.chrome))
@@ -232,22 +485,12 @@ impl WorkspaceWindow {
             return header.child(self.import_choices(live, ready, cx));
         }
         let installed = &a.mods.catalog.installed;
-        if !m.open && width >= px(if i18n::column() >= 2 { 780. } else { 610. } * scale) {
-            header = header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .mr_2()
-                    .text_size(ui_size(12.))
-                    .text_color(t.muted)
-                    .child(trf!(
-                        "已启用 {} / {}",
-                        installed.iter().filter(|p| p.plugin.enabled).count(),
-                        installed.len()
-                    )),
-            );
-        }
-        let check = ready && !installed.is_empty();
+        let check = live
+            && m.can_check()
+            && !installed.is_empty()
+            && !a.safe_mode
+            && !a.mods.loading
+            && a.data_dir.is_some();
         let label = tr("检查全部更新");
         header = header.child(
             button(if compact { "" } else { label }, check, false, t)
@@ -267,19 +510,36 @@ impl WorkspaceWindow {
                 }),
         );
         if m.open {
-            return header.child(button(tr("开发指南"), live, m.guide, t).when(live, |b| {
-                b.on_click(cx.listener(|v, _, _, cx| {
-                    v.market.guide = !v.market.guide;
-                    v.scroll_motion = None;
-                    v.settings_scroll[SettingsPage::Mods as usize].set_offset(Default::default());
-                    cx.notify();
-                }))
-            }));
+            return header.child(
+                button(if minimal { "" } else { tr("开发指南") }, live, m.guide, t)
+                    .id("market-guide")
+                    .when(minimal, |b| {
+                        b.px_0()
+                            .w(px(32.))
+                            .child(icon("book", 16.))
+                            .tooltip(|_, cx| cx.new(|_| Tip::text(tr("开发指南").into())).into())
+                    })
+                    .when(live, |b| {
+                        b.on_click(cx.listener(|v, _, _, cx| {
+                            v.market.guide = !v.market.guide;
+                            v.scroll_motion = None;
+                            v.settings_scroll[SettingsPage::Mods as usize]
+                                .set_offset(Default::default());
+                            cx.notify();
+                        }))
+                    }),
+            );
         }
         header.child(
-            button(tr("导入插件"), ready, true, t)
+            button(if minimal { "" } else { tr("导入插件") }, ready, true, t)
+                .id("import-plugins")
+                .when(minimal, |b| {
+                    b.px_0()
+                        .w(px(32.))
+                        .tooltip(|_, cx| cx.new(|_| Tip::text(tr("导入插件").into())).into())
+                })
                 .gap(px(4.))
-                .child(icon("down", 14.).text_color(t.accent))
+                .child(icon(if minimal { "plus" } else { "down" }, 15.).text_color(t.accent))
                 .when(!ready, |b| b.opacity(0.55))
                 .when(ready, |b| {
                     b.on_click(cx.listener(|v, _, _, cx| {
@@ -313,16 +573,15 @@ impl WorkspaceWindow {
 
     /// 两页都从同一个已安装条目读状态。检查只读，更新才进入确认；已是最新版也能再查。
     /// 本地包没有可轮询的源，单查与更新都先选包，不能偷偷用同 ID 的市场仓库代替。
-    fn update_controls(&self, index: usize, live: bool, cx: &Cx) -> Div {
+    fn update_controls(&self, index: usize, market_card: bool, live: bool, cx: &Cx) -> Div {
         use market::UpdateStatus::*;
         let t = theme(cx);
         let a = app(cx);
         let generation = a.mods.generation;
-        let ready =
-            live && !self.market.busy && !a.safe_mode && !a.mods.loading && a.data_dir.is_some();
+        let available = live && !a.safe_mode && !a.mods.loading && a.data_dir.is_some();
         let status = self.market.update_status(index, cx);
         let mut actions = row()
-            .flex_none()
+            .flex_wrap()
             .gap_1()
             .text_size(ui_size(12.))
             .text_color(t.muted);
@@ -345,7 +604,14 @@ impl WorkspaceWindow {
             }
             Unknown | Local | Available(_) => {}
         }
-        let action = |update, label, primary| {
+        let action = |update: bool, label, primary| {
+            let check_only = !update && !matches!(status, Local);
+            let ready = available
+                && if check_only {
+                    self.market.can_check()
+                } else {
+                    !self.market.busy
+                };
             button(label, ready, primary, t)
                 .id((
                     if update {
@@ -363,7 +629,7 @@ impl WorkspaceWindow {
                         // 索引只对绘制这张卡时的目录有效；切换、卸载或重扫后不能误操作相邻项。
                         if app(cx).mods.generation != generation
                             || app(cx).mods.loading
-                            || v.market.busy
+                            || (v.market.busy && !(check_only && v.market.can_check()))
                         {
                             return;
                         }
@@ -385,6 +651,10 @@ impl WorkspaceWindow {
                 })
             },
         ));
+        // 市场卡的更新操作在标题行，底栏只显示检查状态与单卡检查。
+        if market_card {
+            return actions;
+        }
         match status {
             Local => actions.child(
                 action(true, tr("导入更新"), false)
@@ -422,6 +692,7 @@ impl WorkspaceWindow {
         let ready = live && !self.market.busy && !mods.loading && mods.cleaning.is_empty();
         let removable = market::removable(index, cx);
         row()
+            .flex_wrap()
             .gap_2()
             .text_size(ui_size(12.))
             .text_color(t.muted)
@@ -430,7 +701,7 @@ impl WorkspaceWindow {
                     .id(("source", index))
                     .rounded_md()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(125.))
                     .truncate()
                     .child(path.clone())
                     .when(live, |d| {
@@ -441,7 +712,7 @@ impl WorkspaceWindow {
                             .on_click(move |_, _, cx| cx.reveal_path(&directory))
                     }),
             )
-            .child(self.update_controls(index, live, cx))
+            .child(self.update_controls(index, false, live, cx))
             .when(
                 mods.catalog.installed[index].plugin.manifest.api == 2
                     && app(cx).data_dir.is_some(),
@@ -680,8 +951,13 @@ impl WorkspaceWindow {
                                 ),
                             ),
                     )
+                    .when(m.discovering, |d| {
+                        d.child(button(tr("取消探索"), live, false, t).when(live, |b| {
+                            b.on_click(cx.listener(|v, _, _, cx| v.cancel_explore(cx)))
+                        }))
+                    })
                     .when(m.checking(), |d| {
-                        d.child(button(tr("取消"), live, false, t).when(live, |b| {
+                        d.child(button(tr("取消检查"), live, false, t).when(live, |b| {
                             b.on_click(cx.listener(|v, _, _, cx| v.cancel_plugin_check(cx)))
                         }))
                     }),
@@ -766,273 +1042,815 @@ impl WorkspaceWindow {
             })
     }
 
-    pub(super) fn market_panel(&self, live: bool, cx: &Cx) -> Div {
+    fn clear_market_query(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.field = Default::default();
+        self.market.ui.query.clear();
+        w.focus(&self.focus, cx);
+        w.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn market_search(&self, direct: bool, live: bool, width: Pixels, cx: &Cx) -> Div {
+        let m = &self.market;
+        let t = theme(cx);
+        let ready = live && m.can_explore();
+        let scale = prefs(cx).ui_font_scale;
+        let hint = if m.discovering && width < px(570. * scale) {
+            tr("搜索插件")
+        } else if width < px((if i18n::column() >= 2 { 665. } else { 500. }) * scale)
+            || m.discovering
+        {
+            tr("搜索插件或粘贴 GitHub 地址")
+        } else {
+            tr("搜索名称、作者、仓库，或粘贴 GitHub 仓库地址")
+        };
+        let search = row()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(12.))
+            .bg(t.elevated)
+            .border_1()
+            .border_color(if m.ui.focused { t.accent } else { t.line })
+            .when(live, |d| {
+                // 图标和留白也属于输入框，文字区自己的拖选处理优先。
+                d.cursor_text().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _, w, cx| {
+                        w.focus(&v.focus, cx);
+                        w.notify_text_selection_changed(&v.focus);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            })
+            .child(icon("search", 17.).text_color(if m.ui.focused { t.accent } else { t.muted }))
+            .child(self.editor(hint, cx))
+            .when(!self.field.value.is_empty(), |d| {
+                d.child(
+                    dismiss(live, t)
+                        .id("market-clear")
+                        .rounded_full()
+                        .when(live, |b| {
+                            b.tooltip(|_, cx| cx.new(|_| Tip::text(tr("清空").into())).into())
+                                .on_click(cx.listener(|v, _, w, cx| v.clear_market_query(w, cx)))
+                        }),
+                )
+            });
+        let label = if m.discovering {
+            tr("探索中…")
+        } else if direct {
+            tr("识别仓库")
+        } else {
+            tr("探索发现")
+        };
+        row()
+            .gap_2()
+            .child(search)
+            .child(
+                button(label, false, true, t)
+                    .id("market-discover")
+                    .h(px(40.))
+                    .px(px(16.))
+                    .rounded(px(11.))
+                    .when(ready, |b| {
+                        b.bg(t.accent)
+                            .text_color(t.surface)
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.82))
+                            .hover(move |s| s.bg(mix(t.accent, t.ink, 0.13)))
+                            .on_click(cx.listener(|v, _, _, cx| v.explore(cx)))
+                    })
+                    .when(!ready && !m.discovering, |b| b.opacity(0.55)),
+            )
+            .when(m.discovering, |r| {
+                r.child(
+                    button(tr("取消"), live, false, t)
+                        .id("cancel-market-search")
+                        .when(live, |b| {
+                            b.on_click(cx.listener(|v, _, _, cx| v.cancel_explore(cx)))
+                        }),
+                )
+            })
+    }
+
+    fn market_filters(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
         let m = &self.market;
-        let enabled = live && !m.busy;
-        let direct = market::repository(&self.field.value).is_some();
-        let mut list = col()
-            .flex_none()
-            .p(px(16.))
-            .gap_3()
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .bg(t.elevated)
-                            .border_1()
-                            .border_color(t.line)
-                            .rounded_md()
-                            .px_3()
-                            .h(px(36.))
-                            .child(icon("search", 16.).text_color(t.muted))
-                            .child(self.editor(tr("搜索名称、作者或粘贴 GitHub 仓库地址"), cx)),
-                    )
-                    .child(
-                        button(
-                            if direct {
-                                tr("识别仓库")
-                            } else {
-                                tr("探索发现")
-                            },
-                            enabled,
-                            true,
-                            t,
-                        )
-                        .when(enabled, |b| {
-                            b.on_click(cx.listener(|v, _, _, cx| v.explore(cx)))
-                        }),
-                    ),
-            )
-            .child(caption(
-                t,
-                tr("按名称筛选已加载的插件。点击探索发现，从 GitHub 获取社区插件。"),
-            ));
-        if m.guide {
-            list=list.child(section(t).gap_2().py_3()
-                .child(tr("把 plugin.toml 放在 GitHub 公开仓库根目录，提交所有入口文件。先用仓库地址识别，再添加主题 asakoview-plugin 供市场发现。"))
-                .child(row().gap_2()
-                    .child(button(tr("打开开发指南"),live,true,t).when(live,|b|b.on_click(cx.listener(|v,_,w,cx|{
-                        v.open_guide(w,cx);
-                    }))))
-                    .child(button(tr("查看示例"),live,false,t).when(live,|b|b.on_click(|_,_,cx|cx.open_url("https://github.com/AsaMisogi/Asako-View/tree/main/plugins"))))));
-        }
-        // 探索前只有内置示例，探索后仓库也可能下架；两种情况下都能管理已安装的插件。
-        // 已有对应市场卡的插件不重复展示，搜索仍然只在本地过滤。
-        let installed = &app(cx).mods.catalog.installed;
-        let generation = app(cx).mods.generation;
-        let filter = self.field.value.trim().to_lowercase();
-        let mut count = 0;
-        let mut extra = section(t).gap_1();
-        for (index, plugin) in installed.iter().enumerate() {
-            let p = &plugin.plugin;
-            let manifest = &p.manifest;
-            if m.items
-                .iter()
-                .any(|item| manifest.id.eq_ignore_ascii_case(&item.id))
-            {
+        let mut filters = row().gap(px(3.)).flex_wrap();
+        for (key, label) in [
+            (Filter::All, tr("全部")),
+            (Filter::Views, tr("视图")),
+            (Filter::Scripts, tr("脚本")),
+            (Filter::Themes, tr("主题")),
+            (Filter::Installed, tr("已安装")),
+            (Filter::Updates, tr("可更新")),
+        ] {
+            let count = (key == Filter::Updates).then_some(m.ui.updates);
+            let selected = m.ui.filter == key;
+            if count == Some(0) && !selected {
                 continue;
             }
-            if !filter.is_empty() {
-                let search = [
-                    manifest.name.as_str(),
-                    &manifest.id,
-                    &manifest.description,
-                    &manifest.author,
-                    p.origin.as_deref().unwrap_or_default(),
-                ]
-                .join(" ")
-                .to_lowercase();
-                if !filter.split_whitespace().all(|word| search.contains(word)) {
-                    continue;
-                }
-            }
-            if count != 0 {
-                extra = extra.child(divider(t));
-            }
-            extra = extra.child(
-                row()
-                    .gap_2()
-                    .justify_between()
-                    .text_size(ui_size(13.))
-                    .child(self.installed_link(index, true, live, cx))
-                    .child(self.update_controls(index, live, cx)),
+            filters = filters.child(filter_pill(label, selected, count, live, t).when(
+                live && !selected,
+                |b| {
+                    b.on_click(cx.listener(move |v, _, w, cx| {
+                        v.market.ui.filter = key;
+                        if key == Filter::Updates {
+                            // 数字表示全部待更新项，不让旧搜索词或收起的分区把它们藏起来。
+                            v.market.ui.samples_collapsed = false;
+                            v.clear_market_query(w, cx);
+                        }
+                        cx.notify();
+                    }))
+                },
+            ));
+        }
+        // 分段整组换行；指示块和三个点击区使用同一个步长。
+        let step = match i18n::column() {
+            2 => 72.,
+            3 => 80.,
+            _ => 64.,
+        } * prefs(cx).ui_font_scale;
+        let pos = m.ui.sort.value();
+        let mut segment = row()
+            .relative()
+            .flex_none()
+            .rounded_full()
+            .bg(t.chrome)
+            .p(px(3.))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3. + step * pos))
+                    .h(px(28.))
+                    .w(px(step))
+                    .rounded_full()
+                    .bg(t.elevated)
+                    .shadow_sm(),
             );
-            count += 1;
+        for (key, label) in [
+            (SortBy::Newest, tr("最新发布")),
+            (SortBy::Updated, tr("最近更新")),
+            (SortBy::Popular, tr("最热门")),
+        ] {
+            let active = key == m.sort_by;
+            let weight = (1. - (key as usize as f32 - pos).abs()).max(0.);
+            segment = segment.child(
+                row()
+                    .id(label)
+                    .w(px(step))
+                    .h(px(28.))
+                    .justify_center()
+                    .text_color(mix(t.muted, t.accent, weight))
+                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(label)
+                    .when(live && !active, |b| {
+                        b.cursor_pointer()
+                            .hover(move |s| s.text_color(t.ink))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.market.sort_by = key;
+                                cx.notify();
+                            }))
+                    }),
+            );
         }
-        if count > 0 {
-            list = list.child(extra);
+        let desc = m.sort_order == SortOrder::Desc;
+        let label = if desc {
+            tr("↓ 降序")
+        } else {
+            tr("↑ 升序")
+        };
+        let ordering = button(label, live, false, t)
+            .id("market-direction")
+            .px(px(8.))
+            .rounded_full()
+            .text_color(t.ink)
+            .when(live, |b| {
+                b.on_click(cx.listener(move |v, _, _, cx| {
+                    v.market.sort_order = if desc {
+                        SortOrder::Asc
+                    } else {
+                        SortOrder::Desc
+                    };
+                    cx.notify();
+                }))
+            });
+        row()
+            .flex_wrap()
+            .gap_2()
+            .justify_between()
+            .child(filters)
+            .child(
+                row()
+                    .flex_none()
+                    .gap_1()
+                    .text_size(ui_size(12.))
+                    .child(segment)
+                    .child(ordering),
+            )
+    }
+
+    fn market_preferences(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let m = &self.market;
+        let auto = app(cx).config.market_auto_refresh;
+        let checkbox = row()
+            .id("market-auto-refresh")
+            .gap_2()
+            .min_h(px(25.))
+            .child(
+                row()
+                    .justify_center()
+                    .size(px(15.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.muted)
+                    .when(auto, |d| {
+                        d.bg(t.accent)
+                            .border_color(t.accent)
+                            .child(icon("check", 13.).text_color(t.surface))
+                    }),
+            )
+            .child(tr("进入市场时自动探索与检查更新"))
+            .when(live, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.text_color(t.ink))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        let a = state(cx);
+                        a.config.market_auto_refresh = !a.config.market_auto_refresh;
+                        a.save();
+                        cx.refresh_windows();
+                    }))
+            });
+        let n = m.skipped.len();
+        row()
+            .flex_wrap()
+            .gap_2()
+            .text_size(ui_size(12.))
+            .text_color(t.muted)
+            .child(checkbox)
+            .child(div().flex_1())
+            .when(m.rate_limited, |r| {
+                r.child(
+                    badge(tr("GitHub 接口限流，已改用网页发现"), t)
+                        .id("market-rate-limit")
+                        .py_1()
+                        .text_color(amber(t))
+                        .bg(mix(t.surface, amber(t), 0.1))
+                        .when(live, |d| {
+                            d.tooltip(|_, cx| {
+                                cx.new(|_| Tip::text(tr("部分仓库的星标数和时间可能暂缺。").into()))
+                                    .into()
+                            })
+                        }),
+                )
+            })
+            .when(n > 0, |r| {
+                let label = if m.ui.show_skipped {
+                    trf!("跳过 {} 个仓库 · 收起原因 ▴", n)
+                } else {
+                    trf!("跳过 {} 个仓库 · 查看原因 ▾", n)
+                };
+                r.child(
+                    button("", live, true, t)
+                        .id("market-skipped")
+                        .rounded_full()
+                        .h(px(27.))
+                        .child(label)
+                        .when(live, |b| {
+                            b.on_click(cx.listener(|v, _, _, cx| {
+                                v.market.ui.show_skipped = !v.market.ui.show_skipped;
+                                cx.notify();
+                            }))
+                        }),
+                )
+            })
+    }
+
+    fn market_diagnostics(&self, live: bool, cx: &Cx) -> Div {
+        use market::SkipReason;
+        let m = &self.market;
+        let t = theme(cx);
+        let retry = m.skipped.iter().filter(|s| s.retryable).count();
+        let ready = live && m.can_explore();
+        let mut panel = section(t).gap_2().py_3().text_size(ui_size(12.)).child(
+            row()
+                .flex_wrap()
+                .gap_2()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tr("跳过详情")),
+                )
+                .when(retry > 0, |r| {
+                    r.child(
+                        button("", ready, true, t)
+                            .id("retry-skipped")
+                            .h(px(28.))
+                            .child(trf!("重试网络失败项 ({})", retry))
+                            .when(!ready, |d| d.opacity(0.55))
+                            .when(ready, |b| {
+                                b.on_click(cx.listener(|v, _, _, cx| v.retry_skipped(cx)))
+                            }),
+                    )
+                }),
+        );
+        for (i, skip) in m.skipped.iter().enumerate() {
+            let transient = matches!(skip.reason, SkipReason::Network | SkipReason::RateLimited);
+            let reason = badge(skip.reason.label(), t).when(transient, |d| {
+                d.bg(mix(t.elevated, amber(t), 0.12)).text_color(amber(t))
+            });
+            let url = format!("https://github.com/{}", skip.repo);
+            panel = panel.child(divider(t)).child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(repo_link(("skipped-repo", i), &skip.repo, url, live, t).max_w_full())
+                    .child(reason)
+                    .when(!skip.detail.is_empty(), |r| {
+                        r.child(div().min_w_0().text_color(t.ink).child(skip.detail.clone()))
+                    }),
+            );
         }
-        for (i, item) in m
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.matches(&self.field.value))
-        {
-            count += 1;
-            let url = item.url();
-            let local = installed
-                .iter()
-                .position(|p| p.plugin.manifest.id.eq_ignore_ascii_case(&item.id));
-            // 同名仓库不是原来的更新源。用户只能对完全相同 ID 的更高版本显式换源。
-            let switch = local.is_some_and(|index| {
-                let manifest = &installed[index].plugin.manifest;
+        panel
+    }
+
+    fn market_guide(&self, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let guide = button(tr("打开开发指南"), live, true, t).when(live, |b| {
+            b.on_click(cx.listener(|v, _, w, cx| v.open_guide(w, cx)))
+        });
+        let samples = button(tr("查看示例"), live, false, t).when(live, |b| {
+            b.on_click(|_, _, cx| {
+                cx.open_url("https://github.com/AsaMisogi/Asako-View/tree/main/plugins")
+            })
+        });
+        let hint = tr(
+            "把 plugin.toml 放在 GitHub 公开仓库根目录，提交所有入口文件。先用仓库地址识别，再添加主题 asakoview-plugin 供市场发现。",
+        );
+        section(t)
+            .gap_2()
+            .py_3()
+            .child(hint)
+            .child(row().gap_2().flex_wrap().child(guide).child(samples))
+    }
+
+    fn market_empty(&self, filtered: bool, direct: bool, live: bool, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let m = &self.market;
+        let ready = live && m.can_explore();
+        let card = section(t).py(px(15.)).gap_2().text_color(t.muted);
+        if m.discovering {
+            return card.child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(tr("正在连接 GitHub 探索社区插件…"))
+                    .child(
+                        button(tr("取消"), live, false, t)
+                            .id("cancel-empty-search")
+                            .when(live, |b| {
+                                b.on_click(cx.listener(|v, _, _, cx| v.cancel_explore(cx)))
+                            }),
+                    ),
+            );
+        }
+        let error = m.discovery_error(&self.field.value);
+        let label = if error.is_some() {
+            tr("重试")
+        } else if direct {
+            tr("识别仓库")
+        } else if filtered {
+            tr("清空筛选")
+        } else {
+            tr("探索发现")
+        };
+        let clear = filtered && !direct && error.is_none();
+        let action = button(label, live && (clear || ready), true, t)
+            .id("market-empty-action")
+            .when(live && clear, |b| {
+                b.on_click(cx.listener(|v, _, w, cx| {
+                    v.market.ui.filter = Filter::All;
+                    v.clear_market_query(w, cx);
+                }))
+            })
+            .when(!clear && ready, |b| {
+                b.on_click(cx.listener(|v, _, _, cx| v.explore(cx)))
+            })
+            .when(!clear && !ready, |b| b.opacity(0.55));
+        if let Some(error) = error {
+            return card
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(amber(t))
+                                .child(tr("探索未完成")),
+                        )
+                        .child(action),
+                )
+                .child(div().text_size(ui_size(12.)).child(error.to_owned()));
+        }
+        let text = if direct {
+            tr("按 Enter 识别仓库")
+        } else if filtered {
+            tr("没有匹配的社区插件")
+        } else {
+            tr("暂无社区插件，可探索 GitHub 或试用下方离线示例。")
+        };
+        card.child(
+            row()
+                .gap_2()
+                .justify_between()
+                .child(div().min_w_0().child(text))
+                .child(action),
+        )
+    }
+
+    fn market_card(
+        &self,
+        i: usize,
+        local: Option<usize>,
+        now: i64,
+        live: bool,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        let t = theme(cx);
+        let m = &self.market;
+        let item = &m.items[i];
+        let a = app(cx);
+        let generation = a.mods.generation;
+        let same = local.filter(|&j| m.matches_source(j, item, cx));
+        let update = same.and_then(|j| m.available(j, cx));
+        // 换源必须是同一个 ID、可管理目录及更高版本，不能把另一个仓库算作普通更新。
+        let switch = same.is_none()
+            && local.is_some_and(|j| {
+                let manifest = &a.mods.catalog.installed[j].plugin.manifest;
                 manifest.id == item.id
-                    && market::removable(index, cx)
-                    && !m.matches_source(index, item, cx)
+                    && market::removable(j, cx)
                     && market::newer(&manifest.version, &item.version)
             });
-            let installing = m.installing == Some(i);
-            let confirm = m.confirm == Some(i);
-            let active = enabled
-                && !app(cx).safe_mode
-                && !app(cx).mods.loading
-                && app(cx).data_dir.is_some();
-            let label = if switch {
-                tr("改用此来源")
-            } else if installing {
+        let installing = m.installing == Some(i);
+        let confirm = m.confirm == Some(i);
+        let ready =
+            live && !m.busy && !a.safe_mode && !a.mods.loading && a.data_dir.is_some() && !confirm;
+        let primary = if let Some(j) = local
+            && !switch
+            && update.is_none()
+        {
+            let id = a.mods.catalog.installed[j].plugin.manifest.id.clone();
+            button(tr("定位管理"), live, false, t)
+                .id(("manage-market", i))
+                .when(live, |b| {
+                    b.on_click(cx.listener(move |v, _, w, cx| v.locate_plugin(id.clone(), w, cx)))
+                })
+        } else {
+            let label = if installing {
                 tr("安装中…")
+            } else if switch {
+                tr("改用此来源")
+            } else if update.is_some() {
+                tr("更新")
             } else {
                 tr("安装")
             };
-            let card = section(t)
-                .id(("market-item", i))
-                .py_3()
-                .gap_2()
-                .when(confirm || installing, |d| d.border_color(t.accent))
-                .when(m.completed.as_ref() == Some(&item.id), |d| {
-                    d.border_color(mix(t.accent, t.line, m.ui.result.value()))
+            let is_update = update.is_some();
+            button(label, ready, true, t)
+                .id(("market-install", i))
+                .when(!ready && !installing && !confirm, |b| b.opacity(0.55))
+                .when(ready, |b| {
+                    let id = item.id.clone();
+                    let repo = item.repo.clone();
+                    b.on_click(cx.listener(move |v, _, _, cx| {
+                        if v.market.busy
+                            || app(cx).mods.generation != generation
+                            || app(cx).mods.loading
+                            || v.market.confirm == Some(i)
+                            || !v
+                                .market
+                                .items
+                                .get(i)
+                                .is_some_and(|entry| entry.id == id && entry.repo == repo)
+                        {
+                            return;
+                        }
+                        v.market.dismiss_choices();
+                        v.market.dismiss_result();
+                        if is_update && let Some(index) = same {
+                            // 独立检查的清单可能比探索快照更新，确认和下载都使用该检查结果。
+                            v.update_plugin(index, cx);
+                        } else {
+                            v.install_item(i, cx);
+                        }
+                    }))
                 })
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            row()
-                                .flex_none()
-                                .size(px(34.))
-                                .rounded(px(10.))
-                                .bg(t.soft)
-                                .justify_center()
-                                .child(if let Some(path) = &item.icon {
-                                    gpui::svg()
-                                        .data(&extensions::bar::icon_mask(path))
-                                        .size(px(19.))
-                                        .text_color(t.accent)
-                                        .into_any_element()
-                                } else {
-                                    let glyph = if item.script || item.views {
-                                        "puzzle"
-                                    } else {
-                                        "theme"
-                                    };
-                                    icon(glyph, 18.).text_color(t.accent).into_any_element()
-                                }),
-                        )
+        };
+        let mut title = row()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(ui_size(14.))
+                    .child(item.name.clone()),
+            )
+            .child(
+                badge(format!("v{}", version_text(&item.version)), t)
+                    .max_w(px(132.))
+                    .truncate(),
+            );
+        for (show, label) in [
+            (item.views, tr("交互视图")),
+            (item.script, tr("脚本")),
+            (item.theme, tr("主题")),
+            (item.archived && !item.is_sample(), tr("已归档")),
+        ] {
+            if show {
+                title = title.child(badge(label, t));
+            }
+        }
+        if item.is_sample() {
+            title = title.child(badge(tr("内置示例"), t).bg(t.soft).text_color(t.accent));
+        }
+        if let Some(version) = update {
+            title = title.child(
+                badge(trf!("可更新 v{}", version_text(version)), t)
+                    .max_w(px(185.))
+                    .truncate()
+                    .bg(t.accent)
+                    .text_color(t.surface),
+            );
+        } else if local.is_some() {
+            title = title.child(badge(tr("已安装"), t).bg(t.soft).text_color(t.accent));
+        }
+        let mut meta = row()
+            .gap_2()
+            .flex_wrap()
+            .text_size(ui_size(12.))
+            .text_color(t.muted)
+            .when(!item.author.is_empty(), |r| {
+                r.child(div().truncate().child(item.author.clone()))
+                    .child("·")
+            })
+            .child(repo_link(("repo", i), &item.repo, item.url(), live, t).max_w_full());
+        if !item.is_sample() {
+            if let Some(stars) = item.stars {
+                meta = meta.child("·").child(format!("★ {stars}"));
+            }
+            if let Some((date, tip)) = item_date(item, m.sort_by, now) {
+                meta = meta.child("·").child(
+                    div().id(("market-date", i)).child(date).when(live, |d| {
+                        d.tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
+                    }),
+                );
+            }
+        }
+        let mut card = section(t)
+            .id(("market-item", i))
+            .py_3()
+            .gap_2()
+            .when(item.is_sample(), |d| d.bg(mix(t.elevated, t.chrome, 0.34)))
+            .when(m.completed.as_ref() == Some(&item.id), |d| {
+                d.border_color(mix(t.accent, t.line, m.ui.result.value()))
+            })
+            .when(confirm || installing, |d| d.border_color(t.accent))
+            .child(
+                row()
+                    .gap_2()
+                    .child(plugin_icon(
+                        item.icon.as_deref(),
+                        !item.views && !item.script,
+                        t,
+                    ))
+                    .child(title)
+                    .child(primary),
+            )
+            .when(!item.description.trim().is_empty(), |d| {
+                d.child(div().child(item.description.clone()))
+            })
+            .child(meta);
+        if let Some(j) = same
+            && !matches!(
+                m.update_status(j, cx),
+                UpdateStatus::External | UpdateStatus::Local | UpdateStatus::Unknown
+            )
+        {
+            card = card.child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(t.line)
+                    .pt_2()
+                    .text_size(ui_size(12.))
+                    .child(self.installed_link(j, false, live, cx))
+                    .child(self.update_controls(j, true, live, cx)),
+            );
+        }
+        card
+    }
+
+    pub(super) fn market_panel(&self, live: bool, width: Pixels, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let m = &self.market;
+        let installed = &app(cx).mods.catalog.installed;
+        let query = self.field.value.trim();
+        let repo = market::repository(query);
+        let term = repo.as_deref().unwrap_or(query);
+        let filter = m.ui.filter;
+        let filtered = filter != Filter::All || !term.is_empty();
+        let mut list = col()
+            .flex_none()
+            .p(px(16.))
+            .gap(px(11.))
+            .child(self.market_search(repo.is_some(), live, width, cx))
+            .child(self.market_filters(live, cx))
+            .child(self.market_preferences(live, cx))
+            .when(m.ui.show_skipped && !m.skipped.is_empty(), |d| {
+                d.child(self.market_diagnostics(live, cx))
+            })
+            .when(m.guide, |d| d.child(self.market_guide(live, cx)));
+
+        // 一次关联本地目录。仅更新筛选要求来源也一致；未被市场收录的原来源放在末尾。
+        let ids: HashMap<_, _> = installed
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.plugin.manifest.id.to_ascii_lowercase(), i))
+            .collect();
+        let mut listed = HashSet::new();
+        let mut local = Vec::with_capacity(m.items.len());
+        let mut community = Vec::new();
+        let mut samples = Vec::new();
+        let mut sample_count = 0;
+        for (i, item) in m.items.iter().enumerate() {
+            sample_count += usize::from(item.is_sample());
+            let index = ids.get(&item.id.to_ascii_lowercase()).copied();
+            local.push(index);
+            let matching =
+                index.filter(|&j| filter != Filter::Updates || m.matches_source(j, item, cx));
+            if let Some(j) = matching {
+                listed.insert(j);
+            }
+            let include = match filter {
+                Filter::All => true,
+                Filter::Views => item.views,
+                Filter::Scripts => item.script,
+                Filter::Themes => item.theme,
+                Filter::Installed => index.is_some(),
+                Filter::Updates => matching.is_some_and(|j| m.available(j, cx).is_some()),
+            };
+            if include && item.matches(term) {
+                if item.is_sample() {
+                    samples.push(i);
+                } else {
+                    community.push(i);
+                }
+            }
+        }
+        m.sort_indices(&mut community);
+        let total = m.items.len() - sample_count;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let heading = section_title(tr("社区插件"), community.len(), total, filtered, t).when(
+            m.discovering,
+            |r| {
+                r.child(
+                    div()
+                        .w(px(64.))
+                        .h(px(3.))
+                        .relative()
+                        .rounded_full()
+                        .bg(t.line)
                         .child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(item.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_color(t.muted)
-                                .truncate()
-                                .child(format!("v{}", version_text(&item.version))),
-                        )
-                        .child(div().flex_1())
-                        .when(local.is_none() || switch, |d| {
-                            d.child(
-                                button(label, active && !confirm, !switch, t)
-                                    .id(("market-install", i))
-                                    .when(!active && !installing, |b| b.opacity(0.6))
-                                    .when(active && !confirm, |b| {
-                                        let id = item.id.clone();
-                                        let repo = item.repo.clone();
-                                        b.on_click(cx.listener(move |v, _, _, cx| {
-                                            if !v.market.busy
-                                                && app(cx).mods.generation == generation
-                                                && v.market.confirm != Some(i)
-                                                && v.market.items.get(i).is_some_and(|entry| {
-                                                    entry.id == id && entry.repo == repo
-                                                })
-                                            {
-                                                v.market.dismiss_choices();
-                                                v.market.dismiss_result();
-                                                v.install_item(i, cx);
-                                            }
-                                        }))
-                                    }),
-                            )
-                        }),
-                )
-                .child(div().child(item.description.clone()))
-                .child(
-                    row()
-                        .gap_2()
-                        .text_size(ui_size(12.))
-                        .text_color(t.muted)
-                        .child(
-                            caption(
-                                t,
-                                if item.script {
-                                    tr("脚本")
-                                } else if item.views {
-                                    tr("交互视图")
-                                } else {
-                                    tr("主题")
-                                },
-                            )
-                            .flex_none(),
-                        )
-                        .child(line(t))
-                        .child(div().min_w_0().truncate().child(item.author.clone()))
-                        .child(
-                            div()
-                                .id(("repo", i))
-                                .when(live, |r| {
-                                    r.hover(|s| s.underline())
-                                        .active(move |s| s.text_color(t.ink))
-                                })
-                                .min_w_0()
-                                .truncate()
-                                .text_color(t.accent)
-                                .child(format!("{} ↗", item.repo))
-                                .when(live, |r| {
-                                    r.cursor_pointer()
-                                        .on_click(move |_, _, cx| cx.open_url(&url))
-                                }),
+                                .absolute()
+                                .h_full()
+                                .w(px(20.))
+                                .left(px(m.ui.sweep * 44.))
+                                .bg(t.accent)
+                                .rounded_full(),
                         ),
                 )
-                .when_some(local, |d, index| {
-                    d.child(
-                        row()
-                            .gap_2()
-                            .justify_between()
-                            .border_t_1()
-                            .border_color(t.line)
-                            .pt_2()
-                            .text_size(ui_size(12.))
-                            .child(self.installed_link(index, false, live, cx))
-                            .child(self.update_controls(index, live, cx)),
-                    )
-                });
-            list = list.child(card);
+            },
+        );
+        list = list.child(heading);
+        if community.is_empty() {
+            list = list.child(self.market_empty(filtered, repo.is_some(), live, cx));
+        } else {
+            list = list.children(
+                community
+                    .into_iter()
+                    .map(|i| self.market_card(i, local[i], now, live, cx)),
+            );
         }
-        if count == 0 && !m.busy {
-            list = list.child(caption(
-                t,
-                if direct {
-                    tr("按 Enter 检查仓库的 plugin.toml")
-                } else {
-                    tr("无结果")
-                },
-            ));
+
+        let collapsed = m.ui.samples_collapsed;
+        list = list.child(
+            row()
+                .mt_1()
+                .gap_2()
+                .flex_wrap()
+                .justify_between()
+                .child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(section_title(
+                            tr("内置离线示例"),
+                            samples.len(),
+                            sample_count,
+                            filtered,
+                            t,
+                        ))
+                        .child(caption(t, tr("随软件自带 · 无需联网即可体验"))),
+                )
+                .child(
+                    button(
+                        if collapsed {
+                            tr("展开 ▸")
+                        } else {
+                            tr("收起 ▾")
+                        },
+                        live,
+                        false,
+                        t,
+                    )
+                    .id("toggle-samples")
+                    .text_size(ui_size(12.))
+                    .when(live, |b| {
+                        b.on_click(cx.listener(|v, _, _, cx| {
+                            v.market.ui.samples_collapsed = !v.market.ui.samples_collapsed;
+                            cx.notify();
+                        }))
+                    }),
+                ),
+        );
+        if !collapsed {
+            list = list.children(
+                samples
+                    .into_iter()
+                    .map(|i| self.market_card(i, local[i], now, live, cx)),
+            );
+        }
+
+        if matches!(filter, Filter::Installed | Filter::Updates) {
+            let search = term.to_lowercase();
+            let mut extra = section(t).gap_1();
+            let mut count = 0;
+            for (i, plugin) in installed.iter().enumerate() {
+                if listed.contains(&i)
+                    || (filter == Filter::Updates && m.available(i, cx).is_none())
+                {
+                    continue;
+                }
+                let p = &plugin.plugin;
+                let manifest = &p.manifest;
+                if !search.is_empty() {
+                    let text = [
+                        manifest.name.as_str(),
+                        &manifest.id,
+                        &manifest.description,
+                        &manifest.author,
+                        p.origin.as_deref().unwrap_or_default(),
+                    ]
+                    .join(" ")
+                    .to_lowercase();
+                    if !search.split_whitespace().all(|word| text.contains(word)) {
+                        continue;
+                    }
+                }
+                if count != 0 {
+                    extra = extra.child(divider(t));
+                }
+                extra = extra.child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .justify_between()
+                        .text_size(ui_size(13.))
+                        .child(self.installed_link(i, true, live, cx))
+                        .child(self.update_controls(i, false, live, cx)),
+                );
+                count += 1;
+            }
+            if count > 0 {
+                list = list
+                    .child(section_title(tr("其他已安装插件"), count, count, false, t))
+                    .child(extra);
+            }
         }
         list
     }

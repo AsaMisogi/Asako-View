@@ -7,14 +7,26 @@ type Reply = (usize, Result<Item, String>);
 
 #[derive(Default)]
 pub(in crate::market) struct Checks {
-    active: Option<Receiver<Reply>>,
+    active: Option<(Receiver<Reply>, Arc<Client>)>,
+    latest: HashMap<String, Item>,
     pending: HashSet<usize>,
     errors: HashMap<String, (String, String)>,
 }
 
 impl Checks {
+    pub(in crate::market) fn cancel(&mut self) -> bool {
+        let Some((rx, agent)) = self.active.take() else {
+            return false;
+        };
+        agent.cancel();
+        rx.close();
+        self.pending.clear();
+        true
+    }
+
     pub(in crate::market) fn forget(&mut self, id: &str) {
         self.errors.remove(id);
+        self.latest.remove(id);
     }
 }
 
@@ -50,7 +62,11 @@ impl Panel {
     }
 
     pub(super) fn latest(&self, plugin: &Plugin) -> Option<&Item> {
-        self.items.iter().find(|item| matches(plugin, item))
+        self.checks
+            .latest
+            .get(&plugin.manifest.id)
+            .filter(|item| matches(plugin, item))
+            .or_else(|| self.items.iter().find(|item| matches(plugin, item)))
     }
 
     pub fn update_status(&self, index: usize, cx: &App) -> UpdateStatus<'_> {
@@ -74,29 +90,16 @@ impl Panel {
         })
     }
 
-    /// 两个页面复用同一份最新清单。检查单个仓库不清空已有搜索结果，
-    /// 也不因其恰好声明了相同 ID 就覆盖另一个仓库的记录。
-    pub(in crate::market) fn record(&mut self, item: Item) {
-        if self.items.is_empty() {
-            self.items = examples();
-        }
-        if self
-            .checks
-            .errors
-            .get(&item.id)
-            .is_some_and(|(url, _)| url.eq_ignore_ascii_case(&item.url()))
-        {
-            self.checks.forget(&item.id);
-        }
-        if let Some(slot) = self.items.iter_mut().find(|old| {
-            old.sample == item.sample
-                && old.repo.eq_ignore_ascii_case(&item.repo)
-                && (!item.sample || old.id == item.id)
-        }) {
-            *slot = item;
-        } else {
-            self.items.push(item);
-        }
+    /// 检查只更新已安装来源的清单，不改写发现列表中的星标、分支、时间或排序。
+    fn record_check(&mut self, item: Item) {
+        self.checks.errors.remove(&item.id);
+        self.checks.latest.insert(item.id.clone(), item);
+    }
+
+    fn check_status(&mut self, message: String, failed: bool) {
+        self.check_note = message;
+        self.check_failed = failed;
+        self.read_status();
     }
 }
 
@@ -104,10 +107,11 @@ struct Request {
     index: usize,
     id: String,
     origin: String,
+    branch: Option<String>,
 }
 
 impl Request {
-    fn inspect(&self, agent: &ureq::Agent, bundled: &[Item], offline: bool) -> Result<Item> {
+    fn inspect(&self, agent: &Client, bundled: &[Item], offline: bool) -> Result<Item> {
         if let Some(sample) = bundled
             .iter()
             .find(|item| item.id == self.id && self.origin == item.url())
@@ -118,7 +122,7 @@ impl Request {
         // 不能作为请求地址直接 GET；仓库更名或 ID 改变时也不能串包。
         let repo = repository(&self.origin).context(tr("请输入公开的 GitHub 仓库地址"))?;
         ensure!(!offline, "offline");
-        let (item, _) = metadata(agent, &repo)?;
+        let (item, _) = metadata(agent, &repo, self.branch.as_deref())?;
         ensure!(item.id == self.id, tr("插件 ID 不符，请选择此插件的新版包"));
         Ok(item)
     }
@@ -126,7 +130,7 @@ impl Request {
 
 /// 固定上限的短任务，复用连接并逐个回报。取消后不再分配下一项，
 // 旧请求即使稍后返回也不能覆盖下一轮结果。
-fn check_batch(jobs: Vec<Request>, offline: bool, cx: &App) -> Receiver<Reply> {
+fn check_batch(jobs: Vec<Request>, offline: bool, cx: &App) -> (Receiver<Reply>, Arc<Client>) {
     let count = jobs.len();
     let (tx, rx) = async_channel::bounded(count);
     let (send, queue) = async_channel::bounded(count);
@@ -135,7 +139,7 @@ fn check_batch(jobs: Vec<Request>, offline: bool, cx: &App) -> Receiver<Reply> {
     }
     drop(send);
     let bundled = Arc::new(examples());
-    let agent = client(12);
+    let agent = Arc::new(client(12));
     for _ in 0..count.min(4) {
         let (tx, queue, bundled, agent) =
             (tx.clone(), queue.clone(), bundled.clone(), agent.clone());
@@ -153,7 +157,7 @@ fn check_batch(jobs: Vec<Request>, offline: bool, cx: &App) -> Receiver<Reply> {
         })
         .detach();
     }
-    rx
+    (rx, agent)
 }
 
 impl WorkspaceWindow {
@@ -162,10 +166,8 @@ impl WorkspaceWindow {
     }
 
     pub fn cancel_plugin_check(&mut self, cx: &mut Context<Self>) {
-        if let Some(rx) = self.market.checks.active.take() {
-            rx.close();
-            self.market.checks.pending.clear();
-            self.market.finish(tr("已取消检查").into(), false);
+        if self.market.checks.cancel() {
+            self.market.check_status(tr("已取消检查").into(), false);
             cx.notify();
         }
     }
@@ -177,7 +179,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let a = app(cx);
-        if self.market.busy || plugin_root(a).is_err() {
+        if !self.market.can_check() || (offer && self.market.discovering) || plugin_root(a).is_err()
+        {
             return;
         }
         let generation = a.mods.generation;
@@ -197,24 +200,36 @@ impl WorkspaceWindow {
                     index: i,
                     id: p.plugin.manifest.id.clone(),
                     origin: origin.clone(),
+                    branch: self
+                        .market
+                        .items
+                        .iter()
+                        .find(|item| matches(&p.plugin, item))
+                        .and_then(|item| item.default_branch.clone()),
                 });
             } else if index.is_some() {
-                self.select_package(i, cx);
+                if !self.market.busy {
+                    self.select_package(i, cx);
+                }
                 return;
             } else {
                 local += 1;
             }
         }
         let total = jobs.len();
-        self.market.begin(tr("正在检查…"));
+        if !self.market.busy {
+            self.market.begin("");
+        }
         if total == 0 {
-            self.market.finish(summary(0, 0, local, external, 0), false);
+            self.market
+                .check_status(summary(0, 0, local, external, 0), false);
             cx.notify();
             return;
         }
         self.market.checks.pending = jobs.iter().map(|job| job.index).collect();
-        let rx = check_batch(jobs, a.test, cx);
-        self.market.checks.active = Some(rx.clone());
+        let (rx, agent) = check_batch(jobs, a.test, cx);
+        self.market.checks.active = Some((rx.clone(), agent));
+        self.market.check_status(tr("正在检查…").into(), false);
         let mut updates = 0;
         let mut errors = 0;
         let mut first_update: Option<usize> = None;
@@ -226,21 +241,22 @@ impl WorkspaceWindow {
                         .checks
                         .active
                         .as_ref()
-                        .is_some_and(|r| r.same_channel(&rx))
+                        .is_some_and(|(r, _)| r.same_channel(&rx))
                     {
                         return false;
                     }
                     let a = app(cx);
                     if a.mods.generation != generation || plugin_root(a).is_err() {
                         v.cancel_plugin_check(cx);
-                        v.market.finish(tr("插件列表已改变，请重试").into(), true);
+                        v.market
+                            .check_status(tr("插件列表已改变，请重试").into(), true);
                         return false;
                     }
                     let plugin = &a.mods.catalog.installed[i].plugin;
                     m.checks.pending.remove(&i);
                     let id = &plugin.manifest.id;
                     match result {
-                        Ok(item) if matches(plugin, &item) => m.record(item),
+                        Ok(item) if matches(plugin, &item) => m.record_check(item),
                         other => {
                             let err = other
                                 .err()
@@ -260,7 +276,10 @@ impl WorkspaceWindow {
                     errors += usize::from(matches!(status, UpdateStatus::Failed(_)));
                     let left = m.checks.pending.len();
                     if left > 0 {
-                        m.note = format!("{}   {} / {total}", tr("正在检查…"), total - left);
+                        m.check_status(
+                            format!("{}   {} / {total}", tr("正在检查…"), total - left),
+                            false,
+                        );
                     } else {
                         let message = if index.is_some() {
                             let label = match status {
@@ -277,7 +296,7 @@ impl WorkspaceWindow {
                             summary(total, updates, local, external, errors)
                         };
                         m.checks.active = None;
-                        m.finish(message, errors > 0);
+                        m.check_status(message, errors > 0);
                         // 即便搜索词隐藏了这张卡，也能从底栏跳到本地列表中的第一处更新。
                         if index.is_none()
                             && let Some(first) = first_update
@@ -327,6 +346,80 @@ fn summary(total: usize, updates: usize, local: usize, external: usize, errors: 
 mod tests {
     use super::*;
     #[test]
+    fn reads_coexist_without_unlocking_install_or_overwriting_results() {
+        for check_first in [true, false] {
+            let mut panel = Panel::default();
+            let start_check = |p: &mut Panel| {
+                assert!(p.can_check());
+                let (_, rx) = async_channel::bounded(1);
+                p.checks.active = Some((rx, Arc::new(client(1))));
+                p.check_status("checking".into(), false);
+            };
+            if check_first {
+                start_check(&mut panel);
+                assert!(panel.can_explore() && !panel.can_check());
+                panel.start_explore();
+            } else {
+                panel.start_explore();
+                assert!(panel.can_check() && !panel.can_explore());
+                start_check(&mut panel);
+            }
+            assert!(panel.busy && panel.checking() && panel.discovering);
+            assert!(!panel.can_check() && !panel.can_explore());
+            let mut item = examples().remove(0);
+            item.sample = false;
+            item.repo = "u/r".into();
+            let mut online = item.clone();
+            online.stars = Some(7);
+            let finish_check = |p: &mut Panel| {
+                p.record_check(item);
+                p.checks.active = None;
+                p.check_status("checked".into(), false);
+            };
+            let finish_catalog = |p: &mut Panel| {
+                p.apply_discovery(
+                    &Scope::Catalog,
+                    Discovery {
+                        items: vec![online],
+                        ..Default::default()
+                    },
+                );
+            };
+            if check_first {
+                finish_check(&mut panel);
+                assert!(panel.busy && panel.discovering);
+                finish_catalog(&mut panel);
+            } else {
+                finish_catalog(&mut panel);
+                assert!(panel.busy && panel.checking());
+                finish_check(&mut panel);
+            }
+            assert_eq!(panel.items[0].stars, Some(7));
+            assert_eq!(panel.checks.latest.len(), 1);
+            assert!(panel.note.contains("checked") && panel.note.contains(&panel.explore_note));
+            assert!(!panel.busy);
+            panel.begin("install");
+            assert!(!panel.can_check() && !panel.can_explore());
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_workers_but_not_the_other_reader() {
+        let mut panel = Panel::default();
+        let explore = panel.start_explore();
+        let check = Arc::new(client(1));
+        let (tx, rx) = async_channel::bounded(1);
+        panel.checks.active = Some((rx, check.clone()));
+        panel.checks.pending.insert(1);
+        assert!(panel.checks.cancel());
+        panel.check_status("cancelled".into(), false);
+        assert!(check.check().is_err() && tx.is_closed() && panel.checks.pending.is_empty());
+        assert!(explore.check().is_ok() && panel.busy && panel.can_check());
+        drop(panel);
+        assert!(explore.check().is_err());
+    }
+
+    #[test]
     fn origin_and_id_both_must_match() -> Result<()> {
         let user = tempfile::tempdir()?;
         let samples = examples();
@@ -343,6 +436,7 @@ mod tests {
             index: 0,
             id: sample.id.clone(),
             origin: sample.url(),
+            branch: None,
         };
         let agent = client(1);
         assert_eq!(job.inspect(&agent, &samples, true)?.version, sample.version);

@@ -233,8 +233,12 @@ pub(super) fn prepare(source: Source, user: &Path) -> Result<(TempDir, Installed
             }
         }
         Source::Market(item) => {
-            let url = format!("https://codeload.github.com/{}/zip/HEAD", item.repo);
-            extract(Cursor::new(fetch(&client(30), &url, MAX)?), &dir, false)?;
+            let url = format!(
+                "https://codeload.github.com/{}/zip/{}",
+                item.repo,
+                item.branch()
+            );
+            extract(Cursor::new(client(30).get(&url, MAX)?), &dir, false)?;
         }
     }
     let bytes = manifest_bytes(&dir)?;

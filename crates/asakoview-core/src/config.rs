@@ -342,6 +342,9 @@ pub struct AppConfig {
     pub external_image_editor: Option<ExternalImageEditor>,
     pub language: Language,
     pub check_updates: bool,
+    /// 所有工作区共用插件目录，进入市场时的自动发现和更新检查也共用开关。
+    #[serde(default = "yes")]
+    pub market_auto_refresh: bool,
     pub update_source: UpdateSource,
     pub text_bookmarks: Vec<crate::TextBookmark>,
     pub minimize_to_tray: bool,
@@ -442,6 +445,7 @@ impl Default for AppConfig {
             ordinary: WindowPrefs::default(),
             focused_workspace: None,
             check_updates: true,
+            market_auto_refresh: true,
             route_workspaces: true,
             external_image_editor: None,
             language: Language::System,
@@ -1148,6 +1152,20 @@ mod tests {
         assert!(AppConfig::load(&path).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn market_refresh_defaults_on_and_preserves_opt_out() -> Result<()> {
+    let mut old: AppConfig = serde_json::from_str(r#"{"check_updates":false}"#)?;
+    assert!(old.market_auto_refresh && !old.check_updates);
+    assert!(toml::from_str::<AppConfig>("")?.market_auto_refresh);
+    old.market_auto_refresh = false;
+    let saved: AppConfig = toml::from_str(&toml::to_string(&old)?)?;
+    assert!(!saved.market_auto_refresh);
+    assert!(
+        !serde_json::from_value::<AppConfig>(serde_json::to_value(saved)?)?.market_auto_refresh
+    );
+    Ok(())
 }
 
 #[test]
