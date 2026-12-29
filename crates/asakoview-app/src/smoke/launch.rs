@@ -184,6 +184,10 @@ impl Session {
             // 样本复制会保留原始时间；按文件名前缀排序才能固定第一张大图。
             a.config.pictures.sort = config::PictureSort::Name;
         }
+        if self.mode == Mode::Pdf {
+            // 翻页场景固定验证零基 22..24、24..26 两组；不用默认的独立封面分组。
+            a.config.double_cover_page = false;
+        }
         a.extensions_test = self.mode == Mode::Extensions;
         a.smoke_writer(self.sandbox.path().join("settings.toml"));
         (self.mode, self.done.clone())

@@ -57,7 +57,7 @@ impl Controls<'_, '_> {
                         .child(view.editor(tr("输入文字后按 Enter"), cx)),
                 )
                 .child(self.button(tr("取消"), Action::Text(false)))
-                .child(self.button(tr("放置文字"), Action::Text(true)));
+                .child(self.button(e.text_button(), Action::Text(true)));
         } else {
             bar = bar
                 .child(self.button(tr("返回看图"), Action::Back))
@@ -107,7 +107,7 @@ impl Controls<'_, '_> {
                 } else if b.ready < b.count {
                     trf!("可处理 {} 张 · {} 张有问题", b.ready, b.count - b.ready)
                 } else {
-                    trf!("{} 步编辑 · 应用到 {} 张", e.history.ops.len(), b.count)
+                    trf!("{} 步编辑 · 应用到 {} 张", e.history.undo.len(), b.count)
                 };
                 bar = bar
                     .child(detail("batch-summary", info, t).mx_2().flex_1())

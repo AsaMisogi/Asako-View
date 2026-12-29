@@ -508,11 +508,17 @@ impl Build<'_> {
                     && e?.pdf().is_some_and(|s| !s.selection.lines.is_empty()) =>
             {
                 bucket = 12;
-                for (color, name) in annotations::highlight_colors() {
+                for (i, value) in app(cx)
+                    .config
+                    .brushes
+                    .annotation_colors
+                    .into_iter()
+                    .enumerate()
+                {
                     children.push(Row::simple(
-                        name,
+                        annotations::color_name(i, value),
                         "highlight",
-                        Action::Command(Mark(Highlight(color))),
+                        Action::Command(Mark(Highlight(annotation::Color::from_rgb(value)))),
                     ));
                 }
                 Action::Colors

@@ -3,15 +3,15 @@ use super::*;
 use gpui::{Along, Axis};
 
 #[derive(Clone, Copy)]
-struct Track {
-    start: f32,
-    thumb: f32,
+pub(super) struct Track {
+    pub(super) start: f32,
+    pub(super) thumb: f32,
     travel: f32,
     limit: f32,
 }
 
 impl Track {
-    fn new(view: f32, limit: f32, offset: f32) -> Self {
+    pub(super) fn new(view: f32, limit: f32, offset: f32) -> Self {
         let thumb = (view * view / (view + limit)).max(24_f32.min(view * 0.5));
         let travel = view - thumb;
         Self {
@@ -22,7 +22,7 @@ impl Track {
         }
     }
 
-    fn grab(self, origin: f32, pointer: f32) -> DragOffset {
+    pub(super) fn grab(self, origin: f32, pointer: f32) -> DragOffset {
         let delta = pointer - origin - self.start;
         let anchor = if (0. ..=self.thumb).contains(&delta) {
             delta
@@ -45,9 +45,12 @@ pub struct DragOffset {
 }
 
 impl DragOffset {
+    pub(super) fn at(self, p: f32) -> f32 {
+        ((p - self.zero) / self.travel).clamp(0., 1.) * self.limit
+    }
+
     pub(super) fn apply(self, local: &mut interaction::Local, axis: Axis, p: Point<Pixels>) {
-        let offset =
-            ((f32::from(p.along(axis)) - self.zero) / self.travel).clamp(0., 1.) * self.limit;
+        let offset = self.at(f32::from(p.along(axis)));
         match axis {
             Axis::Horizontal => local.x = offset,
             Axis::Vertical => local.y = offset,

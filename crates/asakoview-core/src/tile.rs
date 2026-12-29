@@ -1,4 +1,4 @@
-//! 缩放时复用贴图。底图按屏幕物理长边分档，高清瓦片每半个倍频程换级。
+//! 缩放时复用分档贴图；停稳后允许按屏幕物理像素直接生成底图或高清瓦片。
 //! 网格坐标是物理像素；切勿将按 DPI 放大的整页尺寸当作待分配的位图尺寸。
 use crate::{DocumentId, PageMetrics, TextRect, viewport::Rotation};
 use lru::LruCache;
@@ -61,16 +61,22 @@ fn tiny_base_has_sampling_margin_and_hysteresis() {
     }
 }
 
+/// 键只接受正的有限倍率，因此可用 f64 位型做无损比较与散列。
+/// 分档与原生倍率若恰好相同（如 200%），共用同一组瓦片和在途工单。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Level(i16);
+pub struct Level(u64);
 impl Level {
     /// 向上取整保证采样不低于屏幕密度；64 倍、DPI=1 对应第 12 级。
     pub fn for_scale(scale: f64) -> Self {
+        Self::device(2f64.powf((scale.log2() * 2.).ceil() * 0.5))
+    }
+    /// 直接使用 zoom × DPI。绝不能把滚动偏移、画布位置或裁切尺寸纳入键。
+    pub fn device(scale: f64) -> Self {
         assert!(scale.is_finite() && scale > 0.);
-        Self((scale.log2() * 2.).ceil() as i16)
+        Self(scale.to_bits())
     }
     pub fn scale(self) -> f64 {
-        2f64.powf(f64::from(self.0) * 0.5)
+        f64::from_bits(self.0)
     }
 }
 
@@ -87,6 +93,8 @@ pub enum Layer {
     Base {
         long_edge: u32,
     },
+    /// 单页能放进底图预算时，直接以屏幕倍率画整页，不再先取整长边反推倍率。
+    DeviceBase(Level),
     Detail(Tile),
 }
 
@@ -111,6 +119,12 @@ impl Layer {
     pub fn region(self, size: PageMetrics) -> Option<Region> {
         let long = size.width.max(size.height);
         let (scale, x, y, limit) = match self {
+            Self::DeviceBase(level) => {
+                if long * level.scale() > f64::from(BASE_LONG_EDGE) {
+                    return None;
+                }
+                (level.scale(), 0, 0, BASE_LONG_EDGE)
+            }
             Self::Base { long_edge } => (
                 long_edge.min(BASE_LONG_EDGE) as f64 / long,
                 0,
@@ -143,13 +157,23 @@ impl Layer {
 /// visible 为旋转后、相对页左上角的逻辑矩形（1 倍），scale = zoom × 设备像素比。
 /// 先在连续坐标中求交，再只枚举相交行列；右下边界开区间，整除时不多申请一块。
 pub fn visible_tiles(size: PageMetrics, visible: TextRect, scale: f64) -> Vec<Tile> {
+    visible_tiles_at(size, visible, scale, Level::for_scale(scale))
+}
+
+/// 物理长边决定是否需要分块，实际光栅倍率决定网格；两者必须分别计算，
+/// 否则缩放过渡时可能越过底图上限重复申请一整页。
+pub fn visible_tiles_at(
+    size: PageMetrics,
+    visible: TextRect,
+    scale: f64,
+    level: Level,
+) -> Vec<Tile> {
     if size.width.max(size.height) * scale <= BASE_LONG_EDGE as f64
         || visible.width <= 0.
         || visible.height <= 0.
     {
         return vec![];
     }
-    let level = Level::for_scale(scale);
     let span = |start: f64, length: f64, limit: f64| {
         let k = level.scale() / TILE as f64;
         (start.max(0.) * k).floor() as u32..((start + length).min(limit) * k).ceil() as u32
@@ -433,7 +457,7 @@ mod tests {
         assert_eq!(
             t,
             vec![Tile {
-                level: Level(12),
+                level: Level::device(64.),
                 col: 1,
                 row: 1
             }]

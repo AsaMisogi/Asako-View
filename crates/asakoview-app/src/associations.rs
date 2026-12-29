@@ -38,6 +38,33 @@ mod windows {
     use super::*;
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt, ptr::null};
     use windows_sys::Win32::{System::Registry::*, UI::Shell::*};
+    mod file_icons {
+        include!(concat!(env!("OUT_DIR"), "/file_icons.rs"));
+    }
+    const CAPS: &str = r"Software\AsakoView\Capabilities";
+
+    /// Windows 的负数表示资源 ID（不是可能随链接顺序变化的下标）。
+    /// 按文件用途分组，不改打开时的分流：SVG 仍可看源码，CSV/TSV 仍按文本编码保存。
+    fn file_icon(exe: &str, ext: Ext) -> String {
+        use file_icons::*;
+        let id = match ext {
+            "svg" => IMAGE,
+            "csv" | "tsv" | "tab" | "psv" => SHEET,
+            _ => match DocumentKind::from_path(Path::new(&format!("file.{ext}"))) {
+                Some(DocumentKind::Pdf) => PDF,
+                Some(DocumentKind::Image) => IMAGE,
+                Some(DocumentKind::Comic | DocumentKind::Epub) => BOOK,
+                Some(DocumentKind::Word) => WORD,
+                Some(DocumentKind::Workbook) => SHEET,
+                Some(DocumentKind::Presentation) => SLIDES,
+                Some(DocumentKind::Markdown) => MARKDOWN,
+                Some(DocumentKind::Code) => CODE,
+                Some(DocumentKind::PlainText) | None => TEXT,
+            },
+        };
+        format!(r#""{exe}",-{id}"#)
+    }
+
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(Some(0)).collect()
     }
@@ -83,16 +110,15 @@ mod windows {
         let mut put = |key: &str, name: &str, value: &str| {
             entries.push((key.to_string(), name.to_string(), value.to_string()))
         };
-        let caps = r"Software\AsakoView\Capabilities";
         let exe = exe.display().to_string();
         let icon = format!(r#""{exe}",0"#);
-        put(caps, "ApplicationName", "AsakoView");
+        put(CAPS, "ApplicationName", "AsakoView");
         put(
-            caps,
+            CAPS,
             "ApplicationDescription",
             tr("本地图片与多格式文档阅读器"),
         );
-        put(caps, "ApplicationIcon", &icon);
+        put(CAPS, "ApplicationIcon", &icon);
         let command = format!(r#""{exe}" "%1""#);
         for ext in exts {
             let prog = format!("AsakoView.{ext}");
@@ -102,15 +128,15 @@ mod windows {
                 "",
                 &trf!("AsakoView · {} 文件", ext.to_ascii_uppercase()),
             );
-            put(&format!(r"{class}\DefaultIcon"), "", &icon);
+            put(&format!(r"{class}\DefaultIcon"), "", &file_icon(&exe, ext));
             put(&format!(r"{class}\shell\open\command"), "", &command);
             put(
-                &format!(r"{caps}\FileAssociations"),
+                &format!(r"{CAPS}\FileAssociations"),
                 &format!(".{ext}"),
                 &prog,
             );
         }
-        put(r"Software\RegisteredApplications", "AsakoView", caps);
+        put(r"Software\RegisteredApplications", "AsakoView", CAPS);
         entries
     }
     /// 可重复撤销，白名单来自实际注册表；不写 .ext 默认值、不接触 UserChoice，
@@ -263,6 +289,52 @@ mod windows {
         };
         if rc != 0 {
             return Err(std::io::Error::from_raw_os_error(rc as i32).into());
+        }
+        Ok(())
+    }
+
+    /// 便携版原位覆盖、应用内静默更新都不调用安装器的注册步骤。只升级本副本
+    /// 已登记且仍指向旧主图标的格式；别的便携版、自定义图标和 Windows 默认值不动。
+    /// 标记放在 Capabilities 下随撤销一起移除，之后启动不再遍历全部格式。
+    fn migrate_icons(root: HKEY, exe: &str) -> anyhow::Result<bool> {
+        let old = format!(r#""{exe}",0"#);
+        let matches = |key: &str, name: &str, expected: &str| {
+            string(root, key, name).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        };
+        if !matches(CAPS, "ApplicationIcon", &old) || matches(CAPS, "FileIconsV1", exe) {
+            return Ok(false);
+        }
+        let command = format!(r#""{exe}" "%1""#);
+        let mut changed = false;
+        for ext in all() {
+            let class = format!(r"Software\Classes\AsakoView.{ext}");
+            let icon = format!(r"{class}\DefaultIcon");
+            if matches(&icon, "", &old)
+                && matches(&format!(r"{class}\shell\open\command"), "", &command)
+                && matches(
+                    &format!(r"{CAPS}\FileAssociations"),
+                    &format!(".{ext}"),
+                    &format!("AsakoView.{ext}"),
+                )
+            {
+                set(root, &icon, "", &file_icon(exe, ext))?;
+                changed = true;
+            }
+        }
+        if matches(CAPS, "ApplicationIcon", &old) {
+            set(root, CAPS, "FileIconsV1", exe)?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn upgrade_icons() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        if let Some(path) = exe.to_str()
+            && migrate_icons(HKEY_CURRENT_USER, path)?
+        {
+            unsafe {
+                SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+            }
         }
         Ok(())
     }
@@ -519,7 +591,6 @@ mod windows {
     /// 安装升级保留用户已注册的格式，只更新本程序的命令，不改变 Windows 的默认选择。
     pub(super) fn integration(selected: Option<&str>) -> anyhow::Result<()> {
         let read = |key: &str, name: &str| string(HKEY_CURRENT_USER, key, name);
-        let caps = r"Software\AsakoView\Capabilities";
         if let Some(value) = selected {
             let mut formats = HashSet::new();
             for ext in value.split(',').filter(|s| !s.is_empty()) {
@@ -530,7 +601,7 @@ mod windows {
                 );
             }
             for ext in all() {
-                if read(&format!(r"{caps}\FileAssociations"), &format!(".{ext}"))
+                if read(&format!(r"{CAPS}\FileAssociations"), &format!(".{ext}"))
                     == Some(format!("AsakoView.{ext}"))
                 {
                     formats.insert(ext);
@@ -545,7 +616,7 @@ mod windows {
         } else {
             // 同机可能还有另一份便携版。卸载旧安装时只撤销仍指向自身的集成。
             let exe = std::env::current_exe()?.display().to_string();
-            if read(caps, "ApplicationIcon")
+            if read(CAPS, "ApplicationIcon")
                 .is_some_and(|s| s.eq_ignore_ascii_case(&format!(r#""{exe}",0"#)))
             {
                 unregister()?;
@@ -554,7 +625,7 @@ mod windows {
             explorer::remove(Path::new(&exe).parent().unwrap())?;
             autostart::remove_if_owned()?;
             // 清理本程序写入的右键菜单状态键值，避免卸载后残留孤立注册表项。
-            if read(caps, "ApplicationIcon").is_none() {
+            if read(CAPS, "ApplicationIcon").is_none() {
                 let _ = remove_key(HKEY_CURRENT_USER, MENU_STATE);
             }
         }
@@ -575,8 +646,82 @@ mod windows {
         Ok(())
     }
     #[test]
+    fn upgrade_only_replaces_our_legacy_file_icons() -> anyhow::Result<()> {
+        let temp = wide(format!(
+            r"Software\AsakoView-Icons-Test-{}",
+            std::process::id()
+        ));
+        let mut root = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                RegCreateKeyW(HKEY_CURRENT_USER, temp.as_ptr(), &mut root),
+                0
+            );
+        }
+        let exe = r"D:\我的 应用\asako-view.exe";
+        let old = format!(r#""{exe}",0"#);
+        let icon = |ext: &str| format!(r"Software\Classes\AsakoView.{ext}\DefaultIcon");
+        for (key, name, value) in plan(Path::new(exe), &["pdf", "jpg", "txt"]) {
+            let data = if key.ends_with(r"\DefaultIcon") {
+                &old
+            } else {
+                &value
+            };
+            set(root, &key, &name, data)?;
+        }
+        set(root, &icon("jpg"), "", "custom.ico")?;
+        set(
+            root,
+            r"Software\Classes\AsakoView.txt\shell\open\command",
+            "",
+            "other.exe",
+        )?;
+        assert!(!migrate_icons(root, "another.exe")?);
+        assert!(migrate_icons(root, exe)?);
+        assert!(!migrate_icons(root, exe)?);
+        assert_eq!(string(root, &icon("pdf"), ""), Some(file_icon(exe, "pdf")));
+        assert_eq!(
+            string(root, &icon("jpg"), "").as_deref(),
+            Some("custom.ico")
+        );
+        assert_eq!(string(root, &icon("txt"), ""), Some(old.clone()));
+        assert_eq!(string(root, &icon("png"), ""), None);
+        assert_eq!(string(root, CAPS, "ApplicationIcon"), Some(old));
+        remove(root)?;
+        assert_eq!(string(root, CAPS, "FileIconsV1"), None);
+        unsafe {
+            RegCloseKey(root);
+            RegDeleteTreeW(HKEY_CURRENT_USER, temp.as_ptr());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn registration_is_additive_and_quotes_both_paths() {
         let entries = plan(Path::new(r"D:\我的 应用\asako-view.exe"), &["pdf", "jpg"]);
+        for (ext, id) in [("pdf", 101), ("jpg", 102)] {
+            assert!(entries.contains(&(
+                format!(r"Software\Classes\AsakoView.{ext}\DefaultIcon"),
+                String::new(),
+                format!(r#""D:\我的 应用\asako-view.exe",-{id}"#),
+            )));
+        }
+        for ext in ["svg", "avif", "png", "dng"] {
+            assert_eq!(file_icon("reader.exe", ext), file_icon("reader.exe", "jpg"));
+        }
+        for ext in ["csv", "tsv", "xls"] {
+            assert_eq!(
+                file_icon("reader.exe", ext),
+                file_icon("reader.exe", "xlsx")
+            );
+        }
+        assert_eq!(
+            all()
+                .map(|ext| file_icon("reader.exe", ext))
+                .collect::<HashSet<_>>()
+                .len(),
+            9
+        );
         assert!(entries.iter().all(
             |(key, _, _)| key.starts_with(r"Software\Classes\AsakoView.")
                 || key.starts_with(r"Software\AsakoView\Capabilities")
@@ -607,6 +752,9 @@ mod windows {
 pub fn refresh_menu_titles() -> anyhow::Result<()> {
     windows::refresh_titles()
 }
+
+#[cfg(windows)]
+pub(crate) use windows::upgrade_icons;
 
 #[cfg(windows)]
 pub fn setup() -> anyhow::Result<bool> {

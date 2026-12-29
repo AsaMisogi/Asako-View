@@ -399,7 +399,7 @@ impl WorkspaceWindow {
                         .text_color(t.accent)
                         .hover(move |s| s.bg(t.elevated))
                         .active(move |s| s.bg(t.line))
-                        .child(self.paint_glyph(id, 15., pose, t.accent, t.accent))
+                        .child(self.paint_glyph(id, 15., pose, t.accent, t.accent, cx))
                         .child(trf!("已打开 {} 个文档   ·   按 Esc 返回阅读", count))
                         .child(self.paint_glyph(
                             anim::IconId("resume", "next", 0),
@@ -407,6 +407,7 @@ impl WorkspaceWindow {
                             pose,
                             t.accent,
                             t.accent,
+                            cx,
                         ))
                         .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Desk, w, cx))),
                 )

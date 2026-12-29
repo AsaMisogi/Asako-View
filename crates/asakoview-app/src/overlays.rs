@@ -1,6 +1,7 @@
 //! 阅读控件只覆盖画布，不参与连续布局。工具切换、菜单与键盘最终都调用同一条命令。
 use super::*;
 mod about;
+pub(crate) mod brush;
 mod components_page;
 #[path = "tabbar/context.rs"]
 pub(crate) mod context;

@@ -275,6 +275,11 @@ pub fn startup(cx: &mut Cx) {
         cx.background_executor().timer(Duration::from_secs(2)).await;
         cx.background_spawn(async move {
             asakoview_update::cleanup_old_stages();
+            // 原位升级不会重跑安装向导。在首屏之后同步旧图标，不触发默认应用确认。
+            #[cfg(windows)]
+            if let Err(e) = associations::upgrade_icons() {
+                eprintln!("文件图标迁移失败：{e:#}");
+            }
         })
         .detach();
         cx.update(|cx| {

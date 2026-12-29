@@ -326,9 +326,35 @@ pub enum ExtensionBar {
     WhenAvailable,
 }
 
+/// 全部窗口共用，三个场景的最后一格分别记住各自的自定义色。
+/// 使用 0xRRGGBB，黑白也是正常色值；笔触、填色和高亮的透明度仍由各工具决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushColors {
+    pub annotation_colors: [u32; 5],
+    pub picture_colors: [u32; 8],
+    pub pdf_colors: [u32; 8],
+}
+impl Default for BrushColors {
+    fn default() -> Self {
+        use crate::annotation::Color;
+        let [amber, sage, sky, rose] = Color::PRESETS.map(Color::rgb);
+        Self {
+            annotation_colors: [amber, sage, sky, rose, 0x9263dc],
+            picture_colors: [
+                0xda4855, 0xf09b31, 0xd9bc38, 0x429571, 0x357fc1, 0x212533, 0xffffff, 0x9263dc,
+            ],
+            pdf_colors: [
+                0x181818, 0xffffff, 0xeeeeee, 0xfff8e1, 0x165cd2, 0xd1303b, 0x1a8759, 0x9263dc,
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct AppConfig {
+    pub brushes: BrushColors,
     /// 全部窗口共用命令键。只存用户改动的稳定命令 ID，空串表示解除绑定；
     /// 看图翻页的四个旧槽位仍在 PicturePrefs 中，保留各工作区的继承关系。
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -451,6 +477,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             workspace_schema: 2,
+            brushes: BrushColors::default(),
             custom_themes: vec![],
             ordinary: WindowPrefs::default(),
             focused_workspace: None,
@@ -840,7 +867,9 @@ fn merge_settings(
             "bookmarks" | "text_bookmarks" | "spread_bookmarks" => Some("path"),
             "workspaces" | "custom_themes" => Some("id"),
             "favorites" => Some("name"),
-            "keys" | "light" | "dark" if b.len() == l.len() && l.len() == d.len() => {
+            "keys" | "light" | "dark" | "annotation_colors" | "picture_colors" | "pdf_colors"
+                if b.len() == l.len() && l.len() == d.len() =>
+            {
                 for (i, v) in l.iter().enumerate() {
                     merge_settings("", &b[i], v, &mut d[i]);
                 }
@@ -896,6 +925,41 @@ pub(crate) fn atomic_toml(value: &impl Serialize, path: &Path) -> Result<()> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brush_colors_preserve_legacy_ink_and_merge_per_slot() -> anyhow::Result<()> {
+        use crate::annotation::Color;
+        let base: AppConfig = toml::from_str("")?;
+        let original = base.brushes;
+        assert_eq!(
+            original.annotation_colors[..4],
+            Color::PRESETS.map(Color::rgb)
+        );
+        for named in Color::PRESETS {
+            assert_eq!(Color::from_rgb(named.rgb()), named);
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        base.save(&path)?;
+        let mut first = base.clone();
+        first.brushes.picture_colors[0] = 0;
+        first.brushes.annotation_colors[4] = 0x456abc;
+        let ink = Color::from_rgb(first.brushes.annotation_colors[4]);
+        first.merge_save(&base, &path)?;
+        let mut other = base.clone();
+        other.brushes.annotation_colors[0] = 0xffffff;
+        other.brushes.pdf_colors[1] = 0x554433;
+        other.merge_save(&base, &path)?;
+        let mut saved = AppConfig::load(&path)?;
+        assert_eq!(saved.brushes.picture_colors[0], 0);
+        assert_eq!(saved.brushes.annotation_colors[0], 0xffffff);
+        assert_eq!(saved.brushes.pdf_colors[1], 0x554433);
+        assert_eq!(saved.brushes.annotation_colors[4], ink.rgb());
+        saved.brushes = original;
+        assert_ne!(saved.brushes.annotation_colors[4], ink.rgb());
+        assert_eq!(ink.rgba().0, [0x45, 0x6a, 0xbc]);
+        Ok(())
+    }
+
     #[test]
     fn default_page_gap_preserves_explicit_seamless() -> anyhow::Result<()> {
         assert_eq!(WindowPrefs::default().page_gap, 12.);

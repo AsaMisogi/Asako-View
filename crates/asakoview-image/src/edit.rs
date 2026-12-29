@@ -3,6 +3,7 @@
 //! 也不需要为每次撤销保留几百 MB 的原图副本。
 mod draw;
 mod export;
+pub use draw::{text_size, text_stamp};
 pub use export::{
     Encoding, Format, SourceStamp, export, overwrite, overwrite_format, proof, suggested_name,
     suggested_name_with_suffix,
@@ -28,6 +29,8 @@ pub enum Op {
     Gaussian(Region, f32),
     Stroke(Vec<Pos>, u32, f32),
     Arrow(Region, u32, f32),
+    Rectangle(Region, u32, f32),
+    Ellipse(Region, u32, f32),
     Border(u32, f32),
     Text(Pos, String, u32, f32),
 }
@@ -58,6 +61,19 @@ fn area((w, h): Dimensions, [(x0, y0), (x1, y1)]: Region) -> Area {
 }
 
 impl Op {
+    /// 原位编辑文字需要回溯后续裁剪，使用与渲染一致的整数原点，避免连续裁剪后偏移。
+    pub fn crop_offset(&self, size: Dimensions) -> (u32, u32) {
+        if let Self::Crop(r) = self
+            && size.0 > 0
+            && size.1 > 0
+        {
+            let a = area(size, *r);
+            (a.x, a.y)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// 界面显示原件导出的实际尺寸，不能从低清预览反推，连续裁剪会积累误差。
     pub fn output_size(&self, size: Dimensions) -> Dimensions {
         match self {
@@ -95,6 +111,13 @@ pub fn render(mut pixels: RgbaImage, ops: &[Op]) -> Result<RgbaImage> {
             Op::Gaussian(r, s) => gaussian(&mut pixels, area((w, h), *r), scaled(*s)),
             Op::Stroke(points, rgb, s) => draw::line(&mut pixels, points, *rgb, scaled(*s), false)?,
             Op::Arrow(points, rgb, s) => draw::line(&mut pixels, points, *rgb, scaled(*s), true)?,
+            Op::Rectangle(r, rgb, s) | Op::Ellipse(r, rgb, s) => draw::outline(
+                &mut pixels,
+                *r,
+                *rgb,
+                scaled(*s),
+                matches!(op, Op::Ellipse(..)),
+            )?,
             Op::Border(rgb, s) => draw::border(&mut pixels, *rgb, scaled(*s).round() as u32),
             Op::Text(p, text, rgb, s) => draw::text(&mut pixels, *p, text, *rgb, scaled(*s))?,
         }

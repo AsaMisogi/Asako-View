@@ -72,6 +72,7 @@ pub(super) enum Action {
     Size(i8),
     Bold,
     Color([u8; 4], bool),
+    CustomColor(bool),
     Align,
     Cover,
     Format(PdfExportFormat),
@@ -447,26 +448,35 @@ impl WorkspaceWindow {
                 }
             }
             Menu::Color | Menu::Fill => {
-                for (name, c) in [
-                    (tr("黑色"), [24, 24, 24, 255]),
-                    (tr("白色"), [255; 4]),
-                    (tr("灰色"), [238, 238, 238, 255]),
-                    (tr("米色"), [255, 248, 225, 255]),
-                    (tr("蓝色"), [22, 92, 210, 255]),
-                    (tr("红色"), [209, 48, 59, 255]),
-                    (tr("绿色"), [26, 135, 89, 255]),
-                ] {
+                let defaults = config::BrushColors::default().pdf_colors;
+                let palette = app(cx).config.brushes.pdf_colors;
+                let names = [
+                    tr("黑色"),
+                    tr("白色"),
+                    tr("灰色"),
+                    tr("米色"),
+                    tr("蓝色"),
+                    tr("红色"),
+                    tr("绿色"),
+                    tr("自定义色"),
+                ];
+                for (i, color) in palette.into_iter().enumerate() {
+                    let custom = i + 1 == palette.len();
+                    let name = if custom || color == defaults[i] {
+                        names[i].to_owned()
+                    } else {
+                        format!("#{color:06X}")
+                    };
+                    let action = if custom {
+                        Action::CustomColor(menu == Menu::Fill)
+                    } else {
+                        Action::Color((color << 8 | 255).to_be_bytes(), menu == Menu::Fill)
+                    };
                     d = d.child(
-                        button(name, "", Action::Color(c, menu == Menu::Fill), false, cx)
+                        button(name, "", action, false, cx)
+                            .id(("pdf-color", i))
                             .justify_start()
-                            .child(
-                                div()
-                                    .size(px(17.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(t.line)
-                                    .bg(rgba(u32::from_be_bytes(c))),
-                            ),
+                            .child(overlays::brush::dot(color, custom, 17., t)),
                     );
                 }
             }
@@ -551,6 +561,10 @@ impl WorkspaceWindow {
             .child(d)
     }
 
+    pub(crate) fn set_pdf_color(&mut self, color: u32, fill: bool, w: &mut Window, cx: &mut Cx) {
+        self.pdf_action(Action::Color((color << 8 | 255).to_be_bytes(), fill), w, cx);
+    }
+
     fn pdf_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         use Action::*;
         let Some(book) = self.editing_pdf(cx) else {
@@ -582,6 +596,9 @@ impl WorkspaceWindow {
         }
         if e.active.as_ref().is_some_and(Active::composing) {
             return self.notify(tr("请先确认输入法候选词"), cx);
+        }
+        if let CustomColor(fill) = action {
+            return self.open_brush(overlays::brush::Target::Pdf(fill), w, cx);
         }
         if !matches!(
             action,

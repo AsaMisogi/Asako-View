@@ -543,6 +543,7 @@ pub enum Drag {
     FlowPan(TabId, Point<Pixels>),
     MarkdownMedia(text_view::media::Grab),
     FlowRail(flow_rail::Grab),
+    Grid(text_view::grid::Grab),
     Margin(Bounds<Pixels>),
     Pan(Point<Pixels>),
     Rail(rail::Grab),
@@ -688,6 +689,7 @@ pub struct WorkspaceWindow {
     pub spaces: workspaces::Manager,
     pub(crate) bench: overlays::workbench::Editor,
     pub(crate) studio: Option<overlays::studio::Draft>,
+    pub(crate) brush: Option<Box<overlays::brush::Draft>>,
     pub(crate) title_metrics: tabbar::TitleMetrics,
     pub recent_target: PathBuf,
     pub(crate) popup: overlays::context::MenuSession,
@@ -811,6 +813,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
         };
         // 复用真窗键盘环境，避免同一进程启动第二个 GPUI 消息循环。
         overlays::studio::exercise(&panel, w, cx)?;
+        overlays::brush::exercise(&panel, w, cx)?;
         keymap::exercise(&panel, w, cx)?;
         for standalone in [true, false] {
             panel.update(cx, |v, cx| {
@@ -1158,6 +1161,9 @@ fn build_view(
                 if let Some(d) = &mut this.studio {
                     d.end_drag();
                 }
+                if let Some(d) = &mut this.brush {
+                    d.dragging = None;
+                }
                 this.end_typing(cx);
                 this.cancel_interaction(cx);
                 this.finish_block(cx);
@@ -1226,6 +1232,7 @@ fn build_view(
             spaces: Default::default(),
             bench: Default::default(),
             studio: None,
+            brush: None,
             title_metrics: Default::default(),
             split: None,
             frame: Default::default(),
@@ -3058,6 +3065,7 @@ impl WorkspaceWindow {
             Pen => {
                 self.hand = false;
                 self.pen = !self.pen;
+                self.pen_style.erasing = false;
                 if let Some(id) = self.nav.reading() {
                     edit(cx, id).selection.clear();
                 }
@@ -3444,6 +3452,10 @@ impl WorkspaceWindow {
     ) {
         if app(cx).blocked() {
             return;
+        }
+        // 色盘的 HEX 输入优先于任何改键和下面的图片、PDF 文字编辑器。
+        if self.brush.is_some() && self.closing.is_none() {
+            return self.brush_key(e, w, cx);
         }
         // 录制和看图翻页都读取物理键。先于改键映射，避免把刚换掉的旧键再解释一次。
         if self.closing.is_none()
@@ -4102,25 +4114,6 @@ impl Render for WorkspaceWindow {
                     if let Some(badge) = self.zoom_badge(id, &v, &mut frame, cx) {
                         root = root.child(badge);
                     }
-                    if self.pen
-                        && !self.frame.bare
-                        && self.supports(Cmd::Pen, cx)
-                        && self.modal == Modal::None
-                    {
-                        let alpha = self.ui.tool_pop.value();
-                        root = root.child(
-                            self.ink_tools(cx)
-                                .absolute()
-                                .top(px(self.header(cx) + 12. + 5. * (1. - alpha)))
-                                .left(px(self.chrome.content.x + 12.))
-                                .opacity(alpha)
-                                .rounded(px(12.))
-                                .border_1()
-                                .border_color(t.line)
-                                .bg(t.elevated)
-                                .shadow_md(),
-                        );
-                    }
                 }
             } else {
                 self.ui.selection = Default::default();
@@ -4135,6 +4128,32 @@ impl Render for WorkspaceWindow {
                     ),
                 );
             }
+            // 单栏、左右或上下分栏共用一条手绘工具栏。只跟随活动文档，窄栏也保留全部色格。
+            if self.pen
+                && !self.frame.bare
+                && self.modal == Modal::None
+                && self.nav.reading().is_some()
+                && self.supports(Cmd::Pen, cx)
+            {
+                let alpha = self.ui.tool_pop.value();
+                let x = if self.split.is_some() {
+                    (self.active_left() + 12.).min((host.x + host.w - 370.).max(0.))
+                } else {
+                    self.chrome.content.x + 12.
+                };
+                root = root.child(
+                    self.ink_tools(cx)
+                        .absolute()
+                        .top(px(self.active_top(cx) + 12. + 5. * (1. - alpha)))
+                        .left(px(x))
+                        .opacity(alpha)
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.elevated)
+                        .shadow_md(),
+                );
+            }
             root = root.children(side_view).children(self.extension_bar(cx));
             if let Some(panel) = self.find_panel(w, cx) {
                 root = root.child(panel);
@@ -4147,6 +4166,9 @@ impl Render for WorkspaceWindow {
             root = root.children(self.drop_preview(w, cx));
         }
         let mut root = self.decorate(root, w, cx, &mut frame);
+        if self.brush.is_some() {
+            root = root.child(self.brush_dialog(w, cx));
+        }
         if self.pdf_drag > 0 {
             root = root.child(
                 row()

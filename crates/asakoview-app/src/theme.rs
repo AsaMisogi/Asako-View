@@ -581,7 +581,14 @@ impl WorkspaceWindow {
     }
     pub fn glyph(&self, id: IconId, n: f32, on: bool, color: Rgba, cx: &App) -> Div {
         let pose = self.ui.icons.borrow_mut().pose(id, on);
-        self.paint_glyph(id, n, pose, color, colors(cx, self.preferences(cx)).accent)
+        self.paint_glyph(
+            id,
+            n,
+            pose,
+            color,
+            colors(cx, self.preferences(cx)).accent,
+            cx,
+        )
     }
     pub fn paint_glyph(
         &self,
@@ -590,8 +597,13 @@ impl WorkspaceWindow {
         pose: anim::Pose,
         color: Rgba,
         accent: Rgba,
+        cx: &App,
     ) -> Div {
-        let pen = rgba(annotations::tint(self.pen_style.color, 255));
+        let pen = if id.1 == "ink" {
+            rgb(app(cx).config.brushes.annotation_colors[self.pen_style.slot])
+        } else {
+            color
+        };
         icons::paint(id.1, n, pose, id.0 == "system", color, accent, pen)
     }
     pub fn button(
@@ -642,7 +654,7 @@ impl WorkspaceWindow {
             })
             .active(move |s| s.bg(t.line));
         self.icon_events(button, id, cx)
-            .child(self.paint_glyph(id, 17., pose, color, t.accent))
+            .child(self.paint_glyph(id, 17., pose, color, t.accent, cx))
             .role(gpui::Role::Button)
             .aria_label(hint)
             .when(id.0 != "selection", |d| {

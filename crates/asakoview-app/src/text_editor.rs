@@ -446,6 +446,11 @@ fn changed(
         let b = f.display(s.mode);
         let range = &range;
         s.structured.hits.clear();
+        s.structured.grid.stats = None;
+        // 退出筛选会重新显示隐藏记录，收起旧矩形以免下一次删除意外波及它们。
+        if s.structured.filtered {
+            s.structured.grid.anchor = None;
+        }
         s.structured.filtered = false;
         s.structured.matched_rows.clear();
         if !grid || editor != Some(other) {
@@ -479,18 +484,19 @@ fn changed(
             }
             s.flow.reveal = s.editable();
         }
-        if grid
-            && s.mode == ViewMode::Reading
-            && let Some(t) = &f.preview.table
-        {
-            if editor == Some(other) {
+        if s.mode == ViewMode::Reading && s.grid() {
+            // 网格事务即使跨行也不能把活动格跳到末行。源码改写或其他分栏的
+            // 修改可能使原选区失效，按新的正文坐标重新定位，不留越界的矩形。
+            if grid && editor == Some(other) {
                 let (i, j) = s.structured.cell;
-                s.structured.cell = (i.min(t.rows.len() - 1), j.min(t.columns - 1));
-                let (i, j) = s.structured.cell;
-                s.flow.move_to(t.cell(f.buf.text(), i, j).start, false);
+                if let Some(t) = &f.preview.table {
+                    s.structured.cell = (i.min(t.rows.len() - 1), j.min(t.columns - 1));
+                }
+                s.flow
+                    .move_to(text_view::grid::span(&f, s.structured.cell).start, false);
                 s.flow.reveal = true;
             } else {
-                s.structured.cell = t.position(f.buf.text(), s.flow.head);
+                s.sync_structure(false);
             }
         }
         let list = &s.flow.list;
@@ -652,9 +658,27 @@ pub fn grid_edit(id: TabId, parts: asakoview_text::delimited::Parts, typing: boo
     let file = s.file.clone();
     let mut borrow = file.borrow_mut();
     let f = &mut *borrow;
-    let Some(table) = &mut f.preview.table else {
+    if f.kind == DocumentKind::Workbook {
+        let Some(sheet) = f.office.as_ref().and_then(|b| b.sheet(row)) else {
+            return;
+        };
+        // 每个片段只能替换本表、一行内的等列数内容，不能损坏后续行的结构。
+        if sheet.protected()
+            || parts.iter().any(|(range, value)| {
+                let i = f.buf.line_of(range.start);
+                i < sheet.start
+                    || i >= sheet.start + sheet.rows.len()
+                    || f.buf.line_of(range.end) != i
+                    || value.contains(['\n', '\r'])
+                    || f.buf.text()[range.clone()].matches('\t').count()
+                        != value.matches('\t').count()
+            })
+        {
+            return;
+        }
+    } else if f.preview.table.is_none() {
         return;
-    };
+    }
     let range = parts[0].0.start..parts.last().unwrap().0.end;
     let before = f.buf.text().len();
     let ok = if typing {
@@ -668,11 +692,16 @@ pub fn grid_edit(id: TabId, parts: asakoview_text::delimited::Parts, typing: boo
     f.parse = None;
     f.last_typing = None;
     let added = f.buf.text().len() - (before - range.len());
-    let table = Arc::make_mut(table);
-    if typing {
-        table.edited(f.buf.text(), row, range.len(), added);
-    } else {
-        *table = asakoview_text::delimited::Table::parse(f.buf.text(), table.sep);
+    if let Some(table) = f.preview.table.as_mut() {
+        let table = Arc::make_mut(table);
+        if typing {
+            table.edited(f.buf.text(), row, range.len(), added);
+        } else {
+            *table = asakoview_text::delimited::Table::parse(f.buf.text(), table.sep);
+        }
+    } else if let Some(book) = &f.office {
+        // 工作表顺序和行数固定，无需在每个按键之后重新解析整本工作簿。
+        f.preview.office_outline(book, &f.buf);
     }
     f.preview.revision = f.buf.revision();
     drop(borrow);

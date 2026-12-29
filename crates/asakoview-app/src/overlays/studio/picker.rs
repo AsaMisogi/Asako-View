@@ -97,6 +97,14 @@ impl Hsv {
 }
 
 impl WorkspaceWindow {
+    // 两处色盘互斥，拖动只送到打开的那一处。共用同一套捕获逻辑，拖出色面也能到达纯黑或纯白。
+    fn picking(&self, hue: bool) -> bool {
+        self.brush.as_ref().is_some_and(|d| d.dragging == Some(hue))
+            || self
+                .studio
+                .as_ref()
+                .is_some_and(|d| d.dragging == Some(hue))
+    }
     fn pick(
         &mut self,
         hue: bool,
@@ -105,6 +113,11 @@ impl WorkspaceWindow {
         start: bool,
         cx: &mut Cx,
     ) {
+        let x = ((point.x - b.left()) / b.size.width).clamp(0., 1.);
+        let y = ((point.y - b.top()) / b.size.height).clamp(0., 1.);
+        if self.brush.is_some() {
+            return self.pick_brush(hue, x, y, start, cx);
+        }
         let Some(d) = self.studio.as_mut() else {
             return;
         };
@@ -118,20 +131,13 @@ impl WorkspaceWindow {
         if d.dragging != Some(hue) {
             return;
         }
-        let x = ((point.x - b.left()) / b.size.width).clamp(0., 1.);
-        if hue {
-            d.hsv.h = x;
-        } else {
-            d.hsv.s = x;
-            d.hsv.v = 1. - ((point.y - b.top()) / b.size.height).clamp(0., 1.);
-        }
+        d.hsv.set(hue, x, y);
         d.change(d.hsv.rgb());
         self.preview_studio(cx);
     }
-    fn plane(&self, hue: bool, d: &Draft, cx: &Cx) -> Div {
+    pub(in crate::overlays) fn color_plane(&self, hue: bool, hsv: Hsv, cx: &Cx) -> Div {
         let view = cx.weak_entity();
-        let hsv = d.hsv;
-        let dragging = d.dragging == Some(hue);
+        let dragging = self.picking(hue);
         let pad = gpui::canvas(
             |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
             move |b, hit, w, _| {
@@ -153,11 +159,7 @@ impl WorkspaceWindow {
                     if phase.capture()
                         && e.pressed_button == Some(MouseButton::Left)
                         && (dragging
-                            || target
-                                .read_with(cx, |v, _| {
-                                    v.studio.as_ref().is_some_and(|d| d.dragging == Some(hue))
-                                })
-                                .unwrap_or(false))
+                            || target.read_with(cx, |v, _| v.picking(hue)).unwrap_or(false))
                     {
                         let _ = target.update(cx, |v, cx| v.pick(hue, b, e.position, false, cx));
                         cx.stop_propagation();
@@ -166,15 +168,14 @@ impl WorkspaceWindow {
                 w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
                     if phase.capture()
                         && e.button == MouseButton::Left
-                        && view
-                            .read_with(cx, |v, _| {
-                                v.studio.as_ref().is_some_and(|d| d.dragging == Some(hue))
-                            })
-                            .unwrap_or(false)
+                        && view.read_with(cx, |v, _| v.picking(hue)).unwrap_or(false)
                     {
                         let _ = view.update(cx, |v, cx| {
                             v.pick(hue, b, e.position, false, cx);
                             if let Some(d) = &mut v.studio {
+                                d.dragging = None;
+                            }
+                            if let Some(d) = &mut v.brush {
                                 d.dragging = None;
                             }
                         });
@@ -189,7 +190,8 @@ impl WorkspaceWindow {
             .w_full()
             .h(px(if hue { 18. } else { 143. }))
             .rounded(px(8.))
-            .overflow_hidden()
+            // 画笔弹窗留有 16px 内边距，容纳纯黑/白及色相端点的完整游标。
+            .when(self.brush.is_none(), |d| d.overflow_hidden())
             .cursor_pointer()
             .child(pad)
     }
@@ -234,8 +236,8 @@ impl WorkspaceWindow {
         }
         col()
             .gap(px(10.))
-            .child(self.plane(false, d, cx))
-            .child(self.plane(true, d, cx))
+            .child(self.color_plane(false, d.hsv, cx))
+            .child(self.color_plane(true, d.hsv, cx))
             .child(dots)
     }
 }

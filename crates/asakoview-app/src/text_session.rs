@@ -841,6 +841,8 @@ pub struct StructuredState {
     pub projection: Projection,
     pub hits: Vec<usize>,
     pub cell: (usize, usize),
+    /// 矩形选区、滚动余量与显示偏好只属于本视图，绝不写入文件。
+    pub grid: text_view::grid::State,
     pub header: bool,
     /// 过滤只投影原始逻辑行号，绝不构造一份过滤后的 CSV 正文。
     pub filtered: bool,
@@ -913,12 +915,24 @@ impl TextSession {
         self.mode == ViewMode::Reading && self.file.borrow().rich.structured()
     }
     pub fn grid(&self) -> bool {
-        self.mode == ViewMode::Reading && self.file.borrow().preview.table.is_some()
+        let f = self.file.borrow();
+        self.mode == ViewMode::Reading
+            && (f.preview.table.is_some() || f.kind == DocumentKind::Workbook)
     }
     /// 双向定位永远以源码 head 为基准；投影索引不进入书签和历史。
     pub fn sync_structure(&mut self, rebuild: bool) {
         let f = self.file.borrow();
-        if self.mode != ViewMode::Reading || !f.rich.structured() {
+        if self.mode != ViewMode::Reading {
+            return;
+        }
+        self.structured.grid.anchor = None;
+        self.structured.grid.stats = None;
+        if f.kind == DocumentKind::Workbook {
+            self.structured.cell = text_view::office::position(&f.buf, self.flow.head);
+            self.flow.reveal = true;
+            return;
+        }
+        if !f.rich.structured() {
             return;
         }
         if let Some(table) = &f.preview.table {
@@ -1022,13 +1036,20 @@ impl TextSession {
                     .start,
             );
         }
+        if let Some(sheet) = f.office.as_ref().and_then(|book| book.sheet(row)) {
+            return Some(
+                text_view::grid::span(f, (row, self.first_col.min(sheet.cols.len() - 1))).start,
+            );
+        }
         let doc = f.preview.tree.as_ref()?;
         let i = self.structured.projection.node_at(doc, row)?;
         Some(doc.nodes.get(i)?.source_span.start)
     }
     pub fn top(&self, f: &TextFile) -> usize {
         let i = self.flow.list.logical_scroll_top().item_ix;
-        if self.mode == ViewMode::Reading && f.rich.structured() {
+        if self.mode == ViewMode::Reading
+            && (f.rich.structured() || f.kind == DocumentKind::Workbook)
+        {
             // 用户只滚动、没有点击时，记住已滚到的屏，而不是永远回到初始 A1 或根节点。
             let selected = self.item(f, self.flow.head);
             let viewport = self.flow.list.viewport_bounds();
@@ -1037,7 +1058,7 @@ impl TextSession {
                 .list
                 .bounds_for_item(selected)
                 .is_some_and(|b| b.bottom() > viewport.top() && b.top() < viewport.bottom());
-            if !visible
+            if (!visible || self.structured.cell.1 < self.first_col)
                 && !self.flow.reveal
                 && viewport.size.height > px(0.)
                 && let Some(byte) = self.structure_byte(f, i)
@@ -1089,9 +1110,11 @@ impl TextSession {
     pub fn selected(&self) -> String {
         let f = self.file.borrow();
         if self.mode == ViewMode::Reading {
-            if let Some(table) = &f.preview.table {
-                let (i, j) = self.structured.cell;
-                return Table::value(&f.buf.text()[table.cell(f.buf.text(), i, j)]).into_owned();
+            if self.grid() {
+                if self.rectangle(&f).single() {
+                    return text_view::grid::value(&f, self.structured.cell).into_owned();
+                }
+                return self.grid_text(&f).unwrap_or_default();
             }
             if let Some(doc) = &f.preview.tree {
                 return doc.value(f.buf.text(), doc.at(self.flow.head)).into_owned();
@@ -1132,6 +1155,7 @@ impl TextSession {
     }
     pub fn bind_inline(&mut self, f: &TextFile) {
         if f.native_ebook()
+            || f.kind == DocumentKind::Workbook
             || f.rich.visual()
             || f.rich.structured()
             || self.mode != ViewMode::Reading

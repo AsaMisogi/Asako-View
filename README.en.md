@@ -115,9 +115,10 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
   <img src="docs/media/demo-pdf-zoom.gif" alt="Smooth PDF page scrolling and cursor-anchored zoom demonstration" width="90%" />
 </p>
 
+- **PDF clarity**: At 50–400% zoom, text and lines render at the display’s pixel density once zooming stops.
 - **Native PDF Editing & Page Organization**: Click **Edit** in the PDF toolbar to enter the lightweight inline editing mode — edit or rebuild original text with automatic system font subsetting (or explicit cover-edit on scanned pages), add multi-line text boxes with full CJK IME support, insert blank/external PDF/image pages, duplicate, rotate, reorder, or delete pages, with full undo/redo and atomic save verification.
 - **7-Format Export**: Save or split selected pages as **PDF**, render high-DPI **PNG / JPEG / WebP** (150/200/300 DPI), or export to **TXT**, structured **Markdown (`.md`)**, and **Word (`.docx`)**.
-- **Complete annotation toolkit**: Select text to add **4-color highlights (Amber / Sage / Sky / Rose), underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (4 colors × 3 stroke widths, works on scanned PDFs too).
+- **Complete annotation toolkit**: Select text to add **highlights, underline, strikethrough, and sticky notes**; press **`P`** for **freehand ink** (three stroke widths, including on scans). Click **Eraser** and drag across strokes to remove them. One `Ctrl+Z` restores the whole gesture. Edit presets and custom colors for annotations, image tools and PDF editing in **Settings → Reading → Pen colors (global)**.
 - **Undo and redo**: On a PDF page, press `Ctrl+Z` to undo or `Ctrl+Y` / `Ctrl+Shift+Z` to redo. Each PDF keeps its own history while open, even after saving. Press `Ctrl+S` again to apply an undo to the file on disk.
 - **Sidebar & dual navigation rail**: Browse table of contents, page thumbnails, and annotations on the left; switch the right rail between a slim scrollbar and a thumbnail minimap with orange search ticks and colored annotation markers.
 - **Safe write-back & text extraction**: Annotations save continuously to a local notebook without modifying the source PDF; press `Ctrl+S` to write back atomically (with zero flicker) or `Ctrl+Shift+S` to save an annotated copy. Press `Ctrl+E` to inspect extracted page text and export `.txt` in the background.
@@ -153,7 +154,7 @@ Multi-frame **GIF, animated WebP, and APNG** files automatically reveal an **ani
 
 Right-click images in Windows File Explorer to choose **Edit with AsakoView** or **Batch edit with AsakoView** (configurable in **Settings → File types** as direct top-level items, a submenu, or disabled).
 
-- **Single-image editor (`Ctrl+E` by default)**: Crop, rotate, flip, draw with pen/arrows, apply mosaic/Gaussian blur, place multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
+- **Single-image editor (`Ctrl+E` by default)**: Crop, rotate, flip, draw with a pen, arrows, lines, rectangles and ellipses, apply mosaic/Gaussian blur, place and reposition multi-line text (with automatic font fallback) and inner borders, pan with `Space + Left-drag` or middle-drag, and export copies as PNG, JPEG, WebP, TIFF, or BMP.
 - **External editor**: Choose an app's `.exe` under **Settings → System → External image editor (global)**. Click its button in the single-image editor to open the original file, without any unexported edits. To go straight to that app, set **Ctrl+E for images** to **External editor**. In the viewer, `Ctrl+S` still opens the built-in editor.
 - **Batch editor**: Opens in an independent window. Check files (`Shift+Click` range select), inspect per-image crops, preview encoded output and file size with real-time quality/lossless adjustment, configure folders, prefixes/suffixes, and sequential numbering, track per-file progress, and retry only failed or unfinished items in one click. Defaults to non-destructive copies; in-place overwrite requires explicit re-confirmation.
 
@@ -209,6 +210,7 @@ Use **`Ctrl+E`** to switch views and **`Ctrl+S`** to save. Switching alone leave
   <img src="docs/media/10-ebook-comic.png" alt="An EPUB on the left and a CBZ collection on the right" width="96%" />
 </p>
 
+- **XLSX, CSV and TSV**: Drag to select a range, click row numbers or column letters, or extend with Shift and the arrow keys. Use the bottom scrollbar or Shift + wheel to move sideways. Press `F2` to edit, `Delete` to clear, and `Ctrl+S` to save. **Σ Statistics** shows the count, sum and average of numeric values.
 - **Word & Excel without Microsoft Office**: Open, lightly edit, and safely save `.docx` documents and multi-sheet `.xlsx` workbooks (sheet tabs, `Tab`/`Enter` grid navigation, multi-cell paste, formulas, and conflict checking while preserving untouched archive parts). Legacy `.doc` / `.xls` files can be imported when local Office converters are present.
 
 <p align="center">
@@ -242,7 +244,7 @@ In Settings (`Ctrl+,`), customize four font roles with bilingual font search, ad
 - **Local plugins**: Import a plugin folder or ZIP and enable it when ready. Uninstall removes the installed copy, keeping the original and separately stored plugin data. Click the puzzle icon to fold the bar, right-click to manage it, or choose always visible, hidden, hover or hide when empty.
 - **Plugin updates**: Check one plugin or click **Check all** from either Local plugins or Marketplace. Confirm a newer marketplace version, or choose **Import update** for a local folder or ZIP. Importing a newer package with the same ID replaces the installed copy and keeps separate data. Verify the source and re-enable the plugin.
 - **[Plugin development and discovery](docs/PLUGINS.md)**: Paste a public GitHub repository or discover projects tagged `asakoview-plugin`. Marketplace installs and new API 2 plugins start disabled. Views can access the network. Rhai scripts run with your Windows account's permissions, including file and process access. Only enable trusted plugins; use `--safe-mode` to skip them at startup.
-- **Windows File Associations**: Register Open-with entries by Common (13), Category, or All (331 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click. Note: Windows 11 modern context menu items require the Explorer extension from the installer (otherwise Explorer falls back to the classic menu).
+- **Windows File Associations**: Nine distinct file icons identify PDFs, images, spreadsheets and more. Register Open-with entries by Common (13), Category, or All (331 extensions), jump directly to Windows Default Apps to confirm defaults, and revoke cleanly in one click. Note: Windows 11 modern context menu items require the Explorer extension from the installer (otherwise Explorer falls back to the classic menu).
 - **Signed Updates & `.asakoviewbak` Backups**: Automatic background update check on startup with clear Home & Titlebar **View update** buttons that jump straight to Settings → About (optional, never auto-downloads or installs without approval), selectable Mirror / GitHub download routes, signed BSDIFF delta updates with rollback support, and one-click backup/restore of your settings, annotations, and plugins.
 
 </details>

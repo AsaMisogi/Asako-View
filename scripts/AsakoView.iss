@@ -38,7 +38,8 @@ WizardSmallImageFile=..\assets\icon.png
 WizardSmallImageFileDynamicDark=..\assets\icon.png
 WizardBackColor=#FFFFFF
 WizardBackColorDynamicDark=#222131
-Compression=lzma2/fast
+; 只在制包时多做压缩，不改变安装后的程序和运行方式。
+Compression=lzma2/normal
 SolidCompression=yes
 ; 不把阅读器和右键宿主交给系统统一关闭，也不安排下次开机替换文件。
 CloseApplications=no

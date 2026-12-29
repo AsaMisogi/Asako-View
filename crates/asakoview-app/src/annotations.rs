@@ -4,7 +4,6 @@ use super::*;
 use asakoview_core::annotation::{
     Annotation, Color, Edit, LocalMark, Mark, NativeLayer, Notebook, UndoRedoStack,
 };
-use gpui::Rgba;
 use std::{
     sync::{
         Mutex,
@@ -352,6 +351,23 @@ impl Notes {
         note: Option<(Option<u64>, String)>,
         insert: Option<Annotation>,
     ) -> anyhow::Result<()> {
+        self.apply_change(s, action, note, insert, None)
+    }
+    /// 一次擦除不按笔分别 Delete：一次拖动只占一个撤销点，侧写失败时也不会只删一半。
+    pub fn erase_ink(&mut self, s: &DocumentSession, ids: &HashSet<u64>) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.apply_change(s, Annotate::Save, None, None, Some(ids))
+    }
+    fn apply_change(
+        &mut self,
+        s: &DocumentSession,
+        action: Annotate,
+        note: Option<(Option<u64>, String)>,
+        insert: Option<Annotation>,
+        erase: Option<&HashSet<u64>>,
+    ) -> anyhow::Result<()> {
         use Annotate::*;
         anyhow::ensure!(s.capabilities().canvas_annotations, tr("演示文稿为只读"));
         anyhow::ensure!(
@@ -382,7 +398,20 @@ impl Notes {
         if h.baseline.is_none() && clean {
             h.baseline = Some(items.clone());
         }
-        let edit = if let Some(mut a) = insert {
+        let edit = if let Some(ids) = erase {
+            // 以提交时仍存在的墨迹为准，不复活别的视图已删掉的笔画。
+            let before: Vec<_> = items
+                .iter()
+                .filter(|m| {
+                    matches!(m.annotation.mark, Mark::Ink { .. }) && ids.contains(&m.annotation.id)
+                })
+                .cloned()
+                .collect();
+            (!before.is_empty()).then_some(Edit {
+                before,
+                after: vec![],
+            })
+        } else if let Some(mut a) = insert {
             h.next = next_id(h.next, items);
             a.id = h.next;
             let excerpt = if let Mark::Ink { width, .. } = a.mark {
@@ -513,20 +542,22 @@ impl Notes {
 }
 
 /// 浮条、右键色样及键盘子菜单共享颜色次序和翻译。
-pub(crate) fn highlight_colors() -> [(Color, &'static str); 4] {
-    [
-        (Color::Amber, tr("琥珀金")),
-        (Color::Sage, tr("青苔绿")),
-        (Color::Sky, tr("晴空蓝")),
-        (Color::Rose, tr("珊瑚粉")),
-    ]
+pub(crate) fn color_name(i: usize, value: u32) -> String {
+    match Color::PRESETS.get(i) {
+        Some(color) if color.rgb() == value => {
+            [tr("琥珀金"), tr("青苔绿"), tr("晴空蓝"), tr("珊瑚粉")][i].into()
+        }
+        Some(_) => format!("#{value:06X}"),
+        None => format!("{} · #{value:06X}", tr("自定义色")),
+    }
 }
 
 pub fn swatches(_view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
     let mut tools = row();
-    for (i, (color, name)) in highlight_colors().into_iter().enumerate() {
-        let fill: Rgba = rgba(tint(color, 255));
+    let colors = app(cx).config.brushes.annotation_colors;
+    for (i, color) in colors.into_iter().enumerate() {
+        let custom = i + 1 == colors.len();
         tools = tools.child(
             row()
                 .id(("swatch", i))
@@ -539,11 +570,25 @@ pub fn swatches(_view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.canvas))
                 .active(move |s| s.bg(t.line))
-                .child(div().size(px(14.)).bg(fill).rounded_full())
-                .tooltip(move |_, cx| cx.new(|_| Tip::text(trf!("高亮 · {name}", [name]))).into())
+                .child(overlays::brush::dot(color, custom, 15., t))
+                .tooltip(move |_, cx| {
+                    let name = color_name(i, color);
+                    cx.new(|_| Tip::text(trf!("高亮 · {name}", [name]))).into()
+                })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    this.act(Cmd::Mark(Annotate::Highlight(color)), w, cx)
+                    if custom {
+                        if matches!(this.modal, Modal::Bars(_)) {
+                            this.close_popup(cx);
+                        }
+                        this.open_brush(overlays::brush::Target::Highlight, w, cx);
+                    } else {
+                        this.act(
+                            Cmd::Mark(Annotate::Highlight(Color::from_rgb(color))),
+                            w,
+                            cx,
+                        );
+                    }
                 })),
         );
     }
@@ -905,7 +950,7 @@ impl WorkspaceWindow {
         let width = if note {
             336.
         } else if caps.canvas_annotations {
-            284. + extra
+            307. + extra
         } else {
             84. + extra
         };
@@ -1412,6 +1457,43 @@ mod persistence {
         )
     }
 
+    #[test]
+    fn erase_only_ink_as_one_persisted_edit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notes::load(path.clone());
+        let s = test_session();
+        add(&mut notes, &s)?;
+        notes.commit(
+            &s,
+            Annotate::Save,
+            None,
+            Some(Annotation {
+                id: 0,
+                page: 1,
+                color: Color::Rose,
+                mark: Mark::Note {
+                    position: (42., 12.),
+                    text: "不能擦掉".into(),
+                },
+            }),
+        )?;
+        add(&mut notes, &s)?;
+        let original = notes.list(&s.meta).to_vec();
+        let ids = original.iter().map(|m| m.annotation.id).collect();
+        notes.erase_ink(&s, &ids)?;
+        assert_eq!(notes.list(&s.meta), &original[1..2]);
+        let revision = notes.revision;
+        notes.erase_ink(&s, &ids)?;
+        assert_eq!(notes.revision, revision);
+        notes.commit(&s, Annotate::Undo, None, None)?;
+        assert_eq!(notes.list(&s.meta), original);
+        notes.commit(&s, Annotate::Redo, None, None)?;
+        assert_eq!(notes.list(&s.meta), &original[1..2]);
+        notes.shutdown();
+        assert_eq!(Notebook::load(&path)?, notes.notebook);
+        Ok(())
+    }
     #[test]
     fn memory_only_edit_blocks_real_exit_not_ordinary_save() -> anyhow::Result<()> {
         let mut notes = Notes::default();

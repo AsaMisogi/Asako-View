@@ -47,7 +47,7 @@ impl TabEntry {
             s.remember_jump();
             s.flow.index = n;
             s.flow.move_to(from, false);
-            if s.structured() {
+            if s.structured() || s.grid() {
                 s.end_cell();
                 s.sync_structure(false);
                 let count = s.count(&s.file.borrow());
@@ -62,7 +62,7 @@ impl TabEntry {
                 offset_in_item: -(list.viewport_bounds().size.height * 0.25).min(px(128.)),
             });
             // 结构命中的末尾可能恰好是下个节点的起点；始终按起点选中。
-            if !s.structured() {
+            if !s.structured() && !s.grid() {
                 s.flow.head = to;
             }
             s.flow.reveal = true;
@@ -294,7 +294,7 @@ impl WorkspaceWindow {
                     s.flow.pending = None;
                     s.flow.hit_items = items;
                     s.structured.hits = structured_hits;
-                    if s.grid() {
+                    if s.grid() && s.structured() {
                         s.structured.matched_rows = std::mem::take(&mut s.flow.hit_items);
                         s.refresh_grid();
                     }

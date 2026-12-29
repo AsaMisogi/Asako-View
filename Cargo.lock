@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-app"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-core"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-image"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-office"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-pdf"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-plugin"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-shell"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "asakoview-core",
  "windows 0.62.2",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-text"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "asakoview-core",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "asakoview-update"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "embed-resource",

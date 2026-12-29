@@ -320,6 +320,7 @@ struct Check {
     since: Instant,
     geometry: [Bounds<Pixels>; 2],
     palette_top: Pixels,
+    ink_origin: Point<Pixels>,
     bookmark: Option<Bookmark>,
     transfer: Option<(TabId, Arc<DocumentMetadata>, ViewportState, Key, Image)>,
 }
@@ -336,6 +337,7 @@ pub fn run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<bool>>
         since: now,
         geometry: Default::default(),
         palette_top: px(0.),
+        ink_origin: Point::default(),
         bookmark: None,
         transfer: None,
     };
@@ -1858,7 +1860,7 @@ impl Check {
         let active = self.root.read(cx).nav.active.unwrap();
         let region = self.root.read(cx).probes[TAB_DRAG].get();
         ensure!(
-            region.size.width == px(64.)
+            region.size.width == px(80.)
                 && self
                     .root
                     .read(cx)
@@ -2744,8 +2746,11 @@ impl Check {
             }
             6 => {
                 ensure!(
-                    root.header(cx) == 36. && root.clean && app(cx).config.hud.visible(root.clean),
-                    "固定显隐未覆盖 F11"
+                    root.header(cx) == 36.
+                        && root.preferences(cx).bars_collapsed
+                        && !root.hud_visible(cx)
+                        && root.preferences(cx).hud == BarPolicy::Shown,
+                    "F11 应临时收起两栏并保留固定显示的偏好"
                 );
                 if !s
                     .painted
@@ -2971,10 +2976,26 @@ impl Check {
                 if s.motion.is_some() {
                     return Ok(false);
                 }
-                let p = point(
-                    w.viewport_size().width * 0.5,
-                    w.viewport_size().height * 0.5,
+                // 任意长书的页面比例不同，窗口中心可能落在页缝。取实际可见纸面上的空位。
+                ensure!(
+                    root.pen && root.modal == Modal::None,
+                    "手绘未激活或仍有弹层"
                 );
+                let (x, y) = s
+                    .pages(&s.view)
+                    .find_map(|page| {
+                        let r = canvas::relative(&s.layout, page, &s.view);
+                        let left = r.x.max(0.);
+                        let top = r.y.max(60.);
+                        let right = (r.x + r.width).min(s.dimensions.0);
+                        let bottom = (r.y + r.height).min(s.dimensions.1);
+                        (right - left > 150. && bottom - top > 60.)
+                            .then_some(((left + right) * 0.5 - 32., (top + bottom) * 0.5))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("纸面不足以绘制测试笔迹"))?;
+                let (ox, oy) = root.local(point(px(0.), px(0.)), cx);
+                let p = point(px((x - ox) as f32), px((y - oy) as f32));
+                self.ink_origin = p;
                 let button = MouseButton::Left;
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
@@ -3000,10 +3021,7 @@ impl Check {
                 self.stage = 14;
             }
             14 => {
-                let position = point(
-                    w.viewport_size().width * 0.5 + px(64.),
-                    w.viewport_size().height * 0.5,
-                );
+                let position = self.ink_origin + point(px(64.), px(0.));
                 w.dispatch_event(
                     PlatformInput::MouseUp(MouseUpEvent {
                         position,
@@ -3054,6 +3072,31 @@ impl Check {
                     doc(cx, id).draft.is_none() && app(cx).notes.list(&meta).len() == 2,
                     "丢失抬键后笔迹未提交"
                 );
+                // 通过浮条点击橡皮，快速划过两笔；Esc 取消不入栈，同一手势只需一次撤销。
+                let root = self.root.read(cx);
+                let eraser = point(
+                    px(root.chrome.content.x + 295.),
+                    px(root.active_top(cx) + 28.),
+                );
+                click(w, cx, eraser);
+                ensure!(self.root.read(cx).pen_style.erasing, "橡皮擦按钮未命中");
+                press(w, cx, position, MouseButton::Left, 1);
+                shortcut(w, cx, "escape");
+                release(w, cx, position, 1);
+                ensure!(app(cx).notes.list(&meta).len() == 2, "取消擦除误删笔迹");
+                press(
+                    w,
+                    cx,
+                    position - point(px(64.), px(0.)),
+                    MouseButton::Left,
+                    1,
+                );
+                release(w, cx, position, 1);
+                ensure!(app(cx).notes.list(&meta).is_empty(), "连续擦除漏笔");
+                shortcut(w, cx, "ctrl-z");
+                ensure!(app(cx).notes.list(&meta).len() == 2, "一次撤销未恢复两笔");
+                click(w, cx, eraser);
+                ensure!(!self.root.read(cx).pen_style.erasing);
                 shortcut(w, cx, "ctrl-z");
                 ensure!(app(cx).notes.list(&meta).len() == 1);
                 w.dispatch_event(
@@ -3882,11 +3925,13 @@ impl Check {
                     this.act(Cmd::Minimap, w, cx);
                     this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
                 });
-                w.resize(size(px(660.), px(470.)));
+                // 268 侧栏 + 306 纸面 + 86 缩略图轨 + 38 扩展栏。按纸面宽度判定，
+                // 避免取到动画中途的探针；低于 284 时紧凑底栏本来就没有收起键。
+                w.resize(size(px(698.), px(470.)));
                 self.stage = 88;
             }
             88 => {
-                if w.viewport_size() != size(px(660.), px(470.))
+                if root.chrome.content.w != 306.
                     || root.sidebar_width() != 268.
                     || root.rail_width() != 86.
                     || root.hud_state.opacity() != 1.
@@ -3896,8 +3941,8 @@ impl Check {
                 let collapse = root.probes[COLLAPSE].get();
                 ensure!(
                     collapse.size.width > px(20.)
-                        && collapse.right() <= px(574.)
-                        && collapse.left() > px(268.),
+                        && collapse.right() <= root.chrome.content.bounds().right()
+                        && collapse.left() > root.chrome.content.bounds().left(),
                     "窄窗收起键越界 {collapse:?}"
                 );
                 // 真实命中当前页及总页数。连续两个滚动包不等过渡结束，仍从目标组累计。
@@ -3918,8 +3963,28 @@ impl Check {
                 );
                 shortcut(w, cx, "escape");
                 println!("PDF 页码滚轮 · 窄窗、双页、连续及合并滚动和输入框保护通过");
+                self.stage = 188;
+            }
+            188 => {
+                // 跳页框关闭后等翻页及底栏动画收尾，按最终命中树点击收起键。
+                ensure!(root.modal == Modal::None, "Esc 未关闭跳页框");
+                if s.motion.is_some()
+                    || root.hud_state.opacity() != 1.
+                    || root.ui.overlay.value() > 0.
+                {
+                    return Ok(false);
+                }
+                let collapse = root.probes[COLLAPSE].get();
+                hover(w, cx, collapse.center());
                 click(w, cx, collapse.center());
-                ensure!(self.root.read(cx).hud_state.dismissed);
+                let after = self.root.read(cx);
+                ensure!(
+                    after.hud_state.dismissed,
+                    "未收起底栏：{collapse:?}，弹层 {:?}，提示 {:?}，内容 {:?}",
+                    after.modal,
+                    after.toast.as_ref().map(|t| &t.message),
+                    after.chrome.content.bounds()
+                );
                 shortcut(w, cx, "ctrl-g");
                 ensure!(
                     !self.root.read(cx).hud_state.dismissed
@@ -4059,6 +4124,13 @@ impl Check {
                 let mut total = 0;
                 let mut ready = true;
                 for pane in panes {
+                    // 拖动分栏后，暂用的倍率档可能已画满，但精确像素帧还在等待落定。
+                    // 只有两个视口都交付最终倍率，才开始统计静止的连续 12 帧。
+                    let z = pane.view.zoom();
+                    if (0.5..=4.).contains(&z) {
+                        ready &= pane.raster_target.levels().last()
+                            == Some(Level::device(z * pane.dimensions.2));
+                    }
                     for &(key, p) in &pane.plan {
                         if !matches!(p, Priority::VisibleBase | Priority::VisibleTile) {
                             continue;
@@ -4092,7 +4164,14 @@ impl Check {
                                     Priority::VisibleBase | Priority::VisibleTile
                                 ))
                                 .all(|(k, _)| s.painted.contains(k) && s.pending(k).is_none()),
-                            "静止分栏反复补图"
+                            "静止分栏反复补图：{:?}，倍率 {}，物理档 {:?}",
+                            s.plan.iter().find(|(k, p)| matches!(
+                                p,
+                                Priority::VisibleBase | Priority::VisibleTile
+                            ) && (!s.painted.contains(k)
+                                || s.pending(k).is_some())),
+                            s.view.zoom(),
+                            s.raster_target.levels().collect::<Vec<_>>()
                         );
                     }
                 }

@@ -27,6 +27,59 @@ fn detail_rect(r: TextRect, region: Region, z: f64) -> TextRect {
         height: ((region.y + region.height) as f64 * k).min(r.height) - y,
     }
 }
+
+/// 动画、捏合和拖动窗口会连续产生大量不同的小数倍率。仅跟踪输入落点，
+/// 在它稳定后才切到逐像素光栅；首次打开不等待，普通翻页、平移不触发换档。
+#[derive(Default)]
+pub struct RasterTarget {
+    scale: f64,
+    previous: Option<Level>,
+    settle: Option<Instant>,
+}
+impl RasterTarget {
+    fn update(&mut self, scale: f64, now: Instant) -> bool {
+        if self.scale != scale {
+            if self.scale > 0. && self.settle.is_none() {
+                self.previous = Some(Level::device(self.scale));
+            }
+            self.settle = (self.scale > 0.).then(|| now + Duration::from_millis(75));
+            self.scale = scale;
+        } else if self.settle.is_some_and(|deadline| deadline <= now) {
+            self.settle = None;
+        }
+        self.settle.is_some()
+    }
+
+    /// 仅记住上一处稳定落点和本次落点；手势中途的倍率没有精确底图。
+    /// 不持有纹理，回查开销也不会随缓存中的页数、分栏数量增加。
+    pub fn levels(&self) -> impl Iterator<Item = Level> {
+        self.previous
+            .into_iter()
+            .chain((self.scale > 0. && self.settle.is_none()).then(|| Level::device(self.scale)))
+    }
+}
+
+/// 右、下残边的源图向上取整，而 GPUI 对起点、终点分别取整。即使只差
+/// 一像素，整张纹理也会被双线性重采样。一次性对齐起点，再按实际像素
+/// 延伸到完整纹理；多出的边由纸面遮罩裁去，不改变书签、划词与标注坐标。
+fn device_bounds(
+    page: Bounds<Pixels>,
+    grid: (u32, u32),
+    dpi: f32,
+    width: i32,
+    height: i32,
+) -> Bounds<Pixels> {
+    let snap = |x: Pixels, cell: u32| {
+        // 与 GPUI 0.3 的 snap_bounds 一样，恰好半像素时向零取整。负坐标
+        // 与正坐标会向不同方向舍入，故必须先对齐整页原点再加整数网格偏移。
+        let x = f32::from(x) * dpi;
+        px(((x.abs() - 0.5).ceil().copysign(x) + (cell * TILE) as f32) / dpi)
+    };
+    Bounds::new(
+        point(snap(page.origin.x, grid.0), snap(page.origin.y, grid.1)),
+        size(px(width as f32 / dpi), px(height as f32 / dpi)),
+    )
+}
 pub fn thumbnail(s: &DocumentSession, page: usize, night: bool) -> Key {
     thumbnail_for(&s.layout, s.meta.id, page, night)
 }
@@ -308,9 +361,21 @@ impl DocumentSession {
             (p.x..p.x + p.width).contains(&x) && (p.y..p.y + p.height).contains(&y)
         })
     }
+    fn device_level(&self, zoom: f64) -> Option<Level> {
+        (self.meta.kind == DocumentKind::Pdf
+            && (0.5..=4.).contains(&zoom)
+            && zoom == self.view.zoom()
+            && self.raster_target.settle.is_none())
+        .then(|| Level::device(zoom * self.dimensions.2))
+    }
     fn base(&self, page: usize, zoom: f64) -> Layer {
         let size = self.layout.size(page);
-        let physical = size.width.max(size.height) * zoom * self.dimensions.2;
+        let physical = size.width.max(size.height) * (zoom * self.dimensions.2);
+        if (f64::from(BASE_TIERS[0])..=f64::from(BASE_LONG_EDGE)).contains(&physical)
+            && let Some(level) = self.device_level(zoom)
+        {
+            return Layer::DeviceBase(level);
+        }
         Layer::Base {
             long_edge: base_edge(zoom, physical, self.base_edges.get(&page).copied()),
         }
@@ -335,7 +400,11 @@ impl DocumentSession {
                 width: w / z,
                 height: h / z,
             };
-            for tile in visible_tiles(size, visible, z * dpi) {
+            let tiles = match self.device_level(z) {
+                Some(level) => visible_tiles_at(size, visible, z * dpi, level),
+                None => visible_tiles(size, visible, z * dpi),
+            };
+            for tile in tiles {
                 let layer = Layer::Detail(tile);
                 if let Some(region) = layer.region(size) {
                     layers.push((
@@ -372,7 +441,7 @@ impl DocumentSession {
             .map(|(k, _)| {
                 let p = match k.0.layer {
                     Layer::Detail(_) => Priority::VisibleTile,
-                    Layer::Base { .. } => Priority::VisibleBase,
+                    Layer::Base { .. } | Layer::DeviceBase(_) => Priority::VisibleBase,
                 };
                 (k, p)
             })
@@ -491,6 +560,7 @@ impl Relay {
         self.pieces.clear();
         let target = match missing.0.layer {
             Layer::Detail(t) => t.level.scale(),
+            Layer::DeviceBase(level) => level.scale(),
             Layer::Base { long_edge } => long_edge as f64 / size.width.max(size.height),
         };
         for key in cached {
@@ -570,13 +640,27 @@ fn paint(
     #[cfg(feature = "smoke")]
     s.painted.clear();
     let pages = s.pages(v);
-    let draw = |_key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
-        let b = bounds(rect, area.origin);
+    let native = s.device_level(v.zoom());
+    let layout = &s.layout;
+    let draw = |key: Key, rect: TextRect, clip: TextRect, image: Image, w: &mut Window| {
+        let grid = match key.0.layer {
+            Layer::DeviceBase(level) if Some(level) == native => Some((0, 0)),
+            Layer::Detail(t) if Some(t.level) == native => Some((t.col, t.row)),
+            _ => None,
+        };
         // 用内容遮罩裁掉缺口以外的部分。直接裁源纹理会把 UV 取整到旧倍率的
         // 整像素，高倍下会在网格边界产生可见接缝。
-        let mask = gpui::ContentMask {
-            bounds: bounds(clip, area.origin),
+        let (b, mask) = if let Some(grid) = grid {
+            let page = bounds(relative(layout, key.0.page, v), area.origin);
+            let dim = image.size(0);
+            (
+                device_bounds(page, grid, w.scale_factor(), dim.width.0, dim.height.0),
+                page,
+            )
+        } else {
+            (bounds(rect, area.origin), bounds(clip, area.origin))
         };
+        let mask = gpui::ContentMask { bounds: mask };
         w.with_content_mask(Some(mask), |w| {
             if let Err(e) = w.paint_image(b, b, Default::default(), image, 0, false) {
                 eprintln!("图集绘制失败：{e}");
@@ -584,7 +668,7 @@ fn paint(
             }
             #[cfg(feature = "smoke")]
             if test {
-                s.painted.push(_key);
+                s.painted.push(key);
             }
         });
     };
@@ -600,7 +684,7 @@ fn paint(
     let mut relay_page = None;
     let mut candidates = None;
     for (index, &(key, r)) in layers.iter().enumerate() {
-        let base = matches!(key.0.layer, Layer::Base { .. });
+        let base = !matches!(key.0.layer, Layer::Detail(_));
         let page = key.0.page;
         if base {
             let b = bounds(r, area.origin);
@@ -622,13 +706,17 @@ fn paint(
                 continue;
             }
             w.paint_quad(fill(b, paper));
-            // 先借同页相邻档，再退到侧栏缩略图。只替换长边，严守文档、页、旋转和滤镜。
+            // 先借同页相邻档，再退到侧栏缩略图。只替换图层，严守文档、页、旋转和滤镜。
             let thumb = thumbnail_for(&s.layout, key.0.document, page, night);
-            for old in other_bases(key).chain([thumb]) {
-                if let Some(img) = cache.get(&old) {
-                    draw(old, r, r, img.clone(), w);
-                    break;
-                }
+            let old = relay_base(
+                |k| cache.contains(k),
+                key,
+                s.layout.size(page),
+                &s.raster_target,
+            )
+            .unwrap_or(thumb);
+            if let Some(img) = cache.get(&old) {
+                draw(old, r, r, img.clone(), w);
             }
             // 高清层有自己的缺口，避免重复画一整页旧级。
             if layers
@@ -783,6 +871,16 @@ impl WorkspaceWindow {
                                 && doc(cx, id).capabilities().paper_invert
                                 && window_prefs(w, cx).dark_invert;
                             let s = edit(cx, id);
+                            let target = s.view.zoom();
+                            if s.meta.kind == DocumentKind::Pdf
+                                && s.raster_target
+                                    .update(target * s.dimensions.2, Instant::now())
+                                && (0.5..=4.).contains(&target)
+                                && s.motion.is_none()
+                            {
+                                // 直接捏合或拖动窗口没有滚轮追随动画，停手后也要交付精确帧。
+                                w.request_animation_frame();
+                            }
                             let layers = s.layers(&eye, night);
                             // 平移时页面坐标每帧变化，所需贴图却常常相同。比较包括优先级和
                             // 顺序，保证翻页、变焦、预取方向变化时仍会及时调整后台队列。
@@ -793,9 +891,16 @@ impl WorkspaceWindow {
                             s.plan = plan;
                             s.base_edges.clear();
                             for (key, _) in &layers {
-                                if let Layer::Base { long_edge } = key.0.layer {
-                                    s.base_edges.insert(key.0.page, long_edge);
-                                }
+                                let page = key.0.page;
+                                let edge = match key.0.layer {
+                                    Layer::Base { long_edge } => long_edge,
+                                    Layer::DeviceBase(level) => {
+                                        let size = s.layout.size(page);
+                                        (size.width.max(size.height) * level.scale()).ceil() as u32
+                                    }
+                                    Layer::Detail(_) => continue,
+                                };
+                                s.base_edges.insert(page, edge);
                             }
                             state(cx).cache.dirty = true;
                             layers
@@ -1355,16 +1460,116 @@ mod tests {
     #[test]
     fn base_relay_prefers_neighbors_and_keeps_the_page_identity() {
         let s = test_session();
-        let mut key = thumbnail(&s, 0, true);
-        key.0.layer = Layer::Base { long_edge: 720 };
-        let candidates: Vec<_> = other_bases(key).collect();
-        assert_eq!(candidates.len(), BASE_TIERS.len() - 1);
-        assert_eq!(candidates[0].0.layer, Layer::Base { long_edge: 864 });
-        assert_eq!(candidates[1].0.layer, Layer::Base { long_edge: 608 });
-        for mut old in candidates {
-            assert_ne!(old, key);
-            old.0.layer = key.0.layer;
-            assert_eq!(old, key);
+        let thumb = thumbnail(&s, 0, true);
+        let base = |layer| Key(RasterKey { layer, ..thumb.0 }, true);
+        let wanted = base(Layer::Base { long_edge: 720 });
+        let sharp = base(Layer::DeviceBase(Level::device(0.91)));
+        let fixed = base(Layer::Base { long_edge: 864 });
+        let invalid = [
+            thumb,
+            wanted,
+            Key(sharp.0, false),
+            Key(RasterKey { page: 1, ..sharp.0 }, true),
+            Key(
+                RasterKey {
+                    rotation: Rotation::R90,
+                    ..sharp.0
+                },
+                true,
+            ),
+            Key(
+                RasterKey {
+                    document: DocumentId(9),
+                    ..sharp.0
+                },
+                true,
+            ),
+        ];
+        let size = s.layout.size(0);
+        let mut target = RasterTarget::default();
+        let now = Instant::now();
+        target.update(0.91, now);
+        target.update(0.90, now);
+        let relay = |cache: &[Key], key| relay_base(|k| cache.contains(k), key, size, &target);
+        assert_eq!(relay(&invalid, wanted), None);
+        assert_eq!(relay(&[fixed, sharp], wanted), Some(sharp));
+        assert_eq!(relay(&[fixed, wanted], sharp), Some(wanted));
+    }
+
+    #[test]
+    fn pdf_native_pixels_follow_zoom_and_dpi_without_enlarging_the_working_set() {
+        let mut s = test_session();
+        for dpi in [1., 1.25, 1.5, 2.] {
+            s.dimensions.2 = dpi;
+            for z in [0.9, 1., 1.125, 1.5, 2., 2.73, 3., 4.] {
+                s.zoom(z);
+                let scale = z * dpi;
+                let layers = s.layers(&s.view, false);
+                let size = s.layout.size(40);
+                let pixels = |layer: Layer| {
+                    let r = layer.region(size).unwrap();
+                    r.width * r.height
+                };
+                if size.height * scale <= f64::from(BASE_LONG_EDGE) {
+                    let base = layers[0].0.0.layer;
+                    assert_eq!(base, Layer::DeviceBase(Level::device(scale)));
+                    assert!(
+                        pixels(base)
+                            <= pixels(Layer::Base {
+                                long_edge: base_edge(z, size.height * scale, None)
+                            })
+                    );
+                } else {
+                    let mut count = 0;
+                    for (k, _) in layers {
+                        if let Layer::Detail(t) = k.0.layer {
+                            count += 1;
+                            assert_eq!(t.level.scale(), scale);
+                            assert!(pixels(k.0.layer) <= TILE * TILE);
+                        }
+                    }
+                    assert!(count > 0);
+                }
+            }
+        }
+        s.zoom(8.);
+        assert_eq!(s.device_level(8.), None);
+        s.zoom(1.);
+        Arc::make_mut(&mut s.meta).kind = DocumentKind::Presentation;
+        assert_eq!(s.device_level(1.), None);
+    }
+
+    #[test]
+    fn changing_scale_reuses_tiers_until_the_target_settles() {
+        let mut s = test_session();
+        let start = Instant::now();
+        assert!(!s.raster_target.update(1., start));
+        let at = |ms| start + Duration::from_millis(ms);
+        s.zoom(1.25);
+        for ms in [10, 30, 50] {
+            assert!(s.raster_target.update(1. + ms as f64 * 0.005, at(ms)));
+            assert!(matches!(s.base(40, 1.25), Layer::Base { .. }));
+        }
+        assert!(s.raster_target.update(1.25, at(110)));
+        assert!(!s.raster_target.update(1.25, at(130)));
+        assert_eq!(s.device_level(1.25), Some(Level::device(1.25)));
+        assert_eq!(s.device_level(1.23), None, "中间帧不能每帧建新纹理");
+    }
+
+    #[test]
+    fn device_grid_snaps_once_including_half_pixel_and_partial_edges() {
+        for dpi in [1., 1.25, 1.5, 1.75, 2.] {
+            let page = Bounds::new(
+                point(px(-123.5 / dpi), px(-511.5 / dpi)),
+                size(px(700.), px(800.)),
+            );
+            let pixel = |x| (f32::from(x) * dpi).round() as i32;
+            let a = device_bounds(page, (0, 0), dpi, 512, 512);
+            let b = device_bounds(page, (1, 1), dpi, 105, 305);
+            assert_eq!(pixel(a.right()), pixel(b.left()));
+            assert_eq!(pixel(a.bottom()), pixel(b.top()));
+            assert_eq!(pixel(b.right()) - pixel(b.left()), 105);
+            assert_eq!(pixel(b.bottom()) - pixel(b.top()), 305);
         }
     }
 

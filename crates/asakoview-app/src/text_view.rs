@@ -1093,7 +1093,8 @@ impl Painter<'_> {
             if let Some(table) = &f.preview.table {
                 return s
                     .grid_row_number(i)
-                    .map_or_else(div, |row| self.delimited_row(s, &f, table, row, false));
+                    .filter(|&r| r < table.rows.len())
+                    .map_or_else(div, |row| self.sheet_row(s, &f, row, false));
             }
             if let Some(doc) = &f.preview.tree {
                 return self.tree_row(s, &f, doc, i);
@@ -1129,9 +1130,7 @@ impl Painter<'_> {
             if prose && let Some(book) = &f.office {
                 body = body.child(match &book.layout {
                     asakoview_office::Layout::Word(paras) => self.word(paras.get(i), line, start),
-                    asakoview_office::Layout::Workbook(_) => {
-                        self.grid_row(s, book.sheet(i).unwrap(), i, line, start)
-                    }
+                    asakoview_office::Layout::Workbook(_) => self.sheet_row(s, &f, i, false),
                 });
             } else if prose && f.kind == DocumentKind::PlainText {
                 let heading = f
@@ -1316,7 +1315,7 @@ impl WorkspaceWindow {
             s.reading.reset_transient();
             s.flow.marked = None;
             s.flow.clear_search();
-            let structured = f.rich.structured();
+            let structured = f.rich.structured() || f.kind == DocumentKind::Workbook;
             if structured {
                 if s.mode == ViewMode::Reading {
                     top = s.flow.head;
@@ -1441,15 +1440,15 @@ impl WorkspaceWindow {
                 return true;
             }
         }
-        if tab(cx, id).text().is_some_and(TextSession::structured) {
-            if tab(cx, id).text().is_some_and(TextSession::grid) {
-                if self.grid_command(id, cmd, w, cx) {
-                    return true;
-                }
-            } else if matches!(cmd, Cut | Paste | All) {
-                // 树的节点范围不是可编辑选区；编辑只经过源码或显式排版。
+        if tab(cx, id).text().is_some_and(TextSession::grid) {
+            if self.grid_command(id, cmd, w, cx) {
                 return true;
             }
+        } else if tab(cx, id).text().is_some_and(TextSession::structured)
+            && matches!(cmd, Cut | Paste | All)
+        {
+            // 树的节点范围不是可编辑选区；编辑只经过源码或显式排版。
+            return true;
         }
         match cmd {
             Cancel => {
@@ -1986,11 +1985,8 @@ impl WorkspaceWindow {
             && !pdf
             && self.modal == Modal::None
             && self.closing.is_none();
-        if structured {
+        if structured || grid {
             grid::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
-        }
-        if grid {
-            office::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
         }
         let editing = !viewing
             && self.nav.reading() == Some(id)
@@ -2031,6 +2027,7 @@ impl WorkspaceWindow {
         let format_target = formatting::Target::capture(id, cx);
         let selection = tab(cx, id).flow().and_then(|flow| {
             if structured
+                || grid
                 || tools.is_some()
                 || viewing
                 || self.nav.reading() != Some(id)
@@ -2121,9 +2118,9 @@ impl WorkspaceWindow {
             .bg(t.surface);
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
-            if structured {
-                if let Some(table) = &f.preview.table {
-                    page = page.child(grid::controls(id, s, table, column, size, cx));
+            if grid || structured {
+                if s.grid() {
+                    page = page.child(grid::controls(id, s, &f, column, size, cx));
                     let mut painter = Painter {
                         fmt: &fmt,
                         flow: &s.flow,
@@ -2135,15 +2132,14 @@ impl WorkspaceWindow {
                         show_caret: false,
                         live: false,
                     };
-                    page = page.child(painter.delimited_row(s, &f, table, 0, true));
+                    if s.structured.header && f.preview.table.is_some() {
+                        page = page.child(painter.sheet_row(s, &f, 0, true));
+                    }
                 } else if let Some(doc) = &f.preview.tree {
                     page = page.child(tree_view::controls(id, s, &f, doc, cx));
                 } else if !f.fresh() {
                     page = page.child(div().p_3().text_color(t.muted).child(tr("正在解析…")));
                 }
-            }
-            if grid && let Some(book) = &f.office {
-                page = page.child(office::controls(id, s, book, column, size, cx));
             }
             if let Some(info) = &f.fallback {
                 // 兼容按钮也会保留原始诊断入口；窄窗直接点击提示即可打开。
@@ -2230,7 +2226,7 @@ impl WorkspaceWindow {
                     Some(Drag::FlowPan(..) | Drag::MarkdownMedia(media::Grab::Pan { .. }))
                 ) {
                     CursorStyle::ClosedHand
-                } else if structured {
+                } else if structured || grid {
                     CursorStyle::Arrow
                 } else if self.space {
                     CursorStyle::OpenHand
@@ -2259,7 +2255,7 @@ impl WorkspaceWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e, w, cx| {
-                    if !structured {
+                    if !structured && !grid {
                         this.press_text(id, e, w, cx)
                     }
                 }),
@@ -2428,6 +2424,9 @@ impl WorkspaceWindow {
                 })
                 .children(self.media_layer(id, w, cx)),
         );
+        if let Some(s) = tab(cx, id).text().filter(|s| s.grid()) {
+            page = page.child(grid::footer(id, s, column, size, cx));
+        }
         page = page.children(self.format_bar(id, width, cx).map(|d| {
             d.when(viewing, |d| {
                 d.relative().child(div().absolute().inset_0().occlude())

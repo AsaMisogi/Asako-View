@@ -14,9 +14,40 @@ fn main() {
             "图片与多格式文档阅读器",
             "Image and document viewer",
         );
+        file_icons(&rc);
         embed_resource::compile(rc, embed_resource::NONE)
             .manifest_required()
             .expect("无法编译并嵌入 Windows 图标及版本资源");
+    }
+}
+
+/// 图标组 ID 是已经写进用户注册表的协议，新增时只追加，不重排、不复用。
+/// 同一份清单生成 RC 和 Rust 常量；只嵌入主程序，不给维护助手和升级探针增重。
+#[cfg(windows)]
+fn file_icons(rc: &std::path::Path) {
+    use std::{fs, io::Write};
+    let mut resources = fs::OpenOptions::new().append(true).open(rc).unwrap();
+    let mut constants = fs::File::create(rc.with_file_name("file_icons.rs")).unwrap();
+    for (id, name) in [
+        (101, "pdf"),
+        (102, "image"),
+        (103, "book"),
+        (104, "word"),
+        (105, "sheet"),
+        (106, "slides"),
+        (107, "markdown"),
+        (108, "text"),
+        (109, "code"),
+    ] {
+        let icon = format!("../../assets/file-icons/{name}.ico");
+        println!("cargo:rerun-if-changed={icon}");
+        writeln!(resources, r#"{id} ICON "{icon}""#).unwrap();
+        writeln!(
+            constants,
+            "pub const {}: u16 = {id};",
+            name.to_ascii_uppercase()
+        )
+        .unwrap();
     }
 }
 

@@ -397,19 +397,27 @@ fn add(
         let a = b.FPDFPage_CreateAnnot(page, kind as i32);
         ensure!(!a.is_null(), "无法创建 {kind:?}");
         let _a = Close(|| b.FPDFPage_CloseAnnot(a));
-        let contents = if let Mark::Note { text, .. } = &m.mark {
-            text
-        } else {
-            &item.excerpt
-        };
         ensure!(
             b.FPDFAnnot_SetFlags(a, 4) != 0
                 && b.FPDFAnnot_SetStringValue_str(a, "NM", &format!("{prefix}{}", m.id)) != 0
-                && b.FPDFAnnot_SetStringValue_str(a, "T", "AsakoView") != 0
-                && b.FPDFAnnot_SetStringValue_str(a, "Contents", contents) != 0
                 && b.FPDFAnnot_SetColor(a, 0, r.into(), g.into(), blue.into(), alpha) != 0,
             "标注属性写入失败"
         );
+        // 墨迹的 excerpt 是侧栏生成的“手绘笔迹 · … pt”，不是用户评论。
+        // Edge 会把带 /Contents 的每一笔显示为气泡。笔迹省略正文与作者字段，
+        // 仍保留 /NM 供下次按笔记本替换，以及下方的原生 /InkList 和笔宽。
+        let contents = match &m.mark {
+            Mark::Ink { .. } => None,
+            Mark::Note { text, .. } => Some(text),
+            _ => Some(&item.excerpt),
+        };
+        if let Some(contents) = contents {
+            ensure!(
+                b.FPDFAnnot_SetStringValue_str(a, "T", "AsakoView") != 0
+                    && b.FPDFAnnot_SetStringValue_str(a, "Contents", contents) != 0,
+                "标注属性写入失败"
+            );
+        }
         match &m.mark {
             Mark::Highlight(rows) | Mark::Underline(rows) | Mark::Strikeout(rows) => {
                 for line in rows {

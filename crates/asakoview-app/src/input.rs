@@ -99,7 +99,8 @@ impl Field {
 }
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
-        self.studio_typing()
+        self.brush.is_some()
+            || self.studio_typing()
             || (self.modal == Modal::Settings
                 && self.settings_page == SettingsPage::Workbench
                 && self.bench.naming.is_some())
@@ -123,13 +124,25 @@ impl WorkspaceWindow {
             )
     }
     pub fn editor(&self, placeholder: &'static str, cx: &Context<Self>) -> Div {
+        // 调色时底层图片文字框只显示原草稿，不与色值输入争用 IME 或选区。
+        if let Some(d) = &self.brush {
+            return self.field_editor(placeholder, &d.previous, false, cx);
+        }
+        self.field_editor(placeholder, &self.field, self.typing(), cx)
+    }
+    pub(crate) fn field_editor(
+        &self,
+        placeholder: &'static str,
+        field: &Field,
+        active: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let entity = cx.entity();
         let focus = self.focus.clone();
-        let active = self.typing();
-        let head = self.field.head();
-        let offset = self.field.offset;
-        let selected = self.field.selected.clone();
-        let text = self.field.value.clone();
+        let head = field.head();
+        let offset = field.offset;
+        let selected = field.selected.clone();
+        let text = field.value.clone();
         let t = theme(cx);
         div()
             .flex_1()
@@ -220,10 +233,12 @@ impl WorkspaceWindow {
                                 t.accent,
                             ));
                         }
-                        entity.update(cx, |this, _| {
-                            this.field.offset = offset;
-                            this.field.line = Some((line, origin));
-                        });
+                        if active || entity.read(cx).brush.is_none() {
+                            entity.update(cx, |this, _| {
+                                this.field.offset = offset;
+                                this.field.line = Some((line, origin));
+                            });
+                        }
                     },
                 )
                 .size_full(),
@@ -344,6 +359,9 @@ impl WorkspaceWindow {
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
     fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
+        if self.brush.is_some() {
+            return self.brush_input();
+        }
         self.studio_input(cx);
         self.stage_note(cx);
         if self.font_picker.is_some() {

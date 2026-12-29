@@ -29,7 +29,10 @@ fn asset(dir: &Path, filename: String) -> Result<Asset> {
 fn entry(zip: &mut ZipWriter<File>, name: &str, source: &Path) -> Result<()> {
     zip.start_file(
         name,
-        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        // 便携包保留标准 Deflate，发布时多做匹配，不引入新解码器或改变旧版更新协议。
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(9)),
     )?;
     io::copy(&mut File::open(source)?, zip)?;
     Ok(())

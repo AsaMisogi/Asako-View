@@ -48,6 +48,8 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    ERASER line "M8 20 3.4 15.4a2 2 0 0 1 0-2.8l9.2-9.2a2 2 0 0 1 2.8 0l5.2 5.2a2 2 0 0 1 0 2.8L12 20H8Zm-.9-11.1 8 8M12 20h9";
+    ERASER_TIP fill "M8 20 3.4 15.4a2 2 0 0 1 0-2.8l3.7-3.7 8 8L12 20Z";
     MORE_DOT line "M11.5 12h1";
     PROJECTOR line "M2 4h20M4 4v12h16V4M12 16v3m-4 2 4-2 4 2";
     PROJECTOR_CHART line "M7 12l3-3 3 2 4-4";
@@ -319,6 +321,7 @@ catalog! {
         Select => "select",
         Hand => "hand",
         Ink => "ink",
+        Eraser => "eraser",
         Highlight => "highlight",
         Underline => "underline",
         Strike => "strike",
@@ -546,6 +549,11 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::Hand => {
             for layer in [glow(GRIP), part(PALM)] {
                 draw(layer.about(13., 20.).turn(-8. * h - 3. * a + 5. * p.press));
+            }
+        }
+        Glyph::Eraser => {
+            for layer in [glow(ERASER_TIP), part(ERASER)] {
+                draw(layer.shift(-1.2 * h, 0.).about(9., 19.).turn(-5. * v));
             }
         }
         Glyph::Ink => {
@@ -940,6 +948,7 @@ mod tests {
             "strike",
             "underline",
             "ink",
+            "eraser",
             "note",
             "search",
             "theme",

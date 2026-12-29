@@ -68,6 +68,35 @@ pub(super) fn line(
             }
         }
     }
+    stroke(img, path, rgb, width)
+}
+
+/// 两个端点描述外接框，反向拖动与正向拖动得到相同的闭合轮廓。
+/// 不画填充，描边采用与画笔、箭头相同的抗锯齿和透明度混合。
+pub(super) fn outline(
+    img: &mut RgbaImage,
+    [(x, y), (u, v)]: Region,
+    rgb: u32,
+    width: f32,
+    ellipse: bool,
+) -> Result<()> {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let Some(rect) =
+        tiny_skia::Rect::from_ltrb(x.min(u) * w, y.min(v) * h, x.max(u) * w, y.max(v) * h)
+    else {
+        return Ok(());
+    };
+    let mut path = PathBuilder::new();
+    if ellipse {
+        path.push_oval(rect);
+    } else {
+        path.push_rect(rect);
+    }
+    stroke(img, path, rgb, width)
+}
+
+fn stroke(img: &mut RgbaImage, path: PathBuilder, rgb: u32, width: f32) -> Result<()> {
+    let (w, h) = img.dimensions();
     let style = Stroke {
         width,
         line_cap: LineCap::Round,
@@ -86,17 +115,31 @@ pub(super) fn line(
     if x >= right || y >= bottom {
         return Ok(());
     }
-    let mut mask = Mask::new(right - x, bottom - y).context("无法绘制笔迹")?;
-    mask.fill_path(
-        &shape,
-        FillRule::Winding,
-        true,
-        Transform::from_translate(-(x as f32), -(y as f32)),
-    );
-    for (j, row) in mask.data().chunks_exact((right - x) as usize).enumerate() {
-        for (i, &alpha) in row.iter().enumerate() {
-            if alpha > 0 {
-                img[(x + i as u32, y + j as u32)].blend(&color(rgb, alpha));
+    // 全图套框的包围盒几乎和原图一样大。大图导出按水平带复用约 4 MiB 的覆盖率
+    // 缓冲区，整数像素平移不改变采样相位；普通小笔迹仍只需光栅化一次。
+    let stride = right - x;
+    let rows = (4 * 1024 * 1024 / stride).clamp(1, bottom - y);
+    let mut mask = Mask::new(stride, rows).context("无法绘制笔迹")?;
+    for top in (y..bottom).step_by(rows as usize) {
+        if top != y {
+            mask.clear();
+        }
+        mask.fill_path(
+            &shape,
+            FillRule::Winding,
+            true,
+            Transform::from_translate(-(x as f32), -(top as f32)),
+        );
+        for (j, row) in mask
+            .data()
+            .chunks_exact(stride as usize)
+            .take((bottom - top) as usize)
+            .enumerate()
+        {
+            for (i, &alpha) in row.iter().enumerate() {
+                if alpha > 0 {
+                    img[(x + i as u32, top + j as u32)].blend(&color(rgb, alpha));
+                }
             }
         }
     }
@@ -135,18 +178,59 @@ pub(super) fn text(
     rgb: u32,
     height: f32,
 ) -> Result<()> {
+    let (w, h) = img.dimensions();
+    layout((w, h), (x, y), value, height, |font, glyph| {
+        if let Some(outline) = font.outline_glyph(glyph) {
+            let min = outline.px_bounds().min;
+            outline.draw(|i, j, v| {
+                let x = min.x as i32 + i as i32;
+                let y = min.y as i32 + j as i32;
+                if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
+                    img[(x as u32, y as u32)].blend(&color(rgb, (255. * v).round() as u8));
+                }
+            });
+        }
+    })?;
+    Ok(())
+}
+
+/// 文字框命中、拖动时的小纹理和最终导出共用同一套字宽与字体回退。
+/// 长行或多行粘贴至多占用当前预览大小，不根据输入字符串长度申请任意大的位图。
+pub fn text_size(size: Dimensions, value: &str, fraction: f32) -> Result<Dimensions> {
+    ensure!(size.0 > 0 && size.1 > 0, "图像尺寸为空");
+    let height = (fraction.clamp(0., 1.) * size.0.min(size.1) as f32).max(1.);
+    layout(size, (0., 0.), value, height, |_, _| {})
+}
+
+/// 只生成编辑中那段文字的透明小图。拖动与缩放只改变显示位置，不重新排字。
+pub fn text_stamp(size: Dimensions, value: &str, rgb: u32, fraction: f32) -> Result<RgbaImage> {
+    let (w, h) = text_size(size, value, fraction)?;
+    let mut stamp = RgbaImage::new(w, h);
+    let height = (fraction.clamp(0., 1.) * size.0.min(size.1) as f32).max(1.);
+    text(&mut stamp, (0., 0.), value, rgb, height)?;
+    Ok(stamp)
+}
+
+fn layout(
+    (w, h): Dimensions,
+    (x, y): Pos,
+    value: &str,
+    height: f32,
+    mut visit: impl FnMut(&FontArc, ab_glyph::Glyph),
+) -> Result<Dimensions> {
     let list = fonts()?;
     let px = height.min(4096.);
     let primary = list[0].as_scaled(px);
     let line_height = (primary.ascent() - primary.descent() + primary.line_gap()).max(px);
-    let (w, h) = img.dimensions();
     let start_x = x * w as f32;
     let mut cursor = point(start_x, y * h as f32 + primary.ascent());
+    let mut width = 0f32;
     for ch in value.chars() {
         if ch == '\r' {
             continue;
         }
         if ch == '\n' {
+            width = width.max(cursor.x - start_x);
             cursor.x = start_x;
             cursor.y += line_height;
             if cursor.y - primary.ascent() >= h as f32 {
@@ -171,16 +255,12 @@ pub(super) fn text(
         let mut glyph = font.scaled_glyph(ch);
         glyph.position = cursor;
         cursor.x += font.h_advance(glyph.id);
-        if let Some(outline) = font.outline_glyph(glyph) {
-            let min = outline.px_bounds().min;
-            outline.draw(|i, j, v| {
-                let x = min.x as i32 + i as i32;
-                let y = min.y as i32 + j as i32;
-                if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
-                    img[(x as u32, y as u32)].blend(&color(rgb, (255. * v).round() as u8));
-                }
-            });
-        }
+        visit(font.font(), glyph);
     }
-    Ok(())
+    let width = width.max(cursor.x - start_x);
+    let height = cursor.y - primary.descent() - y * h as f32;
+    Ok((
+        (width.ceil() as u32).clamp(1, w),
+        (height.ceil() as u32).clamp(1, h),
+    ))
 }

@@ -128,7 +128,7 @@ impl Draft {
         }
     }
 }
-fn parse_hex(text: &str) -> Option<u32> {
+pub(super) fn parse_hex(text: &str) -> Option<u32> {
     let text = text.trim();
     let digits = text.strip_prefix('#').unwrap_or(text);
     if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -136,7 +136,7 @@ fn parse_hex(text: &str) -> Option<u32> {
     }
     u32::from_str_radix(digits, 16).ok()
 }
-fn hex(color: u32) -> String {
+pub(super) fn hex(color: u32) -> String {
     format!("#{color:06X}")
 }
 

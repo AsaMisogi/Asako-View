@@ -21,6 +21,12 @@
 青苔绿	青苔綠	Moss	苔色
 晴空蓝	晴空藍	Sky	空色
 珊瑚粉	珊瑚粉	Coral	珊瑚
+画笔颜色（全局）	畫筆顏色（全域）	Pen colors (global)	ペンの色（全体）
+手绘与高亮	手繪與螢光筆	Ink and highlights	手書きとハイライト
+PDF 文字与填充	PDF 文字與填滿	PDF text and fill	PDF の文字と塗りつぶし
+自定义色	自訂色	Custom color	カスタム色
+编辑预设颜色	編輯預設顏色	Edit preset color	プリセットの色を編集
+点击色块调整颜色。只影响新画的笔迹和新标注。	點選色塊調整顏色。只影響新的筆跡與標註。	Click a swatch to change it. Existing marks keep their colors.	色をクリックして変更できます。以前の手書きや注釈の色は変わりません。
 高亮 · {name}	高亮 · {name}	Highlight · {name}	ハイライト · {name}
 标注未保存：{e:#}	標註未儲存：{e:#}	Annotations not saved: {e:#}	注釈を保存できません：{e:#}
 添加本地备注…	新增本地備註…	Add a local note…	メモを追加…
@@ -663,6 +669,9 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 裁剪	裁剪	Crop	切り抜き
 画笔	畫筆	Brush	ブラシ
 箭头	箭頭	Arrow	矢印
+直线	直線	Line	直線
+矩形	矩形	Rectangle	四角形
+椭圆	橢圓	Ellipse	楕円
 马赛克	馬賽克	Pixelate	モザイク
 高斯模糊	高斯模糊	Blur	ぼかし
 文字	文字	Text	文字
@@ -677,10 +686,13 @@ JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出�
 仅导出静态画面 · 不包含原始元数据	僅匯出靜態畫面 · 不包含原始後設資料	Still only · Metadata omitted	静止画のみ · メタデータなし
 拖框裁剪 · 松开应用	拖框裁剪 · 鬆開應用	Drag to crop · Release to apply	範囲をドラッグして離すと切り抜き
 按住左键绘制	按住左鍵繪製	Hold left button to draw	左ボタンを押して描画
-拖向箭头指示的位置	拖向箭頭指示的位置	Drag toward the arrow tip	矢印の先端までドラッグ
+拖动绘制 · Shift 锁定方向	拖曳繪製 · Shift 鎖定方向	Drag to draw · Shift to snap	ドラッグで描画 · Shift で角度固定
+拖动画矩形 · Shift 画正方形	拖曳畫矩形 · Shift 畫正方形	Drag · Shift for a square	ドラッグで四角形 · Shift で正方形
+拖动画椭圆 · Shift 画正圆	拖曳畫橢圓 · Shift 畫正圓	Drag · Shift for a circle	ドラッグで楕円 · Shift で正円
 拖框添加马赛克	拖框新增馬賽克	Drag to pixelate	ドラッグしてモザイク
 拖框添加高斯模糊	拖框新增高斯模糊	Drag to blur	ドラッグしてぼかす
-点击图片确定文字左上角	點選圖片確定文字左上角	Click to place the top left of the text	文字の左上位置をクリック
+点击添加或编辑文字 · 拖动移位	點選新增或編輯文字 · 拖曳移位	Click to add or edit · Drag to move	クリックで文字を追加・編集 · ドラッグで移動
+请先确认或取消文字编辑	請先確認或取消文字編輯	Apply or cancel the text edit first	先に文字の編集を確定またはキャンセルしてください
 图片已被其他程序更改，请重新打开	圖片已被其他程式更改，請重新開啟	Image changed externally. Reopen it.	画像が変更されました。開き直してください。
 没有可用的预览画面	沒有可用的預覽畫面	Preview unavailable	プレビューできません
 无法编辑：{err:#}	無法編輯：{err:#}	Cannot edit: {err:#}	編集できません：{err:#}
@@ -800,8 +812,12 @@ JSON 未完成 · 第 {} 行，第 {} 列　正在显示原文	JSON 未完成 ·
 读取时文件发生变化，请重新打开	讀取時檔案發生變化，請重新開啟	File changed while reading. Reopen it.	読み込み中に変更されました。開き直してください。
 已保留原标签的编辑，新文件在另一标签打开	已保留原標籤的編輯，新檔案在另一標籤開啟	Edits kept in original tab. New file opened separately.	元のタブの編集を保持し、別タブで開きました
  · 已保护	 · 已保護	 · Protected	 · 保護
-前几列	前幾列	Previous columns	前の列
-后几列	後幾列	Next columns	次の列
+Σ 选区统计	Σ 選取範圍統計	Σ Statistics	Σ 選択範囲の集計
+选区中没有数值	選取範圍內沒有數值	No numbers in selection	選択範囲に数値がありません
+数值 {}　求和 {}　平均 {}	數值 {}　加總 {}　平均 {}	Numbers {}　Sum {}　Average {}	数値 {}　合計 {}　平均 {}
+选区过大，请分批复制	選取範圍過大，請分批複製	Selection too large. Copy in smaller blocks.	選択範囲が広すぎます。分けてコピーしてください。
+清除内容	清除內容	Clear contents	内容をクリア
+行列与分隔符	行列與分隔符號	Rows, columns & delimiter	行・列と区切り
 〔图片 · {}〕	〔圖片 · {}〕	[Image · {}]	〔画像 · {}〕
 提示	提示	Tip	ヒント
 重要	重要	Important	重要
@@ -1834,3 +1850,5 @@ PDF 原件已更改，请重新打开。	PDF 原件已變更，請重新開啟�
 各工作区的图片翻页键和滚轮设置将保留。	各工作區的圖片翻頁鍵與滾輪設定將保留。	Each workspace keeps its image navigation keys and mouse wheel settings.	各ワークスペースの画像切り替えキーとホイール設定は保持されます。
 点击键位后按新组合，退格清空，Esc 取消。命令快捷键在所有窗口生效。	點選鍵位後按新組合，退格清空，Esc 取消。命令快速鍵在所有視窗生效。	Click a shortcut and press new keys. Backspace clears, Esc cancels. Commands apply to all windows.	キーをクリックして新しい組み合わせを入力。Backspace で解除、Esc でキャンセル。全ウィンドウ共通です。
 全部还原	全部還原	Reset all	すべて戻す
+橡皮擦	橡皮擦	Eraser	消しゴム
+点击或划过笔迹 · 整笔擦除	點選或劃過筆跡 · 整筆擦除	Tap or drag to erase strokes	クリック・ドラッグで線を消去

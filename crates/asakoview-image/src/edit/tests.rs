@@ -28,6 +28,39 @@ fn batch_coordinates_follow_previous_step() -> Result<()> {
 }
 
 #[test]
+fn shapes_scale_after_crop_and_leave_the_interior_untouched() -> Result<()> {
+    let ops = [
+        Op::Crop([(0.25, 0.), (0.75, 1.)]),
+        Op::Rectangle([(0.9, 0.9), (0.1, 0.1)], 0x2468ac, 0.04),
+        Op::Ellipse([(0.25, 0.75), (0.75, 0.25)], 0xabc123, 0.04),
+        Op::Stroke(vec![(0.2, 0.6), (0.2, 0.4)], 0x152535, 0.04),
+    ];
+    for k in [1, 3] {
+        let out = render(RgbaImage::new(400 * k, 100 * k), &ops)?;
+        assert_eq!(out.dimensions(), (200 * k, 100 * k));
+        assert_eq!(out[(20 * k, 50 * k)].0, [0x24, 0x68, 0xac, 255]);
+        assert_eq!(out[(40 * k, 50 * k)].0, [0x15, 0x25, 0x35, 255]);
+        assert_eq!(out[(50 * k, 50 * k)].0, [0xab, 0xc1, 0x23, 255]);
+        assert_eq!(out[(100 * k, 25 * k)].0, [0xab, 0xc1, 0x23, 255]);
+        assert_eq!(out[(50 * k, 25 * k)][3], 0);
+        assert_eq!(out[(100 * k, 50 * k)][3], 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn tall_outline_spans_mask_bands_without_gaps() -> Result<()> {
+    let out = render(
+        RgbaImage::new(2100, 2100),
+        &[Op::Rectangle([(0.01, 0.01), (0.99, 0.99)], 0x987654, 0.002)],
+    )?;
+    for y in 21..2079 {
+        assert_eq!(out[(21, y)].0, [0x98, 0x76, 0x54, 255]);
+    }
+    Ok(())
+}
+
+#[test]
 fn filters_cover_only_requested_area() -> Result<()> {
     let mut input = sample(100, 100);
     input[(50, 50)] = Rgba([255, 255, 255, 255]);

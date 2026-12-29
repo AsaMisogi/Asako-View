@@ -279,6 +279,20 @@ impl Table {
         let clip = crate::encoding::normalize(clip);
         let source = Self::parse(&clip, if clip.contains('\t') { b'\t' } else { self.sep });
         let end = col + source.columns;
+        // 对异常宽窄混合的输入，限制矩形补空的规模，整笔拒绝而不是部分写入。
+        let rows = if end > self.columns && visible.is_none() {
+            self.rows.len().max(source.rows.len())
+        } else {
+            source.rows.len()
+        };
+        let width = if end > self.columns {
+            end
+        } else {
+            source.columns
+        };
+        if rows.saturating_mul(width) > 16_000_000 {
+            return vec![];
+        }
         let mut out = vec![];
         let mut append = String::new();
         let terminated = text.ends_with(['\r', '\n']);
@@ -300,6 +314,7 @@ impl Table {
             let count = existing.map_or(0, |r| r.columns);
             if i != target || k == source.rows.len() {
                 if end > self.columns
+                    && visible.is_none()
                     && let Some(r) = existing
                 {
                     out.push((r.span.end..r.span.end, self.blanks(end - count)));

@@ -9,8 +9,27 @@ pub enum Color {
     Sage,
     Sky,
     Rose,
+    /// 新笔迹记录落笔时的实际颜色，绝不存用户可以修改的色板下标。
+    /// 旧版 TOML 中的四种色名继续按原值解释，换色和还原预设都不影响历史标注。
+    Custom([u8; 3]),
 }
 impl Color {
+    pub const PRESETS: [Self; 4] = [Self::Amber, Self::Sage, Self::Sky, Self::Rose];
+
+    pub fn rgb(self) -> u32 {
+        let ([r, g, b], _) = self.rgba();
+        u32::from_be_bytes([0, r, g, b])
+    }
+
+    pub fn from_rgb(value: u32) -> Self {
+        let [_, r, g, b] = value.to_be_bytes();
+        // 沿用原生色名与高亮透明度（琥珀金略有不同），默认笔记仍与旧格式完全相同。
+        Self::PRESETS
+            .into_iter()
+            .find(|c| c.rgba().0 == [r, g, b])
+            .unwrap_or(Self::Custom([r, g, b]))
+    }
+
     /// 标注使用设计系统的 sRGB 顺序；与 PDF 光栅输出的 BGRA 不同。
     pub fn rgba(self) -> ([u8; 3], f32) {
         match self {
@@ -18,6 +37,7 @@ impl Color {
             Self::Sage => ([116, 198, 138], 0.34),
             Self::Sky => ([104, 178, 232], 0.34),
             Self::Rose => ([235, 134, 146], 0.34),
+            Self::Custom(rgb) => (rgb, 0.34),
         }
     }
 }
@@ -297,7 +317,11 @@ mod tests {
                     annotation: Annotation {
                         id: id as u64,
                         page: 2,
-                        color: Color::Amber,
+                        color: if matches!(mark, Mark::Ink { .. }) {
+                            Color::from_rgb(0x276eac)
+                        } else {
+                            Color::Amber
+                        },
                         mark,
                     },
                     excerpt: "戏剧".into(),

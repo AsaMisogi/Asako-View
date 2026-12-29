@@ -1,6 +1,5 @@
 //! 会话与 GPU 图集生命周期。后台只产出像素，所有权交接与图集释放必须回主线程。
 use super::*;
-use asakoview_core::annotation::Annotation;
 pub use asakoview_core::config::{PageLayoutMode, ScrollMode, SpreadOrder};
 use std::sync::mpsc;
 use std::thread;
@@ -234,6 +233,7 @@ pub struct DocumentSession {
     // wanted 是本帧需求并集；issued 只含排队、光栅化、转换中尚未交还的键。
     pub plan: Vec<(Key, Priority)>,
     pub base_edges: HashMap<usize, u32>,
+    pub raster_target: canvas::RasterTarget,
     wanted: HashMap<Key, Priority>,
     issued: HashMap<Key, PaintTicket>,
     failures: HashMap<Key, Retry>,
@@ -246,7 +246,7 @@ pub struct DocumentSession {
     pub layout_revision: u64,
     pub ruler: std::cell::RefCell<rail::Ruler>,
     pub selection: Selection,
-    pub draft: Option<Annotation>,
+    pub draft: Option<ink::Draft>,
     pub error: Option<String>,
     pub motion: Option<motion::Motion>,
     pub input: motion::Kinetics,
@@ -324,6 +324,7 @@ impl DocumentSession {
             content_gen: Default::default(),
             plan: Vec::new(),
             base_edges: Default::default(),
+            raster_target: Default::default(),
             wanted: Default::default(),
             failures: Default::default(),
             thumb_range: 0..0,
@@ -1088,30 +1089,33 @@ pub(crate) fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
     Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
 }
 
-/// 同页不同档共用纸面；用与画布相同的顺序保护切档期间的旧底图。
-pub fn other_bases(key: Key) -> impl Iterator<Item = Key> {
-    // 从目标档向两侧探测，同距离优先大一档；不为一次缺图分配或排序候选表。
-    let pivot = BASE_TIERS
-        .iter()
-        .position(|&long_edge| key.0.layer == Layer::Base { long_edge })
-        .unwrap_or(BASE_TIERS.len());
-    (1..=BASE_TIERS.len())
-        .flat_map(move |step| {
-            [
-                BASE_TIERS.get(pivot + step),
-                pivot.checked_sub(step).map(|i| &BASE_TIERS[i]),
-            ]
+/// 精确底图不在固定档位表里。仅在缺图时查同页最近的旧倍率，
+/// 绘制和淘汰保护共用同一选择；不为查找克隆纹理或提升其他键的热度。
+pub fn relay_base(
+    cached: impl Fn(&Key) -> bool,
+    key: Key,
+    size: PageMetrics,
+    raster: &canvas::RasterTarget,
+) -> Option<Key> {
+    let edge = |layer| match layer {
+        Layer::Base { long_edge } => Some(f64::from(long_edge)),
+        Layer::DeviceBase(level) => Some(level.scale() * size.width.max(size.height)),
+        Layer::Detail(_) => None,
+    };
+    let target = edge(key.0.layer)?;
+    BASE_TIERS
+        .into_iter()
+        .map(|long_edge| Layer::Base { long_edge })
+        .chain(raster.levels().map(Layer::DeviceBase))
+        .filter(|layer| *layer != key.0.layer)
+        .map(|layer| Key(RasterKey { layer, ..key.0 }, key.1))
+        .filter(cached)
+        .filter_map(|k| {
+            let old = edge(k.0.layer)?;
+            Some((k, (old / target).max(target / old), old))
         })
-        .flatten()
-        .map(move |&long_edge| {
-            Key(
-                RasterKey {
-                    layer: Layer::Base { long_edge },
-                    ..key.0
-                },
-                key.1,
-            )
-        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)))
+        .map(|(k, _, _)| k)
 }
 
 /// 各窗保留最后一次实际显示的计划。同级按各栏的中心距离名次轮流取，
@@ -1222,12 +1226,17 @@ fn protect_visible(a: &mut AppState, incoming: Key, bytes: usize) {
         .filter(|s| s.visible && !s.source.active)
     {
         for (&key, &p) in &s.wanted {
-            if key != incoming && p == Priority::VisibleBase && cache.get(&key).is_none() {
-                for old in other_bases(key) {
-                    if cache.get(&old).is_some() {
-                        break;
-                    }
-                }
+            if key != incoming
+                && p == Priority::VisibleBase
+                && cache.get(&key).is_none()
+                && let Some(old) = relay_base(
+                    |k| cache.contains(k),
+                    key,
+                    s.layout.size(key.0.page),
+                    &s.raster_target,
+                )
+            {
+                cache.get(&old);
             }
         }
     }

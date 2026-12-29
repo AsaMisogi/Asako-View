@@ -797,6 +797,7 @@ impl WorkspaceWindow {
                     ))),
             )
             .child(self.margins(live, viewport, cx))
+            .child(self.brush_settings(live, cx))
             .child(section(t).py_3().child(self.ebook_choice(live, cx)))
             // 与看图卡片内的其它开关使用同一个命令通道；独立设置窗也按所绑定的作用域写入。
             .child(

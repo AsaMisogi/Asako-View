@@ -3,10 +3,6 @@
 use super::*;
 use gpui::Stateful;
 
-pub(super) const COLORS: [u32; 7] = [
-    0xda4855, 0xf09b31, 0xd9bc38, 0x429571, 0x357fc1, 0x212533, 0xffffff,
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Back,
@@ -23,7 +19,7 @@ pub(super) enum Action {
     Border,
     Tool(Tool),
     Weight(usize),
-    Color(u32),
+    Color(usize),
     Text(bool),
     Format(Format),
     Quality(i8),
@@ -46,10 +42,21 @@ impl Editor {
     }
 }
 impl WorkspaceWindow {
+    pub(crate) fn select_picture_color(
+        &mut self,
+        id: TabId,
+        i: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_action(id, Action::Color(i), w, cx);
+    }
+
     fn edit_action(&mut self, id: TabId, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).blocked() {
             return;
         }
+        let colors = app(cx).config.brushes.picture_colors;
         let e = &mut pic_mut(cx, id).editor;
         if let Action::Cancel = action
             && let Some(task) = e.progress.as_mut()
@@ -81,7 +88,7 @@ impl WorkspaceWindow {
             Action::Rotate(false) => Some(Op::CounterClockwise),
             Action::Flip(true) => Some(Op::FlipHorizontal),
             Action::Flip(false) => Some(Op::FlipVertical),
-            Action::Border => Some(Op::Border(e.color, e.width())),
+            Action::Border => Some(Op::Border(colors[e.color_slot], e.width())),
             _ => None,
         };
         if let Some(op) = op {
@@ -98,12 +105,14 @@ impl WorkspaceWindow {
             Action::Fit => e.stage.reset(),
             Action::Tool(tool) => e.tool = tool,
             Action::Weight(i) => e.weight = i,
-            Action::Color(rgb) => e.color = rgb,
-            Action::Text(true) => self.apply_text(id, cx),
-            Action::Text(false) => {
-                e.text_at = None;
-                self.modal = Modal::None;
+            Action::Color(i) => {
+                e.color_slot = i;
+                if let Some(draft) = &mut e.text {
+                    draft.color = colors[i];
+                }
             }
+            Action::Text(true) => self.apply_text(id, cx),
+            Action::Text(false) => self.cancel_text(id, cx),
             Action::Format(f) => e.format = f,
             Action::Quality(step) => {
                 e.quality = e.quality.saturating_add_signed(step).clamp(5, 100)
@@ -214,6 +223,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = theme(cx);
+        self.prepare_text(id, cx);
         let e = &pic(cx, id).editor;
         let typing = self.modal == Modal::PictureText;
         let width = self.chrome.pane_host.w / prefs(cx).ui_font_scale.max(1.);
@@ -263,7 +273,7 @@ impl WorkspaceWindow {
                         .child(self.editor(tr("输入文字后按 Enter"), cx)),
                 )
                 .child(button(tr("取消"), Action::Text(false)))
-                .child(button(tr("放置文字"), Action::Text(true)));
+                .child(button(e.text_button(), Action::Text(true)));
         } else if let Some(task) = &e.progress {
             toolbar = toolbar.child(mono(cx).text_color(t.accent).child(trf!(
                 "导出中  {} / {}",
@@ -285,7 +295,7 @@ impl WorkspaceWindow {
                 let status = if e.rendering {
                     tr("正在准备预览…").into()
                 } else if e.dirty() {
-                    trf!("{} 步编辑 · 尚未导出", e.history.ops.len())
+                    trf!("{} 步编辑 · 尚未导出", e.history.undo.len())
                 } else {
                     tr("原图不变").into()
                 };
@@ -435,8 +445,9 @@ impl Controls<'_, '_> {
                     .as_ref()
                     .is_some_and(|b| b.plan.is_none() && b.ready > 0 && !b.finished),
                 Action::Format(_) | Action::Lossless if e.batch.is_some() => true,
-                Action::Undo => !e.history.ops.is_empty(),
+                Action::Undo => !e.history.undo.is_empty(),
                 Action::Redo => !e.history.redo.is_empty(),
+                Action::Text(true) => e.text.as_ref().is_some_and(|d| !d.value.trim().is_empty()),
                 Action::Quality(step) => {
                     if step > 0 {
                         e.quality < 100
@@ -484,6 +495,9 @@ impl Controls<'_, '_> {
                         cx.listener(move |this, _, w, cx| this.edit_action(id, action, w, cx)),
                     )
             })
+            .when(action == Action::Tool(Tool::Eraser), |b| {
+                b.gap_1().child(icon("eraser", 15.).text_color(ink))
+            })
             .child(label)
     }
     pub(super) fn pair<const N: usize>(&self, items: [(&'static str, Action); N]) -> Div {
@@ -504,29 +518,50 @@ impl Controls<'_, '_> {
     pub(super) fn tools(&self) -> Div {
         let Self { id, t, e, cx, .. } = *self;
         let mut colors = row().w_full().justify_between().py(px(2.));
-        for (i, c) in COLORS.into_iter().enumerate() {
+        let palette = app(cx).config.brushes.picture_colors;
+        for (i, c) in palette.into_iter().enumerate() {
+            let custom = i + 1 == palette.len();
+            let enabled = !e.busy() && !e.blocked(Action::Color(i));
             colors = colors.child(
                 row()
                     .id(("paint-color", i))
-                    .size(px(26.))
+                    .size(px(25.))
                     .justify_center()
                     .rounded_full()
                     .border_2()
-                    .border_color(if e.color == c { t.accent } else { t.surface })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.line))
-                    .active(move |s| s.bg(mix(t.line, t.accent, 0.3)).border_color(t.accent))
-                    .child(
-                        div()
-                            .size(px(17.))
-                            .rounded_full()
-                            .bg(rgb(c))
-                            .border_1()
-                            .border_color(t.line),
+                    .border_color(
+                        if e.color_slot == i && e.text.as_ref().is_none_or(|d| d.color == c) {
+                            t.accent
+                        } else {
+                            t.surface
+                        },
                     )
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.edit_action(id, Action::Color(c), w, cx)
-                    })),
+                    .child(overlays::brush::dot(c, custom, 17., t))
+                    .when(!enabled, |b| b.opacity(0.43))
+                    .when(enabled, |b| {
+                        b.cursor_pointer()
+                            .hover(move |s| s.bg(t.line))
+                            .active(move |s| {
+                                s.bg(mix(t.line, t.accent, 0.3)).border_color(t.accent)
+                            })
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| {
+                                    Tip::text(if custom {
+                                        format!("{} · #{c:06X}", tr("自定义色"))
+                                    } else {
+                                        format!("#{c:06X}")
+                                    })
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if custom {
+                                    this.open_brush(overlays::brush::Target::Picture(id), w, cx)
+                                } else {
+                                    this.select_picture_color(id, i, w, cx)
+                                }
+                            }))
+                    }),
             );
         }
         col()
@@ -550,10 +585,19 @@ impl Controls<'_, '_> {
                 (tr("箭头"), Action::Tool(Tool::Arrow)),
             ]))
             .child(self.pair([
+                (tr("直线"), Action::Tool(Tool::Line)),
+                (tr("矩形"), Action::Tool(Tool::Rectangle)),
+                (tr("椭圆"), Action::Tool(Tool::Ellipse)),
+            ]))
+            .child(self.pair([
                 (tr("马赛克"), Action::Tool(Tool::Mosaic)),
                 (tr("高斯模糊"), Action::Tool(Tool::Gaussian)),
                 (tr("文字"), Action::Tool(Tool::Text)),
             ]))
+            .child(
+                self.button(tr("橡皮擦"), Action::Tool(Tool::Eraser))
+                    .w_full(),
+            )
             .child(div().text_color(t.accent).child(e.tool.hint()))
             .child(colors)
             .child(self.pair([

@@ -6,17 +6,62 @@ use gpui::{ContentMask, LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions
 type XY = (f64, f64);
 #[derive(Clone, Copy)]
 pub struct Pen {
-    pub color: Color,
+    pub slot: usize,
+    pub erasing: bool,
     width: f64,
 }
 impl Default for Pen {
     fn default() -> Self {
         Self {
-            color: Color::Rose,
+            slot: 3,
+            erasing: false,
             width: 2.4,
         }
     }
 }
+/// 草稿两种状态互斥。划动时只暂存命中的本地 ID，松手才合并为一次可撤销操作。
+/// 原 PDF 上其他作者的标注不在本地笔迹集合中，正文和高亮也不会参与命中测试。
+pub enum Draft {
+    Draw(Annotation),
+    Erase {
+        page: usize,
+        last: XY,
+        hits: HashSet<u64>,
+    },
+}
+
+/// 橡皮从 a 移到 b 时扫过一个胶囊形区域。先排除相距很远的线段；若两条
+/// 中心线未相交，最小距离一定出现在某个端点和另一段之间。不能只看采样点，
+/// 否则快速横划一根竖线时即使穿过笔迹也会漏擦。点击和单点墨迹也适用。
+pub(crate) fn touches(a: XY, b: XY, c: XY, d: XY, radius: f64) -> bool {
+    if a.0.min(b.0) > c.0.max(d.0) + radius
+        || c.0.min(d.0) > a.0.max(b.0) + radius
+        || a.1.min(b.1) > c.1.max(d.1) + radius
+        || c.1.min(d.1) > a.1.max(b.1) + radius
+    {
+        return false;
+    }
+    fn side(a: XY, b: XY, p: XY) -> f64 {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    }
+    fn near(p: XY, a: XY, b: XY, radius: f64) -> bool {
+        let (x, y) = (b.0 - a.0, b.1 - a.1);
+        let (u, v) = (p.0 - a.0, p.1 - a.1);
+        let len2 = x * x + y * y;
+        let t = if len2 == 0. {
+            0.
+        } else {
+            ((x * u + y * v) / len2).clamp(0., 1.)
+        };
+        (u - x * t).powi(2) + (v - y * t).powi(2) <= radius * radius
+    }
+    (side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.)
+        || near(a, c, d, radius)
+        || near(b, c, d, radius)
+        || near(c, a, b, radius)
+        || near(d, a, b, radius)
+}
+
 fn inverse((x, y): XY, r: TextRect, rotation: Rotation) -> XY {
     let (u, v) = (
         ((x - r.x) / r.width).clamp(0., 1.),
@@ -46,32 +91,92 @@ impl WorkspaceWindow {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Pen { color, width } = self.pen_style;
-        edit(cx, id).draft = Some(Annotation {
-            id: 0,
-            page,
-            color,
-            mark: Mark::Ink {
-                strokes: vec![vec![]],
-                width,
-            },
-        });
+        let Pen {
+            slot,
+            width,
+            erasing,
+        } = self.pen_style;
+        let draft = if erasing {
+            Draft::Erase {
+                page,
+                last: self.local(pos, cx),
+                hits: HashSet::new(),
+            }
+        } else {
+            // 当前选中的是色格。只在落笔时取一次实际颜色，中途改设置不会让半笔变色。
+            Draft::Draw(Annotation {
+                id: 0,
+                page,
+                color: Color::from_rgb(app(cx).config.brushes.annotation_colors[slot]),
+                mark: Mark::Ink {
+                    strokes: vec![vec![]],
+                    width,
+                },
+            })
+        };
+        edit(cx, id).draft = Some(draft);
         self.drag = Some(Drag::Ink(id));
         self.extend_ink(id, pos, cx);
         cx.notify();
     }
     pub fn extend_ink(&self, id: TabId, pos: Point<Pixels>, cx: &mut App) {
         let p = self.local(pos, cx);
-        let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
+        let a = state(cx);
+        let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
             return;
         };
-        let Some(Annotation {
-            page,
-            mark: Mark::Ink { strokes, .. },
-            ..
-        }) = s.draft.as_mut()
-        else {
-            return;
+        let (page, strokes) = match s.draft.as_mut() {
+            Some(Draft::Erase { page, last, hits }) => {
+                let r = canvas::relative(&s.layout, *page, &s.view);
+                let rotation = s.layout.rotation(*page);
+                let items = a.notes.list(&s.meta);
+                // 点击两笔交叠处只擦最上面的一笔，松键时的相同坐标不能再擦下一层。
+                let point_only = *last == p;
+                if point_only && !hits.is_empty() {
+                    return;
+                }
+                let start = items.partition_point(|m| m.annotation.page < *page);
+                let end = items.partition_point(|m| m.annotation.page <= *page);
+                // 只扫描落笔页，点投影到当前屏幕再命中，横竖页面和 90° 旋转下
+                // 都保留约 6 个逻辑像素的点击容差。背景原文不参与检测。
+                for m in items[start..end].iter().rev() {
+                    let id = m.annotation.id;
+                    let Mark::Ink { strokes, width } = &m.annotation.mark else {
+                        continue;
+                    };
+                    if hits.contains(&id) {
+                        continue;
+                    }
+                    let radius = 6. + (width * s.view.zoom()).max(0.65) * 0.5;
+                    if strokes.iter().any(|stroke| {
+                        let mut points = stroke.iter().map(|&xy| project(xy, r, rotation));
+                        let Some(mut prev) = points.next() else {
+                            return false;
+                        };
+                        if points.len() == 0 {
+                            return touches(*last, p, prev, prev, radius);
+                        }
+                        points.any(|q| {
+                            let hit = touches(*last, p, prev, q, radius);
+                            prev = q;
+                            hit
+                        })
+                    }) {
+                        hits.insert(id);
+                        if point_only {
+                            break;
+                        }
+                    }
+                }
+                *last = p;
+                return;
+            }
+            Some(Draft::Draw(Annotation {
+                page,
+                mark: Mark::Ink { strokes, .. },
+                ..
+            })) => (page, strokes),
+            _ => return,
         };
         let r = canvas::relative(&s.layout, *page, &s.view);
         let next = inverse(p, r, s.layout.rotation(*page));
@@ -114,22 +219,25 @@ impl WorkspaceWindow {
         let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
             return;
         };
-        if let Some(mut stroke) = s.draft.take() {
-            // 单点也写为一段极短的圆头线，兼容忽略单点 InkList 的阅读器。
-            if let Mark::Ink { strokes, .. } = &mut stroke.mark
-                && strokes[0].len() == 1
-            {
-                let (x, y) = strokes[0][0];
-                strokes[0].push((if x < 0.5 { x + 1e-6 } else { x - 1e-6 }, y));
+        let result = match s.draft.take() {
+            None => return,
+            Some(Draft::Erase { hits, .. }) => a.notes.erase_ink(s, &hits),
+            Some(Draft::Draw(mut stroke)) => {
+                // 单点也写为一段极短的圆头线，兼容忽略单点 InkList 的阅读器。
+                if let Mark::Ink { strokes, .. } = &mut stroke.mark
+                    && strokes[0].len() == 1
+                {
+                    let (x, y) = strokes[0][0];
+                    strokes[0].push((if x < 0.5 { x + 1e-6 } else { x - 1e-6 }, y));
+                }
+                a.notes
+                    .commit(s, annotations::Annotate::Save, None, Some(stroke))
             }
-            if let Err(e) = a
-                .notes
-                .commit(s, annotations::Annotate::Save, None, Some(stroke))
-            {
-                self.notify(trf!("标注未保存：{e}", [e]), cx);
-            }
-            cx.refresh_windows();
+        };
+        if let Err(e) = result {
+            self.notify(trf!("标注未保存：{e}", [e]), cx);
         }
+        cx.refresh_windows();
     }
     pub fn ink_tools(&self, cx: &Context<Self>) -> Div {
         let t = theme(cx);
@@ -141,11 +249,10 @@ impl WorkspaceWindow {
             .gap(px(2.))
             .rounded(px(10.))
             .bg(t.chrome);
-        for (i, color) in [Color::Amber, Color::Sage, Color::Sky, Color::Rose]
-            .into_iter()
-            .enumerate()
-        {
-            let ink = rgba(annotations::tint(color, 255));
+        let erasing = self.pen_style.erasing;
+        let colors = app(cx).config.brushes.annotation_colors;
+        for (i, color) in colors.into_iter().enumerate() {
+            let custom = i + 1 == colors.len();
             strip = strip.child(
                 row()
                     .id(("pen-color", i))
@@ -153,21 +260,24 @@ impl WorkspaceWindow {
                     .rounded_full()
                     .justify_center()
                     .cursor_pointer()
-                    .when(self.pen_style.color == color, |r| {
-                        r.border_2().border_color(ink)
+                    .when(!erasing && self.pen_style.slot == i, |r| {
+                        r.border_2().border_color(readable(rgb(color), t.elevated))
                     })
                     .hover(move |s| s.bg(t.elevated))
                     .active(move |s| s.bg(t.line))
-                    .child(div().size(px(15.)).rounded_full().bg(ink))
+                    .child(overlays::brush::dot(color, custom, 16., t))
                     .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            Tip::text([tr("琥珀"), tr("青苔"), tr("晴空"), tr("珊瑚")][i].into())
-                        })
-                        .into()
+                        cx.new(|_| Tip::text(annotations::color_name(i, color)))
+                            .into()
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pen_style.color = color;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if custom {
+                            this.open_brush(overlays::brush::Target::Pen, w, cx);
+                        } else {
+                            this.pen_style.erasing = false;
+                            this.pen_style.slot = i;
+                            cx.notify();
+                        }
                     })),
             );
         }
@@ -184,14 +294,14 @@ impl WorkspaceWindow {
                     .justify_center()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(self.pen_style.width == width, |r| r.bg(t.soft))
+                    .when(!erasing && self.pen_style.width == width, |r| r.bg(t.soft))
                     .hover(move |s| s.bg(t.elevated))
                     .active(move |s| s.bg(t.line))
                     .child(
                         div()
                             .w(px(17.))
                             .h(px(width as f32))
-                            .bg(if self.pen_style.width == width {
+                            .bg(if !erasing && self.pen_style.width == width {
                                 t.accent
                             } else {
                                 t.muted
@@ -203,11 +313,44 @@ impl WorkspaceWindow {
                             .into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pen_style.erasing = false;
                         this.pen_style.width = width;
                         cx.notify();
                     })),
             );
         }
+        // 同一个开关切回上次的笔色和宽度；直接点色格或笔宽也会退出橡皮。
+        let icon = anim::IconId("ink-tools", "eraser", 0);
+        let fg = if erasing { t.accent } else { t.ink };
+        strip = strip.child(
+            self.icon_events(
+                row()
+                    .id("ink-eraser")
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(6.))
+                    .gap(px(3.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(erasing, |r| r.bg(t.soft))
+                    .hover(move |s| s.bg(t.elevated))
+                    .active(move |s| s.bg(t.line)),
+                icon,
+                cx,
+            )
+            .child(self.glyph(icon, 16., erasing, fg, cx))
+            .child(div().text_size(px(12.)).text_color(fg).child(tr("橡皮擦")))
+            .role(gpui::Role::Button)
+            .aria_label(tr("橡皮擦"))
+            .tooltip(|_, cx| {
+                cx.new(|_| Tip::text(tr("点击或划过笔迹 · 整笔擦除").to_string()))
+                    .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pen_style.erasing = !this.pen_style.erasing;
+                cx.notify();
+            })),
+        );
         strip.child(self.button_in(
             anim::IconId("ink-tools", "check", 0),
             tr("结束手绘|P"),
@@ -231,11 +374,17 @@ pub fn paint(
     let visible = s.pages(v);
     let items = app(cx).notes.list(&s.meta);
     let start = items.partition_point(|m| m.annotation.page < visible.start);
+    let (draw, hidden) = match &s.draft {
+        Some(Draft::Draw(a)) => (Some(a), None),
+        Some(Draft::Erase { hits, .. }) => (None, Some(hits)),
+        None => (None, None),
+    };
     for a in items[start..]
         .iter()
         .map(|m| &m.annotation)
         .take_while(|a| a.page < visible.end)
-        .chain(s.draft.iter().filter(|a| visible.contains(&a.page)))
+        .filter(|a| !hidden.is_some_and(|ids| ids.contains(&a.id)))
+        .chain(draw.filter(|a| visible.contains(&a.page)))
     {
         let Mark::Ink { strokes, width } = &a.mark else {
             continue;
@@ -309,6 +458,17 @@ pub fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eraser_sweeps_between_events_and_tolerates_dots() {
+        let (a, b) = ((0., 0.), (100., 0.));
+        assert!(touches(a, b, (50., -50.), (50., 50.), 1.));
+        assert!(touches(a, b, (55., 6.), (70., 6.), 6.));
+        assert!(touches(a, b, (20., 0.), (20., 0.), 1.));
+        assert!(touches(a, a, (0., 3.), (0., 3.), 3.));
+        assert!(!touches(a, b, (104., 5.), (110., 5.), 6.));
+        assert!(!touches(a, a, (4., 5.), (4., 5.), 6.));
+        assert!(!touches(a, b, (50., 7.), (120., 7.), 6.));
+    }
     #[test]
     fn original_page_round_trip() {
         for zoom in [0.1, 1., 64.] {

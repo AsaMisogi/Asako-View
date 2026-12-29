@@ -960,6 +960,7 @@ impl WorkspaceWindow {
                 .as_ref()
                 .is_some_and(|s| s.visible_ids().any(|t| t == id))
             && matches!(self.modal, Modal::None | Modal::Search)
+            && self.brush.is_none()
             && self.drag.is_none()
             && self.closing.is_none()
         {

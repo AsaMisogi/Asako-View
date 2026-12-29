@@ -136,6 +136,170 @@ fn native_bgra_stitch_rotation_text_and_cancellation() -> Result<()> {
 }
 
 #[test]
+fn native_reading_pixels_match_direct_pdfium_at_fractional_scales() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("原生像素.pdf");
+    std::fs::write(&path, fixture(2.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path).recv_blocking()??;
+    let page = doc.pages[0];
+    let snapshot = Arc::new(draft(&doc)?);
+    // 独立整页预览不经过阅读层分档。验证非整数倍率、跨 512 边界的字形、
+    // 右下残块和底图上限两侧交付到画布的每行原始像素。
+    for scale in [1.125, 2.5, 3.125, 4.] {
+        let level = Level::device(scale);
+        let region = Region {
+            scale,
+            x: 0,
+            y: 0,
+            width: (page.width * scale).ceil() as u32,
+            height: (page.height * scale).ceil() as u32,
+        };
+        let reference = engine
+            .preview_page(snapshot.clone(), snapshot.pages[0].id, region)
+            .recv_blocking()??;
+        let visible = TextRect {
+            x: 0.,
+            y: 0.,
+            width: page.width,
+            height: page.height,
+        };
+        let mut layers: Vec<_> = visible_tiles_at(page, visible, scale, level)
+            .into_iter()
+            .map(Layer::Detail)
+            .collect();
+        if layers.is_empty() {
+            layers.push(Layer::DeviceBase(level));
+        }
+        let mut covered = 0;
+        for layer in layers {
+            let key = RasterKey {
+                document: doc.id,
+                page: 0,
+                rotation: Rotation::R0,
+                layer,
+            };
+            let r = layer.region(page).unwrap();
+            let image = engine
+                .render(
+                    key,
+                    Priority::VisibleTile,
+                    ViewportClock::default().current(),
+                )
+                .recv_blocking()??;
+            assert_eq!((image.width, image.height), (r.width, r.height));
+            covered += r.width * r.height;
+            for (row, pixels) in image.bgra.chunks_exact(4 * r.width as usize).enumerate() {
+                let offset = 4 * ((r.y + row as u32) * region.width + r.x) as usize;
+                let expected = &reference.bgra[offset..offset + pixels.len()];
+                // PDFium 在负原点裁切字形时，覆盖率末位可能差 1/255。
+                // 整页必须逐字节相同；瓦片只允许这一档舍入差，不允许平移。
+                assert!(
+                    pixels == expected
+                        || matches!(layer, Layer::Detail(_))
+                            && pixels
+                                .iter()
+                                .zip(expected)
+                                .all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "区域 {r:?}，行 {row}"
+                );
+            }
+        }
+        assert_eq!(covered, region.width * region.height);
+    }
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
+fn native_ink_resave_drops_only_our_generated_comment_fields() -> Result<()> {
+    use annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
+    use pdfium_render::prelude::{
+        PdfPageAnnotationCommon, PdfPageAnnotationType, Pdfium, PdfiumLibraryBindingsAccessor,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("旧版手写.pdf");
+    let mut layer = NativeLayer::default();
+    layer.pages.insert(0);
+    let prefix = layer.prefix();
+    // 旧版笔迹带有侧栏说明和作者；同页还有别人手写后主动添加的评论。
+    // 只允许替换当前笔记本的镜像，不能按 /Subtype /Ink 批量清空评论。
+    let old = format!(
+        "/Annots [<< /Type /Annot /Subtype /Ink /NM ({prefix}5) /T (AsakoView) /Contents (Ink - 4 pt) /Rect [50 50 150 100] /InkList [[55 55 140 90]] >>
+        << /Type /Annot /Subtype /Ink /NM (foreign) /T (Mina) /Contents (Please revise) /Rect [30 30 60 60] /InkList [[35 35 55 55]] >>]"
+    );
+    std::fs::write(&path, page_fixture(1., &old))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    let ink = Mark::Ink {
+        width: 4.,
+        strokes: vec![vec![(0.1, 0.5), (0.25, 0.5)], vec![(0.3, 0.4), (0.4, 0.4)]],
+    };
+    let note = Mark::Note {
+        position: (100., 120.),
+        text: "保留这条便笺".into(),
+    };
+    let marks = [(5, ink), (6, note)]
+        .into_iter()
+        .map(|(id, mark)| LocalMark {
+            annotation: Annotation {
+                id,
+                page: 0,
+                color: Color::Sky,
+                mark,
+            },
+            excerpt: "手绘笔迹  ·  4 pt".into(),
+        })
+        .collect::<Vec<_>>();
+    engine
+        .save_annotations(doc.id, None, layer, marks)
+        .recv_blocking()??;
+    engine.close(doc.id).recv_blocking()??;
+
+    // 借用引擎已经初始化的线程安全绑定，独立重开最终文件，不读本地笔记或缓存。
+    let pdfium = Pdfium::default();
+    let file = pdfium.load_pdf_from_file(&path, None)?;
+    let page = file.pages().get(0)?;
+    let b = page.bindings();
+    let mut names = Vec::new();
+    for (i, a) in page.annotations().iter().enumerate() {
+        let name = a.name().unwrap();
+        if name == format!("{prefix}5") {
+            assert_eq!(a.annotation_type(), PdfPageAnnotationType::Ink);
+            // 必须省略字段而不是写空字符串；笔迹仍可作为原生墨迹读取。
+            // SAFETY: 当前页由 file 持有；新取的标注句柄在离开分支前关闭。
+            unsafe {
+                let handle = b.FPDFPage_GetAnnot(b.get_handle_from_page(&page), i as i32);
+                assert!(!handle.is_null());
+                let _close = save::Close(|| b.FPDFPage_CloseAnnot(handle));
+                for key in ["Contents", "T", "Popup"] {
+                    assert_eq!(b.FPDFAnnot_HasKey(handle, key), 0, "笔迹不应带 /{key}");
+                }
+                assert_eq!(b.FPDFAnnot_GetInkListCount(handle), 2);
+            }
+        } else if name == format!("{prefix}6") {
+            assert_eq!(a.annotation_type(), PdfPageAnnotationType::Text);
+            assert_eq!(a.contents().as_deref(), Some("保留这条便笺"));
+        } else {
+            assert_eq!(a.creator().as_deref(), Some("Mina"));
+            assert_eq!(a.contents().as_deref(), Some("Please revise"));
+        }
+        names.push(name);
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            format!("{prefix}5"),
+            format!("{prefix}6"),
+            "foreign".to_string()
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn native_roundtrip_and_atomic_rollback() -> Result<()> {
     use annotation::{Annotation, Color, LocalMark, Mark, NativeLayer};
     let dir = tempfile::tempdir()?;
@@ -173,7 +337,11 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
         annotation: Annotation {
             id: i as u64,
             page: 0,
-            color: Color::Rose,
+            color: if matches!(mark, Mark::Ink { .. }) {
+                Color::from_rgb(0x2673ae)
+            } else {
+                Color::Rose
+            },
             mark,
         },
         excerpt: "摘录".into(),
@@ -214,6 +382,9 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
     };
     let saved = engine.open(path.clone()).recv_blocking()??;
     let image = paint(saved.id)?;
+    // 取粗笔划中央的实色，避开抗锯齿边缘；写回用 RGB，PDFium 光栅读回为 BGRA。
+    let pixel = (384 * 990 + 150) * 4;
+    assert_eq!(&image.bgra[pixel..pixel + 4], &[0xae, 0x73, 0x26, 255]);
     let changed = |img: &Raster, y: usize, h: usize| {
         img.bgra[y * 990 * 4..(y + h) * 990 * 4]
             .as_chunks::<{ 990 * 4 }>()

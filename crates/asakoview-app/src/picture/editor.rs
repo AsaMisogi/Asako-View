@@ -7,12 +7,16 @@ use image::RgbaImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod batch;
+mod eraser;
 mod output;
 mod queue;
 mod queue_ui;
 use batch::Batch;
 pub(crate) use batch::NameField;
+#[cfg(all(test, windows))]
+mod native_tests;
 mod stage;
+mod text;
 mod ui;
 pub(crate) use output::EditRequest;
 use output::Progress;
@@ -23,7 +27,11 @@ enum Tool {
     #[default]
     Crop,
     Pen,
+    Eraser,
     Arrow,
+    Line,
+    Rectangle,
+    Ellipse,
     Mosaic,
     Gaussian,
     Text,
@@ -34,10 +42,13 @@ impl Tool {
         match self {
             Self::Crop => tr("拖框裁剪 · 松开应用"),
             Self::Pen => tr("按住左键绘制"),
-            Self::Arrow => tr("拖向箭头指示的位置"),
+            Self::Eraser => tr("点击或划过笔迹 · 整笔擦除"),
+            Self::Line | Self::Arrow => tr("拖动绘制 · Shift 锁定方向"),
+            Self::Rectangle => tr("拖动画矩形 · Shift 画正方形"),
+            Self::Ellipse => tr("拖动画椭圆 · Shift 画正圆"),
             Self::Mosaic => tr("拖框添加马赛克"),
             Self::Gaussian => tr("拖框添加高斯模糊"),
-            Self::Text => tr("点击图片确定文字左上角"),
+            Self::Text => tr("点击添加或编辑文字 · 拖动移位"),
         }
     }
 }
@@ -113,44 +124,125 @@ pub(crate) fn prepare_edit(path: &Path, cx: &mut App) {
     cx.set_global(FirstPreview(path.to_owned(), task));
 }
 
+#[derive(Clone)]
 enum Step {
     Append(Op),
+    Replace(usize, Op),
+    // 一次按下到抬起只入栈一次。索引按画面中从底到顶的顺序排列且不重复。
+    Erase(Vec<usize>),
     Undo,
     Redo,
 }
 
+#[derive(Clone)]
+enum Undo {
+    RemoveLast,
+    Replace(Box<(usize, Op)>),
+    Restore(Vec<(usize, Op)>),
+}
+
 #[derive(Default, Clone)]
 struct History {
+    // ops 始终是可直接导出的配方。移动文字只替换原步骤，保留后续打码、裁切和绘制顺序。
     ops: Vec<Op>,
-    redo: Vec<Op>,
+    // 只保留操作本身，不保存整张旧图。擦除后 ops 直接供批处理重放，不在每张图上重新命中。
+    undo: Vec<Undo>,
+    redo: Vec<Step>,
     saved: Option<usize>,
 }
 
 impl History {
     fn dirty(&self) -> bool {
-        !self.ops.is_empty() && self.saved != Some(self.ops.len())
+        !self.ops.is_empty() && self.saved != Some(self.undo.len())
     }
     fn commit(&mut self, step: Step) {
-        match step {
-            Step::Append(op) => {
-                // 撤销后改走另一条支线，长度相同也不是先前已经导出的版本。
-                if self.saved.is_some_and(|n| n > self.ops.len()) {
+        let step = if matches!(step, Step::Redo) {
+            let Some(step) = self.redo.pop() else { return };
+            step
+        } else {
+            if !matches!(step, Step::Undo) {
+                // 相同操作数不代表同一保存点：改文字不增加配方长度，也可能发生分支。
+                if self.saved.is_some_and(|n| n > self.undo.len()) {
                     self.saved = None;
                 }
                 self.redo.clear();
+            }
+            step
+        };
+        match step {
+            Step::Append(op) => {
                 self.ops.push(op);
+                self.undo.push(Undo::RemoveLast);
+            }
+            Step::Replace(i, op) => {
+                let previous = std::mem::replace(&mut self.ops[i], op);
+                self.undo.push(Undo::Replace(Box::new((i, previous))));
+            }
+            Step::Erase(indices) => {
+                // 从后往前取走，撤销时逆序插回，避免中间有文字或裁剪时索引发生偏移。
+                let removed = indices
+                    .into_iter()
+                    .rev()
+                    .map(|i| (i, self.ops.remove(i)))
+                    .collect();
+                self.undo.push(Undo::Restore(removed));
             }
             Step::Undo => {
-                if let Some(op) = self.ops.pop() {
-                    self.redo.push(op);
-                }
+                let Some(old) = self.undo.pop() else { return };
+                self.redo.push(match old {
+                    Undo::RemoveLast => Step::Append(self.ops.pop().expect("追加操作对应一条记录")),
+                    Undo::Replace(old) => {
+                        let (i, op) = *old;
+                        Step::Replace(i, std::mem::replace(&mut self.ops[i], op))
+                    }
+                    Undo::Restore(removed) => {
+                        let mut indices = Vec::with_capacity(removed.len());
+                        for (i, op) in removed.into_iter().rev() {
+                            self.ops.insert(i, op);
+                            indices.push(i);
+                        }
+                        Step::Erase(indices)
+                    }
+                });
             }
-            Step::Redo => {
-                if let Some(op) = self.redo.pop() {
-                    self.ops.push(op);
-                }
-            }
+            Step::Redo => unreachable!("重做栈仅包含实际修改"),
         }
+    }
+
+    /// 追加（含重做）只需在当前预览上重放一步；撤销、原位修改才从原预览重算。
+    fn plan(&self, step: &Step, p: &Preview) -> Option<(Arc<RgbaImage>, Vec<Op>)> {
+        let step = if matches!(step, Step::Redo) {
+            self.redo.last()?
+        } else {
+            step
+        };
+        if let Step::Append(op) = step {
+            return Some((p.current.clone(), vec![op.clone()]));
+        }
+        // 最常用的撤销追加不复制即将丢弃的笔迹；空历史直接返回，不触发渲染。
+        if matches!(step, Step::Undo) && matches!(self.undo.last()?, Undo::RemoveLast) {
+            return Some((p.original.clone(), self.ops[..self.ops.len() - 1].to_vec()));
+        }
+        let mut ops = self.ops.clone();
+        match step {
+            Step::Replace(i, op) => ops[*i] = op.clone(),
+            Step::Erase(indices) => {
+                for &i in indices.iter().rev() {
+                    ops.remove(i);
+                }
+            }
+            Step::Undo => match self.undo.last()? {
+                Undo::RemoveLast => unreachable!(),
+                Undo::Replace(old) => ops[old.0] = old.1.clone(),
+                Undo::Restore(removed) => {
+                    for (i, op) in removed.iter().rev() {
+                        ops.insert(*i, op.clone());
+                    }
+                }
+            },
+            _ => return None,
+        }
+        Some((p.original.clone(), ops))
     }
 }
 
@@ -173,12 +265,12 @@ pub struct Editor {
     notice: String,
     stage: Stage,
     tool: Tool,
-    color: u32,
+    color_slot: usize,
     weight: usize,
     format: Format,
     quality: u8,
     lossless: bool,
-    text_at: Option<Pos>,
+    text: Option<Box<text::Draft>>,
 }
 
 fn next_revision() -> u64 {
@@ -191,7 +283,6 @@ impl Editor {
         Self {
             quality: 85,
             weight: 1,
-            color: ui::COLORS[0],
             ..Default::default()
         }
     }
@@ -242,7 +333,9 @@ impl Editor {
         self.batch.as_ref().is_some_and(|b| b.incomplete)
     }
     pub fn dirty(&self) -> bool {
-        self.unfinished_batch() || self.history.dirty()
+        self.unfinished_batch()
+            || self.history.dirty()
+            || self.text.as_ref().is_some_and(|d| d.changed(self))
     }
     fn finish_export(&mut self, current_saved: bool) {
         // 样板是否保存和整批是否完成是两件事；停止甚至可能发生在第一张之前。
@@ -252,13 +345,16 @@ impl Editor {
             !b.incomplete
         });
         if current_saved || complete {
-            self.history.saved = Some(self.history.ops.len());
+            self.history.saved = Some(self.history.undo.len());
         }
     }
     pub fn busy(&self) -> bool {
         self.progress.is_some() || self.rendering || self.confirming
     }
     pub fn release(&mut self, w: Option<&mut Window>, cx: &mut App) {
+        if let Some(draft) = self.text.take() {
+            draft.release(cx);
+        }
         if let Some(b) = self.batch.as_mut() {
             b.dispose(cx);
         }
@@ -507,23 +603,8 @@ impl WorkspaceWindow {
         if e.busy() || e.comparison.is_some() || e.locked() {
             return;
         }
-        let (base, ops) = match &step {
-            Step::Append(op) => (preview.current.clone(), vec![op.clone()]),
-            Step::Undo => {
-                if e.history.ops.is_empty() {
-                    return;
-                }
-                (
-                    preview.original.clone(),
-                    e.history.ops[..e.history.ops.len() - 1].to_vec(),
-                )
-            }
-            Step::Redo => {
-                let Some(op) = e.history.redo.last() else {
-                    return;
-                };
-                (preview.current.clone(), vec![op.clone()])
-            }
+        let Some((base, ops)) = e.history.plan(&step, preview) else {
+            return;
         };
         e.rendering = true;
         e.notice.clear();
@@ -568,22 +649,6 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn apply_text(&mut self, id: TabId, cx: &mut Context<Self>) {
-        if self.field.is_composing() || self.field.value.trim().is_empty() {
-            return;
-        }
-        let e = &mut pic_mut(cx, id).editor;
-        let Some(at) = e.text_at.take() else { return };
-        let op = Op::Text(
-            at,
-            self.field.value.clone(),
-            e.color,
-            [0.035, 0.065, 0.11][e.weight],
-        );
-        self.modal = Modal::None;
-        self.preview_step(id, Step::Append(op), cx);
-    }
-
     pub(crate) fn picture_editor_key(
         &mut self,
         id: TabId,
@@ -608,11 +673,11 @@ impl WorkspaceWindow {
                 return false;
             }
             match key {
-                "escape" => {
-                    self.modal = Modal::None;
-                    pic_mut(cx, id).editor.text_at = None;
-                }
+                "escape" => self.cancel_text(id, cx),
                 "enter" => self.apply_text(id, cx),
+                "s" if ctrl => {
+                    self.notify(tr("请先确认或取消文字编辑"), cx);
+                }
                 _ => return false,
             }
         } else {
@@ -687,6 +752,35 @@ mod tests {
         assert!(!h.dirty());
         h.commit(Step::Undo);
         h.commit(Step::Append(Op::FlipHorizontal));
+        assert!(h.dirty() && h.redo.is_empty());
+    }
+
+    #[test]
+    fn moving_text_preserves_order_saved_state_and_branch() {
+        let text = |x| Op::Text((x, 0.), "ABC".into(), 0x123456, 0.065);
+        let mut h = History::default();
+        h.commit(Step::Append(text(0.)));
+        h.commit(Step::Append(Op::FlipVertical));
+        h.saved = Some(h.undo.len());
+        h.commit(Step::Replace(0, text(0.5)));
+        assert!(h.dirty());
+        assert!(matches!(
+            &h.ops[..],
+            [Op::Text((0.5, _), ..), Op::FlipVertical]
+        ));
+        h.commit(Step::Undo);
+        assert!(!h.dirty());
+        h.commit(Step::Undo);
+        assert!(matches!(&h.ops[..], [Op::Text((0., _), ..)]));
+        h.commit(Step::Redo);
+        h.commit(Step::Redo);
+        assert!(matches!(
+            &h.ops[..],
+            [Op::Text((0.5, _), ..), Op::FlipVertical]
+        ));
+        h.saved = Some(h.undo.len());
+        h.commit(Step::Undo);
+        h.commit(Step::Replace(0, text(0.2)));
         assert!(h.dirty() && h.redo.is_empty());
     }
 

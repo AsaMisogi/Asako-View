@@ -60,7 +60,7 @@ impl EditRequest {
             e.format = sample.format;
             e.quality = sample.quality;
             e.lossless = sample.lossless;
-            e.color = sample.color;
+            e.color_slot = sample.color_slot;
             e.weight = sample.weight;
             if let Some(index) = b.focus {
                 b.items[index].stamp = sample.preview.as_ref().map(|p| p.source);
@@ -160,7 +160,7 @@ impl WorkspaceWindow {
             || e.confirming
             || b.finished
             || b.options.overwrite
-            || !e.history.ops.is_empty()
+            || !e.history.undo.is_empty()
         {
             return false;
         }

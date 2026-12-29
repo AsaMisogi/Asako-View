@@ -159,27 +159,20 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        // 触控板横向或 Shift+滚轮按列平移；列头与数据共用 first_col。
+        // 横向触控板保留像素精度；鼠标每格移动一列。两种输入和拖动共用同一偏移。
         if (e.modifiers.shift || delta.x.abs() > delta.y.abs())
             && let Some(s) = tab_mut(cx, id).text_mut()
-            && (s.grid()
-                || s.mode == ViewMode::Reading && s.file.borrow().kind == DocumentKind::Workbook)
+            && s.grid()
         {
             let dx = if delta.x == px(0.) {
                 -delta.y
             } else {
                 -delta.x
             };
-            s.flow.x += f32::from(dx);
-            let step = if matches!(e.delta, gpui::ScrollDelta::Lines(_)) {
-                28.
-            } else {
-                90.
-            };
-            let n = (s.flow.x / step).trunc() as isize;
-            s.flow.x -= n as f32 * step;
-            s.first_col = s.first_col.saturating_add_signed(n);
-            s.flow.brake();
+            s.pan_columns(
+                f32::from(dx),
+                matches!(e.delta, gpui::ScrollDelta::Lines(_)),
+            );
             cx.notify();
             return;
         }

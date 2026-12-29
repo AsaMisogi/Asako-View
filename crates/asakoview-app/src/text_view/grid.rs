@@ -7,25 +7,13 @@ use asakoview_text::{
     delimited::{Issue, SEPARATORS, Table},
 };
 use unicode_segmentation::UnicodeSegmentation;
-pub(super) const GUTTER: f32 = 58.;
-pub(super) fn visible(width: f32, em: f32) -> usize {
-    ((width - GUTTER) / (em * 8.).max(110.)).floor().max(1.) as usize
-}
-pub(super) struct Columns {
-    pub first: usize,
-    pub count: usize,
-    pub width: f32,
-}
-impl Columns {
-    pub fn new(w: f32, em: f32, start: usize, total: usize) -> Self {
-        let count = visible(w, em).min(total).max(1);
-        Self {
-            first: start.min(total.saturating_sub(count)),
-            count,
-            width: ((w - GUTTER) / count as f32).max(12.),
-        }
-    }
-}
+mod selection;
+mod viewport;
+pub use selection::State;
+use selection::*;
+pub(crate) use selection::{span, value};
+pub use viewport::Grab;
+pub(super) use viewport::{controls, follow, footer};
 /// XLSX 内部使用不带转义的制表符。只为实际访问的宽行建立相对检查点。
 #[derive(Default)]
 pub struct Offsets {
@@ -106,6 +94,8 @@ impl TextSession {
         }
     }
     pub fn refresh_grid(&mut self) {
+        self.structured.grid.anchor = None;
+        self.structured.grid.stats = None;
         let f = self.file.borrow();
         if self.mode != ViewMode::Reading || f.preview.table.is_none() {
             return;
@@ -146,7 +136,9 @@ impl TextSession {
         if self.structured.draft.is_some() {
             return;
         }
-        let value = self.selected();
+        self.structured.grid.anchor = None;
+        self.structured.grid.stats = None;
+        let value = value(&self.file.borrow(), self.structured.cell).into_owned();
         self.file.borrow_mut().buf.end_edit_group();
         let mut flow = Flow::default();
         flow.move_to(value.len(), false);
@@ -157,16 +149,6 @@ impl TextSession {
             buf: TextBuffer::new(&value),
             flow,
         });
-    }
-    fn select_cell(&mut self, i: usize, j: usize) {
-        self.end_cell();
-        let f = self.file.borrow();
-        let Some(t) = &f.preview.table else { return };
-        let (i, j) = (i.min(t.rows.len() - 1), j.min(t.columns - 1));
-        let at = t.cell(f.buf.text(), i, j).start;
-        self.structured.cell = (i, j);
-        self.flow.move_to(at, false);
-        self.flow.reveal = true;
     }
 }
 /// 直接键入覆盖选中的格，回车/双击则保留格值并把插入点放在末尾。
@@ -179,6 +161,9 @@ pub fn input(
     cx: &mut App,
 ) {
     let s = tab_mut(cx, id).text_mut().unwrap();
+    if s.protected() {
+        return;
+    }
     let fresh = s.structured.draft.is_none();
     s.start_cell(true);
     let d = s.structured.draft.as_mut().unwrap();
@@ -202,12 +187,11 @@ pub fn input(
     }
     let f = s.file.borrow();
     let (i, j) = s.structured.cell;
-    let part = f
-        .preview
-        .table
-        .as_ref()
-        .unwrap()
-        .edit(f.buf.text(), i, j, d.buf.text());
+    let part = if let Some(t) = &f.preview.table {
+        t.edit(f.buf.text(), i, j, d.buf.text())
+    } else {
+        (span(&f, (i, j)), sheet_value(d.buf.text()))
+    };
     drop(f);
     text_editor::grid_edit(id, vec![part], true, cx);
     App::notify(cx, tab(cx, id).owner);
@@ -225,27 +209,37 @@ impl WorkspaceWindow {
         use Cmd::*;
         let s = tab_mut(cx, id).text_mut().unwrap();
         match cmd {
+            All if s.structured.draft.is_none() => s.choose(s.structured.cell, Kind::All, false),
             All => {
-                s.start_cell(true);
                 let d = s.structured.draft.as_mut().unwrap();
                 d.flow.anchor = 0;
                 d.flow.head = d.buf.text().len();
             }
             Copy | Cut => {
+                let draft = s.structured.draft.is_some();
                 let value = if let Some(d) = &s.structured.draft {
                     d.buf.text()[d.flow.range()].to_string()
                 } else {
-                    s.selected()
+                    let text = s.grid_text(&s.file.borrow());
+                    let Some(text) = text else {
+                        self.notify(tr("选区过大，请分批复制"), cx);
+                        return true;
+                    };
+                    text
                 };
                 if !value.is_empty() {
                     state(cx).next_copy();
                     cx.write_to_clipboard(ClipboardItem::new_string(value));
                     if cmd == Cut {
-                        input(id, None, "", false, None, cx);
-                        tab_mut(cx, id).text_mut().unwrap().end_cell();
+                        if draft {
+                            input(id, None, "", false, None, cx);
+                        } else {
+                            self.clear_grid(id, cx);
+                        }
                     }
                 }
             }
+            Paste if s.protected() => self.notify(tr("请在同一张未保护的工作表内编辑"), cx),
             Paste => {
                 let Some(value) = cx.read_from_clipboard().and_then(|v| v.text()) else {
                     return true;
@@ -254,25 +248,37 @@ impl WorkspaceWindow {
                 if s.structured.draft.is_some() {
                     input(id, None, &value, false, None, cx);
                 } else {
-                    let (i, j) = s.structured.cell;
-                    let f = s.file.borrow();
-                    let parts = f.preview.table.as_ref().unwrap().paste_visible(
-                        f.buf.text(),
-                        i,
-                        j,
-                        &value,
-                        s.structured.filtered.then_some(&s.structured.matched_rows),
-                    );
-                    drop(f);
-                    text_editor::grid_edit(id, parts, false, cx);
+                    let parts = s.paste_parts(&s.file.borrow(), &value);
+                    if let Some(parts) = parts {
+                        text_editor::grid_edit(id, parts, false, cx);
+                    } else {
+                        self.notify(
+                            tr("无法编辑：请检查工作表保护和粘贴范围，不能跨表或超出当前行列"),
+                            cx,
+                        );
+                    }
                 }
             }
             Cancel if s.structured.draft.is_some() => s.end_cell(),
+            Cancel | Deselect if s.structured.grid.anchor.is_some() => {
+                s.structured.grid.anchor = None;
+                s.structured.grid.stats = None;
+            }
             _ => return false,
         }
         w.notify_text_input_changed(&self.focus);
         cx.notify();
         true
+    }
+    fn clear_grid(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let s = tab_mut(cx, id).text_mut().unwrap();
+        if s.protected() {
+            self.notify(tr("请在同一张未保护的工作表内编辑"), cx);
+            return;
+        }
+        s.end_cell();
+        let parts = s.clear_parts(&s.file.borrow());
+        text_editor::grid_edit(id, parts, false, cx);
     }
     pub fn grid_key(
         &mut self,
@@ -287,7 +293,16 @@ impl WorkspaceWindow {
         if s.input_flow().marked.is_some() && !(ctrl && key == "e") {
             return false;
         }
-        if ctrl {
+        if key == "space" && (ctrl || shift) && s.structured.draft.is_none() {
+            s.choose(
+                s.structured.cell,
+                if ctrl { Kind::Cols } else { Kind::Rows },
+                false,
+            );
+            cx.notify();
+            return true;
+        }
+        if ctrl && !matches!(key, "home" | "end" | "left" | "right" | "up" | "down") {
             let cmd = match key {
                 "c" => Cmd::Copy,
                 "x" => Cmd::Cut,
@@ -302,10 +317,20 @@ impl WorkspaceWindow {
         }
         if key == "escape" && s.structured.draft.is_some() {
             s.end_cell();
-        } else if key == "enter" && (shift || k.modifiers.alt) {
+        } else if matches!(key, "delete" | "backspace") && s.structured.draft.is_none() {
+            self.clear_grid(id, cx);
+        } else if key == "f2" && s.protected() {
+            self.notify(tr("请在同一张未保护的工作表内编辑"), cx);
+        } else if key == "enter"
+            && (k.modifiers.alt || shift && s.file.borrow().preview.table.is_some())
+            && !s.protected()
+        {
             s.start_cell(false);
             input(id, None, "\n", false, None, cx);
-        } else if (key == "enter" || key == "f2") && s.structured.draft.is_none() {
+        } else if (key == "f2" || key == "enter" && s.file.borrow().preview.table.is_some())
+            && s.structured.draft.is_none()
+            && !s.protected()
+        {
             s.start_cell(false);
         } else if matches!(key, "tab" | "enter" | "up" | "down")
             || s.structured.draft.is_none()
@@ -315,16 +340,30 @@ impl WorkspaceWindow {
                 )
         {
             let (mut i, mut j) = s.structured.cell;
-            let n = s.file.borrow().preview.table.as_ref().unwrap().columns;
+            let sheet = bounds(&s.file.borrow(), i);
+            let n = sheet.right + 1;
             let page =
                 (f32::from(s.flow.list.viewport_bounds().size.height) / 36.).max(1.) as usize;
             match key {
-                "tab" if shift && j == 0 && i > 0 => {
+                "home" if ctrl => {
+                    i = sheet.top;
+                    j = 0;
+                }
+                "end" if ctrl => {
+                    i = sheet.bottom;
+                    j = n - 1;
+                }
+                "up" if ctrl => i = sheet.top,
+                "down" if ctrl => i = sheet.bottom,
+                "left" if ctrl => j = 0,
+                "right" if ctrl => j = n - 1,
+                "enter" if shift => i = i.saturating_sub(1),
+                "tab" if shift && j == 0 && i > sheet.top => {
                     j = n - 1;
                     i -= 1
                 }
                 "tab" if shift => j = j.saturating_sub(1),
-                "tab" if j + 1 == n => {
+                "tab" if j + 1 == n && i < sheet.bottom => {
                     j = 0;
                     i += 1
                 }
@@ -346,9 +385,16 @@ impl WorkspaceWindow {
                 } else {
                     from.saturating_sub(row - i)
                 };
-                i = s.grid_row_number(to).unwrap_or(row);
+                i = s
+                    .grid_row_number(to.min(s.matching_body().len().saturating_sub(1)))
+                    .unwrap_or(row);
             }
-            s.select_cell(i, j);
+            s.choose(
+                sheet.clamp((i, j)),
+                Kind::Cells,
+                shift && !matches!(key, "enter" | "tab"),
+            );
+            s.flow.reveal = true;
         } else if matches!(
             key,
             "backspace" | "delete" | "left" | "right" | "home" | "end"
@@ -383,43 +429,13 @@ impl WorkspaceWindow {
     }
 }
 
-pub(super) fn follow(s: &mut TextSession, width: f32, em: f32) {
-    let f = s.file.borrow();
-    let Some(table) = &f.preview.table else {
-        return;
-    };
-    let n = visible(width, em);
-    if s.flow.reveal {
-        let (_, j) = s.structured.cell;
-        s.first_col = s.first_col.min(j).max((j + 1).saturating_sub(n));
-    }
-    s.first_col = s.first_col.min(table.columns.saturating_sub(n));
-    if let Some(d) = &s.structured.draft {
-        d.flow.geometry.borrow_mut().clear();
-    }
-}
-
-pub(super) fn controls(
-    id: TabId,
-    s: &TextSession,
-    table: &Table,
-    width: f32,
-    em: f32,
-    cx: &Context<WorkspaceWindow>,
-) -> Div {
+fn csv_options(id: TabId, s: &TextSession, table: &Table, cx: &Context<WorkspaceWindow>) -> Div {
     let t = theme(cx);
-    let n = visible(width, em);
-    let mut bar = strip("grid-actions", t)
-        .child(
-            div()
-                .px_2()
-                .min_w(px(52.))
-                .text_color(t.accent)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(address(s.structured.cell)),
-        )
-        .child(trf!("{} 行 · {} 列", table.rows.len(), table.columns))
-        .child(line(t));
+    let open = s.structured.grid.options || !s.flow.query.is_empty();
+    if !open && table.warning.is_none() {
+        return div();
+    }
+    let mut bar = strip("grid-options", t);
     if !s.flow.query.is_empty() && (!s.flow.hits.is_empty() || s.structured.filtered) {
         bar = bar
             .child(tool(
@@ -440,21 +456,6 @@ pub(super) fn controls(
                 },
             ))
             .child(line(t));
-    }
-    if n < table.columns {
-        for (back, label) in [(true, tr("前几列")), (false, tr("后几列"))] {
-            bar = bar.child(tool(label, false, cx, move |_, _, cx| {
-                let s = tab_mut(cx, id).text_mut().unwrap();
-                s.end_cell();
-                s.first_col = if back {
-                    s.first_col.saturating_sub(n)
-                } else {
-                    s.first_col + n
-                };
-                s.flow.reveal = false;
-            }));
-        }
-        bar = bar.child(line(t));
     }
     bar = bar.child(tr("分隔符"));
     for (sep, label) in SEPARATORS.into_iter().zip([",", "Tab", ";", "|"]) {
@@ -508,6 +509,10 @@ pub(super) fn controls(
             let f = s.file.borrow();
             let Some(t) = &f.preview.table else { return };
             let (i, j) = s.structured.cell;
+            // 筛选没有可见记录时，不能删除上一次选中的隐藏行。
+            if s.protected() {
+                return;
+            }
             let pos = if rows { i } else { j } + usize::from(after);
             let parts = if rows {
                 t.row_change(f.buf.text(), pos, delete)
@@ -515,6 +520,7 @@ pub(super) fn controls(
                 t.col_change(f.buf.text(), pos, delete)
             };
             drop(f);
+            s.structured.grid.anchor = None;
             if rows {
                 s.structured.cell.0 = pos
             } else {
@@ -523,7 +529,12 @@ pub(super) fn controls(
             text_editor::grid_edit(id, parts, false, cx);
         }));
     }
-    let mut controls = col().w_full().flex_none().child(bar);
+    let mut controls = col()
+        .w_full()
+        .flex_none()
+        .when(s.structured.grid.options || !s.flow.query.is_empty(), |d| {
+            d.child(bar)
+        });
     if s.structured.filtered && s.flow.hits.is_empty() && s.flow.pending.is_none() {
         controls = controls.child(
             row()
@@ -559,160 +570,6 @@ pub(super) fn controls(
     }
     controls
 }
-impl Painter<'_> {
-    /// 固定表头与正文使用完全相同的列窗口。只为可见列解转义，离屏格不做文字布局。
-    pub(super) fn delimited_row(
-        &mut self,
-        s: &TextSession,
-        file: &TextFile,
-        table: &Table,
-        i: usize,
-        header: bool,
-    ) -> Div {
-        if i >= table.rows.len() {
-            return div();
-        }
-        let t = self.fmt.t;
-        let em = self.fmt.size;
-        let Columns {
-            first,
-            count,
-            width,
-        } = Columns::new(self.fmt.width, em, s.first_col, table.columns);
-        let labels = header && !s.structured.header;
-        let text = file.buf.text();
-        let mut fields = table.fields(text, i, first);
-        let current = i == s.structured.cell.0 && !labels;
-        let mut body = row()
-            .w_full()
-            .flex_none()
-            .items_stretch()
-            .border_b_1()
-            .border_color(t.line)
-            .bg(if header {
-                mix(t.chrome, t.accent, 0.045)
-            } else if i % 2 == 1 {
-                mix(t.surface, t.muted, 0.042)
-            } else {
-                t.surface
-            })
-            .child(
-                row()
-                    .flex_none()
-                    .w(px(GUTTER))
-                    .justify_center()
-                    .bg(if current { t.soft } else { t.chrome })
-                    .text_size(ui_size(12.))
-                    .text_color(if current { t.accent } else { t.muted })
-                    .child(if labels {
-                        "#".into()
-                    } else {
-                        (i + 1).to_string()
-                    }),
-            );
-        for j in first..first + count {
-            let span = fields.next();
-            let active = current && s.structured.cell.1 == j;
-            let hit = !labels
-                && span.as_ref().is_some_and(|r| {
-                    let k = s.structured.hits.partition_point(|&item| item < r.start);
-                    s.structured.hits.get(k).is_some_and(|&at| at < r.end)
-                });
-            let id = self.fmt.id;
-            let view = self.fmt.view.clone();
-            let mut cell = col()
-                .id(("csv-cell", j))
-                .w(px(width))
-                .flex_none()
-                .min_h(px((em * 1.65 + 10.).max(33.)))
-                .justify_center()
-                .px(px(9.))
-                .py(px(5.))
-                .overflow_hidden()
-                .border_l_1()
-                .border_color(t.line)
-                .text_size(px(em))
-                .text_color(t.ink)
-                .cursor_pointer()
-                .when(header, |d| {
-                    d.font_weight(FontWeight::SEMIBOLD).text_color(t.accent)
-                })
-                .when(hit, |d| d.bg(mix(t.surface, rgb(0xf2ac34), 0.30)))
-                .when(active, |d| {
-                    d.border_2()
-                        .border_color(t.accent)
-                        .bg(mix(t.surface, t.accent, 0.10))
-                        .px(px(7.))
-                        .py(px(3.))
-                })
-                .when(!active, |d| {
-                    d.hover(move |d| d.bg(mix(t.surface, t.accent, 0.065)))
-                })
-                .on_mouse_down(MouseButton::Left, move |e, w, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        if !matches!(this.modal, Modal::None | Modal::Search) {
-                            return;
-                        }
-                        this.modal = Modal::None;
-                        w.focus(&this.focus, cx);
-                        let s = tab_mut(cx, id).text_mut().unwrap();
-                        if active && let Some(d) = &mut s.structured.draft {
-                            if let Some((at, _)) = d.flow.nearest(e.position) {
-                                d.flow.move_to(at, e.modifiers.shift);
-                            }
-                        } else {
-                            s.select_cell(i, j);
-                            if e.click_count >= 2 {
-                                s.start_cell(false);
-                            }
-                        }
-                        w.notify_text_selection_changed(&this.focus);
-                        cx.notify();
-                    });
-                    cx.stop_propagation();
-                });
-            if active && let Some(d) = &s.structured.draft {
-                let painter = Painter {
-                    fmt: self.fmt,
-                    flow: &d.flow,
-                    requests: Default::default(),
-                    session: self.session,
-                    cx: self.cx,
-                    w: self.w,
-                    editing: true,
-                    show_caret: true,
-                    live: false,
-                };
-                for k in 0..d.buf.line_count() {
-                    let text = d.buf.line(k).unwrap();
-                    cell = cell.child(painter.line(
-                        text,
-                        d.buf.line_start(k).unwrap(),
-                        vec![run(&self.fmt.reading, text.len(), t.ink)],
-                        vec![],
-                        LineStyle {
-                            width: width - 19.,
-                            em,
-                            leading: 1.55,
-                            wrap: true,
-                            align: TextAlign::Left,
-                        },
-                    ));
-                }
-            } else {
-                let value = if labels {
-                    column(j + 1)
-                } else {
-                    span.map_or_else(String::new, |r| Table::value(&text[r]).into_owned())
-                };
-                cell = cell.child(div().truncate().child(value.replace('\n', " ↵ ")));
-            }
-            body = body.child(cell)
-        }
-        body
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,3 +589,6 @@ mod tests {
         assert_eq!(offsets.at(1, 1, &format!("长{line}"), 64), 163);
     }
 }
+
+#[cfg(all(test, windows))]
+mod native;

@@ -135,6 +135,7 @@ impl WorkspaceWindow {
             }
             Some(
                 Drag::MarkdownMedia(_)
+                | Drag::Grid(_)
                 | Drag::Pdf(_)
                 | Drag::Field(_)
                 | Drag::FindScroll(..)
@@ -337,6 +338,7 @@ impl WorkspaceWindow {
                             Drag::Margin(b) => this.drag_margin(b, p, w, cx),
                             Drag::FlowPan(id, last) => this.pan_flow(id, last, p, cx),
                             Drag::FlowRail(g) => g.drag(p, cx),
+                            Drag::Grid(g) => g.apply(p, cx),
                             Drag::Scroll(g) => this.drag_scroll(g, p),
                             Drag::Rail(grab) => this.drag_rail(grab, p, cx),
                             Drag::Pan(start) => {
@@ -423,6 +425,10 @@ impl WorkspaceWindow {
                             {
                                 s.reading.brake(at);
                             }
+                            cx.notify();
+                        }
+                        if let Drag::Grid(g) = drag {
+                            g.apply(e.position, cx);
                             cx.notify();
                         }
                         if let Drag::FlowRail(g) = drag {
