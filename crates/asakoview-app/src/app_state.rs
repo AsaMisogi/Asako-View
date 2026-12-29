@@ -375,6 +375,7 @@ pub fn test_session() -> DocumentSession {
 }
 
 pub struct WindowSnapshot {
+    bounds: Option<config::SavedWindowBounds>,
     membership: tabbar::model::Membership,
     name: Option<String>,
     pub tabs: Vec<TabId>,
@@ -428,6 +429,7 @@ impl WorkspaceWindow {
     pub fn session_snapshot(&self, focused: bool, cx: &App) -> WindowSnapshot {
         let a = app(cx);
         WindowSnapshot {
+            bounds: self.closing_bounds(),
             membership: self.nav.groups.live.clone(),
             name: a.routing.scope(self.entity_id).map(str::to_owned),
             tabs: self.split.as_ref().map_or_else(
@@ -697,6 +699,7 @@ impl AppState {
     /// 只重排有效值确有变化的会话。母版编辑也会影响其它窗口的未覆盖字段；
     /// 各标签使用自己的新值，不能给全部窗口套用设置页正在展示的偏好。
     pub fn sync_preferences(&mut self, previous: &AppConfig) {
+        self.sync_picture_zoom();
         if previous.custom_themes != self.config.custom_themes {
             self.refresh_themes();
         }
@@ -803,6 +806,20 @@ impl AppState {
         self.notes = annotations::Notes::load(path.with_file_name("annotations.toml"));
         self.writer = Some(Writer::start(path, self.settings_base.clone()));
     }
+    /// 备份只记录会话，不是一次关窗。真正退出则优先取最后聚焦的合法阅读窗口，
+    /// 即便焦点停在独立编辑窗，也不让其尺寸或最小化占位坐标覆盖正常窗口。
+    pub fn record_closing_windows(&mut self, windows: Vec<WindowSnapshot>, exiting: bool) {
+        if self.config.remember_window_bounds
+            && let Some((_, bounds)) = windows
+                .iter()
+                .filter_map(|v| v.bounds.map(|b| (v.focused, b)))
+                .max_by_key(|(focused, _)| *focused)
+        {
+            self.config.remember_bounds(bounds);
+        }
+        self.record_windows(windows, exiting);
+    }
+
     /// 单独关窗只保存该组；退出和备份同时记录哪些组应当在下次启动时唤醒。
     pub fn record_windows(&mut self, mut windows: Vec<WindowSnapshot>, exiting: bool) {
         // 编辑专窗不属于阅读会话。排除独立编辑标签后，若只剩编辑专窗，保留之前的
@@ -856,6 +873,7 @@ impl AppState {
     fn snapshot(&mut self, tabs: &[TabId], active: Option<TabId>) {
         self.record_windows(
             vec![WindowSnapshot {
+                bounds: None,
                 membership: Default::default(),
                 name: None,
                 tabs: tabs.to_vec(),
@@ -905,7 +923,7 @@ impl AppState {
         #[cfg(windows)]
         drop(a.tray.take());
         if !windows.is_empty() {
-            a.record_windows(windows, true);
+            a.record_closing_windows(windows, true);
         }
         // 关闭通道立即解除 350ms 写入合并等待，等原子替换完成再结束进程。
         a.flush_settings();
@@ -1542,6 +1560,7 @@ mod tests {
                 nav.assign(base + i, Some(g));
             }
             let view = WindowSnapshot {
+                bounds: None,
                 name: None,
                 focused: base == 4,
                 restoring: false,

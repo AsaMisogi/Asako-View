@@ -91,6 +91,11 @@ fn remap_config(c: &mut AppConfig, key: &Path, new: &Path) {
         }
     };
     c.recent_files.iter_mut().for_each(update);
+    // F2 提交成功才迁移。新文件名可能曾属于已删除的图片，须以当前图片为准。
+    if let Some(mode) = c.picture_zoom(key) {
+        c.picture_zoom_modes.retain(|m| m.path != key);
+        c.remember_picture_zoom(file_key(new), mode);
+    }
     for b in &mut c.bookmarks {
         update(&mut b.path);
     }
@@ -536,6 +541,26 @@ mod tests {
         assert_eq!(std::fs::read(to)?, b"annotated");
         Ok(())
     }
+    #[test]
+    fn f2_moves_only_the_renamed_images_zoom_memory() -> anyhow::Result<()> {
+        use config::PictureZoomMode::*;
+        let dir = tempfile::tempdir()?;
+        let old = file_key(&dir.path().join("原图.jpg"));
+        let new = dir.path().join("新图.jpg");
+        let other = file_key(&dir.path().join("另一张.jpg"));
+        let mut config = AppConfig::default();
+        config.remember_picture_zoom(old.clone(), ActualSize);
+        config.remember_picture_zoom(other.clone(), FitWidth);
+        config.remember_picture_zoom(file_key(&new), FitWindow);
+        remap_config(&mut config, &old, &new);
+        let restored: AppConfig = toml::from_str(&toml::to_string(&config)?)?;
+        assert_eq!(restored.picture_zoom(&old), None);
+        assert_eq!(restored.picture_zoom(&file_key(&new)), Some(ActualSize));
+        assert_eq!(restored.picture_zoom(&other), Some(FitWidth));
+        assert_eq!(restored.picture_zoom_modes.len(), 2);
+        Ok(())
+    }
+
     #[test]
     fn keep_live_buffer_and_session_slots() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

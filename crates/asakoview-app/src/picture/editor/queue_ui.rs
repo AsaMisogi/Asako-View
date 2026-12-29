@@ -24,7 +24,7 @@ fn detail(key: &'static str, text: String, t: Theme) -> Stateful<Div> {
 
 impl Controls<'_, '_> {
     pub(super) fn batch_editor(&self, view: &WorkspaceWindow, b: &Batch, _w: &Window) -> Div {
-        let Self { id, t, cx, e, .. } = *self;
+        let Self { t, cx, e, .. } = *self;
         let width = view.chrome.pane_host.w;
         let scale = prefs(cx).ui_font_scale;
         let compact = width < 870. * scale;
@@ -33,10 +33,9 @@ impl Controls<'_, '_> {
         } else {
             (256. * scale).clamp(230., 320.)
         };
-        let panel = (275. * scale).clamp(240., 340.).min(width * 0.39);
         let mut bar = row()
             .flex_none()
-            .h(px(48.))
+            .h(px(42.))
             .px_3()
             .gap_1()
             .bg(t.surface)
@@ -114,30 +113,6 @@ impl Controls<'_, '_> {
                     });
             }
         }
-        let mut right = col()
-            .h_full()
-            .flex_none()
-            .w(px(panel))
-            .bg(t.surface)
-            .border_l_1()
-            .border_color(t.line)
-            .child(div().p_3().flex_none().child(self.pair([
-                (tr("编辑图层"), Queue(Page(false))),
-                (tr("输出设置"), Queue(Page(true))),
-            ])));
-        let content = if b.output_page {
-            self.settings(view, b)
-        } else {
-            self.layers()
-        };
-        right = right.child(
-            div()
-                .id(("batch-tools", id))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(content),
-        );
         let mut body = col().w_full().flex_1().min_h_0().child(bar);
         if let Some(p) = &e.progress {
             body = body.child(
@@ -155,8 +130,8 @@ impl Controls<'_, '_> {
                 .min_h_0()
                 .w_full()
                 .child(self.files(b, files))
-                .child(self.center(view, b, compact))
-                .when(!e.collapsed, |r| r.child(right)),
+                .child(self.center(b))
+                .when(!e.collapsed, |r| r.child(self.sidebar())),
         )
     }
 
@@ -477,57 +452,20 @@ impl Controls<'_, '_> {
             )
     }
 
-    fn center(&self, view: &WorkspaceWindow, b: &Batch, _compact: bool) -> Div {
-        let Self { id, t, cx, e, .. } = *self;
+    fn center(&self, b: &Batch) -> Div {
+        let Self { t, e, .. } = *self;
         let current = b.current();
         let title = if b.items.is_empty() && e.preview.is_none() {
             tr("批量编辑").into()
         } else {
             current.map_or_else(|| tr("样板 · 不导出").to_string(), |i| name(&i.path))
         };
-        let mut top = row().h(px(52.)).px_3().flex_none().gap_2().child(
-            div()
-                .truncate()
-                .flex_1()
-                .min_w_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        );
-        if e.history.depth() != 0 && !b.locked() {
-            top = top.child(self.button(
-                if e.original() {
-                    tr("看效果")
-                } else {
-                    tr("对比原图")
-                },
-                Queue(Compare),
-            ));
-        }
-        if !b.locked() {
-            top = top.child(self.button(
-                if Proof.selected(e) {
-                    tr("返回编辑")
-                } else {
-                    tr("成片预览")
-                },
-                Queue(Proof),
-            ));
-        }
-        let mut center = col().flex_1().min_w_0().h_full().child(top);
+        let mut center = col().flex_1().min_w_0().h_full();
         if e.base.is_some() || e.overview.is_some() {
             center = center
-                .child(
-                    row()
-                        .id("batch-tool-row")
-                        .flex_none()
-                        .w_full()
-                        .overflow_x_scroll()
-                        .child(self.tools(true)),
-                )
-                .child(self.properties())
-                .child(view.edit_stage(id, cx))
-                .child(self.notice())
-                .child(self.status());
+                .child(self.tools(true))
+                .child(self.canvas())
+                .child(self.notice());
         } else if b.items.is_empty() && !e.rendering && e.notice.is_empty() {
             center = center.child(
                 col()
@@ -571,22 +509,48 @@ impl Controls<'_, '_> {
         } else {
             tr("点左侧文件查看输出效果").into()
         };
-        center.child(
-            row()
-                .flex_none()
-                .h(px(43.))
-                .gap_2()
-                .bg(t.chrome)
-                .px_3()
-                .child(icon("open", 15.).text_color(t.accent))
-                .child(detail("planned-file", preview, t).flex_1())
-                .when(current.is_some_and(batch::Item::saved), |r| {
-                    r.child(self.button(tr("定位文件"), Queue(Reveal)))
-                }),
-        )
+        // 文件与成片预览操作并入底部路径行，画布上沿只留一排工具。
+        let mut file = row()
+            .flex_none()
+            .h(px(38.))
+            .gap(px(5.))
+            .bg(t.chrome)
+            .px_2()
+            .child(icon("open", 15.).text_color(t.accent))
+            .child(
+                detail("planned-file", format!("{title}  ·  {preview}"), t)
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .when(current.is_some_and(batch::Item::saved), |r| {
+                r.child(self.button(tr("定位文件"), Queue(Reveal)))
+            });
+        if e.history.depth() != 0 && !b.locked() {
+            file = file.child(self.button(
+                if e.original() {
+                    tr("看效果")
+                } else {
+                    tr("对比原图")
+                },
+                Queue(Compare),
+            ));
+        }
+        if !b.locked() && current.is_some() {
+            file = file.child(self.button(
+                if Proof.selected(e) {
+                    tr("返回编辑")
+                } else {
+                    tr("成片预览")
+                },
+                Queue(Proof),
+            ));
+        }
+        center
+            .child(file)
+            .when(e.preview.is_some(), |d| d.child(self.status()))
     }
 
-    fn settings(&self, view: &WorkspaceWindow, b: &Batch) -> Div {
+    pub(super) fn settings(&self, view: &WorkspaceWindow, b: &Batch) -> Div {
         let Self { t, cx, id, .. } = *self;
         let o = &b.options;
         let mut panel = col()
@@ -638,7 +602,9 @@ impl Controls<'_, '_> {
                             this.queue_action(id, Name(field), w, cx)
                         }));
             }
-            panel = panel.child(input);
+            panel = panel.child(input.map(smoke_ui!(app(cx).isolated(), |d| {
+                d.relative().child(view.probe_exact(smoke::BATCH_FOLDER))
+            })));
             if b.folder_error {
                 panel = panel.child(
                     div()

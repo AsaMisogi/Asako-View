@@ -12,7 +12,10 @@ pub(super) struct ShapeStyle {
 pub(super) struct Options {
     pub pen: Brush,
     pub eraser: Brush,
-    pub whole: bool,
+    pub erase: Option<EraseTarget>,
+    pub effect_brush: Brush,
+    // None 是涂抹；区域模式按 Selection 约定区分矩形与椭圆。
+    pub region: Option<bool>,
     pub font: TextObject,
     pub color: [u8; 4],
     pub kind: ShapeKind,
@@ -36,7 +39,9 @@ impl Default for Options {
         Self {
             pen: Brush::round(12.),
             eraser: Brush::round(36.),
-            whole: false,
+            erase: Some(EraseTarget::Annotations),
+            effect_brush: Brush::round(96.),
+            region: None,
             font: TextObject {
                 color,
                 ..Default::default()
@@ -64,6 +69,17 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub fn filter(&self) -> Filter {
+        if self.gaussian {
+            Filter::Gaussian {
+                sigma_px: self.sigma,
+            }
+        } else {
+            Filter::Mosaic {
+                block_px: self.block,
+            }
+        }
+    }
     // 形状子工具各自记忆线宽、透明度与填充，切到边框时不改箭头参数。
     pub fn shape(&self) -> ShapeStyle {
         self.shapes[self.kind as usize]
@@ -179,7 +195,9 @@ impl Param {
             .crop
             .or_else(|| e.doc().map(|d| d.composition))
             .unwrap_or_default();
-        let a = l
+        let a = e
+            .doc()
+            .and_then(Editor::adjustment)
             .and_then(|l| {
                 if let LayerKind::Adjustment(a) = l.kind() {
                     Some(*a)
@@ -192,7 +210,7 @@ impl Param {
             Diameter => e.brush().diameter_px,
             Hardness => e.brush().hardness * 100.,
             Alpha => {
-                100. * match e.tool {
+                100. * match e.inspector_tool() {
                     Tool::Text => o.font.opacity,
                     Tool::Effect => o.effect_opacity(),
                     Tool::Shape => o.shape().opacity,
@@ -233,7 +251,9 @@ impl Editor {
         self.options.color = color;
         self.options.picked = !matches!(self.tool, Tool::Pen | Tool::Shape | Tool::Text);
         self.options.font.color = color;
-        if let Err(err) = self.style_text() {
+        if matches!(self.inspector_tool(), Tool::Text | Tool::Shape)
+            && let Err(err) = self.update_object(true)
+        {
             self.notice = diagnostics::reason(&err);
         }
     }
@@ -241,11 +261,20 @@ impl Editor {
         let n = p.normalize(n);
         if p.layer() {
             let mut d = self.base.clone().unwrap();
-            let id = d.current()?.id();
-            ensure!(!d.current()?.locked(), tr("图层已锁定"));
             if p == Opacity {
-                d.set_opacity(id, n / 100.)?
-            } else if let LayerKind::Adjustment(mut a) = *d.current()?.kind() {
+                let layer = d.current()?;
+                ensure!(!layer.locked(), tr("图层已锁定"));
+                d.set_opacity(layer.id(), n / 100.)?
+            } else {
+                let id = if let Some(l) = Self::adjustment(&d) {
+                    l.id()
+                } else {
+                    d.add(tr("调色层"), LayerKind::Adjustment(Adjustment::default()))
+                };
+                d.select(id)?;
+                let LayerKind::Adjustment(mut a) = *d.current()?.kind() else {
+                    unreachable!()
+                };
                 let v = n as i16;
                 match p {
                     Brightness => a.brightness = v,
@@ -255,18 +284,20 @@ impl Editor {
                     _ => {}
                 }
                 d.replace_object(id, LayerKind::Adjustment(a))?;
-            } else {
-                anyhow::bail!(tr("请先选择调色层"))
             }
             self.set_draft(d);
             if done {
                 self.commit(self.draft.clone().unwrap())?;
+                self.sync_object();
             }
             return Ok(());
         }
+        let tool = self.inspector_tool();
         let o = &mut self.options;
-        let b = if self.tool == Tool::Eraser {
+        let b = if tool == Tool::Eraser {
             &mut o.eraser
+        } else if tool == Tool::Effect {
+            &mut o.effect_brush
         } else {
             &mut o.pen
         };
@@ -277,7 +308,7 @@ impl Editor {
             }
             Diameter => b.diameter_px = n,
             Hardness => b.hardness = n / 100.,
-            Alpha => match self.tool {
+            Alpha => match tool {
                 Tool::Text => o.font.opacity = n / 100.,
                 Tool::Shape => o.shape_mut().opacity = n / 100.,
                 Tool::Effect if o.gaussian => o.blur_alpha = n / 100.,
@@ -304,10 +335,7 @@ impl Editor {
             }
             _ => {}
         }
-        if let Some(sel) = self.effect {
-            self.preview_effect(sel)?;
-        }
-        self.style_text()
+        self.update_object(done)
     }
     pub(super) fn param_enabled(&self, p: Param) -> bool {
         if p == Quality {
@@ -316,10 +344,11 @@ impl Editor {
         self.editable()
             && (!p.layer()
                 || (!self.pending_edit() || self.slider == Some(p))
-                    && self
-                        .doc()
-                        .and_then(|d| d.current().ok())
-                        .is_some_and(|l| !l.locked()))
+                    && (p != Opacity
+                        || self
+                            .doc()
+                            .and_then(|d| d.current().ok())
+                            .is_some_and(|l| !l.locked())))
     }
 }
 impl WorkspaceWindow {
@@ -378,6 +407,7 @@ impl WorkspaceWindow {
         if key != "enter" {
             return false;
         }
+        let rev = pic(cx, id).editor.revision;
         let result = match kind {
             FieldKind::Ratio => {
                 let nums = raw.split_once([':', '：']).and_then(|(x, y)| {
@@ -410,7 +440,7 @@ impl WorkspaceWindow {
                     let name = item.name.clone();
                     let e = &mut pic_mut(cx, id).editor;
                     e.options.font.family = name;
-                    e.style_text()
+                    e.update_object(true)
                 } else {
                     return true;
                 }
@@ -421,12 +451,13 @@ impl WorkspaceWindow {
             self.notify(diagnostics::reason(&err), cx);
         } else {
             self.close_param(id, cx);
+            finish(id, rev, Ok(()), cx);
         }
         true
     }
 }
 impl ui::Controls<'_, '_> {
-    pub(super) fn number(&self, p: Param, wide: bool) -> Div {
+    pub(super) fn number(&self, p: Param) -> Div {
         let Self { cx, t, e, id, .. } = *self;
         let (label, unit, min, max, _) = p.meta();
         let n = p.value(e);
@@ -495,7 +526,13 @@ impl ui::Controls<'_, '_> {
             },
         )
         .size_full();
-        let rail = div().h(px(26.)).cursor_pointer().child(track);
+        let rail = div()
+            .h(px(22.))
+            .cursor_pointer()
+            .child(track)
+            .map(smoke_ui!(app(cx).isolated() && p == Brightness, |d| {
+                d.relative().child(self.view.probe_exact(smoke::BRIGHTNESS))
+            }));
         let value = self.field_button(
             FieldKind::Number(p),
             if p == Weight {
@@ -530,18 +567,12 @@ impl ui::Controls<'_, '_> {
             .text_size(ui_size(12.))
             .child(label);
         let line = row().gap(px(4.)).flex_none();
-        if wide {
-            col()
-                .w_full()
-                .gap_1()
-                .child(line.justify_between().child(title).child(value))
-                .child(rail.w_full())
-                .when(!enabled, |d| d.opacity(0.52))
-        } else {
-            line.child(title)
-                .child(rail.w(px(if p == Level { 122. } else { 70. })))
-                .child(value)
-                .when(!enabled, |d| d.opacity(0.52))
-        }
+        col()
+            .flex_none()
+            .w_full()
+            .gap_0()
+            .child(line.justify_between().child(title).child(value))
+            .child(rail.w_full())
+            .when(!enabled, |d| d.opacity(0.52))
     }
 }

@@ -66,6 +66,8 @@ pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
     let mut next = prefs(cx).pictures.clone();
     let before = serde_json::json!(&next);
     update(&mut next);
+    let zoom_changed = next.default_zoom_mode != prefs(cx).pictures.default_zoom_mode
+        || next.zoom_mode_scope != prefs(cx).pictures.zoom_mode_scope;
     for (key, value) in serde_json::json!(next).as_object().unwrap() {
         if value == &before[key] {
             continue;
@@ -79,6 +81,9 @@ pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
         } else {
             set_pref_leaf(cx, &format!("pictures.{key}"), value);
         }
+    }
+    if zoom_changed {
+        state(cx).sync_picture_zoom();
     }
     app(cx).save();
     cx.refresh_windows();
@@ -259,6 +264,46 @@ impl WorkspaceWindow {
     pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
         let p = &prefs(cx).pictures;
         let t = theme(cx);
+        // 不另存选中下标：工具栏或另一扇窗口改动母版后，这里直接显示当前有效值。
+        let mut zoom = row().flex_wrap().gap_1();
+        for (mode, label) in [
+            (PictureZoomMode::FitWindow, tr("适应窗口")),
+            (PictureZoomMode::FitWidth, tr("适应宽度")),
+            (PictureZoomMode::ActualSize, tr("实际大小")),
+        ] {
+            zoom = zoom.child(
+                chip(
+                    format!("zoom-{mode:?}"),
+                    label,
+                    p.default_zoom_mode == mode,
+                    t,
+                )
+                .when(live, |b| {
+                    b.on_click(cx.listener(move |_, _, _, cx| {
+                        set_pref(cx, |p| p.default_zoom_mode = mode);
+                    }))
+                }),
+            );
+        }
+        let mut scope = row().flex_wrap().gap_1();
+        for (value, label) in [
+            (PictureZoomScope::Global, tr("全局同步")),
+            (PictureZoomScope::PerImage, tr("单张图片独立记忆")),
+        ] {
+            scope = scope.child(
+                chip(
+                    format!("scope-{value:?}"),
+                    label,
+                    p.zoom_mode_scope == value,
+                    t,
+                )
+                .when(live, |b| {
+                    b.on_click(cx.listener(move |_, _, _, cx| {
+                        set_pref(cx, |p| p.zoom_mode_scope = value);
+                    }))
+                }),
+            );
+        }
         let mut card = col()
             .flex_none()
             .px(px(15.))
@@ -292,6 +337,11 @@ impl WorkspaceWindow {
                         ),
                     ),
             )
+            .child(row().flex_wrap().justify_between().child(tr("默认缩放模式")).child(zoom))
+            .child(row().flex_wrap().justify_between().child(tr("缩放模式切换范围")).child(scope))
+            .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
+                "全局同步会同时更改默认模式和已打开的图片。独立记忆只更改当前图片，未设置的图片沿用默认模式。",
+            )))
             .child(
                 row()
                     .justify_between()
@@ -593,7 +643,7 @@ impl WorkspaceWindow {
                     "fit",
                     tr("适应窗口|Ctrl+2"),
                     Cmd::Fit(false),
-                    p.camera.fitted(false),
+                    p.camera.active(Cmd::Fit(false)),
                     cx,
                 ))
             })
@@ -602,7 +652,7 @@ impl WorkspaceWindow {
                     "width",
                     tr("适应宽度|Ctrl+1"),
                     Cmd::Fit(true),
-                    p.camera.fitted(true),
+                    p.camera.active(Cmd::Fit(true)),
                     cx,
                 ))
             })
@@ -611,7 +661,7 @@ impl WorkspaceWindow {
                     "actual",
                     tr("实际大小|Ctrl+0"),
                     Cmd::Zoom(1.),
-                    !p.camera.fitted(false) && !p.camera.fitted(true) && p.camera.zoom == 1.,
+                    p.camera.active(Cmd::Zoom(1.)),
                     cx,
                 ))
             });

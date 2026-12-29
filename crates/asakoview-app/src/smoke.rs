@@ -258,7 +258,10 @@ pub const THEME_PATH: usize = 46;
 pub const VIEW_PATH: usize = 47;
 pub const NEW_GROUP: usize = 48;
 pub const MD_ZOOM: usize = 49;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 50]>;
+pub const BATCH_OUTPUT: usize = 50;
+pub const BATCH_FOLDER: usize = 51;
+pub const BRIGHTNESS: usize = 52;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 53]>;
 fn check_title(view: &WorkspaceWindow, w: &Window) -> anyhow::Result<()> {
     let home = view.probes[DESK].get();
     let mods = view.probes[MODS].get();
@@ -963,7 +966,6 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     let Some((count, total)) = editor.smoke_batch() else {
                         return Ok(false);
                     };
-                    let size = w.viewport_size();
                     match stage {
                         17 => {
                             ensure!((count, total) == (4, 4));
@@ -1007,7 +1009,13 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             // 用真实输入控件提交带双引号的目录，避免更改系统剪贴板。
                             let out = fixture.join("批量 输出");
                             std::fs::create_dir(&out)?;
-                            click(w, cx, point(size.width - px(112.), px(220.)));
+                            let output = root.read(cx).probes[BATCH_OUTPUT].get();
+                            ensure!(output.size.width > px(0.), "没有批量输出页签");
+                            click(w, cx, output.center());
+                            draw(w, cx);
+                            let folder = root.read(cx).probes[BATCH_FOLDER].get();
+                            ensure!(folder.size.width > px(0.), "没有输出目录输入框");
+                            click(w, cx, folder.center());
                             ensure!(
                                 root.read(cx).modal == Modal::BatchName(picture::NameField::Folder)
                             );
@@ -1290,6 +1298,19 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     81 if root.read(cx).toast.is_some() => {
                         ensure!(root.read(cx).toast.as_ref().unwrap().message.contains("无法启动外部编辑器"));
                         ensure!(p.editor.active() && !p.editor.dirty(), "失败不应丢失原编辑会话");
+                        shortcut(w, cx, "a");
+                        draw(w, cx);
+                        let rail = root.read(cx).probes[BRIGHTNESS].get();
+                        ensure!(rail.size.width > px(200.), "调色滑块未展开：{rail:?}");
+                        press(w, cx, rail.center(), MouseButton::Left, 1);
+                        let end = rail.center() + point(px(31.), px(0.));
+                        drag_tab(w, cx, end);
+                        draw(w, cx);
+                        release(w, cx, end, 1);
+                        ensure!(tab(cx, id).picture().unwrap().editor.dirty(), "首次拖动未自动建层");
+                        shortcut(w, cx, "ctrl-z");
+                        ensure!(!tab(cx, id).picture().unwrap().editor.dirty(), "一笔调色必须只需一次撤销");
+                        println!("调色工具、全宽滑块、自动建层与单次撤销通过");
                         shortcut(w,cx,"c");
                         draw(w,cx);
                         let center = tab(cx,id).picture().unwrap().editor.smoke_center();

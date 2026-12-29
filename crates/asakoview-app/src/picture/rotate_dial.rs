@@ -1,8 +1,246 @@
-//! 圆盘自身只读写连续角度，中心内容和交付回调由使用方提供。
-//! 编辑器可直接复用 dial，在回调中更新编辑草稿而不触发看图命令或文件 I/O。
+//! 看图和编辑器共用浮窗与圆盘；调用方提供角度框、底部操作和更新角度的回调。
 use super::*;
+use gpui::Size;
 use std::{cell::Cell, rc::Rc};
+
 pub(crate) type DragState = Rc<Cell<Option<f32>>>;
+
+const MARGIN: f32 = 8.;
+const DIAL_SIZE: f32 = 188.;
+const TITLE_HEIGHT: f32 = 42.;
+const FOOTER_HEIGHT: f32 = 32.;
+const BODY_PAD: f32 = 8.;
+const HINT_GAP: f32 = 4.;
+
+#[derive(Default)]
+pub(crate) struct FloatingDial {
+    // 窗口坐标。只保存用户拖过的位置；临时缩窗不覆盖原来的停靠点。
+    offset: Cell<Option<Point<Pixels>>>,
+    dragging: Cell<Option<(Point<Pixels>, Point<Pixels>)>>,
+    dial: DragState,
+}
+
+impl FloatingDial {
+    pub(crate) fn cancel_drag(&self) {
+        self.dragging.set(None);
+        self.dial.set(None);
+    }
+
+    fn move_to(&self, mouse: Point<Pixels>, panel: Size<Pixels>, viewport: Size<Pixels>) {
+        if let Some((start, origin)) = self.dragging.get() {
+            self.offset.set(Some(clamp_origin(
+                origin + (mouse - start),
+                panel,
+                viewport,
+            )));
+        }
+    }
+}
+
+fn clamp_origin(
+    origin: Point<Pixels>,
+    panel: Size<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let margin = px(MARGIN);
+    let min = point(margin, margin);
+    let max = point(viewport.width - panel.width, viewport.height - panel.height) - min;
+    origin.clamp(&min, &max.max(&min))
+}
+
+fn initial_origin(anchor: Point<Pixels>, width: Pixels, viewport: Size<Pixels>) -> Point<Pixels> {
+    // 靠按钮所在的一侧展开，给画面中线留出空隙。
+    let mid = viewport.width * 0.5;
+    let x = if anchor.x < mid {
+        (anchor.x - width * 0.75).min(mid - width - px(MARGIN))
+    } else {
+        (anchor.x - width * 0.25).max(mid + px(MARGIN))
+    };
+    point(x, anchor.y)
+}
+
+fn panel_size(viewport: Size<Pixels>, scale: f32, footer: bool) -> Size<Pixels> {
+    // 标题固定，矮窗只滚动下方内容。外框的实际尺寸也用于拖动边界。
+    let mut height = 2. + TITLE_HEIGHT + 2. * BODY_PAD + DIAL_SIZE + HINT_GAP + 20. * scale;
+    if footer {
+        height += BODY_PAD + FOOTER_HEIGHT;
+    }
+    let fit =
+        |wanted: f32, available: Pixels| px(wanted).min((available - px(2. * MARGIN)).max(px(0.)));
+    size(
+        fit(246. * scale, viewport.width),
+        fit(height, viewport.height),
+    )
+}
+
+fn title_handle(
+    state: Rc<FloatingDial>,
+    origin: Point<Pixels>,
+    panel: Size<Pixels>,
+    t: Theme,
+) -> Div {
+    let grip = gpui::canvas(
+        |b, w, _| w.insert_hitbox(b, gpui::HitboxBehavior::Normal),
+        move |b, hit, w, _| {
+            let dragging = state.dragging.get().is_some();
+            if dragging {
+                w.set_window_cursor_style(CursorStyle::ClosedHand);
+            } else {
+                w.set_cursor_style(CursorStyle::OpenHand, &hit);
+            }
+            for x in [12., 17.] {
+                for y in [-5., 0., 5.] {
+                    let center = point(b.left() + px(x), b.center().y + px(y));
+                    let dot = Bounds::centered_at(center, size(px(2.5), px(2.5)));
+                    w.paint_quad(
+                        gpui::fill(dot, if dragging { t.accent } else { t.muted })
+                            .corner_radii(px(1.25)),
+                    );
+                }
+            }
+
+            let begin = state.clone();
+            w.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
+                if phase.capture() && e.button == MouseButton::Left && hit.id.is_hovered(w) {
+                    begin.dial.set(None);
+                    begin.dragging.set(Some((e.position, origin)));
+                    w.capture_pointer(hit.id);
+                    cx.stop_propagation();
+                    w.refresh();
+                }
+            });
+            // 捕获后不再检查悬停；一次跨过圆盘、面板或窗口边缘也不会丢失拖动。
+            let moving = state.clone();
+            w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                if phase.capture() && moving.dragging.get().is_some() {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        moving.move_to(e.position, panel, w.viewport_size());
+                    } else {
+                        moving.cancel_drag();
+                        w.release_pointer();
+                    }
+                    cx.stop_propagation();
+                    w.refresh();
+                }
+            });
+            w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, w, cx| {
+                if phase.capture()
+                    && e.button == MouseButton::Left
+                    && state.dragging.get().is_some()
+                {
+                    state.move_to(e.position, panel, w.viewport_size());
+                    state.dragging.set(None);
+                    cx.stop_propagation();
+                    w.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    row()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .pl(px(28.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(div().truncate().child(tr("自由旋转")))
+        .child(grip)
+}
+
+pub(crate) struct DialContent {
+    pub angle: f32,
+    pub center: Div,
+    pub footer: Option<Div>,
+}
+
+/// 挂在窗口根层。anchor 是按钮横坐标和工具栏下沿；拖动后以窗口内的记忆位置为准。
+/// 重置和旋转走同一个 apply，编辑器可只修改草稿。footer 为可选的单行快捷操作。
+pub(crate) fn floating_panel(
+    state: Rc<FloatingDial>,
+    anchor: Point<Pixels>,
+    content: DialContent,
+    apply: impl Fn(&mut WorkspaceWindow, f32, &mut Cx) + Clone + 'static,
+    close: impl Fn(&mut WorkspaceWindow, &mut Window, &mut Cx) + 'static,
+    w: &Window,
+    cx: &Cx,
+) -> Div {
+    let t = theme(cx);
+    let viewport = w.viewport_size();
+    let scale = prefs(cx).ui_font_scale.max(1.);
+    let dims = panel_size(viewport, scale, content.footer.is_some());
+    let preferred = state
+        .offset
+        .get()
+        .unwrap_or_else(|| initial_origin(anchor, dims.width, viewport));
+    let origin = clamp_origin(preferred, dims, viewport);
+    let reset = apply.clone();
+    let header = row()
+        .h(px(TITLE_HEIGHT))
+        .w_full()
+        .flex_none()
+        .pr(px(7.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(title_handle(state.clone(), origin, dims, t))
+        .child(
+            controls::chip("rotate-0", format!("{} 0°", tr("重置")), true, t)
+                .on_click(cx.listener(move |v, _, _, cx| reset(v, 0., cx))),
+        )
+        .child(
+            row()
+                .id("rotate-close")
+                .ml(px(4.))
+                .size(px(28.))
+                .flex_none()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.chrome))
+                .child(icon("close", 16.).text_color(t.muted))
+                .tooltip(|_, cx| cx.new(|_| Tip::action(tr("关闭"))).into())
+                .on_click(cx.listener(move |v, _, w, cx| close(v, w, cx))),
+        );
+    let body = col()
+        .id("rotation-dial")
+        .flex_1()
+        .min_h_0()
+        .items_center()
+        .overflow_y_scroll()
+        .py(px(BODY_PAD))
+        .child(dial(
+            content.angle,
+            state.dial.clone(),
+            content.center,
+            apply,
+            cx,
+        ))
+        .child(
+            row()
+                .flex_none()
+                .mt(px(HINT_GAP))
+                .h(px(20. * scale))
+                .text_color(t.muted)
+                .text_size(ui_size(12.))
+                .whitespace_nowrap()
+                .child(tr("方向键 ±0.1° · Shift 吸附 15°")),
+        )
+        .when_some(content.footer, |body, footer| {
+            body.child(footer.flex_none().mt(px(BODY_PAD)).h(px(FOOTER_HEIGHT)))
+        });
+    panel(t)
+        .absolute()
+        .left(origin.x)
+        // 菜单宿主另有入场 margin-top；从下沿定位，贴底时也留足 8px。
+        .bottom(viewport.height - origin.y - dims.height)
+        .w(dims.width)
+        .h(dims.height)
+        .overflow_hidden()
+        .child(header)
+        .child(body)
+}
 
 fn unwrap_angle(last: f32, next: f32) -> f32 {
     last + (next - last + 180.).rem_euclid(360.) - 180.
@@ -131,7 +369,7 @@ pub(crate) fn dial(
     .inset_0();
     row()
         .relative()
-        .size(px(188.))
+        .size(px(DIAL_SIZE))
         .flex_none()
         .justify_center()
         .cursor(CursorStyle::Crosshair)
@@ -156,7 +394,7 @@ fn angle(id: TabId, cx: &App) -> f32 {
 impl WorkspaceWindow {
     pub(crate) fn open_rotation(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(id) = self.nav.reading() else { return };
-        self.dial = Default::default();
+        self.dial.cancel_drag();
         self.modal = Modal::PictureMenu(Tool::FreeRotate, w.mouse_position().x);
         self.field.set(&format!("{:.2}", angle(id, cx)));
         w.focus(&self.focus, cx);
@@ -205,12 +443,6 @@ impl WorkspaceWindow {
     }
     pub(super) fn rotation_menu(&self, id: TabId, x: Pixels, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let width = px(246.).min(w.viewport_size().width - px(16.));
-        let left = (x - width * 0.5).clamp(
-            px(8.),
-            (w.viewport_size().width - width - px(8.)).max(px(8.)),
-        );
-        let top = px(self.header(cx) + 5.);
         let field = row()
             .w(px(96.))
             .px_2()
@@ -251,46 +483,19 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        panel(t)
-            .absolute()
-            .top(top)
-            .left(left)
-            .w(width)
-            .occlude()
-            .child(
-                col()
-                    .id("rotation-dial")
-                    .max_h((w.viewport_size().height - top - px(10.)).max(px(60.)))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .child(tr("自由旋转"))
-                            .child(
-                                controls::chip("rotate-0", tr("重置为 0°"), true, t).on_click(
-                                    cx.listener(move |v, _, _, cx| v.apply_rotation(id, 0., cx)),
-                                ),
-                            ),
-                    )
-                    .child(dial(
-                        angle(id, cx),
-                        self.dial.clone(),
-                        field,
-                        move |v, a, cx| v.apply_rotation(id, a, cx),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_color(t.muted)
-                            .text_size(ui_size(12.))
-                            .child(tr("方向键 ±0.1° · Shift 吸附 15°")),
-                    )
-                    .child(keys.mt_1()),
-            )
+        floating_panel(
+            self.dial.clone(),
+            point(x, px(self.header(cx) + MARGIN)),
+            DialContent {
+                angle: angle(id, cx),
+                center: field,
+                footer: Some(keys),
+            },
+            move |v, a, cx| v.apply_rotation(id, a, cx),
+            |v, w, cx| v.act(Cmd::Cancel, w, cx),
+            w,
+            cx,
+        )
     }
 }
 #[test]
@@ -299,4 +504,119 @@ fn crossing_the_seam_keeps_turn_count() {
     assert_eq!(unwrap_angle(-179., 178.), -182.);
     assert_eq!(unwrap_angle(539., -178.), 542.);
     assert_eq!(snap(-23., true), -30.);
+}
+
+#[test]
+fn first_open_leaves_the_image_center_clear() {
+    let viewport = size(px(1000.), px(720.));
+    let dims = panel_size(viewport, 1., true);
+    for x in [12., 480., 500., 987.] {
+        let anchor = point(px(x), px(90.));
+        let origin = clamp_origin(initial_origin(anchor, dims.width, viewport), dims, viewport);
+        assert_eq!(origin.y, anchor.y);
+        if x < 500. {
+            assert!(origin.x >= px(8.) && origin.x + dims.width <= px(492.));
+        } else {
+            assert!(origin.x >= px(508.) && origin.x + dims.width <= px(992.));
+        }
+    }
+}
+
+#[test]
+fn drag_clamps_the_whole_panel_and_remembers_the_grab_point() {
+    let state = FloatingDial::default();
+    let viewport = size(px(1000.), px(720.));
+    let dims = panel_size(viewport, 1., true);
+    let origin = point(px(100.), px(80.));
+    let start = point(px(148.), px(100.));
+    state.dragging.set(Some((start, origin)));
+    state.move_to(point(px(-500.), px(-500.)), dims, viewport);
+    assert_eq!(state.offset.get(), Some(point(px(8.), px(8.))));
+    state.move_to(point(px(2000.), px(1800.)), dims, viewport);
+    assert_eq!(
+        state.offset.get(),
+        Some(point(px(992.) - dims.width, px(712.) - dims.height))
+    );
+    state.move_to(point(px(250.), px(220.)), dims, viewport);
+    state.cancel_drag();
+    assert_eq!(state.offset.get(), Some(point(px(202.), px(200.))));
+    assert!(state.dragging.get().is_none());
+    let small = size(px(230.), px(190.));
+    let resized = panel_size(small, 1.4, false);
+    assert_eq!(resized, size(px(214.), px(174.)));
+    assert_eq!(
+        clamp_origin(state.offset.get().unwrap(), resized, small),
+        point(px(8.), px(8.))
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需独立的 Windows GPUI 消息循环"]
+fn floating_dial_roundtrip() -> anyhow::Result<()> {
+    use crate::test_input::{click, draw, hover, press, release, shortcut};
+    use anyhow::{Context as _, ensure};
+    use gpui::{MouseMoveEvent, PlatformInput};
+
+    crate::window::native_tests::run(async |reader, cx| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon.png");
+        let (id, handle, state) = reader.update(cx, |v, w, cx| {
+            v.add_picture(path, true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle(), v.dial.clone())
+        })?;
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, point(px(20.), px(30.)));
+            draw(w, cx);
+        })?;
+        reader.update(cx, |v, w, cx| v.open_rotation(w, cx))?;
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            shortcut(w, cx, "right");
+            draw(w, cx);
+        })?;
+        let from = reader.update(cx, |v, _, cx| point(px(45.), px(v.header(cx) + 28.)))?;
+        let to = from + point(px(245.), px(68.));
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, from);
+            press(w, cx, from, MouseButton::Left, 1);
+            ensure!(w.captured_hitbox().is_some() && state.dragging.get().is_some());
+            for position in [point(px(2000.), px(1800.)), to] {
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(w, cx);
+            }
+            release(w, cx, to, 1);
+            draw(w, cx);
+            ensure!(w.captured_hitbox().is_none() && state.dragging.get().is_none());
+            Ok::<_, anyhow::Error>(())
+        })??;
+        let pos = state.offset.get().context("标题栏未移动")?;
+        ensure!(pos == to - point(px(37.), px(20.)), "拖动后的位置 {pos:?}");
+        ensure!(reader.update(cx, |v, _, cx| {
+            v.drag.is_none() && (angle(id, cx) - 0.1).abs() < 0.01
+        })?);
+        let tap = |cx: &mut gpui::AsyncApp, x| {
+            handle.update(cx, |_, w, cx| {
+                let pt = pos + point(px(x), px(21.));
+                hover(w, cx, pt);
+                click(w, cx, pt);
+                draw(w, cx);
+            })
+        };
+        tap(cx, 176.)?;
+        ensure!(reader.update(cx, |_, _, cx| angle(id, cx) == 0.)?);
+        tap(cx, 224.)?;
+        ensure!(reader.update(cx, |v, _, _| v.modal == Modal::None)?);
+        reader.update(cx, |v, w, cx| v.open_rotation(w, cx))?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        tap(cx, 224.)?;
+        ensure!(reader.update(cx, |v, _, _| v.modal == Modal::None)?);
+        Ok(())
+    })
 }

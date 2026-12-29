@@ -9,6 +9,8 @@ pub mod raster;
 pub mod selection;
 pub mod typography;
 pub use compose::{render_document, render_tile, sample_pixel, try_render_tile};
+pub use geometry::Rect as Area;
+pub use raster::{EraseTarget, LiveEffectStroke, LiveErase};
 pub mod draw;
 mod export;
 pub use draw::{text_size, text_stamp};
@@ -44,7 +46,7 @@ pub enum Op {
 }
 
 #[derive(Clone, Copy)]
-struct Area {
+struct LegacyArea {
     x: u32,
     y: u32,
     width: u32,
@@ -52,7 +54,7 @@ struct Area {
 }
 
 /// 使用半开区间。先归一方向，再按最近像素对齐，窄选区至少落到一个像素。
-fn area((w, h): Dimensions, [(x0, y0), (x1, y1)]: Region) -> Area {
+fn area((w, h): Dimensions, [(x0, y0), (x1, y1)]: Region) -> LegacyArea {
     let span = |a: f32, b: f32, side: u32| {
         let start = ((a.min(b) * side as f32).round() as u32).min(side - 1);
         let end = ((a.max(b) * side as f32).round() as u32).clamp(start + 1, side);
@@ -60,7 +62,7 @@ fn area((w, h): Dimensions, [(x0, y0), (x1, y1)]: Region) -> Area {
     };
     let (x, width) = span(x0, x1, w);
     let (y, height) = span(y0, y1, h);
-    Area {
+    LegacyArea {
         x,
         y,
         width,
@@ -134,7 +136,7 @@ pub fn render(mut pixels: RgbaImage, ops: &[Op]) -> Result<RgbaImage> {
 }
 
 /// 取块内 alpha 加权均值，而非抽样一个像素；透明区域隐藏的颜色不会污染边缘。
-fn mosaic(image: &mut RgbaImage, a: Area, side: u32) {
+fn mosaic(image: &mut RgbaImage, a: LegacyArea, side: u32) {
     let right = a.x + a.width;
     let bottom = a.y + a.height;
     for y in (a.y..bottom).step_by(side as usize) {
@@ -168,7 +170,7 @@ fn mosaic(image: &mut RgbaImage, a: Area, side: u32) {
 
 /// 只处理框内像素，使用预乘透明度防止产生黑边。大半径用三次盒式滤波近似
 /// 高斯（Kovesi）；按横带分块，保留上次写回前的边缘，保证带之间没有接缝。
-fn gaussian(pixels: &mut RgbaImage, a: Area, sigma: f32) {
+fn gaussian(pixels: &mut RgbaImage, a: LegacyArea, sigma: f32) {
     let sigma = sigma.min(256.);
     let halo = (4. * sigma).ceil() as u32 + 4;
     let step = (4_000_000 / a.width).max(halo);

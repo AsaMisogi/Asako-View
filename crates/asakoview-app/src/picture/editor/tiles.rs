@@ -62,7 +62,7 @@ impl Backdrop {
 pub(super) struct Cache {
     backdrop: Option<Backdrop>,
     slots: HashMap<TileKey, Slot>,
-    scale: f64,
+    pub(super) scale: f64,
     dims: Dimensions,
     transform: Option<CanvasTransform>,
     frame: u64,
@@ -99,6 +99,9 @@ impl Cache {
             self.all();
             return;
         };
+        self.regions(regions);
+    }
+    pub fn regions(&mut self, regions: Vec<PixelRect>) {
         for r in regions {
             if let Some(v) = self.slots.get_mut(&(r.x, r.y)) {
                 v.touch();
@@ -236,7 +239,12 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
         return;
     };
     let old_zoom = e.stage.zoom;
-    e.stage.place(view, dpi, transform);
+    // 适应视图时给裁剪确认胶囊留出空间，底边手柄始终可抓取。
+    let mut canvas = view;
+    if e.crop.is_some() && view.size.height > px(220.) {
+        canvas.size.height -= px(54.);
+    }
+    e.stage.place(canvas, dpi, transform);
     let s = &e.stage;
     let scale = 2f64.powf((s.zoom as f64).min(1.).log2().ceil());
     let Ok(dims) = compose::scaled_size(transform.output_size, scale) else {

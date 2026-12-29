@@ -3,6 +3,89 @@ use super::*;
 use Surface::*;
 
 #[test]
+fn window_and_zoom_upgrade_without_pinning_old_workspaces() -> Result<()> {
+    use PictureZoomMode::*;
+    use PictureZoomScope::*;
+    let mut c: AppConfig =
+        toml::from_str("[[workspaces]]\nname='画册'\npaths=[]\n[workspaces.prefs]")?;
+    let scope = Some("画册");
+    assert!(!c.remember_window_bounds && c.last_window_bounds.is_none());
+    assert!(c.picture_zoom_modes.is_empty());
+    assert_eq!(c.pictures.default_zoom_mode, FitWindow);
+    assert_eq!(c.pictures.zoom_mode_scope, Global);
+    c.set_leaf(None, "pictures.default_zoom_mode", FitWidth)?;
+    c.set_leaf(None, "pictures.zoom_mode_scope", PerImage)?;
+    assert_eq!(c.prefs(scope).pictures.default_zoom_mode, FitWidth);
+    assert_eq!(c.prefs(scope).pictures.zoom_mode_scope, PerImage);
+    c.set_leaf(scope, "pictures.default_zoom_mode", ActualSize)?;
+    c.set_leaf(scope, "pictures.zoom_mode_scope", Global)?;
+    let mut saved: AppConfig = toml::from_str(&toml::to_string(&c)?)?;
+    assert_eq!(saved.override_count(scope, "pictures"), 2);
+    assert_eq!(saved.prefs(scope).pictures.default_zoom_mode, ActualSize);
+    saved.clear_override(scope, "pictures.default_zoom_mode")?;
+    assert_eq!(saved.prefs(scope).pictures.default_zoom_mode, FitWidth);
+    assert_eq!(saved.prefs(scope).pictures.zoom_mode_scope, Global);
+    saved.revert_section(scope, "pictures")?;
+    assert_eq!(saved.prefs(scope).pictures.zoom_mode_scope, PerImage);
+    assert_eq!(saved.override_count(scope, "pictures"), 0);
+    Ok(())
+}
+
+#[test]
+fn zoom_lru_and_concurrent_window_snapshots() -> Result<()> {
+    use PictureZoomMode::*;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let mut base = AppConfig::default();
+    let bounds = SavedWindowBounds {
+        x: 20.,
+        y: 16.,
+        width: 920.,
+        height: 640.,
+        maximized: false,
+    };
+    base.remember_bounds(bounds);
+    assert!(base.last_window_bounds.is_none());
+    base.remember_window_bounds = true;
+    base.remember_bounds(bounds);
+    for i in 0..512 {
+        base.remember_picture_zoom(format!("{i}.png").into(), FitWindow);
+    }
+    assert!(base.touch_picture_zoom(Path::new("0.png")));
+    base.remember_picture_zoom("new.png".into(), FitWidth);
+    assert_eq!(base.picture_zoom_modes.len(), 512);
+    assert_eq!(base.picture_zoom(Path::new("1.png")), None);
+    assert_eq!(base.picture_zoom(Path::new("0.png")), Some(FitWindow));
+    base.save(&path)?;
+    let mut late_writer = base.clone();
+    let mut newer = base.clone();
+    late_writer.remember_bounds(SavedWindowBounds { x: -980., ..bounds });
+    newer.remember_bounds(SavedWindowBounds {
+        y: 80.,
+        maximized: true,
+        ..bounds
+    });
+    newer.last_window_bounds_at = late_writer.last_window_bounds_at + 1;
+    newer.remember_picture_zoom("2.png".into(), ActualSize);
+    newer.remember_picture_zoom("a.png".into(), ActualSize);
+    late_writer.touch_picture_zoom(Path::new("2.png"));
+    late_writer.remember_picture_zoom("b.png".into(), FitWidth);
+    newer.merge_save(&base, &path)?;
+    late_writer.merge_save(&base, &path)?;
+    let saved = AppConfig::load(&path)?;
+    assert_eq!(saved.last_window_bounds, newer.last_window_bounds);
+    assert_eq!(saved.picture_zoom_modes.len(), 512);
+    for (key, mode) in [
+        ("a.png", ActualSize),
+        ("b.png", FitWidth),
+        ("2.png", ActualSize),
+    ] {
+        assert_eq!(saved.picture_zoom(Path::new(key)), Some(mode));
+    }
+    Ok(())
+}
+
+#[test]
 fn picture_options_upgrade_and_inherit_independently() -> Result<()> {
     use PictureSamplingMode::*;
     let old: PicturePrefs = toml::from_str("minimap = false")?;

@@ -600,6 +600,13 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 放大	放大	Zoom in	拡大
 缩小	縮小	Zoom out	縮小
 适应窗口	適應視窗	Fit window	全体表示
+默认缩放模式	預設縮放模式	Default zoom mode	既定のズームモード
+缩放模式切换范围	縮放模式切換範圍	Apply zoom changes	ズーム変更の適用範囲
+全局同步	全域同步	All images	すべての画像
+单张图片独立记忆	個別記住每張圖片	Remember per image	画像ごとに記憶
+全局同步会同时更改默认模式和已打开的图片。独立记忆只更改当前图片，未设置的图片沿用默认模式。	全域同步會同時變更預設模式和已開啟的圖片。個別記憶只變更目前圖片，未設定的圖片沿用預設模式。	All images updates the default and all open images. Remember per image changes only the current image. Other images use the default until you set their zoom.	「すべての画像」では既定のモードと開いている画像が同時に変わります。「画像ごとに記憶」では現在の画像だけが変わり、未設定の画像には既定のモードが適用されます。
+记住上次关闭时的窗口位置和大小	記住上次關閉時的視窗位置和大小	Remember window position and size on close	終了時のウィンドウの位置とサイズを記憶する
+关闭主阅读窗口时保存位置与大小，下次启动恢复；若原屏幕已断开则自动回到当前屏幕。	關閉主閱讀視窗時儲存位置與大小，下次啟動時還原。若原螢幕已中斷連線，則自動移回目前螢幕。	Restore the reader window’s last position and size at startup. If the original display is disconnected, the window moves to the current display.	閲覧ウィンドウを閉じたときの位置とサイズを次回起動時に復元します。元の画面が接続されていない場合は、現在の画面に戻ります。
 系统快捷键不能用来翻页，请换一个	系統快捷鍵不能用來翻頁，請換一個	Pick a different key. System shortcuts cannot turn pages.	システムのショートカットは使用できません。別のキーを選んでください。
 {} 已用于「{usage}」，请换一个键	{} 已用於「{usage}」，請換一個鍵	{} is used for “{usage}”. Choose another key.	{} は「{usage}」で使用中です。別のキーを選んでください。
 降序 ↓	降序 ↓	Descending ↓	降順 ↓
@@ -1069,7 +1076,7 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 还原默认值	還原預設值	Restore defaults	既定値に戻す
 通过AsakoView编辑 · 通过AsakoView批量编辑	透過AsakoView編輯 · 透過AsakoView批次編輯	Edit with AsakoView · Batch edit with AsakoView	AsakoView で編集・一括編集
 重置外观、阅读、看图和标签偏好。不删除收藏、文档、批注或阅读进度。	重設外觀、閱讀、看圖和分頁偏好。保留收藏、文件、註記和閱讀進度。	Reset appearance, reading, image and tab preferences. Keep favorites, documents, annotations and progress.	外観、閲覧、画像、タブ設定を戻します。お気に入り、文書、注釈、読書位置は保持します。
-重置语言、自动分流、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。	重設語言、自動分流、系統匣、快取與更新偏好。不改變 Windows 整合或個人資料。	Reset language, routing, tray, cache and update preferences. Keep Windows integration and personal data.	言語、自動振り分け、通知領域、キャッシュ、更新設定を戻します。Windows 連携と個人データは保持します。
+重置语言、自动分流、窗口记忆、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。	重設語言、自動分流、視窗記憶、系統匣、快取與更新偏好。不改變 Windows 整合或個人資料。	Reset language, routing, window placement, tray, cache and update preferences. Keep Windows integration and personal data.	言語、自動振り分け、ウィンドウ位置の記憶、通知領域、キャッシュ、更新設定を戻します。Windows 連携と個人データは保持します。
 随 Windows 启动（全局）	隨 Windows 啟動（全域）	Windows startup (global)	Windows 起動時（共通）
 界面语言（全局）	介面語言（全域）	Language (global)	言語（共通）
 设置	設定	Settings	設定
@@ -2018,3 +2025,39 @@ Lanczos3	Lanczos3	Lanczos3	Lanczos3
 半粗	半粗	Semibold	やや太い
 特粗	特粗	Extra bold	特太
 超黑	超黑	Black	極太
+模糊画笔	模糊畫筆	Blur brush	ぼかしブラシ
+马赛克画笔	馬賽克畫筆	Mosaic brush	モザイクブラシ
+旋转与翻转	旋轉與翻轉	Rotate and flip	回転と反転
+裁剪比例	裁剪比例	Aspect ratio	縦横比
+地平线	地平線	Horizon	水平補正
+自动内切去黑边	自動內切去黑邊	Auto-crop empty edges	余白を自動で除去
+字体	字型	Font	フォント
+样式	樣式	Style	スタイル
+绘制方式	繪製方式	Draw mode	描画方法
+画笔涂抹	畫筆塗抹	Brush	ブラシ
+矩形区域	矩形區域	Rectangle	長方形
+椭圆区域	橢圓區域	Ellipse	楕円
+操作提示	操作提示	Quick tips	操作のヒント
+点击对象选中，拖动外框内侧移动。方向键微移 1 px，按住 Shift 移动 10 px。拖动空白处平移画布。	點選物件，拖曳外框內側移動。方向鍵微移 1 px，按住 Shift 移動 10 px。拖曳空白處平移畫布。	Click an object to select it. Drag inside the frame to move it. Arrow keys move 1 px, or 10 px with Shift. Drag empty space to pan.	クリックで選択、枠内のドラッグで移動。矢印キーで 1 px、Shift を押しながらで 10 px 移動します。余白をドラッグすると表示位置が変わります。
+擦除标注	擦除標註	Erase annotations	注釈を消す
+擦当前层	擦目前圖層	Current layer	選択レイヤー
+选择	選擇	Select	選択
+橡皮	橡皮擦	Eraser	消しゴム
+打码	打碼	Redact	ぼかし
+点选对象，拖动手柄缩放，双击文字编辑	點選物件，拖曳控制點縮放，按兩下文字編輯	Select an object, drag handles to resize, or double-click text to edit	クリックで選択、ハンドルで拡大縮小、ダブルクリックで文字を編集
+拖动边角裁剪，Enter 应用，Esc 取消	拖曳邊角裁剪，Enter 套用，Esc 取消	Drag edges to crop. Enter to apply, Esc to cancel	枠をドラッグして切り抜き、Enter で適用、Esc でキャンセル
+拖动画笔绘制，按住 Alt 取色	拖曳畫筆繪製，按住 Alt 取色	Drag to paint. Hold Alt to sample a color	ドラッグして描画、Alt で色を取得
+单击或拖动擦除，Ctrl+Z 撤销	按一下或拖曳擦除，Ctrl+Z 復原	Click or drag to erase. Ctrl+Z to undo	クリックまたはドラッグで消去、Ctrl+Z で元に戻す
+点击输入，拖动上方抓手移动，Ctrl+Enter 完成	點選輸入，拖曳上方把手移動，Ctrl+Enter 完成	Click to type, drag the top handle to move, Ctrl+Enter to finish	クリックで入力、上のハンドルで移動、Ctrl+Enter で確定
+拖动绘制，按住 Shift 约束方向或比例	拖曳繪製，按住 Shift 限制方向或比例	Drag to draw. Hold Shift to constrain angles or proportions	ドラッグで描画、Shift で方向や比率を固定
+拖动打码，用橡皮恢复细节	拖曳打碼，用橡皮擦還原細節	Drag to redact. Use the eraser to restore details	ドラッグでぼかし、消しゴムで復元
+拖动框选，Ctrl+D 取消选区	拖曳框選，Ctrl+D 取消選取	Drag to select. Ctrl+D to deselect	ドラッグで範囲選択、Ctrl+D で解除
+拖动滑块调色，自动创建或复用调色层	拖曳滑桿調色，自動建立或重用調色圖層	Move a slider to create or reuse an adjustment layer	スライダーで調整レイヤーを自動作成または再利用
+属性	屬性	Properties	プロパティ
+输出	輸出	Output	出力
+应用裁剪	套用裁剪	Apply crop	切り抜く
+完成文字	完成文字	Finish text	文字を確定
+确认放置	確認放置	Place	配置を確定
+应用效果	套用效果	Apply effect	効果を適用
+邻近锐利	鄰近銳利	Nearest	ニアレスト
+拖动	拖曳	Drag	移動

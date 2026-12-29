@@ -271,6 +271,11 @@ impl Split {
         if id != active {
             return;
         }
+        // 离散模式已由各标签按自己的画布尺寸计算。若再转发倍率差，
+        // 另一栏会缩放两次并错误进入自由模式；仅手动缩放/平移需要增量联动。
+        if pos.picture && tab(cx, active).picture().is_some_and(|p| !p.free_camera()) {
+            return;
+        }
         let Some(delta) = Movement::between(last, pos) else {
             return;
         };

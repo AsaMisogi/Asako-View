@@ -12,6 +12,8 @@ use super::{
 };
 use std::{sync::Arc, time::Instant};
 
+mod interactive;
+
 const RED: [u8; 4] = [230, 10, 30, 255];
 const BLUE: [u8; 4] = [30, 10, 230, 255];
 fn flat(w: u32, h: u32, c: [u8; 4]) -> EditSource {

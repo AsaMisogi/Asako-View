@@ -282,7 +282,9 @@ fn main() -> anyhow::Result<()> {
                     .detach();
             }
             mods::reload(cx);
-            let open = open_window(None, None, minimized && cfg!(windows), cx);
+            let editor = matches!(intent, routing::Intent::Edit | routing::Intent::Batch);
+            let bounds = editor.then(|| default_window_bounds(cx));
+            let open = open_window(bounds, None, minimized && cfg!(windows), cx);
             cx.spawn(async move |cx| match open.await {
                 Ok(handle) => {
                     let _ = handle.update(cx, |_this, _w, cx| {

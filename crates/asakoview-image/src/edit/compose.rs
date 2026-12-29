@@ -76,6 +76,16 @@ impl PixelRect {
     }
 }
 
+/// 两翼与箭尾连线的比例受线宽和箭身长度同时约束。
+fn arrow_wings(s: &Shape) -> impl Iterator<Item = Point> {
+    let (u, v) = s.end;
+    let (dx, dy) = (u - s.start.0, v - s.start.1);
+    let k = (5. * s.width_px.max(0.) as f64 / dx.hypot(dy)).min(0.45);
+    [-0.55, 0.55]
+        .into_iter()
+        .map(move |side| (u - k * (dx + side * dy), v - k * (dy - side * dx)))
+}
+
 /// 构造一次矢量轮廓，显示、成片和整笔命中共用。内边框外缘距画布 inset_px。
 fn paths(shape: &Shape) -> Vec<(tiny_skia::Path, [u8; 4])> {
     let mut out = vec![];
@@ -90,13 +100,9 @@ fn paths(shape: &Shape) -> Vec<(tiny_skia::Path, [u8; 4])> {
             if dx == 0. && dy == 0. {
                 path.line_to(u as f32 + 0.01, v as f32);
             } else if shape.kind == ShapeKind::Arrow {
-                let k = (5. * width as f64 / dx.hypot(dy)).min(0.45);
-                for side in [-0.55, 0.55] {
+                for (x, y) in arrow_wings(shape) {
                     path.move_to(u as f32, v as f32);
-                    path.line_to(
-                        (u - k * (dx + side * dy)) as f32,
-                        (v - k * (dy - side * dx)) as f32,
-                    );
+                    path.line_to(x as f32, y as f32);
                 }
             }
         }
@@ -189,6 +195,29 @@ pub(crate) fn shape_hit(s: &Shape, p: Point, tolerance: f64) -> bool {
     }
     false
 }
+/// 圆头线段直接计算到中心线的距离，不以命中点周围 1px 的抗锯齿值代替容差。
+/// 箭头两翼与绘制使用同一对端点。闭合图形则复用含描边、填充和内框的真实路径。
+pub(crate) fn object_hit(s: &Shape, p: Point, tolerance: f64) -> bool {
+    if !matches!(s.kind, ShapeKind::Line | ShapeKind::Arrow) {
+        return shape_hit(s, p, tolerance);
+    }
+    let r = s.width_px as f64 * 0.5 + tolerance;
+    s.stroke[3] != 0
+        && s.width_px > 0.
+        && (raster::segment_distance(p, s.start, s.end) <= r
+            || s.kind == ShapeKind::Arrow
+                && arrow_wings(s).any(|a| raster::segment_distance(p, a, s.end) <= r))
+}
+
+/// 橡皮只在第一次进入某个矢量块时需要原始轮廓的 alpha；与显示走同一光栅化路径，
+/// 这样在字间空白、空心框内部扫过，不会为整个对象凭空生成擦除记录。
+pub(crate) fn object_alpha(layer: &Layer, key: TileKey) -> Result<Vec<u8>> {
+    let (w, h) = (raster::BLOCK, raster::BLOCK);
+    let mut out = RgbaImage::new(w, h);
+    render_object(&mut out, (key.0 * w, key.1 * h, w, h).into(), layer)?;
+    Ok(out.pixels().map(|p| p[3]).collect())
+}
+
 fn render_object(out: &mut RgbaImage, region: PixelRect, layer: &Layer) -> Result<()> {
     let opacity = alpha(layer.opacity);
     let (bounds, shape, text) = match &layer.kind {
@@ -232,12 +261,15 @@ fn render_object(out: &mut RgbaImage, region: PixelRect, layer: &Layer) -> Resul
                 }
             }
         }
+        // 先合成填充、描边或字形，再把擦除应用一次，避免重叠部分被重复减淡。
+        let patch = layer.raster.patch(key);
         for y in area.y..area.y + area.h {
             for x in area.x..area.x + area.w {
+                let keep = patch.map_or(255, |p| p.keep(x - bx, y - by));
                 over(
                     &mut out[(x - region.x, y - region.y)],
                     pixels[(x - bx, y - by)],
-                    opacity,
+                    mul(opacity, keep),
                 );
             }
         }
@@ -302,28 +334,32 @@ fn adjust(out: &mut RgbaImage, a: Adjustment, opacity: f32) {
     }
 }
 
-/// 蒙版是效果输出的范围，不是读取范围。高斯保留卷积外沿；马赛克按全局网格扩到完整块。
-fn halo(filter: Filter) -> f64 {
+/// 蒙版约束输出，不裁断滤镜的输入。卷积外沿与全局马赛克网格由合成和实时标脏共用。
+/// 马赛克不能简单地两边各膨胀一个块，否则靠近 768 边界时会无故刷新相邻视口块。
+pub(crate) fn footprint(filter: Filter, r: Rect) -> Rect {
     match filter {
-        Filter::Mosaic { block_px } => block_px.saturating_sub(1) as f64,
-        Filter::Gaussian { sigma_px } => 4. * (sigma_px as f64).ceil() + 4.,
+        Filter::Mosaic { block_px } => {
+            let n = block_px.max(1) as f64;
+            Rect::between(
+                ((r.x / n).floor() * n, (r.y / n).floor() * n),
+                ((r.right() / n).ceil() * n, (r.bottom() / n).ceil() * n),
+            )
+        }
+        Filter::Gaussian { sigma_px } if sigma_px > 0. => {
+            r.expand(4. * (sigma_px as f64).ceil() + 4.)
+        }
+        Filter::Gaussian { .. } => r,
     }
-}
-fn union(a: Rect, b: Rect) -> Rect {
-    Rect::between(
-        (a.x.min(b.x), a.y.min(b.y)),
-        (a.right().max(b.right()), a.bottom().max(b.bottom())),
-    )
 }
 fn dependency(mut area: Rect, e: &Effect, size: Dimensions) -> Rect {
     if let Some(bounds) = e.mask.bounds().and_then(|b| area.intersect(b))
-        && let Some(full) = bounds.expand(halo(e.filter)).intersect(Rect::canvas(size))
+        && let Some(full) = footprint(e.filter, bounds).intersect(Rect::canvas(size))
     {
-        area = union(area, full);
+        area = area.union(full);
     }
     area
 }
-fn filter(out: &mut RgbaImage, r: PixelRect, e: &Effect, opacity: u8, needed: Rect) -> Result<()> {
+fn filter(out: &mut RgbaImage, r: PixelRect, e: &Effect, l: &Layer, needed: Rect) -> Result<()> {
     let Some(hit) = e
         .mask
         .bounds()
@@ -332,7 +368,7 @@ fn filter(out: &mut RgbaImage, r: PixelRect, e: &Effect, opacity: u8, needed: Re
     else {
         return Ok(());
     };
-    let Some(input) = r.sub(hit.rect().expand(halo(e.filter))) else {
+    let Some(input) = r.sub(footprint(e.filter, hit.rect())) else {
         return Ok(());
     };
     let mut filtered = match e.filter {
@@ -353,7 +389,7 @@ fn filter(out: &mut RgbaImage, r: PixelRect, e: &Effect, opacity: u8, needed: Re
             let (width, height) = tmp.dimensions();
             super::mosaic(
                 &mut tmp,
-                super::Area {
+                super::LegacyArea {
                     x: 0,
                     y: 0,
                     width,
@@ -394,8 +430,11 @@ fn filter(out: &mut RgbaImage, r: PixelRect, e: &Effect, opacity: u8, needed: Re
             imageops::crop_imm(&blurred, hit.x - input.x, hit.y - input.y, hit.w, hit.h).to_image()
         }
     };
+    let opacity = alpha(l.opacity);
     for (x, y, p) in filtered.enumerate_pixels_mut() {
-        let k = mul(opacity, e.mask.coverage(x + hit.x, y + hit.y));
+        let (u, v) = (x + hit.x, y + hit.y);
+        // 擦掉的是效果的混合权重，不能对已经合并的底图做 destination-out。
+        let k = mul(opacity, mul(e.mask.coverage(u, v), l.raster.keep(u, v)));
         if k == 0 {
             continue;
         }
@@ -485,7 +524,7 @@ pub(crate) fn read_document(
             }
             LayerKind::Text(_) | LayerKind::Shape(_) => render_object(out, r, l)?,
             LayerKind::Adjustment(a) => adjust(out, *a, opacity),
-            LayerKind::Effect(e) => filter(out, r, e, alpha(opacity), needed)?,
+            LayerKind::Effect(e) => filter(out, r, e, l, needed)?,
             LayerKind::Background => unreachable!(),
         }
     }
@@ -526,17 +565,31 @@ pub fn dirty_tiles(
     keys: &[TileKey],
     scale: f64,
 ) -> Result<Vec<PixelRect>> {
-    let transform = doc.composition.transform(doc.size)?;
-    let size = scaled_size(transform.output_size, scale)?;
-    let m = output_mapping(transform.forward, transform.output_size, size);
     let index = doc
         .layers()
         .iter()
         .position(|l| l.id == layer)
         .context("图层不存在")?;
+    dirty_regions(
+        doc,
+        keys.iter().map(|&key| (index, raster::block_rect(key))),
+        scale,
+    )
+}
+
+/// 保留每段变化所在的实际层序和像素范围。多层擦除不必拿选中层冒充源层，
+/// 也不必先扩成 256 方块再投影，尤其避免高倍缩放时整屏失效。
+pub(crate) fn dirty_regions(
+    doc: &EditDocument,
+    regions: impl IntoIterator<Item = (usize, Rect)>,
+    scale: f64,
+) -> Result<Vec<PixelRect>> {
+    let transform = doc.composition.transform(doc.size)?;
+    let size = scaled_size(transform.output_size, scale)?;
+    let m = output_mapping(transform.forward, transform.output_size, size);
     let mut ids = BTreeSet::new();
-    for &key in keys {
-        let Some(mut area) = raster::block_rect(key).intersect(Rect::canvas(doc.size)) else {
+    for (index, bounds) in regions {
+        let Some(mut area) = bounds.intersect(Rect::canvas(doc.size)) else {
             continue;
         };
         for l in &doc.layers()[index + 1..] {
@@ -546,9 +599,9 @@ pub fn dirty_tiles(
                 && let Some(hit) = e
                     .mask
                     .bounds()
-                    .and_then(|b| area.expand(halo(e.filter)).intersect(b))
+                    .and_then(|b| footprint(e.filter, area).intersect(b))
             {
-                area = union(area, hit);
+                area = area.union(hit);
             }
         }
         let padding = if integer_mapping(m) { 0. } else { 2. };

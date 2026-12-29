@@ -125,6 +125,15 @@ struct Transition {
     projections: Vec<Projection>,
 }
 impl Frame {
+    /// 保存确认可能先取消 bare、下一帧才撤掉贴图样式与约束。这个间隙也不是普通窗口。
+    pub(crate) fn normal_geometry(&self) -> bool {
+        !self.bare
+            && !self.moving()
+            && !self.transparent
+            && self.geometry.is_none()
+            && self.applied.is_none()
+    }
+
     pub(crate) fn sampled_spec(&self, normal: ChromeSpec) -> ChromeSpec {
         if let Some(m) = &self.transition {
             m.spec.sampled(normal.width, normal.height, m.open)

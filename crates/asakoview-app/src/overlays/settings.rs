@@ -1147,6 +1147,18 @@ impl WorkspaceWindow {
             )
             .child(
                 section(t)
+                    .child(check(
+                        RememberWindowBounds,
+                        tr("记住上次关闭时的窗口位置和大小"),
+                        app(cx).config.remember_window_bounds,
+                        false,
+                        true,
+                    ))
+                    .child(caption(t, tr("关闭主阅读窗口时保存位置与大小，下次启动恢复；若原屏幕已断开则自动回到当前屏幕。"))
+                        .ml(px(34.)).mr_2().mb_2()),
+            )
+            .child(
+                section(t)
                     .child(heading(tr("系统托盘（全局）")))
                     .child(toggle(
                         tr("最小化时隐藏到右下角系统托盘"),
@@ -1240,7 +1252,7 @@ impl WorkspaceWindow {
                 tr("还原当前窗口的偏好设置？")
             },
             Some(if global {
-                tr("重置语言、自动分流、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。")
+                tr("重置语言、自动分流、窗口记忆、托盘、缓存与更新偏好。不改变 Windows 集成或个人数据。")
             } else {
                 tr("重置外观、阅读、看图和标签偏好。不删除收藏、文档、批注或阅读进度。")
             }),
@@ -1259,6 +1271,9 @@ impl WorkspaceWindow {
                 if global {
                     let defaults = AppConfig::default();
                     a.config.route_workspaces = defaults.route_workspaces;
+                    a.config.remember_window_bounds = defaults.remember_window_bounds;
+                    a.config.last_window_bounds = None;
+                    a.config.last_window_bounds_at = 0;
                     a.config.close_to_tray = defaults.close_to_tray;
                     a.config.minimize_to_tray = defaults.minimize_to_tray;
                     a.config.check_updates = defaults.check_updates;

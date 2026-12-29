@@ -1,7 +1,9 @@
 //! 图片会话与 PDF 共享标签生命周期，但文件夹并不是一本固定页数的 PDF。
 //! 路径才是缓存、排序和重扫时的身份；下标仅用于定位，不能让旧解码结果串到新图。
 use super::*;
-use asakoview_core::config::{ColorTarget, PicturePrefs, PictureSort, WindowGrip};
+use asakoview_core::config::{
+    ColorTarget, PicturePrefs, PictureSort, PictureZoomMode, PictureZoomScope, WindowGrip,
+};
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
 mod color;
@@ -263,9 +265,6 @@ fn wrap_both_ways_including_odd_spreads() {
     assert_eq!(cycle(0, 5, 2, false, 2), 2);
 }
 impl Picture {
-    pub(crate) fn fit_active(&self, width: bool) -> bool {
-        self.camera.fitted(width)
-    }
     pub(crate) fn is_gallery(&self) -> bool {
         self.gallery
     }
@@ -404,7 +403,6 @@ impl Picture {
         self.details = None;
         self.index = index;
         self.path = self.files[index].clone();
-        self.camera.change_image(self.prefs.keep_file_zoom);
         self.last_jump = Some(Instant::now());
     }
 }
@@ -564,6 +562,7 @@ impl WorkspaceWindow {
             return;
         }
         p.jump(index);
+        state(cx).open_picture_zoom(id, true);
         self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryProgress, cx);
         // 同步翻图的跟随栏不能覆盖焦点栏标题。
         if self.nav.active == Some(id) {
@@ -680,7 +679,7 @@ impl WorkspaceWindow {
                 app(cx).save();
                 cx.refresh_windows();
             }
-            Fit(width) => pic_mut(cx, id).camera.fit(width),
+            Fit(_) | Zoom(1.) => self.choose_picture_zoom(id, cmd, None, cx),
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
             Scale(factor) => {
                 let instant = cx.reduce_motion() || prefs(cx).reduce_motion;

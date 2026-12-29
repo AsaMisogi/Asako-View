@@ -132,6 +132,42 @@ fn handles(w: &mut Window, pts: [Point<Pixels>; 8]) {
     }
 }
 impl Editor {
+    fn handle_cursor(&self, pos: Point<Pixels>) -> Option<CursorStyle> {
+        let s = &self.stage;
+        let transform = s.transform?;
+        let (r, p) = if let Some(c) = self.crop {
+            (
+                c.transform(self.base.as_ref()?.dimensions()).ok()?.crop,
+                s.canvas(pos),
+            )
+        } else {
+            (
+                self.effect.map(|s| s.rect).or_else(|| self.object_rect())?,
+                s.inverse(pos),
+            )
+        };
+        let h = objects::handle_at(r, p, s.scale())?;
+        // 从投影方向选系统指针，旋转/镜像后仍沿实际的拖动轴。
+        let (x, y) = Area::new(-1., -1., 2., 2.).handles()[h as usize];
+        let (x, y) = if self.crop.is_some() {
+            (x, y)
+        } else {
+            let origin = transform.forward.map((0., 0.));
+            let q = transform.forward.map((x, y));
+            (q.0 - origin.0, q.1 - origin.1)
+        };
+        let axis = (y.atan2(x) / std::f64::consts::FRAC_PI_4).round() as i32;
+        Some(match axis.rem_euclid(4) {
+            0 => CursorStyle::ResizeLeftRight,
+            1 => CursorStyle::ResizeUpLeftDownRight,
+            2 => CursorStyle::ResizeUpDown,
+            _ => CursorStyle::ResizeUpRightDownLeft,
+        })
+    }
+    fn ring(&self) -> bool {
+        matches!(self.tool, Tool::Pen | Tool::Eraser)
+            || self.tool == Tool::Effect && self.options.region.is_none()
+    }
     fn paint(&self, w: &mut Window, t: Theme) {
         let Some(p) = &self.preview else {
             if let Some((_, image)) = &self.overview {
@@ -208,7 +244,7 @@ impl Editor {
         } else if let Some(sel) = self
             .effect
             .or_else(|| self.floating.as_ref().map(|f| f.area()))
-            .or(self.selection)
+            .or(self.selection.filter(|_| self.tool == Tool::Marquee))
         {
             let r = sel.rect;
             if sel.elliptical {
@@ -225,10 +261,11 @@ impl Editor {
                 handles(w, r.handles().map(|p| s.project(p)));
             }
         }
-        if matches!(self.tool, Tool::Pen | Tool::Eraser)
-            && s.pan.is_none()
-            && s.frame.contains(&w.mouse_position())
-        {
+        if let Some(r) = self.object_rect() {
+            contour(w, &r.corners().map(|p| s.project(p)), true, false);
+            handles(w, r.handles().map(|p| s.project(p)));
+        }
+        if self.ring() && s.pan.is_none() && s.frame.contains(&w.mouse_position()) {
             let d = px((self.brush().diameter_px * s.scale() as f32).max(2.));
             let b = Bounds::centered_at(w.mouse_position(), size(d, d));
             for (pad, color) in [(1., 0x111111), (0., 0xffffff)] {
@@ -254,9 +291,29 @@ impl WorkspaceWindow {
     pub(super) fn edit_stage(&self, id: TabId, cx: &Cx) -> Div {
         let e = &pic(cx, id).editor;
         let t = theme(cx);
-        let cursor = if e.stage.pan.is_some() {
+        let pointer = e.stage.cursor;
+        let over_object = pointer.is_some_and(|p| {
+            (matches!(e.tool, Tool::Shape) || e.effect.is_some())
+                && e.effect
+                    .map(|s| s.rect)
+                    .or_else(|| e.object_rect())
+                    .is_some_and(|r| gestures::inside(r, e.stage.inverse(p)))
+        });
+        let cursor = if e.stage.pan.is_some()
+            || matches!(
+                e.gesture,
+                Some(Gesture::MoveText(..) | Gesture::Object { .. })
+            ) {
             CursorStyle::ClosedHand
-        } else if self.space || e.tool == Tool::Move {
+        } else if !self.space
+            && let Some(c) = pointer.and_then(|p| e.handle_cursor(p))
+        {
+            c
+        } else if self.space
+            || matches!(e.tool, Tool::Move | Tool::Adjust)
+            || over_object
+            || pointer.is_some_and(|p| e.grab_text(p))
+        {
             CursorStyle::OpenHand
         } else if e.tool == Tool::Text {
             CursorStyle::IBeam
@@ -315,7 +372,9 @@ impl WorkspaceWindow {
                     }
                     if !e.editable()
                         || e.stage.transform.is_none()
-                        || !e.stage.frame.dilate(px(7.)).contains(&ev.position)
+                        || !matches!(e.tool, Tool::Move | Tool::Adjust)
+                            && !e.grab_text(ev.position)
+                            && !e.stage.frame.dilate(px(10.)).contains(&ev.position)
                     {
                         return;
                     }
@@ -346,7 +405,10 @@ impl WorkspaceWindow {
                     if let Err(err) = e.drag(ev.position, ev.modifiers.shift) {
                         e.notice = diagnostics::reason(&err);
                     }
-                } else if !matches!(e.tool, Tool::Pen | Tool::Eraser) {
+                } else if !e.ring()
+                    && !matches!(e.tool, Tool::Shape | Tool::Text | Tool::Move | Tool::Crop)
+                    && e.effect.is_none()
+                {
                     return;
                 }
                 cx.notify();
@@ -367,6 +429,28 @@ impl WorkspaceWindow {
                 )
                 .size_full(),
             )
+            .when_some(e.grip(), |d, b| {
+                let offset = b.origin - e.stage.view.origin;
+                d.child(
+                    row()
+                        .absolute()
+                        .left(offset.x)
+                        .top(offset.y)
+                        .w(b.size.width)
+                        .h(b.size.height)
+                        .rounded_full()
+                        .shadow_md()
+                        .bg(t.accent)
+                        .text_color(t.on_accent())
+                        .cursor(CursorStyle::OpenHand)
+                        .gap_1()
+                        .justify_center()
+                        .text_size(ui_size(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(icon("moveobject", 15.).text_color(t.on_accent()))
+                        .child(tr("拖动")),
+                )
+            })
     }
 }
 

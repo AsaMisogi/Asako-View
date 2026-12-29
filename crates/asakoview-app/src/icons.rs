@@ -48,35 +48,38 @@ impl AssetSource for Assets {
     }
 }
 parts! {
-    // 编辑图标的轮廓和细节分别缓存；悬停只改变细节着色，不在每帧解析新 SVG。
-    EDIT_SWAPAXES line "M4 8h16l-4-4";
-    EDIT_SWAPAXES_DETAIL line "M20 16H4l4 4";
-    EDIT_ALIGNRIGHT line "M4 5h16M10 10h10";
-    EDIT_ALIGNRIGHT_DETAIL line "M4 15h16M10 20h10";
-    EDIT_ALIGNMIDDLE line "M4 5h16M7 10h10";
-    EDIT_ALIGNMIDDLE_DETAIL line "M4 15h16M7 20h10";
-    EDIT_ALIGNLEFT line "M4 5h16M4 10h10";
-    EDIT_ALIGNLEFT_DETAIL line "M4 15h16M4 20h10";
-    EDIT_COMPAREEDIT line "M12 2v20M9 5H3v14h6m6-14h6v14h-6";
-    EDIT_COMPAREEDIT_DETAIL line "M15 9l4-4m-4 9 6-6m-6 11 6-6";
-    EDIT_EDITREDO line "M21 10H10a6 6 0 0 0 0 12h3";
-    EDIT_EDITREDO_DETAIL line "M16 5l5 5-5 5";
-    EDIT_EDITUNDO line "M3 10h11a6 6 0 0 1 0 12h-3";
-    EDIT_EDITUNDO_DETAIL line "M8 5l-5 5 5 5";
-    EDIT_ADJUSTMENTS line "M4 6h5m4 0h7M4 12h11m4 0h1M4 18h2m4 0h10";
-    EDIT_ADJUSTMENTS_DETAIL line "M9 4h4v4H9zM15 10h4v4h-4zM6 16h4v4H6z";
-    EDIT_DROPPER line "M4 16 14 6l4 4L8 20H4v-4Z";
-    EDIT_DROPPER_DETAIL line "M12 4l8 8m-5-5 3-3a2.1 2.1 0 0 1 3 3l-3 3M4 20l-1 1";
+    // 分件是为了独立缓存和运动；静息时也必须画出所有笔画，只有指针底色是装饰。
+    EDIT_SWAPAXES line "M3.5 7.5h17M17 4l3.5 3.5L17 11";
+    EDIT_SWAPAXES_DETAIL line "M20.5 16.5h-17M7 13l-3.5 3.5L7 20";
+    EDIT_ALIGNRIGHT line "M3.5 4.5h17M10.5 9.5h10";
+    EDIT_ALIGNRIGHT_DETAIL line "M3.5 14.5h17M10.5 19.5h10";
+    EDIT_ALIGNMIDDLE line "M3.5 4.5h17M7 9.5h10";
+    EDIT_ALIGNMIDDLE_DETAIL line "M3.5 14.5h17M7 19.5h10";
+    EDIT_ALIGNLEFT line "M3.5 4.5h17M3.5 9.5h10";
+    EDIT_ALIGNLEFT_DETAIL line "M3.5 14.5h17M3.5 19.5h10";
+    EDIT_COMPAREEDIT line "M12 2v20M12 5H4.5Q3 5 3 6.5v11Q3 19 4.5 19h15q1.5 0 1.5-1.5v-11Q21 5 19.5 5Z";
+    EDIT_COMPAREEDIT_DETAIL line "M12 11l6-6M12 17l9-9M16 19l5-5";
+    EDIT_EDITREDO line "M20.5 9h-11a5.5 5.5 0 0 0 0 11h5";
+    EDIT_EDITREDO_DETAIL line "M15.5 4l5 5-5 5";
+    EDIT_EDITUNDO line "M3.5 9h11a5.5 5.5 0 0 1 0 11h-5";
+    EDIT_EDITUNDO_DETAIL line "M8.5 4l-5 5 5 5";
+    EDIT_ADJUSTMENTS line "M3 5h18M3 12h18M3 19h18";
+    EDIT_ADJUSTMENTS_OUTER fill "M10.75 5a2.75 2.75 0 1 1-5.5 0 2.75 2.75 0 1 1 5.5 0ZM12.75 19a2.75 2.75 0 1 1-5.5 0 2.75 2.75 0 1 1 5.5 0Z";
+    EDIT_ADJUSTMENTS_MIDDLE fill "M18.75 12a2.75 2.75 0 1 1-5.5 0 2.75 2.75 0 1 1 5.5 0Z";
+    EDIT_DROPPER line "M13 6 5 14q-1 1-1 3v1l-1 3 3-1h1q2 0 3-1l8-8Z";
+    EDIT_DROPPER_DETAIL line "M11.5 4.5l8 8M13.5 6.5l3-3a2.83 2.83 0 0 1 4 4l-3 3";
     EDIT_TYPETOOL line "M4 8V4h16v4";
     EDIT_TYPETOOL_DETAIL line "M12 4v16M8 20h8";
-    EDIT_SHAPEBOX line "M13 20H4V9h11v11h-2Z";
-    EDIT_SHAPEBOX_DETAIL line "M9 8a6 6 0 1 1 7 7";
-    EDIT_CROPFRAME line "M6 2v14q0 2 2 2h14M2 6h14q2 0 2 2v14";
-    EDIT_CROPFRAME_DETAIL line "M9 15 21 3";
-    EDIT_MARQUEE line "M4 8V4h4m3 0h2m3 0h4v4m0 3v2";
-    EDIT_MARQUEE_DETAIL line "M20 16v4h-4m-3 0h-2m-3 0H4v-4m0-3v-2";
-    EDIT_MOVEOBJECT line "M12 2v20M2 12h20";
-    EDIT_MOVEOBJECT_DETAIL line "M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3m14-6 3 3-3 3";
+    EDIT_SHAPEBOX line "M3 10h11v11H3Z";
+    EDIT_SHAPEBOX_DETAIL line "M21 8.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 1 1 11 0Z";
+    EDIT_MOSAIC line "M3 3h18v18H3Z";
+    EDIT_MOSAIC_TILES fill "M3 3h6v6H3ZM15 3h6v6h-6ZM9 9h6v6H9ZM3 15h6v6H3ZM15 15h6v6h-6Z";
+    EDIT_CROPFRAME line "M6 2v16h16";
+    EDIT_CROPFRAME_DETAIL line "M2 6h16v16M9 15l6-6";
+    EDIT_MARQUEE line "M3.5 7V3.5H7M17 3.5h3.5V7M20.5 17v3.5H17M7 20.5H3.5V17";
+    EDIT_MARQUEE_DETAIL line "M10.5 3.5h3M20.5 10.5v3M10.5 20.5h3M3.5 10.5v3";
+    EDIT_MOVEOBJECT line "M5 3.5l13.5 8-5.8 1.7-2.6 5.8Z";
+    EDIT_MOVEOBJECT_BG fill "M5 3.5l13.5 8-5.8 1.7-2.6 5.8Z";
     FILM_FRAME line "M2 5h20v14H2ZM2 8h20M2 16h20M12 8v8";
     FILM_HOLES line "M6 5v3m6-3v3m6-3v3M6 16v3m6-3v3m6-3v3";
     DIAL line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 3v3M3 12h2m14 0h2M12 19v2";
@@ -341,6 +344,7 @@ catalog! {
         Dropper => "dropper",
         TypeTool => "typetool",
         ShapeBox => "shapebox",
+        Mosaic => "mosaic",
         CropFrame => "cropframe",
         Marquee => "marquee",
         MoveObject => "moveobject",
@@ -434,60 +438,66 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
     };
     match Glyph::lookup(name) {
         Glyph::SwapAxes => {
-            draw(part(EDIT_SWAPAXES));
-            draw(glow(EDIT_SWAPAXES_DETAIL));
+            draw(part(EDIT_SWAPAXES).shift(h, 0.));
+            draw(part(EDIT_SWAPAXES_DETAIL).shift(-h, 0.));
         }
         Glyph::AlignRight => {
             draw(part(EDIT_ALIGNRIGHT));
-            draw(glow(EDIT_ALIGNRIGHT_DETAIL));
+            draw(part(EDIT_ALIGNRIGHT_DETAIL));
         }
         Glyph::AlignMiddle => {
             draw(part(EDIT_ALIGNMIDDLE));
-            draw(glow(EDIT_ALIGNMIDDLE_DETAIL));
+            draw(part(EDIT_ALIGNMIDDLE_DETAIL));
         }
         Glyph::AlignLeft => {
             draw(part(EDIT_ALIGNLEFT));
-            draw(glow(EDIT_ALIGNLEFT_DETAIL));
+            draw(part(EDIT_ALIGNLEFT_DETAIL));
         }
         Glyph::CompareEdit => {
             draw(part(EDIT_COMPAREEDIT));
-            draw(glow(EDIT_COMPAREEDIT_DETAIL));
+            draw(part(EDIT_COMPAREEDIT_DETAIL));
         }
         Glyph::EditRedo => {
             draw(part(EDIT_EDITREDO));
-            draw(glow(EDIT_EDITREDO_DETAIL));
+            draw(part(EDIT_EDITREDO_DETAIL));
         }
         Glyph::EditUndo => {
             draw(part(EDIT_EDITUNDO));
-            draw(glow(EDIT_EDITUNDO_DETAIL));
+            draw(part(EDIT_EDITUNDO_DETAIL));
         }
         Glyph::Adjustments => {
             draw(part(EDIT_ADJUSTMENTS));
-            draw(glow(EDIT_ADJUSTMENTS_DETAIL));
+            draw(part(EDIT_ADJUSTMENTS_OUTER).shift(h, 0.));
+            draw(part(EDIT_ADJUSTMENTS_MIDDLE).shift(-h, 0.));
         }
         Glyph::Dropper => {
             draw(part(EDIT_DROPPER));
-            draw(glow(EDIT_DROPPER_DETAIL));
+            draw(part(EDIT_DROPPER_DETAIL));
         }
         Glyph::TypeTool => {
             draw(part(EDIT_TYPETOOL));
-            draw(glow(EDIT_TYPETOOL_DETAIL));
+            draw(part(EDIT_TYPETOOL_DETAIL));
         }
         Glyph::ShapeBox => {
             draw(part(EDIT_SHAPEBOX));
-            draw(glow(EDIT_SHAPEBOX_DETAIL));
+            draw(part(EDIT_SHAPEBOX_DETAIL));
+        }
+        Glyph::Mosaic => {
+            draw(part(EDIT_MOSAIC));
+            draw(part(EDIT_MOSAIC_TILES));
         }
         Glyph::CropFrame => {
             draw(part(EDIT_CROPFRAME));
-            draw(glow(EDIT_CROPFRAME_DETAIL));
+            draw(part(EDIT_CROPFRAME_DETAIL));
         }
         Glyph::Marquee => {
-            draw(part(EDIT_MARQUEE));
-            draw(glow(EDIT_MARQUEE_DETAIL));
+            let scale = 1. + 0.06 * h;
+            draw(part(EDIT_MARQUEE).stretch(scale, scale));
+            draw(part(EDIT_MARQUEE_DETAIL).stretch(scale, scale));
         }
         Glyph::MoveObject => {
+            draw(glow(EDIT_MOVEOBJECT_BG));
             draw(part(EDIT_MOVEOBJECT));
-            draw(glow(EDIT_MOVEOBJECT_DETAIL));
         }
         Glyph::Filmstrip => {
             draw(part(FILM_FRAME));
@@ -933,7 +943,35 @@ impl StaticIcon {
 }
 impl gpui::RenderOnce for StaticIcon {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.text_color(colors(cx, window_prefs(w, cx)).ink)
+        let prefs = window_prefs(w, cx);
+        let t = colors(cx, prefs);
+        if !matches!(
+            self.0,
+            "moveobject" | "marquee" | "adjustments" | "swapaxes"
+        ) {
+            return self.text_color(t.ink).into_any_element();
+        }
+        // 编辑工具按钮直接嵌入 icon，未经过窗口的 icon_events。按父按钮隔离悬停，
+        // 只让图形运动，固定命中范围；显式 text_color 的图层列表装饰仍保持静止。
+        let mut frame = anim::Frame::new(Instant::now(), prefs.reduce_motion || cx.reduce_motion());
+        let state = w.use_keyed_state(self.0, cx, |_, _| (false, anim::Tween::default()));
+        let hover = state.update(cx, |(inside, tween), _| {
+            tween.to(f32::from(*inside), 115, &mut frame)
+        });
+        frame.finish(w);
+        let pose = Pose {
+            hover,
+            ..Pose::default()
+        };
+        paint(self.0, self.1, pose, false, t.ink, t.accent, t.ink)
+            .id(self.0)
+            .on_hover(move |inside, _, cx| {
+                state.update(cx, |(hovered, _), cx| {
+                    *hovered = *inside;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
     }
 }
 pub fn paint(
@@ -1035,6 +1073,48 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const EDITOR_ICONS: &[&str] = &[
+        "swapaxes",
+        "alignright",
+        "alignmiddle",
+        "alignleft",
+        "compareedit",
+        "editredo",
+        "editundo",
+        "adjustments",
+        "dropper",
+        "typetool",
+        "shapebox",
+        "mosaic",
+        "cropframe",
+        "marquee",
+        "moveobject",
+    ];
+
+    #[test]
+    fn editor_strokes_are_opaque_at_rest() {
+        for &name in EDITOR_ICONS {
+            let mut strokes = HashSet::new();
+            compose(name, Pose::default(), false, rgb(0), |layer| {
+                if layer.mask != EDIT_MOVEOBJECT_BG {
+                    assert!(
+                        layer.alpha >= 0.99,
+                        "{name}: {} 静息透明度 {}",
+                        layer.mask,
+                        layer.alpha
+                    );
+                    strokes.insert(layer.mask);
+                }
+            });
+            let expected = match name {
+                "moveobject" => 1,
+                "adjustments" => 3,
+                _ => 2,
+            };
+            assert!(strokes.len() >= expected, "{name} 缺少静息笔画");
+        }
+    }
+
     #[test]
     fn every_part_rasterizes_to_visible_pixels() {
         let renderer = gpui::SvgRenderer::new(Arc::new(Assets));
@@ -1060,21 +1140,7 @@ mod tests {
     }
     #[test]
     fn complete_catalog_only_addresses_static_masks() {
-        let names = [
-            "swapaxes",
-            "alignright",
-            "alignmiddle",
-            "alignleft",
-            "compareedit",
-            "editredo",
-            "editundo",
-            "adjustments",
-            "dropper",
-            "typetool",
-            "shapebox",
-            "cropframe",
-            "marquee",
-            "moveobject",
+        let other_icons = [
             "bare",
             "workspace",
             "pair",
@@ -1160,9 +1226,10 @@ mod tests {
             "more",
         ];
         let assets = Assets;
-        assert_eq!(NAMES.len(), names.len());
+        let names = EDITOR_ICONS.iter().copied().chain(other_icons);
+        assert_eq!(NAMES.len(), names.clone().count());
         assert_eq!(
-            names.into_iter().collect::<HashSet<_>>(),
+            names.clone().collect::<HashSet<_>>(),
             NAMES.iter().copied().collect()
         );
         let mut seen = HashSet::new();

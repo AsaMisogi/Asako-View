@@ -10,6 +10,9 @@ use anyhow::{Context, Result, ensure};
 use image::{Rgba, RgbaImage, imageops, metadata::Orientation};
 use std::sync::Arc;
 
+mod objects;
+pub use super::Area;
+
 #[derive(Clone)]
 pub enum EditSource {
     Pixels(Arc<RgbaImage>),
@@ -241,7 +244,8 @@ pub struct Layer {
     pub(crate) locked: bool,
     pub(crate) opacity: f32,
     pub(crate) kind: LayerKind,
-    // 背景和贴图也可挂局部擦除/填充。没有任何编辑时不分配图块。
+    // 绘制层存墨迹，背景/贴图可叠加像素操作，形状/文字/效果只写稀疏 A8 擦除平面。
+    // 未被擦过的对象不分配任何像素缓冲；图层复制和历史快照仍按图块写时复制。
     pub(crate) raster: Arc<PaintLayer>,
     pub(crate) layout: Arc<std::sync::OnceLock<super::typography::TextLayout>>,
 }
@@ -327,6 +331,18 @@ impl Layer {
         );
         Ok(())
     }
+    /// 放宽橡皮的目标，而不是顺带开放对象层的填充、粘贴和浮选。
+    pub(crate) fn check_stroke(&self, erase: bool) -> Result<()> {
+        if !erase {
+            return self.editable_pixels();
+        }
+        ensure!(!self.locked, "图层已锁定");
+        ensure!(
+            !matches!(self.kind, LayerKind::Adjustment(_)),
+            "调色层不支持局部擦除"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -372,7 +388,7 @@ impl EditDocument {
     pub fn current(&self) -> Result<&Layer> {
         self.layer(self.selected.context("请先选择图层")?)
     }
-    fn index(&self, id: LayerId) -> Result<usize> {
+    pub(crate) fn index(&self, id: LayerId) -> Result<usize> {
         self.layers
             .iter()
             .position(|l| l.id == id)
@@ -449,6 +465,7 @@ impl EditDocument {
     }
     /// 对象层替换参数即可；位图移动用 move_bitmap，让历史擦除也跟随像素。
     pub fn replace_object(&mut self, id: LayerId, kind: LayerKind) -> Result<()> {
+        let size = self.size;
         let l = self.get_mut(id)?;
         ensure!(
             !l.locked
@@ -462,6 +479,7 @@ impl EditDocument {
                 ),
             "请先解锁并选择同类对象层"
         );
+        l.follow_object(&kind, size);
         l.kind = kind;
         l.layout = Arc::default();
         Ok(())
@@ -469,7 +487,7 @@ impl EditDocument {
     pub fn mark(&mut self, id: LayerId, mark: Mark) -> Result<Vec<TileKey>> {
         let size = self.size;
         let l = self.get_mut(id)?;
-        l.editable_pixels()?;
+        l.check_stroke(matches!(mark, Mark::Erase(_)))?;
         let base = !matches!(l.kind, LayerKind::Paint);
         Ok(Arc::make_mut(&mut l.raster).append(mark, size, base))
     }

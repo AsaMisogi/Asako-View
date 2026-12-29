@@ -229,6 +229,90 @@ fn viewer_roundtrip() -> Result<()> {
     crate::window::native_tests::run(exercise)
 }
 
+/// 独立设置窗口和位图标签使用不同实体。通过真实快捷键进入 act，再从设置窗
+/// 反向切换；显式图集让翻页顺序不受目录扫描和文件时间戳影响。
+#[test]
+#[ignore = "需独立的 Windows GPUI 消息循环"]
+fn picture_zoom_roundtrip() -> Result<()> {
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let mut files = Vec::new();
+        for name in ["A.png", "B.png", "C.png"] {
+            let file = tmp.path().join(name);
+            image::RgbaImage::from_pixel(300, 600, image::Rgba([30, 130, 150, 255])).save(&file)?;
+            files.push(file.to_string_lossy().into_owned());
+        }
+        let (one, two, handle) = reader.update(cx, |v, w, cx| -> Result<_> {
+            w.resize(size(px(1000.), px(740.)));
+            v.open_gallery(files.clone(), 2, w, cx)?;
+            let one = v.nav.reading().unwrap();
+            v.open_gallery(files, 1, w, cx)?;
+            Ok((one, v.nav.reading().unwrap(), w.window_handle()))
+        })??;
+        let key = |cx: &mut gpui::AsyncApp, k| {
+            handle.update(cx, |_, w, cx| {
+                draw(w, cx);
+                shortcut(w, cx, k);
+                draw(w, cx);
+            })
+        };
+        key(cx, "ctrl-1")?;
+        ensure!(
+            reader.update(cx, |_, _, cx| {
+                [one, two]
+                    .iter()
+                    .all(|id| tab(cx, *id).picture_zoom_active(Cmd::Fit(true)))
+            })?,
+            "适应宽度未同步到另一个标签"
+        );
+        show_settings(None, SettingsPage::Reading, None, cx).await;
+        let settings = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|h| h.downcast::<SettingsHost>())
+            })
+            .context("未创建设置窗口")?;
+        key(cx, "ctrl-0")?;
+        settings.update(cx, |host, _, cx| {
+            host.panel.update(cx, |v, cx| -> Result<()> {
+                ensure!(
+                    v.preferences(cx).pictures.default_zoom_mode == PictureZoomMode::ActualSize
+                );
+                ensure!(v.closing_bounds().is_none());
+                controls::set_pref(cx, |p| p.default_zoom_mode = PictureZoomMode::FitWindow);
+                ensure!(
+                    [one, two]
+                        .iter()
+                        .all(|id| tab(cx, *id).picture_zoom_active(Cmd::Fit(false)))
+                );
+                controls::set_pref(cx, |p| p.zoom_mode_scope = PictureZoomScope::PerImage);
+                Ok(())
+            })
+        })??;
+        for (k, cmd) in [
+            ("ctrl-0", Cmd::Zoom(1.)),
+            ("right", Cmd::Fit(false)),
+            ("ctrl-1", Cmd::Fit(true)),
+            ("right", Cmd::Fit(false)),
+            ("left", Cmd::Fit(true)),
+            ("left", Cmd::Zoom(1.)),
+        ] {
+            key(cx, k)?;
+            ensure!(
+                reader.update(cx, |_, _, cx| tab(cx, two).picture_zoom_active(cmd))?,
+                "按下 {k} 后未恢复 {cmd:?}"
+            );
+        }
+        ensure!(cx.update(|cx| app(cx).config.picture_zoom_modes.len() == 2));
+        key(cx, "ctrl-2")?;
+        ensure!(reader.update(cx, |_, _, cx| {
+            tab(cx, two).picture_zoom_active(Cmd::Fit(false))
+        })?);
+        Ok(())
+    })
+}
+
 /// 造一张带 GPS 的 JPEG，验证从 EXIF 容器、右键捕获、键盘、系统改名到面板回填。
 fn geotagged(path: &Path) -> Result<()> {
     use exif::{Field, In, Tag, Value, experimental::Writer};

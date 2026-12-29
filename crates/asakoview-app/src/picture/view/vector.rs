@@ -287,9 +287,9 @@ impl WorkspaceWindow {
         let s = tab_mut(cx, id).text_mut().unwrap();
         let v = &mut s.vector;
         match cmd {
+            Fit(_) | Zoom(1.) => self.choose_picture_zoom(id, cmd, None, cx),
             Zoom(z) => v.camera.absolute(z),
             Scale(k) => v.camera.step(k, instant),
-            Fit(width) => v.camera.fit(width),
             Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {
                 if matches!(cmd, PictureTool(Tool::FlipX | Tool::FlipY)) {
                     v.free_angle_deg = -v.free_angle_deg;
@@ -359,6 +359,7 @@ impl WorkspaceWindow {
     ) -> Div {
         use Cmd::*;
         let t = theme(cx);
+        zoom::ensure_policy(id, cx);
         let p = prefs(cx).pictures.clone();
         let s = tab_mut(cx, id).text_mut().unwrap();
         let v = &mut s.vector;
@@ -457,7 +458,8 @@ impl WorkspaceWindow {
                 ("−", Scale(0.8)),
                 ("+", Scale(1.25)),
                 ("1:1", Zoom(1.)),
-                (tr("适应页面"), Fit(false)),
+                (tr("适应窗口"), Fit(false)),
+                (tr("适应宽度"), Fit(true)),
                 (tr("向左旋转"), PictureTool(Tool::Left)),
                 (tr("向右旋转"), Rotate),
                 (tr("自由旋转"), PictureTool(Tool::FreeRotate)),
@@ -469,7 +471,7 @@ impl WorkspaceWindow {
             ] {
                 bar = bar.child(tool(
                     label,
-                    cmd == Minimap && p.minimap,
+                    (cmd == Minimap && p.minimap) || camera(tab(cx, id)).active(cmd),
                     cx,
                     move |this, w, cx| this.act(cmd, w, cx),
                 ));

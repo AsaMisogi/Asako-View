@@ -482,6 +482,9 @@ impl Workspace {
             self.prefs.extension_bar_side = ordinary.extension_bar_side;
             self.prefs.tabs = ordinary.tabs;
             self.prefs.pictures.fit_margin = ordinary.pictures.fit_margin;
+            // 旧工作区从未选择过这些模式。不能把反序列化补齐的出厂值当作显式覆盖。
+            self.prefs.pictures.default_zoom_mode = ordinary.pictures.default_zoom_mode;
+            self.prefs.pictures.zoom_mode_scope = ordinary.pictures.zoom_mode_scope;
             self.prefs.markdown_limit_images = ordinary.markdown_limit_images;
             self.prefs.ebook_engine = ordinary.ebook_engine;
             self.prefs.workbench.clone_from(&ordinary.workbench);
@@ -568,6 +571,22 @@ impl AppConfig {
     /// 旧宿主直接修改公开字段后调用；显式写入接口自动同步。读帧不做序列化或克隆。
     pub fn normalize(&mut self) -> Result<()> {
         ensure!(self.workspace_schema <= 2, "不支持的工作区版本");
+        // 备份和手工编辑的 TOML 也经过这里；同一路径只保留最近的一条。
+        let mut keys = BTreeSet::new();
+        self.picture_zoom_modes.retain(|m| {
+            keys.len() < ZOOM_MEMORY_LIMIT
+                && !m.path.as_os_str().is_empty()
+                && keys.insert(m.path.clone())
+        });
+        if self.last_window_bounds.is_some_and(|b| {
+            ![b.x, b.y, b.width, b.height]
+                .into_iter()
+                .all(f32::is_finite)
+                || b.width <= 0.
+                || b.height <= 0.
+        }) {
+            self.last_window_bounds = None;
+        }
         let mut families = BTreeSet::new();
         for family in &self.custom_themes {
             ensure!(

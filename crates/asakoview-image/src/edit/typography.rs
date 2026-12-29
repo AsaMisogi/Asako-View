@@ -89,6 +89,9 @@ pub struct TextLine {
 pub struct TextLayout {
     pub lines: Vec<TextLine>,
     pub bounds: Rect,
+    /// 旋转之前的排版框（含字形探出部分）。命中时反投影到这里，
+    /// 不能直接拿旋转后大外框的四个空角当作文字。
+    pub(crate) local_bounds: Rect,
     pub local_to_doc: Affine,
     opacity: u8,
 }
@@ -381,12 +384,12 @@ impl TextLayout {
                 y1 = y1.max(line.baseline + r.bottom() as f64);
             }
         }
-        let bounds = local_to_doc
-            .bounds(Rect::new(x0, y0, x1 - x0, y1 - y0))
-            .expand(1.);
+        let local_bounds = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        let bounds = local_to_doc.bounds(local_bounds).expand(1.);
         Ok(Self {
             lines,
             bounds,
+            local_bounds,
             local_to_doc,
             opacity: mul(style.color[3], alpha(style.opacity)),
         })

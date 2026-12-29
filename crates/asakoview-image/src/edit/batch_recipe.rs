@@ -116,6 +116,48 @@ impl Mapping {
         }
     }
 }
+
+impl Layer {
+    /// 对象层没有可移动的 RGBA 位图。变框或平移时重放的是稀疏擦痕，不是把对象
+    /// 拍平成像素。与批量配方共用坐标映射：两轴独立，圆形笔径随较小的缩放比变化。
+    /// 即使移出了画布也保留原始轨迹；只改颜色、文字内容或滤镜参数则无需重建。
+    pub(super) fn follow_object(&mut self, new: &LayerKind, size: Dimensions) {
+        if self.raster.marks().len() == 0 {
+            return;
+        }
+        let frame = |kind: &LayerKind| match kind {
+            LayerKind::Shape(s) => Some(s.frame()),
+            LayerKind::Effect(e) => e.mask.bounds(),
+            LayerKind::Text(t) => Some(Rect::new(
+                t.position.0,
+                t.position.1,
+                t.size_px as f64,
+                t.size_px as f64,
+            )),
+            _ => None,
+        };
+        let (Some(a), Some(b)) = (frame(&self.kind), frame(new)) else {
+            return;
+        };
+        if a == b || !a.valid() || !b.valid() {
+            return;
+        }
+        let (sx, sy) = (b.w / a.w, b.h / a.h);
+        let map = Mapping {
+            sx,
+            sy,
+            dx: b.x - a.x * sx,
+            dy: b.y - a.y * sy,
+            short: sx.min(sy) as f32,
+        };
+        let mut next = PaintLayer::default();
+        for m in self.raster.marks() {
+            next.relocate(map.mark(m), size);
+        }
+        self.raster = Arc::new(next);
+    }
+}
+
 impl EditDocument {
     /// 移动画笔层仍保留可重放的矢量笔迹，不把整幅画布浮选成贴图。
     pub fn move_paint(&mut self, id: LayerId, delta: Point) -> Result<()> {
@@ -273,10 +315,28 @@ impl BatchRecipe {
         }
         for l in layers {
             map.layer(l, size);
+            // 等尺寸重放可直接复用稀疏块，尤其避免跨多层的一笔在未命中的空块上
+            // 再分配擦除平面。涉及本地粘贴/剪移时仍按原约定单独剔除。
+            if old == size
+                && !l
+                    .raster
+                    .marks()
+                    .any(|m| matches!(m, Mark::Move(..) | Mark::Paste(_)))
+            {
+                continue;
+            }
             let mut edits = PaintLayer::default();
             for m in l.raster.marks() {
                 if !matches!(m, Mark::Move(..) | Mark::Paste(_)) {
-                    edits.append(map.mark(m), size, !matches!(l.kind, LayerKind::Paint));
+                    // 对象和擦痕使用同一坐标系。保留被裁到画布外的轨迹，以便稍后移回。
+                    if matches!(
+                        l.kind,
+                        LayerKind::Shape(_) | LayerKind::Text(_) | LayerKind::Effect(_)
+                    ) {
+                        edits.relocate(map.mark(m), size);
+                    } else {
+                        edits.append(map.mark(m), size, !matches!(l.kind, LayerKind::Paint));
+                    }
                 }
             }
             l.raster = Arc::new(edits);

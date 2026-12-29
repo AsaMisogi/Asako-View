@@ -5,6 +5,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions,
 };
 use input::Field;
+mod placement;
 // GPUI 消息循环在同一进程只能启动一次；独立真窗场景通过 --ignored 单独运行。
 #[cfg(all(test, windows))]
 pub(crate) mod native_tests;
@@ -32,6 +33,7 @@ pub enum Preference {
     DoubleClickClose,
     Restore,
     Position,
+    RememberWindowBounds,
     Minimize,
     Close,
     Autostart,
@@ -144,6 +146,9 @@ impl Preference {
                 !c.restore_reading_position,
             )?,
             Self::Minimize => a.config.minimize_to_tray = !a.config.minimize_to_tray,
+            Self::RememberWindowBounds => {
+                a.config.remember_window_bounds = !a.config.remember_window_bounds
+            }
             Self::Close => a.config.close_to_tray = !a.config.close_to_tray,
             Self::Autostart | Self::StartHidden => {
                 #[cfg(windows)]
@@ -680,6 +685,7 @@ pub struct WorkspaceWindow {
     >,
     pub chrome: chrome_layout::ChromeLayout,
     pub settings_only: bool,
+    window_placement: placement::Placement,
     pub entity_id: gpui::EntityId,
     pub load_epoch: u64,
     pub parked: bool,
@@ -758,10 +764,20 @@ pub struct WorkspaceWindow {
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
     pub tracks: picture::Tracks,
-    pub dial: picture::rotate_dial::DragState,
+    pub dial: std::rc::Rc<picture::rotate_dial::FloatingDial>,
     pub encoding_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub theme_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub view_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+}
+
+pub(crate) fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
+    let mut screen = size(px(1160.), px(850.));
+    if let Some(d) = cx.primary_display() {
+        let s = d.visible_bounds().size;
+        screen.width = screen.width.min(s.width * 0.92);
+        screen.height = screen.height.min(s.height * 0.92);
+    }
+    Bounds::centered(None, screen, cx)
 }
 
 pub fn open_window(
@@ -770,15 +786,20 @@ pub fn open_window(
     minimized: bool,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<WindowHandle<WorkspaceWindow>>> {
-    let bounds = bounds.unwrap_or_else(|| {
-        let mut screen = size(px(1160.), px(850.));
-        if let Some(d) = cx.primary_display() {
-            let s = d.visible_bounds().size;
-            screen.width = screen.width.min(s.width * 0.92);
-            screen.height = screen.height.min(s.height * 0.92);
-        }
-        Bounds::centered(None, screen, cx)
-    });
+    // 拆窗的位置由拖放端决定，编辑专窗也显式传入默认矩形，均不消费阅读窗记忆。
+    let (display_id, bounds) = match bounds {
+        Some(b) => (None, WindowBounds::Windowed(b)),
+        None => match placement::restore(cx) {
+            Some((id, bounds)) => (Some(id), bounds),
+            None => (None, WindowBounds::Windowed(default_window_bounds(cx))),
+        },
+    };
+    let mut min = size(px(660.), px(470.));
+    if display_id.is_some() {
+        let s = bounds.get_bounds().size;
+        min.width = min.width.min(s.width);
+        min.height = min.height.min(s.height);
+    }
     let options = WindowOptions {
         // GPUI 默认在失焦、节能、过热时分别加帧间隔。本应用仅在有动效时请求
         // 下一帧，全部交给系统合成节拍，不另设软件帧率上限。
@@ -788,8 +809,9 @@ pub fn open_window(
         // 冒烟的主窗和拆窗都不能展示或激活；测试只走内部事件派发。
         show: !app(cx).isolated() && !minimized,
         focus: !app(cx).isolated() && !minimized,
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(660.), px(470.))),
+        display_id,
+        window_bounds: Some(bounds),
+        window_min_size: Some(min),
         titlebar: Some(TitlebarOptions {
             title: Some("AsakoView".into()),
             appears_transparent: true,
@@ -797,7 +819,14 @@ pub fn open_window(
         }),
         ..Default::default()
     };
-    cx.open_window(options, move |w, cx| build_view(w, cx, incoming, false))
+    cx.open_window(options, move |w, cx| {
+        let view = build_view(w, cx, incoming, false);
+        view.update(cx, |v, _| {
+            v.window_placement.pending_show = minimized && display_id.is_some();
+            v.sample_bounds(w);
+        });
+        view
+    })
 }
 
 /// 根类型隔离比在所有文件路由、标签拆分、会话恢复路径中逐一排除设置更可靠。
@@ -1093,10 +1122,10 @@ fn build_view(
         observe_system_theme(w, cx);
         // 三种窗口都用这一个构造器。WM_SIZE 会触发 GPUI 的 bounds_changed；
         // 即使前后客户区尺寸相同，最大化状态改变也要让根实体重画图标和提示。
-        #[cfg(windows)]
         {
             let mut zoomed = frame::maximized(w);
-            cx.observe_window_bounds(w, move |_, w, cx| {
+            cx.observe_window_bounds(w, move |this: &mut WorkspaceWindow, w, cx| {
+                this.sample_bounds(w);
                 let current = frame::maximized(w);
                 if zoomed != current {
                     zoomed = current;
@@ -1127,6 +1156,12 @@ fn build_view(
                 let hidden = tray::hidden(w);
                 #[cfg(not(windows))]
                 let hidden = !w.is_visible();
+                // 静默启动时 GPUI 暂存了初始位置。托盘用原生 ShowWindow 唤醒，
+                // 首次真正可见后才消费这份放置信息，不能在启动时抢先激活。
+                if !hidden && std::mem::take(&mut this.window_placement.pending_show) {
+                    w.activate_window();
+                }
+                this.sample_bounds(w);
                 let owner = cx.entity_id();
                 for id in &this.nav.tabs {
                     if let Some(e) = state(cx).sessions.get_mut(id).filter(|e| e.owner == owner) {
@@ -1232,6 +1267,7 @@ fn build_view(
         }
         WorkspaceWindow {
             settings_only,
+            window_placement: Default::default(),
             entity_id: entity,
             load_epoch: 0,
             parked: false,
@@ -2204,6 +2240,14 @@ impl WorkspaceWindow {
                     self.toggle_home(w, cx);
                 }
             } else if reader_count(cx) > 1 || moving {
+                // 最后一个标签关闭或拆走时会直接移除窗口，不经过 Target::Window。
+                if app(cx).config.remember_window_bounds {
+                    self.sample_bounds(w);
+                    if let Some(bounds) = self.closing_bounds() {
+                        state(cx).config.remember_bounds(bounds);
+                        app(cx).save();
+                    }
+                }
                 w.remove_window();
             } else {
                 self.clean = false;
@@ -4100,7 +4144,8 @@ impl Render for WorkspaceWindow {
             } else if let Some(id) = self.nav.reading() {
                 if let Some(p) = tab(cx, id).picture() {
                     if p.editor.active() {
-                        root = root.child(host.host().child(self.picture_editor(id, w, cx)));
+                        root = root.child(host.host().child(self.picture_editor(id, w, cx)))
+                            .children(self.editor_dial(id, w, cx));
                     } else {
                         root =
                             root.child(host.host().child(self.picture_body(id, w, cx, &mut frame)));

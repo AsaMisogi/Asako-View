@@ -772,7 +772,7 @@ impl Build<'_> {
                     label = tr("展开工具栏与底栏").into();
                     false
                 }
-                Zoom(_) => pic.is_some_and(|p| (p.zoom_percent() - 100.).abs() < 0.01),
+                Zoom(_) => e.is_some_and(|entry| entry.picture_zoom_active(cmd)),
                 Hand(h) => !v.pen && (v.hand == h || h && !v.supports(Hand(false), cx)),
                 Pen => v.pen,
                 Invert => c.dark_invert,
@@ -837,7 +837,7 @@ impl Build<'_> {
                     if !width && pic.is_some() {
                         label = tr("适应窗口").into();
                     }
-                    pic.is_some_and(|p| p.fit_active(width))
+                    e.is_some_and(|entry| entry.picture_zoom_active(cmd))
                 }
                 _ => false,
             };

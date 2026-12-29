@@ -4,8 +4,8 @@ use super::*;
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Panel {
     #[default]
+    Properties,
     Layers,
-    Adjust,
     Export,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,9 +41,11 @@ pub(super) enum Action {
     Delete,
     Order(bool),
     Reset,
-    Whole(bool),
+    Eraser(Option<EraseTarget>),
+    Region(Option<bool>),
+    Weight(u16),
     Kind(ShapeKind),
-    Fill,
+    Fill(bool),
     Border,
     Gaussian(bool),
     Ellipse(bool),
@@ -88,7 +90,7 @@ impl WorkspaceWindow {
             "rotate_right" => Rotate(true),
             "flip_x" => Flip(true),
             "flip_y" => Flip(false),
-            "output" => Queue(Command::Page(true)),
+            "output" => Page(Panel::Export),
             "remove" => {
                 let index = if let Some(path) = path {
                     let Some(i) = e
@@ -151,7 +153,7 @@ impl Controls<'_, '_> {
         row().gap(px(5.)).w_full().children(
             items
                 .into_iter()
-                .map(|(label, action)| self.button(label, action).flex_1()),
+                .map(|(label, action)| self.button(label, action).px(px(3.)).min_w_0().flex_1()),
         )
     }
     pub(super) fn heading(&self, s: &'static str) -> Div {
@@ -212,7 +214,7 @@ impl Controls<'_, '_> {
             ));
         }
         if jpeg || webp && !e.lossless {
-            output = output.child(self.number(Param::Quality, true));
+            output = output.child(self.number(Param::Quality));
         }
         output
     }
@@ -256,12 +258,14 @@ impl Editor {
         }
         if self.pending_edit() {
             return match a {
-                Apply | Abort => self.slider.is_none() && self.gesture.is_none(),
+                Apply => self.slider.is_none() && self.gesture.is_none(),
+                Abort => true,
                 Clear => self.floating.is_some() && self.gesture.is_none(),
                 Rotate(_) | Flip(_) | Ratio(_) | Inscribe | Swap | Dial => self.crop.is_some(),
                 Tool(_) => self.gesture.is_none() && self.slider.is_none(),
-                Align(_) | Color(_) => self.text.is_some(),
-                Gaussian(_) => self.effect.is_some(),
+                Align(_) | Weight(_) => self.text.is_some(),
+                Color(_) => self.slider.is_none() && self.gesture.is_none(),
+                Gaussian(_) | Region(_) => self.effect.is_some(),
                 _ => false,
             };
         }
@@ -278,7 +282,8 @@ impl Editor {
                 .is_some_and(EditHistory::can_redo),
             Apply | Abort => false,
             Clear | Copy(_) | Float | Erase | Paint | CropSelection => self.selection.is_some(),
-            Delete | Order(_) | Reset => self
+            Reset => self.doc().and_then(Self::adjustment).is_some(),
+            Delete | Order(_) => self
                 .doc()
                 .is_some_and(|d| d.current().is_ok_and(|l| !l.locked())),
             Duplicate => self.doc().is_some_and(|d| d.selected().is_some()),
@@ -313,6 +318,7 @@ impl Editor {
                 if self.crop.is_none() {
                     self.switch(super::Tool::Crop)?
                 }
+                self.dial.cancel_drag();
                 self.dial_open ^= true;
             }
             Ratio(_) | Swap | Inscribe => {
@@ -332,7 +338,19 @@ impl Editor {
                 }
                 self.preview_crop(c)?;
             }
-            Whole(v) => self.options.whole = v,
+            Eraser(v) => self.options.erase = v,
+            Region(mode) => {
+                self.options.region = mode;
+                if let Some(elliptical) = mode {
+                    if let Some(mut s) = self.effect.or(self.selection) {
+                        s.elliptical = elliptical;
+                        self.preview_effect(s)?;
+                    }
+                } else if self.effect.is_some() {
+                    self.accept()?;
+                }
+            }
+            Weight(n) => self.set_param(Param::Weight, n as f32, true)?,
             Merged(v) => self.options.merged = v,
             Ellipse(v) => {
                 self.options.ellipse = v;
@@ -341,13 +359,26 @@ impl Editor {
                 }
             }
             Gaussian(v) => {
-                self.options.gaussian = v;
-                if let Some(s) = self.effect {
-                    self.preview_effect(s)?
+                if self.options.gaussian == v {
+                    return Ok(());
                 }
+                if self.tool == super::Tool::Move {
+                    // 修改已有蒙版的滤镜时，不能把另一个工具记忆的透明度带到该层。
+                    let alpha = self.options.effect_opacity();
+                    self.options.blur_alpha = alpha;
+                    self.options.mosaic_alpha = alpha;
+                }
+                self.options.gaussian = v;
+                self.update_object(true)?;
             }
             Kind(k) => self.options.kind = k,
-            Fill => self.options.shape_mut().fill ^= true,
+            Fill(v) => {
+                if self.options.shape().fill == v {
+                    return Ok(());
+                }
+                self.options.shape_mut().fill = v;
+                self.update_object(true)?;
+            }
             Border => {
                 let r = Area::canvas(self.base.as_ref().unwrap().dimensions());
                 let layer = self.shape((0., 0.), (r.w, r.h));
@@ -357,26 +388,19 @@ impl Editor {
                 })?;
             }
             Align(align) => {
+                if self.options.font.align == align {
+                    return Ok(());
+                }
                 self.options.font.align = align;
-                self.style_text()?;
+                self.update_object(true)?;
             }
             Page(page) => {
                 self.panel = page;
+                self.inspector_scroll.set_offset(Default::default());
                 self.collapsed = false;
             }
             Collapse => self.collapsed ^= true,
-            Layer(id) => {
-                let d = self.base.as_mut().unwrap();
-                d.select(id)?;
-                // 另一张图片特有的贴图不在样板历史内；不能用本地选层改坏样板。
-                let h = self.history.stack.as_mut().unwrap();
-                if h.document().layer(id).is_ok() {
-                    h.select(id)?;
-                }
-                if matches!(d.current()?.kind(), LayerKind::Adjustment(_)) && !self.is_batch() {
-                    self.panel = Panel::Adjust;
-                }
-            }
+            Layer(id) => self.select_layer(id)?,
             Visible(id) => self.change(|d| d.set_visible(id, !d.layer(id)?.visible()))?,
             Lock(id) => self.change(|d| d.set_locked(id, !d.layer(id)?.locked()))?,
             New(adjust) => {
@@ -388,13 +412,16 @@ impl Editor {
                     }
                     Ok(())
                 })?;
-                self.panel = if adjust { Panel::Adjust } else { Panel::Layers };
+                if adjust {
+                    self.switch(super::Tool::Adjust)?;
+                } else {
+                    self.panel = Panel::Layers;
+                }
             }
             Reset => self.change(|d| {
-                d.replace_object(
-                    d.current()?.id(),
-                    LayerKind::Adjustment(Adjustment::default()),
-                )
+                let id = Self::adjustment(d).context(tr("请先选择调色层"))?.id();
+                d.select(id)?;
+                d.replace_object(id, LayerKind::Adjustment(Adjustment::default()))
             })?,
             Duplicate => self.change(|d| {
                 let name = format!("{} · {}", d.current()?.name(), tr("副本"));
@@ -454,6 +481,9 @@ impl Editor {
                 }
             }
             _ => {}
+        }
+        if matches!(a, Duplicate | Delete | Lock(_) | Visible(_)) {
+            self.sync_object();
         }
         Ok(())
     }
@@ -612,6 +642,33 @@ impl WorkspaceWindow {
             (false, "e") => Action::Tool(Tool::Eraser),
             (false, "i") => Action::Tool(Tool::Picker),
             (false, "g") => Action::Tool(Tool::Effect),
+            (false, "a") => Action::Tool(Tool::Adjust),
+            (false, "delete" | "backspace")
+                if e.tool == Tool::Move
+                    && e.doc()
+                        .and_then(|d| d.current().ok())
+                        .is_some_and(|l| !matches!(l.kind(), LayerKind::Background)) =>
+            {
+                Action::Delete
+            }
+            (false, "left" | "right" | "up" | "down")
+                if e.tool == Tool::Move
+                    && e.editable()
+                    && !e.pending_edit()
+                    && e.object_rect().is_some() =>
+            {
+                let step = if m.shift { 10. } else { 1. };
+                let (dx, dy) = match key {
+                    "left" => (-step, 0.),
+                    "right" => (step, 0.),
+                    "up" => (0., -step),
+                    _ => (0., step),
+                };
+                let rev = e.revision;
+                let result = pic_mut(cx, id).editor.nudge(dx, dy);
+                finish(id, rev, result, cx);
+                return true;
+            }
             (false, "delete") if e.selection.is_some() => Action::Erase,
             (true, "a") if e.is_batch() => Action::Queue(queue::Command::Select(Some(true))),
             (false, "delete") if e.is_batch() => Action::Queue(queue::Command::Remove(None)),

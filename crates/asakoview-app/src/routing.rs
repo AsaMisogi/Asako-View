@@ -400,7 +400,10 @@ pub(crate) async fn open_editor(
 ) -> Option<TabId> {
     let h = match initial {
         Some(h) => h,
-        None => match cx.update(|cx| open_window(None, None, false, cx)).await {
+        None => match cx
+            .update(|cx| open_window(Some(default_window_bounds(cx)), None, false, cx))
+            .await
+        {
             Ok(h) => h,
             Err(e) => {
                 #[cfg(windows)]

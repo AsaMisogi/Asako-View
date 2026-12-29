@@ -121,6 +121,8 @@ impl WorkspaceWindow {
         if self.closing.is_some() || app(cx).blocked() {
             return None;
         }
+        // 专窗最后一个编辑标签移除后也不是阅读窗，不能依赖关窗时的标签列表判断。
+        self.mark_editor_window();
         self.frame.bare = false;
         self.leave_split(w, cx);
         // 系统菜单一次传入多张单图时，只在这扇新窗内开标签。批量始终只有一个队列。

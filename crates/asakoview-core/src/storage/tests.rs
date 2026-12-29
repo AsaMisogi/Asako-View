@@ -13,6 +13,21 @@ fn backup_roundtrip_and_automatic_snapshot() -> Result<()> {
         ..Default::default()
     };
     settings.fonts.ui_font = "黑体".into();
+    // 新版备份须同时保留全局几何、母版缩放偏好和独立的单图记忆。
+    settings.remember_window_bounds = true;
+    settings.remember_bounds(crate::config::SavedWindowBounds {
+        x: -1280.,
+        y: 80.,
+        width: 950.,
+        height: 640.,
+        maximized: true,
+    });
+    settings.pictures.default_zoom_mode = crate::config::PictureZoomMode::FitWidth;
+    settings.pictures.zoom_mode_scope = crate::config::PictureZoomScope::PerImage;
+    settings.remember_picture_zoom(
+        "照片.jpg".into(),
+        crate::config::PictureZoomMode::ActualSize,
+    );
     settings.save(&root.join(SETTINGS))?;
     let mut notes = Notebook::default();
     notes.books.insert("中文.pdf".into(), vec![]);

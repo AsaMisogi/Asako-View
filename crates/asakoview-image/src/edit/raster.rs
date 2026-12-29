@@ -12,6 +12,9 @@ use std::{
     sync::Arc,
 };
 
+mod live;
+pub use live::{EraseTarget, LiveEffectStroke, LiveErase};
+
 pub const BLOCK: u32 = 256;
 pub type TileKey = (u32, u32);
 const LEN: usize = (BLOCK * BLOCK) as usize;
@@ -105,7 +108,7 @@ pub(crate) fn blocks(bounds: Rect) -> impl Iterator<Item = TileKey> {
     );
     (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (x, y)))
 }
-fn segment_distance((x, y): Point, (u, v): Point, (a, b): Point) -> f64 {
+pub(crate) fn segment_distance((x, y): Point, (u, v): Point, (a, b): Point) -> f64 {
     let (dx, dy) = (a - u, b - v);
     let t =
         (((x - u) * dx + (y - v) * dy) / (dx * dx + dy * dy).max(f64::MIN_POSITIVE)).clamp(0., 1.);
@@ -124,6 +127,27 @@ type A8 = Arc<Vec<u8>>;
 #[derive(Clone, Debug, Default)]
 pub struct SparseMask {
     tiles: HashMap<TileKey, A8>,
+    // 只做 max 写入，包围盒只增不减。合成每个视口块时均需查询，不能反复扫描 A8。
+    bounds: Option<Rect>,
+}
+
+/// 一行内本次真正增大的连续覆盖区间。x1 是开端点；区间永不跨越图块。
+#[derive(Clone, Copy)]
+struct Span {
+    key: TileKey,
+    y: u32,
+    x0: u32,
+    x1: u32,
+}
+impl Span {
+    fn rect(self) -> Rect {
+        Rect::new(
+            self.x0 as f64,
+            self.y as f64,
+            (self.x1 - self.x0) as f64,
+            1.,
+        )
+    }
 }
 impl SparseMask {
     pub fn bytes(&self) -> usize {
@@ -135,27 +159,45 @@ impl SparseMask {
             .map_or(0, |a| a[((y % BLOCK) * BLOCK + x % BLOCK) as usize])
     }
     pub fn bounds(&self) -> Option<Rect> {
-        self.tiles.keys().copied().map(block_rect).reduce(|a, b| {
-            Rect::between(
-                (a.x.min(b.x), a.y.min(b.y)),
-                (a.right().max(b.right()), a.bottom().max(b.bottom())),
-            )
-        })
+        self.bounds
     }
-    /// 直接在稀疏空间重映射；从每个非空块反采样，放大时不会留下空洞。
+    /// 只处理分配过的块。放大时按目标像素中心分配区间，不留缝；
+    /// 缩小时把源像素中心投到目标桶并取最大覆盖率，避免细小的打码点恰好被跳过。
     pub(crate) fn scaled(&self, sx: f64, sy: f64, size: Dimensions) -> Self {
+        self.remap(sx, sy, (0., 0.), size)
+    }
+    pub(crate) fn remap(&self, sx: f64, sy: f64, (dx, dy): Point, size: Dimensions) -> Self {
+        if (sx, sy, dx, dy) == (1., 1., 0., 0.) {
+            return self.clone();
+        }
+        let axis = |p: u32, scale: f64, offset: f64, limit: u32| {
+            let start = p as f64 * scale + offset;
+            let (a, b) = if scale < 1. {
+                let i = (start + scale * 0.5).floor();
+                (i, i + 1.)
+            } else {
+                ((start - 0.5).ceil(), (start + scale - 0.5).ceil())
+            };
+            (a as u32).min(limit)..(b as u32).min(limit)
+        };
         let mut out = Self::default();
-        for &key in self.tiles.keys() {
-            let r = block_rect(key);
-            let scaled = Rect::new(r.x * sx, r.y * sy, r.w * sx, r.h * sy);
-            if let Some(area) = scaled.intersect(Rect::canvas(size)) {
-                for y in area.y as u32..area.bottom().ceil() as u32 {
-                    for x in area.x as u32..area.right().ceil() as u32 {
-                        let a = self.coverage(
-                            ((x as f64 + 0.5) / sx) as u32,
-                            ((y as f64 + 0.5) / sy) as u32,
-                        );
-                        if a > 0 {
+        for (&key, tile) in &self.tiles {
+            let Some(r) = self.bounds.and_then(|b| b.intersect(block_rect(key))) else {
+                continue;
+            };
+            for v in r.y as u32..r.bottom() as u32 {
+                let ys = axis(v, sy, dy, size.1);
+                if ys.is_empty() {
+                    continue;
+                }
+                for u in r.x as u32..r.right() as u32 {
+                    let a = tile[((v % BLOCK) * BLOCK + u % BLOCK) as usize];
+                    if a == 0 {
+                        continue;
+                    }
+                    let xs = axis(u, sx, dx, size.0);
+                    for y in ys.clone() {
+                        for x in xs.clone() {
                             out.max_at(x, y, a);
                         }
                     }
@@ -174,11 +216,13 @@ impl SparseMask {
             return false;
         }
         Arc::make_mut(tile)[i] = value;
+        let p = Rect::new(x as f64, y as f64, 1., 1.);
+        self.bounds = Some(self.bounds.map_or(p, |b| b.union(p)));
         true
     }
     /// 每次移动只扫新增的胶囊。按行裁掉长斜线的空白三角形，开销随路径长度而非外框面积增长。
     pub fn sweep(&mut self, size: Dimensions, a: Point, b: Point, brush: Brush) -> Vec<TileKey> {
-        self.sweep_clipped(size, a, b, brush, None)
+        self.sweep_clipped(size, a, b, brush, None, |_| {})
     }
     fn sweep_clipped(
         &mut self,
@@ -187,6 +231,7 @@ impl SparseMask {
         b: Point,
         brush: Brush,
         only: Option<&HashSet<TileKey>>,
+        mut visit: impl FnMut(Span),
     ) -> Vec<TileKey> {
         let radius = brush.diameter_px as f64 / 2.;
         let mut dirty = HashSet::new();
@@ -212,8 +257,9 @@ impl SparseMask {
                 if only.is_some_and(|set| !set.contains(&key)) {
                     continue;
                 }
-                let mut changed = false;
-                for x in start.max(col * BLOCK)..end.min((col + 1).saturating_mul(BLOCK)) {
+                let mut first = None;
+                let stop = end.min((col + 1).saturating_mul(BLOCK));
+                for x in start.max(col * BLOCK)..stop {
                     let d = segment_distance((x as f64 + 0.5, cy), a, b);
                     // 以半个像素为抗锯齿外沿，硬度降低时只向内拓宽过渡区。
                     let v = ((edge - d) / (0.5 + feather).max(1.))
@@ -221,11 +267,20 @@ impl SparseMask {
                         .min(2. * radius);
                     let coverage = alpha(v as f32 * brush.opacity.clamp(0., 1.));
                     if coverage > 0 && self.max_at(x, y, coverage) {
-                        changed = true;
+                        first.get_or_insert(x);
+                    } else if let Some(x0) = first.take() {
+                        dirty.insert(key);
+                        visit(Span { key, y, x0, x1: x });
                     }
                 }
-                if changed {
+                if let Some(x0) = first {
                     dirty.insert(key);
+                    visit(Span {
+                        key,
+                        y,
+                        x0,
+                        x1: stop,
+                    });
                 }
             }
         }
@@ -252,9 +307,13 @@ impl LiveStroke {
         }
     }
     pub fn push(&mut self, p: Point) -> Vec<TileKey> {
+        self.push_spans(p, |_| {})
+    }
+    fn push_spans(&mut self, p: Point, visit: impl FnMut(Span)) -> Vec<TileKey> {
         let a = self.points.last().copied().unwrap_or(p);
         self.points.push(p);
-        self.mask.sweep(self.size, a, p, self.brush)
+        self.mask
+            .sweep_clipped(self.size, a, p, self.brush, None, visit)
     }
     /// draft 从按下时的 original 克隆一次，后续只刷新 push 返回的块。
     /// 对每个脏块先恢复手势前版本再盖最大覆盖率，不叠加前一帧的流量。
@@ -271,7 +330,7 @@ impl LiveStroke {
             "笔迹与文档尺寸不符"
         );
         let layer = original.layer(id)?;
-        layer.editable_pixels()?;
+        layer.check_stroke(color.is_none())?;
         let base = !matches!(layer.kind(), super::doc::LayerKind::Paint);
         let dst = Arc::make_mut(&mut draft.get_mut(id)?.raster);
         for &key in dirty {
@@ -295,7 +354,7 @@ impl LiveStroke {
     ) -> anyhow::Result<Vec<TileKey>> {
         anyhow::ensure!(self.size == doc.dimensions(), "笔迹与文档尺寸不符");
         let layer = doc.get_mut(id)?;
-        layer.editable_pixels()?;
+        layer.check_stroke(color.is_none())?;
         let base = !matches!(layer.kind(), super::doc::LayerKind::Paint);
         let raster = Arc::make_mut(&mut layer.raster);
         let mut keys = vec![];
@@ -334,6 +393,13 @@ pub(crate) struct Patch {
     extent: Option<[u32; 4]>,
 }
 impl Patch {
+    /// 擦除平面存“已去掉多少”，未分配即完整保留。参数是块内坐标。
+    #[inline]
+    pub(crate) fn keep(&self, x: u32, y: u32) -> u8 {
+        self.removed
+            .as_ref()
+            .map_or(255, |a| 255 - a[(y * BLOCK + x) as usize])
+    }
     pub(crate) fn bounds(&self, key: TileKey) -> Option<Rect> {
         let [x, y, x1, y1] = self.extent?;
         Some(Rect::new(
@@ -390,6 +456,65 @@ pub struct PaintLayer {
     tiles: HashMap<TileKey, Patch>,
 }
 impl PaintLayer {
+    pub(crate) fn keep(&self, x: u32, y: u32) -> u8 {
+        self.patch((x / BLOCK, y / BLOCK))
+            .map_or(255, |p| p.keep(x % BLOCK, y % BLOCK))
+    }
+
+    /// 命中、擦除都看本层最终 alpha，包含贴图上的补画、选区移动和旧擦痕。
+    pub(crate) fn pixel_alpha(&self, x: u32, y: u32, mut base: Rgba<u8>) -> u8 {
+        if let Some(patch) = self.patch((x / BLOCK, y / BLOCK)) {
+            patch.pixel(x % BLOCK, y % BLOCK, &mut base);
+        }
+        base[3]
+    }
+
+    /// extent 是历史笔迹上界，擦掉最外一笔后可能变小；只在查询时扫描各稀疏块的
+    /// 有墨范围，不把已经全透明的旧块纳入手柄框。
+    pub(crate) fn ink_bounds(&self) -> Option<Rect> {
+        let mut result: Option<Rect> = None;
+        for (&key, patch) in &self.tiles {
+            let (Some(ink), Some([x0, y0, x1, y1])) = (&patch.ink, patch.extent) else {
+                continue;
+            };
+            for y in y0..y1 {
+                let mut row = (x0..x1).filter(|&x| ink[(x, y)][3] != 0);
+                if let Some(first) = row.next() {
+                    let last = row.next_back().unwrap_or(first);
+                    let r = Rect::new(
+                        (key.0 * BLOCK + first) as f64,
+                        (key.1 * BLOCK + y) as f64,
+                        (last - first + 1) as f64,
+                        1.,
+                    );
+                    result = Some(result.map_or(r, |b| b.union(r)));
+                }
+            }
+        }
+        result
+    }
+
+    pub(crate) fn ink_hit(&self, (x, y): Point, tolerance: f64) -> bool {
+        if self.pixel_alpha(x as u32, y as u32, Rgba([0; 4])) != 0 {
+            return true;
+        }
+        if tolerance == 0. {
+            return false;
+        }
+        let area = Rect::new(x - tolerance, y - tolerance, tolerance * 2., tolerance * 2.);
+        self.tiles.iter().any(|(&key, p)| {
+            let Some(r) = p.bounds(key).and_then(|r| r.intersect(area)) else {
+                return false;
+            };
+            let Some(ink) = &p.ink else { return false };
+            (r.y as u32..r.bottom().ceil() as u32).any(|v| {
+                (r.x as u32..r.right().ceil() as u32).any(|u| {
+                    ink[(u % BLOCK, v % BLOCK)][3] != 0
+                        && (u as f64 + 0.5 - x).hypot(v as f64 + 0.5 - y) <= tolerance
+                })
+            })
+        })
+    }
     pub fn marks(&self) -> impl DoubleEndedIterator<Item = &Mark> + ExactSizeIterator {
         self.records.iter().map(|r| &r.mark)
     }
@@ -493,7 +618,7 @@ impl PaintLayer {
                 let mut mask = SparseMask::default();
                 for (i, &p) in points.iter().enumerate() {
                     let a = points[i.saturating_sub(1)];
-                    mask.sweep_clipped(size, a, p, *brush, only);
+                    mask.sweep_clipped(size, a, p, *brush, only, |_| {});
                 }
                 let color = if let Mark::Paint(p) = mark {
                     Some(p.color)
@@ -552,8 +677,11 @@ impl PaintLayer {
         }
         for i in 0..self.records.len() {
             let r = self.records[i].clone();
-            if r.keys.iter().any(|k| set.contains(k)) {
-                self.apply(&r.mark, size, base, Some(&set));
+            // 多层橡皮共用同一条轨迹，但只在本层实际相交的块重放。不能把别层命中
+            // 的部分带到本层，否则局部重建会凭空新增空白块的擦痕。
+            let affected: HashSet<_> = r.keys.iter().copied().filter(|k| set.contains(k)).collect();
+            if !affected.is_empty() {
+                self.apply(&r.mark, size, base, Some(&affected));
             }
         }
     }

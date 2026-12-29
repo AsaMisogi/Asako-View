@@ -4,7 +4,6 @@ use batch::Item;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
-    Page(bool),
     Remove(Option<usize>),
     Check(usize, bool),
     Select(Option<bool>),
@@ -27,7 +26,6 @@ impl Command {
         let Some(b) = &e.batch else { return false };
         let o = &b.options;
         match self {
-            Self::Page(out) => b.output_page == out,
             Self::Source => o.folder.is_none() && !o.overwrite,
             Self::Folder => o.folder.is_some() && !o.overwrite,
             Self::Overwrite => o.overwrite,
@@ -39,16 +37,12 @@ impl Command {
     }
     pub(super) fn enabled(self, e: &Editor, typing: bool) -> bool {
         let Some(b) = &e.batch else { return false };
-        if typing
-            || e.busy()
-            || e.pending_edit() && self != Self::Page(false) && self != Self::Page(true)
-        {
+        if typing || e.busy() || e.pending_edit() {
             return false;
         }
         match self {
             Self::Retry => b.finished && b.incomplete && !e.original() && b.plan.is_none(),
             Self::Reveal => b.current().is_some_and(Item::saved),
-            Self::Page(_) => true,
             Self::Compare => e.preview.is_some() && e.history.depth() != 0 && !b.locked(),
             Self::Proof => {
                 e.preview.is_some()
@@ -189,10 +183,6 @@ impl WorkspaceWindow {
                 if !was_selected {
                     self.compare_preview(id, cmd == Proof, cx);
                 }
-                return;
-            }
-            Page(out) => {
-                b.output_page = out;
                 return;
             }
             Retry => {

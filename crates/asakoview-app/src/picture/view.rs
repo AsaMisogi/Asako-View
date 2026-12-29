@@ -3,6 +3,7 @@
 use super::*;
 use raster::Rect;
 mod vector;
+mod zoom;
 pub(crate) use vector::{Vector, VectorView};
 /// 相机统一访问点：SVG 属于文本，不能把它伪装成 Picture（否则保存/关闭会路由到图像编辑器）。
 fn camera(e: &TabEntry) -> &Camera {
@@ -80,11 +81,12 @@ pub(crate) fn paint_ground(
     }
 }
 type XY = (f64, f64);
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Fit {
     #[default]
     Page,
     Width,
+    Actual,
     Free,
 }
 struct Chase {
@@ -104,17 +106,25 @@ pub(super) struct Camera {
     fit_margin: bool,
     confined: bool,
     mode: Fit,
+    // 和临时倍率分开记录上次解析的偏好，避免重画、切标签或修改其他设置打断滚轮缩放。
+    policy: Option<zoom::Policy>,
     chase: Option<Chase>,
 }
 impl Camera {
     pub fn reset(&mut self) {
+        let policy = self.policy;
         *self = Self::default();
+        if let Some(policy) = policy {
+            self.apply_policy(policy, true, None);
+        }
     }
     /// 新图尺寸可能尚未到达。只保留倍率，不沿用上一张的坐标，避免小图落在视野外。
     pub(super) fn change_image(&mut self, keep: bool) {
-        let zoom = self.zoom;
+        let (zoom, mode) = (self.zoom, self.mode);
         self.reset();
-        if keep && zoom > 0. {
+        if keep && mode == Fit::Actual {
+            self.actual(None);
+        } else if keep && zoom > 0. {
             self.absolute(zoom);
         }
     }
@@ -137,10 +147,13 @@ impl Camera {
         self.screen = screen;
         self.dpi = dpi;
         self.chase = None;
-        if self.mode != Fit::Free || self.zoom <= 0. {
-            self.fit(self.mode == Fit::Width);
-        } else {
-            self.constrain();
+        match self.mode {
+            Fit::Actual => {
+                self.zoom = 1.;
+                self.constrain();
+            }
+            Fit::Free if self.zoom > 0. => self.constrain(),
+            _ => self.fit(self.mode == Fit::Width),
         }
     }
     fn factor(&self) -> f64 {
@@ -167,7 +180,7 @@ impl Camera {
     }
     fn constrain(&mut self) {
         // 适宽仍从图顶开始；手动平移、锚点缩放进入自由模式后可把图边移至窗口中央。
-        if !self.confined && self.mode == Fit::Free {
+        if !self.confined && matches!(self.mode, Fit::Free | Fit::Actual) {
             return;
         }
         let mid = self.mid();
@@ -195,7 +208,7 @@ impl Camera {
     }
     pub fn absolute(&mut self, z: f64) {
         self.chase = None;
-        // 大文件还在解码时已经按下 Ctrl+0：把意图留到首帧，而不是丢掉输入。
+        // 解码前指定的自由倍率也要留到首帧。
         if self.extent == (0., 0.) {
             self.mode = Fit::Free;
             self.zoom = z.clamp(0.001, 64.);
@@ -203,8 +216,21 @@ impl Camera {
         }
         self.anchored(z.clamp(0.001, 64.), self.mid());
     }
-    pub(super) fn fitted(&self, width: bool) -> bool {
-        self.mode == if width { Fit::Width } else { Fit::Page }
+    fn actual(&mut self, anchor: Option<XY>) {
+        // zoom 是物理像素倍率，绘制时 factor 再除以 DPI。双击保留鼠标下的像素，
+        // 菜单则以画布中心为锚点；即使首帧还在解码也能明确标为 Actual。
+        self.chase = None;
+        self.anchored(1., anchor.unwrap_or_else(|| self.mid()));
+        self.zoom = 1.;
+        self.mode = Fit::Actual;
+    }
+    pub(super) fn active(&self, cmd: Cmd) -> bool {
+        matches!(
+            (self.mode, cmd),
+            (Fit::Page, Cmd::Fit(false))
+                | (Fit::Width, Cmd::Fit(true))
+                | (Fit::Actual, Cmd::Zoom(1.))
+        )
     }
     pub fn step(&mut self, f: f64, instant: bool) {
         self.wheel(f, self.mid(), instant);
@@ -226,6 +252,7 @@ impl Camera {
             .filter(|m| (m.target - self.zoom) * (f - 1.) > 0.)
             .map_or(self.zoom, |m| m.target);
         let target = (base * f).clamp(0.001, 64.);
+        self.mode = Fit::Free;
         if instant {
             self.chase = None;
             self.anchored(target, cursor);
@@ -449,12 +476,14 @@ impl WorkspaceWindow {
         let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
         if e.click_count == 2 {
-            if c.zoom == 1. {
-                c.fit(false);
+            let (x, y) = xy(e.position);
+            let anchor = (x - c.origin.0, y - c.origin.1);
+            let cmd = if c.mode == Fit::Actual {
+                Cmd::Fit(false)
             } else {
-                let (x, y) = xy(e.position);
-                c.anchored(1., (x - c.origin.0, y - c.origin.1));
-            }
+                Cmd::Zoom(1.)
+            };
+            self.choose_picture_zoom(id, cmd, Some(anchor), cx);
         } else {
             self.pan_samples = Default::default();
             self.drag_button = e.button;
@@ -698,6 +727,7 @@ impl WorkspaceWindow {
             pic_mut(cx, id).menu_hit = None;
         }
         let t = theme(cx);
+        zoom::ensure_policy(id, cx);
         let prefs = &prefs(cx).pictures;
         let previous = &pic(cx, id).prefs;
         if previous != prefs {

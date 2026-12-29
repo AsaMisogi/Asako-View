@@ -50,6 +50,15 @@ impl Rect {
     pub fn translate(self, x: f64, y: f64) -> Self {
         Self::new(self.x + x, self.y + y, self.w, self.h)
     }
+    pub(crate) fn contains(self, (x, y): Point) -> bool {
+        x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
+    }
+    pub(crate) fn union(self, b: Self) -> Self {
+        Self::between(
+            (self.x.min(b.x), self.y.min(b.y)),
+            (self.right().max(b.right()), self.bottom().max(b.bottom())),
+        )
+    }
     pub fn intersect(self, b: Self) -> Option<Self> {
         let (x, y) = (self.x.max(b.x), self.y.max(b.y));
         let r = Self::new(

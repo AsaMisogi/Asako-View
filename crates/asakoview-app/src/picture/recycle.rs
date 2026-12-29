@@ -222,6 +222,7 @@ fn after_recycle(path: &Path, key: &Path, cx: &mut App) {
                 if p.index == removed {
                     p.forward = next == removed;
                     p.jump(next);
+                    state(cx).open_picture_zoom(id, true);
                     if this.nav.reading() == Some(id) {
                         w.set_window_title(&tab(cx, id).window_title());
                         this.reveal = true;

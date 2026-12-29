@@ -11,13 +11,19 @@ pub(super) enum Gesture {
         id: LayerId,
         color: Option<[u8; 4]>,
     },
+    Erase(LiveErase, Option<XY>),
+    Effect(LiveEffectStroke, Option<XY>),
     Delete(XY, bool),
     Box {
         at: XY,
         rect: Option<Area>,
         handle: Option<Handle>,
     },
-    Move(XY),
+    Object {
+        at: XY,
+        rect: Area,
+        handle: Option<Handle>,
+    },
     Float(XY, (i32, i32)),
     Shape(XY),
     SelectText(usize),
@@ -64,6 +70,8 @@ impl Editor {
     pub fn brush(&self) -> Brush {
         if self.tool == Tool::Eraser {
             self.options.eraser
+        } else if self.tool == Tool::Effect {
+            self.options.effect_brush
         } else {
             self.options.pen
         }
@@ -84,11 +92,12 @@ impl Editor {
         self.draft = None;
         self.text = None;
         self.dial_open = false;
-        self.dial.set(None);
+        self.dial.cancel_drag();
         self.effect = None;
         self.floating = None;
         self.gesture = None;
         self.slider = None;
+        self.sync_object();
     }
     pub fn accept(&mut self) -> Result<()> {
         if self.gesture.is_some() || self.slider.is_some() {
@@ -119,11 +128,13 @@ impl Editor {
         Ok(())
     }
     pub(super) fn switch(&mut self, tool: Tool) -> Result<()> {
+        self.inspect();
+        self.collapsed = false;
         if self.tool == tool && self.pending_edit() {
             return Ok(());
         }
         if self.pending_edit() {
-            if self.text.is_some() {
+            if self.text.is_some() || self.effect.is_some() {
                 self.accept()?
             } else if self.has_changes() {
                 anyhow::bail!(tr("请先应用或取消当前编辑"))
@@ -131,9 +142,9 @@ impl Editor {
                 self.abort()
             }
         }
-        self.properties_scroll.set_offset(Default::default());
         self.options.switch_color(self.tool, tool);
         self.tool = tool;
+        self.sync_object();
         self.notice.clear();
         if tool == Tool::Crop {
             let d = self.base.as_ref().unwrap();
@@ -141,8 +152,10 @@ impl Editor {
             self.stage.reset();
             self.preview_crop(d.composition)?;
         } else if tool == Tool::Effect
-            && let Some(sel) = self.selection
+            && let Some(elliptical) = self.options.region
+            && let Some(mut sel) = self.selection
         {
+            sel.elliptical = elliptical;
             self.preview_effect(sel)?;
         }
         Ok(())
@@ -209,11 +222,7 @@ impl Editor {
     pub fn preview_effect(&mut self, sel: Selection) -> Result<()> {
         let mut d = self.base.clone().unwrap();
         let o = &self.options;
-        let filter = if o.gaussian {
-            Filter::Gaussian { sigma_px: o.sigma }
-        } else {
-            Filter::Mosaic { block_px: o.block }
-        };
+        let filter = o.filter();
         let mask = if sel.elliptical {
             EffectMask::Ellipse(sel.rect)
         } else {
@@ -247,33 +256,21 @@ impl Editor {
         )
     }
     fn box_gesture(&self, p: XY) -> Gesture {
-        use Handle::*;
         let crop = self.crop.is_some();
         let rect = if let Some(c) = self.crop {
             c.transform(self.base.as_ref().unwrap().dimensions())
                 .ok()
                 .map(|t| t.crop)
         } else {
-            self.effect.or(self.selection).map(|sel| sel.rect)
+            self.effect
+                .or(self.selection.filter(|_| self.tool == Tool::Marquee))
+                .map(|sel| sel.rect)
         };
         let handle = rect.and_then(|r| {
             if !crop && self.effect.is_none() {
                 return None;
             }
-            r.handles()
-                .into_iter()
-                .zip([
-                    TopLeft,
-                    Top,
-                    TopRight,
-                    Right,
-                    BottomRight,
-                    Bottom,
-                    BottomLeft,
-                    Left,
-                ])
-                .find(|(a, _)| (a.0 - p.0).abs().max((a.1 - p.1).abs()) * self.stage.scale() <= 8.)
-                .map(|(_, h)| h)
+            objects::handle_at(r, p, self.stage.scale())
         });
         let rect = rect.filter(|r| {
             if handle.is_some() {
@@ -291,7 +288,6 @@ impl Editor {
     }
     fn stroke_begin(&mut self) -> Result<Gesture> {
         let mut d = self.base.clone().unwrap();
-        let pen = self.tool == Tool::Pen;
         let id = match d.current() {
             Ok(l)
                 if !l.locked()
@@ -303,15 +299,14 @@ impl Editor {
             {
                 l.id()
             }
-            _ if pen => d.add(tr("绘制层"), LayerKind::Paint),
-            _ => anyhow::bail!(tr("请选择绘制层、贴图层或解锁的背景层")),
+            _ => d.add(tr("绘制层"), LayerKind::Paint),
         };
         self.draft = Some(d.clone());
         Ok(Gesture::Stroke {
             live: LiveStroke::new(d.dimensions(), self.brush()),
             original: d,
             id,
-            color: pen.then_some(self.options.color),
+            color: Some(self.options.color),
         })
     }
 
@@ -333,6 +328,26 @@ impl Editor {
                 live.update_preview(original, draft, *id, *color, &keys)?;
                 self.tiles.stroke(draft, *id, &keys);
             }
+            Gesture::Erase(live, last) if *last != Some(p) => {
+                *last = Some(p);
+                self.draft = None;
+                live.push(p)?;
+                self.tiles.regions(live.dirty_tiles(self.tiles.scale)?);
+                self.draft = Some(live.preview().clone());
+            }
+            Gesture::Effect(live, last) if *last != Some(p) => {
+                *last = Some(p);
+                self.draft = None;
+                live.push(p)?;
+                self.tiles.regions(live.dirty_tiles(self.tiles.scale)?);
+                let mut preview = live.preview().clone();
+                let opacity = self.options.effect_opacity();
+                if opacity != 1. {
+                    preview.set_opacity(live.layer_id(), opacity)?;
+                }
+                self.draft = Some(preview);
+            }
+            Gesture::Erase(..) | Gesture::Effect(..) => {}
             Gesture::Delete(last, hit) => {
                 if *hit && p == *last {
                     self.gesture = Some(gesture);
@@ -370,7 +385,7 @@ impl Editor {
                     } else if self.tool == Tool::Effect {
                         self.preview_effect(Selection {
                             rect: r,
-                            elliptical: self.effect.is_some_and(|s| s.elliptical),
+                            elliptical: self.options.region == Some(true),
                         })?;
                     } else {
                         self.selection = Some(Selection {
@@ -399,42 +414,29 @@ impl Editor {
                     self.set_draft(draft);
                 }
             }
-            Gesture::Move(at) => {
+            Gesture::Object { at, rect, handle } => {
                 let diff = delta(*at, p);
-                let mut draft = d.clone();
-                let l = d.current()?;
-                match l.kind() {
-                    LayerKind::Text(t) => {
-                        let mut t = t.clone();
-                        t.position = shift(t.position, diff);
-                        draft.replace_object(l.id(), LayerKind::Text(t))?;
+                let r = match *handle {
+                    Some(h) => geometry::drag_handle(
+                        *rect,
+                        h,
+                        shift(rect.handles()[h as usize], diff),
+                        CropAspect::Free,
+                        shift_key,
+                    ),
+                    None => rect.translate(diff.0, diff.1),
+                };
+                if p == *at || !r.valid() {
+                    if let Some(old) = self.draft.take() {
+                        self.tiles.changed(Some(&old), d);
                     }
-                    LayerKind::Shape(s) => {
-                        let mut s = s.clone();
-                        s.start = shift(s.start, diff);
-                        s.end = shift(s.end, diff);
-                        draft.replace_object(l.id(), LayerKind::Shape(s))?;
+                } else {
+                    let mut draft = d.clone();
+                    if let Err(err) = draft.resize_layer(d.current()?.id(), r) {
+                        // 例如整张笔刷蒙版被拖出原图：撤掉上帧预览，不能留下无主的草稿。
+                        self.abort();
+                        return Err(err);
                     }
-                    LayerKind::Paint => {
-                        draft.move_paint(l.id(), (diff.0.round(), diff.1.round()))?
-                    }
-                    LayerKind::Bitmap(b) => draft.move_bitmap(
-                        l.id(),
-                        (
-                            b.offset.0 + diff.0.round() as i32,
-                            b.offset.1 + diff.1.round() as i32,
-                        ),
-                    )?,
-                    LayerKind::Effect(e) => {
-                        let mut e = e.clone();
-                        if let EffectMask::Ellipse(r) | EffectMask::Rectangle(r) = &mut e.mask {
-                            *r = r.translate(diff.0, diff.1);
-                        }
-                        draft.replace_object(l.id(), LayerKind::Effect(e))?;
-                    }
-                    _ => return Ok(()),
-                }
-                if p != *at || self.draft.is_some() {
                     self.set_draft(draft);
                 }
             }
@@ -462,6 +464,14 @@ impl Editor {
         Ok(())
     }
     pub fn release_drag(&mut self) -> Result<()> {
+        // 鼠标按住时保持视口宽度不变，避免折叠的面板展开后改变指针的逆变换。
+        if matches!(
+            self.gesture,
+            Some(Gesture::Object { .. } | Gesture::SelectText(_) | Gesture::Shape(_))
+        ) {
+            self.collapsed = false;
+            self.inspect();
+        }
         match self.gesture.take() {
             Some(Gesture::Stroke {
                 live,
@@ -475,9 +485,32 @@ impl Editor {
                     self.draft = None;
                 }
             }
-            Some(Gesture::Delete(_, true) | Gesture::Shape(_) | Gesture::Move(_)) => {
+            Some(Gesture::Erase(live, _)) => {
+                self.draft = None;
+                if let Some(doc) = live.finish() {
+                    self.commit(doc)?;
+                }
+            }
+            Some(Gesture::Effect(live, _)) => {
+                let id = live.layer_id();
+                self.draft = None;
+                if let Some(mut doc) = live.finish() {
+                    doc.rename(
+                        id,
+                        if self.options.gaussian {
+                            tr("模糊画笔")
+                        } else {
+                            tr("马赛克画笔")
+                        },
+                    )?;
+                    doc.set_opacity(id, self.options.effect_opacity())?;
+                    self.commit(doc)?;
+                }
+            }
+            Some(Gesture::Delete(_, true) | Gesture::Shape(_) | Gesture::Object { .. }) => {
                 if let Some(d) = self.draft.take() {
-                    self.commit(d)?
+                    self.commit(d)?;
+                    self.sync_object();
                 }
             }
             _ => {}
@@ -522,35 +555,82 @@ impl WorkspaceWindow {
         }
         let g = match e.tool {
             Tool::Pen => e.stroke_begin()?,
-            Tool::Eraser if e.options.whole => Gesture::Delete(p, false),
-            Tool::Eraser => e.stroke_begin()?,
-            Tool::Shape => Gesture::Shape(p),
+            Tool::Eraser => {
+                if let Some(target) = e.options.erase {
+                    Gesture::Erase(
+                        LiveErase::new(e.base.as_ref().unwrap(), e.brush(), target)?,
+                        None,
+                    )
+                } else {
+                    Gesture::Delete(p, false)
+                }
+            }
+            Tool::Effect if e.options.region.is_none() => Gesture::Effect(
+                LiveEffectStroke::new(e.base.as_ref().unwrap(), e.options.filter(), e.brush())?,
+                None,
+            ),
+            Tool::Shape | Tool::Move => {
+                let rect = e.object_rect();
+                let handle = rect.and_then(|r| objects::handle_at(r, p, e.stage.scale()));
+                if e.tool == Tool::Move && handle.is_none() {
+                    let d = e.base.as_ref().unwrap();
+                    if let Some(id) = d.hit_test_layer(p, 4. / e.stage.scale()) {
+                        e.select_layer(id)?;
+                    } else if !rect.is_some_and(|r| inside(r, p)) {
+                        if let Some(bg) = d
+                            .layers()
+                            .iter()
+                            .find(|l| matches!(l.kind(), LayerKind::Background))
+                        {
+                            e.select_layer(bg.id())?;
+                        }
+                        e.stage.pan = Some(pos);
+                        return Ok(());
+                    }
+                }
+                if let Some(r) = e.object_rect()
+                    && (handle.is_some() || inside(r.expand(4. / e.stage.scale()), p))
+                {
+                    if ev.click_count == 2 && e.inspector_tool() == Tool::Text {
+                        e.tool = Tool::Text;
+                        return self.begin_text(id, p, false, cx);
+                    }
+                    Gesture::Object {
+                        at: p,
+                        rect: r,
+                        handle,
+                    }
+                } else if e.tool == Tool::Shape {
+                    Gesture::Shape(p)
+                } else {
+                    return Ok(());
+                }
+            }
+            Tool::Adjust => {
+                e.stage.pan = Some(pos);
+                return Ok(());
+            }
             Tool::Crop => e.box_gesture(e.stage.canvas(pos)),
             Tool::Marquee | Tool::Effect => {
+                if let Some(area) = e.effect
+                    && !inside(area.rect, p)
+                    && objects::handle_at(area.rect, p, e.stage.scale()).is_none()
+                {
+                    e.accept()?;
+                }
                 if let Some(f) = &e.floating {
                     Gesture::Float(p, f.delta)
                 } else {
                     e.box_gesture(p)
                 }
             }
-            Tool::Move => {
-                let d = e.base.as_ref().unwrap();
-                if d.current().is_err()
-                    || d.current()?.locked()
-                    || matches!(
-                        d.current()?.kind(),
-                        LayerKind::Background | LayerKind::Adjustment(_)
-                    )
-                {
-                    e.stage.pan = Some(pos);
-                    return Ok(());
-                }
-                Gesture::Move(p)
-            }
             Tool::Text => return self.begin_text(id, p, ev.modifiers.shift, cx),
             Tool::Picker => unreachable!(),
         };
-        let immediate = matches!(g, Gesture::Stroke { .. } | Gesture::Delete(..));
+        let immediate = matches!(
+            g,
+            Gesture::Stroke { .. } | Gesture::Delete(..) | Gesture::Erase(..) | Gesture::Effect(..)
+        );
         e.gesture = Some(g);
         if immediate {
             e.drag(pos, ev.modifiers.shift)?;

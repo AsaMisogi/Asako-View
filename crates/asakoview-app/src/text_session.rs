@@ -1250,6 +1250,8 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 此时图集的主路径、编辑专窗标记和 SVG 的文档类型均已确定。
+        state(cx).open_picture_zoom(id, false);
         // 树内换文件先读成功，再替换标签。读盘间隙也可能产生新修改，必须在这里复查。
         // 有未存工作时自动保留原标签，无需关闭或丢弃来继续浏览。
         let tree::Destination {

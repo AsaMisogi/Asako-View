@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod batch;
 mod gestures;
+mod inspector;
+mod objects;
 mod panels;
 mod params;
 mod tiles;
 use engine::{
-    compose,
+    EraseTarget, LiveEffectStroke, LiveErase, compose,
     doc::{
         Adjustment, EditDocument, EditHistory, EditSource, Effect, EffectMask, Filter, Layer,
         LayerId, LayerKind, Shape, ShapeKind,
@@ -50,6 +52,7 @@ enum Tool {
     Text,
     Effect,
     Picker,
+    Adjust,
 }
 
 /// 对照也通过同一个相机、同一个分块渲染器，成片不做第二次缩小。
@@ -252,7 +255,7 @@ pub struct Editor {
     panel: Panel,
     collapsed: bool,
     dial_open: bool,
-    dial: rotate_dial::DragState,
+    dial: std::rc::Rc<rotate_dial::FloatingDial>,
     options: Options,
     field_kind: Option<FieldKind>,
     slider: Option<Param>,
@@ -260,7 +263,7 @@ pub struct Editor {
     // 空格按住用于平移；批量列表仍保留轻按空格切换勾选。
     batch_space: Option<(usize, bool)>,
     trim_preference: Option<bool>,
-    properties_scroll: gpui::ScrollHandle,
+    inspector_scroll: gpui::ScrollHandle,
     format: Format,
     quality: u8,
     lossless: bool,
@@ -510,6 +513,7 @@ impl Editor {
         };
         self.tiles.changed(self.base.as_ref(), &doc);
         self.base = Some(doc);
+        self.sync_object();
         self.skipped = n;
         self.revision = next_revision();
         self.notice.clear();
@@ -726,6 +730,7 @@ impl WorkspaceWindow {
                         }
                         e.skipped = n;
                         e.base = Some(doc);
+                        e.sync_object();
                         e.preview = Some(preview);
                     }
                     Err(err) => {
@@ -925,6 +930,95 @@ mod document_tests {
         e.revision = next_revision();
         e
     }
+    #[test]
+    fn erase_target_and_escape_keep_the_background_safe() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("base.png");
+        let color = [56, 80, 142, 255];
+        RgbaImage::from_pixel(80, 64, image::Rgba(color)).save(&path)?;
+        let mut e = editor(preview(path)?);
+        e.change(|d| d.set_locked(d.current()?.id(), false))?;
+        e.switch(Tool::Eraser)?;
+        e.stage.place(
+            Bounds::new(point(px(0.), px(0.)), size(px(300.), px(240.))),
+            1.,
+            Composition::default().transform((80, 64))?,
+        );
+        e.tiles.scale = 1.;
+        let press = |e: &mut Editor| -> Result<()> {
+            let live = LiveErase::new(
+                e.base.as_ref().unwrap(),
+                e.brush(),
+                e.options.erase.unwrap(),
+            )?;
+            e.gesture = Some(Gesture::Erase(live, None));
+            e.drag(e.stage.project((40., 32.)), false)
+        };
+        let pixel = |e: &Editor| {
+            engine::sample_pixel(
+                e.doc().unwrap(),
+                &e.preview.as_ref().unwrap().full,
+                40,
+                32,
+                true,
+            )
+            .unwrap()
+        };
+        let before = e.history.depth();
+        press(&mut e)?;
+        e.release_drag()?;
+        assert_eq!(pixel(&e), color);
+        assert_eq!(e.history.depth(), before);
+        e.options.erase = Some(EraseTarget::CurrentLayer);
+        press(&mut e)?;
+        assert_eq!(pixel(&e)[3], 0);
+        e.abort();
+        assert_eq!(pixel(&e), color);
+        assert_eq!(e.history.depth(), before);
+        press(&mut e)?;
+        e.release_drag()?;
+        assert_eq!(pixel(&e)[3], 0);
+        e.undo(false)?;
+        assert_eq!(pixel(&e), color);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_selected_text_style_does_not_replace_the_content_or_anchor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("type.png");
+        RgbaImage::new(512, 384).save(&path)?;
+        let mut e = editor(preview(path)?);
+        e.change(|d| {
+            d.add(
+                "字",
+                LayerKind::Text(TextObject {
+                    text: "测试\nAsako".into(),
+                    position: (64., 80.),
+                    size_px: 32.,
+                    ..Default::default()
+                }),
+            );
+            Ok(())
+        })?;
+        e.switch(Tool::Move)?;
+        let before = e.history.depth();
+        e.set_param(Param::Size, 40., false)?;
+        e.set_param(Param::Size, 48., true)?;
+        assert_eq!(e.history.depth(), before + 1);
+        e.set_color([18, 47, 92, 255]);
+        let LayerKind::Text(t) = e.doc().unwrap().current()?.kind() else {
+            unreachable!()
+        };
+        assert_eq!(t.position, (64., 80.));
+        assert_eq!(t.text, "测试\nAsako");
+        assert_eq!((t.size_px, t.color), (48., [18, 47, 92, 255]));
+        e.undo(false)?;
+        e.undo(false)?;
+        assert_eq!(Param::Size.value(&e), 32.);
+        Ok(())
+    }
+
     #[test]
     fn local_pixels_survive_switch_edit_return_and_branch() -> Result<()> {
         let tmp = tempfile::tempdir()?;

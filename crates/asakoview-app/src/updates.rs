@@ -536,7 +536,7 @@ impl WorkspaceWindow {
         }
         let a = state(cx);
         if !snapshots.is_empty() {
-            a.record_windows(snapshots, true);
+            a.record_closing_windows(snapshots, true);
         }
         let window = w.window_handle();
         let drain = a.writable().then(|| a.pause_settings());

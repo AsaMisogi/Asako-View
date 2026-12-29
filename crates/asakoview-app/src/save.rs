@@ -330,6 +330,10 @@ impl WorkspaceWindow {
                 return;
             }
         }
+        // 保存询问全部通过后才采样；取消关闭不改变持久化位置。
+        if matches!(plan.target, Target::Window | Target::Quit | Target::Update) {
+            self.sample_bounds(w);
+        }
         match plan.target {
             Target::FinishPdf(book) => self.finish_pdf_edit(book, w, cx),
             Target::Quit => cx.quit(),
@@ -337,7 +341,7 @@ impl WorkspaceWindow {
             Target::Window => {
                 let last = reader_count(cx) == 1;
                 let snapshot = self.session_snapshot(true, cx);
-                state(cx).record_windows(vec![snapshot], last);
+                state(cx).record_closing_windows(vec![snapshot], last);
                 #[cfg(windows)]
                 if tray::will_hide(cx, true) {
                     // 关闭不同于最小化：先通过保存检查，再释放标签及进行中的异步加载。

@@ -180,6 +180,50 @@ pub enum PictureGround {
     DarkTransparent,
 }
 
+/// 只保存离散的看图意图。滚轮倍率和拖动中心属于临时相机状态，不写入配置。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureZoomMode {
+    #[default]
+    FitWindow,
+    FitWidth,
+    ActualSize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureZoomScope {
+    #[default]
+    Global,
+    PerImage,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PictureZoomMemory {
+    /// 使用宿主与 F2 重命名共用的规范路径键，不保存文件句柄或图片内容。
+    #[serde(default)]
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mode: PictureZoomMode,
+}
+
+const ZOOM_MEMORY_LIMIT: usize = 512;
+
+/// GPUI 逻辑像素。即使关闭时已最大化，矩形也始终是取消最大化后的普通窗口。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowBounds {
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub width: f32,
+    #[serde(default)]
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// 普通看图窗口的拖动分工。右键始终保留菜单，避免设置后丢失入口。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +263,10 @@ pub enum PictureSamplingMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PicturePrefs {
+    #[serde(default)]
+    pub default_zoom_mode: PictureZoomMode,
+    #[serde(default)]
+    pub zoom_mode_scope: PictureZoomScope,
     /// 默认贴边；开启时由布局器在适应窗口/宽度时保留 8px。
     pub fit_margin: bool,
     pub ground: PictureGround,
@@ -251,6 +299,8 @@ pub struct PicturePrefs {
 impl Default for PicturePrefs {
     fn default() -> Self {
         Self {
+            default_zoom_mode: PictureZoomMode::default(),
+            zoom_mode_scope: PictureZoomScope::default(),
             fit_margin: false,
             ground: PictureGround::default(),
             confined: false,
@@ -378,6 +428,17 @@ impl Default for BrushColors {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct AppConfig {
+    /// 与托盘设置一样全局共享，不参与工作区覆盖或导出工作区。
+    #[serde(default)]
+    pub remember_window_bounds: bool,
+    #[serde(default)]
+    pub last_window_bounds: Option<SavedWindowBounds>,
+    /// 按关窗时间而非后台写者拿到锁的顺序决定新旧；再次关闭在原位置也算新快照。
+    #[serde(default)]
+    pub last_window_bounds_at: i64,
+    /// 最近访问在前。仅在单图模式读写，切回全局不丢弃个人记录。
+    #[serde(default)]
+    pub picture_zoom_modes: Vec<PictureZoomMemory>,
     pub brushes: BrushColors,
     /// 全部窗口共用命令键。只存用户改动的稳定命令 ID，空串表示解除绑定；
     /// 看图翻页的四个旧槽位仍在 PicturePrefs 中，保留各工作区的继承关系。
@@ -501,6 +562,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             workspace_schema: 2,
+            remember_window_bounds: false,
+            last_window_bounds: None,
+            last_window_bounds_at: 0,
+            picture_zoom_modes: vec![],
             brushes: BrushColors::default(),
             custom_themes: vec![],
             ordinary: WindowPrefs::default(),
@@ -723,6 +788,39 @@ impl WindowPrefs {
     }
 }
 impl AppConfig {
+    pub fn remember_bounds(&mut self, bounds: SavedWindowBounds) {
+        if self.remember_window_bounds {
+            self.last_window_bounds = Some(bounds);
+            self.last_window_bounds_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as i64;
+        }
+    }
+
+    pub fn picture_zoom(&self, key: &Path) -> Option<PictureZoomMode> {
+        self.picture_zoom_modes
+            .iter()
+            .find(|m| m.path == key)
+            .map(|m| m.mode)
+    }
+
+    /// 只在打开或切图时提升命中的记录；未指定模式的图片不占名额，也不冻结默认值。
+    pub fn touch_picture_zoom(&mut self, key: &Path) -> bool {
+        let Some(i) = self.picture_zoom_modes.iter().position(|m| m.path == key) else {
+            return false;
+        };
+        self.picture_zoom_modes[..=i].rotate_right(1);
+        i != 0
+    }
+
+    pub fn remember_picture_zoom(&mut self, path: PathBuf, mode: PictureZoomMode) {
+        self.picture_zoom_modes.retain(|m| m.path != path);
+        self.picture_zoom_modes
+            .insert(0, PictureZoomMemory { path, mode });
+        self.picture_zoom_modes.truncate(ZOOM_MEMORY_LIMIT);
+    }
+
     /// 只重放本进程实际动过的字段。serde 表示与持久化字段一致，包括
     /// flatten 下的窗口偏好；新增偏好无需再维护一张手写合并清单。
     pub fn merge_save(&self, base: &Self, path: &Path) -> Result<()> {
@@ -734,7 +832,11 @@ impl AppConfig {
         if disk == *base {
             return self.save(path);
         }
-        let mut merged = serde_json::to_value(disk)?;
+        // 位置、尺寸与最大化标志属于同一次观察，不能把两个进程各改的轴拼起来。
+        let local_bounds = (self.last_window_bounds, self.last_window_bounds_at);
+        let use_local = local_bounds != (base.last_window_bounds, base.last_window_bounds_at)
+            && self.last_window_bounds_at >= disk.last_window_bounds_at;
+        let mut merged = serde_json::to_value(&disk)?;
         merge_settings(
             "",
             &serde_json::to_value(base)?,
@@ -742,6 +844,11 @@ impl AppConfig {
             &mut merged,
         );
         let mut result: Self = serde_json::from_value(merged)?;
+        (result.last_window_bounds, result.last_window_bounds_at) = if use_local {
+            local_bounds
+        } else {
+            (disk.last_window_bounds, disk.last_window_bounds_at)
+        };
         result.recent_files.truncate(100);
         result.save(path)
     }
@@ -867,7 +974,7 @@ fn merge_settings(
         return;
     }
     if let (Value::Array(b), Value::Array(l), Value::Array(d)) = (base, local, &mut *disk) {
-        if field == "recent_files" {
+        if matches!(field, "recent_files" | "picture_zoom_modes") {
             // 只把本地这次前移的前缀放到最前，保留磁盘的相对新旧次序。
             // 否则在已满 100 条的列表末尾追加另一副本的新记录，会立即截掉新记录。
             let mut start = l.len();
@@ -880,6 +987,27 @@ fn merge_settings(
                 start -= 1;
             }
             let mut recent = l[..start].to_vec();
+            if field == "picture_zoom_modes" {
+                // 路径是身份，模式是内容。只提升顺序的读取不能撤销别的进程的模式
+                // 修改或重命名；本地真正改选的模式才优先。最终由 normalize 统一限长。
+                recent.retain_mut(|item| {
+                    if b.contains(item) {
+                        let Some(current) = d.iter().find(|m| m["path"] == item["path"]) else {
+                            return false;
+                        };
+                        item.clone_from(current);
+                    }
+                    true
+                });
+                for item in d.drain(..) {
+                    let same = |m: &Value| m["path"] == item["path"];
+                    if !recent.iter().any(same) && (!b.contains(&item) || l.iter().any(same)) {
+                        recent.push(item);
+                    }
+                }
+                *d = recent;
+                return;
+            }
             recent.extend(
                 d.drain(..)
                     .filter(|v| !l[..start].contains(v) && (!b.contains(v) || l.contains(v))),

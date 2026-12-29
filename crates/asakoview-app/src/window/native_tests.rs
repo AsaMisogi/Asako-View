@@ -257,6 +257,85 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
 }
 
 #[test]
+#[ignore = "需要独立的 GPUI 消息循环和可见 Windows 桌面"]
+fn saved_placement_roundtrip() -> Result<()> {
+    run(async |reader, cx| {
+        // 隔离配置默认隐藏原生窗口，只显示本测试创建的阅读窗；不读写用户的 settings.toml。
+        let (h, scale) = reader.update(cx, |_, w, cx| {
+            state(cx).config.remember_window_bounds = true;
+            (frame::hwnd(w).unwrap(), w.scale_factor())
+        })?;
+        // 隐藏建窗的 CW_USEDEFAULT 不是最终布局。只由一次原生放置设置已知的四条边，
+        // 不同时安排 GPUI 的异步初始放置，以免刚量完正常尺寸便又收到另一次移动。
+        unsafe {
+            ShowWindow(h, SW_SHOW);
+            ensure!(
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    91,
+                    77,
+                    (810. * scale) as i32,
+                    (570. * scale) as i32,
+                    SWP_SHOWWINDOW
+                ) != 0
+            );
+        }
+        wait(h, false, cx).await?;
+        let normal = reader
+            .update(cx, |v, w, _| {
+                v.sample_bounds(w);
+                v.closing_bounds()
+            })?
+            .context("未采集普通窗口")?;
+        click(h)?;
+        wait(h, true, cx).await?;
+        reader.update(cx, |v, w, cx| -> Result<()> {
+            v.sample_bounds(w);
+            let mut expected = normal;
+            expected.maximized = true;
+            ensure!(
+                v.closing_bounds() == Some(expected),
+                "最大化前后：{normal:?} → {:?}，系统还原矩形：{:?}",
+                v.closing_bounds(),
+                w.window_bounds()
+            );
+            v.frame.bare = true;
+            ensure!(v.closing_bounds().is_none());
+            v.frame.bare = false;
+            let snapshot = v.session_snapshot(true, cx);
+            state(cx).record_closing_windows(vec![snapshot], false);
+            ensure!(app(cx).config.last_window_bounds == Some(expected));
+            Ok(())
+        })??;
+        unsafe {
+            ShowWindow(h, SW_MINIMIZE);
+        }
+        let minimized = reader.update(cx, |v, w, _| {
+            v.sample_bounds(w);
+            v.closing_bounds()
+        })?;
+        ensure!(minimized.is_none(), "最小化窗口不应提交几何");
+        let restored = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        let h = restored.update(cx, |_, w, _| {
+            w.activate_window();
+            frame::hwnd(w).unwrap()
+        })?;
+        wait(h, true, cx).await?;
+        click(h)?;
+        wait(h, false, cx).await?;
+        let actual = restored
+            .update(cx, |v, w, _| {
+                v.sample_bounds(w);
+                v.closing_bounds()
+            })?
+            .context("恢复后未采集普通窗口")?;
+        ensure!(normal == actual, "还原矩形不一致：{normal:?} → {actual:?}");
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "需要独立的 GPUI 消息循环、可见 Windows 桌面和 WebView2"]
 fn native_zoom_roundtrip() -> Result<()> {
     run(exercise)
