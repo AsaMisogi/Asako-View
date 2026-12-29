@@ -142,6 +142,7 @@ impl TextSession {
         };
         g.kind = kind;
         g.stats = None;
+        self.structured.cell_focus = kind == Kind::Cells;
         self.structured.cell = at;
         self.flow.move_to(span(&f, at).start, false);
         self.flow.reveal = false;

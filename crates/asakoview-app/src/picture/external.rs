@@ -170,7 +170,7 @@ impl WorkspaceWindow {
             return;
         }
         let e = &pic(cx, id).editor;
-        if e.busy() || e.is_batch() || self.modal == Modal::PictureText {
+        if e.busy() || e.is_batch() || self.modal == Modal::PictureParam || e.typing() {
             return self.notify(tr("请先完成当前操作"), cx);
         }
         if path.as_os_str().is_empty() {

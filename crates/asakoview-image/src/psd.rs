@@ -1,4 +1,4 @@
-//! PSD / PSB 只读兼容合成图，不加载编辑器专用图层、路径和智能对象。
+//! PSD / PSB 默认只读兼容合成图，不加载编辑器专用图层、路径和智能对象。
 //! 最大样本的图层块超过 500 MB，直接 seek 到尾部像素，比解出每层后自行合成
 //! 更快，也能保留 Photoshop 已经计算好的混合效果。
 use super::DisplaySource;
@@ -6,6 +6,10 @@ use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use rayon::prelude::*;
 use std::io::{Read, Seek, SeekFrom};
+
+// 看图器明确请求图层面板/显隐预览时才走下面两个入口，composite 不构建索引。
+mod layers;
+pub use layers::*;
 
 fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     let mut raw = [0; N];
@@ -66,17 +70,23 @@ pub(super) fn composite(
     let edge = if psb { 300_000 } else { super::MAX_EDGE };
     ensure!(
         (1..=edge).contains(&w) && (1..=edge).contains(&h),
-        "PSD / PSB 尺寸无效：{w} × {h}"
+        super::Failure(super::DecodeKind::Limit, "PSD / PSB 尺寸无效或超限")
     );
     let bytes = match u16::from_be_bytes([header[22], header[23]]) {
         8 => 1,
         16 => 2,
-        _ => bail!("PSD / PSB 仅支持每通道 8 或 16 位"),
+        _ => bail!(super::Failure(
+            super::DecodeKind::Unsupported,
+            "PSD / PSB 仅支持每通道 8 或 16 位"
+        )),
     };
     let colors = match u16::from_be_bytes([header[24], header[25]]) {
         1 => 1,
         3 => 3,
-        _ => bail!("PSD / PSB 仅支持 RGB 或灰度合成图"),
+        _ => bail!(super::Failure(
+            super::DecodeKind::Unsupported,
+            "PSD / PSB 仅支持 RGB 或灰度合成图"
+        )),
     };
     ensure!((colors..=56).contains(&channels), "PSD / PSB 通道数量无效");
 
@@ -87,7 +97,10 @@ pub(super) fn composite(
     } else {
         ensure!(
             super::check_size(w, h).is_ok(),
-            "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
+            super::Failure(
+                super::DecodeKind::Limit,
+                "完整编辑需要的位图超过 512 MiB，请使用原图分块浏览"
+            )
         );
         false
     };
@@ -110,11 +123,16 @@ pub(super) fn composite(
     }
     ensure!(last <= i64::MAX as u64, "PSD / PSB 图层越界");
     input.seek(SeekFrom::Start(last))?;
-    let compression =
-        u16::from_be_bytes(read(&mut input).context("缺少合成图，请开启最大兼容性后重新保存")?);
+    let compression = u16::from_be_bytes(read(&mut input).context(super::Failure(
+        super::DecodeKind::MissingComposite,
+        "缺少合成图，请开启最大兼容性后重新保存",
+    ))?);
     ensure!(
         compression <= 1,
-        "仅支持未压缩或 RLE 压缩的 PSD / PSB 合成图"
+        super::Failure(
+            super::DecodeKind::Unsupported,
+            "仅支持未压缩或 RLE 压缩的 PSD / PSB 合成图"
+        )
     );
     let width = w as usize;
     let height = h as usize;
@@ -147,7 +165,10 @@ pub(super) fn composite(
     // 在分配画布前验证实际文件长度；跳过未使用的额外通道。
     ensure!(
         input.seek(SeekFrom::End(0))? >= origin + offsets.last().unwrap(),
-        "PSD / PSB 合成图数据不完整"
+        super::Failure(
+            super::DecodeKind::MissingComposite,
+            "PSD / PSB 合成图数据不完整"
+        )
     );
     let row_size = width * 4;
     // 每次只读本条带所需的各色平面；同一份合成规则同时供普通文件和超大画布使用。
@@ -167,7 +188,9 @@ pub(super) fn composite(
                 ensure!(len <= 32 << 20, "PSD / PSB 行数据异常");
                 block.resize(len as usize, 0);
                 input.seek(SeekFrom::Start(origin + begin))?;
-                input.read_exact(block)?;
+                input
+                    .read_exact(block)
+                    .context(super::DecodeStage::Pixels)?;
             }
             // active 允许捕获非 Sync 的调用者状态，因此在进入并行行组前检查，
             // 不把它跨线程传给 Rayon。每组最多约 8 MiB 平面数据。
@@ -183,7 +206,7 @@ pub(super) fn composite(
                         if compression == 0 {
                             buf.copy_from_slice(src);
                         } else {
-                            unpack(src, buf)?;
+                            unpack(src, buf).context(super::DecodeStage::Pixels)?;
                         }
                     }
                     for (x, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {

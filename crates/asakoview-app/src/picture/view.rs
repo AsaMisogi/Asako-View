@@ -548,6 +548,7 @@ impl WorkspaceWindow {
     fn picture_map(&self, id: TabId, layout: Vec<(PathBuf, Rect)>, cx: &Context<Self>) -> Div {
         let c = camera(tab(cx, id));
         let t = theme(cx);
+        let sampling = sampling::gpu(prefs(cx).pictures.sampling);
         let k = (172. / c.extent.0).min(126. / c.extent.1);
         let (mw, mh) = (c.extent.0 * k, c.extent.1 * k);
         let (bw, bh) = (
@@ -586,13 +587,33 @@ impl WorkspaceWindow {
                             move |area, _, w, cx| {
                                 if let Some(s) = tab(cx, id).text() {
                                     if let Some(image) = s.vector.overview() {
-                                        let _ = w.paint_image(
-                                            area,
-                                            area,
+                                        let rotation =
+                                            affine::Rotation::new(s.vector.free_angle_deg);
+                                        let dim = image.size(0);
+                                        let b = rotation
+                                            .source(
+                                                Rect {
+                                                    x: 0.,
+                                                    y: 0.,
+                                                    w: mw,
+                                                    h: mh,
+                                                },
+                                                (dim.width.0 as f64, dim.height.0 as f64),
+                                            )
+                                            .bounds(area.origin);
+                                        let opts = rotation.options(
+                                            area.center(),
+                                            w.scale_factor(),
+                                            sampling,
+                                        );
+                                        let _ = w.paint_image_with_options(
+                                            b,
+                                            b,
                                             Default::default(),
                                             image.clone(),
                                             0,
                                             false,
+                                            opts,
                                         );
                                     }
                                     return;
@@ -731,6 +752,7 @@ impl WorkspaceWindow {
             .or_else(|| p.turns.deadline());
         let scrubbing = until.is_some_and(|at| frame.now < at);
         raster::sync(id, self.split.is_none() && !dragging, scrubbing, cx);
+        layers::sync(id, cx);
         self.slide_tick(id, w, cx);
         let classic = self.hud_visible(cx) && pic(cx, id).prefs.classic_bar;
         let p = pic_mut(cx, id);
@@ -747,7 +769,13 @@ impl WorkspaceWindow {
             .then_some(p.last_jump)
             .flatten()
             .map(|t| t + Duration::from_millis(180));
-        let deadline = [until, counter, network]
+        let preheat = p
+            .prefs
+            .hover_thumbnail
+            .then_some(p.last_jump)
+            .flatten()
+            .map(|at| at + Duration::from_millis(145));
+        let deadline = [until, counter, network, preheat]
             .into_iter()
             .flatten()
             .filter(|t| *t > frame.now)
@@ -773,39 +801,49 @@ impl WorkspaceWindow {
 
         let origin = self.pane_left(id);
         let sidebar = self.chrome.drawer_width();
-        let sw = self.content_width(id, w);
+        let width = self.content_width(id, w);
+        let p = pic(cx, id);
+        let (layers_w, film_h, gap) = if self.split.is_none() {
+            let r = self.chrome.reader;
+            (r.layers, r.film, r.film_gap)
+        } else {
+            let room = (self.pane_height(id, w, cx) - bar_height - 1.).max(0.);
+            let open = self.frame.open();
+            let gap = (p.film_gap(false) * open).min(room);
+            (
+                p.layer_width(width, false) * open,
+                (p.film_height(false) * open).min(room - gap),
+                gap,
+            )
+        };
+        let sw = (width - layers_w).max(1.);
+        let film = self.filmstrip(id, sw, film_h, frame, cx);
         let (timeline, track_h) = self.picture_timeline(id, sw, cx);
         let top = self.pane_top(id, cx) + track_h;
-        let sh = (self.pane_height(id, w, cx) - track_h - bar_height).max(1.);
+        let sh = (self.pane_height(id, w, cx) - track_h - bar_height - film_h - gap).max(1.);
         let p = pic_mut(cx, id);
         let mut parts = vec![];
         let mut errors = vec![];
         let mut failures = vec![];
-        let mut system = false;
         for (offset, path) in p.visible().iter().enumerate() {
             let a = &p.assets[path];
-            if let Some(e) = &a.error {
-                if p.online() {
+            if let Some(e) = &a.display().error {
+                if p.online() && !e.is::<asakoview_image::DecodeIssue>() {
                     // 错误卡绑定具体页，RTL 只改变画面顺序，不改变请求编号。
                     failures.push((p.index + offset, gallery::details(e), p.retry_wait(path)));
                     continue;
                 }
-                errors.push(format!(
-                    "{} · {}",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    diagnostics::reason(e)
+                let issue = e.downcast_ref::<asakoview_image::DecodeIssue>();
+                errors.push((
+                    p.index + offset,
+                    diagnostics::reason(e),
+                    issue.map(|d| d.diagnostic()),
+                    issue.is_some_and(|d| d.missing_extension()),
                 ));
-                system |= path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| {
-                        DocumentKind::SYSTEM_IMAGES
-                            .iter()
-                            .any(|s| s.eq_ignore_ascii_case(ext))
-                    });
             }
-            if let Some((iw, ih)) = a.size {
-                parts.push((path.clone(), iw as f64, ih as f64));
+            if let Some((iw, ih)) = a.display().size {
+                let (w, h) = affine::Rotation::new(p.free_angle_deg).extent((iw as f64, ih as f64));
+                parts.push((path.clone(), w, h));
             }
         }
         // 另一侧仍在读时不拿半组修改 Free 相机的中心，也不提前提交单侧错误。
@@ -819,7 +857,6 @@ impl WorkspaceWindow {
             parts.clear();
             errors.clear();
             failures.clear();
-            system = false;
         }
         if p.right_to_left() {
             parts.reverse();
@@ -1118,42 +1155,58 @@ impl WorkspaceWindow {
         }
 
         if busy || !errors.is_empty() {
-            surface = surface.child(
-                row().absolute().inset_0().justify_center().child(
+            let mut cards = col().gap_2().max_w(px(sw.min(490.)));
+            if busy {
+                cards = cards.child(panel(t).px_5().py_3().text_color(t.muted).child(
+                    if p.network_pages() {
+                        tr("正在加载网络图片…")
+                    } else {
+                        tr("正在打开图片…")
+                    },
+                ));
+            }
+            // 每张错误卡只引用自己的脱敏字段，不复制路径、底层报错或另一页的结果。
+            for (page, reason, report, missing) in errors {
+                let mut actions = row().gap_1().flex_wrap();
+                if let Some(text) = report {
+                    actions = actions.child(
+                        controls::chip(format!("diagnostic-{page}"), tr("复制诊断信息"), true, t)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                state(cx).next_copy();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    text.clone(),
+                                ));
+                                v.notify(tr("已复制"), cx);
+                            })),
+                    );
+                }
+                if missing {
+                    actions = actions.child(
+                        controls::chip(
+                            format!("codecs-{page}"),
+                            tr("获取 Windows 图像扩展"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::Components, w, cx))),
+                    );
+                }
+                cards = cards.child(
                     panel(t)
-                        .px_5()
+                        .px_4()
                         .py_3()
-                        .text_color(t.muted)
-                        .child(if busy {
-                            if p.network_pages() {
-                                tr("正在加载网络图片…").to_string()
-                            } else {
-                                tr("正在打开图片…").to_string()
-                            }
-                        } else {
-                            trf!("{}　·　F5 重试", errors.join(" / "))
-                        })
-                        .when(system, |d| {
-                            d.child(
-                                row()
-                                    .id("image-codecs")
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .pt_2()
-                                    .text_color(t.accent)
-                                    .hover(move |s| s.bg(t.soft).underline())
-                                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
-                                    .child(tr("获取 Windows 图像扩展"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.act(Cmd::Components, w, cx)
-                                    })),
-                            )
-                        }),
-                ),
-            );
+                        .gap_2()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_color(t.muted)
+                                .child(trf!("{}　·　F5 重试", trf!("第 {} 页", page + 1))),
+                        )
+                        .child(reason)
+                        .child(actions),
+                );
+            }
+            surface = surface.child(row().absolute().inset_0().justify_center().child(cards));
         }
         if p.online() {
             gallery::tick(id, wake, cx);
@@ -1229,7 +1282,11 @@ impl WorkspaceWindow {
             .min_w_0()
             .h_full()
             .children(timeline)
-            .child(surface.children(map));
+            .child(surface.children(map))
+            .children(film)
+            .when(gap > 0., |b| {
+                b.child(div().flex_none().h(px(gap)).bg(t.canvas))
+            });
         if bar_height > 0. {
             picture = picture.child(
                 col()
@@ -1250,7 +1307,8 @@ impl WorkspaceWindow {
                 .min_h_0()
                 .w_full()
                 .when(sidebar > 0., |b| b.child(self.tree_panel(id, cx)))
-                .child(picture),
+                .child(picture)
+                .children(self.layer_panel(id, layers_w, cx)),
         )
     }
 }

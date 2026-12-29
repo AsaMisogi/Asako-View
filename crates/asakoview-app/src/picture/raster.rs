@@ -1,6 +1,7 @@
 //! 只把快览和可见细节交给图集。高分辨率原图用 Arc 在后台按需切片，
 //! 从不在滚轮帧复制整图，也不让一张大图在转成图块的瞬间吃两份原图内存。
 use super::*;
+use affine::Rotation;
 use asakoview_image::{DisplayBudget, DisplayPlan, Pyramid};
 pub(crate) mod cache;
 mod present;
@@ -54,7 +55,9 @@ pub(super) struct Asset {
     /// 可安全交接给整图编辑器的静态版本戳（动图激活后会清空）。
     stamp: Option<SourceStamp>,
     /// 磁盘原件版本戳（用于切回后台标签时校验文件是否变动，不受动图暂停/释放影响）。
-    file_stamp: Option<SourceStamp>,
+    pub(super) file_stamp: Option<SourceStamp>,
+    // 只有已确认 Photoshop 容器才会分配索引和预览。原件始终供复制/打印/编辑。
+    pub(super) psd: Option<Box<layers::Document>>,
     // 保留快览而释放细节时也要记得这是分块图，不能把快览传给整图编辑器。
     pub plan: DisplayPlan,
     read: bool,
@@ -63,6 +66,8 @@ pub(super) struct Asset {
     draft: Option<strip::Draft>,
     pyramid: Option<Arc<Pyramid>>,
     pub color: color::DisplayColor,
+    // 成功保留签名，失败时 error 内的 DecodeIssue 还包含最终解码器与失败阶段。
+    pub probe: Option<asakoview_image::ImageProbe>,
     pub error: Option<anyhow::Error>,
     pub(super) preview: Option<(u32, Image)>,
     strip: strip::Probe,
@@ -72,6 +77,8 @@ pub(super) struct Asset {
     anim_retained: Vec<Image>,
     pub(super) levels: Vec<(u32, Arc<RgbaImage>)>,
     tiles: HashMap<Tile, Image>,
+    // 轴对齐时可以用屏幕裁剪保留护边；旋转时用独立纹理的安全采样边界。
+    core_tiles: bool,
     // 仅记录最后一次绘制的投影；切走且预算不足时才计算哪些图块能回收。
     viewport: Option<(Grid, Bounds<Pixels>)>,
     // 当前可见块以外的预热容量由全局管理器分配，绝不能每个标签/每张图片再领 B/4。
@@ -115,7 +122,7 @@ pub(super) fn texture_from_rgba(pixels: &RgbaImage) -> Image {
     }
     bgra_texture(RgbaImage::from_raw(w, h, dst).expect("BGRA 缓冲尺寸匹配"))
 }
-fn bgra_texture(pixels: RgbaImage) -> Image {
+pub(super) fn bgra_texture(pixels: RgbaImage) -> Image {
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
 }
 
@@ -132,13 +139,13 @@ impl Picture {
 }
 
 impl Asset {
-    fn covers(&self, rect: Rect, area: Bounds<Pixels>, dpi: f32) -> bool {
+    fn covers(&self, rect: Rect, area: Bounds<Pixels>, dpi: f32, rotation: Rotation) -> bool {
         let (Some((scale, _)), Some(size)) = (&self.preview, self.size) else {
             return false;
         };
         let level = display_scale(*scale, size, rect, dpi);
         level == *scale
-            || Grid::new(level, size, rect)
+            || Grid::new(level, size, rect, rotation)
                 .keys(area, 0)
                 .all(|k| self.tiles.contains_key(&k))
     }
@@ -148,19 +155,31 @@ impl Asset {
             .is_some()
     }
 
-    fn needs_player(&self, path: &Path) -> bool {
-        self.ready && self.unchecked_animation(path)
+    /// 回调捕获的是旧路径，先撤销再移动资产；同版本静态纹理与已解码层无需上传第二次。
+    pub(super) fn stop_for_rename(&mut self) {
+        self.loading = None;
+        self.waiting = false;
+        self.playing = None;
+        self.player = None;
+        self.strip = Default::default();
+        self.cutting = None;
+        self.reducing = None;
+        if let Some(doc) = self.psd.as_mut() {
+            if !doc.renamed() {
+                self.psd = None;
+            } else if let Some(preview) = &mut doc.preview {
+                preview.stop_for_rename();
+            }
+        }
     }
-    fn unchecked_animation(&self, path: &Path) -> bool {
+    fn needs_player(&self) -> bool {
+        self.ready && self.unchecked_animation()
+    }
+    fn unchecked_animation(&self) -> bool {
         !self.known_still
             && self.playing.is_none()
             && self.size.is_some_and(asakoview_image::can_animate)
-            && (DocumentKind::from_path(path) != Some(DocumentKind::Image)
-                || path.extension().is_some_and(|e| {
-                    ["gif", "webp", "png", "apng"]
-                        .iter()
-                        .any(|ext| e.eq_ignore_ascii_case(ext))
-                }))
+            && self.probe.as_ref().is_some_and(|probe| probe.may_animate)
     }
     fn drop_anim_cache(&mut self, cx: &mut App) {
         let current = self.preview.as_ref().map(|(_, im)| im.id);
@@ -177,7 +196,28 @@ impl Asset {
         self.cancel_reduction();
         self.reduced.take().map(|(_, img)| img)
     }
-    fn discard(&mut self, cx: &mut App, all: bool) {
+    pub(super) fn display(&self) -> &Self {
+        self.psd
+            .as_ref()
+            .and_then(|d| d.preview.as_ref())
+            .unwrap_or(self)
+    }
+    fn display_mut(&mut self) -> &mut Self {
+        if self.psd.as_ref().is_some_and(|d| d.preview.is_some()) {
+            self.psd.as_mut().unwrap().preview.as_mut().unwrap()
+        } else {
+            self
+        }
+    }
+    pub(super) fn drop_layers(&mut self, cx: &mut App) {
+        if let Some(mut doc) = self.psd.take()
+            && let Some(mut a) = doc.preview.take()
+        {
+            a.discard(cx, true);
+        }
+    }
+    pub(super) fn discard(&mut self, cx: &mut App, all: bool) {
+        self.drop_layers(cx);
         if let Some(img) = self.clear_reduction() {
             release(img, cx);
         }
@@ -204,26 +244,71 @@ impl Asset {
         self.ready = self.preview.as_ref().is_some_and(|(s, _)| *s == 1);
     }
 }
-/// 先移出纹理，再清理浏览层；图集中的这一项从此由编辑器负责释放。
-pub(super) fn take_preview(p: &mut Picture) -> Option<(SourceStamp, (u32, u32), Image)> {
-    if p.orientation != Orientation::default() || p.prefs.color_target != ColorTarget::Original {
+/// 不交接已经转换过颜色/方向的普通像素。分块源本身始终是 EXIF 摆正的原色，
+/// 只有概览烘焙了查看方向和色彩；此时不能沿用那张概览。
+pub(crate) struct EditHandoff {
+    /// 原窗继续显示时它仍持有 GPU 纹理；新窗只共享原始 Arc，概览另建纹理身份。
+    pub borrowed: bool,
+    pub stamp: SourceStamp,
+    pub original: Option<asakoview_image::edit::doc::EditSource>,
+    pub texture: Option<Image>,
+}
+pub(super) fn take_preview(p: &mut Picture) -> Option<EditHandoff> {
+    let mut result = share_preview(p, &p.path)?;
+    // 就地进入编辑器：避免随即执行的 clear 把转交出去的概览从图集逐出。
+    if result.texture.is_some() {
+        p.assets.get_mut(&p.path)?.preview = None;
+    }
+    result.borrowed = false;
+    Some(result)
+}
+pub(super) fn share_preview(p: &Picture, path: &Path) -> Option<EditHandoff> {
+    let plain =
+        p.orientation == Orientation::default() && p.prefs.color_target == ColorTarget::Original;
+    edit_asset(p.assets.get(path)?, plain)
+}
+fn edit_asset(a: &Asset, plain: bool) -> Option<EditHandoff> {
+    if a.player.is_some() || a.error.is_some() {
         return None;
     }
-    let asset = p.assets.get_mut(&p.path)?;
-    if asset.plan != DisplayPlan::Full || asset.player.is_some() || asset.error.is_some() {
-        return None;
-    }
-    Some((asset.stamp?, asset.size?, asset.preview.take()?.1))
+    let stamp = a.stamp?;
+    let original = if let Some(source) = &a.pyramid {
+        Some(source.clone().into())
+    } else if plain {
+        a.levels
+            .iter()
+            .find(|(scale, _)| *scale == 1)
+            .map(|(_, pixels)| pixels.clone().into())
+    } else {
+        None
+    };
+    let texture = if plain && (original.is_some() || a.preview.as_ref()?.0 == 1) {
+        a.preview.as_ref().map(|(_, tex)| tex.clone())
+    } else {
+        None
+    };
+    (original.is_some() || texture.is_some()).then_some(EditHandoff {
+        borrowed: true,
+        stamp,
+        original,
+        texture,
+    })
 }
 
 // 重试不撤销整窗缓存或候场帧。release 会把仍在绘制的纹理交给旧帧托管。
 pub(super) fn invalidate_page(id: TabId, path: &Path, cx: &mut App) {
+    thumb_service::invalidate(Some(id), path, cx);
     if let Some(mut a) = pic_mut(cx, id).assets.remove(path) {
         a.discard(cx, true);
     }
 }
 
 pub(super) fn clear(id: TabId, cx: &mut App) {
+    thumb_service::clear(id, cx);
+    clear_frames(id, cx);
+}
+// 查看方向不是磁盘版本；旋转/翻转不使独立导航缩略图失效。
+fn clear_frames(id: TabId, cx: &mut App) {
     forget_frame(id, cx);
     cache::forget_tab(id, cx);
     let p = pic_mut(cx, id);
@@ -245,7 +330,7 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
         visible.contains(path) && a.pyramid.is_some() && a.player.is_none() && a.loading.is_none()
     });
     if !keep_any {
-        clear(id, cx);
+        clear_frames(id, cx);
         return;
     }
     forget_frame(id, cx);
@@ -298,7 +383,50 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
     }
 }
 
+/// 动态合成与原图共用切块、可见性和 GPU 管线。后台只构造可跨线程的像素，
+/// 回主线程后一次性交换 Asset；旧图在本帧提交前仍被 PresentedSpread 持有。
+pub(super) struct Composite {
+    preview: (u32, Image),
+    size: (u32, u32),
+    levels: Vec<(u32, Arc<RgbaImage>)>,
+}
+impl Composite {
+    pub(super) fn build(mut pixels: RgbaImage, active: impl Fn() -> bool + Sync) -> Option<Self> {
+        let size = pixels.dimensions();
+        let mut scale = 1;
+        let mut levels = Vec::new();
+        while pixels.width().max(pixels.height()) > 2048 {
+            let (w, h) = pixels.dimensions();
+            let half = asakoview_image::shrink_area(
+                &pixels,
+                (w, h),
+                (w.div_ceil(2), h.div_ceil(2)),
+                &active,
+            )?;
+            levels.push((scale, Arc::new(pixels)));
+            scale *= 2;
+            pixels = half;
+        }
+        active().then(|| Self {
+            size,
+            preview: (scale, texture(pixels)),
+            levels,
+        })
+    }
+    pub(super) fn into_asset(self) -> Asset {
+        Asset {
+            size: Some(self.size),
+            preview: Some(self.preview),
+            levels: self.levels,
+            ready: true,
+            visible: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        }
+    }
+}
+
 enum Output {
+    Probe(asakoview_image::ImageProbe),
     Color(color::DisplayColor),
     Preview(
         (u32, u32),
@@ -449,8 +577,21 @@ fn request(
             let mut first = true;
             let managed = target != ColorTarget::Original;
             let prefetch = local_scrub || !visible.load(Ordering::Relaxed);
+            // 在后台辨认真实容器。远程页只读取已下载的临时文件，决不把虚拟键当文件。
+            let input = remote.as_ref().map_or(file.as_path(), |page| &*page.file);
+            match asakoview_image::probe_file(input) {
+                Ok(probe) => {
+                    if tx.send_blocking(Output::Probe(probe)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send_blocking(Output::Finish(Err(e)));
+                    return;
+                }
+            }
             let result = asakoview_image::display_with_budget(
-                remote.as_ref().map_or(file.as_path(), |page| &*page.file),
+                input,
                 || !tx.is_closed(),
                 asakoview_image::DisplayOptions {
                     read_profile: managed,
@@ -518,6 +659,10 @@ fn request(
                 let show = a.visible.load(Ordering::Relaxed);
                 let mut stale = Vec::new();
                 match message {
+                    Output::Probe(probe) => {
+                        a.probe = Some(probe);
+                        return;
+                    }
                     Output::Color(color) => {
                         a.cutting = None;
                         a.color = color;
@@ -577,12 +722,17 @@ fn request(
                                     stale.extend(a.preview.take().map(|(_, image)| image));
                                     stale.extend(a.clear_reduction());
                                 }
+                                if let Some(issue) =
+                                    error.downcast_ref::<asakoview_image::DecodeIssue>()
+                                {
+                                    a.probe = Some(issue.probe.clone());
+                                }
                                 a.error = Some(error);
                             }
                         }
                     }
                 }
-                if done && (!show || parked || !a.needs_player(&path)) {
+                if done && (!show || parked || !a.needs_player()) {
                     a.remote = None;
                 }
                 for image in stale {
@@ -797,7 +947,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         && !changed
         && desired.clone().enumerate().all(|(i, path)| {
             p.assets.get(path).is_some_and(|a| {
-                (i >= count || !a.needs_player(path))
+                (i >= count || !a.needs_player())
                     && (a.loading.is_some()
                         || a.preview.is_some()
                         || a.error.is_some()
@@ -880,11 +1030,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         }
         // 已经回收了临时输入的在线预读帧仍能先画。确有可能是动图才从会话内存重新开源，
         // 避免把相对占位键传给本地播放器，也避免为静图回看重发网络请求。
-        if show
-            && a.unchecked_animation(&path)
-            && a.remote.is_none()
-            && pic(cx, id).is_remote(&path)
-        {
+        if show && a.unchecked_animation() && a.remote.is_none() && pic(cx, id).is_remote(&path) {
             a.frame_only = false;
             a.ready = false;
         }
@@ -914,7 +1060,7 @@ pub(super) fn sync(id: TabId, prefetch: bool, scrubbing: bool, cx: &mut Context<
         {
             stats.borrow_mut().ahead = true;
         }
-        let play = show && a.needs_player(&path);
+        let play = show && a.needs_player();
         pic_mut(cx, id).assets.insert(path.clone(), a);
         if load {
             let delay = if fast || show || next_target {
@@ -995,7 +1141,8 @@ pub(super) fn receive(
         return;
     };
     let owner = e.owner;
-    let Some(a) = e.picture_mut().and_then(|p| p.assets.get_mut(path)) else {
+    let Some(p) = e.picture_mut() else { return };
+    let Some(a) = p.assets.get_mut(path) else {
         return;
     };
     let mut retired = Vec::new();
@@ -1016,7 +1163,10 @@ pub(super) fn receive(
             }
             retired.extend(a.clear_reduction());
             retired.extend(a.present(frame.pixels, frame.cached));
-            if let Some(img) = frame.reduced {
+            // 切模式和帧到达之间可能隔着一条已排队的消息。显式采样不接收旧派生层。
+            if p.prefs.sampling == Default::default()
+                && let Some(img) = frame.reduced
+            {
                 a.reduced = Some((a.reduction_key(image_size(&img)), img));
             }
             true
@@ -1065,9 +1215,9 @@ impl Asset {
 
 // 一块保留两像素外沿，绘制时只在屏幕坐标裁剪内部，不对源 UV 做整数截断。
 fn tile_bounds(x: u32, y: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
-    let l = x.saturating_sub(2);
-    let t = y.saturating_sub(2);
-    (l, t, (x + SIDE + 2).min(w) - l, (y + SIDE + 2).min(h) - t)
+    let l = x.saturating_sub(3);
+    let t = y.saturating_sub(3);
+    (l, t, (x + SIDE + 3).min(w) - l, (y + SIDE + 3).min(h) - t)
 }
 #[derive(Clone, Copy)]
 pub struct Rect {
@@ -1077,15 +1227,17 @@ pub struct Rect {
     pub h: f64,
 }
 impl Rect {
-    fn bounds(self, o: Point<Pixels>) -> Bounds<Pixels> {
+    pub(super) fn bounds(self, o: Point<Pixels>) -> Bounds<Pixels> {
         Bounds::new(
             o + point(px(self.x as f32), px(self.y as f32)),
             size(px(self.w as f32), px(self.h as f32)),
         )
     }
 }
-fn draw(w: &mut Window, b: Bounds<Pixels>, img: &Image) {
-    if let Err(error) = w.paint_image(b, b, Default::default(), img.clone(), 0, false) {
+fn draw(w: &mut Window, b: Bounds<Pixels>, img: &Image, options: gpui::ImagePaintOptions) {
+    if let Err(error) =
+        w.paint_image_with_options(b, b, Default::default(), img.clone(), 0, false, options)
+    {
         eprintln!("图片图集上传失败：{error}");
     }
 }
@@ -1095,36 +1247,46 @@ struct Grid {
     scale: u32,
     size: (u32, u32),
     rect: Rect,
+    rotation: Rotation,
 }
 impl Grid {
-    fn new(scale: u32, (w, h): (u32, u32), rect: Rect) -> Self {
+    fn new(scale: u32, (w, h): (u32, u32), rect: Rect, rotation: Rotation) -> Self {
         Self {
             scale,
             size: (w.div_ceil(scale), h.div_ceil(scale)),
             rect,
+            rotation,
         }
     }
     fn project(&self, (x, y, b, h): (u32, u32, u32, u32), o: Point<Pixels>) -> Bounds<Pixels> {
         let dx = self.rect.w / self.size.0 as f64;
         let dy = self.rect.h / self.size.1 as f64;
-        Rect {
-            x: self.rect.x + x as f64 * dx,
-            y: self.rect.y + y as f64 * dy,
-            w: b as f64 * dx,
-            h: h as f64 * dy,
-        }
-        .bounds(o)
+        // 同一整数边只投影一次。不能用左端加独立舍入的宽度去猜右端。
+        let at = |x: u32, y: u32| {
+            o + point(
+                px((self.rect.x + x as f64 * dx) as f32),
+                px((self.rect.y + y as f64 * dy) as f32),
+            )
+        };
+        Bounds::from_corners(at(x, y), at(x + b, y + h))
     }
     /// margin 为视口外的预热圈数；平移时先取紧邻块而不是从左上开始扫描。
     fn keys(&self, area: Bounds<Pixels>, margin: u32) -> impl Iterator<Item = Tile> {
-        let range = |pos: f64, span: f64, pixels: u32, edge: Pixels| {
+        let v = self.rotation.viewport(
+            self.rect,
+            (
+                f32::from(area.size.width) as f64,
+                f32::from(area.size.height) as f64,
+            ),
+        );
+        let range = |pos: f64, span: f64, pixels: u32, start: f64, edge: f64| {
             let step = span / pixels as f64;
-            let first = (-pos / step).floor() as u32 / SIDE * SIDE;
-            let end = ((f32::from(edge) as f64 - pos) / step).ceil() as u32;
+            let first = ((start - pos) / step).floor() as u32 / SIDE * SIDE;
+            let end = ((start + edge - pos) / step).ceil() as u32;
             first.saturating_sub(margin * SIDE)..end.saturating_add(margin * SIDE).min(pixels)
         };
-        let xs = range(self.rect.x, self.rect.w, self.size.0, area.size.width);
-        let ys = range(self.rect.y, self.rect.h, self.size.1, area.size.height);
+        let xs = range(self.rect.x, self.rect.w, self.size.0, v.x, v.w);
+        let ys = range(self.rect.y, self.rect.h, self.size.1, v.y, v.h);
         let s = self.scale;
         ys.step_by(SIDE as usize)
             .flat_map(move |y| xs.clone().step_by(SIDE as usize).map(move |x| (s, x, y)))
@@ -1153,7 +1315,7 @@ impl Lookahead {
         let by_focus = |k: &Tile| distance(*k, self.focus);
         let mut layer = |s, rect, cap: usize| {
             let base = keys.len();
-            keys.extend(Grid::new(s, self.original, rect).keys(self.area, 0));
+            keys.extend(Grid::new(s, self.original, rect, grid.rotation).keys(self.area, 0));
             keys[base..].sort_unstable_by_key(by_focus);
             keys.truncate(base + cap);
         };
@@ -1266,9 +1428,13 @@ fn reduced_image(
 ) -> Option<Image> {
     let budget = ((app(cx).config.cache_limit_mb << 20) / 8).min(16 << 20);
     let p = pic_mut(cx, id);
-    let a = p.assets.get_mut(path)?;
+    let a = p.assets.get_mut(path)?.display_mut();
     let preview = &a.preview.as_ref()?.1;
-    let target = if p.window_hidden || p.camera.zoom_target().is_some() {
+    // 显式采样直接取对应级的纹理，并同步撤销动画工作者的 CPU 缩小需求。
+    let target = if p.prefs.sampling != Default::default()
+        || p.window_hidden
+        || p.camera.zoom_target().is_some()
+    {
         None
     } else {
         reduction_size(image_size(preview), bounds, dpi, budget)
@@ -1310,6 +1476,7 @@ fn reduced_image(
             let Some(a) = p.assets.get_mut(&path) else {
                 return;
             };
+            let a = a.display_mut();
             // 新任务替换令牌后，即使尺寸恰好又变回来也不能接收上一轮的像素。
             if weak.strong_count() == 0
                 || a.preview.is_none()
@@ -1347,7 +1514,29 @@ pub(super) fn paint(
     w: &mut Window,
     cx: &mut App,
 ) {
+    let p = pic(cx, id);
+    let rotation = Rotation::new(p.free_angle_deg);
+    let Some((iw, ih)) = p.assets.get(path).and_then(|a| a.display().size) else {
+        return;
+    };
+    let rect = rotation.source(rect, (iw as f64, ih as f64));
     let base = rect.bounds(area.origin);
+    let projection = present::Projection {
+        rotation,
+        center: base.center(),
+        sampling: sampling::gpu(p.prefs.sampling),
+    };
+    // 裁剪矩形固定在屏幕坐标，不能拿它裁旋转后的局部瓦片。切换布局仅重切
+    // 可见瓦片，不重读原图；任意两个非零角度之间可直接共用同一批瓦片。
+    if draws.is_some() && p.assets[path].display().core_tiles != rotation.active() {
+        let a = pic_mut(cx, id).assets.get_mut(path).unwrap().display_mut();
+        a.core_tiles = rotation.active();
+        a.cutting = None;
+        let old = std::mem::take(&mut a.tiles);
+        for img in old.into_values() {
+            release(img, cx);
+        }
+    }
     // 只有小地图不记录提交；候场只回放上一次绘制，不会进入这里。
     let mini = draws.is_none();
     let reduced = if mini {
@@ -1359,9 +1548,10 @@ pub(super) fn paint(
     let Some(a) = p.assets.get_mut(path) else {
         return;
     };
+    let a = a.display_mut();
     let Some((preview_scale, preview)) = &a.preview else {
         if let Some(draft) = a.main_draft() {
-            record(w, &mut draws, base, area, &draft.image);
+            record(w, &mut draws, base, area, &draft.image, projection);
             // 只在真正向主画布发出绘制命令时采样，忽略小地图和后台解码结果。
             #[cfg(feature = "smoke")]
             if !mini && let Some(stats) = &p.strip_stats {
@@ -1374,7 +1564,7 @@ pub(super) fn paint(
     };
     let preview = reduced.as_ref().unwrap_or(preview);
     if mini || a.player.is_some() {
-        record(w, &mut draws, base, area, preview);
+        record(w, &mut draws, base, area, preview, projection);
         return;
     }
     let size = a.size.unwrap();
@@ -1391,7 +1581,7 @@ pub(super) fn paint(
             .min()
             .unwrap_or(*preview_scale);
     }
-    let grid = Grid::new(scale, size, rect);
+    let grid = Grid::new(scale, size, rect, rotation);
     if a.viewport.is_some_and(|(last, _)| last.scale != grid.scale) {
         // 换层即撤销旧切块；同层平移保留相邻块，避免连续拖动时饿死工作线程。
         a.cutting = None;
@@ -1400,9 +1590,26 @@ pub(super) fn paint(
     let mut need = Vec::new();
     let mut visible = 0;
     if scale == *preview_scale {
-        record(w, &mut draws, base, area, preview);
+        record(w, &mut draws, base, area, preview, projection);
         if a.pyramid.is_none() && a.tiles.len() <= a.warm_slots {
             return;
+        }
+    } else if rotation.active() {
+        // D3D 对独立图块的所有采样核执行 texel_bounds clamp。无重叠的四边形
+        // 严格共享边，避免半透明像素被画两遍。缺块时整页回退，绝不叠加概览。
+        let keys = grid.keys(area, 0).collect::<Vec<_>>();
+        visible = keys.len();
+        need.extend(keys.iter().filter(|k| !a.tiles.contains_key(k)).copied());
+        if !need.is_empty() {
+            record(w, &mut draws, base, area, preview, projection);
+        } else {
+            for k @ (_, x, y) in keys {
+                let target = grid.project(
+                    (x, y, SIDE.min(grid.size.0 - x), SIDE.min(grid.size.1 - y)),
+                    area.origin,
+                );
+                record(w, &mut draws, target, area, &a.tiles[&k], projection);
+            }
         }
     } else {
         for key @ (_, x, y) in grid.keys(area, 0) {
@@ -1416,7 +1623,7 @@ pub(super) fn paint(
             // 每个屏幕区域只画一次；在透明背景上也不会出现叠色或双影。
             let (bounds, img) = loop {
                 if let Some(img) = a.tiles.get(&k) {
-                    let level = Grid::new(k.0, size, rect);
+                    let level = Grid::new(k.0, size, rect, rotation);
                     let padded = tile_bounds(k.1, k.2, level.size.0, level.size.1);
                     break (level.project(padded, area.origin), img);
                 }
@@ -1428,7 +1635,7 @@ pub(super) fn paint(
                 }
                 k = (k.0 * 2, k.1 / 2 / SIDE * SIDE, k.2 / 2 / SIDE * SIDE);
             };
-            record(w, &mut draws, bounds, clip, img);
+            record(w, &mut draws, bounds, clip, img, projection);
         }
     }
     if a.frame_only && !need.is_empty() {
@@ -1448,6 +1655,7 @@ pub(super) fn paint(
         f32::from(area.size.height) as f64 * 0.5,
     );
     let (target, cursor) = p.camera.zoom_target().unwrap_or((ratio, middle));
+    let cursor = rotation.inverse(cursor, rect.center());
     let focus = (
         (cursor.0 - rect.x) * size.0 as f64 / rect.w,
         (cursor.1 - rect.y) * size.1 as f64 / rect.h,
@@ -1489,6 +1697,7 @@ pub(super) fn paint(
                 .assets
                 .get_mut(path)
                 .unwrap()
+                .display_mut()
                 .tiles
                 .remove(&key)
             {
@@ -1499,7 +1708,7 @@ pub(super) fn paint(
     if need.is_empty() {
         return;
     }
-    let a = pic_mut(cx, id).assets.get_mut(path).unwrap();
+    let a = pic_mut(cx, id).assets.get_mut(path).unwrap().display_mut();
     let ticket = Arc::new(());
     let active = Arc::downgrade(&ticket);
     let current = active.clone();
@@ -1516,7 +1725,12 @@ pub(super) fn paint(
                 if !active() {
                     return Ok(None);
                 }
-                let bounds = tile_bounds(x, y, size.0.div_ceil(s), size.1.div_ceil(s));
+                let (w, h) = (size.0.div_ceil(s), size.1.div_ceil(s));
+                let bounds = if rotation.active() {
+                    (x, y, SIDE.min(w - x), SIDE.min(h - y))
+                } else {
+                    tile_bounds(x, y, w, h)
+                };
                 let image = if let Some((_, source)) = levels.iter().find(|(scale, _)| *scale == s)
                 {
                     let view = if pyramid.is_some() {
@@ -1558,6 +1772,7 @@ pub(super) fn paint(
             let Some(a) = p.assets.get_mut(&path) else {
                 return;
             };
+            let a = a.display_mut();
             // 令牌归这一份源和色彩管线所有；换源、改色、转向、回收都会撤销。
             if p.orientation == orientation
                 && let Some(ticket) = current.upgrade()
@@ -1606,6 +1821,48 @@ fn cut(
 mod tests {
     use super::*;
 
+    #[test]
+    fn editor_shares_full_rgba_and_never_promotes_a_mip() -> anyhow::Result<()> {
+        use asakoview_image::edit::doc::EditSource;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.png");
+        let original = Arc::new(RgbaImage::new(303, 201));
+        original.save(&path)?;
+        let mut asset = Asset {
+            stamp: Some(SourceStamp::read(&path)?),
+            levels: vec![(2, Arc::new(RgbaImage::new(152, 101)))],
+            preview: Some((2, texture(RgbaImage::new(152, 101)))),
+            ..Default::default()
+        };
+        assert!(edit_asset(&asset, true).is_none());
+        asset.levels.push((1, original.clone()));
+        assert!(edit_asset(&asset, false).is_none());
+        let handoff = edit_asset(&asset, true).unwrap();
+        assert!(
+            matches!(handoff.original, Some(EditSource::Pixels(p)) if Arc::ptr_eq(&p, &original))
+        );
+        assert!(handoff.texture.is_some());
+        Ok(())
+    }
+    #[test]
+    fn renamed_gif_requests_timeline_but_renamed_still_does_not() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let file = d.path().join("animated.jpg");
+        for (format, expected) in [
+            (image::ImageFormat::Gif, true),
+            (image::ImageFormat::Png, false),
+        ] {
+            image::RgbaImage::new(32, 32).save_with_format(&file, format)?;
+            let a = Asset {
+                size: Some((32, 32)),
+                ready: true,
+                probe: Some(asakoview_image::probe_file(&file)?),
+                ..Default::default()
+            };
+            assert_eq!(a.needs_player(), expected);
+        }
+        Ok(())
+    }
     #[test]
     fn cuts_match_rotated_odd_levels_including_guard_pixels() -> anyhow::Result<()> {
         for scale in [1, 2, 4, 8] {
@@ -1677,6 +1934,30 @@ mod tests {
             assert_eq!(a.anim_retained.len(), 1);
         }
         assert_eq!(dropped.into_iter().collect::<HashSet<_>>().len(), 400);
+    }
+
+    #[test]
+    fn tilted_grid_uses_inverse_viewport_and_shared_inner_edges() {
+        // 原图很大且视口偏在左上角；不能按屏幕坐标切片，亦不应枚举整张图。
+        let src = Rect {
+            x: -2200.25,
+            y: -4100.125,
+            w: 9216.,
+            h: 9216.,
+        };
+        let grid = Grid::new(1, (9216, 9216), src, Rotation::new(37.));
+        let area = Bounds::new(point(px(12.), px(83.)), size(px(917.), px(649.)));
+        let keys = grid.keys(area, 0).collect::<HashSet<_>>();
+        assert!(keys.len() < 16);
+        for screen in [(0., 0.), (916., 0.), (0., 648.), (916., 648.), (458., 324.)] {
+            let (x, y) = grid.rotation.inverse(screen, src.center());
+            let tx = (x - src.x) as u32 / SIDE * SIDE;
+            let ty = (y - src.y) as u32 / SIDE * SIDE;
+            assert!(keys.contains(&(1, tx, ty)));
+            let a = grid.project((tx, ty, SIDE, SIDE), area.origin);
+            let b = grid.project((tx + SIDE, ty, SIDE, SIDE), area.origin);
+            assert_eq!(a.right(), b.left());
+        }
     }
 
     #[test]

@@ -205,7 +205,9 @@ impl Mount {
                                 cx.notify();
                                 return false;
                             }
-                            Event::DocumentFocus | Event::StyleInjected(_) => {}
+                            Event::DocumentFocus
+                            | Event::CheckRenameFocus
+                            | Event::StyleInjected(_) => {}
                             Event::Shortcut(cmd) => {
                                 if let Some(host) = &m.host {
                                     host.blur();

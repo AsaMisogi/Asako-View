@@ -14,7 +14,7 @@ use url::Url;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Client {
+pub(crate) struct Client {
     seconds: u64,
     agents: Mutex<HashMap<Option<Proxy>, Agent>>,
     cancelled: AtomicBool,
@@ -22,7 +22,7 @@ pub(super) struct Client {
     local: bool,
 }
 
-pub(super) fn client(seconds: u64) -> Client {
+pub(crate) fn client(seconds: u64) -> Client {
     Client {
         seconds,
         agents: Mutex::default(),
@@ -136,7 +136,7 @@ impl Client {
         }
     }
 
-    fn agent(&self, url: &Url) -> Agent {
+    pub(crate) fn agent(&self, url: &Url) -> Agent {
         #[cfg(test)]
         if self.local {
             assert_eq!(url.host_str(), Some("127.0.0.1"));

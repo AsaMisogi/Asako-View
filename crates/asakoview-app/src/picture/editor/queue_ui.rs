@@ -42,25 +42,10 @@ impl Controls<'_, '_> {
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line);
-        if view.modal == Modal::PictureText {
-            bar = bar
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(32.))
-                        .px_2()
-                        .rounded_md()
-                        .bg(t.elevated)
-                        .border_1()
-                        .border_color(t.accent)
-                        .child(view.editor(tr("输入文字后按 Enter"), cx)),
-                )
-                .child(self.button(tr("取消"), Action::Text(false)))
-                .child(self.button(e.text_button(), Action::Text(true)));
-        } else {
+        {
             bar = bar
                 .child(self.button(tr("返回看图"), Action::Back))
+                .child(self.button("", Action::Collapse).child(icon("side", 16.)))
                 .when(!compact, |r| {
                     r.child(line(t))
                         .child(icon("workspace", 17.).text_color(t.accent))
@@ -107,7 +92,7 @@ impl Controls<'_, '_> {
                 } else if b.ready < b.count {
                     trf!("可处理 {} 张 · {} 张有问题", b.ready, b.count - b.ready)
                 } else {
-                    trf!("{} 步编辑 · 应用到 {} 张", e.history.undo.len(), b.count)
+                    trf!("{} 步编辑 · 应用到 {} 张", e.history.depth(), b.count)
                 };
                 bar = bar
                     .child(detail("batch-summary", info, t).mx_2().flex_1())
@@ -137,21 +122,13 @@ impl Controls<'_, '_> {
             .border_l_1()
             .border_color(t.line)
             .child(div().p_3().flex_none().child(self.pair([
-                (tr("编辑与裁剪"), Queue(Page(false))),
+                (tr("编辑图层"), Queue(Page(false))),
                 (tr("输出设置"), Queue(Page(true))),
             ])));
         let content = if b.output_page {
             self.settings(view, b)
         } else {
-            col()
-                .child(
-                    div()
-                        .text_size(ui_size(12.))
-                        .mx_3()
-                        .text_color(t.accent)
-                        .child(tr("在预览上拖框裁剪，所有图片按比例应用。")),
-                )
-                .child(self.tools())
+            self.layers()
         };
         right = right.child(
             div()
@@ -179,7 +156,7 @@ impl Controls<'_, '_> {
                 .w_full()
                 .child(self.files(b, files))
                 .child(self.center(view, b, compact))
-                .child(right),
+                .when(!e.collapsed, |r| r.child(right)),
         )
     }
 
@@ -500,7 +477,7 @@ impl Controls<'_, '_> {
             )
     }
 
-    fn center(&self, view: &WorkspaceWindow, b: &Batch, compact: bool) -> Div {
+    fn center(&self, view: &WorkspaceWindow, b: &Batch, _compact: bool) -> Div {
         let Self { id, t, cx, e, .. } = *self;
         let current = b.current();
         let title = if b.items.is_empty() && e.preview.is_none() {
@@ -516,7 +493,7 @@ impl Controls<'_, '_> {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         );
-        if !e.history.ops.is_empty() && !b.locked() {
+        if e.history.depth() != 0 && !b.locked() {
             top = top.child(self.button(
                 if e.original() {
                     tr("看效果")
@@ -537,57 +514,20 @@ impl Controls<'_, '_> {
             ));
         }
         let mut center = col().flex_1().min_w_0().h_full().child(top);
-        if let (Some(p), Some(mut dims)) = (&e.preview, e.size()) {
-            if e.tool == Tool::Crop {
-                dims = e.stage.crop_size(dims);
-            }
-            let original = p.original_size;
-            let mut sizes = format!("{} × {}", dims.0, dims.1);
-            if e.original() {
-                sizes = format!("{} × {}", original.0, original.1);
-            } else if original != dims && !compact {
-                sizes = format!("{} × {}  →  {sizes}", original.0, original.1);
-            }
-            let bytes = e.comparison.as_ref().and_then(|c| c.bytes);
-            let size = bytes.map(|n| {
-                if n >= 1_000_000 {
-                    format!("{:.2} MB", n as f64 / 1e6)
-                } else {
-                    format!("{:.1} KB", n as f64 / 1e3)
-                }
-            });
-            center = center.child(view.edit_stage(id, cx)).child(
-                row()
-                    .flex_none()
-                    .h(px(42.))
-                    .px_3()
-                    .gap_2()
-                    .child(
-                        mono(cx)
-                            .text_size(ui_size(12.))
-                            .truncate()
-                            .flex_1()
-                            .min_w_0()
-                            .child(sizes),
-                    )
-                    .when_some(size, |r, s| {
-                        r.child(
-                            mono(cx)
-                                .text_size(ui_size(12.))
-                                .text_color(t.accent)
-                                .child(s),
-                        )
-                    })
-                    .when(!compact && e.comparison.is_none() && !b.locked(), |r| {
-                        r.child(
-                            div()
-                                .text_size(ui_size(12.))
-                                .text_color(t.muted)
-                                .child(e.tool.hint()),
-                        )
-                    })
-                    .child(self.button(tr("适应"), Action::Fit)),
-            );
+        if e.base.is_some() || e.overview.is_some() {
+            center = center
+                .child(
+                    row()
+                        .id("batch-tool-row")
+                        .flex_none()
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(self.tools(true)),
+                )
+                .child(self.properties())
+                .child(view.edit_stage(id, cx))
+                .child(self.notice())
+                .child(self.status());
         } else if b.items.is_empty() && !e.rendering && e.notice.is_empty() {
             center = center.child(
                 col()
@@ -850,5 +790,6 @@ impl Controls<'_, '_> {
                     .child(tr("重名自动加编号，不覆盖已有文件。")),
             )
             .child(self.output())
+            .child(self.ground())
     }
 }

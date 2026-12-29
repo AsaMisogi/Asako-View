@@ -30,7 +30,7 @@ pub enum Layout {
 pub struct OfficeFile {
     pub layout: Layout,
     signed: bool,
-    source: std::path::PathBuf,
+    source: std::sync::RwLock<std::path::PathBuf>,
     // 独立的压缩包快照。外部覆盖时仍可以从打开时的版本“另存为”，
     // 不将新磁盘文件中的表格、图片和用户正在编辑的旧正文混合。
     snapshot: tempfile::TempPath,
@@ -189,12 +189,21 @@ impl OfficeFile {
                 layout,
                 signed,
                 stamp: original,
-                source: path.into(),
+                source: std::sync::RwLock::new(path.into()),
                 snapshot: snapshot.into_temp_path(),
             },
             text,
         ))
     }
+    /// 文件系统已经完成同目录改名。只改原件比较路径，不重读包、不刷新版本戳，
+    /// 因此签名、打开时的快照及外部修改检测均保持原样。多个视图共享同一 Arc。
+    pub fn rebind_source(&self, old: &Path, new: &Path) {
+        let mut path = self.source.write().unwrap();
+        if path.as_path() == old {
+            *path = new.to_owned();
+        }
+    }
+
     /// 包含数字签名部件的原件只读；此标志不表示证书已经过验证。
     pub fn is_signed(&self) -> bool {
         self.signed
@@ -224,10 +233,11 @@ impl OfficeFile {
         text: &str,
         expected: Option<(u64, SystemTime)>,
     ) -> Result<Self> {
-        let same = target == self.source
+        let source = self.source.read().unwrap();
+        let same = target == *source
             || target
                 .canonicalize()
-                .is_ok_and(|p| self.source.canonicalize().is_ok_and(|s| s == p));
+                .is_ok_and(|p| source.canonicalize().is_ok_and(|s| s == p));
         ensure!(
             !(same && self.signed),
             "原件受数字签名保护，不能覆盖。请按 Ctrl+Shift+S 另存为不含签名的副本"
@@ -307,7 +317,7 @@ impl OfficeFile {
                 Err(e) => return Err(e).context(WriteIssue::InUse),
             }
         }
-        saved.source = target.into();
+        *saved.source.get_mut().unwrap() = target.into();
         Ok(saved)
     }
 }
@@ -321,6 +331,29 @@ impl std::fmt::Display for MissingConverter {
     }
 }
 impl std::error::Error for MissingConverter {}
+
+#[test]
+fn rebind_keeps_snapshot_stamp_and_signature_guard() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for sheet in [false, true] {
+        let ext = if sheet { "xlsx" } else { "docx" };
+        let old = dir.path().join(format!("原件.{ext}"));
+        let new = dir.path().join(format!("新名称.{ext}"));
+        let (source, text) = OfficeFile::blank(sheet)?;
+        let mut book = source.save(&old, &text)?;
+        let snapshot = book.snapshot.to_path_buf();
+        fs::rename(&old, &new)?;
+        book.rebind_source(&old, &new);
+        assert_eq!(book.source.read().unwrap().as_path(), new);
+        assert_eq!(book.snapshot.to_path_buf(), snapshot);
+        assert_eq!(book.stamp, stamp(&new)?);
+        book.signed = true;
+        assert!(book.save(&new, &text).is_err());
+        book.signed = false;
+        book.save(&new, &text)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn saved_stamp_from_stage_and_changed_destination_recovery() -> Result<()> {

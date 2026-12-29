@@ -181,28 +181,22 @@ pub(super) fn jpeg_scaled(
     active: &dyn Fn() -> bool,
     scan: impl FnOnce(u32) -> Option<u32>,
 ) -> Option<Level> {
-    use std::os::windows::ffi::OsStrExt;
     use windows::{
-        Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
-        core::{Interface, PCWSTR},
+        Win32::{Graphics::Imaging::*, System::Com::*},
+        core::Interface,
     };
     active().then_some(())?;
-    let metadata = path.metadata().ok()?;
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     let mid = minimum == crate::PreviewQuality::Mid;
     let file_limit = if mid { MAX_BYTES } else { 12 << 20 };
     if !metadata.is_file() || metadata.len() > file_limit {
         return None;
     }
-    let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let _com = Apartment::enter().ok()?;
     // 只用 Windows 内置 JPEG 解码器的原生降档，不让通用缩放器回退到整图解码。
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let stream = factory.CreateStream().ok()?;
-        stream
-            .InitializeFromFilename(PCWSTR(name.as_ptr()), GENERIC_READ.0)
-            .ok()?;
+        let stream = stream::read_only(file).ok()?;
         let decoder: IWICBitmapDecoder =
             CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER).ok()?;
         decoder
@@ -333,71 +327,137 @@ pub(super) fn jpeg_scaled(
 
 #[cfg(windows)]
 pub(super) fn system(
-    path: &Path,
+    file: File,
     active: &dyn Fn() -> bool,
-    display: Option<&mut DisplaySource>,
+    mut display: Option<&mut DisplaySource>,
     encoded: u64,
     known_orientation: Option<image::metadata::Orientation>,
+    probe: &mut ImageProbe,
 ) -> Result<RgbaImage> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
-        core::PCWSTR,
-    };
-    let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // 不跨线程交付 WIC 对象，像素拷贝前复用内置解码器相同的尺寸检查。
+    use windows::Win32::{Graphics::Imaging::*, System::Com::*};
+    probe.decoder = DecoderSource::Wic;
+    ensure!(active(), "已切换图片");
     let _com = Apartment::enter()?;
+    let stream = stream::read_only(file).context(DecodeStage::Open)?;
+    // 流从逻辑偏移 0 开始，与 Rust 头部预读后的文件指针无关。
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(name.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .context("Windows 无法解码此图片，请检查文件或安装相应图像扩展")?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
+        probe.dimensions = Some((w, h));
+        if let Ok(guid) = frame.GetPixelFormat() {
+            probe.color_type = Some(format!("{guid:?}"));
+        }
         ensure!(active(), "已切换图片");
         let orientation = known_orientation.unwrap_or_else(|| wic_orientation(&frame));
-        let mut display = display;
         if let Some(info) = display.as_deref_mut() {
-            // 内置解码器可能因原始位深已判定为硬分块，不能因 WIC 输出是 RGBA8 改回整图。
+            // 不能因 WIC 输出变成 RGBA8 而把硬分块误降为整图。
+            info.probe = Some(probe.clone());
             info.use_tiles((w, h), encoded, None, orientation)?;
             if info.read_profile && info.profile.is_none() {
                 info.profile = wic_icc_profile(&factory, &frame);
             }
         }
-        ensure!(active(), "已切换图片");
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
+        let formats = [
+            GUID_WICPixelFormat32bppRGBA,
+            GUID_WICPixelFormat32bppBGRA,
+            GUID_WICPixelFormat32bppPBGRA,
+        ];
+        let mut index = 0;
+        let mut source: Option<IWICBitmapSource> = None;
+        // 有的编解码器到首个 CopyPixels 才协商输出格式。只在不支持转换时
+        // 换格式，永不重建解码器；后续条带复用已成功的转换器。
+        let mut read = |y: u32, strip: &mut RgbaImage| -> Result<()> {
+            let rect = WICRect {
+                X: 0,
+                Y: y as i32,
+                Width: w as i32,
+                Height: strip.height() as i32,
+            };
+            loop {
+                ensure!(active(), "已切换图片");
+                let (result, stage) = match source.as_ref() {
+                    None => match WICConvertBitmapSource(&formats[index], &frame) {
+                        Ok(converted) => {
+                            source = Some(converted);
+                            continue;
+                        }
+                        Err(e) => (Err(e), DecodeStage::Convert),
+                    },
+                    Some(src) => (
+                        src.CopyPixels(&rect, w * 4, strip.as_mut()),
+                        DecodeStage::Pixels,
+                    ),
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(e)
+                        if index + 1 < formats.len()
+                            && matches!(
+                                e.code().0 as u32,
+                                0x88982f80 | 0x88982f81 | 0x88982f50 | 0x80004001
+                            ) =>
+                    {
+                        index += 1;
+                        source = None;
+                    }
+                    Err(e) => return Err(anyhow::Error::new(e).context(stage)),
+                }
+            }
+            if index != 0 {
+                for chunk in strip.as_mut().chunks_mut(256 << 10) {
+                    ensure!(active(), "已切换图片");
+                    bgra_to_rgba(chunk, index == 2);
+                }
+            }
+            Ok(())
+        };
         if let Some(info) = display
             && info.plan != DisplayPlan::Full
         {
-            // WIC 对象只由创建它的后台线程使用。严格从上往下读，PNG 等顺序
-            // 解码器不用为每个横向小块重新从文件头扫描；转换成 RGBA 后才分派并行工作。
-            return Pyramid::build(info, (w, h), orientation, active, |y, strip| {
-                ensure!(active(), "已切换图片");
-                let rect = WICRect {
-                    X: 0,
-                    Y: y as i32,
-                    Width: w as i32,
-                    Height: strip.height() as i32,
-                };
-                source
-                    .CopyPixels(&rect, w * 4, strip.as_mut())
-                    .context("无法读取大图像素")?;
-                Ok(())
-            });
+            return Pyramid::build(info, (w, h), orientation, active, read);
         }
         check_size(w, h)?;
+        ensure!(active(), "已切换图片");
         let mut image = RgbaImage::new(w, h);
-        source.CopyPixels(std::ptr::null(), w * 4, image.as_mut())?;
+        read(0, &mut image)?;
         ensure!(active(), "已切换图片");
         Ok(orient::apply(DynamicImage::ImageRgba8(image), orientation))
     }
+}
+
+/// PBGRA 的零 alpha 没有可恢复的色值。半透明通道四舍五入并饱和，
+/// 避免有损编解码器出现颜色值略大于 alpha 时溢出变暗。
+#[cfg(any(windows, test))]
+fn bgra_to_rgba(bytes: &mut [u8], premultiplied: bool) {
+    for p in bytes.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        if premultiplied {
+            let a = u16::from(p[3]);
+            for c in &mut p[..3] {
+                *c = (u16::from(*c) * 255 + a / 2)
+                    .checked_div(a)
+                    .unwrap_or(0)
+                    .min(255) as u8;
+            }
+        }
+    }
+}
+
+#[test]
+fn restore_bgra_channel_order_and_safe_alpha() {
+    let mut p = [30, 20, 10, 128, 9, 9, 9, 0, 255, 1, 0, 128];
+    bgra_to_rgba(&mut p, true);
+    assert_eq!(p, [20, 40, 60, 128, 0, 0, 0, 0, 0, 2, 255, 128]);
+    bgra_to_rgba(&mut p[..4], false);
+    assert_eq!(p[..4], [60, 40, 20, 128]);
 }
 
 #[test]
@@ -437,10 +497,21 @@ fn system_decoder_returns_rgba_on_worker() -> Result<()> {
     let file = dir.path().join("中文 样本.png");
     let original = RgbaImage::from_pixel(3, 8, image::Rgba([1, 2, 3, 123]));
     original.save(&file)?;
-    assert_eq!(original, system(&file, &|| true, None, 0, None)?);
+    let mut probe = probe_file(&file)?;
+    assert_eq!(
+        original,
+        system(File::open(&file)?, &|| true, None, 0, None, &mut probe)?
+    );
     let mut info = DisplaySource::default();
     let o = image::metadata::Orientation::NoTransforms;
-    system(&file, &|| true, Some(&mut info), MAX_BYTES + 1, Some(o))?;
+    system(
+        File::open(&file)?,
+        &|| true,
+        Some(&mut info),
+        MAX_BYTES + 1,
+        Some(o),
+        &mut probe,
+    )?;
     assert_eq!(info.plan, DisplayPlan::HardTiled);
     assert_eq!(
         original,

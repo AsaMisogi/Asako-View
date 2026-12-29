@@ -642,7 +642,6 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 撤销|Ctrl+Z	撤銷|Ctrl+Z	Undo|Ctrl+Z	元に戻す|Ctrl+Z
 重做	重做	Redo	やり直す
 重做|Ctrl+Y	重做|Ctrl+Y	Redo|Ctrl+Y	やり直す|Ctrl+Y
-输入文字后按 Enter	輸入文字後按 Enter	Type text, then Enter	文字を入力し Enter
 放置文字	放置文字	Place text	文字を配置
 导出中  {} / {}	匯出中  {} / {}	Exporting {} / {}	出力中 {} / {}
 正在停止	正在停止	Stopping	停止中
@@ -684,7 +683,6 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 质量  {q}	品質  {q}	Quality  {q}	品質  {q}
 JPEG 透明处填白 · 仅导出静态画面	JPEG 透明處填白 · 僅匯出靜態畫面	JPEG uses white for transparency · Still only	JPEG は透過部を白で補完 · 静止画のみ
 仅导出静态画面 · 不包含原始元数据	僅匯出靜態畫面 · 不包含原始後設資料	Still only · Metadata omitted	静止画のみ · メタデータなし
-拖框裁剪 · 松开应用	拖框裁剪 · 鬆開應用	Drag to crop · Release to apply	範囲をドラッグして離すと切り抜き
 按住左键绘制	按住左鍵繪製	Hold left button to draw	左ボタンを押して描画
 拖动绘制 · Shift 锁定方向	拖曳繪製 · Shift 鎖定方向	Drag to draw · Shift to snap	ドラッグで描画 · Shift で角度固定
 拖动画矩形 · Shift 画正方形	拖曳畫矩形 · Shift 畫正方形	Drag · Shift for a square	ドラッグで四角形 · Shift で正方形
@@ -1085,7 +1083,6 @@ AsakoView › 编辑 · 批量编辑	AsakoView › 編輯 · 批次編輯	AsakoV
 原文件名	原檔名	Original name	元の名前
 可处理 {} 张 · {} 张有问题	可處理 {} 張 · {} 張有問題	{} ready · {} issues	{} 枚処理可能 · {} 枚に問題
 后缀	後綴	Suffix	接尾辞
-在预览上拖框裁剪，所有图片按比例应用。	在預覽上拖曳裁剪，所有圖片按比例套用。	Drag to crop the preview. All images use the same proportions.	プレビューをドラッグして切り抜くと、全画像に同じ比率で適用されます。
 定位文件	顯示檔案	Show file	場所を開く
 对比原图	對照原圖	Show original	元画像
 将原位替换 {} 张图片，不能撤销。仅保留静态像素，原始元数据会丢失。	將原位替換 {} 張圖片，無法復原。僅保留靜態像素，原始中繼資料會遺失。	Replace {} originals permanently? Only still pixels are kept. Original metadata will be lost.	元画像 {} 枚を上書きします。静止画の画素のみを残し、メタデータは失われます。元に戻せません。
@@ -1217,7 +1214,6 @@ ICC 不可用，已显示原始颜色	ICC 無法使用，已顯示原始色彩	I
 展开底栏	展開底欄	Expand bottom bar	下部バーを展開
 所选格式已全部默认使用 AsakoView	所選格式已全部預設使用 AsakoView	AsakoView is the default for all requested formats	選択したすべての形式で AsakoView が既定になりました
 仍需在 Windows 确认 {count} 种格式：{list}	仍需在 Windows 確認 {count} 種格式：{list}	Confirm {count} more formats in Windows: {list}	Windows での確認が必要な形式は残り {count} 件です：{list}
-超大画布支持原图浏览，暂不支持编辑或导出	超大畫布支援原圖瀏覽，暫不支援編輯或匯出	Large canvases support full-resolution viewing, but not editing or export.	大きなキャンバスは原寸表示できますが、編集や書き出しには未対応です
 首页独立成页	首頁獨立成頁	Separate cover page	表紙を単独表示
 双页首页独立成页	雙頁首頁獨立成頁	Double-page: separate cover page	見開きで表紙を単独表示
 点击重试	按一下重試	Retry	再試行
@@ -1852,3 +1848,173 @@ PDF 原件已更改，请重新打开。	PDF 原件已變更，請重新開啟�
 全部还原	全部還原	Reset all	すべて戻す
 橡皮擦	橡皮擦	Eraser	消しゴム
 点击或划过笔迹 · 整笔擦除	點選或劃過筆跡 · 整筆擦除	Tap or drag to erase strokes	クリック・ドラッグで線を消去
+检测格式	偵測格式	Detected format	検出形式
+文件扩展名	副檔名	File extension	拡張子
+未识别	未識別	Unrecognized	不明
+空文件	空白檔案	Empty file	空のファイル
+格式检测	格式偵測	Format detection	形式の検出
+图片头	圖片標頭	Image header	画像ヘッダー
+方向信息	方向資訊	Orientation	向き情報
+像素解码	像素解碼	Pixel decoding	ピクセルのデコード
+像素转换	像素轉換	Pixel conversion	ピクセルの変換
+大图缓存	大圖快取	Large image cache	大画像キャッシュ
+这是网页，请下载图片原件	這是網頁，請下載圖片原檔	This is a web page. Download the original image.	ウェブページです。元の画像をダウンロードしてください
+图片正被其他程序占用	圖片正被其他程式佔用	Another application has locked this image	別のアプリが画像を使用中です
+没有读取图片的权限	沒有讀取圖片的權限	Permission denied when reading the image	画像の読み取り権限がありません
+文件不存在或已移动	檔案不存在或已移動	File missing or moved	ファイルが見つからないか移動されました
+无法读取图片，请检查存储设备	無法讀取圖片，請檢查儲存裝置	Cannot read image. Check the storage device.	画像を読み込めません。ストレージを確認してください
+暂不支持此编码变体	暫不支援此編碼變體	Unsupported encoding variant	未対応のエンコード方式です
+图片数据损坏或不完整	圖片資料損毀或不完整	Damaged or incomplete image data	画像データの破損または欠落
+图片尺寸或解码内存超限	圖片尺寸或解碼記憶體超限	Image size or decoding memory limit exceeded	画像サイズまたはデコードメモリの上限を超えました
+缺少 Windows 图像解码器	缺少 Windows 圖像解碼器	Windows image codec missing	Windows 画像コーデックがありません
+无法识别图片容器	無法識別圖片容器	Unrecognized image container	画像コンテナを認識できません
+不支持此像素格式	不支援此像素格式	Unsupported pixel format	未対応のピクセル形式です
+请在 Photoshop 中启用最大兼容性后重新保存	請在 Photoshop 中啟用最大相容性後重新儲存	Save again with Maximize Compatibility in Photoshop	Photoshop で互換性を優先して保存し直してください
+SVG 含不安全内容	SVG 含不安全內容	Unsafe SVG content	安全でない SVG コンテンツ
+无法转换图片像素或色彩	無法轉換圖片像素或色彩	Cannot convert pixels or colors	ピクセルまたは色を変換できません
+请检查临时目录权限和可用空间	請檢查暫存目錄權限和可用空間	Check temporary folder permissions and free space	一時フォルダーの権限と空き容量を確認してください
+复制诊断信息	複製診斷資訊	Copy diagnostics	診断情報をコピー
+自由旋转	自由旋轉	Free rotation	自由回転
+图层	圖層	Layers	レイヤー
+胶片条	膠片條	Filmstrip	フィルムストリップ
+缩放采样	縮放取樣	Resampling	拡大縮小の補間
+自动（默认）	自動（預設）	Auto (default)	自動（既定）
+邻近（像素锐利）	最近鄰（銳利像素）	Nearest (sharp pixels)	ニアレストネイバー（鮮明）
+双线性	雙線性	Bilinear	バイリニア
+双三次（Catmull-Rom）	雙三次（Catmull-Rom）	Bicubic (Catmull-Rom)	バイキュービック（Catmull-Rom）
+双三次（Mitchell）	雙三次（Mitchell）	Bicubic (Mitchell)	バイキュービック（Mitchell）
+进度条悬停显示缩略图	游標停在進度列時顯示縮圖	Preview thumbnails on progress bar hover	進行バーにカーソルを合わせてサムネイルを表示
+重置为 0°	重設為 0°	Reset to 0°	0° に戻す
+请输入有效角度	請輸入有效角度	Enter a valid angle	有効な角度を入力してください
+方向键 ±0.1° · Shift 吸附 15°	方向鍵 ±0.1° · Shift 吸附 15°	Arrows ±0.1° · Shift snaps to 15°	矢印 ±0.1° · Shift で 15° 刻み
+正常	正常	Normal	通常
+穿透	穿透	Pass through	通過
+正片叠底	色彩增值	Multiply	乗算
+滤色	濾色	Screen	スクリーン
+叠加	覆蓋	Overlay	オーバーレイ
+变暗	變暗	Darken	比較（暗）
+变亮	變亮	Lighten	比較（明）
+颜色减淡	加亮顏色	Color dodge	覆い焼きカラー
+颜色加深	加深顏色	Color burn	焼き込みカラー
+柔光	柔光	Soft light	ソフトライト
+强光	實光	Hard light	ハードライト
+差值	差異化	Difference	差の絶対値
+排除	排除	Exclusion	除外
+其他混合模式	其他混合模式	Other blend mode	その他の描画モード
+全部显示	全部顯示	Show all	すべて表示
+恢复原合成图	還原原始合成圖	Restore original	元の合成画像に戻す
+无法合成这些图层，已保留上一画面	無法合成這些圖層，已保留上一畫面	Cannot composite these layers. Keeping the previous view.	合成できないため、前の画像を表示しています
+正在合成图层…	正在合成圖層…	Compositing layers…	レイヤーを合成中…
+当前为动态合成预览，部分高级特效可切回原合成图	目前為動態合成預覽，部分進階特效可切回原合成圖	Live preview. Restore the original to see advanced effects.	合成プレビューです。一部の高度な効果は元の合成画像で確認できます
+Lanczos3	Lanczos3	Lanczos3	Lanczos3
+重命名文件	重新命名檔案	Rename file	ファイル名を変更
+文件名无效：请去掉特殊字符、末尾的点或空格	檔名無效：請移除特殊字元、結尾的點或空格	Remove special characters, trailing dots or spaces	特殊文字、末尾のピリオドや空白は使えません
+这是系统保留名称，请换一个名称	這是系統保留名稱，請換一個名稱	Reserved system name. Choose another name.	システム予約名です。別の名前を指定してください
+文件正在使用，请关闭占用它的程序后重试	檔案使用中，請關閉使用它的程式後再試	File in use. Close the other app and try again.	ファイルを使用中のアプリを閉じて再試行してください
+完整路径过长，请缩短文件名	完整路徑過長，請縮短檔名	Path too long. Shorten the file name.	パスが長すぎます。ファイル名を短くしてください
+没有重命名权限，请检查文件夹权限	沒有重新命名權限，請檢查資料夾權限	Rename denied. Check folder permissions.	名前を変更できません。フォルダーの権限を確認してください
+重命名失败，请检查文件名与磁盘状态	重新命名失敗，請檢查檔名與磁碟狀態	Rename failed. Check the file name and drive.	名前を変更できません。ファイル名とディスクを確認してください
+请先完成保存、导出或对比操作	請先完成儲存、匯出或比較操作	Finish saving, exporting or comparing first.	保存、書き出しまたは比較を先に完了してください
+目标名称已被打开的文件或已有批注占用	目標名稱已被開啟的檔案或現有註解占用	An open file or existing notes already use that name.	開いているファイルまたは既存の注釈がこの名前を使用中です
+文件已更改，请重新打开后再试	檔案已變更，請重新開啟後再試	File changed. Reopen it and try again.	ファイルが変更されました。開き直してください
+更改扩展名不会转换文件内容	變更副檔名不會轉換檔案內容	Changing the extension won’t convert the file.	拡張子を変更してもファイルの内容は変換されません
+复制完整路径	複製完整路徑	Copy full path	フルパスをコピー
+拍摄位置	拍攝位置	Photo location	撮影場所
+复制坐标	複製座標	Copy coordinates	座標をコピー
+海拔	海拔	Altitude	標高
+拍摄方向	拍攝方向	Direction	撮影方向
+相机	相機	Camera	カメラ
+镜头	鏡頭	Lens	レンズ
+曝光	曝光	Exposure	露出
+焦距	焦距	Focal length	焦点距離
+原始 EXIF	原始 EXIF	Raw EXIF	元の EXIF
+启用在线地图与地名	啟用線上地圖與地名	Enable online map and place names	オンライン地図と地名を有効にする
+开启后将向 OpenStreetMap 请求地图瓦片，并向 Nominatim 发送拍摄坐标查询地名。	開啟後將向 OpenStreetMap 請求地圖圖磚，並向 Nominatim 傳送拍攝座標查詢地名。	Requests tiles from OpenStreetMap and sends photo coordinates to Nominatim for place names.	OpenStreetMap から地図を取得し、地名の検索のため撮影座標を Nominatim に送信します。
+清除地图缓存	清除地圖快取	Clear map cache	地図キャッシュを消去
+地图缓存已清除	地圖快取已清除	Map cache cleared	地図キャッシュを消去しました
+无法清除地图缓存	無法清除地圖快取	Couldn’t clear map cache	地図キャッシュを消去できませんでした
+回到拍摄点	回到拍攝點	Recenter	撮影地点に戻る
+地图暂不可用	地圖暫時無法使用	Map unavailable	地図を表示できません
+地名暂不可用	地名暫時無法使用	Place name unavailable	地名を取得できません
+真北	真北	True north	真北
+磁北	磁北	Magnetic north	磁北
+© OpenStreetMap contributors	© OpenStreetMap contributors	© OpenStreetMap contributors	© OpenStreetMap contributors
+{} 项贴图、粘贴或像素移动仅用于当前图片，不会复制到其他图片。	{} 項貼圖、貼上或像素移動僅用於目前圖片，不會複製到其他圖片。	{} bitmap, paste or move edits stay on their source image.	貼り付けやピクセル移動など {} 件は元の画像だけに適用されます。
+上移图层	上移圖層	Move layer up	レイヤーを上へ
+下移图层	下移圖層	Move layer down	レイヤーを下へ
+不透明度	不透明度	Opacity	不透明度
+亮度	亮度	Brightness	明るさ
+使用当前色	使用目前顏色	Use current color	現在の色を使用
+内距	內距	Inset	内側の余白
+内边框	內框	Inner border	内枠
+切换侧栏	切換側欄	Toggle sidebar	サイドバーを切り替え
+切换显隐	切換顯示	Toggle visibility	表示を切り替え
+删除图层	刪除圖層	Delete layer	レイヤーを削除
+删除选区	刪除選取範圍	Clear pixels	選択範囲を消去
+区域效果	區域效果	Area effects	部分効果
+原像素就绪	原始像素就緒	Full source	原寸データ
+原图	原圖	Original	元画像
+取消|Esc	取消|Esc	Cancel|Esc	キャンセル|Esc
+取消选区	取消選取	Deselect	選択を解除
+合并可见层	合併可見圖層	Sample visible	表示レイヤーを統合
+吸管	滴管	Eyedropper	スポイト
+图层已锁定	圖層已鎖定	Layer locked	レイヤーはロックされています
+块大小	區塊大小	Block size	ブロック幅
+填充	填滿	Fill	塗り
+复制合并图	複製合併圖	Copy merged to layer	統合して複製
+复制图层	複製圖層	Duplicate layer	レイヤーを複製
+复制当前层	複製目前圖層	Copy to layer	選択部分を複製
+字号	字級	Size	サイズ
+字重	字重	Weight	太さ
+实色遮挡	純色遮蓋	Redact	塗りつぶし
+导出副本	匯出副本	Export copy	コピーを書き出す
+局部擦除	局部擦除	Pixels	ピクセル消去
+居中对齐	置中對齊	Center	中央揃え
+形状	形狀	Shapes	シェイプ
+扩画底色	擴展畫布底色	Canvas fill	拡張部分の背景色
+拉平	拉直	Straighten	傾き補正
+拖动所选图层 · 空格拖动画布	拖曳所選圖層 · 空白鍵拖曳畫布	Drag the selected layer · Space + drag to pan	選択レイヤーをドラッグ · スペース＋ドラッグで画面移動
+拖框或使用选区预览效果	拖框或使用選取範圍預覽效果	Drag a box or use a selection to preview	ドラッグまたは選択範囲でプレビュー
+按住 Alt 临时取色	按住 Alt 暫時取色	Hold Alt to sample a color	Alt を押しながら色を取得
+描边	描邊	Stroke	線
+整图边框	整張圖片加框	Frame image	画像全体に枠
+整笔删除	整筆刪除	Entire stroke	ストローク全体
+新建绘制层	新增繪圖圖層	New paint layer	描画レイヤーを追加
+新建调色层	新增調色圖層	New adjustment layer	調整レイヤーを追加
+框选	框選	Marquee	範囲選択
+横竖互换	直橫互換	Swap orientation	縦横を入れ替え
+正在细化…	正在細化…	Rendering…	描画中…
+直径	直徑	Diameter	直径
+硬度	硬度	Hardness	硬さ
+移动	移動	Move	移動
+移动选区像素	移動選取像素	Move pixels	選択ピクセルを移動
+线宽	線寬	Width	線幅
+绘制层	繪圖圖層	Paint	描画
+编辑图层	編輯圖層	Edit layers	レイヤー編集
+自动内切	自動內切	Auto-trim	自動内接
+自定义	自訂	Custom	カスタム
+自由	自由	Free	自由
+色温	色溫	Temperature	色温度
+行距	行距	Leading	行間
+裁剪与拉平	裁切與拉直	Crop & straighten	切り抜きと傾き補正
+裁至选区	裁至選取範圍	Crop to selection	選択範囲で切り抜く
+解锁图层	解鎖圖層	Unlock layer	ロックを解除
+请先应用或取消当前编辑	請先套用或取消目前編輯	Apply or cancel the current edit first.	現在の編集を適用またはキャンセルしてください。
+请先选择调色层	請先選擇調色圖層	Select an adjustment layer first.	調整レイヤーを選択してください。
+请输入有效数值	請輸入有效數值	Enter a valid number.	有効な数値を入力してください。
+请输入比例，例如 5:4	請輸入比例，例如 5:4	Enter a ratio such as 5:4.	5:4 のように比率を入力してください。
+请选择绘制层、贴图层或解锁的背景层	請選擇繪圖圖層、貼圖圖層或已解鎖的背景	Select a paint or bitmap layer, or unlock the background.	描画・ビットマップレイヤーを選ぶか、背景のロックを解除してください。
+调色层	調色圖層	Adjustment	色調補正
+选区副本	選取範圍副本	Selection copy	選択範囲のコピー
+透明	透明	Transparent	透明
+锁定图层	鎖定圖層	Lock layer	レイヤーをロック
+饱和度	飽和度	Saturation	彩度
+另存为	另存為	Save as	名前を付けて保存
+极细	極細	Thin	極細
+纤细	纖細	Extra light	特細
+细体	細體	Light	細字
+常规	標準	Regular	標準
+中黑	中黑	Medium	中太
+半粗	半粗	Semibold	やや太い
+特粗	特粗	Extra bold	特太
+超黑	超黑	Black	極太

@@ -202,6 +202,19 @@ pub enum ColorTarget {
     Profile(PathBuf),
 }
 
+/// 图像显示采样，与文件解码、编辑导出分开。Auto 沿用宿主的原有缩放策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureSamplingMode {
+    #[default]
+    Auto,
+    Nearest,
+    Bilinear,
+    CatmullRom,
+    Mitchell,
+    Lanczos3,
+}
+
 /// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -223,6 +236,14 @@ pub struct PicturePrefs {
     #[serde(default = "yes")]
     pub cover_page: bool,
     pub minimap: bool,
+    /// 进度条悬停时显示缩略图，不影响胶片条是否展开。
+    #[serde(default = "yes")]
+    pub hover_thumbnail: bool,
+    #[serde(default = "PictureSamplingMode::default")]
+    pub sampling: PictureSamplingMode,
+    /// 仅在用户明确授权后可联网获取地图和地名；旧配置一律从关闭开始。
+    #[serde(default = "bool::default")]
+    pub map_online_enabled: bool,
     pub keys: [String; 4],
     pub wheel: String,
     pub zoom_wheel: String,
@@ -245,6 +266,9 @@ impl Default for PicturePrefs {
             order: SpreadOrder::LeftToRight,
             cover_page: true,
             minimap: true,
+            hover_thumbnail: true,
+            sampling: PictureSamplingMode::Auto,
+            map_online_enabled: false,
             keys: ["left", "right", "up", "down"].map(String::from),
             wheel: "ctrl+wheel".into(),
             zoom_wheel: "wheel".into(),
@@ -564,7 +588,7 @@ impl Default for WindowPrefs {
             scroll_mode: Default::default(),
             // 旧配置以 0 表示无缝拼接（没有独立开关），不能把已存的 0 当作缺省值迁移。
             page_gap: 12.,
-            theme_id: "paper".into(),
+            theme_id: "obsidian".into(),
             theme_before_mod: None,
             follow_system_theme: true,
             dark_mode: Some(false),
@@ -978,12 +1002,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("settings.toml");
         assert!(AppConfig::load(&path)?.follow_system_theme);
+        assert_eq!(AppConfig::load(&path)?.theme_id, "obsidian");
         assert!(WindowPrefs::workspace().follow_system_theme);
         std::fs::write(
             &path,
             "theme_id='paper'\n[[workspaces]]\nname='W'\npaths=[]\n[workspaces.prefs]\ntheme_id='matcha-paper'",
         )?;
         let mut c = AppConfig::load(&path)?;
+        assert_eq!(c.theme_id, "paper");
         assert!(!c.follow_system_theme);
         assert!(!c.prefs(Some("W")).follow_system_theme);
         c.follow_system_theme = true;
@@ -1031,7 +1057,7 @@ mod tests {
         c.content_font_size = 22.;
         c.prefs_mut(Some("读书")).reset(true);
         assert_eq!(c.content_font_size, 22.);
-        assert_eq!(c.workspaces[0].prefs.theme_id, "paper");
+        assert_eq!(c.workspaces[0].prefs.theme_id, "obsidian");
         assert_eq!(c.workspaces[0].prefs.last_session.files, g.paths);
         c.ordinary.reset(false);
         assert!(!c.keep_open_files);

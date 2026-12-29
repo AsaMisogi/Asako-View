@@ -56,7 +56,10 @@ pub(super) fn parse(
     } else {
         input.take(LIMIT + 1).read_to_string(&mut xml)?;
     }
-    ensure!(xml.len() <= LIMIT as usize, "SVG 解压后超过 32 MiB");
+    ensure!(
+        xml.len() <= LIMIT as usize,
+        super::Failure(super::DecodeKind::Limit, "SVG 解压后超过 32 MiB")
+    );
     let doc = Document::parse_with_options(
         &xml,
         ParsingOptions {
@@ -76,7 +79,7 @@ pub(super) fn parse(
                     .name()
                     .get(..2)
                     .is_some_and(|p| p.eq_ignore_ascii_case("on"))),
-            "SVG 不支持脚本或事件"
+            super::Failure(super::DecodeKind::UnsafeSvg, "SVG 不支持脚本或事件")
         );
         text |= tag == "text";
     }

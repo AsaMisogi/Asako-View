@@ -38,9 +38,9 @@ pub enum Index {
 pub struct Family {
     pub(crate) name: String,
     pub(crate) label: String,
-    key: String,
+    pub(crate) key: String,
 }
-fn key(s: &str) -> String {
+pub(crate) fn key(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')

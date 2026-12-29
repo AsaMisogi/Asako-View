@@ -102,12 +102,17 @@ pub(super) fn contiguous(
     let len = decoder.total_bytes();
     ensure!(
         len > 0 && len <= 2u64 << 30,
-        "此编码需要一次解码超过 2 GiB 的像素，暂不支持"
+        super::Failure(
+            super::DecodeKind::Limit,
+            "此编码需要一次解码超过 2 GiB 的像素，暂不支持"
+        )
     );
     ensure!(active(), "已切换图片");
     let mut data =
         memmap2::MmapMut::map_anon(usize::try_from(len)?).context("无法分配连续解码区")?;
-    decoder.read_image(&mut data).context("图片像素解码失败")?;
+    decoder
+        .read_image(&mut data)
+        .context(super::DecodeStage::Pixels)?;
     let stride = w as usize * kind.bytes_per_pixel() as usize;
     Pyramid::build(display, (w, h), orientation, active, |top, strip| {
         ensure!(active(), "已切换图片");
@@ -118,7 +123,7 @@ pub(super) fn contiguous(
         let step = 65536 * kind.bytes_per_pixel() as usize;
         for (src, dst) in rows.chunks(step).zip(strip.as_mut().chunks_mut(256 << 10)) {
             ensure!(active(), "已切换图片");
-            convert_block(kind, src, dst)?;
+            convert_block(kind, src, dst).context(super::DecodeStage::Convert)?;
         }
         Ok(())
     })
@@ -179,6 +184,7 @@ fn convert_block(kind: image::ColorType, src: &[u8], dst: &mut [u8]) -> Result<(
 
 /// 块按行优先连续编号。层数和步长都是 2 的幂，末尾的奇数行列不丢弃。
 pub struct Pyramid {
+    probe: Option<super::ImageProbe>,
     plan: DisplayPlan,
     width: u32,
     height: u32,
@@ -272,7 +278,7 @@ impl Pyramid {
         let (w, h) = size;
         ensure!(
             w > 0 && h > 0 && w.max(h) <= 300_000,
-            "大图尺寸无效：{w} × {h}"
+            super::Failure(super::DecodeKind::Limit, "大图尺寸无效或超限")
         );
         // 概览不挤占整份额度，给条带、减半层与转向留余量。不能为了小预算
         // 把首张快览也降清：至少容纳 2300²，额外细节照常由无损块提供。
@@ -307,6 +313,7 @@ impl Pyramid {
             band /= 2;
         }
         let mut data = Self {
+            probe: display.probe.clone(),
             plan: display.plan,
             width: w,
             height: h,
@@ -342,7 +349,11 @@ impl Pyramid {
                 );
                 for bytes in chunks {
                     ensure!(active(), "已切换图片");
-                    layer.push(data.store.insert(bytes, memory)?);
+                    layer.push(
+                        data.store
+                            .insert(bytes, memory)
+                            .context(super::DecodeStage::Cache)?,
+                    );
                 }
             }
             let pos = (top / scale) as usize * pitch;
@@ -399,12 +410,19 @@ impl Pyramid {
                 let left = i * BLOCK;
                 let width = BLOCK.min(w - left);
                 let index = (j * w.div_ceil(BLOCK) + i) as usize;
-                if !self.store.read(
-                    &chunks[index],
-                    &mut input,
-                    &mut buf[..(width * height * 4) as usize],
-                    &active,
-                )? {
+                if !self
+                    .store
+                    .read(
+                        &chunks[index],
+                        &mut input,
+                        &mut buf[..(width * height * 4) as usize],
+                        &active,
+                    )
+                    .map_err(|e| match &self.probe {
+                        Some(p) => super::diagnosis::annotate(e, p, super::DecodeStage::Cache),
+                        None => e.context(super::DecodeStage::Cache),
+                    })?
+                {
                     return Ok(None);
                 }
                 let start = left.max(x);

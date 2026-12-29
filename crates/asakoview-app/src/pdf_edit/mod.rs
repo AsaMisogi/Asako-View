@@ -96,6 +96,40 @@ pub struct PdfEditSession {
     page_range: String,
 }
 impl PdfEditSession {
+    /// 导入页可在原页、克隆源、撤销与重做两边出现。仅迁移引用，不使编辑历史变脏。
+    pub(crate) fn rename_source(&mut self, key: &Path, new: &Path) {
+        if file_key(&self.original.path) == key {
+            Arc::make_mut(&mut self.original).path = new.into();
+        }
+        let update = |src: &mut PageSource| {
+            if let PageSource::ImportedPdf { path, .. } | PageSource::ImportedImage { path, .. } =
+                src
+                && file_key(path) == key
+            {
+                *path = new.into();
+            }
+        };
+        let s = Arc::make_mut(&mut self.snapshot);
+        for slot in &mut s.pages {
+            update(&mut slot.source);
+        }
+        for src in s.clone_sources.values_mut() {
+            update(src);
+        }
+        for edit in self.history.edits_mut() {
+            for change in [&mut edit.before, &mut edit.after] {
+                if let Change::Pages(span) = change {
+                    for (slot, source, _) in &mut span.slots {
+                        update(&mut slot.source);
+                        if let Some(src) = source {
+                            update(src);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn new(
         meta: Arc<DocumentMetadata>,
         stamp: storage::Version,

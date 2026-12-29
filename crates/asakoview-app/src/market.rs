@@ -2,7 +2,7 @@
 //! 安装时重新核对实际内容，禁用标识随目录一起发布，绝不运行安装脚本。
 mod catalog;
 mod discovery;
-mod net;
+pub(crate) mod net;
 mod package;
 mod proxy;
 mod upgrade;

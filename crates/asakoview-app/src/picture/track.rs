@@ -64,6 +64,8 @@ pub(crate) struct Tracks {
     target: Option<(TabId, usize)>,
     x: Pixels,
     inside: bool,
+    moving_right: bool,
+    page: Option<(TabId, usize, bool)>,
     heat: anim::Tween,
     press: anim::Tween,
     pub(crate) hint: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -73,14 +75,23 @@ impl Tracks {
         self.measured[slot].get()
     }
     pub(super) fn point(&mut self, id: TabId, slot: usize, x: Pixels) {
+        if self.x != x {
+            self.moving_right = x > self.x;
+        }
         self.target = Some((id, slot));
         self.x = x;
         self.inside = true;
+    }
+    pub(super) fn hover_page(&self, id: TabId) -> Option<(usize, bool)> {
+        self.page
+            .filter(|(owner, _, _)| *owner == id)
+            .map(|(_, i, forward)| (i, forward))
     }
     pub(crate) fn leave(&mut self) {
         self.inside = false;
     }
     pub(crate) fn reset(&mut self) {
+        self.page = None;
         self.target = None;
         self.inside = false;
         self.heat = Default::default();
@@ -161,6 +172,20 @@ impl WorkspaceWindow {
                     tracks.reset();
                 }
             }
+        }
+        // 复用上次实测的轨道，在下一帧布局之前派工。不改变 index、strip 或 Turns。
+        tracks.page = None;
+        if let Some((id, 0)) = tracks.target
+            && (tracks.inside || pressed)
+            && let Some(p) = picture
+            && p.prefs.hover_thumbnail
+            && let Some(g) = tracks.geometry(0)
+        {
+            tracks.page = Some((
+                id,
+                g.index(tracks.x, p.files.len(), p.right_to_left()),
+                tracks.moving_right != p.right_to_left(),
+            ));
         }
         for cell in &tracks.measured {
             cell.set(None);
@@ -330,7 +355,12 @@ impl WorkspaceWindow {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (tab, slot) = self.tracks.target?;
-        let alpha = self.tracks.heat.value();
+        // 页码从移入首帧就可读，退出时沿用原有淡出曲线。
+        let alpha = if self.tracks.inside {
+            1.
+        } else {
+            self.tracks.heat.value()
+        };
         if tab != id || alpha <= 0. {
             return None;
         }
@@ -342,7 +372,10 @@ impl WorkspaceWindow {
         let font_px = 12.5 * prefs(cx).ui_font_scale;
         let pane = self.split.as_ref().and_then(|s| s.viewport(id));
         let left = px(self.chrome.content.x + 8.);
-        let right = px(self.chrome.right() + 8.);
+        let layer_inset = pane.map_or(px(0.), |b| {
+            px(pic(cx, id).layer_width(b.size.width.into(), false))
+        });
+        let right = px(self.chrome.right() + self.chrome.reader.layers + 8.);
         // canvas 直接画，不创建遮挡层、tooltip 延时或鼠标命中框。
         Some(
             gpui::canvas(
@@ -374,7 +407,7 @@ impl WorkspaceWindow {
                     };
                     let screen = w.viewport_size();
                     let mut safe = pane.map_or((left, screen.width - right), |b| {
-                        (b.left() + px(8.), b.right() - px(8.))
+                        (b.left() + px(8.), b.right() - layer_inset - px(8.))
                     });
                     if safe.1 - safe.0 < px(44.) {
                         safe = (px(2.), screen.width - px(2.));
@@ -408,13 +441,28 @@ impl WorkspaceWindow {
                         let factor = (available - px(10.)).max(px(1.)) / line.width;
                         line = shape(&text, font_px * factor);
                     }
+                    let text_h = px(font_px + 13.).min(screen.height);
+                    let rtl = p.right_to_left();
+                    let at = g.index(x, p.files.len(), rtl);
+                    let count = if show_thumbnail(slot, p.prefs.hover_thumbnail) {
+                        p.group(at).len()
+                    } else {
+                        0
+                    };
+                    let preview_h = if count > 0 {
+                        px(96.).min((g.track.top() - text_h - px(14.)).max(px(0.)))
+                    } else {
+                        px(0.)
+                    };
                     let extent = size(
-                        (line.width + px(18.)).min(available),
-                        px(font_px + 13.).min(screen.height),
+                        (line.width + px(18.))
+                            .max(px(count as f32 * 112. + 8.))
+                            .min(available),
+                        text_h + preview_h,
                     );
                     let b = g.place(x, screen, safe, extent);
                     hint.set(Some(b));
-                    let radius = extent.height / 2.;
+                    let radius = if count > 0 { px(11.) } else { text_h / 2. };
                     w.paint_drop_shadows(
                         b,
                         radius.into(),
@@ -432,8 +480,19 @@ impl WorkspaceWindow {
                             .border_color(t.line)
                             .corner_radii(radius),
                     );
-                    let origin = point(b.center().x - line.width / 2., b.top());
-                    let _ = line.paint(origin, extent.height, gpui::TextAlign::Left, None, w, cx);
+                    if count > 0 && preview_h > px(12.) && extent.width > px(32.) {
+                        let slot = (extent.width - px(8.)) / count as f32;
+                        for k in 0..count {
+                            let i = at + if rtl { count - 1 - k } else { k };
+                            let tile = Bounds::new(
+                                b.origin + point(px(6.) + slot * k as f32, px(6.)),
+                                size(slot - px(4.), preview_h - px(6.)),
+                            );
+                            thumb_service::paint(id, i, tile, w, cx, t);
+                        }
+                    }
+                    let origin = point(b.center().x - line.width / 2., b.top() + preview_h);
+                    let _ = line.paint(origin, text_h, gpui::TextAlign::Left, None, w, cx);
                 },
             )
             .absolute()
@@ -443,6 +502,16 @@ impl WorkspaceWindow {
     }
 }
 
+fn show_thumbnail(slot: usize, enabled: bool) -> bool {
+    slot == 0 && enabled
+}
+#[test]
+fn thumbnail_is_opt_out_and_never_for_animation_tracks() {
+    assert!(show_thumbnail(0, PicturePrefs::default().hover_thumbnail));
+    assert!(!show_thumbnail(0, false));
+    assert!(!show_thumbnail(1, true));
+    assert!(!show_thumbnail(2, true));
+}
 #[cfg(test)]
 mod tests {
     use super::*;

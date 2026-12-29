@@ -284,3 +284,107 @@ fn encode(src: RgbaImage, encoding: Encoding, writer: impl Write + std::io::Seek
     out.flush()?;
     Ok(())
 }
+
+/// 文档已持有只读原图/金字塔，不再次打开源路径。分配输出前先检查编码器自身的边长上限。
+fn render_for_codec(
+    doc: &doc::EditDocument,
+    source: &doc::EditSource,
+    enc: Encoding,
+) -> Result<RgbaImage> {
+    let (w, h) = doc.composition.transform(doc.dimensions())?.output_size;
+    match enc.format {
+        Format::WebP => ensure!(
+            w.max(h) <= 16383,
+            "WebP 单边最多 16383 像素，请裁剪或改用 PNG"
+        ),
+        Format::Jpeg => {
+            ensure!(
+                w.max(h) <= 65535,
+                "JPEG 单边最多 65535 像素，请裁剪或改用 PNG"
+            );
+            ensure!(enc.quality.is_some(), "请选择 JPEG 质量");
+        }
+        _ => {}
+    }
+    compose::render_document(doc, source)
+}
+
+/// 输出新副本，复用旧编码器与同目录原子提交语义。原件覆盖仍需走有版本校验的入口。
+pub fn export_document(
+    doc: &doc::EditDocument,
+    source: &doc::EditSource,
+    destination: &Path,
+    encoding: Encoding,
+) -> Result<PathBuf> {
+    let mut target = destination.to_owned();
+    if target.extension().is_none() {
+        target.set_extension(encoding.format.extension());
+    }
+    ensure!(
+        encoding.format.accepts(&target),
+        "扩展名与格式不符，请使用 .{}",
+        encoding.format.extension()
+    );
+    ensure!(
+        !target.try_exists()?,
+        asakoview_core::FileIssue::ImageExists(target)
+    );
+    let pixels = render_for_codec(doc, source, encoding)?;
+    let mut staged = tempfile::NamedTempFile::new_in(target.parent().context("输出目录无效")?)?;
+    encode(pixels, encoding, staged.as_file_mut())?;
+    staged.as_file_mut().sync_all()?;
+    staged
+        .persist_noclobber(&target)
+        .map_err(|e| e.error)
+        .context("副本未提交，请检查重名或目录权限")?;
+    Ok(target)
+}
+
+/// 内存编码后原尺寸回读，保留所有像素供 1:1 检查；不创建临时文件或缩略图。
+pub fn proof_document_full(
+    doc: &doc::EditDocument,
+    source: &doc::EditSource,
+    encoding: Encoding,
+) -> Result<(RgbaImage, u64)> {
+    let mut bytes = Vec::new();
+    encode(
+        render_for_codec(doc, source, encoding)?,
+        encoding,
+        std::io::Cursor::new(&mut bytes),
+    )?;
+    Ok((
+        image::load_from_memory(&bytes)?.into_rgba8(),
+        bytes.len() as u64,
+    ))
+}
+
+/// 图层版原位覆盖。和旧版一样没有独立的目标路径参数；由调用方在确认后传入
+/// 该行的冻结版本。即便使用已解码像素，编码前后也要复核文件及格式。
+pub fn overwrite_document(
+    path: &Path,
+    expected: SourceStamp,
+    doc: &doc::EditDocument,
+    source: &doc::EditSource,
+    encoding: Encoding,
+) -> Result<PathBuf> {
+    ensure!(
+        overwrite_format(path, expected)? == encoding.format,
+        "不能改变原图格式"
+    );
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().context("无效的输出目录")?)?;
+    encode(
+        render_for_codec(doc, source, encoding)?,
+        encoding,
+        staged.as_file_mut(),
+    )?;
+    staged.as_file_mut().sync_all()?;
+    ensure!(
+        overwrite_format(path, expected)? == encoding.format,
+        "编码期间原件有变，已取消覆盖"
+    );
+    staged
+        .persist(path)
+        .map_err(|e| e.error)
+        .context("原图未替换，请检查权限或占用")?;
+    Ok(path.to_owned())
+}

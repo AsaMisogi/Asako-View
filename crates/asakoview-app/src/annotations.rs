@@ -18,16 +18,29 @@ use std::{
 struct Change {
     generation: u64,
     book: PathBuf,
-    layer: NativeLayer,
+    action: BookAction,
+}
+enum BookAction {
     // None 仅更新写回基线。复合操作整批入队，避免写者只落盘一半。
-    edit: Option<Edit<Vec<LocalMark>>>,
+    Update(NativeLayer, Option<Edit<Vec<LocalMark>>>),
+    Rename(PathBuf),
 }
 impl Change {
     fn apply(self, mirror: &mut Notebook) {
-        if let Some(edit) = self.edit {
-            edit.apply(mirror.books.entry(self.book.clone()).or_default());
+        match self.action {
+            BookAction::Rename(to) => {
+                // 同一队列按序重放，前台已对同一份键集合完成冲突检查。
+                mirror
+                    .move_book(&self.book, &to)
+                    .expect("写者与前台标注键同步");
+            }
+            BookAction::Update(layer, edit) => {
+                if let Some(edit) = edit {
+                    edit.apply(mirror.books.entry(self.book.clone()).or_default());
+                }
+                mirror.layers.insert(self.book, layer);
+            }
         }
-        mirror.layers.insert(self.book, self.layer);
     }
 }
 #[derive(Default)]
@@ -302,17 +315,35 @@ impl Notes {
         }
     }
     fn enqueue(&mut self, path: &Path, edit: Option<Edit<Vec<LocalMark>>>) -> anyhow::Result<()> {
+        self.send_change(
+            path.into(),
+            BookAction::Update(self.notebook.layers[path].clone(), edit),
+        )
+    }
+    fn send_change(&mut self, book: PathBuf, action: BookAction) -> anyhow::Result<()> {
         self.queued += 1;
         if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
             tx.send(Some(Change {
                 generation: self.queued,
-                book: path.to_owned(),
-                edit,
-                layer: self.notebook.layers[path].clone(),
+                book,
+                action,
             }))
             .map_err(|_| anyhow::anyhow!(tr("本地标注写入线程已停止")))?;
         }
         Ok(())
+    }
+    pub(crate) fn book_key(&self, key: &Path) -> Option<PathBuf> {
+        self.notebook
+            .books
+            .keys()
+            .chain(self.notebook.layers.keys())
+            .find(|p| file_key(p) == key)
+            .cloned()
+    }
+
+    pub(crate) fn rename_book(&mut self, old: PathBuf, new: PathBuf) -> anyhow::Result<()> {
+        self.notebook.move_book(&old, &new)?;
+        self.send_change(old, BookAction::Rename(new))
     }
     pub fn close(&mut self, id: DocumentId) {
         self.edits.remove(&id);
@@ -1455,6 +1486,26 @@ mod persistence {
                 },
             }),
         )
+    }
+
+    #[test]
+    fn rename_between_queued_edits_keeps_both_marks() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("annotations.toml");
+        let mut notes = Notes::load(path.clone());
+        let mut s = test_session();
+        add(&mut notes, &s)?;
+        let old = s.meta.path.clone();
+        let new = PathBuf::from("改名.pdf");
+        notes.rename_book(old.clone(), new.clone())?;
+        Arc::make_mut(&mut s.meta).path = new.clone();
+        add(&mut notes, &s)?;
+        notes.shutdown();
+        let disk = Notebook::load(&path)?;
+        assert_eq!(disk.books[&new].len(), 2);
+        assert!(!disk.books.contains_key(&old) && !disk.layers.contains_key(&old));
+        assert_eq!(disk, notes.notebook);
+        Ok(())
     }
 
     #[test]

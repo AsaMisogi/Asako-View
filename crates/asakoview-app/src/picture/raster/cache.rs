@@ -142,7 +142,13 @@ pub(super) fn forget_tab(id: TabId, cx: &mut App) {
         cache.forget(|key| key.0 == id).release(cx);
     }
 }
+pub(in crate::picture) fn forget_path(key: &Path, cx: &mut App) {
+    if let Some(cache) = state(cx).picture_cache.as_deref_mut() {
+        cache.forget(|k| file_key(&k.1) == key).release(cx);
+    }
+}
 pub(in crate::picture) fn written(path: &Path, cx: &mut App) {
+    thumb_service::invalidate(None, path, cx);
     // 写回可能影响另一个窗口的当前页、预读和已读帧。撤销在途任务以免旧戳回填。
     if let Some(cache) = state(cx).picture_cache.as_deref_mut() {
         cache.forget(|key| key.1 == path).release(cx);
@@ -207,6 +213,7 @@ pub(super) fn take(id: TabId, path: &Path, cx: &mut App) -> Option<Asset> {
     Some(a)
 }
 pub(super) fn store(id: TabId, path: PathBuf, mut a: Asset, cx: &mut App) {
+    a.drop_layers(cx);
     a.visible.store(false, Ordering::Relaxed);
     a.loading = None;
     a.waiting = false;
@@ -225,7 +232,7 @@ pub(super) fn store(id: TabId, path: PathBuf, mut a: Asset, cx: &mut App) {
         }
     }
     // 预读的 APNG/WebP 等可能尚未做动图探测，不能因首帧清晰就永远停在第一帧。
-    if a.unchecked_animation(&path) {
+    if a.unchecked_animation() {
         a.frame_only = false;
     }
     let double = pic(cx, id).double();

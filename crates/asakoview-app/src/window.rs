@@ -42,6 +42,8 @@ pub enum Preference {
     RotationZoom,
     FileZoom,
     FitMargin,
+    HoverThumbnail,
+    OnlineMap,
 }
 impl AppState {
     /// 普通切换、还原默认值和导入备份共用此入口。更新状态保留语义，在绘制时翻译。
@@ -100,6 +102,16 @@ impl Preference {
                 a.config
                     .set_leaf(name, "pictures.keep_file_zoom", !c.pictures.keep_file_zoom)?
             }
+            Self::OnlineMap => a.config.set_leaf(
+                name,
+                "pictures.map_online_enabled",
+                !c.pictures.map_online_enabled,
+            )?,
+            Self::HoverThumbnail => a.config.set_leaf(
+                name,
+                "pictures.hover_thumbnail",
+                !c.pictures.hover_thumbnail,
+            )?,
             Self::FitMargin => {
                 // 只覆盖留白这一项；母版上的变更由 set_leaf 同步给仍跟随它的所有窗口。
                 let value = !c.pictures.fit_margin;
@@ -305,6 +317,7 @@ pub enum Cmd {
     Topmost,
     WebSearch,
     SvgPreview,
+    RenameFile,
     PictureEdit,
     PictureExternal,
     PickImageEditor,
@@ -466,6 +479,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    Rename,
     AllTabs,
     Group(tabbar::model::GroupId),
     Favorites,
@@ -475,7 +489,7 @@ pub enum Modal {
     Trial,
     PictureMenu(picture::Tool, Pixels),
     PdfPanel(pdf_edit::Menu),
-    PictureText,
+    PictureParam,
     BatchName(picture::NameField),
     EncodingMenu(EncodingMode),
     FileMenu,
@@ -722,6 +736,9 @@ pub struct WorkspaceWindow {
     pub pdf_menu_x: Option<f32>,
     pub note_owner: Option<(TabId, DocumentId)>,
     pub field: Field,
+    pub(crate) rename: Option<rename::Draft>,
+    pub(crate) tree_focus: Option<TabId>,
+    pub(crate) photo_map: Option<picture::map::View>,
     pub choice: usize,
     pub drag: Option<Drag>,
     pub drag_button: MouseButton,
@@ -741,6 +758,7 @@ pub struct WorkspaceWindow {
     pub transferring: Option<TabId>,
     pub hud_state: overlays::HudState,
     pub tracks: picture::Tracks,
+    pub dial: picture::rotate_dial::DragState,
     pub encoding_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub theme_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub view_anchor: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -1270,6 +1288,9 @@ fn build_view(
             pdf_menu_x: None,
             note_owner: None,
             field: Default::default(),
+            rename: None,
+            tree_focus: None,
+            photo_map: None,
             choice: 0,
             drag: None,
             drag_button: MouseButton::Left,
@@ -1293,6 +1314,7 @@ fn build_view(
             transferring: None,
             hud_state: Default::default(),
             tracks: Default::default(),
+            dial: Default::default(),
             encoding_anchor: Default::default(),
             theme_anchor: Default::default(),
             view_anchor: Default::default(),
@@ -1398,7 +1420,10 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading()
             && let Some(p) = tab_mut(cx, id).picture_mut()
         {
-            p.capture_picture_hit(e.position);
+            if !p.capture_picture_hit(e.position) {
+                cx.stop_propagation();
+                return;
+            }
         }
         let id = self.nav.reading();
         let path = id.and_then(|id| {
@@ -2008,6 +2033,10 @@ impl WorkspaceWindow {
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
         self.extensions.immersive = None;
+        self.tree_focus = None;
+        if let Some(s) = tab_mut(cx, id).text_mut() {
+            s.structured.cell_focus = false;
+        }
         // 切签前先唤醒目标，避免休眠旧签时恰好挤掉目标纹理。
         picture::resume(id, cx);
         self.opening.activate(id, w, cx);
@@ -2314,7 +2343,11 @@ impl WorkspaceWindow {
                 | Cmd::PictureEdit
                 | Cmd::Minimap
                 | Cmd::PictureTool(
-                    picture::Tool::Left | picture::Tool::FlipX | picture::Tool::FlipY
+                    picture::Tool::Left
+                        | picture::Tool::FlipX
+                        | picture::Tool::FlipY
+                        | picture::Tool::FreeRotate
+                        | picture::Tool::Sampling
                 )
         ) {
             return true;
@@ -2324,6 +2357,12 @@ impl WorkspaceWindow {
         // 由本地页打开的命令对另一侧的网络图片执行文件操作。
         let viewing = picture.filter(|p| !p.editor.active());
         match cmd {
+            Cmd::RenameFile => {
+                return self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).path().is_some());
+            }
             Cmd::PictureExternal => {
                 return viewing.is_some_and(|p| !p.online())
                     && app(cx).config.external_image_editor.is_some();
@@ -2333,6 +2372,9 @@ impl WorkspaceWindow {
             }
             Cmd::PictureEdit | Cmd::PictureBatch | Cmd::PictureTool(picture::Tool::Details) => {
                 return viewing.is_some_and(|p| !p.online());
+            }
+            Cmd::PictureTool(picture::Tool::Layers) => {
+                return viewing.is_some_and(|p| p.has_layers());
             }
             Cmd::PictureReload | Cmd::PictureTool(_) => return viewing.is_some(),
             _ => {}
@@ -2487,6 +2529,23 @@ impl WorkspaceWindow {
                 cx.notify();
                 return;
             }
+        }
+        if self.modal == Modal::Rename {
+            if cmd == Cancel {
+                self.cancel_rename(cx);
+            }
+            return;
+        }
+        if cmd == RenameFile {
+            if matches!(self.modal, Modal::FileMenu | Modal::Palette) {
+                self.modal = Modal::None;
+                if let Some(path) = self.nav.reading().and_then(|id| tab(cx, id).path()) {
+                    self.start_rename(path, None, w, cx);
+                }
+                return;
+            }
+            self.quick_rename(w, cx);
+            return;
         }
         if self.modal.triggered_by(cmd) {
             self.modal = Modal::None;
@@ -2970,6 +3029,10 @@ impl WorkspaceWindow {
             }
             Cancel if matches!(old, Modal::Search | Modal::None) && self.find_open(cx) => {
                 self.close_find(cx);
+            }
+            PictureTool(picture::Tool::FreeRotate) => self.open_rotation(w, cx),
+            PictureTool(picture::Tool::Sampling) => {
+                self.modal = Modal::PictureMenu(picture::Tool::Sampling, w.mouse_position().x)
             }
             _ if self.picture_command(cmd, old, w, cx) => {}
             _ if self.flow_command(cmd, old, w, cx) => {}
@@ -3494,6 +3557,40 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if self.modal == Modal::Rename {
+            if !self.field.is_composing() {
+                match key {
+                    "escape" if !e.is_held => self.cancel_rename(cx),
+                    "enter" if !e.is_held => self.confirm_rename(w, cx),
+                    _ => {
+                        self.edit_key(key, k.modifiers.control && !k.modifiers.alt, w, cx);
+                        return;
+                    }
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "f2" && k.modifiers == gpui::Modifiers::default() && !self.cell_focused(cx) {
+            if !e.is_held {
+                self.quick_rename(w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // 原位文字独占输入端点，普通字符必须继续交给系统，不能再落到阅读快捷键。
+        if self.modal == Modal::None
+            && self.brush.is_none()
+            && let Some(id) = self.nav.reading()
+            && tab(cx, id).picture().is_some_and(|p| p.editor.typing())
+            && !(k.modifiers.control && matches!(key, "w" | "q" | "tab"))
+        {
+            if self.picture_editor_key(id, e, w, cx) {
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         // 输入法组词期间由系统处理候选、回车与 Esc；不能顺手关掉设置或执行搜索。
         if self.modal == Modal::Settings && self.typing() && self.field.is_composing() {
             return;
@@ -3838,6 +3935,7 @@ impl Render for WorkspaceWindow {
             self.sample_picture_bar(&mut frame, cx);
             self.arrange_chrome(w, cx);
         }
+        self.sync_photo_map(cx);
         self.prepare_tracks(&mut frame, w, cx);
         if self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods {
             self.animate_market(&mut frame, w, cx);
@@ -3860,6 +3958,17 @@ impl Render for WorkspaceWindow {
                 this.hud_exit(cx);
                 cx.notify();
             }))
+            // 捕获先清空表格焦点，只有真正命中的单元格会在冒泡阶段重新取得它。
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.modal == Modal::None {
+                    this.tree_focus = None;
+                }
+                if let Some(id) = this.nav.reading()
+                    && let Some(s) = tab_mut(cx, id).text_mut()
+                {
+                    s.structured.cell_focus = false;
+                }
+            }))
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, w, cx| {
                 #[cfg(windows)]
@@ -3867,6 +3976,7 @@ impl Render for WorkspaceWindow {
                     shortcut::release_axis();
                 }
                 if this.space && this.pan_key_up(&e.keystroke) {
+                    this.editor_space_up(w, cx);
                     this.finish_space(w, cx);
                     this.space = false;
                     cx.notify();

@@ -64,6 +64,9 @@ pub(crate) struct ReaderViewport {
     pub actual: Rect,
     pub top: f32,
     pub bottom: f32,
+    pub film: f32,
+    pub film_gap: f32,
+    pub layers: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,6 +87,9 @@ pub(crate) struct ChromeSpec {
     pub split_head: f32,
     top: f32,
     bottom: f32,
+    film: f32,
+    film_gap: f32,
+    layers: f32,
 }
 impl ChromeSpec {
     /// 从完整策略裁出本帧占位。窗口过渡使用已经解过窄窗限制的端点，
@@ -104,6 +110,9 @@ impl ChromeSpec {
             &mut self.split_head,
             &mut self.top,
             &mut self.bottom,
+            &mut self.film,
+            &mut self.film_gap,
+            &mut self.layers,
         ] {
             *value *= open;
         }
@@ -152,12 +161,20 @@ impl ChromeSpec {
         let rail = content.take(i.rail, false);
         let top = i.top.min((content.h - 1.).max(0.));
         let bottom = i.bottom.min((content.h - top - 1.).max(0.));
+        let layers = i.layers.min((content.w - 1.).max(0.));
+        let remaining = (content.h - top - bottom - 1.).max(0.);
+        let film_gap = i.film_gap.min(remaining);
+        let film = i.film.min(remaining - film_gap);
         let reader = ReaderViewport {
             top,
+            film,
+            film_gap,
+            layers,
             bottom,
             actual: Rect {
                 y: content.y + top,
-                h: (content.h - top - bottom).max(1.),
+                h: (content.h - top - bottom - film - film_gap).max(1.),
+                w: (content.w - layers).max(1.),
                 ..content
             },
         };
@@ -313,8 +330,15 @@ impl WorkspaceWindow {
         };
         if let Some(id) = single {
             if let Some(p) = tab(cx, id).picture() {
-                spec.top =
-                    p.timeline_height((available - find).max(1.), c.ui_font_scale) * toolbar / 42.;
+                spec.layers = p.layer_width(available, target);
+                spec.film = p.film_height(target);
+                if !c.pictures.classic_bar && !self.hud_for(id).dismissed {
+                    spec.film_gap = p.film_gap(target) * hud;
+                }
+                spec.top = p
+                    .timeline_height((available - find - spec.layers).max(1.), c.ui_font_scale)
+                    * toolbar
+                    / 42.;
                 if c.pictures.classic_bar {
                     spec.bottom = 54. * hud * p.bar_fraction(target);
                 }
@@ -422,5 +446,29 @@ fn reader_pixels_survive_outer_expansion_and_tab_hover() {
                 h: 720.
             }
         );
+    }
+}
+
+#[test]
+fn picture_docks_and_filmstrip_restore_after_borderless() {
+    // F10 过渡以外框反算，图层栏从右侧收起，胶片条和浮动底栏从下方收起。
+    for (bottom, gap) in [(54., 0.), (0., 80.)] {
+        let spec = ChromeSpec {
+            width: 1152.,
+            height: 748. + bottom + gap,
+            layers: 252.,
+            film: 48.,
+            bottom,
+            film_gap: gap,
+            ..Default::default()
+        };
+        for open in [1., 0.5, 0., 0.5, 1.] {
+            let c = spec
+                .sampled(900. + 252. * open, 700. + (48. + bottom + gap) * open, open)
+                .solve();
+            assert_eq!((c.reader.actual.w, c.reader.actual.h), (900., 700.));
+            assert_eq!(c.reader.film, 48. * open);
+            assert_eq!(c.reader.layers, 252. * open);
+        }
     }
 }

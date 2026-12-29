@@ -387,6 +387,14 @@ impl Ui {
                     Cmd::Prefer(Preference::RotationZoom),
                     c.pictures.keep_rotation_zoom,
                 );
+                update(
+                    Cmd::Prefer(Preference::HoverThumbnail),
+                    c.pictures.hover_thumbnail,
+                );
+                update(
+                    Cmd::Prefer(Preference::OnlineMap),
+                    c.pictures.map_online_enabled,
+                );
                 update(Cmd::Prefer(Preference::FileZoom), c.pictures.keep_file_zoom);
                 update(Cmd::Wrap, c.source_word_wrap);
                 update(Cmd::LineNumbers, c.reading_line_numbers);

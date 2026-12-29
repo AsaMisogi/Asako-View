@@ -90,9 +90,12 @@ impl Player {
             demand: Arc::default(),
         }
     }
+    /// 切到显式 GPU 采样时传 None：立即终止缩图，不动时间轴、当前帧或解码队列。
     pub(super) fn set_target_size(&self, size: Option<(u32, u32)>) {
         let packed = size.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h));
-        self.demand.size.store(packed, Ordering::Relaxed);
+        if self.demand.size.load(Ordering::Relaxed) != packed {
+            self.demand.size.store(packed, Ordering::Relaxed);
+        }
     }
     pub(super) fn receive(&mut self, frame: &Frame) -> bool {
         if self.hidden || frame.rev != self.revision {

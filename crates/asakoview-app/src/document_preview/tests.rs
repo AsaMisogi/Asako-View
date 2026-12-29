@@ -137,7 +137,7 @@ fn svgz_never_enters_the_editable_xml_route() -> Result<()> {
     assert_eq!(compat::detect(&p), Some(DocumentKind::Image));
     assert!(TextFile::load(Some(p.clone())).is_err());
     assert!(TextFile::try_text(p.clone(), None).is_err());
-    for ext in ["svg", "SVGZ", "png"] {
+    for ext in ["svg", "SVGZ", "png", "ExR"] {
         assert!(picture::candidate(&p.with_extension(ext)));
     }
     assert!(!picture::candidate(&p.with_extension("html")));

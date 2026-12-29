@@ -1014,11 +1014,15 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                             root.update(cx, |v, _| v.field.set(&format!("\"{}\"", out.display())));
                             shortcut(w, cx, "enter");
                             draw(w, cx);
-                            let center = point(size.width * 0.5, size.height * 0.5);
+                            shortcut(w,cx,"c");
+                            draw(w,cx);
+                            let center = tab(cx,id).picture().unwrap().editor.smoke_center();
                             let d = point(px(80.), px(60.));
                             press(w, cx, center - d, MouseButton::Left, 1);
                             drag_tab(w, cx, center + d);
                             release(w, cx, center + d, 1);
+                            ensure!(tab(cx,id).picture().unwrap().editor.smoke_crop_draft(),"松手必须保留裁剪草稿");
+                            shortcut(w,cx,"enter");
                             stage += 1;
                         }
                         19 => {
@@ -1286,11 +1290,15 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                     81 if root.read(cx).toast.is_some() => {
                         ensure!(root.read(cx).toast.as_ref().unwrap().message.contains("无法启动外部编辑器"));
                         ensure!(p.editor.active() && !p.editor.dirty(), "失败不应丢失原编辑会话");
-                        let center = point((screen.width - px(260.)) * 0.5, screen.height * 0.5);
+                        shortcut(w,cx,"c");
+                        draw(w,cx);
+                        let center = tab(cx,id).picture().unwrap().editor.smoke_center();
                         let d = point(px(24.), px(28.));
                         press(w, cx, center - d, MouseButton::Left, 1);
                         drag_tab(w, cx, center + d);
                         release(w, cx, center + d, 1);
+                        ensure!(tab(cx,id).picture().unwrap().editor.smoke_crop_draft());
+                        shortcut(w,cx,"enter");
                         stage = 9;
                     }
                     9 if p.editor.dirty() && !p.editor.busy() => {
@@ -1381,7 +1389,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         shortcut(w, cx, "ctrl-e");
                         stage = 82;
                     }
-                    82 if root.read(cx).toast.is_some() => {
+                    // 第一次快捷编辑覆盖刚切图的冷入口；独立开窗则等到全分辨率源就绪再交接。
+                    82 if root.read(cx).toast.is_some() && p.strip_frame().1 => {
                         ensure!(!p.editor.active(), "委托 Ctrl+E 时不应进入内置编辑器");
                         ensure!(root.read(cx).toast.as_ref().unwrap().message.contains("无法启动外部编辑器"));
                         println!("单图外部编辑按钮、Ctrl+E 委托及程序失效反馈通过");
@@ -1410,6 +1419,10 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         ensure!(edited.path == p.path && edited.editor.detached && edit_id != id);
                         if edited.editor.busy() {
                             return Ok(false);
+                        }
+                        if let Some(shared) = edited.editor.smoke_shares_source(p) {
+                            ensure!(shared, "独立窗口应该共享全分辨率原图");
+                            println!("独立窗口与原看图标签共享同一份全分辨率 Arc");
                         }
                         let snapshot = v.session_snapshot(true, cx);
                         state(cx).config.keep_open_files = true;

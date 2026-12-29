@@ -120,8 +120,10 @@ mod shader_compilation {
                 let entry_point = format!("{module}_{entry_point_suffix}");
                 let profile = format!("{file_suffix}_4_1");
                 let output_path = out_dir.join(super::shader_object_name(module, file_suffix));
+                // 成功时不会转发 fxc 的 stderr，故在编译时就把警告当作错误，
+                // 让调试和发布构建都能发现未初始化分支、非法数学运算等问题。
                 let output = Command::new(&fxc_path)
-                    .args(["/nologo", "/T", &profile, "/E", &entry_point, "/Fo"])
+                    .args(["/nologo", "/WX", "/T", &profile, "/E", &entry_point, "/Fo"])
                     .arg(&output_path)
                     .args(optimization_flags)
                     .arg(&shader_path)

@@ -38,11 +38,12 @@ fn batch_files(cx: &mut App) -> impl Future<Output = Result<Option<Vec<PathBuf>>
     }
 }
 
-/// 独立窗口只接收路径和编辑参数。预览纹理、任务、进度和撤销栈不在两扇窗口间共享。
+/// 窗口间只共享原始只读数据。预览图集、任务、进度和撤销栈各自独立。
 pub(crate) enum EditRequest {
     Images(Vec<PathBuf>),
     Snapshot(PathBuf, tempfile::TempDir, PathBuf),
-    Batch(PathBuf, Box<Editor>),
+    Viewer(PathBuf, Option<raster::EditHandoff>),
+    Batch(PathBuf, Box<Editor>, Option<raster::EditHandoff>),
 }
 
 impl EditRequest {
@@ -52,7 +53,11 @@ impl EditRequest {
         Self::from_sample(inputs, source, None)
     }
 
-    fn from_sample(inputs: Vec<PathBuf>, source: PathBuf, sample: Option<&Editor>) -> Self {
+    pub(super) fn from_sample(
+        inputs: Vec<PathBuf>,
+        source: PathBuf,
+        sample: Option<&Editor>,
+    ) -> Self {
         let mut b = Batch::new(inputs, &source);
         let mut e = Editor::fresh();
         if let Some(sample) = sample {
@@ -60,8 +65,7 @@ impl EditRequest {
             e.format = sample.format;
             e.quality = sample.quality;
             e.lossless = sample.lossless;
-            e.color_slot = sample.color_slot;
-            e.weight = sample.weight;
+            e.options = sample.options.clone();
             if let Some(index) = b.focus {
                 b.items[index].stamp = sample.preview.as_ref().map(|p| p.source);
             }
@@ -70,7 +74,16 @@ impl EditRequest {
             b.list.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
         }
         e.batch = Some(b);
-        Self::Batch(source, Box::new(e))
+        let shared = sample
+            .and_then(|s| s.preview.as_ref())
+            .filter(|p| p.path == source)
+            .map(|p| raster::EditHandoff {
+                borrowed: true,
+                stamp: p.source,
+                original: Some(p.full.clone()),
+                texture: p.texture.clone(),
+            });
+        Self::Batch(source, Box::new(e), shared)
     }
 
     pub(crate) fn open(self, cx: &mut App) {
@@ -111,12 +124,12 @@ impl WorkspaceWindow {
         self.frame.bare = false;
         self.leave_split(w, cx);
         // 系统菜单一次传入多张单图时，只在这扇新窗内开标签。批量始终只有一个队列。
-        let mut attach = |path: PathBuf, mut editor: Editor| {
+        let mut attach = |path: PathBuf, mut editor: Editor, shared| {
             let has_source = !path.as_os_str().is_empty() && editor.snapshot.is_none();
             let id = self.create_picture(path, has_source, w, cx);
             editor.detached = true;
             pic_mut(cx, id).editor = editor;
-            self.load_edit_preview(id, None, cx);
+            self.load_edit_preview(id, shared, cx);
             self.attach(id, true, None, w, cx);
             id
         };
@@ -124,10 +137,14 @@ impl WorkspaceWindow {
             EditRequest::Snapshot(path, dir, folder) => {
                 let mut editor = Editor::fresh();
                 editor.snapshot = Some((dir, folder));
-                Some(attach(path, editor))
+                Some(attach(path, editor, None))
             }
-            EditRequest::Batch(source, editor) => {
-                let id = attach(source, *editor);
+            EditRequest::Viewer(source, shared) => {
+                attach(source, Editor::fresh(), shared);
+                None
+            }
+            EditRequest::Batch(source, editor, shared) => {
+                let id = attach(source, *editor, shared);
                 batch::replan(id, cx);
                 Some(id)
             }
@@ -135,7 +152,7 @@ impl WorkspaceWindow {
                 let mut seen = HashSet::new();
                 for path in paths {
                     if seen.insert(file_key(&path)) {
-                        attach(path, Editor::fresh());
+                        attach(path, Editor::fresh(), None);
                     }
                 }
                 None
@@ -160,7 +177,7 @@ impl WorkspaceWindow {
             || e.confirming
             || b.finished
             || b.options.overwrite
-            || !e.history.undo.is_empty()
+            || e.history.depth() != 0
         {
             return false;
         }
@@ -216,9 +233,18 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let p = pic(cx, id);
+        if p.editor.pending_edit() || p.editor.busy() {
+            return;
+        }
         if p.editor.batch.is_none() {
             let sample = p.editor.active().then_some(&p.editor);
-            EditRequest::from_sample(vec![], source, sample).open(cx);
+            let mut request = EditRequest::from_sample(vec![], source, sample);
+            if sample.is_none()
+                && let EditRequest::Batch(path, _, shared) = &mut request
+            {
+                *shared = raster::share_preview(p, path);
+            }
+            request.open(cx);
             return;
         }
         let original = p.path.clone();
@@ -324,7 +350,7 @@ impl WorkspaceWindow {
     ) {
         let p = pic(cx, id);
         let e = &p.editor;
-        if e.busy() || self.modal != Modal::None || e.original() {
+        if e.busy() || e.pending_edit() || self.modal != Modal::None || e.original() {
             return;
         }
         let revision = e.revision();
@@ -400,7 +426,12 @@ impl WorkspaceWindow {
         let source = file_key(&p.path);
         let e = &mut p.editor;
         let revision = e.revision;
-        let ops = Arc::new(e.history.ops.clone());
+        let sample = e.history.snapshot();
+        // 对当前文件直接复用只读源；其它行依次打开、编码、释放，绝不并行持有整队图片。
+        let loaded = e
+            .preview
+            .as_ref()
+            .map(|p| (file_key(&p.path), p.source, p.full.clone()));
         let quality = e.quality;
         let lossless = e.lossless;
         let overwrite = e.batch.as_ref().is_some_and(|b| b.options.overwrite);
@@ -454,23 +485,38 @@ impl WorkspaceWindow {
                 let result = match job {
                     Err(reason) => Err(reason),
                     Ok(Job { input, target }) => {
-                        let edits = ops.clone();
+                        let edits = sample.clone();
+                        let ready = loaded
+                            .as_ref()
+                            .filter(|(path, stamp, _)| {
+                                *path == file_key(&input) && *stamp == target.stamp
+                            })
+                            .map(|(_, _, s)| s.clone());
                         let is_current = file_key(&input) == source;
                         let result = cx
                             .background_spawn(async move {
                                 let _slot = raster::permit().await;
                                 let encoding = encoding(target.format, quality, lossless);
+                                ensure!(
+                                    SourceStamp::read(&input)? == target.stamp,
+                                    tr("图片已被其他程序更改，请重新打开")
+                                );
+                                let full = match ready {
+                                    Some(s) => s,
+                                    None => read_source(&input, target.stamp, |_| {})?,
+                                };
+                                let (doc, _) =
+                                    project_sample(edits.as_ref(), &input, target.stamp, &full)?;
                                 if overwrite {
-                                    engine::overwrite(&input, target.stamp, &edits, encoding)
-                                } else {
-                                    engine::export(
+                                    compose::overwrite_document(
                                         &input,
-                                        &target.path,
-                                        false,
-                                        Some(target.stamp),
-                                        &edits,
+                                        target.stamp,
+                                        &doc,
+                                        &full,
                                         encoding,
                                     )
+                                } else {
+                                    engine::export_document(&doc, &full, &target.path, encoding)
                                 }
                             })
                             .await

@@ -44,7 +44,55 @@ impl UpdateIssue {
     }
 }
 
+/// 文件后缀只是候选提示，绝不把它当实际容器展示。
+pub fn container(p: &asakoview_image::ImageProbe) -> String {
+    use asakoview_image::{Confidence, DetectedFormat::*};
+    if p.confidence != Confidence::Signature {
+        return tr("未识别").into();
+    }
+    match p.format {
+        Empty => tr("空文件").into(),
+        Other(f) => format!("{f:?}"),
+        f => format!("{f:?}").to_ascii_uppercase(),
+    }
+}
+pub fn decode_reason(issue: &asakoview_image::DecodeIssue) -> String {
+    use asakoview_image::{DecodeKind::*, DecodeStage as S};
+    let stage = match issue.stage {
+        S::Open => tr("打开"),
+        S::Probe => tr("格式检测"),
+        S::Header => tr("图片头"),
+        S::Orientation => tr("方向信息"),
+        S::Pixels => tr("像素解码"),
+        S::Convert => tr("像素转换"),
+        S::Cache => tr("大图缓存"),
+    };
+    let why = match issue.kind {
+        Empty => tr("空文件"),
+        Html => tr("这是网页，请下载图片原件"),
+        Io => match (issue.os_code, issue.hresult) {
+            (Some(32 | 33), _) | (_, Some(0x80070020 | 0x80030020)) => tr("图片正被其他程序占用"),
+            (Some(5), _) | (_, Some(0x80070005 | 0x80030005)) => tr("没有读取图片的权限"),
+            (Some(2 | 3), _) => tr("文件不存在或已移动"),
+            _ => tr("无法读取图片，请检查存储设备"),
+        },
+        Unsupported => tr("暂不支持此编码变体"),
+        InvalidData => tr("图片数据损坏或不完整"),
+        Limit => tr("图片尺寸或解码内存超限"),
+        MissingCodec => tr("缺少 Windows 图像解码器"),
+        UnknownFormat => tr("无法识别图片容器"),
+        UnsupportedPixelFormat => tr("不支持此像素格式"),
+        MissingComposite => tr("请在 Photoshop 中启用最大兼容性后重新保存"),
+        UnsafeSvg => tr("SVG 含不安全内容"),
+        Conversion => tr("无法转换图片像素或色彩"),
+        Cache => tr("请检查临时目录权限和可用空间"),
+    };
+    format!("{} · {stage} · {why}", container(&issue.probe))
+}
 pub fn reason(e: &anyhow::Error) -> String {
+    if let Some(issue) = e.downcast_ref::<asakoview_image::DecodeIssue>() {
+        return decode_reason(issue);
+    }
     let office = e
         .downcast_ref::<asakoview_office::WriteIssue>()
         .map(|issue| match issue {
@@ -105,6 +153,27 @@ mod tests {
     use super::*;
     use asakoview_core::config::Language;
 
+    #[test]
+    fn fake_system_suffix_does_not_offer_codecs_or_copy_private_data() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("private-user.heic");
+        for (bytes, kind) in [
+            (&b""[..], asakoview_image::DecodeKind::Empty),
+            (
+                &b"<html>private-url</html>"[..],
+                asakoview_image::DecodeKind::Html,
+            ),
+        ] {
+            std::fs::write(&path, bytes)?;
+            let e = asakoview_image::decode(&path).unwrap_err();
+            let issue = e.downcast_ref::<asakoview_image::DecodeIssue>().unwrap();
+            assert_eq!(issue.kind, kind);
+            assert!(!issue.missing_extension());
+            assert!(!issue.diagnostic().contains("private"));
+            assert!(!reason(&e).contains("private"));
+        }
+        Ok(())
+    }
     #[test]
     fn localized_reasons_preserve_user_data() -> anyhow::Result<()> {
         // i18n 是进程全局状态；在独立测试进程中切换，避免并发测试随机读到另一种语言。

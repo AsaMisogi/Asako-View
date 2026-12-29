@@ -39,6 +39,30 @@ fn page_fixture(scale: f64, extra: &str) -> String {
 }
 
 #[test]
+fn renamed_book_can_reopen_and_print() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("source.pdf");
+    let new = dir.path().join("new.pdf");
+    std::fs::write(&old, fixture(1.))?;
+    let engine = PdfEngine::new()?;
+    let doc = engine.open(old.clone()).recv_blocking()??;
+    let dst = new.clone();
+    engine
+        .rename_sources(vec![(doc.id, new)], move || {
+            // 夹具在独占临时目录内模拟系统已完成的改名。
+            std::fs::rename(&old, &dst)?;
+            Ok(())
+        })
+        .recv_blocking()??;
+    engine.rebind(doc.id, None).recv_blocking()??;
+    if let Some((id, _)) = engine.print_copy(doc.id).recv_blocking()?? {
+        engine.close(id).recv_blocking()??;
+    }
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+#[test]
 fn native_bgra_stitch_rotation_text_and_cancellation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("色卡.pdf");

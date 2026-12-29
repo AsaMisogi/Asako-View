@@ -58,6 +58,7 @@ mod picture;
 mod presentation;
 mod printing;
 mod rail;
+mod rename;
 mod routing;
 mod save;
 mod scroll;

@@ -1,6 +1,6 @@
 //! 利用 tiny-skia 只光栅化笔迹包围盒内的覆盖率，保留其余区域原始 RGBA 数据。
 use super::*;
-use ab_glyph::{Font, FontArc, ScaleFont, point};
+use ab_glyph::{Font, FontRef, ScaleFont, point};
 use anyhow::Context;
 use image::Pixel;
 use std::sync::OnceLock;
@@ -146,31 +146,29 @@ fn stroke(img: &mut RgbaImage, path: PathBuilder, rgb: u32, width: f32) -> Resul
     Ok(())
 }
 
-/// 使用本机字体而不捆绑字体文件，按主字体与符号/生僻字回退链加载一次后复用。
-fn fonts() -> Result<&'static [FontArc]> {
-    static FONTS: OnceLock<Vec<FontArc>> = OnceLock::new();
-    let list = FONTS.get_or_init(|| {
-        let Some(root) =
+/// 继续使用旧版字宽、ascent 和回退顺序。只保存文件索引，with_face_data 在闭包
+/// 生命周期内映射文件；绝不让 FontRef 逃逸，也不把 6 份字体复制进静态 Vec。
+fn legacy_fonts() -> &'static resvg::usvg::fontdb::Database {
+    static DB: OnceLock<resvg::usvg::fontdb::Database> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        if let Some(root) =
             std::env::var_os("WINDIR").map(|d| std::path::PathBuf::from(d).join("Fonts"))
-        else {
-            return Vec::new();
-        };
-        [
-            "msyh.ttc",
-            "simhei.ttf",
-            "simsun.ttc",
-            "seguisym.ttf",
-            "seguiemj.ttf",
-            "arial.ttf",
-        ]
-        .into_iter()
-        .filter_map(|name| FontArc::try_from_vec(std::fs::read(root.join(name)).ok()?).ok())
-        .collect()
-    });
-    ensure!(!list.is_empty(), "未找到可用的系统字体");
-    Ok(list)
+        {
+            for name in [
+                "msyh.ttc",
+                "simhei.ttf",
+                "simsun.ttc",
+                "seguisym.ttf",
+                "seguiemj.ttf",
+                "arial.ttf",
+            ] {
+                let _ = db.load_font_file(root.join(name));
+            }
+        }
+        db
+    })
 }
-
 pub(super) fn text(
     img: &mut RgbaImage,
     (x, y): Pos,
@@ -216,51 +214,68 @@ fn layout(
     (x, y): Pos,
     value: &str,
     height: f32,
-    mut visit: impl FnMut(&FontArc, ab_glyph::Glyph),
+    mut visit: impl FnMut(&FontRef, ab_glyph::Glyph),
 ) -> Result<Dimensions> {
-    let list = fonts()?;
-    let px = height.min(4096.);
-    let primary = list[0].as_scaled(px);
-    let line_height = (primary.ascent() - primary.descent() + primary.line_gap()).max(px);
-    let start_x = x * w as f32;
-    let mut cursor = point(start_x, y * h as f32 + primary.ascent());
-    let mut width = 0f32;
-    for ch in value.chars() {
-        if ch == '\r' {
-            continue;
-        }
-        if ch == '\n' {
-            width = width.max(cursor.x - start_x);
-            cursor.x = start_x;
-            cursor.y += line_height;
-            if cursor.y - primary.ascent() >= h as f32 {
-                break;
+    let db = legacy_fonts();
+    let ids: Vec<_> = db.faces().filter(|face| face.index == 0).collect();
+    let mut faces = ids.into_iter();
+    let first = faces.next().context("未找到可用的系统字体")?.id;
+    db.with_face_data(first, |data, _| -> Result<Dimensions> {
+        let primary_font = FontRef::try_from_slice(data)?;
+        let px = height.min(4096.);
+        let primary = primary_font.as_scaled(px);
+        let line_height = (primary.ascent() - primary.descent() + primary.line_gap()).max(px);
+        let start_x = x * w as f32;
+        let mut cursor = point(start_x, y * h as f32 + primary.ascent());
+        let mut width = 0f32;
+        for ch in value.chars() {
+            if ch == '\r' {
+                continue;
             }
-            continue;
+            if ch == '\n' {
+                width = width.max(cursor.x - start_x);
+                cursor.x = start_x;
+                cursor.y += line_height;
+                if cursor.y - primary.ascent() >= h as f32 {
+                    break;
+                }
+                continue;
+            }
+            if ch == '\t' {
+                cursor.x += primary.h_advance(primary.glyph_id(' ')) * 4.;
+                continue;
+            }
+            if cursor.x >= w as f32 {
+                continue;
+            }
+            let mut place = |font: &FontRef| {
+                let f = font.as_scaled(px);
+                if f.glyph_id(ch).0 == 0 {
+                    return false;
+                }
+                let mut glyph = f.scaled_glyph(ch);
+                glyph.position = cursor;
+                cursor.x += f.h_advance(glyph.id);
+                visit(font, glyph);
+                true
+            };
+            if !place(&primary_font)
+                && !faces.clone().any(|face| {
+                    db.with_face_data(face.id, |data, _| {
+                        FontRef::try_from_slice(data).is_ok_and(|f| place(&f))
+                    })
+                    .unwrap_or(false)
+                })
+            {
+                anyhow::bail!("当前字体不包含字符「{ch}」");
+            }
         }
-        if ch == '\t' {
-            cursor.x += primary.h_advance(primary.glyph_id(' ')) * 4.;
-            continue;
-        }
-        if cursor.x >= w as f32 {
-            continue;
-        }
-        let chosen = list
-            .iter()
-            .map(|f| f.as_scaled(px))
-            .find(|f| f.glyph_id(ch).0 != 0);
-        let Some(font) = chosen else {
-            anyhow::bail!("当前字体不包含字符「{ch}」");
-        };
-        let mut glyph = font.scaled_glyph(ch);
-        glyph.position = cursor;
-        cursor.x += font.h_advance(glyph.id);
-        visit(font.font(), glyph);
-    }
-    let width = width.max(cursor.x - start_x);
-    let height = cursor.y - primary.descent() - y * h as f32;
-    Ok((
-        (width.ceil() as u32).clamp(1, w),
-        (height.ceil() as u32).clamp(1, h),
-    ))
+        let width = width.max(cursor.x - start_x);
+        let height = cursor.y - primary.descent() - y * h as f32;
+        Ok((
+            (width.ceil() as u32).clamp(1, w),
+            (height.ceil() as u32).clamp(1, h),
+        ))
+    })
+    .context("无法映射系统字体")?
 }

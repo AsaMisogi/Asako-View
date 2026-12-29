@@ -25,6 +25,7 @@ pub enum Event {
     // 仅来自控制器的原生按键事件。焦点和样式通知不再冒充快捷键。
     Shortcut(Cmd),
     DocumentFocus,
+    CheckRenameFocus,
     StyleInjected(bool),
 }
 
@@ -757,6 +758,7 @@ fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
         "escape" => Cmd::Cancel,
         "f10" => Cmd::Borderless,
         _ if !document => return None,
+        "f2" => Cmd::RenameFile,
         "ctrl+e" => Cmd::Mode,
         "ctrl+shift+e" => Cmd::Tree,
         "ctrl+s" => Cmd::SaveText(false),
@@ -806,7 +808,12 @@ fn accelerator(
         let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
         args.PhysicalKeyStatus(&mut status)?;
         if !status.WasKeyDown.as_bool() {
-            let _ = tx.try_send(Event::Shortcut(action));
+            // AcceleratorKeyPressed 正在阻塞浏览器线程，此处不回调 WebView 做 DOM 查询。
+            let _ = tx.try_send(if action == Cmd::RenameFile {
+                Event::CheckRenameFocus
+            } else {
+                Event::Shortcut(action)
+            });
         }
     }
     Ok(())
@@ -865,6 +872,7 @@ mod tests {
         for (key, cmd) in [
             ("ctrl+s", Cmd::SaveText(false)),
             ("ctrl+shift+s", Cmd::SaveText(true)),
+            ("f2", Cmd::RenameFile),
             ("ctrl+e", Cmd::Mode),
             ("ctrl+shift+e", Cmd::Tree),
             ("ctrl+f", Cmd::Search),

@@ -2,7 +2,7 @@
 use super::*;
 use batch::Item;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     Page(bool),
     Remove(Option<usize>),
@@ -39,14 +39,17 @@ impl Command {
     }
     pub(super) fn enabled(self, e: &Editor, typing: bool) -> bool {
         let Some(b) = &e.batch else { return false };
-        if typing || e.busy() {
+        if typing
+            || e.busy()
+            || e.pending_edit() && self != Self::Page(false) && self != Self::Page(true)
+        {
             return false;
         }
         match self {
             Self::Retry => b.finished && b.incomplete && !e.original() && b.plan.is_none(),
             Self::Reveal => b.current().is_some_and(Item::saved),
             Self::Page(_) => true,
-            Self::Compare => e.preview.is_some() && !e.history.ops.is_empty() && !b.locked(),
+            Self::Compare => e.preview.is_some() && e.history.depth() != 0 && !b.locked(),
             Self::Proof => {
                 e.preview.is_some()
                     && !b.locked()
@@ -80,7 +83,7 @@ impl WorkspaceWindow {
 
     pub(super) fn focus_item(&mut self, id: TabId, index: usize, cx: &mut Context<Self>) {
         let e = &mut pic_mut(cx, id).editor;
-        if e.busy() || self.modal != Modal::None {
+        if e.busy() || e.pending_edit() || self.modal != Modal::None {
             return;
         }
         let Some(b) = &mut e.batch else { return };
@@ -99,33 +102,37 @@ impl WorkspaceWindow {
         let e = &mut pic_mut(cx, id).editor;
         let Some(p) = &e.preview else { return };
         let revision = e.revision;
-        let original = p.original.clone();
-        let job = if proof {
-            let Some(i) = e.batch.as_ref().and_then(|b| b.current()) else {
-                return;
-            };
-            let Ok(t) = &i.target else { return };
-            Some((
-                i.path.clone(),
-                t.stamp,
-                e.history.ops.clone(),
-                encoding(t.format, e.quality, e.lossless),
-            ))
-        } else {
-            None
+        let source = p.full.clone();
+        e.tiles.invalidate();
+        if !proof {
+            e.comparison = Some(Comparison {
+                source,
+                bytes: None,
+            });
+            return;
+        }
+        let Some(i) = e.batch.as_ref().and_then(|b| b.current()) else {
+            return;
         };
+        let Ok(t) = &i.target else { return };
+        let (path, stamp, enc) = (
+            i.path.clone(),
+            t.stamp,
+            encoding(t.format, e.quality, e.lossless),
+        );
+        let Some(doc) = e.base.clone() else { return };
+        let version = p.source;
         e.rendering = true;
         let work = cx.background_spawn(async move {
-            let (pixels, bytes) = if let Some((path, stamp, ops, enc)) = job {
-                let _slot = raster::permit().await;
-                let (level, len) = engine::proof(&path, stamp, &ops, enc)?;
-                (level.pixels, Some(len))
-            } else {
-                ((*original).clone(), None)
-            };
+            let _slot = raster::permit().await;
+            ensure!(
+                version == stamp && SourceStamp::read(&path)? == stamp,
+                tr("图片已被其他程序更改，请重新打开")
+            );
+            let (pixels, len) = engine::proof_document_full(&doc, &source, enc)?;
             Ok::<_, anyhow::Error>(Comparison {
-                texture: raster::texture(pixels),
-                bytes,
+                source: pixels.into(),
+                bytes: Some(len),
             })
         });
         cx.spawn(async move |this, cx| {
@@ -136,7 +143,10 @@ impl WorkspaceWindow {
                 };
                 e.rendering = false;
                 match result {
-                    Ok(proof) => e.comparison = Some(proof),
+                    Ok(proof) => {
+                        e.tiles.invalidate();
+                        e.comparison = Some(proof)
+                    }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
                             let err = diagnostics::reason(&err);
@@ -163,10 +173,8 @@ impl WorkspaceWindow {
         if !cmd.enabled(e, self.modal != Modal::None) {
             return;
         }
-        if matches!(cmd, Check(..) | Select(_) | Remove(_))
-            && let Some(c) = e.comparison.take()
-        {
-            cx.drop_image(c.texture, Some(w));
+        if matches!(cmd, Check(..) | Select(_) | Remove(_)) && e.comparison.take().is_some() {
+            e.tiles.invalidate();
         }
         let e = &mut pic_mut(cx, id).editor;
         let revision = e.revision;
@@ -175,8 +183,8 @@ impl WorkspaceWindow {
         match cmd {
             Compare | Proof => {
                 let was_selected = cmd.selected(e);
-                if let Some(image) = e.comparison.take() {
-                    cx.drop_image(image.texture, Some(w));
+                if e.comparison.take().is_some() {
+                    e.tiles.invalidate();
                 }
                 if !was_selected {
                     self.compare_preview(id, cmd == Proof, cx);
@@ -317,7 +325,7 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
         .current()
         .filter(|i| i.path == path)
         .and(e.preview.as_ref())
-        .map(|p| p.original.clone());
+        .and_then(|p| p.texture.clone());
     let task = cx.spawn(async move |cx| {
         let work = path.clone();
         // 令牌仅由队列任务持有；列收窄、清队列或关闭编辑后后台立即停止等待/交付。
@@ -338,7 +346,7 @@ pub(super) fn thumbnails(id: TabId, range: std::ops::Range<usize>, cx: &mut App)
                     Some(raster::texture(small))
                 };
                 if let Some(loaded) = loaded {
-                    return thumbnail(&loaded);
+                    return thumbnail(&rgba_from_texture(&loaded)?);
                 }
                 if !active() {
                     return None;

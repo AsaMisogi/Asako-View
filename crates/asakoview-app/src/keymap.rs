@@ -17,12 +17,17 @@ struct Binding {
     scope: u8,
 }
 // 同一个物理键在互斥的场景允许有不同用途，例如 Delete 在批处理只移除队列项。
-const DOCUMENT: u8 = 1;
+// 单元格保留文档级通用命令，但与文件重命名互斥。不能用 DOCUMENT | CELL
+// 作为运行时域，否则解除任一 F2 都会误伤另一项。
+const FILE_DOC: u8 = 1;
+const CELL: u8 = 32;
+const DOCUMENT: u8 = FILE_DOC | CELL;
 const PHOTO: u8 = 2;
 const BATCH: u8 = 4;
 const LIGHTBOX: u8 = 8;
 const EDITOR: u8 = 16;
 const NORMAL: u8 = DOCUMENT | PHOTO | BATCH | EDITOR;
+const FILE_SCOPE: u8 = NORMAL & !CELL;
 const ALL: u8 = NORMAL | LIGHTBOX;
 
 macro_rules! bindings {
@@ -38,6 +43,7 @@ const GROUPS: &[(&str, &[Binding])] = &[
             NORMAL: "open", "打开文件", "ctrl+o";
             NORMAL: "open_new", "在新窗口打开", "ctrl+shift+o";
             NORMAL: "new", "新建 Markdown 草稿", "ctrl+n";
+            FILE_SCOPE: "rename_file", "重命名文件", "f2";
             NORMAL: "save", "保存", "ctrl+s";
             NORMAL: "save_as", "另存为…", "ctrl+shift+s";
             NORMAL: "print", "打印…", "ctrl+p";
@@ -113,7 +119,7 @@ const GROUPS: &[(&str, &[Binding])] = &[
             DOCUMENT: "hand", "抓手平移", "h";
             DOCUMENT: "pen", "手绘墨迹", "p";
             DOCUMENT: "accept_pdf", "确认 PDF 文字修改", "ctrl+enter";
-            DOCUMENT: "edit_cell", "编辑单元格", "f2";
+            CELL: "edit_cell", "编辑单元格", "f2";
         },
     ),
     (
@@ -262,7 +268,7 @@ fn lookup(raw: &str, scope: u8) -> Option<&str> {
 }
 #[cfg(windows)]
 pub(crate) fn resolve_web(raw: &str) -> Option<&str> {
-    lookup(raw, DOCUMENT)
+    lookup(raw, FILE_DOC)
 }
 pub(crate) fn picture_reserved(raw: &str) -> Option<&'static str> {
     let k = stroke(raw);
@@ -279,7 +285,7 @@ pub(crate) fn hint(key: &'static str) -> gpui::SharedString {
         return key.into();
     }
     // Delete 作为提示仅出现在批处理的移除按钮；普通看图在确认框给出完整操作。
-    let scope = if key == "Delete" { BATCH } else { NORMAL };
+    let scope = if key == "Delete" { BATCH } else { FILE_SCOPE };
     CHANGES.with_borrow(|rows| {
         key.split(" / ")
             .filter_map(|part| {
@@ -329,7 +335,7 @@ impl WorkspaceWindow {
             })
     }
 
-    fn key_scope(&self, cx: &App) -> u8 {
+    pub(crate) fn key_scope(&self, cx: &App) -> u8 {
         if self.modal == Modal::None
             && let Some(id) = self.nav.reading()
         {
@@ -347,7 +353,23 @@ impl WorkspaceWindow {
                 return LIGHTBOX;
             }
         }
-        DOCUMENT
+        if self.cell_focused(cx) {
+            CELL
+        } else {
+            FILE_DOC
+        }
+    }
+
+    pub(crate) fn cell_focused(&self, cx: &App) -> bool {
+        self.modal == Modal::None
+            && self.tree_focus.is_none()
+            && self
+                .nav
+                .reading()
+                .and_then(|id| tab(cx, id).text())
+                .is_some_and(|s| {
+                    s.grid() && (s.structured.cell_focus || s.structured.draft.is_some())
+                })
     }
 
     /// None 表示旧键已解除。编辑时把普通字符、方向键和 Delete 原样交还给
@@ -365,6 +387,11 @@ impl WorkspaceWindow {
         let scope = self.key_scope(cx);
         let plain = !k.modifiers.control && !k.modifiers.alt;
         let typing = self.typing()
+            || self
+                .nav
+                .reading()
+                .and_then(|id| tab(cx, id).picture())
+                .is_some_and(|p| p.editor.typing())
             || self.pdf_input_active(cx)
             || self
                 .nav

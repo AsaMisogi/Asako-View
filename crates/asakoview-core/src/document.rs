@@ -99,7 +99,7 @@ impl DocumentKind {
             &[
                 "png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff",
                 "ico", "psd", "psb", "tga", "qoi", "pnm", "ppm", "pgm", "pbm", "dds", "hdr", "pam",
-                "ff", "farbfeld", "jif", "jfi", "mpo", "svgz",
+                "ff", "farbfeld", "jif", "jfi", "mpo", "svgz", "exr",
             ],
         ),
         (Self::Image, Self::SYSTEM_IMAGES),
@@ -663,6 +663,7 @@ mod tests {
             ("投影.PpSm", Presentation),
             ("图片.JpG", Image),
             ("大画布.PSB", Image),
+            ("光照.ExR", Image),
             ("分层.PSD", Image),
             ("红楼梦.ePub", Epub),
             ("book.azw3", Epub),

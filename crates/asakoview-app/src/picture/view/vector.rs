@@ -62,15 +62,22 @@ struct Crop {
 }
 impl Crop {
     /// 物理像素坐标先与图像相交，避免自由平移到空白区时产生零尺寸任务。
-    fn visible(c: &Camera, orientation: Orientation) -> Option<Self> {
-        let r = c.rect();
+    fn visible(
+        c: &Camera,
+        orientation: Orientation,
+        mut r: Rect,
+        rotation: affine::Rotation,
+    ) -> Option<Self> {
+        let v = rotation.viewport(r, c.screen);
+        r.x -= v.x;
+        r.y -= v.y;
         let axis = |start: f64, span: f64, screen: f64| {
             let begin = (-start * c.dpi).floor().max(0.);
             let end = ((screen - start).min(span) * c.dpi).ceil();
             (begin, (end - begin) as u32)
         };
-        let (x, w) = axis(r.x, r.w, c.screen.0);
-        let (y, h) = axis(r.y, r.h, c.screen.1);
+        let (x, w) = axis(r.x, r.w, v.w);
+        let (y, h) = axis(r.y, r.h, v.h);
         (w > 0 && h > 0).then_some(Self {
             orientation,
             zoom: c.zoom,
@@ -112,8 +119,9 @@ impl Crop {
 }
 #[derive(Default)]
 pub(crate) struct VectorView {
-    pub(super) camera: Camera,
-    orientation: Orientation,
+    pub(in crate::picture) camera: Camera,
+    pub(in crate::picture) free_angle_deg: f32,
+    pub(in crate::picture) orientation: Orientation,
     ground: Option<PictureGround>,
     current: Option<Arc<Vector>>,
     overview: Option<Image>,
@@ -146,6 +154,7 @@ fn paint(
     area: Bounds<Pixels>,
     pan: Option<XY>,
     drag: bool,
+    sampling: gpui::ImageSamplingMode,
     w: &mut Window,
     cx: &mut App,
 ) {
@@ -179,17 +188,20 @@ fn paint(
         );
         let origin = xy(area.origin);
         let dpi = w.scale_factor() as f64;
-        if (c.extent, c.screen, c.origin, c.dpi) != ((iw, ih), screen, origin, dpi) {
+        let rotation = affine::Rotation::new(v.free_angle_deg);
+        let extent = rotation.extent((iw, ih));
+        if (c.extent, c.screen, c.origin, c.dpi) != (extent, screen, origin, dpi) {
             w.refresh();
         }
         c.origin = origin;
-        c.arrange((iw, ih), screen, dpi, c.fit_margin);
+        c.arrange(extent, screen, dpi, c.fit_margin);
         c.sample(Instant::now());
         if c.chase.is_some() {
             w.request_animation_frame();
         }
-        let r = c.rect_at(pan.unwrap_or(c.center));
-        let crop = Crop::visible(c, v.orientation);
+        let r = rotation.source(c.rect_at(pan.unwrap_or(c.center)), (iw, ih));
+        let opts = rotation.options(r.bounds(area.origin).center(), w.scale_factor(), sampling);
+        let crop = Crop::visible(c, v.orientation, r, rotation);
         let stable = !drag && c.chase.is_none();
         if let Some((key, img)) = v
             .detail
@@ -208,13 +220,15 @@ fn paint(
                     px((key.h as f64 / dpi) as f32),
                 ),
             );
-            let _ = w.paint_image(b, b, Default::default(), img.clone(), 0, false);
+            let _ =
+                w.paint_image_with_options(b, b, Default::default(), img.clone(), 0, false, opts);
         } else if let Some(img) = &v.overview {
             let b = Bounds::new(
                 area.origin + point(px(r.x as f32), px(r.y as f32)),
                 size(px(r.w as f32), px(r.h as f32)),
             );
-            let _ = w.paint_image(b, b, Default::default(), img.clone(), 0, false);
+            let _ =
+                w.paint_image_with_options(b, b, Default::default(), img.clone(), 0, false, opts);
         }
         if !stable || v.pending.as_ref().is_some_and(|(k, _)| Some(*k) != crop) {
             v.pending = None;
@@ -277,6 +291,9 @@ impl WorkspaceWindow {
             Scale(k) => v.camera.step(k, instant),
             Fit(width) => v.camera.fit(width),
             Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {
+                if matches!(cmd, PictureTool(Tool::FlipX | Tool::FlipY)) {
+                    v.free_angle_deg = -v.free_angle_deg;
+                }
                 match cmd {
                     PictureTool(Tool::FlipX) => v.orientation.mirror_x ^= true,
                     PictureTool(Tool::FlipY) => v.orientation.mirror_y ^= true,
@@ -422,7 +439,7 @@ impl WorkspaceWindow {
                         |_, _, _| (),
                         move |area, _, w, cx| {
                             paint_ground(ground, area, w, t);
-                            paint(id, area, pan, drag, w, cx);
+                            paint(id, area, pan, drag, sampling::gpu(p.sampling), w, cx);
                         },
                     )
                     .size_full(),
@@ -443,6 +460,8 @@ impl WorkspaceWindow {
                 (tr("适应页面"), Fit(false)),
                 (tr("向左旋转"), PictureTool(Tool::Left)),
                 (tr("向右旋转"), Rotate),
+                (tr("自由旋转"), PictureTool(Tool::FreeRotate)),
+                (tr("缩放采样"), PictureTool(Tool::Sampling)),
                 (tr("水平翻转"), PictureTool(Tool::FlipX)),
                 (tr("垂直翻转"), PictureTool(Tool::FlipY)),
                 (tr("小地图"), Minimap),

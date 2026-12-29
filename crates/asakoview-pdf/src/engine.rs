@@ -137,6 +137,12 @@ enum Job {
         Vec<LocalMark>,
         Tx<()>,
     ),
+    // 物理操作和路径切换在同一条命令里，避免保存或打印看见半迁移状态。
+    Rename(
+        Vec<(DocumentId, PathBuf)>,
+        Box<dyn Fn() -> Result<()> + Send>,
+        Tx<()>,
+    ),
     Rebind(DocumentId, Option<NativeLayer>, Tx<()>),
     Close(DocumentId, Tx<()>),
     PrintCopy(DocumentId, Tx<Option<(DocumentId, usize)>>),
@@ -236,6 +242,18 @@ impl PdfEngine {
     ) -> Reply<CommitReceipt> {
         self.submit(Priority::VisibleTile, |tx| Job::CommitEdit(s, copy, tx))
     }
+    /// 所有受影响的文档共用一次原子改名。正常情况下保留 PDFium 句柄与热页：
+    /// load_pdf_from_file 使用 Rust File::open，Windows 默认允许 FILE_SHARE_DELETE。
+    pub fn rename_sources(
+        &self,
+        paths: Vec<(DocumentId, PathBuf)>,
+        rename: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Reply<()> {
+        self.submit(Priority::VisibleTile, |tx| {
+            Job::Rename(paths, Box::new(rename), tx)
+        })
+    }
+
     /// 导入备份后按原 ID 重开只读句柄，所有分窗继续使用同一视口和页面索引。
     pub fn rebind(&self, id: DocumentId, layer: Option<NativeLayer>) -> Reply<()> {
         self.submit(Priority::VisibleTile, |tx| Job::Rebind(id, layer, tx))
@@ -746,6 +764,48 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                         let _ = reply.try_send(Err(e));
                     }
                 }
+            }
+            Job::Rename(paths, rename, reply) => {
+                let result = (|| {
+                    for (id, _) in &paths {
+                        let book = books.get(id).context("文档已关闭")?;
+                        ensure!(
+                            save::stamp(&book.path)? == book.stamp,
+                            FileIssue::PdfChanged
+                        );
+                    }
+                    if let Err(error) = rename() {
+                        if !matches!(
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(|e| e.raw_os_error()),
+                            Some(32 | 33)
+                        ) {
+                            return Err(error);
+                        }
+                        // 仅共享冲突才重建。先验证全部新句柄可用，版本一致再整批交换，
+                        // 避免先关后开失败让某个标签失去可读原件。外部独占时不强行解锁。
+                        let mut fresh = HashMap::new();
+                        for (id, _) in &paths {
+                            let old = &books[id];
+                            let next = Book::begin_open(
+                                pdfium,
+                                old.path.clone(),
+                                old.original_layer.clone(),
+                            )?;
+                            ensure!(next.stamp == old.stamp, FileIssue::PdfChanged);
+                            fresh.insert(*id, next);
+                        }
+                        books.extend(fresh);
+                        rename()?;
+                    }
+                    for (id, new) in paths {
+                        // 同步命令执行期间没有 Close 能穿插，失败则原路径和句柄保持不变。
+                        books.get_mut(&id).unwrap().path = new;
+                    }
+                    Ok(())
+                })();
+                let _ = reply.try_send(result);
             }
             Job::Rebind(id, layer, reply) => {
                 let result = (|| {

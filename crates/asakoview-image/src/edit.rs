@@ -1,12 +1,20 @@
 //! 非破坏式编辑：只记录相对于「上一步结果」的操作。
 //! 因而同一串命令能在小预览、原尺寸像素和不同大小的批量输入间复用，
 //! 也不需要为每次撤销保留几百 MB 的原图副本。
-mod draw;
+pub mod batch_recipe;
+pub mod compose;
+pub mod doc;
+pub mod geometry;
+pub mod raster;
+pub mod selection;
+pub mod typography;
+pub use compose::{render_document, render_tile, sample_pixel, try_render_tile};
+pub mod draw;
 mod export;
 pub use draw::{text_size, text_stamp};
 pub use export::{
-    Encoding, Format, SourceStamp, export, overwrite, overwrite_format, proof, suggested_name,
-    suggested_name_with_suffix,
+    Encoding, Format, SourceStamp, export, export_document, overwrite, overwrite_format, proof,
+    proof_document_full, suggested_name, suggested_name_with_suffix,
 };
 
 use anyhow::{Result, ensure};
@@ -203,3 +211,6 @@ fn gaussian(pixels: &mut RgbaImage, a: Area, sigma: f32) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod kernel_tests;

@@ -59,6 +59,26 @@ impl Page {
         self.computed.clear();
         self.injected = false;
     }
+    /// 改名不等于用户换了一份关联网页。保留项目根、访问策略、缩放和宿主；
+    /// refresh 会让 mount_document 重建 Site，并从旧页面提取滚动比例再导航。
+    pub(crate) fn rebind_path(&mut self, key: &Path, new: &Path, document: bool) {
+        let mut refresh = document;
+        if self.selected.as_deref().is_some_and(|p| file_key(p) == key) {
+            self.selected = Some(new.into());
+            refresh = true;
+        }
+        for item in &mut self.options {
+            if file_key(&item.path) == key {
+                item.path = new.into();
+            }
+        }
+        if refresh {
+            self.refresh = true;
+            self.loaded = None;
+            self.computed.clear();
+            self.error = None;
+        }
+    }
     pub fn select(&mut self, path: PathBuf) {
         self.detach();
         self.selected = Some(path);
@@ -571,6 +591,9 @@ impl WorkspaceWindow {
                             }
                             Event::DocumentFocus if host.visible() && !p.blocked => {
                                 v.focus_pane(id, w, cx);
+                            }
+                            Event::CheckRenameFocus if host.visible() && !p.blocked => {
+                                host.check_rename_focus();
                             }
                             Event::Shortcut(cmd) if host.visible() && !p.blocked => {
                                 // 只把键盘命令交给实际发起它的可见分栏，避免保存或打印到另一份文档。

@@ -1,428 +1,352 @@
-//! 编辑区只显示小预览。滚轮围绕鼠标放大，中键平移；所有画布手势最后都
-//! 换算成 0..1，再交给编辑引擎，不把窗口尺寸或 DPI 写进操作历史。
+//! 画布坐标分三层：窗口逻辑点 → 展开/裁后像素 → 原图像素。所有工具（包括
+//! IME 和吸管）共用最后一层逆变换；缩放只改变相机，不改变文档。
 use super::*;
-use gpui::{ContentMask, LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions, fill};
+use geometry::CanvasTransform;
+use gpui::{ContentMask, PathBuilder, fill};
 
 #[derive(Default)]
 pub(super) struct Stage {
-    view: Bounds<Pixels>,
-    pub(super) frame: Bounds<Pixels>,
-    zoom: f32,
+    pub view: Bounds<Pixels>,
+    pub frame: Bounds<Pixels>,
+    pub transform: Option<CanvasTransform>,
+    pub zoom: f32,
+    target: Option<f32>,
+    dpi: f32,
     offset: Point<Pixels>,
-    pan: Option<Point<Pixels>>,
-    points: Vec<Pos>,
-    // 一次拖动只在按下时读色板。已经放入编辑历史的 Op 持有颜色值，与后续设置无关。
-    stroke_color: u32,
+    pub cursor: Option<Point<Pixels>>,
+    pub pan: Option<Point<Pixels>>,
 }
-
 impl Stage {
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
+    pub fn reset(&mut self) {
+        self.target = None;
+        self.offset = Default::default();
     }
-
-    fn place(&mut self, view: Bounds<Pixels>, (w, h): Dimensions) {
+    pub fn actual(&mut self) {
+        self.target = Some(1.);
+        self.offset = Default::default();
+    }
+    pub fn place(&mut self, view: Bounds<Pixels>, dpi: f32, m: CanvasTransform) {
         self.view = view;
-        let fit_x = (f32::from(view.size.width) - 32.).max(1.) / w as f32;
-        let fit_y = (f32::from(view.size.height) - 32.).max(1.) / h as f32;
-        self.zoom = self.zoom.max(1.);
-        let scale = fit_x.min(fit_y) * self.zoom;
-        let frame = size(px(w as f32 * scale), px(h as f32 * scale));
-        let clamp = |x: Pixels, span: Pixels| {
-            let limit = (span * 0.5).max(px(0.));
-            x.clamp(-limit, limit)
+        self.dpi = dpi;
+        self.transform = Some(m);
+        let (w, h) = (m.output_size.0 as f32, m.output_size.1 as f32);
+        let fit = ((f32::from(view.size.width) - 42.).max(1.) / w)
+            .min((f32::from(view.size.height) - 42.).max(1.) / h)
+            * dpi;
+        self.zoom = self.target.unwrap_or(fit);
+        let scale = self.zoom / dpi;
+        let wh = size(px(w * scale), px(h * scale));
+        let clamp = |v: Pixels, len: Pixels, span: Pixels| {
+            let limit = ((len + span) * 0.5 - px(24.)).max(px(0.));
+            v.clamp(-limit, limit)
         };
-        self.offset.x = clamp(self.offset.x, frame.width - view.size.width);
-        self.offset.y = clamp(self.offset.y, frame.height - view.size.height);
-        self.frame = Bounds::centered_at(view.center() + self.offset, frame);
+        self.offset.x = clamp(self.offset.x, wh.width, view.size.width);
+        self.offset.y = clamp(self.offset.y, wh.height, view.size.height);
+        self.frame = Bounds::centered_at(view.center() + self.offset, wh);
+        if self.zoom >= 1. {
+            let snap = |v: Pixels| px((f32::from(v) * dpi).round() / dpi);
+            self.frame.origin = point(snap(self.frame.origin.x), snap(self.frame.origin.y));
+        }
     }
-
+    pub fn scale(&self) -> f64 {
+        (self.zoom / self.dpi) as f64
+    }
     fn zoom_at(&mut self, cursor: Point<Pixels>, factor: f32) {
-        if self.zoom == 0. || !self.points.is_empty() {
+        if self.zoom <= 0. {
             return;
         }
-        let next = (self.zoom * factor).clamp(1., 12.);
-        let focus = cursor - self.view.center();
-        self.offset = focus - (focus - self.offset) * (next / self.zoom);
-        self.zoom = next;
+        let next = (self.zoom * factor).clamp(0.00001, 128.);
+        self.offset =
+            cursor - self.view.center() - (cursor - self.frame.origin) * (next / self.zoom)
+                + point(self.frame.size.width, self.frame.size.height) * (0.5 * next / self.zoom);
+        self.target = Some(next);
     }
-
-    pub(super) fn inverse(&self, p: Point<Pixels>) -> Pos {
-        let d = p - self.frame.origin;
+    pub fn canvas(&self, p: Point<Pixels>) -> XY {
+        let v = p - self.frame.origin;
         (
-            (d.x / self.frame.size.width).clamp(0., 1.),
-            (d.y / self.frame.size.height).clamp(0., 1.),
+            f32::from(v.x) as f64 / self.scale(),
+            f32::from(v.y) as f64 / self.scale(),
         )
     }
-    pub(super) fn project(&self, (x, y): Pos) -> Point<Pixels> {
-        self.frame.origin + point(self.frame.size.width * x, self.frame.size.height * y)
+    pub fn inverse(&self, p: Point<Pixels>) -> XY {
+        self.transform.unwrap().inverse.map(self.canvas(p))
     }
-    /// 在等比缩放后的画布上吸附，不能按 0..1 坐标比较：长方形照片的 x/y 比例不同。
-    /// 先取最接近的 45° 倍数，再同时限制两个轴，以免碰到图边时正圆被压扁。
-    fn constrain(&self, start: Pos, end: Pos, tool: Tool) -> Pos {
-        let a = self.project(start);
-        let d = self.project(end) - a;
-        let (x, y) = (f32::from(d.x), f32::from(d.y));
-        let (dx, dy) = (x.abs(), y.abs());
-        if matches!(tool, Tool::Line | Tool::Arrow) {
-            let tangent = std::f32::consts::FRAC_PI_8.tan();
-            if dy <= dx * tangent {
-                return (end.0, start.1);
-            }
-            if dx <= dy * tangent {
-                return (start.0, end.1);
-            }
-        } else if !matches!(tool, Tool::Rectangle | Tool::Ellipse) {
-            return end;
-        }
-        let min = a - self.frame.origin;
-        let max = self.frame.bottom_right() - a;
-        let side = px(dx.max(dy))
-            .min(if x < 0. { min.x } else { max.x })
-            .min(if y < 0. { min.y } else { max.y });
-        self.inverse(a + point(side * x.signum(), side * y.signum()))
+    pub fn screen(&self, (x, y): XY) -> Point<Pixels> {
+        self.frame.origin + point(px((x * self.scale()) as f32), px((y * self.scale()) as f32))
     }
-
-    fn extend(&mut self, p: Point<Pixels>, tool: Tool, shift: bool) {
-        let mut pos = self.inverse(p);
-        if shift && let Some(&a) = self.points.first() {
-            pos = self.constrain(a, pos, tool);
-        }
-        if matches!(tool, Tool::Pen | Tool::Eraser) {
-            if let Some(&last) = self.points.last() {
-                let delta = self.project(last) - self.project(pos);
-                if f32::from(delta.x).hypot(f32::from(delta.y)) < 0.75 {
-                    return;
-                }
-            }
-        } else {
-            self.points.truncate(1);
-        }
-        self.points.push(pos);
+    pub fn project(&self, p: XY) -> Point<Pixels> {
+        self.screen(self.transform.unwrap().forward.map(p))
     }
-
-    /// 编辑中像素尺寸随裁剪框同步变化，而非显示经过缩放的画布尺寸。
-    pub(super) fn crop_size(&self, size: Dimensions) -> Dimensions {
-        if let [a, b] = self.points.as_slice() {
-            Op::Crop([*a, *b]).output_size(size)
-        } else {
-            size
-        }
+    pub fn box_at(&self, r: Area) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            self.screen((r.x, r.y)),
+            self.screen((r.right(), r.bottom())),
+        )
     }
 }
 
+/// 外黑内白的双线始终在深浅图片上可辨；虚线按屏幕长度分段，缩放不改变节距。
+pub(super) fn contour(w: &mut Window, pts: &[Point<Pixels>], closed: bool, dashed: bool) {
+    for (width, color) in [(2.6, 0x111318), (1.25, 0xffffff)] {
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(pts[0]);
+        let mut phase = 0.;
+        for i in 1..pts.len() + usize::from(closed) {
+            let a = pts[i - 1];
+            let b = pts[i % pts.len()];
+            if !dashed || width > 2. {
+                path.line_to(b);
+                continue;
+            }
+            let d = b - a;
+            let n = f32::from(d.x).hypot(f32::from(d.y));
+            let mut j = 0.;
+            while j < n {
+                let end = (j + 5. - phase % 5.).min(n);
+                if phase < 5. {
+                    path.line_to(a + d * (end / n));
+                } else {
+                    path.move_to(a + d * (end / n));
+                }
+                if end <= j {
+                    break;
+                }
+                phase = (phase + end - j) % 10.;
+                j = end;
+            }
+        }
+        if let Ok(path) = path.build() {
+            w.paint_path(path, rgb(color));
+        }
+    }
+}
+fn handles(w: &mut Window, pts: [Point<Pixels>; 8]) {
+    for p in pts {
+        let b = Bounds::centered_at(p, size(px(9.), px(9.)));
+        w.paint_quad(
+            fill(b, rgb(0xffffff))
+                .border_widths(px(1.))
+                .border_color(rgb(0x16191d))
+                .corner_radii(px(2.)),
+        );
+    }
+}
 impl Editor {
-    fn paint(&self, w: &mut Window, t: Theme, typing: bool) {
+    fn paint(&self, w: &mut Window, t: Theme) {
         let Some(p) = &self.preview else {
+            if let Some((_, image)) = &self.overview {
+                let b = self.stage.frame;
+                let _ = w.paint_image_with_options(
+                    b,
+                    b,
+                    Default::default(),
+                    image.clone(),
+                    0,
+                    false,
+                    Default::default(),
+                );
+            }
             return;
         };
         let s = &self.stage;
-        let draft = self.text.as_deref().filter(|_| typing);
-        let frame = s.frame;
-        w.with_content_mask(
-            Some(ContentMask {
-                bounds: s.view.intersect(&frame),
-            }),
-            |w| {
-                w.paint_quad(fill(frame, t.elevated));
-                if let Err(err) = w.paint_image(
-                    frame,
-                    frame,
-                    Default::default(),
-                    self.comparison
-                        .as_ref()
-                        .map(|c| &c.texture)
-                        .or_else(|| draft.and_then(text::Draft::texture))
-                        .unwrap_or(&p.texture)
-                        .clone(),
-                    0,
-                    false,
-                ) {
-                    eprintln!("绘制编辑预览失败：{err}");
-                }
-                if let Some(d) = draft {
-                    d.paint(s, w, t);
-                }
-                let Some(&first) = s.points.first() else {
-                    return;
-                };
-                let start = s.project(first);
-                let end = s.project(*s.points.last().unwrap());
-                if matches!(
-                    self.tool,
-                    Tool::Pen
-                        | Tool::Line
-                        | Tool::Arrow
-                        | Tool::Rectangle
-                        | Tool::Ellipse
-                        | Tool::Eraser
-                ) {
-                    let erasing = self.tool == Tool::Eraser;
-                    let width = if erasing {
-                        px(self.eraser_radius() * 2.)
-                    } else {
-                        frame.size.width.min(frame.size.height) * self.width()
-                    };
-                    let style = StrokeOptions {
-                        line_width: f32::from(width.max(px(1.))),
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    };
-                    let mut path = PathBuilder::stroke(width).with_style(PathStyle::Stroke(style));
-                    match self.tool {
-                        Tool::Rectangle => {
-                            path.move_to(start);
-                            path.line_to(point(start.x, end.y));
-                            path.line_to(end);
-                            path.line_to(point(end.x, start.y));
-                            path.close();
-                        }
-                        Tool::Ellipse => {
-                            if start.x == end.x || start.y == end.y {
-                                return;
-                            }
-                            let mid_y = (start.y + end.y) * 0.5;
-                            let radii =
-                                point((end.x - start.x).abs(), (end.y - start.y).abs()) * 0.5;
-                            path.move_to(point(start.x, mid_y));
-                            path.arc_to(radii, px(0.), false, true, point(end.x, mid_y));
-                            path.arc_to(radii, px(0.), false, true, point(start.x, mid_y));
-                            path.close();
-                        }
-                        _ => {
-                            path.move_to(start);
-                            for &pt in &s.points[1..] {
-                                path.line_to(s.project(pt));
-                            }
-                        }
-                    }
-                    if self.tool == Tool::Arrow && start != end {
-                        let d = end - start;
-                        let length = f32::from(d.x).hypot(f32::from(d.y));
-                        let factor = (5. * f32::from(width) / length).min(0.45);
-                        for side in [-0.55, 0.55] {
-                            path.move_to(end);
-                            path.line_to(end - point(d.x + d.y * side, d.y - d.x * side) * factor);
-                        }
-                    }
-                    if let Ok(path) = path.build() {
-                        let mut color = rgb(s.stroke_color);
-                        if erasing {
-                            color = t.accent;
-                            color.a = 0.25;
-                        }
-                        w.paint_path(path, color);
-                    }
-                    if erasing {
-                        let tip = Bounds::centered_at(end, size(width, width));
-                        w.paint_quad(
-                            gpui::outline(tip.dilate(px(1.)), rgb(0xffffff), Default::default())
-                                .corner_radii(width),
-                        );
-                        w.paint_quad(
-                            gpui::outline(tip, t.accent, Default::default()).corner_radii(width),
-                        );
-                    }
-                    return;
-                }
-                if start.x == end.x || start.y == end.y {
-                    return;
-                }
-                let (x0, x1) = (start.x.min(end.x), start.x.max(end.x));
-                let (y0, y1) = (start.y.min(end.y), start.y.max(end.y));
-                let region = Bounds::from_corners(point(x0, y0), point(x1, y1));
-                if self.tool == Tool::Crop {
-                    let (tl, br) = (frame.origin, frame.bottom_right());
-                    for (a, b) in [
-                        (tl, point(br.x, y0)),
-                        (point(tl.x, y1), br),
-                        (point(tl.x, y0), point(x0, y1)),
-                        (point(x1, y0), point(br.x, y1)),
-                    ] {
-                        w.paint_quad(fill(Bounds::from_corners(a, b), rgba(0x10131899)));
-                    }
-                    for ratio in [1. / 3., 2. / 3.] {
-                        w.paint_quad(fill(
-                            Bounds::new(point(x0 + (x1 - x0) * ratio, y0), size(px(1.), y1 - y0)),
-                            rgba(0xffffff77),
-                        ));
-                        w.paint_quad(fill(
-                            Bounds::new(point(x0, y0 + (y1 - y0) * ratio), size(x1 - x0, px(1.))),
-                            rgba(0xffffff77),
-                        ));
-                    }
+        if s.transform.is_none() {
+            return;
+        }
+        let clip = s.view.intersect(&s.frame);
+        w.with_content_mask(Some(ContentMask { bounds: clip }), |w| {
+            use asakoview_core::config::PictureGround::*;
+            paint_ground(
+                if t.is_dark {
+                    DarkTransparent
                 } else {
-                    w.paint_quad(fill(region, rgba(0x10131866)));
+                    Transparent
+                },
+                clip,
+                w,
+                t,
+            );
+            let fallback = self.comparison.as_ref().is_none_or(|c| c.bytes.is_none())
+                && self
+                    .doc()
+                    .is_some_and(|d| self.original() || d.composition == Composition::default());
+            self.tiles.paint(
+                s,
+                self.nearest,
+                w,
+                if fallback { p.texture.as_ref() } else { None },
+            );
+        });
+        if self.comparison.is_some() {
+            return;
+        }
+        if let Some(c) = self.crop
+            && let Ok(transform) = c.transform(p.full.dimensions())
+        {
+            let r = transform.crop;
+            let b = s.box_at(r);
+            let (tl, br) = (s.frame.origin, s.frame.bottom_right());
+            for (a, z) in [
+                (tl, point(br.x, b.top())),
+                (point(tl.x, b.bottom()), br),
+                (point(tl.x, b.top()), point(b.left(), b.bottom())),
+                (point(b.right(), b.top()), point(br.x, b.bottom())),
+            ] {
+                if z.x > a.x && z.y > a.y {
+                    w.paint_quad(fill(Bounds::from_corners(a, z), rgba(0x090b11a8)));
                 }
-                w.paint_quad(gpui::outline(region, rgb(0xffffff), Default::default()));
-            },
-        );
-    }
-
-    fn finish_drag(&mut self, pos: Point<Pixels>, shift: bool) -> Option<Op> {
-        if self.stage.points.is_empty() {
-            return None;
-        }
-        self.stage.extend(pos, self.tool, shift);
-        let points = std::mem::take(&mut self.stage.points);
-        let w = self.width();
-        if self.tool == Tool::Pen {
-            return Some(Op::Stroke(points, self.stage.stroke_color, w));
-        }
-        let a = points[0];
-        let b = *points.last()?;
-        let d = self.stage.project(a) - self.stage.project(b);
-        let (dx, dy) = (f32::from(d.x).abs(), f32::from(d.y).abs());
-        let color = self.stage.stroke_color;
-        if matches!(self.tool, Tool::Arrow | Tool::Line) {
-            return (dx.hypot(dy) >= 2.).then(|| {
-                if self.tool == Tool::Arrow {
-                    Op::Arrow([a, b], color, w)
-                } else {
-                    Op::Stroke(points, color, w)
+            }
+            for [a, z] in r.thirds() {
+                let mut path = PathBuilder::stroke(px(1.));
+                path.move_to(s.screen(a));
+                path.line_to(s.screen(z));
+                if let Ok(path) = path.build() {
+                    w.paint_path(path, rgba(0xffffffb0));
                 }
-            });
+            }
+            contour(w, &r.corners().map(|p| s.screen(p)), true, false);
+            handles(w, r.handles().map(|p| s.screen(p)));
+        } else if let Some(sel) = self
+            .effect
+            .or_else(|| self.floating.as_ref().map(|f| f.area()))
+            .or(self.selection)
+        {
+            let r = sel.rect;
+            if sel.elliptical {
+                let (x, y) = r.center();
+                let points: [_; 128] = std::array::from_fn(|i| {
+                    let (sn, cs) = (std::f64::consts::TAU * i as f64 / 128.).sin_cos();
+                    s.project((x + r.w * cs / 2., y + r.h * sn / 2.))
+                });
+                contour(w, &points, true, true);
+            } else {
+                contour(w, &r.corners().map(|p| s.project(p)), true, true);
+            }
+            if self.effect.is_some() {
+                handles(w, r.handles().map(|p| s.project(p)));
+            }
         }
-        if dx < 2. || dy < 2. {
-            return None;
-        }
-        match self.tool {
-            Tool::Rectangle => Some(Op::Rectangle([a, b], color, w)),
-            Tool::Ellipse => Some(Op::Ellipse([a, b], color, w)),
-            Tool::Crop => Some(Op::Crop([a, b])),
-            Tool::Mosaic => Some(Op::Mosaic([a, b], [0.013, 0.03, 0.06][self.weight])),
-            Tool::Gaussian => Some(Op::Gaussian([a, b], [0.005, 0.012, 0.025][self.weight])),
-            _ => None,
+        if matches!(self.tool, Tool::Pen | Tool::Eraser)
+            && s.pan.is_none()
+            && s.frame.contains(&w.mouse_position())
+        {
+            let d = px((self.brush().diameter_px * s.scale() as f32).max(2.));
+            let b = Bounds::centered_at(w.mouse_position(), size(d, d));
+            for (pad, color) in [(1., 0x111111), (0., 0xffffff)] {
+                w.paint_quad(
+                    gpui::outline(b.dilate(px(pad)), rgb(color), Default::default())
+                        .corner_radii(d),
+                );
+            }
         }
     }
 }
-
 impl WorkspaceWindow {
-    /// 编辑器在自有画布上捕获中键和笔划，不经过文档视图的 Drag 枚举。
     pub(crate) fn picture_editor_dragging(&self, cx: &App) -> bool {
         self.nav
             .reading()
             .and_then(|id| tab(cx, id).picture())
             .is_some_and(|p| {
                 p.editor.stage.pan.is_some()
-                    || !p.editor.stage.points.is_empty()
-                    || p.editor.text.as_ref().is_some_and(|d| d.moving())
+                    || p.editor.gesture.is_some()
+                    || p.editor.slider.is_some()
             })
     }
-
-    pub(super) fn edit_stage(&self, id: TabId, cx: &Context<Self>) -> Div {
-        let typing = self.modal == Modal::PictureText;
-        let editor = &pic(cx, id).editor;
-        let cursor =
-            if editor.stage.pan.is_some() || editor.text.as_ref().is_some_and(|d| d.moving()) {
-                CursorStyle::ClosedHand
-            } else if self.space || typing {
-                CursorStyle::OpenHand
-            } else {
-                CursorStyle::Crosshair
-            };
-        let release = move |this: &mut Self,
-                            e: &gpui::MouseUpEvent,
-                            _: &mut Window,
-                            cx: &mut Context<Self>| {
-            let editor = &mut pic_mut(cx, id).editor;
-            if e.button == MouseButton::Left
-                && let Some(d) = &mut editor.text
-                && d.moving()
-            {
-                d.drag(&editor.stage, e.position, true);
+    pub(super) fn edit_stage(&self, id: TabId, cx: &Cx) -> Div {
+        let e = &pic(cx, id).editor;
+        let t = theme(cx);
+        let cursor = if e.stage.pan.is_some() {
+            CursorStyle::ClosedHand
+        } else if self.space || e.tool == Tool::Move {
+            CursorStyle::OpenHand
+        } else if e.tool == Tool::Text {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::Crosshair
+        };
+        let focus = self.focus.clone();
+        let release = move |_: &mut Self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Cx| {
+            let e = &mut pic_mut(cx, id).editor;
+            if e.stage.pan.take().is_some() {
                 cx.notify();
                 return;
             }
-            if editor.stage.pan.is_none() && editor.stage.points.is_empty() {
+            if ev.button != MouseButton::Left || e.gesture.is_none() {
                 return;
             }
-            if e.button == MouseButton::Middle || editor.stage.pan.is_some() {
-                editor.stage.pan = None;
-            } else if editor.tool == Tool::Eraser {
-                editor.stage.extend(e.position, Tool::Eraser, false);
-                let path = std::mem::take(&mut editor.stage.points);
-                if let Some(step) = editor.erase(&path) {
-                    this.preview_step(id, step, cx);
-                }
-            } else if let Some(op) = editor.finish_drag(e.position, e.modifiers.shift) {
-                this.preview_step(id, Step::Append(op), cx);
-            }
-            cx.notify();
+            let rev = e.revision;
+            let result = e
+                .drag(ev.position, ev.modifiers.shift)
+                .and_then(|_| e.release_drag());
+            finish(id, rev, result, cx);
         };
         div()
             .relative()
             .flex_1()
+            .min_h_0()
             .min_w_0()
-            .h_full()
+            .size_full()
             .overflow_hidden()
+            .bg(mix(t.canvas, t.ink, 0.065))
             .cursor(cursor)
             .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                    pic_mut(cx, id).editor.stage.pan = Some(ev.position);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    // 按住空格 + 左键拖拽可直接平移编辑画布，方便触控板和无中键鼠标用户。
-                    if this.space && !matches!(this.modal, Modal::PictureText | Modal::BatchName(_))
-                    {
-                        pic_mut(cx, id).editor.stage.pan = Some(e.position);
+                cx.listener(move |v, ev: &MouseDownEvent, w, cx| {
+                    if v.modal == Modal::PictureParam {
+                        v.close_param(id, cx);
+                        return;
+                    }
+                    if v.modal != Modal::None {
+                        return;
+                    }
+                    w.focus(&v.focus, cx);
+                    let e = &mut pic_mut(cx, id).editor;
+                    if v.space {
+                        e.batch_space = None;
+                        e.stage.pan = Some(ev.position);
                         cx.notify();
                         return;
                     }
-                    let colors = app(cx).config.brushes.picture_colors;
-                    let editor = &mut pic_mut(cx, id).editor;
-                    if editor.busy()
-                        || editor.comparison.is_some()
-                        || editor.locked()
-                        || matches!(this.modal, Modal::BatchName(_))
-                        || !editor.stage.frame.contains(&e.position)
+                    if !e.editable()
+                        || e.stage.transform.is_none()
+                        || !e.stage.frame.dilate(px(7.)).contains(&ev.position)
                     {
                         return;
                     }
-                    let at = editor.stage.inverse(e.position);
-                    if editor.tool == Tool::Text {
-                        this.start_text(id, e.position, cx);
-                        w.focus(&this.focus, cx);
-                    } else {
-                        editor.stage.stroke_color = colors[editor.color_slot];
-                        editor.stage.points = vec![at];
-                    }
-                    cx.notify();
+                    let rev = e.revision;
+                    let result = v.begin_gesture(id, ev, cx);
+                    finish(id, rev, result, cx);
                 }),
             )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(move |_, e: &MouseDownEvent, _, cx| {
-                    pic_mut(cx, id).editor.stage.pan = Some(e.position);
-                    cx.notify();
-                }),
-            )
-            .on_scroll(cx.listener(move |_, e: &ScrollEvent, _, cx| {
-                let factor = match e.delta {
-                    ScrollDelta::Lines(d) => 1.2f32.powf(motion::notches(d.y, false) as f32),
-                    ScrollDelta::Pixels(d) => 2f32.powf(f32::from(d.y) / 360.),
-                };
-                pic_mut(cx, id).editor.stage.zoom_at(e.position, factor);
+            .on_scroll(cx.listener(move |_, ev: &ScrollEvent, _, cx| {
+                let e = &mut pic_mut(cx, id).editor;
+                if e.gesture.is_none() {
+                    let factor = match ev.delta {
+                        ScrollDelta::Lines(d) => 1.2f32.powf(motion::notches(d.y, false) as f32),
+                        ScrollDelta::Pixels(d) => 2f32.powf(f32::from(d.y) / 360.),
+                    };
+                    e.stage.zoom_at(ev.position, factor);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(move |_, e: &gpui::MouseMoveEvent, _, cx| {
-                let editor = &mut pic_mut(cx, id).editor;
-                let stage = &mut editor.stage;
-                if let Some(previous) = stage.pan
-                    && matches!(
-                        e.pressed_button,
-                        Some(MouseButton::Middle | MouseButton::Left)
-                    )
-                {
-                    stage.offset += e.position - previous;
-                    stage.pan = Some(e.position);
-                } else if let Some(d) = &mut editor.text
-                    && d.moving()
-                    && e.pressed_button == Some(MouseButton::Left)
-                {
-                    d.drag(stage, e.position, false);
-                } else if !stage.points.is_empty() && e.pressed_button == Some(MouseButton::Left) {
-                    stage.extend(e.position, editor.tool, e.modifiers.shift);
-                } else {
+            .on_mouse_move(cx.listener(move |_, ev: &gpui::MouseMoveEvent, _, cx| {
+                let e = &mut pic_mut(cx, id).editor;
+                e.stage.cursor = Some(ev.position);
+                if let Some(previous) = e.stage.pan {
+                    e.stage.offset += ev.position - previous;
+                    e.stage.pan = Some(ev.position);
+                } else if e.gesture.is_some() && ev.pressed_button == Some(MouseButton::Left) {
+                    if let Err(err) = e.drag(ev.position, ev.modifiers.shift) {
+                        e.notice = diagnostics::reason(&err);
+                    }
+                } else if !matches!(e.tool, Tool::Pen | Tool::Eraser) {
                     return;
                 }
                 cx.notify();
@@ -433,20 +357,12 @@ impl WorkspaceWindow {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(release))
             .child(
                 gpui::canvas(
-                    move |b, _, cx| {
-                        let editor = &mut pic_mut(cx, id).editor;
-                        let size = if editor.original() {
-                            editor.preview.as_ref().map(|p| p.original_size)
-                        } else {
-                            editor.size()
-                        };
-                        if let Some((w, h)) = size {
-                            editor.stage.place(b, (w, h));
+                    move |b, w, cx| tiles::schedule(id, b, w.scale_factor(), cx),
+                    move |b, _, w, cx| {
+                        pic(cx, id).editor.paint(w, colors(cx, window_prefs(w, cx)));
+                        if pic(cx, id).editor.typing() {
+                            text::paint(id, b, &focus, w, cx);
                         }
-                    },
-                    move |_, _, w, cx| {
-                        let editor = &pic(cx, id).editor;
-                        editor.paint(w, colors(cx, window_prefs(w, cx)), typing);
                     },
                 )
                 .size_full(),
@@ -454,47 +370,25 @@ impl WorkspaceWindow {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn shift_snaps_to_image_pixels_and_release_matches_preview() {
-        let mut e = Editor::fresh();
-        let s = &mut e.stage;
-        s.place(
-            Bounds::new(point(px(80.), px(62.)), size(px(832.), px(432.))),
-            (4000, 2000),
-        );
-        let start = (0.25, 0.25);
-        assert_eq!(s.constrain(start, (0.76, 0.34), Tool::Line), (0.76, 0.25));
-        assert_eq!(s.constrain(start, (0.27, 0.66), Tool::Arrow), (0.25, 0.66));
-        for tool in [Tool::Rectangle, Tool::Ellipse, Tool::Line] {
-            let end = s.constrain(start, (0.75, 0.95), tool);
-            assert_eq!(end, (0.625, 1.));
-        }
-        let b = s.project((0.1, 0.2));
-        s.points = vec![start];
-        s.extend(b, Tool::Ellipse, true);
-        let preview = s.points[1];
-        e.tool = Tool::Ellipse;
-        let Some(Op::Ellipse([_, end], ..)) = e.finish_drag(b, true) else {
-            panic!()
-        };
-        assert_eq!(end, preview);
-        assert_eq!(end, (0.125, 0.));
+#[test]
+fn physical_zoom_tracks_cursor_across_dpi_and_rotated_crop() -> Result<()> {
+    let mut s = Stage::default();
+    let m = Composition {
+        rotation_deg: 31.,
+        auto_inscribe: true,
+        ..Default::default()
     }
-
-    #[test]
-    fn zoom_keeps_pointer_at_same_original_pixel() {
-        let view = Bounds::new(point(px(0.), px(82.)), size(px(808.), px(616.)));
-        let mut s = Stage::default();
-        s.place(view, (4000, 3000));
-        let cursor = point(px(259.), px(324.));
-        let at = s.inverse(cursor);
-        s.zoom_at(cursor, 3.);
-        s.place(view, (4000, 3000));
-        let delta = s.project(at) - cursor;
-        assert!(f32::from(delta.x).hypot(f32::from(delta.y)) < 0.01);
-        assert_eq!(s.inverse(point(px(-2000.), px(6000.))), (0., 1.));
-    }
+    .transform((4000, 3000))?;
+    let view = Bounds::new(point(px(15.), px(48.)), size(px(800.), px(608.)));
+    s.actual();
+    s.place(view, 1.5, m);
+    assert!((s.scale() * 1.5 - 1.).abs() < 0.00001);
+    let p = point(px(244.), px(305.));
+    let anchor = s.inverse(p);
+    s.zoom_at(p, 20.);
+    s.place(view, 1.5, m);
+    assert_eq!(s.zoom, 20.);
+    let d = p - s.project(anchor);
+    assert!(f32::from(d.x).hypot(f32::from(d.y)) < 0.6);
+    Ok(())
 }

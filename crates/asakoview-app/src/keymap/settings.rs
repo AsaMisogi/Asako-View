@@ -300,6 +300,23 @@ pub(crate) fn exercise(
 }
 
 #[test]
+fn f2_is_local_to_the_focused_cell() {
+    let file = bindings().find(|b| b.id == "rename_file").unwrap();
+    let cell = bindings().find(|b| b.id == "edit_cell").unwrap();
+    assert_eq!((file.default, cell.default), ("f2", "f2"));
+    assert_eq!(file.scope & cell.scope, 0);
+    let mut c = AppConfig::default();
+    c.shortcuts.insert(file.id.into(), "ctrl+r".into());
+    sync(&c);
+    for scope in [FILE_DOC, PHOTO, EDITOR, BATCH] {
+        assert_eq!(lookup("f2", scope), None);
+        assert_eq!(lookup("ctrl+r", scope), Some("f2"));
+    }
+    assert_eq!(lookup("f2", CELL), Some("f2"));
+    sync(&AppConfig::default());
+}
+
+#[test]
 fn defaults_are_unique_in_each_context() {
     let mut ids = HashSet::new();
     let config = AppConfig::default();

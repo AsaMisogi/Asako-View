@@ -40,7 +40,7 @@ impl Picture {
         }
     }
 }
-pub(super) fn chip(
+pub(crate) fn chip(
     key: impl Into<String>,
     label: impl Into<String>,
     selected: bool,
@@ -151,7 +151,7 @@ impl WorkspaceWindow {
         let name = k.key.as_str();
         if !matches!(
             self.modal,
-            Modal::None | Modal::PictureText | Modal::BatchName(_)
+            Modal::None | Modal::PictureParam | Modal::BatchName(_)
         ) {
             return false;
         }
@@ -386,6 +386,17 @@ impl WorkspaceWindow {
                 cx,
             )));
         }
+        let mut modes = row().gap_1().flex_wrap();
+        for (mode, label) in sampling::choices() {
+            modes = modes.child(
+                chip(format!("mode-{mode:?}"), label, p.sampling == mode, t).when(live, |button| {
+                    button.on_click(
+                        cx.listener(move |_, _, _, cx| set_pref(cx, |p| p.sampling = mode)),
+                    )
+                }),
+            );
+        }
+        card = card.child(col().gap_1().child(tr("缩放采样")).child(modes));
         let mut grips = row().gap_1();
         for (mode, label) in [
             (WindowGrip::Middle, tr("中键")),
@@ -445,13 +456,18 @@ impl WorkspaceWindow {
         card.child(self.color_controls(cx))
     }
     pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
-        let span = track::floating_span(width);
+        let inset = if self.split.is_some() {
+            pic(cx, id).layer_width(width, false)
+        } else {
+            self.chrome.reader.layers
+        };
+        let span = track::floating_span(width - inset);
         row()
             .absolute()
-            .when(self.split.is_some(), |r| r.left_0().right_0())
+            .when(self.split.is_some(), |r| r.left_0().right(px(inset)))
             .when(self.split.is_none(), |r| {
                 r.left(px(self.chrome.content.x))
-                    .right(px(self.chrome.right()))
+                    .right(px(self.chrome.right() + inset))
             })
             .justify_center()
             .child(self.picture_hud(id, span, cx))
@@ -551,8 +567,17 @@ impl WorkspaceWindow {
                     false,
                     cx,
                 ))
+            })
+            .when(width > 398., |b| {
+                b.child(button(
+                    "free-rotate",
+                    tr("自由旋转"),
+                    Cmd::PictureTool(Tool::FreeRotate),
+                    p.free_angle_deg != 0.,
+                    cx,
+                ))
             });
-        if width > 840.
+        if width > 900.
             && let Some((iw, ih)) = p.assets.get(&p.path).and_then(|a| a.size)
         {
             left = left.child(line(t)).child(
@@ -563,7 +588,7 @@ impl WorkspaceWindow {
             );
         }
         left = left
-            .when(width > 410., |b| {
+            .when(width > 480., |b| {
                 b.child(line(t)).child(button(
                     "fit",
                     tr("适应窗口|Ctrl+2"),
@@ -572,7 +597,7 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when(width > 495., |b| {
+            .when(width > 565., |b| {
                 b.child(button(
                     "width",
                     tr("适应宽度|Ctrl+1"),
@@ -581,7 +606,7 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when(width > 555., |b| {
+            .when(width > 625., |b| {
                 b.child(button(
                     "actual",
                     tr("实际大小|Ctrl+0"),

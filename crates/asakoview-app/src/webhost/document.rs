@@ -196,6 +196,34 @@ impl DocumentPreview {
             Ok(())
         });
     }
+    /// 子窗口焦点不经过 GPUI。仅在原文档仍聚焦且不是表单/可编辑区域时投递重命名；
+    /// 不读取输入内容，不开放网页消息通道。页面切换或脚本查询失败都放弃本次按键。
+    pub fn check_rename_focus(&self) {
+        let d = &self.0;
+        if !self.printable() || !d.surface.focused.get() {
+            return;
+        }
+        let Ok(web) = d.web() else { return };
+        let serial = d.serial.get();
+        let weak = Rc::downgrade(d);
+        let complete = ExecuteScriptCompletedHandler::create(Box::new(move |hr, raw| {
+            if hr.is_ok()
+                && raw == "true"
+                && let Some(d) = weak.upgrade()
+                && d.surface.focused.get()
+                && serial == d.serial.get()
+            {
+                let _ = d.surface.events.try_send(Event::Shortcut(Cmd::RenameFile));
+            }
+            Ok(())
+        }));
+        let js = w!(
+            "(()=>{let e=document.activeElement;while(e?.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;return !!e&&!e.isContentEditable&&!e.matches('input,textarea,select,iframe,[role=textbox]');})()"
+        );
+        unsafe {
+            let _ = web.ExecuteScript(js, &complete);
+        }
+    }
     pub fn computed(&self) {
         let d = &self.0;
         if !d.surface.ready.get() {

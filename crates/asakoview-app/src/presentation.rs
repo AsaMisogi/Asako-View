@@ -30,7 +30,7 @@ struct Selection {
 pub struct Reader {
     pub copy: Arc<CopyInfo>,
     open: bool,
-    busy: bool,
+    pub(crate) busy: bool,
     selection: Selection,
     ppt: bool,
     lo: bool,

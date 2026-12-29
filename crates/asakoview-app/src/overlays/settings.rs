@@ -803,7 +803,16 @@ impl WorkspaceWindow {
             .child(
                 self.picture_settings(
                     live,
-                    row()
+                    col().gap_2().child(row().justify_between()
+                        .child(tr("进度条悬停显示缩略图"))
+                        .child(self.switch(live,Cmd::Prefer(Preference::HoverThumbnail),c.pictures.hover_thumbnail,cx)))
+                    .child(row().justify_between().gap_2()
+                        .child(tr("启用在线地图与地名"))
+                        .child(self.switch(live,Cmd::Prefer(Preference::OnlineMap),c.pictures.map_online_enabled,cx)))
+                    .child(div().text_color(t.muted).child(tr("开启后将向 OpenStreetMap 请求地图瓦片，并向 Nominatim 发送拍摄坐标查询地名。")))
+                    .child(row().child(picture::chip("clear-map-cache",tr("清除地图缓存"),true,t)
+                        .when(live,|b|b.on_click(cx.listener(|v,_,_,cx|v.clear_map_cache(cx))))))
+                    .child(row()
                         .justify_between()
                         .child(tr("适应窗口或宽度时保留边缘留白"))
                         .child(self.switch(
@@ -811,7 +820,7 @@ impl WorkspaceWindow {
                             Cmd::Prefer(Preference::FitMargin),
                             c.pictures.fit_margin,
                             cx,
-                        )),
+                        ))),
                     cx,
                 ),
             )

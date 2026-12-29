@@ -10,7 +10,7 @@ pub(crate) struct TestClipboard(pub &'static str);
 #[cfg(test)]
 impl gpui::Global for TestClipboard {}
 
-fn clipboard_text(cx: &App) -> Option<String> {
+pub(crate) fn clipboard_text(cx: &App) -> Option<String> {
     #[cfg(test)]
     if let Some(value) = cx.try_global::<TestClipboard>() {
         return Some(value.0.into());
@@ -108,7 +108,8 @@ impl WorkspaceWindow {
             || self.font_picker.is_some()
             || matches!(
                 self.modal,
-                Modal::Favorites
+                Modal::Rename
+                    | Modal::Favorites
                     | Modal::Workspaces
                     | Modal::Page
                     | Modal::AllTabs
@@ -117,8 +118,8 @@ impl WorkspaceWindow {
                     | Modal::Search
                     | Modal::PdfPanel(pdf_edit::Menu::Export)
                     | Modal::Note(_)
-                    | Modal::PictureText
-                    | Modal::PictureMenu(picture::Tool::Slides, _)
+                    | Modal::PictureParam
+                    | Modal::PictureMenu(picture::Tool::Slides | picture::Tool::FreeRotate, _)
                     | Modal::Syntax(Some(_))
                     | Modal::BatchName(_)
             )
@@ -268,6 +269,11 @@ impl WorkspaceWindow {
             .next()
             .map_or(sel.end, |c| sel.end + c.len_utf8());
         match key {
+            "up" | "down" | "left" | "right" | "enter"
+                if matches!(self.modal, Modal::PictureMenu(picture::Tool::FreeRotate, _)) =>
+            {
+                self.rotation_key(key, w.modifiers().shift, cx);
+            }
             "a" if ctrl => self.field.select(0, text.len()),
             "c" | "x" if ctrl => {
                 state(cx).next_copy();
@@ -359,6 +365,12 @@ impl WorkspaceWindow {
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
     fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
+        if self.modal == Modal::Rename
+            && let Some(d) = &mut self.rename
+        {
+            d.error = None;
+            return;
+        }
         if self.brush.is_some() {
             return self.brush_input();
         }

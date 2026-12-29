@@ -147,12 +147,13 @@ ClippedVertex clip_to_mask(float2 unit_vertex, Bounds bounds, Bounds mask) {
 
 // Convert linear RGB to sRGB
 float3 linear_to_srgb(float3 color) {
-    return pow(color, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    // 渐变的色域转换有时会产生微小负值，非整数次幂只在非负域有定义。
+    return pow(max(color, 0.0), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 // Convert sRGB to linear RGB
 float3 srgb_to_linear(float3 color) {
-    return pow(color, float3(2.2, 2.2, 2.2));
+    return pow(max(color, 0.0), float3(2.2, 2.2, 2.2));
 }
 
 /// Hsla to sRGB conversion.
@@ -346,10 +347,7 @@ float dither_offset(float2 position) {
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
                         float2 position) {
     float4 color = prepared.color0;
-    if (prepared.tag == 0u) {
-        return color;
-    }
-
+    // 纯色直接保留初始值。单出口避免 fxc /Od 将提前返回误报为未初始化。
     switch (prepared.tag) {
         case 1: {
             // -90 degrees to match the CSS gradient angle.
@@ -1077,10 +1075,11 @@ PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id
 float monotone_quadratic_root(float a, float b, float c, float direction) {
     float discriminant = max(b * b - 4.0 * a * c, 0.0);
     float denominator = b + direction * sqrt(discriminant);
-    if (denominator == 0.0) {
-        return 0.0;
-    }
-    return saturate(-2.0 * c / denominator);
+    // 与上面一样保持单出口，分母为零时仍取原来的 0。
+    float root = 0.0;
+    if (denominator != 0.0)
+        root = saturate(-2.0 * c / denominator);
+    return root;
 }
 
 // Coverage estimate adapted from https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/SlugPixelShader.hlsl
@@ -1368,15 +1367,17 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 **
 */
 
+// StructuredBuffer 每实例 120 字节，偏移和 Rust 编译期断言一致。
 struct PolychromeSprite {
-    uint order;
-    uint pad;
-    AtlasTile tile;
-    uint grayscale;
-    float opacity;
-    Bounds bounds;
-    Bounds content_mask;
-    Corners corner_radii;
+    uint order;                           // 0
+    uint sampling;                        // 4，原填充字，对应 ImageSamplingMode
+    AtlasTile tile;                       // 8
+    uint grayscale;                       // 40
+    float opacity;                        // 44
+    Bounds bounds;                        // 48，变换前的物理坐标
+    Bounds content_mask;                  // 64，屏幕坐标
+    Corners corner_radii;                 // 80
+    TransformationMatrix transformation;  // 96，平移向量在 112
 };
 
 struct PolychromeSpriteFragmentInput {
@@ -1386,6 +1387,10 @@ struct PolychromeSpriteFragmentInput {
     nointerpolation float opacity: TEXCOORD1;
     nointerpolation uint image_mode: TEXCOORD2;
     nointerpolation int4 texel_bounds: TEXCOORD3;
+    nointerpolation uint sampling: TEXCOORD4;
+    float2 local_position: TEXCOORD5;
+    nointerpolation uint transformed: TEXCOORD6;
+    float4 clip_distance: SV_ClipDistance;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1394,22 +1399,40 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
     PolychromeSprite sprite = poly_sprites[sprite_id];
-    ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
-    float4 device_position = to_device_position_impl(vertex.position);
-    float2 tile_position = to_tile_position(vertex.unit_vertex, sprite.tile);
+    TransformationMatrix m = sprite.transformation;
+    bool identity = all(m.rotation_scale[0] == float2(1, 0))
+                 && all(m.rotation_scale[1] == float2(0, 1))
+                 && all(m.translation == 0.0);
+    bool transformed = batch_is_image != 0u && !identity;
 
     PolychromeSpriteFragmentInput output;
-    output.position = device_position;
+    if (transformed) {
+        // 与 GPUI 的 transform_bounds 同序。Rust 按行存放矩阵，HLSL 默认按列
+        // 解释这四个数，因此与单色图元相同，向量左乘，正角度在屏幕上顺时针。
+        output.local_position = unit_vertex * sprite.bounds.size + sprite.bounds.origin;
+        float2 screen = mul(output.local_position, m.rotation_scale) + m.translation;
+        output.position = to_device_position_impl(screen);
+        output.clip_distance = distance_from_clip_rect_impl(screen, sprite.content_mask);
+    } else {
+        // 整数快路、子块外沿、emoji 继续按原逻辑先裁几何，再反算 UV。
+        ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
+        unit_vertex = vertex.unit_vertex;
+        output.local_position = vertex.position;
+        output.position = to_device_position_impl(vertex.position);
+        output.clip_distance = 1.0; // 几何已裁好，不再重复裁剪
+    }
+    output.transformed = transformed ? 1u : 0u;
     // b1 只绑定在 VS。图集按 is_image 分批，字形仍使用原始归一化 UV。
     // 边界取实际源块（含外沿），与裁掉屏外像素的 content_mask 无关。
     int2 lo = sprite.tile.bounds.origin;
     int2 extent = sprite.tile.bounds.size;
     output.texel_bounds = int4(lo, lo + max(extent - 1, 0));
-    bool aligned = all(sprite.bounds.size == float2(extent))
+    bool aligned = !transformed && all(sprite.bounds.size == float2(extent))
                 && all(frac(sprite.bounds.origin) == 0.0);
     output.image_mode = batch_is_image != 0u ? (aligned ? 1u : 2u) : 0u;
+    output.sampling = sprite.sampling;
     output.tile_position = batch_is_image != 0u
-        ? float2(lo) + vertex.unit_vertex * float2(extent) : tile_position;
+        ? float2(lo) + unit_vertex * float2(extent) : to_tile_position(unit_vertex, sprite.tile);
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
@@ -1432,12 +1455,9 @@ float4 covered_bilinear(float2 pos, int4 b) {
     return lerp(top, bottom, t.y);
 }
 
-float4 sample_sprite(PolychromeSpriteFragmentInput input) {
-    [branch] if (input.image_mode == 0u)
-        return t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
+// Auto 的非整数路径，保持原先的足迹阈值与四格覆盖运算。
+float4 sample_auto_filtered(PolychromeSpriteFragmentInput input) {
     int4 b = input.texel_bounds;
-    [branch] if (input.image_mode == 1u)
-        return t_sprite.Load(int3(clamp(int2(input.tile_position), b.xy, b.zw), 0));
 
     // 图片坐标已是图集像素，先在同一图元内取导数，再按足迹分流。
     // 比较长度平方省去开方。轻缩、非整数平移和放大仍只读四个邻点。
@@ -1460,6 +1480,102 @@ float4 sample_sprite(PolychromeSpriteFragmentInput input) {
     return color;
 }
 
+// 两种三次核的紧支撑区相同。按 [-1, 0, 1, 2] 顺序返回四个权重，
+// 同时算出左右两侧镜像多项式；每轴只算一次，供 4×4 采样复用。
+float4 cubic_weights(float t, bool mitchell) {
+    float2 u = float2(t, 1.0 - t);
+    float2 inner, outer;
+    if (mitchell) {
+        // Mitchell-Netravali：B=C=1/3，外侧代入距离 1+u。
+        inner = (16.0 + u * u * (21.0 * u - 36.0)) / 18.0;
+        outer = (1.0 + u * (-9.0 + u * (15.0 - 7.0 * u))) / 18.0;
+    } else {
+        // Catmull-Rom：B=0，C=1/2，精确穿过像素中心。
+        inner = 1.0 + u * u * (1.5 * u - 2.5);
+        outer = -0.5 * u * (1.0 - u) * (1.0 - u);
+    }
+    return float4(outer.x, inner.xy, outer.y);
+}
+
+float4 covered_cubic(float2 pos, int4 b, bool mitchell) {
+    int2 start = int2(floor(pos)) - 1;
+    float4 wx = cubic_weights(frac(pos.x), mitchell);
+    float4 wy = cubic_weights(frac(pos.y), mitchell);
+    float4 sum = 0.0;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        float4 row = 0.0;
+        [unroll] for (int x = 0; x < 4; ++x)
+            row += covered_texel(start + int2(x, y), b) * wx[x];
+        sum += row * wy[y];
+    }
+    return sum;
+}
+
+// Lanczos3(d) = sinc(d) * sinc(d/3)。同一轴的三个距离为 t、t+1、t+2，
+// sin(πd) 只变号；sin(πd/3) 用和角公式，避免为每个 texel 重复算三角函数。
+float3 lanczos_half(float t) {
+    float3 a = M_PI_F * (t + float3(0, 1, 2));
+    float s, c;
+    sincos(a.x / 3.0, s, c);
+    float k = 0.866025404 * c; // cos(πt/3) * sin(π/3)
+    float3 window = float3(s, -0.5 * s - k, k - 0.5 * s);
+    float3 w = (3.0 * sin(a.x)) * window / max(a * a, 1e-12);
+    // 整数处直接使用极限值，避免中心 0/0 以及支撑区端点的浮点残差。
+    return t == 0.0 ? float3(1, 0, 0) : (t == 1.0 ? 0.0 : w);
+}
+
+float4 covered_lanczos3(float2 pos, int4 b) {
+    int2 start = int2(floor(pos)) - 2;
+    float2 t = frac(pos);
+    float3 xl = lanczos_half(t.x), xr = lanczos_half(1.0 - t.x);
+    float3 yl = lanczos_half(t.y), yr = lanczos_half(1.0 - t.y);
+    float wx[6] = {xl.z, xl.y, xl.x, xr.x, xr.y, xr.z};
+    float wy[6] = {yl.z, yl.y, yl.x, yr.x, yr.y, yr.z};
+    float4 sum = 0.0;
+    [unroll] for (int y = 0; y < 6; ++y) {
+        float4 row = 0.0;
+        [unroll] for (int x = 0; x < 6; ++x)
+            row += covered_texel(start + int2(x, y), b) * wx[x];
+        sum += row * wy[y];
+    }
+    // 截窗后各权重之和不恒为 1，归一化覆盖率才能保持纯色区不透明度。
+    float norm = dot(xl + xr, float3(1, 1, 1)) * dot(yl + yr, float3(1, 1, 1));
+    return sum / max(norm, 1e-6);
+}
+
+float4 sample_sprite(PolychromeSpriteFragmentInput input) {
+    int4 b = input.texel_bounds;
+    float4 result = 0.0;
+    // image_mode 由 VS 的 batch_is_image 决定。即使采样字非零，字形也
+    // 绝不解释为图集像素。昂贵的核只在对应图片图元上执行。
+    [branch] if (input.image_mode == 0u) {
+        result = t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
+    } else if (input.sampling == 0u) {
+        [branch] if (input.image_mode == 1u)
+            result = t_sprite.Load(int3(clamp(int2(input.tile_position), b.xy, b.zw), 0));
+        else
+            result = sample_auto_filtered(input);
+    } else if (input.sampling == 1u) {
+        int2 p = clamp(int2(floor(input.tile_position)), b.xy, b.zw);
+        result = t_sprite.Load(int3(p, 0));
+    } else {
+        float2 pos = input.tile_position - 0.5;
+        float4 covered = 0.0;
+        [branch] if (input.sampling == 2u)
+            covered = covered_bilinear(pos, b);
+        else if (input.sampling == 5u)
+            covered = covered_lanczos3(pos, b);
+        else
+            covered = covered_cubic(pos, b, input.sampling == 4u);
+
+        // 负瓣可能使覆盖率越界。先用未截断的正 alpha 还原直通色，再分别
+        // 限幅 RGB 与 alpha；近零与负覆盖均返回透明黑，不放大舍入噪声。
+        if (covered.a > 1e-6)
+            result = saturate(float4(covered.rgb / covered.a, covered.a));
+    }
+    return result;
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     float4 color = sample_sprite(input);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
@@ -1470,7 +1586,9 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    // 圆角在图像局部坐标中计算，随旋转、翻转一起移动。原路径仍直接用像素中心。
+    float2 local = input.transformed != 0u ? input.local_position : input.position.xy;
+    float distance = quad_sdf(local, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }

@@ -4,8 +4,13 @@ use super::*;
 use config::workbench::LayoutNode;
 pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static str) {
     match id {
+        "rename_file" => (tr("重命名文件"), "ink", 1, "F2"),
         "copy_path" => (tr("复制文件路径"), "copy", 1, ""),
         "reveal" => (tr("打开所在目录"), "open", 1, ""),
+        "filmstrip" => (tr("胶片条"), "filmstrip", 4, ""),
+        "layers" => (tr("图层"), "layers", 2, ""),
+        "sampling" => (tr("缩放采样"), "sampling", 2, ""),
+        "free_rotate" => (tr("自由旋转"), "free-rotate", 2, ""),
         "rotate_left" => (tr("逆时针旋转"), "turn-left", 2, ""),
         "rotate_right" => (tr("顺时针旋转"), "rotate", 2, ""),
         "flip_x" => (tr("水平翻转"), "mirror-x", 2, ""),
@@ -358,6 +363,15 @@ impl Build<'_> {
                 | Surface::BatchToolbar
         );
         let action = match id {
+            "rename_file"
+                if file.is_some()
+                    && !matches!(
+                        src,
+                        Source::Tree(_, true, _) | Source::Favorite | Source::Workspace
+                    ) =>
+            {
+                Action::Rename
+            }
             "copy_path" if file.is_some() => Action::CopyPath,
             "reveal" if file.and_then(tree::parent_dir).is_some() => Action::Reveal,
             "customize" => {
@@ -590,6 +604,10 @@ impl Build<'_> {
             "topmost" => Action::Command(Topmost),
             "edit" => Action::Command(PictureEdit),
             "slides" => Action::Command(PictureTool(Tool::Slides)),
+            "filmstrip" => Action::Command(PictureTool(Tool::Filmstrip)),
+            "layers" if pic?.has_layers() => Action::Command(PictureTool(Tool::Layers)),
+            "sampling" => Action::Command(PictureTool(Tool::Sampling)),
+            "free_rotate" => Action::Command(PictureTool(Tool::FreeRotate)),
             "sort" => Action::Command(PictureTool(Tool::Sort)),
             "reverse" => Action::Command(PictureTool(Tool::Reverse)),
             "ground" => Action::Command(PictureTool(Tool::Ground)),
@@ -774,6 +792,11 @@ impl Build<'_> {
                         glyph = "pair";
                     }
                     stacked
+                }
+                PictureTool(Tool::Filmstrip) => pic?.filmstrip_open(),
+                PictureTool(Tool::Layers) => pic?.layers_open(),
+                PictureTool(tool @ (Tool::FreeRotate | Tool::Sampling)) => {
+                    matches!(v.modal,Modal::PictureMenu(open,_) if open==tool)
                 }
                 PictureTool(Tool::Sort) => {
                     if self.w.is_none() {
@@ -1133,7 +1156,7 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
     for s in [PictureToolbar, GalleryToolbar] {
         assert_eq!(
             direct(s, &a).join(" "),
-            "tree open sort reverse reload single double spread_order cover_page slides flip_x flip_y ground confine image_info minimap copy batch edit theme borderless more"
+            "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless more"
         );
     }
     for s in [

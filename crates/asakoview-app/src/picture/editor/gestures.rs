@@ -1,0 +1,560 @@
+//! 手势只修改工作副本。笔迹/形状在抬起时一次入栈，构图、特效、浮选和文字
+//! 在显式确认前始终可丢弃。移动量都相对于按下时刻计算，不累加舍入误差。
+use super::*;
+use engine::raster::{Brush, LiveStroke};
+use geometry::Handle;
+
+pub(super) enum Gesture {
+    Stroke {
+        live: LiveStroke,
+        original: EditDocument,
+        id: LayerId,
+        color: Option<[u8; 4]>,
+    },
+    Delete(XY, bool),
+    Box {
+        at: XY,
+        rect: Option<Area>,
+        handle: Option<Handle>,
+    },
+    Move(XY),
+    Float(XY, (i32, i32)),
+    Shape(XY),
+    SelectText(usize),
+    MoveText(XY, XY),
+}
+pub(super) fn inside(r: Area, (x, y): XY) -> bool {
+    x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
+}
+fn shift(p: XY, delta: XY) -> XY {
+    (p.0 + delta.0, p.1 + delta.1)
+}
+fn delta(a: XY, b: XY) -> XY {
+    (b.0 - a.0, b.1 - a.1)
+}
+fn boxed(
+    start: XY,
+    p: XY,
+    r: Option<Area>,
+    handle: Option<Handle>,
+    limit: Area,
+    ratio: CropAspect,
+    shift: bool,
+) -> Area {
+    let mut a = match (r, handle) {
+        (Some(r), Some(h)) => geometry::drag_handle(r, h, p, ratio, shift),
+        (Some(r), None) => r.translate(p.0 - start.0, p.1 - start.1),
+        _ => {
+            let mut a = Area::between(start, p);
+            if let Some(t) = ratio.ratio().or(shift.then_some(1.)) {
+                a = a.fit(t)
+            }
+            a
+        }
+    };
+    let f = (limit.w / a.w).min(limit.h / a.h).min(1.);
+    a.w *= f;
+    a.h *= f;
+    a.x = a.x.clamp(0., (limit.w - a.w).max(0.));
+    a.y = a.y.clamp(0., (limit.h - a.h).max(0.));
+    a
+}
+
+impl Editor {
+    pub fn brush(&self) -> Brush {
+        if self.tool == Tool::Eraser {
+            self.options.eraser
+        } else {
+            self.options.pen
+        }
+    }
+    pub fn set_draft(&mut self, d: EditDocument) {
+        self.tiles
+            .changed(self.draft.as_ref().or(self.base.as_ref()), &d);
+        self.draft = Some(d);
+    }
+    pub fn abort(&mut self) {
+        if let (Some(old), Some(base)) = (&self.draft, &self.base) {
+            self.tiles.changed(Some(old), base);
+        }
+        if self.crop.take().is_some() {
+            self.tool = Tool::Move;
+            self.stage.reset();
+        }
+        self.draft = None;
+        self.text = None;
+        self.dial_open = false;
+        self.dial.set(None);
+        self.effect = None;
+        self.floating = None;
+        self.gesture = None;
+        self.slider = None;
+    }
+    pub fn accept(&mut self) -> Result<()> {
+        if self.gesture.is_some() || self.slider.is_some() {
+            return Ok(());
+        }
+        if let Some(c) = self.crop {
+            if self.has_changes() {
+                self.change(|d| {
+                    d.composition = c;
+                    Ok(())
+                })?;
+            }
+            self.stage.reset();
+        } else if self.has_changes() {
+            if let Some(f) = &self.floating {
+                self.selection = Some(f.area());
+            }
+            let mut d = self.draft.clone().context(tr("请先完成当前操作"))?;
+            if let Some(t) = &self.text
+                && t.field.value.trim().is_empty()
+            {
+                d.delete(t.layer)?;
+                self.tiles.changed(self.draft.as_ref(), &d);
+            }
+            self.commit(d)?;
+        }
+        self.abort();
+        Ok(())
+    }
+    pub(super) fn switch(&mut self, tool: Tool) -> Result<()> {
+        if self.tool == tool && self.pending_edit() {
+            return Ok(());
+        }
+        if self.pending_edit() {
+            if self.text.is_some() {
+                self.accept()?
+            } else if self.has_changes() {
+                anyhow::bail!(tr("请先应用或取消当前编辑"))
+            } else {
+                self.abort()
+            }
+        }
+        self.properties_scroll.set_offset(Default::default());
+        self.options.switch_color(self.tool, tool);
+        self.tool = tool;
+        self.notice.clear();
+        if tool == Tool::Crop {
+            let d = self.base.as_ref().unwrap();
+            self.crop = Some(d.composition);
+            self.stage.reset();
+            self.preview_crop(d.composition)?;
+        } else if tool == Tool::Effect
+            && let Some(sel) = self.selection
+        {
+            self.preview_effect(sel)?;
+        }
+        Ok(())
+    }
+    /// 构图框是相对 expanded 的坐标。画布永远显示未裁版本，仅框与输出尺寸取最终 transform。
+    pub fn preview_crop(&mut self, c: Composition) -> Result<()> {
+        let mut d = self.base.clone().unwrap();
+        c.transform(d.dimensions())?;
+        self.crop = Some(c);
+        let full = Composition {
+            crop: None,
+            aspect: CropAspect::Free,
+            auto_inscribe: false,
+            ..c
+        };
+        if self.doc().unwrap().composition != full {
+            d.composition = full;
+            self.set_draft(d);
+        }
+        Ok(())
+    }
+    pub fn rotate(&mut self, angle: Option<f64>, horizontal: Option<bool>) -> Result<()> {
+        let d = self.base.as_ref().unwrap();
+        let mut c = self.crop.unwrap_or(d.composition);
+        let before = c;
+        if let Some(a) = angle {
+            c.rotation_deg = a % 360.;
+        }
+        if let Some(x) = horizontal {
+            if x {
+                c.flip_horizontal ^= true
+            } else {
+                c.flip_vertical ^= true
+            }
+        }
+        self.reorient(before, c)
+    }
+    /// 以未内切、未套比例的原始请求框为准，避免连续拖动时反复内切导致裁框只缩不放。
+    /// 先将中心还原到照片坐标，再映射到新画布。只有直角旋转才交换长短边。
+    pub(super) fn reorient(&mut self, before: Composition, mut c: Composition) -> Result<()> {
+        if let Some(rect) = before.crop {
+            let dims = self.base.as_ref().unwrap().dimensions();
+            let (old, _) = before.expanded(dims)?;
+            let (new, _) = c.expanded(dims)?;
+            let (x, y) = new.map(old.inverse().map(rect.center()));
+            let (mut w, mut h) = (rect.w, rect.h);
+            if ((c.rotation_deg - before.rotation_deg).abs() % 180. - 90.).abs() < 0.001 {
+                std::mem::swap(&mut w, &mut h);
+                if c.aspect.ratio().is_some() {
+                    c.aspect = CropAspect::Custom(w, h);
+                }
+            }
+            c.crop = Some(Area::new(x - w / 2., y - h / 2., w, h));
+        }
+        if self.crop.is_some() {
+            self.preview_crop(c)
+        } else {
+            self.change(|d| {
+                d.composition = c;
+                Ok(())
+            })
+        }
+    }
+    pub fn preview_effect(&mut self, sel: Selection) -> Result<()> {
+        let mut d = self.base.clone().unwrap();
+        let o = &self.options;
+        let filter = if o.gaussian {
+            Filter::Gaussian { sigma_px: o.sigma }
+        } else {
+            Filter::Mosaic { block_px: o.block }
+        };
+        let mask = if sel.elliptical {
+            EffectMask::Ellipse(sel.rect)
+        } else {
+            EffectMask::Rectangle(sel.rect)
+        };
+        let id = d.add(
+            if o.gaussian {
+                tr("高斯模糊")
+            } else {
+                tr("马赛克")
+            },
+            LayerKind::Effect(Effect { filter, mask }),
+        );
+        d.set_opacity(id, o.effect_opacity())?;
+        self.effect = Some(sel);
+        self.set_draft(d);
+        Ok(())
+    }
+    pub fn shape(&self, start: XY, end: XY) -> Layer {
+        let o = &self.options;
+        let mut s = Shape::new(o.kind, start, end, o.color, o.shape().width);
+        s.inset_px = o.inset;
+        if o.shape().fill && matches!(o.kind, ShapeKind::Rectangle | ShapeKind::Ellipse) {
+            s.fill = Some(o.color);
+            s.width_px = 0.;
+        }
+        Layer::new(params::shape_name(o.kind), LayerKind::Shape(s)).properties(
+            true,
+            o.shape().opacity,
+            false,
+        )
+    }
+    fn box_gesture(&self, p: XY) -> Gesture {
+        use Handle::*;
+        let crop = self.crop.is_some();
+        let rect = if let Some(c) = self.crop {
+            c.transform(self.base.as_ref().unwrap().dimensions())
+                .ok()
+                .map(|t| t.crop)
+        } else {
+            self.effect.or(self.selection).map(|sel| sel.rect)
+        };
+        let handle = rect.and_then(|r| {
+            if !crop && self.effect.is_none() {
+                return None;
+            }
+            r.handles()
+                .into_iter()
+                .zip([
+                    TopLeft,
+                    Top,
+                    TopRight,
+                    Right,
+                    BottomRight,
+                    Bottom,
+                    BottomLeft,
+                    Left,
+                ])
+                .find(|(a, _)| (a.0 - p.0).abs().max((a.1 - p.1).abs()) * self.stage.scale() <= 8.)
+                .map(|(_, h)| h)
+        });
+        let rect = rect.filter(|r| {
+            if handle.is_some() {
+                return true;
+            }
+            // 初始全画布框没有移动余地，第一次内拖自然成为重新框取。
+            let full = crop && *r == Area::canvas(self.stage.transform.unwrap().expanded_size);
+            !full && inside(*r, p) && (self.tool != Tool::Effect || self.effect.is_some())
+        });
+        Gesture::Box {
+            at: p,
+            rect,
+            handle,
+        }
+    }
+    fn stroke_begin(&mut self) -> Result<Gesture> {
+        let mut d = self.base.clone().unwrap();
+        let pen = self.tool == Tool::Pen;
+        let id = match d.current() {
+            Ok(l)
+                if !l.locked()
+                    && l.visible()
+                    && matches!(
+                        l.kind(),
+                        LayerKind::Paint | LayerKind::Bitmap(_) | LayerKind::Background
+                    ) =>
+            {
+                l.id()
+            }
+            _ if pen => d.add(tr("绘制层"), LayerKind::Paint),
+            _ => anyhow::bail!(tr("请选择绘制层、贴图层或解锁的背景层")),
+        };
+        self.draft = Some(d.clone());
+        Ok(Gesture::Stroke {
+            live: LiveStroke::new(d.dimensions(), self.brush()),
+            original: d,
+            id,
+            color: pen.then_some(self.options.color),
+        })
+    }
+
+    pub fn drag(&mut self, pos: Point<Pixels>, shift_key: bool) -> Result<()> {
+        let Some(mut gesture) = self.gesture.take() else {
+            return Ok(());
+        };
+        let d = self.base.as_ref().unwrap();
+        let p = self.stage.inverse(pos);
+        match &mut gesture {
+            Gesture::Stroke {
+                live,
+                original,
+                id,
+                color,
+            } => {
+                let keys = live.push(p);
+                let draft = self.draft.as_mut().unwrap();
+                live.update_preview(original, draft, *id, *color, &keys)?;
+                self.tiles.stroke(draft, *id, &keys);
+            }
+            Gesture::Delete(last, hit) => {
+                if *hit && p == *last {
+                    self.gesture = Some(gesture);
+                    return Ok(());
+                }
+                let (dx, dy) = delta(*last, p);
+                let radius = self.brush().diameter_px as f64 / 2.;
+                let steps = (dx.hypot(dy) / radius.max(1.)).ceil().max(1.) as usize;
+                let mut draft = self.draft.as_ref().unwrap_or(d).clone();
+                let mut dirty = false;
+                for i in 1..=steps {
+                    let f = i as f64 / steps as f64;
+                    dirty |= draft.delete_stroke_at(shift(*last, (dx * f, dy * f)), radius)?;
+                }
+                *last = p;
+                if dirty {
+                    *hit = true;
+                    self.set_draft(draft);
+                }
+            }
+            Gesture::Box { at, rect, handle } => {
+                let (pt, limit, ratio) = if let Some(c) = self.crop {
+                    (
+                        self.stage.canvas(pos),
+                        Area::canvas(self.stage.transform.unwrap().expanded_size),
+                        c.aspect,
+                    )
+                } else {
+                    (p, Area::canvas(d.dimensions()), CropAspect::Free)
+                };
+                let r = boxed(*at, pt, *rect, *handle, limit, ratio, shift_key);
+                if r.w >= 1. && r.h >= 1. {
+                    if let Some(c) = self.crop {
+                        self.preview_crop(Composition { crop: Some(r), ..c })?;
+                    } else if self.tool == Tool::Effect {
+                        self.preview_effect(Selection {
+                            rect: r,
+                            elliptical: self.effect.is_some_and(|s| s.elliptical),
+                        })?;
+                    } else {
+                        self.selection = Some(Selection {
+                            rect: r,
+                            elliptical: self.options.ellipse,
+                        });
+                    }
+                }
+            }
+            Gesture::Shape(at) => {
+                let mut b = p;
+                if shift_key {
+                    let (dx, dy) = delta(*at, p);
+                    if matches!(self.options.kind, ShapeKind::Line | ShapeKind::Arrow) {
+                        let a = std::f64::consts::FRAC_PI_4;
+                        let (s, c) = ((dy.atan2(dx) / a).round() * a).sin_cos();
+                        b = shift(*at, (c * dx.hypot(dy), s * dx.hypot(dy)));
+                    } else {
+                        let v = dx.abs().max(dy.abs());
+                        b = shift(*at, (v * dx.signum(), v * dy.signum()));
+                    }
+                }
+                if b != *at {
+                    let mut draft = d.clone();
+                    draft.insert(self.shape(*at, b));
+                    self.set_draft(draft);
+                }
+            }
+            Gesture::Move(at) => {
+                let diff = delta(*at, p);
+                let mut draft = d.clone();
+                let l = d.current()?;
+                match l.kind() {
+                    LayerKind::Text(t) => {
+                        let mut t = t.clone();
+                        t.position = shift(t.position, diff);
+                        draft.replace_object(l.id(), LayerKind::Text(t))?;
+                    }
+                    LayerKind::Shape(s) => {
+                        let mut s = s.clone();
+                        s.start = shift(s.start, diff);
+                        s.end = shift(s.end, diff);
+                        draft.replace_object(l.id(), LayerKind::Shape(s))?;
+                    }
+                    LayerKind::Paint => {
+                        draft.move_paint(l.id(), (diff.0.round(), diff.1.round()))?
+                    }
+                    LayerKind::Bitmap(b) => draft.move_bitmap(
+                        l.id(),
+                        (
+                            b.offset.0 + diff.0.round() as i32,
+                            b.offset.1 + diff.1.round() as i32,
+                        ),
+                    )?,
+                    LayerKind::Effect(e) => {
+                        let mut e = e.clone();
+                        if let EffectMask::Ellipse(r) | EffectMask::Rectangle(r) = &mut e.mask {
+                            *r = r.translate(diff.0, diff.1);
+                        }
+                        draft.replace_object(l.id(), LayerKind::Effect(e))?;
+                    }
+                    _ => return Ok(()),
+                }
+                if p != *at || self.draft.is_some() {
+                    self.set_draft(draft);
+                }
+            }
+            Gesture::Float(at, origin) => {
+                let f = self.floating.as_mut().unwrap();
+                f.delta = (
+                    origin.0 + (p.0 - at.0).round() as i32,
+                    origin.1 + (p.1 - at.1).round() as i32,
+                );
+                let draft = f.preview(d)?;
+                self.set_draft(draft);
+            }
+            Gesture::SelectText(anchor) => {
+                let at = self.text_hit(p)?;
+                let t = self.text.as_mut().unwrap();
+                t.field.select(*anchor, at);
+                t.reset_caret();
+            }
+            Gesture::MoveText(at, origin) => {
+                self.text.as_mut().unwrap().object.position = shift(*origin, delta(*at, p));
+                self.update_text()?;
+            }
+        }
+        self.gesture = Some(gesture);
+        Ok(())
+    }
+    pub fn release_drag(&mut self) -> Result<()> {
+        match self.gesture.take() {
+            Some(Gesture::Stroke {
+                live,
+                mut original,
+                id,
+                color,
+            }) => {
+                if !live.commit(&mut original, id, color)?.is_empty() {
+                    self.commit(original)?
+                } else {
+                    self.draft = None;
+                }
+            }
+            Some(Gesture::Delete(_, true) | Gesture::Shape(_) | Gesture::Move(_)) => {
+                if let Some(d) = self.draft.take() {
+                    self.commit(d)?
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl WorkspaceWindow {
+    pub(super) fn begin_gesture(
+        &mut self,
+        id: TabId,
+        ev: &MouseDownEvent,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let e = &mut pic_mut(cx, id).editor;
+        let pos = ev.position;
+        let p = e.stage.inverse(pos);
+        if ev.modifiers.alt || e.tool == Tool::Picker {
+            let d = e.doc().unwrap().clone();
+            let source = e.preview.as_ref().unwrap().full.clone();
+            let merged = e.options.merged;
+            let rev = e.revision;
+            if !inside(Area::canvas(d.dimensions()), p) {
+                return Ok(());
+            }
+            let work = cx.background_spawn(async move {
+                engine::sample_pixel(&d, &source, p.0 as u32, p.1 as u32, merged)
+            });
+            cx.spawn(async move |_, cx| {
+                if let Some(color) = work.await {
+                    cx.update(|cx| {
+                        if let Some(e) = pending(cx, id, rev) {
+                            e.set_color(color);
+                            cx.notify(tab(cx, id).owner);
+                        }
+                    });
+                }
+            })
+            .detach();
+            return Ok(());
+        }
+        let g = match e.tool {
+            Tool::Pen => e.stroke_begin()?,
+            Tool::Eraser if e.options.whole => Gesture::Delete(p, false),
+            Tool::Eraser => e.stroke_begin()?,
+            Tool::Shape => Gesture::Shape(p),
+            Tool::Crop => e.box_gesture(e.stage.canvas(pos)),
+            Tool::Marquee | Tool::Effect => {
+                if let Some(f) = &e.floating {
+                    Gesture::Float(p, f.delta)
+                } else {
+                    e.box_gesture(p)
+                }
+            }
+            Tool::Move => {
+                let d = e.base.as_ref().unwrap();
+                if d.current().is_err()
+                    || d.current()?.locked()
+                    || matches!(
+                        d.current()?.kind(),
+                        LayerKind::Background | LayerKind::Adjustment(_)
+                    )
+                {
+                    e.stage.pan = Some(pos);
+                    return Ok(());
+                }
+                Gesture::Move(p)
+            }
+            Tool::Text => return self.begin_text(id, p, ev.modifiers.shift, cx),
+            Tool::Picker => unreachable!(),
+        };
+        let immediate = matches!(g, Gesture::Stroke { .. } | Gesture::Delete(..));
+        e.gesture = Some(g);
+        if immediate {
+            e.drag(pos, ev.modifiers.shift)?;
+        }
+        Ok(())
+    }
+}

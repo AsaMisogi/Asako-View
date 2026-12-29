@@ -182,6 +182,9 @@ pub struct Tree {
     scroll: gpui::UniformListScrollHandle,
     restore_top: Option<Top>,
     selected: Option<PathBuf>,
+    // selected 是折叠大小写后的比较键，不能用于编辑。实际文件名和异步打开令牌共属树，
+    // 这样即使另一窗口发起改名，本窗下一次 F2 也能取得新名称（包括只改大小写）。
+    focused_file: Option<PathBuf>,
     reveal: bool,
     ancestors_open: bool,
 }
@@ -268,6 +271,7 @@ impl Tree {
             scroll: Default::default(),
             restore_top: None,
             selected: None,
+            focused_file: None,
             reveal: false,
             ancestors_open: false,
         }
@@ -501,6 +505,17 @@ impl Tree {
             self.restore_top = None;
         }
     }
+    fn remap_focus(&mut self, old: &Path, new: &Path) {
+        if self
+            .focused_file
+            .as_deref()
+            .is_some_and(|p| file_key(p) == old)
+        {
+            self.focused_file = Some(new.into());
+            // 让 OpenAt::Replace 拒收改名前已启动的结果，避免异步创建仍指向旧名的新标签。
+            self.request = ticket();
+        }
+    }
     fn select(&mut self, key: PathBuf, force: bool) -> Vec<Load> {
         if !force && self.selected.as_ref() == Some(&key) {
             return vec![];
@@ -547,6 +562,35 @@ impl Tree {
         }
         jobs.extend(self.select(key, true));
         jobs
+    }
+}
+
+/// 只重读已展开的父目录。用新令牌拒绝旧读取结果；锚点若恰好是被改名行也一并迁移。
+pub(crate) fn renamed(old: &Path, new: &Path, cx: &mut App) {
+    let Some(parent) = old.parent() else { return };
+    let key = file_key(new);
+    let mut jobs = Vec::new();
+    for (&id, e) in &mut state(cx).sessions {
+        let Some(t) = e.tree.as_mut() else { continue };
+        t.remap_focus(old, new);
+        if !t.branches.contains_key(parent) {
+            continue;
+        }
+        t.restore_top = t
+            .top()
+            .map(|(p, d)| (if p == old { key.clone() } else { p }, d));
+        if t.selected.as_deref() == Some(old) {
+            t.selected = Some(key.clone());
+            if DocumentKind::from_path(new).is_none() {
+                t.show_all = true;
+            }
+            t.reveal = true;
+        }
+        t.branches.get_mut(parent).unwrap().read = Read::Wanted;
+        jobs.push((id, t.rebuild()));
+    }
+    for (id, list) in jobs {
+        request(id, list, cx);
     }
 }
 
@@ -719,13 +763,23 @@ impl WorkspaceWindow {
         self.current_home(cx)
             .filter(|&id| tab(cx, id).tree.is_some())
     }
+    pub(crate) fn focused_tree_file(&self, cx: &App) -> Option<PathBuf> {
+        let id = self.tree_focus.filter(|&id| Some(id) == self.nav.active)?;
+        app(cx)
+            .sessions
+            .get(&id)?
+            .tree
+            .as_ref()?
+            .focused_file
+            .clone()
+    }
     // 每帧只同步当前标签的选中项。显式目录永远不跟随正文；自动根也只在文件离开时更换。
     pub fn sync_tree(&self, cx: &mut Cx) {
         let Some(id) = self.nav.reading() else { return };
         if !self.side || self.clean || !self.tree_visible(cx) {
             return;
         }
-        let Some(path) = tab(cx, id).path() else {
+        let Some(path) = self.focused_tree_file(cx).or_else(|| tab(cx, id).path()) else {
             return;
         };
         let key = file_key(&path);
@@ -799,6 +853,10 @@ impl WorkspaceWindow {
         } else {
             let serial = ticket();
             tree.request = serial;
+            // 在异步打开期间（或打开失败时）F2 仍应作用于刚点击的文件，不能改掉上一签。
+            self.tree_focus = Some(id);
+            tree.focused_file = Some(item.path.clone());
+            tree.selected = Some(item.key.clone());
             if tab(cx, id)
                 .path()
                 .as_ref()
@@ -1496,6 +1554,23 @@ mod tests {
         assert_eq!(t.top(), top);
         t.navigate(child.clone());
         assert!(!t.needs_root(&file_key(&tmp.path().join("other.txt"))));
+        Ok(())
+    }
+
+    #[test]
+    fn rename_invalidates_only_the_pending_row_and_keeps_case() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut t = Tree::explicit(root.path().into());
+        let old = root.path().join("Draft.md");
+        let new = root.path().join("DRAFT.md");
+        t.focused_file = Some(old.clone());
+        t.request = ticket();
+        let active = t.request;
+        t.remap_focus(&file_key(&root.path().join("Other.md")), &new);
+        assert_eq!(active, t.request);
+        t.remap_focus(&file_key(&old), &new);
+        assert_ne!(active, t.request);
+        assert_eq!(t.focused_file, Some(new));
         Ok(())
     }
 

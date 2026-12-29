@@ -98,10 +98,7 @@ unsafe extern "system" fn dispatch(
     decode(words)
         .filter(|paths| {
             intent == Intent::Open
-                || (!paths.is_empty()
-                    && paths
-                        .iter()
-                        .all(|p| DocumentKind::from_path(p) == Some(DocumentKind::Image)))
+                || (!paths.is_empty() && paths.iter().all(|p| picture::candidate(p)))
         })
         .is_some_and(|paths| tx.try_send((intent, paths)).is_ok()) as isize
 }
@@ -274,7 +271,8 @@ fn restart_refuses_ipc_before_ack_then_accepts_full_large_list() {
     let (tx, rx) = async_channel::unbounded();
     let tx: Sender = tx;
     let mut words: Vec<u16> = Vec::new();
-    for n in 0..36_000 {
+    words.extend("C:\\照片\\image-0.SvG\0".encode_utf16());
+    for n in 1..36_000 {
         words.extend(format!("C:\\照片\\image-{n}.png\0").encode_utf16());
     }
     assert!(words.len() * 2 > 1024 * 1024);
@@ -306,6 +304,7 @@ fn restart_refuses_ipc_before_ack_then_accepts_full_large_list() {
     assert_eq!(send(), 1);
     let (_, paths) = rx.try_recv().unwrap();
     assert_eq!(paths.len(), 36_000);
+    assert!(paths[0].ends_with("image-0.SvG"));
     assert_eq!(paths.last().unwrap(), Path::new(r"C:\照片\image-35999.png"));
     // 测试程序有独立 EXE 路径，不会把样本转交给用户实际使用的阅读器。
     let owner = acquire(&paths, Intent::Batch, false, false, tx).unwrap();

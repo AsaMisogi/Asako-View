@@ -3,6 +3,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 看图和图集的工具栏共用这些持久化 ID。
+/// 由模板提供默认位置，旧工作区仍只覆盖自己改过的节点。
+pub mod picture_command {
+    pub const FILMSTRIP: &str = "filmstrip";
+    pub const SAMPLING: &str = "sampling";
+    pub const FREE_ROTATE: &str = "free_rotate";
+    pub const LAYERS: &str = "layers";
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
@@ -179,7 +188,7 @@ pub struct LayoutNode {
 
 // 工具栏按阅读步骤排，右键从当前文件开始。! 表示仍注册在可选仓库，
 // 但不在默认菜单中显示；先装模板再叠差量，旧版本无需回写整份配置。
-const FILE: &str = "copy_path reveal";
+const FILE: &str = "copy_path reveal rename_file";
 const WINDOW: &str = "borderless topmost lock_window split";
 const FIT: &str = "fit_window fit_width";
 const NAV: &str = "!prev !go !next !actual_size !zoom_out !zoom_in";
@@ -203,7 +212,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 "tree open",
                 "sort reverse reload",
                 "single double spread_order cover_page",
-                "slides flip_x flip_y ground confine image_info minimap",
+                "filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap",
                 "copy batch edit theme borderless",
                 "!rotate_left !rotate_right !fit_window !fit_width !thumbnails",
                 OPTIONAL_WINDOW,
@@ -301,7 +310,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 IMAGE,
                 FIT,
                 "!actual_size !zoom_out !zoom_in",
-                FILE,
+                "copy_path reveal",
                 "borderless split",
             ],
             "",
@@ -317,10 +326,16 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             ],
             "",
         ),
-        BatchToolbar | BatchMenu => (&["add remove output run", FILE, WINDOW], "clear"),
-        ExtensionToolbar | ExtensionMenu => {
-            (&["reload extensions settings", FILE, WINDOW], "use_native")
-        }
+        BatchToolbar => (
+            &["add remove output run", "copy_path reveal", WINDOW],
+            "clear",
+        ),
+        BatchMenu => (&["add remove output run", FILE, WINDOW], "clear"),
+        ExtensionToolbar => (
+            &["reload extensions settings", "copy_path reveal", WINDOW],
+            "use_native",
+        ),
+        ExtensionMenu => (&["reload extensions settings", FILE, WINDOW], "use_native"),
         TabMenu => (
             &[
                 "new_tab group_tab tear merge close close_others",
@@ -462,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_toolbar_keeps_only_reader_controls_in_original_order() {
+    fn picture_toolbar_includes_viewer_commands_in_both_surfaces() {
         for surface in [Surface::PictureToolbar, Surface::GalleryToolbar] {
             let nodes = resolve_surface(&LayoutPatch::default(), &LayoutPatch::default(), surface);
             let direct = nodes
@@ -473,7 +488,7 @@ mod tests {
                 .join(" ");
             assert_eq!(
                 direct,
-                "tree open sort reverse reload single double spread_order cover_page slides flip_x flip_y ground confine image_info minimap copy batch edit theme borderless"
+                "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless"
             );
         }
     }

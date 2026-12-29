@@ -841,6 +841,8 @@ pub struct StructuredState {
     pub projection: Projection,
     pub hits: Vec<usize>,
     pub cell: (usize, usize),
+    // 默认高亮 A1 不表示用户已进入单元格；标签、侧栏和表格共享同一个 GPUI 焦点。
+    pub cell_focus: bool,
     /// 矩形选区、滚动余量与显示偏好只属于本视图，绝不写入文件。
     pub grid: text_view::grid::State,
     pub header: bool,

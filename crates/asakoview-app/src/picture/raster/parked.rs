@@ -3,6 +3,7 @@
 use super::*;
 
 pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
+    thumb_service::sync(id, Vec::new(), cx);
     let p = pic_mut(cx, id);
     if p.parked_at.is_some() {
         return;
@@ -18,9 +19,13 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
         s.forget_cold();
     }
     let mut removed = Vec::new();
+    let mut composites = Vec::new();
     // 只保留当前页（或双页），不让后台标签各自养着一整个相册的预读任务。
     for (path, mut a) in std::mem::take(&mut p.assets) {
         if p.visible().contains(&path) && a.error.is_none() {
+            if let Some(preview) = a.psd.as_mut().and_then(|doc| doc.suspend()) {
+                composites.push(preview);
+            }
             a.cutting = None;
             a.strip = Default::default();
             if p.is_remote(&path) {
@@ -34,6 +39,9 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
         }
     }
     forget_frame(id, cx);
+    for mut preview in composites {
+        preview.discard(cx, true);
+    }
     for (path, a) in removed {
         cache::store(id, path, a, cx);
     }
@@ -202,7 +210,7 @@ pub(crate) fn trim_parked(mb: usize, cx: &mut App) {
     }
     // 屏外预热按完整带保护边的块预留，结算时一并考虑多窗口和双页。
     // 缩小额度时撤回旧批次，保留屏幕正在采样的块，不让过期回调再把缓存填满。
-    let tile_bytes = ((SIDE + 4) as usize).pow(2) * 4;
+    let tile_bytes = ((SIDE + 6) as usize).pow(2) * 4;
     let slots = (b / 4 / tile_bytes / active.len().max(1)).min(84);
     let reserve = slots * active.len() * tile_bytes;
     for (id, path) in active {

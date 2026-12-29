@@ -39,9 +39,8 @@ fn scan(path: &Path, prefs: &PicturePrefs) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(path.parent().unwrap_or(Path::new(".")))?.flatten() {
         let f = entry.path();
-        if DocumentKind::from_path(&f) != Some(DocumentKind::Image)
-            && !f.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-        {
+        // 已经由签名入口打开的无后缀文件也参与正常排序，不必探测全目录。
+        if f != path && !candidate(&f) {
             continue;
         }
         let Ok(m) = entry.metadata() else {
@@ -78,49 +77,53 @@ impl WorkspaceWindow {
         }
         let path = pic(cx, id).path.clone();
         let prefs = prefs(cx).pictures.clone();
-        let job = cx.background_spawn(async move { scan(&path, &prefs) });
-        let task = cx.spawn(async move |_, cx| {
-            let result = job.await;
-            cx.update(|cx| {
-                let Some(entry) = state(cx).sessions.get_mut(&id) else {
-                    return;
-                };
-                let owner = entry.owner;
-                let Some(p) = entry.picture_mut() else {
-                    return;
-                };
-                // 标识本轮扫描已经交付；回收文件时只需重启尚在读旧目录的任务。
-                p.scan = None;
-                if let Ok(mut files) = result {
-                    // 扫描完成前可能又切过一张；始终跟住“现在”在看的文件。
-                    let index = files
-                        .iter()
-                        .position(|f| f == &p.path)
-                        .or_else(|| {
-                            let name = p.path.file_name()?.to_string_lossy().to_lowercase();
-                            files.iter().position(|f| {
-                                f.file_name()
-                                    .is_some_and(|s| s.to_string_lossy().to_lowercase() == name)
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            files.push(p.path.clone());
-                            files.len() - 1
-                        });
-                    files[index] = p.path.clone();
-                    // 按住时发生重排，旧拖动代次不再拥有新列表。
-                    p.list_revision += 1;
-                    p.turns = Default::default();
-                    p.strip = None;
-                    p.wake = None;
-                    p.files = Arc::new(files);
-                    p.index = index;
-                }
-                cx.notify(owner);
-            });
-        });
-        pic_mut(cx, id).scan = Some(task);
+        rescan(id, path, prefs, cx);
     }
+}
+/// 跨窗改名时按各标签自己的排序重扫，不借用发起窗口的偏好或生命周期。
+pub(super) fn rescan(id: TabId, path: PathBuf, prefs: PicturePrefs, cx: &mut App) {
+    let job = cx.background_spawn(async move { scan(&path, &prefs) });
+    let task = cx.spawn(async move |cx| {
+        let result = job.await;
+        cx.update(|cx| {
+            let Some(entry) = state(cx).sessions.get_mut(&id) else {
+                return;
+            };
+            let owner = entry.owner;
+            let Some(p) = entry.picture_mut() else {
+                return;
+            };
+            // 标识本轮扫描已经交付；回收文件时只需重启尚在读旧目录的任务。
+            p.scan = None;
+            if let Ok(mut files) = result {
+                // 扫描完成前可能又切过一张；始终跟住“现在”在看的文件。
+                let index = files
+                    .iter()
+                    .position(|f| f == &p.path)
+                    .or_else(|| {
+                        let name = p.path.file_name()?.to_string_lossy().to_lowercase();
+                        files.iter().position(|f| {
+                            f.file_name()
+                                .is_some_and(|s| s.to_string_lossy().to_lowercase() == name)
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        files.push(p.path.clone());
+                        files.len() - 1
+                    });
+                files[index] = p.path.clone();
+                // 按住时发生重排，旧拖动代次不再拥有新列表。
+                p.list_revision += 1;
+                p.turns = Default::default();
+                p.strip = None;
+                p.wake = None;
+                p.files = Arc::new(files);
+                p.index = index;
+            }
+            cx.notify(owner);
+        });
+    });
+    pic_mut(cx, id).scan = Some(task);
 }
 #[test]
 fn folder_respects_time_direction_and_filters_non_images() -> std::io::Result<()> {
@@ -148,6 +151,30 @@ fn folder_respects_time_direction_and_filters_non_images() -> std::io::Result<()
     assert_eq!(names(&p)?, ["2.JPG", "a.psd", "10.png"]);
     p.sort = PictureSort::Name;
     assert_eq!(names(&p)?, ["a.psd", "10.png", "2.JPG"]);
+    Ok(())
+}
+#[test]
+fn current_extensionless_image_keeps_its_sort_position() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let current = dir.path().join("02");
+    image::RgbaImage::new(4, 4).save_with_format(&current, image::ImageFormat::Png)?;
+    for name in ["01.exr", "03.svg", "04"] {
+        std::fs::write(dir.path().join(name), [])?;
+    }
+    assert_eq!(compat::detect(&current), Some(DocumentKind::Image));
+    let p = PicturePrefs {
+        sort: PictureSort::Name,
+        descending: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        scan(&current, &p)?,
+        [
+            dir.path().join("01.exr"),
+            current,
+            dir.path().join("03.svg")
+        ]
+    );
     Ok(())
 }
 #[test]

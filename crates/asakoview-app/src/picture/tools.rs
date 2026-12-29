@@ -2,10 +2,14 @@
 use super::controls::{chip, set_pref, sorts};
 use super::*;
 use asakoview_core::config::PictureGround;
-use std::io::Read;
+use std::io::{Read, Seek};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tool {
+    Sampling,
+    Filmstrip,
+    Layers,
+    FreeRotate,
     Sort,
     Reverse,
     Ground,
@@ -135,11 +139,91 @@ fn format_time(t: std::time::SystemTime) -> String {
     )
 }
 
+use asakoview_image::edit::SourceStamp;
+
+#[derive(Default)]
+struct Metadata {
+    rows: Vec<(String, String)>,
+    raw: Vec<(String, String)>,
+    location: Option<gps::Location>,
+}
+
+pub(super) struct Details {
+    tab: TabId,
+    path: PathBuf,
+    stamp: Option<SourceStamp>,
+    data: Option<Metadata>,
+    expanded: bool,
+    changed: bool,
+}
+impl Details {
+    pub(super) fn renamed(&mut self, key: &Path, new: &Path, stamp: SourceStamp) -> bool {
+        if file_key(&self.path) != key {
+            return false;
+        }
+        // 跨窗改名时旧路径的异步结果会被拒收。对尚未完成或版本不符的详情按新路径重读；
+        // 已有同版 EXIF 则原位更新扩展名，保留展开状态、地图缩放和位置。
+        if self.data.is_none() || self.changed || self.stamp != Some(stamp) {
+            return true;
+        }
+        self.path = new.into();
+        self.stamp = Some(stamp);
+        if let Some(data) = &mut self.data {
+            data.rows.retain(|(k, _)| k != tr("文件扩展名"));
+            if let Some(ext) = new.extension() {
+                data.rows.insert(
+                    0,
+                    (tr("文件扩展名").into(), ext.to_string_lossy().into_owned()),
+                );
+            }
+        }
+        false
+    }
+}
+impl Picture {
+    pub(crate) fn detail_target(&self, tab: TabId) -> Option<(PathBuf, Option<SourceStamp>)> {
+        let d = self
+            .details
+            .as_ref()
+            .filter(|d| d.tab == tab && !d.changed)?;
+        Some((d.path.clone(), d.stamp))
+    }
+    pub(super) fn location(&self) -> Option<&gps::Location> {
+        self.details.as_ref()?.data.as_ref()?.location.as_ref()
+    }
+}
+/// 路径中间省略，保留盘符与文件名末尾；复制始终取原路径，不回读显示文本。
+fn compact_path(path: &Path, max: usize) -> String {
+    let text = path.to_string_lossy();
+    let len = text.chars().count();
+    if len <= max {
+        return text.into_owned();
+    }
+    let head = max / 3;
+    let tail = max - head - 1;
+    format!(
+        "{}…{}",
+        text.chars().take(head).collect::<String>(),
+        text.chars().skip(len - tail).collect::<String>()
+    )
+}
 /// 仅在用户点开详情时读文件头。截断元数据输入和超长字段，避免 MakerNote 挤占 UI。
-fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, String)> {
-    let mut rows = vec![(tr("路径").into(), path.display().to_string())];
-    let Ok(file) = std::fs::File::open(path) else {
-        return rows;
+fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Metadata {
+    let mut result = Metadata::default();
+    let rows = &mut result.rows;
+    if let Some(ext) = path.extension() {
+        rows.push((tr("文件扩展名").into(), ext.to_string_lossy().into_owned()));
+    }
+    let probe = asakoview_image::probe_file(path).ok();
+    rows.push((
+        tr("检测格式").into(),
+        probe
+            .as_ref()
+            .map(diagnostics::container)
+            .unwrap_or_else(|| tr("未识别").into()),
+    ));
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return result;
     };
     if let Ok(m) = file.metadata() {
         rows.push((
@@ -156,8 +240,13 @@ fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, Strin
         }
     }
     let mut bytes = Vec::new();
-    if file.take(512 << 10).read_to_end(&mut bytes).is_err() {
-        return rows;
+    if file
+        .by_ref()
+        .take(512 << 10)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return result;
     }
     let mut has_size = false;
     if bytes.len() >= 26 && bytes.starts_with(b"8BPS") {
@@ -175,15 +264,10 @@ fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, Strin
             9 => "Lab",
             _ => "Unknown",
         };
-        rows.push((
-            tr("实际格式").into(),
-            if bytes[5] == 2 { "PSB" } else { "PSD" }.into(),
-        ));
         rows.push((tr("原始尺寸").into(), format!("{width} × {height} px")));
         rows.push((tr("像素格式").into(), format!("{mode} · {depth} bit")));
         has_size = true;
     } else if let Ok(kind) = image::guess_format(&bytes) {
-        rows.push((tr("实际格式").into(), format!("{kind:?}")));
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), kind);
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(16 << 20);
@@ -200,13 +284,62 @@ fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, Strin
             ));
             has_size = true;
         }
-    } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        rows.push((tr("实际格式").into(), ext.to_ascii_uppercase()));
     }
-    if !has_size && let Some((w, h)) = decoded_size {
+    if !has_size && let Some((w, h)) = probe.and_then(|p| p.dimensions).or(decoded_size) {
         rows.push((tr("原始尺寸").into(), format!("{w} × {h} px")));
     }
-    if let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(bytes)) {
+    // 大 WebP/PNG 的 EXIF 可能在像素块之后，HEIF 也可能引用远端偏移。
+    // 由容器读取器流式跳过像素；TIFF 分支会 read_to_end，不能把整份大 RAW 读入内存。
+    let reader = exif::Reader::new();
+    let exif = if bytes.starts_with(b"II") || bytes.starts_with(b"MM") {
+        reader.read_from_container(&mut std::io::Cursor::new(bytes))
+    } else if file.rewind().is_ok() {
+        reader.read_from_container(&mut std::io::BufReader::new(file))
+    } else {
+        return result;
+    };
+    if let Ok(exif) = exif {
+        // 定向查询发生在原始行截断之前；不从本地化展示串反推数值。
+        result.location = gps::Location::read(&exif);
+        use exif::{In, Tag};
+        let get = |tag| {
+            exif.get_field(tag, In::PRIMARY)
+                .map(|f| {
+                    f.display_value()
+                        .with_unit(&exif)
+                        .to_string()
+                        .trim_matches('"')
+                        .chars()
+                        .take(100)
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty())
+        };
+        let mut camera = get(Tag::Model).unwrap_or_default();
+        if let Some(make) = get(Tag::Make)
+            && !camera.to_lowercase().starts_with(&make.to_lowercase())
+        {
+            camera = format!("{make} {camera}").trim().into();
+        }
+        let exposure = [
+            get(Tag::FNumber),
+            get(Tag::ExposureTime),
+            get(Tag::PhotographicSensitivity).map(|v| format!("ISO {v}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ·  ");
+        for (label, value) in [
+            (tr("相机"), Some(camera)),
+            (tr("镜头"), get(Tag::LensModel)),
+            (tr("曝光"), Some(exposure)),
+            (tr("焦距"), get(Tag::FocalLength)),
+        ] {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                rows.push((label.into(), v));
+            }
+        }
         for f in exif
             .fields()
             .filter(|f| f.ifd_num == exif::In::PRIMARY)
@@ -223,10 +356,51 @@ fn metadata(path: &Path, decoded_size: Option<(u32, u32)>) -> Vec<(String, Strin
                     .take(300)
                     .collect(),
             };
-            rows.push((f.tag.to_string(), val));
+            result.raw.push((f.tag.to_string(), val));
         }
     }
-    rows
+    result
+}
+
+/// 标签内单独保存捕获对象。渲染、复制、F2 及后台回填都不再查询当前页或鼠标。
+pub(super) fn load_details(id: TabId, path: PathBuf, stamp: Option<SourceStamp>, cx: &mut App) {
+    let p = pic_mut(cx, id);
+    let decoded_size = p.assets.get(&path).and_then(|a| a.size);
+    p.details = Some(Details {
+        tab: id,
+        path: path.clone(),
+        stamp,
+        data: None,
+        expanded: false,
+        changed: false,
+    });
+    let job = cx.background_spawn(async move {
+        let before = SourceStamp::read(&path).ok();
+        let data = metadata(&path, decoded_size);
+        let changed = stamp.is_some() && stamp != before || SourceStamp::read(&path).ok() != before;
+        (path, before, data, changed)
+    });
+    cx.spawn(async move |cx| {
+        let (path, before, data, changed) = job.await;
+        cx.update(|cx| {
+            let Some(entry) = state(cx).sessions.get_mut(&id) else {
+                return;
+            };
+            let owner = entry.owner;
+            if let Some(d) = entry.picture_mut().and_then(|p| p.details.as_mut())
+                && d.path == path
+                && d.stamp == stamp
+            {
+                d.changed = changed;
+                d.stamp = before;
+                if !changed {
+                    d.data = Some(data);
+                }
+                cx.notify(owner);
+            }
+        });
+    })
+    .detach();
 }
 
 impl WorkspaceWindow {
@@ -238,6 +412,16 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         match tool {
+            Tool::Filmstrip => {
+                let f = &mut pic_mut(cx, id).filmstrip;
+                f.open = !f.open;
+                cx.notify();
+            }
+            Tool::Layers => {
+                let l = &mut pic_mut(cx, id).layers;
+                l.open = !l.open;
+                cx.notify();
+            }
             Tool::Reverse => set_pref(cx, |p| p.descending = !p.descending),
             Tool::Confine => set_pref(cx, |p| p.confined = !p.confined),
             Tool::Pin => {
@@ -254,34 +438,8 @@ impl WorkspaceWindow {
                 if tool == Tool::Details {
                     let p = pic(cx, id);
                     let path = p.menu_original().to_path_buf();
-                    if p.details
-                        .as_ref()
-                        .is_some_and(|(cached, _)| *cached == path)
-                    {
-                        cx.notify();
-                        return;
-                    }
-                    let decoded_size = p.assets.get(&path).and_then(|a| a.size);
-                    let job = cx.background_spawn(async move {
-                        let rows = metadata(&path, decoded_size);
-                        (path, rows)
-                    });
-                    cx.spawn(async move |_, cx| {
-                        let (path, rows) = job.await;
-                        cx.update(|cx| {
-                            let Some(entry) = state(cx).sessions.get_mut(&id) else {
-                                return;
-                            };
-                            let owner = entry.owner;
-                            if let Some(p) = entry.picture_mut()
-                                && p.menu_original() == path
-                            {
-                                p.details = Some((path, rows));
-                                cx.notify(owner);
-                            }
-                        });
-                    })
-                    .detach();
+                    let stamp = p.stamp_for(&path);
+                    load_details(id, path, stamp, cx);
                 }
             }
         }
@@ -436,10 +594,13 @@ impl WorkspaceWindow {
         w: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let p = pic(cx, id);
+        if tool == Tool::FreeRotate {
+            return self.rotation_menu(id, x, w, cx);
+        }
         let t = theme(cx);
         let width = px(match tool {
-            Tool::Details => 410.,
+            Tool::Details => 458.,
+            Tool::Sampling => 254.,
             Tool::Slides => 270.,
             _ => 168.,
         } * prefs(cx).ui_font_scale.max(1.))
@@ -456,6 +617,29 @@ impl WorkspaceWindow {
             .gap_1()
             .max_h((w.viewport_size().height - top - px(16.)).max(px(60.)))
             .overflow_y_scroll();
+        if tool == Tool::Sampling {
+            let current = prefs(cx).pictures.sampling;
+            for (mode, label) in sampling::choices() {
+                list = list.child(
+                    chip(label, label, current == mode, t)
+                        .justify_between()
+                        .when(current == mode, |d| d.child(icon("check", 15.)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Modal::None;
+                            set_pref(cx, |p| p.sampling = mode);
+                            cx.notify();
+                        })),
+                );
+            }
+            return panel(t)
+                .absolute()
+                .top(top)
+                .left(left)
+                .w(width)
+                .occlude()
+                .child(list);
+        }
+        let p = pic(cx, id);
         match tool {
             Tool::Sort => {
                 for (sort, label) in sorts() {
@@ -492,54 +676,156 @@ impl WorkspaceWindow {
                 }
             }
             Tool::Details => {
-                list = list
+                let Some(d) = p.details.as_ref().filter(|d| d.tab == id) else {
+                    return div();
+                };
+                let path = d.path.clone();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let display = compact_path(&path, (f32::from(width) / 9.) as usize);
+                let reveal = path.clone();
+                let mut head = col().gap_1().px_2().py_1();
+                if self.modal == Modal::Rename {
+                    head = head.child(self.rename_field(cx));
+                } else {
+                    head = head.child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("info-name")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ui_size(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name)
+                                    .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                                        if e.click_count() == 2 {
+                                            v.quick_rename(w, cx)
+                                        }
+                                    })),
+                            )
+                            .child(
+                                chip("edit-name", tr("重命名"), false, t)
+                                    .gap_1()
+                                    .child(icon("ink", 15.))
+                                    .on_click(cx.listener(|v, _, w, cx| v.quick_rename(w, cx))),
+                            ),
+                    );
+                }
+                head = head
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr("图片信息")),
+                            .text_color(t.muted)
+                            .text_size(ui_size(12.))
+                            .child(display),
                     )
                     .child(
-                        div().px_2().text_color(t.accent).child(
-                            p.menu_original()
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
+                        row()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(
+                                chip("path-copy", tr("复制完整路径"), true, t)
+                                    .gap_1()
+                                    .child(icon("copy", 14.))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        state(cx).next_copy();
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            path.display().to_string(),
+                                        ));
+                                    })),
+                            )
+                            .child(
+                                chip("path-open", tr("打开所在目录"), false, t).on_click(
+                                    cx.listener(move |_, _, _, cx| cx.reveal_path(&reveal)),
+                                ),
+                            ),
                     );
-                if let Some((path, rows)) = &p.details
-                    && path == p.menu_original()
-                {
-                    for (k, v) in rows {
-                        list = list.child(
-                            col()
-                                .px_2()
-                                .py_1()
+                list = list.gap_2().child(head);
+                if d.changed {
+                    list = list.child(tr("文件已更改，请重新打开后再试"));
+                } else if let Some(data) = &d.data {
+                    let mut summary = col().bg(t.chrome).rounded_md().gap_1().p_2();
+                    for (key, value) in &data.rows {
+                        summary = summary.child(
+                            row()
+                                .gap_2()
+                                .items_start()
                                 .child(
                                     div()
+                                        .w(px(108.))
+                                        .flex_none()
                                         .text_color(t.muted)
-                                        .text_size(ui_size(12.))
-                                        .child(k.clone()),
+                                        .child(key.clone()),
                                 )
-                                .child(v.clone()),
+                                .child(div().flex_1().min_w_0().child(value.clone())),
                         );
                     }
-                    list = list.child(chip("copy-info", tr("复制详细信息"), true, t).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some((_, rows)) = &pic(cx, id).details {
-                                let text = rows
-                                    .iter()
-                                    .map(|(k, v)| format!("{k}: {v}"))
+                    list = list.child(summary);
+                    if let Some(gps) = &data.location {
+                        list = list.child(self.location_card(gps, cx));
+                    }
+                    list = list.child(
+                        row()
+                            .justify_between()
+                            .when(!data.raw.is_empty(), |r| {
+                                r.child(
+                                    chip(
+                                        "raw",
+                                        format!("{}  ·  {}", tr("原始 EXIF"), data.raw.len()),
+                                        d.expanded,
+                                        t,
+                                    )
+                                    .gap_1()
+                                    .child(icon(if d.expanded { "down" } else { "next" }, 14.))
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            if let Some(d) = &mut pic_mut(cx, id).details {
+                                                d.expanded = !d.expanded;
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(chip("copy-info", tr("复制详细信息"), false, t).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    let Some(d) = pic(cx, id).details.as_ref() else {
+                                        return;
+                                    };
+                                    let Some(data) = d.data.as_ref() else { return };
+                                    let text = std::iter::once(format!(
+                                        "{}: {}",
+                                        tr("路径"),
+                                        d.path.display()
+                                    ))
+                                    .chain(
+                                        data.rows
+                                            .iter()
+                                            .chain(&data.raw)
+                                            .map(|(k, v)| format!("{k}: {v}")),
+                                    )
                                     .collect::<Vec<_>>()
                                     .join("\n");
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                                this.modal = Modal::None;
-                                cx.notify();
-                            }
-                        }),
-                    ));
+                                    state(cx).next_copy();
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                }),
+                            )),
+                    );
+                    if d.expanded {
+                        for (key, value) in &data.raw {
+                            list = list.child(
+                                col()
+                                    .px_2()
+                                    .child(div().text_color(t.muted).child(key.clone()))
+                                    .child(value.clone()),
+                            );
+                        }
+                    }
                 } else {
                     list = list.child("…");
                 }

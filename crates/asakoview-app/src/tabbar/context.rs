@@ -68,6 +68,7 @@ enum Action {
     Slot(Anchor, Cmd),
     Reveal,
     CopyPath,
+    Rename,
     Output,
     Open(bool),
     Directory,
@@ -185,7 +186,10 @@ impl Row {
                         Cmd::ThemeMenu
                             | Cmd::ViewMenu
                             | Cmd::PictureTool(
-                                picture::Tool::Sort | picture::Tool::Ground | picture::Tool::Slides
+                                picture::Tool::Sort
+                                    | picture::Tool::Ground
+                                    | picture::Tool::Slides
+                                    | picture::Tool::Sampling
                             )
                     )
             )
@@ -210,6 +214,9 @@ impl Row {
         match surface {
             PictureToolbar | GalleryToolbar => match self.action {
                 Action::Command(Cmd::PictureTool(picture::Tool::Sort)) => Some(&self.label),
+                Action::Command(Cmd::PictureTool(picture::Tool::Sampling)) if !compact => {
+                    Some(&self.label)
+                }
                 Action::Command(Cmd::Layout(_)) => self.short(),
                 Action::Command(Cmd::CoverPage) => Some(tr("首页独立成页")),
                 // Order 携带的是下一次切换的方向，胶囊显示当前方向。
@@ -602,6 +609,11 @@ impl WorkspaceWindow {
             (Action::Output, _) => {
                 if let Some(path) = output {
                     cx.reveal_path(&path);
+                }
+            }
+            (Action::Rename, _) => {
+                if let Some(path) = path {
+                    self.start_rename(path, None, w, cx);
                 }
             }
             (Action::CopyPath, _) => {

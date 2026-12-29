@@ -1,12 +1,32 @@
 //! 图片浏览和编辑共用的离线解码入口。这里不依赖窗口、GPU 或用户配置，
 //! 也不启动常驻任务；调度、缓存、切图和动画时钟由调用方掌握。
+// implement 宏使用绝对路径 ::windows_core；复用 windows 已导出的同版 COM 类型，
+// 只在本 crate 内建立别名，不新增依赖或向跨平台调用者暴露 Windows API。
+#[cfg(windows)]
+extern crate self as windows_core;
+#[cfg(windows)]
+use windows::core::{
+    AsImpl, ComObject, ComObjectInner, ComObjectInterface, DYNAMIC_CAST_IID, GUID, HRESULT,
+    IInspectable, IInspectable_Vtbl, IUnknown, IUnknownImpl, Interface, InterfaceRef,
+    StaticComObject, imp,
+};
+#[cfg(windows)]
+mod stream;
+
 pub mod edit;
 mod embedded;
 pub use embedded::{
     FastPreview, PreviewQuality, decode_fast_preview, decode_mid_preview, embedded_preview,
     scaled_jpeg_preview,
 };
+mod diagnosis;
 mod extra;
+mod probe;
+use diagnosis::Failure;
+pub use diagnosis::{DecodeIssue, DecodeKind, DecodeStage};
+pub use probe::{
+    Confidence, DecoderSource, DetectedFormat, ImageProbe, is_picture_header, probe_file,
+};
 mod svg;
 pub use svg::{
     RenderedImage, SvgDocument, SvgResolver, render_svg_bytes, render_svg_bytes_with_resolver,
@@ -17,6 +37,12 @@ mod mip;
 pub use mip::shrink_area;
 mod orient;
 mod psd;
+pub use psd::{
+    PsdBlendMode, PsdCompositeResult, PsdLayer, PsdLayerKind, PsdLayerTree, probe_psd_layers,
+    render_psd_layers,
+};
+#[cfg(test)]
+mod compat_tests;
 mod timeline;
 pub use timeline::{Timeline, timeline, timeline_from_reader};
 #[cfg(test)]
@@ -106,7 +132,7 @@ fn check_size(w: u32, h: u32) -> Result<()> {
         (1..=MAX_EDGE).contains(&w)
             && (1..=MAX_EDGE).contains(&h)
             && u64::from(w) * u64::from(h) <= MAX_BYTES / 4,
-        "图片尺寸无效或超过单张解码上限：{w} × {h}"
+        Failure(DecodeKind::Limit, "图片尺寸无效或超过单张解码上限")
     );
     Ok(())
 }
@@ -142,30 +168,6 @@ pub fn decode(path: &Path) -> Result<RgbaImage> {
     decode_while(path, &|| true, None)
 }
 
-/// 只检查文件头，不按扩展名猜。给文档分流和实际解码共用，避免把改名后的图当脚本或文本。
-pub fn is_picture_header(head: &[u8]) -> bool {
-    // 两字节魔数也可能只是 “BMI” 等普通单词，试读前再核对格式的固定字段。
-    let recognized = match image::guess_format(head) {
-        Ok(ImageFormat::Bmp) => head.get(6..10) == Some(&[0, 0, 0, 0]),
-        Ok(ImageFormat::Pnm) => head.get(2).is_some_and(u8::is_ascii_whitespace),
-        Ok(_) => true,
-        Err(_) => false,
-    };
-    head.starts_with(b"8BPS") || recognized || svg_header(head) || system_header(head)
-}
-fn svg_header(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&head[..head.len().min(2048)]);
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    (text.starts_with("<svg") || text.starts_with("<?xml") || text.starts_with("<!--"))
-        && text.contains("<svg")
-}
-fn system_header(head: &[u8]) -> bool {
-    head.get(4..8) == Some(b"ftyp")
-        && matches!(
-            head.get(8..12),
-            Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"heif")
-        )
-}
 #[derive(Default)]
 struct DisplaySource {
     budget: DisplayBudget,
@@ -174,6 +176,7 @@ struct DisplaySource {
     read_profile: bool,
     profile: Option<Vec<u8>>,
     pyramid: Option<std::sync::Arc<Pyramid>>,
+    probe: Option<ImageProbe>,
 }
 /// 邻图到达分块门槛就停止；这是正常的推迟，不把错误提示存到相册。
 #[derive(Debug)]
@@ -235,59 +238,169 @@ fn decode_while(
     active: &dyn Fn() -> bool,
     mut display: Option<&mut DisplaySource>,
 ) -> Result<RgbaImage> {
-    let mut input = BufReader::with_capacity(
-        64 << 10,
-        Source {
-            file: open(path)?,
-            active,
-        },
-    );
-    if input.fill_buf()?.starts_with(b"8BPS") {
-        return psd::composite(input, display, active);
+    let mut probe = ImageProbe::new(path);
+    let file =
+        File::open(path).map_err(|e| diagnosis::annotate(e.into(), &probe, DecodeStage::Open))?;
+    let mut input = BufReader::with_capacity(probe::PREFIX, Source { file, active });
+    let head = input
+        .fill_buf()
+        .map_err(|e| diagnosis::annotate(e.into(), &probe, DecodeStage::Probe))?;
+    probe.inspect(head);
+    if let Some(info) = display.as_deref_mut() {
+        info.probe = Some(probe.clone());
     }
-    let encoded = input.get_ref().file.metadata()?.len();
+    let result = decode_source(path, input, active, display.as_deref_mut(), &mut probe)
+        .map_err(|e| diagnosis::annotate(e, &probe, DecodeStage::Header));
+    if let Some(info) = display {
+        info.probe = Some(probe);
+    }
+    result
+}
+
+fn decode_source(
+    path: &Path,
+    mut input: BufReader<Source<'_>>,
+    active: &dyn Fn() -> bool,
+    mut display: Option<&mut DisplaySource>,
+    probe: &mut ImageProbe,
+) -> Result<RgbaImage> {
+    use DetectedFormat::*;
+    match probe.format {
+        Psd | Psb => return psd::composite(input, display, active),
+        Empty => {
+            return Err(anyhow::Error::new(Failure(
+                DecodeKind::Empty,
+                "文件是空的，请重新下载原图",
+            ))
+            .context(DecodeStage::Probe));
+        }
+        Html => {
+            return Err(anyhow::Error::new(Failure(
+                DecodeKind::Html,
+                "保存的是网页，可能是登录页或错误页，请下载图片原件",
+            ))
+            .context(DecodeStage::Probe));
+        }
+        _ => {}
+    }
+    let encoded = input
+        .get_ref()
+        .file
+        .metadata()
+        .context(DecodeStage::Open)?
+        .len();
     ensure!(
         display.is_some() || encoded <= MAX_BYTES,
-        "图片文件超过 512 MiB"
+        Failure(DecodeKind::Limit, "图片文件超过 512 MiB")
     );
-    let head = input.fill_buf()?;
-    if svg_header(head) {
+    if matches!(probe.format, Svg | Svgz) {
         return extra::vector(input, display, active);
     }
+
     #[cfg(windows)]
-    // JPEG 解码器构造时会保留完整压缩流。输入本身已超本次预算就直接交给 WIC，
-    // 其余格式不按文件字节数分流（例如 32 位 BMP、无压缩 TIFF 和 PNM）。
-    if system_header(head)
-        || (head.starts_with(&[0xff, 0xd8, 0xff])
-            && (encoded > MAX_BYTES
-                || display
-                    .as_ref()
-                    .and_then(|d| d.budget.working_bytes)
-                    .is_some_and(|n| encoded > n as u64)))
     {
-        return extra::system(path, active, display, encoded, None);
-    }
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext = ext.to_ascii_lowercase();
-        if matches!(ext.as_str(), "svg" | "svgz") && image::guess_format(head).is_err() {
-            return extra::vector(input, display, active);
-        }
-        #[cfg(windows)]
-        // 相机 RAW 常以 TIFF 为容器；不能把有专用解码器的 RAW 降成内嵌缩略图。
-        if asakoview_core::DocumentKind::SYSTEM_IMAGES.contains(&ext.as_str())
-            && matches!(
-                image::guess_format(head),
-                Err(_) | Ok(ImageFormat::Tiff | ImageFormat::Avif)
-            )
+        // JPEG 内置解码器会保留完整压缩流。输入本身已超预算时直接走流式 WIC。
+        if probe.decoder == DecoderSource::Wic
+            || (probe.format == Jpeg
+                && (encoded > MAX_BYTES
+                    || display
+                        .as_ref()
+                        .and_then(|d| d.budget.working_bytes)
+                        .is_some_and(|n| encoded > n as u64)))
         {
-            return extra::system(path, active, display, encoded, None);
+            return extra::system(
+                input.into_inner().file,
+                active,
+                display,
+                encoded,
+                None,
+                probe,
+            );
         }
     }
-    let mut reader = ImageReader::new(input).with_guessed_format()?;
-    if reader.format().is_none()
+    #[cfg(not(windows))]
+    if probe.decoder == DecoderSource::Wic {
+        anyhow::bail!(Failure(
+            DecodeKind::Unsupported,
+            "此格式需要 Windows 系统图像解码器"
+        ));
+    }
+
+    // 内置解码器只借用源，退出后交回同一文件句柄。系统路径在此分支之外，
+    // 不会把 WIC 的解码、缓存或转换错误再送回重试。
+    match builtin(
+        path,
+        &mut input,
+        active,
+        display.as_deref_mut(),
+        encoded,
+        probe,
+    ) {
+        Ok(Decoded::Image(pixels)) => Ok(pixels),
+        #[cfg(windows)]
+        Ok(Decoded::TileWithWic(orientation)) => extra::system(
+            input.into_inner().file,
+            active,
+            display,
+            encoded,
+            Some(orientation),
+            probe,
+        ),
+        #[cfg(windows)]
+        Err(e)
+            if active()
+                && diagnosis::can_retry(
+                    &e,
+                    probe,
+                    e.downcast_ref::<DecodeStage>()
+                        .copied()
+                        .unwrap_or(DecodeStage::Header),
+                ) =>
+        {
+            let first = DecodeIssue::from_error(&e, probe, DecodeStage::Header);
+            drop(e);
+            extra::system(
+                input.into_inner().file,
+                active,
+                display,
+                encoded,
+                None,
+                probe,
+            )
+            .map_err(|e| {
+                if e.is::<Deferred>() {
+                    return e;
+                }
+                let mut issue = DecodeIssue::from_error(&e, probe, DecodeStage::Header);
+                issue.first_attempt = Some(Box::new(first));
+                e.context(issue)
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+enum Decoded {
+    Image(RgbaImage),
+    #[cfg(windows)]
+    TileWithWic(image::metadata::Orientation),
+}
+
+fn builtin(
+    path: &Path,
+    input: &mut BufReader<Source<'_>>,
+    active: &dyn Fn() -> bool,
+    mut display: Option<&mut DisplaySource>,
+    encoded: u64,
+    probe: &mut ImageProbe,
+) -> Result<Decoded> {
+    let mut reader = ImageReader::new(input);
+    if probe.confidence == Confidence::Signature {
+        reader = reader.with_guessed_format().context(DecodeStage::Probe)?;
+    } else if probe.confidence == Confidence::Extension
         && let Ok(format) = ImageFormat::from_path(path)
     {
-        // TGA 没有可靠的文件头；其它格式始终让实际内容优先于后缀。
+        // TGA 等没有可靠魔数的图片才需要扩展名兜底。
         reader.set_format(format);
     }
     #[cfg(windows)]
@@ -298,15 +411,16 @@ fn decode_while(
         decode_limits.max_image_height = Some(300_000);
     }
     reader.limits(decode_limits);
-    let mut decoder = reader
-        .into_decoder()
-        .context(asakoview_core::FileIssue::ImageHeader)?;
+    let mut decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    let orientation = decoder.orientation()?;
+    probe.dimensions = Some((w, h));
+    probe.color_type = Some(format!("{:?}", decoder.color_type()));
+    let orientation = decoder.orientation().context(DecodeStage::Orientation)?;
     let native = (decoder.color_type() != image::ColorType::Rgba8).then(|| decoder.total_bytes());
     if let Some(info) = display.as_deref_mut()
         && info.use_tiles((w, h), encoded, native, orientation)?
     {
+        info.probe = Some(probe.clone());
         if info.read_profile {
             info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(vec![]));
         }
@@ -321,32 +435,22 @@ fn decode_while(
                     | ImageFormat::Gif
             )
         ) {
-            // 只有存在可靠系统解码器的格式才走 WIC。内置 WebP 等不能依赖可选扩展。
-            drop(decoder);
-            return extra::system(path, active, Some(info), encoded, Some(orientation));
+            return Ok(Decoded::TileWithWic(orientation));
         }
-        return large::contiguous(decoder, info, orientation, active).map_err(|e| {
-            if e.is::<image::ImageError>() {
-                e.context(asakoview_core::FileIssue::ImagePixels)
-            } else {
-                e
-            }
-        });
+        return large::contiguous(decoder, info, orientation, active).map(Decoded::Image);
     }
     check_size(w, h)?;
     ensure!(
         decoder.total_bytes() <= MAX_BYTES,
-        "高位深图片解码后超过 512 MiB"
+        Failure(DecodeKind::Limit, "高位深图片解码后超过 512 MiB")
     );
-    // 直接复用当前解码器，普通浏览、编辑和导出都不额外提取元数据。
     if let Some(info) = display.filter(|i| i.read_profile) {
         info.profile = decoder.icc_profile().unwrap_or_else(|_| Some(Vec::new()));
     }
     ensure!(active(), "已切换图片");
-    let image =
-        DynamicImage::from_decoder(decoder).context(asakoview_core::FileIssue::ImagePixels)?;
+    let image = DynamicImage::from_decoder(decoder).context(DecodeStage::Pixels)?;
     ensure!(active(), "已切换图片");
-    Ok(orient::apply(image, orientation))
+    Ok(Decoded::Image(orient::apply(image, orientation)))
 }
 
 /// 单次解码，按快览 → 中间层 → 原图的顺序交接所有权。调用者返回 false
@@ -503,7 +607,13 @@ pub fn display_with_budget(
         return Ok(());
     }
     let mut pixels = result?;
-    convert(&mut pixels, info.profile.as_deref())?;
+    convert(&mut pixels, info.profile.as_deref()).map_err(|e| {
+        diagnosis::annotate(
+            e,
+            info.probe.as_ref().expect("成功解码时已记录探测结果"),
+            DecodeStage::Convert,
+        )
+    })?;
     if !active() {
         return Ok(());
     }

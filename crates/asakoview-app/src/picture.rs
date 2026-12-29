@@ -10,15 +10,29 @@ mod external;
 pub(crate) use editor::{EditRequest, NameField, prepare_edit};
 pub(crate) use external::edit_keys;
 mod folder;
+mod rename_file;
+pub(crate) use rename_file::{finish_move, prepare_move};
 mod gallery;
 pub(crate) use folder::natural_cmp;
 pub(crate) use gallery::{release_online, revoke_stale};
+mod gps;
+pub(crate) mod map;
 mod tools;
 use tools::Slides;
 pub use tools::Tool;
 mod controls;
+pub(crate) use controls::chip;
+mod sampling;
+type Cx<'a> = Context<'a, WorkspaceWindow>;
+mod affine;
+mod filmstrip;
+mod layers;
 mod playback;
 mod recycle;
+pub(crate) mod rotate_dial;
+mod thumb_service;
+#[cfg(all(test, windows))]
+mod viewer_tests;
 pub(crate) use raster::cache::PictureCache;
 pub(super) use raster::parked::{resume, trim_parked};
 mod raster;
@@ -140,6 +154,10 @@ pub struct Picture {
     bar_folded: bool,
     camera: Camera,
     orientation: Orientation,
+    // 直角快捷操作继续走已有方向快路，自由角度只在投影上叠加。
+    free_angle_deg: f32,
+    filmstrip: filmstrip::Strip,
+    layers: layers::Panel,
     // 最小化是窗口状态，切换标签是会话状态。恢复窗口不能唤醒后台动图。
     parked_at: Option<Instant>,
     window_hidden: bool,
@@ -155,7 +173,7 @@ pub struct Picture {
     wake: Option<(Instant, gpui::Task<()>)>,
     counter_at: Option<Instant>,
     pub(super) slides: Slides,
-    details: Option<(PathBuf, Vec<(String, String)>)>,
+    details: Option<tools::Details>,
     forward: bool,
     // 触控板/高精度滚轮一次可能只送来很小一部分行程。
     wheel: f64,
@@ -354,8 +372,9 @@ impl Picture {
     /// 双页按等高排版计算总宽；等两幅均解码出尺寸后才调整原生窗口。
     pub fn aspect(&self) -> Option<f64> {
         self.visible().iter().try_fold(0., |ratio, path| {
-            let (w, h) = self.assets.get(path)?.size?;
-            Some(ratio + w as f64 / h as f64)
+            let (w, h) = self.assets.get(path)?.display().size?;
+            let (w, h) = affine::Rotation::new(self.free_angle_deg).extent((w as f64, h as f64));
+            Some(ratio + w / h)
         })
     }
     fn double(&self) -> bool {
@@ -485,6 +504,9 @@ impl WorkspaceWindow {
             bar_folded: false,
             camera: Default::default(),
             orientation: Orientation::default(),
+            free_angle_deg: 0.,
+            filmstrip: Default::default(),
+            layers: Default::default(),
             parked_at: None,
             window_hidden: !w.is_visible() && !a.isolated(),
             prefs: prefs.clone(),
@@ -596,7 +618,7 @@ impl WorkspaceWindow {
                     self.notify(tr("在线图集为只读"), cx);
                     return true;
                 }
-                // 双页右键命中第二张时，独立窗口只取路径，不让原窗翻页、退出分栏或改变缩放。
+                // 双页右键命中第二张时，独立窗口共享只读原件，不让原窗翻页、退出分栏或改变缩放。
                 let hit = p.action_hit(old);
                 let source = hit.as_ref().map_or(&p.path, |h| &h.path).clone();
                 let index = hit
@@ -609,22 +631,15 @@ impl WorkspaceWindow {
                         }
                     })
                     .unwrap_or(p.index);
-                let hard = hit
-                    .as_ref()
-                    .is_some_and(|h| h.plan == asakoview_image::DisplayPlan::HardTiled)
-                    || p.assets
-                        .get(&source)
-                        .is_some_and(|a| a.plan == asakoview_image::DisplayPlan::HardTiled);
                 if cmd == PictureExternal {
                     self.open_external_image(id, source, w, cx);
                 } else if cmd == PictureBatch {
                     self.choose_batch(id, source, w, cx);
-                } else if hard {
-                    // 分块图可按原尺寸浏览，但编辑导出仍需完整连续位图。
-                    self.notify(tr("超大画布支持原图浏览，暂不支持编辑或导出"), cx);
                 } else if self.preferences(cx).edit_image_in_new_window || p.files[index] != source
                 {
-                    EditRequest::Images(vec![source]).open(cx);
+                    // 与原窗分离的只是历史和显示资源，包括大图在内都可共享原始无损源。
+                    let shared = raster::share_preview(p, &source);
+                    EditRequest::Viewer(source, shared).open(cx);
                 } else {
                     if index != p.index {
                         self.seek_picture(id, index, index > p.index, w, cx);
@@ -697,6 +712,10 @@ impl WorkspaceWindow {
                 };
                 {
                     let p = pic_mut(cx, id);
+                    // 屏幕轴镜像与旋转交换次序时，连续角度也必须反号。
+                    if matches!(cmd, PictureTool(Tool::FlipX | Tool::FlipY)) {
+                        p.free_angle_deg = -p.free_angle_deg;
+                    }
                     match cmd {
                         PictureTool(Tool::FlipX) => p.orientation.mirror_x ^= true,
                         PictureTool(Tool::FlipY) => p.orientation.mirror_y ^= true,
@@ -704,7 +723,7 @@ impl WorkspaceWindow {
                     }
                 }
                 // 超大画布（Pyramid）原生支持按动态方向切块，原地旋转概览并保留金字塔，无需重新解码原件。
-                raster::reorient(id, delta, cx);
+                layers::reorient(id, delta, cx);
                 let p = pic_mut(cx, id);
                 let rotating = matches!(cmd, Rotate | PictureTool(Tool::Left));
                 p.camera
@@ -713,7 +732,13 @@ impl WorkspaceWindow {
             DismissHud if p.prefs.classic_bar => {
                 pic_mut(cx, id).bar_folded = true;
             }
-            PictureTool(tool) => self.use_picture_tool(id, tool, w, cx),
+            PictureTool(tool) => {
+                if tool == Tool::Details {
+                    let hit = pic(cx, id).action_hit(old);
+                    pic_mut(cx, id).menu_hit = hit;
+                }
+                self.use_picture_tool(id, tool, w, cx)
+            }
             _ => return false,
         }
         if self.split.is_some() && matches!(cmd, Fit(_) | Zoom(_) | Scale(_)) {

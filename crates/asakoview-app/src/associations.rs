@@ -706,7 +706,7 @@ mod windows {
                 format!(r#""D:\我的 应用\asako-view.exe",-{id}"#),
             )));
         }
-        for ext in ["svg", "avif", "png", "dng"] {
+        for ext in ["svg", "avif", "png", "dng", "exr"] {
             assert_eq!(file_icon("reader.exe", ext), file_icon("reader.exe", "jpg"));
         }
         for ext in ["csv", "tsv", "xls"] {

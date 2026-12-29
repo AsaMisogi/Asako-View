@@ -328,6 +328,7 @@ impl WorkspaceWindow {
             m.item(tr("导出纯文本…"), "file", ExportText, "", cx);
             if tab(cx, id).path().is_some() {
                 m.item(tr("文件树"), "tree", Tree, "Ctrl+Shift+E", cx);
+                m.item(tr("重命名文件"), "ink", RenameFile, "F2", cx);
                 m.item(tr("打开所在目录"), "open", Reveal(id), "", cx);
                 m.item(tr("复制文件路径"), "copy", CopyPath(id), "", cx);
             }
@@ -734,7 +735,8 @@ impl WorkspaceWindow {
             .is_some_and(|id| tab(cx, id).picture().is_some())
             && !prefs(cx).pictures.classic_bar
         {
-            let span = picture::floating_span(self.chrome.content.w);
+            let center = self.chrome.reader.actual.bounds().center().x;
+            let span = picture::floating_span(self.chrome.reader.actual.w);
             let (start, end, top) = self.tracks.geometry(0).map_or(
                 (
                     center - px(span / 2.),
@@ -767,7 +769,8 @@ impl WorkspaceWindow {
         let h = self.hud_for(id);
         let active = self.nav.reading() == Some(id);
         let pinned = tab(cx, id).picture().is_some()
-            && (self.preferences(cx).pictures.pinned_bar
+            && (tab(cx, id).picture().is_some_and(|p| p.filmstrip_open())
+                || self.preferences(cx).pictures.pinned_bar
                 || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(tab, _))) if tab == id));
         self.hud_visible(cx)
             && !self.blocks_hud()
@@ -908,6 +911,8 @@ impl WorkspaceWindow {
                 Preference::PictureCover => "pictures.cover_page",
                 Preference::RotationZoom => "pictures.keep_rotation_zoom",
                 Preference::FileZoom => "pictures.keep_file_zoom",
+                Preference::OnlineMap => "pictures.map_online_enabled",
+                Preference::HoverThumbnail => "pictures.hover_thumbnail",
                 Preference::FitMargin => "pictures.fit_margin",
                 Preference::WindowShadow => "window_shadow",
                 Preference::ReduceMotion => "reduce_motion",
@@ -2052,6 +2057,7 @@ impl WorkspaceWindow {
                     | Modal::Syntax(_)
                     | Modal::Trial
                     | Modal::PdfPanel(_)
+                    | Modal::Rename
                     | Modal::PictureMenu(..)
                     | Modal::ThemeMenu
                     | Modal::FileMenu
@@ -2165,6 +2171,7 @@ impl WorkspaceWindow {
                 root = root.child(self.syntax_menu(editing, w, cx).opacity(alpha).mt(rise))
             }
             Modal::Trial => root = root.child(self.trial_menu(w, cx).opacity(alpha).mt(rise)),
+            Modal::Rename => root = root.child(self.rename_panel(w, cx)),
             Modal::PictureMenu(tool, x) => {
                 if let Some(id) = self.nav.reading()
                     && self.supports(Cmd::PictureTool(tool), cx)

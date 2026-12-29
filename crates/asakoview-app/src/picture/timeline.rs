@@ -56,9 +56,25 @@ impl WorkspaceWindow {
             .into_iter()
             .chain(self.split.iter().flat_map(|s| s.visible_ids()))
         {
+            let floating = self.hud_visible(cx)
+                && !self.hud_for(id).dismissed
+                && !prefs(cx).pictures.classic_bar;
             let Some(p) = tab_mut(cx, id).picture_mut() else {
                 continue;
             };
+            // 单窗和分栏在同一个 Frame 采样，F10 使用外层 chrome 过渡，不改用户的开关。
+            let film = p.filmstrip_open();
+            p.filmstrip.reveal.to(f32::from(film), 180, frame);
+            p.filmstrip
+                .floating
+                .to(f32::from(film && floating), 180, frame);
+            p.layers
+                .reveal
+                .to(f32::from(p.layers_open() && !p.editor.active()), 180, frame);
+            if p.editor.active() {
+                thumb_service::sync(id, Vec::new(), cx);
+            }
+            let p = pic_mut(cx, id);
             p.bar_open.to(
                 f32::from(!p.bar_folded),
                 if p.bar_folded { 165 } else { 195 },

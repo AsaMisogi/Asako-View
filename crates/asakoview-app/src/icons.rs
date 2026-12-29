@@ -48,6 +48,44 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    // 编辑图标的轮廓和细节分别缓存；悬停只改变细节着色，不在每帧解析新 SVG。
+    EDIT_SWAPAXES line "M4 8h16l-4-4";
+    EDIT_SWAPAXES_DETAIL line "M20 16H4l4 4";
+    EDIT_ALIGNRIGHT line "M4 5h16M10 10h10";
+    EDIT_ALIGNRIGHT_DETAIL line "M4 15h16M10 20h10";
+    EDIT_ALIGNMIDDLE line "M4 5h16M7 10h10";
+    EDIT_ALIGNMIDDLE_DETAIL line "M4 15h16M7 20h10";
+    EDIT_ALIGNLEFT line "M4 5h16M4 10h10";
+    EDIT_ALIGNLEFT_DETAIL line "M4 15h16M4 20h10";
+    EDIT_COMPAREEDIT line "M12 2v20M9 5H3v14h6m6-14h6v14h-6";
+    EDIT_COMPAREEDIT_DETAIL line "M15 9l4-4m-4 9 6-6m-6 11 6-6";
+    EDIT_EDITREDO line "M21 10H10a6 6 0 0 0 0 12h3";
+    EDIT_EDITREDO_DETAIL line "M16 5l5 5-5 5";
+    EDIT_EDITUNDO line "M3 10h11a6 6 0 0 1 0 12h-3";
+    EDIT_EDITUNDO_DETAIL line "M8 5l-5 5 5 5";
+    EDIT_ADJUSTMENTS line "M4 6h5m4 0h7M4 12h11m4 0h1M4 18h2m4 0h10";
+    EDIT_ADJUSTMENTS_DETAIL line "M9 4h4v4H9zM15 10h4v4h-4zM6 16h4v4H6z";
+    EDIT_DROPPER line "M4 16 14 6l4 4L8 20H4v-4Z";
+    EDIT_DROPPER_DETAIL line "M12 4l8 8m-5-5 3-3a2.1 2.1 0 0 1 3 3l-3 3M4 20l-1 1";
+    EDIT_TYPETOOL line "M4 8V4h16v4";
+    EDIT_TYPETOOL_DETAIL line "M12 4v16M8 20h8";
+    EDIT_SHAPEBOX line "M13 20H4V9h11v11h-2Z";
+    EDIT_SHAPEBOX_DETAIL line "M9 8a6 6 0 1 1 7 7";
+    EDIT_CROPFRAME line "M6 2v14q0 2 2 2h14M2 6h14q2 0 2 2v14";
+    EDIT_CROPFRAME_DETAIL line "M9 15 21 3";
+    EDIT_MARQUEE line "M4 8V4h4m3 0h2m3 0h4v4m0 3v2";
+    EDIT_MARQUEE_DETAIL line "M20 16v4h-4m-3 0h-2m-3 0H4v-4m0-3v-2";
+    EDIT_MOVEOBJECT line "M12 2v20M2 12h20";
+    EDIT_MOVEOBJECT_DETAIL line "M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3m14-6 3 3-3 3";
+    FILM_FRAME line "M2 5h20v14H2ZM2 8h20M2 16h20M12 8v8";
+    FILM_HOLES line "M6 5v3m6-3v3m6-3v3M6 16v3m6-3v3m6-3v3";
+    DIAL line "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 3v3M3 12h2m14 0h2M12 19v2";
+    NEEDLE line "M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0m-.5-1.5 4-4";
+    SAMPLES line "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3z";
+    SAMPLE fill "M14 14h7v7h-7z";
+    STACK line "M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5";
+    STACK_BOTTOM line "M2 17l10 5 10-5";
+    EYE_SLASH line "M3 3l18 18";
     ERASER line "M8 20 3.4 15.4a2 2 0 0 1 0-2.8l9.2-9.2a2 2 0 0 1 2.8 0l5.2 5.2a2 2 0 0 1 0 2.8L12 20H8Zm-.9-11.1 8 8M12 20h9";
     ERASER_TIP fill "M8 20 3.4 15.4a2 2 0 0 1 0-2.8l3.7-3.7 8 8L12 20Z";
     MORE_DOT line "M11.5 12h1";
@@ -292,6 +330,25 @@ macro_rules! catalog {
     };
 }
 catalog! {
+        SwapAxes => "swapaxes",
+        AlignRight => "alignright",
+        AlignMiddle => "alignmiddle",
+        AlignLeft => "alignleft",
+        CompareEdit => "compareedit",
+        EditRedo => "editredo",
+        EditUndo => "editundo",
+        Adjustments => "adjustments",
+        Dropper => "dropper",
+        TypeTool => "typetool",
+        ShapeBox => "shapebox",
+        CropFrame => "cropframe",
+        Marquee => "marquee",
+        MoveObject => "moveobject",
+        Filmstrip => "filmstrip",
+        Layers => "layers",
+        Sampling => "sampling",
+        FreeRotate => "free-rotate",
+        EyeOff => "eye-off",
         TurnLeft => "turn-left",
         Details => "details",
         Ground => "ground",
@@ -376,6 +433,82 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::SwapAxes => {
+            draw(part(EDIT_SWAPAXES));
+            draw(glow(EDIT_SWAPAXES_DETAIL));
+        }
+        Glyph::AlignRight => {
+            draw(part(EDIT_ALIGNRIGHT));
+            draw(glow(EDIT_ALIGNRIGHT_DETAIL));
+        }
+        Glyph::AlignMiddle => {
+            draw(part(EDIT_ALIGNMIDDLE));
+            draw(glow(EDIT_ALIGNMIDDLE_DETAIL));
+        }
+        Glyph::AlignLeft => {
+            draw(part(EDIT_ALIGNLEFT));
+            draw(glow(EDIT_ALIGNLEFT_DETAIL));
+        }
+        Glyph::CompareEdit => {
+            draw(part(EDIT_COMPAREEDIT));
+            draw(glow(EDIT_COMPAREEDIT_DETAIL));
+        }
+        Glyph::EditRedo => {
+            draw(part(EDIT_EDITREDO));
+            draw(glow(EDIT_EDITREDO_DETAIL));
+        }
+        Glyph::EditUndo => {
+            draw(part(EDIT_EDITUNDO));
+            draw(glow(EDIT_EDITUNDO_DETAIL));
+        }
+        Glyph::Adjustments => {
+            draw(part(EDIT_ADJUSTMENTS));
+            draw(glow(EDIT_ADJUSTMENTS_DETAIL));
+        }
+        Glyph::Dropper => {
+            draw(part(EDIT_DROPPER));
+            draw(glow(EDIT_DROPPER_DETAIL));
+        }
+        Glyph::TypeTool => {
+            draw(part(EDIT_TYPETOOL));
+            draw(glow(EDIT_TYPETOOL_DETAIL));
+        }
+        Glyph::ShapeBox => {
+            draw(part(EDIT_SHAPEBOX));
+            draw(glow(EDIT_SHAPEBOX_DETAIL));
+        }
+        Glyph::CropFrame => {
+            draw(part(EDIT_CROPFRAME));
+            draw(glow(EDIT_CROPFRAME_DETAIL));
+        }
+        Glyph::Marquee => {
+            draw(part(EDIT_MARQUEE));
+            draw(glow(EDIT_MARQUEE_DETAIL));
+        }
+        Glyph::MoveObject => {
+            draw(part(EDIT_MOVEOBJECT));
+            draw(glow(EDIT_MOVEOBJECT_DETAIL));
+        }
+        Glyph::Filmstrip => {
+            draw(part(FILM_FRAME));
+            draw(part(FILM_HOLES).wash(accent, light));
+        }
+        Glyph::Layers => {
+            draw(part(STACK));
+            draw(part(STACK_BOTTOM).shift(0., v));
+        }
+        Glyph::Sampling => {
+            draw(part(SAMPLES));
+            draw(part(SAMPLE).wash(accent, light));
+        }
+        Glyph::FreeRotate => {
+            draw(part(DIAL));
+            draw(part(NEEDLE).turn(45. * h));
+        }
+        Glyph::EyeOff => {
+            draw(part(GLYPH_EYE));
+            draw(part(EYE_SLASH).wash(accent, light));
+        }
         Glyph::TurnLeft => {
             // 与顺时针 Rotate 对称：悬停轻转，点击时沿逆时针完整旋回。
             let angle = -30. * h - 360. * spin;
@@ -928,6 +1061,20 @@ mod tests {
     #[test]
     fn complete_catalog_only_addresses_static_masks() {
         let names = [
+            "swapaxes",
+            "alignright",
+            "alignmiddle",
+            "alignleft",
+            "compareedit",
+            "editredo",
+            "editundo",
+            "adjustments",
+            "dropper",
+            "typetool",
+            "shapebox",
+            "cropframe",
+            "marquee",
+            "moveobject",
             "bare",
             "workspace",
             "pair",
@@ -989,6 +1136,11 @@ mod tests {
             "print",
             "puzzle",
             "refresh",
+            "filmstrip",
+            "layers",
+            "sampling",
+            "free-rotate",
+            "eye-off",
             "turn-left",
             "details",
             "ground",

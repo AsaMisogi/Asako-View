@@ -12,12 +12,21 @@ pub(in crate::picture) struct Hit {
     // 在线页没有可回读的用户文件。只让菜单临时钉住正式画面，不钉住源、临时路径或拖动微图。
     pub remote_frame: Option<Image>,
     bounds: Bounds<Pixels>,
+    source: Bounds<Pixels>,
+    rotation: affine::Rotation,
 }
 
 pub(in crate::picture) struct Draw {
     pub image: Image,
     target: Bounds<Pixels>,
     clip: Bounds<Pixels>,
+    projection: Projection,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Projection {
+    pub rotation: affine::Rotation,
+    pub center: Point<Pixels>,
+    pub sampling: gpui::ImageSamplingMode,
 }
 
 impl Draw {
@@ -27,7 +36,12 @@ impl Draw {
         clip.origin += offset;
         target.origin += offset;
         w.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |w| {
-            draw(w, target, &self.image)
+            let opts = self.projection.rotation.options(
+                self.projection.center + offset,
+                w.scale_factor(),
+                self.projection.sampling,
+            );
+            draw(w, target, &self.image, opts)
         });
     }
 }
@@ -93,15 +107,23 @@ impl Picture {
     pub(crate) fn smoke_menu_index(&self) -> Option<usize> {
         self.menu_hit.as_ref().map(|h| h.index)
     }
-    pub(crate) fn capture_picture_hit(&mut self, point: Point<Pixels>) {
+    pub(crate) fn capture_picture_hit(&mut self, point: Point<Pixels>) -> bool {
         self.menu_hit = self.presented.as_ref().and_then(|frame| {
             frame
                 .hits
                 .iter()
-                .find(|h| h.bounds.contains(&(point - frame.offset)))
-                .or_else(|| frame.hits.iter().min_by_key(|h| h.index))
+                .find(|h| h.rotation.contains(h.source, point - frame.offset))
+                .or_else(|| {
+                    frame
+                        .hits
+                        .iter()
+                        .filter(|h| !h.rotation.active())
+                        .min_by_key(|h| h.index)
+                })
                 .cloned()
         });
+        // 没有成功帧时仍允许对错误页操作；旋转后的三角留白不是图片。
+        self.menu_hit.is_some() || self.presented.as_ref().is_none_or(|f| f.hits.is_empty())
     }
     pub(in crate::picture) fn action_hit(&self, modal: Modal) -> Option<Hit> {
         if matches!(modal, Modal::Bars(_)) {
@@ -237,7 +259,12 @@ pub(in crate::picture) fn present(
         };
         paint(id, &path, rect, area, Some(&mut frame.draws), w, cx);
         let a = &pic(cx, id).assets[&path];
-        formal &= a.covers(rect, area, w.scale_factor());
+        let rotation = affine::Rotation::new(pic(cx, id).free_angle_deg);
+        let source = rotation.source(
+            rect,
+            a.display().size.map(|(w, h)| (w as f64, h as f64)).unwrap(),
+        );
+        formal &= a.display().covers(source, area, w.scale_factor(), rotation);
         frame.hits.push(Hit {
             index: frame.index + slot,
             plan: a.plan,
@@ -249,6 +276,8 @@ pub(in crate::picture) fn present(
                 .filter(|_| pic(cx, id).is_remote(&path))
                 .map(|(_, image)| image.clone()),
             bounds: rect.bounds(area.origin),
+            source: source.bounds(area.origin),
+            rotation,
             path,
         });
     }
@@ -286,16 +315,25 @@ pub(super) fn record(
     target: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     image: &Image,
+    projection: Projection,
 ) {
     if let Some(list) = list {
         let op = Draw {
             image: image.clone(),
             target,
             clip,
+            projection,
         };
         op.paint(w, Point::default());
         list.push(op);
     } else {
-        draw(w, target, image);
+        draw(
+            w,
+            target,
+            image,
+            projection
+                .rotation
+                .options(projection.center, w.scale_factor(), projection.sampling),
+        );
     }
 }

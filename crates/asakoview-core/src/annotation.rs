@@ -103,6 +103,25 @@ impl NativeLayer {
     }
 }
 impl Notebook {
+    /// 原件改名不是一笔擦除加一笔绘制。整组迁移以保留标注 ID、原生归属和脏状态；
+    /// 目标名可能留有旧书的批注，不允许覆盖它。UI 与单写者镜像共用此操作。
+    pub fn move_book(&mut self, old: &Path, new: &Path) -> anyhow::Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.books.contains_key(new) && !self.layers.contains_key(new),
+            MergeConflict
+        );
+        if let Some(marks) = self.books.remove(old) {
+            self.books.insert(new.to_owned(), marks);
+        }
+        if let Some(layer) = self.layers.remove(old) {
+            self.layers.insert(new.to_owned(), layer);
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => Ok(toml::from_str(&text)?),
@@ -252,6 +271,11 @@ impl<T> Default for UndoRedoStack<T> {
     }
 }
 impl<T: PartialEq + Clone> UndoRedoStack<T> {
+    /// 文件改名需同时更新已撤销和可重做的导入源，不能用重建历史来替代。
+    pub fn edits_mut(&mut self) -> impl Iterator<Item = &mut Edit<T>> {
+        self.past.iter_mut().chain(&mut self.future)
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.past.is_empty()
     }

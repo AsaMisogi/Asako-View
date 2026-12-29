@@ -3,6 +3,32 @@ use super::*;
 use Surface::*;
 
 #[test]
+fn picture_options_upgrade_and_inherit_independently() -> Result<()> {
+    use PictureSamplingMode::*;
+    let old: PicturePrefs = toml::from_str("minimap = false")?;
+    assert!(!old.minimap && old.hover_thumbnail && !old.map_online_enabled);
+    assert_eq!(old.sampling, Auto);
+    let mut c = AppConfig::default();
+    c.add_workspace("照片", vec![]);
+    let scope = Some("照片");
+    c.set_leaf(None, "pictures.hover_thumbnail", false)?;
+    c.set_leaf(None, "pictures.sampling", CatmullRom)?;
+    c.set_leaf(scope, "pictures.map_online_enabled", true)?;
+    c.set_leaf(scope, "pictures.sampling", Nearest)?;
+    let mut saved: AppConfig = toml::from_str(&toml::to_string(&c)?)?;
+    saved.normalize()?;
+    let p = &saved.prefs(scope).pictures;
+    assert!(!p.hover_thumbnail && p.map_online_enabled);
+    assert!(!saved.pictures.map_online_enabled);
+    assert_eq!(p.sampling, Nearest);
+    assert_eq!(saved.override_count(scope, "pictures"), 2);
+    saved.revert_section(scope, "pictures")?;
+    assert_eq!(saved.prefs(scope).pictures.sampling, CatmullRom);
+    assert!(!saved.prefs(scope).pictures.map_online_enabled);
+    Ok(())
+}
+
+#[test]
 fn ebook_engine_inherits_and_roundtrips() -> Result<()> {
     use EbookEngine::*;
     let mut c: AppConfig = toml::from_str("")?;

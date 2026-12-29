@@ -71,6 +71,116 @@ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shade
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
+// StructuredBuffer 使用 size_of::<T>() 作为 StructureByteStride，而非 cbuffer
+// 的 16 字节分组。与 shaders.hlsl 和 readback.py 同步检查，避免下一实例错位。
+const _: () = {
+    use gpui::{AtlasTile, ImageSamplingMode, TransformationMatrix};
+    use std::mem::{offset_of, size_of};
+
+    assert!(size_of::<ImageSamplingMode>() == 4);
+    assert!(size_of::<PolychromeSprite>() == 120);
+    assert!(offset_of!(PolychromeSprite, order) == 0);
+    assert!(offset_of!(PolychromeSprite, sampling) == 4);
+    assert!(offset_of!(PolychromeSprite, tile) == 8);
+    assert!(size_of::<AtlasTile>() == 32);
+    assert!(offset_of!(AtlasTile, texture_id) == 0);
+    assert!(offset_of!(AtlasTile, tile_id) == 8);
+    assert!(offset_of!(AtlasTile, padding) == 12);
+    assert!(offset_of!(AtlasTile, bounds) == 16);
+    assert!(offset_of!(PolychromeSprite, grayscale) == 40);
+    assert!(offset_of!(PolychromeSprite, opacity) == 44);
+    assert!(offset_of!(PolychromeSprite, bounds) == 48);
+    assert!(offset_of!(PolychromeSprite, content_mask) == 64);
+    assert!(offset_of!(PolychromeSprite, corner_radii) == 80);
+    assert!(offset_of!(PolychromeSprite, transformation) == 96);
+    assert!(size_of::<TransformationMatrix>() == 24);
+    assert!(offset_of!(TransformationMatrix, rotation_scale) == 0);
+    assert!(offset_of!(TransformationMatrix, translation) == 16);
+};
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use gpui::{
+        AtlasTextureKind, AtlasTile, Bounds, ContentMask, ImagePaintOptions, ImageSamplingMode,
+        Radians, ScaledPixels, TileId, TransformationMatrix, point, size,
+    };
+
+    #[test]
+    fn image_defaults_and_shader_modes_agree() {
+        use ImageSamplingMode::*;
+        let options = ImagePaintOptions::default();
+        assert_eq!(options.sampling, Auto);
+        assert_eq!(options.transformation, TransformationMatrix::unit());
+        assert_eq!(
+            [Auto, Nearest, Bilinear, CatmullRom, Mitchell, Lanczos3].map(|m| m as u32),
+            [0, 1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn rotated_corner_participates_in_clipping_layer_order_and_replay() {
+        // 正方形旋转 45° 再右移 20。只有原右上角 (10,0) 进入遮罩；
+        // 若按原矩形或仅取对角线两个端点求包围盒，它会被误剔除。
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let corner = rect(26., 6., 1., 2.);
+        let sprite = PolychromeSprite {
+            order: 0,
+            sampling: ImageSamplingMode::Nearest as u32,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Polychrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::new(Default::default(), size(DevicePixels(10), DevicePixels(10))),
+            },
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: rect(0., 0., 10., 10.),
+            content_mask: ContentMask { bounds: corner },
+            corner_radii: Default::default(),
+            transformation: TransformationMatrix::unit()
+                .translate(point(ScaledPixels(20.), ScaledPixels(0.)))
+                .rotate(Radians(std::f32::consts::FRAC_PI_4)),
+        };
+        let mut scene = Scene::default();
+        // 遮罩只覆盖原位置时，变换后的图元不可见。
+        scene.insert_primitive(PolychromeSprite {
+            content_mask: ContentMask {
+                bounds: sprite.bounds,
+            },
+            ..sprite
+        });
+        assert_eq!(scene.len(), 0);
+        scene.push_layer();
+        scene.insert_primitive(sprite);
+        scene.pop_layer();
+        scene.insert_primitive(Quad {
+            bounds: corner,
+            content_mask: sprite.content_mask,
+            ..Default::default()
+        });
+        scene.finish();
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        replay.finish();
+        for frame in [scene, replay] {
+            assert_eq!(frame.polychrome_sprites.len(), 1);
+            let image = frame.polychrome_sprites[0];
+            assert_eq!(image.transformation, sprite.transformation);
+            assert_eq!(image.sampling, sprite.sampling);
+            assert!(frame.quads[0].order > image.order);
+        }
+    }
+}
+
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     hwnd: HWND,

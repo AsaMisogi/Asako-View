@@ -83,7 +83,10 @@ fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 pub(crate) fn stable_identity(source: &Path) -> Result<u64> {
-    let info = fs::metadata(source)?;
+    identity_for(source, &fs::metadata(source)?)
+}
+
+fn identity_for(source: &Path, info: &fs::Metadata) -> Result<u64> {
     let mtime = info
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
@@ -102,10 +105,37 @@ fn identity(source: &Path) -> Result<u64> {
 }
 
 fn legacy_identity(source: &Path) -> Result<u64> {
-    let info = fs::metadata(source)?;
+    legacy_for(source, &fs::metadata(source)?)
+}
+fn legacy_for(source: &Path, info: &fs::Metadata) -> Result<u64> {
     let mut key = DefaultHasher::new();
     (1u32, source, info.len(), info.modified()?).hash(&mut key);
     Ok(key.finish())
+}
+
+/// 按 paginate 的查找顺序迁移带标注的阅读副本；仅名称变化，版本来自原书。
+/// 旧算法与稳定算法都要检查目标，不能让遗留副本在重启后遮住刚迁移的批注。
+pub(crate) fn copy_move(old: &Path, new: &Path, dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let old = std::path::absolute(old)?;
+    let new = std::path::absolute(new)?;
+    let info = fs::metadata(&old)?;
+    let keys = |p: &Path| -> Result<_> {
+        Ok([legacy_for(p, &info)?, identity_for(p, &info)?]
+            .map(|key| dir.join(format!("{key:016x}.pdf"))))
+    };
+    let [legacy, stable] = keys(&old)?;
+    let from = if legacy.try_exists()? {
+        legacy
+    } else if stable.try_exists()? {
+        stable
+    } else {
+        return Ok(None);
+    };
+    let [prior, to] = keys(&new)?;
+    if prior.try_exists()? || to.try_exists()? {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+    }
+    Ok(Some((from, to)))
 }
 
 pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
