@@ -30,12 +30,15 @@ impl Fold {
             1. - self.closed.value()
         }
     }
-    fn point(&mut self, p: Option<Point<Pixels>>, center: f32, edge: f32, top: bool) -> bool {
+    // 上栏以标题栏下沿为界；下栏只认自己这一栏的阅读区域。
+    fn point(&mut self, p: Option<Point<Pixels>>, area: Rect, top: bool) -> bool {
         let next = p.is_some_and(|p| {
-            let delta = (f32::from(p.y) - edge) * if top { 1. } else { -1. };
-            (f32::from(p.x) - center).abs() < if self.near { 60. } else { 48. }
+            let (enter, leave) = if top { (44., 76.) } else { (56., 84.) };
+            let delta = (f32::from(p.y) - (area.y + area.h)) * if top { 1. } else { -1. };
+            (area.x..area.x + area.w).contains(&f32::from(p.x))
+                && (top || delta <= area.h)
                 && delta >= 0.
-                && delta < if self.near { 48. } else { 8. }
+                && delta < if self.near { leave } else { enter }
         });
         std::mem::replace(&mut self.near, next) != next
     }
@@ -93,6 +96,12 @@ impl WorkspaceWindow {
     }
     pub(crate) fn native_folded(&self, id: TabId) -> bool {
         self.reading_bars.books.get(&id).is_some_and(|b| b.folded)
+    }
+    #[cfg(all(test, windows))]
+    pub(super) fn handle_shown(&self, book: Option<TabId>) -> bool {
+        let bars = &self.reading_bars;
+        let fold = book.map_or(&bars.toolbar, |id| &bars.books[&id].motion);
+        fold.near && fold.handle.value() > 0.
     }
     pub(crate) fn native_progress(&self, id: TabId, target: bool, cx: &App) -> f32 {
         self.reading_bars
@@ -284,14 +293,8 @@ impl WorkspaceWindow {
                 }
             }
         } else {
-            let title = self.chrome.title;
             if self.top_handle(cx) {
-                changed |= self.reading_bars.toolbar.point(
-                    p,
-                    title.x + title.w * 0.5,
-                    title.y + title.h,
-                    true,
-                );
+                changed |= self.reading_bars.toolbar.point(p, self.chrome.title, true);
             }
             if !self.reading_bars.books.is_empty() && self.hud_visible(cx) {
                 for id in self.visible_readers() {
@@ -299,12 +302,7 @@ impl WorkspaceWindow {
                     if let Some(b) = self.reading_bars.books.get_mut(&id)
                         && b.folded
                     {
-                        changed |= b.motion.point(
-                            p.filter(|p| r.bounds().contains(p)),
-                            r.x + r.w * 0.5,
-                            r.y + r.h,
-                            false,
-                        );
+                        changed |= b.motion.point(p, r, false);
                     }
                 }
             }
@@ -476,7 +474,7 @@ impl WorkspaceWindow {
                 .get(&id)
                 .is_some_and(|f| f.live || f.alpha.value() > 0.);
             webhost::SafeArea {
-                app_fullscreen: true,
+                capture_escape: true,
                 top: self.web_top(),
                 side: 5.,
                 bottom: if bottom {
@@ -495,13 +493,15 @@ impl WorkspaceWindow {
                     + if f.near || f.handle.value() > 0. {
                         48.
                     } else {
-                        8.
+                        12.
                     }
             } else {
                 0.
             };
             webhost::SafeArea {
                 top,
+                // 无工具栏协议的独立插件也能进入 F10 沉浸模式。
+                capture_escape: self.frame.bare || self.immersive_view(cx),
                 ..Default::default()
             }
         }
@@ -574,17 +574,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handles_have_mirrored_hysteresis_and_never_reach_title() {
-        for top in [true, false] {
+    fn handles_span_their_own_width_with_hysteresis_outside_the_title() {
+        let r = Rect {
+            x: 20.,
+            y: 4.,
+            w: 480.,
+            h: 300.,
+        };
+        for (top, enter, leave) in [(true, 44., 76.), (false, 56., 84.)] {
             let mut fold = Fold::default();
-            let p = |dy: f32| Some(point(px(240.), px(36. + if top { dy } else { -dy })));
-            assert!(!fold.point(p(-1.), 240., 36., top));
-            assert!(!fold.point(p(9.), 240., 36., top));
-            assert!(fold.point(p(2.), 240., 36., top));
-            assert!(!fold.point(p(39.), 240., 36., top));
-            assert!(fold.near);
-            assert!(fold.point(p(48.), 240., 36., top));
-            assert!(!fold.near);
+            let p = |x, dy: f32| Some(point(px(x), px(304. + if top { dy } else { -dy })));
+            for x in [20., 260., 499.] {
+                assert!(!fold.point(p(x, -1.), r, top));
+                assert!(!fold.point(p(x, enter), r, top));
+                assert!(fold.point(p(x, enter - 1.), r, top));
+                assert!(!fold.point(p(260., leave - 1.), r, top));
+                assert!(fold.near);
+                assert!(fold.point(p(260., leave), r, top));
+                assert!(!fold.near);
+                assert!(fold.point(p(x, 0.), r, top));
+                assert!(fold.point(p(x, -1.), r, top));
+            }
+            assert!(!fold.point(p(19., 2.), r, top));
+            assert!(!fold.point(p(500., 2.), r, top));
+            assert!(fold.point(p(20., 2.), r, top));
+            assert!(fold.point(None, r, top));
         }
     }
     #[test]

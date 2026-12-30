@@ -65,6 +65,39 @@ pub(super) fn fold_top(reader: Reader, cx: &mut Async) -> Result<()> {
 fn after_double_click() -> Duration {
     crate::window::reading_bars::multi_click_window() + Duration::from_millis(120)
 }
+
+#[test]
+#[ignore = "Windows GPUI：独立阅读设置，按实绘分段点击验证 Esc 策略"]
+fn reading_escape_settings() -> Result<()> {
+    run(async |_, cx| {
+        use config::EscapeAction::*;
+        show_settings(None, SettingsPage::Reading, None, cx).await;
+        let panel = cx
+            .update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<SettingsHost>())
+            })
+            .context("阅读设置")?;
+        let handle = panel.update(cx, |_, w, _| w.window_handle())?;
+        for action in [CloseWindow, CloseTabOrWindow] {
+            handle.update(cx, |_, w, cx| draw(w, cx))?;
+            let pos = POS
+                .with_borrow(|p| p.get(&(usize::MAX - 1 - action as usize)).copied())
+                .context("Esc 分段")?;
+            handle.update(cx, |_, w, cx| {
+                hover(w, cx, pos);
+                draw(w, cx);
+                click(w, cx, pos);
+            })?;
+            ensure!(
+                cx.update(|cx| app(cx).config.escape_action == action),
+                "{action:?} {pos:?}"
+            );
+        }
+        Ok(())
+    })
+}
 async fn double_click_actual(
     reader: Reader,
     id: TabId,
@@ -151,15 +184,26 @@ fn reading_picture_tools() -> Result<()> {
             v.chrome.toolbar.is_some() && tab(cx, id).picture().unwrap().aspect().is_some()
         })
         .await?;
-        fold_top(reader, cx)?;
-        let x = reader.update(cx, |v, _, _| px(v.chrome.title.w / 2.))?;
-        move_to(reader, cx, point(x, px(37.)))?;
-        tap(reader, cx, point(x, px(61.)))?;
-        ensure!(
-            reader.update(cx, |v, _, _| !v.toolbar_folded
-                && v.chrome.toolbar.is_some())?,
-            "顶部把手"
-        );
+        let title = reader.update(cx, |v, _, _| v.chrome.title.bounds())?;
+        let x = title.center().x;
+        for start in [title.left() + px(1.), title.right() - px(1.), x] {
+            fold_top(reader, cx)?;
+            move_to(reader, cx, point(start, title.bottom() - px(1.)))?;
+            ensure!(!reader.update(cx, |v, _, _| v.handle_shown(None))?);
+            move_to(reader, cx, point(start, title.bottom() + px(35.)))?;
+            ensure!(
+                reader.update(cx, |v, _, _| v.handle_shown(None))?,
+                "顶部 {start:?}"
+            );
+            move_to(reader, cx, point(x, title.bottom() + px(70.)))?;
+            ensure!(reader.update(cx, |v, _, _| v.handle_shown(None))?);
+            tap(reader, cx, point(x, title.bottom() + px(26.)))?;
+            ensure!(
+                reader.update(cx, |v, _, _| !v.toolbar_folded
+                    && v.chrome.toolbar.is_some())?,
+                "顶部把手"
+            );
+        }
         fold_top(reader, cx)?;
         handle.update(cx, |_, w, cx| {
             press(w, cx, point(x, px(255.)), MouseButton::Right, 1);
@@ -301,9 +345,22 @@ fn reading_book_folds() -> Result<()> {
                 && v.chrome.reader.bottom == 0.)?
         );
         key(reader, cx, "escape")?;
-        move_to(reader, cx, point(r.center().x, r.bottom() - px(2.)))?;
-        tap(reader, cx, point(r.center().x, r.bottom() - px(26.)))?;
-        ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 55.)?);
+        for start in [r.left() + px(1.), r.right() - px(1.), r.center().x] {
+            if !reader.update(cx, |v, _, _| v.native_folded(a))? {
+                fold(cx, a)?;
+            }
+            move_to(reader, cx, r.center())?;
+            ensure!(!reader.update(cx, |v, _, _| v.handle_shown(Some(a)))?);
+            move_to(reader, cx, point(start, r.bottom() - px(45.)))?;
+            ensure!(
+                reader.update(cx, |v, _, _| v.handle_shown(Some(a)))?,
+                "底部 {start:?}"
+            );
+            move_to(reader, cx, point(r.center().x, r.bottom() - px(80.)))?;
+            ensure!(reader.update(cx, |v, _, _| v.handle_shown(Some(a)))?);
+            tap(reader, cx, point(r.center().x, r.bottom() - px(26.)))?;
+            ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 55.)?);
+        }
         let b = open(cx)?;
         reader.update(cx, |v, w, cx| v.insert_column(b, 1, false, w, cx))?;
         let pane = |cx: &mut Async, id| {
@@ -373,6 +430,120 @@ fn reading_book_folds() -> Result<()> {
         move_to(reader, cx, point(area.center().x, area.bottom() - px(1.)))?;
         tap(reader, cx, point(area.center().x, area.bottom() - px(26.)))?;
         ensure!(reader.update(cx, |v, _, _| !v.native_folded(a))?);
+        reader.update(cx, |v, _, cx| {
+            ensure!(v.nav.reading() == Some(a));
+            let f = tab_mut(cx, a).flow_mut().unwrap();
+            f.anchor = 0;
+            f.head = 3;
+            Ok::<_, anyhow::Error>(())
+        })??;
+        key(reader, cx, "escape")?;
+        ensure!(reader.update(cx, |v, _, cx| v.split.is_some()
+            && v.nav.reading() == Some(a)
+            && tab(cx, a).flow().unwrap().range().is_empty())?);
+        key(reader, cx, "escape")?;
+        ensure!(reader.update(cx, |v, _, cx| v.split.is_none()
+            && v.nav.tabs == [b]
+            && v.nav.reading() == Some(b)
+            && !app(cx).sessions.contains_key(&a))?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：选区、编辑、主页与 Esc 关签/关窗优先级"]
+fn reading_documents_escape() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("Reader.md");
+        std::fs::write(&path, "# Title\n\nA short paragraph.")?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let (id, handle) = reader.update(cx, |v, w, cx| {
+            v.add_text(file.clone(), true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        show(reader, cx).await?;
+        let esc = |cx: &mut Async| key(reader, cx, "escape");
+        key(reader, cx, "alt-home")?;
+        ensure!(reader.update(cx, |v, _, cx| v.nav.home_overlay(cx))?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.reading() == Some(id))?);
+        key(reader, cx, "ctrl-t")?;
+        ensure!(reader.update(cx, |v, _, cx| v.nav.home && !v.nav.home_overlay(cx))?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.tabs == [id]
+            && v.nav.reading() == Some(id))?);
+        let home = reader.update(cx, |v, w, cx| {
+            v.act(Cmd::NewHome, w, cx);
+            let home = v.nav.active.unwrap();
+            v.activate(id, w, cx);
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            s.flow.head = 6;
+            s.flow.anchor = 2;
+            home
+        })?;
+        key(reader, cx, "ctrl-f")?;
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| !v.find_open(cx)
+            && tab(cx, id).selection() == "Titl")?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.nav.reading() == Some(id)
+            && tab(cx, id).selection().is_empty())?);
+        reader.update(cx, |_, _, cx| {
+            let s = tab_mut(cx, id).text_mut().unwrap();
+            s.bind_inline(&file.borrow());
+            s.flow.marked = Some(2..6);
+        })?;
+        esc(cx)?;
+        ensure!(cx.update(|cx| tab(cx, id).text().unwrap().inline.is_some()));
+        cx.update(|cx| tab_mut(cx, id).flow_mut().unwrap().marked = None);
+        esc(cx)?;
+        ensure!(cx.update(|cx| !tab(cx, id).text().unwrap().editable()));
+        key(reader, cx, "ctrl-e")?;
+        ensure!(cx.update(|cx| tab(cx, id).mode() == ViewMode::Source));
+        esc(cx)?;
+        ensure!(cx.update(|cx| tab(cx, id).mode() == ViewMode::Reading));
+        reader.update(cx, |v, _, _| {
+            v.clean = true;
+            v.transferring = Some(id);
+        })?;
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.clean && v.nav.reading() == Some(id))?);
+        reader.update(cx, |v, _, _| v.transferring = None)?;
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| !v.clean && v.nav.reading() == Some(id))?);
+        file.borrow_mut().buf.replace(0..0, "Unsaved ");
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.closing.is_some()
+            && v.nav.reading() == Some(id))?);
+        let held = |cx: &mut Async| {
+            handle.update(cx, |_, w, cx| {
+                w.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                        is_held: true,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            })
+        };
+        held(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.closing.is_some())?);
+        esc(cx)?;
+        ensure!(file.borrow().is_dirty() && reader.update(cx, |v, _, _| v.closing.is_none())?);
+        key(reader, cx, "ctrl-z")?;
+        ensure!(!file.borrow().is_dirty());
+        esc(cx)?;
+        held(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.home && v.nav.tabs == [home])?);
+        let blank = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        show(blank, cx).await?;
+        key(blank, cx, "escape")?;
+        ensure!(blank.update(cx, |_, _, _| ()).is_err());
+        let _keep = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        esc(cx)?;
+        ensure!(reader.update(cx, |_, _, _| ()).is_err());
         Ok(())
     })
 }
@@ -411,7 +582,7 @@ fn reading_picture_escape() -> Result<()> {
         reader.update(cx, |v, w, cx| {
             v.add_text(draft.clone(), true, false, None, w, cx);
             v.activate(a, w, cx);
-            state(cx).config.pictures.escape_action = config::EscapeAction::CloseWindow;
+            state(cx).config.escape_action = config::EscapeAction::CloseWindow;
         })?;
         key(reader, cx, "escape")?;
         ensure!(reader.update(cx, |v, _, _| v.closing.is_some() && v.nav.tabs.len() == 2)?);

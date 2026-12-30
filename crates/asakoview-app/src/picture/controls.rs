@@ -405,15 +405,10 @@ impl WorkspaceWindow {
                 [tr("左 → 右"), tr("右 → 左")],
                 p.order == SpreadOrder::RightToLeft,
             ),
-            (
-                tr("看图时按 Esc"),
-                [tr("关标签，最后一个关窗"), tr("直接关闭窗口")],
-                p.escape_action == config::EscapeAction::CloseWindow,
-            ),
         ];
         for (i, (title, labels, second)) in options.into_iter().enumerate() {
             let phase = self.ui.image_choices[i].value();
-            let width = if i == 3 { 192. } else { 96. };
+            let width = 96.;
             let mut segment = overlays::fixed_segment(width, phase, t);
             for (k, label) in labels.into_iter().enumerate() {
                 let on = second == (k == 1);
@@ -443,12 +438,6 @@ impl WorkspaceWindow {
                                             p.layout =
                                                 [PageLayoutMode::Single, PageLayoutMode::Double][k]
                                         }
-                                        3 => {
-                                            p.escape_action = [
-                                                config::EscapeAction::CloseTabOrWindow,
-                                                config::EscapeAction::CloseWindow,
-                                            ][k]
-                                        }
                                         _ => {
                                             p.order =
                                                 [SpreadOrder::LeftToRight, SpreadOrder::RightToLeft]
@@ -460,24 +449,12 @@ impl WorkspaceWindow {
                 );
             }
             card = card.child(
-                row().justify_between().flex_wrap().child(title).child(
-                    row()
-                        .gap_1()
-                        .when(
-                            i == 3 && live && app(cx).routing.scope(self.entity_id).is_some(),
-                            |r| r.child(Self::inherit_button("pictures.escape_action", cx)),
-                        )
-                        .child(segment),
-                ),
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(title)
+                    .child(segment),
             );
-            if i == 3 {
-                card = card.child(
-                    div()
-                        .text_color(t.muted)
-                        .text_size(ui_size(12.))
-                        .child(tr("关闭窗口时仍会检查未保存内容，并遵循关闭到托盘设置")),
-                );
-            }
             if i == 0 {
                 card = card.children(margin.take());
             }

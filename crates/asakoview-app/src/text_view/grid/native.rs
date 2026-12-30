@@ -111,8 +111,14 @@ async fn exercise(
     key("down", cx);
     key("shift-right", cx);
     ensure!(selected(cx) == "春山\t杭州");
+    key("escape", cx);
+    ensure!(selected(cx) == "杭州");
     key("left", cx);
     key("x", cx);
+    ensure!(cx.update(|cx| tab(cx, id).text().unwrap().structured.draft.is_some()));
+    key("escape", cx);
+    ensure!(window.update(cx, |v, _, cx| v.nav.reading() == Some(id)
+        && tab(cx, id).text().unwrap().structured.draft.is_none())?);
     key("tab", cx);
     key("ctrl-s", cx);
     let start = Instant::now();

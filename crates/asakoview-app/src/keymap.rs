@@ -51,7 +51,7 @@ const GROUPS: &[(&str, &[Binding])] = &[
             NORMAL: "quit", "退出应用", "ctrl+q";
             NORMAL: "palette", "命令面板", "ctrl+k";
             NORMAL: "settings", "阅读设置", "ctrl+,";
-            ALL: "cancel", "退出看图或关闭当前浮层", "escape";
+            ALL: "cancel", "退出当前层或关闭标签页或窗口", "escape";
         },
     ),
     (

@@ -144,14 +144,24 @@ impl DocumentPreview {
     }
     #[cfg(test)]
     pub(crate) fn captures_fullscreen_escape(&self) -> bool {
-        self.0.surface.app_fullscreen.get()
+        self.0.surface.capture_escape.get()
     }
     #[cfg(test)]
     pub(crate) fn focus_for_test(&self) -> Result<()> {
         self.0.surface.focus_for_test()
     }
+    #[cfg(test)]
+    pub(crate) fn focused_for_test(&self) -> bool {
+        self.0.surface.focused.get()
+    }
     pub fn visible(&self) -> bool {
         self.0.surface.bounds.get().is_some()
+    }
+    pub fn check_escape(&self, epoch: u64) {
+        self.0.surface.check_escape(epoch);
+    }
+    pub fn accepts_escape(&self, epoch: u64) -> bool {
+        self.0.surface.accepts_escape(epoch) && self.printable()
     }
     pub fn printable(&self) -> bool {
         let d = &self.0;
@@ -553,6 +563,10 @@ impl Document {
                             a.IsSuccess(&mut ok)?;
                             ensure!(ok.as_bool(), "WebView2 navigation");
                             let ctrl = &d.surface.controller.get().context("WebView2")?.0;
+                            WebSurface::observe_escape(
+                                &ctrl.CoreWebView2()?,
+                                d.site.borrow().policy.scripts,
+                            );
                             d.surface.ready.set(true);
                             visibility(ctrl, d.surface.bounds.get().is_some(), false)?;
                             d.apply(false)
@@ -576,7 +590,7 @@ impl Document {
                 let weak = Rc::downgrade(self);
                 FocusChangedEventHandler::create(Box::new(move |_, _| {
                     if let Some(d) = weak.upgrade() {
-                        d.surface.focused.set(on);
+                        d.surface.set_focused(on);
                         if on {
                             let _ = d.surface.events.try_send(Event::DocumentFocus);
                         }

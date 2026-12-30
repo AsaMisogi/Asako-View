@@ -29,6 +29,79 @@ fn output(doc: Document, o: &Options, dir: &Path, stem: &str) -> Result<PathBuf>
     )
 }
 const MD: &str = "# 第一章\n\n中文检索 Hello world\n\n- 测试\n\n|编号|说明|\n|---|---|\n|001|苹果|\n\n# 第二章\n\n独立内容";
+
+#[cfg(windows)]
+#[test]
+#[ignore = "独立 GPUI 及 PDFium：用导出的可搜索 PDF 验证 Esc 逐层退出和合栏"]
+fn reading_pdf_escape() -> Result<()> {
+    use crate::{Cmd, app, doc, edit, test_input::shortcut};
+    use std::time::{Duration, Instant};
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = output(
+            flow(MD, RichViewKind::Markdown),
+            &options(Pdf),
+            tmp.path(),
+            "reader",
+        )?;
+        let handle = reader.update(cx, |v, w, cx| {
+            v.load_tabs(vec![path], None, w, cx);
+            crate::tray::reveal(w);
+            w.focus(&v.focus, cx);
+            w.window_handle()
+        })?;
+        let start = Instant::now();
+        while reader.update(cx, |v, _, _| v.loading > 0)? {
+            ensure!(start.elapsed() < Duration::from_secs(15), "打开 PDF 超时");
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        let (paper, text) = reader.update(cx, |v, _, cx| {
+            let id = v.nav.reading().unwrap();
+            (
+                id,
+                app(cx)
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .page_text(doc(cx, id).meta.id, 0),
+            )
+        })?;
+        let text = text.recv().await??;
+        ensure!(text.text().contains("Hello world"));
+        let esc = |cx: &mut gpui::AsyncApp| handle.update(cx, |_, w, cx| shortcut(w, cx, "escape"));
+        reader.update(cx, |v, w, cx| v.act(Cmd::PdfEdit, w, cx))?;
+        ensure!(reader.update(cx, |v, _, cx| v.editing_pdf(cx).is_some())?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.editing_pdf(cx).is_none()
+            && v.nav.reading() == Some(paper))?);
+        reader.update(cx, |v, w, cx| v.act(Cmd::Pen, w, cx))?;
+        ensure!(reader.update(cx, |v, _, _| v.pen)?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, _| !v.pen && v.nav.reading() == Some(paper))?);
+        let home = reader.update(cx, |v, w, cx| {
+            v.act(Cmd::NewHome, w, cx);
+            let home = v.nav.active.unwrap();
+            v.insert_column(paper, 1, false, w, cx);
+            v.focus_pane(paper, w, cx);
+            let sel = &mut edit(cx, paper).selection;
+            sel.text = Some((0, text));
+            sel.range = 0..2;
+            home
+        })?;
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.split.is_some()
+            && v.nav.reading() == Some(paper)
+            && doc(cx, paper).selection.range.is_empty())?);
+        esc(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.split.is_none()
+            && v.nav.tabs == [home]
+            && !app(cx).sessions.contains_key(&paper))?);
+        Ok(())
+    })
+}
+
 #[test]
 fn searchable_cjk_and_image_only_pdf() -> Result<()> {
     let d = tempfile::tempdir()?;

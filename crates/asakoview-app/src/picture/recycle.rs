@@ -41,32 +41,6 @@ fn in_use(id: TabId, key: &Path, cx: &App) -> bool {
 }
 
 impl WorkspaceWindow {
-    /// 只在更高优先级的弹层、无边框、编辑器均未消费 Esc 时退出普通看图。
-    /// 先决定关闭范围；确认前不移除图片，取消关窗时原标签也还在。
-    pub(crate) fn exit_picture(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.clean
-            || self.drag.is_some()
-            || self.modal != Modal::None
-            || self.transferring.is_some()
-        {
-            return false;
-        }
-        let Some(id) = self.nav.reading() else {
-            return false;
-        };
-        if tab(cx, id).picture().is_none_or(|p| p.editor.active()) {
-            return false;
-        }
-        if self.nav.tabs.len() == 1
-            || self.preferences(cx).pictures.escape_action == config::EscapeAction::CloseWindow
-        {
-            self.close_plan(save::Target::Window, w, cx);
-        } else {
-            self.remove(id, false, w, cx);
-        }
-        true
-    }
-
     pub(crate) fn delete_picture(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if app(cx).blocked()
             || self.modal != Modal::None

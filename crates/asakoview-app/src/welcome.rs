@@ -403,7 +403,7 @@ impl WorkspaceWindow {
             .nav
             .tabs
             .iter()
-            .filter(|&&id| !matches!(tab(cx, id).content, TabContent::Home))
+            .filter(|&&id| !tab(cx, id).is_surface())
             .count();
         let keys = width > 630. * c.ui_font_scale;
         let key = |s| if keys { s } else { "" };
@@ -432,7 +432,11 @@ impl WorkspaceWindow {
                         .hover(move |s| s.bg(t.elevated))
                         .active(move |s| s.bg(t.line))
                         .child(self.paint_glyph(id, 15., pose, t.accent, t.accent, cx))
-                        .child(trf!("已打开 {} 个文档   ·   按 Esc 返回阅读", count))
+                        .child(if self.nav.home_overlay(cx) {
+                            trf!("已打开 {} 个文档   ·   按 Esc 返回阅读", count)
+                        } else {
+                            trf!("已打开 {} 个文档   ·   点击返回阅读", count)
+                        })
                         .child(self.paint_glyph(
                             anim::IconId("resume", "next", 0),
                             13.,

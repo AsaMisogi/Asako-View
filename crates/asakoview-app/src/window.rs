@@ -666,6 +666,10 @@ impl Navigation {
     pub fn reading(&self) -> Option<TabId> {
         self.active.filter(|_| !self.home)
     }
+    // 主页签和插件签也会置 home；只有盖在文档上的临时书桌可以返回原文档。
+    pub(crate) fn home_overlay(&self, cx: &App) -> bool {
+        self.home && self.active.is_some_and(|id| !tab(cx, id).is_surface())
+    }
     /// 在同一步提交两份焦点状态。返回真正被覆盖的文档，跨栏聚焦时不回收另一栏。
     fn focus_tab(&mut self, split: Option<&mut split::Split>, id: TabId) -> Option<TabId> {
         let hidden = match split {
@@ -2321,8 +2325,7 @@ impl WorkspaceWindow {
         self.retry_books.retain(|(_, slot)| *slot != Some(id));
         self.opening.cancel_slot(id);
         // 在书桌上按下标签不立即激活；确实拆走后，原窗应露出剩余文档，才能拖回并排。
-        let desk =
-            !moving && self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
+        let desk = !moving && self.nav.home_overlay(cx);
         let peer = self.split.as_mut().map(|s| {
             s.remove(id);
             s.active_id()
@@ -2716,10 +2719,67 @@ impl WorkspaceWindow {
             cmd.supported(e.capabilities())
         })
     }
+    // 弹层、查找和窗口模式已消费各自的 Esc。暂态每次只退一层；
+    // 无论哪一类标签，最终都由同一关闭计划检查未保存内容和托盘设置。
+    fn exit_active_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_some() {
+            self.cancel_ink(cx);
+            self.cancel_interaction(cx);
+            return;
+        }
+        if self.transferring.is_some() || self.editing_pdf(cx).is_some() {
+            return;
+        }
+        if let Some(id) = self.nav.reading() {
+            if tab(cx, id).picture().is_some_and(|p| p.editor.active()) {
+                return;
+            }
+            if self.pen {
+                self.pen = false;
+                self.pen_style.erasing = false;
+                return;
+            }
+            if self.flow_command(Cmd::Cancel, w, cx) {
+                return;
+            }
+            if let Some(s) = tab_mut(cx, id).pdf_mut().filter(|s| !s.source.active) {
+                if !s.selection.range.is_empty() || !s.selection.lines.is_empty() {
+                    s.selection.clear();
+                    return;
+                }
+                let page = s.current();
+                if let Some(deck) = &mut s.deck
+                    && deck.selected(page).is_some()
+                {
+                    deck.clear_selection();
+                    return;
+                }
+                if s.error.take().is_some() {
+                    return;
+                }
+            }
+        }
+        if self.clean {
+            self.clean = false;
+        } else if self.extensions.side.take().is_some() {
+            w.focus(&self.focus, cx);
+        } else if self.nav.home_overlay(cx) {
+            self.toggle_home(w, cx);
+        } else if self.nav.tabs.len() <= 1
+            || self.preferences(cx).escape_action == config::EscapeAction::CloseWindow
+        {
+            self.close_plan(save::Target::Window, w, cx);
+        } else if let Some(id) = self.nav.active {
+            self.remove(id, false, w, cx);
+        }
+    }
     pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
         if self.cancel_tab_drag(cx) {
             cx.notify();
+            if cmd == Cancel {
+                return;
+            }
         }
         if app(cx).blocked() {
             return;
@@ -3102,22 +3162,13 @@ impl WorkspaceWindow {
                 }
             }
             ImmersiveFullscreen => self.toggle_app_fullscreen(w, cx),
-            // 普通取消仍沿用原先的 F10 / DOM 规则；本体全屏先让真实的编辑和查找层消费。
+            Cancel if matches!(old, Modal::Search | Modal::None) && self.find_open(cx) => {
+                self.close_find(cx);
+            }
             Cancel
                 if old == Modal::None && (self.app_fullscreen() || self.fullscreen.after_paper) =>
             {
-                if self.find_open(cx) {
-                    self.close_find(cx);
-                } else if self
-                    .nav
-                    .reading()
-                    .and_then(|id| tab(cx, id).text())
-                    .is_some_and(|s| s.inline.is_some())
-                {
-                    self.finish_block(cx);
-                } else {
-                    self.leave_app_fullscreen(w);
-                }
+                self.leave_app_fullscreen(w);
             }
             Cancel if old == Modal::None && self.fullscreen.paper_after.take().is_some() => {}
             Borderless if self.app_fullscreen() || self.fullscreen.after_paper => {
@@ -3134,7 +3185,7 @@ impl WorkspaceWindow {
                     self.main_surface(cx).map(|(slot, _)| slot)
                 };
             }
-            Cancel if old == Modal::None && self.immersive_view(cx) => {
+            Cancel if old == Modal::None && self.extensions.immersive.is_some() => {
                 self.extensions.immersive = None;
             }
             Borderless | LockWindow | Topmost => self.toggle_window(cmd, w, cx),
@@ -3392,8 +3443,10 @@ impl WorkspaceWindow {
                     self.export_pdf_text(id, w, cx)
                 }
             }
-            Cancel if matches!(old, Modal::Search | Modal::None) && self.find_open(cx) => {
-                self.close_find(cx);
+            Cancel => {
+                if old == Modal::None {
+                    self.exit_active_tab(w, cx);
+                }
             }
             PictureTool(picture::Tool::FreeRotate) => self.open_rotation(w, cx),
             PictureTool(picture::Tool::Sampling) => {
@@ -3410,12 +3463,8 @@ impl WorkspaceWindow {
                 state(cx).remember(id);
             }
             _ if self.picture_command(cmd, old, w, cx) => {}
-            _ if self.flow_command(cmd, old, w, cx) => {}
+            _ if self.flow_command(cmd, w, cx) => {}
             Desk => self.toggle_home(w, cx),
-            Cancel if old == Modal::None && self.extensions.side.is_some() => {
-                self.extensions.side = None
-            }
-            Cancel if self.nav.home && old == Modal::None => self.toggle_home(w, cx),
             Deselect => {
                 if let Some(id) = self.nav.reading() {
                     edit(cx, id).selection.clear();
@@ -3445,25 +3494,6 @@ impl WorkspaceWindow {
                         .is_some_and(|d| d.key == key && d.book == book)
                 {
                     s.note_draft = None;
-                }
-            }
-            Cancel => {
-                if old == Modal::None && self.exit_picture(w, cx) {
-                    return;
-                }
-                self.cancel_ink(cx);
-                self.drag = None;
-                self.drag_button = MouseButton::Left;
-                if old == Modal::None {
-                    if self.clean {
-                        self.clean = false;
-                    }
-                    if let Some(id) = self.nav.active
-                        && tab(cx, id).pdf().is_some()
-                    {
-                        edit(cx, id).selection.clear();
-                        edit(cx, id).error = None;
-                    }
                 }
             }
             Shortcuts => {
@@ -3992,6 +4022,11 @@ impl WorkspaceWindow {
         if app(cx).blocked() {
             return;
         }
+        // 自动重复不能穿透刚退出的层，也不能取消刚弹出的保存确认。
+        if key == "escape" && e.is_held {
+            cx.stop_propagation();
+            return;
+        }
         if self.closing.is_some() {
             if key == "escape" {
                 self.cancel_close(cx);
@@ -4001,7 +4036,9 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        if matches!(self.modal, Modal::FlowNote(_)) && self.field.is_composing() {
+        if (matches!(self.modal, Modal::FlowNote(_)) || key == "escape" && self.typing())
+            && self.field.is_composing()
+        {
             return;
         }
         if key == "s"
@@ -4073,11 +4110,6 @@ impl WorkspaceWindow {
         if self.modal == Modal::Settings && self.typing() && self.field.is_composing() {
             return;
         }
-        // 按住 Esc 关闭菜单后不能顺带关闭下面的一个或多个图片标签。
-        if key == "escape" && e.is_held {
-            cx.stop_propagation();
-            return;
-        }
         if self.paper_key(k, w, cx) || self.studio_key(k, w, cx) {
             cx.stop_propagation();
             return;
@@ -4122,6 +4154,16 @@ impl WorkspaceWindow {
         if self.modal == Modal::None && self.markdown_key(key, k.modifiers.control, w, cx) {
             w.prevent_default();
             cx.stop_propagation();
+            return;
+        }
+        if key == "escape"
+            && self.modal == Modal::None
+            && self
+                .nav
+                .reading()
+                .and_then(|id| tab(cx, id).text())
+                .is_some_and(|s| s.input_flow().marked.is_some())
+        {
             return;
         }
         if !self.settings_only

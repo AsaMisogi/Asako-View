@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::Is
 /// 原生子窗只接收安全矩形和显式的 Esc 所有权；普通把手也有上边距。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SafeArea {
-    pub app_fullscreen: bool,
+    pub capture_escape: bool,
     pub top: f32,
     pub bottom: f32,
     pub side: f32,
@@ -47,6 +47,9 @@ pub enum Event {
     Shortcut(Cmd),
     // 异步抵达时只允许退出，不能用过期 Esc 关闭另一个标签。
     ImmersiveEscape,
+    // 普通 Esc 先交给网页。仅原生按键能发起复核，回包不能跨导航或焦点。
+    CheckEscape(u64),
+    PageEscape(u64),
     DocumentFocus,
     CheckRenameFocus,
     StyleInjected(bool),
@@ -56,7 +59,7 @@ pub enum Event {
 pub(crate) mod document;
 pub struct WebHost(Rc<State>);
 struct State {
-    // None 沿用旧扩展按键规则；接入工具栏的主视图只在非沉浸时自行处理 Esc。
+    // Some 表示接入宿主工具栏，值表示是否处于扩展沉浸/DOM 全屏。
     view_keys: Cell<Option<bool>>,
     /// 仅有真实文件的主槽设置此值；扩展的工具页和侧栏不接收文档缩放快捷键。
     file_zoom: Cell<Option<f64>>,
@@ -75,13 +78,14 @@ impl std::ops::Deref for State {
 struct WebSurface {
     events: Sender<Event>,
     extension: bool,
-    app_fullscreen: Cell<bool>,
+    capture_escape: Cell<bool>,
     parent: Cell<HWND>,
     origin: Cell<gpui::Point<Pixels>>,
     bounds: Cell<Option<RECT>>,
     controller: OnceCell<Controller>,
     navigation: Cell<Option<u64>>,
     focused: Cell<bool>,
+    focus_epoch: Cell<u64>,
     ready: Cell<bool>,
     failed: Cell<bool>,
 }
@@ -146,9 +150,9 @@ fn safe_area_clips_all_sides_without_claiming_escape() {
         top: 84.,
         side: 5.,
         bottom: 80.,
-        app_fullscreen: false,
+        capture_escape: false,
     };
-    assert!(!safe.app_fullscreen);
+    assert!(!safe.capture_escape);
     assert_eq!(
         safe.clip(b),
         Bounds::new(point(px(55.), px(84.)), size(px(590.), px(172.)))
@@ -237,6 +241,12 @@ impl WebHost {
     pub fn view_keys(&self, immersive: bool) {
         self.0.view_keys.set(Some(immersive));
     }
+    pub fn check_escape(&self, epoch: u64) {
+        self.0.check_escape(epoch);
+    }
+    pub fn accepts_escape(&self, epoch: u64) -> bool {
+        self.0.accepts_escape(epoch) && self.visible()
+    }
 
     pub fn visible(&self) -> bool {
         let state = &self.0;
@@ -288,6 +298,14 @@ impl WebHost {
         self.visible().then_some(b.top)
     }
     #[cfg(test)]
+    pub(crate) fn focus_for_test(&self) -> Result<()> {
+        self.0.focus_for_test()
+    }
+    #[cfg(test)]
+    pub(crate) fn focused_for_test(&self) -> bool {
+        self.0.focused.get()
+    }
+    #[cfg(test)]
     pub(crate) fn click_for_test(&self) -> Result<()> {
         self.0.focus_for_test()?;
         unsafe {
@@ -332,12 +350,13 @@ impl WebSurface {
             parent: Cell::new(parent),
             events,
             extension,
-            app_fullscreen: Cell::default(),
+            capture_escape: Cell::default(),
             origin: Cell::default(),
             bounds: Cell::default(),
             controller: OnceCell::new(),
             navigation: Cell::default(),
             focused: Cell::default(),
+            focus_epoch: Cell::default(),
             ready: Cell::default(),
             failed: Cell::default(),
         }
@@ -345,7 +364,7 @@ impl WebSurface {
     /// GPUI 的遮罩画不到原生子窗口之上。打开菜单或切到别签时，调用方传 None。
     /// 创建尚未完成时也记录最后一次布局，避免首帧闪到原父窗口或覆盖菜单。
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>, safe: SafeArea) {
-        self.app_fullscreen.set(safe.app_fullscreen);
+        self.capture_escape.set(safe.capture_escape);
         let bounds = bounds.map(|b| safe.clip(b));
         let Some(parent) = crate::tray::native(w) else {
             return;
@@ -518,6 +537,50 @@ fn visibility(controller: &ICoreWebView2Controller, visible: bool, extension: bo
 }
 
 impl WebSurface {
+    fn set_focused(&self, focused: bool) {
+        self.focused.set(focused);
+        if !focused {
+            self.focus_epoch.set(self.focus_epoch.get().wrapping_add(1));
+        }
+    }
+    fn accepts_escape(&self, epoch: u64) -> bool {
+        self.focus_epoch.get() == epoch
+            && self.focused.get()
+            && self.ready.get()
+            && self.bounds.get().is_some()
+            && !self.failed.get()
+    }
+    fn observe_escape(web: &ICoreWebView2, scripts: bool) {
+        let script = format!("({})({scripts})", include_str!("webhost/escape.js"));
+        unsafe {
+            let _ = web.ExecuteScript(
+                &HSTRING::from(script),
+                &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+            );
+        }
+    }
+    fn check_escape(&self, epoch: u64) {
+        // 紧跟点按的第一键可能早于 GotFocus 通知；返回时再核实焦点。
+        if self.focus_epoch.get() != epoch || !self.ready.get() || self.bounds.get().is_none() {
+            return;
+        }
+        let Some(ctrl) = self.controller.get() else {
+            return;
+        };
+        let Ok(web) = (unsafe { ctrl.0.CoreWebView2() }) else {
+            return;
+        };
+        let events = self.events.clone();
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |hr, raw| {
+            if hr.is_ok() && raw == "true" {
+                let _ = events.try_send(Event::PageEscape(epoch));
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = web.ExecuteScript(w!("window.__asakoTakeEscape()"), &done);
+        }
+    }
     fn check(&self, f: impl FnOnce() -> Result<()>) {
         if !self.failed.get()
             && let Err(error) = f()
@@ -533,6 +596,7 @@ impl WebSurface {
             return false;
         }
         self.navigation.set(Some(id));
+        self.focus_epoch.set(self.focus_epoch.get().wrapping_add(1));
         true
     }
 }
@@ -678,6 +742,7 @@ impl State {
                                 .HttpStatusCode(&mut status)?;
                             ensure!(status < 400, "WebView2: HTTP {status}");
                             ensure!(trusted(&web, &state.entry), "WebView2: origin");
+                            WebSurface::observe_escape(&web, true);
                             let ctrl = state.controller.get().context("WebView2: controller")?;
                             visibility(&ctrl.0, state.bounds.get().is_some(), true)?;
                             state.ready.set(true);
@@ -769,7 +834,7 @@ impl State {
                 let weak = Rc::downgrade(self);
                 FocusChangedEventHandler::create(Box::new(move |_, _| {
                     if let Some(state) = weak.upgrade() {
-                        state.focused.set(value);
+                        state.set_focused(value);
                     }
                     Ok(())
                 }))
@@ -924,7 +989,7 @@ fn shortcut(raw: &str, document: bool, view_keys: Option<bool>) -> Option<Cmd> {
         "ctrl+shift+tab" => Cmd::NextTab(true),
         "ctrl+t" => Cmd::NewHome,
         "ctrl+o" => Cmd::Open,
-        "escape" if view_keys != Some(false) => Cmd::Cancel,
+        "escape" => Cmd::Cancel,
         "f10" => Cmd::Borderless,
         "ctrl+shift+f11" => Cmd::ImmersiveFullscreen,
         "ctrl+shift+f" | "ctrl+shift+b" | "f11" if document || view_keys.is_some() => {
@@ -974,7 +1039,10 @@ fn accelerator(
             platform: down(VK_LWIN) || down(VK_RWIN),
             ..Default::default()
         };
-        let exit = key == u32::from(VK_ESCAPE) && surface.app_fullscreen.get();
+        let escape = key == u32::from(VK_ESCAPE);
+        let exit = escape
+            && (surface.capture_escape.get()
+                || view.is_some_and(|s| s.view_keys.get() == Some(true)));
         let Some(action) = exit.then_some(Cmd::Cancel).or_else(|| {
             web_chord(key as u16, mods).and_then(|raw| {
                 shortcut(&raw, view.is_none(), view.and_then(|s| s.view_keys.get())).or_else(|| {
@@ -986,9 +1054,19 @@ fn accelerator(
         }) else {
             return Ok(());
         };
-        args.SetHandled(true)?;
         let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
         args.PhysicalKeyStatus(&mut status)?;
+        if escape && action == Cmd::Cancel && !exit {
+            // 不截断网页真正的 keydown。回到 STA 消息泵后再检查冒泡与 preventDefault。
+            args.SetHandled(false)?;
+            if !status.WasKeyDown.as_bool() {
+                let _ = surface
+                    .events
+                    .try_send(Event::CheckEscape(surface.focus_epoch.get()));
+            }
+            return Ok(());
+        }
+        args.SetHandled(true)?;
         if !status.WasKeyDown.as_bool() {
             // AcceleratorKeyPressed 正在阻塞浏览器线程，此处不回调 WebView 做 DOM 查询。
             let _ = surface.events.try_send(if exit {
@@ -1069,7 +1147,7 @@ mod tests {
             assert_eq!(shortcut(key, true, None), Some(cmd));
             assert_eq!(shortcut(key, false, None), None);
         }
-        assert_eq!(shortcut("escape", false, Some(false)), None);
+        assert_eq!(shortcut("escape", false, Some(false)), Some(Cmd::Cancel));
         assert_eq!(shortcut("escape", false, Some(true)), Some(Cmd::Cancel));
         for key in ["ctrl+shift+b", "ctrl+shift+f", "f11"] {
             assert_eq!(shortcut(key, false, Some(false)), Some(Cmd::BarsToggle));

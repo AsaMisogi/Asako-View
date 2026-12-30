@@ -728,6 +728,76 @@ impl WorkspaceWindow {
                 },
             ))
     }
+    fn escape_choice(&self, live: bool, cx: &Cx) -> Div {
+        use config::EscapeAction::*;
+        let t = theme(cx);
+        let phase = self.ui.escape_choice.value();
+        // 两段随容器等分，长译文和放大的字号可换行，滑块跟随实际高度。
+        let mut choices = row().relative().items_stretch().child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui::relative(phase * 0.5))
+                .w(gpui::relative(0.5))
+                .rounded(px(7.))
+                .bg(t.elevated)
+                .shadow_sm(),
+        );
+        for (action, label) in [
+            (
+                CloseTabOrWindow,
+                tr("关闭当前标签页，若为最后一个则关闭窗口"),
+            ),
+            (CloseWindow, tr("直接关闭整个窗口")),
+        ] {
+            let selected = prefs(cx).escape_action == action;
+            let weight = if action == CloseWindow {
+                phase
+            } else {
+                1. - phase
+            };
+            choices = choices.child(
+                col()
+                    .id(("escape-action", action as usize))
+                    .map(|d| {
+                        #[cfg(all(test, windows))]
+                        let d = window::native_tests::immersive::reading::probe(
+                            d,
+                            usize::MAX - 1 - action as usize,
+                        );
+                        d
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .justify_center()
+                    .p_2()
+                    .rounded(px(7.))
+                    .text_center()
+                    .text_size(ui_size(13.))
+                    .text_color(mix(t.ink, t.accent, weight))
+                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(label)
+                    .when(live && !selected, |d| {
+                        d.cursor_pointer()
+                            .hover(move |b| b.text_color(t.accent))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                set_pref_leaf(cx, "escape_action", action);
+                                app(cx).save();
+                                cx.refresh_windows();
+                            }))
+                    }),
+            );
+        }
+        section(t).py_3().gap_2()
+            .child(row().justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("按 Esc 时的行为")))
+                .when(live && app(cx).routing.scope(self.entity_id).is_some(), |r| {
+                    r.child(Self::inherit_button("escape_action", cx))
+                }))
+            .child(div().rounded(px(9.)).p(px(3.)).bg(t.chrome).child(choices))
+            .child(caption(t, tr("适用于所有文档、图片与插件标签页。有弹窗、查找、编辑、全屏或无边框时，先退出当前层。关闭窗口时仍会检查未保存内容，并遵循托盘设置。")))
+    }
     fn reading_settings(&self, live: bool, viewport: f32, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = prefs(cx);
@@ -768,6 +838,7 @@ impl WorkspaceWindow {
             .flex_none()
             .p(px(16.))
             .gap(px(12.))
+            .child(self.escape_choice(live, cx))
             .child(
                 section(t)
                     .child(

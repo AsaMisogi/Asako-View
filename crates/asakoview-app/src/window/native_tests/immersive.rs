@@ -450,7 +450,7 @@ fn immersive_webview_roundtrip() -> Result<()> {
         web_bounds(html, cx).await?;
         reading::fold_top(reader, cx)?;
         let x = reader.update(cx, |v, _, _| px(v.chrome.title.w / 2.))?;
-        reading::move_to(reader, cx, point(x, px(37.)))?;
+        reading::move_to(reader, cx, point(px(2.), px(46.)))?;
         until(
             reader,
             cx,
@@ -627,9 +627,255 @@ document.onfullscreenchange=()=>host.postMessage({type:"view_fullscreen"});
             v.fullscreen.dom().is_some() && w.is_fullscreen() && !v.app_fullscreen()
         })
         .await?;
+        child_escape(reader, h, cx).await?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.active == Some(ext)
+            && v.fullscreen.dom().is_none())?);
+        until(reader, cx, "网页同步退出 DOM", |v, _, _| {
+            v.extensions
+                .test_host(ext)
+                .unwrap()
+                .fullscreen_element()
+                .is_ok_and(|on| !on)
+        })
+        .await?;
+        reader.update(cx, |v, _, _| {
+            v.extensions.test_host(ext).unwrap().click_for_test()
+        })??;
+        until(reader, cx, "再次进入 DOM", |v, w, _| {
+            v.fullscreen.dom().is_some() && w.is_fullscreen()
+        })
+        .await?;
         reader.update(cx, |v, w, cx| v.activate(html, w, cx))?;
         mode(reader, cx, false).await?;
         ensure!(outer(h)? == normal);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：HTML、独立与文件型扩展由真实 WebView2 子窗派发 Esc"]
+fn reading_web_escape() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("Reader.html");
+        std::fs::write(&path, "<!doctype html><h1>Reader</h1>")?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let html = reader.update(cx, |v, w, cx| {
+            v.add_text(file, true, false, None, w, cx);
+            v.nav.reading().unwrap()
+        })?;
+        let h = show(reader, cx).await?;
+        web_bounds(html, cx).await?;
+        let dir = tmp.path().join("plugins/test");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("plugin.toml"),
+            r#"api=2
+id="example"
+name="Example"
+version="1"
+[[views]]
+id="page"
+title="Reader"
+page="index.html"
+[[views]]
+id="file"
+title="File"
+page="file.html"
+extensions=["mesh"]
+"#,
+        )?;
+        std::fs::write(
+            dir.join("index.html"),
+            r#"<!doctype html><input style="height:60px"><dialog>Test</dialog><script>
+const host=chrome.webview, input=document.querySelector("input"), dlg=document.querySelector("dialog");
+const bars=collapsed=>host.postMessage({type:"view_bars",collapsed});
+host.addEventListener("message",({data:m})=>{
+ if(m.type==="init") bars(false);
+ if(m.type==="test-focus"){
+   if(m.body)input.blur(); else input.focus();
+   const target=m.body ? document.body : input;
+   requestAnimationFrame(()=>requestAnimationFrame(()=>bars(document.activeElement===target && document.hasFocus())));
+ }
+});
+let step=0;
+window.addEventListener("keydown", e=>{
+ if(e.key!=="Escape")return;
+ if(step===0 && document.activeElement===input){ ++step; input.blur(); dlg.show(); bars(false); }
+ else if(step===1 && dlg.open){ ++step; dlg.close(); bars(true); }
+ else if(step===2){ ++step; e.preventDefault(); bars(false); }
+});
+</script>"#,
+        )?;
+        std::fs::write(
+            dir.join("file.html"),
+            r#"<!doctype html><h1>File</h1><input autofocus>
+<script>chrome.webview.addEventListener("message",({data:m})=>{
+ if(m.type==="test-blur")document.activeElement.blur();
+});</script>"#,
+        )?;
+        let mesh = tmp.path().join("Test.mesh");
+        std::fs::write(&mesh, "test")?;
+        let mut catalog = asakoview_plugin::Catalog::discover(&[tmp.path().join("plugins")], &[]);
+        ensure!(catalog.installed.len() == 1);
+        catalog.installed[0].plugin.enabled = true;
+        let ext = reader.update(cx, |v, w, cx| {
+            let a = state(cx);
+            a.data_dir = Some(tmp.path().to_path_buf());
+            a.mods.catalog = catalog;
+            a.mods.index();
+            v.add_view("example/page".into(), None, true, None, w, cx)
+                .unwrap()
+        })?;
+        until(reader, cx, "扩展接入", |v, _, cx| {
+            v.view_bars(cx).is_some()
+        })
+        .await?;
+        reader.update(cx, |v, _, _| {
+            let host = v.extensions.test_host(ext).unwrap();
+            host.focus_for_test()?;
+            host.post(r#"{"type":"test-focus"}"#)
+        })??;
+        until(reader, cx, "扩展输入框已获得焦点", |v, _, cx| {
+            v.view_bars(cx).is_some_and(|(_, b)| b)
+        })
+        .await?;
+        for (label, collapsed) in [
+            ("输入", false),
+            ("弹层", true),
+            ("网页 preventDefault", false),
+        ] {
+            child_escape(reader, h, cx).await?;
+            until(reader, cx, label, |v, _, cx| {
+                v.nav.active == Some(ext) && v.view_bars(cx).is_some_and(|(_, b)| b == collapsed)
+            })
+            .await?;
+        }
+        child_escape(reader, h, cx).await?;
+        until(reader, cx, "独立扩展关闭", |v, _, _| {
+            v.nav.tabs == [html] && v.extensions.test_host(ext).is_none()
+        })
+        .await?;
+        let plugin = reader.update(cx, |v, w, cx| {
+            v.add_view("example/file".into(), Some(mesh), true, None, w, cx)
+                .unwrap()
+        })?;
+        until(reader, cx, "文件扩展显示", |v, _, cx| {
+            tab(cx, plugin).file_plugin()
+                && v.extensions.test_host(plugin).is_some_and(|p| p.visible())
+        })
+        .await?;
+        reading::fold_top(reader, cx)?;
+        let title = reader.update(cx, |v, _, _| v.chrome.title.bounds())?;
+        let at = |v: &WorkspaceWindow, w: &Window, dy: f32| {
+            v.extensions.test_host(plugin).unwrap().live_top()
+                == Some(((f32::from(title.bottom()) + dy) * w.scale_factor()).round() as i32)
+        };
+        until(reader, cx, "折叠后窄感应带", |v, w, _| at(v, w, 12.)).await?;
+        reading::move_to(
+            reader,
+            cx,
+            point(title.right() - px(2.), title.bottom() + px(10.)),
+        )?;
+        until(reader, cx, "扩展让出完整把手", |v, w, _| {
+            at(v, w, 48.)
+        })
+        .await?;
+        reading::tap(
+            reader,
+            cx,
+            point(title.center().x, title.bottom() + px(26.)),
+        )?;
+        ensure!(reader.update(cx, |v, _, _| !v.toolbar_folded)?);
+        key(reader, cx, "f10")?;
+        until(
+            reader,
+            cx,
+            "未接入工具栏的扩展进入沉浸",
+            |v, _, cx| {
+                v.immersive_view(cx)
+                    && v.extensions.test_host(plugin).unwrap().live_top() == Some(0)
+            },
+        )
+        .await?;
+        reader.update(cx, |v, _, _| {
+            v.extensions.test_host(plugin).unwrap().focus_for_test()
+        })??;
+        until(reader, cx, "文件扩展获得焦点", |v, _, _| {
+            v.extensions.test_host(plugin).unwrap().focused_for_test()
+        })
+        .await?;
+        child_escape(reader, h, cx).await?;
+        until(reader, cx, "先退出文件扩展沉浸", |v, _, cx| {
+            v.nav.active == Some(plugin)
+                && !v.immersive_view(cx)
+                && v.extensions
+                    .test_host(plugin)
+                    .unwrap()
+                    .live_top()
+                    .is_some_and(|y| y > 0)
+        })
+        .await?;
+        reader.update(cx, |v, _, _| {
+            v.extensions
+                .test_host(plugin)
+                .unwrap()
+                .post(r#"{"type":"test-blur"}"#)
+        })??;
+        child_escape(reader, h, cx).await?;
+        until(reader, cx, "文件扩展关闭", |v, _, _| {
+            v.nav.tabs == [html] && v.extensions.test_host(plugin).is_none()
+        })
+        .await?;
+        web_bounds(html, cx).await?;
+        reader.update(cx, |v, w, cx| {
+            v.act(Cmd::NewHome, w, cx);
+            v.activate(html, w, cx);
+        })?;
+        web_bounds(html, cx).await?;
+        cx.update(|cx| tab(cx, html).text().unwrap().page.focus_for_test())?;
+        until(reader, cx, "HTML 获得焦点", |_, _, cx| {
+            tab(cx, html).text().unwrap().page.focused_for_test()
+        })
+        .await?;
+        child_escape(reader, h, cx).await?;
+        until(reader, cx, "HTML 关闭", |v, _, _| {
+            v.nav.home && v.nav.tabs.len() == 1 && !v.nav.tabs.contains(&html)
+        })
+        .await?;
+        let _keep = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        let last = reader.update(cx, |v, w, cx| {
+            let home = v.nav.active.unwrap();
+            let id = v
+                .add_view("example/page".into(), None, true, None, w, cx)
+                .unwrap();
+            v.remove(home, false, w, cx);
+            id
+        })?;
+        until(reader, cx, "只剩独立扩展", |v, _, cx| {
+            v.nav.tabs == [last] && v.view_bars(cx).is_some()
+        })
+        .await?;
+        reader.update(cx, |v, _, _| {
+            let host = v.extensions.test_host(last).unwrap();
+            host.focus_for_test()?;
+            host.post(r#"{"type":"test-focus","body":true}"#)
+        })??;
+        until(reader, cx, "独立扩展正文获得焦点", |v, _, cx| {
+            v.view_bars(cx).is_some_and(|(_, b)| b)
+        })
+        .await?;
+        child_escape(reader, h, cx).await?;
+        let start = Instant::now();
+        while reader.update(cx, |_, _, _| ()).is_ok() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "最后一个插件签未关闭窗口"
+            );
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
         Ok(())
     })
 }

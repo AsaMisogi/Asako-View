@@ -864,31 +864,86 @@ fn obsidian_legacy_inheritance_and_read_only_fallback() -> Result<()> {
 }
 
 #[test]
-fn fullscreen_hover_and_picture_escape_are_independent() -> Result<()> {
+fn fullscreen_hover_and_window_escape_are_independent_of_picture_reset() -> Result<()> {
     use EscapeAction::*;
     let mut c: AppConfig =
         toml::from_str("[[workspaces]]\nname='画册'\npaths=[]\n[workspaces.prefs]")?;
     let scope = Some("画册");
     let hover = "fullscreen_bottom_bar_hover";
-    let escape = "pictures.escape_action";
+    let escape = "escape_action";
     assert!(c.fullscreen_bottom_bar_hover && !picture_only(hover));
-    assert_eq!(c.pictures.escape_action, CloseTabOrWindow);
-    assert!(picture_only(escape));
+    assert_eq!(c.escape_action, CloseTabOrWindow);
+    assert!(!picture_only(escape));
     c.set_leaf(None, hover, false)?;
     c.set_leaf(None, escape, CloseWindow)?;
     assert!(!c.prefs(scope).fullscreen_bottom_bar_hover);
-    assert_eq!(c.prefs(scope).pictures.escape_action, CloseWindow);
+    assert_eq!(c.prefs(scope).escape_action, CloseWindow);
     c.set_leaf(scope, hover, true)?;
     c.set_leaf(scope, escape, CloseTabOrWindow)?;
     let mut c: AppConfig = toml::from_str(&toml::to_string(&c)?)?;
-    assert_eq!(c.prefs(scope).pictures.escape_action, CloseTabOrWindow);
+    assert_eq!(c.prefs(scope).escape_action, CloseTabOrWindow);
     c.reset_picture_only(scope)?;
-    assert_eq!(c.prefs(scope).pictures.escape_action, CloseWindow);
+    assert_eq!(c.prefs(scope).escape_action, CloseTabOrWindow);
+    assert!(c.is_overridden(scope, escape));
+    c.clear_override(scope, escape)?;
+    assert_eq!(c.prefs(scope).escape_action, CloseWindow);
     assert!(c.prefs(scope).fullscreen_bottom_bar_hover);
     c.clear_override(scope, hover)?;
     assert!(!c.prefs(scope).fullscreen_bottom_bar_hover);
     c.reset_picture_only(None)?;
-    assert_eq!(c.pictures.escape_action, CloseTabOrWindow);
+    assert_eq!(c.escape_action, CloseWindow);
+    Ok(())
+}
+
+#[test]
+fn old_picture_escape_migrates_with_explicit_workspace_leaves() -> Result<()> {
+    use EscapeAction::*;
+    let old = r#"
+        [pictures]
+        escape_action = "close_window"
+        [[workspaces]]
+        name = "固定"
+        paths = []
+        id = "same"
+        [workspaces.overrides]
+        "pictures.escape_action" = "close_window"
+        [[workspaces]]
+        name = "继承"
+        paths = []
+        [workspaces.prefs]
+        [[workspaces]]
+        name = "旧全量"
+        paths = []
+        [workspaces.prefs.pictures]
+        escape_action = "close_tab_or_window"
+        [[workspaces]]
+        name = "覆盖"
+        paths = []
+        id = "override"
+        [workspaces.overrides]
+        "pictures.escape_action" = "close_tab_or_window"
+    "#;
+    let mut c: AppConfig = toml::from_str(old)?;
+    assert_eq!(c.escape_action, CloseWindow);
+    assert_eq!(c.prefs(Some("继承")).escape_action, CloseWindow);
+    assert!(!c.is_overridden(Some("继承"), "escape_action"));
+    assert_eq!(c.prefs(Some("旧全量")).escape_action, CloseTabOrWindow);
+    assert!(c.is_overridden(Some("旧全量"), "escape_action"));
+    assert_eq!(c.prefs(Some("覆盖")).escape_action, CloseTabOrWindow);
+    c.set_leaf(None, "escape_action", CloseTabOrWindow)?;
+    let saved = toml::to_string(&c)?;
+    assert!(!saved.contains("pictures.escape_action"));
+    assert!(
+        toml::from_str::<toml::Table>(&saved)?["pictures"]
+            .get("escape_action")
+            .is_none()
+    );
+    let mut c: AppConfig = toml::from_str(&saved)?;
+    assert_eq!(c.prefs(Some("固定")).escape_action, CloseWindow);
+    c.clear_override(Some("固定"), "escape_action")?;
+    assert_eq!(c.prefs(Some("固定")).escape_action, CloseTabOrWindow);
+    let both: AppConfig = toml::from_str(&format!("escape_action='close_tab_or_window'\n{old}"))?;
+    assert_eq!(both.escape_action, CloseTabOrWindow);
     Ok(())
 }
 

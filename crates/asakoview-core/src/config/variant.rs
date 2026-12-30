@@ -57,6 +57,29 @@ impl TabPrefs {
 }
 
 type Leaves = BTreeMap<String, Value>;
+
+// 1.13.1 的普通窗口和旧式全量工作区保存嵌套表，差量工作区保存点路径。
+// 只在读入时提升旧键；同时存在时以新的通用偏好为准。
+impl Serialize for WindowPrefs {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, s)
+    }
+}
+impl<'de> Deserialize<'de> for WindowPrefs {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = Value::deserialize(d)?;
+        if let Some(obj) = value.as_object_mut()
+            && let Some(old) = obj
+                .get_mut("pictures")
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.remove("escape_action"))
+        {
+            obj.entry("escape_action").or_insert(old);
+        }
+        Self::deserialize(value).map_err(D::Error::custom)
+    }
+}
+
 /// 点路径与宿主 set_config 一致。滚轮键、语法色等数组按下标区分；
 /// TOML 无 null，显式清空可选主题回退点用空数组，缺失键仍表示继承。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +129,8 @@ pub struct WorkspaceState {
     legacy: bool,
     #[serde(skip)]
     legacy_missing_paper: bool,
+    #[serde(skip)]
+    legacy_has_escape: bool,
     /// 仅用于旧接口：返回 &mut 之前无法知道调用者会写什么，首次读取时才
     /// 物化最新视图。只读缓存随配置快照共享，下一次写入即失效。
     #[serde(skip)]
@@ -387,6 +412,11 @@ impl<'de> Deserialize<'de> for Workspace {
             return Err(D::Error::custom("工作区格式混用或缺少 ID"));
         }
         if let Some(patch) = &mut data.overrides
+            && let Some(old) = patch.fields.remove("pictures.escape_action")
+        {
+            patch.fields.entry("escape_action".into()).or_insert(old);
+        }
+        if let Some(patch) = &mut data.overrides
             && let Some(old) = patch.fields.remove("dark_invert")
             && !patch.fields.contains_key("paper_preset")
         {
@@ -414,6 +444,9 @@ impl<'de> Deserialize<'de> for Workspace {
                 .prefs
                 .as_ref()
                 .is_none_or(|p| p.get("paper_preset").is_none() && p.get("dark_invert").is_none());
+        let legacy_has_escape = data.prefs.as_ref().is_some_and(|p| {
+            p.get("escape_action").is_some() || p.pointer("/pictures/escape_action").is_some()
+        });
         let mut prefs = if legacy {
             data.prefs
                 .map(serde_json::from_value)
@@ -439,6 +472,7 @@ impl<'de> Deserialize<'de> for Workspace {
             baseline: None,
             legacy,
             legacy_missing_paper,
+            legacy_has_escape,
             ..Default::default()
         };
         Ok(Self {
@@ -507,7 +541,9 @@ impl Workspace {
             self.prefs.extension_bar_side = ordinary.extension_bar_side;
             self.prefs.tabs = ordinary.tabs;
             self.prefs.fullscreen_bottom_bar_hover = ordinary.fullscreen_bottom_bar_hover;
-            self.prefs.pictures.escape_action = ordinary.pictures.escape_action;
+            if !self.legacy_has_escape {
+                self.prefs.escape_action = ordinary.escape_action;
+            }
             self.prefs.pictures.fit_margin = ordinary.pictures.fit_margin;
             self.prefs.pictures.double_click_return = ordinary.pictures.double_click_return;
             self.prefs.pictures.show_boundary_hint = ordinary.pictures.show_boundary_hint;

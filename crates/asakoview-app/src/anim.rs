@@ -321,7 +321,8 @@ pub struct Ui {
     pub segment: Tween,
     // 页面布局弹层和设置使用独立进度，不把当前书的单双页写进新文档默认值。
     pub page_choices: [Tween; 3],
-    pub image_choices: [Tween; 4],
+    pub image_choices: [Tween; 3],
+    pub escape_choice: Tween,
     pub ebook_choice: Tween,
     pub appearance: Tween,
     pub studio_face: Tween,
@@ -538,7 +539,6 @@ impl WorkspaceWindow {
             c.pictures.classic_bar,
             c.pictures.layout == PageLayoutMode::Double,
             c.pictures.order == SpreadOrder::RightToLeft,
-            c.pictures.escape_action == config::EscapeAction::CloseWindow,
         ];
         // 弹层第一次出现即就位，避免将默认排布与当前文档之间的差异误演成一次点击。
         let settings = self.modal == Modal::Settings && self.settings_page == SettingsPage::Reading;
@@ -547,6 +547,11 @@ impl WorkspaceWindow {
         } else {
             0
         };
+        ui.escape_choice.to(
+            f32::from(c.escape_action == config::EscapeAction::CloseWindow),
+            duration,
+            frame,
+        );
         for (track, second) in ui
             .page_choices
             .iter_mut()

@@ -179,8 +179,13 @@ impl Mount {
             while let Ok(event) = rx.recv().await {
                 let keep = this
                     .update_in(cx, |v, w, cx| {
-                        if matches!(&event, Event::Shortcut(_) | Event::ImmersiveEscape)
-                            && !v.active_surface(slot, cx)
+                        if matches!(
+                            &event,
+                            Event::Shortcut(_)
+                                | Event::ImmersiveEscape
+                                | Event::CheckEscape(_)
+                                | Event::PageEscape(_)
+                        ) && !v.active_surface(slot, cx)
                         {
                             return true;
                         }
@@ -229,7 +234,20 @@ impl Mount {
                             | Event::CheckRenameFocus
                             | Event::StyleInjected(_) => {}
                             Event::ImmersiveEscape => {
-                                if v.app_fullscreen() {
+                                if v.app_fullscreen() || v.immersive_view(cx) || v.frame.bare {
+                                    v.act(Cmd::Cancel, w, cx);
+                                }
+                            }
+                            Event::CheckEscape(epoch) => {
+                                if let Some(host) = &m.host {
+                                    host.check_escape(epoch);
+                                }
+                            }
+                            Event::PageEscape(epoch) => {
+                                if m.host
+                                    .as_ref()
+                                    .is_some_and(|host| host.accepts_escape(epoch))
+                                {
                                     v.act(Cmd::Cancel, w, cx);
                                 }
                             }
@@ -251,14 +269,6 @@ impl Mount {
                                         cx.notify();
                                     }
                                     Cmd::Borderless if v.main_surface(cx).is_none() => {}
-                                    Cmd::Cancel if v.app_fullscreen() || v.immersive_view(cx) => {
-                                        v.act(cmd, w, cx)
-                                    }
-                                    Cmd::Cancel if slot == Slot::Side => {
-                                        v.extensions.side = None;
-                                        cx.notify();
-                                    }
-                                    Cmd::Cancel => w.focus(&v.focus, cx),
                                     _ => v.act(cmd, w, cx),
                                 }
                             }

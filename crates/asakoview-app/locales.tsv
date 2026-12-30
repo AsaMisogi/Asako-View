@@ -892,6 +892,7 @@ B站空间	B站空間	Bilibili	Bilibili
 第 {page} 页	第 {page} 頁	Page {page}	{page} ページ
 缩放 {:.0}%	縮放 {:.0}%	Zoom {:.0}%	倍率 {:.0}%
 已打开 {} 个文档   ·   按 Esc 返回阅读	已開啟 {} 個文件   ·   按 Esc 返回閱讀	{} documents open   ·   Esc to resume reading	{} 件の文書を開いています · Esc で閲覧に戻る
+已打开 {} 个文档   ·   点击返回阅读	已開啟 {} 個文件   ·   點選以返回閱讀	{} documents open   ·   Click to resume reading	{} 件の文書を開いています · クリックして閲覧に戻る
 阅读与书写	閱讀與書寫	Read & write	読む・書く
 拖入文件或文件夹，支持图片、PDF、电子书、Office 和文本	拖入檔案或資料夾，支援圖片、PDF、電子書、Office 和文字	Drop files or folders here · Images, PDF, e-books, Office and text	ファイルやフォルダーをドロップ · 画像、PDF、電子書籍、Office、テキスト
 纯文本	純文字	Plain text	テキスト
@@ -1818,7 +1819,7 @@ PDF 原件已更改，请重新打开。	PDF 原件已變更，請重新開啟�
 请等图片显示后再删除	請等圖片顯示後再刪除	Wait for the image to load before deleting it.	画像が表示されてから削除してください
 无法移到回收站，请检查文件和回收站设置	無法移到資源回收筒，請檢查檔案和資源回收筒設定	Could not recycle the image. Check the file and Recycle Bin settings.	ごみ箱に移動できません。ファイルとごみ箱の設定をご確認ください
 打印…	列印…	Print…	印刷…
-退出看图或关闭当前浮层	結束看圖或關閉目前浮層	Exit image or dismiss overlay	画像表示を終了 / パネルを閉じる
+退出当前层或关闭标签页或窗口	退出目前層級或關閉分頁或視窗	Dismiss the current layer or close the tab or window	現在の操作を終了、またはタブやウィンドウを閉じる
 下一个标签页	下一個分頁	Next tab	次のタブ
 上一个标签页	上一個分頁	Previous tab	前のタブ
 工具栏与底栏 · 备用 1	工具列與底欄 · 備用 1	Toggle bars · alternate 1	バーの切り替え · 予備 1
@@ -2390,10 +2391,10 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 点击输入页码，滚轮翻页|Ctrl+G	點擊輸入頁碼，滾輪翻頁|Ctrl+G	Click to enter a page number, scroll to turn pages|Ctrl+G	クリックでページ番号を入力、ホイールでページ送り|Ctrl+G
 恢复 100%	恢復 100%	Reset to 100%	100% に戻す
 沉浸全屏鼠标靠近底部浮现下方栏	沉浸全螢幕滑鼠靠近底部浮現下方列	Show the bottom bar at the bottom edge in fullscreen	没入型全画面で下端にマウスを移動すると下部バーを表示
-看图时按 Esc	看圖時按 Esc	Esc in image viewer	画像表示中の Esc
-关标签，最后一个关窗	關分頁，最後一個關窗	Last tab closes window	最後のタブでウィンドウも閉じる
-直接关闭窗口	直接關閉視窗	Close window	ウィンドウを閉じる
-关闭窗口时仍会检查未保存内容，并遵循关闭到托盘设置	關閉視窗時仍會檢查未儲存內容，並遵循關閉到系統匣設定	Closing a window still checks for unsaved changes and respects the close-to-tray setting.	ウィンドウを閉じる際は未保存の変更を確認し、トレイに格納する設定に従います。
+按 Esc 时的行为	按 Esc 時的行為	When I press Esc	Esc キーの動作
+关闭当前标签页，若为最后一个则关闭窗口	關閉目前分頁，若為最後一個則關閉視窗	Close the current tab, or the window if it’s the last tab	現在のタブを閉じ、最後のタブならウィンドウを閉じる
+直接关闭整个窗口	直接關閉整個視窗	Close the entire window	ウィンドウ全体を閉じる
+适用于所有文档、图片与插件标签页。有弹窗、查找、编辑、全屏或无边框时，先退出当前层。关闭窗口时仍会检查未保存内容，并遵循托盘设置。	適用於所有文件、圖片與外掛分頁。若有彈出視窗、尋找、編輯、全螢幕或無邊框模式，會先退出目前層級。關閉視窗時仍會檢查未儲存的內容，並遵循系統匣設定。	Applies to all document, image and plugin tabs. Esc first dismisses pop-ups or Find, or exits editing, fullscreen or borderless mode. Closing a window still checks for unsaved changes and respects your tray settings.	すべての文書・画像・プラグインのタブに適用されます。ポップアップや検索、編集、全画面、枠なしモードは先に終了します。ウィンドウを閉じる際は未保存の変更を確認し、トレイの設定に従います。
 收起顶部工具栏	收合頂部工具列	Collapse top toolbar	上部ツールバーを折りたたむ
 展开顶部工具栏	展開頂部工具列	Expand top toolbar	上部ツールバーを展開
 切换阅读工具	切換閱讀工具	Toggle reading tools	閲覧ツールの表示切り替え

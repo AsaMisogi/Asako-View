@@ -1470,13 +1470,7 @@ impl WorkspaceWindow {
         self.zoom_feedback(id, cx);
         cx.refresh_windows();
     }
-    pub fn flow_command(
-        &mut self,
-        cmd: Cmd,
-        old: Modal,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn flow_command(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) -> bool {
         use Cmd::*;
         let Some(id) = self.nav.reading() else {
             return false;
@@ -1527,18 +1521,27 @@ impl WorkspaceWindow {
         }
         match cmd {
             Cancel => {
-                if old == Modal::None {
-                    if tab(cx, id).text().is_some_and(|s| s.inline.is_some()) {
-                        self.finish_block(cx);
-                    } else {
-                        let f = tab_mut(cx, id).flow_mut().unwrap();
-                        if f.range().is_empty() {
-                            self.clean = false;
-                        }
-                        f.anchor = f.head;
-                    }
+                let entry = tab(cx, id);
+                if entry
+                    .text()
+                    .is_some_and(|s| s.input_flow().marked.is_some())
+                {
+                    return true;
                 }
-                self.drag = None;
+                if entry.visual_route().is_none() && !entry.flow().unwrap().range().is_empty() {
+                    let f = tab_mut(cx, id).flow_mut().unwrap();
+                    f.anchor = f.head;
+                    w.notify_text_selection_changed(&self.focus);
+                } else if entry.text().is_some_and(|s| s.inline.is_some()) {
+                    self.finish_block(cx);
+                    w.notify_text_input_changed(&self.focus);
+                } else if entry.text().is_some_and(|s| s.mode == ViewMode::Source)
+                    && entry.capabilities().dual_mode
+                {
+                    self.toggle_mode(w, cx);
+                } else {
+                    return false;
+                }
             }
             Deselect => {
                 let f = tab_mut(cx, id).flow_mut().unwrap();

@@ -327,8 +327,6 @@ pub struct PicturePrefs {
     /// 默认贴边；开启时由布局器在适应窗口/宽度时保留 8px。
     pub fit_margin: bool,
     #[serde(default)]
-    pub escape_action: EscapeAction,
-    #[serde(default)]
     pub double_click_return: DoubleClickReturn,
     #[serde(default = "yes")]
     pub show_boundary_hint: bool,
@@ -366,7 +364,6 @@ impl Default for PicturePrefs {
             remember_file_zoom: true,
             zoom_mode_scope: PictureZoomScope::default(),
             fit_margin: false,
-            escape_action: EscapeAction::default(),
             double_click_return: DoubleClickReturn::default(),
             show_boundary_hint: true,
             ground: PictureGround::default(),
@@ -557,9 +554,10 @@ pub struct AppConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct WindowPrefs {
     pub double_click_close: bool,
+    pub escape_action: EscapeAction,
     #[serde(flatten)]
     pub state: WorkspaceState,
     pub tabs: TabPrefs,
@@ -701,6 +699,7 @@ impl std::ops::DerefMut for AppConfig {
 impl Default for WindowPrefs {
     fn default() -> Self {
         Self {
+            escape_action: EscapeAction::default(),
             double_click_close: true,
             state: Default::default(),
             tabs: Default::default(),

@@ -51,6 +51,12 @@ impl Page {
     pub(crate) fn focus_for_test(&self) -> anyhow::Result<()> {
         self.mount.as_ref().unwrap().0.focus_for_test()
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn focused_for_test(&self) -> bool {
+        self.mount
+            .as_ref()
+            .is_some_and(|(host, _)| host.focused_for_test())
+    }
     pub fn zoom(&self) -> f64 {
         if self.zoom == 0. { 1. } else { self.zoom }
     }
@@ -663,8 +669,18 @@ impl WorkspaceWindow {
                             Event::CheckRenameFocus if host.visible() && !p.blocked => {
                                 host.check_rename_focus();
                             }
+                            Event::CheckEscape(epoch) if host.visible() && !p.blocked => {
+                                host.check_escape(epoch);
+                            }
+                            Event::PageEscape(epoch)
+                                if !p.blocked && host.accepts_escape(epoch) =>
+                            {
+                                if v.nav.reading() == Some(id) && v.surfaces_visible(cx) {
+                                    v.act(Cmd::Cancel, w, cx);
+                                }
+                            }
                             Event::ImmersiveEscape if host.visible() && !p.blocked => {
-                                if v.app_fullscreen() {
+                                if v.app_fullscreen() || v.frame.bare {
                                     v.act(Cmd::Cancel, w, cx);
                                 }
                             }

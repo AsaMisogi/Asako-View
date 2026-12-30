@@ -318,9 +318,7 @@ impl WorkspaceWindow {
             self.act(cmd, w, cx);
             return true;
         }
-        if key == "escape" && s.structured.draft.is_some() {
-            s.end_cell();
-        } else if matches!(key, "delete" | "backspace") && s.structured.draft.is_none() {
+        if matches!(key, "delete" | "backspace") && s.structured.draft.is_none() {
             self.clear_grid(id, cx);
         } else if key == "f2" && s.protected() {
             self.notify(tr("请在同一张未保护的工作表内编辑"), cx);
