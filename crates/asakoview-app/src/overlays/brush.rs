@@ -36,6 +36,7 @@ pub(crate) enum Target {
     Settings(Palette, usize),
     Pen,
     Highlight,
+    Flow(flow_notes::Target),
     Picture(TabId),
     Pdf(bool),
 }
@@ -43,7 +44,7 @@ impl Target {
     fn slot(self, colors: &BrushColors) -> (Palette, usize) {
         let palette = match self {
             Self::Settings(palette, i) => return (palette, i),
-            Self::Pen | Self::Highlight => Palette::Annotation,
+            Self::Pen | Self::Highlight | Self::Flow(_) => Palette::Annotation,
             Self::Picture(_) => Palette::Picture,
             Self::Pdf(_) => Palette::Pdf,
         };
@@ -127,6 +128,16 @@ impl WorkspaceWindow {
         }
     }
 
+    // 异步切签不能让旧色板关闭时把旧字段恢复到另一标签的备注里。
+    pub(crate) fn cancel_flow_brush(&mut self) {
+        if self
+            .brush
+            .as_ref()
+            .is_some_and(|b| matches!(b.target, Target::Flow(_)))
+        {
+            self.field = self.brush.take().unwrap().previous;
+        }
+    }
     fn finish_brush(&mut self, apply: bool, w: &mut Window, cx: &mut Cx) {
         if self.field.is_composing() || self.closing.is_some() || app(cx).blocked() {
             return;
@@ -142,6 +153,11 @@ impl WorkspaceWindow {
         let Some(color) = color.filter(|_| apply && d.tab == self.nav.reading()) else {
             return;
         };
+        if let Target::Flow(target) = d.target
+            && !target.valid(self, cx)
+        {
+            return;
+        }
         let config = &mut state(cx).config.brushes;
         let (palette, index) = d.target.slot(config);
         if palette.colors(config)[index] != color {
@@ -157,6 +173,15 @@ impl WorkspaceWindow {
             }
             Target::Picture(id) => self.select_picture_color(id, index, w, cx),
             Target::Pdf(fill) => self.set_pdf_color(color, fill, w, cx),
+            Target::Flow(target) => self.act(
+                Cmd::Flow(flow_notes::Action::Add(
+                    target,
+                    flow::Kind::Highlight,
+                    color,
+                )),
+                w,
+                cx,
+            ),
             Target::Highlight => self.act(
                 Cmd::Mark(annotations::Annotate::Highlight(
                     annotation::Color::from_rgb(color),

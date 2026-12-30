@@ -2,6 +2,7 @@
 pub mod annotation;
 pub mod config;
 pub mod document;
+pub mod flow;
 pub mod pdf_edit;
 pub mod storage;
 pub mod tile;

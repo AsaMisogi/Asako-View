@@ -156,6 +156,21 @@ impl Grab {
     }
 }
 /// 分栏与导航轨使用相同的逻辑进度，不按离屏尚未测量的行高估算全书像素。
+pub(crate) fn can_scroll(f: &text_editor::Flow, forward: bool) -> bool {
+    let list = &f.list;
+    if list.item_count() == 0 {
+        return false;
+    }
+    let b = list.viewport_bounds();
+    if forward {
+        list.bounds_for_item(list.item_count() - 1)
+            .is_none_or(|last| last.bottom() > b.bottom() + px(0.5))
+    } else {
+        let top = list.logical_scroll_top();
+        top.item_ix > 0 || top.offset_in_item > px(0.5)
+    }
+}
+
 pub(crate) fn linked_position(f: &text_editor::Flow) -> f64 {
     Map::measure(&f.list, false, false).progress as f64
 }

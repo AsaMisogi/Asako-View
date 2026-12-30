@@ -555,7 +555,7 @@ impl WorkspaceWindow {
                     || this.drag.is_some()
                     || this.closing.is_some()
                     || app(cx).blocked()
-                    || !this.hud_visible(cx)
+                    || (!this.can_host_page(id,cx) && !this.hud_interactive(id,cx))
                     || (tab(cx, id).pdf().is_some() && !this.hud_interactive(id, cx))
                 {
                     this.hud_mut(id).counter_wheel = Default::default();
@@ -612,7 +612,7 @@ impl WorkspaceWindow {
     fn blocks_hud(&self) -> bool {
         matches!(
             self.modal,
-            Modal::Settings | Modal::Palette | Modal::Note(_)
+            Modal::Settings | Modal::Palette | Modal::Note(_) | Modal::FlowNote(_)
         )
     }
     pub fn track_hud_page(&mut self, id: TabId, page: usize, cx: &Context<Self>) {
@@ -745,6 +745,10 @@ impl WorkspaceWindow {
         }
     }
     pub fn hud_pointer(&mut self, pos: Point<Pixels>, w: &Window, cx: &mut Context<Self>) {
+        self.reading_pointer(Some(pos), w, cx);
+        if self.app_fullscreen() {
+            return;
+        }
         if let Some(s) = &self.split {
             let mut next = vec![];
             for id in s.visible_ids() {
@@ -826,6 +830,12 @@ impl WorkspaceWindow {
                 || (active && matches!(self.modal, Modal::Page | Modal::Presets)))
     }
     pub fn hud_interactive(&self, id: TabId, cx: &App) -> bool {
+        if self.app_fullscreen() {
+            return self.full_bar_live(id);
+        }
+        if self.native_folded(id) {
+            return false;
+        }
         // 页码/倍率弹层只允许发起它的栏继续交互；其它栏此时不能切焦点，
         // 也就不能把点击误派发给正在输入的标签。
         (self.nav.reading() == Some(id) || matches!(self.modal, Modal::None | Modal::Search))
@@ -834,7 +844,7 @@ impl WorkspaceWindow {
     }
     pub fn hud_opacity(&mut self, id: TabId, frame: &mut anim::Frame, cx: &App) -> f32 {
         if self.app_fullscreen() {
-            return 0.;
+            return self.full_bar_alpha(id);
         }
         // 尺寸、分栏、偏好等硬限制与 Ctrl+G 共用同一判定；软退场立即停止接收滚轮。
         if !self.hud_visible(cx) {
@@ -851,7 +861,9 @@ impl WorkspaceWindow {
             return 0.;
         }
         let show = self.hud_should_show(id, cx);
+        let manual = self.native_progress(id, false, cx);
         self.hud_mut(id).alpha.to(f32::from(show), 180, frame)
+            * manual
             * self.ui.bars_open.value()
             * self.frame.open()
     }
@@ -1012,6 +1024,7 @@ impl WorkspaceWindow {
                 Preference::BoundaryHint => "pictures.show_boundary_hint",
                 Preference::OutlineTicks => "show_scrollbar_outline_ticks",
                 Preference::HoverThumbnail => "pictures.hover_thumbnail",
+                Preference::FullscreenHover => "fullscreen_bottom_bar_hover",
                 Preference::FitMargin => "pictures.fit_margin",
                 Preference::WindowShadow => "window_shadow",
                 Preference::ReduceMotion => "reduce_motion",
@@ -1246,7 +1259,7 @@ impl WorkspaceWindow {
             .h(px(44.))
             .px(px(if width < 365. { 5. } else { 10. }))
             .occlude()
-            .child(step("prev", tr("上一页"), -1))
+            .when(width >= 206., |d| d.child(step("prev", tr("上一页"), -1)))
             .child(self.jump_counter(
                 id,
                 pos.current.to_string(),
@@ -1254,10 +1267,28 @@ impl WorkspaceWindow {
                 width,
                 cx,
             ))
-            .child(step("next", tr("下一页"), 1));
-        if width >= 260. || !self.editing_page(id, book_position::Host::Bar) {
+            .when(width >= 206., |d| d.child(step("next", tr("下一页"), 1)));
+        let editing = self.editing_page(id, book_position::Host::Bar);
+        if width >= 338. {
             pill = pill.child(line(t).mx(px(if width < 365. { 2. } else { 6. })));
             pill = self.zoom_strip(pill, id, tab(cx, id).zoom_factor(), width, cx);
+        }
+        if !editing {
+            pill = pill.child(
+                self.button_in(
+                    anim::IconId("hud", "collapse", scope),
+                    tr("收起底栏"),
+                    Cmd::DismissHud,
+                    false,
+                    cx,
+                )
+                .w(px(if width < 365. { 24. } else { 30. }))
+                .map(|b| {
+                    #[cfg(all(test, windows))]
+                    let b = window::native_tests::immersive::reading::probe(b, id);
+                    b
+                }),
+            );
         }
         row().w_full().justify_center().h(px(55.)).child(pill)
     }
@@ -2465,7 +2496,24 @@ impl WorkspaceWindow {
                 if self.nav.reading().is_some() {
                     // 隐藏阅读栏后 Ctrl+G 仍可用，单独弹输入框而不是临时覆盖用户的常驻偏好。
                     root = root.child(
-                        self.hud_popup(w, px(20.) - rise, cx).opacity(alpha).child(
+                        self.hud_popup(
+                            w,
+                            px(
+                                if self.app_fullscreen()
+                                    && self
+                                        .nav
+                                        .reading()
+                                        .is_some_and(|id| self.full_bar_alpha(id) > 0.)
+                                {
+                                    82.
+                                } else {
+                                    20.
+                                },
+                            ) - rise,
+                            cx,
+                        )
+                        .opacity(alpha)
+                        .child(
                             panel(t).w(px(246.)).px_3().py_2().child(
                                 row()
                                     .gap_2()
@@ -2492,6 +2540,7 @@ impl WorkspaceWindow {
             (Some(notes), Some(settings)) => Some(format!("{notes}\n{settings}")),
             (notes, settings) => notes.as_ref().or(settings.as_ref()).cloned(),
         }
+        .or_else(|| app(cx).flow_writer.error.clone())
         .or_else(|| self.message.clone())
         .or_else(|| {
             self.nav

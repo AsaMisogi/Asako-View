@@ -158,7 +158,7 @@ impl TabEntry {
     }
     pub fn dirty(&self, notes: &annotations::Notes) -> bool {
         match &self.content {
-            TabContent::Text(s) => s.file.borrow().is_dirty(),
+            TabContent::Text(s) => s.file.borrow().is_dirty() || s.marks.dirty(),
             TabContent::Pdf(s) => {
                 s.note_draft.is_some()
                     || notes.edits.get(&s.meta.id).is_some_and(|e| e.dirty())
@@ -341,6 +341,7 @@ pub struct TextFile {
     pub book_media: Option<PathBuf>,
     pub book_pages: HashSet<usize>,
     pub book_index: Option<book_position::BookIndex>,
+    pub flow_notes: Option<Box<flow_notes::Layer>>,
     /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
     pub office: Option<Arc<asakoview_office::OfficeFile>>,
     pub stamp: Option<SourceStamp>,
@@ -596,7 +597,12 @@ impl TextFile {
     pub fn native_ebook(&self) -> bool {
         self.book_media.is_some()
     }
+    #[cfg(test)]
     pub fn book(path: PathBuf, cache: &Path) -> anyhow::Result<Self> {
+        Self::book_at(path, cache, cache)
+    }
+    pub fn book_at(path: PathBuf, cache: &Path, root: &Path) -> anyhow::Result<Self> {
+        let source = flow_notes::source(&path)?;
         let (text, media, pages, body_start) = ebook::native::read(&path, cache)?;
         // 阅读无需补齐可编辑空行或构建逐行语法状态，正文所有权直接交给缓冲区。
         let md = MarkdownDoc::parse(&text);
@@ -624,6 +630,12 @@ impl TextFile {
         file.book_media = Some(media);
         file.book_pages = pages;
         file.book_index = Some(index);
+        anyhow::ensure!(
+            source == flow_notes::source(file.path.as_ref().unwrap())?,
+            tr("排版期间原书已变更，请重新打开")
+        );
+        // 与正文在同一后台任务完成读取及校验，发布 SharedFile 之后才允许落笔。
+        file.flow_notes = Some(flow_notes::Layer::load(root, &file, source));
         Ok(file)
     }
     pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
@@ -766,6 +778,7 @@ impl TextFile {
             book_media: None,
             book_pages: Default::default(),
             book_index: None,
+            flow_notes: None,
             stamp: None,
             key: file_key(path.as_deref().unwrap_or(Path::new(&draft_name))),
             draft_name,
@@ -882,6 +895,7 @@ pub struct TextSession {
     pub css: Box<text_view::css_view::Browser>,
     pub jumps: jumps::Trail,
     pub reading: text_view::interaction::Reading,
+    pub marks: flow_notes::View,
     pub find: Option<Box<find::Pane>>,
     /// 列窗口按视图独立保存；同一工作簿可在两个窗口同时查看不同列。
     pub first_col: usize,
@@ -900,6 +914,7 @@ impl TextSession {
             css: Default::default(),
             jumps: Default::default(),
             reading: Default::default(),
+            marks: Default::default(),
             find: None,
             first_col: 0,
             structured: Default::default(),
@@ -1299,12 +1314,16 @@ impl WorkspaceWindow {
                             .as_ref()
                             .is_some_and(|s| s.visible_ids().any(|t| t == *old))))
         });
-        let keep = home.is_some_and(|old| {
-            let entry = tab(cx, old);
-            entry.dirty(&app(cx).notes)
-                || entry.text().is_some_and(|s| s.file.borrow().saving)
-                || entry.picture().is_some_and(|p| p.editor.active())
-        });
+        // 排版器在后台运行期间可能又落了一笔。替换前复核，失败则保留旧签。
+        let pending =
+            home.is_some_and(|old| tab(cx, old).flow_annotations()) && !self.flush_flow(cx);
+        let keep = pending
+            || home.is_some_and(|old| {
+                let entry = tab(cx, old);
+                entry.dirty(&app(cx).notes)
+                    || entry.text().is_some_and(|s| s.file.borrow().saving)
+                    || entry.picture().is_some_and(|p| p.editor.active())
+            });
         if let Some(home) = home.filter(|_| !keep)
             && let Some(i) = self.nav.tabs.iter().position(|&t| t == home)
         {

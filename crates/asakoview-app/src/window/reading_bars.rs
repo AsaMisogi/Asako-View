@@ -1,0 +1,609 @@
+//! 阅读栏有三层互不回写的状态：持久政策、普通窗口手动折叠、全屏临时浮层。
+use super::*;
+use chrome_layout::Rect;
+use gpui::MouseDownEvent;
+
+mod gesture;
+mod navigation;
+#[cfg(all(test, windows))]
+pub(super) use gesture::multi_click_window;
+
+#[derive(Default)]
+struct Fold {
+    closed: anim::Tween,
+    near: bool,
+    handle: anim::Tween,
+}
+impl Fold {
+    fn sample(&mut self, folded: bool, enabled: bool, frame: &mut anim::Frame) {
+        if !folded || !enabled {
+            self.near = false;
+        }
+        self.closed
+            .to(f32::from(folded), if folded { 165 } else { 195 }, frame);
+        self.handle.to(f32::from(self.near), 135, frame);
+    }
+    fn progress(&self, target: bool, folded: bool) -> f32 {
+        if target {
+            f32::from(!folded)
+        } else {
+            1. - self.closed.value()
+        }
+    }
+    fn point(&mut self, p: Option<Point<Pixels>>, center: f32, edge: f32, top: bool) -> bool {
+        let next = p.is_some_and(|p| {
+            let delta = (f32::from(p.y) - edge) * if top { 1. } else { -1. };
+            (f32::from(p.x) - center).abs() < if self.near { 60. } else { 48. }
+                && delta >= 0.
+                && delta < if self.near { 48. } else { 8. }
+        });
+        std::mem::replace(&mut self.near, next) != next
+    }
+}
+#[derive(Default)]
+struct BookFold {
+    folded: bool,
+    motion: Fold,
+}
+#[derive(Default)]
+struct Floating {
+    near: bool,
+    live: bool,
+    alpha: anim::Tween,
+}
+#[derive(Default)]
+pub(crate) struct ReadingBars {
+    toolbar: Fold,
+    policy: Option<BarPolicy>,
+    books: HashMap<TabId, BookFold>,
+    // 默认扩展主页没有 TabId，用 None 表示它，绝不伪造一个文档标签。
+    floating: HashMap<Option<TabId>, Floating>,
+    shown: bool,
+    tools: anim::Tween,
+    gesture: gesture::Gesture,
+}
+
+impl WorkspaceWindow {
+    fn normal_document(&self, cx: &App) -> bool {
+        !self.nav.home
+            && self.editing_pdf(cx).is_none()
+            && self
+                .nav
+                .reading()
+                .is_some_and(|i| tab(cx, i).picture().is_none_or(|p| !p.editor.active()))
+            || self.main_surface(cx).is_some()
+    }
+    pub(crate) fn document_toolbar_folded(&self, cx: &App) -> bool {
+        self.toolbar_folded && self.normal_document(cx)
+    }
+    pub(crate) fn toolbar_progress(&self, target: bool, cx: &App) -> f32 {
+        if !self.normal_document(cx) {
+            1.
+        } else {
+            self.reading_bars
+                .toolbar
+                .progress(target, self.toolbar_folded)
+        }
+    }
+    fn top_handle(&self, cx: &App) -> bool {
+        self.document_toolbar_folded(cx)
+            && self.toolbar_allowed(cx)
+            && self.bars_live(cx)
+            && !self.frame.tiny
+    }
+    pub(crate) fn native_folded(&self, id: TabId) -> bool {
+        self.reading_bars.books.get(&id).is_some_and(|b| b.folded)
+    }
+    pub(crate) fn native_progress(&self, id: TabId, target: bool, cx: &App) -> f32 {
+        self.reading_bars
+            .books
+            .get(&id)
+            .filter(|_| {
+                tab(cx, id)
+                    .text()
+                    .is_some_and(|s| s.file.borrow().book_index.is_some())
+            })
+            .map_or(1., |b| b.motion.progress(target, b.folded))
+    }
+    pub(crate) fn can_host_page(&self, id: TabId, cx: &App) -> bool {
+        (self.hud_visible(cx) || self.app_fullscreen() && self.full_bar_live(id))
+            && !self.native_folded(id)
+    }
+    pub(super) fn fold_native(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.nav.reading()
+            && !self.editing_page(id, book_position::Host::Bar)
+        {
+            self.reading_bars.books.entry(id).or_default().folded = true;
+            cx.notify();
+        }
+    }
+    pub(super) fn active_tools(&self, cx: &App) -> bool {
+        self.nav.active.map_or_else(
+            || self.main_surface(cx).is_some(),
+            |id| self.reader_tools(id, cx),
+        )
+    }
+    fn full_targets(&self, cx: &App) -> Vec<Option<TabId>> {
+        if let Some(s) = &self.split {
+            s.visible_ids()
+                .filter(|&id| self.reader_tools(id, cx))
+                .map(Some)
+                .collect()
+        } else if self.active_tools(cx) {
+            vec![self.nav.active]
+        } else {
+            vec![]
+        }
+    }
+    fn visible_readers(&self) -> Vec<TabId> {
+        self.split.as_ref().map_or_else(
+            || self.nav.active.into_iter().collect(),
+            |s| s.visible_ids().collect(),
+        )
+    }
+    fn net_rect(&self, id: TabId, w: &Window, cx: &App) -> Rect {
+        Rect {
+            x: if self.split.is_some() {
+                self.pane_left(id)
+            } else {
+                self.chrome.content.x
+            },
+            y: self.pane_top(id, cx),
+            w: self.content_width(id, w, cx),
+            h: self.pane_height(id, w, cx),
+        }
+    }
+    fn lightbox(&self, id: TabId, cx: &App) -> bool {
+        tab(cx, id).text().is_some_and(|s| s.reading.viewing())
+    }
+    pub(super) fn reader_tools(&self, id: TabId, cx: &App) -> bool {
+        let e = tab(cx, id);
+        (!e.is_surface() || (self.nav.active == Some(id) && self.main_surface(cx).is_some()))
+            && !self.lightbox(id, cx)
+            && e.picture().is_none_or(|p| !p.editor.active())
+            && !(self.nav.active == Some(id) && self.editing_pdf(cx).is_some())
+    }
+    pub(crate) fn full_bar_live(&self, id: TabId) -> bool {
+        self.reading_bars
+            .floating
+            .get(&Some(id))
+            .is_some_and(|b| b.live && b.alpha.value() > 0.)
+            && (self.nav.active == Some(id) || matches!(self.modal, Modal::None | Modal::Search))
+    }
+    pub(crate) fn full_bar_alpha(&self, id: TabId) -> f32 {
+        self.reading_bars
+            .floating
+            .get(&Some(id))
+            .map_or(0., |b| b.alpha.value())
+    }
+    pub(crate) fn tools_visible(&self) -> bool {
+        self.reading_bars.shown || self.reading_bars.tools.value() > 0.
+    }
+    pub(super) fn reset_reading_tools(&mut self) {
+        let b = &mut self.reading_bars;
+        b.gesture = Default::default();
+        b.shown = false;
+        b.tools = Default::default();
+        b.floating.clear();
+    }
+    pub(super) fn hide_reading_tools(&mut self, cx: &mut Context<Self>) {
+        self.reading_bars.shown = false;
+        for f in self.reading_bars.floating.values_mut() {
+            f.near = false;
+        }
+        cx.notify();
+    }
+    pub(crate) fn toggle_reading_tools(&mut self, cx: &mut Context<Self>) {
+        if !self.app_fullscreen() {
+            return;
+        }
+        if self.reading_bars.shown {
+            self.hide_reading_tools(cx);
+        } else {
+            self.reading_bars.shown = true;
+            self.fullscreen.clear_hint();
+            cx.notify();
+        }
+    }
+    pub(super) fn sample_reading_bars(&mut self, frame: &mut anim::Frame, cx: &App) {
+        // 独立设置窗、工作区还原也会更新政策，不能让旧折叠锁遮住显式恢复。
+        let policy = self.preferences(cx).toolbar;
+        if self.reading_bars.policy.is_some_and(|old| old != policy) || policy == BarPolicy::Hidden
+        {
+            self.toolbar_folded = false;
+        }
+        self.reading_bars.policy = Some(policy);
+        let enabled = self.top_handle(cx);
+        self.reading_bars
+            .toolbar
+            .sample(self.toolbar_folded, enabled, frame);
+        let normal = self.hud_visible(cx);
+        self.reading_bars.books.retain(|id, b| {
+            b.motion.sample(b.folded, normal, frame);
+            self.nav.tabs.contains(id)
+                && tab(cx, *id)
+                    .text()
+                    .is_some_and(|s| s.file.borrow().book_index.is_some())
+                && (b.folded || b.motion.closed.running())
+        });
+        if !self.app_fullscreen() {
+            return;
+        }
+        let ids = self.full_targets(cx);
+        let active = self.nav.active;
+        if !ids.contains(&active) {
+            self.reading_bars.shown = false;
+        }
+        let shown = self.reading_bars.shown;
+        self.reading_bars
+            .tools
+            .to(f32::from(shown), if shown { 185 } else { 160 }, frame);
+        self.reading_bars.floating.retain(|id, _| ids.contains(id));
+        let hover = self.preferences(cx).fullscreen_bottom_bar_hover;
+        for id in ids {
+            let f = self.reading_bars.floating.entry(id).or_default();
+            // 跳页/倍率菜单和进度条抓取期间不因鼠标离开热区而撤销命中。
+            let hold = active == id
+                && (matches!(
+                    self.modal,
+                    Modal::Page
+                        | Modal::Presets
+                        | Modal::Bars(_)
+                        | Modal::PictureMenu(..)
+                        | Modal::ViewMenu
+                        | Modal::EncodingMenu(_)
+                ) || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
+            f.near &= hover;
+            f.live = (shown && active == id) || f.near || (f.live && hold);
+            f.alpha
+                .to(f32::from(f.live), if f.live { 185 } else { 160 }, frame);
+        }
+    }
+    pub(crate) fn reading_pointer(
+        &mut self,
+        p: Option<Point<Pixels>>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        let p = p.filter(|_| self.closing.is_none() && self.brush.is_none());
+        if self.app_fullscreen() {
+            if !matches!(self.modal, Modal::None | Modal::Search) || self.drag.is_some() {
+                return;
+            }
+            let hover = self.preferences(cx).fullscreen_bottom_bar_hover;
+            for id in self.full_targets(cx) {
+                let r = id.map_or(self.chrome.content, |i| self.net_rect(i, w, cx));
+                if let Some(f) = self.reading_bars.floating.get_mut(&id) {
+                    let inside = hover
+                        && p.is_some_and(|p| {
+                            r.bounds().contains(&p)
+                                && f32::from(p.y) >= r.y + r.h - if f.near { 100. } else { 10. }
+                        });
+                    changed |= std::mem::replace(&mut f.near, inside) != inside;
+                }
+            }
+        } else {
+            let title = self.chrome.title;
+            if self.top_handle(cx) {
+                changed |= self.reading_bars.toolbar.point(
+                    p,
+                    title.x + title.w * 0.5,
+                    title.y + title.h,
+                    true,
+                );
+            }
+            if !self.reading_bars.books.is_empty() && self.hud_visible(cx) {
+                for id in self.visible_readers() {
+                    let r = self.net_rect(id, w, cx);
+                    if let Some(b) = self.reading_bars.books.get_mut(&id)
+                        && b.folded
+                    {
+                        changed |= b.motion.point(
+                            p.filter(|p| r.bounds().contains(p)),
+                            r.x + r.w * 0.5,
+                            r.y + r.h,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+    pub(crate) fn expand_handle(
+        &self,
+        id: TabId,
+        center: f32,
+        alpha: f32,
+        top: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let t = theme(cx);
+        row()
+            .id((if top { "expand-toolbar" } else { "expand-hud" }, id))
+            .absolute()
+            .left(px(center - 34.))
+            .w(px(68.))
+            .h(px(26.))
+            .rounded_full()
+            .justify_center()
+            .shadow_md()
+            .border_1()
+            .border_color(t.line)
+            .bg(t.elevated)
+            .cursor_pointer()
+            .occlude()
+            .opacity(alpha)
+            .hover(move |s| s.bg(t.soft))
+            .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
+            .child(icon(if top { "down" } else { "up" }, 17.).text_color(t.accent))
+            .tooltip(move |_, cx| {
+                cx.new(|_| {
+                    Tip::action(if top {
+                        tr("展开顶部工具栏")
+                    } else {
+                        tr("展开底栏")
+                    })
+                })
+                .into()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    }
+    pub(super) fn reading_overlays(&self, w: &Window, cx: &Context<Self>) -> Vec<Div> {
+        let mut out = vec![];
+        if self.app_fullscreen() {
+            for target in self.full_targets(cx) {
+                let Some(id) = target else {
+                    let alpha = self
+                        .reading_bars
+                        .floating
+                        .get(&None)
+                        .map_or(0., |f| f.alpha.value());
+                    if alpha > 0. {
+                        out.push(
+                            self.host_bar(None, self.chrome.content.w, cx)
+                                .absolute()
+                                .w_full()
+                                .bottom(px(10. + 10. * alpha))
+                                .opacity(alpha),
+                        );
+                    }
+                    continue;
+                };
+                let r = self.net_rect(id, w, cx);
+                let e = tab(cx, id);
+                let alpha = self.full_bar_alpha(id);
+                if alpha > 0. && (e.flow().is_some() || e.is_surface()) {
+                    let bar = if e.visual_route().is_some() || e.is_surface() {
+                        self.host_bar(Some(id), r.w, cx)
+                    } else {
+                        self.flow_hud(id, r.w, cx)
+                    };
+                    let grid = e.text().is_some_and(TextSession::grid);
+                    out.push(
+                        r.host().child(
+                            bar.id(("reading-bar", id))
+                                .absolute()
+                                .left_0()
+                                .w(px(r.w))
+                                .bottom(px(10. + 10. * alpha + if grid { 20. } else { 0. }))
+                                .opacity(alpha)
+                                .when(!self.full_bar_live(id), |b| {
+                                    b.child(div().absolute().inset_0().occlude())
+                                })
+                                .capture_any_mouse_down(cx.listener(
+                                    move |v, _: &MouseDownEvent, w, cx| {
+                                        v.focus_pane(id, w, cx);
+                                        if v.nav.active != Some(id) {
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                )),
+                        ),
+                    );
+                }
+                self.navigation_edges(id, r, &mut out, cx);
+            }
+            let alpha = self.reading_bars.tools.value();
+            if alpha > 0. && self.active_tools(cx) {
+                out.push(
+                    div()
+                        .absolute()
+                        .top(px(-12. * (1. - alpha)))
+                        .w_full()
+                        .h(px(42.))
+                        .occlude()
+                        .opacity(alpha)
+                        .child(self.toolbar(w, cx)),
+                );
+            }
+            return out;
+        }
+        let a = self.reading_bars.toolbar.handle.value();
+        if self.top_handle(cx) && a > 0. {
+            let t = self.chrome.title;
+            out.push(
+                div().absolute().inset_0().child(
+                    self.expand_handle(0, t.x + t.w / 2., a, true, cx)
+                        .top(px(t.y + t.h + 6. + 7. * a))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.toolbar_folded = false;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        if self.hud_visible(cx) && !self.reading_bars.books.is_empty() {
+            for id in self.visible_readers() {
+                if let Some(b) = self.reading_bars.books.get(&id)
+                    && b.folded
+                    && b.motion.handle.value() > 0.
+                    && !self.lightbox(id, cx)
+                {
+                    let r = self.net_rect(id, w, cx);
+                    let a = b.motion.handle.value();
+                    out.push(
+                        r.host().child(
+                            self.expand_handle(id, r.w / 2., a, false, cx)
+                                .bottom(px(6. + 7. * a))
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.focus_pane(id, w, cx);
+                                    if v.nav.reading() == Some(id)
+                                        && let Some(b) = v.reading_bars.books.get_mut(&id)
+                                    {
+                                        b.folded = false;
+                                        v.pulse_tab(id, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    );
+                }
+            }
+        }
+        out
+    }
+    #[cfg(windows)]
+    pub(crate) fn web_safe_area(&self, id: Option<TabId>, cx: &App) -> webhost::SafeArea {
+        // 取浮层最终高度而非逐帧进度，避免动画每帧触发网页重排。
+        if self.app_fullscreen() {
+            let bottom = self
+                .reading_bars
+                .floating
+                .get(&id)
+                .is_some_and(|f| f.live || f.alpha.value() > 0.);
+            webhost::SafeArea {
+                app_fullscreen: true,
+                top: self.web_top(),
+                side: 5.,
+                bottom: if bottom {
+                    80.
+                } else if self.preferences(cx).fullscreen_bottom_bar_hover {
+                    10.
+                } else {
+                    0.
+                },
+            }
+        } else {
+            let t = self.chrome.title;
+            let f = &self.reading_bars.toolbar;
+            let top = if self.top_handle(cx) {
+                t.y + t.h
+                    + if f.near || f.handle.value() > 0. {
+                        48.
+                    } else {
+                        8.
+                    }
+            } else {
+                0.
+            };
+            webhost::SafeArea {
+                top,
+                ..Default::default()
+            }
+        }
+    }
+    fn host_bar(&self, id: Option<TabId>, width: f32, cx: &Context<Self>) -> Div {
+        let t = theme(cx);
+        let button = |name, hint, cmd| {
+            self.button_in(
+                anim::IconId("host-bar", name, id.unwrap_or_default()),
+                hint,
+                cmd,
+                false,
+                cx,
+            )
+        };
+        let mut pill = row()
+            .occlude()
+            .gap_1()
+            .h(px(44.))
+            .px_2()
+            .bg(t.elevated)
+            .rounded_full()
+            .shadow_md()
+            .border_1()
+            .border_color(t.line);
+        if let Some(e) = id.map(|i| tab(cx, i))
+            && (!e.is_surface() || e.file_plugin())
+        {
+            pill = pill
+                .child(button("minus", tr("缩小|Ctrl+-"), Cmd::Scale(0.8)))
+                .child(button("actual", tr("实际大小|Ctrl+0"), Cmd::Zoom(1.)))
+                .child(button("plus", tr("放大|Ctrl+="), Cmd::Scale(1.25)));
+            if width > 250. {
+                pill = pill.child(button("width", tr("适配宽度|Ctrl+1"), Cmd::Fit(true)));
+                if e.visual_route() == Some(RichViewKind::Svg) {
+                    pill = pill.child(button("fit", tr("适应窗口|Ctrl+2"), Cmd::Fit(false)));
+                }
+            }
+        }
+        row()
+            .justify_center()
+            .child(pill.child(self.toggle_tools_button(cx)).child(button(
+                "exit-fullscreen",
+                tr("退出沉浸全屏"),
+                Cmd::ImmersiveFullscreen,
+            )))
+    }
+    pub(super) fn toggle_tools_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let t = theme(cx);
+        row()
+            .id("reading-tools")
+            .size(px(30.))
+            .rounded_full()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |d| d.bg(t.soft))
+            .child(icon("bars", 17.).text_color(t.accent))
+            .tooltip(|_, cx| cx.new(|_| Tip::action(tr("切换阅读工具"))).into())
+            .map(|b| {
+                #[cfg(all(test, windows))]
+                let b = window::native_tests::immersive::reading::probe(b, usize::MAX);
+                b
+            })
+            .on_click(cx.listener(|v, _, _, cx| v.toggle_reading_tools(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_have_mirrored_hysteresis_and_never_reach_title() {
+        for top in [true, false] {
+            let mut fold = Fold::default();
+            let p = |dy: f32| Some(point(px(240.), px(36. + if top { dy } else { -dy })));
+            assert!(!fold.point(p(-1.), 240., 36., top));
+            assert!(!fold.point(p(9.), 240., 36., top));
+            assert!(fold.point(p(2.), 240., 36., top));
+            assert!(!fold.point(p(39.), 240., 36., top));
+            assert!(fold.near);
+            assert!(fold.point(p(48.), 240., 36., top));
+            assert!(!fold.near);
+        }
+    }
+    #[test]
+    fn folding_tracks_policy_independently_and_respects_reduced_motion() {
+        let mut fold = Fold::default();
+        let now = Instant::now();
+        let mut sample = |closed, ms, reduced| {
+            fold.sample(
+                closed,
+                true,
+                &mut anim::Frame::new(now + Duration::from_millis(ms), reduced),
+            );
+            fold.progress(false, closed)
+        };
+        assert_eq!(sample(true, 0, false), 1.);
+        assert!((0.01..0.99).contains(&sample(true, 80, false)));
+        assert_eq!(sample(true, 165, false), 0.);
+        assert_eq!(sample(false, 170, false), 0.);
+        assert_eq!(sample(false, 365, false), 1.);
+        assert_eq!(sample(true, 370, true), 0.);
+    }
+}

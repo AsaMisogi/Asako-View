@@ -364,8 +364,8 @@ impl WorkspaceWindow {
         let Some((route, page, _)) = tab(cx, id).jump_position() else {
             return;
         };
-        // 宿主只在这里决定。隐藏底栏或沉浸时浮框接管，不能再渲染一个活的底栏输入框。
-        let host = if matches!(route, Route::Paper | Route::Book) && self.hud_visible(cx) {
+        // 宿主只在这里决定。底栏不可用或手动折叠时由浮框接管，不能再渲染一个活的底栏输入框。
+        let host = if matches!(route, Route::Paper | Route::Book) && self.can_host_page(id, cx) {
             Host::Bar
         } else {
             Host::Float
@@ -390,7 +390,7 @@ impl WorkspaceWindow {
         let valid = self.page_editor.is_some_and(|e| {
             self.nav.reading() == Some(e.id)
                 && !self.opening.visible()
-                && (e.host != Host::Bar || self.hud_visible(cx))
+                && (e.host != Host::Bar || self.can_host_page(e.id, cx))
                 && app(cx)
                     .sessions
                     .get(&e.id)

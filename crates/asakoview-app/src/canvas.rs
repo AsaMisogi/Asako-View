@@ -1152,6 +1152,18 @@ impl WorkspaceWindow {
         {
             return self.pdf_press(book, e, w, cx);
         }
+        let paper = doc(cx, id);
+        if self.app_fullscreen()
+            && !self.pen
+            && paper.selection.end.is_none()
+            && paper.selection.range.is_empty()
+            && !paper
+                .deck
+                .as_ref()
+                .is_some_and(|d| d.selected(paper.current()).is_some())
+        {
+            self.reading_press(id, e, cx);
+        }
         let (x, y) = self.local(e.position, cx);
         let now = Instant::now();
         edit(cx, id).freeze();

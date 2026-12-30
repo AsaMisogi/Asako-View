@@ -412,6 +412,11 @@ impl Build<'_> {
     fn item(&self, id: &str) -> Option<Row> {
         use Cmd::*;
         use annotations::Annotate::{Highlight, Note, Strike, Underline};
+        let native = self
+            .target
+            .document
+            .filter(|_| self.surface == Surface::SelectionMenu)
+            .and_then(|id| flow_notes::Target::capture(id, self.cx));
         use picture::Tool;
         let v = self.view;
         let cx = self.cx;
@@ -564,11 +569,18 @@ impl Build<'_> {
                 Action::Command(Hud(c.hud.toggle(v.clean)))
             }
             "thumbnails" if v.split.is_none() => Action::Command(Drawer(1)),
-            "toolbar" => Action::Command(if self.target.bars_owner.is_some() || c.bars_collapsed {
-                BarsToggle
-            } else {
-                Toolbar(c.toolbar.toggle(v.clean))
-            }),
+            // 扩展可能自管 F11。只要整组还开着，先解除当前窗口的手动折叠。
+            "toolbar"
+                if v.document_toolbar_folded(cx)
+                    && !v.bars_collapsed(cx)
+                    && c.toolbar.visible(v.clean && !v.nav.home) =>
+            {
+                Action::Command(Toolbar(c.toolbar))
+            }
+            "toolbar" if self.target.bars_owner.is_some() || c.bars_collapsed => {
+                Action::Command(BarsToggle)
+            }
+            "toolbar" => Action::Command(Toolbar(c.toolbar.toggle(v.clean))),
             "hud" if v.split.is_none() => Action::Command(Hud(c.hud.toggle(v.clean))),
             "spread_order" | "cover_page" if spread?.mode != PageLayoutMode::Double => return None,
             "spread_order" => {
@@ -588,8 +600,9 @@ impl Build<'_> {
                 }))
             }
             "highlight"
-                if v.supports(Mark(Underline), cx)
-                    && e?.pdf().is_some_and(|s| !s.selection.lines.is_empty()) =>
+                if native.is_some()
+                    || v.supports(Mark(Underline), cx)
+                        && e?.pdf().is_some_and(|s| !s.selection.lines.is_empty()) =>
             {
                 bucket = 12;
                 for (i, value) in app(cx)
@@ -602,7 +615,15 @@ impl Build<'_> {
                     children.push(Row::simple(
                         annotations::color_name(i, value),
                         "highlight",
-                        Action::Command(Mark(Highlight(annotation::Color::from_rgb(value)))),
+                        Action::Command(if let Some(target) = native {
+                            Flow(if i == 4 {
+                                flow_notes::Action::Custom(target)
+                            } else {
+                                flow_notes::Action::Add(target, flow::Kind::Highlight, value)
+                            })
+                        } else {
+                            Mark(Highlight(annotation::Color::from_rgb(value)))
+                        }),
                     ));
                 }
                 Action::Colors
@@ -709,6 +730,18 @@ impl Build<'_> {
             "undo" => Action::Command(Undo(false)),
             "redo" => Action::Command(Undo(true)),
             "pen" => Action::Command(Pen),
+            "underline" | "strike" | "note" if native.is_some() => {
+                let (kind, index) = match id {
+                    "underline" => (flow::Kind::Underline, 2),
+                    "strike" => (flow::Kind::Strikeout, 3),
+                    _ => (flow::Kind::Note, 0),
+                };
+                Action::Command(Flow(flow_notes::Action::Add(
+                    native?,
+                    kind,
+                    app(cx).config.brushes.annotation_colors[index],
+                )))
+            }
             "underline" => Action::Command(Mark(Underline)),
             "strike" => Action::Command(Mark(Strike)),
             "note" => Action::Command(Mark(Note(None))),
@@ -801,7 +834,9 @@ impl Build<'_> {
                     label = tr("显示底部阅读栏").into();
                     v.hud_visible(cx)
                 }
-                Toolbar(_) => c.toolbar.visible(v.clean),
+                Toolbar(_) => {
+                    !v.document_toolbar_folded(cx) && c.toolbar.visible(v.clean && !v.nav.home)
+                }
                 BarsToggle => {
                     label = if v.bars_collapsed(cx) {
                         tr("展开工具栏与底栏")

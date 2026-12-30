@@ -119,10 +119,10 @@ impl DocumentPreview {
         Ok(Self(doc))
     }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
-        self.0.surface.place(w, bounds, 0.);
+        self.0.surface.place(w, bounds, SafeArea::default());
     }
-    pub fn place_content(&self, w: &Window, bounds: Option<Bounds<Pixels>>, top: f32) {
-        self.0.surface.place(w, bounds, top);
+    pub fn place_content(&self, w: &Window, bounds: Option<Bounds<Pixels>>, safe: SafeArea) {
+        self.0.surface.place(w, bounds, safe);
     }
     #[cfg(test)]
     pub(crate) fn bounds(&self) -> Option<RECT> {
@@ -141,6 +141,10 @@ impl DocumentPreview {
             controller.IsVisible(&mut visible).ok()?;
         }
         visible.as_bool().then_some(rect)
+    }
+    #[cfg(test)]
+    pub(crate) fn captures_fullscreen_escape(&self) -> bool {
+        self.0.surface.app_fullscreen.get()
     }
     #[cfg(test)]
     pub(crate) fn focus_for_test(&self) -> Result<()> {

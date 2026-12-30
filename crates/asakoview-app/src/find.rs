@@ -685,8 +685,13 @@ impl WorkspaceWindow {
         let rail = self.pane_rail(id, w, cx).width;
         let pane = self.pane_width(id, w);
         let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
-        let top = self.pane_top(id, cx);
-        let height = self.pane_height(id, w, cx);
+        let origin = self.pane_top(id, cx);
+        let top = if self.tools_visible() {
+            origin.max(42.)
+        } else {
+            origin
+        };
+        let height = self.pane_height(id, w, cx) - (top - origin);
         let bottom = (f32::from(window.height) - top - height).max(0.);
         let pad = (pane * 0.05).min(10.);
         let dock = self.find_width > 0.;

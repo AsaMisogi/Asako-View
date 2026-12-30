@@ -59,6 +59,7 @@ pub enum EbookEngine {
     Calibre,
 }
 
+use self::yes as default_true;
 fn yes() -> bool {
     true
 }
@@ -304,6 +305,14 @@ pub enum DoubleClickReturn {
     FitWidth,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscapeAction {
+    #[default]
+    CloseTabOrWindow,
+    CloseWindow,
+}
+
 /// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -317,6 +326,8 @@ pub struct PicturePrefs {
     pub remember_file_zoom: bool,
     /// 默认贴边；开启时由布局器在适应窗口/宽度时保留 8px。
     pub fit_margin: bool,
+    #[serde(default)]
+    pub escape_action: EscapeAction,
     #[serde(default)]
     pub double_click_return: DoubleClickReturn,
     #[serde(default = "yes")]
@@ -355,6 +366,7 @@ impl Default for PicturePrefs {
             remember_file_zoom: true,
             zoom_mode_scope: PictureZoomScope::default(),
             fit_margin: false,
+            escape_action: EscapeAction::default(),
             double_click_return: DoubleClickReturn::default(),
             show_boundary_hint: true,
             ground: PictureGround::default(),
@@ -572,6 +584,8 @@ pub struct WindowPrefs {
     /// 每侧占流式视口的百分比；实际排版还要保护最小正文宽度。
     #[serde(deserialize_with = "read_margin")]
     pub reading_margin_pct: u8,
+    #[serde(default = "default_true")]
+    pub fullscreen_bottom_bar_hover: bool,
     pub bars_collapsed: bool,
     pub open_in_new_window: bool,
     /// 只控制看图器里编辑当前图片的入口。资源管理器编辑与批量编辑总是另开窗口。
@@ -703,6 +717,7 @@ impl Default for WindowPrefs {
             ebook_engine: EbookEngine::Auto,
             markdown_limit_images: true,
             reading_margin_pct: 14,
+            fullscreen_bottom_bar_hover: true,
             bars_collapsed: false,
             open_in_new_window: false,
             edit_image_in_new_window: false,

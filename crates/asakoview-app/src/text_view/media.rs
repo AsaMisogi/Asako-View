@@ -225,6 +225,7 @@ pub(super) struct Viewer {
     turns: u8,
     shown: std::cell::RefCell<Option<Key>>,
     scale: std::cell::Cell<f32>,
+    grouped: std::cell::OnceCell<bool>,
 }
 fn fit_width(m: Metrics, b: Bounds<Pixels>) -> f32 {
     (f32::from(b.size.width) - 68.).max(24.) / m.width
@@ -385,6 +386,7 @@ impl Viewer {
             turns: 0,
             shown: Default::default(),
             scale: std::cell::Cell::new(1.),
+            grouped: Default::default(),
         }
     }
 }
@@ -982,7 +984,7 @@ fn next_image(
     )
 }
 
-fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
+pub(crate) fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
     let enabled = prefs(cx).pictures.show_boundary_hint;
     let t = theme(cx);
     let Some(s) = tab_mut(cx, id).text_mut() else {
@@ -1225,6 +1227,18 @@ impl WorkspaceWindow {
         let b = s.flow.list.viewport_bounds();
         let asset = v.asset.clone();
         let external = matches!(asset.key.source.content, Content::External(..));
+        // 动图或拖动会反复重绘。每次灯箱会话只扫描一次，公式和单张图片不画切图箭头。
+        let grouped = self.app_fullscreen()
+            && external
+            && *v.grouped.get_or_init(|| {
+                let f = s.file.borrow();
+                let Some(doc) = &f.preview.md else {
+                    return false;
+                };
+                let mut refs = vec![];
+                images(&doc.blocks, &mut refs);
+                refs.len() > 1 && refs.iter().any(|(r, _)| r.start == asset.raw.start)
+            });
         // 同一帧的纸色同时用于卡片和后台排版；换肤未完成时宁可显示进度，
         // 也不沿用上一张深色/浅色位图。外部图片的内容键不受背景按钮影响。
         let paper = if external {
@@ -1546,6 +1560,13 @@ impl WorkspaceWindow {
                         }
                     })),
             );
+        }
+        if grouped && b.size.width > px(180.) && b.size.height > px(195.) {
+            for left in [true, false] {
+                if self.edge_clear(id, b.size.height.into(), left, cx) {
+                    layer = layer.child(self.lightbox_edge(id, left, cx));
+                }
+            }
         }
         Some(
             layer.children(boundary).child(

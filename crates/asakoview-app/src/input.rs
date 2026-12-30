@@ -185,6 +185,7 @@ impl WorkspaceWindow {
                     | Modal::Search
                     | Modal::PdfPanel(pdf_edit::Menu::Export)
                     | Modal::Note(_)
+                    | Modal::FlowNote(_)
                     | Modal::PictureParam
                     | Modal::PictureMenu(picture::Tool::Slides | picture::Tool::FreeRotate, _)
                     | Modal::Syntax(Some(_))
@@ -371,6 +372,9 @@ impl WorkspaceWindow {
             "enter" if matches!(self.modal, Modal::Syntax(Some(_))) => self.apply_syntax_color(cx),
             "enter" if self.modal == Modal::Workspaces => self.save_workspace_name(cx),
             "enter" if self.modal == Modal::Favorites => self.save_group(cx),
+            "enter" if matches!(self.modal, Modal::FlowNote(_)) => {
+                self.act(Cmd::Flow(flow_notes::Action::Save), w, cx)
+            }
             "enter" if matches!(self.modal, Modal::Note(_)) => {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
             }
@@ -420,6 +424,7 @@ impl WorkspaceWindow {
         }
         self.studio_input(cx);
         self.stage_note(cx);
+        self.stage_flow(cx);
         if self.font_picker.is_some() {
             self.scroll_motion = None;
             self.fonts_scroll.set_offset(Default::default());

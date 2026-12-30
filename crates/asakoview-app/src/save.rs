@@ -138,6 +138,7 @@ pub struct ClosePlan {
     local_error: Option<String>,
     // 导出/放弃只对当时的代次有效；别窗再落笔必须重新确认。
     approved: Option<u64>,
+    flow_approved: Option<u64>,
 }
 impl ClosePlan {
     fn next(&self, nav: &Navigation, a: &AppState) -> Option<TabId> {
@@ -228,6 +229,7 @@ impl WorkspaceWindow {
             ask: 0,
             local_error: None,
             approved: None,
+            flow_approved: None,
             busy: false,
         });
         self.advance_close(w, cx);
@@ -239,6 +241,68 @@ impl WorkspaceWindow {
         let Some(mut plan) = self.closing.take() else {
             return;
         };
+        // 只阻止将被关闭的草稿；其它窗口新写入的标注仍由同一屏障排空。
+        let affected = |id: &TabId| match &plan.target {
+            Target::FinishPdf(_) => false,
+            Target::Tabs(ids) => ids.contains(id),
+            Target::Window => self.nav.tabs.contains(id),
+            Target::Quit | Target::Update => true,
+        };
+        if let Some((&id, _)) = app(cx)
+            .sessions
+            .iter()
+            .find(|(id, e)| affected(id) && e.flow_dirty())
+        {
+            if !self.nav.tabs.contains(&id)
+                && let Some(other) = owner_window(app(cx).sessions[&id].owner, cx)
+            {
+                let _ = other.update(cx, |v, w, cx| {
+                    w.activate_window();
+                    v.protect_flow(id, w, cx)
+                });
+                return;
+            }
+            return self.protect_flow(id, w, cx);
+        }
+        // 只有真实退出可由用户明确接受已同步的救援副本；新一笔会让旧授权失效。
+        let rev = app(cx).flow_writer.revision.get();
+        if !matches!(plan.target, Target::FinishPdf(_))
+            && plan.flow_approved != Some(rev)
+            && let Err(e) = app(cx).flow_writer.flush()
+        {
+            let mut exit = plan.target.exits_app(reader_count(cx));
+            #[cfg(windows)]
+            if matches!(plan.target, Target::Window) && tray::will_hide(cx, true) {
+                exit = false;
+            }
+            if !exit
+                || !e
+                    .downcast_ref::<flow_notes::Failure>()
+                    .is_some_and(|f| f.rescued)
+            {
+                return self.notify(e.to_string(), cx);
+            }
+            let answer = w.prompt(
+                gpui::PromptLevel::Warning,
+                tr("本地标注未保存"),
+                Some(&e.to_string()),
+                &[tr("取消"), tr("保留救援副本并退出")],
+                cx,
+            );
+            cx.spawn_in(w, async move |this, cx| {
+                if matches!(answer.await, Ok(1)) {
+                    let _ = this.update_in(cx, |v, w, cx| {
+                        if v.closing.is_none() {
+                            plan.flow_approved = Some(rev);
+                            v.closing = Some(plan);
+                            v.advance_close(w, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         // 另一窗可能在确认期间开始写回；每次推进都重新判断，侧车脏点不参与。
         if app(cx).notes.busy() && plan.target.exits_app(reader_count(cx)) {
             return self.notify(tr(annotations::WRITING), cx);
@@ -1101,6 +1165,7 @@ mod tests {
             busy: false,
             local_error: None,
             approved: None,
+            flow_approved: None,
         };
         for i in 1..=2 {
             assert_eq!(plan.next(&nav, &a), Some(i));
@@ -1137,6 +1202,7 @@ mod tests {
             ask: 0,
             local_error: None,
             approved: None,
+            flow_approved: None,
             busy: false,
         };
         assert_eq!(plan.next(&nav, &a), None);

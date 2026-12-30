@@ -41,7 +41,7 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
     )?;
     std::fs::write(
         &path,
-        "## 阅读与推演\n\n$$\nS_n=\\sum_{i=1}^{n}i=\\frac{n(n+1)}{2}\n$$\n\n~~~mermaid\nflowchart LR\n A[选择图表] --> B[放大阅读]\n~~~\n\n![透明图](a.svg)\n",
+        "## 阅读与推演\n\n$$\nS_n=\\sum_{i=1}^{n}i=\\frac{n(n+1)}{2}\n$$\n\n~~~mermaid\nflowchart LR\n A[选择图表] --> B[放大阅读]\n~~~\n\n![透明图](a.svg)\n\n![另一张](a.svg)\n",
     )?;
     let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
     let (wh, hwnd, id) = reader.update(cx, |v, w, cx| {
@@ -178,6 +178,29 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
             key("escape", cx)?;
             click(pos, cx)?;
             ensure!(cx.update(|cx| viewer(cx, id).is_some_and(|v| v.ground == Theme)));
+            key("ctrl-shift-f11", cx)?;
+            let start = Instant::now();
+            while !reader.update(cx, |v, w, _| v.app_fullscreen() && w.is_fullscreen())? {
+                ensure!(start.elapsed() < Duration::from_secs(6), "灯箱全屏超时");
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+            }
+            let b = cx.update(|cx| tab(cx, id).flow().unwrap().list.viewport_bounds());
+            let first = cx.update(|cx| viewer(cx, id).unwrap().asset.raw.start);
+            wh.update(cx, |_, w, cx| {
+                test_input::hover(w, cx, point(b.center().x, b.bottom() - px(1.)));
+                test_input::draw(w, cx);
+                let p = point(b.right() - px(28.), b.center().y);
+                test_input::hover(w, cx, p);
+                test_input::draw(w, cx);
+                test_input::click(w, cx, p);
+            })?;
+            ensure!(reader.update(cx, |v, _, cx| v.full_bar_alpha(id) == 0.
+                && viewer(cx, id).is_some_and(|v| v.asset.raw.start != first))?);
+            key("escape", cx)?;
+            ensure!(reader.update(cx, |v, _, cx| v.app_fullscreen()
+                && !tab(cx, id).text().unwrap().reading.viewing())?);
         }
         wh.update(cx, |_, w, cx| test_input::shortcut(w, cx, "escape"))?;
         cx.background_executor()

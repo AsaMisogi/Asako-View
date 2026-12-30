@@ -199,7 +199,11 @@ pub fn request_exit(
     cx: &mut Context<WorkspaceWindow>,
 ) -> bool {
     this.close_plan(save::Target::Quit, w, cx);
-    this.closing.is_some() || app(cx).blocked() || app(cx).notes.busy()
+    this.closing.is_some()
+        || app(cx).blocked()
+        || app(cx).notes.busy()
+        || app(cx).flow_writer.error.is_some()
+        || app(cx).sessions.values().any(TabEntry::flow_dirty)
 }
 
 pub fn install(cx: &mut App) -> anyhow::Result<Tray> {
@@ -415,9 +419,17 @@ pub fn reveal(w: &Window) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // 真窗用隔离 AppState，不向 Explorer 注册图标；只替换“图标已注册”这一项输入。
+    pub(crate) static TEST_READY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
 pub fn will_hide(cx: &App, closing: bool) -> bool {
     let a = app(cx);
-    should_hide(&a.config, closing, reader_count(cx), a.tray.is_some())
+    let ready = a.tray.is_some();
+    #[cfg(test)]
+    let ready = ready || (a.isolated() && TEST_READY.get());
+    should_hide(&a.config, closing, reader_count(cx), ready)
 }
 
 pub fn hide(w: &Window, cx: &App, closing: bool) -> bool {

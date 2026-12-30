@@ -506,6 +506,8 @@ impl Workspace {
             self.prefs.extension_bar = ordinary.extension_bar;
             self.prefs.extension_bar_side = ordinary.extension_bar_side;
             self.prefs.tabs = ordinary.tabs;
+            self.prefs.fullscreen_bottom_bar_hover = ordinary.fullscreen_bottom_bar_hover;
+            self.prefs.pictures.escape_action = ordinary.pictures.escape_action;
             self.prefs.pictures.fit_margin = ordinary.pictures.fit_margin;
             self.prefs.pictures.double_click_return = ordinary.pictures.double_click_return;
             self.prefs.pictures.show_boundary_hint = ordinary.pictures.show_boundary_hint;

@@ -769,7 +769,7 @@ impl WorkspaceWindow {
                 p.camera
                     .change_image(!rotating || p.prefs.keep_rotation_zoom);
             }
-            DismissHud if p.prefs.classic_bar => {
+            DismissHud if p.prefs.classic_bar && !self.app_fullscreen() => {
                 pic_mut(cx, id).bar_folded = true;
             }
             PictureTool(tool) => {

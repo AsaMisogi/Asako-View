@@ -584,14 +584,31 @@ pub(crate) fn color_name(i: usize, value: u32) -> String {
 }
 
 pub fn swatches(_view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
+    let native = _view
+        .nav
+        .reading()
+        .and_then(|id| flow_notes::Target::capture(id, cx));
+    swatches_for(_view, native, cx)
+}
+pub fn swatches_for(
+    _view: &WorkspaceWindow,
+    native: Option<flow_notes::Target>,
+    cx: &Context<WorkspaceWindow>,
+) -> Div {
     let t = theme(cx);
-    let mut tools = row();
+    let mut tools = row().flex_none();
     let colors = app(cx).config.brushes.annotation_colors;
     for (i, color) in colors.into_iter().enumerate() {
         let custom = i + 1 == colors.len();
         tools = tools.child(
             row()
                 .id(("swatch", i))
+                .flex_none()
+                .map(|button| {
+                    #[cfg(all(test, windows))]
+                    let button = flow_notes::probe(button, i);
+                    button
+                })
                 .map(smoke_ui!(i == 1 && app(cx).isolated(), |r| {
                     r.relative().child(_view.probe_exact(smoke::MENU_SAGE))
                 }))
@@ -608,7 +625,17 @@ pub fn swatches(_view: &WorkspaceWindow, cx: &Context<WorkspaceWindow>) -> Div {
                 })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    if custom {
+                    if let Some(target) = native {
+                        if matches!(this.modal, Modal::Bars(_)) {
+                            this.close_popup(cx);
+                        }
+                        let action = if custom {
+                            flow_notes::Action::Custom(target)
+                        } else {
+                            flow_notes::Action::Add(target, flow::Kind::Highlight, color)
+                        };
+                        this.act(Cmd::Flow(action), w, cx);
+                    } else if custom {
                         if matches!(this.modal, Modal::Bars(_)) {
                             this.close_popup(cx);
                         }

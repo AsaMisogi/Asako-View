@@ -1,0 +1,528 @@
+//! 真实 prepaint 命中测试；不移动系统鼠标，不写用户配置或样本。
+use super::*;
+use crate::test_input::{click, press, release};
+thread_local! {
+    static POS: RefCell<HashMap<TabId,Point<Pixels>>>=RefCell::default();
+}
+pub(super) fn tools_point() -> Result<Point<Pixels>> {
+    POS.with_borrow(|m| m.get(&usize::MAX).copied())
+        .context("切换工具栏按钮")
+}
+pub(crate) fn probe(b: gpui::Stateful<Div>, id: TabId) -> gpui::Stateful<Div> {
+    b.relative().child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |b, _, _, _| {
+                POS.with_borrow_mut(|m| m.insert(id, b.center()));
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+pub(super) fn tap(reader: Reader, cx: &mut Async, at: Point<Pixels>) -> Result<()> {
+    reader
+        .update(cx, |_, w, _| w.window_handle())?
+        .update(cx, |_, w, cx| {
+            hover(w, cx, at);
+            draw(w, cx);
+            click(w, cx, at);
+            draw(w, cx);
+        })
+}
+pub(super) fn move_to(reader: Reader, cx: &mut Async, at: Point<Pixels>) -> Result<()> {
+    reader
+        .update(cx, |_, w, _| w.window_handle())?
+        .update(cx, |_, w, cx| {
+            hover(w, cx, at);
+            draw(w, cx);
+        })
+}
+fn drag(w: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    w.dispatch_event(
+        gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+pub(super) fn fold_top(reader: Reader, cx: &mut Async) -> Result<()> {
+    let b = reader
+        .update(cx, |v, _, _| v.chrome.toolbar)?
+        .context("没有工具栏")?;
+    tap(reader, cx, point(px(b.w - 23.), px(b.y + 21.)))?;
+    ensure!(
+        reader.update(cx, |v, _, cx| v.toolbar_folded
+            && v.chrome.toolbar.is_none()
+            && v.header(cx) == 36.
+            && !v.bars_collapsed(cx))?,
+        "未折叠"
+    );
+    Ok(())
+}
+fn after_double_click() -> Duration {
+    crate::window::reading_bars::multi_click_window() + Duration::from_millis(120)
+}
+async fn double_click_actual(
+    reader: Reader,
+    id: TabId,
+    middle: Point<Pixels>,
+    cx: &mut Async,
+) -> Result<()> {
+    let handle = reader.update(cx, |_, w, _| w.window_handle())?;
+    handle.update(cx, |_, w, cx| {
+        hover(w, cx, middle);
+        draw(w, cx);
+        click(w, cx, middle);
+        draw(w, cx);
+        press(w, cx, middle, MouseButton::Left, 2);
+        release(w, cx, middle, 2);
+        draw(w, cx);
+    })?;
+    ensure!(
+        reader.update(cx, |v, _, cx| !v.tools_visible()
+            && tab(cx, id).picture_zoom_active(Cmd::Zoom(1.)))?,
+        "双击未到实际大小"
+    );
+    cx.background_executor().timer(after_double_click()).await;
+    ensure!(
+        reader.update(cx, |v, _, _| !v.tools_visible())?,
+        "双击误开栏"
+    );
+    Ok(())
+}
+#[test]
+#[ignore = "Windows GPUI：SVG 共享双击保护，轻量浮栏不改源码模式"]
+fn reading_svg_tools() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("view.svg");
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="navy"/></svg>"#,
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let id = reader.update(cx, |v, w, cx| {
+            v.add_text(file, true, false, None, w, cx);
+            v.nav.reading().unwrap()
+        })?;
+        show(reader, cx).await?;
+        key(reader, cx, "ctrl-shift-f11")?;
+        mode(reader, cx, true).await?;
+        until(reader, cx, "SVG 适应窗口", |_, _, cx| {
+            tab(cx, id).picture_zoom_active(Cmd::Fit(false)) && tab(cx, id).camera_factor() > 0.
+        })
+        .await?;
+        let b = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
+        double_click_actual(reader, id, b.center(), cx).await?;
+        move_to(reader, cx, point(b.center().x, b.bottom() - px(1.)))?;
+        tap(reader, cx, tools_point()?)?;
+        ensure!(reader.update(cx, |v, _, cx| v.tools_visible()
+            && v.full_bar_live(id)
+            && v.chrome.title.h == 0.
+            && tab(cx, id).mode() == ViewMode::Reading)?);
+        key(reader, cx, "escape")?;
+        mode(reader, cx, false).await?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.reading() == Some(id))?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：上下栏、手势、图组、进度条和右键菜单"]
+fn reading_picture_tools() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let mut files = vec![];
+        for i in 0..3 {
+            let p = tmp.path().join(format!("frame{i}.png"));
+            image::RgbaImage::from_pixel(640, 440, image::Rgba([36, 120, 170 + i * 30, 255]))
+                .save(&p)?;
+            files.push(p.to_string_lossy().into_owned());
+        }
+        let (id, handle) = reader.update(cx, |v, w, cx| -> Result<_> {
+            v.open_gallery(files, 1, w, cx)?;
+            Ok((v.nav.reading().unwrap(), w.window_handle()))
+        })??;
+        show(reader, cx).await?;
+        until(reader, cx, "图片", |v, _, cx| {
+            v.chrome.toolbar.is_some() && tab(cx, id).picture().unwrap().aspect().is_some()
+        })
+        .await?;
+        fold_top(reader, cx)?;
+        let x = reader.update(cx, |v, _, _| px(v.chrome.title.w / 2.))?;
+        move_to(reader, cx, point(x, px(37.)))?;
+        tap(reader, cx, point(x, px(61.)))?;
+        ensure!(
+            reader.update(cx, |v, _, _| !v.toolbar_folded
+                && v.chrome.toolbar.is_some())?,
+            "顶部把手"
+        );
+        fold_top(reader, cx)?;
+        handle.update(cx, |_, w, cx| {
+            press(w, cx, point(x, px(255.)), MouseButton::Right, 1);
+            draw(w, cx);
+        })?;
+        reader.update(cx, |v, w, cx| v.test_toolbar_menu(w, cx))?;
+        ensure!(reader.update(cx, |v, _, cx| !v.toolbar_folded
+            && v.preferences(cx).toolbar == BarPolicy::Default)?);
+        key(reader, cx, "ctrl-shift-f11")?;
+        mode(reader, cx, true).await?;
+        let dim = reader.update(cx, |_, w, _| w.viewport_size())?;
+        let middle = point(dim.width / 2., dim.height / 2.);
+        let edge = point(middle.x, dim.height - px(1.));
+        move_to(reader, cx, edge)?;
+        ensure!(
+            reader.update(cx, |v, _, cx| v.hud_interactive(id, cx)
+                && v.chrome.reader.bottom == 0.
+                && v.preferences(cx).pictures.classic_bar)?,
+            "全屏悬浮栏"
+        );
+        let track = reader
+            .update(cx, |v, _, _| v.tracks.geometry(0))?
+            .context("进度条")?
+            .track;
+        ensure!((track.center().x - middle.x).abs() < px(2.));
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, track.center());
+            draw(w, cx);
+            press(w, cx, track.center(), MouseButton::Left, 1);
+            drag(w, cx, point(track.right(), middle.y));
+            draw(w, cx);
+        })?;
+        ensure!(reader.update(cx, |v, _, cx| v.hud_interactive(id, cx)
+            && matches!(v.drag, Some(Drag::Picture(picture::Grab::Strip(..)))))?);
+        handle.update(cx, |_, w, cx| {
+            release(w, cx, point(track.right(), middle.y), 1)
+        })?;
+        until(reader, cx, "拖到末图", |_, _, cx| {
+            tab(cx, id).picture().unwrap().index == 2
+        })
+        .await?;
+        reader.update(cx, |_, _, cx| {
+            Preference::FullscreenHover.apply(state(cx), None)
+        })??;
+        move_to(reader, cx, middle)?;
+        move_to(reader, cx, edge)?;
+        ensure!(reader.update(cx, |v, _, _| v.full_bar_alpha(id) == 0.)?);
+        tap(reader, cx, point(px(28.), middle.y))?;
+        until(reader, cx, "左箭头", |_, _, cx| {
+            tab(cx, id).picture().unwrap().index == 1
+        })
+        .await?;
+        tap(reader, cx, point(dim.width - px(28.), middle.y))?;
+        until(reader, cx, "右箭头", |_, _, cx| {
+            tab(cx, id).picture().unwrap().index == 2
+                && tab(cx, id).picture().unwrap().aspect().is_some()
+        })
+        .await?;
+        double_click_actual(reader, id, middle, cx).await?;
+        handle.update(cx, |_, w, cx| {
+            press(w, cx, middle, MouseButton::Left, 1);
+            drag(w, cx, middle + point(px(30.), px(0.)));
+            drag(w, cx, middle);
+            release(w, cx, middle, 1);
+        })?;
+        cx.background_executor().timer(after_double_click()).await;
+        ensure!(
+            reader.update(cx, |v, _, _| !v.tools_visible())?,
+            "拖回起点误开栏"
+        );
+        tap(reader, cx, middle)?;
+        until(reader, cx, "单击打开", |v, _, cx| {
+            v.tools_visible() && v.hud_interactive(id, cx) && v.chrome.title.h == 0.
+        })
+        .await?;
+        if std::env::var_os("ASAKO_IMMERSIVE_REVIEW").is_some() {
+            reader.update(cx, |_, w, _| w.set_window_title("AsakoReadingToolsReview"))?;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+        }
+        tap(reader, cx, middle)?;
+        until(reader, cx, "再次单击关闭", |v, _, _| {
+            !v.tools_visible() && v.full_bar_alpha(id) == 0.
+        })
+        .await?;
+        key(reader, cx, "escape")?;
+        mode(reader, cx, false).await?;
+        ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 54.
+            && v.nav.reading() == Some(id))?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：按 TabId 独立折叠、浮框、翻页、分栏首击"]
+fn reading_book_folds() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let p = tmp.path().join("卷一.fb2");
+        std::fs::write(
+            &p,
+            format!(
+                "<FictionBook><body><section>{}</section></body></FictionBook>",
+                "<p>清晨，沿河走过两座桥。</p>".repeat(1500)
+            ),
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::book(p, tmp.path())?));
+        let open = |cx: &mut Async| {
+            reader.update(cx, |v, w, cx| {
+                v.add_text(file.clone(), true, false, None, w, cx);
+                v.nav.reading().unwrap()
+            })
+        };
+        let a = open(cx)?;
+        show(reader, cx).await?;
+        until(reader, cx, "原生书", |v, _, _| {
+            v.chrome.reader.bottom == 55. && POS.with_borrow(|m| m.contains_key(&a))
+        })
+        .await?;
+        let fold = |cx: &mut Async, id| -> Result<()> {
+            tap(
+                reader,
+                cx,
+                POS.with_borrow(|m| m.get(&id).copied())
+                    .context("底栏收起按钮")?,
+            )?;
+            ensure!(reader.update(cx, |v, _, _| v.native_folded(id))?, "未锁定");
+            Ok(())
+        };
+        fold(cx, a)?;
+        let r = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
+        ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 0.)?);
+        reader.update(cx, |v, w, cx| {
+            v.act(Cmd::BookStep(1), w, cx);
+            v.act(Cmd::Scale(1.25), w, cx);
+        })?;
+        key(reader, cx, "ctrl-g")?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.editing_page(a, book_position::Host::Float)
+                && v.chrome.reader.bottom == 0.)?
+        );
+        key(reader, cx, "escape")?;
+        move_to(reader, cx, point(r.center().x, r.bottom() - px(2.)))?;
+        tap(reader, cx, point(r.center().x, r.bottom() - px(26.)))?;
+        ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 55.)?);
+        let b = open(cx)?;
+        reader.update(cx, |v, w, cx| v.insert_column(b, 1, false, w, cx))?;
+        let pane = |cx: &mut Async, id| {
+            reader.update(cx, |v, _, _| {
+                v.split.as_ref().unwrap().viewport(id).unwrap()
+            })
+        };
+        let net = |cx: &mut Async, id| {
+            reader.update(cx, |v, w, cx| {
+                let mut b = v.split.as_ref().unwrap().viewport(id).unwrap();
+                b.size.width = px(v.content_width(id, w, cx));
+                b
+            })
+        };
+        move_to(reader, cx, point(px(300.), px(300.)))?;
+        let before = pane(cx, a)?;
+        move_to(
+            reader,
+            cx,
+            point(before.center().x, before.bottom() - px(3.)),
+        )?;
+        fold(cx, a)?;
+        ensure!(
+            pane(cx, a)? == before
+                && reader.update(cx, |v, _, _| !v.native_folded(b)
+                    && v.nav.reading() == Some(a))?
+        );
+        reader.update(cx, |v, w, cx| v.focus_pane(b, w, cx))?;
+        key(reader, cx, "ctrl-shift-f11")?;
+        mode(reader, cx, true).await?;
+        let area = net(cx, a)?;
+        move_to(reader, cx, point(area.center().x, area.bottom() - px(1.)))?;
+        ensure!(reader.update(cx, |v, _, cx| v.hud_interactive(a, cx)
+            && v.full_bar_alpha(b) == 0.)?);
+        tap(reader, cx, area.center())?;
+        until(reader, cx, "非活动栏首击", |v, _, _| {
+            v.nav.reading() == Some(a)
+                && v.tools_visible()
+                && v.full_bar_live(a)
+                && !v.full_bar_live(b)
+        })
+        .await?;
+        tap(reader, cx, area.center())?;
+        until(reader, cx, "分栏再次单击", |v, _, _| {
+            !v.tools_visible() && !v.full_bar_live(a)
+        })
+        .await?;
+        reader.update(cx, |v, w, cx| v.focus_pane(b, w, cx))?;
+        let page =
+            |cx: &mut Async, id| cx.update(|cx| tab(cx, id).book_position().unwrap().current);
+        let old = [page(cx, a), page(cx, b)];
+        tap(reader, cx, point(area.right() - px(28.), area.center().y))?;
+        until(reader, cx, "原生书下一页", |v, _, cx| {
+            v.nav.reading() == Some(a) && tab(cx, a).book_position().unwrap().current == old[0] + 1
+        })
+        .await?;
+        ensure!(page(cx, b) == old[1]);
+        tap(reader, cx, point(area.left() + px(28.), area.center().y))?;
+        until(reader, cx, "原生书上一页", |_, _, cx| {
+            tab(cx, a).book_position().unwrap().current == old[0]
+        })
+        .await?;
+        key(reader, cx, "escape")?;
+        mode(reader, cx, false).await?;
+        ensure!(reader.update(cx, |v, _, _| v.native_folded(a) && !v.native_folded(b))?);
+        let area = net(cx, a)?;
+        move_to(reader, cx, point(area.center().x, area.bottom() - px(1.)))?;
+        tap(reader, cx, point(area.center().x, area.bottom() - px(26.)))?;
+        ensure!(reader.update(cx, |v, _, _| !v.native_folded(a))?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：看图 Esc、未保存取消、多窗隔离、最后窗口关闭到托盘"]
+fn reading_picture_escape() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let p = tmp.path().join("local.png");
+        image::RgbaImage::new(260, 220).save(&p)?;
+        let add = |r: Reader, cx: &mut Async| {
+            r.update(cx, |v, w, cx| {
+                v.add_picture(p.clone(), true, false, None, w, cx);
+                v.nav.reading().unwrap()
+            })
+        };
+        let a = add(reader, cx)?;
+        show(reader, cx).await?;
+        let b = add(reader, cx)?;
+        key(reader, cx, "escape")?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.reading() == Some(a)
+            && !v.nav.tabs.contains(&b))?);
+        let second = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        let c = add(second, cx)?;
+        show(second, cx).await?;
+        key(second, cx, "escape")?;
+        ensure!(
+            second.update(cx, |_, _, _| ()).is_err()
+                && reader.update(cx, |v, _, _| v.nav.reading() == Some(a))?,
+            "最后一签未关窗或串窗 {c}"
+        );
+        let other = cx.update(|cx| open_window(None, None, false, cx)).await?;
+        let draft = Rc::new(RefCell::new(TextFile::draft("demo.md".into())?));
+        draft.borrow_mut().buf.replace(0..0, "未保存");
+        reader.update(cx, |v, w, cx| {
+            v.add_text(draft.clone(), true, false, None, w, cx);
+            v.activate(a, w, cx);
+            state(cx).config.pictures.escape_action = config::EscapeAction::CloseWindow;
+        })?;
+        key(reader, cx, "escape")?;
+        ensure!(reader.update(cx, |v, _, _| v.closing.is_some() && v.nav.tabs.len() == 2)?);
+        key(reader, cx, "escape")?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.closing.is_none()
+                && v.nav.reading() == Some(a))?
+                && draft.borrow().is_dirty()
+        );
+        add(other, cx)?;
+        add(other, cx)?;
+        key(other, cx, "escape")?;
+        ensure!(
+            other.update(cx, |_, _, _| ()).is_err()
+                && reader.update(cx, |v, _, _| v.nav.tabs.len() == 2)?
+        );
+        reader.update(cx, |v, w, cx| {
+            let text = *v.nav.tabs.iter().find(|i| **i != a).unwrap();
+            v.remove_confirmed(text, false, w, cx);
+            state(cx).config.close_to_tray = true;
+            tray::TEST_READY.set(true);
+        })?;
+        key(reader, cx, "escape")?;
+        until(reader, cx, "托盘隐藏", |v, w, _| {
+            v.parked && v.nav.tabs.is_empty() && tray::hidden(w)
+        })
+        .await?;
+        tray::TEST_READY.set(false);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "Windows GPUI：正文选择、清除选区、编辑、滚动与单击"]
+fn reading_text_gestures() -> Result<()> {
+    run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("text.md");
+        std::fs::write(
+            &path,
+            "山不在高，有仙则名。水不在深，有龙则灵。\n\n".repeat(240),
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let (id, h) = reader.update(cx, |v, w, cx| {
+            v.add_text(file, true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        show(reader, cx).await?;
+        key(reader, cx, "ctrl-shift-f11")?;
+        mode(reader, cx, true).await?;
+        let glyph = |cx: &mut Async| -> Result<_> {
+            h.update(cx, |_, w, cx| {
+                draw(w, cx);
+                draw(w, cx);
+            })?;
+            cx.update(|cx| {
+                let f = tab(cx, id).flow().unwrap();
+                f.geometry
+                    .borrow()
+                    .iter()
+                    .find(|h| h.origin.y > px(120.) && h.line.unwrapped_layout.width > px(120.))
+                    .map(|hit| hit.origin + point(px(10.), hit.height / 2.))
+                    .context("正文行")
+            })
+        };
+        let p = glyph(cx)?;
+        let quiet = async |cx: &mut Async| -> Result<()> {
+            cx.background_executor().timer(after_double_click()).await;
+            ensure!(reader.update(cx, |v, _, _| !v.tools_visible())?);
+            Ok(())
+        };
+        h.update(cx, |_, w, cx| {
+            hover(w, cx, p);
+            press(w, cx, p, MouseButton::Left, 1);
+            let end = p + point(px(95.), px(0.));
+            drag(w, cx, end);
+            release(w, cx, end, 1);
+            draw(w, cx);
+        })?;
+        ensure!(cx.update(|cx| !tab(cx, id).selection().is_empty()), "拖选");
+        quiet(cx).await?;
+        tap(reader, cx, p)?;
+        ensure!(
+            cx.update(|cx| tab(cx, id).selection().is_empty()),
+            "清除选区"
+        );
+        quiet(cx).await?;
+        let b = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
+        tap(reader, cx, point(b.right() - px(28.), b.center().y))?;
+        ensure!(
+            cx.update(|cx| tab(cx, id)
+                .flow()
+                .unwrap()
+                .list
+                .logical_scroll_top()
+                .item_ix
+                > 0),
+            "流式翻屏"
+        );
+        reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+        let at = glyph(cx)?;
+        ensure!(cx.update(|cx| tab(cx, id).mode() == ViewMode::Source));
+        tap(reader, cx, at)?;
+        quiet(cx).await?;
+        reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+        let at = glyph(cx)?;
+        tap(reader, cx, at)?;
+        until(reader, cx, "普通正文单击", |v, _, _| {
+            v.tools_visible() && v.chrome.title.h == 0.
+        })
+        .await?;
+        Ok(())
+    })
+}

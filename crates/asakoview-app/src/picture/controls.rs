@@ -391,7 +391,7 @@ impl WorkspaceWindow {
             .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
                 "时间按修改日期。点击按键再按新组合，退格清空，Esc 取消。",
             )));
-        // 只改新标签的默认排布。三个分段共用渲染和动画，点击仍经过设置继承逻辑。
+        // 只改新标签的默认排布。分段共用渲染和动画，点击仍经过设置继承逻辑。
         let mut margin = Some(fit_margin);
         let options = [
             (tr("图片底栏"), [tr("悬浮"), tr("经典")], p.classic_bar),
@@ -405,16 +405,22 @@ impl WorkspaceWindow {
                 [tr("左 → 右"), tr("右 → 左")],
                 p.order == SpreadOrder::RightToLeft,
             ),
+            (
+                tr("看图时按 Esc"),
+                [tr("关标签，最后一个关窗"), tr("直接关闭窗口")],
+                p.escape_action == config::EscapeAction::CloseWindow,
+            ),
         ];
         for (i, (title, labels, second)) in options.into_iter().enumerate() {
             let phase = self.ui.image_choices[i].value();
-            let mut segment = overlays::fixed_segment(96., phase, t);
+            let width = if i == 3 { 192. } else { 96. };
+            let mut segment = overlays::fixed_segment(width, phase, t);
             for (k, label) in labels.into_iter().enumerate() {
                 let on = second == (k == 1);
                 segment = segment.child(
                     row()
                         .id(("picture-pref", i * 2 + k))
-                        .w(px(96.))
+                        .w(px(width))
                         .h(px(28.))
                         .flex_none()
                         .justify_center()
@@ -437,6 +443,12 @@ impl WorkspaceWindow {
                                             p.layout =
                                                 [PageLayoutMode::Single, PageLayoutMode::Double][k]
                                         }
+                                        3 => {
+                                            p.escape_action = [
+                                                config::EscapeAction::CloseTabOrWindow,
+                                                config::EscapeAction::CloseWindow,
+                                            ][k]
+                                        }
                                         _ => {
                                             p.order =
                                                 [SpreadOrder::LeftToRight, SpreadOrder::RightToLeft]
@@ -447,7 +459,25 @@ impl WorkspaceWindow {
                         }),
                 );
             }
-            card = card.child(row().justify_between().child(title).child(segment));
+            card = card.child(
+                row().justify_between().flex_wrap().child(title).child(
+                    row()
+                        .gap_1()
+                        .when(
+                            i == 3 && live && app(cx).routing.scope(self.entity_id).is_some(),
+                            |r| r.child(Self::inherit_button("pictures.escape_action", cx)),
+                        )
+                        .child(segment),
+                ),
+            );
+            if i == 3 {
+                card = card.child(
+                    div()
+                        .text_color(t.muted)
+                        .text_size(ui_size(12.))
+                        .child(tr("关闭窗口时仍会检查未保存内容，并遵循关闭到托盘设置")),
+                );
+            }
             if i == 0 {
                 card = card.children(margin.take());
             }
@@ -546,7 +576,9 @@ impl WorkspaceWindow {
         card.child(self.color_controls(cx))
     }
     pub(crate) fn floating_picture_hud(&self, id: TabId, width: f32, cx: &Cx) -> Div {
-        let inset = if self.split.is_some() {
+        let inset = if self.app_fullscreen() {
+            0.
+        } else if self.split.is_some() {
             pic(cx, id).layer_width(width, false)
         } else {
             self.chrome.reader.layers
@@ -566,7 +598,7 @@ impl WorkspaceWindow {
         let p = pic(cx, id);
         let t = theme(cx);
         let span = width;
-        let classic = p.prefs.classic_bar;
+        let classic = !self.app_fullscreen() && p.prefs.classic_bar;
         let n = p.files.len();
         let indicated = p.indicator();
         let r = indicated as f32 / n.saturating_sub(1).max(1) as f32;
@@ -757,7 +789,7 @@ impl WorkspaceWindow {
         if let Some(action) = status {
             right = right.child(action);
         }
-        if !classic && !compact {
+        if !classic && !compact && !self.app_fullscreen() {
             let pinned = p.prefs.pinned_bar;
             right = right.child(button(
                 if pinned { "padlock" } else { "unlocked" },

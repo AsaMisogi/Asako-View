@@ -329,7 +329,8 @@ impl WorkspaceWindow {
         let immersive = self.immersive_view(cx);
         let tiny = width < 260. || height < 180.;
         let toolbar = if !tiny && self.toolbar_allowed(cx) {
-            self.pdf_toolbar_height(cx).unwrap_or(42. * bars)
+            self.pdf_toolbar_height(cx)
+                .unwrap_or(42. * bars * self.toolbar_progress(target, cx))
         } else {
             0.
         };
@@ -426,7 +427,7 @@ impl WorkspaceWindow {
                     spec.bottom = 54. * hud * p.bar_fraction(target);
                 }
             } else if tab(cx, id).flow().is_some() {
-                spec.bottom = 55. * hud;
+                spec.bottom = 55. * hud * self.native_progress(id, target, cx);
             } else {
                 (spec.top, spec.bottom) = self.deck_insets(id, cx);
             }

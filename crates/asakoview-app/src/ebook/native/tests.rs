@@ -944,6 +944,8 @@ fn split_rails_roundtrip() -> Result<()> {
             })
         };
         assert_eq!(widths(cx)?, [86., 108.]);
+        crate::window::native_tests::immersive::paper_edges(reader, cx, paper, flow).await?;
+        redraw(cx)?;
         let outer = |cx: &mut gpui::AsyncApp| {
             reader.update(cx, |v, w, cx| {
                 let s = v.split.as_ref().unwrap();

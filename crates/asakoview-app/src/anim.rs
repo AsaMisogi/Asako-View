@@ -321,7 +321,7 @@ pub struct Ui {
     pub segment: Tween,
     // 页面布局弹层和设置使用独立进度，不把当前书的单双页写进新文档默认值。
     pub page_choices: [Tween; 3],
-    pub image_choices: [Tween; 3],
+    pub image_choices: [Tween; 4],
     pub ebook_choice: Tween,
     pub appearance: Tween,
     pub studio_face: Tween,
@@ -401,6 +401,10 @@ impl Ui {
                 update(Cmd::Wrap, c.source_word_wrap);
                 update(Cmd::LineNumbers, c.reading_line_numbers);
                 update(Cmd::MarkdownLimitImages, c.markdown_limit_images);
+                update(
+                    Cmd::Prefer(Preference::FullscreenHover),
+                    c.fullscreen_bottom_bar_hover,
+                );
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
                 update(
                     Cmd::Prefer(Preference::OutlineTicks),
@@ -534,6 +538,7 @@ impl WorkspaceWindow {
             c.pictures.classic_bar,
             c.pictures.layout == PageLayoutMode::Double,
             c.pictures.order == SpreadOrder::RightToLeft,
+            c.pictures.escape_action == config::EscapeAction::CloseWindow,
         ];
         // 弹层第一次出现即就位，避免将默认排布与当前文档之间的差异误演成一次点击。
         let settings = self.modal == Modal::Settings && self.settings_page == SettingsPage::Reading;

@@ -118,14 +118,18 @@ impl WorkspaceWindow {
             || app(cx).blocked()
             || (!app(cx).isolated() && !w.is_window_active())
             || picture.is_none_or(|p| p.editor.active());
-        let hide_strip = !self.hud_visible(cx)
-            || picture.is_none_or(|p| {
-                if p.prefs.classic_bar {
-                    p.bar_folded
-                } else {
-                    id.is_some_and(|id| self.hud_for(id).dismissed)
-                }
-            });
+        let hide_strip = if self.app_fullscreen() {
+            !id.is_some_and(|i| self.hud_interactive(i, cx))
+        } else {
+            !self.hud_visible(cx)
+                || picture.is_none_or(|p| {
+                    if p.prefs.classic_bar {
+                        p.bar_folded
+                    } else {
+                        id.is_some_and(|id| self.hud_for(id).dismissed)
+                    }
+                })
+        };
         let pressed = match self.drag {
             Some(Drag::Picture(Grab::Strip(tab, revision))) => {
                 if blocked

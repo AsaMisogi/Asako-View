@@ -64,6 +64,7 @@ fn fixture(path: &Path, version: u32, settings: &str, notes: &str, extra: &[&str
         app_version: "0.5.0".into(),
         exported_at_unix: 1,
         annotation_books: 0,
+        flow_books: None,
         plugin_files: extra.len(),
     };
     for (name, s) in [
@@ -220,10 +221,58 @@ fn restore_previous_files_if_directory_commit_fails() -> Result<()> {
         fs::write(stage.path().join(name), "new")?;
     }
     fs::create_dir(dir.path().join(PLUGINS))?;
+    for (dir, value) in [(dir.path(), "old"), (stage.path(), "new")] {
+        fs::create_dir(dir.join(FLOW))?;
+        fs::write(dir.join(FLOW).join("a.toml"), value)?;
+    }
     assert!(install(dir.path(), stage.path()).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(FLOW).join("a.toml"))?,
+        "old"
+    );
     assert!(dir.path().join(PLUGINS).is_dir());
     for name in [SETTINGS, NOTES] {
         assert_eq!(fs::read_to_string(dir.path().join(name))?, "old");
     }
+    Ok(())
+}
+
+#[test]
+fn flow_library_snapshot_legacy_and_manifest_validation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let key = root.join("first.epub");
+    let base = Book::empty(&key, (1, 2));
+    let mut b = base.clone();
+    b.marks
+        .push(crate::flow::Mark::capture("文字", 0..3, 1, crate::flow::Kind::Note, 22).unwrap());
+    b.save(root, &base)?;
+    let zip = root.join("new.zip");
+    assert_eq!(export_from(root, &zip, false)?.flow_books, Some(1));
+    let legacy = root.join("old.zip");
+    fixture(
+        &legacy,
+        1,
+        &toml::to_string(&AppConfig::default())?,
+        &toml::to_string(&Notebook::default())?,
+        &[],
+    )?;
+    import_into(root, &legacy)?;
+    assert_eq!(Book::load(root, &key)?, Some(b.clone()));
+    let mut changed = b.clone();
+    changed.marks[0].note = Some("保留".into());
+    changed.save(root, &b)?;
+    let restored = import_into(root, &zip)?;
+    assert_eq!(Book::load(root, &key)?, Some(b));
+    import_into(root, &restored.rollback_path)?;
+    assert_eq!(Book::load(root, &key)?, Some(changed));
+    fixture(
+        &legacy,
+        1,
+        &toml::to_string(&AppConfig::default())?,
+        &toml::to_string(&Notebook::default())?,
+        &["flow-notes/other.toml"],
+    )?;
+    assert!(inspect_backup(&legacy).is_err());
     Ok(())
 }

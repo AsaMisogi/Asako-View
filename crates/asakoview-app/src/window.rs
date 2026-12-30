@@ -7,6 +7,7 @@ use gpui::{
 use input::Field;
 pub(crate) mod fullscreen;
 mod placement;
+mod reading_bars;
 // GPUI 消息循环在同一进程只能启动一次；独立真窗场景通过 --ignored 单独运行。
 #[cfg(all(test, windows))]
 pub(crate) mod native_tests;
@@ -44,6 +45,7 @@ pub enum Preference {
     PictureCover,
     RotationZoom,
     FileZoom,
+    FullscreenHover,
     FitMargin,
     HoverThumbnail,
     RememberZoom,
@@ -133,6 +135,11 @@ impl Preference {
                 name,
                 "pictures.hover_thumbnail",
                 !c.pictures.hover_thumbnail,
+            )?,
+            Self::FullscreenHover => a.config.set_leaf(
+                name,
+                "fullscreen_bottom_bar_hover",
+                !c.fullscreen_bottom_bar_hover,
             )?,
             Self::FitMargin => {
                 // 只覆盖留白这一项；母版上的变更由 set_leaf 同步给仍跟随它的所有窗口。
@@ -321,6 +328,7 @@ mod tests {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
+    Flow(flow_notes::Action),
     ToggleVerticalTabs,
     Print,
     Shortcuts,
@@ -481,6 +489,7 @@ impl Cmd {
             Mode => c.dual_mode,
             Font(_) => c.font_scale,
             Encoding(_) => c.editable && c.text_encoding,
+            Flow(_) => false, // 只由原生标签判定，不继承画布能力。
             SaveText(_) | Cut | Paste => c.editable,
             SaveAs | ExportDocument => true, // 只读文件同样可以输出副本。
             Cmd::Undo(_) => c.editable || c.canvas_annotations,
@@ -516,6 +525,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    FlowNote(TabId),
     Export,
     Rename,
     AllTabs,
@@ -720,6 +730,8 @@ pub struct WorkspaceWindow {
     pub settings_only: bool,
     window_placement: placement::Placement,
     pub(crate) fullscreen: fullscreen::Fullscreen,
+    pub(crate) toolbar_folded: bool,
+    pub(crate) reading_bars: reading_bars::ReadingBars,
     pub entity_id: gpui::EntityId,
     pub load_epoch: u64,
     pub parked: bool,
@@ -1330,6 +1342,8 @@ fn build_view(
             settings_only,
             window_placement: Default::default(),
             fullscreen: Default::default(),
+            toolbar_folded: false,
+            reading_bars: Default::default(),
             entity_id: entity,
             load_epoch: 0,
             parked: false,
@@ -1867,11 +1881,11 @@ impl WorkspaceWindow {
                 if native || !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation)) {
                     let key = file_key(&path);
                     let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
-                    let share=|cx:&App|app(cx).shared(&key).filter(|s|{
+                    let share=|cx:&App|app(cx).sessions.values().filter_map(TabEntry::text).map(|s|s.file.clone()).find(|s|{
                         let f = s.borrow();
                         // 同一路径可能已经以常规富视图打开。强制试读不能借用它越过
                         // 纯文本边界，常规打开也不能继承试读实例的受限路由。
-                        f.native_ebook() == native && f.block.is_none() && block.is_none()
+                        f.path.is_some() && f.key==key && f.native_ebook() == native && f.block.is_none() && block.is_none()
                             && (kind.is_none() || forced.is_some())==f.forced_text
                     });
                     let Ok((shared, fallback, cache)) = cx.update(|_, cx| {
@@ -1891,7 +1905,7 @@ impl WorkspaceWindow {
                             }
                             if native {
                                 let dir = cache.ok_or_else(|| anyhow::anyhow!(tr("无法创建电子书阅读副本")))?;
-                                TextFile::book(path, &dir.join("books")).map(Some)
+                                TextFile::book_at(path, &dir.join("books"),&dir).map(Some)
                             } else if kind.is_none() || forced.is_some(){
                                 if let Some(mode)=block {TextFile::open_block(path,mode).map(Some)}else{TextFile::try_text(path,None).map(Some)}
                             }else{
@@ -2166,6 +2180,8 @@ impl WorkspaceWindow {
         }
         self.blur_search(w, cx);
         if self.nav.reading() != Some(id) {
+            self.cancel_flow_brush();
+            self.cancel_previous_reader();
             self.canvas_clicks = Default::default();
         }
         self.extensions.immersive = None;
@@ -2205,6 +2221,7 @@ impl WorkspaceWindow {
         if tab(cx, id).picture().is_none()
             && !(self.drawer == tree::DRAWER
                 && (tab(cx, id).path().is_some() || self.folder_home(cx).is_some()))
+            && !(self.drawer == 2 && tab(cx, id).flow_annotations())
             && !Cmd::Drawer(self.drawer).supported(caps)
         {
             if let Some(i) = (0..3).find(|&i| Cmd::Drawer(i).supported(caps)) {
@@ -2219,6 +2236,7 @@ impl WorkspaceWindow {
         }
         if self.modal == Modal::None {
             self.restore_note(id, cx);
+            self.restore_flow_draft(id, cx);
         }
         self.reveal = true;
         self.list_page = None;
@@ -2436,6 +2454,17 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if matches!(cmd, Cmd::Flow(_) | Cmd::Undo(_) | Cmd::Drawer(2))
+            && self
+                .nav
+                .reading()
+                .is_some_and(|id| tab(cx, id).flow_annotations())
+        {
+            return true;
+        }
+        if matches!(cmd, Cmd::Flow(_)) {
+            return false;
+        }
         if matches!(cmd, Cmd::BookStep(_) | Cmd::Go) {
             if self.opening.visible() {
                 return false;
@@ -2814,6 +2843,24 @@ impl WorkspaceWindow {
         {
             return;
         }
+        if self
+            .nav
+            .reading()
+            .is_some_and(|id| tab(cx, id).flow_annotations())
+        {
+            if matches!(cmd, Flow(_) | Undo(_)) {
+                return self.flow_action(cmd, w, cx);
+            }
+            if cmd == SwitchBook {
+                let id = self.nav.reading().unwrap();
+                if tab(cx, id).flow_dirty() {
+                    return self.protect_flow(id, w, cx);
+                }
+                if !self.flush_flow(cx) {
+                    return;
+                }
+            }
+        }
         if self.pdf_command(cmd, w, cx) {
             return;
         }
@@ -3148,8 +3195,15 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            BarsToggle if self.toggle_view_bars(cx) => {}
+            BarsToggle if self.toggle_view_bars(cx) => {
+                if !self.bars_collapsed(cx) {
+                    self.toolbar_folded = false;
+                }
+            }
             BarsToggle => {
+                if self.bars_collapsed(cx) {
+                    self.toolbar_folded = false;
+                }
                 set_pref_leaf(cx, "bars_collapsed", !prefs(cx).bars_collapsed);
                 app(cx).save();
                 if self.hud_visible(cx) {
@@ -3486,6 +3540,7 @@ impl WorkspaceWindow {
                     let msg = if matches!(
                         pref,
                         Preference::Language(_)
+                            | Preference::FullscreenHover
                             | Preference::FitMargin
                             | Preference::RememberZoom
                             | Preference::BoundaryHint
@@ -3606,6 +3661,15 @@ impl WorkspaceWindow {
                     s.toggle(cmd == StackPanes);
                 }
             }
+            DismissHud if self.app_fullscreen() => self.hide_reading_tools(cx),
+            DismissHud
+                if self
+                    .nav
+                    .reading()
+                    .is_some_and(|i| tab(cx, i).book_position().is_some()) =>
+            {
+                self.fold_native(cx)
+            }
             DismissHud => self.dismiss_hud(),
             Presets => self.modal = Modal::Presets,
             NextHit(back) => {
@@ -3641,6 +3705,15 @@ impl WorkspaceWindow {
                     }
                 }
             }
+            // 右键解除临时折叠不写配置，也不把工作区继承值变成显式覆盖。
+            Toolbar(v)
+                if old != Modal::Settings
+                    && self.toolbar_folded
+                    && v == prefs(cx).toolbar
+                    && v.visible(self.clean && !self.nav.home) =>
+            {
+                self.toolbar_folded = false;
+            }
             Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
             | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | FollowSystemTheme
             | ThemeMode(_) | SetPaper(_) | Toolbar(_) | Hud(_) => {
@@ -3649,7 +3722,10 @@ impl WorkspaceWindow {
                 let previous = a.config.clone();
                 let c = previous.prefs(scope);
                 let result = match cmd {
-                    Toolbar(v) => a.config.set_leaf(scope, "toolbar", v),
+                    Toolbar(v) => {
+                        self.toolbar_folded = false;
+                        a.config.set_leaf(scope, "toolbar", v)
+                    }
                     Hud(v) => a.config.set_leaf(scope, "hud", v),
                     AutoHud => a.config.set_leaf(
                         scope,
@@ -3827,6 +3903,7 @@ impl WorkspaceWindow {
     }
 
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_reading_click();
         if app(cx).blocked() {
             return;
         }
@@ -3920,6 +3997,26 @@ impl WorkspaceWindow {
                 self.cancel_close(cx);
             } else if key == "enter" && !e.is_held {
                 self.confirm_close(true, w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(self.modal, Modal::FlowNote(_)) && self.field.is_composing() {
+            return;
+        }
+        if key == "s"
+            && !shift
+            && k.modifiers.control
+            && !k.modifiers.alt
+            && self.brush.is_none()
+            && matches!(self.modal, Modal::None | Modal::FlowNote(_))
+            && self.nav.reading().is_some_and(|id| {
+                tab(cx, id).flow_annotations()
+                    && (self.modal == Modal::FlowNote(id) || tab(cx, id).flow_dirty())
+            })
+        {
+            if !e.is_held {
+                self.act(Flow(flow_notes::Action::Save), w, cx);
             }
             cx.stop_propagation();
             return;
@@ -4342,6 +4439,7 @@ impl Render for WorkspaceWindow {
             }
             self.sample_picture_bar(&mut frame, cx);
             self.sync_fullscreen(w, cx);
+            self.sample_reading_bars(&mut frame, cx);
             self.arrange_chrome(w, cx);
             #[cfg(windows)]
             frame::reset_title_buttons(w);
@@ -4371,15 +4469,17 @@ impl Render for WorkspaceWindow {
             .text_color(t.ink)
             .when(!self.frame.transparent, |r| r.bg(t.canvas))
             .track_focus(&self.focus)
-            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+            .on_mouse_exit(cx.listener(|this, _, w, cx| {
                 this.ui.icons.get_mut().leave();
                 this.tracks.leave();
                 this.fullscreen_pointer(None, cx);
+                this.reading_pointer(None, w, cx);
                 this.hud_exit(cx);
                 cx.notify();
             }))
             // 捕获先清空表格焦点，只有真正命中的单元格会在冒泡阶段重新取得它。
             .capture_any_mouse_down(cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                this.capture_reading_press(e, cx);
                 this.outside_search(e.position, w, cx);
                 if this.modal == Modal::None {
                     this.tree_focus = None;
@@ -4391,6 +4491,7 @@ impl Render for WorkspaceWindow {
                 }
             }))
             .capture_pinch(cx.listener(|this, e: &gpui::PinchEvent, w, cx| {
+                this.cancel_reading_click();
                 if cfg!(windows) && this.frame.bare && this.modal == Modal::None {
                     if e.phase == gpui::TouchPhase::Moved {
                         this.paper_scale(w, 1. + f64::from(e.delta), Some(e.position));
@@ -4514,9 +4615,10 @@ impl Render for WorkspaceWindow {
                                 .bottom_0()
                                 .opacity((b.h / 42.).min(1.)),
                         )
-                        .when(!self.bars_live(cx), |d| {
-                            d.child(div().absolute().inset_0().occlude())
-                        }),
+                        .when(
+                            !self.bars_live(cx) || self.toolbar_progress(true, cx) == 0.,
+                            |d| d.child(div().absolute().inset_0().occlude()),
+                        ),
                 );
             }
             if let Some(preview) = self.book_preview(cx) {
@@ -4535,7 +4637,9 @@ impl Render for WorkspaceWindow {
                     } else {
                         root =
                             root.child(host.host().child(self.picture_body(id, w, cx, &mut frame)));
-                        if self.split.is_none() && !prefs(cx).pictures.classic_bar {
+                        if self.split.is_none()
+                            && (self.app_fullscreen() || !prefs(cx).pictures.classic_bar)
+                        {
                             let p = tab(cx, id).picture().unwrap();
                             let first = self.hud_state.page.is_none();
                             if !p.slides.playing {
@@ -4685,6 +4789,7 @@ impl Render for WorkspaceWindow {
                 );
             }
             root = root.children(side_view).children(self.extension_bar(cx));
+            root = root.children(self.reading_overlays(w, cx));
             if let Some(panel) = self.find_panel(w, cx) {
                 root = root.child(panel);
             }

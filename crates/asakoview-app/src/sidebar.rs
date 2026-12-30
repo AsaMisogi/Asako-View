@@ -290,8 +290,32 @@ impl WorkspaceWindow {
             .h_full()
             .bg(t.chrome)
             .border_r_1()
-            .border_color(t.line)
-            .child(
+            .border_color(t.line);
+        if entry.flow_annotations() {
+            let s = entry.text().unwrap();
+            let n = s
+                .file
+                .borrow()
+                .flow_notes
+                .as_ref()
+                .unwrap()
+                .book
+                .marks
+                .len();
+            let marks = self.drawer == 2;
+            let tabs = row()
+                .px_3()
+                .h(px(52.))
+                .gap_1()
+                .flex_none()
+                .child(self.text_chip(tr("目录"), Cmd::Drawer(0), !marks, cx))
+                .child(self.text_chip(format!("{} · {n}", tr("标注")), Cmd::Drawer(2), marks, cx));
+            panel = panel.child(tabs);
+            if marks {
+                return panel.child(self.flow_list(id, n, cx));
+            }
+        } else {
+            panel = panel.child(
                 row()
                     .px_4()
                     .h(px(52.))
@@ -301,6 +325,7 @@ impl WorkspaceWindow {
                     .child(div().flex_1())
                     .child(mono(cx).text_color(t.muted).child(count.to_string())),
             );
+        }
         if count == 0 {
             return panel.child(
                 div()

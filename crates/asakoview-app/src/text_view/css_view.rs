@@ -470,6 +470,7 @@ impl WorkspaceWindow {
                         // 相同“复制”按钮在每条变量上都会出现；行号参与 GPUI 状态及无障碍节点身份。
                         let mut line = row()
                             .id(("css-row", i))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .w_full()
                             .px_2()
                             .gap_2()
@@ -502,7 +503,18 @@ impl WorkspaceWindow {
         .flex_1()
         .min_h_0()
         .w_full();
-        body = body.child(list.bg(reading.surface).text_color(reading.ink));
+        body = body.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, e, _, cx| v.reading_press(id, e, cx)),
+                )
+                .child(list.bg(reading.surface).text_color(reading.ink)),
+        );
         if panel == Panel::Colors
             && let Some(swatch) = doc.palette.get(s.css.selected)
         {

@@ -1,6 +1,10 @@
 //! 用户数据和 v1 备份。调用方应先刷完后台写队列，并在恢复期间暂停写入。
 //! ZIP 只描述本机设置、笔记与用户插件，不递归收录书籍、内置插件或备份历史。
-use crate::{annotation::Notebook, config::AppConfig};
+use crate::{
+    annotation::Notebook,
+    config::AppConfig,
+    flow::{Book, DIR as FLOW},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +58,9 @@ pub struct BackupManifest {
     pub app_version: String,
     pub exported_at_unix: u64,
     pub annotation_books: usize,
+    /// None 为旧包：不替换本机流式笔记；Some(0) 表示明确备份了空库。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_books: Option<usize>,
     pub plugin_files: usize,
 }
 
@@ -108,7 +115,7 @@ pub fn import_backup(source: &Path) -> Result<ImportResult> {
 
 // Windows 下联接点不一定是 symlink。整棵用户插件树都不能跟随重解析点，
 // 否则导出可能把其他目录打包，恢复时也可能把数据交给旧插件留下的链接。
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     let m = match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -174,9 +181,17 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         ensure!(
             !matches!(
                 leaf.trim_end_matches(['.', ' ']),
-                SETTINGS | NOTES | PLUGINS | "backups" | ".asakoview.lock"
+                SETTINGS | NOTES | PLUGINS | FLOW | "backups" | ".asakoview.lock"
             ),
             "不能覆盖用户数据文件"
+        );
+    }
+    let flow = root.join(FLOW);
+    let has_flow = metadata(&flow)?.is_some();
+    if has_flow {
+        ensure!(
+            !dir.canonicalize()?.starts_with(flow.canonicalize()?),
+            crate::FileIssue::BackupManifest
         );
     }
     let plugins = root.join(PLUGINS);
@@ -195,6 +210,7 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         annotation_books: 0,
+        flow_books: Some(0),
         plugin_files: 0,
     };
     for name in [SETTINGS, NOTES] {
@@ -224,6 +240,30 @@ fn export_from(root: &Path, destination: &Path, snapshot: bool) -> Result<Backup
         dirs.push((plugins, PLUGINS.to_owned()));
     }
     let mut entries = 3;
+    if has_flow {
+        for item in fs::read_dir(&flow)? {
+            let path = item?.path();
+            let m = metadata(&path)?.context(crate::FileIssue::BackupManifest)?;
+            if path.extension().is_none_or(|s| s != "toml") {
+                continue;
+            }
+            entries += 1;
+            ensure!(entries <= MAX_ENTRIES, crate::FileIssue::BackupEntries);
+            ensure!(m.len() <= remaining, crate::FileIssue::BackupSize);
+            let leaf = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context(crate::FileIssue::BackupManifest)?;
+            let source = fs::read_to_string(&path)?;
+            Book::parse(leaf, &source).context(crate::FileIssue::BackupManifest)?;
+            remaining = remaining
+                .checked_sub(source.len() as u64)
+                .context(crate::FileIssue::BackupSize)?;
+            zip.start_file(format!("{FLOW}/{leaf}"), options())?;
+            zip.write_all(source.as_bytes())?;
+            *manifest.flow_books.as_mut().unwrap() += 1;
+        }
+    }
     while let Some((dir, prefix)) = dirs.pop() {
         for item in fs::read_dir(dir)? {
             entries += 1;
@@ -274,6 +314,7 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
     let mut remaining = MAX_BYTES;
     let (mut manifest, mut config, mut notebook) = (None, None, None);
     let mut count = 0;
+    let mut flow_count = 0;
     if let Some(root) = stage {
         fs::create_dir(root.join(PLUGINS))?;
     }
@@ -320,7 +361,7 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
             continue;
         }
         ensure!(
-            matches!(name.as_str(), MANIFEST | SETTINGS | NOTES),
+            matches!(name.as_str(), MANIFEST | SETTINGS | NOTES) || name.starts_with("flow-notes/"),
             "未知备份文件：{name}"
         );
         let mut s = String::new();
@@ -341,7 +382,15 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
                 continue;
             }
             SETTINGS => config = Some(toml::from_str::<AppConfig>(&s).context(SETTINGS)?),
-            _ => notebook = Some(toml::from_str::<Notebook>(&s).context(NOTES)?),
+            NOTES => notebook = Some(toml::from_str::<Notebook>(&s).context(NOTES)?),
+            _ => {
+                Book::parse(name.strip_prefix("flow-notes/").unwrap(), &s)
+                    .context(crate::FileIssue::BackupManifest)?;
+                if let Some(root) = stage {
+                    fs::create_dir_all(root.join(FLOW))?;
+                }
+                flow_count += 1;
+            }
         }
         if let Some(root) = stage {
             let mut f = File::create_new(root.join(name))?;
@@ -368,9 +417,16 @@ fn unpack(path: &Path, stage: Option<&Path>) -> Result<(BackupManifest, AppConfi
         .context("缺少 annotations.toml")
         .context(crate::FileIssue::BackupManifest)?;
     ensure!(
-        m.plugin_files == count && m.annotation_books == notes.books.len(),
+        m.plugin_files == count
+            && m.annotation_books == notes.books.len()
+            && m.flow_books.unwrap_or(0) == flow_count,
         crate::FileIssue::BackupManifest
     );
+    if let Some(root) = stage
+        && m.flow_books.is_some()
+    {
+        fs::create_dir_all(root.join(FLOW))?;
+    }
     Ok((
         m,
         config
@@ -438,11 +494,14 @@ fn install(root: &Path, stage: &Path) -> Result<()> {
     fs::create_dir(&old)?;
     let mut changed = vec![];
     let result = (|| -> Result<()> {
-        for name in [SETTINGS, NOTES, PLUGINS] {
+        for name in [SETTINGS, NOTES, FLOW, PLUGINS] {
+            if name == FLOW && !stage.join(FLOW).try_exists()? {
+                continue;
+            }
             let dest = root.join(name);
             let existed = metadata(&dest)?.is_some();
             if existed {
-                if name == PLUGINS {
+                if matches!(name, PLUGINS | FLOW) {
                     fs::rename(&dest, old.join(name))?;
                 } else {
                     fs::copy(&dest, old.join(name))?;
@@ -458,7 +517,13 @@ fn install(root: &Path, stage: &Path) -> Result<()> {
         for (name, existed) in changed.into_iter().rev() {
             let dest = root.join(name);
             let restore = if existed {
-                fs::rename(old.join(name), dest)
+                // Windows 不能用 rename 覆盖已安装的非空目录，先将新库移回暂存区。
+                if dest.is_dir() {
+                    fs::rename(&dest, stage.join(name))
+                        .and_then(|_| fs::rename(old.join(name), dest))
+                } else {
+                    fs::rename(old.join(name), dest)
+                }
             } else if dest.is_dir() {
                 fs::remove_dir_all(dest)
             } else if dest.exists() {

@@ -484,6 +484,7 @@ pub struct AppState {
     pub tray: Option<tray::Tray>,
     pub mods: mods::Mods,
     pub notes: annotations::Notes,
+    pub flow_writer: flow_notes::Writer,
     pub config: AppConfig,
     /// GPUI 窗口的系统外观只缓存在内存；设置与备份保存用户偏好，不保存今天的明暗。
     pub system_appearance: gpui::WindowAppearance,
@@ -626,6 +627,7 @@ impl AppState {
             tray: None,
             mods: Default::default(),
             notes,
+            flow_writer: Default::default(),
             writer,
             warning,
             settings_error: None,
@@ -754,10 +756,13 @@ impl AppState {
     pub fn pause_writers(&mut self) -> impl FnOnce() -> anyhow::Result<()> + Send + use<> {
         let settings = self.pause_settings();
         let notes = self.notes.pause();
+        let flow = self.flow_writer.barrier();
         self.backup_busy = true;
         move || {
             let side = notes();
+            let books = flow();
             settings()?;
+            books?;
             side
         }
     }
@@ -947,6 +952,7 @@ impl AppState {
         a.flush_settings();
         drop(a.writer.take());
         a.notes.shutdown();
+        let _ = a.flow_writer.flush();
     }
     /// 输入时只移动截止时间，不在滚轮事件里克隆整份配置（包含历史记录）。
     /// 一次手势只挂一个计时器，停手 150ms 后存最新位置；不停滚动时每秒留一次

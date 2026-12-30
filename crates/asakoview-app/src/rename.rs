@@ -132,6 +132,9 @@ fn remap_sessions(a: &mut AppState, key: &Path, new: &Path) {
                     }
                     f.path = Some(new.into());
                     f.key = next.clone();
+                    if let Some(notes) = &mut f.flow_notes {
+                        notes.rename(&next)
+                    }
                 }
                 let web = shared.contains(&ptr)
                     && matches!(f.rich, RichViewKind::Html | RichViewKind::Css);
@@ -178,6 +181,28 @@ fn apply(d: &Draft, name: &str, cx: &mut App) -> Result<(), &'static str> {
         });
     if busy {
         return Err(tr("请先完成保存、导出或对比操作"));
+    }
+    let flow_root = a
+        .data_dir
+        .clone()
+        .filter(|_| DocumentKind::from_path(old) == Some(DocumentKind::Epub));
+    if let Some(root) = &flow_root {
+        if a.sessions
+            .values()
+            .any(|e| e.flow_dirty() && e.path().is_some_and(|p| file_key(&p) == key))
+        {
+            return Err(tr("请先保存或放弃电子书备注草稿"));
+        }
+        a.flow_writer.flush().map_err(|_| tr("本地标注未保存"))?;
+        if key != next
+            && root
+                .join(flow::DIR)
+                .join(flow::filename(&next))
+                .try_exists()
+                .unwrap_or(true)
+        {
+            return Err(tr("目标名称已被打开的文件或已有批注占用"));
+        }
     }
     let note = a.notes.book_key(&key);
     if key != next
@@ -229,6 +254,11 @@ fn apply(d: &Draft, name: &str, cx: &mut App) -> Result<(), &'static str> {
             return Err(e.into());
         }
         Ok(())
+    };
+    let (old_key, new_key) = (key.clone(), next.clone());
+    let commit = move || match &flow_root {
+        Some(root) => flow::rename(root, &old_key, &new_key, &commit),
+        None => commit(),
     };
     picture::prepare_move(&key, cx);
     let result = if books.is_empty() {

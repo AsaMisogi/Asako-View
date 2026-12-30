@@ -864,6 +864,35 @@ fn obsidian_legacy_inheritance_and_read_only_fallback() -> Result<()> {
 }
 
 #[test]
+fn fullscreen_hover_and_picture_escape_are_independent() -> Result<()> {
+    use EscapeAction::*;
+    let mut c: AppConfig =
+        toml::from_str("[[workspaces]]\nname='画册'\npaths=[]\n[workspaces.prefs]")?;
+    let scope = Some("画册");
+    let hover = "fullscreen_bottom_bar_hover";
+    let escape = "pictures.escape_action";
+    assert!(c.fullscreen_bottom_bar_hover && !picture_only(hover));
+    assert_eq!(c.pictures.escape_action, CloseTabOrWindow);
+    assert!(picture_only(escape));
+    c.set_leaf(None, hover, false)?;
+    c.set_leaf(None, escape, CloseWindow)?;
+    assert!(!c.prefs(scope).fullscreen_bottom_bar_hover);
+    assert_eq!(c.prefs(scope).pictures.escape_action, CloseWindow);
+    c.set_leaf(scope, hover, true)?;
+    c.set_leaf(scope, escape, CloseTabOrWindow)?;
+    let mut c: AppConfig = toml::from_str(&toml::to_string(&c)?)?;
+    assert_eq!(c.prefs(scope).pictures.escape_action, CloseTabOrWindow);
+    c.reset_picture_only(scope)?;
+    assert_eq!(c.prefs(scope).pictures.escape_action, CloseWindow);
+    assert!(c.prefs(scope).fullscreen_bottom_bar_hover);
+    c.clear_override(scope, hover)?;
+    assert!(!c.prefs(scope).fullscreen_bottom_bar_hover);
+    c.reset_picture_only(None)?;
+    assert_eq!(c.pictures.escape_action, CloseTabOrWindow);
+    Ok(())
+}
+
+#[test]
 fn new_reader_preferences_inherit_and_round_trip() -> Result<()> {
     use DoubleClickReturn::*;
     let mut c: AppConfig =

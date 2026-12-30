@@ -1074,10 +1074,25 @@ impl WorkspaceWindow {
             (f.kind != DocumentKind::Workbook && e.position.y >= last.bottom())
                 .then(|| (f.display(s.mode).text().len(), None))
         });
-        let Some((mut pos, link)) = end
-            .or_else(|| entry.text()?.media_at(e.position).map(|p| (p, None)))
-            .or_else(|| entry.flow().unwrap().nearest(e.position))
-        else {
+        let media = entry.text().and_then(|s| s.media_at(e.position));
+        let flow = entry.flow().unwrap();
+        let hit = end
+            .or_else(|| media.map(|p| (p, None)))
+            .or_else(|| flow.nearest(e.position));
+        // 源码与行内编辑的字形、末行下方的续写区都用于定位光标。只有排版外的空白可切栏。
+        if self.app_fullscreen()
+            && flow.range().is_empty()
+            && flow.marked.is_none()
+            && media.is_none()
+            && entry
+                .text()
+                .is_none_or(|s| s.marks.at(e.position).is_empty())
+            && hit.as_ref().is_none_or(|(_, link)| link.is_none())
+            && entry.text().is_none_or(|s| !s.editable() || hit.is_none())
+        {
+            self.reading_press(id, e, cx);
+        }
+        let Some((mut pos, link)) = hit else {
             return;
         };
         let entry = tab_mut(cx, id);
@@ -1165,7 +1180,21 @@ impl WorkspaceWindow {
             return;
         }
         if single && self.release_markdown(id, from, to, w, cx) {
+            self.cancel_reading_click();
             return;
+        }
+        // 链接和脚注优先；只认本帧画过的矩形，不能用 nearest 把行尾空白吸到标注上。
+        if single
+            && !text_view::interaction::dragged(from, to)
+            && let Some(s) = tab(cx, id).text()
+            && s.flow.range().is_empty()
+        {
+            let choices = s.marks.at(from);
+            if !choices.is_empty() {
+                self.cancel_reading_click();
+                self.open_flow_mark(id, choices, to, w, cx);
+                return;
+            }
         }
         if !single {
             // 松手不退出编辑。选区存在时保持原排版，真正替换后再展开新光标所在块。

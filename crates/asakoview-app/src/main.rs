@@ -37,6 +37,7 @@ mod export;
 mod extensions;
 mod favorites;
 mod find;
+mod flow_notes;
 mod flow_rail;
 mod flow_scroll;
 mod font_index;

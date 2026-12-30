@@ -629,6 +629,7 @@ impl WorkspaceWindow {
         {
             return;
         }
+        self.reading_press(id, e, cx);
         let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
         self.pan_samples = Default::default();
@@ -1402,81 +1403,25 @@ impl WorkspaceWindow {
         if classic && folded && open < 0.2 && handle > 0. {
             // 只有可见的 68×26 按钮响应点击；底边其它位置仍是完整画布。
             surface = surface.child(
-                row()
-                    .id(("expand-image-hud", id))
-                    .absolute()
-                    .left(px((sw - 68.) * 0.5))
+                self.expand_handle(id, sw * 0.5, handle, false, cx)
                     .bottom(px(6. + handle * 7.))
-                    .w(px(68.))
-                    .h(px(26.))
-                    .rounded_full()
-                    .justify_center()
-                    .shadow_md()
-                    .border_1()
-                    .border_color(t.line)
-                    .bg(t.elevated)
-                    .cursor_pointer()
-                    .opacity(handle)
-                    .hover(move |s| s.bg(t.soft))
-                    .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
-                    .child(icon("up", 17.).text_color(t.accent))
-                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("展开底栏"))).into())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         pic_mut(cx, id).bar_folded = false;
                         cx.notify();
                     })),
             );
         }
-        if !self.app_fullscreen()
-            && !self.frame.bare
+        if !self.frame.bare
             && sw > 180.
             && sh > 110.
             && pic(cx, id).files.len() > 1
+            && !pic(cx, id).editor.active()
         {
             let rtl = pic(cx, id).right_to_left();
             for left in [true, false] {
-                let forward = left == rtl;
-                let key = if left { "edge-left" } else { "edge-right" };
-                surface = surface.child(
-                    row()
-                        .absolute()
-                        .top(gpui::relative(0.25))
-                        .h(gpui::relative(0.5))
-                        .when(left, |b| b.left_0())
-                        .when(!left, |b| b.right_0())
-                        .w(px(56.))
-                        .justify_center()
-                        .group(key)
-                        .child(
-                            row()
-                                .id((key, id))
-                                .size(px(34.))
-                                .rounded_full()
-                                .justify_center()
-                                // SVG 不继承父级文字色。按压仍用深底，浅色强调色也不会吞掉白箭头。
-                                .bg(rgba(0x111820b8))
-                                .border_1()
-                                .border_color(rgba(0xffffff28))
-                                .opacity(0.)
-                                .group_hover(key, |s| s.opacity(0.92))
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.opacity(1.)
-                                        .bg(rgba(0x111820de))
-                                        .border_color(rgba(0xffffff42))
-                                })
-                                .active(|s| s.bg(rgba(0x080e16f5)).border_color(rgba(0xffffff70)))
-                                .child(
-                                    icon(if left { "prev" } else { "next" }, 19.)
-                                        .text_color(rgb(0xffffff)),
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.act(if forward { Cmd::Next } else { Cmd::Prev }, w, cx)
-                                })),
-                        ),
-                );
+                if self.edge_clear(id, sh, left, cx) {
+                    surface = surface.child(self.picture_edge(id, left, rtl, cx));
+                }
             }
         }
         let mut picture = col()

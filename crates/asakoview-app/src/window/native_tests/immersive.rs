@@ -4,6 +4,11 @@ use crate::test_input::{draw, hover, shortcut};
 use std::cell::Cell;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_ESCAPE};
 
+#[path = "flow_notes.rs"]
+mod flow_regression;
+#[path = "reading.rs"]
+pub(crate) mod reading;
+
 type Reader = WindowHandle<WorkspaceWindow>;
 type Async = gpui::AsyncApp;
 thread_local! {
@@ -443,6 +448,24 @@ fn immersive_webview_roundtrip() -> Result<()> {
         let handle = reader.update(cx, |_, w, _| w.window_handle())?;
         let normal = outer(h)?;
         web_bounds(html, cx).await?;
+        reading::fold_top(reader, cx)?;
+        let x = reader.update(cx, |v, _, _| px(v.chrome.title.w / 2.))?;
+        reading::move_to(reader, cx, point(x, px(37.)))?;
+        until(
+            reader,
+            cx,
+            "普通把手只让位不拦截 Esc",
+            |v, w, cx| {
+                let p = &tab(cx, html).text().unwrap().page;
+                p.live_bounds()
+                    .is_some_and(|b| b.top >= (84. * w.scale_factor()).round() as i32)
+                    && !p.captures_fullscreen_escape()
+                    && v.toolbar_folded
+            },
+        )
+        .await?;
+        reading::tap(reader, cx, point(x, px(62.)))?;
+        ensure!(reader.update(cx, |v, _, _| !v.toolbar_folded)?);
         let dir = tmp.path().join("plugins/test");
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
@@ -508,6 +531,29 @@ document.onfullscreenchange=()=>host.postMessage({type:"view_fullscreen"});
                 until(reader, cx, "悬停避让", |v, w, cx| at(v, w, cx, top)).await?;
             }
             if id == html {
+                let size = reader.update(cx, |_, w, _| w.viewport_size())?;
+                reading::move_to(reader, cx, point(size.width / 2., size.height - px(1.)))?;
+                reading::tap(reader, cx, reading::tools_point()?)?;
+                until(reader, cx, "WebView 四边", |v, w, cx| {
+                    let p = &tab(cx, id).text().unwrap().page;
+                    let px = |x: f32| (x * w.scale_factor()).round() as i32;
+                    v.chrome.title.h == 0.
+                        && v.tools_visible()
+                        && p.captures_fullscreen_escape()
+                        && p.live_bounds().is_some_and(|b| {
+                            b.top == px(42.)
+                                && b.left == px(5.)
+                                && b.right == px(f32::from(size.width) - 5.)
+                                && b.bottom == px(f32::from(size.height) - 80.)
+                        })
+                })
+                .await?;
+                reading::tap(reader, cx, reading::tools_point()?)?;
+                reading::move_to(reader, cx, point(size.width / 2., px(160.)))?;
+                until(reader, cx, "收回网页上下栏", |v, w, cx| {
+                    at(v, w, cx, 5.) && !v.tools_visible()
+                })
+                .await?;
                 cx.update(|cx| tab(cx, id).text().unwrap().page.focus_for_test())?;
             } else {
                 for dom in [true, false, true] {
@@ -586,4 +632,35 @@ document.onfullscreenchange=()=>host.postMessage({type:"view_fullscreen"});
         ensure!(outer(h)? == normal);
         Ok(())
     })
+}
+
+pub(crate) async fn paper_edges(
+    reader: Reader,
+    cx: &mut Async,
+    paper: TabId,
+    book: TabId,
+) -> Result<()> {
+    let before = cx.update(|cx| tab(cx, book).book_position().unwrap().current);
+    key(reader, cx, "ctrl-shift-f11")?;
+    mode(reader, cx, true).await?;
+    let b = reader.update(cx, |v, w, cx| {
+        let mut b = v.split.as_ref().unwrap().viewport(paper).unwrap();
+        b.size.width = px(v.content_width(paper, w, cx));
+        b
+    })?;
+    reading::move_to(reader, cx, point(b.center().x, b.bottom() - px(2.)))?;
+    ensure!(reader.update(cx, |v, _, cx| v.hud_interactive(paper, cx)
+        && v.full_bar_alpha(book) == 0.)?);
+    for (x, page) in [(b.right() - px(28.), 1), (b.left() + px(28.), 0)] {
+        reading::tap(reader, cx, point(x, b.center().y))?;
+        until(reader, cx, "PDF 分栏边缘翻页", |v, _, cx| {
+            v.nav.reading() == Some(paper) && doc(cx, paper).current() == page
+        })
+        .await?;
+    }
+    ensure!(cx.update(|cx| tab(cx, book).book_position().unwrap().current == before));
+    key(reader, cx, "escape")?;
+    mode(reader, cx, false).await?;
+    reader.update(cx, |v, w, cx| v.focus_pane(book, w, cx))?;
+    Ok(())
 }

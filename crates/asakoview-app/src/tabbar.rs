@@ -361,6 +361,12 @@ impl WorkspaceWindow {
                 if grabbing {
                     w.set_window_cursor_style(CursorStyle::ClosedHand);
                 }
+                let gesture = entity.clone();
+                w.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = gesture.update(cx, |v, _| v.cancel_reading_click());
+                    }
+                });
                 let brake = entity.clone();
                 w.on_mouse_event(move |e: &gpui::MouseDownEvent, phase, _, cx| {
                     if phase.capture() {
@@ -380,6 +386,7 @@ impl WorkspaceWindow {
                         return;
                     }
                     let _ = view.update(cx, |this, cx| {
+                        this.reading_move(e);
                         if e.pressed_button.is_none() {
                             this.cancel_interaction(cx);
                             this.fullscreen_pointer(Some(e.position.y), cx);
@@ -456,6 +463,7 @@ impl WorkspaceWindow {
                         return;
                     }
                     let _ = entity.update(cx, |this, cx| {
+                        this.reading_release(e, cx);
                         if this.drag.is_some() && e.button != this.drag_button {
                             return;
                         }
@@ -482,6 +490,9 @@ impl WorkspaceWindow {
                         }
                         if let Drag::Picture(grab) = drag {
                             this.picture_drag(grab, e.position, w, cx);
+                            if this.app_fullscreen() && matches!(grab, picture::Grab::Strip(..)) {
+                                this.reading_pointer(Some(e.position), w, cx);
+                            }
                             cx.notify();
                         }
                         if let Drag::Text(id, start, single) = drag {

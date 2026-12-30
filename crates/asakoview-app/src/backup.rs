@@ -21,6 +21,12 @@ enum Job {
     Export(PathBuf),
     Import(tempfile::NamedTempFile),
 }
+fn annotation_summary(m: &BackupManifest) -> String {
+    match m.flow_books {
+        Some(count) => trf!("分页标注 {} 本 · 流式标注 {} 本", m.annotation_books, count),
+        None => trf!("分页标注 {} 本 · 保留本机流式标注", m.annotation_books),
+    }
+}
 fn inspect(source: PathBuf) -> Result<(Job, String)> {
     // 先校验源文件体积上限，避免误选超大文件时直接拷贝撑爆系统临时盘。
     ensure!(
@@ -46,9 +52,9 @@ fn inspect(source: PathBuf) -> Result<(Job, String)> {
         })
         .count();
     let detail = trf!(
-        "{}\n{} 本书的标注 · {} 个插件（{} 个文件）\n将替换设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。",
+        "{}\n{} · {} 个插件（{} 个文件）\n将用备份替换对应的设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。",
         source.display(),
-        m.annotation_books,
+        annotation_summary(&m),
         packages,
         m.plugin_files
     );
@@ -87,6 +93,9 @@ impl AppState {
         keymap::sync(&self.config);
         self.routing.reconcile(&self.config);
         self.notes = annotations::Notes::restored(r.notebook);
+        if r.manifest.flow_books.is_some() {
+            self.restore_flow();
+        }
         self.invalidate_fonts();
         for entry in self.sessions.values_mut() {
             let c = self.config.prefs(self.routing.scope(entry.owner));
@@ -157,6 +166,9 @@ impl WorkspaceWindow {
         if a.blocked() || !a.writable() {
             return self.notify(tr("数据目录不可写或正在备份，请检查后重试"), cx);
         }
+        if a.sessions.values().any(TabEntry::flow_dirty) {
+            return self.notify(tr("请先保存或放弃电子书备注草稿"), cx);
+        }
         if !a.notes.edits.is_empty()
             || a.mods.loading
             || !a.mods.running.is_empty()
@@ -188,7 +200,7 @@ impl WorkspaceWindow {
                     || v.drag.is_some()
                     || v.closing.is_some()
                     || v.transferring.is_some()
-                    || matches!(v.modal, Modal::Note(_))
+                    || matches!(v.modal, Modal::Note(_) | Modal::FlowNote(_))
                 {
                     return self.notify(tr("请先完成其他窗口的操作或等待文档打开"), cx);
                 }
@@ -256,9 +268,9 @@ impl WorkspaceWindow {
                             tr("已导出备份").to_owned()
                         };
                         trf!(
-                            "{title} · {} 本书的标注 · {} 个插件文件",
+                            "{title} · {} · {} 个插件文件",
                             [title],
-                            m.annotation_books,
+                            annotation_summary(&m),
                             m.plugin_files
                         )
                     }
@@ -372,7 +384,7 @@ mod tests {
         let legacy = path.with_extension("asakobak");
         fs::copy(&path, &legacy)?;
         let (job, summary) = inspect(legacy.clone())?;
-        assert!(summary.contains("1 个插件（2 个文件）"));
+        assert!(summary.contains("分页标注 1 本 · 流式标注 0 本 · 1 个插件（2 个文件）"));
         // 确认后原包被改动，导入仍只能使用刚才展示的内容。
         fs::write(&legacy, "not a zip")?;
         assert!(inspect(legacy).is_err());

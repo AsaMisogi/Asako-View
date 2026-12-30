@@ -98,7 +98,7 @@ AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · 
 系统默认应用 ↗	系統預設應用 ↗	Windows defaults ↗	既定のアプリ ↗
 勾选要注册的格式，随后在 Windows 中确认默认应用。未勾选的格式保持不变。	勾選要註冊的格式，隨後在 Windows 中確認預設應用。未勾選的格式保持不變。	Select formats, then confirm in Windows. Unchecked formats stay unchanged.	形式を選び Windows で確認します。未選択の形式は変更しません。
 隔离模式禁止修改开机启动项	隔離模式禁止修改開機啟動項	Startup changes disabled in isolated mode	隔離モードでは自動起動を変更できません
-{}\n{} 本书的标注 · {} 个插件（{} 个文件）\n将替换设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。	{}\n{} 本書的標註 · {} 個外掛（{} 個檔案）\n將替換設定、標註和使用者外掛。匯入前會在 backups 目錄自動儲存回滾備份。外掛可執行本機命令，請確認來源可信。	{}\nAnnotations in {} books · {} plugins ({} files)\nReplaces settings, annotations and plugins. A recovery copy goes in backups. Plugins can run commands. Only import trusted files.	{}\n{} 冊の注釈 · プラグイン {} 件（{} ファイル）\n設定、注釈、プラグインを置き換え、復元用コピーを backups に保存します。プラグインはコマンドを実行できます。信頼できるファイルのみ読み込んでください。
+{}\n{} · {} 个插件（{} 个文件）\n将用备份替换对应的设置、标注和用户插件。导入前会在 backups 目录自动保存回滚备份。插件可执行本机命令，请确认来源可信。	{}\n{} · {} 個外掛（{} 個檔案）\n將以備份取代對應的設定、標註和使用者外掛。匯入前會在 backups 目錄自動儲存回滾備份。外掛可執行本機命令，請確認來源可信。	{}\n{} · {} plugins ({} files)\nReplaces the settings, annotations and plugins included in this backup. A recovery copy goes in backups. Plugins can run commands. Only import trusted files.	{}\n{} · プラグイン {} 件（{} ファイル）\nバックアップに含まれる設定、注釈、プラグインを置き換え、復元用コピーを backups に保存します。プラグインはコマンドを実行できます。信頼できるファイルのみ読み込んでください。
 同名备份已存在，请指定完整文件名	同名備份已存在，請指定完整檔名	Backup exists. Enter the complete file name.	同じ名前のバックアップがあります。完全なファイル名を指定してください。
 请使用 .asakoviewbak 扩展名	請使用 .asakoviewbak 副檔名	Use the .asakoviewbak extension	拡張子は .asakoviewbak にしてください
 选择 AsakoView 备份	選擇 AsakoView 備份	Select AsakoView backup	バックアップを選択
@@ -113,7 +113,7 @@ AsakoView · {} 文件	AsakoView · {} 檔案	AsakoView · {} file	AsakoView · 
 备份操作失败：{e:#}	備份操作失敗：{e:#}	Backup failed: {e:#}	バックアップ失敗：{e:#}
 已导入，回滚副本已存入 backups	已匯入，回滾副本已存入 backups	Imported. Recovery copy saved in backups	復元しました。復元前のコピーは backups にあります
 已导出备份	已匯出備份	Backup exported	バックアップを保存しました
-{title} · {} 本书的标注 · {} 个插件文件	{title} · {} 本書的標註 · {} 個外掛檔案	{title} · {} annotated books · {} plugin files	{title} · 注釈 {} 冊 · プラグイン {} ファイル
+{title} · {} · {} 个插件文件	{title} · {} · {} 個外掛檔案	{title} · {} · {} plugin files	{title} · {} · プラグイン {} ファイル
 无法访问本地应用目录	無法訪問本地應用目錄	Local app data unavailable	ローカルデータにアクセスできません
 已有不完整的组件目录，请检查后重试	已有不完整的元件目錄，請檢查後重試	An incomplete installation exists. Check the component folder.	不完全なインストールがあります。フォルダーを確認してください。
 下载、校验或安装失败，请重试或从官网下载	下載、校驗或安裝失敗，請重試或從官網下載	Download, verification or setup failed. Retry or use the official site.	ダウンロード、検証またはインストールに失敗しました。再試行するか公式サイトをご利用ください。
@@ -2389,3 +2389,21 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 已读 {}% · 每约 600 个正文字符为一页。点击输入页码或 35% 跳转，滚轮翻页 · Ctrl+G	已讀 {}% · 每約 600 個內文字元為一頁。點擊輸入頁碼或 35% 跳轉，滾輪翻頁 · Ctrl+G	{}% read · About 600 characters per page. Click to enter a page or 35%. Scroll to turn pages · Ctrl+G	{}% 読了 · 本文約 600 文字で 1 ページ。クリックしてページ番号や 35% を入力、ホイールでページ送り · Ctrl+G
 点击输入页码，滚轮翻页|Ctrl+G	點擊輸入頁碼，滾輪翻頁|Ctrl+G	Click to enter a page number, scroll to turn pages|Ctrl+G	クリックでページ番号を入力、ホイールでページ送り|Ctrl+G
 恢复 100%	恢復 100%	Reset to 100%	100% に戻す
+沉浸全屏鼠标靠近底部浮现下方栏	沉浸全螢幕滑鼠靠近底部浮現下方列	Show the bottom bar at the bottom edge in fullscreen	没入型全画面で下端にマウスを移動すると下部バーを表示
+看图时按 Esc	看圖時按 Esc	Esc in image viewer	画像表示中の Esc
+关标签，最后一个关窗	關分頁，最後一個關窗	Last tab closes window	最後のタブでウィンドウも閉じる
+直接关闭窗口	直接關閉視窗	Close window	ウィンドウを閉じる
+关闭窗口时仍会检查未保存内容，并遵循关闭到托盘设置	關閉視窗時仍會檢查未儲存內容，並遵循關閉到系統匣設定	Closing a window still checks for unsaved changes and respects the close-to-tray setting.	ウィンドウを閉じる際は未保存の変更を確認し、トレイに格納する設定に従います。
+收起顶部工具栏	收合頂部工具列	Collapse top toolbar	上部ツールバーを折りたたむ
+展开顶部工具栏	展開頂部工具列	Expand top toolbar	上部ツールバーを展開
+切换阅读工具	切換閱讀工具	Toggle reading tools	閲覧ツールの表示切り替え
+流式标注未保存，救援副本：{} · {}	流式標註未儲存，救援副本：{} · {}	Reflow annotations not saved. Recovery copy: {} · {}	リフロー注釈は未保存です。救済コピー：{} · {}
+流式标注写入和救援导出均失败：{} · {}	流式標註寫入和救援匯出均失敗：{} · {}	Failed to save reflow annotations or export a recovery copy: {} · {}	リフロー注釈の保存と救済コピーの書き出しに失敗しました：{} · {}
+请先保存或放弃电子书备注草稿	請先儲存或放棄電子書備註草稿	Save or discard the ebook note draft first	電子書籍のメモの下書きを保存または破棄してください
+电子书标注已保存到本地	電子書標註已儲存到本機	Ebook annotations saved locally	電子書籍の注釈をローカルに保存しました
+待重新定位	待重新定位	Needs relocation	位置の再指定が必要
+请选择正文文字	請選擇正文文字	Select text in the book	本文を選択してください
+下一条重叠标注	下一條重疊標註	Next overlapping annotation	次の重なった注釈
+保留救援副本并退出	保留救援副本並退出	Keep recovery copy and quit	救済コピーを残して終了
+分页标注 {} 本 · 流式标注 {} 本	分頁標註 {} 本 · 流式標註 {} 本	Paginated: {} annotated books · Reflow: {} annotated books	ページ注釈 {} 冊 · リフロー注釈 {} 冊
+分页标注 {} 本 · 保留本机流式标注	分頁標註 {} 本 · 保留本機流式標註	Paginated: {} annotated books · Local reflow annotations preserved	ページ注釈 {} 冊 · 端末のリフロー注釈は維持

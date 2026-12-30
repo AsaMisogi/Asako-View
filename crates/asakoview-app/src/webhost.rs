@@ -17,6 +17,25 @@ use windows::{
 };
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::IsChild};
 
+/// 原生子窗只接收安全矩形和显式的 Esc 所有权；普通把手也有上边距。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SafeArea {
+    pub app_fullscreen: bool,
+    pub top: f32,
+    pub bottom: f32,
+    pub side: f32,
+}
+impl SafeArea {
+    fn clip(self, mut b: Bounds<Pixels>) -> Bounds<Pixels> {
+        let dy = (gpui::px(self.top) - b.top()).clamp(gpui::px(0.), b.size.height);
+        let dx = gpui::px(self.side).min(b.size.width / 2.);
+        b.origin.y += dy;
+        b.origin.x += dx;
+        b.size.width -= dx * 2.;
+        b.size.height = (b.size.height - dy - gpui::px(self.bottom)).max(gpui::px(0.));
+        b
+    }
+}
 #[derive(Debug)]
 pub enum Event {
     Ready,
@@ -117,6 +136,26 @@ fn message(json: CoTaskMemPWSTR<'_>) -> Result<String> {
     let units = unsafe { ptr.as_wide() };
     ensure!(units.len() <= 1 << 20, "WebView2: JSON > 1 Mi UTF-16");
     Ok(String::from_utf16_lossy(units))
+}
+
+#[test]
+fn safe_area_clips_all_sides_without_claiming_escape() {
+    use gpui::{point, px, size};
+    let b = Bounds::new(point(px(50.), px(36.)), size(px(600.), px(300.)));
+    let safe = SafeArea {
+        top: 84.,
+        side: 5.,
+        bottom: 80.,
+        app_fullscreen: false,
+    };
+    assert!(!safe.app_fullscreen);
+    assert_eq!(
+        safe.clip(b),
+        Bounds::new(point(px(55.), px(84.)), size(px(590.), px(172.)))
+    );
+    let below = Bounds::new(point(px(50.), px(400.)), b.size);
+    assert_eq!(safe.clip(below).top(), below.top());
+    assert_eq!(SafeArea::default().clip(b), b);
 }
 
 fn physical(bounds: Bounds<Pixels>, scale: f32) -> Option<RECT> {
@@ -238,7 +277,7 @@ impl WebHost {
         }
     }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
-        self.0.place(w, bounds, 0.);
+        self.0.place(w, bounds, SafeArea::default());
     }
     #[cfg(test)]
     pub(crate) fn live_top(&self) -> Option<i32> {
@@ -268,8 +307,8 @@ impl WebHost {
         Ok(())
     }
 
-    pub fn place_content(&self, w: &Window, bounds: Bounds<Pixels>, top: f32) {
-        self.0.place(w, Some(bounds), top);
+    pub fn place_content(&self, w: &Window, bounds: Bounds<Pixels>, safe: SafeArea) {
+        self.0.place(w, Some(bounds), safe);
     }
     #[cfg(test)]
     fn place_native(&self, parent: HWND, origin: gpui::Point<Pixels>, rect: Option<RECT>) {
@@ -305,16 +344,9 @@ impl WebSurface {
     }
     /// GPUI 的遮罩画不到原生子窗口之上。打开菜单或切到别签时，调用方传 None。
     /// 创建尚未完成时也记录最后一次布局，避免首帧闪到原父窗口或覆盖菜单。
-    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>, top: f32) {
-        self.app_fullscreen.set(top > 0.);
-        let bounds = bounds.map(|mut b| {
-            if top > 0. && b.top() < gpui::px(top) {
-                let clipped = (gpui::px(top) - b.top()).min(b.size.height);
-                b.origin.y += clipped;
-                b.size.height -= clipped;
-            }
-            b
-        });
+    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>, safe: SafeArea) {
+        self.app_fullscreen.set(safe.app_fullscreen);
+        let bounds = bounds.map(|b| safe.clip(b));
         let Some(parent) = crate::tray::native(w) else {
             return;
         };

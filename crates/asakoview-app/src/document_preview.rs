@@ -42,6 +42,12 @@ impl Page {
         (self.bounds() == Some(rect)).then_some(rect)
     }
     #[cfg(all(test, windows))]
+    pub(crate) fn captures_fullscreen_escape(&self) -> bool {
+        self.mount
+            .as_ref()
+            .is_some_and(|(host, _)| host.captures_fullscreen_escape())
+    }
+    #[cfg(all(test, windows))]
     pub(crate) fn focus_for_test(&self) -> anyhow::Result<()> {
         self.mount.as_ref().unwrap().0.focus_for_test()
     }
@@ -401,7 +407,7 @@ impl WorkspaceWindow {
             }
             let fit_width = tab(cx, id).zoom_active(Cmd::Fit(true));
             let host = host.clone();
-            let top = self.web_top();
+            let safe = self.web_safe_area(Some(id), cx);
             let mask = self.chrome.tab_overlay_rect.map(|r| r.bounds());
             // WebView 是独立子窗口；给任务条留出空间，后台导出期间仍可滚动正文。
             if self.output.bar_visible() {
@@ -419,7 +425,7 @@ impl WorkspaceWindow {
                                     && b.bottom() > r.top()
                                     && b.top() < r.bottom()
                             });
-                            host.place_content(w, (!covered).then_some(b), top);
+                            host.place_content(w, (!covered).then_some(b), safe);
                             host.fit_width(fit_width, w.scale_factor());
                         },
                     )

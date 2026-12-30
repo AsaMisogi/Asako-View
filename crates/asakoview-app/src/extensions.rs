@@ -796,7 +796,7 @@ impl WorkspaceWindow {
                     // 文件扩展未提供可信的内容宽度时只使用视口重排，不读取其 DOM。
                     host.file_zoom(tab(cx, id).zoom_factor());
                 }
-                host.place_content(w, bounds, self.web_top());
+                host.place_content(w, bounds, self.web_safe_area(self.nav.active, cx));
             }
         }
         let t = theme(cx);

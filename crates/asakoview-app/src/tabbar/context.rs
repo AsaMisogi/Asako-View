@@ -559,6 +559,22 @@ impl WorkspaceWindow {
             && matches!(self.popup.target.source, Source::Tree(..))
             && self.popup.path() == Some(path)
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_toolbar_menu(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.ensure_menu(w, cx);
+        fn find(rows: &[Row]) -> Option<&Row> {
+            rows.iter().find_map(|r| {
+                if matches!(r.action, Action::Command(Cmd::Toolbar(_))) {
+                    Some(r)
+                } else {
+                    find(&r.children)
+                }
+            })
+        }
+        let row = find(&self.popup.chain[0].items).expect("菜单中的顶部工具栏");
+        assert!(!row.on);
+        self.invoke_popup(row.action, w, cx);
+    }
     #[cfg(feature = "smoke")]
     pub(crate) fn smoke_view_bars_menu(&mut self, w: &mut Window, cx: &mut Cx) {
         // 经过实际菜单模板和命令分发，而不是直接调用 BarsToggle 伪造一次右键。
@@ -1668,11 +1684,20 @@ impl WorkspaceWindow {
             cx,
         };
         let mut items = build.rows();
-        if surface == Surface::HomeToolbar && window.is_none() {
-            // 单行主页已将全屏键放在标题栏，不再复制到拖放卡片。
+        if surface == Surface::HomeToolbar && window.is_none()
+            || window.is_some() && self.app_fullscreen()
+        {
+            // 单行主页的标题栏、沉浸工具栏的固定尾键已经提供全屏入口。只过滤本帧副本。
             items.retain(|r| r.action != Action::Command(Cmd::ImmersiveFullscreen));
         }
         let scale = prefs(cx).ui_font_scale.max(1.);
+        // 尾键属于容器而非用户的节点树，先留位再排“更多”，不改变菜单序号。
+        let tail = window.is_some()
+            && !matches!(
+                surface,
+                Surface::HomeToolbar | Surface::EditorToolbar | Surface::BatchToolbar
+            );
+        let width = width - if tail { 36. } else { 0. };
         let compact = width / scale < 820.;
         let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
         let editor = surface == Surface::EditorToolbar;
@@ -2030,6 +2055,42 @@ impl WorkspaceWindow {
                     }));
             }
             bar = bar.child(group.wrap(button, alpha, true, t));
+        }
+        if tail {
+            let full = self.app_fullscreen();
+            bar = bar.when(!right, |b| b.child(div().flex_1())).child(
+                row()
+                    .id("fold-document-toolbar")
+                    .flex_none()
+                    .ml(px(6.))
+                    .size(px(30.))
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.soft))
+                    .active(move |s| s.bg(t.chrome))
+                    .child(
+                        icon(if full { "exit-fullscreen" } else { "up" }, 17.).text_color(t.muted),
+                    )
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            Tip::action(if full {
+                                tr("退出沉浸全屏")
+                            } else {
+                                tr("收起顶部工具栏")
+                            })
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        if v.app_fullscreen() {
+                            v.act(Cmd::ImmersiveFullscreen, w, cx)
+                        } else {
+                            v.toolbar_folded = true;
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         bar
     }

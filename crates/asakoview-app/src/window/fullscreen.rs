@@ -22,6 +22,10 @@ pub(crate) struct Fullscreen {
 }
 
 impl Fullscreen {
+    pub(super) fn clear_hint(&mut self) {
+        self.edge.hint = false;
+        self.edge.notice = Default::default();
+    }
     pub(crate) fn dom(&self) -> Option<Dom> {
         match self.owner {
             Owner::None => None,
@@ -137,6 +141,7 @@ impl WorkspaceWindow {
         if self.app_fullscreen() {
             self.leave_view_fullscreen(w);
             self.fullscreen.release();
+            self.reset_reading_tools();
             self.restore_view_window(w);
         }
     }
@@ -242,10 +247,10 @@ impl Edge {
 impl WorkspaceWindow {
     pub(crate) fn fullscreen_pointer(&mut self, y: Option<Pixels>, cx: &mut Context<Self>) {
         if self.app_fullscreen()
-            && self
-                .fullscreen
-                .edge
-                .update(y.filter(|_| self.modal == Modal::None))
+            && self.fullscreen.edge.update(
+                y.filter(|_| self.modal == Modal::None)
+                    .map(|p| (p - px(if self.tools_visible() { 42. } else { 0. })).max(px(0.))),
+            )
         {
             cx.notify();
         }
@@ -254,11 +259,13 @@ impl WorkspaceWindow {
     pub(crate) fn web_top(&self) -> f32 {
         let e = &self.fullscreen.edge;
         if !self.app_fullscreen() {
-            0.
-        } else if e.hover || e.hint || e.reveal.value() > 0. || e.notice.value() > 0. {
-            BAND
+            return 0.;
+        }
+        let tools = if self.tools_visible() { 42. } else { 0. };
+        if e.hover || e.hint || e.reveal.value() > 0. || e.notice.value() > 0. {
+            tools + BAND
         } else {
-            EDGE
+            tools.max(EDGE)
         }
     }
 
@@ -306,6 +313,9 @@ impl WorkspaceWindow {
                 .occlude()
                 .child(icon("fullscreen", 16.).text_color(t.muted))
                 .child(div().min_w_0().max_w(px(180.)).truncate().child(title))
+                .when(self.active_tools(cx), |p| {
+                    p.child(self.toggle_tools_button(cx))
+                })
                 .child(
                     row()
                         .id("exit-immersive")
@@ -349,7 +359,9 @@ impl WorkspaceWindow {
         Some(
             row()
                 .absolute()
-                .top(px(9. - 6. * (1. - opacity)))
+                .top(px(
+                    9. + if self.tools_visible() { 42. } else { 0. } - 6. * (1. - opacity)
+                ))
                 .w_full()
                 .justify_center()
                 .child(pill.opacity(opacity)),

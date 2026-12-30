@@ -822,7 +822,8 @@ impl WorkspaceWindow {
             } else if tab(cx, id).picture().is_some() {
                 let picture = self.picture_body(id, w, cx, frame);
                 let p = tab(cx, id).picture().unwrap();
-                if !prefs(cx).pictures.classic_bar && !p.editor.active() {
+                if (self.app_fullscreen() || !prefs(cx).pictures.classic_bar) && !p.editor.active()
+                {
                     if !p.slides.playing {
                         self.track_hud_page(id, p.index, cx);
                     }
@@ -838,7 +839,9 @@ impl WorkspaceWindow {
                 picture
             } else if tab(cx, id).flow().is_some() {
                 // 分栏保留整条滚动轨，底栏像纸面一样悬浮，不挤占末端拖动热区。
-                if let Some(pos) = tab(cx, id).book_position() {
+                if !self.app_fullscreen()
+                    && let Some(pos) = tab(cx, id).book_position()
+                {
                     let alpha = self.hud_opacity(id, frame, cx);
                     if alpha > 0. {
                         let net = self.content_width(id, w, cx);

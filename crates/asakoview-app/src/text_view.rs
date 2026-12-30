@@ -330,6 +330,13 @@ impl Painter<'_> {
         let line = Rc::new(line);
         let height = h * (line.wrap_boundaries.len() + 1) as f32;
         let geometry = self.flow.geometry.clone();
+        let annotated = self.session.is_some_and(|s| {
+            s.file
+                .borrow()
+                .flow_notes
+                .as_ref()
+                .is_some_and(|l| !l.book.marks.is_empty())
+        });
         let head = self.flow.head;
         let caret = self.show_caret
             && head >= start
@@ -481,7 +488,10 @@ impl Painter<'_> {
                             .get(&id)
                             .and_then(TabEntry::flow)
                             .filter(|f| plain && !f.hits.is_empty());
-                        if flow.is_some()
+                        let marks = annotated.then(|| tab(cx, id).text()).flatten();
+                        let file = marks.map(|s| s.file.borrow());
+                        if marks.is_some()
+                            || flow.is_some()
                             || !mapped.is_empty()
                             || !bands.is_empty()
                             || !capsules.is_empty()
@@ -531,6 +541,14 @@ impl Painter<'_> {
                                         );
                                         w.paint_quad(gpui::fill(cap, *color).corner_radii(px(5.)));
                                     }
+                                }
+                                // 代码底 → 永久标注 → 搜索 → 选区/IME → 字形和页边备注点。
+                                if let Some(s) = marks
+                                    && let Some(layer) =
+                                        file.as_ref().and_then(|f| f.flow_notes.as_ref())
+                                {
+                                    s.marks
+                                        .paint(layer, &hit, left..right, top, pos, clip, t, w);
                                 }
                                 let mut paint = |l, r, color: gpui::Rgba, underline| {
                                     if l >= r {
@@ -612,6 +630,7 @@ impl Painter<'_> {
                                 x0 = x1;
                             }
                         }
+                        drop(file);
                         let _ = line.paint(origin, h, TextAlign::Left, None, w, cx);
                         if caret && let Some(c) = hit.caret(head) {
                             w.paint_quad(gpui::fill(c, t.accent));
@@ -1754,7 +1773,7 @@ impl WorkspaceWindow {
         }
         pill
     }
-    fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
+    pub(crate) fn flow_hud(&self, id: TabId, width: f32, cx: &Context<Self>) -> Div {
         let t = theme(cx);
         let e = tab(cx, id);
         let f = e.flow().unwrap();
@@ -1827,6 +1846,7 @@ impl WorkspaceWindow {
             .h(px(55.))
             .child(
                 row()
+                    .when(self.app_fullscreen(), |d| d.occlude().shadow_lg())
                     .rounded(px(14.))
                     .p(px(4.))
                     .gap(px(2.))
@@ -1847,7 +1867,10 @@ impl WorkspaceWindow {
                         d.child(div().max_w(px(270.)).truncate().px_2().child(extra))
                     })
                     .when_some(
-                        e.text().filter(|_| e.capabilities().text_encoding),
+                        e.text().filter(|_| {
+                            e.capabilities().text_encoding
+                                && (!self.app_fullscreen() || width > 640.)
+                        }),
                         |d, s| {
                             let file = s.file.borrow();
                             let format = &file.format;
@@ -1949,6 +1972,7 @@ impl WorkspaceWindow {
                 w.request_animation_frame();
             }
             s.reading.regions.borrow_mut().clear();
+            s.marks.begin(w);
             if let Some((_, time)) = s.reading.flash {
                 if time.elapsed() > Duration::from_millis(950) {
                     s.reading.flash = None
@@ -2129,10 +2153,12 @@ impl WorkspaceWindow {
                 return None;
             }
             let b = flow.list.viewport_bounds();
-            let caret = flow.caret(flow.head)?;
-            if !b.contains(&caret.origin) {
-                return None;
+            let visible = |p| flow.caret(p).filter(|r| b.contains(&r.origin));
+            if let Some(target) = flow_notes::Target::capture(id, cx) {
+                let caret = visible(flow.head).or_else(|| visible(flow.anchor))?;
+                return Some(self.book_selection(target, b, caret, cx));
             }
+            let caret = visible(flow.head)?;
             let top = if caret.top() - b.top() > px(48.) {
                 caret.top() - b.top() - px(46.)
             } else {
@@ -2259,6 +2285,15 @@ impl WorkspaceWindow {
                     page = page.child(div().p_3().text_color(t.muted).child(tr("正在解析…")));
                 }
             }
+            if let Some(error) = f.flow_notes.as_ref().and_then(|l| l.error.as_ref()) {
+                page = page.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_color(t.accent)
+                        .child(error.clone()),
+                );
+            }
             if let Some(info) = &f.fallback {
                 // 兼容按钮也会保留原始诊断入口；窄窗直接点击提示即可打开。
                 page = page.child(
@@ -2377,6 +2412,8 @@ impl WorkspaceWindow {
                 cx.listener(move |this, e, w, cx| {
                     if !structured && !grid {
                         this.press_text(id, e, w, cx)
+                    } else if tab(cx, id).flow().is_some_and(|f| f.range().is_empty()) {
+                        this.reading_press(id, e, cx);
                     }
                 }),
             )
@@ -2443,6 +2480,7 @@ impl WorkspaceWindow {
                         if let Some(s) = entry.text_mut()
                             && s.file.borrow().native_ebook()
                         {
+                            s.marks.paint_dots(b, palette, w);
                             s.measure_book(b, w);
                         }
                         if let Some(s) = entry.text_mut()
@@ -2558,6 +2596,7 @@ impl WorkspaceWindow {
                 .w_full()
                 .child(viewport)
                 .children(selection)
+                .children(self.flow_editor(id, cx))
                 .children(self.format_panel(id, cx))
                 .children(tools)
                 .when(rail.width > 0., |r| r.child(self.flow_rail(id, rail, cx)))
@@ -2581,7 +2620,7 @@ impl WorkspaceWindow {
                     .overflow_hidden()
                     .h(px(h))
                     .child(self.flow_hud(id, width, cx).opacity(h / 55.))
-                    .when(!self.hud_visible(cx), |d| {
+                    .when(!self.hud_visible(cx) || self.native_folded(id), |d| {
                         d.child(div().absolute().inset_0().occlude())
                     }),
             );

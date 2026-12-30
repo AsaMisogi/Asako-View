@@ -204,6 +204,9 @@ impl Reading {
         (local.x, local.y) = pos;
     }
 
+    pub(crate) fn has_popover(&self) -> bool {
+        self.menu.is_some() || self.tools.is_some()
+    }
     pub fn dismiss_tools(&mut self) {
         self.tools = None;
     }

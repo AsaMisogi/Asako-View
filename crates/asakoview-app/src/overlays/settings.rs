@@ -860,6 +860,10 @@ impl WorkspaceWindow {
                         self.supports(Cmd::ViewMenu, cx) || self.nav.reading().is_some(),
                         |d| d.child(policies(tr("底部阅读栏"), c.hud, Cmd::Hud)),
                     )
+                    .child(divider(t))
+                    .child(setting(tr("沉浸全屏鼠标靠近底部浮现下方栏")).child(self.switch(
+                        live, Cmd::Prefer(Preference::FullscreenHover), c.fullscreen_bottom_bar_hover, cx,
+                    )))
                     .when(self.supports(Cmd::AutoHud, cx), |d| {
                         d.child(divider(t)).child(
                             row()
