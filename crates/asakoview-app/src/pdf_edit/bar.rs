@@ -224,10 +224,22 @@ impl WorkspaceWindow {
         }
         let mut out = col().w_full().bg(t.surface).text_color(t.ink).child(
             row()
-                .id("pdf-main-tools")
                 .w_full()
-                .overflow_x_scroll()
-                .child(bar),
+                .pr_2()
+                .child(
+                    row()
+                        .id("pdf-main-tools")
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_x_scroll()
+                        .child(bar),
+                )
+                .when(
+                    self.surface_nodes(config::Surface::PdfToolbar, cx)
+                        .iter()
+                        .any(|n| n.id == "immersive_fullscreen" && n.visible),
+                    |r| r.child(self.fullscreen_button(cx)),
+                ),
         );
         if let Some(a) = &e.active {
             let b = &a.item.bx;
@@ -733,6 +745,9 @@ impl WorkspaceWindow {
             return KeyOutcome::Ignored;
         }
         let e = session(cx, book);
+        if self.app_fullscreen() && key == "escape" && e.active.is_none() {
+            return KeyOutcome::Ignored;
+        }
         if e.busy() {
             return if k.modifiers.control {
                 KeyOutcome::Ignored

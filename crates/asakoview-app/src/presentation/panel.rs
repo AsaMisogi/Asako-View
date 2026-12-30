@@ -41,6 +41,9 @@ impl WorkspaceWindow {
     }
     // 普通窗口的政策尺寸供 ChromeSpec 反求；命中与绘制均消费原生提交的同一进度。
     pub(crate) fn deck_insets(&self, id: TabId, cx: &App) -> (f32, f32) {
+        if self.app_fullscreen() {
+            return (0., 0.);
+        }
         self.deck_bar(id, cx).map_or((0., 0.), |r| {
             let s = doc(cx, id);
             let top = if warning(r, s.current_at(&s.displayed())).is_some() {
@@ -96,6 +99,9 @@ impl WorkspaceWindow {
         let count = s.meta.pages.len();
         let progress = format!("{} / {count}", page + 1);
         let mut paper = self.reader(id, v, cx);
+        if self.app_fullscreen() {
+            return paper;
+        }
         // 备注栏折叠、隐藏或分屏时也能对照课件页码。浮条占用底边时才让开，
         // 没有额外命中层，拖动画布经过读数不会被截断。
         if s.deck.is_some() && !s.source.active {
@@ -126,10 +132,12 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let slide = &reader.copy.info.slides[page];
         let message = warning(reader, page);
+        // 警告、纸面与备注共用本栏已扣除导航轨的实际宽度，不让长备注把轨道挤到栏外。
         let mut content = div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_none()
+            .w(px(s.dimensions.0 as f32))
             .min_w_0()
             .h_full()
             .overflow_hidden()

@@ -229,6 +229,97 @@ fn viewer_roundtrip() -> Result<()> {
     crate::window::native_tests::run(exercise)
 }
 
+/// 快捷键穿过真实输入分发，等首帧而不是等固定的解码时长。
+#[test]
+#[ignore = "需独立的 Windows GPUI 消息循环"]
+fn boundary_and_inspect_roundtrip() -> Result<()> {
+    use super::boundary::Edge::*;
+    use BoundaryHint::*;
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let mut files = vec![];
+        for (i, color) in [[0, 0, 0, 255], [0; 4], [255; 4]].into_iter().enumerate() {
+            let file = tmp.path().join(format!("View-{i}.png"));
+            image::RgbaImage::from_pixel(1100, 600, image::Rgba(color)).save(&file)?;
+            files.push(file.to_string_lossy().into_owned());
+        }
+        let (id, handle) = reader.update(cx, |v, w, cx| -> Result<_> {
+            w.resize(size(px(940.), px(640.)));
+            v.open_gallery(files, 2, w, cx)?;
+            Ok((v.nav.reading().unwrap(), w.window_handle()))
+        })??;
+        let wait = async |cx: &mut gpui::AsyncApp, index| -> Result<BoundaryHint> {
+            let start = Instant::now();
+            loop {
+                handle.update(cx, |_, w, cx| draw(w, cx))?;
+                if let Some(hint) = reader.update(cx, |_, _, cx| {
+                    let p = pic(cx, id);
+                    (p.index == index
+                        && p.presented
+                            .as_ref()
+                            .is_some_and(|f| f.matches(p) && !f.draws.is_empty()))
+                    .then_some(p.boundary)
+                })? {
+                    return Ok(hint);
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "等待第 {index} 张上屏超时"
+                );
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+        };
+        ensure!(wait(cx, 1).await? == Off);
+        handle.update(cx, |_, w, cx| shortcut(w, cx, "right"))?;
+        ensure!(matches!(wait(cx, 2).await?, Showing(Last, _)));
+        handle.update(cx, |_, w, cx| shortcut(w, cx, "right"))?;
+        ensure!(matches!(wait(cx, 0).await?, Showing(First, _)));
+        let area = reader.update(cx, |v, _, _| v.chrome.reader.actual)?;
+        let center = point(px(area.x + area.w / 2.), px(area.y + area.h / 2.));
+        for cmd in [Cmd::Zoom(1.), Cmd::Fit(false)] {
+            handle.update(cx, |_, w, cx| {
+                for n in 1..=2 {
+                    press(w, cx, center, MouseButton::Left, n);
+                    release(w, cx, center, n);
+                    draw(w, cx);
+                }
+            })?;
+            ensure!(
+                reader.update(cx, |_, _, cx| tab(cx, id).picture_zoom_active(cmd))?,
+                "双击未进入 {cmd:?}"
+            );
+        }
+        let right = point(px(area.x + area.w - 28.), center.y);
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, right);
+            draw(w, cx);
+            click(w, cx, right);
+        })?;
+        ensure!(wait(cx, 1).await? == Off);
+        // 按住时即使已提交了首图，也要等松手才提示；松手时下标可能没有再变。
+        let first = point(px(area.x + 20.), px(area.y + area.h + 10.));
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, first);
+            draw(w, cx);
+            press(w, cx, first, MouseButton::Left, 1);
+        })?;
+        ensure!(wait(cx, 0).await? == Off);
+        handle.update(cx, |_, w, cx| release(w, cx, first, 1))?;
+        ensure!(matches!(wait(cx, 0).await?, Showing(First, _)));
+        reader.update(cx, |_, _, cx| {
+            controls::set_pref(cx, |p| p.show_boundary_hint = false)
+        })?;
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            shortcut(w, cx, "left");
+        })?;
+        ensure!(wait(cx, 2).await? == Off);
+        Ok(())
+    })
+}
+
 /// 独立设置窗口和位图标签使用不同实体。通过真实快捷键进入 act，再从设置窗
 /// 反向切换；显式图集让翻页顺序不受目录扫描和文件时间戳影响。
 #[test]
@@ -305,7 +396,32 @@ fn picture_zoom_roundtrip() -> Result<()> {
             );
         }
         ensure!(cx.update(|cx| app(cx).config.picture_zoom_modes.len() == 2));
+        let path = cx.update(|cx| file_key(&tab(cx, two).path().unwrap()));
+        key(cx, "ctrl-=")?;
+        let saved = cx
+            .update(|cx| app(cx).config.file_zoom(&path, config::ZoomSlot::Picture))
+            .context("图片快捷键未记录手动倍率")?;
+        ensure!(saved > 1.);
+        key(cx, "right")?;
+        ensure!(
+            cx.update(|cx| {
+                let other = tab(cx, two).path().unwrap();
+                app(cx)
+                    .config
+                    .file_zoom(&file_key(&other), config::ZoomSlot::Picture)
+                    .is_none()
+            }),
+            "换图继承的倍率不应写入下一张图片"
+        );
+        key(cx, "left")?;
+        ensure!(cx.update(|cx| (tab(cx, two).camera_target() - saved).abs() < 0.0001));
         key(cx, "ctrl-2")?;
+        ensure!(cx.update(|cx| {
+            app(cx)
+                .config
+                .file_zoom(&path, config::ZoomSlot::Picture)
+                .is_none()
+        }));
         ensure!(reader.update(cx, |_, _, cx| {
             tab(cx, two).picture_zoom_active(Cmd::Fit(false))
         })?);
@@ -424,6 +540,12 @@ async fn rename_pair(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::Async
         reader.update(cx, |v, _, _| v.photo_map.as_ref().unwrap().test_camera())
     };
     let (pt, z, center) = camera(cx)?;
+    reader.update(cx, |_, _, cx| {
+        let c = &mut state(cx).config;
+        c.remember_picture_zoom(file_key(&second), PictureZoomMode::FitWidth);
+        c.set_file_zoom(file_key(&second), config::ZoomSlot::Picture, Some(1.25));
+        c.set_file_zoom(file_key(&second), config::ZoomSlot::Source, Some(0.85));
+    })?;
     handle.update(cx, |_, w, cx| {
         hover(w, cx, pt);
         draw(w, cx);
@@ -490,6 +612,19 @@ async fn rename_pair(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::Async
             && p.assets[&new].preview.as_ref().unwrap().1.id == texture
     })?);
     ensure!(new.is_file() && !second.exists() && first.is_file());
+    ensure!(
+        cx.update(|cx| {
+            let c = &app(cx).config;
+            c.picture_zoom(&file_key(&new)) == Some(PictureZoomMode::FitWidth)
+                && c.file_zoom(&file_key(&new), config::ZoomSlot::Picture) == Some(1.25)
+                && c.file_zoom(&file_key(&new), config::ZoomSlot::Source) == Some(0.85)
+                && !c
+                    .picture_zoom_modes
+                    .iter()
+                    .any(|m| m.path == file_key(&second))
+        }),
+        "F2 未整条迁移缩放记录"
+    );
     // 关闭地图授权后，当前窗口也必须立即卸载地图与排队票据。
     reader.update(cx, |_, _, cx| {
         controls::set_pref(cx, |p| p.map_online_enabled = false)

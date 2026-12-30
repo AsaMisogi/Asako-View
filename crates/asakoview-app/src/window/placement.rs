@@ -134,7 +134,8 @@ impl WorkspaceWindow {
         let hidden = tray::hidden(w);
         #[cfg(not(windows))]
         let hidden = !w.is_visible();
-        self.window_placement.hidden = hidden || w.is_fullscreen();
+        self.window_placement.hidden =
+            hidden || w.is_fullscreen() || self.fullscreen.protects_geometry();
         if !self.window_placement.hidden && self.normal_reader() {
             self.window_placement.observe(w.window_bounds());
         }

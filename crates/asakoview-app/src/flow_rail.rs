@@ -103,6 +103,7 @@ impl Map {
 #[derive(Clone, Copy)]
 pub struct Grab {
     pub id: TabId,
+    pub mode: ViewMode,
     map: Map,
     y: f32,
     start: f32,
@@ -130,7 +131,8 @@ impl Grab {
         let Some(f) = state(cx)
             .sessions
             .get_mut(&self.id)
-            .and_then(TabEntry::flow_mut)
+            .filter(|e| e.mode() == self.mode && e.visual_route().is_none())
+            .and_then(TabEntry::manual_scroll)
         else {
             return;
         };
@@ -198,13 +200,53 @@ pub fn progress(id: TabId, b: Bounds<Pixels>, t: Theme, w: &mut Window, cx: &mut
     }
 }
 
+type Projection = (usize, f32, u64, ViewMode, bool);
+
 /// 只缓存相对 y，不缓存主题色、热区或绝对位置。PDF 批次从上次末尾继续合并。
 #[derive(Default)]
 pub struct Ticks {
-    layout: Option<(usize, f32, u64, ViewMode, bool)>,
+    layout: Option<(Projection, bool)>,
     marks: Vec<f32>,
     hits: rail::Sparse,
     generation: u64,
+}
+
+impl Ticks {
+    fn layout(
+        &mut self,
+        map: Map,
+        revision: u64,
+        mode: ViewMode,
+        md: bool,
+        show_ticks: bool,
+        scan: impl FnOnce(&mut dyn FnMut(usize)),
+    ) {
+        let projection = (map.count, map.height, revision, mode, md);
+        let key = (projection, show_ticks);
+        if self.layout == Some(key) {
+            return;
+        }
+        // 仅切换刻度时，已投影的搜索结果仍有效。
+        if self.layout.is_none_or(|(old, _)| old != projection) {
+            self.hits.reset();
+        }
+        self.layout = Some(key);
+        self.marks.clear();
+        if !show_ticks {
+            return;
+        }
+        // PDF 书签不保证按页码排序。按屏幕行占位，空间只与轨高相关，保留稀疏标题的原始位置。
+        const GAP: usize = 5;
+        let mut occupied = vec![false; map.height.ceil() as usize];
+        scan(&mut |i| {
+            let y = (i as f32 / map.count as f32 * map.height) as usize;
+            if y < occupied.len() && !occupied[y] {
+                self.marks.push(y as f32);
+                let end = (y + GAP).min(occupied.len());
+                occupied[y.saturating_sub(GAP - 1)..end].fill(true);
+            }
+        });
+    }
 }
 
 fn draw_rail(
@@ -215,6 +257,7 @@ fn draw_rail(
     content: Theme,
     (hot, dragging): (bool, bool),
     mini: bool,
+    show_ticks: bool,
     w: &mut Window,
 ) {
     let width = f32::from(b.size.width);
@@ -349,20 +392,8 @@ fn draw_rail(
             e.pdf().unwrap().search_generation,
         )
     };
-    let key = (map.count, map.height, revision, mode, md);
     let project = |i| (i as f32 / n * map.height).floor();
-    if cache.layout != Some(key) {
-        cache.layout = Some(key);
-        cache.marks.clear();
-        cache.hits.reset();
-        let mut prev = -2.;
-        let mut mark = |i| {
-            let y = project(i);
-            if (y - prev).abs() > 1. {
-                cache.marks.push(y);
-                prev = y;
-            }
-        };
+    cache.layout(map, revision, mode, md, show_ticks, |mark| {
         if let Some(s) = e.text() {
             let f = s.file.borrow();
             if md {
@@ -375,7 +406,7 @@ fn draw_rail(
         } else if let Some(s) = e.pdf() {
             s.meta.outline.iter().filter_map(|m| m.page).for_each(mark);
         }
-    }
+    });
     if cache.generation != generation {
         cache.generation = generation;
         cache.hits.reset();
@@ -387,15 +418,22 @@ fn draw_rail(
     } else {
         cache.hits.extend(&flow.hit_items, 2., |&i| project(i));
     }
-    let len = if mini { 4. } else { 5. };
-    for &y in &cache.marks {
-        bar(width - len, y, len, 1., t.accent, 0.);
+    if show_ticks {
+        let len = if mini { 4. } else { 5. };
+        for &y in &cache.marks {
+            bar(width - len, y, len, 1., t.accent, 0.);
+        }
     }
     let len = if mini { 4. } else { width };
     for &y in &cache.hits.rows {
         bar(width - len, y, len, 2., orange, 0.);
     }
-    let inset = if mini || hot { 1.5 } else { 3. };
+    let edge = if mini {
+        0.
+    } else {
+        ((width - rail::width(0.)) * 0.5).max(0.)
+    };
+    let inset = edge + if mini || hot { 1.5 } else { 3. };
     let ink = if mini {
         Rgba {
             a: if dragging {
@@ -421,25 +459,17 @@ fn draw_rail(
 }
 
 impl WorkspaceWindow {
-    pub fn flow_rail_width(&self, id: TabId, cx: &App) -> f32 {
-        if self.split.is_some() {
-            return 0.;
-        }
-        if tab(cx, id).text().is_some() {
-            self.rail_width() + 22. * self.ui.rail.value()
-        } else {
-            self.rail_width()
-        }
-    }
-    pub fn flow_rail(&self, id: TabId, cx: &Context<Self>) -> Div {
+    pub fn flow_rail(&self, id: TabId, spec: chrome_layout::PaneRail, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = self.chrome.rail_width();
-        let mini = width > 20.;
+        let chrome_layout::PaneRail { width, mini } = spec;
         let content = reading_theme(cx);
+        let show_ticks = prefs(cx).show_scrollbar_outline_ticks;
         let pdf = tab(cx, id).pdf().is_some();
-        let dragging = matches!(self.drag, Some(Drag::FlowRail(_)));
+        let dragging = matches!(self.drag, Some(Drag::FlowRail(g)) if g.id==id);
+        let other = matches!(self.drag, Some(Drag::FlowRail(_) | Drag::Rail(_))) && !dragging;
+        let mode = tab(cx, id).mode();
         let track = div()
-            .id("flow-rail")
+            .id(("flow-rail", id))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .size_full()
             .overflow_hidden()
@@ -456,8 +486,20 @@ impl WorkspaceWindow {
             .on_scroll(cx.listener(move |this, e, w, cx| this.wheel_flow(id, e, w, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                    let list = &tab(cx, id).flow().unwrap().list;
+                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                    this.focus_pane(id, w, cx);
+                    if this.nav.reading() != Some(id) || this.drag.is_some() {
+                        return;
+                    }
+                    let Some(f) = app(cx)
+                        .sessions
+                        .get(&id)
+                        .filter(|e| e.mode() == mode)
+                        .and_then(TabEntry::flow)
+                    else {
+                        return;
+                    };
+                    let list = &f.list;
                     let b = list.viewport_bounds();
                     let map = Map::measure(list, mini, pdf);
                     let y = f32::from(e.position.y - b.top());
@@ -466,6 +508,7 @@ impl WorkspaceWindow {
                     let start = if inside { map.first } else { map.at(y, local) };
                     let grab = Grab {
                         id,
+                        mode,
                         map,
                         y,
                         start,
@@ -495,8 +538,9 @@ impl WorkspaceWindow {
                             b,
                             t,
                             content,
-                            (dragging || hover, dragging),
+                            (dragging || (hover && !other), dragging),
                             mini,
+                            show_ticks,
                             w,
                         );
                     },
@@ -557,6 +601,33 @@ impl WorkspaceWindow {
 mod tests {
     use super::*;
     #[test]
+    fn dense_outline_is_lazy_spaced_and_switches_without_losing_hits() {
+        let map = Map::new(10_000, 0., 10., 500., false, false);
+        let mut ticks = Ticks::default();
+        let off = config::WindowPrefs::default().show_scrollbar_outline_ticks;
+        ticks.layout(map, 1, ViewMode::Reading, true, off, |_| {
+            panic!("关闭时不取大纲")
+        });
+        ticks.hits.extend(&[20], 2., |_| 1.);
+        ticks.layout(map, 1, ViewMode::Reading, true, true, |mark| {
+            (0..10_000).for_each(mark);
+        });
+        assert_eq!(ticks.marks.len(), 100);
+        assert!(ticks.marks.windows(2).all(|p| p[1] - p[0] >= 5.));
+        ticks.layout(map, 1, ViewMode::Reading, true, true, |_| {
+            panic!("缓存命中")
+        });
+        ticks.layout(map, 1, ViewMode::Reading, true, off, |_| {
+            panic!("关闭时不取大纲")
+        });
+        assert!(ticks.marks.is_empty());
+        assert_eq!(ticks.hits.rows, [1.]);
+        ticks.layout(map, 1, ViewMode::Reading, true, true, |mark| {
+            [200, 800, 210, 180].into_iter().for_each(mark);
+        });
+        assert_eq!(ticks.marks, [10., 40.]);
+    }
+    #[test]
     fn full_book_drag_and_local_targets() {
         let map = Map::new(1, 0.4, 0.41, 700., true, false);
         assert_eq!(map.thumb, 48.);
@@ -566,6 +637,7 @@ mod tests {
             assert_eq!(map.progress, 0.5);
             let grab = Grab {
                 id: 1,
+                mode: ViewMode::Reading,
                 map,
                 y: 350.,
                 start: map.first,

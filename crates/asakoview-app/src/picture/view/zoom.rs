@@ -58,18 +58,26 @@ impl TabEntry {
     pub(crate) fn camera_factor(&self) -> f64 {
         camera(self).zoom
     }
+    pub(crate) fn camera_target(&self) -> f64 {
+        let c = camera(self);
+        c.chase.as_ref().map_or(c.zoom, |m| m.target)
+    }
     pub(crate) fn project_camera(
         &mut self,
         policy: Policy,
         force: bool,
         open: Option<bool>,
         anchor: Option<XY>,
+        factor: Option<f64>,
     ) {
         let c = camera_mut(self);
         if let Some(keep) = open {
             c.open_file(policy, keep)
         } else {
             c.apply_policy(policy, force, anchor)
+        }
+        if let Some(z) = factor {
+            c.absolute(z);
         }
     }
 }
@@ -175,8 +183,47 @@ mod tests {
     }
 
     #[test]
+    fn svg_manual_zoom_survives_reopen_but_not_actual_size() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = AppState::new(true);
+        add(&mut a, dir.path(), 1)?;
+        let key = file_key(&a.sessions[&1].path().unwrap());
+        let slot = config::ZoomSlot::Picture;
+        a.config.set_file_zoom(key.clone(), slot, Some(1.75));
+        add(&mut a, dir.path(), 1)?;
+        assert_eq!(a.sessions[&1].camera_target(), 1.75);
+        a.choose_zoom(1, Cmd::Zoom(1.), None)?;
+        assert_eq!(a.config.file_zoom(&key, slot), None);
+        add(&mut a, dir.path(), 1)?;
+        assert!(a.sessions[&1].picture_zoom_active(Cmd::Zoom(1.)));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_inspection_does_not_write_zoom_policy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = AppState::new(true);
+        a.config.pictures.zoom_mode_scope = PictureZoomScope::PerImage;
+        add(&mut a, dir.path(), 1)?;
+        a.choose_zoom(1, Cmd::Zoom(1.), None)?;
+        let saved = a.config.picture_zoom_modes.clone();
+        let camera = camera_mut(a.sessions.get_mut(&1).unwrap());
+        camera.arrange((800., 1200.), (500., 400.), 1.5, false);
+        camera.inspect((50., 60.), DoubleClickReturn::FitWidth);
+        assert_eq!(camera.mode, Fit::Width);
+        camera.inspect((50., 60.), DoubleClickReturn::Previous);
+        assert_eq!(camera.mode, Fit::Actual);
+        camera.inspect((50., 60.), DoubleClickReturn::FitWindow);
+        assert_eq!(camera.mode, Fit::Page);
+        assert_eq!(a.config.pictures.default_zoom_mode, FitWindow);
+        assert_eq!(a.config.picture_zoom_modes, saved);
+        Ok(())
+    }
+
+    #[test]
     fn actual_is_pixel_exact_and_only_free_zoom_can_cross_files() {
         let policy = Policy {
+            remember: true,
             scope: PictureZoomScope::PerImage,
             default: FitWindow,
             mode: ActualSize,

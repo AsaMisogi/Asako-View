@@ -427,7 +427,7 @@ impl WorkspaceWindow {
     }
 }
 
-/// 切换兼容/原版式可能更改幻灯片的长宽比；只传递页码和模式，不复制旧像素倍率。
+/// 切换兼容/原版式可能更改幻灯片的长宽比；保留用户手动目标值，适配模式按新纸面重算。
 pub(crate) fn restore_slide(s: &mut DocumentSession, page: usize, zoom: zoom_policy::State) {
     s.zoom_state = zoom;
     s.open_page(page, None);

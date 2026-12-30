@@ -198,6 +198,11 @@ impl DocumentSession {
         let (w, h, _) = self.dimensions;
         w.is_finite() && h.is_finite() && w > 0. && h > 0.
     }
+    pub(crate) fn clear_demand(&mut self) {
+        self.thumb_range = 0..0;
+        self.rail_range = 0..0;
+        self.plan.clear();
+    }
     pub fn jump(&mut self, page: usize) {
         let Some(last) = self.meta.pages.len().checked_sub(1) else {
             return;
@@ -294,13 +299,17 @@ impl DocumentSession {
             self.layout.rotate_all(b.rotation);
         }
         let mode = self.zoom_state.mode();
+        let manual = self.zoom_state.factor;
         self.fitted = match mode {
             FitWidth => Some(true),
             FitWindow => Some(false),
             ActualSize => None,
         };
-        self.zoom_state.manual = false;
-        if self.fitted.is_none() {
+        self.zoom_state.manual = manual.is_some();
+        if let Some(z) = manual {
+            self.fitted = None;
+            self.view.zoom_at(&self.layout, (0., 0.), z);
+        } else if self.fitted.is_none() {
             self.view.zoom_at(&self.layout, (0., 0.), 1.);
         }
         self.jump(i);
@@ -411,6 +420,7 @@ impl DocumentSession {
         self.destination = None;
         let (w, h, _) = self.dimensions;
         self.view.zoom_at(&self.layout, (w / 2., h / 2.), z);
+        self.zoom_state.factor = Some(self.view.zoom());
         self.constrain();
     }
     pub fn rotate(&mut self) {
@@ -1055,6 +1065,7 @@ impl WorkspaceWindow {
             TouchPhase::Moved => {
                 // DirectManipulation 提供本次 / 上次倍率 − 1；直接应用，不再套滚轮阻尼。
                 s.pinch(cursor, 1. + f64::from(e.delta), now);
+                self.manual_zoom(id, cx);
                 self.zoom_feedback(id, cx);
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {}
@@ -1122,6 +1133,7 @@ impl WorkspaceWindow {
             }
         }
         if zooming && s.view.zoom() != before {
+            self.manual_zoom(id, cx);
             self.zoom_feedback(id, cx);
         }
         AppState::remember_soon(id, cx);

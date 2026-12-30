@@ -5,7 +5,8 @@ use chrome_layout::Rect;
 pub(super) const DRAG_WIDTH: f32 = 80.;
 pub(super) const TAB_TOP: f32 = 10.;
 
-#[derive(Default, Clone, Copy)]
+/// 只保存当前帧能放下的命令；折叠不是一次布局编辑。
+#[derive(Default, Clone)]
 pub(crate) struct TitleMetrics {
     pub left: f32,
     pub slots: f32,
@@ -15,8 +16,15 @@ pub(crate) struct TitleMetrics {
     pub system: f32,
     pub badge: f32,
     pub workspace: f32,
+    pub logo: f32,
+    pub arrows: bool,
+    pub more: bool,
+    pub start: Vec<Cmd>,
+    pub end: Vec<Cmd>,
+    pub overflow: Vec<Cmd>,
 }
 impl TitleMetrics {
+    pub(crate) const SPLIT_MIN: f32 = 96.;
     // 紧凑标题优先保留系统按钮和原生拖窗区，其余按净预算逐个加入。
     pub fn compact_system(width: f32) -> (usize, f32) {
         if width < 160. {
@@ -32,30 +40,161 @@ impl TitleMetrics {
         (width - key * count as f32 - DRAG_WIDTH).max(0.)
     }
 
-    pub fn measure(width: f32, named: bool, update: bool, trial: bool) -> Self {
+    pub fn button(&self, cmd: Cmd) -> f32 {
+        if cmd == Cmd::WorkspaceMenu {
+            self.workspace
+        } else {
+            self.key
+        }
+    }
+
+    pub fn measure(
+        width: f32,
+        nodes: &[config::workbench::LayoutNode],
+        named: bool,
+        update: bool,
+        trial: bool,
+        split: bool,
+        vertical: bool,
+        multiple: bool,
+        home_fullscreen: bool,
+    ) -> Self {
+        use Cmd::*;
+        let compact = width < 660.;
         let k = ((width - 660.) / 240.).clamp(0., 1.);
-        let key = 26. + 4. * k;
-        let system = 30. + 16. * k;
-        let extras = (u8::from(update) + u8::from(trial)) as f32;
-        let base = width - (key * 3. + 48.) - (6. * key + 6. + system * 3. + DRAG_WIDTH);
-        // 更新/试读在预算吃紧时先缩为图标；工作区名称不能挤掉活动签。
-        let named = named && width >= 900. && base - 78. - extras * 24. >= 204.;
-        let badge = (24. + 88. * k)
-            .min(((base - if named { 78. } else { 0. } - 204.) / extras.max(1.)).max(24.));
-        let workspace = if named { 120. } else { 42. };
-        let left = key * 3. + workspace + 6.;
-        // 加号、全部标签、四个固定动作、系统键与两个可选徽标之外始终留足 80。
-        let right = 6. * key + 6. + system * 3. + badge * extras + DRAG_WIDTH;
-        Self {
-            left,
-            slots: (width - left - right).max(0.),
-            named,
-            compact: width < 660.,
+        let key = if compact { 30. } else { 26. + 4. * k };
+        let system = if compact {
+            Self::compact_system(width).1
+        } else {
+            30. + 16. * k
+        };
+        let budget = if compact {
+            Self::compact_budget(width)
+        } else {
+            width - 3. * system - DRAG_WIDTH
+        };
+        let logo = if budget >= key + 6. + key {
+            key + 6.
+        } else {
+            0.
+        };
+        let mut m = Self {
+            compact,
             key,
             system,
-            badge,
-            workspace,
+            logo,
+            workspace: 42.,
+            ..Default::default()
+        };
+        for n in nodes.iter().filter(|n| n.visible && !n.group) {
+            let cmd = match n.id.as_str() {
+                "desk" => Desk,
+                "workspace" => WorkspaceMenu,
+                "vertical_tabs" => ToggleVerticalTabs,
+                "new_tab" if !vertical && !split => NewHome,
+                "all_tabs" => AllTabs,
+                "favorites" => Favorites,
+                "fold_extensions" => FoldExtensions,
+                "settings" => Settings,
+                "bars_toggle" => BarsToggle,
+                _ => continue,
+            };
+            if n.parent == "left" {
+                m.start.push(cmd)
+            } else {
+                m.end.push(cmd)
+            }
         }
+        if home_fullscreen {
+            // 主页借用标题栏；不要把插件、设置和收放按钮挤离其它页面的固定位置。
+            let after_tabs = m
+                .end
+                .iter()
+                .take_while(|cmd| matches!(cmd, NewHome | AllTabs))
+                .count();
+            m.end.insert(after_tabs, ImmersiveFullscreen);
+        }
+        // 确保普通横签有滚动箭头和关闭键，紧凑时让出文件名但不挤占原生拖带。
+        let center = if split {
+            Self::SPLIT_MIN
+        } else if compact {
+            48.
+        } else {
+            160.
+        };
+        let count = (u8::from(update) + u8::from(trial)) as f32;
+        let badges = if budget - logo - center - key >= count * 24. {
+            count
+        } else {
+            0.
+        };
+        let mut spare = budget
+            - logo
+            - center
+            - badges * 24.
+            - m.start
+                .iter()
+                .chain(&m.end)
+                .map(|&cmd| m.button(cmd))
+                .sum::<f32>();
+        if spare < 0. {
+            m.more = budget - logo >= key;
+            spare -= if m.more { key } else { 0. };
+            // 保留两侧相对次序；优先留住插件的双键入口和主页。
+            let mut hidden = vec![];
+            for cmd in [
+                NewHome,
+                ToggleVerticalTabs,
+                WorkspaceMenu,
+                Favorites,
+                BarsToggle,
+                Settings,
+                ImmersiveFullscreen,
+                AllTabs,
+                FoldExtensions,
+                Desk,
+            ] {
+                if spare >= 0. {
+                    break;
+                }
+                if m.start.contains(&cmd) || m.end.contains(&cmd) {
+                    spare += m.button(cmd);
+                    hidden.push(cmd);
+                }
+            }
+            for side in [&mut m.start, &mut m.end] {
+                side.retain(|cmd| {
+                    if hidden.contains(cmd) {
+                        m.overflow.push(*cmd);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if m.overflow.is_empty() {
+                m.more = false;
+            }
+        }
+        let span = |side: &[Cmd]| side.iter().map(|&cmd| m.button(cmd)).sum::<f32>();
+        let mut slots =
+            budget - logo - span(&m.start) - span(&m.end) - if m.more { key } else { 0. };
+        m.named = named
+            && width >= 900.
+            && slots - 78. - badges * 24. >= 204.
+            && (m.start.contains(&WorkspaceMenu) || m.end.contains(&WorkspaceMenu));
+        if m.named {
+            m.workspace = 120.;
+            slots -= 78.;
+        }
+        m.left = logo + m.start.iter().map(|&cmd| m.button(cmd)).sum::<f32>();
+        if badges > 0. {
+            m.badge = (24. + 88. * k).min(((slots - 204.) / badges).max(24.));
+            slots -= badges * m.badge;
+        }
+        m.arrows = compact && !split && !vertical && multiple && slots >= 108.;
+        m.slots = (slots - if m.arrows { key * 2. } else { 0. }).max(0.);
+        m
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,6 +563,59 @@ impl StripLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn defaults() -> Vec<config::workbench::LayoutNode> {
+        config::workbench::resolve_surface(
+            &Default::default(),
+            &Default::default(),
+            config::Surface::WindowBar,
+        )
+    }
+
+    #[test]
+    fn window_bar_hidden_moved_and_overflow() {
+        let mut nodes = defaults();
+        let measure = |nodes: &[_]| {
+            TitleMetrics::measure(1050., nodes, true, false, false, false, false, true, false)
+        };
+        let before = measure(&nodes);
+        let workspace = nodes.iter().position(|n| n.id == "workspace").unwrap();
+        nodes[workspace].parent = "right".into();
+        let moved = measure(&nodes);
+        assert_eq!(before.left - moved.left, 120.);
+        assert_eq!(before.slots, moved.slots);
+        nodes[workspace].visible = false;
+        let hidden = measure(&nodes);
+        assert_eq!(hidden.slots, moved.slots + 120.);
+        assert!(!hidden.named);
+        for width in 112..960 {
+            for (split, vertical) in [(false, false), (true, false), (false, true), (true, true)] {
+                let w = width as f32;
+                let m = TitleMetrics::measure(
+                    w, &nodes, true, true, true, split, vertical, true, !split,
+                );
+                let total = m.left
+                    + m.slots
+                    + m.end.iter().map(|&cmd| m.button(cmd)).sum::<f32>()
+                    + m.key * (2. * f32::from(m.arrows) + f32::from(m.more))
+                    + 2. * m.badge
+                    + m.system * TitleMetrics::compact_system(w).0 as f32;
+                assert!(
+                    total <= w - if width >= 176 { 79.99 } else { 63.99 },
+                    "{width}: {total}"
+                );
+                assert_eq!(
+                    m.start.len() + m.end.len() + m.overflow.len(),
+                    (if split || vertical { 7 } else { 8 }) + usize::from(!split)
+                );
+                assert!(!m.overflow.contains(&Cmd::WorkspaceMenu));
+                if width == 420 {
+                    assert!(m.more && !m.overflow.is_empty());
+                }
+            }
+        }
+        assert!(measure(&nodes).overflow.is_empty());
+    }
+
     #[test]
     fn compact_controls_leave_native_drag_space() {
         for width in 112..660 {
@@ -438,12 +630,21 @@ mod tests {
         for width in [660., 720., 899., 900., 1024., 1160., 1280., 1440., 1920.] {
             for n in [0, 1, 5, 10, 25, 50, 100] {
                 for badges in [false, true] {
-                    let m = TitleMetrics::measure(width, true, badges, badges);
+                    let m = TitleMetrics::measure(
+                        width,
+                        &defaults(),
+                        true,
+                        badges,
+                        badges,
+                        false,
+                        false,
+                        n > 1,
+                        false,
+                    );
                     let drag = width
                         - m.left
                         - m.slots
                         - 6. * m.key
-                        - 6.
                         - 3. * m.system
                         - if badges { 2. * m.badge } else { 0. };
                     assert!((drag - DRAG_WIDTH).abs() < 0.01);

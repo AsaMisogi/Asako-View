@@ -402,6 +402,18 @@ impl Ui {
                 update(Cmd::LineNumbers, c.reading_line_numbers);
                 update(Cmd::MarkdownLimitImages, c.markdown_limit_images);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
+                update(
+                    Cmd::Prefer(Preference::OutlineTicks),
+                    c.show_scrollbar_outline_ticks,
+                );
+                update(
+                    Cmd::Prefer(Preference::RememberZoom),
+                    c.pictures.remember_file_zoom,
+                );
+                update(
+                    Cmd::Prefer(Preference::BoundaryHint),
+                    c.pictures.show_boundary_hint,
+                );
 
                 update(Cmd::Swap, c.swap_wheel_zoom);
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
@@ -446,7 +458,8 @@ impl WorkspaceWindow {
     pub fn animate_ui(&mut self, frame: &mut Frame, cx: &Context<WorkspaceWindow>) {
         let active = self.nav.reading();
         let reading = active.is_some();
-        let mini = f32::from(prefs(cx).minimap_rail && self.supports(Cmd::Minimap, cx));
+        // 只对用户开关做动画，切换焦点不能改变其它栏的宽度。
+        let mini = f32::from(self.preferences(cx).minimap_rail);
         let has_select = self.supports(Cmd::Hand(false), cx);
         let tabs = self.preferences(cx).tabs;
         // 先清理策略/临展，再采样，最后只解一次几何。避免先让 WebView 避让旧浮层。
@@ -606,6 +619,7 @@ impl WorkspaceWindow {
         }
         SIDE * self.ui.drawer.value()
     }
+    #[cfg(feature = "smoke")]
     pub fn rail_width(&self) -> f32 {
         rail::width(self.ui.rail.value())
     }

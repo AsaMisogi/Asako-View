@@ -41,6 +41,10 @@ impl Page {
         let rect = self.mount.as_ref()?.0.live_bounds()?;
         (self.bounds() == Some(rect)).then_some(rect)
     }
+    #[cfg(all(test, windows))]
+    pub(crate) fn focus_for_test(&self) -> anyhow::Result<()> {
+        self.mount.as_ref().unwrap().0.focus_for_test()
+    }
     pub fn zoom(&self) -> f64 {
         if self.zoom == 0. { 1. } else { self.zoom }
     }
@@ -366,8 +370,8 @@ impl WorkspaceWindow {
             .flex_1()
             .size_full()
             .overflow_hidden()
-            .child(bar);
-        if p.injected {
+            .when(!self.app_fullscreen(), |d| d.child(bar));
+        if p.injected && !self.app_fullscreen() {
             body = body.child(
                 div()
                     .px_3()
@@ -397,6 +401,7 @@ impl WorkspaceWindow {
             }
             let fit_width = tab(cx, id).zoom_active(Cmd::Fit(true));
             let host = host.clone();
+            let top = self.web_top();
             let mask = self.chrome.tab_overlay_rect.map(|r| r.bounds());
             // WebView 是独立子窗口；给任务条留出空间，后台导出期间仍可滚动正文。
             if self.output.bar_visible() {
@@ -414,7 +419,7 @@ impl WorkspaceWindow {
                                     && b.bottom() > r.top()
                                     && b.top() < r.bottom()
                             });
-                            host.place(w, (!covered).then_some(b));
+                            host.place_content(w, (!covered).then_some(b), top);
                             host.fit_width(fit_width, w.scale_factor());
                         },
                     )
@@ -651,6 +656,11 @@ impl WorkspaceWindow {
                             }
                             Event::CheckRenameFocus if host.visible() && !p.blocked => {
                                 host.check_rename_focus();
+                            }
+                            Event::ImmersiveEscape if host.visible() && !p.blocked => {
+                                if v.app_fullscreen() {
+                                    v.act(Cmd::Cancel, w, cx);
+                                }
                             }
                             Event::Shortcut(cmd) if host.visible() && !p.blocked => {
                                 // 只把键盘命令交给实际发起它的可见分栏，避免保存或打印到另一份文档。

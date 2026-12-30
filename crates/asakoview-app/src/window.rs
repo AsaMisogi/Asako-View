@@ -5,6 +5,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions,
 };
 use input::Field;
+pub(crate) mod fullscreen;
 mod placement;
 // GPUI 消息循环在同一进程只能启动一次；独立真窗场景通过 --ignored 单独运行。
 #[cfg(all(test, windows))]
@@ -45,6 +46,9 @@ pub enum Preference {
     FileZoom,
     FitMargin,
     HoverThumbnail,
+    RememberZoom,
+    BoundaryHint,
+    OutlineTicks,
     OnlineMap,
 }
 impl AppState {
@@ -108,6 +112,22 @@ impl Preference {
                 name,
                 "pictures.map_online_enabled",
                 !c.pictures.map_online_enabled,
+            )?,
+            Self::RememberZoom => {
+                let enabled = !c.pictures.remember_file_zoom;
+                a.config
+                    .set_leaf(name, "pictures.remember_file_zoom", enabled)?;
+                a.sync_document_zoom();
+            }
+            Self::BoundaryHint => a.config.set_leaf(
+                name,
+                "pictures.show_boundary_hint",
+                !c.pictures.show_boundary_hint,
+            )?,
+            Self::OutlineTicks => a.config.set_leaf(
+                name,
+                "show_scrollbar_outline_ticks",
+                !c.show_scrollbar_outline_ticks,
             )?,
             Self::HoverThumbnail => a.config.set_leaf(
                 name,
@@ -322,6 +342,7 @@ pub enum Cmd {
     Workspaces,
     WorkspaceMenu,
     Borderless,
+    ImmersiveFullscreen,
     LockWindow,
     Topmost,
     WebSearch,
@@ -392,6 +413,7 @@ pub enum Cmd {
     Palette,
     Search,
     Go,
+    BookStep(isize),
     NextHit(bool),
     Jump(usize),
     Prev,
@@ -479,7 +501,8 @@ impl Cmd {
             Side => c.outline || c.thumbnails || c.canvas_annotations,
             ViewMenu => c.canvas_zoom || c.spread_layout || c.paginated || c.rotate,
             Scale(_) | Zoom(_) | Fit(_) => c.canvas_zoom || c.font_scale,
-            Presets | FreeAnchor | Swap => c.canvas_zoom,
+            Presets => c.canvas_zoom || c.font_scale,
+            FreeAnchor | Swap => c.canvas_zoom,
             Go | Prev | Next | Jump(_) | Home | End | Scroll(_) | Seam | Gap(_) | AutoHud => {
                 c.paginated
             }
@@ -696,6 +719,7 @@ pub struct WorkspaceWindow {
     pub chrome: chrome_layout::ChromeLayout,
     pub settings_only: bool,
     window_placement: placement::Placement,
+    pub(crate) fullscreen: fullscreen::Fullscreen,
     pub entity_id: gpui::EntityId,
     pub load_epoch: u64,
     pub parked: bool,
@@ -756,6 +780,7 @@ pub struct WorkspaceWindow {
     pub pdf_menu_x: Option<f32>,
     pub note_owner: Option<(TabId, DocumentId)>,
     pub field: Field,
+    pub(crate) page_editor: Option<book_position::Editor>,
     pub(crate) searches: search_input::Searches,
     pub(crate) rename: Option<rename::Draft>,
     pub(crate) tree_focus: Option<TabId>,
@@ -1201,7 +1226,7 @@ fn build_view(
                                         split.visible_ids().any(|t| t == *id)
                                     }));
                             if !s.visible {
-                                s.plan.clear();
+                                s.clear_demand();
                             }
                         }
                     }
@@ -1304,6 +1329,7 @@ fn build_view(
         WorkspaceWindow {
             settings_only,
             window_placement: Default::default(),
+            fullscreen: Default::default(),
             entity_id: entity,
             load_epoch: 0,
             parked: false,
@@ -1365,6 +1391,7 @@ fn build_view(
             pdf_menu_x: None,
             note_owner: None,
             field: Default::default(),
+            page_editor: None,
             rename: None,
             tree_focus: None,
             photo_map: None,
@@ -1425,17 +1452,28 @@ impl WorkspaceWindow {
     }
     pub fn hud_visible(&self, cx: &App) -> bool {
         let c = self.preferences(cx);
-        !self.frame.bare && !self.frame.tiny && !c.bars_collapsed && c.hud.visible(self.clean)
+        !self.app_fullscreen()
+            && !self.frame.bare
+            && !self.frame.tiny
+            && !c.bars_collapsed
+            && c.hud.visible(self.clean)
     }
     pub fn header(&self, _cx: &App) -> f32 {
         self.chrome.below.y
     }
     pub(crate) fn toolbar_allowed(&self, cx: &App) -> bool {
-        if self.immersive_view(cx) {
+        if self.app_fullscreen() || self.immersive_view(cx) {
             return false;
         }
         // 独立扩展首页保留自己的导航；接管文件的视图提供宿主工具栏。
         // 主动编排过扩展栏位的用户在独立视图中也能看到该栏。
+        let custom_home = self.main_surface(cx).is_none()
+            && self.nav.home
+            && self
+                .preferences(cx)
+                .workbench
+                .surfaces
+                .contains_key(&config::Surface::HomeToolbar);
         let extension = self.main_surface(cx).is_some()
             && (self.nav.active.is_some_and(
                 |i| matches!(&tab(cx,i).content,TabContent::Extension(page) if page.path.is_some()),
@@ -1447,6 +1485,7 @@ impl WorkspaceWindow {
         // 分栏中的主页使用主页工具栏，切换焦点时保持两侧正文的起点不动。
         if self.split.is_none()
             && !extension
+            && !custom_home
             && (self.nav.reading().is_none()
                 || self
                     .nav
@@ -1462,7 +1501,9 @@ impl WorkspaceWindow {
                 .visible(self.clean && !self.nav.home)
     }
     pub(crate) fn bars_live(&self, cx: &App) -> bool {
-        !self.frame.bare && (self.editing_pdf(cx).is_some() || !self.bars_collapsed(cx))
+        !self.app_fullscreen()
+            && !self.frame.bare
+            && (self.editing_pdf(cx).is_some() || !self.bars_collapsed(cx))
     }
     pub fn toolbar_menu(
         &mut self,
@@ -2188,7 +2229,10 @@ impl WorkspaceWindow {
     pub fn prepare_visible(&self, id: TabId, w: &Window, cx: &mut App) {
         // 激活时即建立初始视口。不要等到 paint 才恢复书签，否则首帧之前到达的
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
-        let dims = (self.content_width(id, w), self.pane_height(id, w, cx));
+        let dims = (
+            self.content_width(id, w, cx),
+            (self.pane_height(id, w, cx) - self.deck_height(id, cx)).max(1.),
+        );
         let a = state(cx);
         a.ensure_zoom(id);
         if let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
@@ -2266,6 +2310,15 @@ impl WorkspaceWindow {
             s.active_id()
         });
         self.nav.remove_tab(i);
+        if (self.app_fullscreen() || self.fullscreen.after_paper)
+            && self
+                .nav
+                .tabs
+                .iter()
+                .all(|&id| matches!(tab(cx, id).content, TabContent::Home))
+        {
+            self.leave_app_fullscreen(w);
+        }
         self.collapse_single();
         self.prepare_panes(w, cx);
         // 关闭或拆窗须先断开原生子窗口，不能等下一帧：排队中的 Ready、快捷键
@@ -2366,7 +2419,7 @@ impl WorkspaceWindow {
             {
                 let book = edit(cx, id);
                 book.freeze();
-                book.plan.clear();
+                book.clear_demand();
                 book.visible = false;
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
@@ -2383,6 +2436,19 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if matches!(cmd, Cmd::BookStep(_) | Cmd::Go) {
+            if self.opening.visible() {
+                return false;
+            }
+            let native = self.nav.reading().is_some_and(|id| {
+                tab(cx, id)
+                    .text()
+                    .is_some_and(|s| s.file.borrow().book_index.is_some())
+            });
+            if native || matches!(cmd, Cmd::BookStep(_)) {
+                return native;
+            }
+        }
         if matches!(cmd, Cmd::PaperMenu | Cmd::SetPaper(_))
             && self.nav.reading().is_none()
             && self.modal != Modal::Settings
@@ -2490,6 +2556,15 @@ impl WorkspaceWindow {
             Cmd::PictureReload | Cmd::PictureTool(_) => return viewing.is_some(),
             _ => {}
         }
+        if cmd == Cmd::Minimap
+            && self.modal != Modal::Settings
+            && let Some(id) = self.nav.reading()
+        {
+            let entry = tab(cx, id);
+            if entry.picture().is_none() {
+                return chrome_layout::RailKind::of(entry).is_some();
+            }
+        }
         if cmd == Cmd::SvgPreview {
             return self.nav.reading().is_some_and(|id| {
                 tab(cx, id).text().is_some_and(|s| {
@@ -2510,6 +2585,9 @@ impl WorkspaceWindow {
             }
             Cmd::LinkPanes | Cmd::StackPanes => return self.split.is_some(),
             _ => {}
+        }
+        if cmd == Cmd::ImmersiveFullscreen {
+            return !self.settings_only;
         }
         if cmd == Cmd::Borderless {
             return self.frame.bare
@@ -2976,7 +3054,30 @@ impl WorkspaceWindow {
                     self.move_to_pane(id, target, s.panes[target].tabs.len(), w, cx);
                 }
             }
-            Cancel | Borderless if self.extensions.exit_command(cmd, old) => {
+            ImmersiveFullscreen => self.toggle_app_fullscreen(w, cx),
+            // 普通取消仍沿用原先的 F10 / DOM 规则；本体全屏先让真实的编辑和查找层消费。
+            Cancel
+                if old == Modal::None && (self.app_fullscreen() || self.fullscreen.after_paper) =>
+            {
+                if self.find_open(cx) {
+                    self.close_find(cx);
+                } else if self
+                    .nav
+                    .reading()
+                    .and_then(|id| tab(cx, id).text())
+                    .is_some_and(|s| s.inline.is_some())
+                {
+                    self.finish_block(cx);
+                } else {
+                    self.leave_app_fullscreen(w);
+                }
+            }
+            Cancel if old == Modal::None && self.fullscreen.paper_after.take().is_some() => {}
+            Borderless if self.app_fullscreen() || self.fullscreen.after_paper => {
+                self.switch_to_paper(w, cx)
+            }
+            Borderless if self.fullscreen.paper_after.take().is_some() => {}
+            Cancel | Borderless if self.fullscreen.exit_command(cmd, old) => {
                 self.leave_view_fullscreen(w);
             }
             Borderless if self.main_surface(cx).is_some() => {
@@ -3382,7 +3483,14 @@ impl WorkspaceWindow {
                 self.modal = Modal::Settings;
                 let name = app(cx).routing.name(w).map(str::to_string);
                 if let Err(e) = pref.apply(state(cx), name.as_deref()) {
-                    let msg = if matches!(pref, Preference::Language(_) | Preference::FitMargin) {
+                    let msg = if matches!(
+                        pref,
+                        Preference::Language(_)
+                            | Preference::FitMargin
+                            | Preference::RememberZoom
+                            | Preference::BoundaryHint
+                            | Preference::OutlineTicks
+                    ) {
                         e.to_string()
                     } else {
                         trf!("无法更新开机启动项：{e}", [e])
@@ -3456,6 +3564,11 @@ impl WorkspaceWindow {
                     self.modal = Modal::Settings;
                 }
             }
+            BookStep(n) => {
+                if let Some(id) = self.nav.reading() {
+                    self.step_book(id, n, cx)
+                }
+            }
             Palette | Extensions(_) | Search | Go => {
                 self.placement = if let Extensions(place) = cmd {
                     Some(place)
@@ -3478,12 +3591,10 @@ impl WorkspaceWindow {
                         self.toggle_mode(w, cx);
                     }
                     self.focus_find(id, w, cx);
+                } else if cmd == Go {
+                    self.start_page(cx);
                 } else {
-                    self.modal = if cmd == Go {
-                        Modal::Page
-                    } else {
-                        Modal::Palette
-                    };
+                    self.modal = Modal::Palette;
                     self.field = Field::default();
                 }
                 self.choice = 0;
@@ -3705,6 +3816,9 @@ impl WorkspaceWindow {
         if matches!(cmd, Fit(_) | Scale(_) | Zoom(_))
             && let Some(id) = self.nav.reading()
         {
+            if matches!(cmd, Scale(_) | Zoom(_)) && cmd != Zoom(1.) {
+                self.manual_zoom(id, cx);
+            }
             self.zoom_feedback(id, cx);
         } else if matches!(cmd, Hud(_) | Go) {
             self.pulse_hud(cx);
@@ -3765,6 +3879,14 @@ impl WorkspaceWindow {
         if self.brush.is_some() && self.closing.is_none() {
             return self.brush_key(e, w, cx);
         }
+        // 用户即使重绑了普通“取消”，物理 Esc 仍是沉浸模式的安全出口。
+        if self.app_fullscreen() && e.keystroke.key == "escape" {
+            if !e.is_held {
+                self.dispatch_key(e, w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // 录制和看图翻页都读取物理键。先于改键映射，避免把刚换掉的旧键再解释一次。
         if self.closing.is_none()
             && (self.capture_shortcut(e, cx) || self.picture_physical_key(e, w, cx))
@@ -3819,6 +3941,20 @@ impl WorkspaceWindow {
         if key == "f2" && k.modifiers == gpui::Modifiers::default() && !self.cell_focused(cx) {
             if !e.is_held {
                 self.quick_rename(w, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "f11"
+            && k.modifiers.control
+            && shift
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && self.modal == Modal::None
+            && !self.settings_only
+        {
+            if !e.is_held {
+                self.act(ImmersiveFullscreen, w, cx);
             }
             cx.stop_propagation();
             return;
@@ -4120,6 +4256,7 @@ fn search_terms_stay_one_parameter() {
 }
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.validate_rail_drag(cx);
         if self
             .nav
             .reading()
@@ -4193,6 +4330,7 @@ impl Render for WorkspaceWindow {
             }
         }
         self.reconcile_view_modes(w, cx);
+        self.validate_page(cx);
         self.animate_ui(&mut frame, cx);
         if !self.settings_only {
             if !app(cx)
@@ -4203,8 +4341,19 @@ impl Render for WorkspaceWindow {
                 self.tab_ui.hovered = None;
             }
             self.sample_picture_bar(&mut frame, cx);
+            self.sync_fullscreen(w, cx);
             self.arrange_chrome(w, cx);
+            #[cfg(windows)]
+            frame::reset_title_buttons(w);
+            if self.chrome.title.h == 0. {
+                self.tab_ui.badge.set(Default::default());
+            }
+            if let Some(split) = &mut self.split {
+                split.sample_rails(&mut frame, cx);
+            }
         }
+        // 先采样浮条，再让 HTML 和扩展子窗使用本帧的同一顶边。
+        let fullscreen_overlay = self.fullscreen_overlay(&mut frame, cx);
         self.sync_photo_map(cx);
         self.prepare_tracks(&mut frame, w, cx);
         if self.modal == Modal::Settings && self.settings_page == SettingsPage::Mods {
@@ -4225,6 +4374,7 @@ impl Render for WorkspaceWindow {
             .on_mouse_exit(cx.listener(|this, _, _, cx| {
                 this.ui.icons.get_mut().leave();
                 this.tracks.leave();
+                this.fullscreen_pointer(None, cx);
                 this.hud_exit(cx);
                 cx.notify();
             }))
@@ -4460,27 +4610,15 @@ impl Render for WorkspaceWindow {
                                 ),
                         );
                     }
-                    // 无边框模式不展示导航轨，跳过构建并清空 rail_range/thumb_range，避免后台空拉不可见缩略图。
-                    if self.frame.bare && !self.frame.moving() {
-                        let s = edit(cx, id);
-                        s.rail_range = 0..0;
-                        s.thumb_range = 0..0;
-                        root = root.child(
-                            host.host().child(
-                                body.child(self.deck_reader(id, &v, cx))
-                                    .child(self.find_space()),
-                            ),
-                        );
-                    } else {
-                        let rail = self.rail(id, &v, width > 0. && self.drawer == 1, cx);
-                        root = root.child(
-                            host.host().child(
-                                body.child(self.deck_reader(id, &v, cx))
-                                    .child(rail)
-                                    .child(self.find_space()),
-                            ),
-                        );
-                    }
+                    let spec = self.pane_rail(id, w, cx);
+                    let rail = self.rail(id, &v, spec, width > 0. && self.drawer == 1, cx);
+                    root = root.child(
+                        host.host().child(
+                            body.child(self.deck_reader(id, &v, cx))
+                                .children(rail)
+                                .child(self.find_space()),
+                        ),
+                    );
                     let tools = self.selection_tools(id, &v, w, cx);
                     let alpha = self.ui.selection.enter(tools.is_some(), 140, &mut frame);
                     if let Some(tools) = tools {
@@ -4521,6 +4659,7 @@ impl Render for WorkspaceWindow {
             }
             // 单栏、左右或上下分栏共用一条手绘工具栏。只跟随活动文档，窄栏也保留全部色格。
             if self.pen
+                && !self.app_fullscreen()
                 && !self.frame.bare
                 && self.modal == Modal::None
                 && self.nav.reading().is_some()
@@ -4561,7 +4700,7 @@ impl Render for WorkspaceWindow {
         {
             root = root.child(bar);
         }
-        let mut root = self.decorate(root, w, cx, &mut frame);
+        let mut root = self.decorate(root.children(fullscreen_overlay), w, cx, &mut frame);
         if self.brush.is_some() {
             root = root.child(self.brush_dialog(w, cx));
         }

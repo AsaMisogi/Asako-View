@@ -11,9 +11,7 @@ pub(in crate::picture) fn park(id: TabId, cx: &mut App) {
     p.parked_at = Some(Instant::now());
     p.set_window_hidden(true);
     p.remember_read();
-    p.turns = Default::default();
-    p.strip = None;
-    p.wake = None;
+    p.reset_turns();
     p.menu_hit = None;
     if let Some(s) = &mut p.network {
         s.forget_cold();

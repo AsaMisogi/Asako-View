@@ -27,11 +27,12 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "next" => (tr("下一页"), "next", 4, ""),
         "go" => (tr("快速跳页"), "book", 4, "Ctrl+G"),
         "thumbnails" => (tr("缩略图"), "picture", 5, ""),
-        "minimap" => (tr("显示右侧缩略图条"), "minimap", 5, ""),
-        "borderless" => (tr("无边框"), "bare", 6, "F10"),
-        "lock_window" => (tr("固定窗口位置"), "padlock", 6, ""),
+        "minimap" => (tr("右侧缩略图条"), "minimap", 5, ""),
+        "immersive_fullscreen" => (tr("沉浸全屏"), "fullscreen", 6, "Ctrl+Shift+F11"),
+        "borderless" => (tr("无边框模式"), "bare", 6, "F10"),
+        "lock_window" => (tr("锁定窗口位置"), "padlock", 6, ""),
         "topmost" => (tr("窗口置顶"), "top", 6, ""),
-        "split" => (tr("左右分栏对照"), "pair", 6, ""),
+        "split" => (tr("分栏阅读"), "pair", 6, ""),
         "edit" => (tr("图片编辑"), "ink", 7, ""),
         "slides" => (tr("连续播放"), "slides", 7, ""),
         "sort" => (tr("文件夹排序"), "sort-asc", 8, ""),
@@ -46,6 +47,14 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "new_draft" => (tr("新建 Markdown"), "markdown", 9, "Ctrl+N"),
         "recent" => (tr("最近文件"), "file", 9, ""),
         "favorites" => (tr("收藏夹"), "star", 9, "Ctrl+D"),
+        "left" => (tr("标签栏左侧"), "prev", 0, ""),
+        "right" => (tr("标签栏右侧"), "next", 0, ""),
+        "desk" => (tr("主页"), "home", 0, "Alt+Home"),
+        "workspace" => (tr("工作区"), "workspace", 0, ""),
+        "vertical_tabs" => (tr("垂直标签页"), "pair", 0, "Ctrl+Shift+,"),
+        "all_tabs" => (tr("全部标签与整理"), "down", 0, ""),
+        "fold_extensions" => (tr("插件"), "puzzle", 0, ""),
+        "bars_toggle" => (tr("收起或展开工具栏"), "bars", 0, "Ctrl+Shift+B"),
         "workspaces" => (tr("管理工作区"), "workspace", 9, ""),
         "settings" => (tr("阅读设置"), "settings", 9, "Ctrl+,"),
         "extensions" => (tr("插件与 Mod"), "puzzle", 9, ""),
@@ -120,7 +129,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "svg" => (tr("预览 SVG 图片"), "picture", 13, ""),
         "syntax" => (tr("代码语言与配色"), "code", 13, ""),
         "palette" => (tr("命令面板"), "keys", 8, "Ctrl+K"),
-        "selection_bar" => (tr("开启划词悬浮工具条"), "selbar", 8, ""),
+        "selection_bar" => (tr("划词悬浮工具条"), "selbar", 8, ""),
         "notes" => (tr("标注"), "note", 11, ""),
         "view" => (tr("视图与缩放"), "book", 8, ""),
         "deselect" => (tr("取消选择"), "close", 8, ""),
@@ -238,6 +247,10 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     if doc && !matches!(surface, GalleryToolbar | GalleryMenu) {
         extras.push("print");
     }
+    // 追加到“更多”末尾，原有节点和工具栏默认顺序不变。
+    if surface == EbookToolbar {
+        extras.extend(["highlight", "underline", "note"]);
+    }
     for (n, &id) in extras.iter().enumerate() {
         if items.iter().any(|item| item.id == id) {
             continue;
@@ -307,7 +320,27 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     items
 }
 
+impl TabEntry {
+    pub(crate) fn picture_minimap(&self) -> bool {
+        self.picture().is_some() || self.visual_route() == Some(RichViewKind::Svg)
+    }
+}
+
 impl WorkspaceWindow {
+    // 所有渲染入口按当前有效补丁缓存，切换工作区、导入或撤销后同时失效。
+    pub(crate) fn surface_nodes(&self, surface: Surface, cx: &App) -> Arc<[LayoutNode]> {
+        let a = app(cx);
+        let scope = a.routing.scope(self.entity_id);
+        let patch = a.config.prefs(scope).workbench.surfaces.get(&surface);
+        let mut cache = self.templates.borrow_mut();
+        if !cache
+            .get(&surface)
+            .is_some_and(|(last, _)| last.as_ref() == patch)
+        {
+            cache.insert(surface, (patch.cloned(), nodes(a, scope, surface).into()));
+        }
+        cache[&surface].1.clone()
+    }
     pub(crate) fn doc_surface(&self, toolbar: bool, cx: &App) -> Surface {
         use Surface::*;
         let choose = |a, b| if toolbar { a } else { b };
@@ -357,6 +390,7 @@ impl WorkspaceWindow {
         match source {
             Source::Canvas => self.doc_surface(false, cx),
             Source::Toolbar => ToolbarMenu,
+            Source::WindowBar => WindowBar,
             Source::Home => HomeMenu,
             Source::Tab(_) => TabMenu,
             Source::Recent => RecentMenu,
@@ -527,12 +561,6 @@ impl Build<'_> {
             "thumbnails" if pic.is_some() && c.bars_collapsed => return None,
             "hud" if c.bars_collapsed => return None,
             "thumbnails" if pic.is_some() && v.split.is_none() => {
-                label = if v.hud_visible(cx) {
-                    tr("隐藏底部阅读栏")
-                } else {
-                    tr("显示底部阅读栏")
-                }
-                .into();
                 Action::Command(Hud(c.hud.toggle(v.clean)))
             }
             "thumbnails" if v.split.is_none() => Action::Command(Drawer(1)),
@@ -599,7 +627,8 @@ impl Build<'_> {
             }
             "use_native" if file.is_none() => return None,
             "sync" | "stack" if v.split.is_none() => return None,
-            "minimap" if v.split.is_some() => return None,
+            // 位图定位小窗仍只支持单栏；文档导航轨随栏独立绘制。
+            "minimap" if pic.is_some() && v.split.is_some() => return None,
             "cut" | "paste" if !writable(e?) => return None,
             "copy" | "cut"
                 if pic.is_none()
@@ -641,6 +670,7 @@ impl Build<'_> {
             "next" => Action::Command(Next),
             "go" => Action::Command(Go),
             "minimap" => Action::Command(Minimap),
+            "immersive_fullscreen" => Action::Command(ImmersiveFullscreen),
             "borderless" => Action::Command(Borderless),
             "lock_window" => Action::Command(LockWindow),
             "topmost" => Action::Command(Topmost),
@@ -729,7 +759,7 @@ impl Build<'_> {
             on = match cmd {
                 Mode => {
                     label = e?.mode_command();
-                    e?.mode() == ViewMode::Source
+                    false
                 }
                 SavePdf(false) => {
                     label = if e?.pdf()?.meta.kind == DocumentKind::Pdf {
@@ -750,66 +780,28 @@ impl Build<'_> {
                     label = tr("复制图片").into();
                     false
                 }
-                LockWindow => {
-                    if v.frame.locked {
-                        label = tr("解除固定").into();
+                // 菜单只描述被勾选的状态。按钮的下一步动作由 Row::toolbar_hint 单独生成。
+                LockWindow => v.frame.locked,
+                Topmost => v.frame.top,
+                ImmersiveFullscreen => {
+                    if v.app_fullscreen() {
+                        glyph = "exit-fullscreen";
                     }
-                    v.frame.locked
+                    v.app_fullscreen()
                 }
-                Topmost => {
-                    if v.frame.top {
-                        label = tr("取消置顶").into();
-                    }
-                    v.frame.top
-                }
-                Borderless => {
-                    if v.frame.bare {
-                        label = tr("退出无边框").into();
-                    }
-                    v.frame.bare || v.immersive_view(cx)
-                }
-                Split(_) => {
-                    if v.split.is_some() {
-                        label = tr("退出分栏").into();
-                    }
-                    v.split.is_some()
-                }
-                Minimap if pic.is_some() => {
-                    label = if c.pictures.minimap {
-                        tr("隐藏定位小窗")
-                    } else {
-                        tr("显示定位小窗")
-                    }
-                    .into();
+                Borderless => v.frame.bare || v.immersive_view(cx),
+                Split(_) => v.split.is_some(),
+                Minimap if e?.picture_minimap() => {
+                    label = tr("定位小窗").into();
                     c.pictures.minimap
                 }
-                Minimap => {
-                    if c.minimap_rail {
-                        label = tr("切回常规滚动条").into();
-                    }
-                    c.minimap_rail
-                }
-                SelectionBar => {
-                    if c.show_selection_bar {
-                        label = tr("关闭划词悬浮工具条").into();
-                    }
-                    c.show_selection_bar
-                }
+                Minimap => c.minimap_rail,
+                SelectionBar => c.show_selection_bar,
                 Hud(_) => {
-                    if v.hud_visible(cx) {
-                        label = tr("隐藏底部阅读栏").into();
-                    }
-                    if pic.is_some() {
-                        label = format!("{} · {label}", tr("缩略图条"));
-                    }
+                    label = tr("显示底部阅读栏").into();
                     v.hud_visible(cx)
                 }
-                Toolbar(_) => {
-                    if c.toolbar.visible(v.clean) {
-                        label = tr("隐藏顶部工具栏").into();
-                    }
-                    c.toolbar.visible(v.clean)
-                }
+                Toolbar(_) => c.toolbar.visible(v.clean),
                 BarsToggle => {
                     label = if v.bars_collapsed(cx) {
                         tr("展开工具栏与底栏")
@@ -837,16 +829,8 @@ impl Build<'_> {
                 Drawer(i) => v.side && v.drawer == i && !v.clean,
                 Tree => v.side && v.tree_visible(cx) && !v.clean,
                 Side => v.side && !v.tree_visible(cx) && !v.clean,
-                Search => v.find_open(cx),
                 LinkPanes => v.split.as_ref()?.linked,
-                StackPanes => {
-                    let stacked = v.split.as_ref()?.stacked;
-                    if stacked {
-                        label = tr("左右分栏").into();
-                        glyph = "pair";
-                    }
-                    stacked
-                }
+                StackPanes => v.split.as_ref()?.stacked,
                 PictureTool(Tool::Filmstrip) => pic?.filmstrip_open(),
                 PictureTool(Tool::Layers) => pic?.layers_open(),
                 PictureTool(tool @ (Tool::FreeRotate | Tool::Sampling)) => {
@@ -869,11 +853,15 @@ impl Build<'_> {
                 PictureTool(Tool::FlipY) => pic?.flipped(false),
                 PictureTool(Tool::Confine) => c.pictures.confined,
                 PictureTool(Tool::Reverse) => {
-                    if !c.pictures.descending {
+                    // 图标显示当前排序，菜单和悬停提示说明点击后的方向。
+                    label = if c.pictures.descending {
+                        tr("改为升序 ↑")
+                    } else {
                         glyph = "sort-asc";
-                        label = tr("升序 ↑").into();
+                        tr("改为降序 ↓")
                     }
-                    c.pictures.descending
+                    .into();
+                    false
                 }
                 PictureReload if !pic?.online() => {
                     label = tr("重新读取文件夹与原图|F5").split('|').next()?.into();
@@ -911,7 +899,7 @@ impl Build<'_> {
                 "sort" | "reverse" | "reload" => 8,
                 "single" | "double" | "spread_order" | "cover_page" => 4,
                 "slides" | "flip_x" | "flip_y" | "ground" | "confine" | "image_info" => 2,
-                "minimap" if pic.is_some() => 2,
+                "minimap" if e?.picture_minimap() => 2,
                 "copy" | "batch" | "edit" if pic.is_some() => 7,
                 "save_as" | "export" if editor => 9,
                 "view" | "minimap" | "search" => 12,
@@ -921,6 +909,7 @@ impl Build<'_> {
             };
         }
         Some(Row {
+            picture: pic.is_some() || (id == "minimap" && e?.picture_minimap()),
             custom: false,
             label,
             glyph,
@@ -1049,24 +1038,7 @@ impl Build<'_> {
         rows
     }
     pub(super) fn rows(&self) -> Vec<Row> {
-        let a = app(self.cx);
-        // 每个 surface 只记最后一次已解算模板。有效补丁本身是精确的代次键，
-        // 切工作区、导入或撤销都会即时失效，不因书签等无关配置写入重排。
-        let scope = a.routing.scope(self.view.entity_id);
-        let patch = a.config.prefs(scope).workbench.surfaces.get(&self.surface);
-        let nodes = {
-            let mut cache = self.view.templates.borrow_mut();
-            if !cache
-                .get(&self.surface)
-                .is_some_and(|(last, _)| last.as_ref() == patch)
-            {
-                cache.insert(
-                    self.surface,
-                    (patch.cloned(), nodes(a, scope, self.surface).into()),
-                );
-            }
-            cache[&self.surface].1.clone()
-        };
+        let nodes = self.view.surface_nodes(self.surface, self.cx);
         let mut rows = self.level(&nodes, "");
         if self.w.is_some() {
             // 不抢 WebView 内的网页右键；扩展操作从当前扩展标签或它的工具栏进入。
@@ -1207,10 +1179,39 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
             .collect::<Vec<_>>()
     };
     let root = direct(surface, &a);
+    for id in ["highlight", "underline", "note"] {
+        assert!(
+            nodes(&a, None, EbookToolbar)
+                .iter()
+                .any(|n| n.id == id && n.parent == "more" && n.visible)
+        );
+    }
+    for s in [
+        HomeToolbar,
+        ExtensionToolbar,
+        PictureToolbar,
+        GalleryToolbar,
+        PdfToolbar,
+        TextToolbar,
+        OfficeToolbar,
+        EbookToolbar,
+        PresentationToolbar,
+        EditorToolbar,
+        BatchToolbar,
+    ] {
+        assert_eq!(
+            direct(s, &a)
+                .iter()
+                .filter(|id| *id == "immersive_fullscreen")
+                .count(),
+            1,
+            "{s:?}"
+        );
+    }
     for s in [PictureToolbar, GalleryToolbar] {
         assert_eq!(
             direct(s, &a).join(" "),
-            "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless more"
+            "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless immersive_fullscreen more"
         );
     }
     for s in [

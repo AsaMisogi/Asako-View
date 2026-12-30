@@ -778,6 +778,7 @@ impl WorkspaceWindow {
             (false, "escape") if e.pending_edit() => Action::Abort,
             (false, "escape") if e.comparison.is_some() => Action::Compare,
             (false, "escape") if e.selection.is_some() => Action::Clear,
+            (false, "escape") if self.app_fullscreen() => return false,
             (false, "escape") => Action::Back,
             (false, "enter") if e.pending_edit() => Action::Apply,
             (true, "s") if e.pending_edit() => {

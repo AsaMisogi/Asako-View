@@ -1409,7 +1409,7 @@ impl WorkspaceWindow {
                 s.jump(i);
             } else {
                 let i = s.current();
-                s.plan.clear();
+                s.clear_demand();
                 s.source.active = true;
                 s.source.flow.reset(s.meta.pages.len(), i);
                 if self.drawer != tree::DRAWER {
@@ -1759,18 +1759,13 @@ impl WorkspaceWindow {
         let e = tab(cx, id);
         let f = e.flow().unwrap();
         let c = prefs(cx);
+        if let Some(pos) = e.book_position() {
+            return self.native_hud(id, pos, width / c.ui_font_scale, cx);
+        }
         let (status, extra) = if let Some(s) = e.text() {
             let file = s.file.borrow();
             let st = &file.preview.stats;
-            if file.native_ebook() {
-                let top = f.list.logical_scroll_top().item_ix;
-                let current = file.preview.heading_items.partition_point(|&i| i <= top);
-                let title = current
-                    .checked_sub(1)
-                    .and_then(|i| file.preview.outline.get(i))
-                    .map_or_else(String::new, |o| o.title.clone());
-                (tr("原生阅读 · 只读").to_owned(), title)
-            } else if s.mode == ViewMode::Reading
+            if s.mode == ViewMode::Reading
                 && let Some(table) = &file.preview.table
             {
                 (
@@ -1900,9 +1895,9 @@ impl WorkspaceWindow {
                             cx,
                         ))
                     })
-                    .child(self.text_chip("A−", Cmd::Font(-1), false, cx))
-                    .child(self.text_chip(scale, Cmd::Zoom(1.), e.zoom_active(Cmd::Zoom(1.)), cx))
-                    .child(self.text_chip("A+", Cmd::Font(1), false, cx))
+                    .child(self.text_chip("−", Cmd::Scale(0.8), false, cx))
+                    .child(self.text_chip(scale, Cmd::Presets, self.modal == Modal::Presets, cx))
+                    .child(self.text_chip("+", Cmd::Scale(1.25), false, cx))
                     .when(width > 780., |d| d.children(self.status_action(id, cx))),
             )
     }
@@ -1913,12 +1908,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
         frame: &mut anim::Frame,
     ) -> Div {
-        let width = self.content_width(id, w);
+        let width = self.content_width(id, w, cx);
         // 保留文本标签、侧栏和书签，只替换阅览的中心画布。
-        let route = tab(cx, id)
-            .text()
-            .filter(|s| s.mode == ViewMode::Reading)
-            .map(|s| s.file.borrow().rich);
+        let route = tab(cx, id).visual_route();
         let body = match route {
             Some(RichViewKind::Svg) => Some(self.vector_body(id, w, cx, frame)),
             Some(RichViewKind::Html) => Some(self.document_body(id, w, cx)),
@@ -1949,6 +1941,7 @@ impl WorkspaceWindow {
                 )
                 .child(self.find_space());
         }
+        let rail = self.pane_rail(id, w, cx);
         let tools = self.image_tools(id, cx);
         let still = cx.reduce_motion() || prefs(cx).reduce_motion;
         if let Some(s) = tab_mut(cx, id).text_mut() {
@@ -2211,12 +2204,39 @@ impl WorkspaceWindow {
             .h_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(palette.surface);
+            .bg(palette.surface)
+            .on_pinch(cx.listener(move |this, e: &gpui::PinchEvent, w, cx| {
+                if e.phase == gpui::TouchPhase::Moved
+                    && this.modal == Modal::None
+                    && !this.frame.bare
+                    && !tab(cx, id).text().is_some_and(|s| s.reading.viewing())
+                {
+                    this.focus_pane(id, w, cx);
+                    if this.nav.reading() == Some(id) {
+                        let k = 1. + f64::from(e.delta);
+                        if let Some(s) = tab_mut(cx, id).text_mut()
+                            && s.reading.zoom_diagram(e.position, true, k.ln() as f32)
+                        {
+                            cx.notify();
+                        } else {
+                            this.act(Cmd::Scale(k), w, cx);
+                        }
+                    }
+                }
+            }));
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
             if grid || structured {
                 if s.grid() {
-                    page = page.child(grid::controls(id, s, &f, column, size, cx));
+                    page = page.child(grid::controls(
+                        id,
+                        s,
+                        &f,
+                        column,
+                        size,
+                        self.app_fullscreen(),
+                        cx,
+                    ));
                     let mut painter = Painter {
                         fmt: &fmt,
                         flow: &s.flow,
@@ -2232,7 +2252,9 @@ impl WorkspaceWindow {
                         page = page.child(painter.sheet_row(s, &f, 0, true));
                     }
                 } else if let Some(doc) = &f.preview.tree {
-                    page = page.child(tree_view::controls(id, s, &f, doc, cx));
+                    page = page.when(!self.app_fullscreen(), |d| {
+                        d.child(tree_view::controls(id, s, &f, doc, cx))
+                    });
                 } else if !f.fresh() {
                     page = page.child(div().p_3().text_color(t.muted).child(tr("正在解析…")));
                 }
@@ -2419,6 +2441,11 @@ impl WorkspaceWindow {
                         // bounds_for_item 返回 None 并不等于它在屏幕之外。
                         let entry = tab_mut(cx, id);
                         if let Some(s) = entry.text_mut()
+                            && s.file.borrow().native_ebook()
+                        {
+                            s.measure_book(b, w);
+                        }
+                        if let Some(s) = entry.text_mut()
                             && let Some((byte, dy)) = s.reading.restore.take()
                         {
                             let rect = s.flow.caret(byte).or_else(|| {
@@ -2533,13 +2560,11 @@ impl WorkspaceWindow {
                 .children(selection)
                 .children(self.format_panel(id, cx))
                 .children(tools)
-                .when(self.chrome.rail.is_some() && self.split.is_none(), |r| {
-                    r.child(self.flow_rail(id, cx))
-                })
+                .when(rail.width > 0., |r| r.child(self.flow_rail(id, rail, cx)))
                 .children(self.media_layer(id, w, cx)),
         );
         if let Some(s) = tab(cx, id).text().filter(|s| s.grid()) {
-            page = page.child(grid::footer(id, s, column, size, cx));
+            page = page.child(grid::footer(id, s, column, size, self.app_fullscreen(), cx));
         }
         page = page.children(self.format_bar(id, width, cx).map(|d| {
             d.when(viewing, |d| {

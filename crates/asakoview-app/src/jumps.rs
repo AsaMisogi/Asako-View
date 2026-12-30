@@ -49,9 +49,7 @@ impl DocumentSession {
         Anchor::Paper(i, v.scroll_x - p.x, v.scroll_y - p.y, v.zoom())
     }
     pub fn remember_jump(&mut self) {
-        if self.meta.kind == DocumentKind::Pdf {
-            self.jumps.push(self.anchor_before_jump())
-        }
+        self.jumps.push(self.anchor_before_jump())
     }
     fn revisit(&mut self, next: bool) -> bool {
         let Some(a) = self.jumps.step(self.anchor_before_jump(), next) else {
@@ -91,7 +89,11 @@ impl DocumentSession {
 impl TextSession {
     fn anchor_before_jump(&self) -> Anchor {
         let p = self.flow.list.logical_scroll_top();
-        Anchor::Flow(self.top(&self.file.borrow()), p.offset_in_item, self.flow.x)
+        Anchor::Flow(
+            self.book_byte(&self.file.borrow()),
+            p.offset_in_item,
+            self.flow.x,
+        )
     }
     pub fn remember_jump(&mut self) {
         self.jumps.push(self.anchor_before_jump())
@@ -111,6 +113,15 @@ impl TextSession {
         let item_ix = self.item(&file, pos);
         if self.flow.list.item_count() != self.count(&file) {
             self.flow.list.reset(self.count(&file));
+        }
+        if file.native_ebook() {
+            self.flow.book_line = Some((
+                gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: offset,
+                },
+                pos,
+            ));
         }
         self.flow.reveal = false;
         self.flow.jump = None;
@@ -141,14 +152,39 @@ impl WorkspaceWindow {
         };
         let next = k.key == "right";
         let moved = match &mut tab_mut(cx, id).content {
-            TabContent::Pdf(s) if s.meta.kind == DocumentKind::Pdf => s.revisit(next),
+            TabContent::Pdf(s) => s.revisit(next),
             TabContent::Text(s) if !s.editable() && s.flow.marked.is_none() => s.revisit(next),
             _ => return false,
         };
         if moved {
-            AppState::remember_soon(id, cx);
+            state(cx).remember(id);
             cx.notify();
         }
         true
+    }
+}
+
+#[test]
+fn history_for_every_paper_kind() {
+    for kind in [
+        DocumentKind::Pdf,
+        DocumentKind::Epub,
+        DocumentKind::Comic,
+        DocumentKind::Presentation,
+    ] {
+        let mut s = test_session();
+        Arc::get_mut(&mut s.meta).unwrap().kind = kind;
+        s.zoom(1.25);
+        let initial = s.current();
+        s.remember_jump();
+        s.jump(18);
+        s.zoom(1.75);
+        let current = s.current();
+        assert!(s.revisit(false));
+        assert_eq!(s.current(), initial);
+        assert_eq!(s.zoom_state.factor, Some(1.75));
+        assert!(s.revisit(true));
+        assert_eq!(s.current(), current);
+        assert_eq!(s.zoom_state.factor, Some(1.75));
     }
 }

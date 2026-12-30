@@ -147,15 +147,11 @@ pub struct Surfaces {
     pub bar: bar::Bar,
     // F10 只对当前扩展页有效，不把无边框状态带给下一本书。
     pub immersive: Option<Slot>,
-    // 仅记录主视图发起的整窗全屏。与 F10 分开，退出时恢复进入前的模式。
-    fullscreen: Option<Fullscreen>,
-    // SW_HIDE 下 GPUI 会忽略 toggle_fullscreen。逻辑所有权先归还，原生切换等可见时补做。
-    restore_pending: bool,
     mounts: HashMap<Slot, Mount>,
     next: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Fullscreen {
+pub(crate) struct Fullscreen {
     slot: Slot,
     // 多个默认主页共享 Slot::Home；页面重载也会复用槽，必须同时核对标签与挂载序号。
     tab: Option<TabId>,
@@ -225,16 +221,10 @@ impl Mount {
     }
 }
 impl Surfaces {
-    pub(crate) fn exit_command(&self, cmd: Cmd, old: Modal) -> bool {
-        self.fullscreen.is_some()
-            && (cmd == Cmd::Borderless || cmd == Cmd::Cancel && old == Modal::None)
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_host(&self, id: TabId) -> Option<&webhost::WebHost> {
+        self.mounts.get(&Slot::Tab(id))?.host.as_ref()
     }
-
-    /// 每次进入只产生一次恢复；JS 退出、原生事件和切签可能在同一帧到达。
-    fn take_restore(&mut self, visible: bool) -> bool {
-        visible && std::mem::take(&mut self.restore_pending)
-    }
-
     pub fn detach(&mut self, id: TabId) {
         self.mounts.remove(&Slot::Tab(id));
     }
@@ -490,7 +480,7 @@ impl WorkspaceWindow {
     pub fn immersive_view(&self, cx: &App) -> bool {
         self.extensions
             .immersive
-            .or(self.extensions.fullscreen.map(|owner| owner.slot))
+            .or(self.fullscreen.dom().map(|owner| owner.slot))
             .is_some_and(|slot| self.main_surface(cx).is_some_and(|(s, _)| slot == s))
     }
 
@@ -532,23 +522,8 @@ impl WorkspaceWindow {
         true
     }
 
-    pub(crate) fn restore_view_window(&mut self, w: &Window) {
-        if !self.extensions.restore_pending {
-            return;
-        }
-        #[cfg(windows)]
-        let visible = !tray::hidden(w);
-        #[cfg(not(windows))]
-        let visible = w.is_visible();
-        if self.extensions.take_restore(visible) {
-            // Windows 的切换为异步操作，按进入/退出配对，不依赖旧的窗口尺寸。
-            w.toggle_fullscreen();
-        }
-    }
-
     pub(crate) fn leave_view_fullscreen(&mut self, w: &Window) {
-        if let Some(owner) = self.extensions.fullscreen.take() {
-            self.extensions.restore_pending = true;
+        if let Some(owner) = self.fullscreen.release_dom() {
             self.restore_view_window(w);
             #[cfg(windows)]
             if let Some(host) = self
@@ -567,11 +542,11 @@ impl WorkspaceWindow {
     /// 在测量标题栏、侧栏之前复核持有者；临时遮罩、最小化、Alt+Tab 不改变归属。
     pub(crate) fn reconcile_view_modes(&mut self, w: &Window, cx: &App) {
         self.restore_view_window(w);
-        if self.extensions.immersive.is_none() && self.extensions.fullscreen.is_none() {
+        if self.extensions.immersive.is_none() && self.fullscreen.dom().is_none() {
             return;
         }
         let main = self.main_surface(cx);
-        if let Some(owner) = self.extensions.fullscreen
+        if let Some(owner) = self.fullscreen.dom()
             && (owner.tab != self.nav.active
                 || self.split.is_some()
                 || !main.is_some_and(|(slot, key)| {
@@ -821,7 +796,7 @@ impl WorkspaceWindow {
                     // 文件扩展未提供可信的内容宽度时只使用视口重排，不读取其 DOM。
                     host.file_zoom(tab(cx, id).zoom_factor());
                 }
-                host.place(w, Some(bounds));
+                host.place_content(w, bounds, self.web_top());
             }
         }
         let t = theme(cx);
@@ -877,22 +852,29 @@ fn fullscreen_is_owned_and_hidden_restore_is_consumed_once() {
         tab: Some(1),
         serial: 7,
     };
-    let mut surfaces = Surfaces {
-        fullscreen: Some(owner),
-        ..Default::default()
-    };
+    let mut surfaces = crate::window::fullscreen::Fullscreen::default();
+    assert!(surfaces.acquire_dom(owner));
     assert!(owner.owns(Slot::Home, 7));
     assert!(!owner.owns(Slot::Tab(1), 7));
     assert!(!owner.owns(Slot::Home, 8));
     assert!(surfaces.exit_command(Cmd::Borderless, Modal::Palette));
     assert!(!surfaces.exit_command(Cmd::Cancel, Modal::Palette));
     assert!(surfaces.exit_command(Cmd::Cancel, Modal::None));
-    surfaces.fullscreen = None;
-    surfaces.restore_pending = true;
+    assert_eq!(surfaces.release_dom(), Some(owner));
     assert!(!surfaces.exit_command(Cmd::Borderless, Modal::None));
     assert!(!surfaces.take_restore(false));
     assert!(surfaces.take_restore(true));
     assert!(!surfaces.take_restore(true));
+    let mut nested = crate::window::fullscreen::Fullscreen::default();
+    assert!(nested.acquire_app());
+    assert!(!nested.acquire_dom(owner));
+    assert_eq!(nested.dom(), Some(owner));
+    assert_eq!(nested.release_dom(), Some(owner));
+    assert_eq!(nested.release_dom(), None);
+    assert!(!nested.take_restore(true));
+    assert!(!nested.acquire_dom(owner));
+    assert!(!nested.acquire_app());
+    assert_eq!(nested.dom(), Some(owner));
 }
 
 #[test]

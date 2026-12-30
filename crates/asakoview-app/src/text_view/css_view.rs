@@ -325,7 +325,7 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .text_size(ui_size(13.))
             .text_color(t.ink)
-            .child(head);
+            .when(!self.app_fullscreen(), |r| r.child(head));
         if s.page.selecting {
             let mut list = col()
                 .id("html-options")
@@ -454,7 +454,7 @@ impl WorkspaceWindow {
                 bar = bar.child(format!("{total}")).child(query_label(s));
             }
         }
-        body = body.child(bar);
+        body = body.when(!self.app_fullscreen(), |r| r.child(bar));
         if n == 0 {
             return body.child(div().p_4().text_color(t.muted).child(tr("没有匹配的内容")));
         }

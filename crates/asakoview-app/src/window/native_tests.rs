@@ -8,6 +8,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+pub(crate) mod immersive;
+
 type Rect = (i32, i32, i32, i32);
 type Button = (&'static str, isize, isize);
 thread_local! {

@@ -294,14 +294,15 @@ In **Settings → Shortcuts**, click a binding and press the new keys. Backspace
 | `Delete` / `Esc` (images) | Confirm recycling the current local image / close its tab. Delete in batch editing only removes a queue item. |
 | `Ctrl + P` | Open the system print dialog |
 | `Ctrl + \` / Drag tab to edge | Split view / dock multiple panes |
-| `F10` / `Esc` | Toggle borderless content window / close overlays or exit borderless |
-| `F11` / `Ctrl + Shift + B` | Immersive mode / toggle toolbars |
+| `F10` / `Esc` | Toggle borderless content window / close overlays, exit fullscreen, or exit borderless |
+| `F11` / `Ctrl + Shift + B` | Clean reading mode / toggle toolbars |
+| `Ctrl + Shift + F11` | Toggle immersive fullscreen (move to top edge or press `Esc` to exit) |
 | `Ctrl + E` | Toggle View / Source (or Extracted Text); for raster images, open the built-in editor by default or your chosen external editor |
 | `Ctrl + O` / `Ctrl + Shift + O` | Open file / open in a new window |
 | `Ctrl + N` / `Ctrl + T` / `Alt + Home` | New Markdown draft / new Desk Home tab / jump to Desk Home |
 | `Ctrl + Shift + E` / `Ctrl + D` | Toggle File Tree / open Favorites |
 | `Ctrl + F` / `F3` / `Shift + F3` | Live find / next match / previous match |
-| `Ctrl + G` | Jump to PDF page or image index |
+| `Ctrl + G` | Jump to PDF / e-book page (or percentage) or image index |
 | `Ctrl + S` / `Ctrl + Shift + S` | Save document or annotations / Save as |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / Redo (Text, PDF annotations, Image Editor) |
 | `Wheel` / `Ctrl + Wheel` | Scroll / zoom documents (in Image Viewer: wheel zooms and `Ctrl+Wheel` switches images by default; customizable in Settings) |

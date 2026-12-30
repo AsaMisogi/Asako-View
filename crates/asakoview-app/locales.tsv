@@ -486,6 +486,9 @@ PDF / 电子书排布	PDF / 電子書排布	PDF / e-book layout	PDF・電子書�
 适配整页	適配整頁	Fit page	ページ全体
 实际大小 100%	實際大小 100%	Actual size 100%	原寸 100%
 顺时针旋转 90°	順時針旋轉 90°	Rotate 90° right	右に 90° 回転
+沉浸全屏	沉浸全螢幕	Immersive fullscreen	没入型全画面
+退出沉浸全屏	結束沉浸全螢幕	Exit immersive fullscreen	没入型全画面を終了
+已进入沉浸全屏 · 按 Esc 或移至顶部退出	已進入沉浸全螢幕 · 按 Esc 或移至頂部退出	Immersive fullscreen · Press Esc or move to the top to exit	没入型全画面 · Esc キーまたは画面上端に移動して終了
 切换无边框	切換無邊框	Toggle borderless	枠なしを切り替え
 切换分栏对照	切換分欄對照	Toggle split view	分割表示を切り替え
 切换固定窗口位置	切換固定視窗位置	Toggle position lock	位置固定を切り替え
@@ -2360,3 +2363,29 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 纸上有风，书中有光。	紙上有風，書中有光。	A breeze turns the page.	そよ風がページをめくります。
 设置暂时无法写入	設定暫時無法寫入	Settings are read-only	設定を書き込めません
 预设名称不能超过 40 个字符	預設名稱不能超過 40 個字元	Use up to 40 characters for the preset name	プリセット名は40文字以内で入力してください
+从实际大小双击返回	從實際大小按兩下返回	Double-click at actual size to return to	実寸表示でダブルクリックしたときの戻り先
+首尾图片边界提示	首尾圖片邊界提示	Show a hint at the first and last images	最初と最後の画像でお知らせを表示
+刚刚的缩放	剛才的縮放	Previous zoom	直前の倍率
+滚动条显示章节与大纲刻度	捲軸顯示章節與大綱刻度	Show chapter and outline marks on the scrollbar	スクロールバーに章と見出しの目盛りを表示
+默认关闭。适用于电子书、Markdown、文本、代码、Word 及 PDF/PPT 提取文字的流式滚动条。	預設關閉。適用於電子書、Markdown、文字、程式碼、Word 及 PDF/PPT 擷取文字的流式捲軸。	Off by default. Applies to scrolling text in e-books, Markdown, plain text, code, Word and text extracted from PDFs or PowerPoint slides.	既定ではオフ。電子書籍、Markdown、テキスト、コード、Word、PDF・PPT から抽出したテキストのスクロール表示に適用します。
+右侧缩略图条	右側縮圖列	Right thumbnail strip	右側のサムネイルバー
+锁定窗口位置	鎖定視窗位置	Lock window position	ウィンドウ位置を固定
+无边框模式	無邊框模式	Borderless mode	枠なし表示
+分栏阅读	分欄閱讀	Split view	分割表示
+改为升序 ↑	改為遞增 ↑	Sort ascending ↑	昇順に変更 ↑
+改为降序 ↓	改為遞減 ↓	Sort descending ↓	降順に変更 ↓
+已显示	已顯示	Visible	表示中
+已隐藏	已隱藏	Hidden	非表示
+顶部窗口栏	頂部視窗列	Window title bar	ウィンドウ上部バー
+标签栏左侧	分頁列左側	Left of tabs	タブの左側
+标签栏右侧	分頁列右側	Right of tabs	タブの右側
+收起或展开工具栏	收合或展開工具列	Toggle toolbars	ツールバーの表示切替
+自定义顶部窗口栏…	自訂頂部視窗列…	Customize window title bar…	ウィンドウ上部バーをカスタマイズ…
+记住每个文件的缩放大小	記住每個檔案的縮放大小	Remember zoom for each file	ファイルごとに倍率を記憶
+记住文档和图片上次手动调整的比例。选择适应窗口、适应宽度或实际大小会清除当前视图的手动比例。	記住文件和圖片上次手動調整的比例。選擇符合視窗、符合寬度或實際大小會清除目前檢視的手動比例。	Remember the last manual zoom for documents and images. Fit window, fit width or actual size clears it for the current view.	文書と画像の手動倍率を記憶します。ウィンドウに合わせる、幅に合わせる、または実際のサイズを選ぶと現在の表示の倍率を消去します。
+约 {}	約 {}	≈ {}	約 {}
+请输入 1–{} 的页码或 0%–100% 的进度	請輸入 1–{} 的頁碼或 0%–100% 的進度	Enter a page from 1 to {} or a percentage from 0% to 100%	1～{} のページ番号または 0%～100% の進捗を入力してください
+请输入 1–{} 的页码	請輸入 1–{} 的頁碼	Enter a page from 1 to {}	1～{} のページ番号を入力してください
+已读 {}% · 每约 600 个正文字符为一页。点击输入页码或 35% 跳转，滚轮翻页 · Ctrl+G	已讀 {}% · 每約 600 個內文字元為一頁。點擊輸入頁碼或 35% 跳轉，滾輪翻頁 · Ctrl+G	{}% read · About 600 characters per page. Click to enter a page or 35%. Scroll to turn pages · Ctrl+G	{}% 読了 · 本文約 600 文字で 1 ページ。クリックしてページ番号や 35% を入力、ホイールでページ送り · Ctrl+G
+点击输入页码，滚轮翻页|Ctrl+G	點擊輸入頁碼，滾輪翻頁|Ctrl+G	Click to enter a page number, scroll to turn pages|Ctrl+G	クリックでページ番号を入力、ホイールでページ送り|Ctrl+G
+恢复 100%	恢復 100%	Reset to 100%	100% に戻す

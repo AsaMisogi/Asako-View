@@ -314,6 +314,29 @@ impl WorkspaceWindow {
     pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
         let p = &prefs(cx).pictures;
         let t = theme(cx);
+        let mut returns = row().flex_wrap().gap_1().when(
+            live && app(cx).routing.scope(self.entity_id).is_some(),
+            |r| r.child(Self::inherit_button("pictures.double_click_return", cx)),
+        );
+        for (mode, label) in [
+            (config::DoubleClickReturn::FitWindow, tr("适应窗口")),
+            (config::DoubleClickReturn::Previous, tr("刚刚的缩放")),
+            (config::DoubleClickReturn::FitWidth, tr("适应宽度")),
+        ] {
+            returns = returns.child(
+                chip(
+                    format!("return-{mode:?}"),
+                    label,
+                    p.double_click_return == mode,
+                    t,
+                )
+                .when(live, |b| {
+                    b.on_click(cx.listener(move |_, _, _, cx| {
+                        set_pref(cx, |p| p.double_click_return = mode);
+                    }))
+                }),
+            );
+        }
         let mut card = col()
             .flex_none()
             .px(px(15.))
@@ -331,7 +354,7 @@ impl WorkspaceWindow {
                             .gap_2()
                             .text_color(t.accent)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(icon("picture", 17.))
+                            .child(icon("picture", 17.).text_color(t.accent))
                             .child(tr("图片浏览")),
                     )
                     .child(
@@ -351,6 +374,13 @@ impl WorkspaceWindow {
                                 this.restore_preferences(Some("pictures"), cx);
                             })),
                     ),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(tr("从实际大小双击返回"))
+                    .child(returns),
             )
             .child(
                 row()

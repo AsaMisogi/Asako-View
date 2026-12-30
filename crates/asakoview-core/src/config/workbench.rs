@@ -15,6 +15,7 @@ pub mod picture_command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Surface {
+    WindowBar,
     HomeToolbar,
     PdfToolbar,
     TextToolbar,
@@ -47,9 +48,34 @@ pub enum Surface {
     EditorMenu,
 }
 
+impl Surface {
+    pub fn is_toolbar(self) -> bool {
+        use Surface::*;
+        matches!(
+            self,
+            WindowBar
+                | HomeToolbar
+                | PdfToolbar
+                | TextToolbar
+                | OfficeToolbar
+                | PresentationToolbar
+                | PictureToolbar
+                | GalleryToolbar
+                | EbookToolbar
+                | EditorToolbar
+                | BatchToolbar
+                | ExtensionToolbar
+        )
+    }
+    pub fn is_window_bar(self) -> bool {
+        self == Self::WindowBar
+    }
+}
+
 pub const SURFACES: &[Surface] = {
     use Surface::*;
     &[
+        WindowBar,
         HomeToolbar,
         PdfToolbar,
         TextToolbar,
@@ -219,17 +245,24 @@ pub struct LayoutNode {
 // 工具栏按阅读步骤排，右键从当前文件开始。! 表示仍注册在可选仓库，
 // 但不在默认菜单中显示；先装模板再叠差量，旧版本无需回写整份配置。
 const FILE: &str = "copy_path reveal rename_file";
-const WINDOW: &str = "borderless topmost lock_window split";
+const WINDOW: &str = "borderless immersive_fullscreen topmost lock_window split";
 const FIT: &str = "fit_window fit_width";
 const NAV: &str = "!prev !go !next !actual_size !zoom_out !zoom_in";
 const IMAGE: &str = "rotate_left rotate_right flip_x flip_y image_info";
-const READER: &str = "minimap view search paper theme borderless";
+const READER: &str = "minimap view search paper theme borderless immersive_fullscreen";
 // 文件和窗口操作由右键直出；仅在用户显式开启后进入工具栏。
 const OPTIONAL_WINDOW: &str = "!copy_path !reveal !lock_window !topmost !split !sync !stack";
 const PAGE_MENU: &str = "copy search view paper";
 fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
     use Surface::*;
     match surface {
+        WindowBar => (
+            &[
+                "desk workspace vertical_tabs",
+                "new_tab all_tabs favorites fold_extensions settings bars_toggle",
+            ],
+            "",
+        ),
         HomeToolbar | HomeMenu => (
             &[
                 "open open_directory new_draft recent favorites workspaces settings",
@@ -243,7 +276,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 "sort reverse reload",
                 "single double spread_order cover_page",
                 "filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap",
-                "copy batch edit theme borderless",
+                "copy batch edit theme borderless immersive_fullscreen",
                 "!rotate_left !rotate_right !fit_window !fit_width !thumbnails",
                 OPTIONAL_WINDOW,
                 NAV,
@@ -284,7 +317,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
             &[
                 "side tree open save_text syntax svg",
                 "mode font_smaller font_larger",
-                "search minimap paper theme borderless",
+                "search minimap paper theme borderless immersive_fullscreen",
                 OPTIONAL_WINDOW,
             ],
             "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin fit_width fit_window actual_size",
@@ -341,7 +374,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 FIT,
                 "!actual_size !zoom_out !zoom_in",
                 "copy_path reveal",
-                "borderless split",
+                "borderless immersive_fullscreen split",
             ],
             "",
         ),
@@ -415,19 +448,29 @@ pub fn resolve_surface(
             },
         );
     };
-    for id in root.iter().flat_map(|s| s.split_ascii_whitespace()) {
-        insert(id, "", false);
-    }
-    insert("more", "", true);
-    for id in more.split_ascii_whitespace() {
-        insert(id, "more", false);
+    if surface.is_window_bar() {
+        // 两个固定容器之间是系统标签区；空区也保留，方便把节点移回去。
+        for (side, ids) in ["left", "right"].into_iter().zip(root) {
+            insert(side, "", true);
+            for id in ids.split_ascii_whitespace() {
+                insert(id, side, false);
+            }
+        }
+    } else {
+        for id in root.iter().flat_map(|s| s.split_ascii_whitespace()) {
+            insert(id, "", false);
+        }
+        insert("more", "", true);
+        for id in more.split_ascii_whitespace() {
+            insert(id, "more", false);
+        }
     }
     for layout in [ordinary, patch] {
         let Some(s) = layout.surfaces.get(&surface) else {
             continue;
         };
         for (id, d) in &s.nodes {
-            if d.group == Some(true) && !id.is_empty() {
+            if !surface.is_window_bar() && d.group == Some(true) && !id.is_empty() {
                 nodes.entry(id.clone()).or_insert_with(|| LayoutNode {
                     id: id.clone(),
                     visible: true,
@@ -439,9 +482,14 @@ pub fn resolve_surface(
                 });
             }
             if let Some(n) = nodes.get_mut(id) {
+                if surface.is_window_bar() && n.group {
+                    continue;
+                }
                 n.visible = d.visible.unwrap_or(n.visible);
                 n.order = d.order.unwrap_or(n.order);
-                if let Some(p) = &d.parent {
+                if let Some(p) = &d.parent
+                    && (!surface.is_window_bar() || matches!(p.as_str(), "left" | "right"))
+                {
                     n.parent.clone_from(p);
                 }
                 if d.title.is_some() {
@@ -521,7 +569,7 @@ mod tests {
                 .join(" ");
             assert_eq!(
                 direct,
-                "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless"
+                "tree open sort reverse reload single double spread_order cover_page filmstrip layers slides free_rotate flip_x flip_y sampling ground confine image_info minimap copy batch edit theme borderless immersive_fullscreen"
             );
         }
     }
@@ -539,7 +587,10 @@ mod tests {
                 .sum::<usize>();
             assert_eq!(
                 items.len(),
-                count + 1 + more.split_ascii_whitespace().count(),
+                count
+                    + 1
+                    + usize::from(surface.is_window_bar())
+                    + more.split_ascii_whitespace().count(),
                 "{surface:?} 重复命令"
             );
             for item in items {

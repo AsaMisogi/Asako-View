@@ -81,9 +81,7 @@ pub(crate) fn finish_move(old: &Path, new: &Path, stamp: SourceStamp, cx: &mut A
         p.scan = None;
         p.list_revision += 1;
         p.menu_hit = None;
-        p.turns = Default::default();
-        p.strip = None;
-        p.wake = None;
+        p.reset_turns();
         p.slides.cancel();
         let asset = p
             .assets

@@ -265,31 +265,36 @@ impl Camera {
         self.zoom = 1.;
         self.mode = Fit::Actual;
     }
-    fn inspect(&mut self, anchor: XY) {
+    fn inspect(&mut self, anchor: XY, back: DoubleClickReturn) {
         self.chase = None;
-        if let Some(saved) = self.return_view.take() {
-            match saved {
-                ReturnView::Page => self.fit(false),
-                ReturnView::Width => self.fit(true),
-                ReturnView::Free { zoom, center } => {
-                    self.mode = Fit::Free;
-                    self.zoom = zoom;
-                    self.center = center;
-                    self.constrain();
-                }
+        // 适宽或自由缩放恰好等于 100% 也不代表正在查看实际大小。
+        let saved = match self.mode {
+            Fit::Actual => return self.return_from_actual(back),
+            Fit::Page => ReturnView::Page,
+            Fit::Width => ReturnView::Width,
+            Fit::Free => ReturnView::Free {
+                zoom: self.zoom,
+                center: self.center,
+            },
+        };
+        self.actual(Some(anchor));
+        self.return_view = Some(saved);
+    }
+    fn return_from_actual(&mut self, back: DoubleClickReturn) {
+        let target = match back {
+            DoubleClickReturn::FitWindow => ReturnView::Page,
+            DoubleClickReturn::FitWidth => ReturnView::Width,
+            DoubleClickReturn::Previous => self.return_view.take().unwrap_or(ReturnView::Page),
+        };
+        match target {
+            ReturnView::Page => self.fit(false),
+            ReturnView::Width => self.fit(true),
+            ReturnView::Free { zoom, center } => {
+                self.mode = Fit::Free;
+                self.zoom = zoom;
+                self.center = center;
+                self.constrain();
             }
-        } else {
-            let saved = match self.mode {
-                Fit::Actual => return self.fit(false),
-                Fit::Page => ReturnView::Page,
-                Fit::Width => ReturnView::Width,
-                Fit::Free => ReturnView::Free {
-                    zoom: self.zoom,
-                    center: self.center,
-                },
-            };
-            self.actual(Some(anchor));
-            self.return_view = Some(saved);
         }
     }
     pub(super) fn active(&self, cmd: Cmd) -> bool {
@@ -566,6 +571,7 @@ impl WorkspaceWindow {
                 );
             }
             Grab::Pan(tab, origin, center, mut click) if tab == id => {
+                let back = prefs(cx).pictures.double_click_return;
                 let c = camera_mut(tab_mut(cx, id));
                 if click.generation != c.generation {
                     return;
@@ -578,7 +584,7 @@ impl WorkspaceWindow {
                         && self.canvas_clicks.finish(click)
                     {
                         let (x, y) = xy(origin);
-                        c.inspect((x - c.origin.0, y - c.origin.1));
+                        c.inspect((x - c.origin.0, y - c.origin.1), back);
                         if let Some(split) = &mut self.split {
                             split.reset_sync();
                         }
@@ -668,6 +674,7 @@ impl WorkspaceWindow {
                     (x - c.origin.0, y - c.origin.1),
                     instant,
                 );
+                self.manual_zoom(id, cx);
                 cx.notify();
             }
             cx.stop_propagation();
@@ -709,6 +716,7 @@ impl WorkspaceWindow {
             let (left, top) = p.camera.origin;
             p.camera
                 .wheel(2f64.powf(count / 4.6), (x - left, y - top), instant);
+            self.manual_zoom(id, cx);
             if self.split.is_some() {
                 self.pulse_tab(id, cx);
             }
@@ -947,7 +955,11 @@ impl WorkspaceWindow {
             .then_some(p.last_jump)
             .flatten()
             .map(|at| at + Duration::from_millis(145));
-        let deadline = [until, counter, network, preheat]
+        if !p.prefs.show_boundary_hint {
+            p.boundary = BoundaryHint::Off;
+        }
+        let (boundary, fade) = p.boundary.display(frame.now, frame.reduced, w);
+        let deadline = [until, counter, network, preheat, fade]
             .into_iter()
             .flatten()
             .filter(|t| *t > frame.now)
@@ -973,9 +985,11 @@ impl WorkspaceWindow {
 
         let origin = self.pane_left(id);
         let sidebar = self.chrome.drawer_width();
-        let width = self.content_width(id, w);
+        let width = self.content_width(id, w, cx);
         let p = pic(cx, id);
-        let (layers_w, film_h, gap) = if self.split.is_none() {
+        let (layers_w, film_h, gap) = if self.app_fullscreen() {
+            (0., 0., 0.)
+        } else if self.split.is_none() {
             let r = self.chrome.reader;
             (r.layers, r.film, r.film_gap)
         } else {
@@ -1100,7 +1114,7 @@ impl WorkspaceWindow {
                 (width, height),
                 (sw as f64, sh as f64),
                 w.scale_factor() as f64,
-                p.prefs.fit_margin,
+                !self.app_fullscreen() && p.prefs.fit_margin,
             );
             c.sample(frame.now);
             if c.chase.is_some() {
@@ -1135,7 +1149,8 @@ impl WorkspaceWindow {
                 layout.push((path, b));
             }
         }
-        let show_map = !holding
+        let show_map = !self.app_fullscreen()
+            && !holding
             && self.split.is_none()
             && !self.frame.bare
             && !layout.is_empty()
@@ -1167,6 +1182,7 @@ impl WorkspaceWindow {
                     let (x, y) = xy(e.position);
                     let c = camera_mut(tab_mut(cx, id));
                     c.wheel(1. + e.delta as f64, (x - c.origin.0, y - c.origin.1), true);
+                    this.manual_zoom(id, cx);
                     if this.split.is_some() {
                         this.pulse_tab(id, cx);
                     }
@@ -1412,7 +1428,12 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        if !self.frame.bare && sw > 180. && sh > 110. && pic(cx, id).files.len() > 1 {
+        if !self.app_fullscreen()
+            && !self.frame.bare
+            && sw > 180.
+            && sh > 110.
+            && pic(cx, id).files.len() > 1
+        {
             let rtl = pic(cx, id).right_to_left();
             for left in [true, false] {
                 let forward = left == rtl;
@@ -1433,14 +1454,23 @@ impl WorkspaceWindow {
                                 .size(px(34.))
                                 .rounded_full()
                                 .justify_center()
-                                .bg(rgba(0x111820a8))
+                                // SVG 不继承父级文字色。按压仍用深底，浅色强调色也不会吞掉白箭头。
+                                .bg(rgba(0x111820b8))
+                                .border_1()
+                                .border_color(rgba(0xffffff28))
                                 .opacity(0.)
-                                .group_hover(key, |s| s.opacity(1.))
+                                .group_hover(key, |s| s.opacity(0.92))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgba(0x111820de)))
-                                .text_color(rgb(0xffffff))
-                                .active(move |s| s.bg(t.accent).text_color(t.on_accent()))
-                                .child(icon(if left { "prev" } else { "next" }, 19.))
+                                .hover(|s| {
+                                    s.opacity(1.)
+                                        .bg(rgba(0x111820de))
+                                        .border_color(rgba(0xffffff42))
+                                })
+                                .active(|s| s.bg(rgba(0x080e16f5)).border_color(rgba(0xffffff70)))
+                                .child(
+                                    icon(if left { "prev" } else { "next" }, 19.)
+                                        .text_color(rgb(0xffffff)),
+                                )
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.act(if forward { Cmd::Next } else { Cmd::Prev }, w, cx)
@@ -1454,7 +1484,7 @@ impl WorkspaceWindow {
             .min_w_0()
             .h_full()
             .children(timeline)
-            .child(surface.children(map))
+            .child(surface.children(map).children(boundary))
             .children(film)
             .when(gap > 0., |b| {
                 b.child(div().flex_none().h(px(gap)).bg(t.canvas))
@@ -1589,6 +1619,35 @@ mod tests {
 }
 
 #[test]
+fn inspect_uses_mode_and_current_preference() {
+    use DoubleClickReturn::*;
+    let mut c = Camera::default();
+    c.arrange((1000., 1200.), (500., 300.), 2., false);
+    let at = (120., 90.);
+    c.fit(true);
+    assert_eq!(c.zoom, 1.);
+    c.inspect(at, Previous);
+    assert_eq!(c.mode, Fit::Actual);
+    c.inspect(at, PicturePrefs::default().double_click_return);
+    assert_eq!(c.mode, Fit::Page);
+    let before = c.rect();
+    c.inspect(at, FitWidth);
+    let after = c.rect();
+    assert!(((at.0 - before.x) / before.w - (at.0 - after.x) / after.w).abs() < 1e-8);
+    c.inspect(at, FitWidth);
+    assert_eq!(c.mode, Fit::Width);
+    c.actual(None);
+    c.inspect(at, Previous);
+    assert_eq!(c.mode, Fit::Page);
+    c.inspect(at, Previous);
+    c.step(1.75, true);
+    c.inspect(at, Previous);
+    assert_eq!((c.mode, c.zoom), (Fit::Actual, 1.));
+    c.inspect(at, Previous);
+    assert_eq!((c.mode, c.zoom), (Fit::Free, 1.75));
+}
+
+#[test]
 fn inspect_click_pairs_pan_and_return() {
     for counts in [[1, 2, 1, 2], [1, 2, 3, 4]] {
         let mut clicks = CanvasClicks::default();
@@ -1600,7 +1659,7 @@ fn inspect_click_pairs_pan_and_return() {
             let mut click = clicks.begin(1, 2, MouseButton::Left, n);
             assert!(!click.moved(point(px(2.), px(1.))));
             if clicks.finish(click) {
-                c.inspect((40., 20.));
+                c.inspect((40., 20.), DoubleClickReturn::Previous);
             }
             assert_eq!(
                 c.mode,
@@ -1609,9 +1668,9 @@ fn inspect_click_pairs_pan_and_return() {
         }
         c.absolute(1.75);
         c.center = (220., 330.);
-        c.inspect((100., 100.));
+        c.inspect((100., 100.), DoubleClickReturn::Previous);
         c.center = (400., 500.);
-        c.inspect((100., 100.));
+        c.inspect((100., 100.), DoubleClickReturn::Previous);
         assert_eq!((c.zoom, c.center), (1.75, (220., 330.)));
         let mut pan = clicks.begin(1, 2, MouseButton::Left, 1);
         assert!(pan.moved(point(px(5.), px(0.))));

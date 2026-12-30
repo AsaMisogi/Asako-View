@@ -584,7 +584,7 @@ impl WorkspaceWindow {
         let next = p.neighbour(true, 1);
         // 自动推进沿用原节拍；手动跳转走 seek_picture，撤销旧回调并从新组重新计时。
         p.forward = true; // 幻灯片从末页循环到首页也仍然向前预热。
-        self.move_picture(id, next, w, cx);
+        self.move_picture(id, next, TurnSource::Passive, w, cx);
     }
     pub(crate) fn picture_menu(
         &self,
@@ -623,7 +623,9 @@ impl WorkspaceWindow {
                 list = list.child(
                     chip(label, label, current == mode, t)
                         .justify_between()
-                        .when(current == mode, |d| d.child(icon("check", 15.)))
+                        .when(current == mode, |d| {
+                            d.child(icon("check", 15.).text_color(t.accent))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.modal = Modal::None;
                             set_pref(cx, |p| p.sampling = mode);
@@ -712,7 +714,7 @@ impl WorkspaceWindow {
                             .child(
                                 chip("path-copy", tr("复制完整路径"), true, t)
                                     .gap_1()
-                                    .child(icon("copy", 14.))
+                                    .child(icon("copy", 14.).text_color(t.accent))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         state(cx).next_copy();
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(

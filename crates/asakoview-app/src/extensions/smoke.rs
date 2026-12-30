@@ -524,20 +524,20 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                             let slot=v.main_surface(cx).unwrap().0;
                             let owner=Fullscreen {slot,tab:v.nav.active,serial:v.extensions.mounts[&slot].serial};
                             ensure!(tray::hidden(w));
-                            v.extensions.fullscreen=Some(owner);
+                            v.fullscreen.acquire_dom(owner);
                             v.modal=Modal::Palette;
                             v.receive(slot,&json!({"type":"view_fullscreen"}),"",w,cx)?;
-                            ensure!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
+                            ensure!(v.fullscreen.dom().is_none() && v.fullscreen.restore_pending);
                             ensure!(v.modal==Modal::Palette);
-                            v.extensions.restore_pending=false;
-                            v.extensions.fullscreen=Some(owner);
+                            v.fullscreen.restore_pending=false;
+                            v.fullscreen.acquire_dom(owner);
                             v.act(Cmd::Borderless,w,cx);
-                            ensure!(v.extensions.fullscreen.is_none() && !v.immersive_view(cx));
-                            v.extensions.restore_pending=false;
-                            v.extensions.fullscreen=Some(owner);
+                            ensure!(v.fullscreen.dom().is_none() && !v.immersive_view(cx));
+                            v.fullscreen.restore_pending=false;
+                            v.fullscreen.acquire_dom(owner);
                             v.act(Cmd::OpenView(0,1),w,cx);
                             ensure!(!v.immersive_view(cx) && v.extensions.side.as_deref()==Some("probe/side"));
-                            v.extensions.restore_pending=false;
+                            v.fullscreen.restore_pending=false;
                             Ok(())
                         })?;
                         let v=root.read(cx);
@@ -633,14 +633,14 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         #[cfg(windows)]
                         root.update(cx,|v,cx| {
                             let serial=v.extensions.mounts[&Slot::Home].serial;
-                            v.extensions.fullscreen=Some(Fullscreen{slot:Slot::Home,tab:None,serial});
+                            v.fullscreen.acquire_dom(Fullscreen{slot:Slot::Home,tab:None,serial});
                             v.act(Cmd::NewHome,w,cx);
-                            assert!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
-                            v.extensions.restore_pending=false;
-                            v.extensions.fullscreen=Some(Fullscreen{slot:Slot::Home,tab:v.nav.active,serial});
+                            assert!(v.fullscreen.dom().is_none() && v.fullscreen.restore_pending);
+                            v.fullscreen.restore_pending=false;
+                            v.fullscreen.acquire_dom(Fullscreen{slot:Slot::Home,tab:v.nav.active,serial});
                             v.remove_confirmed(v.nav.active.unwrap(),false,w,cx);
-                            assert!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
-                            v.extensions.restore_pending=false;
+                            assert!(v.fullscreen.dom().is_none() && v.fullscreen.restore_pending);
+                            v.fullscreen.restore_pending=false;
                         });
                         mods::toggle(0,cx);
                     }

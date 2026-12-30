@@ -96,7 +96,7 @@ pub(crate) fn step(
                     .reading
                     .viewer
                     .as_ref()
-                    .is_some_and(|v| v.zoom.is_some()),
+                    .is_some_and(|v| matches!(v.zoom, media::ViewerZoom::Free(_))),
                 "滚轮未改变查看器倍率"
             );
             // 使用本帧轨道坐标操作真实滑杆，向右拖四分之一轨道应从原大放至约四倍。
@@ -111,7 +111,10 @@ pub(crate) fn step(
                 .reading
                 .viewer
                 .as_ref()
-                .and_then(|v| v.zoom);
+                .and_then(|v| match v.zoom {
+                    media::ViewerZoom::Free(z) => Some(z),
+                    _ => None,
+                });
             ensure!(
                 z.is_some_and(|n| (n - 4.).abs() < 0.15),
                 "大图滑杆拖动后倍率错误 {z:?}"

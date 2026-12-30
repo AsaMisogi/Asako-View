@@ -650,9 +650,14 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
                 .await;
             handle.update(cx, |_, w, cx| draw(w, cx))?;
         }
-        reader.update(cx, |v, w, cx| v.act(Cmd::Fit(true), w, cx))?;
+        reader.update(cx, |v, w, cx| {
+            // 本例验证两组连击后回到之前的适宽；默认返回适窗由 boundary_and_inspect_roundtrip 覆盖。
+            controls::set_pref(cx, |p| p.double_click_return = DoubleClickReturn::Previous);
+            v.act(Cmd::Fit(true), w, cx);
+        })?;
         handle.update(cx, |_, w, cx| draw(w, cx))?;
         let before = reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)?;
+        let records = cx.update(|cx| app(cx).config.picture_zoom_modes.clone());
         for counts in [[1, 2, 1, 2], [1, 2, 3, 4]] {
             for (i, n) in counts.into_iter().enumerate() {
                 handle.update(cx, |_, w, cx| {
@@ -677,6 +682,7 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
                 ensure!(
                     reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)? == before
                 );
+                ensure!(cx.update(|cx| app(cx).config.picture_zoom_modes == records));
             }
         }
         Ok(())

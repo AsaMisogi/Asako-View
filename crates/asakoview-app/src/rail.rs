@@ -15,6 +15,7 @@ pub fn width(progress: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 pub struct Grab {
+    pub id: TabId,
     pointer: f64,
     progress: f64,
     travel: f64,
@@ -115,7 +116,7 @@ impl Map {
             travel,
         }
     }
-    fn grab(&self, s: &DocumentSession, y: f64) -> Grab {
+    fn grab(&self, id: TabId, s: &DocumentSession, y: f64) -> Grab {
         let center = self.top + self.extent / 2.;
         let hit = (y - center).abs() <= (self.extent / 2.).max(7.);
         let local = !hit && self.step > 0.;
@@ -153,6 +154,7 @@ impl Map {
             ((y - self.extent / 2.) / self.travel.max(1.)).clamp(0., 1.)
         };
         Grab {
+            id,
             pointer: y,
             progress,
             travel: self.travel,
@@ -162,14 +164,28 @@ impl Map {
     }
 }
 impl WorkspaceWindow {
-    fn grab_rail(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.nav.reading() else { return };
-        let mini = doc(cx, id).capabilities().thumbnails
-            && (prefs(cx).minimap_rail || self.ui.rail.value() > 0.);
-        let y = self.local(e.position, cx).1;
+    fn grab_rail(
+        &mut self,
+        id: TabId,
+        mini: bool,
+        e: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(id, w, cx);
+        if self.nav.reading() != Some(id)
+            || self.drag.is_some()
+            || !app(cx)
+                .sessions
+                .get(&id)
+                .is_some_and(|e| e.pdf().is_some_and(|s| !s.source.active))
+        {
+            return;
+        }
+        let y = f64::from(f32::from(e.position.y) - self.pane_top(id, cx) - self.deck_top(id, cx));
         let s = edit(cx, id);
         s.brake(Instant::now());
-        let grab = Map::new(s, &s.view, mini).grab(s, y);
+        let grab = Map::new(s, &s.view, mini).grab(id, s, y);
         self.modal = Modal::None;
         self.drag = Some(Drag::Rail(grab));
         self.drag_rail(grab, e.position, cx);
@@ -177,10 +193,18 @@ impl WorkspaceWindow {
         cx.notify();
     }
     pub fn drag_rail(&self, grab: Grab, p: Point<Pixels>, cx: &mut App) {
-        let Some(id) = self.nav.reading() else { return };
-        let y = self.local(p, cx).1;
-        let s = edit(cx, id);
+        let id = grab.id;
+        let Some(s) = app(cx)
+            .sessions
+            .get(&id)
+            .and_then(TabEntry::pdf)
+            .filter(|s| !s.source.active)
+        else {
+            return;
+        };
         let h = s.dimensions.1;
+        let y = f64::from(f32::from(p.y) - self.pane_top(id, cx) - self.deck_top(id, cx));
+        let s = edit(cx, id);
         let (min, span) = limits(s.layout.bounds(s.view.zoom()).height, h);
         if y == grab.pointer
             && let Some(page) = grab.target
@@ -191,8 +215,12 @@ impl WorkspaceWindow {
         let progress = grab.progress(y, h);
         if let Some(page) = s.paged {
             let row = (progress * s.layout.row_count().saturating_sub(1) as f64).round() as usize;
-            if s.layout.row_of(page) != row {
-                s.jump(row * s.layout.spread_range(0).len());
+            // 独立封面与双页同在时，页码不是行号乘固定列数。
+            if let Some(next) = s
+                .layout
+                .offset_spread(page, row as isize - s.layout.row_of(page) as isize)
+            {
+                s.jump(next);
             }
             return;
         }
@@ -206,13 +234,15 @@ impl WorkspaceWindow {
         &self,
         id: TabId,
         v: &ViewportState,
+        spec: chrome_layout::PaneRail,
         side_thumbs: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Option<Div> {
         let t = theme(cx);
-        let mini = doc(cx, id).capabilities().thumbnails
-            && (prefs(cx).minimap_rail || self.ui.rail.value() > 0.);
-        let dragging = matches!(self.drag, Some(Drag::Rail(_)));
+        let chrome_layout::PaneRail { width, mini } = spec;
+        let dragging = matches!(self.drag, Some(Drag::Rail(g)) if g.id==id);
+        let other = matches!(self.drag, Some(Drag::Rail(_) | Drag::FlowRail(_))) && !dragging;
+        let group = gpui::SharedString::from(format!("rail-{id}"));
         let s = edit(cx, id);
         let map = Map::new(s, v, mini);
         let zoom = v.zoom();
@@ -221,9 +251,12 @@ impl WorkspaceWindow {
         if !side_thumbs {
             s.thumb_range = 0..0;
         }
+        if width <= 0. {
+            return None;
+        }
         let mut track = div()
-            .id("reader-rail")
-            .group("rail")
+            .id(("reader-rail", id))
+            .group(group.clone())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -233,7 +266,10 @@ impl WorkspaceWindow {
             } else {
                 CursorStyle::PointingHand
             })
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::grab_rail))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e, w, cx| v.grab_rail(id, mini, e, w, cx)),
+            )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .on_scroll(cx.listener(Self::wheel))
             .child(
@@ -265,14 +301,18 @@ impl WorkspaceWindow {
                         a: if dragging { 0.37 } else { 0.14 },
                         ..t.accent
                     })
-                    .group_hover("rail", move |d| {
-                        d.bg(gpui::Rgba {
-                            a: if dragging { 0.37 } else { 0.23 },
-                            ..t.accent
+                    .when(!other, |d| {
+                        d.group_hover(group, move |d| {
+                            d.bg(gpui::Rgba {
+                                a: if dragging { 0.37 } else { 0.23 },
+                                ..t.accent
+                            })
                         })
                     }),
             );
         } else {
+            let edge = ((width - SLIM) * 0.5).max(0.);
+            let pad = edge + if dragging { 1.5 } else { 3. };
             track = track
                 .child(
                     canvas(
@@ -286,19 +326,23 @@ impl WorkspaceWindow {
                         .absolute()
                         .top(px(map.top as f32))
                         .h(px(map.extent as f32))
-                        .left(px(if dragging { 1.5 } else { 3. }))
-                        .right(px(if dragging { 1.5 } else { 3. }))
+                        .left(px(pad))
+                        .right(px(pad))
                         .rounded_full()
                         .bg(if dragging {
                             mix(t.accent, t.ink, 0.24)
                         } else {
                             gpui::Rgba { a: 0.55, ..t.muted }
                         })
-                        .group_hover("rail", move |d| {
-                            d.left(px(1.5)).right(px(1.5)).bg(if dragging {
-                                mix(t.accent, t.ink, 0.24)
-                            } else {
-                                t.accent
+                        .when(!other, |d| {
+                            d.group_hover(group, move |d| {
+                                d.left(px(edge + 1.5))
+                                    .right(px(edge + 1.5))
+                                    .bg(if dragging {
+                                        mix(t.accent, t.ink, 0.24)
+                                    } else {
+                                        t.accent
+                                    })
                             })
                         }),
                 );
@@ -306,8 +350,10 @@ impl WorkspaceWindow {
         let mut rail = div()
             .relative()
             .flex_none()
-            .w(px(self.chrome.rail_width()))
+            .w(px(width))
             .h_full()
+            .pt(px(self.deck_top(id, cx)))
+            .pb(px(self.deck_bottom(id, cx)))
             .child(track);
         if dragging {
             let s = doc(cx, id);
@@ -321,8 +367,8 @@ impl WorkspaceWindow {
             rail = rail.child(
                 row()
                     .absolute()
-                    .right(px(self.chrome.rail_width() + 10.))
-                    .top(px(y as f32))
+                    .right(px(width + 10.))
+                    .top(px(self.deck_top(id, cx) + y as f32))
                     .h(px(30.))
                     .px(px(13.))
                     .rounded_full()
@@ -337,7 +383,7 @@ impl WorkspaceWindow {
                     ),
             );
         }
-        rail
+        Some(rail)
     }
 }
 
@@ -568,7 +614,7 @@ mod tests {
             assert_eq!(map.extent, 2. * STEP);
             for i in [39, 41, 42, 43] {
                 let y = (i as f64 + 0.5) * map.step - map.offset;
-                assert_eq!(map.grab(&s, y).target, Some(i));
+                assert_eq!(map.grab(1, &s, y).target, Some(i));
             }
             s.jump(520);
             assert_eq!(Map::new(&s, &s.view, true).extent, STEP);
@@ -584,7 +630,7 @@ mod tests {
                 s.view.scroll_y = origin + p * span;
                 let map = Map::new(&s, &s.view, mini);
                 let y = map.top + map.extent * 0.7;
-                let gr = map.grab(&s, y);
+                let gr = map.grab(1, &s, y);
                 assert!((gr.progress(y, h) - p).abs() < 1e-9);
                 assert!(map.top >= -1e-8 && map.top + map.extent <= h + 1e-8);
                 if mini {
@@ -615,7 +661,7 @@ mod tests {
         let map = Map::new(&s, &s.view, true);
         let h = s.dimensions.1;
         let y = 108.;
-        let gr = map.grab(&s, y);
+        let gr = map.grab(1, &s, y);
         let (min, span) = limits(s.layout.bounds(1.).height, h);
         let center = min + span * gr.progress(y, h) + h / 2.;
         assert!((page_coord(&s.layout, 1., 521, center) - (map.offset + y) / STEP).abs() < 1e-9);

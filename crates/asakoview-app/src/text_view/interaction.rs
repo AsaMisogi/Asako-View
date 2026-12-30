@@ -404,7 +404,7 @@ impl Reading {
 impl TextSession {
     /// 同一个列表项可能包含数千行，不能拿 item_ix 当作阅读位置。
     /// 取视口上沿第一个真实可见字形，保留该视觉行被裁去的像素数。
-    pub(super) fn visible_source_byte(&self, f: &TextFile) -> (usize, Pixels) {
+    pub(crate) fn visible_source_byte(&self, f: &TextFile) -> (usize, Pixels) {
         let vp = self.flow.list.viewport_bounds();
         let text = self.flow.geometry.borrow();
         let line = text
@@ -433,7 +433,11 @@ impl TextSession {
             .regions
             .borrow()
             .iter()
-            .filter(|r| matches!(r.action, Some(Follow::Enlarge(_))))
+            .filter(|r| {
+                matches!(r.action, Some(Follow::Enlarge(_)))
+                    && r.bounds.bottom() > vp.top()
+                    && r.bounds.top() < vp.bottom()
+            })
             .min_by_key(|r| r.bounds.top())
             .map(|r| (r.raw.start, r.bounds.top() - vp.top()));
         line.into_iter()

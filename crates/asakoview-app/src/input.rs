@@ -374,16 +374,7 @@ impl WorkspaceWindow {
             "enter" if matches!(self.modal, Modal::Note(_)) => {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
             }
-            "enter" if self.modal == Modal::Page => {
-                if let Ok(page) = self.field.value.trim().parse::<usize>()
-                    && let Some(id) = self.nav.reading()
-                    && (1..=tab(cx, id).page_count()).contains(&page)
-                {
-                    self.act(Cmd::Jump(page - 1), w, cx);
-                } else {
-                    self.message = Some(tr("页码超出范围").into());
-                }
-            }
+            "enter" if self.modal == Modal::Page => self.submit_page(w, cx),
             "enter" if self.modal == Modal::Search => {
                 self.act(Cmd::NextHit(w.modifiers().shift), w, cx)
             }

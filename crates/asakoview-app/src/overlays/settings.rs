@@ -795,6 +795,14 @@ impl WorkspaceWindow {
                         )),
                     )
                     .child(divider(t))
+                    .child(row().justify_between().gap_3().py_2()
+                        .child(col().flex_1().min_w_0().gap_1()
+                            .child(tr("滚动条显示章节与大纲刻度"))
+                            .child(caption(t, tr("默认关闭。适用于电子书、Markdown、文本、代码、Word 及 PDF/PPT 提取文字的流式滚动条。"))))
+                        .child(div().pl(px(25.)).child(self.switch(
+                            live, Cmd::Prefer(Preference::OutlineTicks), c.show_scrollbar_outline_ticks, cx,
+                        ))))
+                    .child(divider(t))
                     .child(caption(t,tr("阅读与缩放")))
                     .child(setting(tr("默认阅读字号")).child(self.stepper(
                         live,
@@ -802,7 +810,13 @@ impl WorkspaceWindow {
                         format!("{:.0} px", c.content_font_size),
                         cx,
                     )))
-                    .child(self.document_zoom_settings(live,cx)),
+                    .child(self.document_zoom_settings(live,cx))
+                    .child(row().justify_between().gap_2()
+                        .child(tr("记住每个文件的缩放大小"))
+                        .child(self.switch(live, Cmd::Prefer(Preference::RememberZoom),c.pictures.remember_file_zoom,cx)))
+                    .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
+                        "记住文档和图片上次手动调整的比例。选择适应窗口、适应宽度或实际大小会清除当前视图的手动比例。",
+                    ))),
             )
             .child(self.margins(live, viewport, cx))
             .child(self.brush_settings(live, cx))
@@ -814,6 +828,9 @@ impl WorkspaceWindow {
                     col().gap_2().child(row().justify_between()
                         .child(tr("进度条悬停显示缩略图"))
                         .child(self.switch(live,Cmd::Prefer(Preference::HoverThumbnail),c.pictures.hover_thumbnail,cx)))
+                    .child(row().justify_between().gap_2()
+                        .child(tr("首尾图片边界提示"))
+                        .child(self.switch(live,Cmd::Prefer(Preference::BoundaryHint),c.pictures.show_boundary_hint,cx)))
                     .child(row().justify_between().gap_2()
                         .child(tr("启用在线地图与地名"))
                         .child(self.switch(live,Cmd::Prefer(Preference::OnlineMap),c.pictures.map_online_enabled,cx)))

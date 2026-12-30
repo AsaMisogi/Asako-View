@@ -624,9 +624,15 @@ pub(in crate::text_view) fn controls(
     f: &TextFile,
     w: f32,
     em: f32,
+    immersive: bool,
     cx: &Context<WorkspaceWindow>,
 ) -> Div {
     let t = theme(cx);
+    let i = s.sheet_top(f);
+    let c = Columns::new(s, w, em, bounds(f, i).right + 1);
+    if immersive {
+        return headers(id, s, f, i, c, t, cx.weak_entity());
+    }
     let rect = s.rectangle(f);
     let at = s.structured.cell;
     let range = if rect.single() {
@@ -749,8 +755,6 @@ pub(in crate::text_view) fn controls(
     if let Some(table) = &f.preview.table {
         panel = panel.child(csv_options(id, s, table, cx));
     }
-    let i = s.sheet_top(f);
-    let c = Columns::new(s, w, em, bounds(f, i).right + 1);
     panel
         .child(readout)
         .child(headers(id, s, f, i, c, t, cx.weak_entity()))
@@ -763,6 +767,7 @@ pub(in crate::text_view) fn footer(
     s: &TextSession,
     w: f32,
     em: f32,
+    immersive: bool,
     cx: &Context<WorkspaceWindow>,
 ) -> Div {
     let f = s.file.borrow();
@@ -823,7 +828,7 @@ pub(in crate::text_view) fn footer(
             );
         bar = bar.child(rail);
     }
-    if let Some(book) = &f.office {
+    if !immersive && let Some(book) = &f.office {
         bar = bar.child(
             row()
                 .id("sheets")

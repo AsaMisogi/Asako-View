@@ -18,6 +18,7 @@ pub(crate) enum Source {
     #[default]
     Canvas,
     Toolbar,
+    WindowBar,
     Home,
     Tab(TabId),
     Recent,
@@ -97,6 +98,8 @@ enum Action {
 }
 #[derive(Clone)]
 struct Row {
+    // 弹出时冻结视图身份，短名不反查译文，也不随焦点切栏改变。
+    picture: bool,
     custom: bool,
     label: String,
     glyph: &'static str,
@@ -129,13 +132,9 @@ impl Row {
             Action::Command(Cmd::PictureEdit) => tr("编辑"),
             Action::Command(Cmd::Fit(false)) => tr("适页"),
             Action::Command(Cmd::Fit(true)) => tr("适宽"),
-            Action::Command(Cmd::Minimap)
-                if self.label == tr("隐藏定位小窗") || self.label == tr("显示定位小窗") =>
-            {
-                tr("小地图")
-            }
+            Action::Command(Cmd::Minimap) if self.picture => tr("小地图"),
             Action::Command(Cmd::Minimap | Cmd::Drawer(1)) => tr("缩略图"),
-            Action::Command(Cmd::Hud(_)) if self.glyph == "picture" => tr("缩略图条"),
+            Action::Command(Cmd::Hud(_)) if self.picture => tr("缩略图条"),
             Action::Command(Cmd::Hud(_)) => tr("底栏"),
             Action::Command(Cmd::SaveText(false) | Cmd::SavePdf(false)) => tr("保存"),
             Action::Command(Cmd::Hand(true)) => tr("抓手"),
@@ -171,6 +170,36 @@ impl Row {
             Action::Command(Cmd::Layout(PageLayoutMode::Single)) => tr("单页"),
             _ => return None,
         })
+    }
+    /// 工具栏图标提示可说下一步动作；折叠到“更多”后仍用菜单的正向标签。
+    fn toolbar_hint(&self) -> &str {
+        if self.custom {
+            return &self.label;
+        }
+        match self.action {
+            Action::Command(Cmd::Toolbar(_)) if self.on => tr("隐藏顶部工具栏"),
+            Action::Command(Cmd::Hud(_)) if self.on => tr("隐藏底部阅读栏"),
+            Action::Command(Cmd::LockWindow) if self.on => tr("解除固定"),
+            Action::Command(Cmd::Topmost) if self.on => tr("取消置顶"),
+            Action::Command(Cmd::ImmersiveFullscreen) if self.on => tr("退出沉浸全屏"),
+            Action::Command(Cmd::Borderless) if self.on => tr("退出无边框"),
+            Action::Command(Cmd::Split(_)) if self.on => tr("退出分栏"),
+            Action::Command(Cmd::StackPanes) if self.on => tr("左右分栏"),
+            Action::Command(Cmd::Minimap) => match (self.picture, self.on) {
+                (true, true) => tr("隐藏定位小窗"),
+                (true, false) => tr("显示定位小窗"),
+                (false, true) => tr("切回常规滚动条"),
+                (false, false) => tr("显示右侧缩略图条"),
+            },
+            Action::Command(Cmd::SelectionBar) => {
+                if self.on {
+                    tr("关闭划词悬浮工具条")
+                } else {
+                    tr("开启划词悬浮工具条")
+                }
+            }
+            _ => &self.label,
+        }
     }
     fn group(&self) -> bool {
         self.action == Action::RecentGroup || !self.children.is_empty()
@@ -290,6 +319,7 @@ impl Row {
     }
     fn simple(label: impl Into<String>, glyph: &'static str, action: Action) -> Self {
         Self {
+            picture: false,
             custom: false,
             label: label.into(),
             glyph,
@@ -648,7 +678,10 @@ impl WorkspaceWindow {
                         .set(Bounds::new(self.popup.origin, size(px(1.), px(1.))));
                 }
                 // 工具栏下拉不沿用上一次右键留下的双页命中。
-                if source == Source::Toolbar {
+                if source == Source::WindowBar && cmd == Cmd::WorkspaceMenu {
+                    self.tab_ui.workspace_fallback = self.popup.origin.x;
+                }
+                if matches!(source, Source::Toolbar | Source::WindowBar) {
                     self.close_popup(cx);
                 }
                 self.act(cmd, w, cx);
@@ -865,6 +898,81 @@ impl WorkspaceWindow {
         cx.notify();
         true
     }
+    fn window_menu(&self, cx: &App) -> Vec<Row> {
+        use Cmd::*;
+        let mut rows = Vec::new();
+        for &cmd in &self.title_metrics.overflow {
+            let (label, glyph, key) = match cmd {
+                Desk => (
+                    if self.desk_returns(cx) {
+                        tr("返回阅读|Alt+Home")
+                    } else {
+                        tr("回到主页|Alt+Home")
+                    },
+                    "home",
+                    "Alt+Home",
+                ),
+                WorkspaceMenu => (tr("切换工作区"), "workspace", ""),
+                ToggleVerticalTabs => (tr("垂直标签页"), "pair", "Ctrl+Shift+,"),
+                NewHome => (tr("新建标签页"), "plus", "Ctrl+T"),
+                AllTabs => (tr("全部标签与整理"), "down", ""),
+                Favorites => (tr("收藏夹"), "star", "Ctrl+D"),
+                FoldExtensions => (
+                    if self.launcher_span(cx) > 0. {
+                        tr("收起扩展栏 · 右键管理")
+                    } else {
+                        tr("展开扩展栏 · 右键管理")
+                    },
+                    "puzzle",
+                    "",
+                ),
+                Settings => (tr("设置"), "settings", "Ctrl+,"),
+                ImmersiveFullscreen => (tr("沉浸全屏"), "fullscreen", "Ctrl+Shift+F11"),
+                BarsToggle => (
+                    if self.bars_collapsed(cx) {
+                        tr("展开工具栏与底栏")
+                    } else {
+                        tr("收起工具栏与底栏")
+                    },
+                    "bars",
+                    "Ctrl+Shift+B",
+                ),
+                _ => continue,
+            };
+            let mut r = Row::simple(
+                label.split('|').next().unwrap(),
+                glyph,
+                Action::Command(cmd),
+            );
+            r.key = key;
+            rows.push(r);
+        }
+        if let Some(split) = &self.split
+            && self.title_metrics.slots < tabbar::TitleMetrics::SPLIT_MIN
+        {
+            for (glyph, label, cmd) in split.title_commands() {
+                let mut row = Row::simple(label, glyph, Action::Command(cmd));
+                row.on = cmd == LinkPanes && split.linked;
+                rows.push(row);
+            }
+        }
+        rows.push(Row::simple(
+            tr("自定义顶部窗口栏…"),
+            "settings",
+            Action::Customize(Surface::WindowBar),
+        ));
+        let mut more = Row::simple(tr("更多"), "more", Action::Group);
+        let mut settings = Row::simple(tr("设置"), "settings", Action::Command(Settings));
+        settings.key = "Ctrl+,";
+        more.children.push(settings);
+        more.children.push(Row::simple(
+            tr("插件与 Mod"),
+            "puzzle",
+            Action::Command(Mods),
+        ));
+        rows.push(more);
+        rows
+    }
     fn ensure_menu(&mut self, w: &Window, cx: &Cx) {
         if !self.popup.chain.is_empty() {
             return;
@@ -878,7 +986,9 @@ impl WorkspaceWindow {
             w: Some(w),
             cx,
         };
-        let items = if target.source == Source::Canvas
+        let items = if target.source == Source::WindowBar {
+            self.window_menu(cx)
+        } else if target.source == Source::Canvas
             && !self.popup.status
             && let Some(p) = target.document.and_then(|id| tab(cx, id).picture())
             && let Some((epoch, rows)) = p.editor.selection_menu(self.popup.origin)
@@ -1113,6 +1223,15 @@ impl WorkspaceWindow {
                                         .child(label.to_owned()),
                                 )
                             })
+                        })
+                        .when(r.action == Action::Command(Cmd::FoldExtensions), |d| {
+                            d.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|v, _, w, cx| {
+                                    cx.stop_propagation();
+                                    v.invoke_popup(Action::Command(Cmd::Mods), w, cx);
+                                }),
+                            )
                         })
                         .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.clone())).into())
                         .on_mouse_move(cx.listener(move |v, e: &gpui::MouseMoveEvent, _, cx| {
@@ -1549,6 +1668,10 @@ impl WorkspaceWindow {
             cx,
         };
         let mut items = build.rows();
+        if surface == Surface::HomeToolbar && window.is_none() {
+            // 单行主页已将全屏键放在标题栏，不再复制到拖放卡片。
+            items.retain(|r| r.action != Action::Command(Cmd::ImmersiveFullscreen));
+        }
         let scale = prefs(cx).ui_font_scale.max(1.);
         let compact = width / scale < 820.;
         let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
@@ -1639,6 +1762,11 @@ impl WorkspaceWindow {
         let boundary =
             if pinned < end && costs[pinned..end].iter().sum::<f32>() + reserve <= available {
                 pinned
+            } else if end > 0
+                && items[end - 1].action == Action::Command(Cmd::ImmersiveFullscreen)
+                && available >= reserve + costs[end - 1]
+            {
+                end - 1
             } else {
                 end
             };
@@ -1766,7 +1894,14 @@ impl WorkspaceWindow {
                         cx,
                     )
                 } else {
-                    self.mode_pill(tab(cx, id).mode_labels(), widths, [Cmd::Mode; 2], r.on, cx)
+                    let entry = tab(cx, id);
+                    self.mode_pill(
+                        entry.mode_labels(),
+                        widths,
+                        [Cmd::Mode; 2],
+                        entry.mode() == ViewMode::Source,
+                        cx,
+                    )
                 };
                 bar = bar.child(group.wrap(pill, alpha, live, t));
                 continue;
@@ -1777,11 +1912,14 @@ impl WorkspaceWindow {
             }
             let text = r.toolbar_text(surface, compact).map(str::to_owned);
             let label = if r.key.is_empty() {
-                r.label.clone()
+                r.toolbar_hint().to_owned()
             } else {
-                format!("{}   {}", r.label, keymap::hint(r.key))
+                format!("{}   {}", r.toolbar_hint(), keymap::hint(r.key))
             };
-            let accent = r.on || r.action == Action::Command(Cmd::PictureEdit);
+            // 查找只把焦点移到搜索框，不是开关；只在工具栏突出当前焦点。
+            let accent = r.on
+                || r.action == Action::Command(Cmd::PictureEdit)
+                || r.action == Action::Command(Cmd::Search) && self.find_open(cx);
             let mut button = row()
                 .id(("work-tool", i))
                 .flex_none()
@@ -1815,7 +1953,13 @@ impl WorkspaceWindow {
                             d.bg(t.soft).text_color(t.accent)
                         })
                         .child(div().min_w_0().truncate().child(text))
-                        .when(r.dropdown(), |d| d.child(icon("down", 11.)))
+                        .when(r.dropdown(), |d| {
+                            d.child(icon("down", 11.).text_color(if accent {
+                                t.accent
+                            } else {
+                                t.ink
+                            }))
+                        })
                 });
             if !live {
                 bar = bar.child(group.wrap(button, alpha, false, t));
@@ -1835,6 +1979,10 @@ impl WorkspaceWindow {
                         .absolute()
                         .inset_0(),
                 );
+            }
+            #[cfg(all(windows, test))]
+            if r.action == Action::Command(Cmd::ImmersiveFullscreen) {
+                button = crate::window::native_tests::immersive::probe(button, false);
             }
             if !r.group() {
                 let action = r.action;
@@ -1911,6 +2059,64 @@ fn reader_spacers_keep_the_editor_on_the_right() {
     assert_eq!(right_start(&doc, Surface::PdfToolbar), 4);
     // 右区预留 100 + 33，另给溢出按钮留 34；剩下 83 只够放前两项。
     assert_eq!(fit_count(&[33., 44., 33., 100., 33., 33.], 250., 3..5), 2);
+}
+
+#[test]
+fn menu_state_and_toolbar_actions_are_independent_of_translation() {
+    use config::BarPolicy;
+    for (id, cmd, shown, hide) in [
+        (
+            "toolbar",
+            Cmd::Toolbar(BarPolicy::Hidden),
+            tr("显示顶部工具栏"),
+            tr("隐藏顶部工具栏"),
+        ),
+        (
+            "hud",
+            Cmd::Hud(BarPolicy::Hidden),
+            tr("显示底部阅读栏"),
+            tr("隐藏底部阅读栏"),
+        ),
+        (
+            "lock_window",
+            Cmd::LockWindow,
+            tr("锁定窗口位置"),
+            tr("解除固定"),
+        ),
+        ("topmost", Cmd::Topmost, tr("窗口置顶"), tr("取消置顶")),
+        (
+            "immersive_fullscreen",
+            Cmd::ImmersiveFullscreen,
+            tr("沉浸全屏"),
+            tr("退出沉浸全屏"),
+        ),
+        (
+            "borderless",
+            Cmd::Borderless,
+            tr("无边框模式"),
+            tr("退出无边框"),
+        ),
+        ("split", Cmd::Split(None), tr("分栏阅读"), tr("退出分栏")),
+        ("stack", Cmd::StackPanes, tr("上下分栏"), tr("左右分栏")),
+    ] {
+        let mut row = Row::simple(catalog::describe(id).0, "", Action::Command(cmd));
+        assert_eq!(row.toolbar_hint(), shown);
+        row.on = true;
+        assert_eq!(row.label, shown);
+        assert_eq!(row.toolbar_hint(), hide);
+        row.custom = true;
+        row.label = "My title".into();
+        assert_eq!(row.toolbar_hint(), "My title");
+        assert_eq!(row.short(), Some("My title"));
+    }
+
+    let mut map = Row::simple("X", "minimap", Action::Command(Cmd::Minimap));
+    assert_eq!(map.short(), Some(tr("缩略图")));
+    map.picture = true;
+    assert_eq!(map.short(), Some(tr("小地图")));
+    map.on = true;
+    assert_eq!(map.short(), Some(tr("小地图")));
+    assert_eq!(map.toolbar_hint(), tr("隐藏定位小窗"));
 }
 
 #[test]
@@ -2242,6 +2448,178 @@ fn paper_menu_roundtrip() -> anyhow::Result<()> {
         ensure!(reader.update(cx, |v, _, _| v.paper_typing())?);
         if std::env::var_os("ASAKOVIEW_TEST_CAPTURE").is_some() {
             wait(cx, 3000).await;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "独立 GPUI 窗口验证标题按钮、原生留白和实测工作区位置"]
+fn window_bar_roundtrip() -> anyhow::Result<()> {
+    use crate::test_input::{click, draw, press, shortcut};
+    use anyhow::ensure;
+    use config::workbench::NodeDelta;
+    crate::window::native_tests::run(async |reader, cx| {
+        let (handle, h) = reader.update(cx, |v, w, cx| {
+            w.resize(size(px(1130.), px(720.)));
+            w.focus(&v.focus, cx);
+            (w.window_handle(), frame::hwnd(w).unwrap())
+        })?;
+        tray::present(h, true);
+        cx.background_executor()
+            .timer(Duration::from_millis(180))
+            .await;
+        let redraw = |cx: &mut gpui::AsyncApp| handle.update(cx, |_, w, cx| draw(w, cx));
+        redraw(cx)?;
+        let first = reader.update(cx, |v, _, _| v.tab_ui.badge.get())?;
+        ensure!(
+            first.size.width > px(0.) && first.left() < px(150.),
+            "默认工作区位置 {first:?}"
+        );
+        cx.update(|cx| {
+            state(cx).config.set_node_delta(
+                None,
+                Surface::WindowBar,
+                "workspace",
+                NodeDelta {
+                    parent: Some("right".into()),
+                    order: Some(99000),
+                    ..Default::default()
+                },
+            )
+        })?;
+        redraw(cx)?;
+        let moved = reader.update(cx, |v, _, _| v.tab_ui.badge.get())?;
+        ensure!(
+            moved.left() > first.right() + px(300.),
+            "移动后实测 {moved:?}"
+        );
+        handle.update(cx, |_, w, cx| {
+            click(w, cx, moved.center());
+            draw(w, cx);
+        })?;
+        ensure!(reader.update(cx, |v, _, _| v.modal == Modal::WorkspaceMenu)?);
+        for id in ["workspace", "settings"] {
+            cx.update(|cx| {
+                state(cx).config.set_node_delta(
+                    None,
+                    Surface::WindowBar,
+                    id,
+                    NodeDelta {
+                        visible: Some(false),
+                        ..Default::default()
+                    },
+                )
+            })?;
+        }
+        redraw(cx)?;
+        let (blank, scale) = reader.update(cx, |v, w, _| {
+            assert_eq!(v.tab_ui.badge.get(), Bounds::default());
+            assert!(v.modal == Modal::None);
+            (
+                point(w.viewport_size().width * 0.5, px(18.)),
+                w.scale_factor(),
+            )
+        })?;
+        for native in [true, false] {
+            if native {
+                // 直接向自己的 HWND 送非客户区消息，避免用 GPUI 客户区事件替代真正的拖窗留白。
+                use windows_sys::Win32::{
+                    Foundation::POINT, Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::*,
+                };
+                let mut p = POINT {
+                    x: (f32::from(blank.x) * scale).round() as i32,
+                    y: (f32::from(blank.y) * scale).round() as i32,
+                };
+                unsafe {
+                    ensure!(ClientToScreen(h, &mut p) != 0);
+                    let pos = p.x as u16 as isize | ((p.y as u16 as isize) << 16);
+                    for msg in [WM_NCRBUTTONDOWN, WM_NCRBUTTONUP] {
+                        SendMessageW(h, msg, HTCAPTION as usize, pos);
+                    }
+                }
+            } else {
+                handle.update(cx, |_, w, cx| {
+                    press(w, cx, point(px(48.), px(18.)), MouseButton::Right, 1);
+                })?;
+            }
+            redraw(cx)?;
+            ensure!(
+                reader.update(cx, |v, _, _| !v.popup.chain.is_empty())?,
+                "未打开窗口栏菜单 native={native}"
+            );
+            reader.update(cx, |v, _, cx| {
+                let items = &v.popup.chain[0].items;
+                assert!(
+                    items
+                        .iter()
+                        .any(|r| r.action == Action::Customize(Surface::WindowBar))
+                );
+                assert!(items.iter().any(|r| {
+                    r.is_more()
+                        && r.children
+                            .iter()
+                            .any(|i| i.action == Action::Command(Cmd::Settings))
+                }));
+                v.close_popup(cx);
+            })?;
+            redraw(cx)?;
+        }
+        // 设置已隐藏，插件的右边只剩下工具栏开关和三个原生按钮。
+        let (plugin, was_open) = reader.update(cx, |v, w, cx| {
+            let m = &v.title_metrics;
+            (
+                point(
+                    w.viewport_size().width - px(3. * m.system + 1.5 * m.key),
+                    px(18.),
+                ),
+                v.launcher_span(cx) > 0.,
+            )
+        })?;
+        handle.update(cx, |_, w, cx| click(w, cx, plugin))?;
+        redraw(cx)?;
+        ensure!(
+            reader.update(cx, |v, _, cx| (v.launcher_span(cx) > 0.) != was_open)?,
+            "插件左键没有收放"
+        );
+        handle.update(cx, |_, w, cx| press(w, cx, plugin, MouseButton::Right, 1))?;
+        redraw(cx)?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.modal == Modal::Settings
+                && v.settings_page == SettingsPage::Mods
+                && v.popup.chain.is_empty())?,
+            "插件右键冒泡或未进入扩展中心"
+        );
+        // 从窗口栏右键直接跳转，目标是独立设置窗口中的同一分区编辑器。
+        handle.update(cx, |_, w, cx| {
+            shortcut(w, cx, "escape");
+            draw(w, cx);
+            press(w, cx, blank, MouseButton::Right, 1);
+            draw(w, cx);
+            shortcut(w, cx, "enter");
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(host) = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|h| h.downcast::<SettingsHost>())
+            }) {
+                ensure!(
+                    host.update(cx, |host, _, cx| {
+                        let panel = host.panel.read(cx);
+                        panel.settings_page == SettingsPage::Workbench
+                            && panel.bench.surface == Surface::WindowBar
+                    })?,
+                    "自定义菜单跳转到了其他页面"
+                );
+                break;
+            }
+            ensure!(Instant::now() < deadline, "未打开自定义菜单窗口");
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
         }
         Ok(())
     })

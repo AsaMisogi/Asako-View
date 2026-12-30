@@ -33,7 +33,7 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf, HashSet<usize>)> {
+pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf, HashSet<usize>, usize)> {
     let source = std::path::absolute(path)?;
     let key = stable_identity(&source)?;
     let media = Media(
@@ -42,10 +42,10 @@ pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf, HashSe
     );
     let file = File::open(&source)?;
     let mut pages = HashSet::new();
-    let md = match extension(path).as_str() {
+    let (md, body_start) = match extension(path).as_str() {
         "epub" | "kepub" => epub(file, &media, &mut pages)?,
         "fb2" => fb2(file, &media)?,
-        _ if supports(path) => mobi(file, &media)?,
+        _ if supports(path) => (mobi(file, &media)?, 0),
         _ => bail!(tr("此格式需使用 Calibre 排版。")),
     };
     ensure!(!md.trim().is_empty(), tr("没有找到可阅读的正文。"));
@@ -53,7 +53,7 @@ pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf, HashSe
         stable_identity(&source)? == key,
         tr("读取时文件发生变化，请重新打开")
     );
-    Ok((md, media.0, pages))
+    Ok((md, media.0, pages, body_start))
 }
 
 // 以实际解压字节而非压缩包长度计费，避免伪造 ZIP 元数据绕过限制。
@@ -329,7 +329,7 @@ fn html_entities(text: &str) -> String {
     out
 }
 
-fn epub(file: File, media: &Media, pages: &mut HashSet<usize>) -> Result<String> {
+fn epub(file: File, media: &Media, pages: &mut HashSet<usize>) -> Result<(String, usize)> {
     let mut zip = ZipArchive::new(file)?;
     let container = decode(zip.by_name("META-INF/container.xml")?)?;
     let doc = xml(&container)?;
@@ -420,7 +420,7 @@ fn epub(file: File, media: &Media, pages: &mut HashSet<usize>) -> Result<String>
     }
     let cover = cover.and_then(|p| media.archived(&mut zip, &p));
     let mut md = title_page(&title, &authors, cover.as_deref());
-    let start = md.len();
+    let mut start = md.len();
     let mut cover_in_spine = false;
     let mut remaining = BOOK;
     for (i, (path, mime)) in chapters.into_iter().enumerate() {
@@ -481,15 +481,16 @@ fn epub(file: File, media: &Media, pages: &mut HashSet<usize>) -> Result<String>
     if cover_in_spine && cover.is_some() {
         let skip = md.find("\n\n").unwrap() + 2;
         md.drain(..skip);
+        start -= skip;
         *pages = pages
             .drain()
             .filter_map(|at| at.checked_sub(skip))
             .collect();
     }
-    Ok(md)
+    Ok((md, start))
 }
 
-fn fb2(file: File, media: &Media) -> Result<String> {
+fn fb2(file: File, media: &Media) -> Result<(String, usize)> {
     let source = decode_limit(file, BOOK as u64)?;
     let doc = xml(&source)?;
     let root = doc.root_element();
@@ -541,7 +542,7 @@ fn fb2(file: File, media: &Media) -> Result<String> {
         md.push_str(&part.markdown);
     }
     ensure!(md.len() > start, tr("没有找到可阅读的正文。"));
-    Ok(md)
+    Ok((md, start))
 }
 
 fn mobi(file: File, media: &Media) -> Result<String> {

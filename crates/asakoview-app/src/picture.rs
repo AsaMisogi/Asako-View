@@ -2,7 +2,8 @@
 //! 路径才是缓存、排序和重扫时的身份；下标仅用于定位，不能让旧解码结果串到新图。
 use super::*;
 use asakoview_core::config::{
-    ColorTarget, PicturePrefs, PictureSort, PictureZoomMode, PictureZoomScope, WindowGrip,
+    ColorTarget, DoubleClickReturn, PicturePrefs, PictureSort, PictureZoomMode, PictureZoomScope,
+    WindowGrip,
 };
 use gpui::{MouseDownEvent, ScrollDelta, ScrollEvent};
 mod clipboard;
@@ -37,11 +38,14 @@ mod thumb_service;
 mod viewer_tests;
 pub(crate) use raster::cache::PictureCache;
 pub(super) use raster::parked::{resume, trim_parked};
+mod boundary;
 mod raster;
 mod timeline;
 mod track;
 mod turn;
+pub(crate) use boundary::{BoundaryHint, PictureWake, wake_task};
 pub(crate) use track::{Tracks, floating_span};
+use turn::TurnSource;
 mod view;
 // 图片、SVG 双视图和 Markdown 灯箱共用同一份带采样保护边的棋盘纹理。
 pub(crate) use view::{CanvasClicks, Vector, VectorView, paint_ground, paint_view_ground};
@@ -172,7 +176,8 @@ pub struct Picture {
     menu_hit: Option<raster::Hit>,
     turns: turn::Turns,
     strip: Option<turn::StripIntent>,
-    wake: Option<(Instant, gpui::Task<()>)>,
+    wake: Option<PictureWake>,
+    boundary: BoundaryHint,
     counter_at: Option<Instant>,
     pub(super) slides: Slides,
     details: Option<tools::Details>,
@@ -398,6 +403,13 @@ impl Picture {
         self.spread
             .cycle(self.index, self.files.len(), forward, count)
     }
+    // 重扫、删除、重排或移入后台时，旧输入和未提交的提示都不属于下一帧。
+    fn reset_turns(&mut self) {
+        self.turns = Default::default();
+        self.strip = None;
+        self.wake = None;
+        self.boundary = BoundaryHint::Off;
+    }
     fn jump(&mut self, index: usize) {
         self.details = None;
         self.index = index;
@@ -519,6 +531,7 @@ impl WorkspaceWindow {
             turns: Default::default(),
             strip: None,
             wake: None,
+            boundary: BoundaryHint::Off,
             counter_at: None,
             slides: Default::default(),
             details: None,
@@ -543,6 +556,7 @@ impl WorkspaceWindow {
         id: TabId,
         index: usize,
         forward: bool,
+        source: TurnSource,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -553,11 +567,30 @@ impl WorkspaceWindow {
         }
         p.slides.cancel();
         p.turns = Default::default();
-        self.move_picture(id, index, w, cx);
+        self.move_picture(id, index, source, w, cx);
     }
-    fn move_picture(&mut self, id: TabId, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn move_picture(
+        &mut self,
+        id: TabId,
+        index: usize,
+        source: TurnSource,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let p = pic_mut(cx, id);
-        if index == p.index || index >= p.files.len() {
+        if index >= p.files.len() {
+            return;
+        }
+        // 解码途中反向回到仍在显示的旧图不算翻图；拖条则以按下前的画面为准。
+        let from = p.displayed_index();
+        p.boundary = source.hint(
+            p.prefs.show_boundary_hint,
+            from,
+            index,
+            p.group(index).len(),
+            p.files.len(),
+        );
+        if index == p.index {
             return;
         }
         p.jump(index);
@@ -640,7 +673,7 @@ impl WorkspaceWindow {
                     EditRequest::Viewer(source, shared).open(cx);
                 } else {
                     if index != p.index {
-                        self.seek_picture(id, index, index > p.index, w, cx);
+                        self.seek_picture(id, index, index > p.index, TurnSource::Passive, w, cx);
                     }
                     self.start_picture_edit(id, w, cx);
                 }
@@ -657,15 +690,22 @@ impl WorkspaceWindow {
                     self.refresh_folder(id, w, cx);
                 }
             }
-            Prev | Next => self.seek_picture(id, p.neighbour(cmd == Next, 1), cmd == Next, w, cx),
-            Home => self.seek_picture(id, 0, false, w, cx),
-            End => self.seek_picture(id, p.files.len() - 1, true, w, cx),
-            Jump(i) => self.seek_picture(id, i, i > p.index, w, cx),
+            Prev | Next => self.seek_picture(
+                id,
+                p.neighbour(cmd == Next, 1),
+                cmd == Next,
+                TurnSource::User,
+                w,
+                cx,
+            ),
+            Home => self.seek_picture(id, 0, false, TurnSource::User, w, cx),
+            End => self.seek_picture(id, p.files.len() - 1, true, TurnSource::User, w, cx),
+            Jump(i) => self.seek_picture(id, i, i > p.index, TurnSource::User, w, cx),
             Layout(_) | Order(_) | CoverPage => {
                 let p = pic_mut(cx, id);
                 p.spread.apply(cmd);
                 p.camera.reset();
-                p.turns = Default::default();
+                p.reset_turns();
                 p.slides.cancel();
                 if !p.gallery {
                     let (spread, path) = (p.spread, p.path.clone());

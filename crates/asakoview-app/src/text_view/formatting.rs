@@ -224,7 +224,7 @@ impl WorkspaceWindow {
     }
     pub(super) fn format_bar(&self, id: TabId, width: f32, cx: &Context<Self>) -> Option<Div> {
         let target = Target::for_bar(id, cx)?;
-        if self.nav.reading() != Some(id) || self.frame.bare {
+        if self.nav.reading() != Some(id) || self.app_fullscreen() || self.frame.bare {
             return None;
         }
         let s = tab(cx, id).text()?;

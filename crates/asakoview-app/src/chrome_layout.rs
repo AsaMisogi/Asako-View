@@ -210,7 +210,82 @@ impl ChromeLayout {
         self.rail.map_or(0., |r| r.w)
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RailKind {
+    Paper,
+    Extract,
+    Flow,
+}
+impl RailKind {
+    pub(crate) fn of(e: &TabEntry) -> Option<Self> {
+        match &e.content {
+            TabContent::Pdf(s) if s.source.active => Some(Self::Extract),
+            TabContent::Pdf(_) => Some(Self::Paper),
+            TabContent::Text(_) if e.visual_route().is_none() => Some(Self::Flow),
+            _ => None,
+        }
+    }
+    fn expanded(self) -> f32 {
+        if self == Self::Flow {
+            108.
+        } else {
+            rail::width(1.)
+        }
+    }
+    // 以完整展开宽度判断断点，不用动画中的宽度反推，否则临界处会反复开合。
+    pub(crate) fn fits(self, outer: f32) -> bool {
+        outer - self.expanded() >= 220.
+    }
+    pub(crate) fn width(self, outer: f32, progress: f32) -> f32 {
+        self.sample(outer, progress * f32::from(self.fits(outer)))
+    }
+    fn sample(self, outer: f32, k: f32) -> f32 {
+        let slim = rail::width(0.);
+        // 收起途中先保护 220px 正文；若用户一次缩得很窄，立即退到细轨。
+        (slim + (self.expanded() - slim) * k)
+            .min((outer - 220.).max(slim))
+            .min((outer - 1.).max(0.))
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct PaneRail {
+    pub width: f32,
+    pub mini: bool,
+}
+
 impl WorkspaceWindow {
+    /// 分栏的 pane_host 未扣任何轨道；单栏由 ChromeSpec 扣过，只取结果，绝不再减一次。
+    pub(crate) fn pane_rail(&self, id: TabId, w: &Window, cx: &App) -> PaneRail {
+        let Some(kind) = RailKind::of(tab(cx, id)) else {
+            return PaneRail::default();
+        };
+        let outer = self.pane_width(id, w);
+        if self.app_fullscreen() {
+            return PaneRail {
+                width: kind.width(outer, 0.),
+                mini: false,
+            };
+        }
+        let progress = self.ui.rail.value();
+        let width = if let Some(split) = &self.split {
+            let k = split.rail_fraction(id, kind, outer);
+            kind.sample(outer, progress * k) * self.frame.open()
+        } else if self.chrome.title.w == 0. {
+            kind.width(outer, progress) * self.frame.open()
+        } else {
+            self.chrome.rail_width()
+        };
+        // 收起即撤销缩略页请求，不等宽度动画结束。
+        PaneRail {
+            width,
+            mini: width > 20.
+                && kind.fits(outer)
+                && self.preferences(cx).minimap_rail
+                && !self.frame.bare,
+        }
+    }
+
     /// target 只读最终政策，普通绘制则读同一个 Frame 已采样的各条轨道。
     /// 无边框是外层裁剪，不能污染目标值，否则退出时会反求到全零边距。
     pub(crate) fn chrome_spec(
@@ -223,6 +298,18 @@ impl WorkspaceWindow {
         let c = self.preferences(cx);
         let single = self.nav.reading().filter(|_| self.split.is_none());
         let reader = single.filter(|&i| tab(cx, i).picture().is_none());
+        if self.app_fullscreen() && !target {
+            // 只覆盖本帧几何，不动抽屉、缩略轨、工具栏和扩展各自的开关与动画。
+            let rail = reader
+                .and_then(|id| RailKind::of(tab(cx, id)))
+                .map_or(0., |kind| kind.width(width, 0.));
+            return ChromeSpec {
+                width,
+                height,
+                rail,
+                ..Default::default()
+            };
+        }
         let tabs = &self.ui.tab_rail;
         let tab_width = if target {
             self.tab_span(cx)
@@ -259,18 +346,14 @@ impl WorkspaceWindow {
                     self.sidebar_width()
                 }
             });
-        let rail = reader.map_or(0., |i| {
-            if !target {
-                return self.flow_rail_width(i, cx);
-            }
-            let mini = f32::from(c.minimap_rail && self.supports(Cmd::Minimap, cx));
-            rail::width(mini)
-                + if tab(cx, i).text().is_some() {
-                    22. * mini
-                } else {
-                    0.
-                }
-        });
+        let host = (width - tab_width - launcher).max(1.);
+        let progress = if target {
+            f32::from(c.minimap_rail)
+        } else {
+            self.ui.rail.value()
+        };
+        let kind = reader.and_then(|id| RailKind::of(tab(cx, id)));
+        let rail = kind.map_or(0., |k| k.width(host - drawer, progress));
         let view = self
             .extensions
             .side
@@ -278,7 +361,6 @@ impl WorkspaceWindow {
             .filter(|_| !self.clean && !self.opening.visible() && !immersive)
             .and_then(|k| app(cx).mods.catalog.view(k))
             .map(|(_, _, v)| v);
-        let host = (width - tab_width - launcher).max(1.);
         let limit = (host - drawer - rail - 260.).max(host * 0.32);
         let side = view
             .map_or(0., |v| {
@@ -286,6 +368,7 @@ impl WorkspaceWindow {
                     .map_or_else(|| (width * 0.38).clamp(272., 408.), f32::from)
             })
             .min(limit);
+        let rail = kind.map_or(0., |k| k.width(host - side - drawer, progress));
         let available = host - side - drawer - rail;
         let find = if available >= 565.
             && reader
@@ -471,4 +554,36 @@ fn picture_docks_and_filmstrip_restore_after_borderless() {
             assert_eq!(c.reader.layers, 252. * open);
         }
     }
+}
+
+#[test]
+fn pane_rail_routes_follow_preview_not_source_buffers() -> anyhow::Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+    let mut entry = TabEntry {
+        owner: 1u64.into(),
+        tree: None,
+        content: TabContent::Home,
+    };
+    assert_eq!(RailKind::of(&entry), None);
+    entry.content = TabContent::Pdf(test_session());
+    assert_eq!(RailKind::of(&entry), Some(RailKind::Paper));
+    let s = entry.pdf_mut().unwrap();
+    s.source.active = true;
+    s.source.target = Some((5, 1));
+    assert_eq!(RailKind::of(&entry), Some(RailKind::Extract));
+    entry.manual_scroll().unwrap();
+    assert_eq!(entry.pdf().unwrap().source.target, None);
+    let file = Rc::new(RefCell::new(TextFile::draft("test.txt".into())?));
+    entry.content = TabContent::Text(TextSession::new(file.clone(), &AppConfig::default(), false));
+    for rich in [RichViewKind::Svg, RichViewKind::Html, RichViewKind::Css] {
+        file.borrow_mut().rich = rich;
+        entry.text_mut().unwrap().mode = ViewMode::Reading;
+        assert!(entry.flow().is_some());
+        assert_eq!(RailKind::of(&entry), None);
+        assert_eq!(entry.picture_minimap(), rich == RichViewKind::Svg);
+        entry.text_mut().unwrap().mode = ViewMode::Source;
+        assert_eq!(RailKind::of(&entry), Some(RailKind::Flow));
+        assert!(!entry.picture_minimap());
+    }
+    Ok(())
 }

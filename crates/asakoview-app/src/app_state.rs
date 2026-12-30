@@ -1066,13 +1066,13 @@ impl AppState {
         a.cache.dirty = true;
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         s.visible = false;
+        s.clear_demand();
         if s.search.pending {
             s.reset_search();
         }
         if close {
             s.invalidate_content();
         } else {
-            s.plan.clear();
             // 先清本栏计划，等全局分配后再撤票，避免撤掉另一窗仍在等的同一页。
             #[cfg(feature = "smoke")]
             s.painted.clear();
@@ -1498,6 +1498,10 @@ mod tests {
             a.issued.insert(key, t.clone());
             t
         });
+        a.rail_range = 0..2;
+        a.plan = vec![(shared, p), (own, p)];
+        a.clear_demand();
+        assert!(a.rail_range.is_empty() && a.plan.is_empty());
         a.visible = false;
         let admitted = allocate([(1, &a), (2, &b)].into_iter(), usize::MAX)
             .into_iter()

@@ -179,7 +179,9 @@ impl Mount {
             while let Ok(event) = rx.recv().await {
                 let keep = this
                     .update_in(cx, |v, w, cx| {
-                        if matches!(&event, Event::Shortcut(_)) && !v.active_surface(slot, cx) {
+                        if matches!(&event, Event::Shortcut(_) | Event::ImmersiveEscape)
+                            && !v.active_surface(slot, cx)
+                        {
                             return true;
                         }
                         let Some(m) = v
@@ -205,8 +207,8 @@ impl Mount {
                                 m.host = None;
                                 m.error = Some(error);
                                 m.ready = false;
-                                if v.extensions
-                                    .fullscreen
+                                if v.fullscreen
+                                    .dom()
                                     .is_some_and(|owner| owner.owns(slot, serial))
                                 {
                                     v.leave_view_fullscreen(w);
@@ -215,8 +217,8 @@ impl Mount {
                                 return false;
                             }
                             Event::FullscreenChanged => {
-                                if v.extensions
-                                    .fullscreen
+                                if v.fullscreen
+                                    .dom()
                                     .is_some_and(|owner| owner.owns(slot, serial))
                                 {
                                     let _ = v.sync_view_fullscreen(slot, false, w, cx);
@@ -226,6 +228,11 @@ impl Mount {
                             | Event::DocumentFocus
                             | Event::CheckRenameFocus
                             | Event::StyleInjected(_) => {}
+                            Event::ImmersiveEscape => {
+                                if v.app_fullscreen() {
+                                    v.act(Cmd::Cancel, w, cx);
+                                }
+                            }
                             Event::Shortcut(cmd) => {
                                 // 原地切换视图不应把下一次方向键留给父窗口。
                                 if !(m.bars.is_some()
@@ -244,7 +251,9 @@ impl Mount {
                                         cx.notify();
                                     }
                                     Cmd::Borderless if v.main_surface(cx).is_none() => {}
-                                    Cmd::Cancel if v.immersive_view(cx) => v.act(cmd, w, cx),
+                                    Cmd::Cancel if v.app_fullscreen() || v.immersive_view(cx) => {
+                                        v.act(cmd, w, cx)
+                                    }
                                     Cmd::Cancel if slot == Slot::Side => {
                                         v.extensions.side = None;
                                         cx.notify();
@@ -313,6 +322,7 @@ impl WorkspaceWindow {
                 self.extensions.side.as_ref() == Some(&m.key)
                     && !self.clean
                     && !self.frame.bare
+                    && !self.app_fullscreen()
                     && !self.immersive_view(cx)
                     && !self.opening.visible()
             } else {
@@ -350,8 +360,8 @@ impl WorkspaceWindow {
         let peer_stamp = peer.map(|p| (p.serial, p.revision));
         let immersive = self.extensions.immersive == Some(slot);
         let fullscreen = self
-            .extensions
             .fullscreen
+            .dom()
             .is_some_and(|owner| owner.owns(slot, m.serial));
         // 本机按键路由不等待页面消息送达；即使 post 失败，Esc 也必须能归还窗口。
         if m.bars.is_some()
@@ -468,8 +478,8 @@ impl WorkspaceWindow {
         let host = m.host.as_ref().context("not_ready")?;
         if !host.fullscreen_element()? {
             if self
-                .extensions
                 .fullscreen
+                .dom()
                 .is_some_and(|owner| owner.owns(slot, m.serial))
             {
                 self.leave_view_fullscreen(w);
@@ -477,12 +487,13 @@ impl WorkspaceWindow {
             }
             return Ok(());
         }
-        if !request || self.extensions.fullscreen.is_some() {
+        if !request || self.fullscreen.dom().is_some() {
             return Ok(());
         }
         if self.split.is_some()
-            || w.is_fullscreen()
-            || self.extensions.restore_pending
+            || (w.is_fullscreen() && !self.app_fullscreen())
+            || !self.frame.ready_for_fullscreen(w)
+            || self.fullscreen.restore_pending
             || tray::hidden(w)
             || !host.visible()
             || !self.active_surface(slot, cx)
@@ -494,13 +505,13 @@ impl WorkspaceWindow {
             })?;
             return Ok(());
         }
-        self.extensions.fullscreen = Some(Fullscreen {
+        let owner = Fullscreen {
             slot,
             tab: self.nav.active,
             serial: m.serial,
-        });
+        };
         host.view_keys(true);
-        w.toggle_fullscreen();
+        self.enter_dom_fullscreen(owner, w);
         cx.notify();
         Ok(())
     }

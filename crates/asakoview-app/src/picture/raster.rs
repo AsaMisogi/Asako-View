@@ -313,9 +313,7 @@ fn clear_frames(id: TabId, cx: &mut App) {
     cache::forget_tab(id, cx);
     let p = pic_mut(cx, id);
     p.menu_hit = None;
-    p.turns = Default::default();
-    p.strip = None;
-    p.wake = None;
+    p.reset_turns();
     p.details = None;
     for (_, mut asset) in std::mem::take(&mut pic_mut(cx, id).assets) {
         asset.discard(cx, true);
@@ -337,9 +335,7 @@ pub(super) fn reorient(id: TabId, delta: Orientation, cx: &mut App) {
     cache::forget_tab(id, cx);
     let p = pic_mut(cx, id);
     p.menu_hit = None;
-    p.turns = Default::default();
-    p.strip = None;
-    p.wake = None;
+    p.reset_turns();
     p.details = None;
     let old = std::mem::take(&mut p.assets);
     let mut kept = HashMap::new();

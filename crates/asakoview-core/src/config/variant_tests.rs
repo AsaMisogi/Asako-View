@@ -221,6 +221,90 @@ fn leaf_isolation_and_explicit_same_value() -> Result<()> {
 }
 
 #[test]
+fn window_bar_inherits_only_unmodified_fields() -> Result<()> {
+    let mut c = AppConfig::default();
+    c.add_workspace("A", vec![]);
+    let scope = Some("A");
+    assert!(WindowBar.is_toolbar() && !ToolbarMenu.is_toolbar());
+    c.set_node_delta(
+        None,
+        WindowBar,
+        "settings",
+        NodeDelta {
+            parent: Some("left".into()),
+            order: Some(-5),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        scope,
+        WindowBar,
+        "settings",
+        NodeDelta {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let saved = toml::to_string(&c)?;
+    assert!(saved.contains("window_bar"));
+    let mut c: AppConfig = toml::from_str(&saved)?;
+    let first = |c: &AppConfig, name: Option<&str>| {
+        c.resolve_surface(name, WindowBar)
+            .into_iter()
+            .find(|n| n.parent == "left")
+            .unwrap()
+    };
+    assert_eq!(first(&c, scope).id, "settings");
+    assert!(!first(&c, scope).visible && first(&c, None).visible);
+    c.revert_node(scope, WindowBar, "settings")?;
+    assert_eq!(first(&c, scope), first(&c, None));
+    c.revert_surface(None, WindowBar)?;
+    assert_eq!(first(&c, scope).id, "desk");
+    c.set_node_delta(
+        scope,
+        WindowBar,
+        "desk",
+        NodeDelta {
+            parent: Some("right".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(first(&c, scope).id, "workspace");
+    c.set_node_delta(
+        scope,
+        WindowBar,
+        "nested",
+        NodeDelta {
+            group: Some(true),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        scope,
+        WindowBar,
+        "left",
+        NodeDelta {
+            visible: Some(false),
+            ..Default::default()
+        },
+    )?;
+    c.set_node_delta(
+        scope,
+        WindowBar,
+        "workspace",
+        NodeDelta {
+            parent: Some("nested".into()),
+            ..Default::default()
+        },
+    )?;
+    let nodes = c.resolve_surface(scope, WindowBar);
+    assert_eq!(nodes.iter().filter(|n| n.group && n.visible).count(), 2);
+    assert_eq!(nodes.len(), 11);
+    assert_eq!(first(&c, scope).id, "workspace");
+    Ok(())
+}
+
+#[test]
 fn templates_and_node_inheritance() -> Result<()> {
     let mut c = AppConfig::default();
     let s = PictureToolbar;
@@ -780,6 +864,43 @@ fn obsidian_legacy_inheritance_and_read_only_fallback() -> Result<()> {
 }
 
 #[test]
+fn new_reader_preferences_inherit_and_round_trip() -> Result<()> {
+    use DoubleClickReturn::*;
+    let mut c: AppConfig =
+        toml::from_str("[[workspaces]]\nname='画册'\npaths=[]\n[workspaces.prefs]")?;
+    let scope = Some("画册");
+    let ticks = "show_scrollbar_outline_ticks";
+    let hints = "pictures.show_boundary_hint";
+    let mode = "pictures.double_click_return";
+    assert!(!c.show_scrollbar_outline_ticks && c.pictures.show_boundary_hint);
+    assert_eq!(c.pictures.double_click_return, FitWindow);
+
+    c.set_leaf(None, ticks, true)?;
+    c.set_leaf(None, hints, false)?;
+    c.set_leaf(None, mode, Previous)?;
+    let p = c.prefs(scope);
+    assert!(p.show_scrollbar_outline_ticks && !p.pictures.show_boundary_hint);
+    assert_eq!(p.pictures.double_click_return, Previous);
+    c.set_leaf(scope, ticks, false)?;
+    c.set_leaf(scope, hints, true)?;
+    c.set_leaf(scope, mode, FitWidth)?;
+    let mut c: AppConfig = toml::from_str(&toml::to_string(&c)?)?;
+    let p = c.prefs(scope);
+    assert!(!p.show_scrollbar_outline_ticks && p.pictures.show_boundary_hint);
+    assert_eq!(p.pictures.double_click_return, FitWidth);
+    c.reset_picture_only(scope)?;
+    let p = c.prefs(scope);
+    assert!(!p.show_scrollbar_outline_ticks && !p.pictures.show_boundary_hint);
+    assert_eq!(p.pictures.double_click_return, Previous);
+    c.clear_override(scope, ticks)?;
+    assert!(c.prefs(scope).show_scrollbar_outline_ticks);
+    c.reset_picture_only(None)?;
+    assert!(c.show_scrollbar_outline_ticks && c.pictures.show_boundary_hint);
+    assert_eq!(c.pictures.double_click_return, FitWindow);
+    Ok(())
+}
+
+#[test]
 fn zoom_survives_picture_only_reset() -> Result<()> {
     let mut a = AppConfig::default();
     a.add_workspace("W", vec![]);
@@ -802,5 +923,70 @@ fn zoom_survives_picture_only_reset() -> Result<()> {
         assert!(!p.fit_margin);
     }
     assert_eq!(a.override_count(Some("W"), "pictures"), 2);
+    Ok(())
+}
+
+#[test]
+fn manual_zoom_legacy_slots_and_concurrent_writes() -> Result<()> {
+    use ZoomSlot::*;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let mut base: AppConfig =
+        toml::from_str("[[picture_zoom_modes]]\npath='book.epub'\nmode='fit_width'")?;
+    let key = Path::new("book.epub");
+    assert!(base.pictures.remember_file_zoom);
+    assert_eq!(base.picture_zoom(key), Some(PictureZoomMode::FitWidth));
+    assert_eq!(base.file_zoom(key, Page), None);
+    base.set_file_zoom(key.into(), Page, Some(1.25));
+    base.set_file_zoom(key.into(), Source, Some(f64::NAN));
+    base.set_file_zoom(key.into(), Source, Some(9.));
+    assert_eq!(base.file_zoom(key, Source), None);
+    base.save(&path)?;
+    let mut a = base.clone();
+    let mut b = base.clone();
+    a.set_file_zoom(key.into(), Reading, Some(1.75));
+    a.remember_picture_zoom(key.into(), PictureZoomMode::ActualSize);
+    b.set_file_zoom(key.into(), Page, None);
+    b.set_file_zoom(key.into(), Source, Some(0.85));
+    a.merge_save(&base, &path)?;
+    b.merge_save(&base, &path)?;
+    let mut saved = AppConfig::load(&path)?;
+    assert_eq!(saved.picture_zoom(key), Some(PictureZoomMode::ActualSize));
+    assert_eq!(saved.file_zoom(key, Reading), Some(1.75));
+    assert_eq!(saved.file_zoom(key, Source), Some(0.85));
+    assert_eq!(saved.file_zoom(key, Page), None);
+    saved.set_leaf(None, "pictures.remember_file_zoom", false)?;
+    saved.reset_picture_only(None)?;
+    assert!(!saved.pictures.remember_file_zoom);
+    Ok(())
+}
+
+#[test]
+fn clearing_last_manual_slot_is_order_independent() -> Result<()> {
+    use ZoomSlot::*;
+    let dir = tempfile::tempdir()?;
+    let key = Path::new("manual.epub");
+    for reverse in [true, false] {
+        let path = dir.path().join(format!("{reverse}.toml"));
+        let mut base = AppConfig::default();
+        base.set_file_zoom(key.into(), Page, Some(1.25));
+        base.save(&path)?;
+        let mut remove = base.clone();
+        remove.set_file_zoom(key.into(), Page, None);
+        let mut add = base.clone();
+        add.set_file_zoom(key.into(), Reading, Some(1.5));
+        let writers = if reverse {
+            [add, remove]
+        } else {
+            [remove, add]
+        };
+        for c in writers {
+            c.merge_save(&base, &path)?;
+        }
+        let result = AppConfig::load(&path)?;
+        assert_eq!(result.file_zoom(key, Page), None);
+        assert_eq!(result.file_zoom(key, Reading), Some(1.5));
+        assert_eq!(result.picture_zoom(key), None);
+    }
     Ok(())
 }

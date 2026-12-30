@@ -123,6 +123,10 @@ parts! {
     GLYPH_SORTASC_MARK line "M17 19V5m-4 4 4-4 4 4";
     GLYPH_SORTDESC line "M3 6h10M3 12h7M3 18h4";
     GLYPH_SORTDESC_MARK line "M17 5v14m-4-4 4 4 4-4";
+    FULLSCREEN_TOP line "M9 3H3V9M15 3H21V9";
+    FULLSCREEN_BOTTOM line "M21 15V21H15M9 21H3V15";
+    EXIT_FULLSCREEN_TOP line "M3 9H9V3M15 3V9H21";
+    EXIT_FULLSCREEN_BOTTOM line "M21 15H15V21M9 21V15H3";
     BARE line "M3 5H21V19H3Z";
     BARE_R line "M8 15L16 9M11 9H16V13M13 15H8V11";
     PIN line "M8 3H16M9 3L8 11L5 15H19L16 11L15 3";
@@ -413,7 +417,7 @@ catalog! {
         Projector => "presentation",
         File => "file",
         Picture => "picture",
-        Bare => "bare", Pin => "pin", Top => "top", Web => "web", Workspace => "workspace", Pair => "pair",Star => "star",
+        Fullscreen => "fullscreen", ExitFullscreen => "exit-fullscreen", Bare => "bare", Pin => "pin", Top => "top", Web => "web", Workspace => "workspace", Pair => "pair",Star => "star",
         Tree => "tree",
     Pdf => "pdf", Markdown => "markdown", Code => "code", Bili => "bilibili", Github => "github", Bars => "bars", Expand => "expand",
         Check => "check",
@@ -580,6 +584,14 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         Glyph::SortDesc => {
             draw(part(GLYPH_SORTDESC));
             draw(part(GLYPH_SORTDESC_MARK).shift(0., v));
+        }
+        Glyph::Fullscreen => {
+            draw(part(FULLSCREEN_TOP).shift(0., -0.7 * h));
+            draw(part(FULLSCREEN_BOTTOM).shift(0., 0.7 * h));
+        }
+        Glyph::ExitFullscreen => {
+            draw(part(EXIT_FULLSCREEN_TOP).shift(0., 0.7 * h));
+            draw(part(EXIT_FULLSCREEN_BOTTOM).shift(0., -0.7 * h));
         }
         Glyph::Bare => {
             draw(part(BARE));
@@ -1141,6 +1153,8 @@ mod tests {
     #[test]
     fn complete_catalog_only_addresses_static_masks() {
         let other_icons = [
+            "fullscreen",
+            "exit-fullscreen",
             "bare",
             "workspace",
             "pair",

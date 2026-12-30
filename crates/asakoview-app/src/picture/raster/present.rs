@@ -79,6 +79,13 @@ impl PresentedSpread {
 }
 
 impl Picture {
+    pub(in crate::picture) fn displayed_index(&self) -> usize {
+        self.presented
+            .as_ref()
+            .filter(|f| Arc::ptr_eq(&f.files, &self.files) && !f.draws.is_empty())
+            .map_or(self.index, |f| f.index)
+    }
+
     /// F10 依据最后实际呈现的整组边界；双页、RTL 和候场帧都不靠文件尺寸猜位置。
     pub(crate) fn projection(&self) -> Option<chrome_layout::Rect> {
         let f = self.presented.as_ref()?;
@@ -299,12 +306,15 @@ pub(in crate::picture) fn present(
     {
         stats.borrow_mut().commit(p.index, mid, formal);
     }
+    // 候场重播已在上方返回。只在整组有画面后兑现一次，错误卡和空帧不算。
+    let hint =
+        !frame.draws.is_empty() && frame.hits.len() == p.visible().len() && p.boundary.commit(now);
     p.presented = Some(frame);
     // 冷图在手动翻页后可能晚于页码强调结束才解码完，再借一帧给幻灯片
     // 从真正上屏时重新排期；不要依赖其它控件恰好在动画。
     let restart_slides = p.turns.preparing() && p.slides.playing;
     let next_strip = p.strip.as_mut().is_some_and(|s| s.presented(p.index));
-    if p.turns.presented(p.index) || restart_slides || next_strip {
+    if p.turns.presented(p.index) || restart_slides || next_strip || hint {
         w.request_animation_frame();
     }
 }

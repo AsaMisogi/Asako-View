@@ -82,7 +82,9 @@ impl WorkspaceWindow {
                     ))
                     .child(tr(encoding.label()))
                     .child(div().flex_1())
-                    .when(selected, |d| d.child(icon("check", 14.)))
+                    .when(selected, |d| {
+                        d.child(icon("check", 14.).text_color(t.accent))
+                    })
                     .when(disabled, |d| d.opacity(0.45))
                     .when(!disabled, |d| {
                         d.cursor_pointer()

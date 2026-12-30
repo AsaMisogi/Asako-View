@@ -15,6 +15,20 @@ pub const SETTINGS_TITLE: f32 = 36.;
 const LEFT: f32 = 45.;
 const GHOST: f32 = 200.;
 
+// 左右按钮组和系统键都按实际绘制范围保护，不把中间拖带算成按钮。
+fn protect_buttons(bar: Div, _slot: usize) -> Div {
+    #[cfg(windows)]
+    let bar = bar.child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |b, _, w, _| frame::title_buttons(_slot, b, w),
+        )
+        .absolute()
+        .inset_0(),
+    );
+    bar
+}
+
 impl extensions::TabLook {
     /// 只轻染当前状态的底色，保留主题原有的正文、悬停和选中对比。
     fn background(&self, base: gpui::Rgba) -> gpui::Rgba {
@@ -71,6 +85,7 @@ pub struct TabUi {
     pub(crate) hover: u64,
     pub width: Option<u16>,
     pub preview: Option<GroupId>,
+    pub workspace_fallback: Pixels,
     pub badge: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub anchor: Point<Pixels>,
     pub notice: Option<(usize, Instant)>,
@@ -89,7 +104,43 @@ pub struct TabDrag {
     pub started: bool,
     pub detach: bool,
 }
+impl split::Split {
+    pub(crate) fn title_commands(&self) -> [(&'static str, &'static str, Cmd); 3] {
+        [
+            ("sync-scroll", tr("同步滚动"), Cmd::LinkPanes),
+            if self.stacked {
+                ("pair", tr("左右分栏"), Cmd::StackPanes)
+            } else {
+                ("rows", tr("上下分栏"), Cmd::StackPanes)
+            },
+            ("collapse", tr("退出分栏"), Cmd::Split(None)),
+        ]
+    }
+}
 impl WorkspaceWindow {
+    // 拖动只归按下时的签所有。越过隔条不改目标；关闭、换签或切换阅读模式则丢弃旧坐标。
+    pub(crate) fn validate_rail_drag(&mut self, cx: &App) {
+        let (id, valid) = match self.drag {
+            Some(Drag::Rail(g)) => (
+                g.id,
+                app(cx)
+                    .sessions
+                    .get(&g.id)
+                    .is_some_and(|e| e.pdf().is_some_and(|s| !s.source.active)),
+            ),
+            Some(Drag::FlowRail(g)) => (
+                g.id,
+                app(cx).sessions.get(&g.id).is_some_and(|e| {
+                    e.flow().is_some() && e.mode() == g.mode && e.visual_route().is_none()
+                }),
+            ),
+            _ => return,
+        };
+        if !valid || self.nav.reading() != Some(id) || self.frame.bare {
+            self.drag = None;
+            self.drag_button = MouseButton::Left;
+        }
+    }
     /// 捕获丢失不等于在最后一个坐标松开：不补笔、不打开链接、不拆窗、
     /// 不甩出惯性。保留已形成的选择与已落下的笔迹；新拖动默认属于左键。
     pub fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
@@ -110,7 +161,12 @@ impl WorkspaceWindow {
             }
             Some(Drag::Margin(_)) => self.commit_margin(cx),
             Some(Drag::Pan(_) | Drag::Rail(_) | Drag::Select(_)) => {
-                if let Some(id) = self.nav.reading()
+                let target = if let Some(Drag::Rail(g)) = self.drag {
+                    Some(g.id)
+                } else {
+                    self.nav.reading()
+                };
+                if let Some(id) = target
                     && let Some(book) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut)
                 {
                     book.stop_input();
@@ -120,7 +176,16 @@ impl WorkspaceWindow {
                     state(cx).remember(id);
                 }
             }
-            Some(Drag::FlowPan(..) | Drag::FlowRail(_)) => self.brake_flow(cx),
+            Some(Drag::FlowPan(..)) => self.brake_flow(cx),
+            Some(Drag::FlowRail(g)) => {
+                if let Some(f) = state(cx)
+                    .sessions
+                    .get_mut(&g.id)
+                    .and_then(TabEntry::flow_mut)
+                {
+                    f.brake();
+                }
+            }
             Some(Drag::TabWidth) => self.tab_ui.width = None,
             Some(Drag::MarkdownMedia(text_view::media::Grab::Pan { tab, at, .. })) => {
                 if let Some(s) = state(cx)
@@ -317,9 +382,11 @@ impl WorkspaceWindow {
                     let _ = view.update(cx, |this, cx| {
                         if e.pressed_button.is_none() {
                             this.cancel_interaction(cx);
+                            this.fullscreen_pointer(Some(e.position.y), cx);
                             this.hud_pointer(e.position, w, cx);
                             return;
                         }
+                        this.validate_rail_drag(cx);
                         let Some(drag) = this.drag else { return };
                         if e.pressed_button != Some(this.drag_button) {
                             return;
@@ -403,6 +470,7 @@ impl WorkspaceWindow {
                             this.finish_ink(cx);
                             return;
                         }
+                        this.validate_rail_drag(cx);
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
@@ -450,9 +518,7 @@ impl WorkspaceWindow {
                         }
                         if let Drag::Rail(grab) = drag {
                             this.drag_rail(grab, e.position, cx);
-                            if let Some(id) = this.nav.reading() {
-                                state(cx).remember(id);
-                            }
+                            state(cx).remember(grab.id);
                         }
                         if let Drag::Select(origin) = drag {
                             this.selecting(origin, e.position, cx);
@@ -631,29 +697,113 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        #[cfg(windows)]
-        let buttons = buttons.child(
-            gpui::canvas(|_, _, _| (), |b, _, w, _| frame::title_buttons(b, w))
-                .absolute()
-                .inset_0(),
-        );
-        bar.child(buttons)
+        bar.child(protect_buttons(buttons, 0))
     }
-    /// 工作台入口独立于扩展启动栏的启用情况，窄窗优先保留主页和拼图。
-    fn fixed_actions(&self, mut bar: Div, width: f32, cx: &Context<Self>) -> Div {
-        let budget = if width < 660. {
-            TitleMetrics::compact_budget(width)
-        } else {
-            width
-        };
-        let key = if width < 660. {
-            30.
-        } else {
-            self.title_metrics.key
-        };
-        if budget >= 60. {
-            bar = bar.child(
-                self.button_in(
+    fn window_button(&self, cmd: Cmd, group: Option<&str>, cx: &Context<Self>) -> gpui::AnyElement {
+        let m = &self.title_metrics;
+        let key = m.key;
+        match cmd {
+            Cmd::Desk => self.home_button(cx).w(px(key)).into_any_element(),
+            Cmd::WorkspaceMenu => {
+                let t = theme(cx);
+                let open = self.modal == Modal::WorkspaceMenu;
+                let entity = self.entity_id;
+                let anchor = self.tab_ui.badge.clone();
+                let workspace_ink = if group.is_some() || self.modal == Modal::WorkspaceMenu {
+                    t.accent
+                } else {
+                    t.muted
+                };
+                row()
+                    .w(px(m.workspace))
+                    .flex_none()
+                    .child(
+                        row()
+                            .id("workspace-badge")
+                            .relative()
+                            .child(
+                                gpui::canvas(
+                                    |_, _, _| (),
+                                    move |b, _, _, cx| {
+                                        // 弹层先于 paint 构造，实测坐标变化后补一次定位。
+                                        if anchor.replace(b) != b && open {
+                                            cx.notify(entity);
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .h(px(28.))
+                            .max_w_full()
+                            .px_1()
+                            .rounded_md()
+                            .gap_1()
+                            .cursor_pointer()
+                            .text_color(t.muted)
+                            .when(group.is_some() || self.modal == Modal::WorkspaceMenu, |r| {
+                                r.bg(t.soft).text_color(t.accent)
+                            })
+                            .hover(move |r| r.bg(t.soft).text_color(t.accent))
+                            .active(move |r| r.bg(t.soft))
+                            .child(icon("workspace", 17.).text_color(workspace_ink))
+                            .when_some(group.filter(|_| self.title_metrics.named), |r, name| {
+                                r.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(ui_size(12.))
+                                        .child(name.to_owned()),
+                                )
+                            })
+                            .child(icon("down", 11.).text_color(workspace_ink))
+                            .when(self.modal != Modal::WorkspaceMenu, |r| {
+                                r.tooltip(|_, cx| {
+                                    cx.new(|_| Tip::text(tr("切换工作区").into())).into()
+                                })
+                            })
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.act(Cmd::WorkspaceMenu, w, cx)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            Cmd::ToggleVerticalTabs => self.vertical_switch(cx).w(px(key)).into_any_element(),
+            Cmd::NewHome => self
+                .button_in(
+                    anim::IconId("tab", "plus", 0),
+                    tr("新建主页标签|Ctrl+T"),
+                    Cmd::NewHome,
+                    false,
+                    cx,
+                )
+                .w(px(m.key))
+                .map(smoke_ui!(app(cx).isolated(), |r| {
+                    r.relative().child(self.probe(smoke::ADD_TAB))
+                }))
+                .into_any_element(),
+            Cmd::AllTabs => self
+                .button_in(
+                    anim::IconId("tab", "down", 0),
+                    tr("全部标签与整理"),
+                    Cmd::AllTabs,
+                    false,
+                    cx,
+                )
+                .w(px(m.key))
+                .into_any_element(),
+            Cmd::Favorites => self
+                .button_in(
+                    anim::IconId("tab", "star", 0),
+                    tr("收藏夹|Ctrl+D"),
+                    Cmd::Favorites,
+                    self.modal == Modal::Favorites,
+                    cx,
+                )
+                .w(px(m.key))
+                .into_any_element(),
+            Cmd::FoldExtensions => self
+                .button_in(
                     anim::IconId("tab", "puzzle", 0),
                     if self.launcher_span(cx) > 0. {
                         tr("收起扩展栏 · 右键管理")
@@ -678,24 +828,21 @@ impl WorkspaceWindow {
                 }))
                 .map(smoke_ui!(app(cx).isolated(), |r| {
                     r.relative().child(self.probe_exact(smoke::MODS))
-                })),
-            );
-        }
-        if budget >= 90. {
-            bar = bar.child(
-                self.button_in(
+                }))
+                .into_any_element(),
+            Cmd::Settings => self
+                .button_in(
                     anim::IconId("tab", "settings", 0),
                     tr("阅读设置|Ctrl+,"),
                     Cmd::Settings,
                     self.modal == Modal::Settings && self.settings_page != SettingsPage::Mods,
                     cx,
                 )
-                .w(px(key)),
-            );
-        }
-        if budget >= 124. {
-            let collapsed = self.bars_collapsed(cx);
-            bar = bar.child(
+                .w(px(key))
+                .into_any_element(),
+            Cmd::ImmersiveFullscreen => self.fullscreen_button(cx).w(px(key)).into_any_element(),
+            Cmd::BarsToggle => {
+                let collapsed = self.bars_collapsed(cx);
                 self.button_in(
                     anim::IconId("tab", "bars", 0),
                     if collapsed {
@@ -711,67 +858,27 @@ impl WorkspaceWindow {
                 .map(smoke_ui!(app(cx).isolated(), |r| {
                     r.relative().child(self.probe(smoke::BARS))
                 }))
-                .mr(px(if width < 660. { 4. } else { 6. })),
-            );
+                .into_any_element()
+            }
+            _ => unreachable!("窗口栏只接受已注册命令"),
         }
-        bar
     }
-    /// 小于工作台最小宽度时显示当前文件名和未保存状态，保留拖窗和系统窗口按钮。
-    fn compact_title(&mut self, w: &Window, cx: &Context<Self>) -> Div {
+
+    fn compact_title(&self, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        let width = f32::from(w.viewport_size().width);
-        let budget = TitleMetrics::compact_budget(width);
-        let mut bar = row().flex_none().w_full().h(px(36.)).bg(t.chrome);
-        if budget >= 166. {
-            bar = bar.child(
-                row()
-                    .id("compact-file")
-                    .h(px(30.))
-                    .flex_none()
-                    .rounded_md()
-                    .hover(move |r| r.bg(t.soft))
-                    .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
-                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("文件").into())).into())
-                    .w(px(40.))
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(logo(23.))
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
-            );
-        }
-        if budget >= 30. {
-            bar = bar.child(self.home_button(cx));
-        }
-        if budget >= 226. {
-            bar = bar.child(self.button_in(
-                anim::IconId("tab", "workspace", 0),
-                tr("切换工作区"),
-                Cmd::WorkspaceMenu,
-                self.modal == Modal::WorkspaceMenu,
-                cx,
-            ));
-        }
-        // 文字、脏点与右侧留白共用一个原生命中面，避免子元素截走拖窗。
-        let mut name = row().relative().flex_1().min_w_0().h_full();
-        let mut drag = div()
+        let mut name = row()
+            .relative()
+            .w(px(self.title_metrics.slots))
+            .flex_none()
+            .overflow_hidden()
+            .h_full();
+        let drag = div()
             .absolute()
             .inset_0()
             .occlude()
             .window_control_area(WindowControlArea::Drag);
         if let Some(id) = self.nav.active {
             let s = tab(cx, id);
-            drag = drag.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.show_popup(
-                        overlays::context::Source::Tab(id),
-                        e.position,
-                        tab(cx, id).path(),
-                        None,
-                        cx,
-                    );
-                }),
-            );
             name = name.child(
                 div()
                     .min_w_0()
@@ -785,55 +892,7 @@ impl WorkspaceWindow {
                 })));
             }
         }
-        bar = bar.child(name.child(div().flex_none().w(px(64.))).child(drag));
-        if self.nav.tabs.len() > 1 && budget >= 286. {
-            for (icon, back) in [("prev", true), ("next", false)] {
-                bar = bar.child(self.button_in(
-                    anim::IconId("tab", icon, 0),
-                    tr("切换标签页"),
-                    Cmd::NextTab(back),
-                    false,
-                    cx,
-                ));
-            }
-        }
-        let update = app(cx).updates.reminder();
-        if budget >= 334.
-            && let Some((_, tip)) = update
-        {
-            bar = bar.child(
-                row()
-                    .id("update-available-compact")
-                    .flex_none()
-                    .h(px(24.))
-                    .px(px(7.))
-                    .mr(px(4.))
-                    .rounded_full()
-                    .gap(px(4.))
-                    .bg(t.soft)
-                    .border_1()
-                    .border_color(mix(t.accent, t.line, 0.45))
-                    .text_color(t.accent)
-                    .hover(move |r| r.bg(t.elevated).border_color(t.accent))
-                    .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().size(px(6.)).rounded_full().bg(t.accent))
-                    .child(icon("refresh", 13.))
-                    .tooltip(move |_, cx| cx.new(|_| Tip::text(tip.clone())).into())
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
-            );
-        }
-        if budget >= 196. {
-            bar = bar.child(self.button_in(
-                anim::IconId("tab", "star", 0),
-                tr("收藏夹|Ctrl+D"),
-                Cmd::Favorites,
-                self.modal == Modal::Favorites,
-                cx,
-            ));
-        }
-        self.window_controls(self.fixed_actions(bar, width, cx), w, cx)
+        name.child(drag)
     }
 
     /// 标题栏只保留窗口级操作。两侧空白由系统处理拖窗、双击最大化和贴边。
@@ -848,19 +907,7 @@ impl WorkspaceWindow {
                 .window_control_area(WindowControlArea::Drag)
         };
         let mut controls = row().flex_1().min_w_0().h_full().gap(px(3.)).child(drag());
-        let stack = if split.stacked {
-            ("pair", tr("左右分栏"))
-        } else {
-            ("rows", tr("上下分栏"))
-        };
-        for (i, (glyph, label, cmd)) in [
-            ("sync-scroll", tr("同步滚动"), Cmd::LinkPanes),
-            (stack.0, stack.1, Cmd::StackPanes),
-            ("collapse", tr("退出分栏"), Cmd::Split(None)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (glyph, label, cmd)) in split.title_commands().into_iter().enumerate() {
             let on = cmd == Cmd::LinkPanes && split.linked;
             let fill = if on {
                 mix(t.chrome, t.accent, 0.15)
@@ -883,7 +930,7 @@ impl WorkspaceWindow {
                     .hover(move |r| r.bg(mix(fill, t.accent, 0.1)))
                     .cursor_pointer()
                     .text_size(ui_size(12.))
-                    .child(icon(glyph, 15.))
+                    .child(icon(glyph, 15.).text_color(if on { t.accent } else { t.ink }))
                     .when(show, |r| r.child(div().min_w_0().truncate().child(label)))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(label.into())).into())
                     .on_click(cx.listener(move |v, _, w, cx| v.act(cmd, w, cx))),
@@ -926,161 +973,179 @@ impl WorkspaceWindow {
         let group = app(cx).routing.name(w);
         let trial = self.trial_label(cx);
         let update = app(cx).updates.reminder();
-        let window_width = f32::from(w.viewport_size().width);
-        let m = TitleMetrics::measure(
-            window_width,
-            group.is_some(),
-            update.is_some(),
-            trial.is_some(),
-        );
-        self.title_metrics = m;
         let vertical = self.chrome.tab_visual.is_some();
         let split = self.split.is_some();
         self.solve_pane_bars();
-        if m.compact {
-            if split {
-                let mut bar = row().w_full().flex_none().h(px(36.)).bg(t.chrome);
-                let budget = TitleMetrics::compact_budget(window_width);
-                if budget >= 178. {
-                    bar = bar
-                        .child(self.home_button(cx))
-                        .child(self.vertical_switch(cx).w(px(30.)));
-                }
-                bar = bar.child(self.split_controls(budget - 60., cx));
-                return self.window_controls(bar, w, cx);
+        let nodes = self.surface_nodes(config::Surface::WindowBar, cx);
+        let width = f32::from(w.viewport_size().width);
+        self.title_metrics = TitleMetrics::measure(
+            width,
+            &nodes,
+            group.is_some(),
+            update.is_some(),
+            trial.is_some(),
+            split,
+            vertical,
+            self.nav.tabs.len() > 1,
+            // 主页与独立扩展默认没有第二行；定制后改用实际的工作台工具栏。
+            self.nav.home
+                && !split
+                && !self.toolbar_allowed(cx)
+                && !self.immersive_view(cx)
+                && !self
+                    .preferences(cx)
+                    .workbench
+                    .surfaces
+                    .contains_key(&self.doc_surface(true, cx)),
+        );
+        let slots = self.title_metrics.slots;
+        let tabs = if split {
+            if slots >= TitleMetrics::SPLIT_MIN {
+                self.split_controls(slots, cx)
+            } else {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
             }
+        } else if self.title_metrics.compact {
             if !vertical {
                 self.strip = Default::default();
+                self.reveal = true;
             }
-            self.reveal = true;
-            return self.compact_title(w, cx);
-        }
-        // 660px 窄窗优先给三个图文按钮让位，仍保留至少 40px 的原生拖窗带。
-        let drag_width = if split {
-            (m.slots + m.key + layout::DRAG_WIDTH - 250.).clamp(40., layout::DRAG_WIDTH)
-        } else {
-            layout::DRAG_WIDTH
-        };
-        let tabs = if split {
-            self.split_controls(m.slots + m.key + layout::DRAG_WIDTH - drag_width, cx)
+            self.compact_title(cx)
         } else if vertical {
-            self.vertical_title(m, cx)
+            self.vertical_title(cx)
         } else {
-            let view = chrome_layout::Rect {
-                x: m.left,
-                y: 0.,
-                w: m.slots,
-                h: 36.,
-            };
-            self.solve_strip(view, false);
+            self.solve_strip(
+                chrome_layout::Rect {
+                    x: self.title_metrics.left,
+                    y: 0.,
+                    w: slots,
+                    h: 36.,
+                },
+                false,
+            );
             self.horizontal(w, cx)
         };
-        let anchor = self.tab_ui.badge.clone();
+        let m = &self.title_metrics;
+        if !m.start.contains(&Cmd::WorkspaceMenu) && !m.end.contains(&Cmd::WorkspaceMenu) {
+            // 隐藏原锚点时一起关闭旧弹层。由溢出菜单打开的工作区没有徽标，沿用本次菜单坐标。
+            if self.tab_ui.badge.take().size.width > px(0.) && self.modal == Modal::WorkspaceMenu {
+                self.modal = Modal::None;
+            }
+        }
+        let mut left = row()
+            .flex_none()
+            .h_full()
+            .relative()
+            .when(m.logo > 0., |r| {
+                r.child(
+                    row()
+                        .flex_none()
+                        .w(px(m.logo))
+                        .h_full()
+                        .justify_center()
+                        .child(
+                            row()
+                                .id("file-menu")
+                                .size(px(30.))
+                                .justify_center()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .when(self.modal == Modal::FileMenu, |r| {
+                                    r.bg(t.soft).border_1().border_color(t.accent)
+                                })
+                                .hover(move |r| r.bg(t.elevated).shadow_sm())
+                                .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
+                                .child(logo(25.))
+                                .tooltip(|_, cx| cx.new(|_| Tip::text(tr("文件").into())).into())
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx)),
+                                ),
+                        ),
+                )
+            });
+        for &cmd in &m.start {
+            left = left.child(self.window_button(cmd, group, cx));
+        }
+        // 右区开头的标签工具跟随最后一签。移到其它命令之后时严格按用户顺序靠右。
+        let adjacent = if !m.compact && !vertical && !split {
+            m.end
+                .iter()
+                .take_while(|cmd| matches!(cmd, Cmd::NewHome | Cmd::AllTabs))
+                .count()
+        } else {
+            0
+        };
+        let mut beside = row().flex_none().h_full().relative();
+        for &cmd in &m.end[..adjacent] {
+            beside = beside.child(self.window_button(cmd, group, cx));
+        }
+        let mut right = row().flex_none().h_full().relative();
+        if m.arrows {
+            for (icon, back) in [("prev", true), ("next", false)] {
+                right = right.child(self.button_in(
+                    anim::IconId("tab", icon, 0),
+                    tr("切换标签页"),
+                    Cmd::NextTab(back),
+                    false,
+                    cx,
+                ));
+            }
+        }
+        for &cmd in &m.end[adjacent..] {
+            right = right.child(self.window_button(cmd, group, cx));
+        }
+        if m.more {
+            right = right.child(
+                row()
+                    .id("window-overflow")
+                    .flex_none()
+                    .w(px(m.key))
+                    .h(px(28.))
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.soft))
+                    .child(icon("more", 17.))
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("更多").into())).into())
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.show_popup(
+                            overlays::context::Source::WindowBar,
+                            w.mouse_position(),
+                            None,
+                            None,
+                            cx,
+                        )
+                    })),
+            );
+        }
+        let drag_width = layout::DRAG_WIDTH
+            .min((width - m.system * TitleMetrics::compact_system(width).0 as f32).max(0.));
         let mut bar = row()
             .relative()
             .flex_none()
             .w_full()
             .h(px(36.))
             .bg(t.chrome)
-            .child(
-                row()
-                    .flex_none()
-                    .w(px(m.key + 6.))
-                    .h_full()
-                    .justify_center()
-                    .child(
-                        row()
-                            .id("file-menu")
-                            .size(px(30.))
-                            .justify_center()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(self.modal == Modal::FileMenu, |r| {
-                                r.bg(t.soft).border_1().border_color(t.accent)
-                            })
-                            .hover(move |r| r.bg(t.elevated).shadow_sm())
-                            .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
-                            .child(logo(25.))
-                            .tooltip(|_, cx| cx.new(|_| Tip::text(tr("文件").into())).into())
-                            .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::FileMenu, w, cx))),
-                    ),
-            )
-            .child(
-                row()
-                    .flex_none()
-                    .w(px(m.key))
-                    .child(self.home_button(cx).w(px(m.key))),
-            )
-            .child(
-                row().w(px(m.workspace)).flex_none().child(
-                    row()
-                        .id("workspace-badge")
-                        .relative()
-                        .child(
-                            gpui::canvas(|_, _, _| (), move |b, _, _, _| anchor.set(b))
-                                .absolute()
-                                .inset_0(),
-                        )
-                        .h(px(28.))
-                        .max_w_full()
-                        .px_1()
-                        .rounded_md()
-                        .gap_1()
-                        .cursor_pointer()
-                        .text_color(t.muted)
-                        .when(group.is_some() || self.modal == Modal::WorkspaceMenu, |r| {
-                            r.bg(t.soft).text_color(t.accent)
-                        })
-                        .hover(move |r| r.bg(t.soft).text_color(t.accent))
-                        .active(move |r| r.bg(t.soft))
-                        .child(icon("workspace", 17.))
-                        .when_some(group.filter(|_| self.title_metrics.named), |r, name| {
-                            r.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ui_size(12.))
-                                    .child(name.to_owned()),
-                            )
-                        })
-                        .child(icon("down", 11.))
-                        .when(self.modal != Modal::WorkspaceMenu, |r| {
-                            r.tooltip(|_, cx| cx.new(|_| Tip::text(tr("切换工作区").into())).into())
-                        })
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.act(Cmd::WorkspaceMenu, w, cx)),
-                        ),
-                ),
-            )
-            .child(self.vertical_switch(cx).w(px(m.key)))
-            .child(tabs)
-            .when(!vertical && !split, |r| {
-                r.child(
-                    self.button_in(
-                        anim::IconId("tab", "plus", 0),
-                        tr("新建主页标签|Ctrl+T"),
-                        Cmd::NewHome,
-                        false,
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                    v.show_popup(
+                        overlays::context::Source::WindowBar,
+                        e.position,
+                        None,
+                        None,
                         cx,
-                    )
-                    .w(px(m.key))
-                    .map(smoke_ui!(app(cx).isolated(), |r| {
-                        r.relative().child(self.probe(smoke::ADD_TAB))
-                    })),
-                )
-            })
-            .child(
-                self.button_in(
-                    anim::IconId("tab", "down", 0),
-                    tr("全部标签与整理"),
-                    Cmd::AllTabs,
-                    false,
-                    cx,
-                )
-                .w(px(m.key)),
+                    );
+                }),
             )
-            .when(!split, |r| {
-                r.child(
+            .child(protect_buttons(left, 1))
+            .child(tabs)
+            .child(protect_buttons(beside, 3))
+            .when(!split, |d| {
+                d.child(
                     div()
                         .flex_1()
                         .h_full()
@@ -1096,21 +1161,20 @@ impl WorkspaceWindow {
                     .window_control_area(WindowControlArea::Drag)
                     .map(smoke_ui!(app(cx).isolated(), |r| r
                         .child(self.probe_exact(smoke::TAB_DRAG)))),
-            )
-            // 让出系统顶边缩放区，拖带和标签热区不重叠，也不盖住垂直标题的关闭键。
-            .when(!vertical && !split, |bar| {
-                bar.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .left(px(self.strip.view.x))
-                        .w(px(self.strip.view.w))
-                        .h(px(layout::TAB_TOP - 4.))
-                        .occlude()
-                        .window_control_area(WindowControlArea::Drag),
-                )
-            });
-        if let Some(label) = trial {
+            );
+        if !vertical && !split && !m.compact {
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .left(px(self.strip.view.x))
+                    .w(px(self.strip.view.w))
+                    .h(px(layout::TAB_TOP - 4.))
+                    .occlude()
+                    .window_control_area(WindowControlArea::Drag),
+            );
+        }
+        if let Some(label) = trial.filter(|_| m.badge > 0.) {
             bar = bar.child(
                 row()
                     .id("trial-open")
@@ -1121,7 +1185,7 @@ impl WorkspaceWindow {
                     .hover(move |r| r.bg(t.elevated))
                     .active(move |r| r.bg(mix(t.soft, t.accent, 0.08)))
                     .h(px(26.))
-                    .px_2()
+                    .px(px(if m.badge < 60. { 2. } else { 8. }))
                     .rounded_md()
                     .gap_1()
                     .bg(t.soft)
@@ -1131,7 +1195,7 @@ impl WorkspaceWindow {
                     .when(m.badge >= 60., |r| {
                         r.child(div().min_w_0().truncate().child(label))
                     })
-                    .child(icon("down", 13.))
+                    .child(icon("down", 13.).text_color(t.accent))
                     .tooltip(|_, cx| cx.new(|_| Tip::text(tr("尝试重新打开").into())).into())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.modal = Modal::Trial;
@@ -1139,7 +1203,7 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        if let Some((label, tip)) = update {
+        if let Some((label, tip)) = update.filter(|_| m.badge > 0.) {
             bar = bar.child(
                 row()
                     .id("update-available")
@@ -1170,19 +1234,7 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::About, w, cx))),
             );
         }
-        bar = bar.child(
-            self.button_in(
-                anim::IconId("tab", "star", 0),
-                tr("收藏夹|Ctrl+D"),
-                Cmd::Favorites,
-                self.modal == Modal::Favorites,
-                cx,
-            )
-            .w(px(m.key)),
-        );
-        bar = self.fixed_actions(bar, window_width, cx);
-        bar = self.window_controls(bar, w, cx);
-        bar
+        self.window_controls(bar.child(protect_buttons(right, 2)), w, cx)
     }
 
     pub fn toolbar(&self, w: &Window, cx: &Context<Self>) -> Div {

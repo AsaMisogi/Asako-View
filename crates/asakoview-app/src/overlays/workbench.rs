@@ -77,6 +77,9 @@ fn move_to(
     let Some(item) = items.iter().find(|n| n.id == id) else {
         return Ok(());
     };
+    if surface.is_window_bar() && (item.group || !matches!(parent, "left" | "right")) {
+        return Ok(());
+    }
     if descendants(items, id, parent)
         || (!parent.is_empty() && !items.iter().any(|n| n.group && n.id == parent))
     {
@@ -214,6 +217,7 @@ impl Editor {
 fn surface_title(s: Surface) -> String {
     use Surface::*;
     let label = match s {
+        WindowBar => tr("顶部窗口栏"),
         HomeToolbar | HomeMenu => tr("主页"),
         PdfToolbar | PdfMenu => "PDF",
         PictureToolbar | PictureMenu => tr("图片浏览"),
@@ -236,7 +240,7 @@ fn surface_title(s: Surface) -> String {
     };
     format!(
         "{} · {label}",
-        if s <= ExtensionToolbar {
+        if s.is_toolbar() {
             tr("工具栏")
         } else {
             tr("右键菜单")
@@ -389,7 +393,7 @@ impl WorkspaceWindow {
                 .gap_1()
                 .child(
                     pill("surface", surface_title(s), true, t)
-                        .child(icon("down", 14.))
+                        .child(icon("down", 14.).text_color(t.accent))
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.bench.chooser ^= true;
                             cx.notify();
@@ -424,10 +428,7 @@ impl WorkspaceWindow {
         if self.bench.chooser {
             for toolbar in [true, false] {
                 let mut list = row().flex_wrap().gap_1();
-                for &surface in SURFACES
-                    .iter()
-                    .filter(|&&x| (x <= config::workbench::Surface::ExtensionToolbar) == toolbar)
-                {
+                for &surface in SURFACES.iter().filter(|&&x| x.is_toolbar() == toolbar) {
                     let label = surface_title(surface);
                     let label = label.split_once(" · ").unwrap().1;
                     list = list.child(
@@ -455,7 +456,7 @@ impl WorkspaceWindow {
             .gap_2()
             .child(
                 pill("create", tr("新建子菜单"), true, t)
-                    .child(icon("plus", 14.))
+                    .child(icon("plus", 14.).text_color(t.accent))
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.bench.naming = Some(String::new());
                         v.field = Default::default();
@@ -464,7 +465,11 @@ impl WorkspaceWindow {
                     })),
             )
             .child(caption(t, tr("拖动排序，或点分组名称更改位置")));
-        page = page.child(add);
+        page = if s.is_window_bar() {
+            page.child(caption(t, tr("拖动排序，或点分组名称更改位置")))
+        } else {
+            page.child(add)
+        };
         if self.bench.naming.as_deref() == Some("") {
             page = page.child(self.name_box(cx));
         }
@@ -478,6 +483,29 @@ impl WorkspaceWindow {
         while let Some((depth, n)) = stack.pop() {
             let name = title(n);
             let id = &n.id;
+            if s.is_window_bar() && n.group {
+                // 分区标题也接受放置，尤其是最后一个图标移走之后。
+                let owner = self.entity_id;
+                let side = id.clone();
+                list = list.child(
+                    row()
+                        .id(gpui::SharedString::from(format!("zone-{id}")))
+                        .h(px(32.))
+                        .flex_none()
+                        .px_2()
+                        .bg(t.chrome)
+                        .rounded_md()
+                        .child(caption(t, describe(id).0))
+                        .drag_over::<Reorder>(move |d, _, _, _| d.bg(t.soft))
+                        .on_drop(cx.listener(move |v, drag: &Reorder, _, cx| {
+                            if drag.owner == owner && drag.surface == s {
+                                v.modify(Move(drag.id.clone(), side.clone(), usize::MAX), cx);
+                            }
+                        })),
+                );
+                stack.extend(all.iter().rev().filter(|a| a.parent == *id).map(|n| (1, n)));
+                continue;
+            }
             let custom = patch
                 .surfaces
                 .get(&s)
@@ -548,7 +576,11 @@ impl WorkspaceWindow {
                 button(key, "", op, enabled)
                     .w(px(27.))
                     .px_0()
-                    .child(icon(glyph, 15.))
+                    .child(icon(glyph, 15.).text_color(if key == "reset" && enabled {
+                        rgb(0x368ce6)
+                    } else {
+                        t.ink
+                    }))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(hint.into())).into())
             };
             if n.group {
@@ -614,48 +646,64 @@ impl WorkspaceWindow {
                 .child(
                     button(
                         "visible",
-                        if n.visible {
-                            tr("显示")
-                        } else {
-                            tr("隐藏")
-                        },
+                        "",
                         delta(NodeDelta {
                             visible: Some(!n.visible),
                             ..Default::default()
                         }),
                         true,
                     )
-                    .when(n.visible, |d| d.bg(t.soft).text_color(t.accent))
+                    // 眼睛和文字都表示当前状态，隐藏项即使无彩色也能辨认。
+                    .border_1()
+                    .when(n.visible, |d| {
+                        d.bg(t.soft)
+                            .border_color(mix(t.soft, t.accent, 0.3))
+                            .text_color(t.ink)
+                    })
+                    .when(!n.visible, |d| d.border_color(t.line).text_color(t.muted))
+                    .child(if n.visible {
+                        icon("eye", 15.).text_color(t.accent)
+                    } else {
+                        icon("eye-off", 15.).text_color(t.muted)
+                    })
+                    .child(if n.visible {
+                        tr("已显示")
+                    } else {
+                        tr("已隐藏")
+                    })
                     .map(smoke_ui!(
                         app(cx).isolated() && depth == 0 && pos == 0,
                         |b| { b.relative().child(self.probe_exact(smoke::BENCH_VISIBLE)) }
                     )),
                 )
-                .child(
-                    icon_btn(
-                        "reset",
-                        if custom { "restore" } else { "check" },
-                        if custom {
-                            tr("还原此项")
-                        } else {
-                            tr("跟随默认")
-                        },
-                        Reset(id.clone()),
-                        custom,
-                    )
-                    .when(custom, |b| b.text_color(rgb(0x368ce6))),
-                );
+                .child(icon_btn(
+                    "reset",
+                    if custom { "restore" } else { "check" },
+                    if custom {
+                        tr("还原此项")
+                    } else {
+                        tr("跟随默认")
+                    },
+                    Reset(id.clone()),
+                    custom,
+                ));
             list = list.child(item);
             if self.bench.naming.as_ref() == Some(id) {
                 list = list.child(self.name_box(cx));
             }
             if self.bench.moving.as_ref() == Some(id) {
-                let mut choices = row().flex_wrap().gap_1().pl_4().child(button(
-                    "root",
-                    tr("移回根层"),
-                    Move(id.clone(), String::new(), usize::MAX),
-                    !n.parent.is_empty(),
-                ));
+                let mut choices = row()
+                    .flex_wrap()
+                    .gap_1()
+                    .pl_4()
+                    .when(!s.is_window_bar(), |d| {
+                        d.child(button(
+                            "root",
+                            tr("移回根层"),
+                            Move(id.clone(), String::new(), usize::MAX),
+                            !n.parent.is_empty(),
+                        ))
+                    });
                 for g in all
                     .iter()
                     .filter(|g| g.group && !descendants(&all, id, &g.id))
@@ -863,7 +911,10 @@ impl WorkspaceWindow {
                 "reading_margin_pct",
                 "pictures.default_zoom_mode",
                 "pictures.zoom_mode_scope",
+                "pictures.remember_file_zoom",
                 "pictures.fit_margin",
+                "pictures.double_click_return",
+                "pictures.show_boundary_hint",
                 "pictures.ground",
                 "pictures.confined",
                 "pictures.classic_bar",
@@ -893,6 +944,7 @@ impl WorkspaceWindow {
                 "swap_wheel_zoom",
                 "free_zoom_anchor",
                 "minimap_rail",
+                "show_scrollbar_outline_ticks",
                 "show_selection_bar",
                 "show_hud_on_page_change",
                 "page_layout",
@@ -1018,7 +1070,11 @@ fn leaf_title(k: &str) -> String {
         "reading_margin_pct" => tr("左右留白"),
         "ebook_engine" => tr("电子书引擎"),
         "pictures.default_zoom_mode" => tr("默认缩放模式"),
+        "pictures.remember_file_zoom" => tr("记住每个文件的缩放大小"),
         "pictures.zoom_mode_scope" => tr("缩放模式切换范围"),
+        "pictures.double_click_return" => tr("从实际大小双击返回"),
+        "pictures.show_boundary_hint" => tr("首尾图片边界提示"),
+        "show_scrollbar_outline_ticks" => tr("滚动条显示章节与大纲刻度"),
         "pictures.fit_margin" => tr("适应时留白"),
         "pictures.ground" => tr("图片背景"),
         "pictures.confined" => tr("限制移动范围"),
@@ -1145,6 +1201,24 @@ fn reader_preferences_follow_per_leaf_even_after_rename() -> anyhow::Result<()> 
     a.config.add_workspace("A", vec![]);
     a.config.add_workspace("B", vec![]);
     assert_eq!(a.config.override_count(Some("A"), ""), 0);
+    Preference::RememberZoom.apply(&mut a, Some("A"))?;
+    assert!(!a.config.prefs(Some("A")).pictures.remember_file_zoom);
+    assert!(a.config.prefs(Some("B")).pictures.remember_file_zoom);
+    a.config.reset_picture_only(Some("A"))?;
+    assert!(!a.config.prefs(Some("A")).pictures.remember_file_zoom);
+    a.config
+        .clear_override(Some("A"), "pictures.remember_file_zoom")?;
+    assert!(a.config.prefs(Some("A")).pictures.remember_file_zoom);
+    Preference::OutlineTicks.apply(&mut a, Some("A"))?;
+    Preference::BoundaryHint.apply(&mut a, Some("A"))?;
+    let p = a.config.prefs(Some("A"));
+    assert!(p.show_scrollbar_outline_ticks && !p.pictures.show_boundary_hint);
+    let other = a.config.prefs(Some("B"));
+    assert!(!other.show_scrollbar_outline_ticks && other.pictures.show_boundary_hint);
+    a.config
+        .clear_override(Some("A"), "show_scrollbar_outline_ticks")?;
+    a.config
+        .clear_override(Some("A"), "pictures.show_boundary_hint")?;
     Preference::FitMargin.apply(&mut a, Some("A"))?;
     Preference::WindowShadow.apply(&mut a, None)?;
     let shadow = a.config.ordinary.window_shadow;
@@ -1166,5 +1240,56 @@ fn reader_preferences_follow_per_leaf_even_after_rename() -> anyhow::Result<()> 
     assert_eq!(a.config.override_count(scope, ""), 1);
     a.config.revert_workspace("Renamed")?;
     assert_eq!(a.config.override_count(scope, ""), 0);
+    Ok(())
+}
+
+#[test]
+fn window_zones_support_empty_targets_undo_and_restore() -> anyhow::Result<()> {
+    let mut a = AppState::new(true);
+    let surface = Surface::WindowBar;
+    let mut ed = Editor {
+        surface,
+        ..Default::default()
+    };
+    let zone = |a: &AppState, parent: &str| {
+        nodes(a, None, surface)
+            .into_iter()
+            .filter(|n| n.parent == parent && n.visible)
+            .map(|n| n.id)
+            .collect::<Vec<_>>()
+    };
+    let original = zone(&a, "left");
+    for id in &original {
+        ed.apply(&mut a, None, Edit::Move(id.clone(), "right".into(), 0))?;
+    }
+    assert!(zone(&a, "left").is_empty());
+    assert_eq!(zone(&a, "right")[0], "vertical_tabs");
+    ed.apply(
+        &mut a,
+        None,
+        Edit::Move("settings".into(), "left".into(), 0),
+    )?;
+    ed.apply(&mut a, None, Edit::Move("settings".into(), "".into(), 0))?;
+    assert_eq!(zone(&a, "left"), ["settings"]);
+    ed.apply(
+        &mut a,
+        None,
+        Edit::Delta(
+            "settings".into(),
+            NodeDelta {
+                visible: Some(false),
+                ..Default::default()
+            },
+        ),
+    )?;
+    assert!(zone(&a, "left").is_empty());
+    ed.apply(&mut a, None, Edit::Undo)?;
+    assert_eq!(zone(&a, "left"), ["settings"]);
+    ed.apply(&mut a, None, Edit::Redo)?;
+    assert!(zone(&a, "left").is_empty());
+    ed.apply(&mut a, None, Edit::Reset("settings".into()))?;
+    assert!(zone(&a, "right").contains(&"settings".into()));
+    ed.apply(&mut a, None, Edit::Surface)?;
+    assert_eq!(zone(&a, "left"), original);
     Ok(())
 }

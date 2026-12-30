@@ -31,6 +31,7 @@ mod ebook;
 mod encoding_menu;
 mod updates;
 use encoding_menu::EncodingMode;
+mod book_position;
 mod document_preview;
 mod export;
 mod extensions;

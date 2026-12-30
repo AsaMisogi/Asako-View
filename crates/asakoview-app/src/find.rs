@@ -682,7 +682,7 @@ impl WorkspaceWindow {
         let focused = self.modal == Modal::Search;
         let window = w.viewport_size();
         // 双栏不占用正文宽度；查找框对齐当前栏右侧，避免盖住另一份文档。
-        let rail = self.chrome.rail_width();
+        let rail = self.pane_rail(id, w, cx).width;
         let pane = self.pane_width(id, w);
         let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
         let top = self.pane_top(id, cx);
@@ -693,7 +693,7 @@ impl WorkspaceWindow {
         let width = if dock {
             self.find_width.min(pane)
         } else {
-            (pane - rail - pad * 2.)
+            (self.content_width(id, w, cx) - pad * 2.)
                 .max(1.)
                 .min(if p.expanded { 310. } else { 445. })
         };

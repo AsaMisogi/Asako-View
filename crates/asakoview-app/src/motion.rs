@@ -513,6 +513,7 @@ impl DocumentSession {
         }
         let origin = self.view.clone();
         self.view.zoom_at(&self.layout, cursor, target);
+        self.zoom_state.factor = Some(self.view.zoom());
         let (w, h, _) = self.dimensions;
         let bounds = self.extent(self.view.zoom());
         clip_zoom(

@@ -366,16 +366,18 @@ impl WorkspaceWindow {
         let v = &mut s.vector;
         let c = &mut v.camera;
         c.confined = p.confined;
-        if c.fit_margin != p.fit_margin && c.zoom > 0. {
-            c.arrange(c.extent, c.screen, c.dpi, p.fit_margin);
+        let margin = !self.app_fullscreen() && p.fit_margin;
+        if c.fit_margin != margin && c.zoom > 0. {
+            c.arrange(c.extent, c.screen, c.dpi, margin);
         }
-        c.fit_margin = p.fit_margin;
+        c.fit_margin = margin;
         let ground = v.ground.unwrap_or(p.ground);
         if c.confined && c.zoom > 0. {
             c.constrain();
         }
         let zoom = c.zoom;
-        let show_map = p.minimap
+        let show_map = !self.app_fullscreen()
+            && p.minimap
             && c.screen.0 > 400.
             && c.screen.1 > 230.
             && (c.rect().w > c.screen.0 + 1. || c.rect().h > c.screen.1 + 1.);
@@ -428,11 +430,12 @@ impl WorkspaceWindow {
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::picture_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::picture_down))
                 .on_scroll(cx.listener(Self::picture_scroll))
-                .on_pinch(cx.listener(move |_, e: &gpui::PinchEvent, _, cx| {
+                .on_pinch(cx.listener(move |this, e: &gpui::PinchEvent, _, cx| {
                     if e.phase == gpui::TouchPhase::Moved {
                         let (x, y) = xy(e.position);
                         let c = camera_mut(tab_mut(cx, id));
                         c.wheel(1. + e.delta as f64, (x - c.origin.0, y - c.origin.1), true);
+                        this.manual_zoom(id, cx);
                         cx.notify();
                     }
                 }))
@@ -448,7 +451,7 @@ impl WorkspaceWindow {
                 )
                 .when(show_map, |r| r.child(self.picture_map(id, vec![], cx))),
         );
-        if !self.frame.bare {
+        if !self.app_fullscreen() && !self.frame.bare {
             let mut bar = strip("svg-actions", t).child(
                 div()
                     .px_2()

@@ -431,7 +431,7 @@ impl WorkspaceWindow {
                     && let Some(pdf) = entry.pdf_mut()
                 {
                     pdf.visible = false;
-                    pdf.plan.clear();
+                    pdf.clear_demand();
                 }
             }
             // 跨窗先转移所有权，再把整批标签一次插入目标栏，避免分组成员遗漏。

@@ -26,6 +26,8 @@ pub enum Event {
     Failed(String),
     // 仅来自控制器的原生按键事件。焦点和样式通知不再冒充快捷键。
     Shortcut(Cmd),
+    // 异步抵达时只允许退出，不能用过期 Esc 关闭另一个标签。
+    ImmersiveEscape,
     DocumentFocus,
     CheckRenameFocus,
     StyleInjected(bool),
@@ -54,6 +56,7 @@ impl std::ops::Deref for State {
 struct WebSurface {
     events: Sender<Event>,
     extension: bool,
+    app_fullscreen: Cell<bool>,
     parent: Cell<HWND>,
     origin: Cell<gpui::Point<Pixels>>,
     bounds: Cell<Option<RECT>>,
@@ -235,7 +238,38 @@ impl WebHost {
         }
     }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
-        self.0.place(w, bounds);
+        self.0.place(w, bounds, 0.);
+    }
+    #[cfg(test)]
+    pub(crate) fn live_top(&self) -> Option<i32> {
+        let mut b = RECT::default();
+        unsafe {
+            self.0.controller.get()?.0.Bounds(&mut b).ok()?;
+        }
+        self.visible().then_some(b.top)
+    }
+    #[cfg(test)]
+    pub(crate) fn click_for_test(&self) -> Result<()> {
+        self.0.focus_for_test()?;
+        unsafe {
+            let web = self.0.controller.get().unwrap().0.CoreWebView2()?;
+            for kind in ["mousePressed", "mouseReleased"] {
+                let data =
+                    serde_json::json!({"type":kind,"x":30,"y":30,"button":"left","clickCount":1});
+                web.CallDevToolsProtocolMethod(
+                    &HSTRING::from("Input.dispatchMouseEvent"),
+                    &HSTRING::from(data.to_string()),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|status, _| {
+                        status
+                    })),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn place_content(&self, w: &Window, bounds: Bounds<Pixels>, top: f32) {
+        self.0.place(w, Some(bounds), top);
     }
     #[cfg(test)]
     fn place_native(&self, parent: HWND, origin: gpui::Point<Pixels>, rect: Option<RECT>) {
@@ -243,11 +277,23 @@ impl WebHost {
     }
 }
 impl WebSurface {
+    #[cfg(test)]
+    fn focus_for_test(&self) -> Result<()> {
+        unsafe {
+            self.controller
+                .get()
+                .context("WebView2")?
+                .0
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
+        }
+        Ok(())
+    }
     fn new(parent: HWND, events: Sender<Event>, extension: bool) -> Self {
         Self {
             parent: Cell::new(parent),
             events,
             extension,
+            app_fullscreen: Cell::default(),
             origin: Cell::default(),
             bounds: Cell::default(),
             controller: OnceCell::new(),
@@ -259,7 +305,16 @@ impl WebSurface {
     }
     /// GPUI 的遮罩画不到原生子窗口之上。打开菜单或切到别签时，调用方传 None。
     /// 创建尚未完成时也记录最后一次布局，避免首帧闪到原父窗口或覆盖菜单。
-    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
+    pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>, top: f32) {
+        self.app_fullscreen.set(top > 0.);
+        let bounds = bounds.map(|mut b| {
+            if top > 0. && b.top() < gpui::px(top) {
+                let clipped = (gpui::px(top) - b.top()).min(b.size.height);
+                b.origin.y += clipped;
+                b.size.height -= clipped;
+            }
+            b
+        });
         let Some(parent) = crate::tray::native(w) else {
             return;
         };
@@ -671,7 +726,7 @@ impl State {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(state), Some(args)) = (weak.upgrade(), args) {
-                        accelerator(&args, &state.events, Some(&state))?;
+                        accelerator(&args, &state, Some(&state))?;
                     }
                     Ok(())
                 })),
@@ -839,6 +894,7 @@ fn shortcut(raw: &str, document: bool, view_keys: Option<bool>) -> Option<Cmd> {
         "ctrl+o" => Cmd::Open,
         "escape" if view_keys != Some(false) => Cmd::Cancel,
         "f10" => Cmd::Borderless,
+        "ctrl+shift+f11" => Cmd::ImmersiveFullscreen,
         "ctrl+shift+f" | "ctrl+shift+b" | "f11" if document || view_keys.is_some() => {
             Cmd::BarsToggle
         }
@@ -862,7 +918,7 @@ fn shortcut(raw: &str, document: bool, view_keys: Option<bool>) -> Option<Cmd> {
 /// AcceleratorKeyPressed 阻塞浏览器的输入线程，先告知已消费，再通过通道异步派发。
 fn accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
-    tx: &Sender<Event>,
+    surface: &WebSurface,
     view: Option<&State>,
 ) -> windows::core::Result<()> {
     unsafe {
@@ -886,11 +942,14 @@ fn accelerator(
             platform: down(VK_LWIN) || down(VK_RWIN),
             ..Default::default()
         };
-        let Some(action) = web_chord(key as u16, mods).and_then(|raw| {
-            shortcut(&raw, view.is_none(), view.and_then(|s| s.view_keys.get())).or_else(|| {
-                view?.file_zoom.get()?;
-                shortcut(&raw, true, None)
-                    .filter(|cmd| matches!(cmd, Cmd::Zoom(_) | Cmd::Fit(_) | Cmd::Scale(_)))
+        let exit = key == u32::from(VK_ESCAPE) && surface.app_fullscreen.get();
+        let Some(action) = exit.then_some(Cmd::Cancel).or_else(|| {
+            web_chord(key as u16, mods).and_then(|raw| {
+                shortcut(&raw, view.is_none(), view.and_then(|s| s.view_keys.get())).or_else(|| {
+                    view?.file_zoom.get()?;
+                    shortcut(&raw, true, None)
+                        .filter(|cmd| matches!(cmd, Cmd::Zoom(_) | Cmd::Fit(_) | Cmd::Scale(_)))
+                })
             })
         }) else {
             return Ok(());
@@ -900,7 +959,9 @@ fn accelerator(
         args.PhysicalKeyStatus(&mut status)?;
         if !status.WasKeyDown.as_bool() {
             // AcceleratorKeyPressed 正在阻塞浏览器线程，此处不回调 WebView 做 DOM 查询。
-            let _ = tx.try_send(if action == Cmd::RenameFile {
+            let _ = surface.events.try_send(if exit {
+                Event::ImmersiveEscape
+            } else if action == Cmd::RenameFile {
                 Event::CheckRenameFocus
             } else {
                 Event::Shortcut(action)
@@ -991,6 +1052,7 @@ mod tests {
                 ("ctrl+o", Cmd::Open),
                 ("escape", Cmd::Cancel),
                 ("f10", Cmd::Borderless),
+                ("ctrl+shift+f11", Cmd::ImmersiveFullscreen),
             ] {
                 assert_eq!(shortcut(key, document, None), Some(cmd));
             }
@@ -1178,29 +1240,7 @@ mod tests {
                     if check_fullscreen {
                         // 只在此隔离测试页模拟用户手势，不控制鼠标、不激活外部窗口。
                         // JS 不发送 view_fullscreen，确保确实收到了原生事件。
-                        unsafe {
-                            let ctrl = &host.0.controller.get().unwrap().0;
-                            ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
-                            let web = ctrl.CoreWebView2()?;
-                            for (method, data) in [
-                                (
-                                    "Input.dispatchMouseEvent",
-                                    r#"{"type":"mousePressed","x":30,"y":30,"button":"left","clickCount":1}"#,
-                                ),
-                                (
-                                    "Input.dispatchMouseEvent",
-                                    r#"{"type":"mouseReleased","x":30,"y":30,"button":"left","clickCount":1}"#,
-                                ),
-                            ] {
-                                web.CallDevToolsProtocolMethod(
-                                    &HSTRING::from(method),
-                                    &HSTRING::from(data),
-                                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                                        |status, _| status,
-                                    )),
-                                )?;
-                            }
-                        }
+                        host.click_for_test()?;
                         continue;
                     }
                     host.place_native(parents.0[0], Default::default(), None);

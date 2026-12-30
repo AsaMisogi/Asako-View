@@ -153,6 +153,8 @@ impl Pane {
 pub struct Split {
     pub panes: Vec<Pane>,
     pub(crate) huds: HashMap<TabId, overlays::HudState>,
+    // 只给实际可见的栏保留宽度过渡；随公共 Frame 采样，无额外计时器。
+    rails: HashMap<TabId, (chrome_layout::RailKind, anim::Tween)>,
     pub active: usize,
     weights: Vec<f32>,
     pub stacked: bool,
@@ -167,6 +169,7 @@ impl Split {
     pub(crate) fn from_nav(nav: &Navigation) -> Self {
         Self {
             huds: HashMap::new(),
+            rails: HashMap::new(),
             panes: vec![Pane {
                 tabs: nav.tabs.clone(),
                 active: nav.active.unwrap_or(nav.tabs[0]),
@@ -338,6 +341,49 @@ impl Split {
             self.reset_sync();
         }
     }
+    pub(crate) fn sample_rails(&mut self, frame: &mut anim::Frame, cx: &App) {
+        self.rails
+            .retain(|id, _| self.panes.iter().any(|p| p.active == *id));
+        for (pane, rect) in self.panes.iter().zip(&self.rects) {
+            let id = pane.active;
+            let Some(kind) = chrome_layout::RailKind::of(tab(cx, id)) else {
+                self.rails.remove(&id);
+                continue;
+            };
+            let target = f32::from(kind.fits(rect.size.width.into()));
+            let track = self
+                .rails
+                .entry(id)
+                .or_insert_with(|| (kind, anim::Tween::at(target)));
+            if track.0 != kind {
+                *track = (kind, anim::Tween::at(target));
+            }
+            track.1.to(target, 140, frame);
+        }
+    }
+    pub(crate) fn rail_fraction(
+        &self,
+        id: TabId,
+        kind: chrome_layout::RailKind,
+        outer: f32,
+    ) -> f32 {
+        self.rails
+            .get(&id)
+            .filter(|t| t.0 == kind)
+            .map_or_else(|| f32::from(kind.fits(outer)), |t| t.1.value())
+    }
+    /// F10 反求外框时同样先按权重分栏。并排轨宽求和，叠放轨宽取最大值。
+    pub(crate) fn rail_inset(&self, host: chrome_layout::Rect, mini: bool, cx: &App) -> f32 {
+        let mut rects = Vec::new();
+        Self::rectangles(host, self.stacked, &self.weights, 1., false, &mut rects);
+        self.visible_ids()
+            .zip(rects)
+            .filter_map(|(id, b)| {
+                chrome_layout::RailKind::of(tab(cx, id))
+                    .map(|kind| kind.width(b.size.width.into(), f32::from(mini)))
+            })
+            .fold(0., |a, b| if self.stacked { a.max(b) } else { a + b })
+    }
     // 拖放预览与最终落点共用权重分配、间隔、最小宽和舍入；正式排版复用已有容量。
     fn rectangles(
         host: chrome_layout::Rect,
@@ -429,9 +475,9 @@ impl WorkspaceWindow {
             .unwrap_or(&self.nav.tabs)
     }
     // 分栏已在 pane_host 内按像素切好；单栏内容则已避开抽屉、轨道和查找结果。
-    pub fn content_width(&self, id: TabId, w: &Window) -> f32 {
+    pub fn content_width(&self, id: TabId, w: &Window, cx: &App) -> f32 {
         if self.split.is_some() || self.chrome.title.w == 0. {
-            self.pane_width(id, w)
+            (self.pane_width(id, w) - self.pane_rail(id, w, cx).width).max(1.)
         } else {
             self.chrome.content.w.max(1.)
         }
@@ -791,16 +837,29 @@ impl WorkspaceWindow {
                 }
                 picture
             } else if tab(cx, id).flow().is_some() {
+                // 分栏保留整条滚动轨，底栏像纸面一样悬浮，不挤占末端拖动热区。
+                if let Some(pos) = tab(cx, id).book_position() {
+                    let alpha = self.hud_opacity(id, frame, cx);
+                    if alpha > 0. {
+                        let net = self.content_width(id, w, cx);
+                        floating = Some(
+                            self.native_hud(id, pos, net / prefs(cx).ui_font_scale, cx)
+                                .absolute()
+                                .left_0()
+                                .w(px(net))
+                                .bottom(px(10. + 10. * alpha))
+                                .opacity(alpha),
+                        );
+                    }
+                }
                 self.flow_body(id, w, cx, frame)
             } else {
-                // 分栏没有独立侧栏或缩略轨，不沿用单栏残留的预取范围。
-                let s = edit(cx, id);
-                s.thumb_range = 0..0;
-                s.rail_range = 0..0;
+                let rail = self.pane_rail(id, w, cx);
+                let net = self.content_width(id, w, cx);
                 let v = self.paper_frame(
                     id,
                     (
-                        width as f64,
+                        net as f64,
                         (height - self.deck_height(id, cx)).max(1.) as f64,
                         w.scale_factor() as f64,
                     ),
@@ -829,6 +888,7 @@ impl WorkspaceWindow {
                     .min_h_0()
                     .w_full()
                     .child(self.deck_reader(id, &v, cx))
+                    .children(self.rail(id, &v, rail, false, cx))
             };
             // 先注册捕获再绘制正文。首次滚轮、单击和右键就交给指针所在栏，
             // 不必先点一次；已捕获的拖选跨过分隔线时则保持原标签。
@@ -884,17 +944,20 @@ impl WorkspaceWindow {
                         }))
                         .children(self.track_hint(id, cx)),
                 )
-                .when(active == id && !self.frame.bare, |p| {
-                    p.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.))
-                            .bg(t.accent),
-                    )
-                });
+                .when(
+                    active == id && !self.app_fullscreen() && !self.frame.bare,
+                    |p| {
+                        p.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(t.accent),
+                        )
+                    },
+                );
             body = body.child(pane);
             let gap = GAP * self.frame.open();
             if gap > 0. && index + 1 < ids.len() {
@@ -1070,6 +1133,32 @@ mod tests {
         let mut panes = Some(s);
         assert!(nav.merge_single(&mut panes));
         assert_eq!(nav.tabs, [1, 3, 2]);
+    }
+    #[test]
+    fn rail_thresholds_are_local_across_three_columns_and_stacked_rows() {
+        use chrome_layout::RailKind::*;
+        let (_, mut s) = opened(&[1, 2, 3]);
+        s.insert_column(2, 1, false);
+        s.insert_column(3, 2, false);
+        let widths = |s: &Split, k: f32| {
+            [Paper, Flow, Extract]
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| kind.width(s.content(i).size.width.into(), k))
+                .collect::<Vec<_>>()
+        };
+        s.layout(host(972., 750.), 32., None);
+        assert_eq!(widths(&s, 1.), [86., 12., 86.]);
+        s.layout(host(996., 750.), 32., None);
+        assert_eq!(widths(&s, 1.), [86., 108., 86.]);
+        assert_eq!(widths(&s, 0.), [12.; 3]);
+        s.active = 1;
+        s.layout(host(927., 750.), 32., None);
+        assert_eq!(widths(&s, 1.), [12.; 3]);
+        s.stacked = true;
+        s.layout(host(600., 750.), 32., None);
+        assert_eq!(widths(&s, 1.), [86., 108., 86.]);
+        assert_eq!(widths(&s, 0.5), [49., 60., 49.]);
     }
     #[test]
     fn narrow_split_does_not_forget_ratio() {

@@ -507,9 +507,13 @@ impl Workspace {
             self.prefs.extension_bar_side = ordinary.extension_bar_side;
             self.prefs.tabs = ordinary.tabs;
             self.prefs.pictures.fit_margin = ordinary.pictures.fit_margin;
+            self.prefs.pictures.double_click_return = ordinary.pictures.double_click_return;
+            self.prefs.pictures.show_boundary_hint = ordinary.pictures.show_boundary_hint;
+            self.prefs.show_scrollbar_outline_ticks = ordinary.show_scrollbar_outline_ticks;
             // 旧工作区从未选择过这些模式。不能把反序列化补齐的出厂值当作显式覆盖。
             self.prefs.pictures.default_zoom_mode = ordinary.pictures.default_zoom_mode;
             self.prefs.pictures.zoom_mode_scope = ordinary.pictures.zoom_mode_scope;
+            self.prefs.pictures.remember_file_zoom = ordinary.pictures.remember_file_zoom;
             self.prefs.markdown_limit_images = ordinary.markdown_limit_images;
             self.prefs.ebook_engine = ordinary.ebook_engine;
             if self.legacy_missing_paper {
@@ -601,8 +605,10 @@ impl AppConfig {
         ensure!(self.workspace_schema <= 2, "不支持的工作区版本");
         // 备份和手工编辑的 TOML 也经过这里；同一路径只保留最近的一条。
         let mut keys = BTreeSet::new();
-        self.picture_zoom_modes.retain(|m| {
+        self.picture_zoom_modes.retain_mut(|m| {
+            m.manual.retain(|slot, z| slot.valid(*z));
             keys.len() < ZOOM_MEMORY_LIMIT
+                && (m.mode.is_some() || !m.manual.is_empty())
                 && !m.path.as_os_str().is_empty()
                 && keys.insert(m.path.clone())
         });
@@ -754,7 +760,7 @@ impl AppConfig {
             p.fields.remove(field);
         })
     }
-    /// 不改变通用前缀恢复的契约，保留两个文档级叶子的继承/显式覆盖状态。
+    /// 不改变通用前缀恢复的契约，保留三个文档级叶子的继承/显式覆盖状态。
     pub fn reset_picture_only(&mut self, scope: Option<&str>) -> Result<()> {
         if scope.is_some() {
             return self.edit_patch(scope, |p| p.fields.retain(|k, _| !picture_only(k)));
@@ -763,6 +769,7 @@ impl AppConfig {
         *p = PicturePrefs {
             default_zoom_mode: p.default_zoom_mode,
             zoom_mode_scope: p.zoom_mode_scope,
+            remember_file_zoom: p.remember_file_zoom,
             ..Default::default()
         };
         self.normalize()

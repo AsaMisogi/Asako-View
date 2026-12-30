@@ -85,7 +85,7 @@ impl WorkspaceWindow {
         let colors = &app(cx).config.brushes;
         let (palette, i) = target.slot(colors);
         let color = match target {
-            Target::Picture(id) => tab(cx,id).picture().unwrap().editor.foreground(),
+            Target::Picture(id) => tab(cx, id).picture().unwrap().editor.foreground(),
             _ => palette.colors(colors)[i],
         };
         self.brush = Some(Box::new(Draft {

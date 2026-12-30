@@ -213,6 +213,18 @@ impl Frame {
             && self.applied.is_none()
     }
 
+    pub(crate) fn ready_for_fullscreen(&self, w: &Window) -> bool {
+        if !self.normal_geometry() {
+            return false;
+        }
+        // 从最大化进入贴图时，最后一次 REFIT 还要在消息泵里归还 WINDOWPLACEMENT。
+        #[cfg(windows)]
+        if native::restoring(w) {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn sampled_spec(&self, normal: ChromeSpec) -> ChromeSpec {
         if let Some(m) = &self.transition {
             m.spec.sampled(normal.width, normal.height, m.open)
@@ -240,7 +252,7 @@ impl Frame {
 #[cfg(windows)]
 pub use crate::tray::native as hwnd;
 #[cfg(windows)]
-pub(crate) use native::{install, title_buttons};
+pub(crate) use native::{install, reset_title_buttons, title_buttons};
 
 pub(crate) fn tracking(w: &Window) -> bool {
     #[cfg(windows)]
@@ -428,7 +440,7 @@ mod native {
         settled: Cell<usize>,
         wake: std::cell::OnceCell<async_channel::Sender<()>>,
         // 只记录该 HWND 最后画出的系统按钮区，不共用其他窗口的 DPI 或按钮宽度。
-        buttons: Cell<Option<BoxPx>>,
+        buttons: [Cell<Option<BoxPx>>; 4],
         // 只有从最大化进入贴图时才保存；普通窗退出贴图仍按用户调整后的纸面外扩。
         // WINDOWPLACEMENT 的正常矩形是工作区坐标，必须原样交还系统，不能当屏幕坐标。
         zoomed: Cell<Option<WINDOWPLACEMENT>>,
@@ -446,13 +458,23 @@ mod native {
         posted: Cell<bool>,
     }
 
+    pub(crate) fn reset_title_buttons(w: &Window) {
+        if let Some(h) = hwnd(w) {
+            with_host(h, |host| {
+                for b in &host.buttons {
+                    b.set(None);
+                }
+            });
+        }
+    }
+
     /// 从最终布局取得物理客户区矩形，适应独立设置窗、窄窗双按钮及不同缩放比例。
     /// 在 paint 中只更新 Cell，不向 GPUI 反向派发鼠标消息。
-    pub(crate) fn title_buttons(b: Bounds<Pixels>, w: &Window) {
+    pub(crate) fn title_buttons(slot: usize, b: Bounds<Pixels>, w: &Window) {
         let Some(h) = hwnd(w) else { return };
         let physical = |p: Pixels| (f32::from(p) * w.scale_factor()).round() as i32;
         with_host(h, |host| {
-            host.buttons.set(Some(BoxPx {
+            host.buttons[slot].set(Some(BoxPx {
                 l: physical(b.left()),
                 t: physical(b.top()),
                 r: physical(b.right()),
@@ -611,6 +633,15 @@ mod native {
             }
         })
         .detach();
+    }
+    pub(super) fn restoring(w: &Window) -> bool {
+        let mut restoring = false;
+        if let Some(h) = hwnd(w) {
+            with_host(h, |host| {
+                restoring = host.zoomed.get().is_some() && host.posted.get()
+            });
+        }
+        restoring
     }
     pub(super) fn tracking(w: &Window) -> bool {
         let Some(h) = hwnd(w) else { return false };
@@ -845,24 +876,43 @@ mod native {
                     (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 1, y: 1 };
                     return result;
                 }
+                // 非客户区的右击不会到达 GPUI。只转发标题留白的右键，左键拖窗和双击仍交给系统。
+                WM_NCRBUTTONDOWN | WM_NCRBUTTONUP
+                    if wp == HTCAPTION as usize && host.buttons[1].get().is_some() =>
+                {
+                    let mut p = POINT {
+                        x: lp as i16 as i32,
+                        y: (lp >> 16) as i16 as i32,
+                    };
+                    if ScreenToClient(h, &mut p) != 0 {
+                        let point = p.x as u16 as isize | ((p.y as u16 as isize) << 16);
+                        let down = msg == WM_NCRBUTTONDOWN;
+                        return SendMessageW(
+                            h,
+                            if down { WM_RBUTTONDOWN } else { WM_RBUTTONUP },
+                            if down { 2 } else { 0 },
+                            point,
+                        );
+                    }
+                }
                 WM_NCHITTEST if aspect.is_some() || host.moving.get() => return HTCLIENT as isize,
                 WM_NCHITTEST => {
                     // Windows 先问命中再发 MouseMove。GPUI 0.3 按上一次悬停判定拖带，
                     // 快速从空白区移到按钮时首击会落在 HTCAPTION，被系统拿去拖窗。
                     // 仅纠正实际按钮内错误的拖带结果，顶边缩放、标题双击和贴边仍走原路。
-                    let buttons = host.buttons.get();
+                    let buttons = host.buttons.each_ref().map(Cell::get);
                     let hit = DefSubclassProc(h, msg, wp, lp);
-                    if hit == HTCAPTION as isize
-                        && let Some(b) = buttons
-                    {
+                    if hit == HTCAPTION as isize {
                         // lParam 的两个分量都是有符号屏幕坐标，左侧副屏可能为负。
                         let mut p = POINT {
                             x: lp as i16 as i32,
                             y: (lp >> 16) as i16 as i32,
                         };
                         if ScreenToClient(h, &mut p) != 0
-                            && (b.l..b.r).contains(&p.x)
-                            && (b.t..b.b).contains(&p.y)
+                            && buttons
+                                .iter()
+                                .flatten()
+                                .any(|b| (b.l..b.r).contains(&p.x) && (b.t..b.b).contains(&p.y))
                         {
                             return HTCLIENT as isize;
                         }
@@ -1011,10 +1061,15 @@ impl WorkspaceWindow {
             let extra = self.split.as_ref().map_or((0., 0.), |s| {
                 let n = s.panes.len() as f32;
                 let gap = split::GAP * (n - 1.);
+                let rail = s.rail_inset(
+                    spec.solve().pane_host,
+                    self.preferences(cx).minimap_rail,
+                    cx,
+                );
                 if s.stacked {
-                    (0., gap + n * spec.split_head)
+                    (rail, gap + n * spec.split_head)
                 } else {
-                    (gap, spec.split_head)
+                    (gap + rail, spec.split_head)
                 }
             });
             let next = screen.clamp_client(p.expand(spec, dpi, extra));

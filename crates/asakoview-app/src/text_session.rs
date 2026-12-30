@@ -223,6 +223,13 @@ impl TabEntry {
             _ => ViewMode::Reading,
         }
     }
+    // 专用预览保留源码的 Flow 会话，但画面不是列表，不应给源码的轨道留空。
+    pub(crate) fn visual_route(&self) -> Option<RichViewKind> {
+        self.text()
+            .filter(|s| s.mode == ViewMode::Reading)
+            .map(|s| s.file.borrow().rich)
+            .filter(|rich| rich.visual())
+    }
     pub fn flow(&self) -> Option<&Flow> {
         match &self.content {
             TabContent::Text(s) => Some(&s.flow),
@@ -333,6 +340,7 @@ pub struct TextFile {
     /// 只有原生电子书才有隔离的媒体根目录。正文只引用缓存中的扁平文件名。
     pub book_media: Option<PathBuf>,
     pub book_pages: HashSet<usize>,
+    pub book_index: Option<book_position::BookIndex>,
     /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
     pub office: Option<Arc<asakoview_office::OfficeFile>>,
     pub stamp: Option<SourceStamp>,
@@ -589,9 +597,10 @@ impl TextFile {
         self.book_media.is_some()
     }
     pub fn book(path: PathBuf, cache: &Path) -> anyhow::Result<Self> {
-        let (text, media, pages) = ebook::native::read(&path, cache)?;
+        let (text, media, pages, body_start) = ebook::native::read(&path, cache)?;
         // 阅读无需补齐可编辑空行或构建逐行语法状态，正文所有权直接交给缓冲区。
         let md = MarkdownDoc::parse(&text);
+        let index = book_position::BookIndex::build(&text, &md, &pages, body_start);
         let preview = Preview::project(
             &text,
             SyntaxLang::Plain,
@@ -614,6 +623,7 @@ impl TextFile {
         );
         file.book_media = Some(media);
         file.book_pages = pages;
+        file.book_index = Some(index);
         Ok(file)
     }
     pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
@@ -755,6 +765,7 @@ impl TextFile {
             office: None,
             book_media: None,
             book_pages: Default::default(),
+            book_index: None,
             stamp: None,
             key: file_key(path.as_deref().unwrap_or(Path::new(&draft_name))),
             draft_name,
@@ -921,6 +932,9 @@ impl TextSession {
         s.sync_structure(true);
         let f = s.file.borrow();
         s.flow.reset(s.count(&f), s.item(&f, s.flow.head));
+        if f.native_ebook() && s.flow.head > 0 {
+            s.flow.book_seek = Some((s.flow.head, 0));
+        }
         drop(f);
         s
     }
@@ -1095,11 +1109,15 @@ impl TextSession {
         if f.block.is_some() {
             return false;
         }
-        let byte_offset = self.top(&f);
+        let byte_offset = self.book_byte(&f);
+        let ratio = f.book_index.as_ref().map_or_else(
+            || byte_offset as f64 / f.display(self.mode).text().len().max(1) as f64,
+            |index| self.book_ratio(&f, index, byte_offset),
+        );
         let mark = TextBookmark {
             path,
             byte_offset,
-            scroll_ratio: byte_offset as f64 / f.display(self.mode).text().len().max(1) as f64,
+            scroll_ratio: ratio,
             view_mode: self.mode,
         };
         let key = file_key(&mark.path);

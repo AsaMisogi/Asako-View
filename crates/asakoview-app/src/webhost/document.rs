@@ -119,7 +119,10 @@ impl DocumentPreview {
         Ok(Self(doc))
     }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
-        self.0.surface.place(w, bounds);
+        self.0.surface.place(w, bounds, 0.);
+    }
+    pub fn place_content(&self, w: &Window, bounds: Option<Bounds<Pixels>>, top: f32) {
+        self.0.surface.place(w, bounds, top);
     }
     #[cfg(test)]
     pub(crate) fn bounds(&self) -> Option<RECT> {
@@ -138,6 +141,10 @@ impl DocumentPreview {
             controller.IsVisible(&mut visible).ok()?;
         }
         visible.as_bool().then_some(rect)
+    }
+    #[cfg(test)]
+    pub(crate) fn focus_for_test(&self) -> Result<()> {
+        self.0.surface.focus_for_test()
     }
     pub fn visible(&self) -> bool {
         self.0.surface.bounds.get().is_some()
@@ -555,7 +562,7 @@ impl Document {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(d), Some(a)) = (weak.upgrade(), args) {
-                        accelerator(&a, &d.surface.events, None)?;
+                        accelerator(&a, &d.surface, None)?;
                     }
                     Ok(())
                 })),

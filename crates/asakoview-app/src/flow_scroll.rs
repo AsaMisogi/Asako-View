@@ -51,6 +51,7 @@ impl Flow {
     pub fn brake(&mut self) {
         self.motion = Default::default();
         self.jump = None;
+        self.book_seek = None;
         self.reveal_context = false;
         self.fraction = None;
     }
@@ -68,6 +69,22 @@ impl Flow {
     }
 }
 
+impl TabEntry {
+    /// 用户滚动优先于索引就绪后的自动定位；滚轮与拖轨都要撤销未完成的跳转。
+    pub(crate) fn manual_scroll(&mut self) -> Option<&mut text_editor::Flow> {
+        if let Some(s) = self.pdf_mut() {
+            s.source.target = None;
+        }
+        let f = self.flow_mut()?;
+        f.jump = None;
+        f.book_seek = None;
+        f.fraction = None;
+        f.reveal = false;
+        f.reveal_context = false;
+        f.reveal_retries = 0;
+        Some(f)
+    }
+}
 impl WorkspaceWindow {
     pub fn brake_flow(&self, cx: &mut App) {
         if let Some(id) = self.nav.reading()
@@ -136,19 +153,9 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        // 用户滚动的优先级高于未完成的定位，包括 PDF 文字页仍在异步取字时。
-        let entry = tab_mut(cx, id);
-        if let Some(s) = entry.pdf_mut() {
-            s.source.target = None;
-        }
-        let Some(f) = entry.flow_mut() else {
+        let Some(f) = tab_mut(cx, id).manual_scroll() else {
             return;
         };
-        f.jump = None;
-        f.fraction = None;
-        f.reveal = false;
-        f.reveal_context = false;
-        f.reveal_retries = 0;
         if e.modifiers.control {
             f.brake();
             self.act(Cmd::Scale(power.clamp(-0.6, 0.6).exp()), w, cx);

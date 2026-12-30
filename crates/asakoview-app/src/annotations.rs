@@ -985,7 +985,10 @@ impl WorkspaceWindow {
         } else {
             84. + extra
         };
-        let screen = w.viewport_size();
+        let available = (self.content_width(id, w, cx) - 16.).max(1.);
+        let width = f32::min(width, available);
+        let bottom_limit =
+            self.pane_top(id, cx) + self.pane_height(id, w, cx) - self.deck_bottom(id, cx);
         let (x, y) = if editing {
             (left + 8., top + 8.)
         } else if note && s.selection.text.is_none() {
@@ -1023,15 +1026,16 @@ impl WorkspaceWindow {
                 if y - 54. >= top { y - 54. } else { end + 8. },
             )
         };
-        let right = (self.active_left() + self.chrome.drawer_width() + self.content_width(id, w)
-            - width
-            - 8.)
-            .max(8.);
-        let mut tools = row()
+        let right =
+            (self.active_left() + self.chrome.drawer_width() + self.content_width(id, w, cx)
+                - width
+                - 8.)
+                .max(left);
+        let shell = row()
             .absolute()
             .occlude()
-            .left(px(x.clamp(left.min(right), right)))
-            .top(px(y.clamp(top, (f32::from(screen.height) - 53.).max(top))))
+            .left(px(x.clamp(left, right)))
+            .top(px(y.clamp(top, (bottom_limit - 53.).max(top))))
             .h(px(43.))
             .w(px(width))
             .px(px(7.))
@@ -1041,6 +1045,13 @@ impl WorkspaceWindow {
             .border_color(t.line)
             .bg(t.elevated)
             .shadow_lg();
+        // 窄栏的整排批注按钮可以横向滚动，不借用隔壁文档或轨道的点击区。
+        let mut tools = row()
+            .id(("selection-options", id))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll();
         if note {
             tools = tools
                 .gap_2()
@@ -1139,7 +1150,7 @@ impl WorkspaceWindow {
                 }
             }
         }
-        Some(tools)
+        Some(shell.child(tools))
     }
 
     pub fn marks_panel(&self, id: TabId, cx: &Context<Self>) -> impl IntoElement {

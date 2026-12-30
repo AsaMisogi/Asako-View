@@ -80,7 +80,7 @@ impl WorkspaceWindow {
             })
             .on_click(cx.listener(|v, _, w, cx| v.act(Cmd::ToggleVerticalTabs, w, cx)))
     }
-    pub(super) fn vertical_title(&self, m: TitleMetrics, cx: &Cx) -> Div {
+    pub(super) fn vertical_title(&self, cx: &Cx) -> Div {
         let t = theme(cx);
         let mut title = row()
             .flex_1()
@@ -111,7 +111,7 @@ impl WorkspaceWindow {
         }
         row()
             .flex_none()
-            .w(px(m.slots + m.key))
+            .w(px(self.title_metrics.slots))
             .h_full()
             .child(title)
             .when_some(id, |r, id| r.child(self.close_button(id, true, cx)))

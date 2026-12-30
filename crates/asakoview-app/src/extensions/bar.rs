@@ -122,6 +122,7 @@ impl WorkspaceWindow {
             // 热区不占正文宽度，不给其它策略留下透明拦截带。
             if prefs(cx).extension_bar != ExtensionBar::Hover
                 || app(cx).safe_mode
+                || self.app_fullscreen()
                 || self.frame.bare
                 || self.immersive_view(cx)
             {

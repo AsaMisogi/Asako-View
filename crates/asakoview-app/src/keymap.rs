@@ -65,6 +65,7 @@ const GROUPS: &[(&str, &[Binding])] = &[
             NORMAL: "split", "切换分栏", "ctrl+\\";
             NORMAL: "tree", "文件树", "ctrl+shift+e";
             NORMAL: "favorites", "收藏夹", "ctrl+d";
+            NORMAL: "immersive_fullscreen", "沉浸全屏", "ctrl+shift+f11";
             NORMAL: "borderless", "切换无边框", "f10";
             NORMAL: "bars", "收起或展开工具栏与底栏", "f11";
             NORMAL: "bars_alt", "工具栏与底栏 · 备用 1", "ctrl+shift+b";
@@ -434,6 +435,7 @@ mod tests {
         let mut config: AppConfig = toml::from_str("[pictures]\nkeys = ['j','k','up','down']")?;
         assert!(config.shortcuts.is_empty());
         for (id, key) in [
+            ("immersive_fullscreen", "ctrl+alt+i"),
             ("recycle", "ctrl+j"),
             ("print", "f9"),
             ("save_as", ""),
@@ -446,6 +448,12 @@ mod tests {
         assert_eq!(restored.pictures.keys, ["j", "k", "up", "down"]);
         assert_eq!(restored.shortcuts, config.shortcuts);
         sync(&restored);
+        for scope in [FILE_DOC, PHOTO, EDITOR, BATCH, CELL] {
+            assert_eq!(lookup("ctrl+shift+f11", scope), None);
+            assert_eq!(lookup("ctrl+alt+i", scope), Some("ctrl+shift+f11"));
+            assert_eq!(lookup("f11", scope), Some("f11"));
+        }
+        assert_eq!(hint("Ctrl+Shift+F11").as_ref(), "Ctrl+Alt+I");
         assert_eq!(lookup("delete", PHOTO), None);
         assert_eq!(lookup("delete", BATCH), Some("delete"));
         assert_eq!(lookup("ctrl+j", PHOTO), Some("delete"));

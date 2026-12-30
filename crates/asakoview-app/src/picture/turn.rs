@@ -5,8 +5,35 @@ use super::*;
 // 快速扫页与拖动用同一驻留期；到期后即使鼠标还没抬起也启动正式解码。
 pub(super) const DWELL: Duration = Duration::from_millis(40);
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum TurnSource {
+    User,
+    // 拖动中途可能已画过终点，只有抬键才算确认。
+    Release(usize),
+    #[default]
+    Passive,
+}
+impl TurnSource {
+    pub(super) fn hint(
+        self,
+        enabled: bool,
+        from: usize,
+        index: usize,
+        visible: usize,
+        total: usize,
+    ) -> BoundaryHint {
+        let from = match self {
+            Self::User => from,
+            Self::Release(origin) => origin,
+            Self::Passive => return BoundaryHint::Off,
+        };
+        BoundaryHint::request(enabled, from, index, visible, total)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Turns {
+    source: TurnSource,
     // 待办相对最后已提交位置计算。保留起点才能正确撤回从偶数页开始的非标准双页。
     base: usize,
     pending: isize,
@@ -100,6 +127,7 @@ impl Turns {
 /// 拖条是绝对坐标，不能把事件排成滚轮步数。target 立刻跟手；display_target
 /// 是下一次交给画布的整组，只有 present 真正画过它，才允许慢拖迈出下一步。
 pub(super) struct StripIntent {
+    origin: usize,
     pub(super) target: usize,
     display_target: usize,
     // None 表示按下/掉头后的第一目标还没上屏，不能把它冒充已确认页。
@@ -112,8 +140,9 @@ pub(super) struct StripIntent {
     handoff: Option<(usize, Instant)>,
 }
 impl StripIntent {
-    fn down(index: usize, forward: bool, now: Instant) -> Self {
+    fn down(origin: usize, index: usize, forward: bool, now: Instant) -> Self {
         Self {
+            origin,
             target: index,
             display_target: index,
             ack: Some(index),
@@ -218,8 +247,11 @@ impl WorkspaceWindow {
         if !held {
             let p = pic_mut(cx, id);
             let forward = if moved { forward } else { p.forward };
-            p.strip = None;
-            self.seek_picture(id, index, forward, w, cx);
+            let source = p
+                .strip
+                .take()
+                .map_or(TurnSource::User, |s| TurnSource::Release(s.origin));
+            self.seek_picture(id, index, forward, source, w, cx);
             raster::sync(id, self.split.is_none(), false, cx);
             cx.notify();
             return;
@@ -231,10 +263,12 @@ impl WorkspaceWindow {
         let hit = raster::group_hit(id, index, cx);
         let now = Instant::now();
         let p = pic_mut(cx, id);
+        p.boundary = BoundaryHint::Off;
         let old = p.indicator();
+        let origin = p.displayed_index();
         let s = p
             .strip
-            .get_or_insert_with(|| StripIntent::down(index, forward, now));
+            .get_or_insert_with(|| StripIntent::down(origin, index, forward, now));
         if down && moved {
             s.directed = true;
             s.ack = None;
@@ -280,7 +314,7 @@ impl WorkspaceWindow {
             }
         }
         if pic(cx, id).index != s.display_target || pic(cx, id).turns.pending() {
-            self.seek_picture(id, s.display_target, s.forward, w, cx);
+            self.seek_picture(id, s.display_target, s.forward, TurnSource::Passive, w, cx);
         }
         pic_mut(cx, id).strip = Some(s);
     }
@@ -290,17 +324,7 @@ impl WorkspaceWindow {
         if pic(cx, id).wake.as_ref().map(|a| a.0) == at {
             return;
         }
-        let wake = at.map(|at| {
-            (
-                at,
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(at.saturating_duration_since(Instant::now()))
-                        .await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }),
-            )
-        });
+        let wake = at.map(|at| wake_task(at, cx));
         pic_mut(cx, id).wake = wake;
     }
 
@@ -315,6 +339,12 @@ impl WorkspaceWindow {
         let now = Instant::now();
         // 输入符号才是意图：跨首尾、多圈、反向纠偏都不能由目标下标推断。
         p.forward = steps > 0;
+        // 记录输入时的发起栏，不能等下一组上屏时再读可能已切换的焦点。
+        p.turns.source = if self.nav.reading() == Some(id) {
+            TurnSource::User
+        } else {
+            TurnSource::Passive
+        };
         p.turns.push(p.index, steps, now);
         p.counter_at = Some(now);
         self.prepare_turn(id, w, cx);
@@ -327,7 +357,8 @@ impl WorkspaceWindow {
         let p = pic_mut(cx, id);
         let index = p.turns.prepare(p.files.len(), p.spread);
         p.slides.cancel();
-        self.move_picture(id, index, w, cx);
+        let source = p.turns.source;
+        self.move_picture(id, index, source, w, cx);
     }
 }
 
@@ -343,6 +374,23 @@ fn spread(width: usize) -> Spread {
         cover: false,
     }
 }
+#[test]
+fn boundary_hints_follow_user_wrap_and_strip_release_only() {
+    use super::boundary::Edge::*;
+    use BoundaryHint::*;
+    let first = spread(1).cycle(3, 4, true, 1);
+    let last = spread(2).cycle(0, 4, false, 1);
+    assert_eq!(TurnSource::User.hint(true, 3, first, 1, 4), Pending(First));
+    assert_eq!(TurnSource::User.hint(true, 0, last, 2, 4), Pending(Last));
+    // 幻灯片、联动跟随栏、拖条中途都走被动路径。
+    assert_eq!(TurnSource::Passive.hint(true, 3, first, 1, 4), Off);
+    assert_eq!(
+        TurnSource::Release(2).hint(true, 0, 0, 1, 4),
+        Pending(First)
+    );
+    assert_eq!(TurnSource::Release(0).hint(true, 2, 0, 1, 4), Off);
+}
+
 #[test]
 fn two_detents_wait_for_paint_and_fast_input_has_no_tail() {
     let mut t = Turns::default();
@@ -416,7 +464,7 @@ fn rapid_second_pulse_and_wrapping_lookahead() {
 #[test]
 fn strip_stages_two_positions_until_real_paint() {
     let t = Instant::now();
-    let mut s = StripIntent::down(12, true, t);
+    let mut s = StripIntent::down(12, 12, true, t);
     assert!(!s.point(14, true, t + Duration::from_millis(90), None));
     assert_eq!((s.target, s.display_target, s.ahead()), (14, 13, Some(14)));
     assert!(!s.presented(12)); // 候场重播不算确认
@@ -428,7 +476,7 @@ fn strip_stages_two_positions_until_real_paint() {
 #[test]
 fn fast_strip_protects_one_real_flight_then_reverses() {
     let t = Instant::now();
-    let mut s = StripIntent::down(4, true, t);
+    let mut s = StripIntent::down(4, 4, true, t);
     s.point(20, true, t + Duration::from_millis(20), None);
     assert!(s.predict(225).unwrap() > 20);
     s.point(24, true, t + Duration::from_millis(24), Some(20));

@@ -1,6 +1,6 @@
 //! 行内、表格和查看器共用内容键。查看器只改变屏幕坐标，不触动列表、焦点或缓冲。
 use super::*;
-use config::PictureGround;
+use config::{DoubleClickReturn, PictureGround};
 use inline::Boxed;
 use mm::{Content, Key, Metrics, Ready, Source};
 #[cfg(all(test, windows))]
@@ -111,7 +111,7 @@ impl Grab {
             Self::Slider { tab: id, track } => {
                 if let Some(v) = viewer(cx, id) {
                     let fraction = ((p.x - track.left()) / track.size.width).clamp(0., 1.);
-                    v.zoom = Some(2f32.powf(fraction * 8. - 4.));
+                    v.set_zoom(ViewerZoom::Free(2f32.powf(fraction * 8. - 4.)));
                     v.pan = Point::default();
                 }
             }
@@ -184,21 +184,54 @@ pub(super) struct Asset {
     pub raw: Range<usize>,
     pub copy: Arc<str>,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ViewerZoom {
+    Window,
+    Width,
+    Actual,
+    Free(f32),
+}
+impl ViewerZoom {
+    fn scale(self, m: Metrics, b: Bounds<Pixels>, turns: u8, dpi: f32, external: bool) -> f32 {
+        let rotated = if turns % 2 == 1 {
+            Metrics {
+                width: m.height,
+                height: m.width,
+                depth: 0.,
+            }
+        } else {
+            m
+        };
+        match self {
+            // 适宽沿用灯箱的纸边，按旋转后的源像素宽计算；仅适窗限制小图放大。
+            Self::Width => fit_width(rotated, b) * dpi,
+            Self::Actual => 1.,
+            Self::Free(z) => z,
+            Self::Window => (fit(rotated, b) * dpi).min(if external { 1. } else { 2. * dpi }),
+        }
+    }
+}
+
 pub(super) struct Viewer {
     asset: Asset,
     // 只属于这一次灯箱会话，不改全局看图设置，也不写入复制出来的图片。
     ground: PictureGround,
-    pub(super) zoom: Option<f32>,
+    boundary: picture::BoundaryHint,
+    wake: Option<picture::PictureWake>,
+    pub(super) zoom: ViewerZoom,
+    before_actual: Option<(ViewerZoom, Point<Pixels>)>,
     pan: Point<Pixels>,
     drag: Option<Point<Pixels>>,
     turns: u8,
     shown: std::cell::RefCell<Option<Key>>,
     scale: std::cell::Cell<f32>,
 }
+fn fit_width(m: Metrics, b: Bounds<Pixels>) -> f32 {
+    (f32::from(b.size.width) - 68.).max(24.) / m.width
+}
 fn fit(m: Metrics, b: Bounds<Pixels>) -> f32 {
     // 左右给纸边和阴影留气口；底部给浮动工具条留出空间，不遮住公式下标。
-    ((f32::from(b.size.width) - 68.).max(24.) / m.width)
-        .min((f32::from(b.size.height) - 152.).max(24.) / m.height)
+    fit_width(m, b).min((f32::from(b.size.height) - 152.).max(24.) / m.height)
 }
 
 /// 标签描述当前状态，轻点一次进入下一种。棋盘按昼夜选纹理，所以切主题时
@@ -301,11 +334,52 @@ impl Diagram {
     }
 }
 impl Viewer {
+    fn set_zoom(&mut self, zoom: ViewerZoom) {
+        self.before_actual = None;
+        self.zoom = zoom;
+    }
+
+    fn press(
+        &mut self,
+        count: usize,
+        at: Point<Pixels>,
+        center: Point<Pixels>,
+        back: DoubleClickReturn,
+    ) {
+        use ViewerZoom::*;
+        let image = matches!(self.asset.key.source.content, Content::External(..));
+        // 图片只消费完整点击对；三击的第三下可以开始平移，不再次反转倍率。
+        if count < 2 || (image && count % 2 == 1) {
+            self.drag = Some(at);
+            return;
+        }
+        self.drag = None;
+        if !image {
+            // 公式与图表继续在适窗与原大之间切换，不读图片返回点。
+            self.set_zoom(if self.zoom == Window { Actual } else { Window });
+            self.pan = Point::default();
+        } else if self.zoom == Actual {
+            let saved = self.before_actual.take();
+            (self.zoom, self.pan) = match back {
+                DoubleClickReturn::FitWindow => (Window, Point::default()),
+                DoubleClickReturn::FitWidth => (Width, Point::default()),
+                DoubleClickReturn::Previous => saved.unwrap_or((Window, Point::default())),
+            };
+        } else {
+            self.before_actual = Some((self.zoom, self.pan));
+            self.pan = zoom_pan(self.pan, at - center, 1. / self.scale.get());
+            self.zoom = Actual;
+        }
+    }
+
     pub fn new(asset: Asset) -> Self {
         Self {
             asset,
             ground: PictureGround::Theme,
-            zoom: None,
+            boundary: Default::default(),
+            wake: None,
+            zoom: ViewerZoom::Window,
+            before_actual: None,
             pan: Point::default(),
             drag: None,
             turns: 0,
@@ -895,7 +969,21 @@ pub(crate) fn set_viewer_ground(id: TabId, ground: PictureGround, cx: &mut App) 
 fn viewer(cx: &mut App, id: TabId) -> Option<&mut Viewer> {
     tab_mut(cx, id).text_mut()?.reading.viewer.as_mut()
 }
+fn next_image(
+    i: usize,
+    step: isize,
+    total: usize,
+    enabled: bool,
+) -> (usize, picture::BoundaryHint) {
+    let target = (i as isize + step).rem_euclid(total as isize) as usize;
+    (
+        target,
+        picture::BoundaryHint::request(enabled, i, target, 1, total),
+    )
+}
+
 fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
+    let enabled = prefs(cx).pictures.show_boundary_hint;
     let t = theme(cx);
     let Some(s) = tab_mut(cx, id).text_mut() else {
         return;
@@ -908,7 +996,8 @@ fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
     let Some(i) = refs.iter().position(|(r, _)| r.start == v.asset.raw.start) else {
         return;
     };
-    let (raw, url) = &refs[(i as isize + step).rem_euclid(refs.len() as isize) as usize];
+    let (target, boundary) = next_image(i, step, refs.len(), enabled);
+    let (raw, url) = &refs[target];
     // 连续查看一组透明图时沿用本次选择，关闭再打开才恢复主题底。
     let mut next = Viewer::new(Asset {
         key: source(&f, url, t).request(0., 1.),
@@ -917,6 +1006,7 @@ fn change(cx: &mut Context<WorkspaceWindow>, id: TabId, step: isize) {
         copy: Arc::from(f.buf.text().get(raw.clone()).unwrap_or(url)),
     });
     next.ground = v.ground;
+    next.boundary = boundary;
     s.reading.viewer = Some(next);
 }
 #[derive(Debug, PartialEq)]
@@ -978,14 +1068,19 @@ impl WorkspaceWindow {
                 }
                 Rotate => {
                     v.turns = (v.turns + 1) % 4;
+                    v.before_actual = None;
                     v.pan = Point::default();
                 }
                 Zoom(k) => {
-                    v.zoom = Some((v.scale.get() * k).clamp(0.002, 32.));
+                    v.set_zoom(ViewerZoom::Free((v.scale.get() * k).clamp(0.002, 32.)));
                     v.pan = v.pan * k;
                 }
                 Fit | Native => {
-                    v.zoom = (key == "1").then_some(1.);
+                    v.set_zoom(if key == "1" {
+                        ViewerZoom::Actual
+                    } else {
+                        ViewerZoom::Window
+                    });
                     v.pan = Point::default();
                 }
                 Consume => return true,
@@ -1156,21 +1251,7 @@ impl WorkspaceWindow {
         let mut marks = vec![base.clone()];
         if let Some(Ok(preview)) = &result {
             let m = preview.metrics;
-            let rotated = if turns % 2 == 1 {
-                Metrics {
-                    width: m.height,
-                    height: m.width,
-                    depth: 0.,
-                }
-            } else {
-                m
-            };
-            // zoom 是物理像素倍率，逻辑宽度需除以 DPI。1:1 取源像素而非正文缩略图宽度。
-            // 原图不自动插值放大。矢量排版按逻辑字号放大并按屏幕 DPI 重采样，
-            // 否则在 200% 显示器上点开公式反而只有正文的一半大。
-            scale = zoom.unwrap_or_else(|| {
-                (fit(rotated, b) * dpi).min(if external { 1. } else { 2. * dpi })
-            });
+            scale = zoom.scale(m, b, turns, dpi, external);
             let target_width = if scale == 1. && external || scale >= 1. && !preview.scalable {
                 0.
             } else {
@@ -1229,8 +1310,27 @@ impl WorkspaceWindow {
                 }),
             );
         // 排版中和失败时不为尚不可用的滑杆预留空白，让其余操作保持居中。
+        let mut boundary = None;
         match result {
             Some(Ok(r)) => {
+                // 只在拿到能随本帧显示的图片后计时，等待排版和加载失败不会消耗提示。
+                if external {
+                    let enabled = prefs(cx).pictures.show_boundary_hint;
+                    let reduced = prefs(cx).reduce_motion || cx.reduce_motion();
+                    let v = viewer(cx, id)?;
+                    let now = Instant::now();
+                    if enabled {
+                        v.boundary.commit(now);
+                    } else {
+                        v.boundary = Default::default();
+                    }
+                    let (pill, deadline) = v.boundary.display(now, reduced, w);
+                    if v.wake.as_ref().map(|a| a.0) != deadline {
+                        let wake = deadline.map(|at| picture::wake_task(at, cx));
+                        viewer(cx, id)?.wake = wake;
+                    }
+                    boundary = pill;
+                }
                 let m = r.metrics;
                 let (sw, sh) = if turns % 2 == 0 {
                     (m.width, m.height)
@@ -1257,15 +1357,10 @@ impl WorkspaceWindow {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, e: &gpui::MouseDownEvent, _, cx| {
+                                    let back = prefs(cx).pictures.double_click_return;
                                     if let Some(v) = viewer(cx, id) {
-                                        if e.click_count >= 2 {
-                                            v.zoom = if v.zoom.is_none() { Some(1.) } else { None };
-                                            v.pan = Point::default();
-                                            v.drag = None;
-                                            cx.notify();
-                                        } else {
-                                            v.drag = Some(e.position);
-                                        }
+                                        v.press(e.click_count, e.position, b.center(), back);
+                                        cx.notify();
                                     }
                                     cx.stop_propagation();
                                 }),
@@ -1276,7 +1371,7 @@ impl WorkspaceWindow {
                             let step = f32::from(e.delta.pixel_delta(px(28.)).y) * 0.006;
                             let next = (scale * step.clamp(-0.7, 0.7).exp()).clamp(0.002, 32.);
                             v.pan = zoom_pan(v.pan, e.position - b.center(), next / scale);
-                            v.zoom = Some(next);
+                            v.set_zoom(ViewerZoom::Free(next));
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -1453,7 +1548,7 @@ impl WorkspaceWindow {
             );
         }
         Some(
-            layer.child(
+            layer.children(boundary).child(
                 row()
                     .absolute()
                     .bottom_4()
@@ -1487,6 +1582,90 @@ fn viewer_consumes_document_shortcuts() {
     }
     assert_eq!(viewer_key("c", true), ViewerKey::Copy);
 }
+#[test]
+fn viewer_boundary_waits_for_ready_images_and_wraps() {
+    use picture::BoundaryHint;
+    let (index, mut last) = next_image(0, -1, 3, true);
+    assert_eq!(index, 2);
+    assert_eq!(last, BoundaryHint::request(true, 0, 2, 1, 3));
+    let (index, first) = next_image(index, 1, 3, true);
+    assert_eq!(index, 0);
+    assert_ne!(first, last);
+    assert!(last.commit(Instant::now()));
+    assert!(!last.commit(Instant::now()));
+    assert_eq!(next_image(0, 1, 3, true).1, BoundaryHint::Off);
+    assert_eq!(next_image(0, 1, 1, true).1, BoundaryHint::Off);
+    assert_eq!(next_image(2, 1, 3, false).1, BoundaryHint::Off);
+}
+
+#[test]
+fn image_viewer_inspection_and_rotation() {
+    use ViewerZoom::*;
+    let mut v = test_viewer(Content::External(mm::Reference::Anchor, Default::default()));
+    let at = point(px(60.), px(30.));
+    let center = point(px(50.), px(50.));
+    let saved = point(px(4.), px(-8.));
+    v.pan = saved;
+    v.scale.set(0.5);
+    v.set_zoom(Free(0.5));
+    for count in 1..=3 {
+        v.press(count, at, center, DoubleClickReturn::Previous);
+    }
+    assert_eq!(v.zoom, Actual);
+    assert_eq!(v.pan, zoom_pan(saved, at - center, 2.));
+    v.press(4, at, center, DoubleClickReturn::Previous);
+    assert_eq!((v.zoom, v.pan), (Free(0.5), saved));
+    v.set_zoom(Free(1.));
+    v.press(2, at, center, DoubleClickReturn::FitWidth);
+    assert_eq!(v.zoom, Actual);
+    v.press(2, at, center, DoubleClickReturn::FitWidth);
+    assert_eq!(v.zoom, Width);
+    let m = Metrics {
+        width: 1000.,
+        height: 400.,
+        depth: 0.,
+    };
+    let b = Bounds::new(Point::default(), size(px(568.), px(400.)));
+    assert_eq!(v.zoom.scale(m, b, 0, 2., true), 1.);
+    assert_eq!(v.zoom.scale(m, b, 1, 2., true), 2.5);
+    v.set_zoom(Actual);
+    v.press(2, at, center, DoubleClickReturn::Previous);
+    assert_eq!(v.zoom, Window);
+    v.set_zoom(Free(2.));
+    v.press(2, at, center, Default::default());
+    v.press(2, at, center, Default::default());
+    assert_eq!(v.zoom, Window);
+}
+
+#[cfg(test)]
+fn test_viewer(content: Content) -> Viewer {
+    Viewer::new(Asset {
+        key: Source::new(content, crate::theme::themes()[0].face(false), 16.).request(0., 1.),
+        raw: 0..1,
+        photo: None,
+        copy: "".into(),
+    })
+}
+
+#[test]
+fn formula_and_diagram_ignore_picture_return() {
+    for source in [
+        Content::Formula("x".into(), true),
+        Content::Diagram("x".into()),
+    ] {
+        let mut v = test_viewer(source);
+        v.set_zoom(ViewerZoom::Free(3.));
+        v.press(
+            2,
+            Point::default(),
+            Point::default(),
+            DoubleClickReturn::FitWidth,
+        );
+        assert_eq!(v.zoom, ViewerZoom::Window);
+        assert!(v.before_actual.is_none());
+    }
+}
+
 #[test]
 fn zoom_keeps_pointer() {
     let at = point(px(96.), px(-84.));

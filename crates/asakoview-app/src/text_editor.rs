@@ -81,6 +81,9 @@ pub struct Flow {
     pub anchor: usize,
     pub marked: Option<Range<usize>>,
     pub geometry: Geometry,
+    /// 目标是源字节，校正完成后保留首行实测落点，不保存失效的布局对象。
+    pub book_seek: Option<(usize, u8)>,
+    pub book_line: Option<(gpui::ListOffset, usize)>,
     pub query: String,
     pub hits: MatchIndex,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -120,6 +123,8 @@ impl Default for Flow {
             anchor: 0,
             marked: None,
             geometry: Default::default(),
+            book_seek: None,
+            book_line: None,
             query: String::new(),
             hits: Default::default(),
             cancel: Default::default(),

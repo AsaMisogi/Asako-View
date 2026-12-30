@@ -321,9 +321,14 @@ impl WorkspaceWindow {
                     .hover(move |r| r.bg(t.chrome))
                     .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
                     .when(selected, |r| r.bg(t.soft).text_color(t.accent))
-                    .child(icon(if i == 0 { "home" } else { "workspace" }, 16.))
+                    .child(
+                        icon(if i == 0 { "home" } else { "workspace" }, 16.)
+                            .text_color(if selected { t.accent } else { t.ink }),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(selected, |r| r.child(icon("check", 15.)))
+                    .when(selected, |r| {
+                        r.child(icon("check", 15.).text_color(t.accent))
+                    })
                     .when(
                         !selected && name.as_ref().is_some_and(|n| a.routing.is_open(n)),
                         |r| r.child(div().size(px(6.)).rounded_full().bg(t.accent)),
@@ -340,11 +345,12 @@ impl WorkspaceWindow {
         panel(t)
             .absolute()
             .left(
-                self.tab_ui
-                    .badge
-                    .get()
-                    .left()
-                    .min((w.viewport_size().width - px(246.)).max(px(0.))),
+                (if self.tab_ui.badge.get().size.width > px(0.) {
+                    self.tab_ui.badge.get().left()
+                } else {
+                    self.tab_ui.workspace_fallback
+                })
+                .min((w.viewport_size().width - px(246.)).max(px(0.))),
             )
             .top(px(37.))
             .w(px(246.))

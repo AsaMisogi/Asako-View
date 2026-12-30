@@ -208,7 +208,29 @@ pub struct PictureZoomMemory {
     #[serde(default)]
     pub path: PathBuf,
     #[serde(default)]
-    pub mode: PictureZoomMode,
+    pub mode: Option<PictureZoomMode>,
+    // 手动倍率与模式独立。没有 mode 的记录继续跟随默认值，不能伪造一次“适窗”选择。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub manual: std::collections::BTreeMap<ZoomSlot, u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoomSlot {
+    Page,
+    Reading,
+    Source,
+    Picture,
+}
+
+impl ZoomSlot {
+    fn valid(self, z: u32) -> bool {
+        match self {
+            Self::Page => (1000..=640000).contains(&z),
+            Self::Picture => (10..=640000).contains(&z),
+            Self::Reading | Self::Source => (2500..=50000).contains(&z),
+        }
+    }
 }
 
 const ZOOM_MEMORY_LIMIT: usize = 512;
@@ -216,7 +238,9 @@ pub fn picture_only(key: &str) -> bool {
     key.starts_with("pictures.")
         && !matches!(
             key,
-            "pictures.default_zoom_mode" | "pictures.zoom_mode_scope"
+            "pictures.default_zoom_mode"
+                | "pictures.zoom_mode_scope"
+                | "pictures.remember_file_zoom"
         )
 }
 
@@ -270,17 +294,33 @@ pub enum PictureSamplingMode {
     Lanczos3,
 }
 
+/// 双击实际大小时仅切换当前视图，不修改文档缩放策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoubleClickReturn {
+    #[default]
+    FitWindow,
+    Previous,
+    FitWidth,
+}
+
 /// 看图的按键和排版独立于书籍。四个键依次是前一张、后一张及它们的备用键。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PicturePrefs {
     #[serde(default)]
-    /// 前两项是所有文档共用的策略，不属于“恢复看图默认值”。
+    /// 前三项是所有文档共用的策略，不属于“恢复看图默认值”。
     pub default_zoom_mode: PictureZoomMode,
     #[serde(default)]
     pub zoom_mode_scope: PictureZoomScope,
+    #[serde(default = "yes")]
+    pub remember_file_zoom: bool,
     /// 默认贴边；开启时由布局器在适应窗口/宽度时保留 8px。
     pub fit_margin: bool,
+    #[serde(default)]
+    pub double_click_return: DoubleClickReturn,
+    #[serde(default = "yes")]
+    pub show_boundary_hint: bool,
     pub ground: PictureGround,
     pub confined: bool,
     pub classic_bar: bool,
@@ -312,8 +352,11 @@ impl Default for PicturePrefs {
     fn default() -> Self {
         Self {
             default_zoom_mode: PictureZoomMode::default(),
+            remember_file_zoom: true,
             zoom_mode_scope: PictureZoomScope::default(),
             fit_margin: false,
+            double_click_return: DoubleClickReturn::default(),
+            show_boundary_hint: true,
             ground: PictureGround::default(),
             confined: false,
             classic_bar: true,
@@ -540,6 +583,8 @@ pub struct WindowPrefs {
     pub swap_wheel_zoom: bool,
     pub free_zoom_anchor: bool,
     pub minimap_rail: bool,
+    #[serde(default)]
+    pub show_scrollbar_outline_ticks: bool,
     pub show_selection_bar: bool,
     /// 仅控制翻页唤醒，不改变常显/隐藏策略与手动呼出。
     #[serde(default = "yes")]
@@ -668,6 +713,7 @@ impl Default for WindowPrefs {
             swap_wheel_zoom: false,
             free_zoom_anchor: false,
             minimap_rail: false,
+            show_scrollbar_outline_ticks: false,
             show_selection_bar: true,
             show_hud_on_page_change: true,
             page_layout: Default::default(),
@@ -825,7 +871,7 @@ impl AppConfig {
         self.picture_zoom_modes
             .iter()
             .find(|m| m.path == key)
-            .map(|m| m.mode)
+            .and_then(|m| m.mode)
     }
 
     /// 只在打开或切图时提升命中的记录；未指定模式的图片不占名额，也不冻结默认值。
@@ -838,10 +884,49 @@ impl AppConfig {
     }
 
     pub fn remember_picture_zoom(&mut self, path: PathBuf, mode: PictureZoomMode) {
-        self.picture_zoom_modes.retain(|m| m.path != path);
-        self.picture_zoom_modes
-            .insert(0, PictureZoomMemory { path, mode });
-        self.picture_zoom_modes.truncate(ZOOM_MEMORY_LIMIT);
+        self.zoom_record(path).mode = Some(mode);
+    }
+
+    fn zoom_record(&mut self, path: PathBuf) -> &mut PictureZoomMemory {
+        self.touch_picture_zoom(&path);
+        if self
+            .picture_zoom_modes
+            .first()
+            .is_none_or(|m| m.path != path)
+        {
+            self.picture_zoom_modes.insert(
+                0,
+                PictureZoomMemory {
+                    path,
+                    ..Default::default()
+                },
+            );
+            self.picture_zoom_modes.truncate(ZOOM_MEMORY_LIMIT);
+        }
+        &mut self.picture_zoom_modes[0]
+    }
+
+    pub fn file_zoom(&self, key: &Path, slot: ZoomSlot) -> Option<f64> {
+        let z = *self
+            .picture_zoom_modes
+            .iter()
+            .find(|m| m.path == key)?
+            .manual
+            .get(&slot)?;
+        slot.valid(z).then_some(z as f64 / 10000.)
+    }
+    pub fn set_file_zoom(&mut self, path: PathBuf, slot: ZoomSlot, z: Option<f64>) {
+        if let Some(z) = z {
+            let ticks = (z * 10000.).round() as u32;
+            if slot.valid(ticks) {
+                self.zoom_record(path).manual.insert(slot, ticks);
+            }
+        } else if let Some(m) = self.picture_zoom_modes.iter_mut().find(|m| m.path == path) {
+            m.manual.remove(&slot);
+            if m.mode.is_none() && m.manual.is_empty() {
+                self.picture_zoom_modes.retain(|m| m.path != path);
+            }
+        }
     }
 
     /// 只重放本进程实际动过的字段。serde 表示与持久化字段一致，包括
@@ -1058,17 +1143,38 @@ fn merge_settings(
             }
             let mut recent = l[..start].to_vec();
             if field == "picture_zoom_modes" {
-                // 路径是身份，模式是内容。只提升顺序的读取不能撤销别的进程的模式
-                // 修改或重命名；本地真正改选的模式才优先。最终由 normalize 统一限长。
+                // 路径只决定 LRU 顺序；同一文件按模式和视图槽做三方合并，
+                // 不能用本地未改动的倍率覆盖另一窗口刚写入的值。
                 recent.retain_mut(|item| {
-                    if b.contains(item) {
-                        let Some(current) = d.iter().find(|m| m["path"] == item["path"]) else {
+                    let old = b.iter().find(|m| m["path"] == item["path"]);
+                    let current = d.iter().find(|m| m["path"] == item["path"]);
+                    if let Some(now) = current {
+                        let mut merged = now.clone();
+                        merge_settings("", old.unwrap_or(&Value::Null), item, &mut merged);
+                        *item = merged;
+                    } else if let Some(before) = old {
+                        if before == item {
                             return false;
-                        };
-                        item.clone_from(current);
+                        }
+                        // 另一进程已删掉最后一槽。只补本次实际写入的槽，不复活旧倍率。
+                        let mut merged = serde_json::json!({"path": item["path"]});
+                        merge_settings("", before, item, &mut merged);
+                        *item = merged;
                     }
                     true
                 });
+                // 本地清除了最后一槽，但另一进程可能新增了别的槽。
+                for now in d.iter_mut() {
+                    if let Some(old) = b.iter().find(|v| v["path"] == now["path"])
+                        && !l.iter().any(|v| v["path"] == now["path"])
+                        && now != old
+                        && old["mode"].is_null()
+                    {
+                        let mut cleared = old.clone();
+                        cleared.as_object_mut().unwrap().remove("manual");
+                        merge_settings("", old, &cleared, now);
+                    }
+                }
                 for item in d.drain(..) {
                     let same = |m: &Value| m["path"] == item["path"];
                     if !recent.iter().any(same) && (!b.contains(&item) || l.iter().any(same)) {

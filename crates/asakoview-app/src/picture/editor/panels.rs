@@ -608,7 +608,11 @@ impl Controls<'_, '_> {
             .bg(t.surface)
             .child(left)
             .child(middle)
-            .child(right.child(self.glyph("side", tr("切换侧栏"), Action::Collapse)))
+            .child(
+                right
+                    .when(!custom, |r| r.child(view.fullscreen_button(cx)))
+                    .child(self.glyph("side", tr("切换侧栏"), Action::Collapse)),
+            )
     }
     pub(super) fn sidebar(&self) -> Div {
         let Self { e, t, view, .. } = *self;
@@ -948,6 +952,9 @@ impl WorkspaceWindow {
             .text_color(t.ink)
             .text_size(ui_size(13.))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu));
+        if self.app_fullscreen() {
+            return root.child(c.canvas());
+        }
         if let Some(b) = &e.batch {
             return root.child(c.batch_editor(self, b, w));
         }

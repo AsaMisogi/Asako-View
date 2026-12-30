@@ -214,9 +214,7 @@ fn after_recycle(path: &Path, key: &Path, cx: &mut App) {
                 raster::forget_frame(id, cx);
                 let p = pic_mut(cx, id);
                 p.list_revision += 1;
-                p.strip = None;
-                p.wake = None;
-                p.turns = Default::default();
+                p.reset_turns();
                 p.menu_hit = None;
                 Arc::make_mut(&mut p.files).remove(removed);
                 if p.index == removed {

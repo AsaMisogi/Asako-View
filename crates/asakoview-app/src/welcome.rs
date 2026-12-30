@@ -168,6 +168,22 @@ impl WorkspaceWindow {
         let separate = open.clone();
         let remove = open.clone();
         let glyph = icons::path_icon(path);
+        // 同一路径两套坐标都保留；主页只展示默认打开引擎的进度，缺失时沿用另一份。
+        let (bookmark, text) = if glyph == "book" && text.is_some() && bookmark.is_some() {
+            let notes = &app(cx).notes;
+            let key = notes
+                .book_key(&file_key(path))
+                .unwrap_or_else(|| path.to_owned());
+            let annotated =
+                notes.dirty(&key) || notes.layer(&key).is_some_and(|l| !l.pages.is_empty());
+            if ebook::use_native(path, prefs(cx).ebook_engine, annotated) {
+                (None, text)
+            } else {
+                (bookmark, None)
+            }
+        } else {
+            (bookmark, text)
+        };
         let kind = match glyph {
             "pdf" => "PDF",
             "book" => tr("电子书"),
@@ -397,7 +413,7 @@ impl WorkspaceWindow {
             .w(px(width))
             .flex_none()
             .py(px(if short { 10. } else { 32. }))
-            .when(count > 0, |d| {
+            .when(count > 0 && !self.app_fullscreen(), |d| {
                 let id = anim::IconId("resume", "book", 0);
                 let pose = self.ui.icons.borrow_mut().pose(id, false);
                 d.child(
@@ -552,12 +568,14 @@ impl WorkspaceWindow {
                             )
                             .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Open, w, cx))),
                     )
-                    // 主页工具行保持在拖放卡片内，不额外占用窗口标题区。
-                    .child(
-                        self.workbench_tools((width - 16.).max(0.), cx)
-                            .justify_center()
-                            .border_b_0(),
-                    ),
+                    // 默认工具留在卡片里；编排后的工具已在顶部，沉浸模式不渲染工具行。
+                    .when(!self.app_fullscreen() && !self.toolbar_allowed(cx), |r| {
+                        r.child(
+                            self.workbench_tools((width - 16.).max(0.), cx)
+                                .justify_center()
+                                .border_b_0(),
+                        )
+                    }),
             );
         // 新建是独立操作，放在拖放区外。点击卡片不会冒泡成“打开文件”。
         // 窄窗或大字号用两行三列，各格式保留完整名称和文件后缀。

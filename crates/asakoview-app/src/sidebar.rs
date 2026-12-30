@@ -306,7 +306,15 @@ impl WorkspaceWindow {
                 div()
                     .p_4()
                     .text_color(t.muted)
-                    .child(tr("未找到章节或符号")),
+                    .child(tr("未找到章节或符号"))
+                    .when(entry.book_position().is_some(), |d| {
+                        d.child(row().mt_3().child(self.text_chip(
+                            tr("快速跳页"),
+                            Cmd::Go,
+                            true,
+                            cx,
+                        )))
+                    }),
             );
         }
         panel = panel.child(

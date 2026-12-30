@@ -82,6 +82,13 @@ async fn exercise(
     frame(cx);
     window.update(cx, |v, w, cx| {
         assert_eq!(tab(cx, pic).mode(), ViewMode::Reading);
+        assert_eq!(v.pane_rail(pic, w, cx).width, 0.);
+        let before = (prefs(cx).pictures.minimap, prefs(cx).minimap_rail);
+        v.act(Cmd::Minimap, w, cx);
+        assert_eq!(
+            (prefs(cx).pictures.minimap, prefs(cx).minimap_rail),
+            (!before.0, before.1)
+        );
         v.act(Cmd::Zoom(16.), w, cx);
     })?;
     frame(cx);
@@ -117,8 +124,15 @@ async fn exercise(
     );
     let old = files[0].borrow().preview.svg.clone().unwrap();
     key("ctrl-e", cx);
-    window.update(cx, |_, _, cx| {
+    window.update(cx, |v, w, cx| {
         assert_eq!(tab(cx, pic).mode(), ViewMode::Source);
+        assert!(v.pane_rail(pic, w, cx).width >= 12.);
+        let before = (prefs(cx).pictures.minimap, prefs(cx).minimap_rail);
+        v.act(Cmd::Minimap, w, cx);
+        assert_eq!(
+            (prefs(cx).pictures.minimap, prefs(cx).minimap_rail),
+            (before.0, !before.1)
+        );
         text_editor::replace(pic, xml.len() - 1..xml.len(), "", false, cx);
     })?;
     key("ctrl-e", cx);
@@ -252,7 +266,10 @@ async fn exercise(
         v.pair(Some(web), w, cx);
     })?;
     frame(cx);
-    window.update(cx, |v, _, cx| {
+    window.update(cx, |v, w, cx| {
+        for id in [web, style] {
+            assert_eq!(v.content_width(id, w, cx), v.pane_width(id, w));
+        }
         let a = session(cx, style).page.bounds().unwrap();
         let b = session(cx, web).page.bounds().unwrap();
         assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);

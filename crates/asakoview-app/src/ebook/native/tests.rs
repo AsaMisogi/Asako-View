@@ -445,9 +445,11 @@ fn reader_roundtrip() -> Result<()> {
                                 if stage == 2 {
                                     let s = tab(cx, id).text().unwrap();
                                     ensure!(s.top(&s.file.borrow()) > 0);
+                                    ensure!(s.flow.zoom == 1.25, "分页返回原生丢失倍率");
                                     return Ok(true);
                                 }
                                 eprintln!("first GPUI scene {:?}", start.elapsed());
+                                v.act(Cmd::Zoom(1.25), w, cx);
                                 let s = crate::tab_mut(cx, id).text_mut().unwrap();
                                 let last =
                                     s.file.borrow().preview.outline.last().unwrap().byte_offset;
@@ -458,6 +460,36 @@ fn reader_roundtrip() -> Result<()> {
                             }
                             1 if installed => {
                                 ensure!(e.pdf().is_some(), "Calibre: {:?}", v.message);
+                                let initial = e.pdf().unwrap().current();
+                                let last = e.page_count() - 1;
+                                let target = if initial == last { 0 } else { last };
+                                ensure!(initial != target);
+                                v.act(Cmd::Jump(target), w, cx);
+                                v.act(Cmd::Zoom(1.75), w, cx);
+                                for (key, page) in [("alt-left", initial), ("alt-right", target)] {
+                                    ensure!(v.jump_key(&gpui::Keystroke::parse(key).unwrap(), cx));
+                                    ensure!(crate::doc(cx, id).current() == page, "分页历史 {key}");
+                                }
+                                if v.supports(Cmd::Mode, cx) {
+                                    v.act(Cmd::Mode, w, cx);
+                                    ensure!(
+                                        tab(cx, id).zoom_factor() == 1.,
+                                        "提取文字串入纸面倍率"
+                                    );
+                                    v.act(Cmd::Zoom(0.85), w, cx);
+                                    v.act(Cmd::Mode, w, cx);
+                                    ensure!(
+                                        tab(cx, id).zoom_factor() == 1.75,
+                                        "纸面倍率被提取文字或历史覆盖"
+                                    );
+                                }
+                                let key = crate::file_key(&book);
+                                let c = &app(cx).config;
+                                ensure!(
+                                    c.file_zoom(&key, crate::config::ZoomSlot::Page) == Some(1.75)
+                                        && c.file_zoom(&key, crate::config::ZoomSlot::Reading)
+                                            == Some(1.25)
+                                );
                                 v.act(Cmd::SwitchBook, w, cx);
                             }
                             1 => {
@@ -518,7 +550,7 @@ fn real_kindle_containers() -> Result<()> {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let (md, _, _) = read(&file, tmp.path())?;
+        let (md, _, _, _) = read(&file, tmp.path())?;
         assert!(md.contains("潮声") && md.contains("尾声"));
         assert!(md.contains("最后一朵浪花"));
         assert_eq!(md.matches("清晨，海潮拍岸。").count(), 4000);
@@ -837,4 +869,236 @@ fn paper_chapter_image_roles_follow_spine_not_file_names() -> Result<()> {
         .collect::<Vec<_>>();
     assert_eq!(roles, [true, true, false], "{}", f.buf.text());
     Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "独立 GPUI 消息循环和 PDFium，混排原生 EPUB 与纸面"]
+fn split_rails_roundtrip() -> Result<()> {
+    use crate::{
+        Drag, app, doc, edit, frame, state, tab,
+        test_input::{draw, press, release},
+        tray,
+    };
+    use gpui::{MouseButton, MouseMoveEvent, PlatformInput, point, px, size};
+    use std::time::{Duration, Instant};
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let book = tmp.path().join("故事.epub");
+        make_epub(
+            &book,
+            true,
+            "OPS/Font.otf",
+            10,
+            &"<p>一场雨刚停，窗外的竹林还在滴水。我沿着石阶往山里走。</p>".repeat(32),
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::book(book, tmp.path())?));
+        let comic = tmp.path().join("色卡.cbz");
+        let mut zip = zip::ZipWriter::new(File::create(&comic)?);
+        for i in 0..42 {
+            zip.start_file(format!("{i}.jpg"), zip::write::SimpleFileOptions::default())?;
+            let image = image::RgbImage::from_pixel(320, 420, image::Rgb([105 + i * 3, 165, 178]));
+            image::codecs::jpeg::JpegEncoder::new(&mut zip).encode_image(&image)?;
+        }
+        zip.finish()?;
+        let pdf = tmp.path().join("色卡.pdf");
+        crate::ebook::comic::direct(&comic, &pdf)?;
+        let (wh, hwnd) = reader.update(cx, |v, w, cx| {
+            w.resize(size(px(1140.), px(740.)));
+            state(cx).config.minimap_rail = true;
+            v.side = false;
+            v.load_tabs(vec![pdf], None, w, cx);
+            (w.window_handle(), frame::hwnd(w).unwrap())
+        })?;
+        tray::present(hwnd, true);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while reader.update(cx, |v, _, _| v.loading > 0)? {
+            ensure!(Instant::now() < deadline, "打开 PDF 超时");
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        reader.update(cx, |v, w, cx| v.act(Cmd::PdfEdit, w, cx))?;
+        crate::window::native_tests::immersive::editor_cycle(reader, cx).await?;
+        reader.update(cx, |v, w, cx| {
+            let book = v.editing_pdf(cx).expect("Esc 不可关闭 PDF 编辑会话");
+            v.finish_pdf_edit(book, w, cx);
+        })?;
+        let (paper, flow) = reader.update(cx, |v, w, cx| {
+            let paper = v.nav.reading().expect("PDF 未打开");
+            v.add_text(file, true, false, None, w, cx);
+            let flow = v.nav.reading().unwrap();
+            v.insert_column(flow, 1, false, w, cx);
+            (paper, flow)
+        })?;
+        let redraw = |cx: &mut gpui::AsyncApp| {
+            wh.update(cx, |_, w, cx| {
+                draw(w, cx);
+                draw(w, cx);
+            })
+        };
+        redraw(cx)?;
+        let widths = |cx: &mut gpui::AsyncApp| {
+            reader.update(cx, |v, w, cx| {
+                [paper, flow].map(|id| v.pane_rail(id, w, cx).width)
+            })
+        };
+        assert_eq!(widths(cx)?, [86., 108.]);
+        let outer = |cx: &mut gpui::AsyncApp| {
+            reader.update(cx, |v, w, cx| {
+                let s = v.split.as_ref().unwrap();
+                let [a, b] = [s.content(0), s.content(1)];
+                let p = doc(cx, paper);
+                let list = &tab(cx, flow).flow().unwrap().list;
+                assert!(
+                    (p.dimensions.0 as f32 + v.pane_rail(paper, w, cx).width
+                        - f32::from(a.size.width))
+                    .abs()
+                        < 1.
+                );
+                assert!(
+                    (f32::from(list.viewport_bounds().size.width - b.size.width)
+                        + v.pane_rail(flow, w, cx).width)
+                        .abs()
+                        < 1.
+                );
+                [a, b]
+            })
+        };
+        let [a, b] = outer(cx)?;
+        let range = cx.update(|cx| doc(cx, paper).rail_range.clone());
+        ensure!(
+            !range.is_empty()
+                && range.len() <= (f32::from(a.size.height) / 72.).ceil() as usize + 2
+        );
+        reader.update(cx, |v, w, cx| v.act(Cmd::Minimap, w, cx))?;
+        redraw(cx)?;
+        assert_eq!(widths(cx)?, [12., 12.]);
+        ensure!(cx.update(|cx| {
+            doc(cx, paper).rail_range.is_empty()
+                && doc(cx, paper)
+                    .plan
+                    .iter()
+                    .all(|(_, p)| *p != crate::Priority::Thumbnail)
+        }));
+        let begin = |cx: &mut gpui::AsyncApp, pos| {
+            wh.update(cx, |_, w, cx| {
+                press(w, cx, pos, MouseButton::Left, 1);
+                draw(w, cx);
+            })
+        };
+        let drag = |cx: &mut gpui::AsyncApp, position| {
+            wh.update(cx, |_, w, cx| {
+                w.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(w, cx);
+                release(w, cx, position, 1);
+                draw(w, cx);
+            })
+        };
+        // 第一击直接命中非焦点栏，越过分隔线后仍只移动发起栏。
+        let progress = |cx: &mut gpui::AsyncApp| {
+            cx.update(|cx| crate::flow_rail::linked_position(tab(cx, flow).flow().unwrap()))
+        };
+        let before = progress(cx);
+        begin(cx, point(a.right() - px(6.), a.center().y))?;
+        ensure!(
+            reader.update(
+                cx,
+                |v, _, cx| matches!(v.drag,Some(Drag::Rail(g)) if g.id==paper)
+                    && doc(cx, paper).current() > 10
+            )?,
+            "纸面首击"
+        );
+        drag(cx, point(b.center().x, b.bottom() + px(20.)))?;
+        let last = cx.update(|cx| doc(cx, paper).current());
+        ensure!(
+            last >= 40 && progress(cx) == before,
+            "纸面到尾和流式隔离 {last}"
+        );
+        begin(cx, point(b.right() - px(6.), b.center().y))?;
+        ensure!(
+            reader.update(
+                cx,
+                |v, _, _| matches!(v.drag,Some(Drag::FlowRail(g)) if g.id==flow)
+            )?,
+            "流式首击"
+        );
+        drag(cx, point(a.center().x, a.bottom() + px(20.)))?;
+        redraw(cx)?;
+        ensure!(
+            progress(cx) > 0.98 && cx.update(|cx| doc(cx, paper).current()) == last,
+            "流式到尾与纸面隔离 {}",
+            progress(cx)
+        );
+        // 两栏同在末尾。开启联动后只转发一次发起栏的相对位移，松手后仍保持对齐。
+        reader.update(cx, |v, w, cx| v.act(Cmd::LinkPanes, w, cx))?;
+        redraw(cx)?;
+        begin(cx, point(b.right() - px(6.), b.bottom() - px(10.)))?;
+        drag(cx, point(a.center().x, a.top() - px(10.)))?;
+        redraw(cx)?;
+        ensure!(
+            progress(cx) < 0.02 && cx.update(|cx| doc(cx, paper).current()) <= 1,
+            "联动回到开头"
+        );
+        reader.update(cx, |v, w, cx| {
+            v.act(Cmd::LinkPanes, w, cx);
+            v.act(Cmd::Minimap, w, cx);
+            v.split
+                .as_mut()
+                .unwrap()
+                .resize_at(0, point(a.left() + px(255.), a.top()));
+        })?;
+        redraw(cx)?;
+        assert_eq!(widths(cx)?, [12., 108.]);
+        ensure!(
+            cx.update(|cx| app(cx).config.minimap_rail && doc(cx, paper).rail_range.is_empty())
+        );
+        reader.update(cx, |v, _, _| {
+            v.split
+                .as_mut()
+                .unwrap()
+                .resize_at(0, point(a.right(), a.top()))
+        })?;
+        redraw(cx)?;
+        assert_eq!(widths(cx)?, [86., 108.]);
+        reader.update(cx, |v, w, cx| v.act(Cmd::StackPanes, w, cx))?;
+        redraw(cx)?;
+        let [a, b] = outer(cx)?;
+        ensure!(a.bottom() < b.top());
+        assert_eq!(widths(cx)?, [86., 108.]);
+        reader.update(cx, |v, w, cx| {
+            v.activate(paper, w, cx);
+            v.act(Cmd::Mode, w, cx);
+        })?;
+        redraw(cx)?;
+        assert_eq!(widths(cx)?, [86., 108.]);
+        cx.update(|cx| edit(cx, paper).source.target = Some((8, 0)));
+        begin(cx, point(a.right() - px(5.), a.center().y))?;
+        ensure!(reader.update(
+            cx,
+            |v, _, cx| matches!(v.drag,Some(Drag::FlowRail(g)) if g.id==paper)
+                && doc(cx, paper).source.target.is_none()
+        )?);
+        reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+        redraw(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.drag.is_none())?);
+        begin(cx, point(a.right() - px(5.), a.center().y))?;
+        ensure!(reader.update(
+            cx,
+            |v, _, _| matches!(v.drag, Some(Drag::Rail(g)) if g.id == paper)
+        )?);
+        reader.update(cx, |v, w, cx| v.remove_confirmed(paper, false, w, cx))?;
+        redraw(cx)?;
+        ensure!(reader.update(cx, |v, _, cx| v.drag.is_none()
+            && v.split.is_none()
+            && !app(cx).sessions.contains_key(&paper))?);
+        Ok(())
+    })
 }
