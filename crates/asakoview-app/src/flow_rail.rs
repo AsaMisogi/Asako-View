@@ -212,6 +212,7 @@ fn draw_rail(
     map: Map,
     b: Bounds<Pixels>,
     t: Theme,
+    content: Theme,
     (hot, dragging): (bool, bool),
     mini: bool,
     w: &mut Window,
@@ -233,6 +234,7 @@ fn draw_rail(
     let first = (map.offset / map.step) as usize;
     let end = (((map.offset + map.height) / map.step).ceil() as usize).min(map.count);
     if mini {
+        let t = content;
         let mut micro = |line: &str, y: f32, kind: TokenKind, hit: bool| {
             // 只读能显示的前 96 列，单行压缩 JSON 也不逐帧扫描至行尾。
             let mut indent = 0;
@@ -433,6 +435,7 @@ impl WorkspaceWindow {
         let t = theme(cx);
         let width = self.chrome.rail_width();
         let mini = width > 20.;
+        let content = reading_theme(cx);
         let pdf = tab(cx, id).pdf().is_some();
         let dragging = matches!(self.drag, Some(Drag::FlowRail(_)));
         let track = div()
@@ -440,7 +443,11 @@ impl WorkspaceWindow {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu))
             .size_full()
             .overflow_hidden()
-            .bg(mix(t.chrome, t.surface, self.ui.rail.value()))
+            .bg(if mini && content.reading.is_some() {
+                content.surface
+            } else {
+                mix(t.chrome, t.surface, self.ui.rail.value())
+            })
             .cursor(if dragging {
                 CursorStyle::ClosedHand
             } else {
@@ -482,7 +489,16 @@ impl WorkspaceWindow {
                         });
                         let e = tab(cx, id);
                         let map = Map::measure(&e.flow().unwrap().list, mini, pdf);
-                        draw_rail(e, map, b, t, (dragging || hover, dragging), mini, w);
+                        draw_rail(
+                            e,
+                            map,
+                            b,
+                            t,
+                            content,
+                            (dragging || hover, dragging),
+                            mini,
+                            w,
+                        );
                     },
                 )
                 .size_full(),

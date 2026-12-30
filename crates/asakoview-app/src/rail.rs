@@ -362,13 +362,7 @@ fn micro_page(
         .get(notes.partition_point(|m| m.annotation.page < page))
         .filter(|m| m.annotation.page == page)
         .map(|m| rgba(annotations::tint(m.annotation.color, 255)));
-    let key = canvas::thumbnail(
-        s,
-        page,
-        !app(cx).notes.edits.contains_key(&s.meta.id)
-            && s.capabilities().paper_invert
-            && prefs(cx).dark_invert,
-    );
+    let key = canvas::thumbnail(s, page, PaperKey::page(s, prefs(cx), cx));
     let cached = state(cx).cache.lru.get(&key).cloned();
     let active = y < (map.top + map.extent) as f32 && y + map.step as f32 > map.top as f32;
     let label = col()
@@ -408,7 +402,7 @@ fn micro_page(
                 div()
                     .w(px(w))
                     .h(px(h))
-                    .bg(t.canvas)
+                    .bg(key.1.background(t.canvas))
                     .shadow_sm()
                     .when_some(cached, |d, image| d.child(img(image).size_full())),
             ),

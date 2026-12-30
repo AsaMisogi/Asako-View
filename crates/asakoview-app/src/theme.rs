@@ -4,9 +4,13 @@ use anim::IconId;
 use config::CustomTheme;
 use gpui::{Rgba, Stateful, WindowAppearance};
 pub use icons::{icon, logo};
+#[cfg(windows)]
+mod native_tip;
 
 #[derive(Clone, Copy)]
 pub struct Theme {
+    /// 只在正文副本中有值；全局主题、插件和工作室从不携带阅读色。
+    pub reading: Option<paper::ReadingPalette>,
     pub is_dark: bool,
     pub syntax: [u32; 8],
     pub canvas: Rgba,
@@ -46,7 +50,7 @@ pub fn on_color(c: Rgba) -> Rgba {
 
 /// 仅在原色不够清楚时才向有足够反差的端点收敛。逐次折半找最小改动量；
 /// 每一步都用实际写入 SVG 和 GPUI 的 8 位色检查，避免临界值取整后跌破目标。
-fn tint_until(from: Rgba, to: Rgba, against: Rgba, minimum: f32) -> Rgba {
+pub(crate) fn tint_until(from: Rgba, to: Rgba, against: Rgba, minimum: f32) -> Rgba {
     if contrast(from, against) >= minimum {
         return from;
     }
@@ -106,6 +110,7 @@ impl Theme {
         ] = palette.map(rgb);
         Self {
             is_dark,
+            reading: None,
             syntax: [0; 8],
             canvas,
             chrome,
@@ -476,18 +481,36 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 pub struct Tip {
     label: String,
     key: Option<&'static str>,
+    #[cfg(windows)]
+    popup: Option<native_tip::Popup>,
 }
 
 impl Tip {
+    pub(crate) fn above_child(_w: &Window) -> bool {
+        #[cfg(windows)]
+        {
+            native_tip::owner(_w).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// 目录、备注、插件标题和路径都是原文，竖线不表示快捷键。
     pub fn text(label: String) -> Self {
-        Self { label, key: None }
+        Self {
+            label,
+            key: None,
+            #[cfg(windows)]
+            popup: None,
+        }
     }
 
     pub fn shortcut(label: impl Into<String>, key: &'static str) -> Self {
         Self {
-            label: label.into(),
             key: Some(key),
+            ..Self::text(label.into())
         }
     }
 
@@ -514,6 +537,41 @@ impl Render for Tip {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = window_prefs(w, cx);
         let t = colors(cx, c);
+        let key = self.key.map(keymap::hint).filter(|k| !k.is_empty());
+        #[cfg(windows)]
+        if let Some(owner) = native_tip::owner(w) {
+            // 光标进入 WebView 时父窗只收到 WM_MOUSELEAVE，最后一次 GPUI 坐标
+            // 仍可能落在标签上。此时撤掉提示，不能等下一次父窗 MouseMove。
+            if !w.is_window_hovered() || !w.is_window_active() {
+                self.popup = None;
+                return div();
+            }
+            if self
+                .popup
+                .as_ref()
+                .is_none_or(|p| !p.matches(owner, w.scale_factor(), t, key.as_deref()))
+            {
+                self.popup =
+                    native_tip::Popup::new(owner, w.scale_factor(), t, &self.label, key.as_deref());
+            }
+            if self.popup.is_some() {
+                // GPUI 会先测量候选提示，然后才核对命中。只在实际绘制时显示通过
+                // 核对的那个，避免快速掠过相邻按钮时闪出上一项。
+                let view = cx.weak_entity();
+                return div().child(gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, w, cx| {
+                        let _ = view.read_with(cx, |tip, _| {
+                            if let Some(popup) = &tip.popup {
+                                popup.show(w.mouse_position(), w.scale_factor());
+                            }
+                        });
+                    },
+                ));
+            }
+        } else {
+            self.popup = None;
+        }
         row()
             .max_w(px(360.))
             .gap_2()
@@ -525,22 +583,19 @@ impl Render for Tip {
             .text_size(ui_size(12.))
             .font_family(text_view::family(&c.fonts.ui_font, "Microsoft YaHei UI"))
             .child(div().min_w_0().child(self.label.clone()))
-            .when_some(
-                self.key.map(keymap::hint).filter(|k| !k.is_empty()),
-                |r, key| {
-                    r.child(
-                        div()
-                            .font_family(text_view::family(&c.fonts.mono_font, "Consolas"))
-                            .flex_none()
-                            .text_size(ui_size(12.))
-                            .border_1()
-                            .border_color(t.muted)
-                            .px_1()
-                            .rounded_sm()
-                            .child(key),
-                    )
-                },
-            )
+            .when_some(key, |r, key| {
+                r.child(
+                    div()
+                        .font_family(text_view::family(&c.fonts.mono_font, "Consolas"))
+                        .flex_none()
+                        .text_size(ui_size(12.))
+                        .border_1()
+                        .border_color(t.muted)
+                        .px_1()
+                        .rounded_sm()
+                        .child(key),
+                )
+            })
     }
 }
 /// GPUI 命中与动效槽共享完整实例键，不能让两个区域的同名图标共用悬停状态。

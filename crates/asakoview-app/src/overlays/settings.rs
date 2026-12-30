@@ -204,6 +204,7 @@ impl WorkspaceWindow {
         };
         let body = if live
             && self.studio.is_none()
+            && self.paper_draft.is_none()
             && app(cx).routing.scope(self.entity_id).is_some()
             && matches!(
                 self.settings_page,
@@ -244,6 +245,7 @@ impl WorkspaceWindow {
         .child(header)
         .when(
             self.studio.is_none()
+                && self.paper_draft.is_none()
                 && matches!(
                     self.settings_page,
                     SettingsPage::Appearance
@@ -382,6 +384,9 @@ impl WorkspaceWindow {
     fn appearance(&self, live: bool, cx: &Cx) -> Div {
         let t = theme(cx);
         let c = prefs(cx);
+        if let Some(picture) = self.paper_manager {
+            return self.paper_page(picture, live, cx);
+        }
         if let Some(draft) = &self.studio {
             return self.studio_editor(draft, cx);
         }
@@ -467,6 +472,7 @@ impl WorkspaceWindow {
                         .child(languages),
                 ),
             )
+            .child(section(t).child(self.paper_entry(live, cx)))
             .child(self.theme_gallery(live, cx))
             .child(roles)
             .child(
@@ -859,15 +865,7 @@ impl WorkspaceWindow {
             )
             .child(
                 section(t)
-                    .when(self.supports(Cmd::Invert, cx), |d| {
-                        d.child(setting(tr("夜间纸面")).child(self.switch(
-                            live,
-                            Cmd::Invert,
-                            c.dark_invert,
-                            cx,
-                        )))
-                        .child(divider(t))
-                    })
+                    .child(self.paper_entry(live,cx)).child(divider(t))
                     .when(self.supports(Cmd::Swap, cx), |d| {
                         d.child(
                             row()

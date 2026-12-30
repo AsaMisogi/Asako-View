@@ -128,7 +128,7 @@ fn document_native_roundtrip() -> Result<()> {
                 _ => None,
             })?;
             ensure!((0.25..1.).contains(&z));
-            host.sync(z, false);
+            host.sync(z, false, None);
             let mut actual = 0.;
             unsafe {
                 host.0
@@ -144,9 +144,20 @@ fn document_native_roundtrip() -> Result<()> {
                 "WebView2 倍率 {actual}，期望 {z}"
             );
             host.fit_width(false, 1.);
-            host.sync(1., false);
+            host.sync(1., false, None);
             evaluate(&host, "document.body.style.minWidth='';scrollTo(0,300)")?;
         }
+        let green = Some(WebPaper([0xd2e3c7, 0x18221b, 0xc6d6bc, 0x004477, 0xc6d6bc]));
+        host.sync(1., false, green);
+        let bg = "getComputedStyle(document.body).backgroundColor";
+        ensure!(evaluate(&host, bg)?.contains("210, 227, 199"));
+        ensure!(
+            evaluate(
+                &host,
+                "getComputedStyle(document.documentElement).getPropertyValue('--tone')"
+            )?
+            .contains("red")
+        );
         let mut changed = site.clone();
         changed.sheet = Some(std::sync::Arc::from("body{color:blue}".as_bytes()));
         host.update(changed, vec![], true);
@@ -158,6 +169,8 @@ fn document_native_roundtrip() -> Result<()> {
                 .ok()
                 .filter(|s| s.contains("0, 0, 255"))
         })?;
+        ensure!(evaluate(&host, bg)?.contains("210, 227, 199"));
+        host.sync(1., false, None);
         let after = evaluate(&host, "[document.querySelector('input').value,scrollY]")?;
         ensure!(after == r#"["retained",300]"#, "热换丢失页面：{after}");
         host.update(site.clone(), vec![], false);
@@ -186,7 +199,7 @@ fn document_native_roundtrip() -> Result<()> {
         ready()?;
         evaluate(&host, "document.querySelector('input').value='still here'")?;
         for dark in [true, false] {
-            host.sync(1., dark);
+            host.sync(1., dark, None);
             let expected = if dark {
                 "rgb(255, 165, 0)"
             } else {
@@ -220,6 +233,42 @@ fn document_native_roundtrip() -> Result<()> {
                     .DefaultBackgroundColor(&mut bg)?;
             }
             ensure!([bg.A, bg.R, bg.G, bg.B] == [255; 4], "默认黑字页面失去白底");
+            host.sync(1., dark, green);
+            let probe = "[getComputedStyle(document.body).backgroundColor,getComputedStyle(document.body).color,document.querySelectorAll('style[media=screen]').length]";
+            let result = evaluate(&host, probe)?;
+            ensure!(
+                result == r#"["rgb(210, 227, 199)","rgb(24, 34, 27)",1]"#,
+                "{result}"
+            );
+            unsafe {
+                host.0.web()?.CallDevToolsProtocolMethod(
+                    w!("Emulation.setEmulatedMedia"),
+                    w!("{\"media\":\"print\"}"),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                )?;
+            }
+            pump(|| {
+                evaluate(&host, probe)
+                    .ok()
+                    .filter(|s| s.contains("rgb(0, 0, 0)") && !s.contains("210, 227, 199"))
+            })?;
+            unsafe {
+                host.0.web()?.CallDevToolsProtocolMethod(
+                    w!("Emulation.setEmulatedMedia"),
+                    w!("{\"media\":\"screen\"}"),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                )?;
+            }
+            host.sync(1., dark, None);
+            ensure!(
+                evaluate(
+                    &host,
+                    "document.querySelectorAll('style[media=screen]').length"
+                )? == "0"
+            );
+            ensure!(
+                evaluate(&host, "document.querySelector('input').value")?.contains("still here")
+            );
         }
     }
     Ok(())

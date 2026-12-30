@@ -133,6 +133,7 @@ impl WorkspaceWindow {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("Windows 图像扩展")),
             )
+            .child(caption(t, tr("已内置 HEIC、HEIF、AVIF 和 JPEG XL 解码器。只有少数编码变体需要 Windows 扩展。")))
             .child(caption(
                 t,
                 tr("在 Microsoft Store 查看兼容性和价格。安装后回到图片，按 F5 重试。"),

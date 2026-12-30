@@ -1153,6 +1153,7 @@ fn apply_config(
             key.split('.').next(),
             Some(
                 "custom_themes"
+                    | "paper_presets"
                     | "obsidian_default_migrated"
                     | "theme_before_mod"
                     | "extension_grants"
@@ -1190,6 +1191,18 @@ fn apply_config(
         next = serde_json::from_value(config)?;
     }
     let c = next.prefs(scope.as_deref());
+    // 只校验本次写入的引用；导入时暂缺的另一项不妨碍用户修复设置。
+    let paper = match key {
+        "paper_preset" => c.paper_preset,
+        "pictures.ground" | "pictures" => match c.pictures.ground {
+            config::PictureGround::Paper(id) => PaperChoice::Preset(id),
+            _ => PaperChoice::Original,
+        },
+        _ => PaperChoice::Original,
+    };
+    if let PaperChoice::Preset(id) = paper {
+        ensure!(next.has_paper(id), tr("找不到此纸面预设，暂用默认显示。"));
+    }
     ensure!(
         (0.85..=1.4).contains(&c.ui_font_scale)
             && (9.0..=48.).contains(&c.content_font_size)
@@ -1209,6 +1222,36 @@ fn apply_config(
         reload(cx);
     }
     cx.refresh_windows();
+    Ok(())
+}
+// 由设置真窗用例传入刚创建的自定义 ID，通过真实的插件设置路径验证保护边界。
+#[cfg(all(test, windows))]
+pub(crate) fn exercise_paper_access(
+    id: PaperId,
+    w: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    use serde_json::json;
+    let before = app(cx).config.clone();
+    let missing = PaperId::fresh();
+    for (key, value) in [
+        ("paper_presets", json!([])),
+        ("paper_preset", json!(missing)),
+        (
+            "pictures.ground",
+            json!(config::PictureGround::Paper(missing)),
+        ),
+    ] {
+        anyhow::ensure!(apply_config(key, value, w, cx).is_err());
+        anyhow::ensure!(app(cx).config == before);
+    }
+    apply_config(
+        "pictures.ground",
+        json!(config::PictureGround::Paper(id)),
+        w,
+        cx,
+    )?;
+    anyhow::ensure!(app(cx).config.pictures.ground == config::PictureGround::Paper(id));
     Ok(())
 }
 #[cfg(test)]

@@ -1,6 +1,17 @@
 //! 私密文档宿主。与扩展共享的只有 HWND/STA、事件转发和拒绝策略。
 //! 不注册消息接收器，不放开宿主对象、权限、弹窗、下载或真实目录映射。
 use super::*;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WebPaper([u32; 5]);
+impl WebPaper {
+    pub fn from_theme(t: crate::Theme) -> Option<Self> {
+        let p = t.reading?;
+        Some(Self(
+            [t.surface, t.ink, p.selection, t.accent, p.code]
+                .map(|c| crate::paper::packed(crate::paper::bytes(c))),
+        ))
+    }
+}
 #[cfg(test)]
 mod tests;
 use crate::{
@@ -27,6 +38,10 @@ struct Document {
     natural_width: Cell<Option<(u64, f64)>>,
     // 只通知独立文档配置的明暗偏好，不能用阅读器的深色纸替换网页默认白底。
     dark: Cell<bool>,
+    // 与文档 serial 分开：换色不算一次导航，也不得打乱打印可用性或样式关联提示。
+    paper: Cell<Option<WebPaper>>,
+    paper_revision: Cell<u64>,
+    paper_failed: Cell<bool>,
 }
 impl Drop for Document {
     fn drop(&mut self) {
@@ -80,6 +95,9 @@ impl DocumentPreview {
             probe_epoch: Default::default(),
             natural_width: Default::default(),
             dark: Cell::new(false),
+            paper: Default::default(),
+            paper_revision: Default::default(),
+            paper_failed: Default::default(),
         });
         let weak = Rc::downgrade(&doc);
         unsafe {
@@ -207,10 +225,14 @@ impl DocumentPreview {
                 .get()
                 .is_some_and(|k| k.0 == self.0.serial.get())
     }
-    pub fn sync(&self, zoom: f64, dark: bool) {
+    pub fn paper_failed(&self) -> bool {
+        self.0.paper_failed.get()
+    }
+    pub fn sync(&self, zoom: f64, dark: bool, paper: Option<WebPaper>) {
         let d = &self.0;
         let zoomed = d.zoom.replace(zoom) != zoom;
         let changed = d.dark.replace(dark) != dark;
+        let recolor = d.paper.replace(paper) != paper;
         if let Some(ctrl) = d.surface.controller.get() {
             d.surface.check(|| unsafe {
                 if zoomed {
@@ -219,6 +241,9 @@ impl DocumentPreview {
                 if changed {
                     // 原地触发媒体查询更新，不重新导航，保留滚动位置和表单输入。
                     d.apply_scheme(&ctrl.0);
+                }
+                if recolor || (changed && paper.is_some()) {
+                    d.apply_paper();
                 }
                 Ok(())
             });
@@ -530,7 +555,7 @@ impl Document {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(d), Some(a)) = (weak.upgrade(), args) {
-                        accelerator(&a, &d.surface.events, true, false)?;
+                        accelerator(&a, &d.surface.events, None)?;
                     }
                     Ok(())
                 })),
@@ -562,6 +587,50 @@ impl Document {
             )?;
         }
         Ok(())
+    }
+    fn apply_paper(self: &Rc<Self>) {
+        let Some(nav) = self
+            .surface
+            .navigation
+            .get()
+            .filter(|_| self.surface.ready.get())
+        else {
+            return;
+        };
+        let serial = self.serial.get();
+        let rev = self.paper_revision.get() + 1;
+        self.paper_revision.set(rev);
+        let args = self.paper.get().map(|p| p.0.map(|c| format!("#{c:06X}")));
+        let js = format!(
+            "({})({},{rev})",
+            include_str!("document/paper.js"),
+            serde_json::json!(args)
+        );
+        let weak = Rc::downgrade(self);
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |hr, raw| {
+            if let Some(d) = weak.upgrade()
+                && d.surface.navigation.get() == Some(nav)
+                && d.serial.get() == serial
+                && d.paper_revision.get() == rev
+            {
+                let failed = d.paper.get().is_some() && (hr.is_err() || raw != "true");
+                if d.paper_failed.replace(failed) != failed {
+                    let _ = d.surface.events.try_send(Event::Ready);
+                }
+            }
+            Ok(())
+        }));
+        if self
+            .web()
+            .and_then(|web| unsafe {
+                web.ExecuteScript(&HSTRING::from(js), &done)?;
+                Ok(())
+            })
+            .is_err()
+        {
+            self.paper_failed.set(true);
+            let _ = self.surface.events.try_send(Event::Ready);
+        }
     }
     fn apply(self: &Rc<Self>, hot: bool) -> Result<()> {
         let site = self.site.borrow();
@@ -605,6 +674,9 @@ impl Document {
                     {
                         if hr.is_ok() {
                             d.applied.set(serial);
+                            if d.paper.get().is_some() || d.paper_failed.get() {
+                                d.apply_paper();
+                            }
                         }
                         let _ = d
                             .surface

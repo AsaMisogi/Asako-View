@@ -210,6 +210,7 @@ fn background(ground: PictureGround) -> (&'static str, PictureGround) {
         Transparent | DarkTransparent => (tr("棋盘格"), White),
         White => (tr("浅底"), Black),
         Black => (tr("深底"), Theme),
+        Paper(_) => (tr("纸面"), Theme),
     }
 }
 
@@ -224,11 +225,11 @@ fn mounted_picture(image: Div, ground: Option<PictureGround>, paper: Theme) -> (
         };
         let backing = gpui::canvas(
             |_, _, _| (),
-            move |b, _, w, _| {
+            move |b, _, w, cx| {
                 let visible = b.intersect(&w.content_mask().bounds);
                 if visible.size.width > px(0.) && visible.size.height > px(0.) {
                     w.with_content_mask(Some(gpui::ContentMask { bounds: visible }), |w| {
-                        picture::paint_ground(ground, visible, w, paper);
+                        picture::paint_view_ground(ground, visible, w, paper, cx);
                     });
                 }
             },
@@ -577,7 +578,13 @@ impl Painter<'_> {
             .unwrap_or(width)
             .min(width);
         let mut asset = self.asset(
-            source(&file, &img.url, t),
+            if file.book_pages.contains(&at)
+                && let Some(p) = t.reading
+            {
+                source(&file, &img.url, t).page_image(p.key)
+            } else {
+                source(&file, &img.url, t)
+            },
             raw.clone(),
             file.buf.text().get(raw.clone()).unwrap_or(&img.url),
             sample,
@@ -878,6 +885,13 @@ fn images<'a>(blocks: &'a [Block], out: &mut Vec<(Range<usize>, &'a str)>) {
         }
     }
 }
+pub(crate) fn set_viewer_ground(id: TabId, ground: PictureGround, cx: &mut App) {
+    if let Some(v) = viewer(cx, id)
+        && matches!(v.asset.key.source.content, Content::External(..))
+    {
+        v.ground = ground;
+    }
+}
 fn viewer(cx: &mut App, id: TabId) -> Option<&mut Viewer> {
     tab_mut(cx, id).text_mut()?.reading.viewer.as_mut()
 }
@@ -1118,7 +1132,16 @@ impl WorkspaceWindow {
         let external = matches!(asset.key.source.content, Content::External(..));
         // 同一帧的纸色同时用于卡片和后台排版；换肤未完成时宁可显示进度，
         // 也不沿用上一张深色/浅色位图。外部图片的内容键不受背景按钮影响。
-        let paper = if external { t } else { t.media_paper() };
+        let paper = if external {
+            t
+        } else {
+            let reading = reading_theme(cx);
+            if reading.reading.is_some() {
+                reading
+            } else {
+                t.media_paper()
+            }
+        };
         let source = asset.key.source.on_paper(paper);
         let ground = v.ground;
         let turns = v.turns;
@@ -1331,36 +1354,52 @@ impl WorkspaceWindow {
         }
         if external {
             let (label, next) = background(ground);
-            btns = btns.child(
-                row()
-                    .id("viewer-background")
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("{} · {label}", tr("切换图片背景")))
-                    .tooltip(|_, cx| cx.new(|_| Tip::action(tr("切换图片背景"))).into())
-                    .h(px(30.))
-                    .flex_none()
-                    .gap_1()
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_size(ui_size(12.))
-                    .hover(move |d| d.bg(t.soft))
-                    .active(move |d| d.bg(t.line))
-                    .child(icon("ground", 15.).text_color(control_ink))
-                    .child(label)
+            btns = btns
+                .child(
+                    row()
+                        .id("viewer-background")
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("{} · {label}", tr("切换图片背景")))
+                        .tooltip(|_, cx| cx.new(|_| Tip::action(tr("切换图片背景"))).into())
+                        .h(px(30.))
+                        .flex_none()
+                        .gap_1()
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(ui_size(12.))
+                        .hover(move |d| d.bg(t.soft))
+                        .active(move |d| d.bg(t.line))
+                        .child(icon("ground", 15.).text_color(control_ink))
+                        .child(label)
+                        .map(|button| {
+                            // 只给真窗测试留下按钮中心，不能靠直接赋值代替实际点击。
+                            #[cfg(all(test, windows))]
+                            let button = button.relative().child(tests::probe(false));
+                            button
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(v) = viewer(cx, id) {
+                                v.ground = next;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    tool(
+                        "▾",
+                        matches!(ground, PictureGround::Paper(_)),
+                        cx,
+                        move |v, w, cx| v.local_ground_menu(true, ground, w, cx),
+                    )
                     .map(|button| {
-                        // 只给真窗测试留下按钮中心，不能靠直接赋值代替实际点击。
                         #[cfg(all(test, windows))]
-                        let button = button.relative().child(tests::probe());
+                        let button = button.relative().child(tests::probe(true));
                         button
                     })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if let Some(v) = viewer(cx, id) {
-                            v.ground = next;
-                            cx.notify();
-                        }
-                    })),
-            );
+                    .aria_label(tr("纸面颜色预设"))
+                    .tooltip(|_, cx| cx.new(|_| Tip::text(tr("纸面颜色预设").to_owned())).into()),
+                );
         }
         for (i, (label, key)) in [
             ("‹", "left"),

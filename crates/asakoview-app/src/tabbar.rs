@@ -694,7 +694,7 @@ impl WorkspaceWindow {
             );
         }
         if budget >= 124. {
-            let collapsed = prefs(cx).bars_collapsed;
+            let collapsed = self.bars_collapsed(cx);
             bar = bar.child(
                 self.button_in(
                     anim::IconId("tab", "bars", 0),

@@ -88,6 +88,8 @@ pub struct Flow {
     pub pending: Option<gpui::Task<()>>,
     pub reveal: bool,
     pub reveal_retries: u8,
+    /// 搜索首帧测量结束后才向上滚出上下文，不用负的列表锚点。
+    pub reveal_context: bool,
     /// 闪烁只在当前窗口有插入点时唤醒；输入与移动都从亮相位重新开始。
     pub blink_start: Instant,
     pub blink_timer: Option<gpui::Task<()>>,
@@ -125,6 +127,7 @@ impl Default for Flow {
             pending: None,
             reveal: false,
             reveal_retries: 0,
+            reveal_context: false,
             blink_start: Instant::now(),
             blink_timer: None,
             metrics: Default::default(),
@@ -185,6 +188,10 @@ impl Flow {
         self.search_generation = self.search_generation.wrapping_add(1);
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.reveal_context {
+            self.reveal = false;
+            self.reveal_context = false;
+        }
         self.hits.clear();
         self.hit_items.clear();
         self.pending = None;

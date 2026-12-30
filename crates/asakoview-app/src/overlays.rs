@@ -6,6 +6,7 @@ mod components_page;
 #[path = "tabbar/context.rs"]
 pub(crate) mod context;
 pub(crate) mod market_page;
+pub(crate) mod papers;
 mod settings;
 pub(crate) mod studio;
 pub(crate) mod workbench;
@@ -514,13 +515,13 @@ impl WorkspaceWindow {
             .p(px(6.))
             .child(list)
             .when(
-                self.nav.reading().is_some() && self.supports(Cmd::Invert, cx),
+                self.nav.reading().is_some() && self.supports(Cmd::PaperMenu, cx),
                 |d| {
                     d.child(divider(t).mt(px(5.))).child(
-                        setting(tr("夜间纸面反色"))
+                        setting(tr("纸面颜色"))
                             .px(px(10.))
                             .h(px(40.))
-                            .child(self.switch(true, Cmd::Invert, c.dark_invert, cx)),
+                            .child(self.paper_shortcut(true, cx)),
                     )
                 },
             )
@@ -970,7 +971,7 @@ impl WorkspaceWindow {
             Cmd::Wrap => "source_word_wrap",
             Cmd::LineNumbers => "reading_line_numbers",
             Cmd::MarkdownLimitImages => "markdown_limit_images",
-            Cmd::Invert => "dark_invert",
+
             _ => "",
         };
         row()
@@ -1422,13 +1423,13 @@ impl WorkspaceWindow {
                     .child(gap),
             );
         }
-        if caps.paper_invert {
+        if caps.paper_colors {
             body = body.child(
-                setting(tr("夜间反色"))
+                setting(tr("纸面颜色"))
                     .px(px(8.))
                     .flex_none()
                     .h(px(34.))
-                    .child(self.switch(true, Invert, c.dark_invert, cx)),
+                    .child(self.paper_shortcut(true, cx)),
             );
         }
         if caps.canvas_zoom {
@@ -1700,7 +1701,7 @@ impl WorkspaceWindow {
                 "customize toolbar menu",
                 "",
             ),
-            (Invert, tr("切换夜间纸面"), "night invert", ""),
+            (ManagePaper(false), tr("管理纸面预设…"), "paper presets", ""),
             (Seam, tr("切换无缝拼接"), "gap seamless", ""),
         ];
         // 分栏命令是窗口操作，空白主页也必须能退出、换向或移到另一栏。
@@ -1867,6 +1868,23 @@ impl WorkspaceWindow {
             .filter(|(cmd, ..)| self.supports(*cmd, cx))
             .map(|(cmd, label, tag, key)| (cmd, label.to_string(), tag, key))
             .collect();
+        if self.supports(PaperMenu, cx) {
+            let tag = "paper 纸面 紙面 用紙";
+            items.push((
+                SetPaper(PaperChoice::Original),
+                tr("原始显示").to_owned(),
+                tag,
+                "",
+            ));
+            for p in app(cx).config.papers() {
+                items.push((
+                    SetPaper(PaperChoice::Preset(p.id)),
+                    format!("{} · {}", tr("纸面"), paper::name(&p)),
+                    tag,
+                    "",
+                ));
+            }
+        }
         for t in &app(cx).mods.themes {
             items.push((
                 theme_command(&t.id, cx),

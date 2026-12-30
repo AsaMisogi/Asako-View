@@ -837,3 +837,127 @@ fn cancel_after_staging_removes_whole_group() -> Result<()> {
     assert_eq!(fs::read_dir(root)?.count(), 0);
     Ok(())
 }
+
+// 屏幕与输出使用同一个引擎、同一个文档句柄。先消费有色页面，再走生产导出和
+// 独立打印副本；比较回读像素，不比较 PDF 时间戳或压缩流。
+#[test]
+fn paper_screen_never_enters_export_or_print() -> Result<()> {
+    use crate::{AppConfig, PaperChoice, PaperId, PaperKey};
+    use asakoview_core::{config::PictureGround, tile::*, viewport::Rotation};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let engine = PdfEngine::new()?;
+    let png = dir.join("透明.png");
+    RgbaImage::from_fn(40, 24, |x, y| {
+        if x < 20 {
+            Rgba([255, 255, 255, 255])
+        } else {
+            Rgba([15, 44, 198, y as u8 * 10])
+        }
+    })
+    .save(&png)?;
+    let pdf = output(
+        flow("# 阅读测试\n\n春天来了。 Paper.", RichViewKind::Markdown),
+        &options(Pdf),
+        dir,
+        "source",
+    )?;
+    let src = engine.open(pdf).recv_blocking()??;
+    let fixed = || {
+        Document::Fixed(Pinned {
+            engine: engine.clone(),
+            id: src.id,
+            draft: None,
+            layer: None,
+            marks: vec![],
+            deck: None,
+        })
+    };
+    let scan = output(
+        fixed(),
+        &Options {
+            dpi: 96,
+            ..options(Scan)
+        },
+        dir,
+        "scan",
+    )?;
+    let scanned = engine.open(scan).recv_blocking()??;
+    ensure!(
+        engine
+            .page_text(scanned.id, 0)
+            .recv_blocking()??
+            .text()
+            .is_empty()
+    );
+    let mut original = None;
+    let mut c = AppConfig::default();
+    for (i, choice) in [
+        PaperChoice::Original,
+        PaperChoice::Preset(PaperId::Green),
+        PaperChoice::Preset(PaperId::Dark),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        c.set_leaf(None, "paper_preset", choice)?;
+        if let PaperChoice::Preset(id) = choice {
+            c.set_leaf(None, "pictures.ground", PictureGround::Paper(id))?;
+        }
+        let key = PaperKey::resolve(&c, &c);
+        for document in [src.id, scanned.id] {
+            let request = RasterKey {
+                document,
+                page: 0,
+                rotation: Rotation::R0,
+                layer: Layer::Base { long_edge: 720 },
+            };
+            let r = engine
+                .render(
+                    request,
+                    Priority::VisibleBase,
+                    ViewportClock::default().current(),
+                )
+                .recv_blocking()??;
+            let view = crate::app_state::convert(r, key)?;
+            let expected = match choice {
+                PaperChoice::Original => [255; 4],
+                PaperChoice::Preset(PaperId::Green) => [199, 227, 210, 255],
+                _ => [36, 29, 26, 255],
+            };
+            ensure!(view.as_bytes(0).unwrap()[..4] == expected);
+        }
+        let (copy, _) = engine.print_copy(src.id).recv_blocking()??.unwrap();
+        let print = engine.print_page(copy, 0, (640, 800)).recv_blocking()??;
+        engine.close(copy).recv_blocking()??;
+        let export = output(fixed(), &options(Pdf), dir, &format!("doc{i}"))?;
+        let saved = engine.open(export).recv_blocking()??;
+        let saved_print = engine
+            .print_page(saved.id, 0, (640, 800))
+            .recv_blocking()??;
+        engine.close(saved.id).recv_blocking()??;
+        let image = output(
+            photo(&png),
+            &Options {
+                codec: Codec::Png,
+                ..options(Image)
+            },
+            dir,
+            &format!("img{i}"),
+        )?;
+        let output = (
+            print.bgra,
+            saved_print.bgra,
+            image::open(image)?.into_rgba8(),
+        );
+        if let Some(expected) = &original {
+            ensure!(&output == expected, "{choice:?} 改变了输出像素");
+        } else {
+            original = Some(output);
+        }
+    }
+    for id in [src.id, scanned.id] {
+        engine.close(id).recv_blocking()??;
+    }
+    Ok(())
+}

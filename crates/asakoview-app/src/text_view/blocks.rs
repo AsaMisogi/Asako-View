@@ -196,15 +196,17 @@ impl Painter<'_> {
                     .child(self.toggle(b, open, title).text_color(color)),
             );
         }
-        card.when(callout.is_some(), |d| d.bg(mix(t.surface, color, 0.078)))
-            .border_color(mix(
-                t.surface,
-                color,
-                if callout.is_some() { 0.23 } else { 0.5 },
-            ))
-            .when(open, |d| {
-                d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
-            })
+        card.when(callout.is_some(), |d| {
+            d.bg(t.reading.map_or(mix(t.surface, color, 0.078), |p| p.stripe))
+        })
+        .border_color(mix(
+            t.surface,
+            color,
+            if callout.is_some() { 0.23 } else { 0.5 },
+        ))
+        .when(open, |d| {
+            d.children(blocks.iter().map(|b| self.block(b, width - 33., file)))
+        })
     }
     pub(super) fn definition(
         &self,
@@ -467,7 +469,9 @@ impl Painter<'_> {
             .when(i == 0, |d| d.bg(mix(t.chrome, t.accent, 0.09)))
             .when(i > 0, |d| d.border_t_1().border_color(t.line))
             .when(i > 0 && i % 2 == 0, |d| {
-                d.bg(mix(t.surface, t.chrome, 0.55))
+                d.bg(t
+                    .reading
+                    .map_or(mix(t.surface, t.chrome, 0.55), |p| p.stripe))
             })
             .children(r.iter().zip(widths).enumerate().map(|(j, (cell, &w))| {
                 let align = match alignment.get(j) {

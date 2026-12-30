@@ -286,6 +286,7 @@ impl WorkspaceWindow {
                     .child(paper),
             )
             .child(bar);
+        let t = reading_theme(cx);
         if reader.open && !has {
             return content.child(
                 div()
@@ -306,13 +307,19 @@ impl WorkspaceWindow {
             } = reader.selection;
             let range = a.min(b)..a.max(b);
             let selected = p == page && a != b && notes.get(range.clone()).is_some();
-            let text = StyledText::new(notes.clone()).with_highlights(selected.then_some((
-                range,
-                HighlightStyle {
-                    background_color: Some(mix(t.surface, t.accent, 0.28).into()),
-                    ..Default::default()
-                },
-            )));
+            let text = StyledText::new(notes.clone()).with_highlights(
+                selected.then_some((
+                    range,
+                    HighlightStyle {
+                        background_color: Some(
+                            t.reading
+                                .map_or(mix(t.surface, t.accent, 0.28), |p| p.selection)
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                )),
+            );
             let layout = text.layout().clone();
             let hit = move |pt| layout.index_for_position(pt).unwrap_or_else(|i| i);
             content = content.child(

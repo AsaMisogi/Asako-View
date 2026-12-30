@@ -97,9 +97,12 @@ impl Hsv {
 }
 
 impl WorkspaceWindow {
-    // 两处色盘互斥，拖动只送到打开的那一处。共用同一套捕获逻辑，拖出色面也能到达纯黑或纯白。
+    // 主题、纸面及画笔三处色盘互斥，拖动只送到打开的那一处。共用同一套捕获逻辑，拖出色面也能到达纯黑或纯白。
     fn picking(&self, hue: bool) -> bool {
-        self.brush.as_ref().is_some_and(|d| d.dragging == Some(hue))
+        self.paper_draft
+            .as_ref()
+            .is_some_and(|d| d.dragging == Some(hue))
+            || self.brush.as_ref().is_some_and(|d| d.dragging == Some(hue))
             || self
                 .studio
                 .as_ref()
@@ -115,6 +118,12 @@ impl WorkspaceWindow {
     ) {
         let x = ((point.x - b.left()) / b.size.width).clamp(0., 1.);
         let y = ((point.y - b.top()) / b.size.height).clamp(0., 1.);
+        if let Some(d) = &mut self.paper_draft {
+            self.scroll_motion = None;
+            d.pick(hue, x, y, start);
+            cx.notify();
+            return;
+        }
         if self.brush.is_some() {
             return self.pick_brush(hue, x, y, start, cx);
         }
@@ -172,6 +181,9 @@ impl WorkspaceWindow {
                     {
                         let _ = view.update(cx, |v, cx| {
                             v.pick(hue, b, e.position, false, cx);
+                            if let Some(d) = &mut v.paper_draft {
+                                d.dragging = None;
+                            }
                             if let Some(d) = &mut v.studio {
                                 d.dragging = None;
                             }
@@ -225,6 +237,9 @@ impl WorkspaceWindow {
                     .hover(move |s| s.border_color(t.ink))
                     .tooltip(move |_, cx| cx.new(|_| Tip::text(hex(color))).into())
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(d) = &mut v.paper_draft {
+                            d.dragging = None;
+                        }
                         if let Some(d) = &mut v.studio {
                             d.checkpoint = true;
                             d.change(color);

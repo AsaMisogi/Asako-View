@@ -51,6 +51,7 @@ impl Flow {
     pub fn brake(&mut self) {
         self.motion = Default::default();
         self.jump = None;
+        self.reveal_context = false;
         self.fraction = None;
     }
     pub(crate) fn pan_x(&mut self, dx: Pixels) {
@@ -135,12 +136,19 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let Some(f) = tab_mut(cx, id).flow_mut() else {
+        // 用户滚动的优先级高于未完成的定位，包括 PDF 文字页仍在异步取字时。
+        let entry = tab_mut(cx, id);
+        if let Some(s) = entry.pdf_mut() {
+            s.source.target = None;
+        }
+        let Some(f) = entry.flow_mut() else {
             return;
         };
         f.jump = None;
         f.fraction = None;
         f.reveal = false;
+        f.reveal_context = false;
+        f.reveal_retries = 0;
         if e.modifiers.control {
             f.brake();
             self.act(Cmd::Scale(power.clamp(-0.6, 0.6).exp()), w, cx);

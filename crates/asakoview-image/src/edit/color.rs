@@ -100,7 +100,7 @@ pub fn color_info(rgba: [u8; 4]) -> ColorInfo {
 }
 
 // 线性 sRGB → LMS → OKLab；锚点只转换一次，最近邻比较平方距离。
-fn oklab(rgb: [u8; 3]) -> [f64; 3] {
+pub fn oklab(rgb: [u8; 3]) -> [f64; 3] {
     let [r, g, b] = rgb.map(|i| {
         let x = i as f64 / 255.;
         if x <= 0.04045 {

@@ -104,6 +104,8 @@ pub struct WorkspaceState {
     baseline: Option<Arc<Snapshot>>,
     #[serde(skip)]
     legacy: bool,
+    #[serde(skip)]
+    legacy_missing_paper: bool,
     /// 仅用于旧接口：返回 &mut 之前无法知道调用者会写什么，首次读取时才
     /// 物化最新视图。只读缓存随配置快照共享，下一次写入即失效。
     #[serde(skip)]
@@ -360,7 +362,7 @@ struct WorkspaceData {
     #[serde(default)]
     overrides: Option<WindowPatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    prefs: Option<WindowPrefs>,
+    prefs: Option<Value>,
 }
 
 impl Serialize for Workspace {
@@ -384,6 +386,18 @@ impl<'de> Deserialize<'de> for Workspace {
         if !legacy && (data.prefs.is_some() || data.id.trim().is_empty()) {
             return Err(D::Error::custom("工作区格式混用或缺少 ID"));
         }
+        if let Some(patch) = &mut data.overrides
+            && let Some(old) = patch.fields.remove("dark_invert")
+            && !patch.fields.contains_key("paper_preset")
+        {
+            let old = old
+                .as_bool()
+                .ok_or_else(|| D::Error::custom("纸面开关应为布尔值"))?;
+            patch.fields.insert(
+                "paper_preset".into(),
+                Value::String(PaperChoice::from(old).into()),
+            );
+        }
         if !data.independent_appearance
             && let Some(patch) = &mut data.overrides
             && let Some(id) = patch.fields.get("theme_id").and_then(Value::as_str)
@@ -394,8 +408,18 @@ impl<'de> Deserialize<'de> for Workspace {
                 .unwrap_or_else(|| Value::Array(vec![]));
             patch.fields.insert("dark_mode".into(), mode);
         }
+        // v1 缺字段要继承实际导入目标，不能在尚未知道母版时固定成 Original。
+        let legacy_missing_paper = legacy
+            && data
+                .prefs
+                .as_ref()
+                .is_none_or(|p| p.get("paper_preset").is_none() && p.get("dark_invert").is_none());
         let mut prefs = if legacy {
-            data.prefs.unwrap_or_else(WindowPrefs::workspace)
+            data.prefs
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(D::Error::custom)?
+                .unwrap_or_else(WindowPrefs::workspace)
         } else {
             WindowPrefs::default()
         };
@@ -414,6 +438,7 @@ impl<'de> Deserialize<'de> for Workspace {
             overrides: data.overrides.unwrap_or_default(),
             baseline: None,
             legacy,
+            legacy_missing_paper,
             ..Default::default()
         };
         Ok(Self {
@@ -487,6 +512,9 @@ impl Workspace {
             self.prefs.pictures.zoom_mode_scope = ordinary.pictures.zoom_mode_scope;
             self.prefs.markdown_limit_images = ordinary.markdown_limit_images;
             self.prefs.ebook_engine = ordinary.ebook_engine;
+            if self.legacy_missing_paper {
+                self.prefs.paper_preset = ordinary.paper_preset;
+            }
             self.prefs.workbench.clone_from(&ordinary.workbench);
             let old = Snapshot::read(&self.prefs)?;
             let parent = Snapshot::read(ordinary)?;
@@ -587,6 +615,7 @@ impl AppConfig {
         }) {
             self.last_window_bounds = None;
         }
+        self.validate_papers()?;
         let mut families = BTreeSet::new();
         for family in &self.custom_themes {
             ensure!(

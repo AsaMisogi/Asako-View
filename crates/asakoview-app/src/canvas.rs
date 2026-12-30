@@ -80,10 +80,15 @@ fn device_bounds(
         size(px(width as f32 / dpi), px(height as f32 / dpi)),
     )
 }
-pub fn thumbnail(s: &DocumentSession, page: usize, night: bool) -> Key {
-    thumbnail_for(&s.layout, s.meta.id, page, night)
+pub fn thumbnail(s: &DocumentSession, page: usize, variant: PaperKey) -> Key {
+    thumbnail_for(&s.layout, s.meta.id, page, variant)
 }
-fn thumbnail_for(layout: &ContinuousLayout, document: DocumentId, page: usize, night: bool) -> Key {
+fn thumbnail_for(
+    layout: &ContinuousLayout,
+    document: DocumentId,
+    page: usize,
+    variant: PaperKey,
+) -> Key {
     let size = layout.size(page);
     let long_edge = (220. * (size.height / size.width).max(1.))
         .round()
@@ -95,7 +100,7 @@ fn thumbnail_for(layout: &ContinuousLayout, document: DocumentId, page: usize, n
             rotation: layout.rotation(page),
             layer: Layer::Base { long_edge },
         },
-        night,
+        variant,
     )
 }
 impl DocumentSession {
@@ -478,7 +483,7 @@ impl DocumentSession {
             long_edge: base_edge(zoom, physical, self.base_edges.get(&page).copied()),
         }
     }
-    fn layers(&self, v: &ViewportState, night: bool) -> Vec<(Key, TextRect)> {
+    fn layers(&self, v: &ViewportState, variant: PaperKey) -> Vec<(Key, TextRect)> {
         let (w, h, dpi) = self.dimensions;
         let z = v.zoom();
         let mut layers = vec![];
@@ -491,7 +496,7 @@ impl DocumentSession {
                 rotation: self.layout.rotation(page),
                 layer: self.base(page, z),
             };
-            layers.push((Key(key, night), r));
+            layers.push((Key(key, variant), r));
             let visible = TextRect {
                 x: -r.x / z,
                 y: -r.y / z,
@@ -506,7 +511,7 @@ impl DocumentSession {
                 let layer = Layer::Detail(tile);
                 if let Some(region) = layer.region(size) {
                     layers.push((
-                        Key(RasterKey { layer, ..key }, night),
+                        Key(RasterKey { layer, ..key }, variant),
                         detail_rect(r, region, z),
                     ));
                 }
@@ -520,7 +525,7 @@ impl DocumentSession {
         &self,
         v: &ViewportState,
         visible: &[(Key, TextRect)],
-        night: bool,
+        variant: PaperKey,
     ) -> Vec<(Key, Priority)> {
         let (w, h, _) = self.dimensions;
         let distance = |r: &TextRect| {
@@ -547,7 +552,7 @@ impl DocumentSession {
         // 抓手帧和实际输入仅相差一次采样，不为它再算一套缩放落点。
         let landing_needed = self.motion.is_some() && *v != self.view;
         if landing_needed {
-            let mut landing = self.layers(&self.view, night);
+            let mut landing = self.layers(&self.view, variant);
             landing.sort_unstable_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)));
             keys.extend(landing.into_iter().map(|(k, _)| (k, Priority::Landing)));
         }
@@ -570,7 +575,7 @@ impl DocumentSession {
                         rotation: self.layout.rotation(page),
                         layer: self.base(page, self.view.zoom()),
                     };
-                    keys.push((Key(key, night), Priority::Prefetch));
+                    keys.push((Key(key, variant), Priority::Prefetch));
                 }
             }
             if !landing_needed {
@@ -581,12 +586,17 @@ impl DocumentSession {
             self.thumb_range
                 .clone()
                 .chain(self.rail_range.clone())
-                .map(|page| (thumbnail(self, page, night), Priority::Thumbnail)),
+                .map(|page| (thumbnail(self, page, variant), Priority::Thumbnail)),
         );
         keys
     }
     /// 先把原页字框变换到旋转后的逻辑页，再乘倍率。搜索和划词共用这一条路径。
-    fn highlights(&self, v: &ViewportState, notes: &annotations::Notes) -> Vec<(TextRect, u32)> {
+    fn highlights(
+        &self,
+        v: &ViewportState,
+        notes: &annotations::Notes,
+        variant: PaperKey,
+    ) -> Vec<(TextRect, u32)> {
         let mut result = vec![];
         let pages = self.pages(v);
         let mut add = |page: usize, r: TextRect, color| {
@@ -608,6 +618,25 @@ impl DocumentSession {
         if self.capabilities().canvas_annotations {
             annotations::paint_marks(notes.list(&self.meta), pages.clone(), v.zoom(), &mut add);
         }
+        // 中灰纸或低对比度手填墨色可能无法再叠色。仅将搜索、选择改成下划线，
+        // 不改变已加入的原生批注，也不在文字上覆盖不透明的矩形。
+        let mut highlight = |page: usize, mut r: TextRect, mut color: u32| {
+            if color & 255 < 12
+                && let PaperKey::Map { paper, .. } = variant
+            {
+                let bg = rgb(paper::packed(paper));
+                let line = readable(rgb(color >> 8), bg);
+                r.y += r.height * 0.92;
+                r.height *= 0.08;
+                color = (paper::packed(paper::bytes(line)) << 8) | 255;
+            }
+            add(page, r, color);
+        };
+        let (normal, current, selection) = (
+            variant.overlay(0xf5c84c65),
+            variant.overlay(0xf587407f),
+            variant.overlay(0x68b2e85e),
+        );
         let hits = &self.search.hits;
         let start = hits.partition_point(|hit| hit.page < pages.start);
         for (i, hit) in hits
@@ -617,13 +646,13 @@ impl DocumentSession {
             .take_while(|(_, m)| m.page < pages.end)
         {
             for r in &hit.rects {
-                add(
+                highlight(
                     hit.page,
                     *r,
                     if i == self.search.index {
-                        0xf587407f
+                        current
                     } else {
-                        0xf5c84c65
+                        normal
                     },
                 );
             }
@@ -632,7 +661,7 @@ impl DocumentSession {
             && pages.contains(page)
         {
             for &r in &self.selection.lines {
-                add(*page, r, 0x68b2e85e);
+                highlight(*page, r, selection);
             }
         }
         result
@@ -707,7 +736,7 @@ impl Relay {
 /// 当前页的准确纸面，不得把上一页文字或相反滤镜临时拼在新标注下面。
 fn paint(
     id: TabId,
-    layers: Vec<(Key, TextRect)>,
+    layers: (PaperKey, Vec<(Key, TextRect)>),
     v: &ViewportState,
     progress: bool,
     area: Bounds<Pixels>,
@@ -717,24 +746,18 @@ fn paint(
     let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::pdf) else {
         return;
     };
-    let night = !app(cx).notes.edits.contains_key(&s.meta.id)
-        && s.capabilities().paper_invert
-        && window_prefs(w, cx).dark_invert;
+    let (variant, layers) = layers;
     let framed = window_prefs(w, cx).page_gap > 0.;
     let outline = if gpui::Hsla::from(colors(cx, window_prefs(w, cx)).canvas).l < 0.5 {
         rgba(0xffffff58)
     } else {
         rgba(0x252a354d)
     };
-    let highlights = s.highlights(v, &app(cx).notes);
+    let highlights = s.highlights(v, &app(cx).notes, variant);
     dispatch(cx);
     #[cfg(feature = "smoke")]
     let test = app(cx).isolated();
-    let paper = if night {
-        rgb(0x1d2025)
-    } else {
-        colors(cx, window_prefs(w, cx)).surface
-    };
+    let paper = variant.background(colors(cx, window_prefs(w, cx)).surface);
     let a = state(cx);
     let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
     let cache = &mut a.cache.lru;
@@ -808,7 +831,7 @@ fn paint(
             }
             w.paint_quad(fill(b, paper));
             // 先借同页相邻档，再退到侧栏缩略图。只替换图层，严守文档、页、旋转和滤镜。
-            let thumb = thumbnail_for(&s.layout, key.0.document, page, night);
+            let thumb = thumbnail_for(&s.layout, key.0.document, page, variant);
             let old = relay_base(
                 |k| cache.contains(k),
                 key,
@@ -839,7 +862,7 @@ fn paint(
                     .copied()
                     .filter(|k| {
                         k.0.document == key.0.document
-                            && k.1 == night
+                            && k.1 == variant
                             && pages.contains(&k.0.page)
                             && matches!(k.0.layer, Layer::Detail(_))
                     })
@@ -968,9 +991,7 @@ impl WorkspaceWindow {
                     {
                         let eye = display.clone();
                         move |_, w, cx| {
-                            let night = !app(cx).notes.edits.contains_key(&doc(cx, id).meta.id)
-                                && doc(cx, id).capabilities().paper_invert
-                                && window_prefs(w, cx).dark_invert;
+                            let variant = PaperKey::page(doc(cx, id), window_prefs(w, cx), cx);
                             let s = edit(cx, id);
                             let target = s.view.zoom();
                             if s.meta.kind == DocumentKind::Pdf
@@ -982,12 +1003,12 @@ impl WorkspaceWindow {
                                 // 直接捏合或拖动窗口没有滚轮追随动画，停手后也要交付精确帧。
                                 w.request_animation_frame();
                             }
-                            let layers = s.layers(&eye, night);
+                            let layers = s.layers(&eye, variant);
                             // 平移时页面坐标每帧变化，所需贴图却常常相同。比较包括优先级和
                             // 顺序，保证翻页、变焦、预取方向变化时仍会及时调整后台队列。
-                            let plan = s.demand(&eye, &layers, night);
+                            let plan = s.demand(&eye, &layers, variant);
                             if plan == s.plan {
-                                return layers;
+                                return (variant, layers);
                             }
                             s.plan = plan;
                             s.base_edges.clear();
@@ -1004,7 +1025,7 @@ impl WorkspaceWindow {
                                 s.base_edges.insert(page, edge);
                             }
                             state(cx).cache.dirty = true;
-                            layers
+                            (variant, layers)
                         }
                     },
                     move |b, layers, w, cx| paint(id, layers, &display, progress, b, w, cx),
@@ -1411,11 +1432,12 @@ mod tests {
                     } else {
                         assert!(mid.is_some());
                     }
-                    let marks = s.highlights(&s.view, &annotations::Notes::default());
+                    let marks =
+                        s.highlights(&s.view, &annotations::Notes::default(), PaperKey::Original);
                     assert_eq!(marks.len(), 1);
                     assert_eq!(s.hit_page(marks[0].0.x, marks[0].0.y), Some(41));
                     assert!(
-                        s.layers(&s.view, false)
+                        s.layers(&s.view, PaperKey::Original)
                             .iter()
                             .all(|(k, _)| (40..42).contains(&k.0.page))
                     );
@@ -1521,11 +1543,11 @@ mod tests {
         let eye = s.frame(Instant::now());
         assert_eq!(s.current_at(&eye), 40);
         assert_eq!(s.current(), 41);
-        let layers = s.layers(&eye, false);
+        let layers = s.layers(&eye, PaperKey::Original);
         assert_eq!(layers[0].1, relative(&s.layout, 40, &eye));
         s.thumb_range = 38..42;
         s.rail_range = 40..46;
-        let demand = s.demand(&eye, &layers, false);
+        let demand = s.demand(&eye, &layers, PaperKey::Original);
         assert_eq!(demand[0].1, Priority::VisibleBase);
         assert_eq!(demand[0].0.0.page, 40);
         assert!(
@@ -1561,29 +1583,41 @@ mod tests {
     #[test]
     fn base_relay_prefers_neighbors_and_keeps_the_page_identity() {
         let s = test_session();
-        let thumb = thumbnail(&s, 0, true);
-        let base = |layer| Key(RasterKey { layer, ..thumb.0 }, true);
+        let thumb = thumbnail(
+            &s,
+            0,
+            PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
+        );
+        let base = |layer| {
+            Key(
+                RasterKey { layer, ..thumb.0 },
+                PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
+            )
+        };
         let wanted = base(Layer::Base { long_edge: 720 });
         let sharp = base(Layer::DeviceBase(Level::device(0.91)));
         let fixed = base(Layer::Base { long_edge: 864 });
         let invalid = [
             thumb,
             wanted,
-            Key(sharp.0, false),
-            Key(RasterKey { page: 1, ..sharp.0 }, true),
+            Key(sharp.0, PaperKey::Original),
+            Key(
+                RasterKey { page: 1, ..sharp.0 },
+                PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
+            ),
             Key(
                 RasterKey {
                     rotation: Rotation::R90,
                     ..sharp.0
                 },
-                true,
+                PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
             ),
             Key(
                 RasterKey {
                     document: DocumentId(9),
                     ..sharp.0
                 },
-                true,
+                PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
             ),
         ];
         let size = s.layout.size(0);
@@ -1605,7 +1639,7 @@ mod tests {
             for z in [0.9, 1., 1.125, 1.5, 2., 2.73, 3., 4.] {
                 s.zoom(z);
                 let scale = z * dpi;
-                let layers = s.layers(&s.view, false);
+                let layers = s.layers(&s.view, PaperKey::Original);
                 let size = s.layout.size(40);
                 let pixels = |layer: Layer| {
                     let r = layer.region(size).unwrap();
@@ -1696,7 +1730,7 @@ mod tests {
                         col,
                     }),
                 },
-                false,
+                PaperKey::Original,
             )
         };
         let missing = tile(4., 1);
@@ -1704,21 +1738,24 @@ mod tests {
         let k = tile(2.5, 0);
         let neighbor = tile(2.5, 1);
         let invalid = [
-            Key(k.0, true),
-            Key(RasterKey { page: 41, ..k.0 }, false),
+            Key(
+                k.0,
+                PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap()),
+            ),
+            Key(RasterKey { page: 41, ..k.0 }, PaperKey::Original),
             Key(
                 RasterKey {
                     document: DocumentId(7),
                     ..k.0
                 },
-                false,
+                PaperKey::Original,
             ),
             Key(
                 RasterKey {
                     rotation: Rotation::R90,
                     ..k.0
                 },
-                false,
+                PaperKey::Original,
             ),
             tile(2.5, 2),
         ];

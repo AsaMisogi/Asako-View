@@ -518,7 +518,7 @@ fn real_kindle_containers() -> Result<()> {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let (md, _) = read(&file, tmp.path())?;
+        let (md, _, _) = read(&file, tmp.path())?;
         assert!(md.contains("潮声") && md.contains("尾声"));
         assert!(md.contains("最后一朵浪花"));
         assert_eq!(md.matches("清晨，海潮拍岸。").count(), 4000);
@@ -594,5 +594,247 @@ fn large_epub_native_search() -> Result<()> {
         path.metadata()?.len(),
         start.elapsed()
     );
+    Ok(())
+}
+
+/// 用户样本只读。固定最长段起的 52 字折行、2320 px 视口，和 R3 模型用同一组坐标。
+#[test]
+#[ignore = "本地 ASAKO_TEST_EPUB；仅输出规模与耗时"]
+fn sample_native_projection() -> Result<()> {
+    use asakoview_text::buffer::MatchIndex;
+    use std::{hint::black_box, sync::atomic::AtomicBool, time::Instant};
+    let cache = tempfile::tempdir()?;
+    let t = Instant::now();
+    let f = TextFile::book(
+        std::env::var_os("ASAKO_TEST_EPUB").unwrap().into(),
+        cache.path(),
+    )?;
+    let raw = f.buf.text();
+    let blocks = &f.preview.md.as_ref().unwrap().blocks;
+    eprintln!(
+        "load={:?} bytes={} chars={} lines={} blocks={}",
+        t.elapsed(),
+        raw.len(),
+        raw.chars().count(),
+        f.buf.line_count(),
+        blocks.len()
+    );
+    assert_eq!(
+        (raw.len(), f.buf.line_count(), blocks.len()),
+        (22056870, 292246, 147349)
+    );
+    let t = Instant::now();
+    for _ in 0..10 {
+        black_box((
+            blocks
+                .iter()
+                .map(|b| b.source_range.start)
+                .collect::<Vec<_>>(),
+            raw.to_owned(),
+        ));
+    }
+    eprintln!(
+        "snapshot={:?} bytes={}",
+        t.elapsed() / 10,
+        raw.len() + blocks.len() * size_of::<usize>()
+    );
+    let t = Instant::now();
+    for _ in 0..10000 {
+        black_box((f.preview.block_starts.clone(), f.buf.snapshot()));
+    }
+    eprintln!("shared={:?}", t.elapsed() / 10000);
+    let mut frame = vec![];
+    let mut y = 0.;
+    for b in &blocks[70553..] {
+        if y >= 2320. {
+            break;
+        }
+        let start = b.source_range.start;
+        let end = start + raw[b.source_range.clone()].trim_end().len();
+        let mut rows = vec![];
+        let mut x = start;
+        while y < 2320. && x < end {
+            let next = raw[x..end]
+                .char_indices()
+                .nth(52)
+                .map_or(end, |(n, _)| x + n);
+            rows.push(x..next);
+            x = next;
+            y += 26.;
+        }
+        frame.push((start..end, rows));
+        y += 5.44;
+    }
+    for (case, (q, n, k)) in [
+        ("韩立", 51456, 47012),
+        ("的", 251225, 109321),
+        ("灵石", 1421, 1123),
+        ("，", 403658, 129252),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut i, mut items) = (0, Vec::new());
+        let t = Instant::now();
+        let hits = MatchIndex::search(raw, q, &AtomicBool::new(false), |h| {
+            while blocks
+                .get(i + 1)
+                .is_some_and(|b| b.source_range.start <= h.range.start)
+            {
+                i += 1
+            }
+            if items.last() != Some(&i) {
+                items.push(i);
+            }
+        })
+        .unwrap();
+        eprintln!(
+            "case={case} hits={} items={} scan={:?}",
+            hits.len(),
+            items.len(),
+            t.elapsed()
+        );
+        assert_eq!((hits.len(), items.len()), (n, k));
+        assert!(
+            hits.iter()
+                .map(|h| h.range)
+                .eq(raw.match_indices(q).map(|(at, _)| at..at + q.len()))
+        );
+        let t = Instant::now();
+        let mut visible = 0;
+        for _ in 0..100 {
+            visible = 0;
+            for (para, rows) in &frame {
+                let mut cursor = hits.lower_bound(para.start);
+                for row in rows {
+                    cursor.visit_row(row.clone(), |ordinal, r| {
+                        black_box((ordinal, r));
+                        visible += 1;
+                    });
+                }
+            }
+        }
+        eprintln!("visible={visible} traversal={:?}", t.elapsed() / 100);
+        // 旧版每次 get 都从锚点重放。逐项计算差分成本的前缀和，
+        // 用相同的 map/enumerate/skip 适配器计数，避免在回归里真的卡住几分钟。
+        let mut costs = Vec::new();
+        let mut total = vec![0usize];
+        let mut prev = None;
+        let mut cost = 0usize;
+        for (n, h) in hits.iter().enumerate() {
+            if n % 256 == 0 {
+                cost = 0;
+            } else if cost > 0 || prev != Some((h.range.start, h.line)) {
+                cost += 1;
+            }
+            costs.push(cost);
+            total.push(total.last().unwrap() + cost);
+            prev = Some((h.range.end, h.line));
+        }
+        let skipped = Cell::new(0);
+        let _ = (0..512)
+            .map(|i| {
+                skipped.set(skipped.get() + 1);
+                i
+            })
+            .enumerate()
+            .skip(256)
+            .next();
+        let mut old = 0;
+        let mut new = 0;
+        let locate = |at: usize, counter: &mut usize| {
+            let (mut l, mut r) = (0, hits.len());
+            while l < r {
+                let m = (l + r) / 2;
+                *counter += costs[m];
+                if hits.get(m).unwrap().range.end <= at {
+                    l = m + 1;
+                } else {
+                    r = m;
+                }
+            }
+            l
+        };
+        for (para, rows) in &frame {
+            let first = locate(para.start, &mut old);
+            old += costs.get(first).copied().unwrap_or(0);
+            let mut cursor = hits.lower_bound(para.start);
+            // 恰在组首命中时，二分选中的是前一组，其末项再推进到当前锚点。
+            let start = first.saturating_sub(1) / 256 * 256;
+            for row in rows {
+                cursor.visit_row(row.clone(), |_, _| {});
+                if !hits.get(first).is_some_and(|m| m.range.start < para.end) {
+                    continue;
+                }
+                let mut j = locate(row.start, &mut old);
+                if skipped.get() > 1 {
+                    old += total[j];
+                }
+                while let Some(m) = hits.get(j) {
+                    old += costs[j];
+                    if m.range.start >= row.end {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            new += costs[start..=cursor.ordinal().min(n - 1)]
+                .iter()
+                .filter(|&&c| c > 0)
+                .count();
+        }
+        eprintln!(
+            "skip_calls={} old_deltas={old} new_deltas={new}",
+            skipped.get()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn paper_chapter_image_roles_follow_spine_not_file_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scan.epub");
+    let mut z = zip::ZipWriter::new(File::create(&path)?);
+    for (name, source) in [
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "book.opf",
+            r#"<package><metadata><title>扫描读本</title></metadata><manifest>
+        <item id="png" href="scan.png" media-type="image/png"/>
+        <item id="single" href="single.xhtml" media-type="application/xhtml+xml"/>
+        <item id="mixed" href="mixed.xhtml" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="png"/><itemref idref="single"/><itemref idref="mixed"/></spine></package>"#,
+        ),
+        (
+            "single.xhtml",
+            r#"<html><body><p><img src="scan.png"/></p></body></html>"#,
+        ),
+        (
+            "mixed.xhtml",
+            r#"<html><body><p>说明</p><img src="scan.png"/></body></html>"#,
+        ),
+    ] {
+        z.start_file(name, zip::write::SimpleFileOptions::default())?;
+        z.write_all(source.as_bytes())?;
+    }
+    z.start_file("scan.png", zip::write::SimpleFileOptions::default())?;
+    z.write_all(&BASE64_STANDARD.decode(PNG)?)?;
+    z.finish()?;
+    let f = TextFile::book(path, dir.path())?;
+    let roles = f
+        .preview
+        .md
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.kind, asakoview_text::BlockKind::Image { .. }))
+        .map(|b| f.book_pages.contains(&b.source_range.start))
+        .collect::<Vec<_>>();
+    assert_eq!(roles, [true, true, false], "{}", f.buf.text());
     Ok(())
 }

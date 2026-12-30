@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::Is
 #[derive(Debug)]
 pub enum Event {
     Ready,
+    // WebView2 的原生通知只触发复核退出，绝不作为用户请求进入全屏的依据。
+    FullscreenChanged,
     Message(String),
     Failed(String),
     // 仅来自控制器的原生按键事件。焦点和样式通知不再冒充快捷键。
@@ -33,6 +35,8 @@ pub enum Event {
 pub(crate) mod document;
 pub struct WebHost(Rc<State>);
 struct State {
+    // None 沿用旧扩展按键规则；接入工具栏的主视图只在非沉浸时自行处理 Esc。
+    view_keys: Cell<Option<bool>>,
     /// 仅有真实文件的主槽设置此值；扩展的工具页和侧栏不接收文档缩放快捷键。
     file_zoom: Cell<Option<f64>>,
     entry: String,
@@ -147,6 +151,7 @@ impl WebHost {
             "WebView2: path"
         );
         let state = Rc::new(State {
+            view_keys: Cell::new(None),
             file_zoom: Cell::new(None),
             entry: entry_url(entry)?,
             surface: WebSurface::new(parent, events, true),
@@ -185,6 +190,48 @@ impl WebHost {
                 c.0.SetZoomFactor(zoom)?;
                 Ok(())
             });
+        }
+    }
+    pub fn view_keys(&self, immersive: bool) {
+        self.0.view_keys.set(Some(immersive));
+    }
+
+    pub fn visible(&self) -> bool {
+        let state = &self.0;
+        let mut shown = BOOL::default();
+        state.ready.get()
+            && !state.failed.get()
+            && state.bounds.get().is_some()
+            && state
+                .controller
+                .get()
+                .is_some_and(|c| unsafe { c.0.IsVisible(&mut shown).is_ok() && shown.as_bool() })
+    }
+
+    /// 网页消息只提示检查；进入全屏必须由 WebView2 确认已接受用户手势。
+    pub fn fullscreen_element(&self) -> Result<bool> {
+        let ctrl = self.0.controller.get().context("not_ready")?;
+        let mut value = BOOL::default();
+        unsafe {
+            ctrl.0
+                .CoreWebView2()?
+                .ContainsFullScreenElement(&mut value)?
+        };
+        Ok(value.as_bool())
+    }
+
+    /// 鼠标按了原生收起按钮后把按键还给正文。绝不跨窗口激活，也不抢侧栏焦点。
+    pub fn resume_input(&self) {
+        let state = &self.0;
+        if state.bounds.get().is_some()
+            && let Some(ctrl) = state.controller.get()
+            && unsafe { GetFocus() } == state.parent.get().0
+        {
+            unsafe {
+                let _ = ctrl
+                    .0
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
         }
     }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
@@ -586,6 +633,22 @@ impl State {
                 &mut 0,
             )?;
             let weak = Rc::downgrade(self);
+            web.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |web, _| {
+                    // COM 回调里只排队，不重入 GPUI。原生退出可能早于网页消息，
+                    // 也可能发生在页面被命令面板遮住、无法发送消息的时候。
+                    if let (Some(state), Some(web)) = (weak.upgrade(), web)
+                        && state.ready.get()
+                        && !state.failed.get()
+                        && trusted(&web, &state.entry)
+                    {
+                        let _ = state.events.try_send(Event::FullscreenChanged);
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+            let weak = Rc::downgrade(self);
             web.add_ProcessFailed(
                 &ProcessFailedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(state), Some(args)) = (weak.upgrade(), args) {
@@ -608,7 +671,7 @@ impl State {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(state), Some(args)) = (weak.upgrade(), args) {
-                        accelerator(&args, &state.events, false, state.file_zoom.get().is_some())?;
+                        accelerator(&args, &state.events, Some(&state))?;
                     }
                     Ok(())
                 })),
@@ -764,7 +827,7 @@ fn web_chord(key: u16, mut m: gpui::Modifiers) -> Option<String> {
 
 /// 控制器和 GPUI 共用 STA，读取最新绑定后只转发原有宿主命令。扩展不能触发底层文档的
 /// 编辑、保存或打印；Ctrl+Z 等页面编辑命令仍交给页面。两种宿主统一在这里解析一次。
-fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
+fn shortcut(raw: &str, document: bool, view_keys: Option<bool>) -> Option<Cmd> {
     Some(match keymap::resolve_web(raw)? {
         "ctrl+w" => Cmd::Close,
         "ctrl+k" => Cmd::Palette,
@@ -774,8 +837,11 @@ fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
         "ctrl+shift+tab" => Cmd::NextTab(true),
         "ctrl+t" => Cmd::NewHome,
         "ctrl+o" => Cmd::Open,
-        "escape" => Cmd::Cancel,
+        "escape" if view_keys != Some(false) => Cmd::Cancel,
         "f10" => Cmd::Borderless,
+        "ctrl+shift+f" | "ctrl+shift+b" | "f11" if document || view_keys.is_some() => {
+            Cmd::BarsToggle
+        }
         _ if !document => return None,
         "f2" => Cmd::RenameFile,
         "ctrl+e" => Cmd::Mode,
@@ -784,7 +850,6 @@ fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
         "ctrl+shift+s" => Cmd::SaveAs,
         "ctrl+p" => Cmd::Print,
         "ctrl+f" => Cmd::Search,
-        "ctrl+shift+f" | "ctrl+shift+b" | "f11" => Cmd::BarsToggle,
         "ctrl+=" => Cmd::Scale(1.2),
         "ctrl+-" => Cmd::Scale(1. / 1.2),
         "ctrl+0" => Cmd::Zoom(1.),
@@ -798,8 +863,7 @@ fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
 fn accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
     tx: &Sender<Event>,
-    document: bool,
-    file_plugin: bool,
+    view: Option<&State>,
 ) -> windows::core::Result<()> {
     unsafe {
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
@@ -823,11 +887,9 @@ fn accelerator(
             ..Default::default()
         };
         let Some(action) = web_chord(key as u16, mods).and_then(|raw| {
-            shortcut(&raw, document).or_else(|| {
-                if !file_plugin {
-                    return None;
-                }
-                shortcut(&raw, true)
+            shortcut(&raw, view.is_none(), view.and_then(|s| s.view_keys.get())).or_else(|| {
+                view?.file_zoom.get()?;
+                shortcut(&raw, true, None)
                     .filter(|cmd| matches!(cmd, Cmd::Zoom(_) | Cmd::Fit(_) | Cmd::Scale(_)))
             })
         }) else {
@@ -911,8 +973,14 @@ mod tests {
             ("ctrl+shift+f", Cmd::BarsToggle),
             ("ctrl+p", Cmd::Print),
         ] {
-            assert_eq!(shortcut(key, true), Some(cmd));
-            assert_eq!(shortcut(key, false), None);
+            assert_eq!(shortcut(key, true, None), Some(cmd));
+            assert_eq!(shortcut(key, false, None), None);
+        }
+        assert_eq!(shortcut("escape", false, Some(false)), None);
+        assert_eq!(shortcut("escape", false, Some(true)), Some(Cmd::Cancel));
+        for key in ["ctrl+shift+b", "ctrl+shift+f", "f11"] {
+            assert_eq!(shortcut(key, false, Some(false)), Some(Cmd::BarsToggle));
+            assert_eq!(shortcut(key, false, None), None);
         }
         for document in [false, true] {
             for (key, cmd) in [
@@ -924,7 +992,7 @@ mod tests {
                 ("escape", Cmd::Cancel),
                 ("f10", Cmd::Borderless),
             ] {
-                assert_eq!(shortcut(key, document), Some(cmd));
+                assert_eq!(shortcut(key, document, None), Some(cmd));
             }
             for key in [
                 "ctrl+c",
@@ -935,7 +1003,7 @@ mod tests {
                 "ctrl+shift+z",
                 "ctrl+shift+w",
             ] {
-                assert_eq!(shortcut(key, document), None);
+                assert_eq!(shortcut(key, document, None), None);
             }
         }
         for shift in [false, true] {
@@ -961,9 +1029,9 @@ mod tests {
             ..Default::default()
         };
         let raw = web_chord(VK_P, mods).unwrap();
-        assert_eq!(shortcut(&raw, true), Some(Cmd::Print));
-        assert_eq!(shortcut(&raw, false), None);
-        assert_eq!(shortcut("ctrl+p", true), None);
+        assert_eq!(shortcut(&raw, true, None), Some(Cmd::Print));
+        assert_eq!(shortcut(&raw, false, None), None);
+        assert_eq!(shortcut("ctrl+p", true, None), None);
         keymap::sync(&crate::AppConfig::default());
     }
 
@@ -972,6 +1040,16 @@ mod tests {
     #[test]
     #[ignore = "需要本机 WebView2 Runtime"]
     fn native_round_trip() -> Result<()> {
+        round_trip(false)
+    }
+
+    #[test]
+    #[ignore = "需要本机 WebView2 Runtime 和可见桌面"]
+    fn native_dom_fullscreen_events() -> Result<()> {
+        round_trip(true)
+    }
+
+    fn round_trip(check_fullscreen: bool) -> Result<()> {
         use std::{
             fs,
             time::{Duration, Instant},
@@ -1001,7 +1079,16 @@ mod tests {
         fs::write(
             root.join("main.js"),
             r#"
+            document.addEventListener("click", async () => {
+                try { await document.documentElement.requestFullscreen(); }
+                catch (e) { chrome.webview.postMessage({error:e.message,focus:document.hasFocus(),visibility:document.visibilityState}); }
+            }, {once:true});
             chrome.webview.addEventListener("message", async e => {
+                if (e.data.type==="exit_fullscreen") {
+                    if (document.fullscreenElement) await document.exitFullscreen();
+                    return;
+                }
+                if (e.data.type==="asako:visibility") return;
                 if (e.data.type==="init") {
                     // 两种传输均模拟取消以后迟到的回复，不能串到下一个请求。
                     const ctl=new AbortController();
@@ -1052,6 +1139,12 @@ mod tests {
             parents.0.push(HWND(hwnd));
         }
         let (tx, rx) = async_channel::bounded(64);
+        if check_fullscreen {
+            // 原生全屏需要一个真正激活的父窗；隐藏场景从进入之后才开始。
+            unsafe {
+                ShowWindow(parents.0[0].0, SW_SHOW);
+            }
+        }
         let host = WebHost::start(parents.0[0], &root, entry, &profile, tx)?;
         // 模拟用户点开另一视图又立刻关签，晚到的环境回调必须自行退出。
         let (tx2, rx2) = async_channel::bounded(64);
@@ -1065,6 +1158,7 @@ mod tests {
         host.place_native(parents.0[0], Default::default(), rect);
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut ready = false;
+        let mut entered = false;
         let mut cancellations = 0;
         loop {
             ensure!(Instant::now() < deadline, "WebView2 timeout");
@@ -1081,11 +1175,52 @@ mod tests {
                 Ok(Event::Ready) => {
                     ensure!(!ready, "同一视图不应重载入口文档");
                     ready = true;
+                    if check_fullscreen {
+                        // 只在此隔离测试页模拟用户手势，不控制鼠标、不激活外部窗口。
+                        // JS 不发送 view_fullscreen，确保确实收到了原生事件。
+                        unsafe {
+                            let ctrl = &host.0.controller.get().unwrap().0;
+                            ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
+                            let web = ctrl.CoreWebView2()?;
+                            for (method, data) in [
+                                (
+                                    "Input.dispatchMouseEvent",
+                                    r#"{"type":"mousePressed","x":30,"y":30,"button":"left","clickCount":1}"#,
+                                ),
+                                (
+                                    "Input.dispatchMouseEvent",
+                                    r#"{"type":"mouseReleased","x":30,"y":30,"button":"left","clickCount":1}"#,
+                                ),
+                            ] {
+                                web.CallDevToolsProtocolMethod(
+                                    &HSTRING::from(method),
+                                    &HSTRING::from(data),
+                                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                                        |status, _| status,
+                                    )),
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
                     host.place_native(parents.0[0], Default::default(), None);
                     host.place_native(parents.0[1], Default::default(), rect);
                     ensure!(host.shared(), "Runtime 不支持 SharedBuffer");
                     host.post(r#"{"type":"init","capabilities":{"read_bytes":true}}"#)?;
                 }
+                Ok(Event::FullscreenChanged) if check_fullscreen => {
+                    if !entered {
+                        ensure!(host.fullscreen_element()?);
+                        entered = true;
+                        // 与命令面板相同，先隐藏 WebView，再让 DOM 退出。
+                        host.place_native(parents.0[0], Default::default(), None);
+                        host.post(r#"{"type":"exit_fullscreen"}"#)?;
+                    } else {
+                        ensure!(!host.fullscreen_element()?);
+                        break;
+                    }
+                }
+                Ok(Event::Message(json)) if check_fullscreen => anyhow::bail!("{json}"),
                 Ok(Event::Message(json)) => {
                     let m = serde_json::from_str::<serde_json::Value>(&json)?;
                     let id = m["id"].as_str().unwrap_or_default();

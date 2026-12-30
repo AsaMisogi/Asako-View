@@ -450,7 +450,8 @@ impl Painter<'_> {
         let base = if header {
             mix(t.chrome, t.accent, 0.05)
         } else if i % 2 == 1 {
-            mix(t.surface, t.muted, 0.032)
+            t.reading
+                .map_or(mix(t.surface, t.muted, 0.032), |p| p.stripe)
         } else {
             t.surface
         };
@@ -497,9 +498,16 @@ impl Painter<'_> {
                     t.ink
                 })
                 .when(header, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .when(hit, |d| d.bg(mix(t.surface, rgb(0xf2ac34), 0.30)))
+                .when(hit, |d| {
+                    d.bg(t
+                        .reading
+                        .map_or(mix(t.surface, rgb(0xf2ac34), 0.30), |p| p.current))
+                })
                 .when(selected && !hit, |d| {
-                    d.bg(mix(t.surface, t.accent, if active { 0.055 } else { 0.14 }))
+                    d.bg(t.reading.map_or(
+                        mix(t.surface, t.accent, if active { 0.055 } else { 0.14 }),
+                        |p| p.selection,
+                    ))
                 })
                 .when(!selected, |d| {
                     d.hover(move |d| d.bg(mix(t.surface, t.accent, 0.07)))
@@ -685,10 +693,12 @@ pub(in crate::text_view) fn controls(
                 .child(stats.clone()),
         );
     }
+    let t = reading_theme(cx);
     let cell = value(f, at);
     let protected = s.protected();
     // 这里只镜像当前值；点击进入同一个格内编辑器，避免出现两个未提交的草稿或两条撤销链。
     let readout = row()
+        .bg(t.surface)
         .h(px(33.))
         .flex_none()
         .w_full()

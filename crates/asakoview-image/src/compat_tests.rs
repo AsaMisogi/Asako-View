@@ -2,6 +2,230 @@
 use super::*;
 use std::{fs, io::Write};
 
+// FFmpeg 的 color=red:s=16x8 合成单帧；不含用户文件、路径或 EXIF。
+const AVIF: &[u8] = include_bytes!("fixtures/red.avif");
+
+#[test]
+fn avif_surface_orientation_and_unconverted_source_profile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rotate.avif");
+    // 同时带 irot 和 EXIF Orientation=6，只按容器转一次；双转会变回横图。
+    let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let patch = heifer::MetadataPatch::new()
+        .with_rotation(heifer::TransformAction::Set(3))
+        .with_exif(heifer::MetadataAction::Replace(exif));
+    let rotated = heifer::remux_metadata(AVIF, &patch)?;
+    fs::write(&path, &rotated)?;
+    let original = decode(&path)?;
+    assert_eq!(original.dimensions(), (8, 16));
+    assert_eq!(
+        builtin_thumbnail(&path, 8, || true)?.unwrap().dimensions(),
+        (4, 8)
+    );
+    // 用同长度的 colr 属性嵌入测试标记。原始 RGBA 不能因为 ICC 不可用而变色；
+    // 应用层可凭传回的原始描述文件提示用户，不能先在解码器里转一次 sRGB。
+    let mut marked = rotated;
+    let pos = marked.windows(8).position(|s| s == b"colrnclx").unwrap() + 4;
+    marked[pos..pos + 11].copy_from_slice(b"profICCtest");
+    fs::write(&path, marked)?;
+    let mut d = DisplaySource {
+        read_profile: true,
+        ..Default::default()
+    };
+    let pixels = decode_while(&path, &|| true, Some(&mut d))?;
+    assert_eq!(d.probe.unwrap().decoder, DecoderSource::Heifer);
+    assert_eq!(d.profile.as_deref(), Some(&b"ICCtest"[..]));
+    assert_eq!(pixels, original);
+    Ok(())
+}
+
+#[test]
+fn avif_builtin_limits_truncation_and_disguised_heic() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fake.jpg");
+    fs::write(&path, AVIF)?;
+    let mut d = DisplaySource::default();
+    let pixels = decode_while(&path, &|| true, Some(&mut d))?;
+    assert_eq!(pixels.dimensions(), (16, 8));
+    assert_eq!(d.probe.unwrap().decoder, DecoderSource::Heifer);
+    assert!(pixels[(0, 0)][0] > 230);
+    assert_eq!(
+        builtin_thumbnail(&path, 8, || true)?.unwrap().dimensions(),
+        (8, 4)
+    );
+    assert!(builtin_thumbnail(&path, 8, || false)?.is_none());
+    let tiny = DisplayBudget {
+        working_bytes: Some(1024),
+        pyramid_bytes: 0,
+    };
+    let mut d = DisplaySource {
+        budget: tiny,
+        ..Default::default()
+    };
+    let e = decode_while(&path, &|| true, Some(&mut d)).unwrap_err();
+    let issue = e.downcast_ref::<DecodeIssue>().unwrap();
+    assert!(issue.over_limit() && issue.first_attempt.is_none());
+    display_with_budget(
+        &path,
+        || true,
+        DisplayOptions {
+            prefetch_budget: Some(1),
+            ..Default::default()
+        },
+        tiny,
+        |_, _| panic!(),
+        |_, _| panic!(),
+    )?;
+    // 截断 mdat 后，不能用系统容错路径返回残图。
+    fs::write(&path, &AVIF[..AVIF.len() - 10])?;
+    let e = decode(&path).unwrap_err();
+    let issue = e.downcast_ref::<DecodeIssue>().unwrap();
+    assert_eq!(issue.kind, DecodeKind::InvalidData);
+    assert!(issue.first_attempt.is_none());
+    fs::write(&path, b"\0\0\0\x14ftypheic\0\0\0\0mif1")?;
+    assert_eq!(probe_file(&path)?.format, DetectedFormat::Heic);
+    let stamp = edit::SourceStamp::read(&path)?;
+    let jpeg = edit::Encoding {
+        format: edit::Format::Jpeg,
+        quality: Some(90),
+    };
+    assert!(edit::overwrite(&path, stamp, &[], jpeg).is_err());
+    assert!(
+        edit::export(&path, &path, false, Some(stamp), &[], jpeg)
+            .unwrap_err()
+            .is::<asakoview_core::FileIssue>()
+    );
+    assert_eq!(edit::SourceStamp::read(&path)?, stamp);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn unsupported_bmff_preserves_both_attempts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("unknown.jpg");
+    let mut bytes = AVIF.to_vec();
+    let pos = bytes.windows(4).position(|s| s == b"av01").unwrap();
+    bytes[pos..pos + 4].copy_from_slice(b"zzzz");
+    fs::write(&path, bytes)?;
+    let e = decode(&path).unwrap_err();
+    let issue = e.downcast_ref::<DecodeIssue>().unwrap();
+    let first = issue.first_attempt.as_ref().context(issue.diagnostic())?;
+    assert_eq!(
+        (first.kind, first.probe.decoder),
+        (DecodeKind::Unsupported, DecoderSource::Heifer)
+    );
+    assert_eq!(issue.probe.decoder, DecoderSource::Wic);
+    assert!(first.first_attempt.is_none() && issue.diagnostic().contains(" -> "));
+    Ok(())
+}
+
+/// 现场文件仅在本机显式提供目录时读取，不向原目录写入任何数据。
+#[test]
+#[ignore = "设置 ASAKOVIEW_HEIC_DIR 指向两张原始照片的目录"]
+fn original_heic_photos_without_wic() -> Result<()> {
+    use image::metadata::Orientation::NoTransforms;
+    use std::time::Instant;
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("ASAKOVIEW_HEIC_DIR").context("ASAKOVIEW_HEIC_DIR")?,
+    );
+    for n in [62, 63] {
+        let path = dir.join(format!("20261117-180610({n}).jpg"));
+        let stamp = edit::SourceStamp::read(&path)?;
+        assert!(edit::overwrite_format(&path, stamp).is_err());
+        let mut d = DisplaySource {
+            read_profile: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let pixels = decode_while(&path, &|| true, Some(&mut d))?;
+        let full = start.elapsed();
+        let probe = d.probe.unwrap();
+        assert_eq!(
+            (probe.format, probe.decoder),
+            (DetectedFormat::Heic, DecoderSource::Heifer)
+        );
+        assert_eq!(probe.extension.as_deref(), Some("jpg"));
+        assert!(d.profile.is_none() && d.pyramid.is_none());
+        assert_eq!(pixels.dimensions(), (3024, 4032));
+        assert_eq!(pixels.len(), 48_771_072);
+        assert!(pixels.pixels().all(|p| p[3] == 255));
+        // 四边各有图像细节，不能露出 3072×4096 网格的纯色填充。
+        for y in [0, 4031] {
+            assert!((1..3024).any(|x| pixels[(x, y)] != pixels[(0, y)]));
+        }
+        for x in [0, 3023] {
+            assert!((1..4032).any(|y| pixels[(x, y)] != pixels[(x, 0)]));
+        }
+        let start = Instant::now();
+        let thumb = builtin_thumbnail(&path, 320, || true)?.unwrap();
+        let preview = start.elapsed();
+        assert_eq!(thumb.dimensions(), (240, 320));
+        let area = (500, 490, 1140, 1065);
+        let mut input = BufReader::new(File::open(&path)?);
+        let start = Instant::now();
+        let region = heifer::decode_reader_region_rgba8_with_control(
+            &mut input,
+            heifer::Region::new(area.0, area.1, area.2, area.3),
+            &heifer::Options::new()
+                .with_max_threads(1)
+                .with_max_pixels(2 << 20)
+                .with_max_memory_bytes(16 << 20),
+            &heifer::DecodeControl::new(),
+        )?;
+        let crop = start.elapsed();
+        let expected =
+            image::imageops::crop_imm(&pixels, area.0, area.1, area.2, area.3).to_image();
+        assert!(region.data == *expected.as_raw());
+        // 额外压低双页预算，强制真实条带路径，再从落盘的金字塔取回同一块。
+        let start = Instant::now();
+        let mut d = DisplaySource {
+            budget: DisplayBudget {
+                working_bytes: Some(40 << 20),
+                pyramid_bytes: 0,
+            },
+            ..Default::default()
+        };
+        let _ = decode_while(&path, &|| true, Some(&mut d))?;
+        assert_eq!(d.probe.unwrap().decoder, DecoderSource::Heifer);
+        assert_eq!(d.plan, DisplayPlan::SoftTiled);
+        let pyramid = d.pyramid.unwrap();
+        assert!(pyramid.read_region(1, area, NoTransforms)? == expected);
+        let edge = pyramid.read_region(1, (2976, 3968, 48, 64), NoTransforms)?;
+        assert!(edge == image::imageops::crop_imm(&pixels, 2976, 3968, 48, 64).to_image());
+        assert_eq!(edit::SourceStamp::read(&path)?, stamp);
+        eprintln!(
+            "({n}) Heifer 3024x4032 {full:?}, 240x320 {preview:?}, ROI {crop:?}, pyramid+read {:?}",
+            start.elapsed()
+        );
+        drop(pixels);
+        drop(pyramid);
+        // 覆盖和另存的写入测试只对临时目录中的副本操作，绝不向现场路径传写请求。
+        let temp = tempfile::tempdir()?;
+        let working = temp.path().join("input.jpg");
+        fs::copy(&path, &working)?;
+        let expected = edit::SourceStamp::read(&working)?;
+        let jpeg = edit::Encoding {
+            format: edit::Format::Jpeg,
+            quality: Some(90),
+        };
+        assert!(edit::overwrite(&working, expected, &[], jpeg).is_err());
+        assert!(edit::export(&working, &working, false, Some(expected), &[], jpeg).is_err());
+        let saved = edit::export(
+            &working,
+            &temp.path().join("copy.jpg"),
+            false,
+            Some(expected),
+            &[],
+            jpeg,
+        )?;
+        assert_eq!(probe_file(&saved)?.format, DetectedFormat::Jpeg);
+        assert_eq!(probe_file(&working)?.format, DetectedFormat::Heic);
+        assert_eq!(edit::SourceStamp::read(&working)?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn mislabeled_webp_png_and_animation_signatures() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -73,7 +297,7 @@ fn bmff_checks_major_compatible_size_and_minor_version() -> Result<()> {
                 fs::write(&path, &buf)?;
                 assert!(is_picture_header(&buf));
                 let p = probe_file(&path)?;
-                assert_eq!((p.format, p.decoder), (expected, DecoderSource::Wic));
+                assert_eq!((p.format, p.decoder), (expected, DecoderSource::Heifer));
                 assert_eq!(
                     p.may_animate,
                     matches!(brand, b"avis" | b"hevc" | b"hevx" | b"msf1")
@@ -110,8 +334,26 @@ fn jp2_j2k_jxl_and_exr_roundtrip() -> Result<()> {
         fs::write(&path, head)?;
         assert!(is_picture_header(head));
         let p = probe_file(&path)?;
-        assert_eq!((p.format, p.decoder), (expected, DecoderSource::Wic));
+        let source = if expected == Jxl {
+            DecoderSource::JxlOxide
+        } else {
+            DecoderSource::Wic
+        };
+        assert_eq!((p.format, p.decoder), (expected, source));
     }
+    fs::write(&path, include_bytes!("fixtures/red.jxl"))?;
+    let mut d = DisplaySource {
+        read_profile: true,
+        ..Default::default()
+    };
+    let jxl = decode_while(&path, &|| true, Some(&mut d))?;
+    assert_eq!(d.probe.unwrap().decoder, DecoderSource::JxlOxide);
+    assert_eq!(jxl.dimensions(), (16, 8));
+    assert_eq!(
+        builtin_thumbnail(&path, 8, || true)?.unwrap().dimensions(),
+        (8, 4)
+    );
+    assert!(d.profile.is_some() && jxl.pixels().all(|p| p[0] > 230 && p[3] == 255));
     let pixels = image::Rgba32FImage::from_pixel(2, 3, image::Rgba([1., 0., 0.5, 1.]));
     pixels.save_with_format(&path, ImageFormat::OpenExr)?;
     assert_eq!(probe_file(&path)?.format, Exr);

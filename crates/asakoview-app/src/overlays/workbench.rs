@@ -827,6 +827,7 @@ impl WorkspaceWindow {
         let mut fields = Vec::new();
         match self.settings_page {
             SettingsPage::Appearance => fields.extend([
+                "paper_preset",
                 "theme_id",
                 "follow_system_theme",
                 "dark_mode",
@@ -899,7 +900,7 @@ impl WorkspaceWindow {
                 "spread_order",
                 "scroll_mode",
                 "page_gap",
-                "dark_invert",
+                "paper_preset",
             ]),
         }
         let mut names = fields.into_iter().map(str::to_owned).collect::<Vec<_>>();
@@ -1051,7 +1052,7 @@ fn leaf_title(k: &str) -> String {
         "spread_order" => tr("双页顺序"),
         "scroll_mode" => tr("翻页方式"),
         "page_gap" => tr("页间距"),
-        "dark_invert" => tr("夜间反色"),
+        "paper_preset" => tr("纸面颜色"),
         _ if k.starts_with("pictures.keys.") => {
             return format!(
                 "{} {}",

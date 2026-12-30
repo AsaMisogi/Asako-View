@@ -1,7 +1,6 @@
 //! 看图工具菜单与文件夹播放。动图帧时钟由 playback 单独管理，不与文件序号耦合。
 use super::controls::{chip, set_pref, sorts};
 use super::*;
-use asakoview_core::config::PictureGround;
 use std::io::{Read, Seek};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -422,6 +421,7 @@ impl WorkspaceWindow {
                 l.open = !l.open;
                 cx.notify();
             }
+            Tool::Ground => self.show_paper_menu(true, w, cx),
             Tool::Reverse => set_pref(cx, |p| p.descending = !p.descending),
             Tool::Confine => set_pref(cx, |p| p.confined = !p.confined),
             Tool::Pin => {
@@ -652,25 +652,6 @@ impl WorkspaceWindow {
                                 if this.nav.reading() == Some(id) && pic(cx, id).sortable() {
                                     set_pref(cx, |p| p.sort = sort);
                                 }
-                            })),
-                    );
-                }
-            }
-            Tool::Ground => {
-                use PictureGround::*;
-                for (ground, label) in [
-                    (White, tr("纯白")),
-                    (Black, tr("纯黑")),
-                    (Theme, tr("主题色")),
-                    (Transparent, tr("透明底")),
-                    (DarkTransparent, tr("暗色透明底")),
-                ] {
-                    list = list.child(
-                        chip(label, label, p.prefs.ground == ground, t)
-                            .justify_start()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.modal = Modal::None;
-                                set_pref(cx, |p| p.ground = ground);
                             })),
                     );
                 }

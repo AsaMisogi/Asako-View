@@ -10,3 +10,4 @@ pub use edit::export::{Part as PagePart, Request as PageRequest, blocks::Block a
 pub use engine::ExportSource;
 pub use engine::{Cancelled, PdfEngine, SearchBatch, locate_pdfium};
 pub use save::SaveTargetExpectation;
+pub use text::PositionBatch;

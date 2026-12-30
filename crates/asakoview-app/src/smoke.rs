@@ -1518,7 +1518,7 @@ pub fn deck_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<b
                                 && view.supports(Cmd::SavePdf(true), cx)
                                 && !entry.dirty(&app(cx).notes)
                         );
-                        ensure!(!view.supports(Cmd::Pen, cx) && !view.supports(Cmd::Invert, cx));
+                        ensure!(!view.supports(Cmd::Pen, cx) && view.supports(Cmd::PaperMenu, cx));
                         let notes = s
                             .deck
                             .as_ref()
@@ -2716,7 +2716,7 @@ impl Check {
                     s.thumb_range.len() <= ((s.dimensions.1 / 247.).ceil() as usize + 4),
                     "缩略图请求不受视口限制"
                 );
-                let key = canvas::thumbnail(s, s.current(), false);
+                let key = canvas::thumbnail(s, s.current(), PaperKey::Original);
                 if state(cx).cache.lru.get(&key).is_none() {
                     return Ok(false);
                 }
@@ -2776,7 +2776,7 @@ impl Check {
                     this.act(Cmd::Side, w, cx);
                     this.act(Cmd::Fit(false), w, cx);
                     this.act(Cmd::Rotate, w, cx);
-                    this.act(Cmd::Invert, w, cx);
+                    this.act(Cmd::SetPaper(PaperChoice::Preset(PaperId::Green)), w, cx);
                     this.act(Cmd::Toolbar(BarPolicy::Hidden), w, cx);
                     this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
                     this.act(Cmd::BarsToggle, w, cx);
@@ -2794,7 +2794,7 @@ impl Check {
                 if !s
                     .painted
                     .iter()
-                    .any(|k| k.1 && k.0.rotation == Rotation::R90)
+                    .any(|k| k.1 != PaperKey::Original && k.0.rotation == Rotation::R90)
                 {
                     return Ok(false);
                 }
@@ -2828,7 +2828,7 @@ impl Check {
                     matches!(self.root.read(cx).modal, Modal::Bars(_)),
                     "隐藏后未找到右键恢复入口"
                 );
-                println!("夜间滤镜、90° 旋转、工具栏策略、隐藏时跳页与右键恢复入口 OK");
+                println!("纸面配色、90° 旋转、工具栏策略、隐藏时跳页与右键恢复入口 OK");
                 self.stage = 8;
             }
             8 => {
@@ -3256,8 +3256,8 @@ impl Check {
                 }
                 println!("Ctrl+F 检索完成，命中 {} 处", s.search.hits.len());
                 ensure!(
-                    s.search.excerpts.len() == s.search.hits.len(),
-                    "PDF 上下文与定位框错位"
+                    s.search.offsets.len() == s.search.hits.len() && s.search.previews.is_empty(),
+                    "PDF 字符位置与定位框错位，或收起的列表提前提取了摘要"
                 );
                 // 用真实命中框生成点击坐标，覆盖旋转和异步取文字；无文本层的自选样书跳过。
                 if let Some(hit) = s.search.hits.first()
@@ -3369,7 +3369,7 @@ impl Check {
                     this.act(Cmd::Deselect, w, cx);
                     this.act(Cmd::Hand(false), w, cx);
                     this.act(Cmd::Toolbar(BarPolicy::Default), w, cx);
-                    this.act(Cmd::Invert, w, cx);
+                    this.act(Cmd::SetPaper(PaperChoice::Original), w, cx);
                     for _ in 0..3 {
                         this.act(Cmd::Rotate, w, cx);
                     }
@@ -3445,7 +3445,7 @@ impl Check {
                 let keys = s
                     .rail_range
                     .clone()
-                    .map(|i| canvas::thumbnail(s, i, false))
+                    .map(|i| canvas::thumbnail(s, i, PaperKey::Original))
                     .collect::<Vec<_>>();
                 if keys
                     .iter()

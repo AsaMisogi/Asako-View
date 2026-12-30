@@ -332,6 +332,7 @@ pub struct TextFile {
     draft_name: String,
     /// 只有原生电子书才有隔离的媒体根目录。正文只引用缓存中的扁平文件名。
     pub book_media: Option<PathBuf>,
+    pub book_pages: HashSet<usize>,
     /// 与正文共享保存点；二进制容器永远不经过编码/换行转换。
     pub office: Option<Arc<asakoview_office::OfficeFile>>,
     pub stamp: Option<SourceStamp>,
@@ -364,6 +365,8 @@ pub struct Preview {
 
     pub revision: u64,
     pub md: Option<MarkdownDoc>,
+    /// 与 md 同一版，在解析线程一次生成，搜索只克隆引用。
+    pub block_starts: Arc<[usize]>,
     pub table: Option<Arc<Table>>,
     pub tree: Option<Arc<TreeDoc>>,
     pub problem: Option<Problem>,
@@ -550,6 +553,9 @@ impl Preview {
             svg,
             css: (rich == RichViewKind::Css)
                 .then(|| Arc::new(asakoview_text::css_doc::CssDoc::parse(text))),
+            block_starts: md.as_ref().map_or_else(Arc::default, |doc| {
+                doc.blocks.iter().map(|b| b.source_range.start).collect()
+            }),
             md,
             tree,
             table: table.map(Arc::new),
@@ -583,7 +589,7 @@ impl TextFile {
         self.book_media.is_some()
     }
     pub fn book(path: PathBuf, cache: &Path) -> anyhow::Result<Self> {
-        let (text, media) = ebook::native::read(&path, cache)?;
+        let (text, media, pages) = ebook::native::read(&path, cache)?;
         // 阅读无需补齐可编辑空行或构建逐行语法状态，正文所有权直接交给缓冲区。
         let md = MarkdownDoc::parse(&text);
         let preview = Preview::project(
@@ -607,6 +613,7 @@ impl TextFile {
             preview,
         );
         file.book_media = Some(media);
+        file.book_pages = pages;
         Ok(file)
     }
     pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
@@ -747,6 +754,7 @@ impl TextFile {
         Self {
             office: None,
             book_media: None,
+            book_pages: Default::default(),
             stamp: None,
             key: file_key(path.as_deref().unwrap_or(Path::new(&draft_name))),
             draft_name,
@@ -807,6 +815,7 @@ impl TextFile {
         self.generation = next_generation();
         self.parse = None;
         self.preview.md = None;
+        self.preview.block_starts = Arc::default();
         self.preview.svg = None;
         self.preview.css = None;
         self.preview.tree = None;

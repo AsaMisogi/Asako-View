@@ -157,6 +157,7 @@ impl WorkspaceWindow {
             return;
         }
         self.opening.pending = Some(ticket);
+        let variant = PaperKey::resolve(&app(cx).config, prefs(cx));
         let Some(dir) = app(cx).data_dir.clone() else {
             return;
         };
@@ -177,7 +178,13 @@ impl WorkspaceWindow {
             }
             let title = filename(&path);
             let raw = cx
-                .background_spawn(async move { Raw::load(&path, &dir) })
+                .background_spawn(async move {
+                    let mut raw = Raw::load(&path, &dir)?;
+                    if let Raw::Comic(img) = &mut raw {
+                        variant.bgra(img.as_mut());
+                    }
+                    Some(raw)
+                })
                 .await;
             if let Some(raw) = raw {
                 let _ = this.update_in(cx, |this, _, cx| {
@@ -303,7 +310,13 @@ impl WorkspaceWindow {
                         cx.notify();
                     })),
             );
-        let body = col().flex_1().min_h_0().w_full().child(header);
+        let t = reading_theme(cx);
+        let body = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(t.surface)
+            .child(header);
         Some(match &p.content {
             Content::Comic(img) => body.child(
                 div().flex_1().min_h_0().p_4().child(
@@ -322,6 +335,7 @@ impl WorkspaceWindow {
                         .min_h_0()
                         .w_full()
                         .max_w(px(820.))
+                        .text_color(t.ink)
                         .bg(t.surface)
                         .child(
                             gpui::list(list.clone(), move |i, _, _| {

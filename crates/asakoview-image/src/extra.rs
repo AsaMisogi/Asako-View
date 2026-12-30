@@ -400,10 +400,11 @@ pub(super) fn system(
                     Ok(()) => break,
                     Err(e)
                         if index + 1 < formats.len()
-                            && matches!(
-                                e.code().0 as u32,
-                                0x88982f80 | 0x88982f81 | 0x88982f50 | 0x80004001
-                            ) =>
+                            // CopyPixels 已经进入源解码；缺组件或后端未实现时，
+                            // 换通道顺序只会覆盖首个有效的 HRESULT。
+                            && (matches!(e.code().0 as u32, 0x88982f80 | 0x88982f81)
+                                || stage == DecodeStage::Convert
+                                    && matches!(e.code().0 as u32, 0x88982f50 | 0x80004001)) =>
                     {
                         index += 1;
                         source = None;

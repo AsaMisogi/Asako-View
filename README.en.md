@@ -127,7 +127,7 @@ Enjoy **10%–6400%** cursor-anchored smooth zooming and damped scrolling (with 
   <img src="docs/media/03-pdf-reading-annotate.png" alt="PDF annotation list with highlights, an underline, a strikethrough, and a note" width="96%" />
 </p>
 
-The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Turn on **Night pages** to invert PDF page colors independently of the app theme.
+The top **Page layout** menu brings together **Single / Double-page spread** (with **Left-to-right / Right-to-left** order and **Separate cover page** toggle), **Continuous / Paged** scrolling, **Seamless join**, rotation, and fit presets. Switch **Paper color presets** (Original, Pure white, Night, Rice paper, Soft green `#D2E3C7`, and custom presets with automatic or manual text color) across both text and scanned documents independently of the UI theme, exports, and printing.
 
 <p align="center">
   <img src="docs/media/04-pdf-double-night.png" alt="Obsidian dark theme with night paper invert, double-page spread, and page layout menu" width="96%" />
@@ -221,7 +221,7 @@ Use **`Ctrl+E`** to switch views and **`Ctrl+S`** to save. Switching alone leave
 
 ### 7. Four Built-in Themes, Bilingual Font Search, Plugins & System Integration
 
-Pick **Paper, Sepia, Obsidian, or Midnight**, then choose **System, Light, or Dark**. Each family has both variants. Want Sepia to darken when Windows does? Keep it set to follow Windows. Choosing another family keeps that setting intact. PDF night paper is independent.
+Pick **Paper, Sepia, Obsidian, or Midnight**, then choose **System, Light, or Dark**. Each family has both variants. Want Sepia to darken when Windows does? Keep it set to follow Windows. Choosing another family keeps that setting intact. Reading paper color presets remain independent of the UI theme.
 
 In **Settings → Appearance & fonts**, create a custom theme or duplicate one. Theme Studio lets you adjust nine colors for each variant with a picker or HEX values, preview the entire window, and check contrast as you go. Undo a change, reset a single color, rename or delete a theme, or exchange themes as JSON or TOML. Custom themes are part of your `.asakoviewbak` backup.
 

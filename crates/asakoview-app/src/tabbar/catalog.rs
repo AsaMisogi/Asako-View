@@ -73,7 +73,7 @@ pub(crate) fn describe(id: &str) -> (&'static str, &'static str, u8, &'static st
         "cover_page" => (tr("双页首页独立成页"), "book", 8, ""),
         "spread_order" => (tr("双页顺序"), "pair", 8, ""),
         "gap" => (tr("页间距"), "seam", 8, ""),
-        "invert" => (tr("夜间反色"), "night", 8, ""),
+        "paper" => (tr("纸面"), "ground", 6, ""),
         "mode" => (tr("切换阅读模式"), "book", 13, "Ctrl+E"),
         "book_engine" => (tr("切换阅读引擎"), "book", 13, ""),
         "wrap" => (tr("自动换行"), "rows", 13, "Alt+Z"),
@@ -536,7 +536,7 @@ impl Build<'_> {
                 Action::Command(Hud(c.hud.toggle(v.clean)))
             }
             "thumbnails" if v.split.is_none() => Action::Command(Drawer(1)),
-            "toolbar" => Action::Command(if c.bars_collapsed {
+            "toolbar" => Action::Command(if self.target.bars_owner.is_some() || c.bars_collapsed {
                 BarsToggle
             } else {
                 Toolbar(c.toolbar.toggle(v.clean))
@@ -623,7 +623,7 @@ impl Build<'_> {
                 key = shortcut;
                 Action::Command(Font(if larger { 1 } else { -1 }))
             }
-            "cover_page" | "invert" if e?.flow().is_some() => return None,
+            "cover_page" if e?.flow().is_some() => return None,
             "notes" if v.split.is_some() => return None,
             "rotate_left" => Action::Command(PictureTool(Tool::Left)),
             "rotate_right" => Action::Command(Rotate),
@@ -688,7 +688,7 @@ impl Build<'_> {
             "outline" => Action::Command(Drawer(0)),
             "cover_page" => Action::Command(CoverPage),
             "gap" => Action::Command(Seam),
-            "invert" => Action::Command(Invert),
+            "paper" => Action::Command(PaperMenu),
             "mode" => Action::Command(Mode),
             "wrap" => Action::Command(Wrap),
             "line_numbers" => Action::Command(LineNumbers),
@@ -811,13 +811,25 @@ impl Build<'_> {
                     c.toolbar.visible(v.clean)
                 }
                 BarsToggle => {
-                    label = tr("展开工具栏与底栏").into();
+                    label = if v.bars_collapsed(cx) {
+                        tr("展开工具栏与底栏")
+                    } else {
+                        tr("收起工具栏与底栏")
+                    }
+                    .into();
                     false
                 }
                 Zoom(_) => e.is_some_and(|entry| entry.zoom_active(cmd)),
                 Hand(h) => !v.pen && (v.hand == h || h && !v.supports(Hand(false), cx)),
                 Pen => v.pen,
-                Invert => c.dark_invert,
+                PaperMenu => {
+                    children = paper_rows(None, c, cx);
+                    c.paper_preset != PaperChoice::Original
+                }
+                PictureTool(Tool::Ground) => {
+                    children = ground_rows(c, cx);
+                    matches!(c.pictures.ground, config::PictureGround::Paper(_))
+                }
                 Wrap => e.map_or(c.source_word_wrap, |e| e.effective_wrap(c.source_word_wrap)),
                 LineNumbers => c.reading_line_numbers,
                 CoverPage => spread?.cover,

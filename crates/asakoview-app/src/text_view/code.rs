@@ -334,7 +334,7 @@ impl Painter<'_> {
             .border_1()
             .border_color(t.line)
             .overflow_hidden()
-            .bg(mix(t.chrome, t.surface, 0.32));
+            .bg(t.reading.map_or(mix(t.chrome, t.surface, 0.32), |p| p.code));
         if let Some(d) = diag {
             return card
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -681,7 +681,10 @@ impl Painter<'_> {
                     .justify_center()
                     .bg(gpui::linear_gradient(
                         180.,
-                        gpui::linear_color_stop(mix(t.chrome, t.surface, 0.32), 0.),
+                        gpui::linear_color_stop(
+                            t.reading.map_or(mix(t.chrome, t.surface, 0.32), |p| p.code),
+                            0.,
+                        ),
                         gpui::linear_color_stop(t.chrome, 1.),
                     ))
                     .child(

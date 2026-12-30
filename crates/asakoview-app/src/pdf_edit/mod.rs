@@ -440,6 +440,9 @@ impl WorkspaceWindow {
         self.frame.bare = false;
         self.pen = false;
         self.hand = false;
+        if prefs(cx).paper_preset != PaperChoice::Original {
+            self.notify(tr("编辑 PDF 时暂用原色"), cx);
+        }
         state(cx).notes.edits.insert(book, e);
         project(book, &old, None, false, cx);
         self.modal = Modal::None;

@@ -127,9 +127,7 @@ impl WorkspaceWindow {
                 ("entries", self.drawer),
                 if thumb { pages } else { outline.len() },
                 cx.processor(move |_, range: Range<usize>, _, cx| {
-                    let night = !app(cx).notes.edits.contains_key(&doc(cx, id).meta.id)
-                        && doc(cx, id).capabilities().paper_invert
-                        && prefs(cx).dark_invert;
+                    let variant = PaperKey::page(doc(cx, id), prefs(cx), cx);
                     // uniform_list 额外测量一个样本项；指定可见目标为样本，避免滚到末尾仍去请求首页。
                     if thumb && (range.len() > 1 || pages == 1) {
                         edit(cx, id).thumb_range =
@@ -139,7 +137,7 @@ impl WorkspaceWindow {
                         .map(|i| {
                             if thumb {
                                 let s = doc(cx, id);
-                                let key = canvas::thumbnail(s, i, night);
+                                let key = canvas::thumbnail(s, i, variant);
                                 let p = s.layout.size(i);
                                 let scale = (174. / p.width).min(201. / p.height);
                                 let image = state(cx).cache.lru.get(&key).cloned();
@@ -154,7 +152,7 @@ impl WorkspaceWindow {
                                     })
                                     .child(
                                         div()
-                                            .bg(t.canvas)
+                                            .bg(key.1.background(t.canvas))
                                             .shadow_sm()
                                             .w(px((p.width * scale) as f32))
                                             .h(px((p.height * scale) as f32))

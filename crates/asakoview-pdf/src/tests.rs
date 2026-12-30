@@ -775,7 +775,40 @@ fn saturated_search_yields_to_paint_and_resumes_without_loss() -> Result<()> {
         ),
     )?;
     let engine = PdfEngine::new()?;
-    let doc = engine.open(path).recv_blocking()??;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    // 每 32 处强制插入抢占，必须能在真实字符下标处续搜，和不中断的序列完全相同。
+    {
+        let pdfium = pdfium_render::prelude::Pdfium::default();
+        let file = pdfium.load_pdf_from_file(&path, None)?;
+        let page = file.pages().get(0)?;
+        let mut scan = text::Scan::default();
+        let mut turns = 0;
+        while !text::search_page(&page, "a", &mut scan, false, true, || false, || true)? {
+            turns += 1;
+            assert!(turns <= 16);
+        }
+        assert_eq!(turns, 16);
+        assert!(scan.positions.offsets.iter().copied().eq(0..520));
+        assert!(scan.positions.hits.iter().all(|h| !h.rects.is_empty()));
+        // 取消在本页内生效，不必等完 520 处，也不能发布半页。
+        let mut scan = text::Scan::default();
+        let polls = std::cell::Cell::new(0);
+        let error = text::search_page(
+            &page,
+            "a",
+            &mut scan,
+            false,
+            true,
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 40
+            },
+            || false,
+        )
+        .unwrap_err();
+        assert!(error.is::<Cancelled>());
+        assert!((1..40).contains(&scan.positions.hits.len()));
+    }
     let stream = engine.search_stream(doc.id, "a".into());
     let wait = |ready: &dyn Fn() -> bool| {
         let start = Instant::now();
@@ -1197,5 +1230,132 @@ fn edit_export_draft_images_text_markdown_docx_and_split_pdf() -> Result<()> {
     assert!(!cancelled.output.exists());
     assert_eq!(fs::read_to_string(path)?, fixture(1.));
     engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+/// 复用独立临时目录里的 Calibre 副本。全程不取文件名、原文或摘录内容作日志。
+#[test]
+#[ignore = "ASAKO_TEST_PDF 指定本地 Calibre 排版副本"]
+fn large_book_stream() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let path = std::env::var_os("ASAKO_TEST_PDF").unwrap();
+    let engine = PdfEngine::new()?;
+    let t = Instant::now();
+    let doc = engine.open(path.clone().into()).recv_blocking()??;
+    let n = doc.pages.len();
+    eprintln!("pages={n} open={:?}", t.elapsed());
+    assert!(n >= 8000);
+    let clock = ViewportClock::default();
+    let render = |page, detail| {
+        let t = Instant::now();
+        let (layer, priority) = if detail {
+            (
+                Layer::Detail(Tile {
+                    level: Level::for_scale(1.),
+                    col: 0,
+                    row: 0,
+                }),
+                Priority::VisibleTile,
+            )
+        } else {
+            (Layer::Base { long_edge: 500 }, Priority::VisibleBase)
+        };
+        let image = engine
+            .render(
+                RasterKey {
+                    document: doc.id,
+                    page,
+                    rotation: Rotation::R0,
+                    layer,
+                },
+                priority,
+                clock.current(),
+            )
+            .recv_blocking()??;
+        assert!(image.width > 0);
+        Ok::<_, anyhow::Error>(t.elapsed())
+    };
+    let stream = engine.search_positions(doc.id, "韩立".into());
+    let first = stream.recv_blocking()??;
+    assert!(!first.hits.is_empty());
+    let t = Instant::now();
+    drop(stream);
+    eprintln!(
+        "cancel + render={:?} total={:?}",
+        render(n / 2, true)?,
+        t.elapsed()
+    );
+    let t = Instant::now();
+    let stream = engine.search_positions(doc.id, "的".into());
+    let mut hits = vec![];
+    let mut offsets = vec![];
+    let mut next = 50000;
+    let mut tiles = vec![];
+    while let Ok(batch) = stream.recv_blocking() {
+        let batch = batch?;
+        if hits.is_empty() {
+            eprintln!(
+                "first={:?} n={} tile={:?}",
+                t.elapsed(),
+                batch.hits.len(),
+                render(n / 3, true)?
+            );
+            std::thread::sleep(Duration::from_secs(3));
+            eprintln!("idle base={:?}", render(n / 4, false)?);
+        }
+        hits.extend(batch.hits);
+        offsets.extend(batch.offsets);
+        assert_eq!(hits.len(), offsets.len());
+        if hits.len() >= next {
+            eprintln!("hits={} elapsed={:?}", hits.len(), t.elapsed());
+            next += 50000;
+        }
+        if tiles.len() < 64 {
+            tiles.push(render((tiles.len() * 131) % n, tiles.len() % 2 == 0)?);
+        }
+    }
+    tiles.sort();
+    assert!(hits.len() > 100000 && hits.windows(2).all(|w| w[0].page <= w[1].page));
+    let heap = hits.capacity() * size_of::<SearchMatch>()
+        + hits
+            .iter()
+            .map(|h| h.rects.capacity() * size_of::<TextRect>())
+            .sum::<usize>();
+    assert_eq!(hits.len(), 251212);
+    // 用同页多个命中的原始字符位置核对摘录，日志里只保留统计。
+    let page = hits.get(hits.len() / 2).unwrap().page;
+    let start = hits.partition_point(|h| h.page < page);
+    let end = hits.partition_point(|h| h.page <= page).min(start + 64);
+    assert!(end - start > 1);
+    let visible = engine
+        .search_previews(doc.id, page, offsets[start..end].to_vec())
+        .recv_blocking()??;
+    let text = engine.page_text(doc.id, page).recv_blocking()??;
+    for (at, snippet) in offsets[start..end].iter().zip(&visible) {
+        let pos = *at as usize;
+        let expected = text.chars[pos.saturating_sub(7)..text.chars.len().min(pos + 35)]
+            .iter()
+            .map(|c| c.ch)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!snippet.is_empty() && *snippet == expected);
+    }
+    let strings = offsets.capacity() * size_of::<i32>();
+    eprintln!(
+        "done={:?} hits={} heap={heap} offsets={strings} tile p50={:?} max={:?} post={:?}",
+        t.elapsed(),
+        hits.len(),
+        tiles[32],
+        tiles.last(),
+        render(n - 1, true)?
+    );
+    let t = Instant::now();
+    drop((hits, offsets));
+    eprintln!("drop={:?}", t.elapsed());
+    let t = Instant::now();
+    engine.close(doc.id).recv_blocking()??;
+    eprintln!("close={:?}", t.elapsed());
     Ok(())
 }

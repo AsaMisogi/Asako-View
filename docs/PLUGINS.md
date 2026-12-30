@@ -216,6 +216,12 @@ window.addEventListener("asako:active", () => {
 - **init**：页面就绪后收到，含 api、view、theme、language（zh-CN / zh-TW / en / ja）、colors（下节九个色值）、immersive（F10）、`capabilities`（1.4.0+ 运行时能力标记，如 `web_login`、`read_bytes`、`dynamic_gallery`，仅在宿主当前环境满足全部安全与运行时前提时为 `true`）、file（文件标签为 {name}，其他为 null）、peer（下文）、document（有 reader 且前台有原生文档时为 {id,title,kind,page,count,mode,zoomPercent,selectionVersion}，否则为 null）。页码从 1 开始。通过 new_view 创建时另有 launch。
 - **`capabilities.capture_session`**：已启用的 API 2 插件有脚本和私有数据目录、当前视图已绑定 `handler` 且仍属于本次激活时，`init` 才带此标记，值为 `true`。它不依赖网页登录或 SharedBuffer，清单不用新增权限。后续 `context` 不重发能力表，页面应保留首次收到的值。见[只接收站点 Cookie](#只接收站点-cookie)。
 
+### 工具栏联动与无边框全屏（可选）
+
+主视图收到 `init.capabilities.view_controls === true` 后，可发送 `{type:"view_bars", collapsed:init.barsCollapsed}` 接入工具栏开关。之后原生按钮、右键菜单和对应快捷键通过 `context.barsCollapsed` 同步；页面操作发送同一消息，指定布尔目标值即可。该状态只在当前挂载期间有效，不写入全局偏好。各扩展标签独立，同一窗口的默认主页共用一次挂载。侧栏和未接入的扩展保留原有行为。
+
+接入后，在用户点击时对页面根元素调用 `requestFullscreen()`；每次 `fullscreenchange` 发送 `{type:"view_fullscreen"}`，宿主从 WebView2 核实全屏状态后才调整窗口。仅支持活动的单窗格主视图。收到 `exit_fullscreen` 且仍有全屏元素时调用 `document.exitFullscreen()`。页面应提供退出按钮。全屏时 Esc / F10 可由宿主退出，切换标签时还原窗口；`context.fullscreen` 与原窗口内的 F10 `immersive` 独立。非沉浸时 Esc 留给已接入的主视图处理。
+
 ### 高速读取大文件（`window.asako.readBytes`，1.4.0+）
 
 CAD、3D 模型等大文件视图推荐调用 `await window.asako.readBytes({offset, length, signal})`（每次 1 至 1,048,576 字节）。当运行时支持 WebView2 `SharedBuffer`（`init.capabilities.read_bytes === true`）时，宿主直接通过只读共享内存投递二进制块（SDK 自动复制为可安全修改的普通 `ArrayBuffer` 并释放映射，省去 Base64 编解码），并在同句柄核对文件修订防止读中篡改；旧运行时自动无缝回退原有 `read` 路径。

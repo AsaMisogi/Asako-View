@@ -26,18 +26,30 @@ pub enum Content {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Source {
     pub content: Content,
+    page_image: Option<PageImage>,
     colors: [u32; 9],
     is_dark: bool,
     // 同色板下，正文尊重作者显式配色，放大版还会保护标签反差，两者不能共用 SVG。
     on_paper: bool,
     em: u32,
 }
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct PageImage(PaperKey);
 impl Source {
+    pub fn page_image(mut self, key: PaperKey) -> Self {
+        if key != PaperKey::Original
+            && matches!(self.content, Content::External(Reference::Embedded(_), _))
+        {
+            self.page_image = Some(PageImage(key));
+        }
+        self
+    }
     pub fn new(content: Content, t: Theme, em: f32) -> Self {
         // 位图和外部 SVG 不读主题或正文字号，换肤不应打断解码和播放。
         if matches!(content, Content::External(..)) {
             return Self {
                 content,
+                page_image: None,
                 colors: [0; 9],
                 is_dark: false,
                 on_paper: false,
@@ -46,10 +58,11 @@ impl Source {
         }
         Self {
             content,
+            page_image: None,
             // 取实际色板而非家族名：同一 ID 下的调色也会取消过期排版。
             colors: t.palette(),
             is_dark: t.is_dark,
-            on_paper: false,
+            on_paper: t.reading.is_some(),
             em: em.to_bits(),
         }
     }
@@ -314,6 +327,26 @@ fn vector(key: &Key, v: Vector, resolve: &asakoview_image::SvgResolver) -> Resul
         stream: None,
     })
 }
+// 独占书页的静态图也可能是彩照或封面。只抽样验证中性纸底与墨迹，
+// 不处理外链、普通混排插图或动画。解码原件与灯箱继续使用原色身份。
+fn scan_page(pixels: &image::RgbaImage) -> bool {
+    let (mut n, mut white, mut ink, mut color) = (0, 0, 0, 0);
+    for p in pixels.pixels().step_by((pixels.len() / 4 / 8192).max(1)) {
+        let [r, g, b, a] = p.0;
+        if a < 192 {
+            continue;
+        }
+        n += 1;
+        if r.max(g).max(b) - r.min(g).min(b) > 36 {
+            color += 1;
+        } else if g > 210 {
+            white += 1;
+        } else if g < 160 {
+            ink += 1;
+        }
+    }
+    white * 3 > n && ink > 0 && color * 4 < n
+}
 fn work(
     key: &Key,
     previous: Option<Vector>,
@@ -431,9 +464,15 @@ fn work(
         } else {
             pixels.resize_exact(tw, th, image::imageops::FilterType::Triangle)
         };
+        let mut pixels = pixels.into_rgba8();
+        if let Some(PageImage(k)) = key.source.page_image
+            && scan_page(&pixels)
+        {
+            k.rgba(pixels.as_mut());
+        }
         let ready = Ready {
             scalable: false,
-            image: bgra(pixels.into_rgba8(), key.turns),
+            image: bgra(pixels, key.turns),
             metrics,
         };
         let _ = send.send_blocking(Ok(Loaded {
@@ -891,6 +930,49 @@ mod tests {
             12.,
         )
         .request(160., 1.)
+    }
+    #[test]
+    fn paper_embedded_scan_only_not_inline_or_enlarged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("1234567890abcdef.png");
+        image::RgbaImage::from_fn(160, 240, |_, y| {
+            if y % 12 == 11 {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255; 4])
+            }
+        })
+        .save(&file)?;
+        let original = external(Reference::Embedded(file.clone()));
+        let variant = PaperKey::preset(&AppConfig::default().paper(PaperId::Green).unwrap());
+        let scan = original
+            .source
+            .clone()
+            .page_image(variant)
+            .request(160., 1.);
+        assert_ne!(original, scan);
+        assert_eq!(
+            &load(scan.clone(), None)?.ready.image.as_bytes(0).unwrap()[..4],
+            &[199, 227, 210, 255]
+        );
+        assert_eq!(
+            &load(original.clone(), None)?
+                .ready
+                .image
+                .as_bytes(0)
+                .unwrap()[..4],
+            &[255; 4]
+        );
+        assert_eq!(
+            scan.source.on_paper(themes()[0].face(true)),
+            original.source
+        );
+        image::RgbaImage::from_pixel(160, 240, image::Rgba([215, 48, 30, 255])).save(&file)?;
+        assert_eq!(
+            &load(scan, None)?.ready.image.as_bytes(0).unwrap()[..4],
+            &[30, 48, 215, 255]
+        );
+        Ok(())
     }
     #[test]
     fn long_gif_streams_first_next_and_loop() {

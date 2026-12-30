@@ -7,12 +7,22 @@ use std::cell::{Cell, RefCell};
 
 thread_local! {
     static BACKGROUND: Cell<Point<Pixels>> = Cell::default();
+    static PRESETS: Cell<Point<Pixels>> = Cell::default();
 }
 
-pub(super) fn probe() -> impl IntoElement {
-    gpui::canvas(|_, _, _| (), |b, _, _, _| BACKGROUND.set(b.center()))
-        .absolute()
-        .inset_0()
+pub(super) fn probe(presets: bool) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |b, _, _, _| {
+            if presets {
+                PRESETS.set(b.center())
+            } else {
+                BACKGROUND.set(b.center())
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[test]
@@ -139,6 +149,35 @@ async fn exercise(reader: WindowHandle<WorkspaceWindow>, cx: &mut gpui::AsyncApp
                     ensure!(cx.update(|cx| viewer(cx, id).is_some_and(|v| v.ground == expected)));
                 }
             }
+        }
+        // 真实点击相邻下拉按钮，键盘切换预设；临时衬底只跟随这一轮看图。
+        if kind == 2 {
+            let before = cx.update(|cx| app(cx).config.pictures.ground);
+            wh.update(cx, |_, w, cx| {
+                test_input::draw(w, cx);
+                test_input::click(w, cx, PRESETS.get());
+                test_input::draw(w, cx);
+            })?;
+            ensure!(
+                reader.update(cx, |v, _, _| matches!(v.modal, Modal::Bars(_)))?,
+                "灯箱未打开纸面菜单"
+            );
+            let key = |key, cx: &mut gpui::AsyncApp| {
+                wh.update(cx, |_, w, cx| {
+                    test_input::shortcut(w, cx, key);
+                    test_input::draw(w, cx);
+                })
+            };
+            for k in ["up", "up", "enter", "right"] {
+                key(k, cx)?;
+            }
+            ensure!(
+                cx.update(|cx| viewer(cx, id).is_some_and(|v| v.ground == Paper(PaperId::Green)))
+            );
+            ensure!(cx.update(|cx| app(cx).config.pictures.ground == before));
+            key("escape", cx)?;
+            click(pos, cx)?;
+            ensure!(cx.update(|cx| viewer(cx, id).is_some_and(|v| v.ground == Theme)));
         }
         wh.update(cx, |_, w, cx| test_input::shortcut(w, cx, "escape"))?;
         cx.background_executor()

@@ -20,6 +20,24 @@ fn camera_mut(e: &mut TabEntry) -> &mut Camera {
         _ => unreachable!(),
     }
 }
+/// 预设只参与铺底。每帧按 ID 解析，因此改目录不用清纹理缓存或重启动画。
+pub(crate) fn paint_view_ground(
+    ground: config::PictureGround,
+    area: Bounds<Pixels>,
+    w: &mut Window,
+    t: Theme,
+    cx: &App,
+) {
+    if let config::PictureGround::Paper(id) = ground {
+        if let Some(p) = app(cx).config.paper(id) {
+            w.paint_quad(gpui::fill(area, rgb(paper::packed(p.paper_color))));
+        } else {
+            paint_ground(config::PictureGround::Transparent, area, w, t);
+        }
+    } else {
+        paint_ground(ground, area, w, t);
+    }
+}
 /// 两种棋盘各只生成一块可重复贴图，避免高分屏每帧创建成千上万个小矩形。
 pub(crate) fn paint_ground(
     ground: asakoview_core::config::PictureGround,
@@ -1160,7 +1178,7 @@ impl WorkspaceWindow {
                     |_, _, _| (),
                     move |area, _, w, cx| {
                         if let Some(ground) = ground {
-                            paint_ground(ground, area, w, t);
+                            paint_view_ground(ground, area, w, t, cx);
                         }
                         if classic && folded {
                             track_handle(id, area, w);

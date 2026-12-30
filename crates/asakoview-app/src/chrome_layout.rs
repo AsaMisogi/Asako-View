@@ -235,7 +235,7 @@ impl WorkspaceWindow {
             self.ui.launcher_width.value()
         };
         let bars = if target {
-            f32::from(!c.bars_collapsed)
+            f32::from(!self.bars_collapsed(cx))
         } else {
             self.ui.bars_open.value()
         };

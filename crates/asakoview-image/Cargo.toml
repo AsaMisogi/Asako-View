@@ -6,6 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+heifer.workspace = true
+jxl-oxide.workspace = true
+# 使用同一套渲染器和分配器的错误类型，不从英文异常文本猜测“不支持”。
+jxl-grid = "=0.6.2"
+jxl-render = "=0.12.4"
+# 与 heifer 锁定的子包相同；用类型区分未实现的 HEVC 特性和码流损坏。
+heifer-hevc-dec = "=1.12.0"
 asakoview-core.workspace = true
 roxmltree.workspace = true
 # 中文字体往往有十几 MiB。逐字回退只映射所需页，不为每个标签读一整份字体。

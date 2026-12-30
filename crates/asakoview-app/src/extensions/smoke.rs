@@ -155,7 +155,10 @@ const app=window.chrome.webview;
 let opened=false;
 app.addEventListener("message",async ({data:m})=>{
   if(m.type==="init" && m.launch?.part===42) {
-    if(!m.capabilities?.tab_style) return;
+    if(!m.capabilities?.tab_style || !m.capabilities.view_controls) return;
+    app.postMessage({type:"view_bars",collapsed:true});
+    // 伪造的全屏通知没有浏览器用户手势，不能改变宿主窗口。
+    app.postMessage({type:"view_fullscreen"});
     app.postMessage({type:"set_title",title:"零件 42"});
     asako.setTabStyle({title:"图纸 · 42",icon:"book",accent:'#306AC5',tint:'#5296EC',badge:"12",dot:'#16A472'});
     asako.setTabStyle({icon:null});
@@ -500,7 +503,44 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         expected.accent = Some(rgb(0x306AC5));
                         expected.dot = Some(rgb(0x16A472));
                         expected.tint = Some(rgb(0x5296EC));
-                        if look != expected {return Ok(false);}
+                        if look != expected || !v.bars_collapsed(cx) {return Ok(false);}
+                        ensure!(!v.preferences(cx).bars_collapsed && !v.immersive_view(cx));
+                        root.update(cx,|v,cx|v.act(Cmd::BarsToggle,w,cx));
+                        ensure!(!root.read(cx).bars_collapsed(cx));
+                        ensure!(!root.read(cx).preferences(cx).bars_collapsed);
+                        root.update(cx,|v,cx| {
+                            let toolbar = v.preferences(cx).toolbar;
+                            for collapsed in [true,false] {
+                                v.smoke_view_bars_menu(w,cx);
+                                assert_eq!(v.bars_collapsed(cx),collapsed);
+                                assert_eq!(v.preferences(cx).toolbar,toolbar);
+                                assert!(!v.preferences(cx).bars_collapsed);
+                            }
+                        });
+                        #[cfg(windows)]
+                        root.update(cx,|v,cx| -> Result<()> {
+                            // 冒烟父窗始终 SW_HIDE，不能真的 toggle。构造“已进入”状态，
+                            // 由真实 WebView2 查询已退出的 DOM，验证面板下归还、隐藏时待恢复。
+                            let slot=v.main_surface(cx).unwrap().0;
+                            let owner=Fullscreen {slot,tab:v.nav.active,serial:v.extensions.mounts[&slot].serial};
+                            ensure!(tray::hidden(w));
+                            v.extensions.fullscreen=Some(owner);
+                            v.modal=Modal::Palette;
+                            v.receive(slot,&json!({"type":"view_fullscreen"}),"",w,cx)?;
+                            ensure!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
+                            ensure!(v.modal==Modal::Palette);
+                            v.extensions.restore_pending=false;
+                            v.extensions.fullscreen=Some(owner);
+                            v.act(Cmd::Borderless,w,cx);
+                            ensure!(v.extensions.fullscreen.is_none() && !v.immersive_view(cx));
+                            v.extensions.restore_pending=false;
+                            v.extensions.fullscreen=Some(owner);
+                            v.act(Cmd::OpenView(0,1),w,cx);
+                            ensure!(!v.immersive_view(cx) && v.extensions.side.as_deref()==Some("probe/side"));
+                            v.extensions.restore_pending=false;
+                            Ok(())
+                        })?;
+                        let v=root.read(cx);
                         ensure!(v.extensions.mounts.len()==3);
                         let ext=v.chrome.ext_l.ok_or_else(||anyhow::anyhow!("侧面板未分配空间"))?;
                         ensure!(ext.x+ext.w<=v.chrome.pane_host.x && v.chrome.content.w>0.);
@@ -589,6 +629,19 @@ pub fn run(w: &mut Window, cx: &mut Cx, ok: Rc<Cell<bool>>) {
                         if !a.mods.running.is_empty(){return Ok(false);}
                         let base=a.data_dir.as_ref().unwrap();
                         ensure!(Path::new(&fs::read_to_string(base.join("clicked.txt"))?)==base.join("B.txt"),"右键目标错位");
+                        // 主页挂载不变时，Ctrl+T 和关闭当前主页仍要各归还一次。
+                        #[cfg(windows)]
+                        root.update(cx,|v,cx| {
+                            let serial=v.extensions.mounts[&Slot::Home].serial;
+                            v.extensions.fullscreen=Some(Fullscreen{slot:Slot::Home,tab:None,serial});
+                            v.act(Cmd::NewHome,w,cx);
+                            assert!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
+                            v.extensions.restore_pending=false;
+                            v.extensions.fullscreen=Some(Fullscreen{slot:Slot::Home,tab:v.nav.active,serial});
+                            v.remove_confirmed(v.nav.active.unwrap(),false,w,cx);
+                            assert!(v.extensions.fullscreen.is_none() && v.extensions.restore_pending);
+                            v.extensions.restore_pending=false;
+                        });
                         mods::toggle(0,cx);
                     }
                     10=>{

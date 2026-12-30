@@ -314,7 +314,8 @@ impl Painter<'_> {
             .border_l_2()
             .border_color(if selected { t.accent } else { t.surface })
             .bg(if matches {
-                mix(t.surface, rgb(0xf2ac34), 0.23)
+                t.reading
+                    .map_or(mix(t.surface, rgb(0xf2ac34), 0.23), |p| p.current)
             } else if selected {
                 t.soft
             } else {
@@ -394,7 +395,7 @@ impl Painter<'_> {
                     .rounded(px(5.))
                     .h(px(em * 1.28))
                     .text_color(tone)
-                    .bg(mix(t.surface, tone, 0.10))
+                    .bg(t.reading.map_or(mix(t.surface, tone, 0.10), |p| p.code))
                     .text_size(px((em * 0.77).max(11.)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(badge),

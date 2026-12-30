@@ -37,6 +37,8 @@ pub(super) struct Stamp {
     doc: Option<Document>,
     selection_version: u64,
     immersive: bool,
+    fullscreen: bool,
+    bars_collapsed: bool,
     peer: Option<(usize, u64)>,
     // 按页面和调用 ID 保存实际预算；普通 context 更新时沿用，收到 reply 即移除。
     // 仅供宿主补充超时信息，不参与页面状态判变，也不传给 Rhai。
@@ -199,18 +201,40 @@ impl Mount {
                             Event::Failed(error) => {
                                 m.cancel_tasks();
                                 m.tab_style = None;
+                                m.bars = None;
                                 m.host = None;
                                 m.error = Some(error);
                                 m.ready = false;
+                                if v.extensions
+                                    .fullscreen
+                                    .is_some_and(|owner| owner.owns(slot, serial))
+                                {
+                                    v.leave_view_fullscreen(w);
+                                }
                                 cx.notify();
                                 return false;
+                            }
+                            Event::FullscreenChanged => {
+                                if v.extensions
+                                    .fullscreen
+                                    .is_some_and(|owner| owner.owns(slot, serial))
+                                {
+                                    let _ = v.sync_view_fullscreen(slot, false, w, cx);
+                                }
                             }
                             Event::FitWidth(..)
                             | Event::DocumentFocus
                             | Event::CheckRenameFocus
                             | Event::StyleInjected(_) => {}
                             Event::Shortcut(cmd) => {
-                                if let Some(host) = &m.host {
+                                // 原地切换视图不应把下一次方向键留给父窗口。
+                                if !(m.bars.is_some()
+                                    && matches!(
+                                        cmd,
+                                        Cmd::BarsToggle | Cmd::Borderless | Cmd::Cancel
+                                    ))
+                                    && let Some(host) = &m.host
+                                {
                                     host.blur();
                                 }
                                 // 子窗口只转发宿主命令。保留扩展侧栏自己的返回/关闭语义。
@@ -324,7 +348,18 @@ impl WorkspaceWindow {
             .map(|id| Document::capture(id, cx));
         let peer = self.peer(slot, &plugin.id, cx);
         let peer_stamp = peer.map(|p| (p.serial, p.revision));
-        let immersive = self.immersive_view(cx);
+        let immersive = self.extensions.immersive == Some(slot);
+        let fullscreen = self
+            .extensions
+            .fullscreen
+            .is_some_and(|owner| owner.owns(slot, m.serial));
+        // 本机按键路由不等待页面消息送达；即使 post 失败，Esc 也必须能归还窗口。
+        if m.bars.is_some()
+            && let Some(host) = &m.host
+        {
+            host.view_keys(immersive || fullscreen);
+        }
+        let bars_collapsed = m.bars.unwrap_or(self.preferences(cx).bars_collapsed);
         let swatch = active_theme(cx, prefs(cx));
         let language = i18n::column();
         let old = m.context.as_ref();
@@ -333,6 +368,8 @@ impl WorkspaceWindow {
                 && s.theme.matches(&swatch)
                 && s.language == language
                 && s.immersive == immersive
+                && s.fullscreen == fullscreen
+                && s.bars_collapsed == bars_collapsed
                 && s.peer == peer_stamp
         }) {
             return;
@@ -351,7 +388,7 @@ impl WorkspaceWindow {
         };
         let mut data = json!({
             "type":if old.is_none() {"init"}else{"context"},"api":2,
-            "immersive":immersive,
+            "immersive":immersive, "fullscreen":fullscreen, "barsCollapsed":bars_collapsed,
             "peer":peer.map(|p| json!({"view":p.key.split_once('/').unwrap().1,
                 "instance":p.serial, "revision":p.revision, "data":p.shared})),
             "view":view.id,"theme":swatch.family.id,"themeVariant":swatch.variant(),"isDark":swatch.is_dark,"themeRevision":swatch.revision,"language":(["zh-CN","zh-TW","en","ja"][language]),"file":file,
@@ -363,6 +400,9 @@ impl WorkspaceWindow {
         });
         if old.is_none() {
             let mut caps = json!({"dynamic_gallery":true});
+            if slot != Slot::Side {
+                caps["view_controls"] = json!(true);
+            }
             if matches!(slot, Slot::Tab(_)) {
                 caps["tab_style"] = json!(true);
             }
@@ -399,6 +439,8 @@ impl WorkspaceWindow {
                 doc,
                 selection_version,
                 immersive,
+                fullscreen,
+                bars_collapsed,
                 peer: peer_stamp,
                 invoke_timeouts: context
                     .take()
@@ -408,7 +450,62 @@ impl WorkspaceWindow {
         }
     }
 
-    fn receive(
+    /// 消息和原生事件都只提示复核，不能用消息内容伪造 DOM 状态。
+    /// 归还只认原挂载，不要求当前可交互；进入还需要真实可见、单窗格和协议请求。
+    fn sync_view_fullscreen(
+        &mut self,
+        slot: Slot,
+        request: bool,
+        w: &Window,
+        cx: &mut Cx,
+    ) -> Result<()> {
+        let m = self.extensions.mounts.get(&slot).context("inactive")?;
+        ensure!(slot != Slot::Side && m.bars.is_some(), "not_main");
+        ensure!(
+            m.ready && app(cx).mods.view_activation(&m.key) == Some(m.activation),
+            "inactive"
+        );
+        let host = m.host.as_ref().context("not_ready")?;
+        if !host.fullscreen_element()? {
+            if self
+                .extensions
+                .fullscreen
+                .is_some_and(|owner| owner.owns(slot, m.serial))
+            {
+                self.leave_view_fullscreen(w);
+                cx.notify();
+            }
+            return Ok(());
+        }
+        if !request || self.extensions.fullscreen.is_some() {
+            return Ok(());
+        }
+        if self.split.is_some()
+            || w.is_fullscreen()
+            || self.extensions.restore_pending
+            || tray::hidden(w)
+            || !host.visible()
+            || !self.active_surface(slot, cx)
+        {
+            host.post(if self.split.is_some() {
+                r#"{"type":"exit_fullscreen","reason":"split"}"#
+            } else {
+                r#"{"type":"exit_fullscreen"}"#
+            })?;
+            return Ok(());
+        }
+        self.extensions.fullscreen = Some(Fullscreen {
+            slot,
+            tab: self.nav.active,
+            serial: m.serial,
+        });
+        host.view_keys(true);
+        w.toggle_fullscreen();
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn receive(
         &mut self,
         slot: Slot,
         msg: &Value,
@@ -441,6 +538,10 @@ impl WorkspaceWindow {
             m.ready && app(cx).mods.view_activation(&m.key) == Some(m.activation),
             "inactive"
         );
+        // 在 busy / active_surface 之前处理退出；其它操作仍走原来的遮罩和来源校验。
+        if msg["type"] == "view_fullscreen" {
+            return self.sync_view_fullscreen(slot, true, w, cx);
+        }
         ensure!(
             !app(cx).blocked() && self.closing.is_none() && !app(cx).safe_mode,
             "busy"
@@ -485,6 +586,18 @@ impl WorkspaceWindow {
             ensure!(self.active_surface(slot, cx), "inactive");
         }
         match op {
+            "view_bars" => {
+                ensure!(slot != Slot::Side, "not_main");
+                let collapsed = msg["collapsed"].as_bool().context("invalid_bars")?;
+                let immersive = self.immersive_view(cx);
+                let m = self.extensions.mounts.get_mut(&slot).unwrap();
+                if m.bars.replace(collapsed) != Some(collapsed) {
+                    if let Some(host) = &m.host {
+                        host.view_keys(immersive);
+                    }
+                    cx.notify();
+                }
+            }
             "read" | "read_bytes" | "read_asset" => {
                 ensure!(!m.reading, "busy");
                 let binary = op != "read";

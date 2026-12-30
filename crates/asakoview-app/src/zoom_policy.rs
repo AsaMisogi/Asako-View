@@ -143,7 +143,18 @@ impl TabEntry {
             .is_none_or(|p| p.scope != policy.scope || p.mode != policy.mode);
         let apply = force || changed || reroute || open.is_some();
         if matches!(target, Target::Picture | Target::Svg) {
-            self.project_camera(policy, apply, open, anchor);
+            // SVG 往返源码不会销毁相机。仅路由返回、且相机仍绑定同一策略时，
+            // 不强行重做适窗；显式选择、重新打开及策略变化仍走原投影。
+            let resume = target == Target::Svg
+                && !force
+                && open.is_none()
+                && self
+                    .binding()
+                    .is_some_and(|b| b.target == Some(Target::Source))
+                && self.camera_policy().is_some_and(|p| {
+                    p.scope == policy.scope && p.default == policy.default && p.mode == policy.mode
+                });
+            self.project_camera(policy, apply && !resume, open, anchor);
             if target == Target::Picture {
                 return;
             }
@@ -222,7 +233,7 @@ impl AppState {
             && p.default == prefs.default_zoom_mode
         {
             if e.binding().is_some_and(|b| b.target != Some(target)) {
-                e.project(p, true, None, None);
+                e.project(p, target != Target::Svg, None, None);
             }
             return;
         }

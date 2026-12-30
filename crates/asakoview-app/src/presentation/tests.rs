@@ -73,7 +73,7 @@ fn renamed_zip_and_session_contract() -> Result<()> {
     assert_eq!(first.pdf, second.pdf);
     assert!(first.pdf.starts_with(temp.path().join("presentations")));
     let prefs = WindowPrefs {
-        dark_invert: true,
+        paper_preset: PaperChoice::Preset(PaperId::Green),
         page_layout: asakoview_core::config::PageLayoutMode::Double,
         ..Default::default()
     };
@@ -81,7 +81,7 @@ fn renamed_zip_and_session_contract() -> Result<()> {
     s.arrange(&prefs);
     assert_eq!(s.paged, Some(0));
     assert_eq!(s.layout.spread_range(0), 0..1);
-    assert!(!s.capabilities().paper_invert);
+    assert!(s.capabilities().paper_colors);
     engine.close(s.meta.id).recv_blocking()??;
     engine.close(again.id).recv_blocking()??;
     for ext in ["docx", "xlsx", "epub", "zip"] {

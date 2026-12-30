@@ -402,7 +402,7 @@ impl Ui {
                 update(Cmd::LineNumbers, c.reading_line_numbers);
                 update(Cmd::MarkdownLimitImages, c.markdown_limit_images);
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
-                update(Cmd::Invert, c.dark_invert);
+
                 update(Cmd::Swap, c.swap_wheel_zoom);
                 update(Cmd::FreeAnchor, c.free_zoom_anchor);
             }
@@ -465,7 +465,7 @@ impl WorkspaceWindow {
             reserved
         };
         let launcher = self.launcher_span(cx);
-        let expand = !self.preferences(cx).bars_collapsed;
+        let expand = !self.bars_collapsed(cx);
         let editing_pdf = self.editing_pdf(cx).is_some();
         let target = active.map_or(0., |id| {
             let e = tab(cx, id);

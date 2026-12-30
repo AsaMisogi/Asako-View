@@ -50,7 +50,7 @@ fn family_commands_and_appearance_are_independent() -> anyhow::Result<()> {
         false,
     ));
     a.config.add_workspace("W", vec![]);
-    a.config.dark_invert = true;
+    a.config.paper_preset = PaperChoice::Preset(PaperId::Dark);
     for scope in [None, Some("W")] {
         for id in ["paper", "sepia", "obsidian", "midnight", &c.id, "plugin"] {
             choose_mode(&mut a.config, scope, None)?;
@@ -63,7 +63,9 @@ fn family_commands_and_appearance_are_independent() -> anyhow::Result<()> {
             ] {
                 a.system_appearance = appearance;
                 let p = a.config.prefs(scope);
-                assert!(p.follow_system_theme && p.dark_invert);
+                assert!(
+                    p.follow_system_theme && p.paper_preset == PaperChoice::Preset(PaperId::Dark)
+                );
                 let t = resolve_theme(&a, p);
                 assert_eq!(t.family.id, id);
                 assert_eq!(t.is_dark, dark);
@@ -73,7 +75,9 @@ fn family_commands_and_appearance_are_independent() -> anyhow::Result<()> {
                 choose_mode(&mut a.config, scope, Some(dark))?;
                 let p = a.config.prefs(scope);
                 assert_eq!(p.theme_id, id);
-                assert!(!p.follow_system_theme && p.dark_invert);
+                assert!(
+                    !p.follow_system_theme && p.paper_preset == PaperChoice::Preset(PaperId::Dark)
+                );
                 assert_eq!(resolve_theme(&a, p).is_dark, dark);
             }
         }

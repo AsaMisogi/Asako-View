@@ -147,14 +147,32 @@ pub struct Surfaces {
     pub bar: bar::Bar,
     // F10 只对当前扩展页有效，不把无边框状态带给下一本书。
     pub immersive: Option<Slot>,
+    // 仅记录主视图发起的整窗全屏。与 F10 分开，退出时恢复进入前的模式。
+    fullscreen: Option<Fullscreen>,
+    // SW_HIDE 下 GPUI 会忽略 toggle_fullscreen。逻辑所有权先归还，原生切换等可见时补做。
+    restore_pending: bool,
     mounts: HashMap<Slot, Mount>,
     next: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fullscreen {
+    slot: Slot,
+    // 多个默认主页共享 Slot::Home；页面重载也会复用槽，必须同时核对标签与挂载序号。
+    tab: Option<TabId>,
+    serial: usize,
+}
+impl Fullscreen {
+    fn owns(&self, slot: Slot, serial: usize) -> bool {
+        self.slot == slot && self.serial == serial
+    }
 }
 struct Mount {
     key: String,
     serial: usize,
     // 只随本次挂载存活：关签、拆窗、停用、重扫都走现有 Mount 销毁路径。
     tab_style: Option<TabLook>,
+    // 只有主动接入的视图才有局部开关，随挂载释放，不落盘或改变其它标签的配置。
+    bars: Option<bool>,
     #[cfg(windows)]
     host: Option<webhost::WebHost>,
     ready: bool,
@@ -183,6 +201,7 @@ impl Mount {
             serial,
             activation,
             tab_style: None,
+            bars: None,
             ready: false,
             error: None,
             tasks: vec![],
@@ -206,6 +225,16 @@ impl Mount {
     }
 }
 impl Surfaces {
+    pub(crate) fn exit_command(&self, cmd: Cmd, old: Modal) -> bool {
+        self.fullscreen.is_some()
+            && (cmd == Cmd::Borderless || cmd == Cmd::Cancel && old == Modal::None)
+    }
+
+    /// 每次进入只产生一次恢复；JS 退出、原生事件和切签可能在同一帧到达。
+    fn take_restore(&mut self, visible: bool) -> bool {
+        visible && std::mem::take(&mut self.restore_pending)
+    }
+
     pub fn detach(&mut self, id: TabId) {
         self.mounts.remove(&Slot::Tab(id));
     }
@@ -317,8 +346,9 @@ impl WorkspaceWindow {
         self.attach(id, activate, destination, w, cx);
         Some(id)
     }
-    pub(crate) fn reload_current_view(&mut self, cx: &mut Cx) {
+    pub(crate) fn reload_current_view(&mut self, w: &Window, cx: &mut Cx) {
         if let Some((slot, _)) = self.main_surface(cx) {
+            self.leave_view_fullscreen(w);
             self.extensions.mounts.remove(&slot);
             cx.notify();
         }
@@ -377,6 +407,7 @@ impl WorkspaceWindow {
             // F10/纯净阅读只把侧栏藏了起来。此时点“图层”应直接唤回，
             // 不能误判为再次点击已显示的侧栏而把它关闭。
             let hidden = self.frame.bare || self.clean || self.immersive_view(cx);
+            self.leave_view_fullscreen(w);
             self.extensions.side =
                 (hidden || self.extensions.side.as_ref() != Some(&key)).then_some(key);
             self.frame.bare = false;
@@ -396,6 +427,7 @@ impl WorkspaceWindow {
     pub fn reconcile_views(&mut self, rescan: bool, w: &mut Window, cx: &mut Cx) {
         let catalog = &app(cx).mods.catalog;
         if rescan {
+            self.leave_view_fullscreen(w);
             self.extensions.mounts.clear();
         }
         self.extensions
@@ -458,7 +490,104 @@ impl WorkspaceWindow {
     pub fn immersive_view(&self, cx: &App) -> bool {
         self.extensions
             .immersive
+            .or(self.extensions.fullscreen.map(|owner| owner.slot))
             .is_some_and(|slot| self.main_surface(cx).is_some_and(|(s, _)| slot == s))
+    }
+
+    /// 返回挂载序号和本地开关。右键菜单会冻结目标，失效后不能把旧操作落到全局偏好。
+    pub(crate) fn view_bars(&self, cx: &App) -> Option<(usize, bool)> {
+        if !self.nav.home || self.extensions.mounts.is_empty() {
+            return None;
+        }
+        let (slot, key) = self.main_surface(cx)?;
+        let m = self.extensions.mounts.get(&slot)?;
+        let bars = m.bars?;
+        (m.ready && m.key == key && app(cx).mods.view_activation(key) == Some(m.activation))
+            .then_some((m.serial, bars))
+    }
+
+    pub(crate) fn bars_collapsed(&self, cx: &App) -> bool {
+        self.view_bars(cx)
+            .map_or_else(|| self.preferences(cx).bars_collapsed, |(_, value)| value)
+    }
+
+    pub(crate) fn toggle_view_bars(&mut self, cx: &App) -> bool {
+        if self.view_bars(cx).is_none() {
+            return false;
+        }
+        let Some((slot, _)) = self.main_surface(cx) else {
+            return false;
+        };
+        let Some(m) = self.extensions.mounts.get_mut(&slot) else {
+            return false;
+        };
+        let Some(value) = &mut m.bars else {
+            return false;
+        };
+        *value = !*value;
+        #[cfg(windows)]
+        if let Some(host) = &m.host {
+            host.resume_input();
+        }
+        true
+    }
+
+    pub(crate) fn restore_view_window(&mut self, w: &Window) {
+        if !self.extensions.restore_pending {
+            return;
+        }
+        #[cfg(windows)]
+        let visible = !tray::hidden(w);
+        #[cfg(not(windows))]
+        let visible = w.is_visible();
+        if self.extensions.take_restore(visible) {
+            // Windows 的切换为异步操作，按进入/退出配对，不依赖旧的窗口尺寸。
+            w.toggle_fullscreen();
+        }
+    }
+
+    pub(crate) fn leave_view_fullscreen(&mut self, w: &Window) {
+        if let Some(owner) = self.extensions.fullscreen.take() {
+            self.extensions.restore_pending = true;
+            self.restore_view_window(w);
+            #[cfg(windows)]
+            if let Some(host) = self
+                .extensions
+                .mounts
+                .get(&owner.slot)
+                .filter(|m| m.serial == owner.serial)
+                .and_then(|m| m.host.as_ref())
+            {
+                host.view_keys(self.extensions.immersive == Some(owner.slot));
+                let _ = host.post(r#"{"type":"exit_fullscreen"}"#);
+            }
+        }
+    }
+
+    /// 在测量标题栏、侧栏之前复核持有者；临时遮罩、最小化、Alt+Tab 不改变归属。
+    pub(crate) fn reconcile_view_modes(&mut self, w: &Window, cx: &App) {
+        self.restore_view_window(w);
+        if self.extensions.immersive.is_none() && self.extensions.fullscreen.is_none() {
+            return;
+        }
+        let main = self.main_surface(cx);
+        if let Some(owner) = self.extensions.fullscreen
+            && (owner.tab != self.nav.active
+                || self.split.is_some()
+                || !main.is_some_and(|(slot, key)| {
+                    self.extensions.mounts.get(&slot).is_some_and(|m| {
+                        owner.owns(slot, m.serial)
+                            && m.ready
+                            && key == m.key
+                            && app(cx).mods.view_activation(key) == Some(m.activation)
+                    })
+                }))
+        {
+            self.leave_view_fullscreen(w);
+        }
+        if self.extensions.immersive != main.map(|(slot, _)| slot) {
+            self.extensions.immersive = None;
+        }
     }
 
     /// GPUI 的顶栏永远由宿主管理，插件无法盖住关闭、文件菜单和恢复入口。
@@ -551,9 +680,6 @@ impl WorkspaceWindow {
     }
     pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
         let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
-        if !self.immersive_view(cx) {
-            self.extensions.immersive = None;
-        }
         if main.is_none() && self.extensions.side.is_none() && self.extensions.mounts.is_empty() {
             return (None, None);
         }
@@ -742,6 +868,31 @@ impl WorkspaceWindow {
         }
         body
     }
+}
+
+#[test]
+fn fullscreen_is_owned_and_hidden_restore_is_consumed_once() {
+    let owner = Fullscreen {
+        slot: Slot::Home,
+        tab: Some(1),
+        serial: 7,
+    };
+    let mut surfaces = Surfaces {
+        fullscreen: Some(owner),
+        ..Default::default()
+    };
+    assert!(owner.owns(Slot::Home, 7));
+    assert!(!owner.owns(Slot::Tab(1), 7));
+    assert!(!owner.owns(Slot::Home, 8));
+    assert!(surfaces.exit_command(Cmd::Borderless, Modal::Palette));
+    assert!(!surfaces.exit_command(Cmd::Cancel, Modal::Palette));
+    assert!(surfaces.exit_command(Cmd::Cancel, Modal::None));
+    surfaces.fullscreen = None;
+    surfaces.restore_pending = true;
+    assert!(!surfaces.exit_command(Cmd::Borderless, Modal::None));
+    assert!(!surfaces.take_restore(false));
+    assert!(surfaces.take_restore(true));
+    assert!(!surfaces.take_restore(true));
 }
 
 #[test]

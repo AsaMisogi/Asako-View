@@ -78,6 +78,7 @@ pub fn decode_reason(issue: &asakoview_image::DecodeIssue) -> String {
         },
         Unsupported => tr("暂不支持此编码变体"),
         InvalidData => tr("图片数据损坏或不完整"),
+        BackendFailure => tr("Windows 未能解码这张图片"),
         Limit => tr("图片尺寸或解码内存超限"),
         MissingCodec => tr("缺少 Windows 图像解码器"),
         UnknownFormat => tr("无法识别图片容器"),

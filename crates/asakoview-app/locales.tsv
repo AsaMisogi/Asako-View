@@ -281,6 +281,8 @@ PDF 正文只读	PDF 正文唯讀	PDF content is read-only	PDF の本文は読�
 重新检测	重新檢測	Scan again	再検出
 官网下载	官網下載	Official site	公式サイト
 Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows 画像拡張機能
+已内置 HEIC、HEIF、AVIF 和 JPEG XL 解码器。只有少数编码变体需要 Windows 扩展。	已內建 HEIC、HEIF、AVIF 和 JPEG XL 解碼器。只有少數編碼變體需要 Windows 擴充套件。	HEIC, HEIF, AVIF and JPEG XL decoding is built in. Only rare variants need Windows extensions.	HEIC・HEIF・AVIF・JPEG XL のデコーダーを内蔵しています。Windows 拡張機能が必要なのは一部の特殊な形式だけです。
+Windows 未能解码这张图片	Windows 無法解碼這張圖片	Windows could not decode this image	Windows でこの画像をデコードできませんでした
 在 Microsoft Store 查看兼容性和价格。安装后回到图片，按 F5 重试。	在 Microsoft Store 檢視相容性和價格。安裝後回到圖片，按 F5 重試。	Check compatibility and prices in Microsoft Store. Press F5 on the image after setup.	互換性と価格は Microsoft Store で確認してください。導入後は画像に戻り F5 で再試行します。
 打开商店	開啟商店	Open Store	ストアを開く
 外观	外觀	Style	外観
@@ -324,7 +326,6 @@ Windows 图像扩展	Windows 影像擴充套件	Windows image extensions	Windows
 底部阅读栏	底部閱讀欄	Reading bar	下部バー
 翻页时自动显示底部栏	翻頁時自動顯示底部欄	Show reading bar on page turn	ページ移動時に下部バーを表示
 默认模式下短暂显示页码。收起工具栏或始终隐藏时不弹出。	預設模式下短暫顯示頁碼。收起工具列或始終隱藏時不彈出。	Briefly shows the page number unless the bars are collapsed or set to Hide.	通常はページ番号を一時表示します。バーを折りたたんだときや非表示時は表示しません。
-夜间纸面	夜間紙面	Night pages	夜間表示
 文档滚轮行为反转（不含图片）	文件滾輪行為反轉（不含圖片）	Swap scroll and zoom (except images)	ホイール操作を入れ替える（画像以外）
 滚轮缩放，Ctrl + 滚轮滚动	滾輪縮放，Ctrl + 滾輪滾動	Wheel zooms · Ctrl + wheel scrolls	ホイールで拡大縮小、Ctrl 併用でスクロール
 滚轮滚动，Ctrl + 滚轮缩放	滾輪滾動，Ctrl + 滾輪縮放	Wheel scrolls · Ctrl + wheel zooms	ホイールでスクロール、Ctrl 併用で拡大縮小
@@ -410,7 +411,6 @@ Console 日志	Console 日誌	Console	ログ
 关于 AsakoView（朝禊ASOGI）	關於 AsakoView（朝禊ASOGI）	About AsakoView	AsakoView について
 关闭当前标签页	關閉當前標籤頁	Close current tab	現在のタブを閉じる
 退出 AsakoView	退出 AsakoView	Quit AsakoView	AsakoView を終了
-夜间纸面反色	夜間紙面反色	Invert page colors	ページを反転
 复制	複製	Copy	コピー
 在文档中查找所选文字	在文件中查詢所選文字	Find selection	選択範囲を検索
 荧光高亮	螢光高亮	Highlight	ハイライト
@@ -512,7 +512,6 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 收起 / 展开工具栏与底栏	收起 / 展開工具欄與底欄	Toggle toolbars	上下のバーを切り替え
 反转滚轮行为	反轉滾輪行為	Swap wheel behavior	ホイール操作を反転
 管理插件 / Mod	管理外掛 / Mod	Manage plugins / mods	プラグイン管理
-切换夜间纸面	切換夜間紙面	Toggle night pages	夜間表示を切り替え
 切换无缝拼接	切換無縫拼接	Toggle page gaps	ページ間隔を切り替え
 编辑图片与批量导出	編輯圖片與批次匯出	Edit images & batch export	画像編集と一括出力
 重新加载图片与文件夹	重新載入圖片與資料夾	Reload images and folder	画像とフォルダーを再読み込み
@@ -1418,7 +1417,6 @@ PDF 被占用或无写入权限。请关闭其他程序或换个位置另存副�
 右键菜单	右鍵選單	Context menu	右クリックメニュー
 图片布局	圖片配置	Image layout	画像レイアウト
 图集	圖集	Gallery	ギャラリー
-夜间反色	夜間反色	Invert colors	色を反転
 大纲	大綱	Outline	アウトライン
 子菜单	子選單	Submenu	サブメニュー
 子菜单名称	子選單名稱	Submenu name	サブメニュー名
@@ -1567,7 +1565,6 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 行号	行號	Lines	行番号
 小地图	小地圖	Minimap	ミニマップ
 底栏	底列	Bottom bar	下部バー
-反色	反色	Invert	反転
 同步	同步	Sync	同期
 上下	上下	Stack	上下
 显示语法	顯示語法	Show syntax	構文を表示
@@ -2332,3 +2329,34 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 此 PDF 不允许提取	此 PDF 不允許擷取	This PDF does not allow extraction.	この PDF では内容の抽出が許可されていません
 无法重排 Word 正文，请检查段落或表格结构	無法重排 Word 內文，請檢查段落或表格結構	Cannot reflow this Word document. Check the paragraph or table structure.	Word 本文を再配置できません。段落と表の構造を確認してください
 无法读取 Word 内嵌图片，请检查文件或图片大小	無法讀取 Word 內嵌圖片，請檢查檔案或圖片大小	Cannot read the embedded Word image. Check the file or image size.	Word の埋め込み画像を読み取れません。ファイルまたは画像のサイズを確認してください
+纸面颜色	紙面顏色	Paper color	用紙の色
+纸面颜色预设	紙面顏色預設	Paper presets	用紙色プリセット
+切换纸面颜色	切換紙面顏色	Switch paper color	用紙の色を切り替え
+原始显示	原始顯示	Original appearance	元の表示
+暗夜	暗夜	Night	夜色
+宣纸	宣紙	Rice paper	和紙
+护眼绿	護眼綠	Soft green	やさしい緑
+新建纸面预设	新增紙面預設	New paper preset	用紙プリセットを作成
+管理纸面预设…	管理紙面預設…	Manage paper presets…	用紙プリセットを管理…
+编辑纸面预设	編輯紙面預設	Edit paper preset	用紙プリセットを編集
+复制后编辑	複製後編輯	Edit a copy	複製して編集
+自动文字颜色	自動文字顏色	Automatic text color	文字色を自動選択
+改用自动配色	改用自動配色	Use automatic text color	自動の文字色を使う
+保存并使用	儲存並套用	Save and apply	保存して適用
+纸面预设由所有窗口共用。选择只对当前范围生效。	紙面預設由所有視窗共用。選擇只對目前範圍生效。	All windows share presets. Your choice applies to the current scope.	プリセットは全ウィンドウで共有し、選択は現在の範囲に適用します。
+只改变阅读显示，不影响保存、导出或打印。	只改變閱讀顯示，不影響儲存、匯出或列印。	Changes the reading view only, not saved files, exports or prints.	閲覧時の表示のみを変更します。保存・書き出し・印刷には影響しません。
+请输入预设名称	請輸入預設名稱	Enter a preset name	プリセット名を入力してください
+预设名称已存在	預設名稱已存在	This preset name is already in use	このプリセット名は使用中です
+已使用此纸色下对比度最高的文字色。	已使用此紙色下對比度最高的文字色。	Using the highest-contrast text color for this paper.	この用紙色で最もコントラストの高い文字色を使用しています。
+删除纸面预设「{}」？	刪除紙面預設「{}」？	Delete paper preset “{}”?	用紙プリセット「{}」を削除しますか？
+使用它的普通窗口将恢复默认，工作区将恢复继承。	使用它的一般視窗將恢復預設，工作區將恢復繼承。	Windows using this preset will revert to defaults. Workspaces using it will inherit instead.	使用中の通常ウィンドウは既定に戻り、ワークスペースは設定を継承します。
+找不到此纸面预设，暂用默认显示。	找不到此紙面預設，暫用預設顯示。	Paper preset not found. Showing the default for now.	プリセットが見つからないため、既定の表示を使用します。
+编辑 PDF 时暂用原色	編輯 PDF 時暫用原色	Showing original colors while editing PDF	PDF 編集中は元の色で表示します
+此网页无法应用纸面颜色	此網頁無法套用紙面顏色	Paper color couldn’t be applied to this page	このページには用紙の色を適用できません
+只改变图片衬底，不改变原图。	只改變圖片襯底，不改變原圖。	Only the backdrop changes, not the image.	背景のみを変更します。画像は変わりません。
+当前对比度偏低	目前對比度偏低	Low contrast	コントラストが低くなっています
+对比度低于 1.5:1，请调整颜色。	對比度低於 1.5:1，請調整顏色。	Contrast is below 1.5:1. Adjust the colors.	コントラストが 1.5:1 未満です。色を調整してください。
+预设已更改，请重新打开。	預設已變更，請重新開啟。	Preset changed. Reopen it to edit.	プリセットが変更されました。開き直してください。
+纸上有风，书中有光。	紙上有風，書中有光。	A breeze turns the page.	そよ風がページをめくります。
+设置暂时无法写入	設定暫時無法寫入	Settings are read-only	設定を書き込めません
+预设名称不能超过 40 个字符	預設名稱不能超過 40 個字元	Use up to 40 characters for the preset name	プリセット名は40文字以内で入力してください

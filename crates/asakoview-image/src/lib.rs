@@ -19,7 +19,10 @@ pub use embedded::{
     FastPreview, PreviewQuality, decode_fast_preview, decode_mid_preview, embedded_preview,
     scaled_jpeg_preview,
 };
+mod bmff;
 mod diagnosis;
+mod jxl;
+pub use bmff::builtin_thumbnail;
 mod extra;
 mod probe;
 use diagnosis::Failure;
@@ -359,6 +362,15 @@ fn decode_source(
         {
             let first = DecodeIssue::from_error(&e, probe, DecodeStage::Header);
             drop(e);
+            // 同一个句柄由 WIC 从逻辑 0 重读，不能沿用上一套解码器的颜色或尺寸。
+            probe.dimensions = None;
+            probe.color_type = None;
+            if let Some(d) = display.as_deref_mut() {
+                d.plan = DisplayPlan::Full;
+                d.profile = None;
+                d.pyramid = None;
+                d.probe = None;
+            }
             extra::system(
                 input.into_inner().file,
                 active,
@@ -394,6 +406,12 @@ fn builtin(
     encoded: u64,
     probe: &mut ImageProbe,
 ) -> Result<Decoded> {
+    if probe.decoder == DecoderSource::Heifer {
+        return bmff::decode(input, active, display, encoded, probe).map(Decoded::Image);
+    }
+    if probe.decoder == DecoderSource::JxlOxide {
+        return jxl::decode(input, display, encoded, probe, false).map(Decoded::Image);
+    }
     let mut reader = ImageReader::new(input);
     if probe.confidence == Confidence::Signature {
         reader = reader.with_guessed_format().context(DecodeStage::Probe)?;

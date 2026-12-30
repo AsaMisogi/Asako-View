@@ -87,7 +87,7 @@ impl Drop for Writer {
 
 /// 同一份文档在不同窗口有独立时间线；旋转属于 RasterKey，滤镜是应用层的像素变体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Key(pub RasterKey, pub bool);
+pub struct Key(pub RasterKey, pub PaperKey);
 pub struct TextureCache {
     pub lru: LruByteBudget<Key, Image>,
     pub drops: usize,
@@ -128,10 +128,22 @@ pub(super) fn release(images: Vec<Image>, mut window: Option<&mut Window>, cx: &
 pub struct Search {
     pub query: String,
     pub hits: Vec<SearchMatch>,
-    pub excerpts: Vec<String>,
+    /// PDFium 原始字符下标，和 hits 共用全局序号；摘录只保留可见页附近的小窗口。
+    pub offsets: Vec<i32>,
+    pub previews: find::Previews,
     pub index: usize,
     pub pending: bool,
     pub task: Option<gpui::Task<()>>,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        // 先断开有界流，不能等几十万个小矩形 Vec 逐一析构后才让 worker 停止。
+        self.task.take();
+        if self.hits.len() >= 8192 {
+            let hits = std::mem::take(&mut self.hits);
+            rayon::spawn(move || drop(hits));
+        }
+    }
 }
 #[derive(Default)]
 pub struct Selection {
@@ -719,7 +731,8 @@ impl AppState {
             if old.page_gap != c.page_gap {
                 s.gap(c.page_gap);
             }
-            if old.dark_invert != c.dark_invert {
+            if PaperKey::resolve(previous, old) != PaperKey::resolve(&self.config, c) {
+                self.cache.dirty = true;
                 s.invalidate_content();
             }
             if old.free_zoom_anchor != c.free_zoom_anchor {
@@ -1085,29 +1098,9 @@ impl AppState {
     }
 }
 
-/// 编译期构建夜读暖灰反色查找表，避免每张瓦片光栅化完成后在栈上重复计算 768 次。
-const fn night_lut(low: u8, high: u8) -> [u8; 256] {
-    let mut out = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        out[i] = high - ((high - low) as usize * i / 255) as u8;
-        i += 1;
-    }
-    out
-}
-const NIGHT_B: [u8; 256] = night_lut(37, 193);
-const NIGHT_G: [u8; 256] = night_lut(32, 215);
-const NIGHT_R: [u8; 256] = night_lut(29, 224);
-
-/// BGRA 直接交给 GPUI，不交换红蓝。夜读以暖灰替换高亮白纸，并压低墨色的峰值亮度。
-pub(crate) fn convert(mut r: Raster, night: bool) -> anyhow::Result<Image> {
-    if night {
-        for p in r.bgra.as_chunks_mut::<4>().0 {
-            p[0] = NIGHT_B[p[0] as usize];
-            p[1] = NIGHT_G[p[1] as usize];
-            p[2] = NIGHT_R[p[2] as usize];
-        }
-    }
+/// 显示副本是独占的 BGRA，不在 PDFium、编辑、打印或导出缓冲上工作。
+pub(crate) fn convert(mut r: Raster, key: PaperKey) -> anyhow::Result<Image> {
+    key.bgra(&mut r.bgra);
     let pixels = image::RgbaImage::from_raw(r.width, r.height, r.bgra)
         .ok_or_else(|| anyhow::anyhow!(tr("BGRA 长度不匹配")))?;
     Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
@@ -1471,7 +1464,7 @@ mod tests {
     fn preserve_intersection_and_inflight_across_view_changes() {
         let mut s = test_session();
         let token = s.content_gen.current();
-        let keys = [4, 5, 6].map(|p| canvas::thumbnail(&s, p, false));
+        let keys = [4, 5, 6].map(|p| canvas::thumbnail(&s, p, PaperKey::Original));
         let tickets = keys.map(|k| {
             let ticket = PaintTicket::new(Priority::Thumbnail, 0);
             s.issued.insert(k, ticket.clone());
@@ -1496,8 +1489,8 @@ mod tests {
     fn hidden_owner_withdraws_only_unshared_queue() {
         let mut a = test_session();
         let mut b = test_session();
-        let shared = canvas::thumbnail(&a, 0, false);
-        let own = canvas::thumbnail(&a, 1, false);
+        let shared = canvas::thumbnail(&a, 0, PaperKey::Original);
+        let own = canvas::thumbnail(&a, 1, PaperKey::Original);
         let p = Priority::Thumbnail;
         b.plan.push((shared, p));
         let tickets = [shared, own].map(|key| {
@@ -1520,7 +1513,8 @@ mod tests {
     fn combined_budget_admits_shared_pixels_once_before_prefetch() {
         let mut left = test_session();
         let mut right = test_session();
-        let [shared, near, extra] = [2, 3, 4].map(|p| canvas::thumbnail(&left, p, false));
+        let [shared, near, extra] =
+            [2, 3, 4].map(|p| canvas::thumbnail(&left, p, PaperKey::Original));
         left.plan = vec![(shared, Priority::VisibleBase), (extra, Priority::Prefetch)];
         right.plan = vec![
             (shared, Priority::VisibleBase),
@@ -1540,7 +1534,7 @@ mod tests {
     #[test]
     fn pressure_suppresses_neighbors_before_visible_thumbnails() {
         let mut s = test_session();
-        let [a, b, c] = [1, 2, 3].map(|p| canvas::thumbnail(&s, p, false));
+        let [a, b, c] = [1, 2, 3].map(|p| canvas::thumbnail(&s, p, PaperKey::Original));
         s.plan = vec![
             (a, Priority::VisibleBase),
             (b, Priority::Prefetch),
@@ -1622,7 +1616,7 @@ mod tests {
         }
         assert_eq!(retry.fail(now), None);
         let mut s = test_session();
-        let key = canvas::thumbnail(&s, 0, false);
+        let key = canvas::thumbnail(&s, 0, PaperKey::Original);
         s.plan.push((key, Priority::Thumbnail));
         s.failures.insert(key, retry);
         s.reconcile(
@@ -1637,7 +1631,7 @@ mod tests {
 }
 
 #[test]
-fn night_conversion_preserves_dark_widget_and_background_contrast() -> anyhow::Result<()> {
+fn paper_conversion_preserves_dark_widget_and_background_contrast() -> anyhow::Result<()> {
     let bgra = vec![255, 255, 255, 255, 0, 0, 0, 255];
     let image = convert(
         Raster {
@@ -1645,11 +1639,11 @@ fn night_conversion_preserves_dark_widget_and_background_contrast() -> anyhow::R
             height: 1,
             bgra,
         },
-        true,
+        PaperKey::preset(&AppConfig::default().paper(PaperId::Dark).unwrap()),
     )?;
     assert_eq!(
         image.as_bytes(0).unwrap(),
-        [37, 32, 29, 255, 193, 215, 224, 255]
+        [36, 29, 26, 255, 233, 228, 226, 255]
     );
     Ok(())
 }

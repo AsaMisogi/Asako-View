@@ -437,20 +437,27 @@ fn run(j: &Job, shell: bool) -> Option<(Key, Option<Image>)> {
                 .or_else(|| decode_mid_preview(file, EDGE, EDGE * EDGE, orientation, active))
         {
             shrink(level.pixels, side, active)?
+        } else if matches!(probe.format, F::Heic | F::Heif | F::Avif | F::Jxl) {
+            // ftyp 前缀没有可靠的主图尺寸，不能从 dimensions? 或 8 MP 整图门槛退出。
+            // 内置网格预览只解码到小画布；取消和超限均不再唤醒系统解码器。
+            match asakoview_image::builtin_thumbnail(file, side, active) {
+                Ok(Some(pixels)) => raster::texture(pixels),
+                Err(e)
+                    if active()
+                        && e.downcast_ref::<asakoview_image::DecodeIssue>()
+                            .is_some_and(|issue| {
+                                issue.kind == asakoview_image::DecodeKind::Unsupported
+                            }) =>
+                {
+                    wic_thumbnail(file, side, active)?
+                }
+                _ => return None,
+            }
         } else if !active() {
             return None;
         } else if matches!(
             probe.format,
-            F::Png
-                | F::Tiff
-                | F::Bmp
-                | F::Heic
-                | F::Heif
-                | F::Avif
-                | F::System
-                | F::Jxl
-                | F::Jp2
-                | F::J2k
+            F::Png | F::Tiff | F::Bmp | F::System | F::Jp2 | F::J2k
         ) && let Some(img) = wic_thumbnail(file, side, active)
         {
             img
@@ -480,10 +487,7 @@ fn run(j: &Job, shell: bool) -> Option<(Key, Option<Image>)> {
                 )
                 .ok()?,
             )
-        } else if matches!(
-            probe.format,
-            F::Psd | F::Psb | F::Heic | F::Heif | F::Avif | F::Jxl | F::Jp2 | F::J2k
-        ) {
+        } else if matches!(probe.format, F::Psd | F::Psb | F::Jp2 | F::J2k) {
             let (w, h) = probe.dimensions?;
             if u64::from(w) * u64::from(h) > 8_000_000 {
                 return None;
@@ -727,6 +731,35 @@ fn shell_image(file: &Path, side: u32) -> Option<Image> {
         }
         Some(raster::bgra_texture(bgra))
     }
+}
+
+#[test]
+fn builtin_thumbnails_are_available_without_shell_or_com() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("内置.jpg");
+    for data in [
+        &include_bytes!("../../../asakoview-image/src/fixtures/red.avif")[..],
+        &include_bytes!("../../../asakoview-image/src/fixtures/red.jxl")[..],
+    ] {
+        std::fs::write(&path, data)?;
+        let job = Job {
+            alias: (1, path.clone()),
+            edge: 8,
+            encoded: None,
+            known: None,
+            active: AtomicBool::new(true),
+            priority: AtomicU8::new(0),
+            failed: AtomicU8::new(0),
+        };
+        let (_, Some(img)) = run(&job, false).unwrap() else {
+            panic!("未生成缩略图")
+        };
+        assert_eq!((img.size(0).width.0, img.size(0).height.0), (8, 4));
+        assert!(img.as_bytes(0).unwrap()[2] > 230);
+        job.active.store(false, Relaxed);
+        assert!(run(&job, false).is_none());
+    }
+    Ok(())
 }
 
 #[test]

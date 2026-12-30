@@ -33,7 +33,7 @@ fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf)> {
+pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf, HashSet<usize>)> {
     let source = std::path::absolute(path)?;
     let key = stable_identity(&source)?;
     let media = Media(
@@ -41,8 +41,9 @@ pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf)> {
         Cell::new(MEDIA_TOTAL),
     );
     let file = File::open(&source)?;
+    let mut pages = HashSet::new();
     let md = match extension(path).as_str() {
-        "epub" | "kepub" => epub(file, &media)?,
+        "epub" | "kepub" => epub(file, &media, &mut pages)?,
         "fb2" => fb2(file, &media)?,
         _ if supports(path) => mobi(file, &media)?,
         _ => bail!(tr("此格式需使用 Calibre 排版。")),
@@ -52,7 +53,7 @@ pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf)> {
         stable_identity(&source)? == key,
         tr("读取时文件发生变化，请重新打开")
     );
-    Ok((md, media.0))
+    Ok((md, media.0, pages))
 }
 
 // 以实际解压字节而非压缩包长度计费，避免伪造 ZIP 元数据绕过限制。
@@ -328,7 +329,7 @@ fn html_entities(text: &str) -> String {
     out
 }
 
-fn epub(file: File, media: &Media) -> Result<String> {
+fn epub(file: File, media: &Media, pages: &mut HashSet<usize>) -> Result<String> {
     let mut zip = ZipArchive::new(file)?;
     let container = decode(zip.by_name("META-INF/container.xml")?)?;
     let doc = xml(&container)?;
@@ -426,6 +427,7 @@ fn epub(file: File, media: &Media) -> Result<String> {
         if mime.starts_with("image/") && *mime != "image/svg+xml" {
             if let Some(image) = media.archived(&mut zip, path) {
                 cover_in_spine |= cover.as_ref() == Some(&image);
+                pages.insert(md.len());
                 md.push_str(&format!("![](<{image}>)\n\n"));
             }
             continue;
@@ -459,12 +461,30 @@ fn epub(file: File, media: &Media) -> Result<String> {
                 md.len().saturating_add(part.markdown.len()) <= BOOK,
                 size_error()
             );
+            // 只标记独占章页的图片位置，不按文件名标记：同一图可能还用作正文插图。
+            let mut lines = part
+                .markdown
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
+            if let Some(line) = lines.next()
+                && lines.next().is_none()
+                && line.starts_with("![")
+                && line.ends_with(">)")
+                && line.matches("](<").count() == 1
+            {
+                pages.insert(md.len() + part.markdown.find(line).unwrap());
+            }
             md.push_str(&part.markdown);
         }
     }
     ensure!(md.len() > start, tr("没有找到可阅读的正文。"));
     if cover_in_spine && cover.is_some() {
-        md.drain(..md.find("\n\n").unwrap() + 2);
+        let skip = md.find("\n\n").unwrap() + 2;
+        md.drain(..skip);
+        *pages = pages
+            .drain()
+            .filter_map(|at| at.checked_sub(skip))
+            .collect();
     }
     Ok(md)
 }

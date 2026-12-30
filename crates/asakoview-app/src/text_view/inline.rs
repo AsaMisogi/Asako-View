@@ -225,7 +225,7 @@ impl Painter<'_> {
         ));
         if style.kbd {
             node = node
-                .bg(mix(t.surface, t.muted, 0.09))
+                .bg(t.reading.map_or(mix(t.surface, t.muted, 0.09), |p| p.code))
                 .border_1()
                 .border_b_2()
                 .border_color(mix(t.line, t.muted, 0.24))

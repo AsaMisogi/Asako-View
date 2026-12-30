@@ -68,8 +68,8 @@ pub struct DocumentCapabilities {
     pub thumbnails: bool,
     /// 可保存修改；电子书写入排版副本，旧版 Office 需另存为 OOXML。
     pub save_back: bool,
-    /// 纸面像素适用夜间反色，不反转自然图像。
-    pub paper_invert: bool,
+    /// 正文或分页阅读副本支持独立纸墨；普通图片只切换衬底。
+    pub paper_colors: bool,
     pub dual_mode: bool,
     /// 编辑的是文档正文；PDF 标注写回并不等于可以编辑 PDF 正文。
     pub editable: bool,
@@ -80,9 +80,8 @@ pub struct DocumentCapabilities {
 impl DocumentKind {
     /// 可选系统图像解码器单列。关联界面要区分「内置可读」与「取决于这台电脑」。
     pub const SYSTEM_IMAGES: &'static [&'static str] = &[
-        "heic", "heif", "hif", "avif", "jxr", "wdp", "hdp", "dng", "arw", "cr2", "cr3", "crw",
-        "nef", "nrw", "orf", "raf", "rw2", "pef", "srw", "rwl", "3fr", "iiq", "erf", "kdc", "mrw",
-        "x3f", "jxl", "jp2", "j2k",
+        "jxr", "wdp", "hdp", "dng", "arw", "cr2", "cr3", "crw", "nef", "nrw", "orf", "raf", "rw2",
+        "pef", "srw", "rwl", "3fr", "iiq", "erf", "kdc", "mrw", "x3f", "jp2", "j2k",
     ];
     // 唯一一份可按扩展名打开的格式表。文件树、文档分流和 Windows 关联从这里取值；
     // README、Dockerfile 等按整名匹配的文件没有通用后缀，不应注册为全局默认。
@@ -99,7 +98,8 @@ impl DocumentKind {
             &[
                 "png", "apng", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff",
                 "ico", "psd", "psb", "tga", "qoi", "pnm", "ppm", "pgm", "pbm", "dds", "hdr", "pam",
-                "ff", "farbfeld", "jif", "jfi", "mpo", "svgz", "exr",
+                "ff", "farbfeld", "jif", "jfi", "mpo", "svgz", "exr", "heic", "heif", "hif",
+                "avif", "jxl",
             ],
         ),
         (Self::Image, Self::SYSTEM_IMAGES),
@@ -433,6 +433,7 @@ impl DocumentKind {
             ..canvas
         };
         let text = DocumentCapabilities {
+            paper_colors: true,
             text_selection: true,
             text_search: true,
             ..Default::default()
@@ -445,7 +446,7 @@ impl DocumentKind {
                 text_search: true,
                 outline: true,
                 save_back: true,
-                paper_invert: true,
+                paper_colors: true,
                 ..book
             },
             // 文件夹就是图片的页序。图像编辑导出副本，不进入 PDF 墨迹/原地保存管线。
@@ -453,8 +454,11 @@ impl DocumentKind {
                 canvas_annotations: false,
                 ..book
             },
-            Self::Comic => book,
-            // 放映页使用 PDF 后端，但不是可标注、反色或对开的纸张。
+            Self::Comic => DocumentCapabilities {
+                paper_colors: true,
+                ..book
+            },
+            // 放映页使用 PDF 后端，但不是可标注或对开的纸张。
             Self::Presentation => DocumentCapabilities {
                 paginated: true,
                 canvas_zoom: true,
@@ -635,13 +639,15 @@ mod tests {
         // 位序与结构体字段顺序一致；完整检查每一个开、关位。
         for (kind, expected) in [
             (Pdf, "11111111111101"),
-            (Presentation, "10101101100101"),
+            (Presentation, "10101101101101"),
             (Image, "11110000100000"),
-            (Comic, "11110010100000"),
-            (Markdown, "00001101010111"),
-            (Code, "00001101010111"),
+            (Comic, "11110010101000"),
+            (Markdown, "00001101011111"),
+            (Code, "00001101011111"),
             (Epub, "11111111111101"),
-            (PlainText, "00001101010111"),
+            (PlainText, "00001101011111"),
+            (Word, "00001101011111"),
+            (Workbook, "00001101011111"),
         ] {
             let c = kind.capabilities();
             let actual: String = [
@@ -655,7 +661,7 @@ mod tests {
                 c.outline,
                 c.thumbnails,
                 c.save_back,
-                c.paper_invert,
+                c.paper_colors,
                 c.dual_mode,
                 c.editable,
                 c.font_scale,

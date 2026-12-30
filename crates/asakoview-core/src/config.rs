@@ -2,6 +2,8 @@
 use crate::viewport::{ContinuousLayout, Rotation, ViewportState};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+mod paper;
+pub use paper::*;
 mod session;
 mod variant;
 #[cfg(test)]
@@ -169,8 +171,8 @@ pub enum PictureSort {
 }
 
 /// 棋盘格用于辨认透明像素；只改变画布，不参与图片合成和导出。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub enum PictureGround {
     White,
     Black,
@@ -178,6 +180,7 @@ pub enum PictureGround {
     #[default]
     Transparent,
     DarkTransparent,
+    Paper(PaperId),
 }
 
 /// 只保存离散的文档缩放模式。为兼容已有 TOML 和插件沿用 Picture 命名。滚轮倍率和拖动中心属于临时相机状态，不写入配置。
@@ -461,6 +464,8 @@ pub struct AppConfig {
     pub shortcuts: std::collections::BTreeMap<String, String>,
     /// 家族目录全局共享；工作区只覆盖稳定 ID，继承者无须复制两份调色板。
     pub custom_themes: Vec<CustomTheme>,
+    /// 全局只存用户创建的纸面，内置颜色不依赖配置文件。
+    pub paper_presets: Vec<PaperPreset>,
     #[serde(default)]
     pub workspace_schema: u32,
     // 保留普通窗口原来的顶层 TOML 键，升级不改用户已经明确保存的偏好。
@@ -562,7 +567,8 @@ pub struct WindowPrefs {
     /// 与显式浅色区分，避免启动时一次无关保存永久盖掉插件原本的深色。
     #[serde(default)]
     pub dark_mode: Option<bool>,
-    pub dark_invert: bool,
+    #[serde(flatten, with = "paper::wire")]
+    pub paper_preset: PaperChoice,
     /// 仅控制界面过渡；不改变纸面滚动、捏合的输入语义。
     pub reduce_motion: bool,
     pub window_shadow: bool,
@@ -584,6 +590,7 @@ impl Default for AppConfig {
             picture_zoom_modes: vec![],
             brushes: BrushColors::default(),
             custom_themes: vec![],
+            paper_presets: vec![],
             ordinary: WindowPrefs::default(),
             focused_workspace: None,
             check_updates: true,
@@ -673,7 +680,7 @@ impl Default for WindowPrefs {
             theme_before_mod: None,
             follow_system_theme: true,
             dark_mode: Some(false),
-            dark_invert: false,
+            paper_preset: PaperChoice::Original,
             reduce_motion: false,
             window_shadow: true,
             toolbar: BarPolicy::Default,
@@ -860,6 +867,13 @@ impl AppConfig {
             &mut merged,
         );
         let mut result: Self = serde_json::from_value(merged)?;
+        // 外部进程删除后，本地旧窗口可能刚选中该 ID。只清理确定删除的引用，
+        // 不能清除从独立工作区导入、尚未装入本机目录的引用。
+        for old in &base.paper_presets {
+            if result.paper(old.id).is_none() {
+                result.clear_paper_references(old.id)?;
+            }
+        }
         (result.last_window_bounds, result.last_window_bounds_at) = if use_local {
             local_bounds
         } else {
@@ -1073,7 +1087,7 @@ fn merge_settings(
         }
         let key = match field {
             "bookmarks" | "text_bookmarks" | "spread_bookmarks" => Some("path"),
-            "workspaces" | "custom_themes" => Some("id"),
+            "workspaces" | "custom_themes" | "paper_presets" => Some("id"),
             "favorites" => Some("name"),
             "keys" | "light" | "dark" | "annotation_colors" | "picture_colors" | "pdf_colors"
                 if b.len() == l.len() && l.len() == d.len() =>
@@ -1098,7 +1112,10 @@ fn merge_settings(
                 .find(|i| same(i, item))
                 .cloned()
                 .unwrap_or(Value::Null);
-            if old.is_some() && now.is_null() && matches!(field, "workspaces" | "custom_themes") {
+            if old.is_some()
+                && now.is_null()
+                && matches!(field, "workspaces" | "custom_themes" | "paper_presets")
+            {
                 continue;
             }
             if old != Some(item) {
@@ -1255,7 +1272,7 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, "dark_invert = true")?;
         let mut config = AppConfig::load(&path)?;
-        assert!(config.dark_invert && !config.reduce_motion);
+        assert!(config.paper_preset == PaperChoice::Preset(PaperId::Dark) && !config.reduce_motion);
         assert!(config.source_word_wrap && !config.bars_collapsed);
         assert_eq!((config.ui_font_scale, config.content_font_size), (1., 16.));
         assert!(!config.reading_line_numbers);

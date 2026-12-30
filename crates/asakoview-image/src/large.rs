@@ -129,6 +129,29 @@ pub(super) fn contiguous(
     })
 }
 
+/// 已有一份受预算约束的连续 RGBA8 时，按行借用同一份源，不重解压缩流。
+pub(super) fn rgba_strips(
+    display: &mut DisplaySource,
+    pixels: &RgbaImage,
+    active: &dyn Fn() -> bool,
+) -> Result<RgbaImage> {
+    let pitch = pixels.width() as usize * 4;
+    Pyramid::build(
+        display,
+        pixels.dimensions(),
+        Orientation::NoTransforms,
+        active,
+        |top, strip| {
+            let offset = top as usize * pitch;
+            let end = offset + strip.len();
+            strip
+                .as_mut()
+                .copy_from_slice(&pixels.as_raw()[offset..end]);
+            Ok(())
+        },
+    )
+}
+
 fn convert_block(kind: image::ColorType, src: &[u8], dst: &mut [u8]) -> Result<()> {
     use image::{ColorType, ImageBuffer, Luma, LumaA, Rgb, Rgba, buffer::ConvertBuffer};
     // 高位深按普通解码器的精度和舍入规则转为 RGBA8。直接截断高八位会让

@@ -72,40 +72,153 @@ fn search_rect(mut r: TextRect) -> Option<TextRect> {
     r.valid().then_some(r)
 }
 
+/// 对应一个按页发布的批次。offsets 与 hits 等长，保存 PDFium 的字符下标，
+/// 不把它当成 UTF-8 字节或用字符串再搜一遍猜序号。
+#[derive(Default)]
+pub struct PositionBatch {
+    pub hits: Vec<SearchMatch>,
+    pub offsets: Vec<i32>,
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub positions: PositionBatch,
+    pub excerpts: Vec<String>,
+    pub page: usize,
+    resume: i32,
+}
+
+fn advance(at: i32, len: i32, min: i32, total: i32) -> Result<i32> {
+    let end = at.checked_add(len);
+    ensure!(
+        at >= min && len > 0 && end.is_some_and(|n| n <= total),
+        "PDF 搜索区间未前进或超出文字页"
+    );
+    Ok(at + len)
+}
+
+/// 返回 true 表示已完成整页。只在命中边界让出；未完成的一页不发布，
+/// 否则可见列表无法判断该页最后一处的序号。所有原生句柄在让出前已释放。
 pub(crate) fn search_page(
     page: &PdfPage<'_>,
-    index: usize,
     query: &str,
-    batch: &mut crate::SearchBatch,
-    preview: bool,
-) -> Result<()> {
+    scan: &mut Scan,
+    legacy_preview: bool,
+    positions: bool,
+    cancelled: impl Fn() -> bool,
+    mut interrupt: impl FnMut() -> bool,
+) -> Result<bool> {
     ensure!(
         !query.is_empty() && !query.contains('\0'),
         "搜索词为空或包含空字符"
     );
-    let text = page.text()?;
-    if text.is_empty() {
-        return Ok(());
+    let b = page.bindings();
+    // 高层 find_next 只公开几何，重叠字框和空字框都不能用来判断进度。
+    // 在同一线程使用等价的底层接口，检查真正的字符区间；逆序释放搜索、文字页。
+    // SAFETY：page 覆盖整个调用，指针均经判空；GetRect 只写四个局部 double。
+    unsafe {
+        let text = b.FPDFText_LoadPage(b.get_handle_from_page(page));
+        ensure!(!text.is_null(), "读取文字页失败");
+        let _text = crate::save::Close(|| b.FPDFText_ClosePage(text));
+        let count = b.FPDFText_CountChars(text);
+        ensure!(count >= 0, "文字页长度无效");
+        if count == 0 {
+            return Ok(true);
+        }
+        let space = PageSpace::new(page)?;
+        let search = b.FPDFText_FindStart_str(text, query, 0, scan.resume);
+        ensure!(!search.is_null(), "初始化搜索失败");
+        let _search = crate::save::Close(|| b.FPDFText_FindClose(search));
+        let mut min = scan.resume;
+        let mut round = 0;
+        let hits = &mut scan.positions.hits;
+        while !cancelled() && b.FPDFText_FindNext(search) != 0 {
+            let at = b.FPDFText_GetSchResultIndex(search);
+            let len = b.FPDFText_GetSchCount(search);
+            min = advance(at, len, min, count)?;
+            let n = b.FPDFText_CountRects(text, at, len);
+            let mut rects = Vec::with_capacity(n.clamp(0, 4) as usize);
+            for i in 0..n {
+                if cancelled() {
+                    return Err(crate::Cancelled.into());
+                }
+                let (mut l, mut t, mut r, mut bot) = (0., 0., 0., 0.);
+                if b.FPDFText_GetRect(text, i, &mut l, &mut t, &mut r, &mut bot) != 0
+                    && let Some(rect) = search_rect(space.rect(PdfRect::new_from_values(
+                        bot as f32, l as f32, t as f32, r as f32,
+                    )))
+                {
+                    rects.push(rect);
+                }
+            }
+            hits.push(SearchMatch {
+                page: scan.page,
+                rects,
+            });
+            if positions {
+                scan.positions.offsets.push(at);
+            }
+            round += 1;
+            if round % 32 == 0 && min < count && interrupt() {
+                scan.resume = min;
+                return Ok(false);
+            }
+        }
+        if cancelled() {
+            return Err(crate::Cancelled.into());
+        }
     }
-    let space = PageSpace::new(page)?;
-    let search = text.search(query, &PdfSearchOptions::new())?;
-    let hits = &mut batch.hits;
-    let first = hits.len();
-    while let Some(segments) = search.find_next() {
-        let rects = segments
-            .iter()
-            .filter_map(|s| search_rect(space.rect(s.bounds())))
-            .collect();
-        hits.push(SearchMatch { page: index, rects });
+    scan.resume = 0;
+    if legacy_preview && scan.positions.hits.len() > scan.excerpts.len() {
+        // 仅显式使用旧版带摘录 API 的调用者保留原契约；阅读窗口走位置流。
+        let count = scan.positions.hits.len() - scan.excerpts.len();
+        excerpts(&page.text()?.all(), query, count, &mut scan.excerpts);
     }
-    if preview && hits.len() > first {
-        // 每个命中页只提取一次纯文字，不去逐字查询坐标。断行/连字会让
-        // BoundedText 与原生搜索的命中数不同；这种页只报位置，不能串错上下文。
-        let all = text.all();
-        let count = hits.len() - first;
-        excerpts(&all, query, count, &mut batch.excerpts);
+    Ok(true)
+}
+
+/// 列表按页、每次最多 64 处请求。按 PDFium 原始字符下标直接读取附近文字，
+/// 不为密集页建立整页字符串或字符框。排版换行、连字都不会把后续序号错配。
+pub(crate) fn previews(
+    page: &PdfPage<'_>,
+    offsets: &[i32],
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<String>> {
+    ensure!(offsets.len() <= 64, "预览请求过大");
+    let b = page.bindings();
+    // SAFETY：只在当前页存活时访问文字句柄，逐次检查字符范围。
+    unsafe {
+        let text = b.FPDFText_LoadPage(b.get_handle_from_page(page));
+        ensure!(!text.is_null(), "读取文字页失败");
+        let _text = crate::save::Close(|| b.FPDFText_ClosePage(text));
+        let total = b.FPDFText_CountChars(text);
+        let mut out = Vec::with_capacity(offsets.len());
+        for &at in offsets {
+            if cancelled() {
+                return Err(crate::Cancelled.into());
+            }
+            ensure!((0..total).contains(&at), "摘录位置已失效");
+            let mut s = String::new();
+            let mut space = false;
+            for i in (at - 7).max(0)..at.saturating_add(35).min(total) {
+                let Some(c) = char::from_u32(b.FPDFText_GetUnicode(text, i)).filter(|c| *c != '\0')
+                else {
+                    continue;
+                };
+                if c.is_whitespace() {
+                    space = !s.is_empty();
+                    continue;
+                }
+                if space {
+                    s.push(' ');
+                    space = false;
+                }
+                s.push(c);
+            }
+            out.push(s);
+        }
+        Ok(out)
     }
-    Ok(())
 }
 
 /// PDFium 可以跨中文字符间的排版空格或软换行匹配，并执行 Unicode 大小写无关搜索。
@@ -223,4 +336,12 @@ fn find_inverted_invalid_and_unicode() {
     let mut result = vec![];
     excerpts("İ📚\r\n中", "📚中", 1, &mut result);
     assert_eq!(result, ["İ📚中"]);
+}
+
+#[test]
+fn rejected_ranges_cannot_spin_or_overflow() {
+    assert_eq!(advance(3, 2, 3, 5).unwrap(), 5);
+    for (at, n) in [(2, 1), (3, 0), (3, -1), (3, 3), (i32::MAX, 1)] {
+        assert!(advance(at, n, 3, 5).is_err());
+    }
 }

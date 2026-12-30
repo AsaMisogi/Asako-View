@@ -197,12 +197,14 @@ mod tests {
         for cmd in [SelectionBar, Copy, Search, Hand(false)] {
             assert!(cmd.supported(text) && !cmd.supported(comic));
         }
+        assert!(
+            PaperMenu.supported(comic) && PaperMenu.supported(text) && !PaperMenu.supported(image)
+        );
         assert!(Go.supported(image) && Zoom(1.).supported(image) && !Pen.supported(image));
         assert!(Drawer(0).supported(DocumentKind::Markdown.capabilities()));
         for cmd in [
             SavePdf(false),
             SavePdf(true),
-            Invert,
             Mark(annotations::Annotate::Underline),
         ] {
             assert!(cmd.supported(DocumentKind::Pdf.capabilities()));
@@ -417,7 +419,9 @@ pub enum Cmd {
         horizontal: bool,
         positive: bool,
     },
-    Invert,
+    PaperMenu,
+    SetPaper(PaperChoice),
+    ManagePaper(bool),
     Swap,
     Theme(usize),
     FollowSystemTheme,
@@ -482,7 +486,7 @@ impl Cmd {
             Arrow { .. } => c.canvas_zoom || c.paginated,
             Layout(_) | Order(_) | CoverPage => c.spread_layout,
             Rotate => c.rotate,
-            Invert => c.paper_invert,
+            PaperMenu | SetPaper(_) => c.paper_colors,
             _ => true,
         }
     }
@@ -550,7 +554,7 @@ fn same_popup_trigger_closes_independent_of_pointer_position() {
         assert!(modal.triggered_by(trigger));
         assert!(!Modal::None.triggered_by(trigger));
     }
-    for tool in [Tool::Ground, Tool::Slides, Tool::Sort, Tool::Details] {
+    for tool in [Tool::Slides, Tool::Sort, Tool::Details] {
         let modal = Modal::PictureMenu(tool, px(97.));
         assert!(modal.triggered_by(Cmd::PictureTool(tool)));
         assert!(!modal.triggered_by(Cmd::PictureTool(Tool::Reverse)));
@@ -714,6 +718,9 @@ pub struct WorkspaceWindow {
     pub shelf: favorites::Shelf,
     pub spaces: workspaces::Manager,
     pub(crate) bench: overlays::workbench::Editor,
+    missing_paper: bool,
+    pub(crate) paper_manager: Option<bool>,
+    pub(crate) paper_draft: Option<overlays::papers::Draft>,
     pub(crate) studio: Option<overlays::studio::Draft>,
     pub(crate) brush: Option<Box<overlays::brush::Draft>>,
     pub(crate) title_metrics: tabbar::TitleMetrics,
@@ -869,6 +876,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
         };
         // 复用真窗键盘环境，避免同一进程启动第二个 GPUI 消息循环。
         overlays::studio::exercise(&panel, w, cx)?;
+        overlays::papers::exercise(&panel, w, cx)?;
         overlays::brush::exercise(&panel, w, cx)?;
         keymap::exercise(&panel, w, cx)?;
         for standalone in [true, false] {
@@ -1044,6 +1052,9 @@ pub async fn show_settings(
             Cmd::Workbench(surface.unwrap_or(config::workbench::Surface::PictureToolbar))
         }
     };
+    show_settings_command(group, cmd, cx).await
+}
+async fn show_settings_command(group: Option<String>, cmd: Cmd, cx: &mut gpui::AsyncApp) {
     let existing = cx.update(|cx| {
         let r = &app(cx).routing;
         cx.windows()
@@ -1174,6 +1185,9 @@ fn build_view(
                 if !hidden && std::mem::take(&mut this.window_placement.pending_show) {
                     w.activate_window();
                 }
+                if !hidden {
+                    this.restore_view_window(w);
+                }
                 this.sample_bounds(w);
                 let owner = cx.entity_id();
                 for id in &this.nav.tabs {
@@ -1224,6 +1238,9 @@ fn build_view(
                     this.refresh_associations(cx);
                 }
             } else {
+                if let Some(d) = &mut this.paper_draft {
+                    d.dragging = None;
+                }
                 if let Some(d) = &mut this.studio {
                     d.end_drag();
                 }
@@ -1305,6 +1322,9 @@ fn build_view(
             shelf: Default::default(),
             spaces: Default::default(),
             bench: Default::default(),
+            missing_paper: false,
+            paper_manager: None,
+            paper_draft: None,
             studio: None,
             brush: None,
             title_metrics: Default::default(),
@@ -1442,7 +1462,7 @@ impl WorkspaceWindow {
                 .visible(self.clean && !self.nav.home)
     }
     pub(crate) fn bars_live(&self, cx: &App) -> bool {
-        !self.frame.bare && (self.editing_pdf(cx).is_some() || !self.preferences(cx).bars_collapsed)
+        !self.frame.bare && (self.editing_pdf(cx).is_some() || !self.bars_collapsed(cx))
     }
     pub fn toolbar_menu(
         &mut self,
@@ -2099,6 +2119,10 @@ impl WorkspaceWindow {
         }
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        // 默认主页可能共用同一个 WebView，切换前必须先按旧标签归还整窗。
+        if self.nav.active != Some(id) {
+            self.leave_view_fullscreen(w);
+        }
         self.blur_search(w, cx);
         if self.nav.reading() != Some(id) {
             self.canvas_clicks = Default::default();
@@ -2228,6 +2252,9 @@ impl WorkspaceWindow {
         if !moving && self.transferring == Some(id) {
             return;
         }
+        if self.nav.active == Some(id) {
+            self.leave_view_fullscreen(w);
+        }
         self.finish_ink(cx);
         self.retry_books.retain(|(_, slot)| *slot != Some(id));
         self.opening.cancel_slot(id);
@@ -2356,6 +2383,12 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if matches!(cmd, Cmd::PaperMenu | Cmd::SetPaper(_))
+            && self.nav.reading().is_none()
+            && self.modal != Modal::Settings
+        {
+            return false;
+        }
         if matches!(cmd, Cmd::Fit(_) | Cmd::Zoom(_) | Cmd::Scale(_)) && self.nav.home {
             return self.nav.active.is_some_and(|id| tab(cx, id).file_plugin());
         }
@@ -2540,7 +2573,7 @@ impl WorkspaceWindow {
                     | Cmd::Order(_)
                     | Cmd::Scroll(_)
                     | Cmd::AutoHud
-                    | Cmd::Invert
+                    | Cmd::SetPaper(_)
                     | Cmd::FreeAnchor
                     | Cmd::Swap
                     | Cmd::Gap(_)
@@ -2587,10 +2620,39 @@ impl WorkspaceWindow {
         if self.closing.is_some() {
             return;
         }
+        if self.paper_manager.is_some()
+            && matches!(
+                cmd,
+                Cancel
+                    | Appearance
+                    | Shortcuts
+                    | Reading
+                    | Settings
+                    | System
+                    | Components
+                    | Associations
+                    | Mods
+                    | About
+                    | Workbench(_)
+                    | ManagePaper(_)
+            )
+        {
+            let editing = self.paper_draft.take().is_some();
+            self.field = Default::default();
+            self.scroll_motion = None;
+            if !editing || cmd != Cancel {
+                self.paper_manager = None;
+            }
+            if cmd == Cancel {
+                cx.notify();
+                return;
+            }
+        }
         if self.studio.is_some()
             && matches!(
                 cmd,
                 Cancel
+                    | ManagePaper(_)
                     | Shortcuts
                     | Reading
                     | Settings
@@ -2811,6 +2873,14 @@ impl WorkspaceWindow {
             self.finish_block(cx);
         }
         if !self.settings_only {
+            if matches!(cmd, ManagePaper(_)) {
+                let group = app(cx).routing.scope(self.entity_id).map(str::to_owned);
+                self.modal = Modal::None;
+                cx.spawn(async move |_, cx| show_settings_command(group, cmd, cx).await)
+                    .detach();
+                cx.notify();
+                return;
+            }
             if let Workbench(surface) = cmd {
                 let group = app(cx).routing.scope(self.entity_id).map(str::to_owned);
                 self.modal = Modal::None;
@@ -2906,6 +2976,9 @@ impl WorkspaceWindow {
                     self.move_to_pane(id, target, s.panes[target].tabs.len(), w, cx);
                 }
             }
+            Cancel | Borderless if self.extensions.exit_command(cmd, old) => {
+                self.leave_view_fullscreen(w);
+            }
             Borderless if self.main_surface(cx).is_some() => {
                 self.extensions.immersive = if self.immersive_view(cx) {
                     None
@@ -2974,6 +3047,7 @@ impl WorkspaceWindow {
                     }
                 }
             }
+            BarsToggle if self.toggle_view_bars(cx) => {}
             BarsToggle => {
                 set_pref_leaf(cx, "bars_collapsed", !prefs(cx).bars_collapsed);
                 app(cx).save();
@@ -3082,6 +3156,14 @@ impl WorkspaceWindow {
                 set_pref_leaf(cx, "extension_bar_side", side);
                 app(cx).save();
                 cx.refresh_windows();
+            }
+            PaperMenu => self.show_paper_menu(false, w, cx),
+            ManagePaper(picture) => {
+                self.modal = Modal::Settings;
+                self.settings_page = SettingsPage::Appearance;
+                self.paper_manager = Some(picture);
+                self.settings_scroll[SettingsPage::Appearance as usize]
+                    .set_offset(Default::default());
             }
             Appearance => {
                 self.modal = Modal::Settings;
@@ -3450,7 +3532,7 @@ impl WorkspaceWindow {
             }
             Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
             | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | FollowSystemTheme
-            | ThemeMode(_) | Invert | Toolbar(_) | Hud(_) => {
+            | ThemeMode(_) | SetPaper(_) | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
                 let scope = a.routing.name(w);
                 let previous = a.config.clone();
@@ -3490,7 +3572,14 @@ impl WorkspaceWindow {
                         a.config.cache_limit_mb = mb;
                         Ok(())
                     }
-                    Invert => a.config.set_leaf(scope, "dark_invert", !c.dark_invert),
+                    SetPaper(choice) => {
+                        if let PaperChoice::Preset(id) = choice
+                            && a.config.paper(id).is_none()
+                        {
+                            return self.notify(tr("找不到此纸面预设，暂用默认显示。"), cx);
+                        }
+                        a.config.set_leaf(scope, "paper_preset", choice)
+                    }
                     ThemeMode(mode) => choose_mode(&mut a.config, scope, mode),
                     FollowSystemTheme => {
                         a.config
@@ -3524,7 +3613,7 @@ impl WorkspaceWindow {
                     || (old == Modal::ViewMenu
                         && matches!(
                             cmd,
-                            Layout(_) | CoverPage | Order(_) | Scroll(_) | Seam | Gap(_) | Invert
+                            Layout(_) | CoverPage | Order(_) | Scroll(_) | Seam | Gap(_)
                         ))
                 {
                     self.modal = old;
@@ -3756,18 +3845,18 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
-        if self.studio_key(k, w, cx) {
+        if self.paper_key(k, w, cx) || self.studio_key(k, w, cx) {
             cx.stop_propagation();
             return;
         }
         // 内嵌工作室没有独立 HWND。即使刚拖完色盘、输入框已失焦，也不能让
         // Ctrl+E 等阅读器命令穿透、切换底层文件并清掉正在预览的主题。
-        if self.studio.is_some() {
+        if self.studio.is_some() || self.paper_draft.is_some() {
             let ctrl = k.modifiers.control && !k.modifiers.alt;
             if ctrl && key == "w" {
                 self.act(Cancel, w, cx);
                 cx.stop_propagation();
-            } else if self.studio_typing() {
+            } else if self.studio_typing() || self.paper_typing() {
                 self.edit_key(key, ctrl, w, cx);
             }
             return;
@@ -4052,11 +4141,25 @@ impl Render for WorkspaceWindow {
             state(cx).notes.memory_warning = None;
             self.notify(warning, cx);
         }
+        // 保留外来配置里的引用，预设补回后自动恢复；同一缺失期只提示一次。
+        let missing = app(cx).config.missing_paper(prefs(cx));
+        if missing && !self.missing_paper && self.message.is_none() {
+            self.notify(tr("找不到此纸面预设，暂用默认显示。"), cx);
+            self.missing_paper = true;
+        } else if !missing {
+            self.missing_paper = false;
+        }
         // 设置也可以从托盘、插件和快捷键退出；不让销毁前的一帧继续占用全局预览。
         if self.studio.is_some()
             && (self.modal != Modal::Settings || self.settings_page != SettingsPage::Appearance)
         {
             self.stop_studio(cx);
+        }
+        if self.paper_manager.is_some()
+            && (self.modal != Modal::Settings || self.settings_page != SettingsPage::Appearance)
+        {
+            self.paper_draft = None;
+            self.paper_manager = None;
         }
         w.set_rem_size(px(16. * prefs(cx).ui_font_scale));
         let t = theme(cx);
@@ -4089,6 +4192,7 @@ impl Render for WorkspaceWindow {
                 self.probe_pdf(cx);
             }
         }
+        self.reconcile_view_modes(w, cx);
         self.animate_ui(&mut frame, cx);
         if !self.settings_only {
             if !app(cx)

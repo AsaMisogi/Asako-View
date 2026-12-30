@@ -34,6 +34,8 @@ struct CapturedTarget {
     path: Option<PathBuf>,
     output: Option<PathBuf>,
     document: Option<TabId>,
+    // 本地收放只可命中打开菜单时的挂载；报错、重载、关签后不转为全局命令。
+    bars_owner: Option<usize>,
 }
 impl CapturedTarget {
     fn capture(
@@ -55,11 +57,13 @@ impl CapturedTarget {
             path,
             output,
             document,
+            bars_owner: v.view_bars(cx).map(|(serial, _)| serial),
         }
     }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Ground(GroundTarget, config::PictureGround),
     Format(text_view::formatting::Target, text_view::formatting::Choice),
     NewGroup,
     Assign(Option<tabbar::model::GroupId>),
@@ -147,7 +151,7 @@ impl Row {
             Action::Command(Cmd::Font(1)) => "A+",
             Action::Command(Cmd::Undo(false)) => tr("撤销"),
             Action::Command(Cmd::Undo(true)) => tr("重做"),
-            Action::Command(Cmd::Invert) => tr("反色"),
+            Action::Command(Cmd::PaperMenu) => tr("纸面"),
             Action::Command(Cmd::StackPanes) => tr("上下"),
             Action::Command(Cmd::LinkPanes) => tr("同步"),
             Action::Command(Cmd::Mark(annotations::Annotate::Underline)) => tr("下划线"),
@@ -237,6 +241,7 @@ impl Row {
             },
             PdfToolbar | TextToolbar | OfficeToolbar | EbookToolbar | PresentationToolbar => {
                 match self.action {
+                    Action::Command(Cmd::PaperMenu) => self.short(),
                     Action::Command(Cmd::SwitchBook) if !compact => Some(&self.label),
                     Action::Command(Cmd::ViewMenu) => Some(if compact {
                         tr("布局")
@@ -525,6 +530,34 @@ impl WorkspaceWindow {
             && self.popup.path() == Some(path)
     }
     #[cfg(feature = "smoke")]
+    pub(crate) fn smoke_view_bars_menu(&mut self, w: &mut Window, cx: &mut Cx) {
+        // 经过实际菜单模板和命令分发，而不是直接调用 BarsToggle 伪造一次右键。
+        let target =
+            CapturedTarget::capture(self, Source::Toolbar, self.toolbar_path(cx), None, cx);
+        let rows = Build {
+            view: self,
+            surface: Surface::ToolbarMenu,
+            target: &target,
+            w: Some(w),
+            cx,
+        }
+        .rows();
+        let row = rows
+            .iter()
+            .find(|r| r.action == Action::Command(Cmd::BarsToggle))
+            .expect("扩展工具栏未提供本地收放");
+        assert_eq!(
+            row.label,
+            if self.bars_collapsed(cx) {
+                tr("展开工具栏与底栏")
+            } else {
+                tr("收起工具栏与底栏")
+            }
+        );
+        self.popup.target = target;
+        self.invoke_popup(row.action, w, cx);
+    }
+    #[cfg(feature = "smoke")]
     pub(crate) fn menu_depth(&self) -> usize {
         self.popup.chain.len()
     }
@@ -551,6 +584,11 @@ impl WorkspaceWindow {
         }
         let target = &self.popup.target;
         let source = target.source;
+        if matches!(action, Action::Command(Cmd::BarsToggle | Cmd::Toolbar(_)))
+            && target.bars_owner != self.view_bars(cx).map(|(serial, _)| serial)
+        {
+            return self.close_popup(cx);
+        }
         if matches!(source, Source::Canvas | Source::Toolbar | Source::Batch)
             && target.document != self.nav.reading()
             || matches!(source,Source::Tab(id) if !self.nav.tabs.contains(&id))
@@ -560,6 +598,37 @@ impl WorkspaceWindow {
         }
         self.popup.cancel();
         match action {
+            Action::Ground(target, ground) => {
+                let Some(id) = self.nav.reading() else {
+                    return self.close_popup(cx);
+                };
+                self.close_popup(cx);
+                if let config::PictureGround::Paper(key) = ground
+                    && app(cx).config.paper(key).is_none()
+                {
+                    return self.notify(tr("找不到此纸面预设，暂用默认显示。"), cx);
+                }
+                match target {
+                    GroundTarget::Picture
+                        if self.supports(Cmd::PictureTool(picture::Tool::Ground), cx) =>
+                    {
+                        set_pref_leaf(cx, "pictures.ground", ground);
+                        app(cx).save();
+                        cx.refresh_windows();
+                    }
+                    GroundTarget::Vector => {
+                        if let Some(s) = tab_mut(cx, id).text_mut()
+                            && s.mode == ViewMode::Reading
+                            && s.file.borrow().rich == RichViewKind::Svg
+                        {
+                            s.vector.ground = Some(ground);
+                        }
+                    }
+                    GroundTarget::Viewer => text_view::media::set_viewer_ground(id, ground, cx),
+                    _ => {}
+                }
+                return;
+            }
             Action::Slot(anchor, cmd) => {
                 let target = self.popup.target.plugin.clone();
                 self.close_popup(cx);
@@ -623,7 +692,7 @@ impl WorkspaceWindow {
                     self.remove_saved_path(&path, cx);
                 }
             }
-            (Action::ReloadView, _) => self.reload_current_view(cx),
+            (Action::ReloadView, _) => self.reload_current_view(w, cx),
             (Action::Selection(key, rev, epoch), Source::Canvas) => {
                 if let Some(id) = self.nav.reading()
                     && tab(cx, id)
@@ -1001,7 +1070,10 @@ impl WorkspaceWindow {
                     let selected = level.selected == Some(i);
                     let group = r.group();
                     let label = r.label.clone();
-                    let hint = if r.key.is_empty() {
+                    let swatch = r.swatch(cx);
+                    let hint = if let Some(p) = &swatch {
+                        format!("{}   #{:06X}", label, paper::packed(p.paper_color))
+                    } else if r.key.is_empty() {
                         label.clone()
                     } else {
                         format!("{}   {}", label, keymap::hint(r.key))
@@ -1022,11 +1094,15 @@ impl WorkspaceWindow {
                         .when(compact, |d| d.justify_center())
                         .when(!compact, |d| d.px(px(9.)).gap(px(9.)))
                         .when(compact, |d| d.flex_col().gap(px(1.)))
-                        .child(icon(r.glyph, 16.).text_color(if selected || r.on {
-                            t.accent
+                        .child(if let Some(p) = swatch {
+                            paper::dot(&p, t)
                         } else {
-                            t.muted
-                        }))
+                            icon(r.glyph, 16.).text_color(if selected || r.on {
+                                t.accent
+                            } else {
+                                t.muted
+                            })
+                        })
                         .when(compact, |d| {
                             d.when_some(r.short(), |d, label| {
                                 d.child(
@@ -1725,7 +1801,11 @@ impl WorkspaceWindow {
                 .active(move |d| d.bg(mix(t.soft, t.accent, 0.08)))
                 .tooltip(move |_, cx| cx.new(|_| Tip::text(label.clone())).into())
                 .when(!r.text_only(surface) || text.is_none(), |d| {
-                    d.child(icon(r.glyph, 16.).text_color(if accent { t.accent } else { t.ink }))
+                    d.child(if let Some(p) = r.swatch(cx) {
+                        paper::dot(&p, t)
+                    } else {
+                        icon(r.glyph, 16.).text_color(if accent { t.accent } else { t.ink })
+                    })
                 })
                 .when_some(text, |d, text| {
                     d.px(px(4.))
@@ -1744,6 +1824,17 @@ impl WorkspaceWindow {
             #[cfg(feature = "smoke")]
             if app(cx).isolated() {
                 button = self.mark_tool_path(button, r);
+            }
+            #[cfg(all(windows, test))]
+            if matches!(
+                r.action,
+                Action::Command(Cmd::PictureTool(picture::Tool::Ground) | Cmd::PaperMenu)
+            ) {
+                button = button.relative().child(
+                    gpui::canvas(|_, _, _| (), |b, _, _, _| PAPER_BUTTON.set(b.center()))
+                        .absolute()
+                        .inset_0(),
+                );
             }
             if !r.group() {
                 let action = r.action;
@@ -1901,4 +1992,257 @@ fn recent_level_uses_original_indices_and_drops_stale_selection() {
     m.chain[0].select("up");
     assert!(m.chain[0].selected.is_none());
     assert_eq!(m.epoch, 2);
+}
+
+// 子级的目标和预设均按稳定身份捕获，长列表、键盘、悬停与翻转由同一菜单会话处理。
+#[derive(Clone, Copy, PartialEq)]
+enum GroundTarget {
+    Picture,
+    Vector,
+    Viewer,
+}
+impl Row {
+    fn swatch(&self, cx: &Cx) -> Option<PaperPreset> {
+        use config::PictureGround::Paper;
+        let id = match self.action {
+            Action::Command(Cmd::PaperMenu) => {
+                let PaperChoice::Preset(id) = prefs(cx).paper_preset else {
+                    return None;
+                };
+                id
+            }
+            Action::Command(Cmd::PictureTool(picture::Tool::Ground)) => {
+                let Paper(id) = prefs(cx).pictures.ground else {
+                    return None;
+                };
+                id
+            }
+            Action::Command(Cmd::SetPaper(PaperChoice::Preset(id)))
+            | Action::Ground(_, Paper(id)) => id,
+            _ => return None,
+        };
+        app(cx).config.paper(id)
+    }
+}
+fn paper_rows(
+    target: Option<(GroundTarget, config::PictureGround)>,
+    c: &WindowPrefs,
+    cx: &App,
+) -> Vec<Row> {
+    use config::PictureGround::Paper;
+    let mut rows = vec![];
+    if target.is_none() {
+        let mut original = Row::simple(
+            tr("原始显示"),
+            "ground",
+            Action::Command(Cmd::SetPaper(PaperChoice::Original)),
+        );
+        original.on = c.paper_preset == PaperChoice::Original;
+        rows.push(original);
+    }
+    for p in app(cx).config.papers() {
+        let (action, on) = match target {
+            None => (
+                Action::Command(Cmd::SetPaper(PaperChoice::Preset(p.id))),
+                c.paper_preset == PaperChoice::Preset(p.id),
+            ),
+            Some((dest, v)) => (Action::Ground(dest, Paper(p.id)), v == Paper(p.id)),
+        };
+        let mut entry = Row::simple(paper::name(&p), "ground", action);
+        entry.on = on;
+        rows.push(entry);
+    }
+    let mut manage = Row::simple(
+        tr("管理纸面预设…"),
+        "settings",
+        Action::Command(Cmd::ManagePaper(target.is_some())),
+    );
+    manage.bucket = 1;
+    rows.push(manage);
+    rows
+}
+fn ground_rows(c: &WindowPrefs, cx: &App) -> Vec<Row> {
+    use config::PictureGround::*;
+    let mut rows = vec![];
+    for (ground, label) in [
+        (White, tr("纯白")),
+        (Black, tr("纯黑")),
+        (Theme, tr("主题色")),
+        (Transparent, tr("透明底")),
+        (DarkTransparent, tr("暗色透明底")),
+    ] {
+        let mut r = Row::simple(
+            label,
+            "ground",
+            Action::Ground(GroundTarget::Picture, ground),
+        );
+        r.on = c.pictures.ground == ground;
+        rows.push(r);
+    }
+    let mut branch = Row::simple(tr("纸面颜色预设"), "ground", Action::Group);
+    branch.bucket = 1;
+    branch.children = paper_rows(Some((GroundTarget::Picture, c.pictures.ground)), c, cx);
+    rows.push(branch);
+    rows
+}
+impl WorkspaceWindow {
+    pub(crate) fn show_paper_menu(&mut self, picture: bool, w: &Window, cx: &mut Cx) {
+        let rows = if picture {
+            ground_rows(prefs(cx), cx)
+        } else {
+            paper_rows(None, prefs(cx), cx)
+        };
+        self.show_popup(Source::Toolbar, w.mouse_position(), None, None, cx);
+        self.popup.chain.push(Level::new(rows, None, false));
+    }
+    pub(crate) fn local_ground_menu(
+        &mut self,
+        viewer: bool,
+        ground: config::PictureGround,
+        w: &Window,
+        cx: &mut Cx,
+    ) {
+        let target = if viewer {
+            GroundTarget::Viewer
+        } else {
+            GroundTarget::Vector
+        };
+        let rows = paper_rows(Some((target, ground)), prefs(cx), cx);
+        // 底部控件不用顶栏的限高，交给 place 向上贴边。
+        self.show_popup(Source::Toolbar, w.mouse_position(), None, None, cx);
+        self.popup.chain.push(Level::new(rows, None, false));
+    }
+}
+
+#[cfg(all(windows, test))]
+thread_local! {static PAPER_BUTTON:std::cell::Cell<Pos>=Default::default();}
+
+#[cfg(all(windows, test))]
+#[test]
+#[ignore = "独立 GPUI 窗口验证工具栏、菜单级联和图片衬底"]
+fn paper_menu_roundtrip() -> anyhow::Result<()> {
+    use crate::test_input::{click, draw, hover, shortcut};
+    use anyhow::ensure;
+    use config::PictureGround;
+    use std::{cell::RefCell, rc::Rc};
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("背景.png");
+        image::RgbaImage::from_fn(420, 300, |x, y| {
+            if x.abs_diff(210) + y.abs_diff(150) < 120 {
+                image::Rgba([45, 92, 178, 255])
+            } else {
+                image::Rgba([0; 4])
+            }
+        })
+        .save(&path)?;
+        let md = tmp.path().join("读书.md");
+        std::fs::write(
+            &md,
+            "# 山间手记\n\n春天来了，林间的小路上开满了花。\n\n纸上有风，书中有光。\n\n> 一片落叶停在了书页间。\n\n`let paper = true;`",
+        )?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(md))?));
+        let (wh, hwnd) = reader.update(cx, |v, w, cx| {
+            w.resize(size(px(1250.), px(760.)));
+            v.add_text(file, true, false, None, w, cx);
+            w.focus(&v.focus, cx);
+            (w.window_handle(), frame::hwnd(w).unwrap())
+        })?;
+        tray::present(hwnd, true);
+        let wait = async |cx: &mut gpui::AsyncApp, ms| {
+            cx.background_executor()
+                .timer(Duration::from_millis(ms))
+                .await
+        };
+        wait(cx, 250).await;
+        let open = |cx: &mut gpui::AsyncApp| {
+            wh.update(cx, |_, w, cx| {
+                draw(w, cx);
+                let p = PAPER_BUTTON.get();
+                hover(w, cx, p);
+                draw(w, cx);
+                click(w, cx, p);
+                draw(w, cx);
+            })
+        };
+        let keys = |keys: &[&'static str], cx: &mut gpui::AsyncApp| {
+            wh.update(cx, |_, w, cx| {
+                for &k in keys {
+                    shortcut(w, cx, k);
+                    draw(w, cx);
+                }
+            })
+        };
+        open(cx)?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.popup.chain.len())? == 1,
+            "纸面按钮未打开"
+        );
+        keys(&["up", "up", "enter"], cx)?;
+        ensure!(cx.update(|cx| app(cx).config.paper_preset == PaperChoice::Preset(PaperId::Green)));
+        if std::env::var_os("ASAKOVIEW_TEST_CAPTURE").is_some() {
+            wait(cx, 3000).await;
+        }
+        reader.update(cx, |v, w, cx| v.add_picture(path, true, false, None, w, cx))?;
+        wait(cx, 280).await;
+        open(cx)?;
+        let pos = reader.update(cx, |v, _, _| {
+            let l = &v.popup.chain[0];
+            assert_eq!(l.items.len(), 6);
+            for (i, g) in [
+                PictureGround::White,
+                PictureGround::Black,
+                PictureGround::Theme,
+                PictureGround::Transparent,
+                PictureGround::DarkTransparent,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(l.items[i].action == Action::Ground(GroundTarget::Picture, g));
+            }
+            point(l.bounds.center().x, l.bounds.bottom() - px(18.))
+        })?;
+        wh.update(cx, |_, w, cx| {
+            hover(w, cx, pos);
+            draw(w, cx);
+        })?;
+        wait(cx, 200).await;
+        wh.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.popup.chain.len())? == 2,
+            "悬停没有展开"
+        );
+        if std::env::var_os("ASAKOVIEW_TEST_CAPTURE").is_some() {
+            wait(cx, 3000).await;
+        }
+        keys(&["left", "right", "down", "down", "enter"], cx)?;
+        ensure!(
+            cx.update(|cx| app(cx).config.pictures.ground == PictureGround::Paper(PaperId::Xuan))
+        );
+        ensure!(cx.update(|cx| app(cx).config.paper_preset == PaperChoice::Preset(PaperId::Green)));
+        open(cx)?;
+        keys(&["escape"], cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.modal == Modal::None)?);
+        // 在同一测试窗口检查独立设置页，避免触及真实配置和用户窗口。
+        reader.update(cx, |v, w, cx| {
+            v.settings_only = true;
+            w.resize(size(px(900.), px(710.)));
+            v.act(Cmd::ManagePaper(false), w, cx);
+        })?;
+        wait(cx, 120).await;
+        wh.update(cx, |_, w, cx| draw(w, cx))?;
+        if std::env::var_os("ASAKOVIEW_TEST_CAPTURE").is_some() {
+            wait(cx, 3000).await;
+        }
+        reader.update(cx, |v, w, cx| {
+            v.begin_paper(Some(PaperId::Green), true, w, cx)
+        })?;
+        wh.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(reader.update(cx, |v, _, _| v.paper_typing())?);
+        if std::env::var_os("ASAKOVIEW_TEST_CAPTURE").is_some() {
+            wait(cx, 3000).await;
+        }
+        Ok(())
+    })
 }

@@ -144,6 +144,18 @@ impl Typography {
         // 用主题墨色校正澄境六阶强调色，浅纸与夜间主题都留足对比。
         let i = level.min(6) as usize;
         let weight = [400., 700., 650., 600., 550., 520., 500.][i];
+        if t.reading.is_some() {
+            return (
+                FontWeight(weight),
+                if i == 0 {
+                    t.ink
+                } else if i < 3 {
+                    t.accent
+                } else {
+                    syntax_theme::pigment(t, asakoview_text::TokenKind::Heading)
+                },
+            );
+        }
         let tint = [
             t.ink,
             t.accent,
@@ -258,7 +270,10 @@ fn glyph_lookup(layout: &gpui::LineLayout) -> (bool, impl Fn(usize) -> Pixels + 
 
 type Band = (Range<usize>, gpui::Rgba, bool);
 
-fn hit_color(active: bool) -> gpui::Rgba {
+fn hit_color(t: Theme, active: bool) -> gpui::Rgba {
+    if let Some(p) = t.reading {
+        return if active { p.current } else { p.hit };
+    }
     rgba(if active { 0xe58a28a0 } else { 0xe4a83c65 })
 }
 
@@ -291,9 +306,9 @@ impl Painter<'_> {
             if r.background_color == Some(t.soft.into()) || r.background_color == Some(mark.into())
             {
                 let color = if r.background_color == Some(t.soft.into()) {
-                    mix(t.surface, t.muted, 0.12)
+                    t.reading.map_or(mix(t.surface, t.muted, 0.12), |p| p.code)
                 } else {
-                    mark
+                    t.reading.map_or(mark, |p| p.hit)
                 };
                 capsules.push((offset..offset + r.len, color));
                 r.background_color = None;
@@ -367,20 +382,25 @@ impl Painter<'_> {
         // 富文本先按源区间映射；普通行等到 paint 拿到真正的裁剪区再借用命中。
         if !plain && let Some((_, last, _)) = spans.last() {
             let hits = &self.flow.hits;
-            let first = hits.partition_point(|m| m.range.end <= start);
-            for (n, m) in hits
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take_while(|(_, m)| m.range.start < last.end)
-            {
+            // 富文本先投影，再按排版行裁切。乱序 span 也不能用首尾猜测范围。
+            let lo = if monotone {
+                start
+            } else {
+                spans.iter().map(|s| s.1.start).min().unwrap_or(start)
+            };
+            let hi = if monotone {
+                last.end
+            } else {
+                spans.iter().map(|s| s.1.end).max().unwrap_or(last.end)
+            };
+            hits.lower_bound(lo).visit_row(lo..hi, |n, range| {
                 band(
                     &mut mapped,
-                    m.range.clone(),
-                    hit_color(n == self.flow.index),
+                    range,
+                    hit_color(t, n == self.flow.index),
                     false,
                 );
-            }
+            });
         }
         if let Some(r) = &self.flow.marked {
             band(&mut bands, r.clone(), t.accent, true);
@@ -388,10 +408,13 @@ impl Painter<'_> {
         band(
             &mut bands,
             self.flow.range(),
-            gpui::Rgba {
-                a: 0.25,
-                ..t.accent
-            },
+            t.reading.map_or(
+                gpui::Rgba {
+                    a: 0.25,
+                    ..t.accent
+                },
+                |p| p.selection,
+            ),
             false,
         );
         // 隐藏的 **、反引号等语法会把同一段选区拆为多个 run。先并集再按折行裁切，
@@ -457,12 +480,7 @@ impl Painter<'_> {
                             .sessions
                             .get(&id)
                             .and_then(TabEntry::flow)
-                            .filter(|f| {
-                                plain
-                                    && f.hits
-                                        .get(f.hits.partition_point(|m| m.range.end <= start))
-                                        .is_some_and(|m| m.range.start < start + line.len())
-                            });
+                            .filter(|f| plain && !f.hits.is_empty());
                         if flow.is_some()
                             || !mapped.is_empty()
                             || !bands.is_empty()
@@ -481,6 +499,10 @@ impl Painter<'_> {
                             let (sorted, locate) = glyph_lookup(layout);
                             let mut cursor = None;
                             let mut left = first.checked_sub(1).map_or(0, boundary);
+                            // 直接从首个可见折行进入差分流；不为每一行重放段前的所有命中。
+                            let mut search =
+                                flow.map(|f| (f.hits.lower_bound(start + left), f.index));
+                            let mut previous_left = left;
                             let mut x0 = locate(left);
                             for i in first..end {
                                 let right = boundary(i);
@@ -514,6 +536,13 @@ impl Painter<'_> {
                                     if l >= r {
                                         return;
                                     }
+                                    let underline =
+                                        underline || t.reading.is_some() && color == t.surface;
+                                    let color = if underline && color == t.surface {
+                                        t.muted
+                                    } else {
+                                        color
+                                    };
                                     let (y, thick) = if underline {
                                         (h - px(4.), px(1.5))
                                     } else {
@@ -534,24 +563,21 @@ impl Painter<'_> {
                                 if !sorted {
                                     cursor = None;
                                 }
-                                if let Some(f) = flow {
-                                    let row = start + left..start + right;
-                                    let first =
-                                        f.hits.partition_point(|m| m.range.end <= row.start);
-                                    for (n, m) in f
-                                        .hits
-                                        .iter()
-                                        .enumerate()
-                                        .skip(first)
-                                        .take_while(|(_, m)| m.range.start < row.end)
+                                if let Some((hits, active)) = &mut search {
+                                    // 双向文字可能令视觉行的源字节坐标倒退；只在这种边界重定位。
+                                    if left < previous_left
+                                        && let Some(f) = flow
                                     {
+                                        *hits = f.hits.lower_bound(start + left);
+                                    }
+                                    hits.visit_row(start + left..start + right, |n, r| {
                                         paint(
-                                            m.range.start.max(row.start).saturating_sub(start),
-                                            m.range.end.min(row.end).saturating_sub(start),
-                                            hit_color(n == f.index),
+                                            r.start - start,
+                                            r.end - start,
+                                            hit_color(t, n == *active),
                                             false,
                                         );
-                                    }
+                                    });
                                 } else if ordered {
                                     intersect_hits(
                                         &mapped,
@@ -581,6 +607,7 @@ impl Painter<'_> {
                                         *underline,
                                     );
                                 }
+                                previous_left = left;
                                 left = right;
                                 x0 = x1;
                             }
@@ -1233,7 +1260,11 @@ fn paint_numbers(
         let ink = if current.is_some_and(|n| buf.line_of(n) == row) {
             t.accent
         } else {
-            mix(t.surface, t.muted, 0.76)
+            if t.reading.is_some() {
+                t.muted
+            } else {
+                mix(t.surface, t.muted, 0.76)
+            }
         };
         let line = w.text_system().shape_line(
             label.clone().into(),
@@ -1941,7 +1972,9 @@ impl WorkspaceWindow {
                 w.request_animation_frame();
             }
         }
+        // 只传递到正文格式与内容视口，控制条、提示和侧栏继续使用 UI 主题。
         let t = theme(cx);
+        let palette = reading_theme(cx);
         let pdf = tab(cx, id).pdf().is_some();
         if pdf {
             pdf_source_view::prepare(id, cx);
@@ -2033,7 +2066,7 @@ impl WorkspaceWindow {
             mono: family(&c.fonts.mono_font, "Consolas").into(),
             reading: family(&c.fonts.reading_font, "Microsoft YaHei").into(),
             heading: family(&c.fonts.heading_font, "Microsoft YaHei UI").into(),
-            t,
+            t: palette,
             view: cx.weak_entity(),
         };
         let progress = !self.frame.bare;
@@ -2178,7 +2211,7 @@ impl WorkspaceWindow {
             .h_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(t.surface);
+            .bg(palette.surface);
         if let Some(s) = tab(cx, id).text() {
             let f = s.file.borrow();
             if grid || structured {
@@ -2277,6 +2310,8 @@ impl WorkspaceWindow {
         let input = self.text_input.clone();
         let view = cx.weak_entity();
         let viewport = div()
+            .bg(palette.surface)
+            .text_color(palette.ink)
             .relative()
             .flex_1()
             .min_h_0()
@@ -2374,7 +2409,7 @@ impl WorkspaceWindow {
                             flow_rail::progress(id, b, t, w, cx);
                         }
                         if numbers {
-                            paint_numbers(id, b, column, t, w, cx);
+                            paint_numbers(id, b, column, palette, w, cx);
                         }
                         if input_ready {
                             w.handle_input(&focus, ElementInputHandler::new(b, input), cx);
@@ -2406,11 +2441,21 @@ impl WorkspaceWindow {
                         if !viewing && std::mem::take(&mut f.reveal) {
                             // 虚拟行尚未测量时允许再排几帧；隐藏语法/空单元格可能永远没有光标。
                             let retries = std::mem::take(&mut f.reveal_retries);
+                            let context = std::mem::take(&mut f.reveal_context);
                             if let Some(c) = f.caret(f.head) {
                                 let dy = if c.top() < b.top() {
                                     c.top() - b.top()
                                 } else {
-                                    (c.bottom() - b.bottom()).max(px(0.))
+                                    // 前面 320 px 已预量；向上滚时 GPUI 会把距离换成
+                                    // 真正的上一块和非负项内偏移。长段落先保证命中可见。
+                                    let room = if context
+                                        && f.list.logical_scroll_top().offset_in_item == px(0.)
+                                    {
+                                        (b.size.height * 0.25).min(px(128.))
+                                    } else {
+                                        px(0.)
+                                    };
+                                    (c.bottom() - b.bottom()).max(-room)
                                 };
                                 let before = f.x;
                                 if !wrap {
@@ -2446,19 +2491,13 @@ impl WorkspaceWindow {
                                         false
                                     }
                                 } else {
-                                    // 远距离跳转到未测量的目标时，保留约半屏上文。
-                                    list.scroll_to(gpui::ListOffset {
-                                        item_ix: item,
-                                        offset_in_item: if item == 0 || b.size.height <= px(0.) {
-                                            px(0.)
-                                        } else {
-                                            -b.size.height * 0.45
-                                        },
-                                    });
+                                    // 重试也不能把负偏移带入下一帧滚轮/自动校正。
+                                    s.flow.scroll(item);
                                     true
                                 };
                                 if moved && let Some(flow) = entry.flow_mut() {
                                     flow.reveal_retries = retries + 1;
+                                    flow.reveal_context = context;
                                     flow.reveal = true;
                                     w.refresh();
                                 }

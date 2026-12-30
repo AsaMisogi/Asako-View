@@ -381,8 +381,20 @@ impl WorkspaceWindow {
         if let Some((host, _)) = &p.mount
             && !p.blocked
         {
-            // HTML/CSS 使用网页自己的画布与文字色，宿主只提供系统式的明暗信号。
-            host.sync(zoom, t.is_dark);
+            // 不把纸面明暗当成系统明暗；保持作者媒体查询与打印的原有输入。
+            host.sync(
+                zoom,
+                t.is_dark,
+                webhost::document::WebPaper::from_theme(reading_theme(cx)),
+            );
+            if host.paper_failed() {
+                body = body.child(
+                    div()
+                        .px_3()
+                        .text_color(t.muted)
+                        .child(tr("此网页无法应用纸面颜色")),
+                );
+            }
             let fit_width = tab(cx, id).zoom_active(Cmd::Fit(true));
             let host = host.clone();
             let mask = self.chrome.tab_overlay_rect.map(|r| r.bounds());

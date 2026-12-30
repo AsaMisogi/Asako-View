@@ -351,6 +351,9 @@ impl WorkspaceWindow {
                 }),
             );
         }
+        // 窄标签原来直接在 GPUI 正文上绘制即时卡片。正文是原生子窗时，
+        // 与宽标签共用 Tip；整条标签栏只在遇到第一个窄签时检查一次。
+        let above_child = std::cell::OnceCell::new();
         for i in layout.visible() {
             let s = layout.slots[i];
             let pos = layout.position(i);
@@ -516,7 +519,7 @@ impl WorkspaceWindow {
                         .on_mouse_down(MouseButton::Right,cx.listener(move|v,e:&MouseDownEvent,_,cx|{
                             v.show_popup(overlays::context::Source::Tab(id),e.position,tab(cx,id).path(),None,cx);
                         }));
-                    if narrow {
+                    if narrow && !above_child.get_or_init(|| Tip::above_child(w)) {
                         item = item.on_hover(cx.listener(move |v, inside: &bool, _, cx| {
                             if *inside {
                                 v.tab_ui.tip = Some(id);
@@ -527,8 +530,9 @@ impl WorkspaceWindow {
                         }));
                     } else {
                         let info = tab_info(entry, &look, cx);
-                        item =
-                            item.tooltip(move |_, cx| cx.new(|_| Tip::text(info.clone())).into());
+                        item = item
+                            .tooltip(move |_, cx| cx.new(|_| Tip::text(info.clone())).into())
+                            .when(narrow, |r| r.tooltip_show_delay(Duration::ZERO));
                     }
                     host = host.child(item);
                 }

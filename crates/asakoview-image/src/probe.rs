@@ -42,6 +42,8 @@ pub enum Confidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderSource {
     Builtin,
+    Heifer,
+    JxlOxide,
     Wic,
     Photoshop,
     Svg,
@@ -54,7 +56,7 @@ pub struct ImageProbe {
     pub confidence: Confidence,
     pub extension: Option<String>,
     pub decoder: DecoderSource,
-    /// 文件的原始像素尺寸，未应用 EXIF 旋转。
+    /// 未应用 EXIF 的尺寸。HEIF 的容器裁剪和转向由解码器处理，记录的是显示尺寸。
     pub dimensions: Option<(u32, u32)>,
     pub color_type: Option<String>,
     /// 表示值得再查时间轴，不承诺一定有第二帧。长 PNG 元数据遮住
@@ -85,11 +87,7 @@ impl ImageProbe {
         self.confidence = Confidence::Signature;
         let system_ext = asakoview_core::DocumentKind::SYSTEM_IMAGES.contains(&ext);
         // 相机 RAW 常使用 TIFF 外壳。保留实际容器，用系统解码器取原图而非内嵌缩略图。
-        let camera = system_ext
-            && !matches!(
-                ext,
-                "avif" | "heif" | "heic" | "hif" | "jp2" | "j2k" | "jxl" | "jxr" | "wdp" | "hdp"
-            );
+        let camera = system_ext && !matches!(ext, "jp2" | "j2k" | "jxr" | "wdp" | "hdp");
         // 明确是其他 BMFF（视频、损坏的 ftyp）时，后缀不能把它改判为图片。
         // CR3 等以 BMFF 封装的相机文件依然保留原有的系统解码入口。
         if format == Unknown && head.get(4..8) == Some(b"ftyp") && !camera {
@@ -99,6 +97,10 @@ impl ImageProbe {
             format = match ext {
                 "svg" => Svg,
                 "svgz" => Svgz,
+                "heic" => Heic,
+                "heif" | "hif" => Heif,
+                "avif" => Avif,
+                "jxl" => Jxl,
                 _ if system_ext => System,
                 _ => ImageFormat::from_extension(ext)
                     .map(builtin)
@@ -112,7 +114,9 @@ impl ImageProbe {
             Empty | Html | Unknown => DecoderSource::Unknown,
             Svg | Svgz => DecoderSource::Svg,
             Psd | Psb => DecoderSource::Photoshop,
-            Avif | Heif | Heic | Jp2 | J2k | Jxl | System => DecoderSource::Wic,
+            Avif | Heif | Heic => DecoderSource::Heifer,
+            Jxl => DecoderSource::JxlOxide,
+            Jp2 | J2k | System => DecoderSource::Wic,
             Tiff if camera => DecoderSource::Wic,
             _ => DecoderSource::Builtin,
         };

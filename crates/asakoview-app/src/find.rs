@@ -12,6 +12,110 @@ pub struct Pane {
     pub expanded: bool,
     pub scroll: UniformListScrollHandle,
 }
+/// 以页内每 64 处为一个预览块，键为块首在整份结果中的序号。worker 只在整页
+/// 搜完后发布，因此流继续追加不会挪动键。极端单页也不会让缓存退化为整本书。
+#[derive(Default)]
+pub struct Previews {
+    ready: std::collections::VecDeque<(usize, Vec<String>)>,
+    pending: HashMap<usize, gpui::Task<()>>,
+}
+impl Previews {
+    const LIMIT: usize = 64;
+    fn block(first: usize, index: usize) -> usize {
+        first + (index.saturating_sub(first) / 64) * 64
+    }
+    fn get(&self, first: usize, index: usize) -> Option<&String> {
+        let start = Self::block(first, index);
+        self.ready
+            .iter()
+            .find(|(key, _)| *key == start)?
+            .1
+            .get(index.checked_sub(start)?)
+    }
+    fn touch(&mut self, key: usize) -> bool {
+        let Some(pos) = self.ready.iter().position(|(k, _)| *k == key) else {
+            return false;
+        };
+        if let Some(item) = self.ready.remove(pos) {
+            self.ready.push_front(item);
+        }
+        true
+    }
+    fn insert(&mut self, key: usize, values: Vec<String>) {
+        self.ready.push_front((key, values));
+        self.ready.truncate(Self::LIMIT);
+    }
+    #[cfg(any(test, feature = "smoke"))]
+    pub fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.pending.is_empty()
+    }
+}
+
+/// 仅由展开的虚拟列表调用。限制在途请求，快速拖动时不会把扫过的每页都排进队列。
+fn request_previews(id: TabId, range: Range<usize>, cx: &mut Context<WorkspaceWindow>) {
+    let Some(engine) = app(cx).engine.clone() else {
+        return;
+    };
+    let mut i = range.start;
+    while i < range.end {
+        let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
+            return;
+        };
+        if !s.find.as_ref().is_some_and(|p| p.expanded) {
+            return;
+        }
+        let hits = &s.search.hits;
+        let Some(hit) = hits.get(i) else { return };
+        let page = hit.page;
+        let first = hits.partition_point(|h| h.page < page);
+        let start = Previews::block(first, i);
+        let end = hits
+            .partition_point(|h| h.page <= page)
+            .min(start.saturating_add(64));
+        if end <= i {
+            return;
+        }
+        i = end;
+        let cache = &mut s.search.previews;
+        if cache.touch(start) || cache.pending.contains_key(&start) {
+            continue;
+        }
+        if cache.pending.len() >= 4 {
+            return;
+        }
+        let Some(offsets) = s.search.offsets.get(start..end) else {
+            return;
+        };
+        let (doc, generation, owner) = (s.meta.id, s.search_generation, s.owner);
+        let reply = engine.search_previews(doc, page, offsets.to_vec());
+        let task = cx.spawn(async move |_, cx| {
+            let result = reply.recv().await;
+            cx.update(|cx| {
+                let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) else {
+                    return;
+                };
+                if s.meta.id != doc || s.search_generation != generation || s.owner != owner {
+                    return;
+                }
+                let cache = &mut s.search.previews;
+                if cache.pending.remove(&start).is_none() {
+                    return;
+                }
+                // 读取失败也缓存本块的缺失状态，显示原查询；不逐帧重试或串用邻页文摘。
+                let values = match result {
+                    Ok(Ok(v)) if v.len() == end - start => v,
+                    _ => Vec::new(),
+                };
+                cache.insert(start, values);
+                cx.notify(owner);
+            });
+        });
+        if let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
+            s.search.previews.pending.insert(start, task);
+        }
+    }
+}
+
 fn hit_bounds(text: &str, range: Range<usize>) -> (usize, usize) {
     let start = text.floor_char_boundary(range.start.min(text.len()));
     (
@@ -19,17 +123,6 @@ fn hit_bounds(text: &str, range: Range<usize>) -> (usize, usize) {
         text.ceil_char_boundary(range.end.min(text.len()))
             .max(start),
     )
-}
-fn hit_offset(item: usize, count: usize, height: Pixels) -> gpui::ListOffset {
-    let item_ix = item.min(count.saturating_sub(1));
-    gpui::ListOffset {
-        item_ix,
-        offset_in_item: if item_ix == 0 || height <= px(0.) {
-            px(0.)
-        } else {
-            -(height * 0.25).min(px(128.))
-        },
-    }
 }
 impl TabEntry {
     pub fn find(&self) -> Option<&Pane> {
@@ -58,7 +151,11 @@ impl TabEntry {
     }
     fn reveal_hit(&mut self, n: usize) {
         if let Some(s) = self.pdf_mut() {
-            if n >= s.search.hits.len() || s.meta.pages.is_empty() {
+            if s.search
+                .hits
+                .get(n)
+                .is_none_or(|hit| hit.page >= s.meta.pages.len())
+            {
                 return;
             }
             s.remember_jump();
@@ -87,11 +184,11 @@ impl TabEntry {
             // 留少量上文，防止长行的命中恰好落在右上角悬浮查找框下面。
             if list.item_count() > 0 {
                 let item = s.item(&s.file.borrow(), from);
-                list.scroll_to(hit_offset(
-                    item,
-                    list.item_count(),
-                    list.viewport_bounds().size.height,
-                ));
+                // GPUI 的项内偏移必须非负。写入 -128 再向下滚几像素，
+                // SumTree 会从本项向前寻找一个在本项之前的高度并 panic。
+                // 先落在块首，待本帧测完前面的块，才按真实高度留出上文。
+                s.flow.scroll(item);
+                s.flow.reveal_context = item > 0;
             }
             s.flow.reveal_retries = 0;
             // 结构命中的末尾可能恰好是下个节点的起点；始终按起点选中。
@@ -162,6 +259,10 @@ impl WorkspaceWindow {
             p.expanded = !p.expanded;
             if p.expanded && n > 0 {
                 p.scroll.scroll_to_item(i, ScrollStrategy::Center);
+            } else if !p.expanded
+                && let Some(s) = entry.pdf_mut()
+            {
+                s.search.previews.pending.clear();
             }
         }
     }
@@ -270,18 +371,19 @@ impl WorkspaceWindow {
                 let Some((text, blocks, tree, table, exact)) = cx.update(|cx| {
                     let s = app(cx).sessions.get(&id)?.text()?;
                     let f = s.file.borrow();
-                    let blocks = s.markdown(&f).map(|m| {
-                        m.blocks
-                            .iter()
-                            .map(|b| b.source_range.start)
-                            .collect::<Vec<_>>()
-                    });
-                    if s.flow.search_generation != generation || f.parse_key() != key {
+                    if s.flow.search_generation != generation
+                        || f.parse_key() != key
+                        || !file
+                            .upgrade()
+                            .is_some_and(|old| std::rc::Rc::ptr_eq(&s.file, &old))
+                    {
                         return None;
                     }
+                    // 防抖结束才借当前修订的两个只读快照；点下一词不复制整本书。
+                    let blocks = s.markdown(&f).map(|_| f.preview.block_starts.clone());
                     let reading = s.mode == ViewMode::Reading;
                     Some((
-                        f.display(s.mode).text().to_owned(),
+                        f.display(s.mode).snapshot(),
                         blocks,
                         f.preview.tree.clone().filter(|_| reading),
                         f.preview.table.clone().filter(|_| reading),
@@ -403,7 +505,7 @@ impl WorkspaceWindow {
                     .timer(Duration::from_millis(120))
                     .await;
             }
-            let stream = engine.search_stream(book, query);
+            let stream = engine.search_positions(book, query);
             loop {
                 let result = stream.recv().await;
                 let more = cx.update(|cx| {
@@ -423,7 +525,7 @@ impl WorkspaceWindow {
                         Ok(Ok(batch)) => {
                             let received = !batch.hits.is_empty();
                             s.search.hits.extend(batch.hits);
-                            s.search.excerpts.extend(batch.excerpts);
+                            s.search.offsets.extend(batch.offsets);
                             if received && first && jump == Some(false) {
                                 go = Some(0);
                             }
@@ -481,8 +583,8 @@ fn hit_row(e: &TabEntry, i: usize) -> Option<(String, String)> {
         );
         let snippet = s
             .search
-            .excerpts
-            .get(i)
+            .previews
+            .get(start, i)
             .filter(|s| !s.is_empty())
             .unwrap_or(&s.search.query);
         Some((position, snippet.clone()))
@@ -731,6 +833,7 @@ impl WorkspaceWindow {
                     ("find-results", id),
                     n,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
+                        request_previews(id, range.clone(), cx);
                         range.map(|i| this.find_row(id, i, cx)).collect::<Vec<_>>()
                     }),
                 )
@@ -819,9 +922,26 @@ mod tests {
             end: 1,
         };
         assert_eq!(hit_bounds("中📚", stale), (7, 7));
-        assert_eq!(hit_offset(100, 0, px(20.)).offset_in_item, px(0.));
-        assert_eq!(hit_offset(100, 3, px(0.)).item_ix, 2);
-        assert_eq!(hit_offset(100, 3, px(0.)).offset_in_item, px(0.));
+        // 未测量的虚拟列表也必须能接管定位后的第一个小滚轮增量。
+        let flow = text_editor::Flow::default();
+        flow.reset(147349, 70553);
+        assert_eq!(flow.list.logical_scroll_top().offset_in_item, px(0.));
+        flow.list.scroll_by(px(1.));
+    }
+    #[test]
+    fn bounded_page_previews_keep_ordinals_and_recency() {
+        let mut p = Previews::default();
+        for i in 0..Previews::LIMIT {
+            p.insert(7 + 64 * i, vec![i.to_string()]);
+        }
+        assert!(p.touch(7));
+        p.insert(7 + 64 * Previews::LIMIT, vec!["末".into()]);
+        assert_eq!(p.ready.len(), Previews::LIMIT);
+        assert_eq!(p.get(7, 7).map(String::as_str), Some("0"));
+        assert!(p.get(7, 71).is_none());
+        assert_eq!(p.get(7, 135).map(String::as_str), Some("2"));
+        assert!(p.get(7, 136).is_none());
+        assert!(p.get(7, usize::MAX).is_none());
     }
     #[test]
     fn excerpts_bound_long_lines_and_keep_unicode() {
@@ -888,6 +1008,313 @@ fn find_multiview_roundtrip() -> anyhow::Result<()> {
                 );
             }
             handle.update(cx, |_, w, cx| shortcut(w, cx, "escape"))?;
+        }
+        Ok(())
+    })
+}
+
+/// 只在隔离窗口中送入 GPUI 事件，不向系统注入输入，不打印路径、正文或摘录。
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "ASAKO_TEST_EPUB 指定本地大书；独立进程运行，分页可传 ASAKO_TEST_PDF"]
+fn large_book_window() -> anyhow::Result<()> {
+    use crate::test_input::{draw, hover, shortcut};
+    use anyhow::ensure;
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    crate::window::native_tests::run(async |reader, cx| {
+        let dir = tempfile::tempdir()?;
+        let paged = std::env::var_os("ASAKO_TEST_PAGED").is_some();
+        let book = std::path::absolute(std::env::var_os("ASAKO_TEST_EPUB").unwrap())?;
+        if paged {
+            // 按正式缓存键放入真实排版副本。仍打开 EPUB，验证实际分流、书签和页面交互，
+            // 不把直接打开一个 PDF 当作 Calibre 电子书，也不使用用户的历史副本。
+            let cache = dir.path().join("books");
+            std::fs::create_dir_all(&cache)?;
+            let key = ebook::stable_identity(&book)?;
+            std::fs::copy(
+                std::env::var_os("ASAKO_TEST_PDF").unwrap(),
+                cache.join(format!("{key:016x}.pdf")),
+            )?;
+        }
+        let (window, hwnd) = reader.update(cx, |v, w, cx| {
+            state(cx).data_dir = Some(dir.path().to_owned());
+            state(cx).config.ebook_engine = if paged {
+                config::EbookEngine::Calibre
+            } else {
+                config::EbookEngine::Native
+            };
+            state(cx).config.reduce_motion = false;
+            v.load_tabs(vec![book], None, w, cx);
+            (w.window_handle(), frame::hwnd(w).unwrap())
+        })?;
+        // 真实窗口、真实交换链，限于本回归进程的 HWND。
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let start = Instant::now();
+        let id = loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            if let Some(id) = reader.update(cx, |v, _, cx| {
+                v.nav.reading().filter(|id| {
+                    let e = tab(cx, *id);
+                    if paged {
+                        e.pdf().is_some()
+                    } else {
+                        e.text().is_some()
+                    }
+                })
+            })? {
+                break id;
+            }
+            ensure!(start.elapsed().as_secs() < 90, "等待打开");
+        };
+        let pos = |cx: &mut App| {
+            let e = tab(cx, id);
+            if let Some(s) = e.text() {
+                let top = s.flow.list.logical_scroll_top();
+                (top.item_ix, f32::from(top.offset_in_item))
+            } else {
+                (0, e.pdf().unwrap().view.scroll_y as f32)
+            }
+        };
+        eprintln!("opened {:?} paged={paged}", start.elapsed());
+        for (case, word) in ["韩立", "的", "灵石", "，"].into_iter().enumerate() {
+            window.update(cx, |_, w, cx| {
+                draw(w, cx);
+                shortcut(w, cx, "ctrl-f");
+                draw(w, cx);
+            })?;
+            ensure!(reader.update(cx, |v, _, cx| v.find_open(cx))?);
+            let t = Instant::now();
+            reader.update(cx, |v, _, cx| {
+                v.field.set(word);
+                v.update_find(cx);
+            })?;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let (_, n, pending) = cx.update(|cx| tab(cx, id).results());
+                if n > 0 {
+                    eprintln!(
+                        "case={case} first={:?} n={n} pending={pending}",
+                        t.elapsed()
+                    );
+                    break;
+                }
+                ensure!(pending && t.elapsed().as_secs() < 60, "无首跳");
+            }
+            window.update(cx, |_, w, cx| draw(w, cx))?;
+            ensure!(
+                cx.update(|cx| {
+                    let e = tab(cx, id);
+                    if let Some(s) = e.pdf() {
+                        s.meta.kind == DocumentKind::Epub
+                            && s.search.previews.is_empty()
+                            && s.search.offsets.len() == s.search.hits.len()
+                            && s.search.pending
+                            && s.error.is_none()
+                    } else {
+                        let f = &e.text().unwrap().flow;
+                        f.hits.len() == [51456, 251225, 1421, 403658][case]
+                            && f.hits.get(0).is_some_and(|m| m.range == f.range())
+                            && f.list.logical_scroll_top().offset_in_item >= px(0.)
+                    }
+                }),
+                "首跳结果或高亮异常"
+            );
+            if case == 0 || case == 1 && !paged {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+            }
+            if paged && case == 3 {
+                while cx.update(|cx| tab(cx, id).results().2) {
+                    ensure!(t.elapsed().as_secs() < 480);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                ensure!(
+                    cx.update(|cx| tab(cx, id).results().1) == 403656,
+                    "排版副本末批不完整"
+                );
+                eprintln!(
+                    "completed={:?} n={}",
+                    t.elapsed(),
+                    cx.update(|cx| tab(cx, id).results().1)
+                );
+            }
+            if !(paged && case == 2) {
+                if !paged && (case == 1 || case == 3) {
+                    cx.update(|cx| {
+                        tab_mut(cx, id).reveal_hit(if case == 1 { 136573 } else { 218197 })
+                    });
+                    window.update(cx, |_, w, cx| {
+                        draw(w, cx);
+                        draw(w, cx)
+                    })?;
+                }
+                let geometry = |cx: &mut App| {
+                    tab(cx, id).text().and_then(|s| {
+                        s.flow
+                            .geometry
+                            .borrow()
+                            .first()
+                            .map(|hit| (hit.start, hit.origin.y))
+                    })
+                };
+                for dy in [-3., 3.] {
+                    let painted = cx.update(geometry);
+                    let before = cx.update(pos);
+                    let wheel = Instant::now();
+                    window.update(cx, |_, w, cx| {
+                        let sz = w.viewport_size();
+                        let position = point(sz.width * 0.4, sz.height * 0.55);
+                        hover(w, cx, position);
+                        w.dispatch_event(
+                            PlatformInput::Scroll(ScrollEvent {
+                                position,
+                                delta: ScrollDelta::Lines(point(0., dy)),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    })?;
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        let after = cx.update(pos);
+                        if if dy < 0. {
+                            after > before
+                        } else {
+                            after < before
+                        } {
+                            eprintln!("scroll {before:?}->{after:?} elapsed={:?}", wheel.elapsed());
+                            break;
+                        }
+                        ensure!(
+                            wheel.elapsed().as_secs() < 3,
+                            "滚动未生效 {before:?} {after:?}"
+                        );
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(320))
+                        .await;
+                    if !paged {
+                        ensure!(
+                            painted.is_some() && cx.update(geometry) != painted,
+                            "正文未重绘"
+                        );
+                    }
+                }
+                if paged && case == 1 {
+                    // 仍在扫描时走真实 Ctrl+滚轮，再跳到最新批次的异页命中。
+                    let before = cx.update(|cx| doc(cx, id).view.zoom());
+                    window.update(cx, |_, w, cx| {
+                        let sz = w.viewport_size();
+                        w.dispatch_event(
+                            PlatformInput::Scroll(ScrollEvent {
+                                position: point(sz.width * 0.4, sz.height * 0.55),
+                                delta: ScrollDelta::Lines(point(0., 3.)),
+                                modifiers: gpui::Modifiers {
+                                    control: true,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    })?;
+                    let (page, index) = cx.update(|cx| {
+                        let s = doc(cx, id);
+                        (s.search.hits.last().unwrap().page, s.search.hits.len() - 1)
+                    });
+                    ensure!(cx.update(|cx| doc(cx, id).view.zoom()) > before);
+                    cx.update(|cx| tab_mut(cx, id).reveal_hit(index));
+                    window.update(cx, |_, w, cx| draw(w, cx))?;
+                    let target = Instant::now();
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        if cx.update(|cx| {
+                            let s = doc(cx, id);
+                            s.search.pending
+                                && s.error.is_none()
+                                && s.search.index == index
+                                && s.plan.iter().any(|(k, p)| {
+                                    k.0.page == page
+                                        && *p == Priority::VisibleTile
+                                        && app(cx).cache.lru.contains(k)
+                                })
+                        }) {
+                            break;
+                        }
+                        ensure!(target.elapsed().as_secs() < 4, "边搜边跳的可见瓦片未就绪");
+                    }
+                    eprintln!("zoom + jump page={page} tile={:?}", target.elapsed());
+                }
+                for open in [true, false] {
+                    let t = Instant::now();
+                    reader.update(cx, |v, w, cx| v.act(Cmd::FindList, w, cx))?;
+                    window.update(cx, |_, w, cx| draw(w, cx))?;
+                    ensure!(cx.update(|cx| tab(cx, id).find().unwrap().expanded) == open);
+                    eprintln!(
+                        "list={open} width={} paint={:?}",
+                        reader.update(cx, |v, _, _| v.find_width)?,
+                        t.elapsed()
+                    );
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    if open && paged {
+                        let ready = cx.update(|cx| {
+                            let s = &tab(cx, id).pdf().unwrap().search;
+                            let Some(hit) = s.hits.get(s.index) else {
+                                return false;
+                            };
+                            let first = s.hits.partition_point(|h| h.page < hit.page);
+                            s.previews
+                                .get(first, s.index)
+                                .is_some_and(|line| line.contains(word))
+                                && s.previews.ready.len() <= Previews::LIMIT
+                        });
+                        ensure!(ready, "展开后未按页取得对应摘录");
+                    }
+                    if case == 1 {
+                        let width = if open { 980 } else { 1260 };
+                        // 除停靠侧栏外，真实改变原生窗口宽度，覆盖列表重新测量。
+                        unsafe {
+                            ensure!(
+                                SetWindowPos(
+                                    hwnd,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    0,
+                                    width,
+                                    760,
+                                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER
+                                ) != 0
+                            );
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(240))
+                            .await;
+                        ensure!(cx.update(|cx| tab(cx, id).results().1) > 0);
+                    }
+                }
+            }
+            let close = Instant::now();
+            window.update(cx, |_, w, cx| shortcut(w, cx, "escape"))?;
+            eprintln!("esc={:?}", close.elapsed());
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            ensure!(cx.update(|cx| tab(cx, id).results()) == (0, 0, false));
+            ensure!(!reader.update(cx, |v, _, cx| v.find_open(cx))?);
         }
         Ok(())
     })

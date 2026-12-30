@@ -93,7 +93,9 @@ Asako-View/
 | JSON / XML | `tree_doc` 按 UTF-8 字节范围保存扁平节点。JSON 保持原顺序与重复键，XML 使用 quick-xml 并拒绝 DTD 和外部实体。虚拟列表按搜索展开祖先，面包屑、JSON Pointer、XPath 源自节点路径；格式化和压缩须显式触发。 |
 
 ### 5. 会话恢复与响应体验
-- **配色与明暗分开**：`WindowPrefs.theme_id` 指向家族，`follow_system_theme` 与 `dark_mode` 决定取哪一面。旧设置缺少明暗字段时按原配色迁移，换家族不改跟随策略。监听 `observe_window_appearance`，在窗口激活、托盘恢复时补读 `App::window_appearance()`。扩展桥按实际色板变化通知页面，PDF 纸面反色独立。
+- **配色与明暗分开**：`WindowPrefs.theme_id` 指向家族，`follow_system_theme` 与 `dark_mode` 决定取哪一面。旧设置缺少明暗字段时按原配色迁移，换家族不改跟随策略。监听 `observe_window_appearance`，在窗口激活、托盘恢复时补读 `App::window_appearance()`。扩展桥按实际界面色板变化通知页面，切换纸面不会触发扩展主题变更。
+- **纸面选择与目录**：`AppConfig.paper_presets` 只存自定义项，内置项由 `PaperId` 解析。目录参与稳定 ID 三方合并、备份与恢复，插件不能写目录。工作区分别覆盖 `paper_preset`（默认 `original`）和 `pictures.ground`（预设为 `paper:<id>`）。旧反色布尔和工作台节点只在读入时迁移。缺失 ID 暂时回退但保留引用；用户确认删除时清理对应引用，工作区恢复继承。
+- **显示边界**：固定页以 `Key(RasterKey, PaperKey)` 隔离屏幕纹理。后台按亮度映射中性像素，色差越大越接近原色；瓦片和缩略图共用同一规则。进入 PDF 编辑时使用原色。流式内容从界面主题的副本派生 `ReadingPalette`，原生电子书仅整页扫描图使用独立的显示副本。HTML/CSS 预览由宿主同步单独的屏幕样式，回到原始显示时移除。图片查看器只改变衬底。编辑、导出和打印从原内容取数，不读取屏幕纹理。
 - **主题工作室**：`overlays/studio.rs` 将草稿绑定到发起预览的设置窗口；预览不写入配置队列。保存后，`AppConfig.custom_themes` 按稳定 ID 共享两组九色值，工作区仅覆盖选择。设置参与跨进程合并和 `.asakoviewbak` 备份。高亮键兼容原有配色，另一面独立存储。
 - **设置窗口**：路由队列按工作区创建或激活独立的 `SettingsHost`。共享面板和偏好，但不作为文档根实体，不参与文件分流、标签合并、会话快照和阅读窗口计数。托盘只唤醒设置宿主；安装组件后仍由原阅读窗口重试打开。
 - **分栏同步**：`split.rs` 共用一套水平和垂直主轴分配。只采样活动栏，按各栏可滚动范围或图内坐标传递增量，不反向派发滚轮事件。切换活动栏、改变排列时重新确定起点。

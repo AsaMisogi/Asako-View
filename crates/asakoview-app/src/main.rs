@@ -53,6 +53,9 @@ mod mermaid_host;
 mod mods;
 mod motion;
 mod overlays;
+mod paper;
+use config::{PaperChoice, PaperId, PaperPreset};
+use paper::{PaperKey, reading_theme};
 mod pdf_edit;
 mod pdf_source_view;
 mod picture;
@@ -144,10 +147,191 @@ fn find_crash_summary_redacts_document_data() {
     );
 }
 
+/// Rust panic 钩子看不到 PDFium、DirectWrite 或显示驱动里的未处理异常。
+/// 只在进程顶层记录一次；不接管正常的 SEH 探测，也绝不尝试从错误处继续。
+#[cfg(windows)]
+mod native_crash {
+    use std::{
+        fs::{File, OpenOptions},
+        io::Write,
+        os::windows::io::AsRawHandle,
+        path::Path,
+        sync::{
+            OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        Storage::FileSystem::WriteFile,
+        System::{
+            Diagnostics::Debug::*,
+            Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery},
+            ProcessStatus::K32GetModuleBaseNameW,
+            SystemInformation::GetSystemTimeAsFileTime,
+            Threading::{GetCurrentProcess, SetThreadStackGuarantee},
+        },
+    };
+    static FILE: OnceLock<File> = OnceLock::new();
+    static PREVIOUS: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
+    static BUSY: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn install(path: &Path) {
+        // 健康时打开追加句柄；异常现场不访问路径、不申请堆内存、不获取日志锁。
+        let Ok(file) = OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        if FILE.set(file).is_err() {
+            return;
+        }
+        // SAFETY：过滤器与文件均存活到进程结束。为 UI 线程的栈溢出处理保留余量。
+        unsafe {
+            let mut reserve = 64 * 1024;
+            SetThreadStackGuarantee(&mut reserve);
+            let _ = PREVIOUS.set(SetUnhandledExceptionFilter(Some(filter)));
+        }
+    }
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if BUSY.swap(true, Ordering::Relaxed) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY：系统在回调期间提供有效异常记录；不解引用故障地址或访问栈内容。
+        unsafe {
+            if let Some(record) = info.as_ref().and_then(|p| p.ExceptionRecord.as_ref())
+                && let Some(file) = FILE.get()
+            {
+                append(file, record);
+            }
+            let result = if let Some(Some(previous)) = PREVIOUS.get() {
+                previous(info)
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            };
+            BUSY.store(false, Ordering::Relaxed);
+            result
+        }
+    }
+
+    fn append(file: &File, record: &EXCEPTION_RECORD) {
+        let mut time = FILETIME::default();
+        let mut memory = MEMORY_BASIC_INFORMATION::default();
+        let mut name = [0u16; 260];
+        let mut offset = 0usize;
+        let address = record.ExceptionAddress;
+        // SAFETY：VirtualQuery 只查询映像映射；取 basename 而不是完整路径。
+        // 无法识别的地址不落原始指针，不把私人内存的地址误报为模块偏移。
+        let len = unsafe {
+            GetSystemTimeAsFileTime(&mut time);
+            if VirtualQuery(address, &mut memory, size_of::<MEMORY_BASIC_INFORMATION>()) != 0
+                && memory.Type == MEM_IMAGE
+            {
+                offset = (address as usize).saturating_sub(memory.AllocationBase as usize);
+                K32GetModuleBaseNameW(
+                    GetCurrentProcess(),
+                    memory.AllocationBase,
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                ) as usize
+            } else {
+                0
+            }
+        };
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        let ms = (ticks / 10000).saturating_sub(11644473600000);
+        // 定长缓冲一次写完。模块名不接受控制字符、冒号或分隔符，不能伪造另一行。
+        let mut line = [0u8; 1024];
+        let mut out = &mut line[..];
+        let _ = write!(
+            out,
+            "{ms} UTC-ms SEH 0x{:08X} module=",
+            record.ExceptionCode as u32
+        );
+        if let Some(base) = name.get(..len).filter(|s| {
+            !s.is_empty()
+                && len < name.len()
+                && !s.iter().any(|&c| c < 32 || matches!(c, 47 | 58 | 92))
+        }) {
+            for c in char::decode_utf16(base.iter().copied()) {
+                let _ = write!(out, "{}", c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+        } else {
+            let _ = out.write_all(b"unknown");
+        }
+        let _ = writeln!(out, " RVA=0x{offset:X}");
+        let remaining = out.len();
+        let mut written = 0;
+        // SAFETY：同步追加；缓冲区和写入长度变量在调用期间有效。
+        unsafe {
+            WriteFile(
+                file.as_raw_handle(),
+                line.as_ptr(),
+                (line.len() - remaining) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "进程级钩子；在独立测试进程中验证注册、回调和移交，不触发真实崩溃"]
+    fn registered_native_filter() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("crash.log");
+        // 用独立进程的合成记录走 Windows 已注册的回调，避免引发系统错误报告。
+        let old = unsafe { SetUnhandledExceptionFilter(None) };
+        install(&path);
+        let registered = unsafe { SetUnhandledExceptionFilter(old) }.unwrap();
+        let mut record = EXCEPTION_RECORD {
+            ExceptionAddress: VirtualQuery as *const () as *mut _,
+            ExceptionCode: 0xc0000005_u32 as i32,
+            ..Default::default()
+        };
+        let info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: std::ptr::null_mut(),
+        };
+        assert_eq!(unsafe { registered(&info) }, EXCEPTION_CONTINUE_SEARCH);
+        let log = std::fs::read_to_string(path)?;
+        assert!(
+            log.to_ascii_lowercase().contains(".dll rva=0x") && !log.contains(['/', '\\', ':'])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_record_is_append_only_and_path_free() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("crash.log");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let record = EXCEPTION_RECORD {
+            ExceptionAddress: filter as *const () as *mut _,
+            ExceptionCode: 0xc0000005_u32 as i32,
+            ..Default::default()
+        };
+        append(&file, &record);
+        append(
+            &file,
+            &EXCEPTION_RECORD {
+                ExceptionCode: 0xc00000fd_u32 as i32,
+                ..Default::default()
+            },
+        );
+        let log = std::fs::read_to_string(path)?;
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains(" UTC-ms SEH 0xC0000005 module=") && log.contains(".exe RVA=0x"));
+        assert!(log.contains("0xC00000FD module=unknown RVA=0x0"));
+        assert!(!log.contains(['/', '\\', ':']));
+        Ok(())
+    }
+}
+
 fn install_crash_log(root: PathBuf) {
     use std::io::Write;
     let previous = std::panic::take_hook();
     let path = root.join("crash.log");
+    #[cfg(windows)]
+    native_crash::install(&path);
     std::panic::set_hook(Box::new(move |info| {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

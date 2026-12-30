@@ -1,7 +1,7 @@
 //! 统一坐标：区间左闭右开，行、列均从 0 开始。列是 Unicode 标量数，
 //! GPUI/IME 传入的 UTF-16 码元位置另走专门的转换，不能直接当作字节下标。
 use crate::encoding::{LineEnding, MixedEndings, normalize};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextMatch {
@@ -51,7 +51,7 @@ impl Edit {
 
 #[derive(Debug)]
 pub struct TextBuffer {
-    text: String,
+    text: Arc<String>,
     lines: Vec<Line>,
     pub(crate) mixed: Option<(LineEnding, MixedEndings)>,
     revision: u64,
@@ -77,7 +77,7 @@ impl TextBuffer {
         let mut lines = vec![Line::default()];
         lines.extend(Self::starts(&text, Line::default()));
         Self {
-            text,
+            text: Arc::new(text),
             lines,
             mixed: None,
             revision: 0,
@@ -100,6 +100,10 @@ impl TextBuffer {
     }
     pub fn text(&self) -> &str {
         &self.text
+    }
+    /// 与搜索线程共享正文的现有分配。只有仍有人读取旧版时，首次编辑才复制。
+    pub fn snapshot(&self) -> Arc<String> {
+        Arc::clone(&self.text)
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -208,7 +212,7 @@ impl TextBuffer {
         let trailing = self.lines.len() - tail;
         self.lines
             .splice(first..tail, Self::starts(inserted, start));
-        self.text.replace_range(range, inserted);
+        Arc::make_mut(&mut self.text).replace_range(range, inserted);
         // 每个非首行的行起点，对应它前面的一个换行。撤销用原记录，新增默认沿用首行。
         let added = self.lines.len() - trailing - first;
         if (first != tail || added != 0)
@@ -499,6 +503,7 @@ pub struct MatchIndex {
     data: Vec<u8>,
     count: usize,
     last: Option<TextMatch>,
+    unordered: bool,
 }
 const GROUP: usize = 256;
 struct Anchor {
@@ -527,6 +532,111 @@ fn number(bytes: &mut &[u8]) -> usize {
         shift += 7;
     }
 }
+/// 当前项及其后尚未读过的差分流。复制游标只复制坐标，不复制索引或命中数组。
+#[derive(Clone)]
+pub struct MatchCursor<'a> {
+    index: &'a MatchIndex,
+    block: usize,
+    pos: usize,
+    current: Option<TextMatch>,
+    bytes: &'a [u8],
+}
+impl MatchCursor<'_> {
+    pub fn ordinal(&self) -> usize {
+        self.pos
+    }
+    pub fn peek(&self) -> Option<&TextMatch> {
+        self.current.as_ref()
+    }
+    /// 一条视觉行只消费在本行结束的命中；跨行部分留给下一行。
+    /// 起止坐标均为原文 UTF-8 字节，调用者传入的行范围须按源顺序前进。
+    pub fn visit_row(&mut self, row: Range<usize>, mut paint: impl FnMut(usize, Range<usize>)) {
+        if self.index.unordered {
+            // 结构化投影可能重排。同一行的后面仍可能有较小偏移，不能提前停。
+            for (n, m) in self.index.iter().enumerate() {
+                let r = m.range.start.max(row.start)..m.range.end.min(row.end);
+                if !r.is_empty() {
+                    paint(n, r);
+                }
+            }
+            return;
+        }
+        while let Some(m) = self.peek() {
+            if m.range.start >= row.end {
+                break;
+            }
+            let r = m.range.start.max(row.start)..m.range.end.min(row.end);
+            if !r.is_empty() {
+                paint(self.pos, r);
+            }
+            if m.range.end > row.end {
+                // Unicode 折叠可能把多个结果映射到同一字符；不能只画其中第一处。
+                let mut rest = self.clone();
+                rest.next();
+                while let Some(next) = rest.peek().filter(|h| h.range.start < row.end) {
+                    paint(rest.pos, next.range.start.max(row.start)..row.end);
+                    rest.next();
+                }
+                break;
+            }
+            self.next();
+        }
+    }
+}
+impl Iterator for MatchCursor<'_> {
+    type Item = TextMatch;
+    fn next(&mut self) -> Option<Self::Item> {
+        let prev = self.current.take()?;
+        self.pos += 1;
+        if self.pos == self.index.count {
+            return Some(prev);
+        }
+        if let Some(b) = self
+            .index
+            .blocks
+            .get(self.block + 1)
+            .filter(|b| b.index == self.pos)
+        {
+            self.block += 1;
+            self.current = Some(b.first.clone());
+            self.bytes = &self.index.data[b.offset..];
+        } else {
+            let b = &self.index.blocks[self.block];
+            let mut len = prev.range.len();
+            let mut line = prev.line;
+            let start = if self.pos - b.index < b.continuous {
+                prev.range.end
+            } else {
+                let delta = number(&mut self.bytes);
+                if delta & 1 != 0 {
+                    len = number(&mut self.bytes);
+                }
+                if delta & 2 != 0 {
+                    line = line.wrapping_add(number(&mut self.bytes));
+                }
+                prev.range.start + (delta >> 2)
+            };
+            self.current = Some(TextMatch {
+                range: start..start + len,
+                line,
+            });
+        }
+        Some(prev)
+    }
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        // 即使旧调用者仍写 iter().enumerate().skip(n)，也不要从第 0 条读到第 n 条。
+        if n != 0 {
+            *self = self.index.iter_from(self.pos.saturating_add(n));
+        }
+        self.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.index.count - self.pos;
+        (n, Some(n))
+    }
+}
+impl ExactSizeIterator for MatchCursor<'_> {}
+
 impl MatchIndex {
     pub fn len(&self) -> usize {
         self.count
@@ -543,6 +653,10 @@ impl MatchIndex {
     pub fn push(&mut self, hit: TextMatch) {
         // PDF 文字版/结构化投影可能换序。增量必须非负且左移两位后可逆，
         // 否则重新锚定，不能在解码时再猜该块的起点。
+        self.unordered |= self
+            .last
+            .as_ref()
+            .is_some_and(|m| m.range.start > hit.range.start || m.range.end > hit.range.end);
         let within = self.blocks.last().map_or(0, |b| self.count - b.index);
         if within == 0
             || within >= GROUP
@@ -588,52 +702,74 @@ impl MatchIndex {
         self.last = Some(hit);
     }
     pub fn get(&self, n: usize) -> Option<TextMatch> {
+        self.iter_from(n).current
+    }
+    pub fn iter(&self) -> MatchCursor<'_> {
+        self.iter_from(0)
+    }
+    pub fn iter_from(&self, n: usize) -> MatchCursor<'_> {
         if n >= self.count {
-            return None;
+            return MatchCursor {
+                index: self,
+                block: self.blocks.len(),
+                pos: self.count,
+                current: None,
+                bytes: &[],
+            };
         }
-        // 普通有序搜索仍是常数时间定位。提前换块后才需要按真实起点二分。
         let last = self.blocks.len() - 1;
         let block = if self.blocks[last].index == last * GROUP {
             n / GROUP
         } else {
             self.blocks.partition_point(|b| b.index <= n) - 1
         };
-        let b = &self.blocks[block];
-        let i = n - b.index;
-        let mut len = b.first.range.len();
-        let mut start = b.first.range.start + len * i.min(b.continuous - 1);
-        let mut line = b.first.line;
-        let mut bytes = &self.data[b.offset..];
-        for _ in b.continuous..=i {
-            let delta = number(&mut bytes);
-            start += delta >> 2;
-            if delta & 1 != 0 {
-                len = number(&mut bytes);
-            }
-            if delta & 2 != 0 {
-                line = line.wrapping_add(number(&mut bytes));
-            }
-        }
-        Some(TextMatch {
-            range: start..start + len,
-            line,
-        })
+        self.from_block(block, n)
     }
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = TextMatch> + '_ {
-        (0..self.count).map(|n| self.get(n).unwrap())
+    fn from_block(&self, block: usize, n: usize) -> MatchCursor<'_> {
+        let b = &self.blocks[block];
+        // 连续前缀不占差分流，可以直接乘长度跳过；其余只解本组一次。
+        let i = (n - b.index).min(b.continuous - 1);
+        let len = b.first.range.len();
+        let start = b.first.range.start + len * i;
+        let mut cursor = MatchCursor {
+            index: self,
+            block,
+            pos: b.index + i,
+            bytes: &self.data[b.offset..],
+            current: Some(TextMatch {
+                range: start..start + len,
+                line: b.first.line,
+            }),
+        };
+        while cursor.pos < n {
+            cursor.next();
+        }
+        cursor
+    }
+    /// 按锚点二分，定位最后一个仍符合前缀条件的组；最多顺读 255 个差分。
+    /// 和切片 partition_point 一样，pred 为真的项必须构成前缀。
+    fn seek(&self, pred: impl Fn(&TextMatch) -> bool) -> MatchCursor<'_> {
+        let blocks = self.blocks.partition_point(|b| pred(&b.first));
+        if blocks == 0 {
+            return self.iter();
+        }
+        let b = &self.blocks[blocks - 1];
+        let mut cursor = self.from_block(blocks - 1, b.index);
+        while cursor.peek().is_some_and(&pred) {
+            cursor.next();
+        }
+        cursor
     }
     pub fn partition_point(&self, pred: impl Fn(&TextMatch) -> bool) -> usize {
-        let mut lo = 0;
-        let mut hi = self.count;
-        while lo < hi {
-            let n = lo + (hi - lo) / 2;
-            if pred(&self.get(n).unwrap()) {
-                lo = n + 1;
-            } else {
-                hi = n;
-            }
+        self.seek(pred).ordinal()
+    }
+    /// 首个可能覆盖 byte 的命中，保留横跨剪裁起点的那一条及其全局序号。
+    pub fn lower_bound(&self, byte: usize) -> MatchCursor<'_> {
+        if self.unordered {
+            self.iter()
+        } else {
+            self.seek(|h| h.range.end <= byte)
         }
-        lo
     }
 
     /// 固定窗口复用与普通搜索相同的 Unicode 折叠逻辑；向后多看一个
@@ -723,4 +859,71 @@ fn find_non_monotonic_anchors_round_trip() {
         let m = index.get(i).unwrap();
         assert_eq!((m.range, m.line), (n..n + 1, i % 3));
     }
+}
+
+#[test]
+fn snapshot_is_shared_until_first_edit() {
+    let mut buf = TextBuffer::new("甲📚乙");
+    let old = buf.snapshot();
+    assert!(Arc::ptr_eq(&old, &buf.snapshot()));
+    assert!(buf.replace(3..7, "丙"));
+    assert_eq!(old.as_str(), "甲📚乙");
+    assert_eq!(buf.text(), "甲丙乙");
+    let new = buf.snapshot();
+    assert!(buf.undo());
+    assert_eq!(new.as_str(), "甲丙乙");
+    assert_eq!(buf.text(), old.as_str());
+}
+
+#[test]
+fn cursor_preserves_global_ordinals_and_cross_line_hits() {
+    let mut hits = MatchIndex::default();
+    let mut expected = vec![];
+    for i in 0..900 {
+        let start = if i < 256 { i * 3 } else { i * 8 };
+        let m = TextMatch {
+            range: start..start + if i < 256 { 3 } else { 7 },
+            line: i / 17,
+        };
+        expected.push(m.clone());
+        hits.push(m);
+    }
+    for n in [0, 1, 255, 256, 257, 511, 512, 899, 900, usize::MAX] {
+        assert!(hits.iter_from(n).eq(expected.iter().skip(n).cloned()));
+    }
+    let mut cursor = hits.lower_bound(255 * 3 + 1);
+    for row in [766..2049, 2049..2051, 2051..4098, 4098..7200] {
+        let mut actual = vec![];
+        cursor.visit_row(row.clone(), |i, r| actual.push((i, r)));
+        let want: Vec<_> = expected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let range = h.range.start.max(row.start)..h.range.end.min(row.end);
+                (!range.is_empty()).then_some((i, range))
+            })
+            .collect();
+        assert_eq!(actual, want);
+    }
+    // 折叠大小写可能产生同源命中；逆序投影也不能漏掉靠后的那一处。
+    let mut a = MatchIndex::default();
+    for _ in 0..2 {
+        a.push(TextMatch {
+            range: 0..7,
+            line: 0,
+        });
+    }
+    let mut c = a.lower_bound(0);
+    for row in [0..3, 3..7] {
+        let mut ids = vec![];
+        c.visit_row(row, |n, _| ids.push(n));
+        assert_eq!(ids, [0, 1]);
+    }
+    a.push(TextMatch {
+        range: 1..3,
+        line: 0,
+    });
+    let mut ids = vec![];
+    a.lower_bound(2).visit_row(2..3, |n, _| ids.push(n));
+    assert_eq!(ids, [0, 1, 2]);
 }

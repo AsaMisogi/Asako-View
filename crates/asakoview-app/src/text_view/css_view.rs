@@ -458,6 +458,7 @@ impl WorkspaceWindow {
         if n == 0 {
             return body.child(div().p_4().text_color(t.muted).child(tr("没有匹配的内容")));
         }
+        let reading = reading_theme(cx);
         let list = uniform_list(
             ("css-content", id),
             n.div_ceil(cols),
@@ -488,7 +489,7 @@ impl WorkspaceWindow {
                         };
                         for k in i * cols..(i + 1) * cols {
                             if let Some(&item) = rows.get(k) {
-                                line = line.child(item_view(id, item, &f, doc, scale, cx));
+                                line = line.child(item_view(id, item, &f, doc, scale, reading, cx));
                             } else {
                                 line = line.child(div().flex_1());
                             }
@@ -501,7 +502,7 @@ impl WorkspaceWindow {
         .flex_1()
         .min_h_0()
         .w_full();
-        body = body.child(list);
+        body = body.child(list.bg(reading.surface).text_color(reading.ink));
         if panel == Panel::Colors
             && let Some(swatch) = doc.palette.get(s.css.selected)
         {
@@ -641,9 +642,9 @@ fn item_view(
     f: &TextFile,
     doc: &CssDoc,
     scale: f32,
+    t: Theme,
     cx: &Context<WorkspaceWindow>,
 ) -> Div {
-    let t = theme(cx);
     let key = f.parse_key();
     let text = f.buf.text();
     let s = session(cx, id);

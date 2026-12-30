@@ -167,6 +167,7 @@ impl WorkspaceWindow {
         }
         self.brush.is_some()
             || self.studio_typing()
+            || self.paper_typing()
             || (self.modal == Modal::Settings
                 && self.settings_page == SettingsPage::Workbench
                 && self.bench.naming.is_some())
@@ -422,6 +423,9 @@ impl WorkspaceWindow {
         }
         if self.brush.is_some() {
             return self.brush_input();
+        }
+        if self.paper_typing() {
+            return self.paper_input();
         }
         self.studio_input(cx);
         self.stage_note(cx);

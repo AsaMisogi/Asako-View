@@ -90,27 +90,53 @@ pub struct SearchBatch {
 enum SearchReply {
     All(Tx<Vec<SearchMatch>>),
     Live(Tx<SearchBatch>, Option<Instant>),
+    Positions(Tx<text::PositionBatch>, Option<Instant>),
 }
 impl SearchReply {
     fn closed(&self) -> bool {
         match self {
             Self::All(tx) => tx.is_closed(),
             Self::Live(tx, _) => tx.is_closed(),
+            Self::Positions(tx, _) => tx.is_closed(),
         }
     }
-    fn publish(&mut self, batch: &mut SearchBatch, done: bool) {
+    fn full(&self) -> bool {
+        match self {
+            Self::All(_) => false,
+            Self::Live(tx, _) => tx.is_full(),
+            Self::Positions(tx, _) => tx.is_full(),
+        }
+    }
+    fn publish(&mut self, scan: &mut text::Scan, done: bool) {
+        let n = scan.positions.hits.len();
+        // 每个流只有一个生产者。首个命中页立即送达，此后每 40ms 或 512 处合批。
+        let due = |last: &mut Option<Instant>| {
+            if n > 0
+                && (done
+                    || n >= 512
+                    || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(40)))
+            {
+                *last = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
         match self {
             Self::All(tx) if done => {
-                let _ = tx.try_send(Ok(std::mem::take(&mut batch.hits)));
+                let _ = tx.try_send(Ok(std::mem::take(&mut scan.positions.hits)));
             }
-            Self::Live(tx, last) if !batch.hits.is_empty() => {
-                // 首个命中页立即可用，后续合并刷新；UI 不消费时也绝不阻塞 PDF 工作线程。
-                if done
-                    || batch.hits.len() >= 512
-                    || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
-                {
-                    let _ = tx.try_send(Ok(std::mem::take(batch)));
-                    *last = Some(Instant::now());
+            Self::Live(tx, last) => {
+                if due(last) {
+                    let _ = tx.try_send(Ok(SearchBatch {
+                        hits: std::mem::take(&mut scan.positions.hits),
+                        excerpts: std::mem::take(&mut scan.excerpts),
+                    }));
+                }
+            }
+            Self::Positions(tx, last) => {
+                if due(last) {
+                    let _ = tx.try_send(Ok(std::mem::take(&mut scan.positions)));
                 }
             }
             _ => {}
@@ -166,18 +192,18 @@ enum Job {
     PrintPage(DocumentId, usize, (u32, u32), Tx<Raster>),
     Paint(RasterKey, ViewportGen, PaintTicket, Tx<Raster>),
     Text(DocumentId, usize, bool, Tx<PageText>),
+    Previews(DocumentId, usize, Vec<i32>, Tx<Vec<String>>),
     Search {
         doc: DocumentId,
         query: String,
-        page: usize,
-        batch: SearchBatch,
+        batch: text::Scan,
         reply: SearchReply,
     },
 }
 
 impl Job {
     fn backpressured(&self) -> bool {
-        matches!(self,Self::Search{reply:SearchReply::Live(tx,_),..} if !tx.is_closed() && tx.is_full())
+        matches!(self,Self::Search{reply,..} if !reply.closed() && reply.full())
     }
 }
 type Inbox = mpsc::Sender<(Priority, Job)>;
@@ -304,6 +330,30 @@ impl PdfEngine {
     pub fn rebind(&self, id: DocumentId, layer: Option<NativeLayer>) -> Reply<()> {
         self.submit(Priority::VisibleTile, |tx| Job::Rebind(id, layer, tx))
     }
+    /// 阅读窗口默认使用的位置流。折叠列表时既不提取整页纯文本，也不分配摘录。
+    pub fn search_positions(&self, doc: DocumentId, query: String) -> Reply<text::PositionBatch> {
+        let (tx, rx) = async_channel::bounded(2);
+        let job = Job::Search {
+            doc,
+            query,
+            batch: Default::default(),
+            reply: SearchReply::Positions(tx.clone(), None),
+        };
+        if self.0.send((Priority::Search, job)).is_err() {
+            let _ = tx.try_send(Err(anyhow::anyhow!("PDF 工作线程已退出")));
+        }
+        rx
+    }
+    /// 一页内一组可见行的上下文。优先于后台检索，低于可见底图和瓦片。
+    pub fn search_previews(
+        &self,
+        doc: DocumentId,
+        page: usize,
+        offsets: Vec<i32>,
+    ) -> Reply<Vec<String>> {
+        self.submit(Priority::Text, |tx| Job::Previews(doc, page, offsets, tx))
+    }
+    /// 兼容需要整套摘录的旧调用者；阅读窗口不使用该入口。
     /// 逐批交付、通道关闭即完成。释放接收端会撤销未扫描的页面。
     /// 已有 DocumentBackend::search 仍一次返回全部结果，不生成摘要。
     pub fn search_stream(&self, doc: DocumentId, query: String) -> Reply<SearchBatch> {
@@ -311,7 +361,6 @@ impl PdfEngine {
         let job = Job::Search {
             doc,
             query,
-            page: 0,
             batch: Default::default(),
             reply: SearchReply::Live(tx.clone(), None),
         };
@@ -412,7 +461,6 @@ impl DocumentBackend for PdfEngine {
         self.submit(Priority::Search, |reply| Job::Search {
             doc: id,
             query,
-            page: 0,
             batch: Default::default(),
             reply: SearchReply::All(reply),
         })
@@ -427,6 +475,10 @@ const HOT_PAGES: usize = 4;
 struct Book<'a> {
     hot: VecDeque<(usize, PdfPage<'a>, bool)>,
     doc: PdfDocument<'a>,
+    // PDFium 关闭单页后仍可能把解析对象留到文档析构。整书顺扫用短生命周期
+    // 的只读文档，绝不在绘制所用的长寿命句柄里逐页堆积，也不挤掉视口热页。
+    scan: Option<(PdfDocument<'a>, usize)>,
+    source: std::fs::File,
     path: PathBuf,
     // 此层属于 doc 持有的底图文件，而不是路径当前指向的版本。只有重开句柄才可更新。
     original_layer: Option<NativeLayer>,
@@ -485,13 +537,18 @@ impl<'a> Book<'a> {
     }
     fn begin_open(pdfium: &'a Pdfium, path: PathBuf, layer: Option<NativeLayer>) -> Result<Self> {
         let stamp = save::stamp(&path)?;
+        // 所有读者都从同一个文件对象派生，不能按路径重开：重命名、原子写回后
+        // 路径可能已经指向另一版。PDFium 在同一线程逐次定位读取，没有并发文件游标。
+        let source = std::fs::File::open(&path)?;
         let doc = pdfium
-            .load_pdf_from_file(&path, None)
+            .load_pdf_from_reader(source.try_clone()?, None)
             .with_context(|| format!("打开 {} 失败", path.display()))?;
         ensure!(!doc.pages().is_empty(), "文档没有页面");
         Ok(Self {
             hot: VecDeque::with_capacity(HOT_PAGES),
             doc,
+            source,
+            scan: None,
             path,
             original_layer: layer,
             stamp,
@@ -585,27 +642,56 @@ impl<'a> Book<'a> {
         self.hot.push_back((i, page, forms));
         Ok((&self.hot.back().unwrap().1, forms))
     }
-    fn extract_transient(&self, i: usize) -> Result<PageText> {
+    fn scan_page(&mut self, pdfium: &'a Pdfium, index: usize) -> Result<PdfPage<'a>> {
+        // 真书的 10784 页若共享一个文档缓存，单次扫描会留下约 5 GB。
+        // 以实际取页次数为预算（而非页号），并发查询、取消重搜也共享同一上限。
+        const WINDOW: usize = 128;
+        if self.doc.pages().len() as usize <= WINDOW {
+            return Ok(self.doc.pages().get(index.try_into()?)?);
+        }
+        if self.scan.as_ref().is_none_or(|(_, used)| *used >= WINDOW) {
+            self.scan = None;
+            self.scan = Some((
+                pdfium.load_pdf_from_reader(self.source.try_clone()?, None)?,
+                0,
+            ));
+        }
+        let (doc, used) = self.scan.as_mut().context("扫描句柄未初始化")?;
+        *used += 1;
+        Ok(doc.pages().get(index.try_into()?)?)
+    }
+    fn extract_transient(&mut self, pdfium: &'a Pdfium, i: usize) -> Result<PageText> {
         if let Some((_, page, _)) = self.hot.iter().find(|(idx, ..)| *idx == i) {
             return text::extract(page);
         }
-        let page = self.doc.pages().get(i.try_into()?)?;
+        let page = self.scan_page(pdfium, i)?;
         text::extract(&page)
     }
     fn search_step(
-        &self,
-        index: usize,
+        &mut self,
+        pdfium: &'a Pdfium,
         query: &str,
-        batch: &mut SearchBatch,
-        preview: bool,
+        batch: &mut text::Scan,
+        reply: &SearchReply,
+        interrupt: impl FnMut() -> bool,
     ) -> Result<bool> {
-        if let Some((_, page, _)) = self.hot.iter().find(|(n, ..)| *n == index) {
-            text::search_page(page, index, query, batch, preview)?;
+        let index = batch.page;
+        let temp;
+        let page = if let Some((_, page, _)) = self.hot.iter().find(|(n, ..)| *n == index) {
+            page
         } else {
-            let page = self.doc.pages().get(index.try_into()?)?;
-            text::search_page(&page, index, query, batch, preview)?;
-        }
-        Ok(index + 1 < self.doc.pages().len() as usize)
+            temp = self.scan_page(pdfium, index)?;
+            &temp
+        };
+        text::search_page(
+            page,
+            query,
+            batch,
+            matches!(reply, SearchReply::Live(..)),
+            matches!(reply, SearchReply::Positions(..)),
+            || reply.closed(),
+            interrupt,
+        )
     }
 }
 
@@ -636,6 +722,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 false
             }
             Job::Text(_, _, _, reply) if reply.is_closed() => false,
+            Job::Previews(_, _, _, reply) if reply.is_closed() => false,
             Job::Search { reply, .. } if reply.closed() => false,
             _ => true,
         });
@@ -911,12 +998,11 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 }
                 let result = (|| -> Result<Option<bool>> {
                     use PdfPageAnnotationType as T;
-                    let book = books.get(&id).context("文档已关闭")?;
-                    let pages = book.doc.pages();
-                    let count = pages.len() as usize;
+                    let book = books.get_mut(&id).context("文档已关闭")?;
+                    let count = book.doc.pages().len() as usize;
                     // 每轮最多检查八页，不能因检查历史副本独占 PDFium。
                     for i in start..(start + 8).min(count) {
-                        let page = pages.get(i.try_into()?)?;
+                        let page = book.scan_page(pdfium, i)?;
                         if page.annotations().iter().any(|a| {
                             matches!(
                                 a.annotation_type(),
@@ -1034,52 +1120,66 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                             if cache_hot {
                                 text::extract(b.page(i)?.0)
                             } else {
-                                b.extract_transient(i)
+                                b.extract_transient(pdfium, i)
                             }
                         }));
+                }
+            }
+            Job::Previews(doc, page, offsets, tx) => {
+                if !tx.is_closed() {
+                    let result = books.get_mut(&doc).context("文档已关闭").and_then(|book| {
+                        let page = book.scan_page(pdfium, page)?;
+                        text::previews(&page, &offsets, || tx.is_closed())
+                    });
+                    let _ = tx.try_send(result);
                 }
             }
             Job::Search {
                 doc,
                 query,
-                page,
                 mut batch,
                 mut reply,
             } => {
                 if reply.closed() {
                     continue;
                 }
-                let step = books.get(&doc).context("文档已关闭").and_then(|b| {
-                    b.search_step(
-                        page,
-                        &query,
-                        &mut batch,
-                        matches!(reply, SearchReply::Live(..)),
-                    )
+                let step = books.get_mut(&doc).context("文档已关闭").and_then(|b| {
+                    let done = b.search_step(pdfium, &query, &mut batch, &reply, || {
+                        // 普通页末尾自然让出；异常密集页每 32 处额外收件一次。
+                        // 只在已有可见任务时中断，避免反复加载同页。句柄不跨任务。
+                        let mut urgent = false;
+                        for (p, j) in rx.try_iter() {
+                            urgent |= matches!(p, Priority::VisibleBase | Priority::VisibleTile);
+                            queue.push(p, j);
+                        }
+                        urgent
+                    })?;
+                    if done {
+                        batch.page += 1;
+                        let finished = batch.page >= b.doc.pages().len() as usize;
+                        reply.publish(&mut batch, finished);
+                    }
+                    Ok(batch.page < b.doc.pages().len() as usize)
                 });
                 match step {
-                    // 每页结束主动以最低 Search 优先级让出执行权，绝不阻塞视口渲染、划词与缩略图。
-                    Ok(more) => {
-                        reply.publish(&mut batch, !more);
-                        if !more {
-                            continue;
-                        }
-                        queue.push(
-                            Priority::Search,
-                            Job::Search {
-                                doc,
-                                query,
-                                page: page + 1,
-                                batch,
-                                reply,
-                            },
-                        )
-                    }
+                    Ok(true) if !reply.closed() => queue.push(
+                        Priority::Search,
+                        Job::Search {
+                            doc,
+                            query,
+                            batch,
+                            reply,
+                        },
+                    ),
+                    Ok(_) => {}
                     Err(e) => match reply {
                         SearchReply::All(tx) => {
                             let _ = tx.try_send(Err(e));
                         }
                         SearchReply::Live(tx, _) => {
+                            let _ = tx.try_send(Err(e));
+                        }
+                        SearchReply::Positions(tx, _) => {
                             let _ = tx.try_send(Err(e));
                         }
                     },

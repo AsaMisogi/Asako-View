@@ -36,11 +36,12 @@ async fn exercise(
         test_input::draw(w, cx);
         let s = tab(cx, id).text().unwrap();
         let b = s.flow.list.viewport_bounds();
-        let (width, em, _) = s.flow.metrics;
-        let n = ((width - 58.) / (em * 8.).max(110.)).floor();
+        // 等比适应窗口时可能保留半列，不能把剩余宽度平均摊进可见整列。
+        let (_, em, _) = s.flow.metrics;
+        let width = (em * 8.).max(110. * s.flow.zoom as f32);
         (
             b,
-            px((width - 58.) / n),
+            px(width),
             s.flow.list.bounds_for_item(0).unwrap().size.height,
         )
     })?;
@@ -100,8 +101,7 @@ async fn exercise(
     ensure!(
         window.update(cx, |_, _, cx| {
             let s = tab(cx, id).text().unwrap();
-            let (width, em, _) = s.flow.metrics;
-            let count = ((width - 58.) / (em * 8.).max(110.)).floor() as usize;
+            let count = ((s.flow.metrics.0 - 58. + 0.01) / f32::from(x)).floor() as usize;
             s.first_col + count == 26
         })?,
         "滑轨未到末列"

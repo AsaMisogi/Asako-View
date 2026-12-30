@@ -159,3 +159,34 @@ fn microsoft_print_to_pdf_roundtrip() -> Result<()> {
     engine.close(photo.id).recv_blocking()??;
     Ok(())
 }
+
+#[test]
+fn paper_ground_never_changes_picture_print_pixels() -> Result<()> {
+    use crate::{AppConfig, PaperId};
+    use asakoview_core::config::PictureGround;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("print.png");
+    image::RgbaImage::from_fn(40, 24, |x, y| image::Rgba([x as u8, 0, 255, y as u8 * 10]))
+        .save(&path)?;
+    let mut config = AppConfig::default();
+    let mut original = None;
+    for ground in [
+        PictureGround::Transparent,
+        PictureGround::Paper(PaperId::Green),
+        PictureGround::Paper(PaperId::Dark),
+    ] {
+        config.set_leaf(None, "pictures.ground", ground)?;
+        assert_eq!(config.pictures.ground, ground);
+        let doc = Document::prepare(Source::Picture(path.clone(), None))?;
+        let Document::Picture(path, _) = &doc else {
+            unreachable!()
+        };
+        let bytes = on_white(asakoview_image::decode(path)?).bgra;
+        if let Some(expected) = &original {
+            ensure!(&bytes == expected)
+        } else {
+            original = Some(bytes);
+        }
+    }
+    Ok(())
+}

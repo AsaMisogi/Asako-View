@@ -122,7 +122,7 @@ pub(crate) struct VectorView {
     pub(in crate::picture) camera: Camera,
     pub(in crate::picture) free_angle_deg: f32,
     pub(in crate::picture) orientation: Orientation,
-    ground: Option<PictureGround>,
+    pub(crate) ground: Option<PictureGround>,
     current: Option<Arc<Vector>>,
     overview: Option<Image>,
     detail: Option<(Crop, Image)>,
@@ -440,7 +440,7 @@ impl WorkspaceWindow {
                     gpui::canvas(
                         |_, _, _| (),
                         move |area, _, w, cx| {
-                            paint_ground(ground, area, w, t);
+                            paint_view_ground(ground, area, w, t, cx);
                             paint(id, area, pan, drag, sampling::gpu(p.sampling), w, cx);
                         },
                     )
@@ -488,6 +488,12 @@ impl WorkspaceWindow {
                     tab_mut(cx, id).text_mut().unwrap().vector.ground = Some(g)
                 }));
             }
+            bar = bar.child(tool(
+                tr("纸面颜色预设"),
+                matches!(ground, PictureGround::Paper(_)),
+                cx,
+                move |v, w, cx| v.local_ground_menu(false, ground, w, cx),
+            ));
             page = page.child(bar);
         }
         page

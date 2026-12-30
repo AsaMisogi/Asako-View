@@ -341,6 +341,10 @@ mod tests {
         let custom =
             config::CustomTheme::new("备份主题".into(), themes()[0].light, themes()[1].dark);
         a.config.custom_themes.push(custom.clone());
+        let mut preset = a.config.paper(PaperId::Green).unwrap();
+        preset.id = PaperId::fresh();
+        a.config.paper_presets.push(preset.clone());
+        a.config.paper_preset = PaperChoice::Preset(preset.id);
         a.config.theme_id = "sepia".into();
         a.config.fonts.heading_font = "示例标题".into();
         a.notes.commit(
@@ -376,6 +380,7 @@ mod tests {
         a.config.update_source = config::UpdateSource::Mirror;
         assert_eq!(a.update_source(), asakoview_update::Source::Mirror);
         a.config.custom_themes.clear();
+        a.config.remove_paper(preset.id)?;
         a.config.theme_id = "paper".into();
         a.config.fonts.heading_font.clear();
         a.notes
@@ -390,6 +395,8 @@ mod tests {
         assert_eq!(i18n::column(), 3);
         a.resume_writers();
         assert_eq!(a.config.custom_themes, [custom.clone()]);
+        assert_eq!(a.config.paper_preset, PaperChoice::Preset(preset.id));
+        assert_eq!(a.config.paper_presets, [preset]);
         assert!(
             a.mods
                 .themes

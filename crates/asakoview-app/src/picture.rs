@@ -44,7 +44,7 @@ mod turn;
 pub(crate) use track::{Tracks, floating_span};
 mod view;
 // 图片、SVG 双视图和 Markdown 灯箱共用同一份带采样保护边的棋盘纹理。
-pub(crate) use view::{CanvasClicks, Vector, VectorView, paint_ground};
+pub(crate) use view::{CanvasClicks, Vector, VectorView, paint_ground, paint_view_ground};
 /// 经典菜单、选择器、批量拖放同一份扩展名判定；不改变文本打开路由。
 pub(crate) fn candidate(path: &Path) -> bool {
     DocumentKind::from_path(path) == Some(DocumentKind::Image)

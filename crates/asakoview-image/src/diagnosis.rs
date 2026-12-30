@@ -37,6 +37,7 @@ pub enum DecodeKind {
     InvalidData,
     Limit,
     MissingCodec,
+    BackendFailure,
     UnknownFormat,
     UnsupportedPixelFormat,
     MissingComposite,
@@ -207,12 +208,25 @@ pub(super) fn annotate(e: anyhow::Error, p: &ImageProbe, stage: DecodeStage) -> 
 #[cfg(windows)]
 pub(super) fn can_retry(e: &anyhow::Error, p: &ImageProbe, stage: DecodeStage) -> bool {
     use DetectedFormat::*;
-    if p.decoder != DecoderSource::Builtin
-        || p.confidence != Confidence::Signature
-        || p.may_animate
+    if p.confidence != Confidence::Signature
         || !matches!(stage, DecodeStage::Header | DecodeStage::Pixels)
-        || !matches!(p.format, Jpeg | Png | Tiff | WebP | Bmp | Ico)
         || e.chain().any(|e| e.is::<io::Error>())
+    {
+        return false;
+    }
+    // heifer 的 Unsupported 只表示确实缺少某种能力。严禁把截断、取消、
+    // 超限和普通容器错误当作后备入口；序列仅允许系统读取封面。
+    if matches!(
+        (p.decoder, p.format),
+        (DecoderSource::Heifer, Heic | Heif | Avif) | (DecoderSource::JxlOxide, Jxl)
+    ) {
+        return e
+            .downcast_ref::<Failure>()
+            .is_some_and(|f| f.0 == DecodeKind::Unsupported);
+    }
+    if p.decoder != DecoderSource::Builtin
+        || p.may_animate
+        || !matches!(p.format, Jpeg | Png | Tiff | WebP | Bmp | Ico)
     {
         return false;
     }
@@ -228,7 +242,7 @@ pub(super) fn can_retry(e: &anyhow::Error, p: &ImageProbe, stage: DecodeStage) -
 fn wic_reason(code: u32, stage: DecodeStage) -> (DecodeKind, &'static str) {
     use DecodeKind::*;
     match code {
-        0x88982f50 if stage == DecodeStage::Header => (
+        0x88982f50 | 0xc00d5212 if matches!(stage, DecodeStage::Header | DecodeStage::Pixels) => (
             MissingCodec,
             "Windows 未找到对应解码器，请安装该格式的图像扩展",
         ),
@@ -244,6 +258,7 @@ fn wic_reason(code: u32, stage: DecodeStage) -> (DecodeKind, &'static str) {
         0x80070020 | 0x80030020 => (Io, "图片正被其他程序独占"),
         0x88982f72 | 0x8003001e => (Io, "Windows 读取图片流失败"),
         _ if stage == DecodeStage::Convert => (Conversion, "Windows 无法转换图片像素格式"),
+        _ if stage == DecodeStage::Pixels => (BackendFailure, "Windows 未能解码这张图片"),
         _ => (InvalidData, "Windows 图片解码失败"),
     }
 }
@@ -265,6 +280,22 @@ fn only_absent_codecs_suggest_installation() {
         assert_eq!(reason.contains("安装"), kind == MissingCodec);
     }
     assert_eq!(wic_reason(0x88982f50, DecodeStage::Convert).0, Conversion);
+    for (code, expected) in [
+        (0x88982f50, MissingCodec),
+        (0xc00d5212, MissingCodec),
+        (0x88982f8b, BackendFailure),
+        (0x80004001, BackendFailure),
+        (0x8000ffff, BackendFailure),
+        (0x88982f60, InvalidData),
+        (0x88982f62, InvalidData),
+        (0x88982f70, InvalidData),
+    ] {
+        assert_eq!(
+            wic_reason(code, DecodeStage::Pixels).0,
+            expected,
+            "{code:#x}"
+        );
+    }
 }
 
 #[cfg(windows)]

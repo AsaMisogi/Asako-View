@@ -124,13 +124,43 @@ impl NodeDelta {
 pub struct SurfacePatch {
     pub nodes: BTreeMap<String, NodeDelta>,
 }
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct LayoutPatch {
     pub surfaces: BTreeMap<Surface, SurfacePatch>,
 }
 /// 普通窗口和变体使用同一套节点语义，第一层的基底是内置注册表。
 pub type WorkbenchLayout = LayoutPatch;
+
+// 仅消费旧文档命令，分组、作者标题和其他工作台的同名节点原封不动。
+impl<'de> Deserialize<'de> for LayoutPatch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut surfaces = BTreeMap::<Surface, SurfacePatch>::deserialize(d)?;
+        use Surface::*;
+        for (surface, patch) in &mut surfaces {
+            if matches!(
+                surface,
+                PdfToolbar
+                    | PdfMenu
+                    | PageMenu
+                    | OfficeToolbar
+                    | OfficeMenu
+                    | EbookToolbar
+                    | EbookMenu
+                    | PresentationToolbar
+                    | PresentationMenu
+            ) && patch
+                .nodes
+                .get("invert")
+                .is_some_and(|n| n.group != Some(true))
+                && let Some(node) = patch.nodes.remove("invert")
+            {
+                patch.nodes.entry("paper".into()).or_insert(node);
+            }
+        }
+        Ok(Self { surfaces })
+    }
+}
 
 impl LayoutPatch {
     pub fn is_empty(&self) -> bool {
@@ -193,10 +223,10 @@ const WINDOW: &str = "borderless topmost lock_window split";
 const FIT: &str = "fit_window fit_width";
 const NAV: &str = "!prev !go !next !actual_size !zoom_out !zoom_in";
 const IMAGE: &str = "rotate_left rotate_right flip_x flip_y image_info";
-const READER: &str = "minimap view search theme borderless";
+const READER: &str = "minimap view search paper theme borderless";
 // 文件和窗口操作由右键直出；仅在用户显式开启后进入工具栏。
 const OPTIONAL_WINDOW: &str = "!copy_path !reveal !lock_window !topmost !split !sync !stack";
-const PAGE_MENU: &str = "copy search view";
+const PAGE_MENU: &str = "copy search view paper";
 fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
     use Surface::*;
     match surface {
@@ -235,7 +265,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         PdfToolbar => (
             &[
                 "side tree open save_pdf pdf_edit mode select hand pen highlight underline note",
-                "!single !double !spread_order !cover_page !gap !invert",
+                "!single !double !spread_order !cover_page !gap",
                 READER,
                 OPTIONAL_WINDOW,
                 NAV,
@@ -244,17 +274,17 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         ),
         PdfMenu => (
             &[FILE, "pdf_edit", PAGE_MENU, WINDOW, "reading", NAV],
-            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
+            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap fit_window fit_width",
         ),
         PageMenu => (
             &[FILE, PAGE_MENU, WINDOW, "reading", NAV],
-            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap invert fit_window fit_width",
+            "select hand pen highlight rotate_right thumbnails minimap open save_pdf save_as outline single double spread_order cover_page gap fit_window fit_width",
         ),
         TextToolbar => (
             &[
                 "side tree open save_text syntax svg",
                 "mode font_smaller font_larger",
-                "search minimap theme borderless",
+                "search minimap paper theme borderless",
                 OPTIONAL_WINDOW,
             ],
             "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin fit_width fit_window actual_size",
@@ -262,7 +292,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         TextMenu => (
             &[
                 FILE,
-                "copy cut paste select_all search save_text",
+                "copy cut paste select_all search paper save_text",
                 WINDOW,
                 "reading",
             ],
@@ -271,7 +301,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         OfficeToolbar | EbookToolbar => (
             &[
                 "side tree open save_text save_pdf mode select hand pen font_smaller font_larger",
-                "!single !double !spread_order !cover_page !gap !invert",
+                "!single !double !spread_order !cover_page !gap",
                 READER,
                 OPTIONAL_WINDOW,
                 NAV,
@@ -280,7 +310,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         ),
         OfficeMenu | EbookMenu => (
             &[FILE, PAGE_MENU, "mode", WINDOW, "reading", NAV],
-            "rotate_right thumbnails minimap save_text save_pdf export_text font_smaller font_larger outline select hand single double fit_window fit_width cover_page spread_order gap invert",
+            "rotate_right thumbnails minimap save_text save_pdf export_text font_smaller font_larger outline select hand single double fit_window fit_width cover_page spread_order gap",
         ),
         PresentationToolbar => (
             &[
@@ -290,7 +320,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 NAV,
                 "!first !last",
             ],
-            "copy thumbnails outline fit_window fit_width single double rotate_right invert export_text font_smaller font_larger",
+            "copy thumbnails outline fit_window fit_width single double rotate_right export_text font_smaller font_larger",
         ),
         PresentationMenu => (
             &[
@@ -302,7 +332,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 NAV,
                 "!first !last",
             ],
-            "rotate_right thumbnails minimap select hand outline single double fit_window fit_width invert",
+            "rotate_right thumbnails minimap select hand outline single double fit_window fit_width",
         ),
         EditorToolbar => (
             &[

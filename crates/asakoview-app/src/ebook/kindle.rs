@@ -270,7 +270,7 @@ mod tests {
         let mut png = vec![];
         images.get(1).unwrap().read_to_end(&mut png)?;
         assert_eq!(png, b"\x89PNG\r\n\x1a\nrecord");
-        let (md, media) = super::super::native::read(&path, dir.path())?;
+        let (md, media, _) = super::super::native::read(&path, dir.path())?;
         assert!(md.contains("# Book") && md.contains("FINISH") && md.contains("![]("));
         assert_eq!(fs::read(fs::read_dir(media)?.next().unwrap()?.path())?, png);
         Ok(())
