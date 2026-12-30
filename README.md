@@ -35,6 +35,7 @@
 - **官网主页**：[https://view.asogi.fun](https://view.asogi.fun)
 - **B 站视频演示**：[https://www.bilibili.com/video/BV1qNSEzxESa/](https://www.bilibili.com/video/BV1qNSEzxESa/)
 - **百度网盘分流**（固定地址）：[https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv](https://pan.baidu.com/s/1Seh2yY_KcOSN6OE5is15RA?pwd=avvv)（提取码：`avvv`）
+- **项目QQ频道**：https://pd.qq.com/s/4ewp1j3x4u?b=5](https://pd.qq.com/s/4ewp1j3x4u?b=5)
 
 <p align="center">
   <img src="docs/media/01-hero-split.png" alt="AsakoView 多栏对照主界面：左侧 PDF 标注阅读与右侧 Markdown 实时阅览笔记" width="100%" />
