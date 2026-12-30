@@ -1,7 +1,7 @@
 //! 用页面正文中位字号和行距重排。只把至少两行列位置吻合的片段当表格。
 use super::*;
 
-pub(super) enum Block {
+pub enum Block {
     Paragraph(String),
     Heading(usize, String),
     Table(Vec<Vec<String>>),

@@ -109,3 +109,23 @@ fn reveal_overrides_manual_fold_and_distinguishes_exact_paths() {
         [2, 3]
     );
 }
+
+#[test]
+fn find_skips_stale_or_out_of_order_nodes() {
+    let input = r#"["中","中","中","中"]"#;
+    let mut doc = TreeDoc::json(input).unwrap();
+    doc.nodes[2].source_span.start = 0;
+    doc.nodes[3].source_span.start = usize::MAX;
+    doc.nodes[4].value_span = 0..0;
+    let (hits, ids) = doc
+        .search(input, "中", true, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(ids, [1]);
+    assert_eq!(hits.len(), 1);
+    assert!(
+        doc.search("x", "中", true, &AtomicBool::new(false))
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}

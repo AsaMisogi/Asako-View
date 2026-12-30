@@ -920,7 +920,13 @@ impl WorkspaceWindow {
             .cloned()
             .collect::<Vec<_>>();
         for section in ["pictures", "fonts", "syntax_colors", "tabs"] {
-            if overrides.iter().any(|k| k.starts_with(section)) {
+            if overrides.iter().any(|k| {
+                if section == "pictures" {
+                    config::picture_only(k)
+                } else {
+                    k.starts_with(section)
+                }
+            }) {
                 let label = match section {
                     "tabs" => tr("恢复标签栏默认值"),
                     "pictures" => tr("恢复看图默认值"),

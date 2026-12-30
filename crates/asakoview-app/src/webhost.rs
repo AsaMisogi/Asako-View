@@ -27,11 +27,14 @@ pub enum Event {
     DocumentFocus,
     CheckRenameFocus,
     StyleInjected(bool),
+    FitWidth(u64, f64),
 }
 
 pub(crate) mod document;
 pub struct WebHost(Rc<State>);
 struct State {
+    /// 仅有真实文件的主槽设置此值；扩展的工具页和侧栏不接收文档缩放快捷键。
+    file_zoom: Cell<Option<f64>>,
     entry: String,
     shared: Cell<bool>,
     login: OnceCell<bool>,
@@ -144,6 +147,7 @@ impl WebHost {
             "WebView2: path"
         );
         let state = Rc::new(State {
+            file_zoom: Cell::new(None),
             entry: entry_url(entry)?,
             surface: WebSurface::new(parent, events, true),
             shared: Cell::default(),
@@ -173,6 +177,16 @@ impl WebHost {
         Ok(Self(state))
     }
 
+    pub fn file_zoom(&self, zoom: f64) {
+        if self.0.file_zoom.replace(Some(zoom)) != Some(zoom)
+            && let Some(c) = self.0.controller.get()
+        {
+            self.0.check(|| unsafe {
+                c.0.SetZoomFactor(zoom)?;
+                Ok(())
+            });
+        }
+    }
     pub fn place(&self, w: &Window, bounds: Option<Bounds<Pixels>>) {
         self.0.place(w, bounds);
     }
@@ -423,6 +437,9 @@ impl State {
     ) -> Result<()> {
         unsafe {
             ctrl.SetIsVisible(false)?;
+            if let Some(z) = self.file_zoom.get() {
+                ctrl.SetZoomFactor(z)?;
+            }
             if self.parent.get() != parent {
                 ctrl.SetParentWindow(self.parent.get())?;
             }
@@ -591,7 +608,7 @@ impl State {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(state), Some(args)) = (weak.upgrade(), args) {
-                        accelerator(&args, &state.events, false)?;
+                        accelerator(&args, &state.events, false, state.file_zoom.get().is_some())?;
                     }
                     Ok(())
                 })),
@@ -706,6 +723,8 @@ fn web_chord(key: u16, mut m: gpui::Modifiers) -> Option<String> {
         VK_ADD => "=",
         VK_SUBTRACT => "-",
         VK_NUMPAD0 => "0",
+        VK_NUMPAD1 => "1",
+        VK_NUMPAD2 => "2",
         VK_F1..=VK_F24 => return Some(keymap::chord(&m, &format!("f{}", key - VK_F1 + 1))),
         // GPUI 0.3 将 Shift + 数字或标点折成一个字符（例如 Ctrl+Shift+, → Ctrl+<）。
         // ToUnicode 的 0x04 位保证不改变输入法/死键状态；这里只模拟 Shift，不带 Ctrl/Alt。
@@ -762,13 +781,15 @@ fn shortcut(raw: &str, document: bool) -> Option<Cmd> {
         "ctrl+e" => Cmd::Mode,
         "ctrl+shift+e" => Cmd::Tree,
         "ctrl+s" => Cmd::SaveText(false),
-        "ctrl+shift+s" => Cmd::SaveText(true),
+        "ctrl+shift+s" => Cmd::SaveAs,
         "ctrl+p" => Cmd::Print,
         "ctrl+f" => Cmd::Search,
         "ctrl+shift+f" | "ctrl+shift+b" | "f11" => Cmd::BarsToggle,
         "ctrl+=" => Cmd::Scale(1.2),
         "ctrl+-" => Cmd::Scale(1. / 1.2),
         "ctrl+0" => Cmd::Zoom(1.),
+        "ctrl+1" => Cmd::Fit(true),
+        "ctrl+2" => Cmd::Fit(false),
         _ => return None,
     })
 }
@@ -778,6 +799,7 @@ fn accelerator(
     args: &ICoreWebView2AcceleratorKeyPressedEventArgs,
     tx: &Sender<Event>,
     document: bool,
+    file_plugin: bool,
 ) -> windows::core::Result<()> {
     unsafe {
         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
@@ -800,8 +822,15 @@ fn accelerator(
             platform: down(VK_LWIN) || down(VK_RWIN),
             ..Default::default()
         };
-        let Some(action) = web_chord(key as u16, mods).and_then(|raw| shortcut(&raw, document))
-        else {
+        let Some(action) = web_chord(key as u16, mods).and_then(|raw| {
+            shortcut(&raw, document).or_else(|| {
+                if !file_plugin {
+                    return None;
+                }
+                shortcut(&raw, true)
+                    .filter(|cmd| matches!(cmd, Cmd::Zoom(_) | Cmd::Fit(_) | Cmd::Scale(_)))
+            })
+        }) else {
             return Ok(());
         };
         args.SetHandled(true)?;
@@ -870,8 +899,11 @@ mod tests {
         keymap::sync(&crate::AppConfig::default());
         // 焦点在子 HWND 时也必须区分“保存/另存为”和“切视图/文件树”。
         for (key, cmd) in [
+            ("ctrl+0", Cmd::Zoom(1.)),
+            ("ctrl+1", Cmd::Fit(true)),
+            ("ctrl+2", Cmd::Fit(false)),
             ("ctrl+s", Cmd::SaveText(false)),
-            ("ctrl+shift+s", Cmd::SaveText(true)),
+            ("ctrl+shift+s", Cmd::SaveAs),
             ("f2", Cmd::RenameFile),
             ("ctrl+e", Cmd::Mode),
             ("ctrl+shift+e", Cmd::Tree),

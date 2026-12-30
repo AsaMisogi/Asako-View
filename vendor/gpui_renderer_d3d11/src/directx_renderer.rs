@@ -107,6 +107,18 @@ mod image_tests {
     };
 
     #[test]
+    fn paper_capacity_has_bounded_slack_and_hysteresis() {
+        let mut capacity = 1000;
+        for size in [1001, 1025, 1024, 1025, 16384, 96] {
+            capacity = paper_capacity(size, capacity);
+            assert!((size..size + 512).contains(&capacity));
+            if size == 1024 || size == 1025 {
+                assert_eq!(capacity, 1280);
+            }
+        }
+    }
+
+    #[test]
     fn image_defaults_and_shader_modes_agree() {
         use ImageSamplingMode::*;
         let options = ImagePaintOptions::default();
@@ -195,6 +207,8 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+    // WM_SIZE 只更新目标；直到下一帧场景就绪或截图时才释放旧交换链内容。
+    pending_size: Option<Size<DevicePixels>>,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -223,7 +237,9 @@ struct DirectXResources {
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
-    // Cached viewport
+    // 透明贴图可能只使用纹理左上角。容量只决定分配，着色器与截图均用真实视口。
+    capacity: (u32, u32),
+    attach_after_present: bool,
     viewport: D3D11_VIEWPORT,
 }
 
@@ -344,6 +360,7 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            pending_size: None,
             skip_draws: false,
         })
     }
@@ -427,7 +444,18 @@ impl D3D11Renderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if resources.attach_after_present {
+            // DComp 的 Visual 持有旧交换链，直到这次 Commit 才把它换成已呈现的新帧。
+            // render_to_image 不会来到这里，截图不会让尚未 Present 的链上屏。
+            self.direct_composition
+                .as_ref()
+                .context("composition missing")?
+                .set_swap_chain(&resources.swap_chain)?;
+            resources.attach_after_present = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -530,6 +558,19 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        let paper = self.direct_composition.is_some()
+            && matches!(
+                background_appearance,
+                WindowBackgroundAppearance::Transparent
+            );
+        if let Some(size) = self.pending_size.take()
+            && let Err(error) = self.try_resize(size, paper)
+        {
+            // try_resize 已记下恢复所需的新尺寸。不能继续使用失效的 render target。
+            self.skip_draws = true;
+            self.invalidate_devices.store(true, Ordering::Release);
+            return Err(error.context("Failed to resize renderer"));
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(
             &match background_appearance {
@@ -651,8 +692,9 @@ impl D3D11Renderer {
         // A CPU-readable copy of the render target.
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { render_target.GetDesc(&mut desc) };
-        let width = desc.Width;
-        let height = desc.Height;
+        // 暂存纹理按 GPU 容量拷贝，逐行只取客户区，不能把透明余量带进截图。
+        let width = self.width;
+        let height = self.height;
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -729,14 +771,13 @@ impl D3D11Renderer {
 
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
-        if let Err(error) = self.try_resize(new_size) {
-            log::error!("Failed to resize renderer, invalidating devices: {error}");
-            // The vsync thread must recreate the devices because the window lost its render target.
-            self.invalidate_devices.store(true, Ordering::Release);
-        }
+        // A → B → A 时撤销 B，普通窗口同尺寸通知不重建缓冲。
+        let width = new_size.width.0.max(1) as u32;
+        let height = new_size.height.0.max(1) as u32;
+        self.pending_size = ((width, height) != (self.width, self.height)).then_some(new_size);
     }
 
-    fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+    fn try_resize(&mut self, new_size: Size<DevicePixels>, paper: bool) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
         if self.width == width && self.height == height {
@@ -745,10 +786,26 @@ impl D3D11Renderer {
         self.width = width;
         self.height = height;
 
-        // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
-        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
         let resources = self.resources.as_mut().context("resources missing")?;
+        if paper {
+            // 在可见交换链上逐帧 ResizeBuffers，即使紧邻绘制也可能让桌面合成器
+            // 读到空底。容量内只改变 1:1 视口；整张目标由 pre_draw 清为透明。
+            let (cw, ch) = resources.capacity;
+            let capacity = (paper_capacity(width, cw), paper_capacity(height, ch));
+            if capacity != resources.capacity {
+                let mut next =
+                    DirectXResources::new(devices, capacity.0, capacity.1, self.hwnd, false)?;
+                next.attach_after_present = true;
+                *resources = next;
+            }
+            resources.viewport.Width = width as f32;
+            resources.viewport.Height = height as f32;
+            return Ok(());
+        }
+
+        // 不透明窗口与非 DComp 的 HWND 交换链仍严格匹配客户区尺寸。
+        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
         resources.render_target.take();
         resources.render_target_view.take();
 
@@ -1061,6 +1118,17 @@ impl D3D11Renderer {
     }
 }
 
+/// 每边按 256 像素扩容，缩小时留一档回差，轻微来回滚动不反复分配。
+/// 即使从最大窗口缩到最小，任一边多占的空间也不会超过 511 像素。
+fn paper_capacity(size: u32, current: u32) -> u32 {
+    const STEP: u32 = 256;
+    if current >= size && current - size < 2 * STEP {
+        current
+    } else {
+        size.div_ceil(STEP).saturating_mul(STEP)
+    }
+}
+
 impl DirectXResources {
     pub fn new(
         devices: &DirectXRendererDevices,
@@ -1095,6 +1163,8 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            capacity: (width, height),
+            attach_after_present: false,
             viewport,
         })
     }
@@ -1117,6 +1187,7 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.capacity = (width, height);
         self.viewport = viewport;
         Ok(())
     }

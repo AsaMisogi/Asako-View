@@ -15,7 +15,7 @@ use std::{
     path::Path,
     time::SystemTime,
 };
-pub use word::Paragraph;
+pub use word::{Paragraph, WordBlock};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 type Package = ZipArchive<File>;

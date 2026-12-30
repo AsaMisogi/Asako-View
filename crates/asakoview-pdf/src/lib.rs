@@ -6,5 +6,7 @@ mod save;
 #[cfg(test)]
 mod tests;
 mod text;
+pub use edit::export::{Part as PagePart, Request as PageRequest, blocks::Block as PageBlock};
+pub use engine::ExportSource;
 pub use engine::{Cancelled, PdfEngine, SearchBatch, locate_pdfium};
 pub use save::SaveTargetExpectation;

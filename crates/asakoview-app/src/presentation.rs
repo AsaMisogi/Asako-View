@@ -16,7 +16,7 @@ mod tests;
 pub struct CopyInfo {
     key: u64,
     mode: Mode,
-    info: Arc<DeckInfo>,
+    pub(crate) info: Arc<DeckInfo>,
     pdf: PathBuf,
     // 持久缓存不可写时将临时目录的寿命绑定到最后一个标签。
     _temp: Option<tempfile::TempDir>,
@@ -364,6 +364,7 @@ impl WorkspaceWindow {
                     return;
                 }
                 let page = s.current();
+                let zoom_state = std::mem::take(&mut s.zoom_state);
                 let dims = s.dimensions;
                 let visible = s.visible;
                 let mut deck = Reader::new(copy);
@@ -376,8 +377,7 @@ impl WorkspaceWindow {
                 new.search_generation = generation;
                 new.dimensions = dims;
                 new.visible = visible;
-                new.focus_page(page);
-                new.fit(false);
+                restore_slide(&mut new, page, zoom_state);
                 *edit(cx, id) = new;
                 orphan = None;
                 let a = state(cx);
@@ -425,4 +425,10 @@ impl WorkspaceWindow {
         })
         .detach();
     }
+}
+
+/// 切换兼容/原版式可能更改幻灯片的长宽比；只传递页码和模式，不复制旧像素倍率。
+pub(crate) fn restore_slide(s: &mut DocumentSession, page: usize, zoom: zoom_policy::State) {
+    s.zoom_state = zoom;
+    s.open_page(page, None);
 }

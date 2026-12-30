@@ -362,6 +362,13 @@ impl DocumentSession {
         let (w, h, _) = dims;
         let (old_w, old_h, _) = self.dimensions;
         self.dimensions = dims;
+        if w > 48.
+            && h > 48.
+            && let Some(bookmark) = self.pending_open.take()
+        {
+            self.open_page(bookmark.as_ref().map_or(0, |b| b.page), bookmark.as_ref());
+            return;
+        }
         if (w, h) == (old_w, old_h) || w <= 48. || h <= 48. {
             return;
         }
@@ -435,6 +442,7 @@ impl DocumentSession {
     pub fn freeze(&mut self) {
         if let Some(m) = self.motion.take() {
             if m.displayed.zoom() != self.view.zoom() {
+                self.zoom_state.manual = true;
                 self.fitted = None;
             }
             self.view = m.displayed;
@@ -494,6 +502,7 @@ impl DocumentSession {
 
     /// 书外留白不随倍率放大；纵向页缝和书外距离由 zoom_at 保留。
     fn anchored_zoom(&mut self, mut cursor: XY, target: f64) -> Chase {
+        self.zoom_state.manual = true;
         self.fitted = None;
         let b = self.extent(self.view.zoom());
         let x = (cursor.0 + self.view.scroll_x).clamp(b.x, b.x + b.width);

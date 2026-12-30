@@ -89,6 +89,12 @@ enum Fit {
     Actual,
     Free,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReturnView {
+    Page,
+    Width,
+    Free { zoom: f64, center: XY },
+}
 struct Chase {
     target: f64,
     cursor: XY,
@@ -109,11 +115,17 @@ pub(super) struct Camera {
     // 和临时倍率分开记录上次解析的偏好，避免重画、切标签或修改其他设置打断滚轮缩放。
     policy: Option<zoom::Policy>,
     chase: Option<Chase>,
+    // 双击是临时查看细节，不进入 Policy、持久化记录或下张图。
+    return_view: Option<ReturnView>,
+    generation: u64,
 }
 impl Camera {
     pub fn reset(&mut self) {
         let policy = self.policy;
-        *self = Self::default();
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
         if let Some(policy) = policy {
             self.apply_policy(policy, true, None);
         }
@@ -128,8 +140,16 @@ impl Camera {
             self.absolute(zoom);
         }
     }
+    /// 换图与重载不能沿用旧图的单击或临时返回点，即使两张图的尺寸相同。
+    pub(super) fn invalidate_image(&mut self) {
+        self.return_view = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
     fn arrange(&mut self, extent: XY, screen: XY, dpi: f64, fit_margin: bool) {
         let changed = self.extent != extent;
+        if changed && self.extent != (0., 0.) {
+            self.invalidate_image();
+        }
         let margin_changed = self.fit_margin != fit_margin;
         self.fit_margin = fit_margin;
         // 自由缩放和拖动不受适应边距影响，尤其不能打断尚未结束的锚点动画。
@@ -163,6 +183,7 @@ impl Camera {
         (self.screen.0 * 0.5, self.screen.1 * 0.5)
     }
     pub fn fit(&mut self, width: bool) {
+        self.return_view = None;
         self.chase = None;
         self.mode = if width { Fit::Width } else { Fit::Page };
         let (w, h) = self.extent;
@@ -207,6 +228,7 @@ impl Camera {
         self.constrain();
     }
     pub fn absolute(&mut self, z: f64) {
+        self.return_view = None;
         self.chase = None;
         // 解码前指定的自由倍率也要留到首帧。
         if self.extent == (0., 0.) {
@@ -217,12 +239,40 @@ impl Camera {
         self.anchored(z.clamp(0.001, 64.), self.mid());
     }
     fn actual(&mut self, anchor: Option<XY>) {
+        self.return_view = None;
         // zoom 是物理像素倍率，绘制时 factor 再除以 DPI。双击保留鼠标下的像素，
         // 菜单则以画布中心为锚点；即使首帧还在解码也能明确标为 Actual。
         self.chase = None;
         self.anchored(1., anchor.unwrap_or_else(|| self.mid()));
         self.zoom = 1.;
         self.mode = Fit::Actual;
+    }
+    fn inspect(&mut self, anchor: XY) {
+        self.chase = None;
+        if let Some(saved) = self.return_view.take() {
+            match saved {
+                ReturnView::Page => self.fit(false),
+                ReturnView::Width => self.fit(true),
+                ReturnView::Free { zoom, center } => {
+                    self.mode = Fit::Free;
+                    self.zoom = zoom;
+                    self.center = center;
+                    self.constrain();
+                }
+            }
+        } else {
+            let saved = match self.mode {
+                Fit::Actual => return self.fit(false),
+                Fit::Page => ReturnView::Page,
+                Fit::Width => ReturnView::Width,
+                Fit::Free => ReturnView::Free {
+                    zoom: self.zoom,
+                    center: self.center,
+                },
+            };
+            self.actual(Some(anchor));
+            self.return_view = Some(saved);
+        }
     }
     pub(super) fn active(&self, cmd: Cmd) -> bool {
         matches!(
@@ -243,6 +293,7 @@ impl Camera {
         if self.zoom <= 0. || !f.is_finite() || f <= 0. {
             return;
         }
+        self.return_view = None;
         let now = Instant::now();
         self.sample(now);
         // 与 PDF 的 4.6 格翻倍、55ms 指数跟随一致。反向从眼前画面开始，绝不反冲。
@@ -317,6 +368,7 @@ impl Camera {
         if self.zoom <= 0. || self.extent.0 <= 0. || self.extent.1 <= 0. {
             return;
         }
+        self.return_view = None;
         self.chase = None;
         self.mode = Fit::Free;
         self.zoom = (self.zoom * scale).clamp(0.001, 64.);
@@ -325,10 +377,65 @@ impl Camera {
         self.constrain();
     }
 }
+#[derive(Clone, Copy)]
+pub struct PanClick {
+    id: TabId,
+    generation: u64,
+    button: MouseButton,
+    count: usize,
+    started: bool,
+    pair: bool,
+}
+impl PanClick {
+    fn moved(&mut self, delta: Point<Pixels>) -> bool {
+        let (x, y) = xy(delta);
+        self.started |= x * x + y * y > 16.;
+        self.started
+    }
+}
+#[derive(Default)]
+pub(crate) struct CanvasClicks {
+    // 根捕获只把上一击保留给本次按下。若被浮层吃掉，下次捕获就自然断串。
+    completed: Option<PanClick>,
+    previous: Option<PanClick>,
+}
+impl CanvasClicks {
+    pub(crate) fn capture(&mut self) {
+        self.previous = self.completed.take();
+    }
+    fn begin(&mut self, id: TabId, generation: u64, button: MouseButton, count: usize) -> PanClick {
+        let pair = self.previous.take().is_some_and(|p| {
+            p.id == id
+                && p.generation == generation
+                && p.button == button
+                && count > 1
+                && p.count.checked_add(1) == Some(count)
+        });
+        PanClick {
+            id,
+            generation,
+            button,
+            count,
+            started: false,
+            pair,
+        }
+    }
+    fn finish(&mut self, click: PanClick) -> bool {
+        self.completed = (!click.started && !click.pair).then_some(click);
+        !click.started && click.pair
+    }
+}
+impl TabEntry {
+    pub(crate) fn end_inspection(&mut self) {
+        if self.has_picture_camera() {
+            camera_mut(self).return_view = None;
+        }
+    }
+}
 /// 捕获在窗口上；光标移出小地图或进度条仍能持续追踪到释放。
 #[derive(Clone, Copy)]
 pub enum Grab {
-    Pan(TabId, Point<Pixels>, XY),
+    Pan(TabId, Point<Pixels>, XY, PanClick),
     Map(TabId, Rect, XY),
     Strip(TabId, u64),
     Timeline(TabId, usize, usize),
@@ -440,8 +547,31 @@ impl WorkspaceWindow {
                     (y - b.y - off.1) / b.h * c.extent.1,
                 );
             }
-            Grab::Pan(tab, origin, center) if tab == id => {
+            Grab::Pan(tab, origin, center, mut click) if tab == id => {
                 let c = camera_mut(tab_mut(cx, id));
+                if click.generation != c.generation {
+                    return;
+                }
+                let release = self.drag.is_none();
+                if !click.moved(origin - p) {
+                    if release
+                        && self.modal == Modal::None
+                        && !self.frame.bare
+                        && self.canvas_clicks.finish(click)
+                    {
+                        let (x, y) = xy(origin);
+                        c.inspect((x - c.origin.0, y - c.origin.1));
+                        if let Some(split) = &mut self.split {
+                            split.reset_sync();
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 抬键时捕获层已经 take 了 drag，不能把它重新装回窗口。
+                if !release {
+                    self.drag = Some(Drag::Picture(Grab::Pan(tab, origin, center, click)));
+                }
                 let (dx, dy) = xy(origin - p);
                 if c.factor() <= 0. {
                     return;
@@ -452,7 +582,9 @@ impl WorkspaceWindow {
         }
         let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
-        c.mode = Fit::Free;
+        if c.mode != Fit::Actual {
+            c.mode = Fit::Free;
+        }
         c.constrain();
         if matches!(grab, Grab::Pan(..)) {
             self.pan_samples.push(Instant::now(), c.center);
@@ -475,20 +607,12 @@ impl WorkspaceWindow {
         }
         let c = camera_mut(tab_mut(cx, id));
         c.chase = None;
-        if e.click_count == 2 {
-            let (x, y) = xy(e.position);
-            let anchor = (x - c.origin.0, y - c.origin.1);
-            let cmd = if c.mode == Fit::Actual {
-                Cmd::Fit(false)
-            } else {
-                Cmd::Zoom(1.)
-            };
-            self.choose_picture_zoom(id, cmd, Some(anchor), cx);
-        } else {
-            self.pan_samples = Default::default();
-            self.drag_button = e.button;
-            self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center)));
-        }
+        self.pan_samples = Default::default();
+        self.drag_button = e.button;
+        let click = self
+            .canvas_clicks
+            .begin(id, c.generation, e.button, e.click_count);
+        self.drag = Some(Drag::Picture(Grab::Pan(id, e.position, c.center, click)));
         cx.notify();
     }
     fn picture_scroll(&mut self, e: &ScrollEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -1443,5 +1567,43 @@ mod tests {
         assert!((c.rect().w - 1280.).abs() < 0.001);
         c.fit(false);
         assert!(c.rect().h <= 720.01);
+    }
+}
+
+#[test]
+fn inspect_click_pairs_pan_and_return() {
+    for counts in [[1, 2, 1, 2], [1, 2, 3, 4]] {
+        let mut clicks = CanvasClicks::default();
+        let mut c = Camera::default();
+        c.arrange((1500., 1200.), (500., 300.), 1.5, false);
+        c.fit(true);
+        for (i, n) in counts.into_iter().enumerate() {
+            clicks.capture();
+            let mut click = clicks.begin(1, 2, MouseButton::Left, n);
+            assert!(!click.moved(point(px(2.), px(1.))));
+            if clicks.finish(click) {
+                c.inspect((40., 20.));
+            }
+            assert_eq!(
+                c.mode,
+                [Fit::Width, Fit::Actual, Fit::Actual, Fit::Width][i]
+            );
+        }
+        c.absolute(1.75);
+        c.center = (220., 330.);
+        c.inspect((100., 100.));
+        c.center = (400., 500.);
+        c.inspect((100., 100.));
+        assert_eq!((c.zoom, c.center), (1.75, (220., 330.)));
+        let mut pan = clicks.begin(1, 2, MouseButton::Left, 1);
+        assert!(pan.moved(point(px(5.), px(0.))));
+        assert!(pan.moved(Point::default()));
+        assert!(!clicks.finish(pan));
+        clicks.capture();
+        let one = clicks.begin(1, 2, MouseButton::Left, 1);
+        assert!(!clicks.finish(one));
+        clicks.capture(); // 遮罩吃掉本次按下
+        clicks.capture();
+        assert!(!clicks.begin(1, 2, MouseButton::Left, 3).pair);
     }
 }

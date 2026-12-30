@@ -134,6 +134,49 @@ pub(crate) fn nodes(a: &AppState, scope: Option<&str>, surface: Surface) -> Vec<
     use Surface::*;
     let mut items = a.config.resolve_surface(scope, surface);
     let patch = a.config.prefs(scope).workbench.surfaces.get(&surface);
+    // 将三种模式作为相邻的一组。旧模板中的其它顺序值和用户显式的隐藏/父组均不变。
+    if matches!(
+        surface,
+        TextToolbar
+            | TextMenu
+            | ExtensionToolbar
+            | ExtensionMenu
+            | OfficeToolbar
+            | OfficeMenu
+            | EbookToolbar
+            | EbookMenu
+            | PresentationToolbar
+            | PresentationMenu
+            | PdfToolbar
+            | PdfMenu
+            | PageMenu
+    ) {
+        for node in &mut items {
+            let i = match node.id.as_str() {
+                "fit_width" => 0,
+                "fit_window" => 1,
+                "actual_size" => 2,
+                _ => continue,
+            };
+            let delta = patch.and_then(|p| p.nodes.get(&node.id));
+            if delta.and_then(|d| d.visible).is_none() {
+                node.visible = true;
+            }
+            if delta.and_then(|d| d.parent.as_ref()).is_none() {
+                node.parent = if matches!(
+                    surface,
+                    TextToolbar | TextMenu | ExtensionToolbar | ExtensionMenu
+                ) {
+                    String::new()
+                } else {
+                    "more".into()
+                };
+            }
+            if delta.and_then(|d| d.order).is_none() {
+                node.order = 7700 + i * 100;
+            }
+        }
+    }
     let mut extras = Vec::new();
     match surface {
         HomeToolbar | HomeMenu => extras.push("palette"),
@@ -339,7 +382,11 @@ impl Build<'_> {
         let v = self.view;
         let cx = self.cx;
         let c = v.preferences(cx);
-        let e = v.nav.reading().and_then(|id| app(cx).sessions.get(&id));
+        let e = v
+            .nav
+            .reading()
+            .or_else(|| v.nav.active.filter(|&id| tab(cx, id).file_plugin()))
+            .and_then(|id| app(cx).sessions.get(&id));
         let pic = e.and_then(TabEntry::picture);
         let spread = pic.map(|p| p.spread).or_else(|| e?.pdf().map(|s| s.spread));
         let step = if pic.is_some() { 1.25 } else { 1.1 };
@@ -465,8 +512,7 @@ impl Build<'_> {
                 Action::Command(OpenDirectory)
             }
             "present" if !v.frame.bare && !v.clean && e?.flow().is_none() => Action::Notes,
-            "view" | "single" | "double" | "spread_order" | "rotate_right" | "fit_width"
-            | "fit_window"
+            "view" | "single" | "double" | "spread_order" | "rotate_right"
                 if e?.flow().is_some() =>
             {
                 return None;
@@ -476,11 +522,7 @@ impl Build<'_> {
             "save_pdf" if e?.pdf().is_none() => return None,
             "save_as" => {
                 key = "Ctrl+Shift+S";
-                Action::Command(if e?.text().is_some() {
-                    SaveText(true)
-                } else {
-                    SavePdf(true)
-                })
+                Action::Command(SaveAs)
             }
             "thumbnails" if pic.is_some() && c.bars_collapsed => return None,
             "hud" if c.bars_collapsed => return None,
@@ -772,11 +814,11 @@ impl Build<'_> {
                     label = tr("展开工具栏与底栏").into();
                     false
                 }
-                Zoom(_) => e.is_some_and(|entry| entry.picture_zoom_active(cmd)),
+                Zoom(_) => e.is_some_and(|entry| entry.zoom_active(cmd)),
                 Hand(h) => !v.pen && (v.hand == h || h && !v.supports(Hand(false), cx)),
                 Pen => v.pen,
                 Invert => c.dark_invert,
-                Wrap => c.source_word_wrap,
+                Wrap => e.map_or(c.source_word_wrap, |e| e.effective_wrap(c.source_word_wrap)),
                 LineNumbers => c.reading_line_numbers,
                 CoverPage => spread?.cover,
                 Layout(mode) => mode == spread?.mode,
@@ -834,10 +876,10 @@ impl Build<'_> {
                     false
                 }
                 Fit(width) => {
-                    if !width && pic.is_some() {
+                    if !width && e.is_some_and(|e| e.pdf().is_none() || e.flow().is_some()) {
                         label = tr("适应窗口").into();
                     }
-                    e.is_some_and(|entry| entry.picture_zoom_active(cmd))
+                    e.is_some_and(|entry| entry.zoom_active(cmd))
                 }
                 _ => false,
             };
@@ -1169,6 +1211,9 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
         PresentationToolbar,
     ] {
         for id in direct(s, &a) {
+            if id == "actual_size" {
+                assert_eq!(s, TextToolbar);
+            }
             assert!(
                 !matches!(
                     id.as_str(),
@@ -1184,7 +1229,6 @@ fn reader_defaults_separate_toolbar_and_context_without_losing_overrides() -> an
                         | "go"
                         | "zoom_in"
                         | "zoom_out"
-                        | "actual_size"
                 ),
                 "{s:?} {id}"
             );

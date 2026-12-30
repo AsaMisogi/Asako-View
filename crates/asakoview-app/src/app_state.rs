@@ -211,6 +211,8 @@ fn explicit_layout_is_remembered_by_path_without_changing_defaults() {
     assert_eq!(Spread::pages(&c), b);
 }
 pub struct DocumentSession {
+    pub(crate) zoom_state: zoom_policy::State,
+    pub(crate) pending_open: Option<Option<Bookmark>>,
     pub jumps: jumps::Trail,
     pub spread: Spread,
     pub local_spread: bool,
@@ -309,6 +311,8 @@ impl DocumentSession {
             .then_some(0);
         Self {
             jumps: Default::default(),
+            zoom_state: Default::default(),
+            pending_open: None,
             spread: Spread::pages(config),
             local_spread: false,
             deck: None,
@@ -559,7 +563,7 @@ impl AppState {
                     )
                 }
                 Err(e) => (
-                    AppConfig::default(),
+                    AppConfig::read_only(path).unwrap_or_default(),
                     None,
                     Some(trf!("配置读取失败，已暂停写入：{e}", [e])),
                 ),
@@ -699,7 +703,6 @@ impl AppState {
     /// 只重排有效值确有变化的会话。母版编辑也会影响其它窗口的未覆盖字段；
     /// 各标签使用自己的新值，不能给全部窗口套用设置页正在展示的偏好。
     pub fn sync_preferences(&mut self, previous: &AppConfig) {
-        self.sync_picture_zoom();
         if previous.custom_themes != self.config.custom_themes {
             self.refresh_themes();
         }
@@ -729,6 +732,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_document_zoom();
         if fonts {
             self.invalidate_fonts();
         }
@@ -898,6 +902,7 @@ impl AppState {
         }
     }
     pub fn shutdown(cx: &mut App) {
+        ebook::shutdown();
         let windows: Vec<_> = cx
             .windows()
             .into_iter()
@@ -980,6 +985,7 @@ impl AppState {
         let Some(s) = entry.pdf() else { return false };
         if self.notes.edits.contains_key(&s.meta.id)
             || self.notes.reopen.contains(&s.meta.id)
+            || s.pending_open.is_some()
             || s.dimensions.0 == 0.
         {
             return false;
@@ -1048,7 +1054,7 @@ impl AppState {
         let s = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut).unwrap();
         s.visible = false;
         if s.search.pending {
-            s.search = Search::default();
+            s.reset_search();
         }
         if close {
             s.invalidate_content();

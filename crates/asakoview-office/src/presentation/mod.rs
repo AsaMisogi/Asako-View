@@ -4,6 +4,7 @@ mod draw;
 mod legacy;
 mod package;
 mod pdf;
+pub use pdf::{Paper, PaperError, Typesetter};
 mod render;
 mod text;
 use anyhow::{Context, Result, bail, ensure};

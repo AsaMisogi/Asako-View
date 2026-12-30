@@ -1,0 +1,470 @@
+//! 文档缩放的唯一写入口。旧 pictures.* 和路径表是持久化协议，不是视图能力门。
+//! 模式跨窗口共享，视口、字号、像素倍率和手势属于各自的显示目标。
+use super::*;
+use PictureZoomMode::*;
+use PictureZoomScope::*;
+use config::{PicturePrefs, PictureZoomMode, PictureZoomScope};
+type XY = (f64, f64);
+#[derive(Clone, Copy)]
+pub(crate) struct Policy {
+    pub scope: PictureZoomScope,
+    pub default: PictureZoomMode,
+    pub mode: PictureZoomMode,
+}
+
+impl Policy {
+    pub(crate) fn resolve(config: &AppConfig, prefs: &PicturePrefs, key: Option<&Path>) -> Self {
+        let default = prefs.default_zoom_mode;
+        let scope = prefs.zoom_mode_scope;
+        let mode = match scope {
+            PictureZoomScope::Global => default,
+            PictureZoomScope::PerImage => {
+                key.and_then(|k| config.picture_zoom(k)).unwrap_or(default)
+            }
+        };
+        Self {
+            scope,
+            default,
+            mode,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Picture,
+    Page,
+    Source,
+    Reading,
+    Svg,
+    Web,
+    Plugin,
+}
+#[derive(Default)]
+pub(crate) struct State {
+    policy: Option<Policy>,
+    target: Option<Target>,
+    /// 非 100% 的用户手动缩放不是一种离散模式。
+    pub manual: bool,
+    pub factor: Option<f64>,
+}
+impl State {
+    pub fn mode(&self) -> PictureZoomMode {
+        self.policy.map_or(FitWindow, |p| p.mode)
+    }
+}
+fn mode(cmd: Cmd) -> Option<PictureZoomMode> {
+    match cmd {
+        Cmd::Fit(true) => Some(FitWidth),
+        Cmd::Fit(false) => Some(FitWindow),
+        Cmd::Zoom(1.) => Some(ActualSize),
+        _ => None,
+    }
+}
+impl TabEntry {
+    pub(crate) fn file_plugin(&self) -> bool {
+        matches!(&self.content,TabContent::Extension(p) if p.path.is_some())
+    }
+    fn zoom_target(&self) -> Option<Target> {
+        Some(match &self.content {
+            TabContent::Picture(_) if self.has_picture_camera() => Target::Picture,
+            TabContent::Pdf(s) => {
+                if s.source.active {
+                    Target::Source
+                } else {
+                    Target::Page
+                }
+            }
+            TabContent::Text(s) => {
+                let rich = s.file.borrow().rich;
+                if s.mode == ViewMode::Source {
+                    Target::Source
+                } else if rich == RichViewKind::Svg {
+                    Target::Svg
+                } else if s.page.enabled(rich) {
+                    Target::Web
+                } else {
+                    Target::Reading
+                }
+            }
+            TabContent::Extension(_) if self.file_plugin() => Target::Plugin,
+            _ => return None,
+        })
+    }
+    fn binding(&self) -> Option<&State> {
+        match &self.content {
+            TabContent::Text(s) => Some(&s.zoom_state),
+            TabContent::Pdf(s) => Some(&s.zoom_state),
+            TabContent::Extension(s) => Some(&s.zoom_state),
+            _ => None,
+        }
+    }
+    fn current_policy(&self) -> Option<Policy> {
+        if self.picture().is_some() && self.has_picture_camera() {
+            self.camera_policy()
+        } else {
+            self.binding()?.policy
+        }
+    }
+    fn zoom_key(&self, scope: PictureZoomScope) -> Option<PathBuf> {
+        // 不使用 session_path，文件夹主页和在线图集都没有稳定的文件键。
+        (scope == PerImage)
+            .then(|| self.path().map(|p| file_key(&p)))
+            .flatten()
+    }
+    pub(crate) fn zoom_active(&self, cmd: Cmd) -> bool {
+        let Some(mode) = mode(cmd) else { return false };
+        match self.zoom_target() {
+            Some(Target::Picture | Target::Svg) => self.picture_zoom_active(cmd),
+            Some(Target::Page) => self.pdf().is_some_and(|s| s.page_mode() == Some(mode)),
+            Some(Target::Web | Target::Plugin) => self
+                .binding()
+                .is_some_and(|b| !b.manual && b.mode() == mode),
+            Some(_) => self.flow().is_some_and(|f| f.zoom_mode == Some(mode)),
+            None => false,
+        }
+    }
+    pub(crate) fn zoom_factor(&self) -> f64 {
+        match self.zoom_target() {
+            Some(Target::Picture | Target::Svg) => self.camera_factor(),
+            Some(Target::Page) => self.pdf().unwrap().view.zoom(),
+            Some(Target::Web) => self.text().unwrap().page.zoom(),
+            Some(Target::Plugin) => self.binding().unwrap().factor.unwrap_or(1.),
+            _ => self.flow().map_or(1., |f| f.zoom),
+        }
+    }
+    fn project(&mut self, policy: Policy, force: bool, open: Option<bool>, anchor: Option<XY>) {
+        let Some(target) = self.zoom_target() else {
+            return;
+        };
+        let reroute = self.binding().is_some_and(|b| b.target != Some(target));
+        let changed = self
+            .current_policy()
+            .is_none_or(|p| p.scope != policy.scope || p.mode != policy.mode);
+        let apply = force || changed || reroute || open.is_some();
+        if matches!(target, Target::Picture | Target::Svg) {
+            self.project_camera(policy, apply, open, anchor);
+            if target == Target::Picture {
+                return;
+            }
+        }
+        let state = match &mut self.content {
+            TabContent::Text(s) => &mut s.zoom_state,
+            TabContent::Pdf(s) => &mut s.zoom_state,
+            TabContent::Extension(s) => &mut s.zoom_state,
+            _ => return,
+        };
+        state.policy = Some(policy);
+        state.target = Some(target);
+        if !apply {
+            return;
+        }
+        state.manual = false;
+        state.factor = None;
+        match target {
+            Target::Page => {
+                let s = self.pdf_mut().unwrap();
+                if s.dimensions.0 > 48. && s.dimensions.1 > 48. && s.pending_open.is_none() {
+                    s.project_page(policy.mode);
+                } else if s.pending_open.is_none() && s.dimensions.2 > 0. {
+                    // 已布局过的分屏可能暂时只有几像素。保留真实页内位置，等下个有效尺寸再算。
+                    s.pending_open = Some(Some(Bookmark::capture(
+                        &s.meta.path,
+                        s.current(),
+                        &s.layout,
+                        &s.view,
+                    )));
+                }
+            }
+            Target::Web => {
+                let s = self.text_mut().unwrap();
+                s.page.zoom = 1.;
+                s.flow.zoom_mode = Some(policy.mode);
+                s.flow.zoom = 1.;
+            }
+            Target::Reading | Target::Source => {
+                let f = self.flow_mut().unwrap();
+                f.zoom_mode = Some(policy.mode);
+                f.zoom = 1.;
+                f.bare_zoom = None;
+                f.display_size = None;
+                f.brake();
+            }
+            _ => {}
+        }
+    }
+}
+impl AppState {
+    pub(crate) fn open_document_zoom(&mut self, id: TabId, switching: bool) {
+        let e = self.sessions.get_mut(&id).unwrap();
+        if e.zoom_target().is_none() {
+            return;
+        }
+        let prefs = &self.config.prefs(self.routing.scope(e.owner)).pictures;
+        let key = e.zoom_key(prefs.zoom_mode_scope);
+        let policy = Policy::resolve(&self.config, prefs, key.as_deref());
+        e.project(policy, true, Some(switching && prefs.keep_file_zoom), None);
+        if key.is_some_and(|k| self.config.touch_picture_zoom(&k)) {
+            self.save();
+        }
+    }
+    /// 路由和工作区切换只比较枚举，普通重画不做路径规范化、查表、touch 或写盘。
+    pub(crate) fn ensure_zoom(&mut self, id: TabId) {
+        let Some(e) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(target) = e.zoom_target() else {
+            return;
+        };
+        let prefs = &self.config.prefs(self.routing.scope(e.owner)).pictures;
+        if let Some(p) = e.current_policy()
+            && p.scope == prefs.zoom_mode_scope
+            && p.default == prefs.default_zoom_mode
+        {
+            if e.binding().is_some_and(|b| b.target != Some(target)) {
+                e.project(p, true, None, None);
+            }
+            return;
+        }
+        let key = e.zoom_key(prefs.zoom_mode_scope);
+        let p = Policy::resolve(&self.config, prefs, key.as_deref());
+        e.project(p, false, None, None);
+    }
+    pub(crate) fn sync_document_zoom(&mut self) {
+        self.propagate_zoom(None, None);
+    }
+    fn propagate_zoom(&mut self, source: Option<TabId>, anchor: Option<XY>) {
+        let origin = source.map(|id| self.routing.scope(self.sessions[&id].owner));
+        let source_key = source.and_then(|id| {
+            self.sessions[&id]
+                .zoom_key(self.config.prefs(origin.flatten()).pictures.zoom_mode_scope)
+        });
+        for (&id, e) in &mut self.sessions {
+            if e.zoom_target().is_none() {
+                continue;
+            }
+            let name = self.routing.scope(e.owner);
+            let prefs = &self.config.prefs(name).pictures;
+            let key = e.zoom_key(prefs.zoom_mode_scope);
+            let mut p = Policy::resolve(&self.config, prefs, key.as_deref());
+            if p.scope == PerImage
+                && key.is_none()
+                && let Some(old) = e.current_policy()
+                && old.scope == p.scope
+                && old.default == p.default
+            {
+                p.mode = old.mode;
+            }
+            let direct = source == Some(id);
+            let force = direct
+                || (p.scope == Global && origin == Some(name))
+                || (source_key.is_some() && source_key == key);
+            e.project(p, force, None, if direct { anchor } else { None });
+        }
+    }
+    pub(crate) fn choose_zoom(
+        &mut self,
+        id: TabId,
+        cmd: Cmd,
+        anchor: Option<XY>,
+    ) -> anyhow::Result<()> {
+        let Some(mode) = mode(cmd) else { return Ok(()) };
+        let e = &self.sessions[&id];
+        if e.zoom_target().is_none() || e.picture().is_some_and(|p| p.editor.active()) {
+            return Ok(());
+        }
+        let name = self.routing.scope(e.owner);
+        let prefs = &self.config.prefs(name).pictures;
+        match prefs.zoom_mode_scope {
+            Global => self
+                .config
+                .set_leaf(name, "pictures.default_zoom_mode", mode)?,
+            PerImage => {
+                if let Some(key) = e.zoom_key(PerImage) {
+                    self.config.remember_picture_zoom(key, mode);
+                } else {
+                    let p = Policy {
+                        mode,
+                        ..Policy::resolve(&self.config, prefs, None)
+                    };
+                    self.sessions
+                        .get_mut(&id)
+                        .unwrap()
+                        .project(p, true, None, anchor);
+                    return Ok(());
+                }
+            }
+        }
+        self.propagate_zoom(Some(id), anchor);
+        self.save();
+        Ok(())
+    }
+}
+impl WorkspaceWindow {
+    pub(crate) fn choose_document_zoom(
+        &mut self,
+        id: TabId,
+        cmd: Cmd,
+        anchor: Option<XY>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = state(cx).choose_zoom(id, cmd, anchor) {
+            return self.notify(e.to_string(), cx);
+        }
+        if let Some(split) = &mut self.split {
+            split.reset_sync();
+        }
+        cx.refresh_windows();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    const MODES: [(Cmd, PictureZoomMode); 3] = [
+        (Cmd::Fit(true), FitWidth),
+        (Cmd::Zoom(1.), ActualSize),
+        (Cmd::Fit(false), FitWindow),
+    ];
+    fn entry(content: TabContent) -> TabEntry {
+        TabEntry {
+            owner: 1u64.into(),
+            tree: None,
+            content,
+        }
+    }
+    fn document(name: &str, path: &Path, a: &AppState) -> anyhow::Result<TabContent> {
+        use DocumentKind::*;
+        Ok(match name {
+            "pdf" | "comic" | "ppt" | "paged" | "extract" => {
+                let mut s = test_session();
+                let meta = Arc::get_mut(&mut s.meta).unwrap();
+                meta.path = path.to_owned();
+                meta.kind = match name {
+                    "comic" => Comic,
+                    "ppt" => Presentation,
+                    "paged" => Epub,
+                    _ => Pdf,
+                };
+                s.source.active = name == "extract";
+                TabContent::Pdf(s)
+            }
+            "plugin" => TabContent::Extension(extensions::Page {
+                zoom_state: Default::default(),
+                key: "test".into(),
+                title: name.into(),
+                path: Some(path.into()),
+                launch: None,
+            }),
+            _ => {
+                let mut f = TextFile::draft(format!("A.{name}"))?;
+                f.path = Some(path.into());
+                f.key = file_key(path);
+                f.kind = match name {
+                    "docx" => Word,
+                    "xlsx" => Workbook,
+                    "md" => Markdown,
+                    "epub" => {
+                        f.book_media = Some(path.into());
+                        Epub
+                    }
+                    "rs" => Code,
+                    _ => PlainText,
+                };
+                f.rich = RichViewKind::classify(path, f.kind, false);
+                let mut s = TextSession::new(Rc::new(RefCell::new(f)), &a.config, false);
+                s.mode = if name == "rs" {
+                    ViewMode::Source
+                } else {
+                    ViewMode::Reading
+                };
+                TabContent::Text(s)
+            }
+        })
+    }
+    #[test]
+    fn document_zoom_matrix() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for scope in [Global, PerImage] {
+            let mut a = AppState::new(true);
+            a.config.pictures.zoom_mode_scope = scope;
+            let other = dir.path().join("另一个.txt");
+            a.sessions.insert(3, entry(document("txt", &other, &a)?));
+            a.open_document_zoom(3, false);
+            for ext in [
+                "txt", "md", "docx", "epub", "rs", "csv", "xlsx", "json", "xml", "css", "html",
+                "svg", "pdf", "comic", "ppt", "paged", "extract", "plugin",
+            ] {
+                let path = dir.path().join(format!("A.{ext}"));
+                for id in [1, 2] {
+                    a.sessions.insert(id, entry(document(ext, &path, &a)?));
+                    a.open_document_zoom(id, false);
+                }
+                for (cmd, mode) in MODES {
+                    a.choose_zoom(1, cmd, None)?;
+                    for id in [1, 2] {
+                        assert!(
+                            a.sessions[&id].zoom_active(cmd),
+                            "{ext} {scope:?} {mode:?} id={id}"
+                        );
+                    }
+                    if scope == PerImage {
+                        assert_eq!(a.config.picture_zoom(&file_key(&path)), Some(mode));
+                        assert!(a.sessions[&3].zoom_active(Cmd::Fit(false)));
+                    } else {
+                        assert!(a.config.picture_zoom_modes.is_empty());
+                        assert!(a.sessions[&3].zoom_active(cmd));
+                    }
+                    if let Some(s) = a.sessions.get_mut(&1).unwrap().text_mut() {
+                        let old = s.mode;
+                        s.mode = ViewMode::Source;
+                        a.ensure_zoom(1);
+                        assert!(a.sessions[&1].zoom_active(cmd));
+                        a.sessions.get_mut(&1).unwrap().text_mut().unwrap().mode = old;
+                        a.ensure_zoom(1);
+                    }
+                    a.open_document_zoom(2, false);
+                    assert!(a.sessions[&2].zoom_active(cmd));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn zoom_bookmark_reading_line_and_slide_replacement() {
+        for (_, mode) in MODES {
+            let mut s = test_session();
+            s.zoom_state.policy = Some(Policy {
+                mode,
+                scope: Global,
+                default: mode,
+            });
+            let mut mark = Bookmark::capture(&s.meta.path, 40, &s.layout, &s.view);
+            mark.zoom = 2.5;
+            mark.page_offset_x = Some(100.);
+            mark.page_offset_y = Some(550.);
+            s.pending_open = Some(Some(mark));
+            s.resize_view((0., 0., 1.));
+            assert!(s.pending_open.is_some());
+            s.resize_view((900., 720., 1.));
+            assert_eq!(s.current(), 40);
+            assert_eq!(s.page_mode(), Some(mode));
+            if mode == ActualSize {
+                let rect = s.layout.page_rect(40, 1.);
+                assert!((s.view.scroll_y - rect.y - 68.8).abs() < 0.1);
+            }
+            let mut new = test_session();
+            new.dimensions = (1100., 600., 1.5);
+            presentation::restore_slide(&mut new, s.current(), s.zoom_state);
+            assert_eq!(new.current(), 40);
+            assert_eq!(new.page_mode(), Some(mode));
+            let z = if mode == ActualSize {
+                1.
+            } else {
+                new.layout.fit_zoom(40, 1068., 576., mode == FitWidth)
+            };
+            assert!((new.view.zoom() - z).abs() < 0.001);
+        }
+    }
+}

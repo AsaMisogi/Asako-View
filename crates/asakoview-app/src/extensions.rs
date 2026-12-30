@@ -115,6 +115,7 @@ pub fn choose_home(i: usize, j: usize, cx: &mut App) {
 }
 
 pub struct Page {
+    pub(crate) zoom_state: zoom_policy::State,
     pub key: String,
     pub title: String,
     pub path: Option<PathBuf>,
@@ -305,6 +306,7 @@ impl WorkspaceWindow {
                 owner,
                 tree: None,
                 content: TabContent::Extension(Page {
+                    zoom_state: Default::default(),
                     key,
                     title,
                     path,
@@ -539,6 +541,14 @@ impl WorkspaceWindow {
             }
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn blur_extensions(&self) {
+        for m in self.extensions.mounts.values() {
+            if let Some(host) = &m.host {
+                host.blur();
+            }
+        }
+    }
     pub fn render_extensions(&mut self, w: &mut Window, cx: &mut Cx) -> (Option<Div>, Option<Div>) {
         let main = self.main_surface(cx).map(|(s, k)| (s, k.to_owned()));
         if !self.immersive_view(cx) {
@@ -679,6 +689,12 @@ impl WorkspaceWindow {
                 .get(&slot)
                 .and_then(|m| m.host.as_ref())
             {
+                if let Slot::Tab(id) = slot
+                    && tab(cx, id).file_plugin()
+                {
+                    // 文件扩展未提供可信的内容宽度时只使用视口重排，不读取其 DOM。
+                    host.file_zoom(tab(cx, id).zoom_factor());
+                }
                 host.place(w, Some(bounds));
             }
         }

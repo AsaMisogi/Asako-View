@@ -330,15 +330,17 @@ fn markup_structure_entities_and_legacy_xml_encoding() -> Result<()> {
 }
 
 #[test]
-fn auto_uses_available_converter_but_never_overrides_native_or_cbz() {
+fn auto_prefers_native_except_for_annotations_and_cbz() {
     use EbookEngine::*;
-    for installed in [false, true] {
+    for annotated in [false, true] {
         for pref in [Auto, Native, Calibre] {
-            for ext in ["epub", "kepub", "fb2", "mobi", "prc", "azw", "azw3", "CBZ"] {
+            for ext in [
+                "epub", "kepub", "fb2", "mobi", "prc", "azw", "azw3", "pobi", "CBZ",
+            ] {
                 let path = PathBuf::from(format!("书.{ext}"));
                 assert_eq!(
-                    super::super::use_native(&path, pref, installed),
-                    ext != "CBZ" && (pref == Native || pref == Auto && !installed)
+                    super::super::use_native(&path, pref, annotated),
+                    ext != "CBZ" && (pref == Native || pref == Auto && !annotated)
                 );
             }
         }
@@ -394,11 +396,7 @@ fn reader_roundtrip() -> Result<()> {
         .run(move |cx| {
             cx.set_global(AppState::new(true));
             state(cx).data_dir = Some(root);
-            state(cx).config.ebook_engine = if installed {
-                EbookEngine::Native
-            } else {
-                EbookEngine::Auto
-            };
+            state(cx).config.ebook_engine = EbookEngine::Auto;
             let task = open_window(None, None, false, cx);
             cx.spawn(async move |cx| {
                 let h = task.await.unwrap();
@@ -527,5 +525,74 @@ fn real_kindle_containers() -> Result<()> {
         assert!(md.contains("!["), "{ext}");
         assert!(!md.contains("color: green"));
     }
+    Ok(())
+}
+
+#[test]
+fn bounded_chapter_and_sparse_table() -> Result<()> {
+    assert!(decode_limit(&b"12345"[..], 4).is_err());
+    // 用四字节替代实际的媒体预算，第二个条目超过剩余预算，不能发布部分图片。
+    let dir = tempfile::tempdir()?;
+    let media = Media(dir.path().to_owned(), Cell::new(4));
+    let write = |dest: &mut File, limit: u64| -> Result<()> {
+        io::copy(&mut b"img".as_slice().take(limit + 1), dest)?;
+        Ok(())
+    };
+    assert!(media.save("first", "png", write).is_some());
+    assert!(media.save("second", "png", write).is_none());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    let table = format!(
+        "<table><tr>{}<td>end</td></tr>{}</table>",
+        "<td>1</td>".repeat(1000),
+        "<tr><td>2</td></tr>".repeat(1000)
+    );
+    let out = markup::render(&table, Targets::new(), false, |_| None)?;
+    assert!(out.markdown.contains("end"));
+    assert!(out.markdown.len() < 20_000);
+    Ok(())
+}
+
+#[test]
+#[ignore = "约 14 MiB 未压缩 EPUB 的全本索引与尾章查找"]
+fn large_epub_native_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("large.epub");
+    let mut zip = zip::ZipWriter::new(File::create(&path)?);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("META-INF/container.xml", options)?;
+    zip.write_all(br#"<container><rootfile full-path="package.opf"/></container>"#)?;
+    let mut items = String::new();
+    let mut spine = String::new();
+    let paragraph = format!("<p>{}</p>", "一条林间小路，溪流经过山坡。".repeat(24));
+    let body = paragraph.repeat((1024 * 1024) / paragraph.len() + 1);
+    for i in 0..14 {
+        zip.start_file(format!("{i}.xhtml"), options)?;
+        write!(
+            zip,
+            "<html><body><h1>章{i}</h1>{body}<p>尾章定位{i}。</p></body></html>"
+        )?;
+        items.push_str(&format!(
+            r#"<item id="c{i}" href="{i}.xhtml" media-type="application/xhtml+xml"/>"#
+        ));
+        spine.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+    }
+    zip.start_file("package.opf", options)?;
+    write!(
+        zip,
+        "<package><manifest>{items}</manifest><spine>{spine}</spine></package>"
+    )?;
+    drop(zip.finish()?);
+    assert!(super::super::use_native(&path, EbookEngine::Auto, false));
+    let start = std::time::Instant::now();
+    let f = TextFile::book(path.clone(), dir.path())?;
+    let elapsed = start.elapsed();
+    let found = f.buf.search("尾章定位13");
+    assert_eq!(found.len(), 1);
+    eprintln!(
+        "{} bytes, native load+index={elapsed:?}, with tail search={:?}",
+        path.metadata()?.len(),
+        start.elapsed()
+    );
     Ok(())
 }

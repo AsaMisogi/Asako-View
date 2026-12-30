@@ -7,7 +7,7 @@ use super::{
     typography::TextObject,
 };
 use anyhow::{Context, Result, ensure};
-use image::{Rgba, RgbaImage, imageops, metadata::Orientation};
+use image::{Rgba, RgbaImage, metadata::Orientation};
 use std::sync::Arc;
 
 mod objects;
@@ -163,12 +163,14 @@ pub struct Effect {
     pub filter: Filter,
     pub mask: EffectMask,
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adjustment {
     pub brightness: i16,
     pub contrast: i16,
     pub saturation: i16,
     pub temperature: i16,
+    /// 相对色相偏移（度），渲染时限制在 -180..=180，零值保留旧量化路径。
+    pub hue_deg: i16,
 }
 
 /// 像素层只保留非透明包围盒。offset 可为负，移出画布的像素仍可移回来。
@@ -193,7 +195,17 @@ impl Bitmap {
             return None;
         }
         if (r - l, b - t) != pixels.dimensions() {
-            pixels = imageops::crop_imm(&pixels, l, t, r - l, b - t).to_image();
+            // 在原缓冲上自上而下紧缩，避免 8K 浮选为裁掉一圈透明像素再分配整幅副本。
+            let stride = pixels.width() as usize * 4;
+            let width = (r - l) as usize * 4;
+            let mut data = pixels.into_raw();
+            for (row, y) in (t..b).enumerate() {
+                let start = y as usize * stride + l as usize * 4;
+                data.copy_within(start..start + width, row * width);
+            }
+            data.truncate(width * (b - t) as usize);
+            data.shrink_to_fit();
+            pixels = RgbaImage::from_raw(r - l, b - t, data)?;
         }
         Some(Self {
             pixels: Arc::new(pixels),
@@ -236,8 +248,18 @@ pub enum LayerKind {
     Adjustment(Adjustment),
     Bitmap(Bitmap),
 }
+/// 原位剪切的两半不能普通 over：半覆盖的 127 与 128 叠回只剩约 191。
+/// 只有版本、层序、偏移和样式都匹配才允许复用剪切前的源平面。
+#[derive(Debug)]
+pub(super) struct CutPair {
+    pub source: LayerId,
+    pub original: Arc<PaintLayer>,
+    pub after: Arc<()>,
+    pub offset: (i32, i32),
+}
 #[derive(Clone, Debug)]
 pub struct Layer {
+    pub(super) cut: Option<Arc<CutPair>>,
     pub(crate) id: LayerId,
     pub(crate) name: String,
     pub(crate) visible: bool,
@@ -247,6 +269,7 @@ pub struct Layer {
     // 绘制层存墨迹，背景/贴图可叠加像素操作，形状/文字/效果只写稀疏 A8 擦除平面。
     // 未被擦过的对象不分配任何像素缓冲；图层复制和历史快照仍按图块写时复制。
     pub(crate) raster: Arc<PaintLayer>,
+    pub(crate) paths: Arc<std::sync::OnceLock<super::compose::ShapePaths>>,
     pub(crate) layout: Arc<std::sync::OnceLock<super::typography::TextLayout>>,
 }
 impl Layer {
@@ -254,12 +277,14 @@ impl Layer {
     pub fn new(name: impl Into<String>, kind: LayerKind) -> Self {
         Self {
             id: LayerId(0),
+            cut: None,
             name: name.into(),
             visible: true,
             locked: matches!(kind, LayerKind::Background),
             opacity: 1.,
             kind,
             raster: Arc::default(),
+            paths: Arc::default(),
             layout: Arc::default(),
         }
     }
@@ -418,6 +443,7 @@ impl EditDocument {
         let index = self.index(id)?;
         let mut l = self.layers[index].clone();
         l.name.push_str(" 副本");
+        l.cut = None;
         let new = self.insert(l);
         let layers = Arc::make_mut(&mut self.layers);
         layers[index + 1..].rotate_right(1);
@@ -479,8 +505,9 @@ impl EditDocument {
                 ),
             "请先解锁并选择同类对象层"
         );
-        l.follow_object(&kind, size);
+        l.follow_object(&kind, size)?;
         l.kind = kind;
+        l.paths = Arc::default();
         l.layout = Arc::default();
         Ok(())
     }
@@ -514,7 +541,7 @@ impl EditDocument {
                         return Ok(true);
                     }
                 }
-                LayerKind::Shape(shape) if super::compose::shape_hit(shape, p, tolerance) => {
+                LayerKind::Shape(shape) if super::compose::shape_hit(l, shape, p, tolerance) => {
                     let id = l.id;
                     self.delete(id)?;
                     return Ok(true);

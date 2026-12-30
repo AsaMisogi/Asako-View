@@ -2,21 +2,27 @@
 //! 因而同一串命令能在小预览、原尺寸像素和不同大小的批量输入间复用，
 //! 也不需要为每次撤销保留几百 MB 的原图副本。
 pub mod batch_recipe;
+pub mod color;
 pub mod compose;
 pub mod doc;
 pub mod geometry;
 pub mod raster;
 pub mod selection;
+pub use raster::{MaskOp, SelectionBrush};
+pub use selection::PixelSelection;
 pub mod typography;
-pub use compose::{render_document, render_tile, sample_pixel, try_render_tile};
+pub use compose::{
+    GridTile, LayerSet, SampleRegion, TileGrid, has_upper_dependency, render_document,
+    render_layers_tile, render_region, render_tile, sample_pixel, sample_region, try_render_tile,
+};
 pub use geometry::Rect as Area;
 pub use raster::{EraseTarget, LiveEffectStroke, LiveErase};
 pub mod draw;
 mod export;
 pub use draw::{text_size, text_stamp};
 pub use export::{
-    Encoding, Format, SourceStamp, export, export_document, overwrite, overwrite_format, proof,
-    proof_document_full, suggested_name, suggested_name_with_suffix,
+    Encoding, Format, SourceStamp, encode, export, export_document, overwrite, overwrite_format,
+    proof, proof_document_full, suggested_name, suggested_name_with_suffix,
 };
 
 use anyhow::{Result, ensure};

@@ -85,7 +85,7 @@ impl Document {
                 Some(DocumentKind::Workbook) => "excel",
                 _ => "text",
             };
-            (kind, 0, e.flow().map_or(100., |f| f.zoom * 100.))
+            (kind, 0, e.zoom_factor() * 100.)
         };
         Self {
             id,
@@ -205,7 +205,8 @@ impl Mount {
                                 cx.notify();
                                 return false;
                             }
-                            Event::DocumentFocus
+                            Event::FitWidth(..)
+                            | Event::DocumentFocus
                             | Event::CheckRenameFocus
                             | Event::StyleInjected(_) => {}
                             Event::Shortcut(cmd) => {

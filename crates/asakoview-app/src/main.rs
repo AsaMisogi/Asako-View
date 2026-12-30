@@ -32,6 +32,7 @@ mod encoding_menu;
 mod updates;
 use encoding_menu::EncodingMode;
 mod document_preview;
+mod export;
 mod extensions;
 mod favorites;
 mod find;
@@ -62,6 +63,8 @@ mod rename;
 mod routing;
 mod save;
 mod scroll;
+mod search_input;
+use search_input::SearchTarget;
 #[cfg(windows)]
 mod shortcut;
 mod sidebar;
@@ -88,6 +91,7 @@ mod webhost;
 mod welcome;
 mod window;
 mod workspaces;
+mod zoom_policy;
 
 use app_state::*;
 use asakoview_core::{
@@ -109,6 +113,64 @@ use std::{
 };
 use theme::*;
 use window::*;
+
+// 只写固定分类，不截取 panic 原文：Rust 的越界消息和 unwrap 错误可能内嵌用户正文。
+fn panic_summary(message: &str) -> &'static str {
+    if message.contains("char boundary") {
+        "invalid UTF-8 boundary"
+    } else if message.contains("out of bounds") || message.contains("slice index") {
+        "index out of bounds"
+    } else if message.contains("overflow") {
+        "arithmetic overflow"
+    } else if message.contains("unwrap()") {
+        "unwrap failed"
+    } else if message.contains("borrowed") {
+        "borrow conflict"
+    } else if message.contains("assertion") {
+        "assertion failed"
+    } else {
+        "panic (details redacted)"
+    }
+}
+#[test]
+fn find_crash_summary_redacts_document_data() {
+    assert_eq!(
+        panic_summary("byte index 1 is not a char boundary; it is inside '书' of `我的书`"),
+        "invalid UTF-8 boundary"
+    );
+    assert_eq!(
+        panic_summary("我的书：私人批注"),
+        "panic (details redacted)"
+    );
+}
+
+fn install_crash_log(root: PathBuf) {
+    use std::io::Write;
+    let previous = std::panic::take_hook();
+    let path = root.join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let summary = panic_summary(info.payload_as_str().unwrap_or_default());
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let location = info.location().map(|l| l.to_string()).unwrap_or_default();
+            let _ = writeln!(
+                log,
+                "{} UTC-ms {:?} {}: {}",
+                time.as_millis(),
+                std::thread::current().id(),
+                location,
+                summary
+            );
+        }
+        previous(info);
+    }));
+}
 
 fn main() -> anyhow::Result<()> {
     // 在维护命令、清单消费和单例转交之前拦截保留参数。正式版不携带场景名表，
@@ -246,6 +308,9 @@ fn main() -> anyhow::Result<()> {
                 #[cfg(any(test, feature = "smoke"))]
                 isolated,
             ));
+            if !isolated && let Some(root) = app(cx).data_dir.clone() {
+                install_crash_log(root);
+            }
             #[cfg(feature = "smoke")]
             let scenario = launch.as_ref().map(|s| s.setup(cx));
             cx.on_window_closed(tabbar::window_closed).detach();

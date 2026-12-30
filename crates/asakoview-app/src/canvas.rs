@@ -189,13 +189,22 @@ impl DocumentSession {
             self.paged = Some(page);
         }
     }
+    pub(crate) fn valid_viewport(&self) -> bool {
+        let (w, h, _) = self.dimensions;
+        w.is_finite() && h.is_finite() && w > 0. && h > 0.
+    }
     pub fn jump(&mut self, page: usize) {
-        let page = page.min(self.meta.pages.len() - 1);
+        let Some(last) = self.meta.pages.len().checked_sub(1) else {
+            return;
+        };
+        let page = page.min(last);
         self.focus_page(page);
+        // 尚未布局的窗口只记目标页，不让非法尺寸参与滚动与动画。
+        if !self.valid_viewport() {
+            return;
+        }
         // 传统模式可能从整组翻到落单末页，或切入尺寸不同的插页；显式适配应跟随新行。
-        if self.paged.is_some()
-            && let Some(width) = self.fitted
-        {
+        if let Some(width) = self.fitted {
             self.fit_scale(page, width);
         }
         let row = self.layout.row_of(page);
@@ -236,12 +245,98 @@ impl DocumentSession {
             .fit_zoom(page, (w - 32.).max(1.), (h - 24.).max(1.), width);
         self.view.zoom_at(&self.layout, (0., 0.), z);
     }
+    pub(crate) fn page_mode(&self) -> Option<config::PictureZoomMode> {
+        use config::PictureZoomMode::*;
+        match self.fitted {
+            Some(true) => Some(FitWidth),
+            Some(false) => Some(FitWindow),
+            None if !self.zoom_state.manual
+                && self.zoom_state.mode() == ActualSize
+                && self.view.zoom() == 1. =>
+            {
+                Some(ActualSize)
+            }
+            _ => None,
+        }
+    }
+    /// 模式变更和版式重建使用同一条阅读线，不把旧倍率再次乘到新视口上。
+    pub(crate) fn project_page(&mut self, mode: config::PictureZoomMode) {
+        use config::PictureZoomMode::*;
+        if mode == FitWindow {
+            // 从放大后的页中部主动选择适窗，要让整页可见，而不是只改变比例。
+            self.freeze();
+            self.fit(false);
+            self.advance();
+            return;
+        }
+        self.reflow(|s, _| {
+            s.fitted = (mode == FitWidth).then_some(true);
+            if mode == ActualSize {
+                s.view.zoom_at(&s.layout, (0., 0.), 1.);
+            }
+            s.zoom_state.manual = false;
+        });
+    }
+    /// 书签拥有页码、旋转与页内坐标，只有当前文档策略拥有倍率。旧协议仍留给
+    /// 跳转历史和编辑会话；普通重开时先恢复排版，再把阅读线换算到新页内。
+    pub(crate) fn open_page(&mut self, page: usize, bookmark: Option<&Bookmark>) {
+        use config::PictureZoomMode::*;
+        if self.meta.pages.len() == 0 {
+            return;
+        }
+        let i = page.min(self.meta.pages.len() - 1);
+        if let Some(b) = bookmark {
+            self.layout.rotate_all(b.rotation);
+        }
+        let mode = self.zoom_state.mode();
+        self.fitted = match mode {
+            FitWidth => Some(true),
+            FitWindow => Some(false),
+            ActualSize => None,
+        };
+        self.zoom_state.manual = false;
+        if self.fitted.is_none() {
+            self.view.zoom_at(&self.layout, (0., 0.), 1.);
+        }
+        self.jump(i);
+        let Some(b) =
+            bookmark.filter(|b| b.page == i && b.zoom.is_finite() && (0.1..=64.).contains(&b.zoom))
+        else {
+            return;
+        };
+        let (Some(x), Some(y)) = (b.page_offset_x, b.page_offset_y) else {
+            return;
+        };
+        let old = self.layout.page_rect(i, b.zoom);
+        let (w, h, _) = self.dimensions;
+        if !x.is_finite()
+            || !y.is_finite()
+            || x >= old.width
+            || y >= old.height
+            || x <= -w
+            || y <= -h
+        {
+            return;
+        }
+        let scale = self.view.zoom() / b.zoom;
+        let rect = self.layout.page_rect(i, self.view.zoom());
+        let line = (h * 0.35).min(old.height * 0.45);
+        if scale == 1. {
+            self.view.scroll_x = rect.x + x;
+            self.view.scroll_y = rect.y + y;
+        } else {
+            if x > 0. && rect.width > w {
+                self.view.scroll_x = rect.x + (x + w / 2.) * scale - w / 2.;
+            }
+            if y > 0. {
+                self.view.scroll_y = rect.y + (y + line) * scale - line;
+            }
+        }
+        self.constrain();
+    }
     pub fn fit(&mut self, width: bool) {
         let i = self.current();
         self.fitted = Some(width);
-        if self.paged.is_none() {
-            self.fit_scale(i, width);
-        }
         self.jump(i);
     }
     /// 重排只做一次坐标迁移。以当前页内阅读线为锚，不把已经读到半页的用户送回页首。
@@ -306,6 +401,7 @@ impl DocumentSession {
         });
     }
     pub fn zoom(&mut self, z: f64) {
+        self.zoom_state.manual = true;
         self.fitted = None;
         self.destination = None;
         let (w, h, _) = self.dimensions;
@@ -316,7 +412,6 @@ impl DocumentSession {
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.freeze();
         use Rotation::*;
-        self.fitted = None;
         let i = self.current();
         self.destination = Some(i);
         let old = self.layout.page_rect(i, self.view.zoom());
@@ -331,6 +426,9 @@ impl DocumentSession {
             R180 => R270,
             R270 => R0,
         });
+        if let Some(width) = self.fitted {
+            self.fit_scale(i, width);
+        }
         let new = self.layout.page_rect(i, self.view.zoom());
         self.view.scroll_x = new.x + (1. - y.clamp(0., 1.)) * new.width - w / 2.;
         self.view.scroll_y = new.y + x.clamp(0., 1.) * new.height - h / 2.;
@@ -491,18 +589,21 @@ impl DocumentSession {
     fn highlights(&self, v: &ViewportState, notes: &annotations::Notes) -> Vec<(TextRect, u32)> {
         let mut result = vec![];
         let pages = self.pages(v);
-        let mut add = |page, r, color| {
+        let mut add = |page: usize, r: TextRect, color| {
+            if page >= self.meta.pages.len() || !r.valid() {
+                return;
+            }
             let origin = relative(&self.layout, page, v);
             let b = self.layout.rotation(page).rect(r, self.meta.pages[page]);
-            result.push((
-                TextRect {
-                    x: origin.x + b.x * v.zoom(),
-                    y: origin.y + b.y * v.zoom(),
-                    width: b.width * v.zoom(),
-                    height: b.height * v.zoom(),
-                },
-                color,
-            ));
+            let screen = TextRect {
+                x: origin.x + b.x * v.zoom(),
+                y: origin.y + b.y * v.zoom(),
+                width: b.width * v.zoom(),
+                height: b.height * v.zoom(),
+            };
+            if screen.valid() {
+                result.push((screen, color));
+            }
         };
         if self.capabilities().canvas_annotations {
             annotations::paint_marks(notes.list(&self.meta), pages.clone(), v.zoom(), &mut add);

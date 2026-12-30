@@ -856,6 +856,7 @@ pub struct StructuredState {
     pub offsets: std::cell::RefCell<text_view::grid::Offsets>,
 }
 pub struct TextSession {
+    pub(crate) zoom_state: zoom_policy::State,
     pub vector: Box<picture::VectorView>,
     pub page: Box<document_preview::Page>,
     pub css: Box<text_view::css_view::Browser>,
@@ -873,6 +874,7 @@ pub struct TextSession {
 impl TextSession {
     pub fn new(file: SharedFile, c: &AppConfig, restore: bool) -> Self {
         let mut s = Self {
+            zoom_state: Default::default(),
             vector: Default::default(),
             page: Default::default(),
             css: Default::default(),
@@ -950,6 +952,7 @@ impl TextSession {
         }
     }
     pub fn reset_route(&mut self) {
+        self.zoom_state = Default::default();
         self.flow.brake();
         self.flow.clear_search();
         self.flow.rail = Default::default();
@@ -1251,7 +1254,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         // 此时图集的主路径、编辑专窗标记和 SVG 的文档类型均已确定。
-        state(cx).open_picture_zoom(id, false);
+        state(cx).open_document_zoom(id, false);
         // 树内换文件先读成功，再替换标签。读盘间隙也可能产生新修改，必须在这里复查。
         // 有未存工作时自动保留原标签，无需关闭或丢弃来继续浏览。
         let tree::Destination {

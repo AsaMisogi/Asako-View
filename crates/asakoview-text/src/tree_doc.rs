@@ -265,6 +265,16 @@ impl TreeDoc {
             if id % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
+            // 旧快照或损坏的跨度不能进入 name/value 的字符串切片。
+            let start = n.source_span.start;
+            if start < prev
+                || start > text.len()
+                || !text.is_char_boundary(start)
+                || text.get(n.name_span.clone()).is_none()
+                || text.get(n.value_span.clone()).is_none()
+            {
+                continue;
+            }
             if by_path {
                 ends.truncate(n.depth);
                 path.truncate(*ends.last().unwrap_or(&0));
@@ -281,14 +291,16 @@ impl TreeDoc {
                 || !matches!(n.kind, Array | Object | Document | Element)
                     && matches_query(&self.value(text, id).to_lowercase());
             if matches {
-                let start = n.source_span.start;
-                line += text[prev..start].matches('\n').count();
-                prev = start;
                 let end = if n.name_span.is_empty() {
                     n.value_span.end.min(start + 1)
                 } else {
                     n.name_span.end
                 };
+                if end < start {
+                    continue;
+                }
+                line += text[prev..start].matches('\n').count();
+                prev = start;
                 hits.push(TextMatch {
                     line,
                     range: start..text.ceil_char_boundary(end),

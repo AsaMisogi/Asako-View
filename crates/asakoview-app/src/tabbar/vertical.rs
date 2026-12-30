@@ -142,7 +142,10 @@ impl WorkspaceWindow {
             })
             .child(icon("close", 13.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |v, _, w, cx| v.remove(id, false, w, cx)))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                cx.stop_propagation();
+                v.remove(id, false, w, cx)
+            }))
     }
     pub(super) fn solve_strip(&mut self, view: Rect, vertical: bool) {
         let reveal = std::mem::take(&mut self.reveal) || vertical != self.strip.vertical;
@@ -600,6 +603,9 @@ impl WorkspaceWindow {
                         {
                             return false;
                         }
+                        if v.searches.active == Some(SearchTarget::Tabs) {
+                            return false;
+                        }
                         if v.drag.is_some() || v.modal != Modal::None {
                             return !inside;
                         }
@@ -623,15 +629,24 @@ impl WorkspaceWindow {
         let floating = self.chrome.tab_overlay_rect.is_some();
         let wide = rail.w > 44.;
         let reveal = ((rail.w - 44.) / 94.).clamp(0., 1.);
+        const SEARCH_HEIGHT: f32 = 36.;
+        let k = SearchTarget::Tabs;
+        let query = self.searches.query(k).to_owned();
+        let filtering = wide && !query.is_empty();
+        // 搜索结果是独立列表，不让筛后的下标进入普通槽位拖放，也不移动原滚动条。
         self.solve_strip(
             Rect {
-                y: rail.y + 36.,
-                h: (rail.h - 76.).max(0.),
+                y: rail.y + 36. + SEARCH_HEIGHT,
+                h: (rail.h - 76. - SEARCH_HEIGHT).max(0.),
                 ..rail
             },
             true,
         );
-        let count = self.nav.tabs.len();
+        let hits = filtering.then(|| self.match_tabs(&query, cx));
+        let total = self.nav.tabs.len();
+        let count = hits
+            .as_ref()
+            .map_or_else(|| total.to_string(), |v| format!("{} / {total}", v.len()));
         let pin = self.button_in(
             anim::IconId("rail-tabs", "pin", 0),
             if p.pinned {
@@ -682,7 +697,114 @@ impl WorkspaceWindow {
                         )),
                 )
             });
-        let list = self.strip_view(None, w, cx);
+        let search = row()
+            .h(px(SEARCH_HEIGHT))
+            .flex_none()
+            .px(px(7.))
+            .justify_center()
+            .when(wide, |r| r.child(self.search_box(k, cx)))
+            .when(!wide, |r| {
+                r.child(
+                    row()
+                        .id("find-vertical-tabs")
+                        .size(px(28.))
+                        .rounded_md()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.soft))
+                        .child(icon("search", 16.))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| Tip::text(tr("搜索标签、目录或分组").into()))
+                                .into()
+                        })
+                        .on_click(cx.listener(move |v, _, w, cx| v.focus_search(k, w, cx))),
+                )
+            });
+        let list = if let Some(hits) = hits {
+            let input = self.searches.get(k);
+            let mut results = col()
+                .id("vertical-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&input.scroll);
+            if hits.is_empty() {
+                results = results.child(search_input::empty(t));
+            }
+            for (i, (id, title, detail)) in hits.into_iter().enumerate() {
+                let entry = tab(cx, id);
+                let look = self.tab_look(id, cx);
+                let active = self.nav.active == Some(id);
+                let detail = if let Some(p) = self
+                    .split
+                    .as_ref()
+                    .and_then(|s| s.panes.iter().position(|p| p.tabs.contains(&id)))
+                {
+                    format!("{} · {detail}", trf!("分栏 {}", p + 1))
+                } else {
+                    detail
+                };
+                results = results.child(
+                    row()
+                        .id(("tab-result", id))
+                        .group("tab")
+                        .h(px(46.))
+                        .px_1()
+                        .gap_1()
+                        .flex_none()
+                        .cursor_pointer()
+                        .when(active, |r| r.bg(t.surface))
+                        .when(input.cursor == i && self.searches.active == Some(k), |r| {
+                            r.bg(t.soft)
+                        })
+                        .hover(move |r| r.bg(t.soft))
+                        .child(look.icon(16., t.muted))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .child(search_input::highlighted(title, &query, t)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(ui_size(11.))
+                                        .text_color(t.muted)
+                                        .child(search_input::highlighted(detail, &query, t)),
+                                ),
+                        )
+                        .when(entry.dirty(&app(cx).notes), |r| r.child(self.dirty_dot(t)))
+                        .child(self.close_button(id, active, cx))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |v, _, w, cx| v.remove(id, false, w, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                                v.show_popup(
+                                    overlays::context::Source::Tab(id),
+                                    e.position,
+                                    tab(cx, id).path(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if v.nav.tabs.contains(&id) {
+                                v.activate(id, w, cx)
+                            }
+                        })),
+                );
+            }
+            results.into_any_element()
+        } else {
+            self.strip_view(None, w, cx).into_any_element()
+        };
         let add = row()
             .id("rail-new")
             .flex_none()
@@ -716,6 +838,7 @@ impl WorkspaceWindow {
             .border_color(t.line)
             .on_hover(cx.listener(|v, inside: &bool, _, cx| v.hover_rail(*inside, cx)))
             .child(header)
+            .child(search)
             .child(list)
             .child(add)
             .when(wide, |r| {

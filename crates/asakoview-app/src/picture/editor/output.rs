@@ -343,7 +343,24 @@ impl WorkspaceWindow {
         self.choose_named_output(id, true, w, cx);
     }
 
-    pub(super) fn choose_named_output(
+    pub(crate) fn save_picture_copy(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        let e = &mut pic_mut(cx, id).editor;
+        if e.busy() || e.pending_edit() || e.original() || e.preview.is_none() {
+            return self.notify(tr("请先应用当前编辑并等待预览完成"), cx);
+        }
+        if let Some(b) = &mut e.batch
+            && b.options.overwrite
+        {
+            if b.finished || b.plan.is_some() {
+                return self.notify(tr("请先完成当前操作"), cx);
+            }
+            b.options.overwrite = false;
+            batch::replan(id, cx);
+            return self.notify(tr("已切换为副本模式，请确认批量输出计划"), cx);
+        }
+        self.choose_named_output(id, true, w, cx);
+    }
+    pub(crate) fn choose_named_output(
         &mut self,
         id: TabId,
         suggest_copy: bool,

@@ -8,6 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod batch;
 mod gestures;
+mod ink;
+mod input_frame;
+mod marquee;
+mod picker;
+mod text_frame;
+mod transform;
+use engine::{MaskOp, PixelSelection};
+use marquee::Marquee;
+use transform::TransformPreview;
 mod inspector;
 mod objects;
 mod panels;
@@ -164,6 +173,8 @@ struct Origin {
     // 只有切换了编辑基准且旧样板确有本地内容时才保存一次 Arc 快照。
     local: Arc<HashMap<PathBuf, (SourceStamp, EditDocument, usize)>>,
     count: usize,
+    // 只有移动选区产生前后范围快照；跨图撤销不能把另一个来源的蒙版带回来。
+    moved: Option<(PixelSelection, PixelSelection)>,
 }
 impl Origin {
     fn new(p: &Preview) -> Self {
@@ -172,6 +183,7 @@ impl Origin {
             stamp: p.source,
             local: Arc::default(),
             count: 0,
+            moved: None,
         }
     }
     fn count(&self) -> usize {
@@ -248,7 +260,16 @@ pub struct Editor {
     tiles: tiles::Cache,
     skipped: usize,
     gesture: Option<Gesture>,
-    selection: Option<Selection>,
+    selection: Option<PixelSelection>,
+    polygon: marquee::Polygon,
+    mask_view: marquee::MaskView,
+    selection_epoch: u64,
+    unlock_move: bool,
+    input_frame: input_frame::InputFrame,
+    motion: Option<TransformPreview>,
+    picker: Option<picker::Session>,
+    sampled: Option<[u8; 4]>,
+    render_info: objects::RenderInfo,
     floating: Option<FloatingSelection>,
     crop: Option<Composition>,
     effect: Option<Selection>,
@@ -384,13 +405,18 @@ impl Editor {
         }
     }
     pub fn busy(&self) -> bool {
-        self.progress.is_some() || self.rendering || self.confirming
+        self.progress.is_some()
+            || self.rendering
+            || self.confirming
+            || self.motion.as_ref().is_some_and(|m| m.released)
+            || matches!(&self.gesture,Some(Gesture::QueuedInk(q)) if q.up)
     }
     pub fn release(&mut self, w: Option<&mut Window>, cx: &mut App) {
         if let Some(b) = self.batch.as_mut() {
             b.dispose(cx);
         }
         std::mem::take(&mut self.tiles).release(cx);
+        self.mask_view.release(cx);
         if let Some(image) = self
             .preview
             .take()
@@ -420,8 +446,24 @@ impl Editor {
                 .output_size,
         )
     }
+    /// 导出只读历史快照。绝不调用 finish_export，也不让未应用的浮层悄悄消失。
+    pub(crate) fn export_snapshot(&self) -> Result<(PathBuf, EditDocument, EditSource)> {
+        ensure!(
+            !self.busy() && !self.pending_edit() && !self.original(),
+            tr("请先应用当前编辑并等待预览完成")
+        );
+        let p = self
+            .preview
+            .as_ref()
+            .context(tr("请先应用当前编辑并等待预览完成"))?;
+        let (doc, _) =
+            project_sample(self.history.snapshot().as_ref(), &p.path, p.source, &p.full)?;
+        Ok((p.path.clone(), doc, p.full.clone()))
+    }
     fn pending_edit(&self) -> bool {
         self.crop.is_some()
+            || !self.polygon.points.is_empty()
+            || self.motion.is_some()
             || self.text.is_some()
             || self.effect.is_some()
             || self.floating.is_some()
@@ -429,7 +471,9 @@ impl Editor {
             || self.slider.is_some()
     }
     fn has_changes(&self) -> bool {
-        self.text.as_ref().is_some_and(|d| d.changed())
+        self.motion.is_some()
+            || matches!(self.gesture, Some(Gesture::QueuedInk(_)))
+            || self.text.as_ref().is_some_and(|d| d.changed())
             || self.effect.is_some()
             || self.floating.as_ref().is_some_and(|f| f.delta != (0, 0))
             || self
@@ -474,9 +518,18 @@ impl Editor {
         })?;
         self.history.origins.insert(h.revision(), origin);
         self.base = Some(doc);
+        self.unlock_move = false;
         self.revision = next_revision();
         self.notice.clear();
         self.draft = None;
+        Ok(())
+    }
+    fn commit_pixels(&mut self, d: EditDocument, after: PixelSelection) -> Result<()> {
+        let before = self.selection.clone().context(tr("请先框选"))?;
+        self.commit(d)?;
+        let rev = self.history.stack.as_ref().unwrap().revision();
+        self.history.origins.get_mut(&rev).unwrap().moved = Some((before, after.clone()));
+        self.set_selection(Some(after));
         Ok(())
     }
     fn change(&mut self, f: impl FnOnce(&mut EditDocument) -> Result<()>) -> Result<()> {
@@ -490,6 +543,7 @@ impl Editor {
             return Ok(());
         }
         let h = self.history.stack.as_mut().unwrap();
+        let from = h.revision();
         if !(if redo { h.redo() } else { h.undo() }) {
             return Ok(());
         }
@@ -511,8 +565,21 @@ impl Editor {
         } else {
             (self.history.stack.as_ref().unwrap().document().clone(), 0)
         };
+        let step = if redo {
+            self.history.stack.as_ref().unwrap().revision()
+        } else {
+            from
+        };
+        if let Some(origin) = self.history.origins.get(&step)
+            && let Some((before, after)) = &origin.moved
+            && origin.stamp == p.source
+            && origin.path == file_key(&p.path)
+        {
+            self.set_selection(Some(if redo { after } else { before }.clone()));
+        }
         self.tiles.changed(self.base.as_ref(), &doc);
         self.base = Some(doc);
+        self.unlock_move = false;
         self.sync_object();
         self.skipped = n;
         self.revision = next_revision();
@@ -584,7 +651,8 @@ impl WorkspaceWindow {
         e.stage = Stage::default();
         e.base = None;
         e.abort();
-        e.selection = None;
+        e.set_selection(None);
+        let mut mask = std::mem::take(&mut e.mask_view);
         e.comparison = None;
         let old = e
             .preview
@@ -593,6 +661,7 @@ impl WorkspaceWindow {
             .or_else(|| e.overview.take().map(|o| o.1));
         let tiles = std::mem::take(&mut e.tiles);
         tiles.release(cx);
+        mask.release(cx);
         if let Some(old) = old {
             cx.drop_image(old, None);
         }
@@ -929,6 +998,53 @@ mod document_tests {
         e.preview = Some(p);
         e.revision = next_revision();
         e
+    }
+    #[test]
+    fn hue_shape_and_picker_are_independent_transactions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hue.png");
+        RgbaImage::from_pixel(300, 210, image::Rgba([220, 30, 50, 255])).save(&path)?;
+        let mut e = editor(preview(path)?);
+        e.switch(Tool::Adjust)?;
+        e.set_param(Param::Hue, -90., false)?;
+        e.set_param(Param::Hue, 0., true)?;
+        assert_eq!(e.history.depth(), 0);
+        e.set_param(Param::Hue, 80., false)?;
+        e.set_param(Param::Hue, 120., true)?;
+        assert_eq!(e.history.depth(), 1);
+        assert_eq!(Param::Hue.value(&e), 120.);
+        e.set_param(Param::Hue, 0., true)?;
+        assert_eq!(Param::Hue.value(&e), 0.);
+        e.switch(Tool::Shape)?;
+        let shape = e.shape((18., 25.), (110., 90.));
+        e.change(|d| {
+            d.insert(shape);
+            Ok(())
+        })?;
+        assert!(e.object_rect().is_some());
+        e.options.show_shape_controls = false;
+        assert!(e.object_rect().is_none());
+        let depth = e.history.depth();
+        e.switch(Tool::Picker)?;
+        let picked = [110, 155, 210, 255];
+        e.set_color(picked);
+        e.switch(Tool::Move)?;
+        assert!(e.object_rect().is_some());
+        e.switch(Tool::Shape)?;
+        assert_eq!(e.options.color, picked);
+        e.stage.place(
+            Bounds::new(point(px(0.), px(0.)), size(px(342.), px(252.))),
+            1.,
+            Composition::default().transform((300, 210))?,
+        );
+        e.gesture = Some(Gesture::Shape((30., 50.)));
+        e.drag(e.stage.project((45., 70.)), false)?;
+        assert!(e.draft.is_some());
+        e.drag(e.stage.project((30., 50.)), false)?;
+        e.release_drag()?;
+        assert!(e.draft.is_none());
+        assert_eq!(e.history.depth(), depth);
+        Ok(())
     }
     #[test]
     fn erase_target_and_escape_keep_the_background_safe() -> Result<()> {

@@ -257,7 +257,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 "search minimap theme borderless",
                 OPTIONAL_WINDOW,
             ],
-            "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin",
+            "undo redo wrap line_numbers copy cut paste select_all save_as encoding margin fit_width fit_window actual_size",
         ),
         TextMenu => (
             &[
@@ -266,7 +266,7 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
                 WINDOW,
                 "reading",
             ],
-            "open undo redo wrap minimap mode syntax svg line_numbers font_smaller font_larger save_as encoding margin",
+            "open undo redo wrap minimap mode syntax svg line_numbers font_smaller font_larger save_as encoding margin fit_width fit_window actual_size",
         ),
         OfficeToolbar | EbookToolbar => (
             &[
@@ -333,9 +333,12 @@ fn template(surface: Surface) -> (&'static [&'static str], &'static str) {
         BatchMenu => (&["add remove output run", FILE, WINDOW], "clear"),
         ExtensionToolbar => (
             &["reload extensions settings", "copy_path reveal", WINDOW],
-            "use_native",
+            "use_native fit_width fit_window actual_size",
         ),
-        ExtensionMenu => (&["reload extensions settings", FILE, WINDOW], "use_native"),
+        ExtensionMenu => (
+            &["reload extensions settings", FILE, WINDOW],
+            "use_native fit_width fit_window actual_size",
+        ),
         TabMenu => (
             &[
                 "new_tab group_tab tear merge close close_others",
@@ -521,7 +524,19 @@ mod tests {
                         | "first"
                         | "last"
                 ) {
-                    assert!(!item.visible, "{surface:?} {}", item.id);
+                    if item.id == "actual_size"
+                        && matches!(
+                            surface,
+                            Surface::TextMenu
+                                | Surface::TextToolbar
+                                | Surface::ExtensionMenu
+                                | Surface::ExtensionToolbar
+                        )
+                    {
+                        assert!(item.visible && item.parent == "more");
+                    } else {
+                        assert!(!item.visible, "{surface:?} {}", item.id);
+                    }
                 }
             }
         }

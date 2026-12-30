@@ -22,6 +22,9 @@ struct Document {
     allowed: Cell<bool>,
     ratio: Cell<f64>,
     zoom: Cell<f64>,
+    probe: Cell<Option<(u64, i32, i32, f32)>>,
+    probe_epoch: Cell<u64>,
+    natural_width: Cell<Option<(u64, f64)>>,
     // 只通知独立文档配置的明暗偏好，不能用阅读器的深色纸替换网页默认白底。
     dark: Cell<bool>,
 }
@@ -73,6 +76,9 @@ impl DocumentPreview {
             allowed: Default::default(),
             ratio: Default::default(),
             zoom: Cell::new(1.),
+            probe: Default::default(),
+            probe_epoch: Default::default(),
+            natural_width: Default::default(),
             dark: Cell::new(false),
         });
         let weak = Rc::downgrade(&doc);
@@ -140,6 +146,66 @@ impl DocumentPreview {
         if self.0.surface.focused.get() {
             return_focus(self.0.surface.parent.get());
         }
+    }
+    /// 每个导航版本和视口尺寸最多测一次。静态文档只读两个数；脚本页和
+    /// 不可信尺寸保留原生响应式排版，不开放网页消息，也不使用整页高度。
+    pub fn fit_width(&self, enabled: bool, dpi: f32) {
+        let d = &self.0;
+        let key = d
+            .surface
+            .bounds
+            .get()
+            .filter(|_| enabled && self.printable() && !d.site.borrow().policy.scripts)
+            .map(|r| (d.serial.get(), r.right - r.left, r.bottom - r.top, dpi));
+        if d.probe.replace(key) == key {
+            return;
+        }
+        let epoch = d.probe_epoch.get().wrapping_add(1);
+        d.probe_epoch.set(epoch);
+        if key.is_none() {
+            return;
+        }
+        let Ok(web) = d.web() else { return };
+        let weak = Rc::downgrade(d);
+        let zoom = d.zoom.get();
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |hr, raw| {
+            if hr.is_ok()
+                && let Some(d) = weak.upgrade()
+                && d.probe_epoch.get() == epoch
+                && let Ok([client, scroll]) = serde_json::from_str::<[f64; 2]>(&raw)
+                && client > 1.
+                && scroll >= client
+                && scroll <= 1_000_000.
+            {
+                let width = client * zoom;
+                // 视口扩大后可能已不溢出，仍需用同一版本测得的固有宽度恢复到 1×。
+                if scroll > client + 1. {
+                    d.natural_width.set(Some((d.serial.get(), scroll)));
+                }
+                let z = d
+                    .natural_width
+                    .get()
+                    .filter(|(rev, _)| *rev == d.serial.get())
+                    .map_or(1., |(_, intrinsic)| (width / intrinsic).clamp(0.25, 1.));
+                let _ = d.surface.events.try_send(Event::FitWidth(epoch, z));
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = web.ExecuteScript(
+                w!("[document.documentElement.clientWidth,document.documentElement.scrollWidth]"),
+                &done,
+            );
+        }
+    }
+    pub fn accepts_width(&self, epoch: u64) -> bool {
+        self.printable()
+            && self.0.probe_epoch.get() == epoch
+            && self
+                .0
+                .probe
+                .get()
+                .is_some_and(|k| k.0 == self.0.serial.get())
     }
     pub fn sync(&self, zoom: f64, dark: bool) {
         let d = &self.0;
@@ -464,7 +530,7 @@ impl Document {
             ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
                     if let (Some(d), Some(a)) = (weak.upgrade(), args) {
-                        accelerator(&a, &d.surface.events, true)?;
+                        accelerator(&a, &d.surface.events, true, false)?;
                     }
                     Ok(())
                 })),

@@ -53,25 +53,35 @@ pub(super) fn bounds(f: &TextFile, row: usize) -> Rect {
         Rect {
             top: 0,
             left: 0,
-            bottom: t.rows.len() - 1,
-            right: t.columns - 1,
+            bottom: t.rows.len().saturating_sub(1),
+            right: t.columns.saturating_sub(1),
         }
     } else {
-        let sheet = f.office.as_ref().unwrap().sheet(row).unwrap();
+        let Some(sheet) = f.office.as_ref().and_then(|book| book.sheet(row)) else {
+            return Rect {
+                top: 0,
+                left: 0,
+                bottom: 0,
+                right: 0,
+            };
+        };
         Rect {
             top: sheet.start,
             left: 0,
-            bottom: sheet.start + sheet.rows.len() - 1,
-            right: sheet.cols.len() - 1,
+            bottom: sheet.start + sheet.rows.len().saturating_sub(1),
+            right: sheet.cols.len().saturating_sub(1),
         }
     }
 }
 
 pub(crate) fn span(f: &TextFile, (i, j): Cell) -> Range<usize> {
     if let Some(t) = &f.preview.table {
+        if i >= t.rows.len() {
+            return 0..0;
+        }
         t.cell(f.buf.text(), i, j)
     } else {
-        office::cell(&f.buf, i, j).unwrap()
+        office::cell(&f.buf, i, j).unwrap_or_default()
     }
 }
 
@@ -86,7 +96,13 @@ pub(crate) fn value(f: &TextFile, at: Cell) -> Cow<'_, str> {
 
 pub(super) fn label(f: &TextFile, (i, j): Cell) -> String {
     if let Some(sheet) = f.office.as_ref().and_then(|book| book.sheet(i)) {
-        format!("{}{}", column(sheet.cols[j]), sheet.rows[i - sheet.start])
+        match (
+            sheet.cols.get(j),
+            sheet.rows.get(i.saturating_sub(sheet.start)),
+        ) {
+            (Some(&col), Some(row)) => format!("{}{}", column(col), row),
+            _ => address((i, j)),
+        }
     } else {
         address((i, j))
     }
@@ -386,6 +402,15 @@ mod tests {
         std::fs::write(&file, data).unwrap();
         let f = TextFile::load(Some(file)).unwrap();
         TextSession::new(Rc::new(RefCell::new(f)), &AppConfig::default(), false)
+    }
+    #[test]
+    fn find_empty_grid_bounds_and_missing_sheet() {
+        let s = csv("");
+        let mut f = s.file.borrow_mut();
+        assert_eq!(bounds(&f, 0).clamp((99, 99)), (0, 0));
+        f.preview.table = None;
+        assert_eq!(bounds(&f, usize::MAX).clamp((99, 99)), (0, 0));
+        assert_eq!(span(&f, (0, 0)), 0..0);
     }
     #[test]
     fn filtered_selection_never_writes_hidden_records() {

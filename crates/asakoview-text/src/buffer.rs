@@ -502,6 +502,7 @@ pub struct MatchIndex {
 }
 const GROUP: usize = 256;
 struct Anchor {
+    index: usize,
     first: TextMatch,
     offset: usize,
     continuous: usize,
@@ -540,9 +541,20 @@ impl MatchIndex {
         *self = Self::default();
     }
     pub fn push(&mut self, hit: TextMatch) {
-        let within = self.count % GROUP;
-        if within == 0 {
+        // PDF 文字版/结构化投影可能换序。增量必须非负且左移两位后可逆，
+        // 否则重新锚定，不能在解码时再猜该块的起点。
+        let within = self.blocks.last().map_or(0, |b| self.count - b.index);
+        if within == 0
+            || within >= GROUP
+            || self.last.as_ref().is_some_and(|last| {
+                hit.range
+                    .start
+                    .checked_sub(last.range.start)
+                    .is_none_or(|d| d > usize::MAX >> 2)
+            })
+        {
             self.blocks.push(Anchor {
+                index: self.count,
                 first: hit.clone(),
                 offset: self.data.len(),
                 continuous: 1,
@@ -579,8 +591,15 @@ impl MatchIndex {
         if n >= self.count {
             return None;
         }
-        let b = &self.blocks[n / GROUP];
-        let i = n % GROUP;
+        // 普通有序搜索仍是常数时间定位。提前换块后才需要按真实起点二分。
+        let last = self.blocks.len() - 1;
+        let block = if self.blocks[last].index == last * GROUP {
+            n / GROUP
+        } else {
+            self.blocks.partition_point(|b| b.index <= n) - 1
+        };
+        let b = &self.blocks[block];
+        let i = n - b.index;
         let mut len = b.first.range.len();
         let mut start = b.first.range.start + len * i.min(b.continuous - 1);
         let mut line = b.first.line;
@@ -685,5 +704,23 @@ fn indexed_search_matches_whole_text() {
     for query in ["aaa", "aİ", "σ", "i", "k", "0", "K\nİ"] {
         let idx = MatchIndex::search(&text, query, &AtomicBool::new(false), |_| {}).unwrap();
         assert!(idx.iter().eq(TextBuffer::search_text(&text, query)));
+    }
+}
+
+#[test]
+fn find_non_monotonic_anchors_round_trip() {
+    let mut index = MatchIndex::default();
+    let offsets = [20, 21, 22, 1, 3, usize::MAX - 1, 0]
+        .into_iter()
+        .chain(1..600);
+    for (i, n) in offsets.clone().enumerate() {
+        index.push(TextMatch {
+            range: n..n + 1,
+            line: i % 3,
+        });
+    }
+    for (i, n) in offsets.enumerate() {
+        let m = index.get(i).unwrap();
+        assert_eq!((m.range, m.line), (n..n + 1, i % 3));
     }
 }

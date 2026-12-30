@@ -62,7 +62,7 @@ fn strings(zip: &mut Package) -> Result<Vec<String>> {
         .map(rich)
         .collect())
 }
-fn value(n: Node, shared: &[String]) -> Result<String> {
+fn raw_value(n: Node, shared: &[String]) -> Result<String> {
     let raw = child(n, "v").and_then(|n| n.text()).unwrap_or("");
     let v = if let Some(f) = child(n, "f") {
         f.text().map_or_else(|| raw.to_owned(), |s| format!("={s}"))
@@ -77,6 +77,10 @@ fn value(n: Node, shared: &[String]) -> Result<String> {
             _ => raw.to_owned(),
         }
     };
+    Ok(v)
+}
+fn value(n: Node, shared: &[String]) -> Result<String> {
+    let v = raw_value(n, shared)?;
     // 工作表中的换行和制表符不能直接变成缓冲的分隔符。
     Ok(v.replace('\n', "⏎").replace('\t', "⇥").replace('\r', ""))
 }
@@ -375,4 +379,53 @@ pub fn update(zip: &mut Package, sheets: &[Sheet], text: &str) -> Result<Parts> 
     }
     ensure!(lines.next().is_none(), "不可增加工作表行");
     Ok(parts)
+}
+
+impl OfficeFile {
+    /// 坐标从 1 开始。跳过编辑预留的空格；原值中真实的换行与字面「⏎」不能相互替换。
+    pub fn export_cells(
+        &self,
+        sheet: &Sheet,
+        text: &str,
+    ) -> Result<BTreeMap<(usize, usize), String>> {
+        let mut zip = ZipArchive::new(File::open(&self.snapshot)?)?;
+        let shared = strings(&mut zip)?;
+        let raw = xml(&mut zip, &sheet.part)?;
+        let doc = Document::parse(&raw)?;
+        let mut special = HashMap::new();
+        let mut row = 0;
+        for r in doc.descendants().filter(|n| tag(*n, "row")) {
+            row = r
+                .attribute("r")
+                .map(str::parse)
+                .transpose()?
+                .unwrap_or(row + 1);
+            let mut col = 0;
+            for c in r.children().filter(|n| tag(*n, "c")) {
+                let key = c
+                    .attribute("r")
+                    .map(coord)
+                    .transpose()?
+                    .unwrap_or((row, col + 1));
+                col = key.1;
+                let v = raw_value(c, &shared)?;
+                if v.contains(['\n', '\r', '\t']) {
+                    special.insert(key, v);
+                }
+            }
+        }
+        let mut cells = BTreeMap::new();
+        for (&r, line) in sheet.rows.iter().zip(text.split('\n').skip(sheet.start)) {
+            for (&c, v) in sheet.cols.iter().zip(line.split('\t')) {
+                if v.is_empty() {
+                    continue;
+                }
+                let original = special
+                    .remove(&(r, c))
+                    .filter(|s| s.replace('\n', "⏎").replace('\t', "⇥").replace('\r', "") == v);
+                cells.insert((r, c), original.unwrap_or_else(|| v.to_owned()));
+            }
+        }
+        Ok(cells)
+    }
 }

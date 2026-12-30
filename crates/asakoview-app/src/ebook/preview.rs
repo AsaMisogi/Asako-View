@@ -1,6 +1,6 @@
 //! 首次打开并行启动两个任务：开篇只需读少量原始记录，正式副本继续排版。
 //! 试读不是 TextFile，也不是 PDF 伪页；不会污染书签、标注、插件或保存目标。
-use super::{comic, excerpt, identity, is_comic};
+use super::{comic, excerpt, is_comic};
 use crate::*;
 use gpui::{ListAlignment, ListState, SharedString};
 
@@ -11,6 +11,8 @@ pub type Ticket = (usize, usize);
 #[derive(Default)]
 pub struct Opening {
     batch: usize,
+    // 任务可能还没有全本标签。由窗口拥有订阅，而非由等待结果的异步任务拥有。
+    jobs: HashMap<Ticket, (Option<TabId>, super::scheduler::Subscription)>,
     pending: Option<Ticket>,
     preview: Option<Preview>,
 }
@@ -34,8 +36,7 @@ enum Raw {
 impl Raw {
     fn load(path: &Path, dir: &Path) -> Option<Self> {
         let path = std::path::absolute(path).ok()?;
-        let key = identity(&path).ok()?;
-        if dir.join("books").join(format!("{key:016x}.pdf")).is_file() {
+        if super::cached(&path, &dir.join("books")).ok()?.is_some() {
             return None;
         }
         if is_comic(&path) {
@@ -59,6 +60,32 @@ impl Raw {
 }
 
 impl Opening {
+    pub(crate) fn subscribe(
+        &mut self,
+        ticket: Ticket,
+        slot: Option<TabId>,
+    ) -> super::scheduler::Request {
+        let job = super::scheduler::Subscription::default();
+        let handle = job.handle();
+        self.jobs.insert(ticket, (slot, job));
+        handle
+    }
+    pub(crate) fn complete(&mut self, ticket: Ticket) -> bool {
+        self.jobs.remove(&ticket).is_some()
+    }
+    pub(crate) fn cancel_slot(&mut self, id: TabId) {
+        self.jobs.retain(|_, (slot, _)| *slot != Some(id));
+    }
+    pub(crate) fn cancel_all(&mut self) {
+        self.jobs.clear();
+    }
+    fn withdraw(&mut self, w: &mut Window, cx: &mut App) {
+        if let Some(ticket) = self.pending {
+            self.jobs.remove(&ticket);
+        }
+        self.dismiss(w, cx);
+    }
+
     pub fn new_batch(&mut self, w: &mut Window, cx: &mut App) -> usize {
         self.dismiss(w, cx);
         self.batch += 1;
@@ -195,6 +222,14 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.modal == Modal::None
+            && self.opening.pending.is_some()
+            && (key.key == "escape" || (key.modifiers.control && key.key == "w"))
+        {
+            self.opening.withdraw(w, cx);
+            cx.notify();
+            return true;
+        }
         let Some(preview) = &self.opening.preview else {
             return false;
         };

@@ -14,6 +14,7 @@ pub(super) struct Stage {
     dpi: f32,
     offset: Point<Pixels>,
     pub cursor: Option<Point<Pixels>>,
+    pub hit: Option<gpui::HitboxId>,
     pub pan: Option<Point<Pixels>>,
 }
 impl Stage {
@@ -135,6 +136,16 @@ impl Editor {
     fn handle_cursor(&self, pos: Point<Pixels>) -> Option<CursorStyle> {
         let s = &self.stage;
         let transform = s.transform?;
+        if let Some(c) = self.text_cursor(pos) {
+            return Some(c);
+        }
+        if self.selection_active()
+            && self.in_selection(s.inverse(pos))
+            && (self.tool == Tool::Move
+                || matches!(self.options.marquee, Marquee::Rectangle | Marquee::Ellipse))
+        {
+            return Some(CursorStyle::OpenHand);
+        }
         let (r, p) = if let Some(c) = self.crop {
             (
                 c.transform(self.base.as_ref()?.dimensions()).ok()?.crop,
@@ -166,11 +177,16 @@ impl Editor {
     }
     fn ring(&self) -> bool {
         matches!(self.tool, Tool::Pen | Tool::Eraser)
+            || self.tool == Tool::Marquee
+                && self.options.marquee == Marquee::Brush
+                && self.floating.is_none()
             || self.tool == Tool::Effect && self.options.region.is_none()
     }
     fn paint(&self, w: &mut Window, t: Theme) {
         let Some(p) = &self.preview else {
-            if let Some((_, image)) = &self.overview {
+            if self.history.depth() == 0
+                && let Some((_, image)) = &self.overview
+            {
                 let b = self.stage.frame;
                 let _ = w.paint_image_with_options(
                     b,
@@ -202,9 +218,15 @@ impl Editor {
                 t,
             );
             let fallback = self.comparison.as_ref().is_none_or(|c| c.bytes.is_none())
-                && self
-                    .doc()
-                    .is_some_and(|d| self.original() || d.composition == Composition::default());
+                && self.doc().is_some_and(|d| {
+                    self.original()
+                        || d.composition == Composition::default()
+                            && d.layers().len() == 1
+                            && matches!(d.layers()[0].kind(), LayerKind::Background)
+                            && d.layers()[0].visible()
+                            && d.layers()[0].opacity() == 1.
+                            && d.layers()[0].raster().tile_count() == 0
+                });
             self.tiles.paint(
                 s,
                 self.nearest,
@@ -241,11 +263,7 @@ impl Editor {
             }
             contour(w, &r.corners().map(|p| s.screen(p)), true, false);
             handles(w, r.handles().map(|p| s.screen(p)));
-        } else if let Some(sel) = self
-            .effect
-            .or_else(|| self.floating.as_ref().map(|f| f.area()))
-            .or(self.selection.filter(|_| self.tool == Tool::Marquee))
-        {
+        } else if let Some(sel) = self.effect {
             let r = sel.rect;
             if sel.elliptical {
                 let (x, y) = r.center();
@@ -261,17 +279,23 @@ impl Editor {
                 handles(w, r.handles().map(|p| s.project(p)));
             }
         }
+        self.paint_marquee(w);
+        self.paint_text_controls(w, t);
         if let Some(r) = self.object_rect() {
             contour(w, &r.corners().map(|p| s.project(p)), true, false);
             handles(w, r.handles().map(|p| s.project(p)));
         }
-        if self.ring() && s.pan.is_none() && s.frame.contains(&w.mouse_position()) {
+        if self.picker.is_none()
+            && self.ring()
+            && s.pan.is_none()
+            && s.frame.contains(&w.mouse_position())
+        {
             let d = px((self.brush().diameter_px * s.scale() as f32).max(2.));
             let b = Bounds::centered_at(w.mouse_position(), size(d, d));
             for (pad, color) in [(1., 0x111111), (0., 0xffffff)] {
                 w.paint_quad(
                     gpui::outline(b.dilate(px(pad)), rgb(color), Default::default())
-                        .corner_radii(d),
+                        .corner_radii(d * 0.5 + px(pad)),
                 );
             }
         }
@@ -302,7 +326,13 @@ impl WorkspaceWindow {
         let cursor = if e.stage.pan.is_some()
             || matches!(
                 e.gesture,
-                Some(Gesture::MoveText(..) | Gesture::Object { .. })
+                Some(
+                    Gesture::MoveText(..)
+                        | Gesture::Object { .. }
+                        | Gesture::Pixels(..)
+                        | Gesture::Range(..)
+                        | Gesture::Float(..)
+                )
             ) {
             CursorStyle::ClosedHand
         } else if !self.space
@@ -310,7 +340,7 @@ impl WorkspaceWindow {
         {
             c
         } else if self.space
-            || matches!(e.tool, Tool::Move | Tool::Adjust)
+            || (matches!(e.tool, Tool::Move | Tool::Adjust) && !e.selection_active())
             || over_object
             || pointer.is_some_and(|p| e.grab_text(p))
         {
@@ -321,7 +351,7 @@ impl WorkspaceWindow {
             CursorStyle::Crosshair
         };
         let focus = self.focus.clone();
-        let release = move |_: &mut Self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Cx| {
+        let release = move |_: &mut Self, ev: &gpui::MouseUpEvent, w: &mut Window, cx: &mut Cx| {
             let e = &mut pic_mut(cx, id).editor;
             if e.stage.pan.take().is_some() {
                 cx.notify();
@@ -330,11 +360,9 @@ impl WorkspaceWindow {
             if ev.button != MouseButton::Left || e.gesture.is_none() {
                 return;
             }
-            let rev = e.revision;
-            let result = e
-                .drag(ev.position, ev.modifiers.shift)
-                .and_then(|_| e.release_drag());
-            finish(id, rev, result, cx);
+            e.queue_input(ev.position, ev.modifiers.shift);
+            w.release_pointer();
+            input_frame::flush(id, true, w, cx);
         };
         div()
             .relative()
@@ -371,8 +399,11 @@ impl WorkspaceWindow {
                         return;
                     }
                     if !e.editable()
+                        || e.gesture.is_some()
+                        || e.slider.is_some()
                         || e.stage.transform.is_none()
                         || !matches!(e.tool, Tool::Move | Tool::Adjust)
+                            && e.text_cursor(ev.position).is_none()
                             && !e.grab_text(ev.position)
                             && !e.stage.frame.dilate(px(10.)).contains(&ev.position)
                     {
@@ -380,12 +411,20 @@ impl WorkspaceWindow {
                     }
                     let rev = e.revision;
                     let result = v.begin_gesture(id, ev, cx);
+                    let e = &mut pic_mut(cx, id).editor;
+                    if result.is_err() {
+                        e.cancel_pointer();
+                    } else if e.gesture.is_some()
+                        && let Some(hit) = e.stage.hit
+                    {
+                        w.capture_pointer(hit);
+                    }
                     finish(id, rev, result, cx);
                 }),
             )
             .on_scroll(cx.listener(move |_, ev: &ScrollEvent, _, cx| {
                 let e = &mut pic_mut(cx, id).editor;
-                if e.gesture.is_none() {
+                if e.gesture.is_none() && e.motion.is_none() {
                     let factor = match ev.delta {
                         ScrollDelta::Lines(d) => 1.2f32.powf(motion::notches(d.y, false) as f32),
                         ScrollDelta::Pixels(d) => 2f32.powf(f32::from(d.y) / 360.),
@@ -401,12 +440,15 @@ impl WorkspaceWindow {
                 if let Some(previous) = e.stage.pan {
                     e.stage.offset += ev.position - previous;
                     e.stage.pan = Some(ev.position);
-                } else if e.gesture.is_some() && ev.pressed_button == Some(MouseButton::Left) {
-                    if let Err(err) = e.drag(ev.position, ev.modifiers.shift) {
-                        e.notice = diagnostics::reason(&err);
-                    }
+                } else if e.gesture.is_some() {
+                    return;
+                } else if !e.polygon.points.is_empty() {
+                    e.polygon_hover(ev.position, ev.modifiers.shift);
                 } else if !e.ring()
-                    && !matches!(e.tool, Tool::Shape | Tool::Text | Tool::Move | Tool::Crop)
+                    && !matches!(
+                        e.tool,
+                        Tool::Shape | Tool::Text | Tool::Move | Tool::Crop | Tool::Marquee
+                    )
                     && e.effect.is_none()
                 {
                     return;
@@ -419,8 +461,25 @@ impl WorkspaceWindow {
             .on_mouse_up_out(MouseButton::Middle, cx.listener(release))
             .child(
                 gpui::canvas(
-                    move |b, w, cx| tiles::schedule(id, b, w.scale_factor(), cx),
+                    move |b, w, cx| {
+                        tiles::schedule(id, b, w.scale_factor(), cx);
+                        marquee::schedule(id, cx);
+                        let hit = w.insert_hitbox(b, gpui::HitboxBehavior::Normal);
+                        pic_mut(cx, id).editor.stage.hit = Some(hit.id);
+                    },
                     move |b, _, w, cx| {
+                        // 捕获时 div 的 hover 不一定成立（指针可以飞出画布）。
+                        w.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, w, cx| {
+                            if phase.capture() && ev.pressed_button == Some(MouseButton::Left) {
+                                let e = &mut pic_mut(cx, id).editor;
+                                if e.gesture.is_some() {
+                                    e.stage.cursor = Some(ev.position);
+                                    e.queue_input(ev.position, ev.modifiers.shift);
+                                    input_frame::schedule(id, w, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
                         pic(cx, id).editor.paint(w, colors(cx, window_prefs(w, cx)));
                         if pic(cx, id).editor.typing() {
                             text::paint(id, b, &focus, w, cx);
@@ -451,6 +510,8 @@ impl WorkspaceWindow {
                         .child(tr("拖动")),
                 )
             })
+            .when_some(e.text_badge(), |d, b| d.child(b))
+            .when_some(e.lens(), |d, b| d.child(b))
     }
 }
 

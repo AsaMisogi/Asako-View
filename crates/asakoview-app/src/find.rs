@@ -12,6 +12,25 @@ pub struct Pane {
     pub expanded: bool,
     pub scroll: UniformListScrollHandle,
 }
+fn hit_bounds(text: &str, range: Range<usize>) -> (usize, usize) {
+    let start = text.floor_char_boundary(range.start.min(text.len()));
+    (
+        start,
+        text.ceil_char_boundary(range.end.min(text.len()))
+            .max(start),
+    )
+}
+fn hit_offset(item: usize, count: usize, height: Pixels) -> gpui::ListOffset {
+    let item_ix = item.min(count.saturating_sub(1));
+    gpui::ListOffset {
+        item_ix,
+        offset_in_item: if item_ix == 0 || height <= px(0.) {
+            px(0.)
+        } else {
+            -(height * 0.25).min(px(128.))
+        },
+    }
+}
 impl TabEntry {
     pub fn find(&self) -> Option<&Pane> {
         match &self.content {
@@ -20,30 +39,39 @@ impl TabEntry {
             _ => None,
         }
     }
-    fn pane(&mut self) -> &mut Option<Box<Pane>> {
+    fn pane(&mut self) -> Option<&mut Option<Box<Pane>>> {
         match &mut self.content {
-            TabContent::Pdf(s) => &mut s.find,
-            TabContent::Text(s) => &mut s.find,
-            _ => unreachable!("只有可查找的文档能打开搜索面板"),
+            TabContent::Pdf(s) => Some(&mut s.find),
+            TabContent::Text(s) => Some(&mut s.find),
+            _ => None,
         }
     }
     fn results(&self) -> (usize, usize, bool) {
         if let Some(s) = self.pdf() {
             (s.search.index, s.search.hits.len(), s.search.pending)
-        } else {
-            let f = &self.text().unwrap().flow;
+        } else if let Some(s) = self.text() {
+            let f = &s.flow;
             (f.index, f.hits.len(), f.pending.is_some())
+        } else {
+            (0, 0, false)
         }
     }
     fn reveal_hit(&mut self, n: usize) {
         if let Some(s) = self.pdf_mut() {
+            if n >= s.search.hits.len() || s.meta.pages.is_empty() {
+                return;
+            }
             s.remember_jump();
             s.search.index = n;
             s.show_hit();
         } else if let Some(s) = self.text_mut()
             && let Some(hit) = s.flow.hits.get(n)
         {
-            let (from, to) = (hit.range.start, hit.range.end);
+            let (from, to) = {
+                let file = s.file.borrow();
+                let text = file.display(s.mode).text();
+                hit_bounds(text, hit.range)
+            };
             s.remember_jump();
             s.flow.index = n;
             s.flow.move_to(from, false);
@@ -57,10 +85,15 @@ impl TabEntry {
             }
             let list = &s.flow.list;
             // 留少量上文，防止长行的命中恰好落在右上角悬浮查找框下面。
-            list.scroll_to(gpui::ListOffset {
-                item_ix: s.item(&s.file.borrow(), from),
-                offset_in_item: -(list.viewport_bounds().size.height * 0.25).min(px(128.)),
-            });
+            if list.item_count() > 0 {
+                let item = s.item(&s.file.borrow(), from);
+                list.scroll_to(hit_offset(
+                    item,
+                    list.item_count(),
+                    list.viewport_bounds().size.height,
+                ));
+            }
+            s.flow.reveal_retries = 0;
             // 结构命中的末尾可能恰好是下个节点的起点；始终按起点选中。
             if !s.structured() && !s.grid() {
                 s.flow.head = to;
@@ -72,6 +105,12 @@ impl TabEntry {
         }
     }
 }
+impl DocumentSession {
+    pub(crate) fn reset_search(&mut self) {
+        self.search = Default::default();
+        self.source.reset_search();
+    }
+}
 impl WorkspaceWindow {
     pub fn find_open(&self, cx: &App) -> bool {
         self.nav
@@ -79,7 +118,10 @@ impl WorkspaceWindow {
             .is_some_and(|id| tab(cx, id).find().is_some())
     }
     pub fn focus_find(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
-        let p = tab_mut(cx, id).pane().get_or_insert_with(Default::default);
+        let Some(slot) = state(cx).sessions.get_mut(&id).and_then(TabEntry::pane) else {
+            return;
+        };
+        let p = slot.get_or_insert_with(Default::default);
         self.modal = Modal::Search;
         self.field = Default::default();
         self.field.set(&p.draft);
@@ -88,11 +130,10 @@ impl WorkspaceWindow {
     pub fn close_find(&mut self, cx: &mut App) {
         let Some(id) = self.nav.reading() else { return };
         let e = tab_mut(cx, id);
-        e.pane().take();
+        let Some(slot) = e.pane() else { return };
+        slot.take();
         if let Some(s) = e.pdf_mut() {
-            s.search = Default::default();
-            s.source.flow.close_search();
-            s.source.target = None;
+            s.reset_search();
         } else if let Some(s) = e.text_mut() {
             // 关闭搜索只折叠由搜索产生的选区，不清掉后来手动选择的正文。
             if s.flow
@@ -117,7 +158,7 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else { return };
         let entry = tab_mut(cx, id);
         let (i, n, _) = entry.results();
-        if let Some(p) = entry.pane() {
+        if let Some(Some(p)) = entry.pane() {
             p.expanded = !p.expanded;
             if p.expanded && n > 0 {
                 p.scroll.scroll_to_item(i, ScrollStrategy::Center);
@@ -145,7 +186,7 @@ impl WorkspaceWindow {
     pub fn update_find(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.nav.reading() else { return };
         let e = tab_mut(cx, id);
-        let Some(p) = e.pane() else { return };
+        let Some(Some(p)) = e.pane() else { return };
         if self.field.value != p.draft {
             p.draft.clone_from(&self.field.value);
             let q = self.field.value.trim();
@@ -158,7 +199,7 @@ impl WorkspaceWindow {
         let Some(id) = self.nav.reading() else { return };
         let query = self.field.value.trim().to_owned();
         let entry = tab_mut(cx, id);
-        let Some(p) = entry.pane() else { return };
+        let Some(Some(p)) = entry.pane() else { return };
         p.draft.clone_from(&self.field.value);
         if entry.query() != query {
             self.run_find(id, query, Some(back), false, cx);
@@ -166,13 +207,21 @@ impl WorkspaceWindow {
         }
         let (i, n, _) = entry.results();
         if n > 0 {
-            entry.reveal_hit((i + if back { n - 1 } else { 1 }) % n);
+            let current = i.min(n - 1);
+            let next = if back {
+                current.checked_sub(1).unwrap_or(n - 1)
+            } else {
+                (current + 1) % n
+            };
+            entry.reveal_hit(next);
             state(cx).remember(id);
         }
     }
     /// 匹配方式是标签内偏好。重用通用面板的请求代次，旧的模糊结果不能覆盖精确查询。
     pub(crate) fn toggle_tree_match(&self, id: TabId, cx: &mut Context<Self>) {
-        let s = tab_mut(cx, id).text_mut().unwrap();
+        let Some(s) = state(cx).sessions.get_mut(&id).and_then(TabEntry::text_mut) else {
+            return;
+        };
         s.structured.exact = !s.structured.exact;
         let query = s.flow.query.clone();
         if !query.is_empty() {
@@ -187,7 +236,9 @@ impl WorkspaceWindow {
         debounce: bool,
         cx: &mut Context<Self>,
     ) {
-        let entry = tab_mut(cx, id);
+        let Some(entry) = state(cx).sessions.get_mut(&id) else {
+            return;
+        };
         if let Some(s) = entry.text_mut() {
             if s.flow
                 .hits
@@ -324,20 +375,28 @@ impl WorkspaceWindow {
                     cx.notify(owner);
                 });
             });
-            tab_mut(cx, id).flow_mut().unwrap().pending = Some(pending);
+            if let Some(s) = tab_mut(cx, id).text_mut() {
+                s.flow.pending = Some(pending);
+            }
             return;
         }
-        let s = edit(cx, id);
-        s.search = Default::default();
-        if query.is_empty() {
+        let Some(s) = entry.pdf_mut() else { return };
+        s.reset_search();
+        if query.is_empty() || s.meta.pages.is_empty() {
             return;
         }
+        let Some(engine) = app(cx).engine.clone() else {
+            return;
+        };
+        let Some(s) = tab_mut(cx, id).pdf_mut() else {
+            return;
+        };
         s.search.query.clone_from(&query);
         s.search.pending = true;
         s.search_generation = s.search_generation.wrapping_add(1);
         let generation = s.search_generation;
         let book = s.meta.id;
-        let engine = app(cx).engine.as_ref().unwrap().clone();
+
         let task = cx.spawn(async move |_, cx| {
             if debounce {
                 cx.background_executor()
@@ -362,9 +421,10 @@ impl WorkspaceWindow {
                     let mut go = None;
                     let more = match result {
                         Ok(Ok(batch)) => {
+                            let received = !batch.hits.is_empty();
                             s.search.hits.extend(batch.hits);
                             s.search.excerpts.extend(batch.excerpts);
-                            if first && jump == Some(false) {
+                            if received && first && jump == Some(false) {
                                 go = Some(0);
                             }
                             true
@@ -374,7 +434,7 @@ impl WorkspaceWindow {
                             if let Ok(Err(_)) = err {
                                 s.error = Some(tr("搜索失败，请重新打开文档").into());
                             } else if !first && jump == Some(true) {
-                                go = Some(s.search.hits.len() - 1);
+                                go = s.search.hits.len().checked_sub(1);
                             }
                             false
                         }
@@ -391,7 +451,9 @@ impl WorkspaceWindow {
                 }
             }
         });
-        edit(cx, id).search.task = Some(task);
+        if let Some(s) = tab_mut(cx, id).pdf_mut() {
+            s.search.task = Some(task);
+        }
     }
 }
 
@@ -412,7 +474,11 @@ fn hit_row(e: &TabEntry, i: usize) -> Option<(String, String)> {
     if let Some(s) = e.pdf() {
         let hit = s.search.hits.get(i)?;
         let start = s.search.hits.partition_point(|h| h.page < hit.page);
-        let position = trf!("第 {} 页 · 第 {} 处", hit.page + 1, i - start + 1);
+        let position = trf!(
+            "第 {} 页 · 第 {} 处",
+            hit.page.saturating_add(1),
+            i.saturating_sub(start) + 1
+        );
         let snippet = s
             .search
             .excerpts
@@ -426,7 +492,11 @@ fn hit_row(e: &TabEntry, i: usize) -> Option<(String, String)> {
         let start = s.flow.hits.partition_point(|h| h.line < hit.line);
         let f = s.file.borrow();
         let text = f.display(s.mode).text();
-        let position = trf!("第 {} 行 · 第 {} 处", hit.line + 1, i - start + 1);
+        let position = trf!(
+            "第 {} 行 · 第 {} 处",
+            hit.line.saturating_add(1),
+            i.saturating_sub(start) + 1
+        );
         Some((position, excerpt(text, hit.range.start)))
     }
 }
@@ -733,10 +803,92 @@ pub fn drag_list(id: TabId, p: Point<Pixels>, offset: f32, cx: &App) {
 mod tests {
     use super::*;
     #[test]
+    fn non_document_and_stale_ranges_are_harmless() {
+        let mut entry = TabEntry {
+            owner: 1u64.into(),
+            tree: None,
+            content: TabContent::Home,
+        };
+        assert!(entry.pane().is_none());
+        assert_eq!(entry.results(), (0, 0, false));
+        entry.reveal_hit(0);
+        assert_eq!(hit_bounds("中📚", 1..4), (0, 7));
+        // 模拟过期的反向命中范围，不将它用作迭代器。
+        let stale = Range {
+            start: usize::MAX,
+            end: 1,
+        };
+        assert_eq!(hit_bounds("中📚", stale), (7, 7));
+        assert_eq!(hit_offset(100, 0, px(20.)).offset_in_item, px(0.));
+        assert_eq!(hit_offset(100, 3, px(0.)).item_ix, 2);
+        assert_eq!(hit_offset(100, 3, px(0.)).offset_in_item, px(0.));
+    }
+    #[test]
     fn excerpts_bound_long_lines_and_keep_unicode() {
         let text = format!("{}📚\n搜索{}", "前".repeat(1200), "尾".repeat(3000));
         let snippet = excerpt(&text, text.find("搜索").unwrap());
         assert!(snippet.contains("📚 搜索"));
         assert!(snippet.chars().count() <= 42);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需独立 Windows GPUI 消息循环"]
+fn find_multiview_roundtrip() -> anyhow::Result<()> {
+    use crate::test_input::{draw, shortcut};
+    use anyhow::ensure;
+    crate::window::native_tests::run(async |reader, cx| {
+        let dir = tempfile::tempdir()?;
+        for (name, data) in [
+            ("plain.txt", "目标📚\r\n重复目标📚"),
+            (
+                "note.md",
+                "# 目标📚\n\n|标题|\n|---|\n|目标📚|\n\n~~~rust\n目标📚\n~~~",
+            ),
+            ("tree.json", r#"{"a":"目标📚","b":["目标📚"]}"#),
+            ("table.csv", "名称,值\n甲,目标📚\n乙,目标📚"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data)?;
+            let file = std::rc::Rc::new(std::cell::RefCell::new(TextFile::load(Some(path))?));
+            let (id, handle) = reader.update(cx, |v, w, cx| {
+                v.add_text(file, true, false, None, w, cx);
+                (v.nav.reading().unwrap(), w.window_handle())
+            })?;
+            handle.update(cx, |_, w, cx| {
+                draw(w, cx);
+                shortcut(w, cx, "ctrl-f");
+                draw(w, cx);
+            })?;
+            reader.update(cx, |v, _, cx| {
+                v.field.set("目标📚");
+                v.search(false, cx);
+            })?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while reader.update(cx, |_, _, cx| tab(cx, id).results().2)? {
+                ensure!(Instant::now() < deadline, "等待查找 {name}");
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+            let (_, n, _) = reader.update(cx, |_, _, cx| tab(cx, id).results())?;
+            ensure!(n >= 2, "{name}: {n}");
+            for i in 0..=n {
+                handle.update(cx, |_, w, cx| {
+                    if i > 0 {
+                        shortcut(w, cx, "enter");
+                    }
+                    draw(w, cx);
+                    draw(w, cx);
+                })?;
+                ensure!(
+                    reader.update(cx, |_, _, cx| tab(cx, id).results().0 == i % n)?,
+                    "定位 {name} 结果 {i}"
+                );
+            }
+            handle.update(cx, |_, w, cx| shortcut(w, cx, "escape"))?;
+        }
+        Ok(())
+    })
 }

@@ -683,3 +683,124 @@ fn theme_directory_merges_by_id_and_color_without_resurrecting_deletions() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn obsidian_upgrade_once_even_for_non_default_and_new_profiles() -> Result<()> {
+    for id in [
+        "paper",
+        "sepia",
+        "midnight",
+        "obsidian",
+        "custom:x",
+        "matcha-paper",
+        "unknown",
+        "",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.toml");
+        let mut src = "workspace_schema=2\nfollow_system_theme=true\nfuture=42\n".to_string();
+        if !id.is_empty() {
+            src.push_str(&format!("theme_id='{id}'"));
+        }
+        fs::write(&path, &src)?;
+        let before = AppConfig::read_only(&path)?;
+        assert!(!before.obsidian_default_migrated);
+        let mut a = AppConfig::load(&path)?;
+        assert!(a.obsidian_default_migrated && a.follow_system_theme);
+        assert_eq!(a.dark_mode, before.dark_mode);
+        assert_eq!(
+            a.theme_id,
+            if matches!(id, "paper" | "") {
+                DEFAULT_THEME_ID
+            } else {
+                id
+            }
+        );
+        assert_eq!(a, AppConfig::load(&path)?);
+        assert!(fs::read_to_string(&path)?.contains("future"));
+        a.theme_id = "paper".into();
+        a.save(&path)?;
+        assert_eq!(AppConfig::load(&path)?.theme_id, "paper");
+        assert_eq!(fs::read_dir(dir.path().join("backups"))?.count(), 1);
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let mut a = AppConfig::load(&path)?;
+    a.theme_id = "paper".into();
+    a.save(&path)?;
+    assert_eq!(AppConfig::load(&path)?.theme_id, "paper");
+    Ok(())
+}
+
+#[test]
+fn obsidian_sparse_appearance_and_locked_concurrent_upgrade() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let src = "workspace_schema=2\ntheme_id='sepia'\ndark_mode=true\n[[workspaces]]\nid='1'\nname='old'\npaths=[]\nfuture=7\n[workspaces.overrides]\ntheme_id='paper'\n[[workspaces]]\nid='2'\nname='new'\npaths=[]\nindependent_appearance=true\n[workspaces.overrides]\ntheme_id='paper'";
+    fs::write(&path, src)?;
+    let other = path.clone();
+    let t = std::thread::spawn(move || AppConfig::load(&other));
+    let mut a = AppConfig::load(&path)?;
+    assert_eq!(a, t.join().unwrap()?);
+    assert_eq!(a.theme_id, "sepia");
+    assert_eq!(a.prefs(Some("old")).dark_mode, Some(false));
+    assert_eq!(a.prefs(Some("new")).dark_mode, Some(true));
+    assert!(!a.workspaces[1].overrides.fields.contains_key("dark_mode"));
+    for w in &a.workspaces {
+        assert_eq!(w.prefs.theme_id, DEFAULT_THEME_ID);
+    }
+    assert!(fs::read_to_string(&path)?.contains("future"));
+    let backups = fs::read_dir(dir.path().join("backups"))?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(backups.len(), 1);
+    assert_eq!(fs::read_to_string(backups[0].path())?, src);
+    a.set_leaf(Some("new"), "theme_id", "paper")?;
+    a.save(&path)?;
+    assert_eq!(AppConfig::load(&path)?.prefs(Some("new")).theme_id, "paper");
+    Ok(())
+}
+
+#[test]
+fn obsidian_legacy_inheritance_and_read_only_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.toml");
+    let src = "theme_id='paper'\n[[workspaces]]\nname='A'\npaths=[]\n[workspaces.prefs]\ntheme_id='paper'\n[[workspaces]]\nname='B'\npaths=[]\n[workspaces.prefs]\ntheme_id='obsidian'";
+    fs::write(&path, src)?;
+    fs::write(dir.path().join("backups"), "busy")?;
+    assert!(AppConfig::load(&path).is_err());
+    assert_eq!(fs::read_to_string(&path)?, src);
+    assert_eq!(AppConfig::read_only(&path)?.theme_id, "paper");
+    fs::remove_file(dir.path().join("backups"))?;
+    let a = AppConfig::load(&path)?;
+    assert!(!a.workspaces[0].overrides.fields.contains_key("theme_id"));
+    assert!(a.workspaces[1].overrides.fields.contains_key("theme_id"));
+    fs::write(&path, "broken=[")?;
+    assert!(AppConfig::read_only(&path).is_err());
+    assert!(AppConfig::load(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn zoom_survives_picture_only_reset() -> Result<()> {
+    let mut a = AppConfig::default();
+    a.add_workspace("W", vec![]);
+    for scope in [None, Some("W")] {
+        a.set_leaf(
+            scope,
+            "pictures.default_zoom_mode",
+            PictureZoomMode::FitWidth,
+        )?;
+        a.set_leaf(
+            scope,
+            "pictures.zoom_mode_scope",
+            PictureZoomScope::PerImage,
+        )?;
+        a.set_leaf(scope, "pictures.fit_margin", true)?;
+        a.reset_picture_only(scope)?;
+        let p = &a.prefs(scope).pictures;
+        assert_eq!(p.default_zoom_mode, PictureZoomMode::FitWidth);
+        assert_eq!(p.zoom_mode_scope, PictureZoomScope::PerImage);
+        assert!(!p.fit_margin);
+    }
+    assert_eq!(a.override_count(Some("W"), "pictures"), 2);
+    Ok(())
+}

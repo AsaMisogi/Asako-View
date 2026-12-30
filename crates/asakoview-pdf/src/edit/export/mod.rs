@@ -1,6 +1,6 @@
 //! 逐页制作，按页交还 worker；正文、ZIP 与媒体均写入同卷临时文件。
 //! 多页图片作为新目录一次发布。取消只丢弃本次任务拥有的临时文件。
-mod blocks;
+pub(crate) mod blocks;
 mod docx;
 
 use super::*;
@@ -109,6 +109,7 @@ impl<'a> Task<'a> {
         s: Arc<EditSnapshot>,
         opts: PdfExportOptions,
         cancel: Arc<AtomicBool>,
+        progress: Option<async_channel::Sender<(usize, usize)>>,
     ) -> Result<Option<Self>> {
         check(&cancel)?;
         let selected = selected(&s, &opts)?;
@@ -125,7 +126,13 @@ impl<'a> Task<'a> {
                 &selected,
                 opts.include_annotations,
                 &mut file,
-                &|| check(&cancel),
+                &|page| {
+                    check(&cancel)?;
+                    if let (Some(tx), Some(current)) = (&progress, page) {
+                        let _ = tx.force_send(current);
+                    }
+                    Ok(())
+                },
             )?;
             check(&cancel)?;
             save::publish(
@@ -190,10 +197,6 @@ impl<'a> Task<'a> {
     pub fn step(&mut self) -> Result<bool> {
         check(&self.cancel)?;
         let i = self.selected[self.at];
-        let slot = &self.s.pages[i];
-        let src = self.s.source(slot)?;
-        pages::check_asset(src)?;
-        let changes = self.s.changes.get(&slot.id);
         let marks: Vec<_> = self
             .marks
             .get(&i)
@@ -201,45 +204,19 @@ impl<'a> Task<'a> {
             .flatten()
             .map(|&i| &self.s.marks[i])
             .collect();
-        let mirror = has_layer(&self.s, slot)? || !marks.is_empty();
-        let temporary;
-        let (doc, index) = if let PageSource::Original { index } = src
-            && changes.is_none()
-            && !mirror
-            && slot.turn == Rotation::R0
-        {
-            (&self.doc, *index)
-        } else {
-            temporary = single(self.pdfium, &self.path, &self.s, slot)?;
-            (&temporary.0, temporary.1)
-        };
-        let b = self.pdfium.bindings();
-        let raw = doc_handle(doc);
-        // 新建图片页、空白页没有外部 PDF 权限字典，不能把 0 当成用户拒绝提取。
-        if matches!(src, PageSource::ImportedPdf { .. }) {
-            ensure!(
-                unsafe { b.FPDF_GetDocPermissions(raw) } & 16 != 0,
-                "源页禁止提取"
-            );
-        }
-        let page = doc.pages().get(index.try_into()?)?;
-        let mut fonts = font::Fonts::new(b, raw, changes.into_iter());
-        if let Some(changes) = changes {
-            apply::apply(raw, &page, slot.id, changes, &mut fonts)?;
-        }
-        rotate(&page, slot.turn)?;
-        if mirror {
-            save::replace_marks(
-                b,
-                b.get_handle_from_page(&page),
-                &self.s.original_layer.prefix(),
-                &marks,
-            )?;
-        }
-        check(&self.cancel)?;
-        self.output
-            .write_page(&page, slot.id, &self.opts, self.at, &marks, &self.cancel)?;
-        pages::check_asset(src)?;
+        with_page(
+            self.pdfium,
+            &self.path,
+            &self.doc,
+            &self.s,
+            i,
+            &marks,
+            |page, id| {
+                check(&self.cancel)?;
+                self.output
+                    .write_page(page, id, &self.opts, self.at, &marks, &self.cancel)
+            },
+        )?;
         self.at += 1;
         Ok(self.at < self.selected.len())
     }
@@ -384,4 +361,95 @@ impl Output {
         }
         Ok(())
     }
+}
+
+/// 预览、旧导出与统一导出的外观必须一致。临时文档和子集字库活到消费完页面为止；
+/// PDFium 句柄绝不跨线程，向外只返回一带像素或语义块。
+fn with_page<'a, T>(
+    pdfium: &'a Pdfium,
+    path: &Path,
+    doc: &PdfDocument<'a>,
+    s: &EditSnapshot,
+    i: usize,
+    marks: &[&LocalMark],
+    consume: impl FnOnce(&PdfPage<'_>, PageId) -> Result<T>,
+) -> Result<T> {
+    ensure!(i < s.pages.len(), "导出页码越界");
+    let slot = &s.pages[i];
+    let src = s.source(slot)?;
+    pages::check_asset(src)?;
+    let changes = s.changes.get(&slot.id);
+    let mirror = has_layer(s, slot)? || !marks.is_empty();
+    let temporary;
+    let (doc, index) = if let PageSource::Original { index } = src
+        && changes.is_none()
+        && !mirror
+        && slot.turn == Rotation::R0
+    {
+        (doc, *index)
+    } else {
+        temporary = single(pdfium, path, s, slot)?;
+        (&temporary.0, temporary.1)
+    };
+    let b = pdfium.bindings();
+    let raw = doc_handle(doc);
+    // 新建图片页、空白页没有外部 PDF 权限字典，不能把 0 当成用户拒绝提取。
+    if matches!(src, PageSource::ImportedPdf { .. }) {
+        ensure!(
+            unsafe { b.FPDF_GetDocPermissions(raw) } & 16 != 0,
+            "源页禁止提取"
+        );
+    }
+    let page = doc.pages().get(index.try_into()?)?;
+    let mut fonts = font::Fonts::new(b, raw, changes.into_iter());
+    if let Some(changes) = changes {
+        apply::apply(raw, &page, slot.id, changes, &mut fonts)?;
+    }
+    rotate(&page, slot.turn)?;
+    if mirror {
+        save::replace_marks(
+            b,
+            b.get_handle_from_page(&page),
+            &s.original_layer.prefix(),
+            marks,
+        )?;
+    }
+
+    let out = consume(&page, slot.id)?;
+    pages::check_asset(src)?;
+    Ok(out)
+}
+
+pub enum Request {
+    Band(Region),
+    Text,
+    Blocks(bool),
+}
+pub enum Part {
+    Pixels(Raster),
+    Text(String),
+    Blocks(Vec<Block>),
+}
+
+pub(crate) fn read<'a>(
+    pdfium: &'a Pdfium,
+    path: &Path,
+    doc: &PdfDocument<'a>,
+    s: &EditSnapshot,
+    i: usize,
+    annotations: bool,
+    req: Request,
+) -> Result<Part> {
+    let marks: Vec<_> = s
+        .marks
+        .iter()
+        .filter(|m| annotations && m.annotation.page == i)
+        .collect();
+    with_page(pdfium, path, doc, s, i, &marks, |page, id| {
+        Ok(match req {
+            Request::Band(r) => Part::Pixels(renderer::region(page, r)?),
+            Request::Text => Part::Text(page.text()?.all()),
+            Request::Blocks(images) => Part::Blocks(blocks::reflow(page, id, images)?),
+        })
+    })
 }

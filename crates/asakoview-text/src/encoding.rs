@@ -58,7 +58,7 @@ impl TextEncoding {
             Windows1252 => "Windows-1252",
         }
     }
-    fn codec(self) -> &'static encoding_rs::Encoding {
+    pub fn codec(self) -> &'static encoding_rs::Encoding {
         use TextEncoding::*;
         match self {
             Utf8 | Utf8Bom => UTF_8,

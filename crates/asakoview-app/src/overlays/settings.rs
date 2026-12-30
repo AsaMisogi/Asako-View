@@ -716,7 +716,7 @@ impl WorkspaceWindow {
             .child(caption(
                 t,
                 match c.ebook_engine {
-                    Auto => tr("打开新书时优先用 Calibre，未安装时用原生引擎。"),
+                    Auto => tr("流式电子书优先用原生引擎，有分页批注的书继续用分页版。"),
                     Native => tr("无需安装，正文随窗口重排。支持目录、插图和全文查找。"),
                     Calibre => tr("固定分页，支持手绘和高亮。首次排版需要 Calibre。"),
                 },
@@ -789,12 +789,14 @@ impl WorkspaceWindow {
                         )),
                     )
                     .child(divider(t))
+                    .child(caption(t,tr("阅读与缩放")))
                     .child(setting(tr("默认阅读字号")).child(self.stepper(
                         live,
                         Cmd::DefaultSize,
                         format!("{:.0} px", c.content_font_size),
                         cx,
-                    ))),
+                    )))
+                    .child(self.document_zoom_settings(live,cx)),
             )
             .child(self.margins(live, viewport, cx))
             .child(self.brush_settings(live, cx))
@@ -1230,7 +1232,9 @@ impl WorkspaceWindow {
         let a = state(cx);
         let scope = a.routing.scope(self.entity_id);
         let previous = a.config.clone();
-        let result = if let Some(section) = section {
+        let result = if section == Some("pictures") {
+            a.config.reset_picture_only(scope)
+        } else if let Some(section) = section {
             a.config.revert_section(scope, section)
         } else {
             a.config.revert_all_overrides(scope)

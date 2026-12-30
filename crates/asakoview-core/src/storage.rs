@@ -81,14 +81,15 @@ pub(crate) fn lock_data(root: &Path) -> Result<File> {
 
 /// 调用方持有数据锁。先完整同步原始字节，再原子发布；多次导入旧备份时
 /// 不覆盖用户已有的迁移前文件，也不把包含私人路径的副本放进扩展目录。
-pub(crate) fn backup_settings(path: &Path, source: &str) -> Result<()> {
+pub(crate) fn backup_settings(path: &Path, source: &str, workspace: bool) -> Result<()> {
     let dir = path.with_file_name("backups");
     fs::create_dir_all(&dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     temp.write_all(source.as_bytes())?;
     temp.as_file().sync_all()?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    temp.persist_noclobber(dir.join(format!("settings.pre-v2-{ts}.toml")))?;
+    let upgrade = if workspace { "v2" } else { "obsidian" };
+    temp.persist_noclobber(dir.join(format!("settings.pre-{upgrade}-{ts}.toml")))?;
     Ok(())
 }
 

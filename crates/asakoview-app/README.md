@@ -27,6 +27,15 @@ cargo build --release -p asakoview-app
 
 EPUB / KEPUB、FB2 和未加密的 PalmDOC / MOBI / AZW / AZW3 / PRC 可直接用原生引擎阅读。默认在检测到 Calibre 后优先使用固定版面。在“设置 → 阅读与编辑”或“设置 → 组件”可修改新开书籍的偏好；书内工具栏只切换当前标签。两种引擎分别记忆流式位置和固定页码。HUFF/CDIC 压缩请用 Calibre，受 DRM 保护的书请使用授权阅读器。
 
+## 另存为与导出
+
+从左上角文件菜单或命令面板进入。**另存为…**（Ctrl+Shift+S）保留原格式或当前编辑成果；**导出…** 创建新文件，继续在原标签中阅读、编辑和撤销。导出不会把未保存的修改标为已保存。
+
+- 编辑普通文本、代码、Markdown、Word 或 Excel 时，另存成功后继续编辑新路径。想完整保留工作簿的公式和样式，请使用另存为；导出表格以当前单元格值为准。
+- 阅读图片、流式书和未修改的 PDF 时，另存按原字节复制。PDF 有批注变化时会写入副本；编辑器输出当前编辑结果。分页书、漫画和演示稿可以复制原件，也可以把当前版式与批注另存为 PDF。试读片段可在完整原件与当前片段 TXT 之间选择。
+- 需要搜索和复制文字时选可编辑 PDF 或原版 PDF。纯图片 PDF 只保存外观；扫描页和照片不会自动识别文字。Word 和 PowerPoint 可以保留整页外观，或从已有文字重排出可编辑内容。
+- 范围留空表示全部，也可输入 `1-3,5`。逐页图片和多表 CSV 会建立同名新目录；Markdown 可将本地图片放入同级 `.assets` 目录。请使用新名称，避免与已有文件或目录冲突。底部任务条可以取消导出、修改选项重试或打开结果。
+
 ## 维护界面和系统集成
 
 - 新界面文案在 `locales.tsv` 同一行提供简中、繁中、英文、日文，静态文本用 `tr("…")`，动态文本用 `trf!("…{name}", [name])`。构建脚本按四列生成映射并检查占位符。用户数据和外部插件清单不要拿来做翻译键。
@@ -37,6 +46,8 @@ EPUB / KEPUB、FB2 和未加密的 PalmDOC / MOBI / AZW / AZW3 / PRC 可直接�
 
 ```powershell
 cargo test --workspace
+# 单独启动隔离的 GPUI 窗口，验证文件菜单、输入法、快捷键拦截、后台导出与草稿状态
+cargo test -p asakoview-app export_panel_native -- --ignored
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```

@@ -128,6 +128,13 @@ impl WorkspaceWindow {
             && !self.nav.tabs.contains(&id)
     }
     fn bar_slot(&self, p: Point<Pixels>, bundle: bool) -> Option<(Placement, Option<usize>)> {
+        if self.strip.vertical
+            && self.strip.view.w > 44.
+            && !self.searches.query(SearchTarget::Tabs).is_empty()
+            && p.x <= px(self.strip.view.w)
+        {
+            return None;
+        }
         if let Some(split) = &self.split {
             if self.frame.bare {
                 return None;

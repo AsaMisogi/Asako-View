@@ -397,6 +397,7 @@ pub(crate) fn resolve_theme<'a>(a: &'a AppState, p: &WindowPrefs) -> ResolvedThe
                         .find(|t| t.origin != Origin::Plugin && t.id == *id)
                 })
             })
+            .or_else(|| list.iter().find(|t| t.id == config::DEFAULT_THEME_ID))
             .unwrap_or(&list[0]);
         let dark = if p.follow_system_theme {
             matches!(

@@ -70,7 +70,7 @@ impl Layer {
             LayerKind::Bitmap(b) => self.raster.pixel_alpha(x, y, b.pixel(x, y)) != 0,
             LayerKind::Effect(e) => mul(e.mask.coverage(x, y), self.raster.keep(x, y)) != 0,
             LayerKind::Shape(s) => {
-                self.raster.keep(x, y) != 0 && compose::object_hit(s, p, tolerance)
+                self.raster.keep(x, y) != 0 && compose::object_hit(self, s, p, tolerance)
             }
             LayerKind::Text(t) => {
                 !t.text.is_empty()

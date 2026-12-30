@@ -1,23 +1,52 @@
 //! 只缓存视口附近的合成块。缩小时按二倍级选档，放大一律复用原像素级。
-//! 每个块至多一个飞行任务。连续笔迹只置 dirty 位，不反复取消同一个块造成饥饿。
+//! 内容版本与可见帧分开：同一笔里 revision 不变，不能用历史号判断结果是否仍有效。
 use super::*;
-use compose::{PixelRect, TILE};
+use compose::PixelRect;
 use engine::raster::{BLOCK, TileKey};
 use geometry::CanvasTransform;
+
+const TILE: u32 = 384;
+pub(super) fn grid() -> engine::TileGrid {
+    engine::TileGrid::new(TILE, 2).unwrap()
+}
 
 #[derive(Default)]
 struct Slot {
     image: Option<Image>,
-    // 丢弃强票据即取消，后台不持有编辑器、窗口或 UI 锁。
-    ticket: Option<Arc<()>>,
-    dirty: bool,
+    want: u64,
+    presented: u64,
+    inflight: Option<(u64, Arc<()>)>,
+    // 原子组成员的下一版永远先放在后台。尚未上传 GPU 的纹理可直接丢弃。
+    staged: Option<Image>,
+    grouped: bool,
     failed: bool,
     seen: u64,
 }
 impl Slot {
-    fn touch(&mut self) {
-        self.dirty = true;
+    fn touch(&mut self, epoch: u64, group: bool) {
+        self.want = epoch;
+        self.grouped |= group;
+        self.staged = None;
         self.failed = false;
+    }
+    fn stale(&self) -> bool {
+        self.image.is_none() || self.presented != self.want
+    }
+    fn land(&mut self, epoch: u64, token: &std::sync::Weak<()>) -> bool {
+        if !self
+            .inflight
+            .as_ref()
+            .is_some_and(|(n, t)| *n == epoch && token.ptr_eq(&Arc::downgrade(t)))
+        {
+            return false;
+        }
+        self.inflight = None;
+        self.want == epoch
+    }
+    fn install(&mut self, image: Image) -> Option<Image> {
+        self.presented = self.want;
+        self.grouped = false;
+        self.image.replace(image)
     }
 }
 
@@ -66,12 +95,22 @@ pub(super) struct Cache {
     dims: Dimensions,
     transform: Option<CanvasTransform>,
     frame: u64,
+    pub(super) epoch: u64,
+    pub(super) proxy: Option<transform::Scene>,
+    pub(super) retired: Vec<Image>,
+    atomic: bool,
+    slider_job: Option<Arc<()>>,
+    slider_shown: Option<u64>,
     clear: bool,
     pub ready: bool,
 }
 
 impl Cache {
-    pub fn release(self, cx: &mut App) {
+    pub fn release(mut self, cx: &mut App) {
+        self.drop_proxy();
+        for i in self.retired {
+            cx.drop_image(i, None);
+        }
         if let Some(bg) = self.backdrop {
             for (_, i) in bg.blocks {
                 cx.drop_image(i, None);
@@ -81,30 +120,71 @@ impl Cache {
             cx.drop_image(i, None);
         }
     }
+    pub(super) fn drop_proxy(&mut self) {
+        if let Some(scene) = self.proxy.take() {
+            scene.retire(&mut self.retired)
+        }
+    }
+    pub(super) fn cancel_slider(&mut self) {
+        self.slider_job = None;
+        self.slider_shown = None;
+        self.drop_proxy();
+    }
     pub fn invalidate(&mut self) {
+        self.epoch += 1;
+        self.drop_proxy();
+        self.slider_job = None;
+        self.slider_shown = None;
         self.clear = true;
         self.ready = false;
     }
     fn all(&mut self) {
         self.ready = false;
         for v in self.slots.values_mut() {
-            v.touch();
+            v.touch(self.epoch, self.atomic);
         }
     }
     pub fn stroke(&mut self, d: &EditDocument, id: LayerId, keys: &[TileKey]) {
         if self.slots.is_empty() || keys.is_empty() {
             return;
         }
-        let Ok(regions) = compose::dirty_tiles(d, id, keys, self.scale) else {
+        let Ok(regions) = grid().dirty_tiles(d, id, keys, self.scale) else {
             self.all();
             return;
         };
         self.regions(regions);
     }
+    pub fn span_regions(
+        scale: f64,
+        d: &EditDocument,
+        id: LayerId,
+        spans: &[engine::raster::Span],
+    ) -> Result<Vec<PixelRect>> {
+        if spans.is_empty() {
+            return Ok(vec![]);
+        }
+        // 仅投影本段实际改变的行带；同一稀疏块合成一个紧框，不把整块误当笔尖。
+        let mut blocks: HashMap<TileKey, Area> = HashMap::default();
+        for span in spans {
+            blocks
+                .entry(span.key)
+                .and_modify(|r: &mut Area| *r = transform::union(*r, span.rect()))
+                .or_insert(span.rect());
+        }
+        let index = d
+            .layers()
+            .iter()
+            .position(|l| l.id() == id)
+            .context(tr("请先选择图层"))?;
+        grid().dirty_regions(d, blocks.into_values().map(|r| (index, r)), scale)
+    }
     pub fn regions(&mut self, regions: Vec<PixelRect>) {
+        if !self.atomic {
+            self.epoch += 1;
+        }
         for r in regions {
             if let Some(v) = self.slots.get_mut(&(r.x, r.y)) {
-                v.touch();
+                v.touch(self.epoch, self.atomic);
                 self.ready = false;
             }
         }
@@ -133,6 +213,15 @@ impl Cache {
         self.stroke(d, l.id(), &keys)
     }
     pub fn changed(&mut self, old: Option<&EditDocument>, new: &EditDocument) {
+        self.epoch += 1;
+        if self.slider_shown.is_none() {
+            self.drop_proxy();
+        }
+        self.atomic = true;
+        self.diff(old, new);
+        self.atomic = false;
+    }
+    fn diff(&mut self, old: Option<&EditDocument>, new: &EditDocument) {
         let Some(old) = old else {
             self.invalidate();
             return;
@@ -172,10 +261,57 @@ impl Cache {
             }
         }
     }
-    fn rect(&self, (x, y): TileKey) -> PixelRect {
-        (x, y, TILE.min(self.dims.0 - x), TILE.min(self.dims.1 - y)).into()
+    // 新旧足迹与依赖块共享屏障。跳过中间姿态时保留尚未发布的旧足迹；
+    // 视口外旧块不能在平移回来时突然复活，故在换组时回收它们。
+    fn publish(&mut self, drops: &mut Vec<Image>) {
+        if self
+            .slots
+            .values()
+            .any(|s| s.grouped && s.seen == self.frame && s.staged.is_none())
+        {
+            return;
+        }
+        for s in self.slots.values_mut().filter(|s| s.grouped) {
+            if let Some(img) = s.staged.take() {
+                drops.extend(s.install(img));
+            } else {
+                drops.extend(s.image.take());
+                s.grouped = false;
+            }
+        }
+    }
+    fn tile(&self, (x, y): TileKey) -> engine::GridTile {
+        grid().tile(self.dims, (x / TILE, y / TILE)).unwrap()
     }
     pub fn paint(&self, s: &Stage, nearest: bool, w: &mut Window, preview: Option<&Image>) {
+        if let Some(proxy) = &self.proxy {
+            if let Some(area) = proxy.patch {
+                // 先挖掉原位置再画代理；底图若有透明洞，不能靠覆盖一张透明纹理来“清空”。
+                let b = s.box_at(area);
+                let frame = s.frame;
+                let (tl, br) = (frame.origin, frame.bottom_right());
+                for (a, z) in [
+                    (tl, point(br.x, b.top())),
+                    (point(tl.x, b.bottom()), br),
+                    (point(tl.x, b.top()), point(b.left(), b.bottom())),
+                    (point(b.right(), b.top()), point(br.x, b.bottom())),
+                ] {
+                    if z.x > a.x && z.y > a.y {
+                        w.with_content_mask(
+                            Some(gpui::ContentMask {
+                                bounds: Bounds::from_corners(a, z),
+                            }),
+                            |w| self.paint_base(s, nearest, w, None),
+                        );
+                    }
+                }
+            }
+            proxy.paint(s, w);
+            return;
+        }
+        self.paint_base(s, nearest, w, preview);
+    }
+    fn paint_base(&self, s: &Stage, nearest: bool, w: &mut Window, preview: Option<&Image>) {
         if let Some(bg) = &self.backdrop {
             // 全幅交接避免已旋转的半透明图层与旧帧叠印。
             bg.paint(s, w);
@@ -197,7 +333,8 @@ impl Cache {
             if v.seen != self.frame {
                 continue;
             }
-            let r = self.rect(key);
+            let tile = self.tile(key);
+            let r = tile.content;
             let at = |x, y| {
                 s.frame.origin
                     + point(
@@ -207,7 +344,12 @@ impl Cache {
             };
             let b = Bounds::from_corners(at(r.x, r.y), at(r.x + r.w, r.y + r.h));
             if let Some(tex) = &v.image {
-                draw(w, b, tex, nearest && s.zoom >= 1.);
+                // 在带护边的样本上插值，仅显示内容区，防止非整数倍率出现亮缝。
+                let a = tile.sample;
+                let full = Bounds::from_corners(at(a.x, a.y), at(a.x + a.w, a.y + a.h));
+                w.with_content_mask(Some(gpui::ContentMask { bounds: b }), |w| {
+                    draw(w, full, tex, nearest && s.zoom >= 1.)
+                });
             } else if let Some(tex) = preview {
                 // 仅在缺块区域画概览，已就绪的透明块底下不能垫原图。
                 w.with_content_mask(Some(gpui::ContentMask { bounds: b }), |w| {
@@ -252,13 +394,16 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
     };
     let cache = &mut e.tiles;
     let was_ready = cache.ready;
-    let mut drops = vec![];
+    let mut drops = std::mem::take(&mut cache.retired);
     let geometry_changed = cache.dims != dims
         || cache.scale != scale
         || cache
             .transform
             .is_some_and(|m| m.forward.0 != transform.forward.0);
     if cache.clear || geometry_changed {
+        cache.drop_proxy();
+        cache.slider_job = None;
+        cache.slider_shown = None;
         if !cache.clear
             && cache.backdrop.is_none()
             && let Some(old) = cache.transform
@@ -321,15 +466,21 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
     let (x, y) = coord(r.origin, false);
     let (u, v) = coord(r.bottom_right(), true);
     let mut todo = vec![];
+    // 平移中途进入视口的新块也必须等本组，一起切换到同一份文档。
+    let grouped = cache.slots.values().any(|slot| slot.grouped);
     cache.ready = true;
     for j in y / TILE..v.min(dims.1).div_ceil(TILE) {
         for i in x / TILE..u.min(dims.0).div_ceil(TILE) {
             let key = (i * TILE, j * TILE);
-            let slot = cache.slots.entry(key).or_default();
+            let slot = cache.slots.entry(key).or_insert_with(|| Slot {
+                want: cache.epoch,
+                grouped,
+                ..Default::default()
+            });
             slot.seen = frame;
-            if slot.image.is_none() || slot.dirty || slot.ticket.is_some() {
+            if slot.stale() {
                 cache.ready = false;
-                if slot.ticket.is_none() && !slot.failed {
+                if slot.inflight.is_none() && slot.staged.is_none() && !slot.failed {
                     todo.push(key);
                 }
             }
@@ -340,16 +491,14 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
     let mut running = 0;
     for (&key, v) in cache.slots.iter_mut() {
         if v.seen != frame {
-            if v.ticket.take().is_some() {
-                v.touch()
-            }
+            v.inflight = None;
             old.push((v.seen, key));
-        } else if v.ticket.is_some() {
+        } else if v.inflight.is_some() {
             running += 1;
         }
     }
     old.sort_unstable();
-    let keep = 24.max(cache.slots.len() - old.len());
+    let keep = 64.max(cache.slots.len() - old.len());
     for (_, key) in old.into_iter().take(cache.slots.len().saturating_sub(keep)) {
         if let Some(tex) = cache.slots.remove(&key).and_then(|v| v.image) {
             drops.push(tex)
@@ -366,16 +515,40 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
             .abs_diff(focus.0)
             .saturating_add((y + TILE / 2).abs_diff(focus.1))
     });
+    cache.publish(&mut drops);
+    cache.ready = cache.slots.values().all(|s| s.seen != frame || !s.stale());
+    if cache.ready && e.motion.is_none() && e.slider.is_none() {
+        cache.drop_proxy();
+        drops.append(&mut cache.retired);
+    }
+    // 全局调色时，不能每帧作废所有精确块，否则长拖永远看不到一帧新颜色。
+    // 独立预览只保留一个运行请求，完成后再取最新快照；松手废弃预览请求，交回精确组。
+    let adjusting = e.slider.is_some_and(Param::layer) && e.draft.is_some();
+    let mut preview_job = None;
+    if adjusting {
+        todo.clear();
+        if cache.slider_job.is_none() && cache.slider_shown != Some(cache.epoch) {
+            let token = Arc::new(());
+            preview_job = Some((
+                Arc::downgrade(&token),
+                cache.epoch,
+                Area::between(s.canvas(r.origin), s.canvas(r.bottom_right())),
+            ));
+            cache.slider_job = Some(token);
+        }
+    } else {
+        cache.slider_job = None;
+        cache.slider_shown = None;
+    }
     let mut jobs = vec![];
-    for key in todo.into_iter().take(3usize.saturating_sub(running)) {
-        let region = cache.rect(key);
+    for key in todo.into_iter().take(6usize.saturating_sub(running)) {
+        let region = cache.tile(key).sample;
         let slot = cache.slots.get_mut(&key).unwrap();
         let ticket = Arc::new(());
-        jobs.push((key, region, Arc::downgrade(&ticket)));
-        slot.ticket = Some(ticket);
-        slot.dirty = false;
+        jobs.push((key, region, slot.want, Arc::downgrade(&ticket)));
+        slot.inflight = Some((slot.want, ticket));
     }
-    if (cache.ready || cache.slots.values().any(|s| s.failed))
+    if cache.ready
         && let Some(bg) = cache.backdrop.take()
     {
         drops.extend(bg.blocks.into_iter().map(|(_, img)| img));
@@ -387,7 +560,43 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
     if update {
         cx.notify(tab(cx, id).owner);
     }
-    for (key, region, token) in jobs {
+    if let Some((token, epoch, area)) = preview_job {
+        let d = doc.clone();
+        let src = source.clone();
+        let live = token.clone();
+        let job = cx.background_spawn(async move {
+            transform::Scene::merged(
+                &d,
+                &src,
+                area,
+                scale.min(1024. / area.w.max(area.h)),
+                &|| live.strong_count() > 0,
+            )
+        });
+        cx.spawn(async move |cx| {
+            let result = job.await;
+            cx.update(|cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                let e = &mut pic_mut(cx, id).editor;
+                e.tiles.slider_job = None;
+                if e.slider.is_some_and(Param::layer) {
+                    e.tiles.slider_shown = Some(epoch);
+                    match result {
+                        Ok(scene) => {
+                            e.tiles.drop_proxy();
+                            e.tiles.proxy = Some(scene);
+                        }
+                        Err(err) => e.notice = diagnostics::reason(&err),
+                    }
+                    cx.notify(tab(cx, id).owner);
+                }
+            });
+        })
+        .detach();
+    }
+    for (key, region, epoch, token) in jobs {
         let doc = doc.clone();
         let source = source.clone();
         let active = token.clone();
@@ -405,10 +614,15 @@ pub(super) fn schedule(id: TabId, view: Bounds<Pixels>, dpi: f32, cx: &mut App) 
                 let Some(slot) = e.tiles.slots.get_mut(&key) else {
                     return;
                 };
-                slot.ticket = None;
+                if !slot.land(epoch, &token) {
+                    // 只腾出自己的在途位。最新 want 在下次 prepaint 自动重派。
+                    cx.notify(tab(cx, id).owner);
+                    return;
+                }
                 match result {
+                    Ok(tex) if slot.grouped => slot.staged = Some(tex),
                     Ok(tex) => {
-                        if let Some(old) = slot.image.replace(tex) {
+                        if let Some(old) = slot.install(tex) {
                             cx.drop_image(old, None);
                         }
                     }
@@ -433,13 +647,13 @@ fn stroke_marks_only_intersecting_visible_blocks() {
         scale: 1.,
         ..Default::default()
     };
-    for i in 0..3 {
+    for i in 0..6 {
         cache.slots.insert((i * TILE, 0), Slot::default());
     }
     cache.stroke(&d, id, &[(4, 0)]);
     assert_eq!(
-        [0, 1, 2].map(|i| cache.slots[&(i * TILE, 0)].dirty),
-        [false, true, false]
+        [0, 1, 2, 3, 4, 5].map(|i| cache.slots[&(i * TILE, 0)].want != 0),
+        [false, false, true, true, false, false]
     );
     // 解除背景锁，擦一小点再撤销；其余两个屏幕块必须一直可复用。
     use engine::raster::{Brush, LiveStroke};
@@ -451,12 +665,63 @@ fn stroke_marks_only_intersecting_visible_blocks() {
     live.commit(&mut after, bg, None).unwrap();
     for (a, b) in [(&d, &after), (&after, &d)] {
         for s in cache.slots.values_mut() {
-            s.dirty = false;
+            s.want = 0;
         }
         cache.changed(Some(a), b);
         assert_eq!(
-            [0, 1, 2].map(|i| cache.slots[&(i * TILE, 0)].dirty),
-            [false, true, false]
+            [0, 1, 2, 3, 4, 5].map(|i| cache.slots[&(i * TILE, 0)].want != 0),
+            [false, false, true, true, false, false]
         );
     }
+}
+
+#[test]
+fn old_ticket_cannot_publish_or_displace_a_new_job() {
+    let mut s = Slot::default();
+    let ticket = Arc::new(());
+    let old = Arc::downgrade(&ticket);
+    s.inflight = Some((3, ticket));
+    s.touch(4, true);
+    assert!(!s.land(3, &old) && s.inflight.is_none() && s.want == 4);
+    let next = Arc::new(());
+    let fresh = Arc::downgrade(&next);
+    s.inflight = Some((4, next));
+    assert!(!s.land(3, &old) && s.inflight.is_some());
+    assert!(s.land(4, &fresh));
+}
+#[test]
+fn crossing_tiles_never_shows_half_of_a_move() {
+    let mut cache = Cache::default();
+    let image = || raster::texture(RgbaImage::new(2, 2));
+    for i in 0..3 {
+        let mut slot = Slot {
+            image: Some(image()),
+            presented: 1,
+            ..Default::default()
+        };
+        slot.touch(2, true);
+        cache.slots.insert((i * TILE, 0), slot);
+    }
+    let mut drops = vec![];
+    cache.slots.get_mut(&(0, 0)).unwrap().staged = Some(image());
+    cache.publish(&mut drops);
+    assert!(cache.slots.values().all(|s| s.presented == 1));
+    // 第三块先收到中间位置，又被更新到终点。第一块仍须等待，不能先清空。
+    let c = cache.slots.get_mut(&(2 * TILE, 0)).unwrap();
+    c.staged = Some(image());
+    c.touch(3, true);
+    cache.slots.get_mut(&(TILE, 0)).unwrap().staged = Some(image());
+    cache.publish(&mut drops);
+    assert!(drops.is_empty());
+    cache.slots.get_mut(&(2 * TILE, 0)).unwrap().staged = Some(image());
+    cache.publish(&mut drops);
+    assert_eq!(drops.len(), 3);
+    assert!(
+        cache
+            .slots
+            .values()
+            .all(|s| s.presented == s.want && !s.grouped)
+    );
+    let tile = grid().tile((7680, 4320), (4, 4)).unwrap();
+    assert_eq!((tile.content.w, tile.sample.w), (384, 388));
 }

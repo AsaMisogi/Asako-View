@@ -15,7 +15,7 @@ pub(super) fn formats() -> [(PdfExportFormat, &'static str, &'static str); 7] {
         (Docx, "Word", "docx"),
     ]
 }
-fn ranges(input: &str, count: usize) -> Option<Vec<RangeInclusive<usize>>> {
+pub(crate) fn ranges(input: &str, count: usize) -> Option<Vec<RangeInclusive<usize>>> {
     let mut ranges = vec![];
     if input.trim().is_empty() {
         return Some(ranges);

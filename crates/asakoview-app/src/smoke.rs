@@ -574,6 +574,10 @@ fn check_picture_edges(
         "底边误吞平移"
     );
     release(w, cx, corner, 1);
+    ensure!(
+        tab(cx, id).picture_zoom_active(Cmd::Fit(false)),
+        "原地松手破坏适页模式"
+    );
     press(w, cx, corner, MouseButton::Right, 1);
     ensure!(
         matches!(root.read(cx).modal, Modal::Bars(_)),
@@ -1119,7 +1123,8 @@ pub fn image_run(w: &mut Window, cx: &mut Context<WorkspaceWindow>, ok: Rc<Cell<
                         }
                     }
                     #[cfg(windows)]
-                    50..=53 if available && !root.read(cx).frame.moving() => {
+                    50..=53 if available && !root.read(cx).frame.moving()
+                        && (stage!=52 || (root.read(cx).frame.paper_settled!=0 && !frame::tracking(w))) => {
                         if stage == 52 {
                             native_test.last_zoom = p.zoom_percent();
                         }

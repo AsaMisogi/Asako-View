@@ -155,7 +155,15 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let t = theme(cx);
         let folder = path.parent().unwrap_or(Path::new("")).display().to_string();
-        let title = filename(path);
+        let q = self.searches.query(SearchTarget::Home);
+        let title = if q.is_empty() {
+            filename(path)
+        } else {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
         let open = path.to_owned();
         let separate = open.clone();
         let remove = open.clone();
@@ -217,14 +225,22 @@ impl WorkspaceWindow {
                             .truncate()
                             .text_size(ui_size(14.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(title),
+                            .child(search_input::highlighted(
+                                title,
+                                self.searches.query(SearchTarget::Home),
+                                t,
+                            )),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(ui_size(12.))
                             .text_color(t.muted)
-                            .child(folder),
+                            .child(search_input::highlighted(
+                                folder,
+                                self.searches.query(SearchTarget::Home),
+                                t,
+                            )),
                     ),
             )
             .child(
@@ -619,6 +635,11 @@ impl WorkspaceWindow {
                     }))
             })));
         if recent_enabled {
+            let k = SearchTarget::Home;
+            let q = self.searches.query(k);
+            let recent = &app(cx).config.recent_files;
+            let ids = search_input::recent(recent, q, false);
+            let wide = width >= 550. * c.ui_font_scale;
             desk = desk.child(
                 row()
                     .mt(px(if short { 12. } else { 26. }))
@@ -634,9 +655,10 @@ impl WorkspaceWindow {
                         mono(cx)
                             .text_size(ui_size(12.))
                             .text_color(t.muted)
-                            .child(app(cx).config.recent_files.len().to_string()),
+                            .child(format!("{} / {}", ids.len(), recent.len())),
                     )
-                    .child(div().h(px(1.)).bg(t.line).flex_1())
+                    .when(wide, |r| r.child(self.search_box(k, cx)))
+                    .when(!wide, |r| r.child(div().h(px(1.)).bg(t.line).flex_1()))
                     .child(
                         row()
                             .id("clear-recent")
@@ -681,7 +703,14 @@ impl WorkspaceWindow {
             for b in &app(cx).config.text_bookmarks {
                 text.entry(&b.path).or_insert(b);
             }
-            for (i, path) in app(cx).config.recent_files.iter().enumerate() {
+            if !wide {
+                desk = desk.child(row().w_full().mb_2().child(self.search_box(k, cx)));
+            }
+            if ids.is_empty() {
+                desk = desk.child(search_input::empty(t));
+            }
+            for (j, i) in ids.into_iter().enumerate() {
+                let path = &recent[i];
                 desk = desk.child(
                     self.recent(
                         i,
@@ -689,6 +718,10 @@ impl WorkspaceWindow {
                         bookmarks.get(path).copied(),
                         text.get(path).copied(),
                         cx,
+                    )
+                    .when(
+                        self.searches.active == Some(k) && self.searches.get(k).cursor == j,
+                        |r| r.bg(t.soft),
                     )
                     .mb(px(9.)),
                 );

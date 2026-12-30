@@ -117,11 +117,27 @@ impl SearchReply {
         }
     }
 }
+use edit::export::{Part, Request};
+
+/// 独立打开实际阅读文件，而不是 UI 还原过书名的路径。持有者负责 close。
+pub struct ExportSource {
+    pub meta: DocumentMetadata,
+    pub stamp: storage::Version,
+    pub layer: Option<NativeLayer>,
+}
 enum Job {
+    Pin(DocumentId, bool, Tx<ExportSource>),
+    Part(Arc<EditSnapshot>, usize, bool, Request, Tx<Part>),
     Open(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
     BackgroundOpen(PathBuf, Option<NativeLayer>, Tx<DocumentMetadata>),
     OpenStep,
-    Export(Arc<EditSnapshot>, PdfExportOptions, Arc<AtomicBool>, Tx<()>),
+    Export(
+        Arc<EditSnapshot>,
+        PdfExportOptions,
+        Arc<AtomicBool>,
+        Option<Sender<(usize, usize)>>,
+        Tx<()>,
+    ),
     ExportStep,
     ProbePage(Arc<EditSnapshot>, PageId, Tx<PdfEditProbe>),
     PreviewPage(Arc<EditSnapshot>, PageId, Region, Tx<Raster>),
@@ -144,6 +160,7 @@ enum Job {
         Tx<()>,
     ),
     Rebind(DocumentId, Option<NativeLayer>, Tx<()>),
+    CheckMarks(DocumentId, usize, Tx<bool>),
     Close(DocumentId, Tx<()>),
     PrintCopy(DocumentId, Tx<Option<(DocumentId, usize)>>),
     PrintPage(DocumentId, usize, (u32, u32), Tx<Raster>),
@@ -204,6 +221,10 @@ impl PdfEngine {
         *shared = Arc::downgrade(&inbox);
         Ok(Self(inbox))
     }
+    /// 旧电子书副本可能只剩 PDF 中的原生批注，普通目录超链接不算笔记。
+    pub fn has_reader_marks(&self, id: DocumentId) -> Reply<bool> {
+        self.submit(Priority::Search, |tx| Job::CheckMarks(id, 0, tx))
+    }
     /// 只有应用掌握某一本地标注层时才隐藏相应的 PDF 对象；普通 open 始终显示完整 PDF。
     pub fn open_layer(&self, path: PathBuf, layer: Option<NativeLayer>) -> Reply<DocumentMetadata> {
         self.submit(Priority::VisibleTile, |tx| Job::Open(path, layer, tx))
@@ -217,13 +238,38 @@ impl PdfEngine {
         self.submit(Priority::Search, |tx| Job::BackgroundOpen(path, layer, tx))
     }
     /// 导出当前冻结草稿到新路径。调用方置 cancel=true 撤销，不改变当前文档或脏状态。
+    pub fn pin_export(&self, id: DocumentId, extract: bool) -> Reply<ExportSource> {
+        self.submit(Priority::Search, |tx| Job::Pin(id, extract, tx))
+    }
+    pub fn export_part(
+        &self,
+        s: Arc<EditSnapshot>,
+        index: usize,
+        marks: bool,
+        req: Request,
+    ) -> Reply<Part> {
+        self.submit(Priority::Search, |tx| Job::Part(s, index, marks, req, tx))
+    }
+
     pub fn export(
         &self,
         s: Arc<EditSnapshot>,
         options: PdfExportOptions,
         cancel: Arc<AtomicBool>,
     ) -> Reply<()> {
-        self.submit(Priority::Search, |tx| Job::Export(s, options, cancel, tx))
+        self.export_tracked(s, options, cancel, None)
+    }
+    /// 保留旧调用接口。进度走容量一的覆盖式通知，不让 UI 反压 PDFium。
+    pub fn export_tracked(
+        &self,
+        s: Arc<EditSnapshot>,
+        options: PdfExportOptions,
+        cancel: Arc<AtomicBool>,
+        progress: Option<Sender<(usize, usize)>>,
+    ) -> Reply<()> {
+        self.submit(Priority::Search, |tx| {
+            Job::Export(s, options, cancel, progress, tx)
+        })
     }
     /// 读取源页，不含本轮草稿。关闭接收端可撤回排队中的探测或预览。
     pub fn probe_page(&self, s: Arc<EditSnapshot>, id: PageId) -> Reply<PdfEditProbe> {
@@ -619,7 +665,41 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
             continue;
         }
         match job {
-            Job::Export(s, options, cancel, tx) => {
+            Job::Pin(id, extract, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                let result = (|| {
+                    let old = books.get(&id).context("文档已关闭")?;
+                    let layer = old.original_layer.clone();
+                    let (book, meta) = Book::open(pdfium, old.path.clone(), layer.clone())?;
+                    let stamp = book.stamp;
+                    ensure!(stamp == old.stamp, FileIssue::PdfChanged);
+                    if extract {
+                        check_extract(&book.doc)?;
+                    }
+                    books.insert(meta.id, book);
+                    Ok(ExportSource { meta, stamp, layer })
+                })();
+                if let Err(err) = tx.try_send(result)
+                    && let Ok(source) = err.into_inner()
+                {
+                    books.remove(&source.meta.id);
+                }
+            }
+            Job::Part(s, i, marks, req, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                let result = (|| {
+                    let book = books.get(&s.document).context("文档已关闭")?;
+                    book.check_source(&s)?;
+                    check_extract(&book.doc)?;
+                    edit::export::read(pdfium, &book.path, &book.doc, &s, i, marks, req)
+                })();
+                let _ = tx.try_send(result);
+            }
+            Job::Export(s, options, cancel, progress, tx) => {
                 if tx.is_closed() {
                     continue;
                 }
@@ -628,7 +708,14 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     .context("文档已关闭")
                     .and_then(|book| {
                         book.check_source(&s)?;
-                        edit::export::Task::start(pdfium, book.path.clone(), s, options, cancel)
+                        edit::export::Task::start(
+                            pdfium,
+                            book.path.clone(),
+                            s,
+                            options,
+                            cancel,
+                            progress,
+                        )
                     });
                 match start {
                     Ok(Some(task)) => {
@@ -818,6 +905,42 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                 })();
                 let _ = reply.try_send(result);
             }
+            Job::CheckMarks(id, start, tx) => {
+                if tx.is_closed() {
+                    continue;
+                }
+                let result = (|| -> Result<Option<bool>> {
+                    use PdfPageAnnotationType as T;
+                    let book = books.get(&id).context("文档已关闭")?;
+                    let pages = book.doc.pages();
+                    let count = pages.len() as usize;
+                    // 每轮最多检查八页，不能因检查历史副本独占 PDFium。
+                    for i in start..(start + 8).min(count) {
+                        let page = pages.get(i.try_into()?)?;
+                        if page.annotations().iter().any(|a| {
+                            matches!(
+                                a.annotation_type(),
+                                T::Highlight
+                                    | T::Underline
+                                    | T::Strikeout
+                                    | T::Ink
+                                    | T::Text
+                                    | T::FreeText
+                                    | T::Squiggly
+                            )
+                        }) {
+                            return Ok(Some(true));
+                        }
+                    }
+                    Ok((start + 8 >= count).then_some(false))
+                })();
+                match result.transpose() {
+                    Some(result) => {
+                        let _ = tx.try_send(result);
+                    }
+                    None => queue.push(Priority::Search, Job::CheckMarks(id, start + 8, tx)),
+                }
+            }
             Job::Close(id, reply) => {
                 books.remove(&id);
                 let _ = reply.try_send(Ok(()));
@@ -964,4 +1087,14 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
             }
         }
     }
+}
+
+fn check_extract(doc: &PdfDocument<'_>) -> Result<()> {
+    let b = doc.bindings();
+    // SAFETY: 工作线程内借用活动文档，调用结束前不会关闭。
+    ensure!(
+        unsafe { b.FPDF_GetDocPermissions(b.get_handle_from_document(doc)) } & 16 != 0,
+        "此 PDF 不允许提取"
+    );
+    Ok(())
 }

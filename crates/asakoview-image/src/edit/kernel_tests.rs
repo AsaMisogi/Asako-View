@@ -12,7 +12,9 @@ use super::{
 };
 use std::{sync::Arc, time::Instant};
 
+mod engine;
 mod interactive;
+mod regions;
 
 const RED: [u8; 4] = [230, 10, 30, 255];
 const BLUE: [u8; 4] = [30, 10, 230, 255];

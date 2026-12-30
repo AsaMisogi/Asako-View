@@ -1,32 +1,6 @@
-//! 所有离散缩放共用这条路径。设置只改偏好，看图操作按范围更新偏好或单图记忆；
-//! 两者最终都按每个标签自己的宿主重新解析，不能把设置窗当成阅读窗。
+//! 图片与 SVG 的投影适配器；双击和滚轮只改变相机，不回写用户模式。
 use super::*;
-
-#[derive(Clone, Copy)]
-pub(super) struct Policy {
-    scope: PictureZoomScope,
-    default: PictureZoomMode,
-    mode: PictureZoomMode,
-}
-
-impl Policy {
-    fn resolve(config: &AppConfig, prefs: &PicturePrefs, key: Option<&Path>) -> Self {
-        let default = prefs.default_zoom_mode;
-        let scope = prefs.zoom_mode_scope;
-        let mode = match scope {
-            PictureZoomScope::Global => default,
-            PictureZoomScope::PerImage => {
-                key.and_then(|k| config.picture_zoom(k)).unwrap_or(default)
-            }
-        };
-        Self {
-            scope,
-            default,
-            mode,
-        }
-    }
-}
-
+pub(super) use crate::zoom_policy::Policy;
 impl Camera {
     pub(super) fn apply_policy(&mut self, policy: Policy, force: bool, anchor: Option<XY>) {
         let old = self.policy.replace(policy);
@@ -46,7 +20,10 @@ impl Camera {
         // 连续快速翻页时可能尚未 arrange，因此只保留倍率，不沿用坐标、动画或旧尺寸。
         let free = keep_free && self.mode == Fit::Free && self.zoom > 0.;
         let zoom = self.zoom;
-        *self = Self::default();
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
         self.apply_policy(policy, true, None);
         if free {
             self.absolute(zoom);
@@ -61,7 +38,7 @@ impl Picture {
 }
 
 impl TabEntry {
-    fn has_picture_camera(&self) -> bool {
+    pub(crate) fn has_picture_camera(&self) -> bool {
         match &self.content {
             TabContent::Picture(p) => !p.editor.detached,
             TabContent::Text(s) => s.file.borrow().rich == RichViewKind::Svg,
@@ -75,119 +52,30 @@ impl TabEntry {
             && camera(self).active(cmd)
     }
 
-    fn zoom_key(&self, scope: PictureZoomScope) -> Option<PathBuf> {
-        // 双页始终使用主路径；在线图集的临时页号跨章节不唯一，不能充当用户文件路径。
-        if scope != PictureZoomScope::PerImage {
-            return None;
-        }
-        self.path().map(|path| file_key(&path))
+    pub(crate) fn camera_policy(&self) -> Option<Policy> {
+        camera(self).policy
     }
-}
-
-impl AppState {
-    /// 初次打开、顺序翻图、进度条跳转和删除后的接替图片都走这里。
-    pub(crate) fn open_picture_zoom(&mut self, id: TabId, switching: bool) {
-        let entry = self.sessions.get_mut(&id).unwrap();
-        if !entry.has_picture_camera() {
-            return;
-        }
-        let prefs = &self.config.prefs(self.routing.scope(entry.owner)).pictures;
-        let key = entry.zoom_key(prefs.zoom_mode_scope);
-        let policy = Policy::resolve(&self.config, prefs, key.as_deref());
-        camera_mut(entry).open_file(policy, switching && prefs.keep_file_zoom);
-        if key.is_some_and(|k| self.config.touch_picture_zoom(&k)) {
-            self.save();
-        }
+    pub(crate) fn camera_factor(&self) -> f64 {
+        camera(self).zoom
     }
-
-    /// 设置改动、工作区还原和备份导入都要立即更新后台标签，不能等下次翻图才生效。
-    pub(crate) fn sync_picture_zoom(&mut self) {
-        self.propagate_zoom(None, None);
-    }
-
-    fn propagate_zoom(&mut self, source: Option<TabId>, anchor: Option<XY>) {
-        let origin = source.map(|id| self.routing.scope(self.sessions[&id].owner));
-        for (&id, entry) in &mut self.sessions {
-            if !entry.has_picture_camera() {
-                continue;
-            }
-            let name = self.routing.scope(entry.owner);
-            let prefs = &self.config.prefs(name).pictures;
-            let key = entry.zoom_key(prefs.zoom_mode_scope);
-            let policy = Policy::resolve(&self.config, prefs, key.as_deref());
-            // 再点一次当前默认模式也要退出自由缩放；其余工作区仅响应有效值变化。
-            let direct = Some(id) == source;
-            let force =
-                direct || (origin == Some(name) && policy.scope == PictureZoomScope::Global);
-            camera_mut(entry).apply_policy(policy, force, if direct { anchor } else { None });
-        }
-    }
-
-    fn choose_zoom(&mut self, id: TabId, cmd: Cmd, anchor: Option<XY>) -> anyhow::Result<()> {
-        let mode = match cmd {
-            Cmd::Fit(false) => PictureZoomMode::FitWindow,
-            Cmd::Fit(true) => PictureZoomMode::FitWidth,
-            Cmd::Zoom(1.) => PictureZoomMode::ActualSize,
-            _ => unreachable!("仅离散缩放可以持久化"),
-        };
-        let entry = &self.sessions[&id];
-        let name = self.routing.scope(entry.owner);
-        let scope = self.config.prefs(name).pictures.zoom_mode_scope;
-        match scope {
-            PictureZoomScope::Global => {
-                self.config
-                    .set_leaf(name, "pictures.default_zoom_mode", mode)?;
-            }
-            PictureZoomScope::PerImage => {
-                if let Some(key) = entry.zoom_key(scope) {
-                    self.config.remember_picture_zoom(key, mode);
-                } else {
-                    // 无稳定路径时仍可使用命令，但只影响当前视图，不写默认值。
-                    let prefs = &self.config.prefs(name).pictures;
-                    let mut policy = Policy::resolve(&self.config, prefs, None);
-                    policy.mode = mode;
-                    camera_mut(self.sessions.get_mut(&id).unwrap())
-                        .apply_policy(policy, true, anchor);
-                    return Ok(());
-                }
-            }
-        }
-        self.propagate_zoom(Some(id), anchor);
-        self.save();
-        Ok(())
-    }
-}
-
-impl WorkspaceWindow {
-    pub(in crate::picture) fn choose_picture_zoom(
+    pub(crate) fn project_camera(
         &mut self,
-        id: TabId,
-        cmd: Cmd,
+        policy: Policy,
+        force: bool,
+        open: Option<bool>,
         anchor: Option<XY>,
-        cx: &mut Cx,
     ) {
-        if let Err(e) = state(cx).choose_zoom(id, cmd, anchor) {
-            return self.notify(e.to_string(), cx);
+        let c = camera_mut(self);
+        if let Some(keep) = open {
+            c.open_file(policy, keep)
+        } else {
+            c.apply_policy(policy, force, anchor)
         }
-        cx.refresh_windows();
     }
 }
-
-/// 标签可以被拖到另一工作区。日常重画只比较两项枚举，不查表、不规范化路径、不写盘。
 pub(super) fn ensure_policy(id: TabId, cx: &mut App) {
-    let a = app(cx);
-    let entry = tab(cx, id);
-    let prefs = &a.config.prefs(a.routing.scope(entry.owner)).pictures;
-    if camera(entry)
-        .policy
-        .is_none_or(|p| p.scope != prefs.zoom_mode_scope || p.default != prefs.default_zoom_mode)
-    {
-        let key = entry.zoom_key(prefs.zoom_mode_scope);
-        let policy = Policy::resolve(&a.config, prefs, key.as_deref());
-        camera_mut(tab_mut(cx, id)).apply_policy(policy, false, None);
-    }
+    state(cx).ensure_zoom(id);
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +99,7 @@ mod tests {
                 content: TabContent::Text(s),
             },
         );
-        a.open_picture_zoom(id, false);
+        a.open_document_zoom(id, false);
         Ok(())
     }
 
@@ -225,7 +113,7 @@ mod tests {
             a.choose_zoom(1, cmd, None)?;
             assert_eq!(a.config.pictures.default_zoom_mode, mode);
             assert!(a.sessions.values().all(|e| e.picture_zoom_active(cmd)));
-            a.open_picture_zoom(2, true);
+            a.open_document_zoom(2, true);
             assert!(a.sessions[&2].picture_zoom_active(cmd));
         }
         add(&mut a, dir.path(), 3)?;
@@ -257,11 +145,11 @@ mod tests {
         assert!(a.sessions[&3].picture_zoom_active(Cmd::Fit(false)));
         a.config
             .set_leaf(None, "pictures.default_zoom_mode", FitWidth)?;
-        a.sync_picture_zoom();
+        a.sync_document_zoom();
         assert!(a.sessions[&3].picture_zoom_active(Cmd::Fit(true)));
         assert!(a.sessions[&1].picture_zoom_active(Cmd::Zoom(1.)));
         a.config.pictures.zoom_mode_scope = PictureZoomScope::Global;
-        a.sync_picture_zoom();
+        a.sync_document_zoom();
         assert!(
             a.sessions
                 .values()
@@ -269,7 +157,7 @@ mod tests {
         );
         a.config.pictures.zoom_mode_scope = PictureZoomScope::PerImage;
         a.config.pictures.default_zoom_mode = FitWindow;
-        a.sync_picture_zoom();
+        a.sync_document_zoom();
         let path = dir.path().join("settings.toml");
         a.config.save(&path)?;
         let mut restarted = AppState::new(true);

@@ -145,7 +145,9 @@ impl Sheets {
     fn update(&mut self, modal: Modal, page: SettingsPage, f: &mut Frame) {
         let settings = modal == Modal::Settings;
         let palette = modal == Modal::Palette;
-        let dark = settings || palette || matches!(modal, Modal::Favorites | Modal::Workspaces);
+        let dark = settings
+            || palette
+            || matches!(modal, Modal::Favorites | Modal::Workspaces | Modal::Export);
         self.shade
             .to(f32::from(dark), if dark { 160 } else { 140 }, f);
         self.settings.update(settings, f);
@@ -450,7 +452,10 @@ impl WorkspaceWindow {
         // 先清理策略/临展，再采样，最后只解一次几何。避免先让 WebView 避让旧浮层。
         self.extensions.bar.sync(self.preferences(cx).extension_bar);
         let reserved = self.tab_span(cx);
-        if reserved != 44. || !tabs.hover_expand || self.frame.bare {
+        if reserved != 44.
+            || (!tabs.hover_expand && self.searches.active != Some(SearchTarget::Tabs))
+            || self.frame.bare
+        {
             self.tab_ui.floating = false;
             self.tab_ui.tip = None;
         }

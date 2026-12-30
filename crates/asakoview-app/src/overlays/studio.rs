@@ -154,7 +154,7 @@ fn remove_family(config: &mut AppConfig, id: &str) -> anyhow::Result<()> {
         }
     }
     if config.theme_id == id {
-        choose_theme(config, None, "paper")?;
+        choose_theme(config, None, config::DEFAULT_THEME_ID)?;
     }
     config.syntax_colors.remove(id);
     config.syntax_colors.remove(&format!("{id}@dark"));

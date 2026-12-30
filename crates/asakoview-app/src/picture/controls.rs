@@ -83,7 +83,7 @@ pub(super) fn set_pref(cx: &mut Cx, update: impl FnOnce(&mut PicturePrefs)) {
         }
     }
     if zoom_changed {
-        state(cx).sync_picture_zoom();
+        state(cx).sync_document_zoom();
     }
     app(cx).save();
     cx.refresh_windows();
@@ -261,7 +261,7 @@ impl WorkspaceWindow {
         }
         bindings
     }
-    pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
+    pub(crate) fn document_zoom_settings(&self, live: bool, cx: &Cx) -> Div {
         let p = &prefs(cx).pictures;
         let t = theme(cx);
         // 不另存选中下标：工具栏或另一扇窗口改动母版后，这里直接显示当前有效值。
@@ -288,7 +288,7 @@ impl WorkspaceWindow {
         let mut scope = row().flex_wrap().gap_1();
         for (value, label) in [
             (PictureZoomScope::Global, tr("全局同步")),
-            (PictureZoomScope::PerImage, tr("单张图片独立记忆")),
+            (PictureZoomScope::PerImage, tr("按文件记忆")),
         ] {
             scope = scope.child(
                 chip(
@@ -304,6 +304,16 @@ impl WorkspaceWindow {
                 }),
             );
         }
+        col().gap_2()
+            .child(row().flex_wrap().justify_between().child(tr("默认缩放模式")).child(zoom))
+            .child(row().flex_wrap().justify_between().child(tr("缩放模式切换范围")).child(scope))
+            .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
+                "全局同步会更改默认模式，并更新跟随它的已打开文件。按文件记忆只记录当前文件，其他文件未设置时沿用默认模式。",
+            )))
+    }
+    pub fn picture_settings(&self, live: bool, fit_margin: Div, cx: &Cx) -> Div {
+        let p = &prefs(cx).pictures;
+        let t = theme(cx);
         let mut card = col()
             .flex_none()
             .px(px(15.))
@@ -325,23 +335,23 @@ impl WorkspaceWindow {
                             .child(tr("图片浏览")),
                     )
                     .child(
-                        chip("reset-picture", tr("恢复看图默认值"), false, t).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        chip("reset-picture", tr("恢复看图默认值"), false, t)
+                            .when(
+                                app(cx).routing.scope(cx.entity_id()).is_some()
+                                    && !prefs(cx)
+                                        .state
+                                        .overrides
+                                        .fields
+                                        .keys()
+                                        .any(|k| config::picture_only(k)),
+                                |b| b.invisible(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.picture_binding = None;
-                                if app(cx).routing.scope(cx.entity_id()).is_some() {
-                                    this.restore_preferences(Some("pictures"), cx);
-                                } else {
-                                    set_pref(cx, |p| *p = PicturePrefs::default());
-                                }
-                            }),
-                        ),
+                                this.restore_preferences(Some("pictures"), cx);
+                            })),
                     ),
             )
-            .child(row().flex_wrap().justify_between().child(tr("默认缩放模式")).child(zoom))
-            .child(row().flex_wrap().justify_between().child(tr("缩放模式切换范围")).child(scope))
-            .child(div().text_color(t.muted).text_size(ui_size(12.)).child(tr(
-                "全局同步会同时更改默认模式和已打开的图片。独立记忆只更改当前图片，未设置的图片沿用默认模式。",
-            )))
             .child(
                 row()
                     .justify_between()

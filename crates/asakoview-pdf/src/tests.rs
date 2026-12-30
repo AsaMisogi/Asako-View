@@ -405,6 +405,7 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
             .unwrap()
     };
     let saved = engine.open(path.clone()).recv_blocking()??;
+    assert!(engine.has_reader_marks(saved.id).recv_blocking()??);
     let image = paint(saved.id)?;
     // 取粗笔划中央的实色，避开抗锯齿边缘；写回用 RGB，PDFium 光栅读回为 BGRA。
     let pixel = (384 * 990 + 150) * 4;
@@ -475,6 +476,7 @@ fn native_roundtrip_and_atomic_rollback() -> Result<()> {
         .save_annotations(cold.id, None, layer, vec![])
         .recv_blocking()??;
     let cleared = engine.open(path).recv_blocking()??;
+    assert!(!engine.has_reader_marks(cleared.id).recv_blocking()??);
     let clean = paint(cleared.id)?;
     assert_eq!(changed(&clean, 45, 450), 0, "磁盘仍有已删除标注");
     assert_eq!(

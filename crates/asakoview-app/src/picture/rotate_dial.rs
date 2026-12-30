@@ -394,6 +394,7 @@ fn angle(id: TabId, cx: &App) -> f32 {
 impl WorkspaceWindow {
     pub(crate) fn open_rotation(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(id) = self.nav.reading() else { return };
+        self.canvas_clicks = Default::default();
         self.dial.cancel_drag();
         self.modal = Modal::PictureMenu(Tool::FreeRotate, w.mouse_position().x);
         self.field.set(&format!("{:.2}", angle(id, cx)));
@@ -404,6 +405,12 @@ impl WorkspaceWindow {
         if self.nav.reading() != Some(id)
             || !matches!(self.modal, Modal::PictureMenu(Tool::FreeRotate, _))
         {
+            return;
+        }
+        // 圆盘抬键和输入框确认可能重复提交同一角度，不应重置平移中心/双击返回点。
+        if (angle(id, cx) - deg).abs() < 0.0001 {
+            self.field.set(&format!("{deg:.2}"));
+            cx.notify();
             return;
         }
         let keep = prefs(cx).pictures.keep_rotation_zoom;
@@ -574,6 +581,22 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
             shortcut(w, cx, "right");
             draw(w, cx);
         })?;
+        let input = reader
+            .update(cx, |v, _, _| v.field.field_point(0))?
+            .context("旋转输入框")?
+            + point(px(8.), px(0.));
+        handle.update(cx, |_, w, cx| {
+            hover(w, cx, input);
+            for n in [1, 2] {
+                press(w, cx, input, MouseButton::Left, n);
+                release(w, cx, input, n);
+                draw(w, cx);
+            }
+        })?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.field.selected == (0..v.field.value.len())
+                && v.drag.is_none())?
+        );
         let from = reader.update(cx, |v, _, cx| point(px(45.), px(v.header(cx) + 28.)))?;
         let to = from + point(px(245.), px(68.));
         handle.update(cx, |_, w, cx| {
@@ -617,6 +640,45 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
         handle.update(cx, |_, w, cx| draw(w, cx))?;
         tap(cx, 224.)?;
         ensure!(reader.update(cx, |v, _, _| v.modal == Modal::None)?);
+        // 遮罩的点击不能借位。用真实画布按下/抬起验证两组连击，连按四次也要恢复。
+        // 让出消息泵，直到中心的“正在打开图片”遮罩确实已被图像替换。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.update(cx, |_, _, cx| pic(cx, id).zoom_percent() == 0.)? {
+            ensure!(Instant::now() < deadline, "图片未就绪");
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            handle.update(cx, |_, w, cx| draw(w, cx))?;
+        }
+        reader.update(cx, |v, w, cx| v.act(Cmd::Fit(true), w, cx))?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        let before = reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)?;
+        for counts in [[1, 2, 1, 2], [1, 2, 3, 4]] {
+            for (i, n) in counts.into_iter().enumerate() {
+                handle.update(cx, |_, w, cx| {
+                    let pt = point(
+                        w.viewport_size().width * 0.5,
+                        w.viewport_size().height * 0.5,
+                    );
+                    hover(w, cx, pt);
+                    press(w, cx, pt, MouseButton::Left, n);
+                    release(w, cx, pt, n);
+                    draw(w, cx);
+                })?;
+                let mode = if matches!(i, 1 | 2) {
+                    Cmd::Zoom(1.)
+                } else {
+                    Cmd::Fit(true)
+                };
+                ensure!(
+                    reader.update(cx, |_, _, cx| tab(cx, id).picture_zoom_active(mode))?,
+                    "点击 {n} i={i} 后模式错误"
+                );
+                ensure!(
+                    reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)? == before
+                );
+            }
+        }
         Ok(())
     })
 }

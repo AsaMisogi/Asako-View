@@ -173,6 +173,7 @@ pub struct Tree {
     pub(crate) anchor: Option<PathBuf>,
     pub(crate) serial: u64,
     request: u64,
+    search: TreeSearch,
     show_all: bool,
     formats: Vec<String>,
     branches: HashMap<PathBuf, Branch>,
@@ -193,6 +194,285 @@ fn name(p: &Path) -> String {
         .unwrap_or(p.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+const HIT_LIMIT: usize = 500;
+const TEXT_BUDGET: usize = 2 * 1024 * 1024;
+const MAX_DEPTH: usize = 64;
+fn allows(e: &Entry, all: bool, formats: &[String]) -> bool {
+    all || e.supported
+        || e.path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| formats.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+}
+#[derive(Default)]
+struct Summary {
+    skipped: usize,
+    deep: bool,
+    truncated: bool,
+    failed: bool,
+}
+enum Batch {
+    Items(Vec<Entry>),
+    Done(Summary),
+}
+/// 独立代次不参与普通目录读取和打开令牌。丢弃任务会关闭有界接收端，
+/// 包括阻塞在 send_blocking 的旧任务，慢盘返回后也再无写入机会。
+#[derive(Default)]
+struct TreeSearch {
+    query: String,
+    generation: u64,
+    dirty: bool,
+    task: Option<gpui::Task<()>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    hits: Vec<Rc<Entry>>,
+    cursor: usize,
+    summary: Option<Summary>,
+    scroll: gpui::UniformListScrollHandle,
+}
+impl TreeSearch {
+    fn invalidate(&mut self) {
+        self.task = None;
+        self.dirty = !self.query.is_empty();
+        self.generation = ticket();
+        self.hits.clear();
+        self.cursor = 0;
+        self.summary = None;
+        self.scroll = Default::default();
+    }
+}
+/// 每树最多一个实际 I/O，整个进程最多两个；等候者只占异步定时器，不堵 GPUI 线程池。
+static SCANNERS: AtomicU64 = AtomicU64::new(0);
+struct Permit(Arc<std::sync::atomic::AtomicBool>);
+impl Permit {
+    fn get(busy: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        if busy.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        if SCANNERS
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .is_err()
+        {
+            busy.store(false, Ordering::Release);
+            return None;
+        }
+        Some(Self(busy.clone()))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        SCANNERS.fetch_sub(1, Ordering::Release);
+        self.0.store(false, Ordering::Release);
+    }
+}
+fn relative_query(root: &Path, q: &str) -> String {
+    let q = q.replace('\\', "/");
+    let base = root.to_string_lossy().replace('\\', "/");
+    let prefix = format!("{}/", base.trim_end_matches('/'));
+    if q.get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(&prefix))
+    {
+        q[prefix.len()..].into()
+    } else {
+        q
+    }
+}
+fn hit(path: &Path, root: &Path, q: &str) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|p| search_input::matches(&p.to_string_lossy().replace('\\', "/"), q))
+}
+fn descend(d: &std::fs::DirEntry, kind: std::fs::FileType) -> bool {
+    if !kind.is_dir() || kind.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // junction 也属于重解析点，不能只依赖 is_symlink。元数据不可用时保守跳过。
+        return d.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = d;
+        true
+    }
+}
+fn cost(e: &Entry) -> usize {
+    e.path.as_os_str().len() + e.key.as_os_str().len() + e.label.len()
+}
+fn scan(
+    root: PathBuf,
+    q: String,
+    all: bool,
+    formats: Vec<String>,
+    tx: async_channel::Sender<Batch>,
+) {
+    let mut stats = Summary::default();
+    if tx.is_closed() {
+        return;
+    }
+    let Ok(first) = std::fs::read_dir(&root) else {
+        stats.failed = true;
+        let _ = tx.send_blocking(Batch::Done(stats));
+        return;
+    };
+    // 栈中每层仅一个流式游标。绝不排序/装入整个目录，也不为每个文件 canonicalize。
+    let mut stack = vec![first];
+    let mut batch = Vec::new();
+    let mut count = 0;
+    let mut bytes = 0;
+    let mut sent = Instant::now();
+    while !stack.is_empty() && !tx.is_closed() {
+        if batch.len() >= 64 || !batch.is_empty() && sent.elapsed() >= Duration::from_millis(35) {
+            if tx
+                .send_blocking(Batch::Items(std::mem::take(&mut batch)))
+                .is_err()
+            {
+                return;
+            }
+            sent = Instant::now();
+        }
+        let Some(entry) = stack.last_mut().unwrap().next() else {
+            stack.pop();
+            continue;
+        };
+        let Ok((d, kind)) = entry.and_then(|d| d.file_type().map(|k| (d, k))) else {
+            stats.skipped += 1;
+            continue;
+        };
+        let path = d.path();
+        if hit(&path, &root, &q) {
+            let dir = kind.is_dir() || kind.is_symlink() && path.is_dir();
+            let e = Entry {
+                key: file_key(&path),
+                label: name(&path),
+                dir,
+                supported: dir || DocumentKind::from_path(&path).is_some(),
+                path: path.clone(),
+            };
+            if allows(&e, all, &formats) {
+                bytes += cost(&e);
+                if count == HIT_LIMIT || bytes > TEXT_BUDGET {
+                    stats.truncated = true;
+                    break;
+                }
+                count += 1;
+                batch.push(e);
+            }
+        }
+        if descend(&d, kind) && !tx.is_closed() {
+            if stack.len() >= MAX_DEPTH {
+                stats.deep = true;
+                continue;
+            }
+            match std::fs::read_dir(path) {
+                Ok(rd) => stack.push(rd),
+                Err(_) => stats.skipped += 1,
+            }
+        }
+    }
+    if !batch.is_empty() {
+        let _ = tx.send_blocking(Batch::Items(batch));
+    }
+    let _ = tx.send_blocking(Batch::Done(stats));
+}
+fn start_search(id: TabId, cx: &mut App) {
+    let tree = tab_mut(cx, id).tree.as_mut().unwrap();
+    let serial = tree.serial;
+    let s = &mut tree.search;
+    s.dirty = false;
+    if s.query.is_empty() {
+        return;
+    }
+    let generation = s.generation;
+    let root = tree.root.clone();
+    let q = relative_query(&root, &s.query);
+    let all = tree.show_all;
+    let formats = tree.formats.clone();
+    let busy = s.busy.clone();
+    // 给已加载节点一个有上限的即时首屏。未扫描完的缓存由后台磁盘扫描补齐。
+    let start = Instant::now();
+    let mut bytes = 0;
+    for row in &tree.rows {
+        if start.elapsed() > Duration::from_millis(3) || s.hits.len() >= 64 {
+            break;
+        }
+        if hit(&row.entry.path, &root, &q) {
+            bytes += cost(&row.entry);
+            if bytes > TEXT_BUDGET / 8 {
+                break;
+            }
+            s.hits.push(row.entry.clone());
+        }
+    }
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        let permit = loop {
+            if let Some(p) = Permit::get(&busy) {
+                break p;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+        };
+        let (tx, rx) = async_channel::bounded(4);
+        cx.background_executor()
+            .spawn(async move {
+                let _permit = permit;
+                scan(root, q, all, formats, tx)
+            })
+            .detach();
+        let mut seen = HashSet::new();
+        let mut disk = Vec::new();
+        while let Ok(batch) = rx.recv().await {
+            let done = matches!(batch, Batch::Done(_));
+            let accepted = cx.update(|cx| {
+                let Some((_, owner, tree)) = recipient(&mut state(cx).sessions, id, serial) else {
+                    return false;
+                };
+                let s = &mut tree.search;
+                if s.generation != generation {
+                    return false;
+                }
+                match batch {
+                    Batch::Items(items) => {
+                        for e in items {
+                            if !seen.insert(e.key.clone()) {
+                                continue;
+                            }
+                            let e = Rc::new(e);
+                            if !s.hits.iter().any(|h| h.key == e.key) && s.hits.len() < HIT_LIMIT {
+                                s.hits.push(e.clone());
+                            }
+                            disk.push(e);
+                        }
+                    }
+                    Batch::Done(status) => {
+                        let selected = s.hits.get(s.cursor).cloned();
+                        // 即时缓存可能包含已删除的条目，不能因此漏掉上限以内的新命中。
+                        s.hits.retain(|h| seen.remove(&h.key));
+                        s.hits
+                            .extend(disk.drain(..).filter(|e| seen.contains(&e.key)));
+                        s.cursor = selected
+                            .and_then(|e| s.hits.iter().position(|h| h.key == e.key))
+                            .unwrap_or(0);
+                        s.summary = Some(status);
+                    }
+                }
+                cx.notify(owner);
+                true
+            });
+            if !accepted || done {
+                break;
+            }
+        }
+    });
+    tab_mut(cx, id).tree.as_mut().unwrap().search.task = Some(task);
 }
 impl Load {
     /// 只比较从当前根展开到这里的祖先。不同分支可以指向同一个目标；
@@ -264,6 +544,7 @@ impl Tree {
             anchor: None,
             serial: ticket(),
             request: 0,
+            search: Default::default(),
             show_all: false,
             formats: Vec::new(),
             rows: vec![],
@@ -343,14 +624,7 @@ impl Tree {
         let entries = branch.entries.clone();
         let ready = matches!(branch.read, Read::Ready);
         for entry in entries.iter() {
-            if self.show_all
-                || entry.supported
-                || (entry
-                    .path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| self.formats.iter().any(|e| e.eq_ignore_ascii_case(ext))))
-            {
+            if allows(entry, self.show_all, &self.formats) {
                 self.rows.push(Row {
                     entry: entry.clone(),
                     depth,
@@ -442,6 +716,7 @@ impl Tree {
         self.rebuild()
     }
     fn refresh(&mut self) -> Vec<Load> {
+        self.search.invalidate();
         self.serial = ticket();
         self.message = None;
         self.restore_top = self.top();
@@ -461,6 +736,7 @@ impl Tree {
         }
     }
     fn navigate(&mut self, root: PathBuf) -> Vec<Load> {
+        self.search.invalidate();
         self.ancestors_open = false;
         let old = file_key(&self.root);
         let next = file_key(&root);
@@ -573,6 +849,9 @@ pub(crate) fn renamed(old: &Path, new: &Path, cx: &mut App) {
     for (&id, e) in &mut state(cx).sessions {
         let Some(t) = e.tree.as_mut() else { continue };
         t.remap_focus(old, new);
+        if old.starts_with(file_key(&t.root)) {
+            t.search.invalidate();
+        }
         if !t.branches.contains_key(parent) {
             continue;
         }
@@ -670,6 +949,7 @@ impl WorkspaceWindow {
                 && tree.formats != formats
             {
                 tree.formats.clone_from(&formats);
+                tree.search.invalidate();
                 let jobs = tree.rebuild();
                 request(id, jobs, cx);
             }
@@ -811,6 +1091,14 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        if let Some(tree) = app(cx).sessions.get(&id).and_then(|e| e.tree.as_ref())
+            && !tree.search.query.is_empty()
+        {
+            if let Some(item) = tree.search.hits.iter().find(|it| it.path == path).cloned() {
+                self.open_tree_item(id, item, new, true, w, cx);
+            }
+            return;
+        }
         if let Some(index) = app(cx)
             .sessions
             .get(&id)
@@ -828,16 +1116,44 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if self.nav.active != Some(id) || self.closing.is_some() {
+        let Some(item) = app(cx)
+            .sessions
+            .get(&id)
+            .and_then(|e| e.tree.as_ref())
+            .and_then(|t| t.rows.get(index))
+            .map(|r| r.entry.clone())
+        else {
+            return;
+        };
+        self.open_tree_item(id, item, new, false, w, cx);
+    }
+    fn open_tree_item(
+        &mut self,
+        id: TabId,
+        item: Rc<Entry>,
+        new: bool,
+        search: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        if self.closing.is_some() || !self.nav.tabs.contains(&id) {
+            return;
+        }
+        if self.nav.active != Some(id) && self.split.is_some() {
+            self.focus_pane(id, w, cx);
+        }
+        if self.nav.active != Some(id) {
             return;
         }
         let Some(tree) = tab_mut(cx, id).tree.as_mut() else {
             return;
         };
-        let Some(row) = tree.rows.get(index) else {
+        if search && item.dir && !new {
+            let serial = tree.serial;
+            self.clear_search(SearchTarget::Tree(serial), w, cx);
+            self.change_root(id, item.path.clone(), w, cx);
             return;
-        };
-        let item = row.entry.clone();
+        }
         if item.dir {
             if new {
                 self.show_directory(item.path.clone(), true, w, cx);
@@ -930,7 +1246,9 @@ impl WorkspaceWindow {
                             .text_color(t.accent)
                             .child(div().min_w_0().truncate().child(tr("定位当前文件")))
                     })
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        let serial = tab(cx, id).tree.as_ref().unwrap().serial;
+                        this.clear_search(SearchTarget::Tree(serial), w, cx);
                         let jobs = tab_mut(cx, id).tree.as_mut().unwrap().locate(&path);
                         request(id, jobs, cx);
                         cx.notify();
@@ -955,6 +1273,7 @@ impl WorkspaceWindow {
                         let tree = tab_mut(cx, id).tree.as_mut().unwrap();
                         tree.restore_top = tree.top();
                         tree.show_all = !tree.show_all;
+                        tree.search.invalidate();
                         let jobs = tree.rebuild();
                         request(id, jobs, cx);
                         cx.notify();
@@ -1102,6 +1421,253 @@ impl WorkspaceWindow {
             .child(crumbs)
             .when(folded && tree.ancestors_open, |r| r.child(menu))
     }
+    pub(crate) fn search_tree_id(&self, serial: u64, cx: &App) -> Option<TabId> {
+        self.nav.tabs.iter().copied().find(|id| {
+            app(cx)
+                .sessions
+                .get(id)
+                .and_then(|e| e.tree.as_ref())
+                .is_some_and(|t| t.serial == serial)
+        })
+    }
+    pub(crate) fn sync_tree_searches(&self, cx: &mut Cx) -> Vec<(u64, String)> {
+        let mut views = Vec::new();
+        for &id in &self.nav.tabs {
+            let Some(e) = app(cx).sessions.get(&id) else {
+                continue;
+            };
+            let Some(tree) = e.tree.as_ref() else {
+                continue;
+            };
+            let visible = self
+                .split
+                .as_ref()
+                .map_or(self.nav.active == Some(id), |s| {
+                    s.visible_ids().any(|n| n == id)
+                });
+            let panel = matches!(e.content, TabContent::Home)
+                || self.side && !self.clean && self.tree_visible(cx);
+            if !visible || !panel {
+                if tree.search.task.is_some() && tree.search.summary.is_none() {
+                    tab_mut(cx, id).tree.as_mut().unwrap().search.invalidate();
+                }
+                continue;
+            }
+            views.push((tree.serial, tree.search.query.clone()));
+            if tree.search.dirty {
+                start_search(id, cx);
+            }
+        }
+        views
+    }
+    pub(crate) fn query_tree(&self, serial: u64, q: String, cx: &mut Cx) {
+        if let Some(id) = self.search_tree_id(serial, cx) {
+            let s = &mut tab_mut(cx, id).tree.as_mut().unwrap().search;
+            s.query = q;
+            s.invalidate();
+            if s.dirty {
+                start_search(id, cx);
+            }
+        }
+    }
+    pub(crate) fn tree_result_key(
+        &mut self,
+        serial: u64,
+        key: &str,
+        new: bool,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(id) = self.search_tree_id(serial, cx) else {
+            return;
+        };
+        let s = &mut tab_mut(cx, id).tree.as_mut().unwrap().search;
+        let n = s.hits.len();
+        if n == 0 {
+            return;
+        }
+        if matches!(key, "up" | "down") {
+            s.cursor = (s.cursor + if key == "up" { n - 1 } else { 1 }) % n;
+            s.scroll.scroll_to_item(s.cursor, ScrollStrategy::Nearest);
+        } else {
+            let item = s.hits[s.cursor].clone();
+            if key == "f2" && item.dir {
+                return;
+            }
+            self.blur_search(w, cx);
+            if key == "f2" {
+                self.start_rename(item.path.clone(), None, w, cx);
+            } else {
+                self.open_tree_item(id, item, new, true, w, cx);
+            }
+        }
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_tree_hit(&self, id: TabId, path: &Path, cx: &App) -> bool {
+        tab(cx, id)
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.search.hits.iter().any(|h| h.path == path))
+    }
+    fn tree_results(&self, mut body: Div, id: TabId, tree: &Tree, cx: &Cx) -> Div {
+        let t = theme(cx);
+        let s = &tree.search;
+        let mut messages = Vec::new();
+        match &s.summary {
+            None => messages.push(tr("正在查找…").to_owned()),
+            Some(status) => {
+                if status.failed {
+                    messages.push(tr("无法读取搜索目录").into());
+                }
+                if status.truncated {
+                    messages.push(trf!("已显示前 {} 项，请缩小搜索范围", s.hits.len()));
+                }
+                if status.skipped > 0 {
+                    messages.push(trf!("已跳过 {} 个无法读取的项目", status.skipped));
+                }
+                if status.deep {
+                    messages.push(tr("部分目录过深，已跳过").into());
+                }
+                if messages.is_empty() && s.hits.is_empty() {
+                    messages.push(tr("未找到匹配内容").into());
+                }
+            }
+        }
+        for msg in messages {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .text_size(ui_size(12.))
+                    .text_color(t.muted)
+                    .child(msg),
+            );
+        }
+        let serial = tree.serial;
+        let generation = s.generation;
+        let list = uniform_list(
+            ("tree-search", id),
+            s.hits.len(),
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let tree = tab(cx, id).tree.as_ref().unwrap();
+                let s = &tree.search;
+                let q = relative_query(&tree.root, &s.query);
+                range
+                    .filter_map(|i| {
+                        let item = s.hits.get(i)?;
+                        let path = item.path.clone();
+                        let plus = path.clone();
+                        let right = path.clone();
+                        let dir = item.dir;
+                        let parent = path
+                            .parent()?
+                            .strip_prefix(&tree.root)
+                            .ok()?
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let parent = if parent.is_empty() {
+                            tr("当前文件夹").into()
+                        } else {
+                            parent
+                        };
+                        let active = s.cursor == i || this.popup_at_tree(&path);
+                        let valid = move |cx: &App| {
+                            app(cx)
+                                .sessions
+                                .get(&id)
+                                .and_then(|e| e.tree.as_ref())
+                                .is_some_and(|t| {
+                                    t.serial == serial && t.search.generation == generation
+                                })
+                        };
+                        Some(
+                            row()
+                                .id(("tree-hit", i))
+                                .w(px(anim::SIDE - 1.))
+                                .h(px(46.))
+                                .gap_1()
+                                .px_2()
+                                .cursor_pointer()
+                                .rounded_md()
+                                .when(active, |r| r.bg(t.soft))
+                                .hover(move |r| r.bg(t.chrome))
+                                .child(
+                                    icon(if dir { "open" } else { icons::path_icon(&path) }, 15.)
+                                        .text_color(t.muted),
+                                )
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_size(ui_size(12.)).truncate().child(
+                                            search_input::highlighted(
+                                                item.label.clone(),
+                                                q.rsplit('/').next().unwrap_or(""),
+                                                t,
+                                            ),
+                                        ))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(ui_size(11.))
+                                                .text_color(t.muted)
+                                                .child(search_input::highlighted(
+                                                    parent,
+                                                    q.rsplit_once('/').map_or(&q, |v| v.0),
+                                                    t,
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .id(("tree-hit-plus", i))
+                                        .flex_none()
+                                        .size(px(23.))
+                                        .justify_center()
+                                        .rounded_md()
+                                        .hover(move |r| r.bg(t.elevated))
+                                        .child(icon("plus", 14.))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            if valid(cx) {
+                                                v.pick_path(id, &plus, true, w, cx);
+                                            }
+                                        })),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
+                                        if valid(cx) {
+                                            if v.nav.active != Some(id) {
+                                                v.focus_pane(id, w, cx);
+                                            }
+                                            v.show_popup(
+                                                overlays::context::Source::Tree(id, dir, false),
+                                                e.position,
+                                                Some(right.clone()),
+                                                None,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                                )
+                                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                                    if valid(cx) {
+                                        v.pick_path(id, &path, e.modifiers().control, w, cx)
+                                    }
+                                })),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&s.scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        body.child(list)
+    }
     pub fn tree_panel(&self, id: TabId, cx: &Cx) -> Div {
         let t = theme(cx);
         let width = if self.nav.home {
@@ -1126,7 +1692,17 @@ impl WorkspaceWindow {
             .h_full()
             .min_h_0()
             .flex_none()
-            .child(self.tree_header(id, tree, cx));
+            .child(self.tree_header(id, tree, cx))
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(36.))
+                    .px(px(9.))
+                    .child(self.search_box(SearchTarget::Tree(tree.serial), cx)),
+            );
+        if !tree.search.query.is_empty() {
+            return panel.child(self.tree_results(body, id, tree, cx));
+        }
         if let Some(message) = tree
             .message
             .clone()
@@ -1610,6 +2186,63 @@ mod tests {
             .base_handle
             .set_offset(point(px(0.), px(0.)));
         assert_ne!(fork.top(), t.top());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[test]
+    fn tree_search_nested_cancel_budget_and_links() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::create_dir(root.join("目录"))?;
+        std::fs::write(root.join("目录/İς.txt"), "")?;
+        std::fs::write(root.join("目录/隐藏.plugin"), "")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root, root.join("目录/loop"))?;
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(root, root.join("目录/loop"));
+        let (tx, rx) = async_channel::bounded(4);
+        scan(root.into(), "σ.txt".into(), false, vec![], tx);
+        let Batch::Items(hits) = rx.recv_blocking()? else {
+            panic!()
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, root.join("目录/İς.txt"));
+        let Batch::Done(s) = rx.recv_blocking()? else {
+            panic!()
+        };
+        assert!(!s.deep);
+        let (tx, rx) = async_channel::bounded(1);
+        drop(rx);
+        scan(root.into(), "目录".into(), true, vec![], tx);
+        let mut s = TreeSearch::default();
+        s.query = "词".into();
+        s.invalidate();
+        let first = s.generation;
+        s.query.clear();
+        s.invalidate();
+        assert_ne!(s.generation, first);
+        assert!(!s.dirty);
+        assert_eq!(
+            relative_query(root, &root.join("目录/İς.txt").to_string_lossy()),
+            "目录/İς.txt"
+        );
+        for i in 0..505 {
+            std::fs::write(root.join(format!("n{i}.txt")), "")?;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        scan(root.into(), ".txt".into(), false, vec![], tx);
+        let mut count = 0;
+        while let Ok(b) = rx.recv_blocking() {
+            match b {
+                Batch::Items(items) => count += items.len(),
+                Batch::Done(s) => assert!(s.truncated),
+            }
+        }
+        assert_eq!(count, HIT_LIMIT);
         Ok(())
     }
 }

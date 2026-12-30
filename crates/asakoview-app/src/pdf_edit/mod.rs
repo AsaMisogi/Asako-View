@@ -11,7 +11,7 @@ mod input;
 pub use bar::{KeyOutcome, Menu};
 pub use input::{CursorHint, Grab, cursor, paint};
 mod bar;
-mod output;
+pub(crate) mod output;
 use bar::Action;
 use input::Active;
 
@@ -349,6 +349,14 @@ fn project(
         start..usize::MAX
     };
     invalidate(book, changed, cx);
+}
+pub(crate) fn prepare_output(book: DocumentId, cx: &mut App) -> bool {
+    let e = session(cx, book);
+    if e.busy() || e.active.as_ref().is_some_and(Active::composing) {
+        return false;
+    }
+    accept(book, false, cx);
+    true
 }
 fn accept(book: DocumentId, delete: bool, cx: &mut App) {
     let Some(active) = session_mut(cx, book).active.take() else {

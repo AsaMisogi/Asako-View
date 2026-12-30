@@ -623,3 +623,331 @@ fn picture_editor_visual_review() -> Result<()> {
         Ok(())
     })
 }
+
+/// 验证实际 GPUI 事件路由（含按下和抬起都早于后台回调），不访问剪贴板和用户配置。
+#[test]
+#[ignore = "独立运行 GPUI 窗口"]
+fn editor_selection_and_sampling() -> Result<()> {
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("像素.png");
+        let image = RgbaImage::from_fn(1100, 680, |x, y| {
+            let color = if (300..530).contains(&x) && (230..450).contains(&y) {
+                [220, 20, 60, 255]
+            } else {
+                [79 + (x / 12) as u8, 162 + (y / 12) as u8, 220, 255]
+            };
+            image::Rgba(color)
+        });
+        image.save(&path)?;
+        let review = std::env::var_os("ASAKO_INTERACTION_REVIEW").is_some();
+        let handle = reader.update(cx, |_, w, cx| {
+            w.resize(size(px(1340.), px(880.)));
+            state(cx).config.follow_system_theme = false;
+            state(cx).config.dark_mode = Some(true);
+            if review {
+                crate::tray::reveal(w);
+                w.activate_window();
+            }
+            w.window_handle()
+        })?;
+        routing::open_editor(Some(reader), EditRequest::Images(vec![path]), cx).await;
+        let id = ready(reader, cx).await?;
+        let key = |cx: &mut gpui::AsyncApp, k| {
+            handle.update(cx, |_, w, cx| {
+                shortcut(w, cx, k);
+                draw(w, cx);
+            })
+        };
+        let action =
+            |cx: &mut gpui::AsyncApp, a| reader.update(cx, |v, w, cx| v.edit_action(id, a, w, cx));
+        let drag = |cx: &mut gpui::AsyncApp, a: XY, b: XY| {
+            handle.update(cx, |_, w, cx| {
+                draw(w, cx);
+                let s = &pic(cx, id).editor.stage;
+                let (p, q) = (s.project(a), s.project(b));
+                press(w, cx, p, MouseButton::Left, 1);
+                move_pressed(w, cx, q);
+                release(w, cx, q, 1);
+                draw(w, cx);
+            })
+        };
+        let show = async |cx: &mut gpui::AsyncApp, title: &'static str| -> Result<()> {
+            if review {
+                handle.update(cx, |_, w, cx| {
+                    draw(w, cx);
+                    w.set_window_title(title);
+                    w.refresh();
+                })?;
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
+            Ok(())
+        };
+        key(cx, "m")?;
+        action(cx, Action::Marquee(Marquee::Polygon))?;
+        for p in [(286., 219.), (550., 206.), (560., 455.), (278., 470.)] {
+            drag(cx, p, p)?;
+        }
+        key(cx, "backspace")?;
+        drag(cx, (278., 470.), (278., 470.))?;
+        key(cx, "enter")?;
+        key(cx, "v")?;
+        key(cx, "delete")?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert!(e.selection_active() && e.locked_background());
+            assert_eq!(e.history.depth(), 0);
+            assert!(e.selection_menu(e.stage.project((422., 300.))).is_some());
+        })?;
+        // 右键以实际蒙版为准。验证菜单本身能走到“解锁并移动”，且授权不等于写入。
+        handle.update(cx, |_, w, cx| {
+            let pos = pic(cx, id).editor.stage.project((422., 300.));
+            press(w, cx, pos, MouseButton::Right, 1);
+            draw(w, cx);
+        })?;
+        show(cx, "AsakoMenu").await?;
+        key(cx, "down")?;
+        key(cx, "down")?;
+        key(cx, "enter")?;
+        reader.update(cx, |_, _, cx| assert!(pic(cx, id).editor.unlock_move))?;
+        drag(cx, (400., 300.), (401., 300.))?;
+        reader.update(cx, |_, _, cx| {
+            assert_eq!(pic(cx, id).editor.history.depth(), 0)
+        })?;
+        // 按住跨越块边界：起点已清空，代理移动到新位置，但历史仍然为空。
+        handle.update(cx, |_, w, cx| {
+            let stage = &pic(cx, id).editor.stage;
+            let (a, b) = (stage.project((400., 300.)), stage.project((670., 300.)));
+            press(w, cx, a, MouseButton::Left, 1);
+            move_pressed(w, cx, b);
+            input_frame::flush(id, false, w, cx);
+            draw(w, cx);
+        })?;
+        for _ in 0..200 {
+            if reader.update(cx, |_, _, cx| pic(cx, id).editor.tiles.proxy.is_some())? {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            let e = &pic(cx, id).editor;
+            assert!(e.tiles.proxy.is_some(), "{}", e.notice);
+            assert_eq!(e.history.depth(), 0);
+        })?;
+        show(cx, "AsakoProxy").await?;
+        handle.update(cx, |_, w, cx| {
+            let p = pic(cx, id).editor.stage.project((720., 300.));
+            release(w, cx, p, 1);
+            draw(w, cx);
+        })?;
+        ready(reader, cx).await?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert_eq!(e.history.depth(), 1, "{}", e.notice);
+            assert!(e.in_selection((720., 300.)) && !e.in_selection((400., 300.)));
+            let sample = |x| {
+                engine::sample_pixel(
+                    e.doc().unwrap(),
+                    &e.preview.as_ref().unwrap().full,
+                    x,
+                    300,
+                    true,
+                )
+                .unwrap()
+            };
+            assert_eq!(sample(720), [220, 20, 60, 255]);
+            assert_eq!(sample(400)[3], 0);
+        })?;
+        key(cx, "ctrl-z")?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert!(e.in_selection((400., 300.)) && e.locked_background());
+        })?;
+        key(cx, "ctrl-y")?;
+        let bounds = |cx: &mut gpui::AsyncApp| {
+            reader.update(cx, |_, _, cx| {
+                pic(cx, id)
+                    .editor
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .bounds()
+                    .unwrap()
+            })
+        };
+        let original = bounds(cx)?;
+        key(cx, "shift-right")?;
+        ready(reader, cx).await?;
+        assert_eq!(bounds(cx)?, original.translate(10., 0.));
+        key(cx, "ctrl-z")?;
+        key(cx, "m")?;
+        key(cx, "left")?;
+        assert_eq!(bounds(cx)?, original.translate(-1., 0.));
+        key(cx, "right")?;
+        assert_eq!(bounds(cx)?, original);
+        reader.update(cx, |_, _, cx| {
+            assert_eq!(pic(cx, id).editor.history.depth(), 1)
+        })?;
+        action(cx, Action::Marquee(Marquee::Brush))?;
+        action(cx, Action::Mask(MaskOp::Subtract))?;
+        drag(cx, (721., 287.), (765., 395.))?;
+        reader.update(cx, |_, _, cx| {
+            assert!(!pic(cx, id).editor.in_selection((723., 290.)))
+        })?;
+        show(cx, "AsakoMask").await?;
+        key(cx, "v")?;
+        action(cx, Action::Cut(false))?;
+        ready(reader, cx).await?;
+        key(cx, "backspace")?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert_eq!(e.doc().unwrap().layers().len(), 2);
+            assert_eq!(e.history.depth(), 3);
+        })?;
+        key(cx, "ctrl-z")?;
+        key(cx, "ctrl-d")?;
+        key(cx, "i")?;
+        let pos = reader.update(cx, |_, _, cx| {
+            pic(cx, id).editor.stage.project((672., 321.))
+        })?;
+        handle.update(cx, |_, w, cx| {
+            press(w, cx, pos, MouseButton::Left, 1);
+            draw(w, cx);
+        })?;
+        cx.background_executor()
+            .timer(Duration::from_millis(300))
+            .await;
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            assert!(pic(cx, id).editor.lens().is_some());
+            assert_eq!(pic(cx, id).editor.history.depth(), 2);
+        })?;
+        show(cx, "AsakoPicker").await?;
+        handle.update(cx, |_, w, cx| release(w, cx, pos, 1))?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert_eq!(e.sampled, Some([220, 20, 60, 255]));
+            assert_eq!(e.history.depth(), 2);
+        })?;
+        key(cx, "a")?;
+        reader.update(cx, |v, _, cx| v.param_change(id, Param::Hue, 80., true, cx))?;
+        ready(reader, cx).await?;
+        show(cx, "AsakoHue").await?;
+        key(cx, "t")?;
+        drag(cx, (155., 100.), (155., 100.))?;
+        let input = reader.update(cx, |_, _, cx| {
+            pic(cx, id).editor.text.as_ref().unwrap().input.clone()
+        })?;
+        handle.update(cx, |_, w, cx| {
+            input.update(cx, |i, cx| {
+                i.replace_text_in_range(None, "Asako · 文字", w, cx)
+            })
+        })?;
+        reader.update(cx, |v, _, cx| {
+            v.param_change(id, Param::Size, 53.2, true, cx);
+            v.param_change(id, Param::TextAngle, 17.5, true, cx);
+        })?;
+        ready(reader, cx).await?;
+        show(cx, "AsakoText").await?;
+        key(cx, "ctrl-enter")?;
+        key(cx, "u")?;
+        action(cx, Action::ShapeControls)?;
+        drag(cx, (125., 300.), (340., 500.))?;
+        drag(cx, (225., 365.), (460., 560.))?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert!(e.object_rect().is_none());
+            assert_eq!(
+                e.doc()
+                    .unwrap()
+                    .layers()
+                    .iter()
+                    .filter(|l| matches!(l.kind(), LayerKind::Shape(_)))
+                    .count(),
+                2
+            );
+        })?;
+        key(cx, "v")?;
+        reader.update(cx, |_, _, cx| {
+            assert!(pic(cx, id).editor.object_rect().is_some())
+        })?;
+        action(cx, Action::Page(Panel::Layers))?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        show(cx, "AsakoLayers").await?;
+        // Alt 在 V 下只给当前形状取色。拖动期间读数可见，但原图层与历史不能被改写。
+        let (layer, depth, before, up) = handle.update(cx, |_, w, cx| {
+            let e = &pic(cx, id).editor;
+            let down = e.stage.project((971., 165.));
+            let up = e.stage.project((985., 170.));
+            let snapshot = (
+                e.current_layer().unwrap().id(),
+                e.history.depth(),
+                e.options.color,
+                up,
+            );
+            w.dispatch_event(
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: down,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    modifiers: gpui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                cx,
+            );
+            move_pressed(w, cx, up);
+            input_frame::flush(id, false, w, cx);
+            draw(w, cx);
+            snapshot
+        })?;
+        handle.update(cx, |_, w, cx| {
+            let e = &pic(cx, id).editor;
+            assert!(e.show_sample() && e.panel == Panel::Layers);
+            assert_eq!(e.history.depth(), depth);
+            assert_eq!(e.options.color, before);
+            release(w, cx, up, 1);
+        })?;
+        for _ in 0..200 {
+            if reader.update(cx, |_, _, cx| pic(cx, id).editor.picker.is_none())? {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+        ready(reader, cx).await?;
+        reader.update(cx, |_, _, cx| {
+            let e = &pic(cx, id).editor;
+            assert_eq!(e.history.depth(), depth + 1, "{}", e.notice);
+            assert!(e.tool == Tool::Move && e.panel == Panel::Layers);
+            assert_eq!(e.current_layer().unwrap().id(), layer);
+            assert_ne!(e.options.color, before);
+        })?;
+        key(cx, "b")?;
+        let depth = reader.update(cx, |v, _, cx| {
+            v.param_change(id, Param::Diameter, 512., true, cx);
+            pic(cx, id).editor.history.depth()
+        })?;
+        drag(cx, (200., 200.), (815., 485.))?;
+        ready(reader, cx).await?;
+        reader.update(cx, |_, _, cx| {
+            assert_eq!(pic(cx, id).editor.history.depth(), depth + 1)
+        })?;
+        key(cx, "e")?;
+        reader.update(cx, |v, _, cx| {
+            v.param_change(id, Param::Diameter, 512., true, cx)
+        })?;
+        drag(cx, (200., 200.), (815., 485.))?;
+        ready(reader, cx).await?;
+        reader.update(cx, |_, _, cx| {
+            assert_eq!(pic(cx, id).editor.history.depth(), depth + 2)
+        })?;
+        Ok(())
+    })
+}

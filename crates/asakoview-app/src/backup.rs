@@ -86,7 +86,6 @@ impl AppState {
         self.config = config;
         keymap::sync(&self.config);
         self.routing.reconcile(&self.config);
-        self.sync_picture_zoom();
         self.notes = annotations::Notes::restored(r.notebook);
         self.invalidate_fonts();
         for entry in self.sessions.values_mut() {
@@ -97,6 +96,7 @@ impl AppState {
             s.gap(c.page_gap);
             s.invalidate_content();
         }
+        self.sync_document_zoom();
         self.refresh_language()
     }
 }

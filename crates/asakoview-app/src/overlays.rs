@@ -141,6 +141,15 @@ impl<'a> Menu<'a> {
         self.height += 9.;
     }
     fn entry(&mut self, label: impl Into<String>, glyph: &'static str, cx: &Cx) -> Stateful<Div> {
+        self.entry_text(label.into(), glyph, "", cx)
+    }
+    fn entry_text(
+        &mut self,
+        label: String,
+        glyph: &'static str,
+        q: &str,
+        cx: &Cx,
+    ) -> Stateful<Div> {
         let id = self.items.len();
         self.height += 29.;
         row()
@@ -165,7 +174,13 @@ impl<'a> Menu<'a> {
                 self.theme.muted,
                 cx,
             ))
-            .child(div().flex_1().min_w_0().truncate().child(label.into()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(search_input::highlighted(label, q, self.theme)),
+            )
     }
     fn item(
         &mut self,
@@ -229,6 +244,17 @@ impl WorkspaceWindow {
             cx,
         );
         m.item(tr("新建其他格式…"), "home", NewHome, "Ctrl+T", cx);
+        if let Some(id) = self.nav.reading() {
+            m.divider();
+            let save = if tab(cx, id).text().is_some() {
+                SaveText(false)
+            } else {
+                SavePdf(false)
+            };
+            m.item(tr("保存"), "save", save, "Ctrl+S", cx);
+            m.item(tr("另存为…"), "copy", SaveAs, "Ctrl+Shift+S", cx);
+            m.item(tr("导出…"), "up", ExportDocument, "", cx);
+        }
         let recent = &app(cx).config.recent_files;
         if !recent.is_empty() {
             m.divider();
@@ -243,15 +269,43 @@ impl WorkspaceWindow {
                     .into_any_element(),
             );
             m.height += 24.;
-            for path in recent.iter().take(5) {
+            let k = SearchTarget::File;
+            let q = self.searches.query(k);
+            let ids = search_input::recent(recent, q, true);
+            let input = self.searches.get(k);
+            m.items.push(
+                row()
+                    .h(px(36.))
+                    .px_1()
+                    .flex_none()
+                    .child(self.search_box(k, cx))
+                    .into_any_element(),
+            );
+            let mut list = col()
+                .id("recent-file-hits")
+                .flex_none()
+                .max_h(px(174.))
+                .overflow_y_scroll()
+                .track_scroll(&input.scroll);
+            let start = m.height;
+            if ids.is_empty() {
+                list = list.child(search_input::empty(t));
+            }
+            for (j, &i) in ids.iter().enumerate() {
+                let path = &recent[i];
                 let target = path.clone();
                 let hint = path.display().to_string();
                 let entry = m
-                    .entry(
-                        path.file_name().unwrap_or_default().to_string_lossy(),
+                    .entry_text(
+                        search_input::recent_label(path, q),
                         icons::path_icon(path),
+                        q,
                         cx,
                     )
+                    .id(("recent-menu-file", i))
+                    .when(self.searches.active == Some(k) && input.cursor == j, |r| {
+                        r.bg(t.soft)
+                    })
                     .cursor_pointer()
                     .hover(move |r| r.bg(t.soft).text_color(t.accent))
                     .active(move |s| s.bg(mix(t.soft, t.accent, 0.08)))
@@ -264,8 +318,10 @@ impl WorkspaceWindow {
                         this.modal = Modal::None;
                         this.open_files(vec![target.clone()], false, w, cx);
                     }));
-                m.items.push(entry.into_any_element());
+                list = list.child(entry);
             }
+            m.items.push(list.into_any_element());
+            m.height = start + 36. + 29. * ids.len().clamp(1, 6) as f32;
         }
         if let Some(id) = self.nav.reading() {
             m.divider();
@@ -281,11 +337,6 @@ impl WorkspaceWindow {
                 external,
                 cx,
             );
-            let save = if tab(cx, id).text().is_some() {
-                SaveText
-            } else {
-                SavePdf
-            };
             if let Some(s) = tab(cx, id).pdf().filter(|s| s.deck.is_some()) {
                 let path = s.meta.path.clone();
                 let text = m
@@ -299,18 +350,6 @@ impl WorkspaceWindow {
                 m.items.push(text.into_any_element());
             }
             m.item(tr("打印…"), "print", Print, "Ctrl+P", cx);
-            m.item(tr("保存"), "save", save(false), "Ctrl+S", cx);
-            m.item(
-                if tab(cx, id).pdf().is_some_and(|s| s.deck.is_some()) {
-                    tr("另存为 PDF 副本")
-                } else {
-                    tr("另存为…")
-                },
-                "copy",
-                save(true),
-                "Ctrl+Shift+S",
-                cx,
-            );
             m.item(
                 tr("编码与换行符…"),
                 "keys",
@@ -1196,7 +1235,7 @@ impl WorkspaceWindow {
                         anim::IconId("hud", glyph, icon_scope),
                         hint,
                         cmd,
-                        matches!(cmd, Fit(w) if s.fitted == Some(w)) || (cmd == Seam && gap == 0.),
+                        tab(cx, id).zoom_active(cmd) || (cmd == Seam && gap == 0.),
                         cx,
                     ));
                 }
@@ -1419,7 +1458,7 @@ impl WorkspaceWindow {
                     "actual",
                     "Ctrl+0",
                     Zoom(1.),
-                    s.fitted.is_none() && s.view.zoom() == 1.,
+                    s.page_mode() == Some(config::PictureZoomMode::ActualSize),
                 ),
             ] {
                 let icon_id = anim::IconId("view", glyph, 0);
@@ -1688,6 +1727,13 @@ impl WorkspaceWindow {
                 ]);
             }
         }
+        if self.supports(Fit(true), cx) {
+            items.extend([
+                (Fit(true), tr("适应宽度"), "fit width", "Ctrl+1"),
+                (Fit(false), tr("适应窗口"), "fit window", "Ctrl+2"),
+                (Zoom(1.), tr("实际大小"), "actual size", "Ctrl+0"),
+            ]);
+        }
         let mode;
         if let Some(id) = self.nav.reading() {
             mode = tab(cx, id).mode_command();
@@ -1754,7 +1800,8 @@ impl WorkspaceWindow {
                 (Scroll(ScrollMode::Paged), tr("传统切页"), "paged", ""),
                 (Mode, mode.as_str(), "toggle_mode", "Ctrl+E"),
                 (SaveText(false), tr("保存文档"), "save", "Ctrl+S"),
-                (SaveText(true), tr("另存为…"), "save_as", "Ctrl+Shift+S"),
+                (SaveAs, tr("另存为…"), "save_as", "Ctrl+Shift+S"),
+                (ExportDocument, tr("导出…"), "export_document", ""),
                 (ExportText, tr("导出纯文本…"), "export_text", ""),
                 (
                     Encoding(EncodingMode::Convert),
@@ -1786,20 +1833,6 @@ impl WorkspaceWindow {
                 (Font(0), tr("重置字号"), "font_reset", "Ctrl+Alt+0"),
                 (PdfEdit, tr("编辑 PDF"), "ink", ""),
                 (SavePdf(false), tr("保存到 PDF"), "save", "Ctrl+S"),
-                (
-                    SavePdf(true),
-                    if self
-                        .nav
-                        .reading()
-                        .is_some_and(|id| tab(cx, id).pdf().is_some_and(|s| s.deck.is_some()))
-                    {
-                        tr("另存为 PDF 副本")
-                    } else {
-                        tr("另存带标注副本")
-                    },
-                    "save as export",
-                    "Ctrl+Shift+S",
-                ),
                 (Pen, tr("手绘墨迹"), "ink pen", "P"),
                 (
                     Mark(annotations::Annotate::Undo),
@@ -1813,9 +1846,6 @@ impl WorkspaceWindow {
                     "redo",
                     "Ctrl+Y",
                 ),
-                (Fit(true), tr("适配宽度"), "fit width", "Ctrl+1"),
-                (Fit(false), tr("适配整页"), "fit page", "Ctrl+2"),
-                (Zoom(1.), tr("实际大小"), "actual size", "Ctrl+0"),
                 (Tear, tr("移到独立窗口"), "tear off detach window", ""),
                 (Rotate, tr("顺时针旋转"), "rotate", ""),
                 (Go, tr("跳转页码"), "go to page", "Ctrl+G"),
@@ -2012,7 +2042,7 @@ impl WorkspaceWindow {
         let sheets = &self.ui.sheets;
         let dark = matches!(
             self.modal,
-            Modal::Settings | Modal::Palette | Modal::Favorites | Modal::Workspaces
+            Modal::Settings | Modal::Palette | Modal::Favorites | Modal::Workspaces | Modal::Export
         );
         let settings_live = self.modal == Modal::Settings;
         let palette_live = self.modal == Modal::Palette;
@@ -2160,6 +2190,7 @@ impl WorkspaceWindow {
             }
         }
         match self.modal {
+            Modal::Export => root = root.child(self.output_sheet(w, cx)),
             Modal::PdfPanel(menu) => {
                 root = root.child(self.pdf_panel(menu, w, cx).opacity(alpha).mt(rise))
             }
@@ -2214,13 +2245,18 @@ impl WorkspaceWindow {
                         ("rotate", tr("顺时针旋转"), Cmd::Rotate),
                     ] {
                         if self.supports(cmd, cx) {
-                            strip = strip.child(self.button_in(
-                                anim::IconId("presets", name, 0),
-                                label,
-                                cmd,
-                                cmd == Cmd::Seam && prefs(cx).page_gap == 0.,
-                                cx,
-                            ));
+                            strip = strip.child(
+                                self.button_in(
+                                    anim::IconId("presets", name, 0),
+                                    label,
+                                    cmd,
+                                    self.nav
+                                        .reading()
+                                        .is_some_and(|id| tab(cx, id).zoom_active(cmd))
+                                        || (cmd == Cmd::Seam && prefs(cx).page_gap == 0.),
+                                    cx,
+                                ),
+                            );
                         }
                     }
                     menu = menu.child(strip).child(divider(t).my(px(5.)));

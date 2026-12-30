@@ -23,14 +23,17 @@ pub(super) struct Options {
     pen_color: Option<[u8; 4]>,
     shape_color: Option<[u8; 4]>,
     text_color: Option<[u8; 4]>,
-    picked: bool,
+    pub picked: Option<[u8; 4]>,
     pub inset: f32,
     pub gaussian: bool,
     pub block: u32,
     pub sigma: f32,
     pub mosaic_alpha: f32,
     pub blur_alpha: f32,
-    pub ellipse: bool,
+    pub marquee: Marquee,
+    pub mask_op: MaskOp,
+    pub mask_brush: Brush,
+    pub show_shape_controls: bool,
     pub merged: bool,
 }
 impl Default for Options {
@@ -56,14 +59,17 @@ impl Default for Options {
             pen_color: None,
             shape_color: None,
             text_color: None,
-            picked: false,
+            picked: None,
             inset: 12.,
             gaussian: false,
             block: 20,
             sigma: 8.,
             mosaic_alpha: 1.,
             blur_alpha: 1.,
-            ellipse: false,
+            marquee: Marquee::Rectangle,
+            mask_op: MaskOp::Replace,
+            mask_brush: Brush::round(48.),
+            show_shape_controls: true,
             merged: true,
         }
     }
@@ -101,9 +107,7 @@ impl Options {
             Tool::Text => self.text_color,
             _ => return,
         };
-        if !std::mem::take(&mut self.picked) {
-            self.color = remembered.unwrap_or(self.color);
-        }
+        self.color = self.picked.take().or(remembered).unwrap_or(self.color);
         self.font.color = self.color;
     }
     pub fn effect_opacity(&self) -> f32 {
@@ -138,6 +142,8 @@ pub(super) enum Param {
     Weight,
     Level,
     Angle,
+    TextAngle,
+    Hue,
     Opacity,
     Brightness,
     Contrast,
@@ -163,7 +169,9 @@ impl Param {
             Inset => (tr("内距"), "px", 0., 256., 1.),
             Block => (tr("块大小"), "px", 1., 256., 1.),
             Sigma => ("σ", "px", 0.1, 100., 0.1),
-            Size => (tr("字号"), "px", 1., 256., 1.),
+            Size => (tr("字号"), "px", 1., 256., 0.1),
+            TextAngle => (tr("文字旋转"), "°", -180., 180., 0.1),
+            Hue => (tr("色相"), "°", -180., 180., 1.),
             Leading => (tr("行距"), "%", 10., 400., 1.),
             Weight => (tr("字重"), "", 100., 900., 100.),
             Level => (tr("拉平"), "°", -45., 45., 0.1),
@@ -178,7 +186,7 @@ impl Param {
     pub fn layer(self) -> bool {
         matches!(
             self,
-            Opacity | Brightness | Contrast | Saturation | Temperature
+            Opacity | Brightness | Contrast | Saturation | Hue | Temperature
         )
     }
     pub fn format(self, n: f32) -> String {
@@ -190,22 +198,12 @@ impl Param {
     }
     pub fn value(self, e: &Editor) -> f32 {
         let o = &e.options;
-        let l = e.doc().and_then(|d| d.current().ok());
+        let l = e.current_layer();
         let c = e
             .crop
             .or_else(|| e.doc().map(|d| d.composition))
             .unwrap_or_default();
-        let a = e
-            .doc()
-            .and_then(Editor::adjustment)
-            .and_then(|l| {
-                if let LayerKind::Adjustment(a) = l.kind() {
-                    Some(*a)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let a = e.adjustment_value();
         match self {
             Diameter => e.brush().diameter_px,
             Hardness => e.brush().hardness * 100.,
@@ -222,6 +220,8 @@ impl Param {
             Block => o.block as f32,
             Sigma => o.sigma,
             Size => o.font.size_px,
+            TextAngle => o.font.rotation_deg as f32,
+            Hue => a.hue_deg as f32,
             Leading => o.font.line_height * 100.,
             Weight => o.font.weight as f32,
             Level => c.straighten_deg as f32,
@@ -234,7 +234,7 @@ impl Param {
             Quality => e.quality as f32,
         }
     }
-    fn normalize(self, n: f32) -> f32 {
+    pub(super) fn normalize(self, n: f32) -> f32 {
         let (_, _, min, max, step) = self.meta();
         // 滑轨覆盖常用范围；大图的精确输入可以超过滑轨长度。
         let max = if matches!(self, Diameter | Width | Inset | Block | Size) {
@@ -249,7 +249,10 @@ impl Editor {
     pub fn set_color(&mut self, mut color: [u8; 4]) {
         color[3] = 255;
         self.options.color = color;
-        self.options.picked = !matches!(self.tool, Tool::Pen | Tool::Shape | Tool::Text);
+        self.sampled = None;
+        self.options.picked =
+            (!matches!(self.inspector_tool(), Tool::Pen | Tool::Shape | Tool::Text))
+                .then_some(color);
         self.options.font.color = color;
         if matches!(self.inspector_tool(), Tool::Text | Tool::Shape)
             && let Err(err) = self.update_object(true)
@@ -261,6 +264,11 @@ impl Editor {
         let n = p.normalize(n);
         if p.layer() {
             let mut d = self.base.clone().unwrap();
+            if p != Opacity && n == 0. && Self::adjustment(&d).is_none() {
+                self.tiles.cancel_slider();
+                self.discard_draft();
+                return Ok(());
+            }
             if p == Opacity {
                 let layer = d.current()?;
                 ensure!(!layer.locked(), tr("图层已锁定"));
@@ -280,6 +288,7 @@ impl Editor {
                     Brightness => a.brightness = v,
                     Contrast => a.contrast = v,
                     Saturation => a.saturation = v,
+                    Hue => a.hue_deg = v,
                     Temperature => a.temperature = v,
                     _ => {}
                 }
@@ -294,7 +303,9 @@ impl Editor {
         }
         let tool = self.inspector_tool();
         let o = &mut self.options;
-        let b = if tool == Tool::Eraser {
+        let b = if tool == Tool::Marquee {
+            &mut o.mask_brush
+        } else if tool == Tool::Eraser {
             &mut o.eraser
         } else if tool == Tool::Effect {
             &mut o.effect_brush
@@ -316,6 +327,7 @@ impl Editor {
                 _ => b.opacity = n / 100.,
             },
             Size => o.font.size_px = n,
+            TextAngle => o.font.rotation_deg = (n as f64 * 10.).round() / 10.,
             Leading => o.font.line_height = n / 100.,
             Weight => o.font.weight = n as u16,
             Width => o.shape_mut().width = n,
@@ -342,6 +354,7 @@ impl Editor {
             return !self.busy() && !self.original() && !self.locked();
         }
         self.editable()
+            && self.gesture.is_none()
             && (!p.layer()
                 || (!self.pending_edit() || self.slider == Some(p))
                     && (p != Opacity
@@ -472,14 +485,33 @@ impl ui::Controls<'_, '_> {
                 let len = (b.size.width - px(12.)).max(px(1.));
                 let y = b.center().y;
                 let at = x + len * fraction;
-                for (width, c) in [
-                    (len, mix(t.surface, t.ink, 0.23)),
-                    (len * fraction, t.accent),
-                ] {
-                    w.paint_quad(
-                        gpui::fill(Bounds::new(point(x, y - px(1.5)), size(width, px(3.))), c)
-                            .corner_radii(px(2.)),
-                    );
+                if p == Hue {
+                    // 首尾都是青，中点是原色。分段在物理像素上微叠，避免分数 DPI 的细缝。
+                    for i in 0..120 {
+                        let f = i as f32 / 120.;
+                        let c = gpui::hsla((f + 0.5) % 1., 0.82, 0.56, 1.);
+                        w.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(x + len * f, y - px(3.)),
+                                size(len / 120. + px(0.5), px(6.)),
+                            ),
+                            c,
+                        ));
+                    }
+                    w.paint_quad(gpui::fill(
+                        Bounds::centered_at(point(x + len * 0.5, y), size(px(1.5), px(13.))),
+                        t.ink,
+                    ));
+                } else {
+                    for (width, c) in [
+                        (len, mix(t.surface, t.ink, 0.23)),
+                        (len * fraction, t.accent),
+                    ] {
+                        w.paint_quad(
+                            gpui::fill(Bounds::new(point(x, y - px(1.5)), size(width, px(3.))), c)
+                                .corner_radii(px(2.)),
+                        );
+                    }
                 }
                 let r = if active { 6. } else { 5. };
                 w.paint_quad(
@@ -494,33 +526,33 @@ impl ui::Controls<'_, '_> {
                 if !enabled {
                     return;
                 }
-                let send = move |pos: Pixels, end: bool, cx: &mut App| {
+                let send = move |pos: Pixels, end: bool, w: &mut Window, cx: &mut App| {
                     let value = min + (max - min) * ((pos - x) / len).clamp(0., 1.);
-                    let _ = entity.update(cx, |v, cx| v.param_change(id, p, value, end, cx));
+                    let _ = entity.update(cx, |v, cx| v.slider_input(id, p, value, end, w, cx));
                     cx.stop_propagation();
                 };
                 let start = send.clone();
                 w.on_mouse_event(move |ev: &MouseDownEvent, phase, w, cx| {
                     if phase.capture() && ev.button == MouseButton::Left && hit.id.is_hovered(w) {
                         w.capture_pointer(hit.id);
-                        start(ev.position.x, false, cx);
+                        start(ev.position.x, false, w, cx);
                     }
                 });
                 let update = send.clone();
-                w.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
+                w.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, w, cx| {
                     if phase.capture()
                         && ev.pressed_button == Some(MouseButton::Left)
                         && pic(cx, id).editor.slider == Some(p)
                     {
-                        update(ev.position.x, false, cx);
+                        update(ev.position.x, false, w, cx);
                     }
                 });
-                w.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                w.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, w, cx| {
                     if phase.capture()
                         && ev.button == MouseButton::Left
                         && pic(cx, id).editor.slider == Some(p)
                     {
-                        send(ev.position.x, true, cx);
+                        send(ev.position.x, true, w, cx);
                     }
                 });
             },

@@ -725,6 +725,19 @@ impl AppConfig {
             p.fields.remove(field);
         })
     }
+    /// 不改变通用前缀恢复的契约，保留两个文档级叶子的继承/显式覆盖状态。
+    pub fn reset_picture_only(&mut self, scope: Option<&str>) -> Result<()> {
+        if scope.is_some() {
+            return self.edit_patch(scope, |p| p.fields.retain(|k, _| !picture_only(k)));
+        }
+        let p = &mut self.ordinary.pictures;
+        *p = PicturePrefs {
+            default_zoom_mode: p.default_zoom_mode,
+            zoom_mode_scope: p.zoom_mode_scope,
+            ..Default::default()
+        };
+        self.normalize()
+    }
     pub fn revert_section(&mut self, scope: Option<&str>, section: &str) -> Result<()> {
         self.edit_patch(scope, |p| {
             p.fields.retain(|k, _| !in_section(k, section));

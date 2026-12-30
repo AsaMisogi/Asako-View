@@ -51,8 +51,11 @@ impl Hit {
                 .spans
                 .iter()
                 .find(|(_, b, _)| b.start <= n && n <= b.end)?;
-            a.start + (n - b.start).min(a.len())
+            a.start.checked_add(n.checked_sub(b.start)?.min(a.len()))?
         };
+        if offset > self.line.len() || !self.line.text.is_char_boundary(offset) {
+            return None;
+        }
         let mut pos = self.line.position_for_index(offset, self.height)?;
         // 恰好在折行边界时，GPUI 默认给出上一视觉行的尾部；插入点应在下一行首。
         if let Some(i) = self.line.wrap_boundaries.iter().position(|b| {
@@ -72,6 +75,7 @@ pub struct Flow {
     pub rail: RefCell<flow_rail::Ticks>,
     pub search_generation: u64,
     pub zoom: f64,
+    pub zoom_mode: Option<config::PictureZoomMode>,
     pub x: f32,
     pub head: usize,
     pub anchor: usize,
@@ -83,6 +87,7 @@ pub struct Flow {
     pub index: usize,
     pub pending: Option<gpui::Task<()>>,
     pub reveal: bool,
+    pub reveal_retries: u8,
     /// 闪烁只在当前窗口有插入点时唤醒；输入与移动都从亮相位重新开始。
     pub blink_start: Instant,
     pub blink_timer: Option<gpui::Task<()>>,
@@ -107,6 +112,7 @@ impl Default for Flow {
             rail: Default::default(),
             search_generation: 0,
             zoom: 1.,
+            zoom_mode: None,
             x: 0.,
             head: 0,
             anchor: 0,
@@ -118,6 +124,7 @@ impl Default for Flow {
             index: 0,
             pending: None,
             reveal: false,
+            reveal_retries: 0,
             blink_start: Instant::now(),
             blink_timer: None,
             metrics: Default::default(),

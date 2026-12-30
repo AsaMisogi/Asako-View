@@ -170,6 +170,7 @@ fn paint(
         .clone();
     if let Some(doc) = doc {
         if v.current.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &doc)) {
+            v.camera.invalidate_image();
             v.release(cx);
             v.current = Some(doc.clone());
             v.failed = None;
@@ -202,7 +203,7 @@ fn paint(
         let r = rotation.source(c.rect_at(pan.unwrap_or(c.center)), (iw, ih));
         let opts = rotation.options(r.bounds(area.origin).center(), w.scale_factor(), sampling);
         let crop = Crop::visible(c, v.orientation, r, rotation);
-        let stable = !drag && c.chase.is_none();
+        let stable = !drag && c.chase.is_none() && !frame::tracking(w);
         if let Some((key, img)) = v
             .detail
             .as_ref()
@@ -287,7 +288,7 @@ impl WorkspaceWindow {
         let s = tab_mut(cx, id).text_mut().unwrap();
         let v = &mut s.vector;
         match cmd {
-            Fit(_) | Zoom(1.) => self.choose_picture_zoom(id, cmd, None, cx),
+            Fit(_) | Zoom(1.) => self.choose_document_zoom(id, cmd, None, cx),
             Zoom(z) => v.camera.absolute(z),
             Scale(k) => v.camera.step(k, instant),
             Rotate | PictureTool(Tool::Left | Tool::FlipX | Tool::FlipY) => {

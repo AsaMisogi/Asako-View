@@ -523,6 +523,18 @@ pub struct TextRect {
     pub height: f64,
 }
 
+impl TextRect {
+    /// 不仅检查字段，也要防止两端相加溢出后把无穷大交给视口。
+    pub fn valid(self) -> bool {
+        self.width >= 0.
+            && self.height >= 0.
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && (self.x + self.width).is_finite()
+            && (self.y + self.height).is_finite()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CharBox {
     pub ch: char,

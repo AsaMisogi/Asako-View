@@ -48,7 +48,13 @@ pub(super) enum Action {
     Fill(bool),
     Border,
     Gaussian(bool),
-    Ellipse(bool),
+    Marquee(Marquee),
+    Mask(MaskOp),
+    ShapeControls,
+    Wrap,
+    UnlockMove,
+    Cut(bool),
+    UnlockErase,
     Merged(bool),
     Align(Alignment),
     Ratio(CropAspect),
@@ -79,6 +85,14 @@ impl WorkspaceWindow {
             return;
         }
         let action = match key {
+            "sel_copy" => Copy(Sample::Current),
+            "sel_merged" => Copy(Sample::Merged),
+            "sel_move" => UnlockMove,
+            "sel_cut" => Cut(false),
+            "sel_unlock_cut" => Cut(true),
+            "sel_delete" => Erase,
+            "sel_unlock_delete" => UnlockErase,
+            "sel_clear" => Clear,
             "undo" => Undo,
             "redo" => Redo,
             "save_as" => SaveAs,
@@ -258,12 +272,16 @@ impl Editor {
         }
         if self.pending_edit() {
             return match a {
-                Apply => self.slider.is_none() && self.gesture.is_none(),
+                Apply => {
+                    self.slider.is_none()
+                        && self.gesture.is_none()
+                        && self.polygon.points.is_empty()
+                }
                 Abort => true,
                 Clear => self.floating.is_some() && self.gesture.is_none(),
                 Rotate(_) | Flip(_) | Ratio(_) | Inscribe | Swap | Dial => self.crop.is_some(),
                 Tool(_) => self.gesture.is_none() && self.slider.is_none(),
-                Align(_) | Weight(_) => self.text.is_some(),
+                Align(_) | Weight(_) | Wrap => self.text.is_some() && self.gesture.is_none(),
                 Color(_) => self.slider.is_none() && self.gesture.is_none(),
                 Gaussian(_) | Region(_) => self.effect.is_some(),
                 _ => false,
@@ -281,7 +299,11 @@ impl Editor {
                 .as_ref()
                 .is_some_and(EditHistory::can_redo),
             Apply | Abort => false,
-            Clear | Copy(_) | Float | Erase | Paint | CropSelection => self.selection.is_some(),
+            Clear => self.selection.is_some(),
+            UnlockMove | UnlockErase | Cut(true) => {
+                self.selection_active() && self.locked_background()
+            }
+            Copy(_) | Float | Cut(false) | Erase | Paint | CropSelection => self.selection_active(),
             Reset => self.doc().and_then(Self::adjustment).is_some(),
             Delete | Order(_) => self
                 .doc()
@@ -342,7 +364,7 @@ impl Editor {
             Region(mode) => {
                 self.options.region = mode;
                 if let Some(elliptical) = mode {
-                    if let Some(mut s) = self.effect.or(self.selection) {
+                    if let Some(mut s) = self.effect.or_else(|| self.primitive()) {
                         s.elliptical = elliptical;
                         self.preview_effect(s)?;
                     }
@@ -352,11 +374,34 @@ impl Editor {
             }
             Weight(n) => self.set_param(Param::Weight, n as f32, true)?,
             Merged(v) => self.options.merged = v,
-            Ellipse(v) => {
-                self.options.ellipse = v;
-                if let Some(s) = &mut self.selection {
-                    s.elliptical = v;
+            Marquee(mode) => {
+                self.options.marquee = mode;
+                if let Some(mut sel) = self.primitive()
+                    && matches!(mode, super::Marquee::Rectangle | super::Marquee::Ellipse)
+                {
+                    sel.elliptical = mode == super::Marquee::Ellipse;
+                    self.set_selection(Some(sel.into()));
                 }
+            }
+            Mask(op) => self.options.mask_op = op,
+            ShapeControls => self.options.show_shape_controls ^= true,
+            Wrap => {
+                self.options.font.wrap_width = if self.options.font.wrap_width.is_some() {
+                    None
+                } else {
+                    Some(
+                        self.current_layer()
+                            .and_then(|l| l.text_layout().ok())
+                            .map_or(320., |l| l.local_frame().w.max(120.)),
+                    )
+                };
+                self.update_object(true)?;
+            }
+            UnlockMove => {
+                self.check_pixels(true)?;
+                self.switch(super::Tool::Move)?;
+                self.unlock_move = true;
+                self.notice = tr("拖动选区后解锁并移动").into();
             }
             Gaussian(v) => {
                 if self.options.gaussian == v {
@@ -443,16 +488,25 @@ impl Editor {
                 if self.floating.is_some() {
                     self.abort();
                 }
-                self.selection = None;
+                self.set_selection(None);
             }
-            Erase | Paint | CropSelection => {
-                let sel = self.selection.unwrap();
+            Erase | UnlockErase | Paint | CropSelection => {
+                if matches!(a, Erase | UnlockErase) {
+                    self.check_pixels(a == UnlockErase)?;
+                }
+                let sel = self.selection.clone().unwrap();
                 let color = self.options.color;
                 self.change(|d| match a {
-                    Erase => sel.delete(d),
+                    Erase | UnlockErase => {
+                        if a == UnlockErase {
+                            d.set_locked(d.current()?.id(), false)?;
+                        }
+                        sel.delete(d)
+                    }
                     Paint => {
                         if d.current().is_err()
                             || d.current()?.locked()
+                            || !d.current()?.visible()
                             || !matches!(
                                 d.current()?.kind(),
                                 LayerKind::Background | LayerKind::Paint | LayerKind::Bitmap(_)
@@ -465,7 +519,7 @@ impl Editor {
                     _ => sel.crop(d),
                 })?;
                 if a == CropSelection {
-                    self.selection = None;
+                    self.set_selection(None);
                     self.stage.reset();
                 }
             }
@@ -510,6 +564,10 @@ impl WorkspaceWindow {
         if !e.enabled(a) {
             return;
         }
+        if a == Action::Abort {
+            w.release_pointer();
+        }
+        e.picker = None;
         let rev = e.revision;
         let result = match a {
             Action::Back => return self.leave_editor(id, w, cx),
@@ -522,14 +580,26 @@ impl WorkspaceWindow {
                 e.set_color([r, g, b, 255]);
                 Ok(())
             }
-            Action::Copy(_) | Action::Float => {
+            Action::Copy(_) | Action::Float | Action::Cut(_) => {
+                if matches!(a, Action::Float | Action::Cut(_))
+                    && let Err(err) = e.check_pixels(a == Action::Cut(true))
+                {
+                    return finish(id, rev, Err(err), cx);
+                }
                 let doc = e.base.clone().unwrap();
                 let source = e.preview.as_ref().unwrap().full.clone();
-                let sel = e.selection.unwrap();
+                let sel = e.selection.clone().unwrap();
                 e.rendering = true;
                 let name = tr("选区副本");
                 let job = cx.background_spawn(async move {
-                    if let Action::Copy(mode) = a {
+                    if let Action::Cut(unlock) = a {
+                        let mut d = doc;
+                        if unlock {
+                            d.set_locked(d.current()?.id(), false)?;
+                        }
+                        sel.cut_to_layer(&mut d, &source, name)?;
+                        Ok((Some(d), None))
+                    } else if let Action::Copy(mode) = a {
                         let mut d = doc;
                         sel.copy_to_layer(&mut d, &source, mode, name)?;
                         Ok::<_, anyhow::Error>((Some(d), None))
@@ -610,11 +680,99 @@ impl WorkspaceWindow {
             return self.param_key(id, key, m.shift, cx);
         }
         let e = &pic(cx, id).editor;
+        if e.text.as_ref().is_some_and(|t| t.field.is_composing()) {
+            return false;
+        }
+        if key == "escape"
+            && (e.gesture.is_some()
+                || e.slider.is_some()
+                || e.picker.is_some()
+                || e.motion.is_some())
+        {
+            w.release_pointer();
+            pic_mut(cx, id).editor.cancel_pointer();
+            cx.notify();
+            return true;
+        }
         if e.typing() {
             return self.inline_key(id, event, w, cx);
         }
         if m.alt || m.platform {
             return false;
+        }
+        if ctrl && key == "d" && e.selection_active() && (e.gesture.is_some() || e.motion.is_some())
+        {
+            w.release_pointer();
+            let e = &mut pic_mut(cx, id).editor;
+            e.cancel_pointer();
+            if e.floating.is_some() {
+                e.abort();
+            }
+            e.set_selection(None);
+            cx.notify();
+            return true;
+        }
+        if !e.polygon.points.is_empty() {
+            let rev = e.revision;
+            let e = &mut pic_mut(cx, id).editor;
+            let result = match (ctrl, key) {
+                (false, "escape") => {
+                    e.polygon = Default::default();
+                    Ok(())
+                }
+                (true, "d") => {
+                    e.polygon = Default::default();
+                    e.set_selection(None);
+                    Ok(())
+                }
+                (false, "backspace") => {
+                    e.polygon.points.pop();
+                    Ok(())
+                }
+                (false, "enter") => e.close_polygon(),
+                _ => return true,
+            };
+            finish(id, rev, result, cx);
+            return true;
+        }
+        if e.selection_active()
+            && !ctrl
+            && matches!(
+                key,
+                "delete" | "backspace" | "left" | "right" | "up" | "down"
+            )
+        {
+            // 即使当前层锁定或正在提取，也必须消费按键，不能落到删层或移除批量行。
+            if e.pending_edit() || !e.editable() {
+                return true;
+            }
+            if matches!(key, "delete" | "backspace") {
+                if !event.is_held {
+                    self.edit_action(id, Action::Erase, w, cx);
+                }
+                return true;
+            }
+            let step = if m.shift { 10 } else { 1 };
+            let (x, y) = match key {
+                "left" => (-step, 0),
+                "right" => (step, 0),
+                "up" => (0, -step),
+                _ => (0, step),
+            };
+            let rev = e.revision;
+            let e = &mut pic_mut(cx, id).editor;
+            let result = if e.tool == Tool::Marquee {
+                e.selection
+                    .as_ref()
+                    .unwrap()
+                    .translated(x, y)
+                    .map(|s| e.set_selection(Some(s)))
+            } else {
+                e.pixel_pose((x, y)).and_then(|_| e.end_motion())
+            };
+            transform::pump(id, cx);
+            finish(id, rev, result, cx);
+            return true;
         }
         let action = match (ctrl, key) {
             (false, "escape") if e.pending_edit() => Action::Abort,
@@ -655,7 +813,7 @@ impl WorkspaceWindow {
                 if e.tool == Tool::Move
                     && e.editable()
                     && !e.pending_edit()
-                    && e.object_rect().is_some() =>
+                    && (e.object_rect().is_some() || e.text_object().is_some()) =>
             {
                 let step = if m.shift { 10. } else { 1. };
                 let (dx, dy) = match key {
@@ -669,8 +827,9 @@ impl WorkspaceWindow {
                 finish(id, rev, result, cx);
                 return true;
             }
-            (false, "delete") if e.selection.is_some() => Action::Erase,
+
             (true, "a") if e.is_batch() => Action::Queue(queue::Command::Select(Some(true))),
+            (false, "delete") if e.selection.is_some() => return true,
             (false, "delete") if e.is_batch() => Action::Queue(queue::Command::Remove(None)),
             (false, "left" | "right" | "up" | "down") if e.dial_open => {
                 let sign = if matches!(key, "left" | "down") {

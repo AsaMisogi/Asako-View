@@ -21,7 +21,25 @@ pub struct PdfSource {
     revision: u64,
     indexed: BTreeMap<usize, asakoview_text::buffer::MatchIndex>,
 }
+#[test]
+fn find_discard_source_index_and_stale_target() {
+    let mut source = PdfSource::default();
+    source.target = Some((usize::MAX, 2));
+    source.indexed.insert(3, Default::default());
+    source.flow.query = "正文".to_owned();
+    source.flow.reveal = true;
+    source.reset_search();
+    assert!(source.target.is_none() && source.indexed.is_empty());
+    assert!(source.flow.query.is_empty() && !source.flow.reveal);
+}
+
 impl PdfSource {
+    pub(crate) fn reset_search(&mut self) {
+        self.target = None;
+        self.indexed.clear();
+        self.flow.close_search();
+        self.flow.reveal = false;
+    }
     pub fn current(&self) -> usize {
         self.flow
             .list
@@ -66,6 +84,9 @@ impl PdfSource {
     }
 }
 pub fn fetch(id: TabId, index: usize, cx: &mut App) {
+    let Some(engine) = app(cx).engine.clone() else {
+        return;
+    };
     let s = edit(cx, id);
     let book = s.meta.id;
     let generation = s.content_gen.current();
@@ -81,7 +102,7 @@ pub fn fetch(id: TabId, index: usize, cx: &mut App) {
         return;
     }
     source.pending.insert(index, generation.value);
-    let rx = app(cx).engine.as_ref().unwrap().page_text(book, index);
+    let rx = engine.page_text(book, index);
     cx.spawn(async move |cx| {
         let result = rx
             .recv()
@@ -126,18 +147,27 @@ pub fn fetch(id: TabId, index: usize, cx: &mut App) {
 pub fn prepare(id: TabId, cx: &mut App) {
     let s = edit(cx, id);
     let source = &mut s.source;
-    let top = source.current();
+    let count = s.meta.pages.len().min(source.flow.list.item_count());
+    if count == 0 {
+        source.wanted = 0..0;
+        source.reset_search();
+        return;
+    }
+    let top = source.current().min(count - 1);
+    if source.target.is_some_and(|(page, _)| page >= count) {
+        source.target = None;
+    }
     // 列表中连续空页也可能同时显示十余页。用真实排版下沿，而非固定页半径。
     let list = &source.flow.list;
     let mut end = top + 1;
-    while end < list.item_count()
+    while end < count
         && list
             .bounds_for_item(end - 1)
             .is_some_and(|b| b.bottom() < list.viewport_bounds().bottom())
     {
         end += 1;
     }
-    source.wanted = top.saturating_sub(2)..(end + 2).min(s.meta.pages.len());
+    source.wanted = top.saturating_sub(2)..end.saturating_add(2).min(count);
     source.pages.retain(|i, _| source.wanted.contains(i));
     source.errors.retain(|i, _| source.wanted.contains(i));
     // 与 PDFium 全书命中列表按「页号 + 本页序号」对齐。本页换行可能与
@@ -181,7 +211,7 @@ pub fn prepare(id: TabId, cx: &mut App) {
                 .flow
                 .hits
                 .partition_point(|h| h.range.start / PAGE < active.page);
-            let candidate = local + s.search.index - before;
+            let candidate = local.saturating_add(s.search.index.saturating_sub(before));
             if source
                 .flow
                 .hits
@@ -415,7 +445,9 @@ impl WorkspaceWindow {
         }
         let pages = s.source.cached(range.clone());
         let book = s.meta.id;
-        let engine = app(cx).engine.clone().unwrap();
+        let Some(engine) = app(cx).engine.clone() else {
+            return;
+        };
         let serial = state(cx).next_copy();
         self.notify(tr("正在复制跨页文字…"), cx);
         let work = cx.background_spawn(async move {
@@ -457,7 +489,9 @@ impl WorkspaceWindow {
     }
     pub fn export_pdf_text(&mut self, id: TabId, _w: &mut Window, cx: &mut Context<Self>) {
         let meta = doc(cx, id).meta.clone();
-        let engine = app(cx).engine.clone().unwrap();
+        let Some(engine) = app(cx).engine.clone() else {
+            return;
+        };
         let picker = cx.prompt_for_new_path(
             meta.path.parent().unwrap_or(Path::new(".")),
             Some(&format!("{}.txt", filename(&meta.path))),

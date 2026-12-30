@@ -7,7 +7,10 @@ mod excerpt;
 mod kindle;
 pub(crate) mod native;
 mod preview;
+mod process;
+mod scheduler;
 pub use preview::Opening;
+pub(crate) use scheduler::shutdown;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -15,7 +18,6 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Debug)]
@@ -100,13 +102,6 @@ fn identity_for(source: &Path, info: &fs::Metadata) -> Result<u64> {
     Ok(h)
 }
 
-fn identity(source: &Path) -> Result<u64> {
-    stable_identity(source)
-}
-
-fn legacy_identity(source: &Path) -> Result<u64> {
-    legacy_for(source, &fs::metadata(source)?)
-}
 fn legacy_for(source: &Path, info: &fs::Metadata) -> Result<u64> {
     let mut key = DefaultHasher::new();
     (1u32, source, info.len(), info.modified()?).hash(&mut key);
@@ -138,61 +133,84 @@ pub(crate) fn copy_move(old: &Path, new: &Path, dir: &Path) -> Result<Option<(Pa
     Ok(Some((from, to)))
 }
 
-pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
-    let source = std::path::absolute(path)?;
-    // 兼容旧版 DefaultHasher 生成的已存在副本（可能已带有用户标注），新书统一使用稳定哈希。
-    if let Ok(old_key) = legacy_identity(&source) {
-        let old_target = cache.join(format!("{old_key:016x}.pdf"));
-        if old_target.is_file() {
-            return Ok(old_target);
+fn cached(source: &Path, cache: &Path) -> Result<Option<PathBuf>> {
+    let info = fs::metadata(source)?;
+    // 路径与旧版保持一致，调度器单独使用规范化路径，不能让旧笔记因键变化失联。
+    for key in [legacy_for(source, &info)?, identity_for(source, &info)?] {
+        let path = cache.join(format!("{key:016x}.pdf"));
+        if path.is_file() {
+            return Ok(Some(path));
         }
     }
-    let key = stable_identity(&source)?;
-    let target = cache.join(format!("{key:016x}.pdf"));
-    if target.is_file() {
-        return Ok(target);
-    }
-    // 同一原书被拖入两个窗口时，只启动一次昂贵的排版。全局锁只保护登记表，
-    // 等待者持有的是这一本的锁，完全不阻塞其他文件或已经命中的副本。
-    type Job = (u64, Weak<Mutex<()>>);
-    static RUNNING: Mutex<Vec<Job>> = Mutex::new(Vec::new());
-    let guard = {
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        running.retain(|(_, job)| job.strong_count() != 0);
-        if let Some(lock) = running
-            .iter()
-            .find(|(k, _)| *k == key)
-            .and_then(|(_, v)| v.upgrade())
-        {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            running.push((key, Arc::downgrade(&lock)));
-            lock
-        }
+    Ok(None)
+}
+
+pub(crate) fn annotated_copy(path: &Path, cache: &Path) -> Result<bool> {
+    use asakoview_core::DocumentBackend;
+    let Some(copy) = cached(&std::path::absolute(path)?, cache)? else {
+        return Ok(false);
     };
-    let _hold = guard.lock().unwrap_or_else(|e| e.into_inner());
-    if target.is_file() {
-        return Ok(target);
+    let engine = asakoview_pdf::PdfEngine::new()?;
+    let meta = engine.open_layer_background(copy, None).recv_blocking()??;
+    let marked = engine.has_reader_marks(meta.id).recv_blocking();
+    engine.close(meta.id).recv_blocking()??;
+    marked?
+}
+
+#[cfg(test)]
+pub fn paginate(path: &Path, cache: &Path) -> Result<PathBuf> {
+    let request = scheduler::Subscription::default();
+    request.handle().submit(path, cache)?.recv_blocking()?
+}
+
+fn validate(output: &Path) -> Result<()> {
+    use asakoview_core::DocumentBackend;
+    ensure!(output.metadata()?.len() > 0, tr("未生成有效书页"));
+    let engine = asakoview_pdf::PdfEngine::new()?;
+    let meta = engine
+        .open_layer_background(output.to_owned(), None)
+        .recv_blocking()??;
+    engine.close(meta.id).recv_blocking()??;
+    ensure!(!meta.pages.is_empty(), tr("未生成有效书页"));
+    Ok(())
+}
+
+fn generate(
+    source: &Path,
+    cache: &Path,
+    key: u64,
+    stop: &scheduler::Stop,
+    convert: scheduler::Converter,
+) -> Result<PathBuf> {
+    stop.check()?;
+    ensure!(
+        stable_identity(source)? == key,
+        tr("排版期间原书已变更，请重新打开")
+    );
+    if let Some(copy) = cached(source, cache)? {
+        return Ok(copy);
     }
+    let target = cache.join(format!("{key:016x}.pdf"));
     fs::create_dir_all(cache)?;
     // 不把未完成的半本书暴露给其他窗口；失败、取消均由临时目录回收。
     let stage = tempfile::tempdir_in(cache)?;
     let output = stage.path().join("book.pdf");
     // 旧缓存可能已带标注，始终由上面的命中分支接管。新画册才尝试直接嵌入；
     // 对非 JPEG、特殊色彩/方向或格式异常的包，交回原有排版器处理整本书。
-    if !is_comic(&source) || comic::direct(&source, &output).is_err() {
+    if !is_comic(source) || comic::direct(source, &output).is_err() {
         // 即使直接嵌入在中途停止，也不能把半本 PDF 当作 Calibre 的成功结果。
         if output.exists() {
             fs::remove_file(&output)?;
         }
-        convert(&source, &output, stage.path())?;
+        convert(source, &output, stage.path(), stop)?;
     }
+    stop.check()?;
+    validate(&output)?;
+    stop.check()?;
     ensure!(
-        stable_identity(&source)? == key,
+        stable_identity(source)? == key,
         tr("排版期间原书已变更，请重新打开")
     );
-    ensure!(output.metadata()?.len() > 0, tr("未生成有效书页"));
     // 同一时间打开两次时用先完成的副本，不能覆写已打开、可能带标注的版本。
     if let Err(e) = tempfile::TempPath::try_from_path(output)?.persist_noclobber(&target)
         && !target.is_file()
@@ -208,11 +226,11 @@ pub(crate) fn is_comic(path: &Path) -> bool {
 }
 
 /// 只有本次打开的目标决定引擎。CBZ 和其它仅排版器支持的格式保留原有入口。
-pub(crate) fn use_native(path: &Path, pref: EbookEngine, installed: bool) -> bool {
+pub(crate) fn use_native(path: &Path, pref: EbookEngine, annotated: bool) -> bool {
     !is_comic(path)
         && match pref {
             EbookEngine::Native => true,
-            EbookEngine::Auto => !installed && native::supports(path),
+            EbookEngine::Auto => !annotated && native::supports(path),
             EbookEngine::Calibre => false,
         }
 }
@@ -231,15 +249,9 @@ impl crate::TabEntry {
     }
 }
 
-fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
+fn convert(source: &Path, output: &Path, stage: &Path, stop: &scheduler::Stop) -> Result<()> {
     let mut cmd = Command::new(converter()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let mut result = cmd
-        .current_dir(stage)
+    cmd.current_dir(stage)
         .env("CALIBRE_CONFIG_DIRECTORY", stage.join("settings"))
         .arg(source)
         .arg(output)
@@ -262,36 +274,8 @@ fn convert(source: &Path, output: &Path, stage: &Path) -> Result<()> {
             "32",
             "--pdf-page-margin-bottom",
             "36",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context(tr("无法启动 Calibre 排版器"))?;
-    let err_reader = result.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
-            buf
-        })
-    });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = result.try_wait()? {
-            break status;
-        }
-        // 为外部排版进程设置 180 秒上限，防止损坏电子书让 ebook-convert 永久卡死占锁。
-        if start.elapsed() > std::time::Duration::from_secs(180) {
-            let _ = result.kill();
-            let _ = result.wait();
-            if let Some(h) = err_reader {
-                let _ = h.join();
-            }
-            bail!(tr("电子书排版超时，请确认文件完整且未损坏"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    };
-    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        ]);
+    let (status, stderr) = process::run(cmd, stop, std::time::Duration::from_secs(180))?;
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr);
         let detail = err

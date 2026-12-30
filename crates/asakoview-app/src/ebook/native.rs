@@ -11,7 +11,8 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use markup::{Heading, Targets};
 use roxmltree::{Document, Node};
 use std::{
-    collections::HashMap,
+    cell::Cell,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -35,7 +36,10 @@ fn extension(path: &Path) -> String {
 pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf)> {
     let source = std::path::absolute(path)?;
     let key = stable_identity(&source)?;
-    let media = Media(cache.join("native-media").join(format!("{key:016x}")));
+    let media = Media(
+        cache.join("native-media").join(format!("{key:016x}")),
+        Cell::new(MEDIA_TOTAL),
+    );
     let file = File::open(&source)?;
     let md = match extension(path).as_str() {
         "epub" | "kepub" => epub(file, &media)?,
@@ -51,14 +55,22 @@ pub(crate) fn read(path: &Path, cache: &Path) -> Result<(String, PathBuf)> {
     Ok((md, media.0))
 }
 
-struct Media(PathBuf);
+// 以实际解压字节而非压缩包长度计费，避免伪造 ZIP 元数据绕过限制。
+const CHAPTER: u64 = 32 * 1024 * 1024;
+const BOOK: usize = 128 * 1024 * 1024;
+const MEDIA_ITEM: u64 = 64 * 1024 * 1024;
+const MEDIA_TOTAL: u64 = 512 * 1024 * 1024;
+fn size_error() -> &'static str {
+    tr("电子书解压后过大，已停止读取。")
+}
+struct Media(PathBuf, Cell<u64>);
 impl Media {
     /// 本地只使用程序生成的名字。临时文件原子发布，避免同时开两栏时读到半张图。
     fn save(
         &self,
         name: &str,
         ext: &str,
-        extract: impl FnOnce(&mut File) -> Result<()>,
+        extract: impl FnOnce(&mut File, u64) -> Result<()>,
     ) -> Option<String> {
         let ext = match ext {
             "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "svg" | "avif" | "tiff" => ext,
@@ -71,8 +83,16 @@ impl Media {
         if !path.is_file() {
             fs::create_dir_all(&self.0).ok()?;
             let mut stage = tempfile::NamedTempFile::new_in(&self.0).ok()?;
-            extract(stage.as_file_mut()).ok()?;
-            if stage.as_file().metadata().ok()?.len() == 0
+            let limit = self.1.get().min(MEDIA_ITEM);
+            if limit == 0 {
+                return None;
+            }
+            let result = extract(stage.as_file_mut(), limit);
+            let bytes = stage.as_file().metadata().ok()?.len();
+            self.1.set(self.1.get().saturating_sub(bytes));
+            if result.is_err()
+                || bytes > limit
+                || bytes == 0
                 || stage.persist_noclobber(&path).is_err() && !path.is_file()
             {
                 return None;
@@ -82,11 +102,18 @@ impl Media {
     }
 
     fn binary(&self, name: &str, mime: &str, data: &str) -> Option<String> {
-        self.save(name, mime.strip_prefix("image/").unwrap_or(""), |dest| {
-            let bytes: Vec<_> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-            dest.write_all(&BASE64_STANDARD.decode(bytes)?)?;
-            Ok(())
-        })
+        self.save(
+            name,
+            mime.strip_prefix("image/").unwrap_or(""),
+            |dest, limit| {
+                ensure!(data.len() as u64 <= limit.saturating_mul(2), size_error());
+                let bytes: Vec<_> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                let decoded = BASE64_STANDARD.decode(bytes)?;
+                ensure!(decoded.len() as u64 <= limit, size_error());
+                dest.write_all(&decoded)?;
+                Ok(())
+            },
+        )
     }
 
     fn archived(&self, zip: &mut ZipArchive<File>, path: &str) -> Option<String> {
@@ -96,16 +123,20 @@ impl Media {
         {
             return self.binary(path, mime, data);
         }
-        self.save(path, &extension(Path::new(path)), |dest| {
-            io::copy(&mut zip.by_name(path)?, dest)?;
+        self.save(path, &extension(Path::new(path)), |dest, limit| {
+            io::copy(&mut zip.by_name(path)?.take(limit + 1), dest)?;
             Ok(())
         })
     }
 }
 
-fn decode(mut input: impl Read) -> Result<String> {
+fn decode(input: impl Read) -> Result<String> {
+    decode_limit(input, CHAPTER)
+}
+fn decode_limit(input: impl Read, limit: u64) -> Result<String> {
     let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes)?;
+    input.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, size_error());
     let encoding = encoding_rs::Encoding::for_bom(&bytes)
         .map(|b| b.0)
         .or_else(|| {
@@ -262,7 +293,9 @@ fn contents(base: &str, text: &str, nav: bool, toc: &mut Contents) -> Result<()>
         });
         let level = node
             .ancestors()
+            .take(64)
             .filter(|n| n.has_tag_name(item))
+            .take(6)
             .count()
             .min(6);
         let headings = toc.entry(path).or_default().entry(id).or_default();
@@ -363,12 +396,13 @@ fn epub(file: File, media: &Media) -> Result<String> {
     if let Ok(file) = zip.by_name("META-INF/encryption.xml") {
         let data = decode(file)?;
         let encrypted = xml(&data)?;
+        let names: HashSet<_> = chapters.iter().map(|(p, _)| p.as_str()).collect();
         for name in encrypted
             .descendants()
             .filter(|n| n.has_tag_name("CipherReference"))
             .filter_map(|n| entry("", n.attribute("URI")?))
         {
-            if chapters.iter().any(|(p, _)| *p == name) {
+            if names.contains(name.as_str()) {
                 bail!(tr("正文受 DRM 保护，请用授权阅读器打开。"));
             }
         }
@@ -387,6 +421,7 @@ fn epub(file: File, media: &Media) -> Result<String> {
     let mut md = title_page(&title, &authors, cover.as_deref());
     let start = md.len();
     let mut cover_in_spine = false;
+    let mut remaining = BOOK;
     for (i, (path, mime)) in chapters.into_iter().enumerate() {
         if mime.starts_with("image/") && *mime != "image/svg+xml" {
             if let Some(image) = media.archived(&mut zip, path) {
@@ -399,6 +434,7 @@ fn epub(file: File, media: &Media) -> Result<String> {
             zip.by_name(path)
                 .with_context(|| trf!("EPUB 缺少章节：{}", path))?,
         )?;
+        remaining = remaining.checked_sub(source.len()).context(size_error())?;
         let targets = toc.remove(path).unwrap_or_default();
         let part = markup::render(&source, targets, false, |src| {
             let name = if src.starts_with("data:") {
@@ -419,6 +455,10 @@ fn epub(file: File, media: &Media) -> Result<String> {
                 };
                 md.push_str(&format!("# {chapter}\n\n"));
             }
+            ensure!(
+                md.len().saturating_add(part.markdown.len()) <= BOOK,
+                size_error()
+            );
             md.push_str(&part.markdown);
         }
     }
@@ -430,7 +470,7 @@ fn epub(file: File, media: &Media) -> Result<String> {
 }
 
 fn fb2(file: File, media: &Media) -> Result<String> {
-    let source = decode(file)?;
+    let source = decode_limit(file, BOOK as u64)?;
     let doc = xml(&source)?;
     let root = doc.root_element();
     let info = root.descendants().find(|n| n.has_tag_name("title-info"));
@@ -511,7 +551,7 @@ fn mobi(file: File, media: &Media) -> Result<String> {
         } else {
             src.parse().ok()?
         };
-        media.save(&rec.to_string(), "img", |dest| {
+        media.save(&rec.to_string(), "img", |dest, limit| {
             let mut data = images.get(rec).context("recindex")?;
             let mut header = [0; 8];
             data.read_exact(&mut header)?;
@@ -521,7 +561,7 @@ fn mobi(file: File, media: &Media) -> Result<String> {
                     || header.starts_with(b"GIF")
             );
             dest.write_all(&header)?;
-            io::copy(&mut data, dest)?;
+            io::copy(&mut data.take(limit.saturating_sub(8) + 1), dest)?;
             Ok(())
         })
     })?;

@@ -179,7 +179,6 @@ mod tests {
         let image = DocumentKind::Image.capabilities();
         for cmd in [
             Go,
-            Fit(true),
             Rotate,
             Pen,
             Drawer(1),
@@ -188,6 +187,9 @@ mod tests {
         ] {
             assert!(cmd.supported(comic) && !cmd.supported(text));
         }
+        assert!(
+            Fit(true).supported(text) && Fit(false).supported(text) && Zoom(1.).supported(text)
+        );
         // 右侧文本导航与 PDF 共用按钮，但左侧缩略页仍要求真正的页图。
         assert!(Minimap.supported(text) && Minimap.supported(comic) && Minimap.supported(image));
         assert!(Encoding(EncodingMode::Convert).supported(text));
@@ -343,6 +345,8 @@ pub enum Cmd {
     PickFont(font_index::Role),
     ResetFont(font_index::Role),
     DataFolder,
+    SaveAs,
+    ExportDocument,
     SaveText(bool),
     Encoding(EncodingMode),
     LineNumbers,
@@ -452,6 +456,7 @@ impl Cmd {
             Font(_) => c.font_scale,
             Encoding(_) => c.editable && c.text_encoding,
             SaveText(_) | Cut | Paste => c.editable,
+            SaveAs | ExportDocument => true, // 只读文件同样可以输出副本。
             Cmd::Undo(_) => c.editable || c.canvas_annotations,
             ExportText => c.paginated && !c.editable && c.dual_mode,
             SavePdf(_) => c.save_back && c.paginated,
@@ -469,8 +474,8 @@ impl Cmd {
             Drawer(_) => false,
             Side => c.outline || c.thumbnails || c.canvas_annotations,
             ViewMenu => c.canvas_zoom || c.spread_layout || c.paginated || c.rotate,
-            Scale(_) | Zoom(_) => c.canvas_zoom || c.font_scale,
-            Presets | Fit(_) | FreeAnchor | Swap => c.canvas_zoom,
+            Scale(_) | Zoom(_) | Fit(_) => c.canvas_zoom || c.font_scale,
+            Presets | FreeAnchor | Swap => c.canvas_zoom,
             Go | Prev | Next | Jump(_) | Home | End | Scroll(_) | Seam | Gap(_) | AutoHud => {
                 c.paginated
             }
@@ -484,6 +489,7 @@ impl Cmd {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    Export,
     Rename,
     AllTabs,
     Group(tabbar::model::GroupId),
@@ -739,9 +745,11 @@ pub struct WorkspaceWindow {
     pub space: bool,
     pub space_tap: Option<TabId>,
     pub modal: Modal,
+    pub(crate) output: crate::export::State,
     pub pdf_menu_x: Option<f32>,
     pub note_owner: Option<(TabId, DocumentId)>,
     pub field: Field,
+    pub(crate) searches: search_input::Searches,
     pub(crate) rename: Option<rename::Draft>,
     pub(crate) tree_focus: Option<TabId>,
     pub(crate) photo_map: Option<picture::map::View>,
@@ -750,6 +758,7 @@ pub struct WorkspaceWindow {
     pub drag_button: MouseButton,
     pub margin_dirty: bool,
     pub margin_refresh: bool,
+    pub(crate) canvas_clicks: picture::CanvasClicks,
     pub pan_samples: motion::PanSamples,
     pub list: UniformListScrollHandle,
     pub list_page: Option<(TabId, usize, usize)>,
@@ -1139,6 +1148,10 @@ fn build_view(
             tray::apply_window_icon(w);
         }
         #[cfg(windows)]
+        if !settings_only {
+            frame::install(w, cx);
+        }
+        #[cfg(windows)]
         if !settings_only && !app(cx).isolated() {
             shortcut::install(w, cx);
             // Alt+F4 / 系统菜单也与自绘标题栏走相同策略。真退出不发 WM_CLOSE。
@@ -1217,6 +1230,12 @@ fn build_view(
                 if let Some(d) = &mut this.brush {
                     d.dragging = None;
                 }
+                if let Some(id) = this.nav.reading()
+                    && let Some(p) = tab_mut(cx, id).picture_mut()
+                {
+                    p.editor.lose_pointer(w);
+                }
+                this.canvas_clicks = Default::default();
                 this.end_typing(cx);
                 this.cancel_interaction(cx);
                 this.finish_block(cx);
@@ -1275,6 +1294,7 @@ fn build_view(
             closing: None,
             pending_update: None,
             text_input,
+            searches: Default::default(),
 
             ui: anim::Ui::new(prefs(cx)),
             #[cfg(feature = "smoke")]
@@ -1320,6 +1340,7 @@ fn build_view(
             space: false,
             space_tap: None,
             modal: Modal::None,
+            output: Default::default(),
             templates: Default::default(),
             pdf_menu_x: None,
             note_owner: None,
@@ -1332,6 +1353,7 @@ fn build_view(
             drag_button: MouseButton::Left,
             margin_dirty: false,
             margin_refresh: false,
+            canvas_clicks: Default::default(),
             pan_samples: Default::default(),
             list: UniformListScrollHandle::new(),
             list_page: None,
@@ -1456,7 +1478,7 @@ impl WorkspaceWindow {
         if let Some(id) = self.nav.reading()
             && let Some(p) = tab_mut(cx, id).picture_mut()
         {
-            if !p.capture_picture_hit(e.position) {
+            if !p.editor.active() && !p.capture_picture_hit(e.position) {
                 cx.stop_propagation();
                 return;
             }
@@ -1629,6 +1651,9 @@ impl WorkspaceWindow {
             tree::OpenAt::Book(id, pref) => (id, pref),
             _ => (None, self.preferences(cx).ebook_engine),
         };
+        if let tree::OpenAt::Replace(id, _) | tree::OpenAt::Book(Some(id), _) = target {
+            self.opening.cancel_slot(id);
+        }
         let batch = self.opening.new_batch(w, cx);
         let epoch = self.load_epoch;
         self.loading += paths.len();
@@ -1639,9 +1664,7 @@ impl WorkspaceWindow {
         cx.notify();
         // 同批按选择顺序建标签。DLL 绑定、文件读取都不在 UI 线程，首帧可以先画出来。
         cx.spawn_in(w, async move |this, cx| {
-            let mut paths = load_queue(paths, restore).into_iter().peekable();
-
-            let mut ahead = None;
+            let mut paths = load_queue(paths, restore).into_iter();
             // PDF/电子书失败改试文本时沿用原队列项。不另建批次，因而不丢槽位、树快照、
             // 过期检查或“留在后台”的意图，也不打断用户后来发起的试读。
             let mut retry = None;
@@ -1655,6 +1678,7 @@ impl WorkspaceWindow {
                     || front == (v.nav.active, v.nav.home, v.folder_home(cx)),
                     |id| v.nav.reading() == Some(id),
                 );
+                let load_slot = home;
                 let mut destination = |id, activate, occupy, surface| {
                     if activate {
                         expected = (Some(id), surface, None);
@@ -1680,7 +1704,6 @@ impl WorkspaceWindow {
                     });
                     continue;
                 }
-                let prepared = if try_text { None } else { ahead.take() };
                 let forced = match target {
                     tree::OpenAt::Book(..) => Some(DocumentKind::Epub),
                     tree::OpenAt::As(_, module) => Some(module),
@@ -1761,10 +1784,25 @@ impl WorkspaceWindow {
                     continue;
                 }
                 let book = kind == Some(DocumentKind::Epub);
-                let installed = book && book_pref != config::EbookEngine::Native
-                    && !ebook::is_comic(&path)
-                    && cx.background_spawn(async { ebook::converter().is_ok() }).await;
-                let native = book && ebook::use_native(&path, book_pref, installed);
+                // Auto 先保护旁注和已写入历史 PDF 的标记；新流式书不探测、不唤起 Calibre。
+                let mut annotated = false;
+                if book && book_pref == config::EbookEngine::Auto && ebook::native::supports(&path) {
+                    let Ok((notes, cache)) = cx.update(|_, cx| {
+                        let a = app(cx);
+                        let key = a.notes.book_key(&file_key(&path)).unwrap_or_else(|| path.clone());
+                        let marked = a.notes.dirty(&key)
+                            || a.notes.layer(&key).is_some_and(|l| !l.pages.is_empty());
+                        (marked, a.data_dir.clone())
+                    }) else { break };
+                    annotated = notes;
+                    if !notes && let Some(cache) = cache {
+                        let probe = path.clone();
+                        annotated = cx.background_spawn(async move {
+                            ebook::annotated_copy(&probe, &cache.join("books")).unwrap_or(false)
+                        }).await;
+                    }
+                }
+                let native = book && ebook::use_native(&path, book_pref, annotated);
                 if native || !matches!(kind, Some(DocumentKind::Pdf | DocumentKind::Epub | DocumentKind::Presentation)) {
                     let key = file_key(&path);
                     let block=if let tree::OpenAt::Block(_,page)=target {Some(page)}else{None};
@@ -1868,10 +1906,8 @@ impl WorkspaceWindow {
                     && restore.is_none_or(|i| i == index);
                 let ticket = (batch, index);
                 let original = path.clone();
-                let result = if book && !installed && !ebook::is_comic(&path)
-                    && book_pref == config::EbookEngine::Calibre {
-                    Err(ebook::MissingConverter.into())
-                } else if let Some(meta) = existing {
+                let mut subscribed = false;
+                let result = if let Some(meta) = existing {
                     Ok(Some((None, meta,None)))
                 } else {
                     let Ok((layer, cache)) =
@@ -1887,21 +1923,18 @@ impl WorkspaceWindow {
                             }
                         });
                     }
-                    // 连开书籍最多预排下一本，不为整个目录同时启动几十个转换器。
-                    // 这里只准备磁盘副本；标签顺序、原书校验和 PDFium 句柄仍在当轮决定。
-                    // 恢复时一次只排一本，活动项不与后台 Calibre 争资源。
-                    if restore.is_none()
-                        && kind == Some(DocumentKind::Epub)
-                        && let Some((_, next)) = paths.peek()
-                        && next != &path
-                        && DocumentKind::from_path(next) == Some(DocumentKind::Epub)
-                        && !ebook::use_native(next, book_pref, installed)
-                        && let Some(dir) = cache.as_ref().map(|d| d.join("books"))
-                    {
-                        let next = next.clone();
-                        ahead =
-                            Some(cx.background_spawn(async move { ebook::paginate(&next, &dir) }));
-                    }
+                    // 排版只为当前已受理的请求服务；不在路由、复用判断之前预排下一本。
+                    let request = if book {
+                        let Ok(request) = this.update(cx, |this, cx| {
+                            if this.load_epoch != epoch || !target.valid(this, cx) {
+                                return None;
+                            }
+                            let slot = load_slot.filter(|id| this.nav.tabs.contains(id));
+                            Some(this.opening.subscribe(ticket, slot))
+                        }) else { break };
+                        subscribed = true;
+                        request
+                    } else { None };
                     cx.background_spawn(async move {
                         if restore.is_some() && !path.is_file() {
                             return Ok(None);
@@ -1918,11 +1951,8 @@ impl WorkspaceWindow {
                             let dir = cache
                                 .ok_or_else(|| anyhow::anyhow!(tr("无法创建电子书阅读副本")))?
                                 .join("books");
-                            if let Some(job) = prepared {
-                                job.await?;
-                            }
-                            // 预排完成至本轮之间，文件可能已被替换；再次查最新缓存键。
-                            let pages = ebook::paginate(&path, &dir)?;
+                            let Some(request) = request else { return Ok(None) };
+                            let pages = request.submit(&path, &dir)?.recv().await??;
                             let mut meta = open(pages, layer).recv().await??;
                             meta.path = path;
                             meta.kind = DocumentKind::Epub;
@@ -1942,10 +1972,11 @@ impl WorkspaceWindow {
                 let _ = this.update_in(cx, |this, w, cx| {
                     if epoch!=this.load_epoch {return;}
                     this.loading -= 1;
-                    if !target.valid(this, cx) {
+                    if (subscribed && !this.opening.complete(ticket)) || !target.valid(this, cx) {
                         if preview {
                             this.opening.finish(ticket, None, w, cx);
                         }
+                        cx.notify();
                         return;
                     }
                     let background_retry = preview && !matches!(result, Ok(Some(_)))
@@ -2068,6 +2099,10 @@ impl WorkspaceWindow {
         }
     }
     pub fn activate(&mut self, id: TabId, w: &mut Window, cx: &mut Context<Self>) {
+        self.blur_search(w, cx);
+        if self.nav.reading() != Some(id) {
+            self.canvas_clicks = Default::default();
+        }
         self.extensions.immersive = None;
         self.tree_focus = None;
         if let Some(s) = tab_mut(cx, id).text_mut() {
@@ -2131,36 +2166,25 @@ impl WorkspaceWindow {
         // Ctrl+G、End 或滚轮事件会被覆盖（拆窗后切回未曾绘制的标签尤其容易发生）。
         let dims = (self.content_width(id, w), self.pane_height(id, w, cx));
         let a = state(cx);
+        a.ensure_zoom(id);
         if let Some(s) = a.sessions.get_mut(&id).and_then(TabEntry::pdf_mut) {
             s.visible = true;
-            if s.dimensions.0 == 0. {
-                s.dimensions = (dims.0.into(), dims.1.into(), w.scale_factor().into());
-                if !a.notes.edits.contains_key(&s.meta.id)
-                    && a.config.prefs(a.routing.name(w)).restore_reading_position
-                    && let Some(b) = a.config.bookmarks.iter().find(|b| b.path == s.meta.path)
-                {
-                    if b.restore(&mut s.layout, &mut s.view) {
-                        s.focus_page(b.page);
-                        // 老版本书签可能含自由偏移；默认模式应立即按当前可用宽度回正。
-                        let bounds = s.layout.bounds(s.view.zoom());
-                        if s.view.scroll_x >= bounds.width
-                            || s.view.scroll_y >= bounds.height
-                            || s.view.scroll_x <= -s.dimensions.0
-                            || s.view.scroll_y <= -s.dimensions.1
-                        {
-                            s.jump(b.page);
-                        } else if s.paged.is_some() {
-                            s.constrain();
-                        } else if !s.free_anchor {
-                            s.view.scroll_x =
-                                motion::horizontal(s.view.scroll_x, bounds.width, s.dimensions.0);
-                        }
-                    } else {
-                        s.jump(b.page);
-                    }
-                } else {
-                    s.fit(false);
-                }
+            if s.dimensions.0 == 0. && s.pending_open.is_none() {
+                let restore = !a.notes.edits.contains_key(&s.meta.id)
+                    && a.config
+                        .prefs(a.routing.scope(s.owner))
+                        .restore_reading_position;
+                let bookmark = restore
+                    .then(|| {
+                        a.config
+                            .bookmarks
+                            .iter()
+                            .find(|b| b.path == s.meta.path)
+                            .cloned()
+                    })
+                    .flatten();
+                s.pending_open = Some(bookmark);
+                s.resize_view((dims.0.into(), dims.1.into(), w.scale_factor().into()));
             }
         }
     }
@@ -2206,6 +2230,7 @@ impl WorkspaceWindow {
         }
         self.finish_ink(cx);
         self.retry_books.retain(|(_, slot)| *slot != Some(id));
+        self.opening.cancel_slot(id);
         // 在书桌上按下标签不立即激活；确实拆走后，原窗应露出剩余文档，才能拖回并排。
         let desk =
             !moving && self.nav.home && self.nav.active.is_some_and(|t| !tab(cx, t).is_surface());
@@ -2318,7 +2343,7 @@ impl WorkspaceWindow {
                 book.visible = false;
                 // 晚到的搜索结果原本会自动跳转，不能在书桌背后悄悄换页。
                 if book.search.pending {
-                    book.search = Default::default();
+                    book.reset_search();
                 }
                 state(cx).cache.dirty = true;
                 state(cx).remember(id);
@@ -2331,6 +2356,15 @@ impl WorkspaceWindow {
     }
     /// 主页可以调整全局阅读偏好；正在阅读时按当前文件能力筛选。
     pub fn supports(&self, cmd: Cmd, cx: &App) -> bool {
+        if matches!(cmd, Cmd::Fit(_) | Cmd::Zoom(_) | Cmd::Scale(_)) && self.nav.home {
+            return self.nav.active.is_some_and(|id| tab(cx, id).file_plugin());
+        }
+        if matches!(cmd, Cmd::SaveAs | Cmd::ExportDocument) {
+            return self
+                .nav
+                .reading()
+                .is_some_and(|id| !tab(cx, id).is_surface());
+        }
         if cmd == Cmd::Print {
             return self.can_print(cx);
         }
@@ -2574,6 +2608,12 @@ impl WorkspaceWindow {
                 return;
             }
         }
+        if self.modal == Modal::Export {
+            if cmd == Cancel {
+                self.close_export(w, cx);
+            }
+            return;
+        }
         if self.modal == Modal::Rename {
             if cmd == Cancel {
                 self.cancel_rename(cx);
@@ -2628,6 +2668,12 @@ impl WorkspaceWindow {
         ) {
             self.end_typing(cx);
         }
+        // 贴图模式的倍率就是窗口尺寸，不改画布的全局/单图缩放偏好。
+        if let Scale(k) = cmd
+            && self.paper_scale(w, k, None)
+        {
+            return;
+        }
         if self.pdf_command(cmd, w, cx) {
             return;
         }
@@ -2635,6 +2681,28 @@ impl WorkspaceWindow {
             if cmd == Print && self.nav.reading().is_some() {
                 self.notify(tr("当前文档不支持打印。"), cx);
             }
+            return;
+        }
+        if self.nav.home
+            && matches!(cmd, Fit(_) | Zoom(_) | Scale(_))
+            && let Some(id) = self.nav.active
+            && tab(cx, id).file_plugin()
+        {
+            self.modal = Modal::None;
+            if matches!(cmd, Fit(_) | Zoom(1.)) {
+                self.choose_document_zoom(id, cmd, None, cx);
+            } else {
+                let z = match cmd {
+                    Zoom(z) => z,
+                    Scale(k) => tab(cx, id).zoom_factor() * k,
+                    _ => unreachable!(),
+                };
+                if let TabContent::Extension(p) = &mut tab_mut(cx, id).content {
+                    p.zoom_state.factor = Some(z.clamp(0.25, 5.));
+                    p.zoom_state.manual = true;
+                }
+            }
+            cx.notify();
             return;
         }
         // 插件也走同一个文档命令入口。只读的“提取文字”和演示文稿已由
@@ -2703,12 +2771,14 @@ impl WorkspaceWindow {
         if cmd != Cancel {
             self.finish_ink(cx);
         }
-        if matches!(cmd, SavePdf(_) | Mark(annotations::Annotate::Save))
-            && let Modal::Note(key) = self.modal
+        if matches!(
+            cmd,
+            SaveAs | ExportDocument | SavePdf(_) | Mark(annotations::Annotate::Save)
+        ) && let Modal::Note(key) = self.modal
         {
             // 备注框的回车和直接保存走同一条提交路径。空值、输入法组词或提交失败时
             // 留在输入框，不能关框后用旧数据写回并提示成功。
-            if !self.commit_note(key, cx) || !matches!(cmd, SavePdf(_)) {
+            if !self.commit_note(key, cx) || !matches!(cmd, SaveAs | ExportDocument | SavePdf(_)) {
                 return;
             }
         }
@@ -2976,7 +3046,20 @@ impl WorkspaceWindow {
                     LineNumbers => {
                         set_pref_leaf(cx, "reading_line_numbers", !prefs(cx).reading_line_numbers)
                     }
-                    _ => set_pref_leaf(cx, "source_word_wrap", !prefs(cx).source_word_wrap),
+                    _ => {
+                        let mut enabled = prefs(cx).source_word_wrap;
+                        if old != Modal::Settings
+                            && let Some(id) = self.nav.reading()
+                        {
+                            enabled = tab(cx, id).effective_wrap(enabled);
+                            if let Some(f) = tab_mut(cx, id).flow_mut()
+                                && f.zoom_mode == Some(config::PictureZoomMode::FitWidth)
+                            {
+                                f.zoom_mode = None;
+                            }
+                        }
+                        set_pref_leaf(cx, "source_word_wrap", !enabled)
+                    }
                 }
                 app(cx).save();
                 if let Margin(n) = cmd
@@ -3061,6 +3144,7 @@ impl WorkspaceWindow {
                 cx.refresh_windows();
             }
             Font(delta) => self.font_step(delta, w, cx),
+            SaveAs | ExportDocument => self.begin_output(cmd == SaveAs, w, cx),
             SaveText(copy) => {
                 if let Some(id) = self.nav.reading() {
                     self.save_text(id, copy, w, cx)
@@ -3077,6 +3161,16 @@ impl WorkspaceWindow {
             PictureTool(picture::Tool::FreeRotate) => self.open_rotation(w, cx),
             PictureTool(picture::Tool::Sampling) => {
                 self.modal = Modal::PictureMenu(picture::Tool::Sampling, w.mouse_position().x)
+            }
+            Fit(_) | Zoom(1.)
+                if self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).picture().is_none()) =>
+            {
+                let id = self.nav.reading().unwrap();
+                self.choose_document_zoom(id, cmd, None, cx);
+                state(cx).remember(id);
             }
             _ if self.picture_command(cmd, old, w, cx) => {}
             _ if self.flow_command(cmd, old, w, cx) => {}
@@ -3560,6 +3654,24 @@ impl WorkspaceWindow {
         if app(cx).blocked() {
             return;
         }
+        if self.closing.is_none() && self.modal == Modal::Export {
+            let k = &e.keystroke;
+            if !self.field.is_composing() {
+                if k.key == "escape" && !e.is_held {
+                    self.close_export(w, cx);
+                } else if k.key == "enter" && !e.is_held {
+                    self.submit_output(w, cx);
+                } else if self.typing() {
+                    self.edit_key(&k.key, k.modifiers.control && !k.modifiers.alt, w, cx);
+                    return;
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.closing.is_none() && self.search_key(e, w, cx) {
+            return;
+        }
         // 色盘的 HEX 输入优先于任何改键和下面的图片、PDF 文字编辑器。
         if self.brush.is_some() && self.closing.is_none() {
             return self.brush_key(e, w, cx);
@@ -3825,6 +3937,7 @@ impl WorkspaceWindow {
                 "e" => Mode,
                 "n" => NewDraft("md"),
                 "t" => NewHome,
+                "s" if shift => SaveAs,
                 "s" if self
                     .nav
                     .reading()
@@ -3961,6 +4074,15 @@ impl Render for WorkspaceWindow {
         if !self.settings_only {
             self.sync_frame(w, cx, &mut frame);
             self.sync_tree(cx);
+            self.sync_searches(w, cx);
+            if let Some(id) = self.nav.active {
+                state(cx).ensure_zoom(id);
+            }
+            if let Some(split) = &self.split {
+                for id in split.visible_ids() {
+                    state(cx).ensure_zoom(id);
+                }
+            }
             self.prepare_find(cx);
             self.bind_pdf_input(w, cx);
             if w.is_window_active() || app(cx).isolated() {
@@ -4003,7 +4125,8 @@ impl Render for WorkspaceWindow {
                 cx.notify();
             }))
             // 捕获先清空表格焦点，只有真正命中的单元格会在冒泡阶段重新取得它。
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                this.outside_search(e.position, w, cx);
                 if this.modal == Modal::None {
                     this.tree_focus = None;
                 }
@@ -4011,6 +4134,14 @@ impl Render for WorkspaceWindow {
                     && let Some(s) = tab_mut(cx, id).text_mut()
                 {
                     s.structured.cell_focus = false;
+                }
+            }))
+            .capture_pinch(cx.listener(|this, e: &gpui::PinchEvent, w, cx| {
+                if cfg!(windows) && this.frame.bare && this.modal == Modal::None {
+                    if e.phase == gpui::TouchPhase::Moved {
+                        this.paper_scale(w, 1. + f64::from(e.delta), Some(e.position));
+                    }
+                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(Self::key))
@@ -4144,7 +4275,8 @@ impl Render for WorkspaceWindow {
             } else if let Some(id) = self.nav.reading() {
                 if let Some(p) = tab(cx, id).picture() {
                     if p.editor.active() {
-                        root = root.child(host.host().child(self.picture_editor(id, w, cx)))
+                        root = root
+                            .child(host.host().child(self.picture_editor(id, w, cx)))
                             .children(self.editor_dial(id, w, cx));
                     } else {
                         root =
@@ -4319,6 +4451,11 @@ impl Render for WorkspaceWindow {
             root = root.children(self.pdf_notice(cx));
             root = root.children(self.tab_feedback(cx));
             root = root.children(self.drop_preview(w, cx));
+        }
+        if self.modal == Modal::None
+            && let Some(bar) = self.output_bar(cx)
+        {
+            root = root.child(bar);
         }
         let mut root = self.decorate(root, w, cx, &mut frame);
         if self.brush.is_some() {

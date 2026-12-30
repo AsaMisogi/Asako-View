@@ -52,7 +52,8 @@ impl Controls<'_, '_> {
             Action::Eraser(v) => o.erase == v,
             Action::Region(v) => o.region == v,
             Action::Weight(v) => o.font.weight == v,
-            Action::Ellipse(v) => o.ellipse == v,
+            Action::Marquee(v) => o.marquee == v,
+            Action::Mask(v) => o.mask_op == v,
             Action::Gaussian(v) => o.gaussian == v,
             Action::Merged(v) => o.merged == v,
             Action::Dial => e.dial_open,
@@ -325,7 +326,12 @@ impl Controls<'_, '_> {
     }
     pub fn layers(&self) -> Div {
         let Self { e, t, id, cx, .. } = *self;
-        let mut body = col().p_3().gap(px(8.)).text_size(ui_size(12.));
+        let mut body = col()
+            .h_full()
+            .min_h_0()
+            .p_3()
+            .gap(px(8.))
+            .text_size(ui_size(12.));
         let Some(doc) = e.doc() else { return body };
         body = body.child(self.number(Opacity));
         let mut actions = row()
@@ -345,74 +351,101 @@ impl Controls<'_, '_> {
             actions = actions.child(self.glyph(glyph, hint, a));
         }
         body = body.child(actions);
-        for l in doc.layers().iter().rev() {
-            let layer = l.id();
-            let chosen = Some(layer) == doc.selected();
-            let glyph = match l.kind() {
-                LayerKind::Background => "picture",
-                LayerKind::Paint => "ink",
-                LayerKind::Text(_) => "typetool",
-                LayerKind::Effect(_) => "mosaic",
-                LayerKind::Adjustment(_) => "adjustments",
-                LayerKind::Shape(_) => "shapebox",
-                LayerKind::Bitmap(_) => "layers",
-            };
-            let name = l.name().to_string();
-            let mut r = row()
-                .flex_none()
-                .h(px(44.))
-                .bg(t.chrome)
-                .gap(px(4.))
-                .rounded(px(6.))
-                .when(chosen, |d| d.bg(t.soft))
-                .child(self.glyph(
-                    if l.visible() { "eye" } else { "eye-off" },
-                    tr("切换显隐"),
-                    Action::Visible(layer),
-                ))
-                .child(icon(glyph, 16.).text_color(if chosen { t.accent } else { t.muted }));
-            let field = FieldKind::Rename(layer);
-            if self.editing(field) {
-                r = r.child(self.field_button(field, name, 106., true));
-            } else {
-                r = r.child(
-                    row()
-                        .id(("select-layer", layer.0 as usize))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .pl_1()
-                        .cursor_pointer()
-                        .when(chosen, |d| {
-                            d.text_color(t.accent).font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .child(div().truncate().child(name.clone()))
-                        .tooltip(move |_, cx| cx.new(|_| Tip::text(name.clone())).into())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, ev: &MouseDownEvent, w, cx| {
-                                if ev.click_count == 2
-                                    && pic(cx, id).editor.enabled(Action::Layer(layer))
-                                {
-                                    v.open_param(id, field, w, cx)
-                                } else {
-                                    v.edit_action(id, Action::Layer(layer), w, cx);
-                                }
-                            }),
-                        ),
-                );
-            }
-            body = body.child(r.child(self.glyph(
-                if l.locked() { "padlock" } else { "unlocked" },
-                if l.locked() {
-                    tr("解锁图层")
-                } else {
-                    tr("锁定图层")
-                },
-                Action::Lock(layer),
-            )));
+        // 列表只创建视口行。重命名状态由 LayerId 和窗口 Field 持有，滚出后再滚回仍是同一输入框。
+        let list = gpui::uniform_list(
+            ("editor-layers", id),
+            doc.layers().len(),
+            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                let e = &pic(cx, id).editor;
+                let c = Controls {
+                    id,
+                    t,
+                    e,
+                    cx,
+                    view,
+                    typing: e.pending_edit(),
+                };
+                range
+                    .filter_map(|i| {
+                        let doc = e.doc()?;
+                        let l = doc.layers().get(doc.layers().len().checked_sub(i + 1)?)?;
+                        Some(c.layer_row(l, doc))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        body.child(list)
+    }
+    fn layer_row(&self, l: &Layer, doc: &EditDocument) -> Div {
+        let Self { t, id, cx, .. } = *self;
+        let layer = l.id();
+        let chosen = Some(layer) == doc.selected();
+        let glyph = match l.kind() {
+            LayerKind::Background => "picture",
+            LayerKind::Paint => "ink",
+            LayerKind::Text(_) => "typetool",
+            LayerKind::Effect(_) => "mosaic",
+            LayerKind::Adjustment(_) => "adjustments",
+            LayerKind::Shape(_) => "shapebox",
+            LayerKind::Bitmap(_) => "layers",
+        };
+        let name = l.name().to_string();
+        let mut r = row()
+            .flex_none()
+            .h(px(44.))
+            .bg(t.chrome)
+            .gap(px(4.))
+            .rounded(px(6.))
+            .when(chosen, |d| d.bg(t.soft))
+            .child(self.glyph(
+                if l.visible() { "eye" } else { "eye-off" },
+                tr("切换显隐"),
+                Action::Visible(layer),
+            ))
+            .child(icon(glyph, 16.).text_color(if chosen { t.accent } else { t.muted }));
+        let field = FieldKind::Rename(layer);
+        if self.editing(field) {
+            r = r.child(self.field_button(field, name, 106., true));
+        } else {
+            r = r.child(
+                row()
+                    .id(("select-layer", layer.0 as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl_1()
+                    .cursor_pointer()
+                    .when(chosen, |d| {
+                        d.text_color(t.accent).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(div().truncate().child(name.clone()))
+                    .tooltip(move |_, cx| cx.new(|_| Tip::text(name.clone())).into())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, ev: &MouseDownEvent, w, cx| {
+                            if ev.click_count == 2
+                                && pic(cx, id).editor.enabled(Action::Layer(layer))
+                            {
+                                v.open_param(id, field, w, cx)
+                            } else {
+                                v.edit_action(id, Action::Layer(layer), w, cx);
+                            }
+                        }),
+                    ),
+            );
         }
-        body
+        div().h(px(50.)).w_full().child(r.child(self.glyph(
+            if l.locked() { "padlock" } else { "unlocked" },
+            if l.locked() {
+                tr("解锁图层")
+            } else {
+                tr("锁定图层")
+            },
+            Action::Lock(layer),
+        )))
     }
     pub fn ground(&self) -> Div {
         col()
@@ -579,6 +612,8 @@ impl Controls<'_, '_> {
     }
     pub(super) fn sidebar(&self) -> Div {
         let Self { e, t, view, .. } = *self;
+        let sample = e.show_sample() && (e.tool != Tool::Picker || e.panel != Panel::Properties);
+        let panel = if sample { Panel::Properties } else { e.panel };
         let count = e.doc().map_or(0, |d| d.layers().len());
         let mut tabs = row()
             .h(px(35.))
@@ -601,7 +636,7 @@ impl Controls<'_, '_> {
                 .into(),
             ),
         ] {
-            let active = p == e.panel;
+            let active = p == panel;
             tabs = tabs.child(
                 self.button("", Action::Page(p))
                     .flex_1()
@@ -618,7 +653,7 @@ impl Controls<'_, '_> {
                     )),
             );
         }
-        let content = match e.panel {
+        let content = match panel {
             Panel::Properties => self.inspector(),
             Panel::Layers => self.layers(),
             Panel::Export => {
@@ -646,11 +681,12 @@ impl Controls<'_, '_> {
             .child(div().p_3().flex_none().child(tabs))
             .child(
                 div()
-                    .id(("edit-inspector", e.panel as usize))
+                    .id(("edit-inspector", panel as usize))
                     .min_h_0()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&e.inspector_scroll)
+                    .when(!sample && panel != Panel::Layers, |d| {
+                        d.overflow_y_scroll().track_scroll(&e.inspector_scroll)
+                    })
                     .child(content),
             )
     }
@@ -759,18 +795,22 @@ impl Controls<'_, '_> {
                     .child(format!("{:.2} KiB", bytes as f64 / 1024.)),
             );
         } else if available > 630. {
-            bar = bar
-                .child(line(t))
-                .child(div().size(px(6.)).rounded_full().bg(if e.tiles.ready {
-                    t.accent
-                } else {
-                    t.muted
-                }))
-                .child(div().text_color(t.muted).child(if e.tiles.ready {
-                    tr("原像素就绪")
-                } else {
-                    tr("正在细化…")
-                }));
+            bar =
+                bar.child(line(t))
+                    .child(div().size(px(6.)).rounded_full().bg(
+                        if e.tiles.ready && e.motion.is_none() {
+                            t.accent
+                        } else {
+                            t.muted
+                        },
+                    ))
+                    .child(div().text_color(t.muted).child(
+                        if e.tiles.ready && e.motion.is_none() {
+                            tr("原像素就绪")
+                        } else {
+                            tr("正在细化…")
+                        },
+                    ));
         }
         bar.child(
             div()
@@ -887,6 +927,7 @@ impl WorkspaceWindow {
     }
     pub(crate) fn picture_editor(&mut self, id: TabId, w: &mut Window, cx: &mut Cx) -> Div {
         self.prepare_text(id, w, cx);
+        pic_mut(cx, id).editor.prepare_info();
         let e = &pic(cx, id).editor;
         let t = theme(cx);
         let c = Controls {

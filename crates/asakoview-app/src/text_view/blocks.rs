@@ -430,7 +430,10 @@ impl Painter<'_> {
                                 mm::mark(cx, owner, key, false);
                             }
                             if let Some(y) = target {
-                                let s = tab(cx, id).text().unwrap();
+                                let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::text)
+                                else {
+                                    return;
+                                };
                                 let vp = s.flow.list.viewport_bounds();
                                 let dest = b.top() + px(y);
                                 if dest < vp.top() || dest > vp.bottom() - px(36.) {
@@ -477,7 +480,9 @@ impl Painter<'_> {
                 let content =
                     if self.active(&raw) || self.reading().show_syntax && self.search(&raw) {
                         let source = file.buf.text();
-                        let cell_text = &source[raw.clone()];
+                        let Some(cell_text) = source.get(raw.clone()) else {
+                            return div().w(px(w));
+                        };
                         let left = raw.end - cell_text.trim_start().len();
                         let right = raw.start + cell_text.trim_end().len();
                         let range = if self.active(&raw) {

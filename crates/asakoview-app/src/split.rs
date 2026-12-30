@@ -12,6 +12,9 @@ struct Position {
     // 翻页模式同时记录页码和总页数，给连续滚动的另一侧换算比例。
     page: Option<(usize, usize)>,
     picture: bool,
+    // 另一个窗口也可能触发投影。模式变化或视口重排时重新取基线，不把锚点迁移当作拖动。
+    mode: Option<config::PictureZoomMode>,
+    viewport: (f64, f64),
 }
 impl Position {
     fn read(id: TabId, cx: &App) -> Option<Self> {
@@ -24,6 +27,8 @@ impl Position {
                 zoom,
                 page: None,
                 picture: true,
+                mode: None,
+                viewport: (0., 0.),
             });
         }
         if let Some(f) = e.flow() {
@@ -33,6 +38,11 @@ impl Position {
                 zoom: 1.,
                 page: None,
                 picture: false,
+                mode: f.zoom_mode,
+                viewport: (
+                    f.metrics.0.into(),
+                    f32::from(f.list.viewport_bounds().size.height).into(),
+                ),
             });
         }
         Some(Self::pdf(e.pdf()?))
@@ -47,6 +57,8 @@ impl Position {
             zoom: v.zoom(),
             page: s.paged.map(|i| (i, s.meta.pages.len())),
             picture: false,
+            mode: s.page_mode(),
+            viewport: (s.dimensions.0, s.dimensions.1),
         }
     }
 }
@@ -63,7 +75,11 @@ struct Movement {
 }
 impl Movement {
     fn between(last: Position, pos: Position) -> Option<Self> {
-        if last.picture != pos.picture || last.page.is_some() != pos.page.is_some() {
+        if last.picture != pos.picture
+            || last.page.is_some() != pos.page.is_some()
+            || last.mode != pos.mode
+            || last.viewport != pos.viewport
+        {
             return None;
         }
         let pages = pos
@@ -1150,6 +1166,16 @@ mod tests {
             Movement::between(a, b).unwrap().follow_pdf(&mut peer);
         }
         assert_eq!(peer.paged, Some(113));
+    }
+    #[test]
+    fn zoom_reproject_is_not_a_linked_scroll() {
+        let mut s = test_session();
+        let old = Position::pdf(&s);
+        s.project_page(config::PictureZoomMode::FitWidth);
+        let next = Position::pdf(&s);
+        assert!(Movement::between(old, next).is_none());
+        s.resize_view((680., 900., 1.5));
+        assert!(Movement::between(next, Position::pdf(&s)).is_none());
     }
     #[test]
     fn linked_page_turn_does_not_apply_reverse_scroll_at_page_boundary() {

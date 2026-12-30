@@ -112,33 +112,6 @@ impl Editor {
             .layer(self.text.as_ref().unwrap().layer)?
             .text_layout()
     }
-    fn text_rect(&self) -> Option<Area> {
-        self.text.as_ref()?;
-        self.stage.transform?;
-        let mut r = self.layout().ok()?.bounds.expand(3. / self.stage.scale());
-        r.w = r.w.max(12. / self.stage.scale());
-        Some(r)
-    }
-    pub(super) fn grip(&self) -> Option<Bounds<Pixels>> {
-        let s = &self.stage;
-        let r = s.transform?.forward.bounds(self.text_rect()?);
-        let b = s.box_at(r);
-        let x = b.center().x.clamp(
-            s.view.left() + px(38.),
-            (s.view.right() - px(38.)).max(s.view.left() + px(38.)),
-        );
-        let y = (b.top() - px(16.)).max(s.view.top() + px(13.));
-        Some(Bounds::centered_at(point(x, y), size(px(72.), px(24.))))
-    }
-    pub(super) fn grab_text(&self, pos: Point<Pixels>) -> bool {
-        let Some(r) = self.text_rect() else {
-            return false;
-        };
-        let p = self.stage.inverse(pos);
-        let pad = 1. / self.stage.scale();
-        self.grip().is_some_and(|b| b.contains(&pos))
-            || gestures::inside(r.expand(10. * pad), p) && !gestures::inside(r.expand(-4. * pad), p)
-    }
     pub fn text_hit(&self, p: XY) -> Result<usize> {
         Ok(self.layout()?.hit_test(p.0, p.1))
     }
@@ -287,7 +260,7 @@ impl WorkspaceWindow {
                 e.gesture = Some(Gesture::MoveText(p, t.object.position));
                 return Ok(());
             }
-            if gestures::inside(e.layout()?.bounds, p) {
+            if e.layout()?.contains_local(p.0, p.1) {
                 let at = e.text_hit(p)?;
                 let anchor = if extend { t.field.anchor() } else { at };
                 let t = e.text.as_mut().unwrap();
@@ -305,7 +278,7 @@ impl WorkspaceWindow {
                 && !l.locked()
             {
                 let layout = l.text_layout().ok()?;
-                if gestures::inside(layout.bounds, p) {
+                if layout.contains_local(p.0, p.1) {
                     return Some((l.id(), obj.clone(), layout.hit_test(p.0, p.1)));
                 }
             }
@@ -439,8 +412,6 @@ pub(super) fn paint(
     let Some(t) = &e.text else { return };
     let Ok(l) = e.layout() else { return };
     let s = &e.stage;
-    let Some(r) = e.text_rect() else { return };
-    stage::contour(w, &r.corners().map(|p| s.project(p)), true, true);
     let project = |p| s.project(l.local_to_doc.map(p));
     let f = &t.field;
     for rect in l.selection_rects(f.selected.clone()) {

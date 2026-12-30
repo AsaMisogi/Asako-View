@@ -68,7 +68,7 @@ pub struct TabUi {
     // 每个水平栏保留自己的滚动位置；竖签仍用窗口唯一的 strip。
     pub panes: Vec<StripLayout>,
     pub floating: bool,
-    hover: u64,
+    pub(crate) hover: u64,
     pub width: Option<u16>,
     pub preview: Option<GroupId>,
     pub badge: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -93,6 +93,9 @@ impl WorkspaceWindow {
     /// 捕获丢失不等于在最后一个坐标松开：不补笔、不打开链接、不拆窗、
     /// 不甩出惯性。保留已形成的选择与已落下的笔迹；新拖动默认属于左键。
     pub fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.drag, Some(Drag::Picture(_))) {
+            self.canvas_clicks = Default::default();
+        }
         self.drag_button = MouseButton::Left;
         match self.drag {
             None => {
@@ -301,6 +304,7 @@ impl WorkspaceWindow {
                             if this.drag.is_some() && this.drag_button == e.button {
                                 this.cancel_interaction(cx);
                             }
+                            this.canvas_clicks.capture();
                             this.brake_flow(cx);
                         });
                     }

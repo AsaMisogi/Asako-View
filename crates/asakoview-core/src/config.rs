@@ -48,7 +48,7 @@ pub enum ScrollMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EbookEngine {
-    /// 已安装 Calibre 时优先固定版面，否则使用内置全本阅读。
+    /// 流式书优先原生；已有分页批注的书保留固定版面。
     #[default]
     Auto,
     /// 只用内置流式阅读器，不依赖外部组件。
@@ -180,7 +180,7 @@ pub enum PictureGround {
     DarkTransparent,
 }
 
-/// 只保存离散的看图意图。滚轮倍率和拖动中心属于临时相机状态，不写入配置。
+/// 只保存离散的文档缩放模式。为兼容已有 TOML 和插件沿用 Picture 命名。滚轮倍率和拖动中心属于临时相机状态，不写入配置。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PictureZoomMode {
@@ -195,6 +195,7 @@ pub enum PictureZoomMode {
 pub enum PictureZoomScope {
     #[default]
     Global,
+    /// 历史 TOML 名 per_image，同时适用于书籍、文本、表格和文件型扩展。
     PerImage,
 }
 
@@ -208,6 +209,13 @@ pub struct PictureZoomMemory {
 }
 
 const ZOOM_MEMORY_LIMIT: usize = 512;
+pub fn picture_only(key: &str) -> bool {
+    key.starts_with("pictures.")
+        && !matches!(
+            key,
+            "pictures.default_zoom_mode" | "pictures.zoom_mode_scope"
+        )
+}
 
 /// GPUI 逻辑像素。即使关闭时已最大化，矩形也始终是取消最大化后的普通窗口。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -264,6 +272,7 @@ pub enum PictureSamplingMode {
 #[serde(default)]
 pub struct PicturePrefs {
     #[serde(default)]
+    /// 前两项是所有文档共用的策略，不属于“恢复看图默认值”。
     pub default_zoom_mode: PictureZoomMode,
     #[serde(default)]
     pub zoom_mode_scope: PictureZoomScope,
@@ -425,9 +434,15 @@ impl Default for BrushColors {
     }
 }
 
+/// 新用户、旧默认升级和缺失主题兜底使用同一家族；主题目录顺序不代表默认值。
+pub const DEFAULT_THEME_ID: &str = "obsidian";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, remote = "Self")]
 pub struct AppConfig {
+    /// 仅属于整份设置。字段缺席是旧配置（false），与新建配置的工厂值不同。
+    #[serde(default)]
+    pub obsidian_default_migrated: bool,
     /// 与托盘设置一样全局共享，不参与工作区覆盖或导出工作区。
     #[serde(default)]
     pub remember_window_bounds: bool,
@@ -436,7 +451,7 @@ pub struct AppConfig {
     /// 按关窗时间而非后台写者拿到锁的顺序决定新旧；再次关闭在原位置也算新快照。
     #[serde(default)]
     pub last_window_bounds_at: i64,
-    /// 最近访问在前。仅在单图模式读写，切回全局不丢弃个人记录。
+    /// 最近访问在前。仅在按文件记忆模式读写，切回全局不丢弃个人记录。
     #[serde(default)]
     pub picture_zoom_modes: Vec<PictureZoomMemory>,
     pub brushes: BrushColors,
@@ -562,6 +577,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             workspace_schema: 2,
+            obsidian_default_migrated: true,
             remember_window_bounds: false,
             last_window_bounds: None,
             last_window_bounds_at: 0,
@@ -653,7 +669,7 @@ impl Default for WindowPrefs {
             scroll_mode: Default::default(),
             // 旧配置以 0 表示无缝拼接（没有独立开关），不能把已存的 0 当作缺省值迁移。
             page_gap: 12.,
-            theme_id: "obsidian".into(),
+            theme_id: DEFAULT_THEME_ID.into(),
             theme_before_mod: None,
             follow_system_theme: true,
             dark_mode: Some(false),
@@ -870,6 +886,10 @@ impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
         Self::read_settings(path, false)
     }
+    /// 升级无法提交时供宿主只读展示；仍严格校验语法与版本，不能用它作为写线程的基线。
+    pub fn read_only(path: &Path) -> Result<Self> {
+        Ok(toml::from_str(&fs::read_to_string(path)?)?)
+    }
     pub(crate) fn load_locked(path: &Path) -> Result<Self> {
         Self::read_settings(path, true)
     }
@@ -882,7 +902,9 @@ impl AppConfig {
         // remote 派生的原始读取保留旧版本号；正常 v2 启动只解析一次 TOML。
         let mut config = Self::deserialize(toml::de::Deserializer::parse(&source)?)
             .with_context(|| format!("无法解析 {}", path.display()))?;
-        let upgrade = config.workspace_schema < 2;
+        let upgrade_ws = config.workspace_schema < 2;
+        let upgrade_theme = !config.obsidian_default_migrated;
+        let upgrade = upgrade_ws || upgrade_theme;
         if upgrade && !locked {
             let _guard = crate::storage::lock_data(
                 path.parent()
@@ -894,15 +916,49 @@ impl AppConfig {
         config.normalize()?;
         if upgrade {
             let mut table: toml::Table = toml::from_str(&source)?;
-            // 仅替换工作区分区，保留其他版本附加的顶层设置及旧主题跟随语义。
-            table.insert("workspace_schema".into(), 2.into());
-            table.insert(
-                "workspaces".into(),
-                toml::Value::try_from(&config.workspaces)?,
-            );
+            // normalize 已按旧家族推断明暗，并把旧全量工作区转为差量。只改真实存在的叶子，
+            // 否则会把继承写死；第二次解析也不能让曜石的原生深色覆盖宣纸推断出的浅色。
+            if upgrade_theme {
+                table.insert("obsidian_default_migrated".into(), true.into());
+                config.obsidian_default_migrated = true;
+                if config.ordinary.theme_id == "paper" {
+                    config.ordinary.theme_id = DEFAULT_THEME_ID.into();
+                    table.insert("theme_id".into(), DEFAULT_THEME_ID.into());
+                    if let Some(dark) = config.ordinary.dark_mode {
+                        table.insert("dark_mode".into(), dark.into());
+                    }
+                }
+                for (i, w) in config.workspaces.iter_mut().enumerate() {
+                    let fields = &mut w.overrides.fields;
+                    if fields.get("theme_id").and_then(|v| v.as_str()) != Some("paper") {
+                        continue;
+                    }
+                    fields.insert("theme_id".into(), DEFAULT_THEME_ID.into());
+                    if !upgrade_ws {
+                        let patch = table
+                            .get_mut("workspaces")
+                            .and_then(|v| v.get_mut(i))
+                            .and_then(|v| v.get_mut("overrides"))
+                            .and_then(|v| v.as_table_mut())
+                            .context("工作区缺少主题覆盖")?;
+                        patch.insert("theme_id".into(), DEFAULT_THEME_ID.into());
+                        if let Some(dark) = fields.get("dark_mode").and_then(|v| v.as_bool()) {
+                            patch.insert("dark_mode".into(), dark.into());
+                        }
+                    }
+                }
+                config.normalize()?;
+            }
+            if upgrade_ws {
+                table.insert("workspace_schema".into(), 2.into());
+                table.insert(
+                    "workspaces".into(),
+                    toml::Value::try_from(&config.workspaces)?,
+                );
+            }
             let check: Self = toml::from_str(&toml::to_string(&table)?)?;
-            anyhow::ensure!(check == config, "工作区升级回读校验失败");
-            crate::storage::backup_settings(path, &source)?;
+            anyhow::ensure!(check == config, "配置升级回读校验失败");
+            crate::storage::backup_settings(path, &source, upgrade_ws)?;
             atomic_toml(&table, path)?;
         }
         Ok(config)
@@ -1137,7 +1193,8 @@ mod tests {
             "theme_id='paper'\n[[workspaces]]\nname='W'\npaths=[]\n[workspaces.prefs]\ntheme_id='matcha-paper'",
         )?;
         let mut c = AppConfig::load(&path)?;
-        assert_eq!(c.theme_id, "paper");
+        assert_eq!(c.theme_id, DEFAULT_THEME_ID);
+        assert_eq!(c.dark_mode, Some(false));
         assert!(!c.follow_system_theme);
         assert!(!c.prefs(Some("W")).follow_system_theme);
         c.follow_system_theme = true;
@@ -1339,7 +1396,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("配置/settings.toml");
         assert_eq!(AppConfig::load(&path)?, AppConfig::default());
-        let mut c: AppConfig = toml::from_str("swap_wheel_zoom = true")?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, "swap_wheel_zoom = true")?;
+        let mut c = AppConfig::load(&path)?;
         assert_eq!(c.cache_limit_mb, 256);
         assert!(!c.free_zoom_anchor && !c.minimap_rail && c.show_selection_bar);
         c.free_zoom_anchor = true;

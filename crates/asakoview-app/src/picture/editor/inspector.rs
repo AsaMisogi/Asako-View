@@ -141,6 +141,15 @@ impl Controls<'_, '_> {
                 (tr("粗体"), Action::Weight(700)),
             ]))
             .child(self.number(Size))
+            .child(self.number(TextAngle))
+            .child(self.button(
+                if self.e.options.font.wrap_width.is_some() {
+                    tr("取消段落换行")
+                } else {
+                    tr("启用段落换行")
+                },
+                Action::Wrap,
+            ))
             .child(self.number(Leading))
             .child(alignment)
             .child(self.section(tr("颜色")))
@@ -159,6 +168,30 @@ impl Controls<'_, '_> {
             .when(self.e.tool == Tool::Shape, |d| {
                 d.child(self.pair([shape(Line), shape(Arrow), shape(Rectangle)]))
                     .child(self.pair([shape(Ellipse), shape(Cover), shape(InnerBorder)]))
+                    .child(
+                        self.button("", Action::ShapeControls)
+                            .bg(self.t.surface)
+                            .px_0()
+                            .justify_between()
+                            .child(tr("显示形状控制框"))
+                            .child(
+                                row()
+                                    .w(px(34.))
+                                    .h(px(19.))
+                                    .px(px(3.))
+                                    .rounded_full()
+                                    .bg(mix(self.t.surface, self.t.ink, 0.3))
+                                    .when(self.e.options.show_shape_controls, |d| {
+                                        d.bg(self.t.accent).justify_end()
+                                    })
+                                    .child(div().size(px(13.)).rounded_full().bg(rgb(0xffffff))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(self.t.muted)
+                            .child(tr("关闭后用选择工具移动或缩放")),
+                    )
             })
             .when(matches!(kind, Rectangle | Ellipse), |d| {
                 d.child(self.section(tr("样式"))).child(self.pair([
@@ -241,59 +274,112 @@ impl Controls<'_, '_> {
             Tool::Text => self.text_options(),
             Tool::Shape => self.shape_options(),
             Tool::Effect => self.effect_options(),
-            Tool::Picker => {
-                let c = e.foreground();
-                body.child(self.pair([
-                    (tr("合并可见层"), Action::Merged(true)),
-                    (tr("原图"), Action::Merged(false)),
-                ]))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(114.))
-                        .bg(rgb(c))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(t.line),
-                )
-                .child(mono(self.cx).child(format!("#{c:06X}")))
-                .child(self.section(tr("颜色")))
-                .child(self.color(true))
-            }
-            Tool::Marquee => body
-                .child(self.pair([
-                    (tr("矩形"), Action::Ellipse(false)),
-                    (tr("椭圆"), Action::Ellipse(true)),
-                ]))
-                .child(self.section(tr("选区操作")))
-                .child(self.pair([
-                    (tr("移动选区像素"), Action::Float),
-                    (tr("删除选区"), Action::Erase),
-                ]))
-                .child(self.pair([
-                    (tr("复制当前层"), Action::Copy(Sample::Current)),
-                    (tr("复制合并图"), Action::Copy(Sample::Merged)),
-                ]))
-                .child(self.pair([
-                    (tr("填充"), Action::Paint),
-                    (tr("裁至选区"), Action::CropSelection),
-                ]))
-                .child(
-                    self.button(tr("取消选区"), Action::Clear)
-                        .child(div().text_color(t.muted).child("Ctrl+D")),
-                )
-                .child(self.section(tr("颜色")))
-                .child(self.color(true)),
+            Tool::Picker => self.picker_panel(),
+            Tool::Marquee => self.selection_panel(body),
             Tool::Adjust => body
                 .child(self.number(Brightness))
                 .child(self.number(Contrast))
                 .child(self.number(Saturation))
+                .child(self.number(Hue))
                 .child(self.number(Temperature))
                 .child(self.button(tr("重置"), Action::Reset)),
         }
     }
+    fn selection_panel(&self, body: Div) -> Div {
+        let Self { e, t, .. } = *self;
+        let locked = e.locked_background();
+        body.when(e.tool == Tool::Marquee, |d| {
+            d.child(self.pair([
+                (tr("矩形"), Action::Marquee(Marquee::Rectangle)),
+                (tr("椭圆"), Action::Marquee(Marquee::Ellipse)),
+            ]))
+            .child(self.pair([
+                (tr("多边形"), Action::Marquee(Marquee::Polygon)),
+                (tr("画笔"), Action::Marquee(Marquee::Brush)),
+            ]))
+            .when(e.options.marquee == Marquee::Polygon, |d| {
+                d.child(div().text_color(t.muted).child(tr(
+                    "点击加点，双击或 Enter 闭合。Shift 锁定方向，退格撤点。",
+                )))
+            })
+            .when(e.options.marquee == Marquee::Brush, |d| {
+                d.child(self.pair([
+                    (tr("新建"), Action::Mask(MaskOp::Replace)),
+                    (tr("添加"), Action::Mask(MaskOp::Add)),
+                    (tr("减去"), Action::Mask(MaskOp::Subtract)),
+                ]))
+                .child(self.number(Diameter))
+                .child(self.number(Hardness))
+            })
+        })
+        .child(self.section(tr("选区操作")))
+        .when_some(e.current_layer(), |d, l| {
+            d.child(div().truncate().text_color(t.muted).child(format!(
+                "{} · {}",
+                tr("图层"),
+                l.name()
+            )))
+        })
+        .when(e.tool == Tool::Move, |d| {
+            d.child(
+                div()
+                    .text_color(t.muted)
+                    .child(tr("拖动选区移动像素，点击外部取消选区。")),
+            )
+        })
+        .child(self.button(
+            if locked {
+                tr("解锁并移动")
+            } else {
+                tr("移动选区像素")
+            },
+            if locked {
+                Action::UnlockMove
+            } else {
+                Action::Float
+            },
+        ))
+        .child(self.pair([
+            (tr("复制当前层"), Action::Copy(Sample::Current)),
+            (tr("复制合并图"), Action::Copy(Sample::Merged)),
+        ]))
+        .child(self.button(
+            if locked {
+                tr("解锁并剪切")
+            } else {
+                tr("剪切到新图层")
+            },
+            Action::Cut(locked),
+        ))
+        .child(self.button(
+            if locked {
+                tr("解锁并删除")
+            } else {
+                tr("删除选区内容")
+            },
+            if locked {
+                Action::UnlockErase
+            } else {
+                Action::Erase
+            },
+        ))
+        .child(self.pair([
+            (tr("填充"), Action::Paint),
+            (tr("裁至选区"), Action::CropSelection),
+        ]))
+        .child(
+            self.button(tr("取消选区"), Action::Clear)
+                .child(div().text_color(t.muted).child("Ctrl+D")),
+        )
+        .child(self.section(tr("颜色")))
+        .child(self.color(true))
+    }
     pub(super) fn inspector(&self) -> Div {
-        let tool = self.e.inspector_tool();
+        let tool = if self.e.show_sample() {
+            Tool::Picker
+        } else {
+            self.e.inspector_tool()
+        };
         let (glyph, name, _) = tool.info();
         col()
             .px(px(15.))

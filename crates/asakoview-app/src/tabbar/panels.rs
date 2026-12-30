@@ -32,7 +32,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn matches_tabs(&self, cx: &App) -> Vec<(TabId, String, String)> {
-        let query = self.field.value.trim().to_lowercase();
+        self.match_tabs(self.field.value.trim(), cx)
+    }
+    pub(crate) fn match_tabs(&self, query: &str, cx: &App) -> Vec<(TabId, String, String)> {
         self.nav
             .tabs
             .iter()
@@ -45,14 +47,17 @@ impl WorkspaceWindow {
                     .of(id)
                     .and_then(|g| self.nav.groups.group(g))
                     .map(|g| g.title.clone());
-                let dir = item
+                // 扩展可替换标题；真实文件名和目录主页的根仍然可搜。
+                let path = item
                     .path()
-                    .and_then(|p| p.parent().map(|p| p.display().to_string()));
-                let details = group.into_iter().chain(dir).collect::<Vec<_>>().join(" · ");
-                (query.is_empty()
-                    || title.to_lowercase().contains(&query)
-                    || details.to_lowercase().contains(&query))
-                .then_some((id, title, details))
+                    .or_else(|| item.tree.as_ref().map(|t| t.root.clone()));
+                let details = group
+                    .into_iter()
+                    .chain(path.map(|p| p.display().to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (search_input::matches(&title, query) || search_input::matches(&details, query))
+                    .then_some((id, title, details))
             })
             .collect()
     }
@@ -299,7 +304,11 @@ impl WorkspaceWindow {
             .track_scroll(&self.tab_ui.results)
             .border_t_1()
             .border_color(t.line);
-        for (i, (id, title, detail)) in self.matches_tabs(cx).into_iter().enumerate() {
+        let hits = self.matches_tabs(cx);
+        if hits.is_empty() {
+            list = list.child(search_input::empty(t));
+        }
+        for (i, (id, title, detail)) in hits.into_iter().enumerate() {
             let entry = tab(cx, id);
             let look = self.tab_look(id, cx);
             let hover = look.background(t.line);

@@ -13,7 +13,7 @@ pub use selection::State;
 use selection::*;
 pub(crate) use selection::{span, value};
 pub use viewport::Grab;
-pub(super) use viewport::{controls, follow, footer};
+pub(super) use viewport::{controls, follow, footer, grid_scale};
 /// XLSX 内部使用不带转义的制表符。只为实际访问的宽行建立相对检查点。
 #[derive(Default)]
 pub struct Offsets {
@@ -90,7 +90,10 @@ impl TextSession {
         if self.structured.filtered {
             self.matching_body().len().max(1)
         } else {
-            (t.rows.len() - usize::from(self.structured.header)).max(1)
+            t.rows
+                .len()
+                .saturating_sub(usize::from(self.structured.header))
+                .max(1)
         }
     }
     pub fn refresh_grid(&mut self) {

@@ -44,7 +44,7 @@ mod turn;
 pub(crate) use track::{Tracks, floating_span};
 mod view;
 // 图片、SVG 双视图和 Markdown 灯箱共用同一份带采样保护边的棋盘纹理。
-pub(crate) use view::{Vector, VectorView, paint_ground};
+pub(crate) use view::{CanvasClicks, Vector, VectorView, paint_ground};
 /// 经典菜单、选择器、批量拖放同一份扩展名判定；不改变文本打开路由。
 pub(crate) fn candidate(path: &Path) -> bool {
     DocumentKind::from_path(path) == Some(DocumentKind::Image)
@@ -278,7 +278,6 @@ impl Picture {
     }
     /// 打印只取本地已呈现的原图，不能用翻页队列中尚未画出的目标路径。
     /// 右键可指向双页的第二张；把同一命中对象的文件戳交给后台做变更检查。
-    #[cfg(windows)]
     pub(crate) fn print_source(
         &self,
     ) -> Option<(PathBuf, Option<asakoview_image::edit::SourceStamp>)> {
@@ -562,7 +561,7 @@ impl WorkspaceWindow {
             return;
         }
         p.jump(index);
-        state(cx).open_picture_zoom(id, true);
+        state(cx).open_document_zoom(id, true);
         self.gallery_event(id, asakoview_plugin::GalleryEventKind::GalleryProgress, cx);
         // 同步翻图的跟随栏不能覆盖焦点栏标题。
         if self.nav.active == Some(id) {
@@ -649,7 +648,9 @@ impl WorkspaceWindow {
             PictureReload => {
                 self.tracks.reset();
                 self.drag = None;
-                if p.online() {
+                let online = p.online();
+                pic_mut(cx, id).camera.invalidate_image();
+                if online {
                     gallery::reload(id, None, cx);
                 } else {
                     raster::clear(id, cx);
@@ -679,7 +680,7 @@ impl WorkspaceWindow {
                 app(cx).save();
                 cx.refresh_windows();
             }
-            Fit(_) | Zoom(1.) => self.choose_picture_zoom(id, cmd, None, cx),
+            Fit(_) | Zoom(1.) => self.choose_document_zoom(id, cmd, None, cx),
             Zoom(z) => pic_mut(cx, id).camera.absolute(z),
             Scale(factor) => {
                 let instant = cx.reduce_motion() || prefs(cx).reduce_motion;

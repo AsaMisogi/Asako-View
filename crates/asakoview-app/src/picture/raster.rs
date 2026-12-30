@@ -1539,7 +1539,7 @@ pub(super) fn paint(
     }
     // 只有小地图不记录提交；候场只回放上一次绘制，不会进入这里。
     let mini = draws.is_none();
-    let reduced = if mini {
+    let reduced = if mini || frame::tracking(w) {
         None
     } else {
         reduced_image(id, path, base, w.scale_factor(), cx)

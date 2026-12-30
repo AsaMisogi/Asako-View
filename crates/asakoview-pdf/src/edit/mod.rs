@@ -118,15 +118,17 @@ pub(crate) fn preview(
 }
 
 /// 从同一草稿制作 PDF（含选页）。完成二次打开验证前，目标文件仍未触碰。
-pub(crate) fn stage_pdf(
+/// 回调收到 None 时只检查取消，收到 Some 时同时报告当前页与选中页数。
+fn stage_pdf(
     pdfium: &Pdfium,
     path: &Path,
     s: &EditSnapshot,
     selected: &[usize],
     annotations: bool,
     temp: &mut tempfile::NamedTempFile,
-    cancel: &dyn Fn() -> Result<()>,
+    monitor: &dyn Fn(Option<(usize, usize)>) -> Result<()>,
 ) -> Result<()> {
+    let cancel = || monitor(None);
     let b = pdfium.bindings();
     let prefix = s.original_layer.prefix();
     let mut by_page = BTreeMap::<usize, Vec<&LocalMark>>::new();
@@ -139,7 +141,7 @@ pub(crate) fn stage_pdf(
     let mut checks = BTreeMap::new();
     let mut rotations = BTreeMap::new();
     {
-        let doc = pages::arrange(pdfium, path, s, selected, cancel)?;
+        let doc = pages::arrange(pdfium, path, s, selected, &cancel)?;
         let raw = doc_handle(&doc);
         let mut fonts = font::Fonts::new(
             b,
@@ -149,7 +151,7 @@ pub(crate) fn stage_pdf(
                 .filter_map(|&i| s.changes.get(&s.pages[i].id)),
         );
         for (at, &i) in selected.iter().enumerate() {
-            cancel()?;
+            monitor(Some((at + 1, selected.len())))?;
             let slot = &s.pages[i];
             let marks = by_page.get(&i).map(Vec::as_slice).unwrap_or_default();
             let changes = s.changes.get(&slot.id);
@@ -238,7 +240,7 @@ pub(crate) fn commit(
     let (target, baseline) = save::target_for(path, copy, s.source_stamp)?;
     let mut temp = save::stage(target)?;
     let selected: Vec<_> = (0..s.pages.len()).collect();
-    stage_pdf(pdfium, path, s, &selected, true, &mut temp, &|| Ok(()))?;
+    stage_pdf(pdfium, path, s, &selected, true, &mut temp, &|_| Ok(()))?;
     save::publish(
         temp.into_temp_path(),
         path,

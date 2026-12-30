@@ -405,11 +405,12 @@ impl WorkspaceWindow {
         let s = session(cx, id);
         let f = s.file.borrow();
         let doc = f.preview.css.as_ref().unwrap();
-        let cols = if panel == Panel::Colors {
-            ((width - 20.) / 150.).floor().max(1.) as usize
-        } else {
-            1
-        };
+        let (cols, scale) = css_metrics(
+            width,
+            s.flow.zoom_mode,
+            s.flow.zoom as f32,
+            panel == Panel::Colors,
+        );
         let mut bar = strip("css-tools", t);
         match panel {
             Panel::Colors => {
@@ -457,45 +458,49 @@ impl WorkspaceWindow {
         if n == 0 {
             return body.child(div().p_4().text_color(t.muted).child(tr("没有匹配的内容")));
         }
-        let list =
-            uniform_list(
-                ("css-content", id),
-                n.div_ceil(cols),
-                cx.processor(move |_, range: Range<usize>, _, cx| {
-                    range
-                        .map(|i| {
-                            let s = session(cx, id);
-                            let f = s.file.borrow();
-                            // 相同“复制”按钮在每条变量上都会出现；行号参与 GPUI 状态及无障碍节点身份。
-                            let mut line = row().id(("css-row", i)).w_full().px_2().gap_2().h(px(
-                                match panel {
+        let list = uniform_list(
+            ("css-content", id),
+            n.div_ceil(cols),
+            cx.processor(move |_, range: Range<usize>, _, cx| {
+                range
+                    .map(|i| {
+                        let s = session(cx, id);
+                        let f = s.file.borrow();
+                        // 相同“复制”按钮在每条变量上都会出现；行号参与 GPUI 状态及无障碍节点身份。
+                        let mut line = row()
+                            .id(("css-row", i))
+                            .w_full()
+                            .px_2()
+                            .gap_2()
+                            .text_size(px(13. * scale))
+                            .h(px(scale
+                                * match panel {
                                     Panel::Colors => 133.,
                                     Panel::Vars => 84.,
                                     _ => 37.,
-                                },
-                            ));
-                            let Some(doc) = f.preview.css.as_ref().filter(|_| f.parse_key() == key)
-                            else {
-                                return line;
-                            };
-                            let Some((_, _, rows)) = &s.css.projection else {
-                                return line;
-                            };
-                            for k in i * cols..(i + 1) * cols {
-                                if let Some(&item) = rows.get(k) {
-                                    line = line.child(item_view(id, item, &f, doc, cx));
-                                } else {
-                                    line = line.child(div().flex_1());
-                                }
+                                }));
+                        let Some(doc) = f.preview.css.as_ref().filter(|_| f.parse_key() == key)
+                        else {
+                            return line;
+                        };
+                        let Some((_, _, rows)) = &s.css.projection else {
+                            return line;
+                        };
+                        for k in i * cols..(i + 1) * cols {
+                            if let Some(&item) = rows.get(k) {
+                                line = line.child(item_view(id, item, &f, doc, scale, cx));
+                            } else {
+                                line = line.child(div().flex_1());
                             }
-                            line
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .flex_1()
-            .min_h_0()
-            .w_full();
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
         body = body.child(list);
         if panel == Panel::Colors
             && let Some(swatch) = doc.palette.get(s.css.selected)
@@ -604,11 +609,38 @@ fn query_label(s: &TextSession) -> String {
         String::new()
     }
 }
+fn css_metrics(
+    w: f32,
+    mode: Option<config::PictureZoomMode>,
+    manual: f32,
+    colors: bool,
+) -> (usize, f32) {
+    use config::PictureZoomMode::*;
+    let span = (w - 16.).max(1.);
+    let min = match mode {
+        Some(FitWidth) => 0.86,
+        Some(FitWindow) => 0.93,
+        Some(ActualSize) => 1.,
+        None => manual,
+    };
+    let cols = if colors {
+        ((span / (150. * min)).floor() as usize).max(1)
+    } else {
+        1
+    };
+    let scale = match mode {
+        Some(FitWidth | FitWindow) if colors => (span / (cols as f32 * 150.)).clamp(min, 1.12),
+        Some(FitWidth | FitWindow) => (span / 580.).clamp(min, 1.),
+        _ => min,
+    };
+    (cols, scale)
+}
 fn item_view(
     id: TabId,
     item: Item,
     f: &TextFile,
     doc: &CssDoc,
+    scale: f32,
     cx: &Context<WorkspaceWindow>,
 ) -> Div {
     let t = theme(cx);
@@ -651,7 +683,7 @@ fn item_view(
                     .child(
                         chip(rgba)
                             .w_full()
-                            .h(px(65.))
+                            .h(px(65. * scale))
                             .id(("swatch", i))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 let b = &mut session_mut(cx, id).css;
@@ -678,7 +710,7 @@ fn item_view(
                         div()
                             .px_1()
                             .truncate()
-                            .text_size(ui_size(12.))
+                            .text_size(px(12. * scale))
                             .text_color(t.muted)
                             .child(raw),
                     )
@@ -753,7 +785,7 @@ fn item_view(
             if !status.is_empty() {
                 details = details.child(
                     div()
-                        .text_size(ui_size(12.))
+                        .text_size(px(12. * scale))
                         .text_color(t.accent)
                         .truncate()
                         .child(status),

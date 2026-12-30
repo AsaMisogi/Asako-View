@@ -142,7 +142,7 @@ pub fn status(book: &OfficeFile, b: &TextBuffer, head: usize) -> Option<String> 
         "{} · {}{}",
         s.name,
         column(*s.cols.get(j)?),
-        s.rows[i - s.start]
+        s.rows.get(i.checked_sub(s.start)?)?
     ))
 }
 
@@ -150,7 +150,7 @@ impl Painter<'_> {
     pub(super) fn word(&self, para: Option<&Paragraph>, text: &str, start: usize) -> Div {
         let t = self.fmt.t;
         let level = para.map_or(0, |p| p.level);
-        let em = self.fmt.size * HEADING_SCALE[level as usize];
+        let em = self.fmt.size * HEADING_SCALE[level.min(6) as usize];
         let mut runs = vec![];
         let mut end = 0;
         let mut append = |len, bold, italic| {

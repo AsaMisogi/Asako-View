@@ -282,9 +282,22 @@ impl Painter<'_> {
         };
         let tone = syntax_theme::pigment(t, token);
         let view = self.fmt.view.clone();
-        let h = (em * 1.85).max(30.);
-        let level = (em * 1.25).clamp(14., 28.);
-        let levels = depth.min(((self.fmt.width - 180.).max(0.) * 0.65 / level) as usize);
+        use config::PictureZoomMode::*;
+        let available = self.fmt.width.max(1.);
+        // 适宽优先给值留位，适窗则把缩进和行距压到仍易辨认的范围。
+        let (line, indent, budget, key_ratio) = match s.flow.zoom_mode {
+            Some(FitWidth) => (1.85, 1., 0.24, 0.36),
+            Some(FitWindow) => (1.7, 1.1, 0.32, 0.45),
+            _ => (1.85, 1.25, 0.55, 0.53),
+        };
+        let h = (em * line).max(if s.flow.zoom_mode == Some(FitWindow) {
+            26.
+        } else {
+            30.
+        });
+        let level = (em * indent).clamp(12., 28.);
+        let levels = depth.min(((available - 140.).max(0.) * budget / level) as usize);
+        let key_width = ((available - level * levels as f32 - 38.) * key_ratio).max(54.);
         let start = s
             .structured
             .arrow
@@ -365,7 +378,7 @@ impl Painter<'_> {
         if !key.is_empty() {
             content = content.child(
                 div()
-                    .max_w(px((self.fmt.width * 0.53).max(80.)))
+                    .max_w(px(key_width))
                     .truncate()
                     .text_color(syntax_theme::pigment(t, Token::Key))
                     .font_weight(FontWeight::MEDIUM)

@@ -231,3 +231,131 @@ pub fn update(zip: &mut Package, text: &str) -> Result<Parts> {
     }
     Ok(Parts::from([(PART.to_owned(), patch(&source, out)?)]))
 }
+
+/// 跨格式重排从打开时的只读 ZIP 取结构，差量叠加当前正文。媒体用包内键惰性读取；
+/// 外链、OLE 和宏不是普通图片，不交给文件系统或网络解析器。
+pub enum WordBlock {
+    Paragraph(u8, String),
+    List(String),
+    Table(Vec<Vec<String>>),
+    Picture(String),
+}
+impl OfficeFile {
+    pub fn export_word(&self, text: &str, images: bool) -> Result<Vec<WordBlock>> {
+        let mut zip = ZipArchive::new(File::open(&self.snapshot)?)?;
+        let source = update(&mut zip, text)?
+            .remove(PART)
+            .context("缺少 Word 正文")?;
+        let doc = Document::parse(&source)?;
+        let mut media = BTreeMap::new();
+        let rels = "word/_rels/document.xml.rels";
+        if images && zip.index_for_name(rels).is_some() {
+            let xml = xml(&mut zip, rels)?;
+            let relationships = Document::parse(&xml)?;
+            for n in relationships
+                .root_element()
+                .children()
+                .filter(Node::is_element)
+            {
+                if let (Some(id), Some(target)) = (n.attribute("Id"), n.attribute("Target"))
+                    && n.attribute("Type").is_some_and(|v| v.ends_with("/image"))
+                    && n.attribute("TargetMode") != Some("External")
+                {
+                    let target = target.strip_prefix("/word/").unwrap_or(target);
+                    if target.starts_with("media/")
+                        && !target.contains("..")
+                        && !target.contains(['\\', ':'])
+                    {
+                        media.insert(id.to_string(), format!("word/{target}"));
+                    }
+                }
+            }
+        }
+        let mut out = vec![];
+        let mut table = None;
+        let mut row = None;
+        let mut cell = None;
+        for p in paragraphs(&doc) {
+            let value = pieces(p)
+                .map(piece)
+                .collect::<String>()
+                .replace('\u{2028}', "\n");
+            if let Some(tbl) = p.ancestors().find(|n| tag(*n, "tbl")) {
+                let tr = p
+                    .ancestors()
+                    .find(|n| tag(*n, "tr"))
+                    .context("表格行缺失")?;
+                let tc = p
+                    .ancestors()
+                    .find(|n| tag(*n, "tc"))
+                    .context("表格单元格缺失")?;
+                if table != Some(tbl.id()) {
+                    table = Some(tbl.id());
+                    out.push(WordBlock::Table(vec![]));
+                }
+                let Some(WordBlock::Table(rows)) = out.last_mut() else {
+                    anyhow::bail!("不支持嵌套表格")
+                };
+                if row != Some(tr.id()) {
+                    rows.push(vec![]);
+                    row = Some(tr.id());
+                }
+                let cells = rows.last_mut().context("表格行缺失")?;
+                if cell != Some(tc.id()) {
+                    cells.push(value);
+                    cell = Some(tc.id());
+                } else if let Some(v) = cells.last_mut() {
+                    v.push('\n');
+                    v.push_str(&value);
+                }
+            } else {
+                table = None;
+                let list = p.descendants().any(|n| tag(n, "numPr"));
+                let level = p
+                    .descendants()
+                    .find(|n| tag(*n, "pStyle"))
+                    .and_then(|n| n.attributes().find(|a| a.name() == "val"))
+                    .map_or(0, |a| {
+                        let name = a.value().to_lowercase();
+                        if name == "title" {
+                            1
+                        } else {
+                            name.strip_prefix("heading")
+                                .or_else(|| name.strip_prefix("标题"))
+                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                .unwrap_or(0)
+                                .min(6)
+                        }
+                    });
+                out.push(if list {
+                    WordBlock::List(value)
+                } else {
+                    WordBlock::Paragraph(level, value)
+                });
+                for a in p
+                    .descendants()
+                    .filter(|n| tag(*n, "blip"))
+                    .flat_map(|n| n.attributes())
+                    .filter(|a| a.name() == "embed")
+                {
+                    if let Some(part) = media.get(a.value()) {
+                        out.push(WordBlock::Picture(part.clone()));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn word_image(&self, name: &str) -> Result<Vec<u8>> {
+        ensure!(
+            name.starts_with("word/media/") && !name.contains(".."),
+            "无效图片路径"
+        );
+        let mut zip = ZipArchive::new(File::open(&self.snapshot)?)?;
+        let file = zip.by_name(name)?;
+        let mut bytes = vec![];
+        file.take((64 << 20) + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 64 << 20, "图片过大");
+        Ok(bytes)
+    }
+}

@@ -145,6 +145,19 @@ impl WorkspaceWindow {
     }
 
     #[cfg(windows)]
+    pub(crate) fn blur_documents(&self, cx: &App) {
+        for id in &self.nav.tabs {
+            if let Some((host, _)) = app(cx)
+                .sessions
+                .get(id)
+                .and_then(TabEntry::text)
+                .and_then(|s| s.page.mount.as_ref())
+            {
+                host.blur();
+            }
+        }
+    }
+    #[cfg(windows)]
     pub(crate) fn hide_documents(&self, w: &Window, cx: &App) {
         for id in &self.nav.tabs {
             if let Some((host, _)) = app(cx)
@@ -259,8 +272,9 @@ impl WorkspaceWindow {
                 p.error = None;
                 p.refresh = true;
             }))
-            .child(tool("−", false, cx, move |_, _, cx| {
-                edit_page(cx, id).zoom = (zoom / 1.2).max(0.25)
+            .child(tool("−", false, cx, move |v, w, cx| {
+                v.focus_pane(id, w, cx);
+                v.act(Cmd::Scale(1. / 1.2), w, cx);
             }))
             .child(
                 div()
@@ -268,14 +282,30 @@ impl WorkspaceWindow {
                     .px_1()
                     .cursor_pointer()
                     .child(format!("{:.0}%", zoom * 100.))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        edit_page(cx, id).zoom = 1.;
-                        cx.notify();
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.focus_pane(id, w, cx);
+                        v.act(Cmd::Zoom(1.), w, cx);
                     })),
             )
-            .child(tool("+", false, cx, move |_, _, cx| {
-                edit_page(cx, id).zoom = (zoom * 1.2).min(5.)
+            .child(tool("+", false, cx, move |v, w, cx| {
+                v.focus_pane(id, w, cx);
+                v.act(Cmd::Scale(1.2), w, cx);
             }));
+        for (cmd, label) in [
+            (Cmd::Fit(true), tr("适应宽度")),
+            (Cmd::Fit(false), tr("适应窗口")),
+            (Cmd::Zoom(1.), tr("实际大小")),
+        ] {
+            bar = bar.child(tool(
+                label,
+                tab(cx, id).zoom_active(cmd),
+                cx,
+                move |v, w, cx| {
+                    v.focus_pane(id, w, cx);
+                    v.act(cmd, w, cx);
+                },
+            ));
+        }
         for (script, on, label) in [
             (
                 true,
@@ -353,8 +383,13 @@ impl WorkspaceWindow {
         {
             // HTML/CSS 使用网页自己的画布与文字色，宿主只提供系统式的明暗信号。
             host.sync(zoom, t.is_dark);
+            let fit_width = tab(cx, id).zoom_active(Cmd::Fit(true));
             let host = host.clone();
             let mask = self.chrome.tab_overlay_rect.map(|r| r.bounds());
+            // WebView 是独立子窗口；给任务条留出空间，后台导出期间仍可滚动正文。
+            if self.output.bar_visible() {
+                body = body.pb(px(88.));
+            }
             return body.child(
                 div().flex_1().w_full().min_h_0().bg(t.surface).child(
                     gpui::canvas(
@@ -368,6 +403,7 @@ impl WorkspaceWindow {
                                     && b.top() < r.bottom()
                             });
                             host.place(w, (!covered).then_some(b));
+                            host.fit_width(fit_width, w.scale_factor());
                         },
                     )
                     .size_full(),
@@ -562,6 +598,7 @@ impl WorkspaceWindow {
                         }) {
                             return false;
                         }
+                        let fitting = tab(cx, id).zoom_active(Cmd::Fit(true));
                         let p = edit_page(cx, id);
                         let host = &p.mount.as_ref().unwrap().0;
                         match event {
@@ -572,10 +609,17 @@ impl WorkspaceWindow {
                                 cx.notify();
                                 return false;
                             }
+                            Event::FitWidth(epoch, z)
+                                if fitting && !p.blocked && host.accepts_width(epoch) =>
+                            {
+                                p.zoom = z;
+                                cx.notify();
+                            }
                             Event::Ready => {
                                 if p.selected.is_some() {
                                     host.computed();
                                 }
+                                cx.notify();
                             }
                             Event::Message(data) => {
                                 if let Ok(values) = serde_json::from_str::<Vec<String>>(&data)
@@ -590,6 +634,7 @@ impl WorkspaceWindow {
                                 cx.notify();
                             }
                             Event::DocumentFocus if host.visible() && !p.blocked => {
+                                v.blur_search(w, cx);
                                 v.focus_pane(id, w, cx);
                             }
                             Event::CheckRenameFocus if host.visible() && !p.blocked => {

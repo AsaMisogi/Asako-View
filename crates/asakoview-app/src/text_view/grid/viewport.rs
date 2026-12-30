@@ -4,8 +4,69 @@ use super::super::scrollbar::{DragOffset, Track};
 use super::*;
 
 const GUTTER: f32 = 58.;
+/// 网格所有通道（冻结表头、普通行、拖选命中与滑轨）的唯一几何。
+/// 取不低于 12px 的可读块，行列数来自已有索引，不遍历单元格。
+#[derive(Clone, Copy, Debug)]
+struct GridMetrics {
+    width: f32,
+    row: f32,
+    scale: f32,
+}
+impl GridMetrics {
+    fn solve(
+        base: f32,
+        view: (f32, f32),
+        cols: usize,
+        rows: usize,
+        mode: Option<config::PictureZoomMode>,
+        manual: f32,
+    ) -> Self {
+        use config::PictureZoomMode::*;
+        let cw = (base * 8.).max(110.);
+        let rh = (base * 1.55 + 10.).max(33.);
+        let min = (12. / base.max(1.)).clamp(0.65, 1.);
+        let fit = |available: f32, unit: f32, count: usize| {
+            let n = ((available / (unit * min)).floor() as usize).clamp(1, count.max(1));
+            (available / (unit * n as f32)).clamp(min, 1.25)
+        };
+        let w = (view.0 - GUTTER).max(1.);
+        let h = view.1;
+        let scale = match mode {
+            Some(ActualSize) => 1.,
+            Some(FitWidth | FitWindow) if w <= 1. => 1.,
+            Some(FitWidth) => fit(w, cw, cols),
+            Some(FitWindow) => {
+                if h > 1. {
+                    fit(w, cw, cols).min(fit(h, rh, rows))
+                } else {
+                    fit(w, cw, cols)
+                }
+            }
+            None => manual,
+        };
+        Self {
+            width: cw * scale,
+            row: rh * scale,
+            scale,
+        }
+    }
+}
+pub(in crate::text_view) fn grid_scale(s: &TextSession, w: f32, h: f32, base: f32) -> f32 {
+    let f = s.file.borrow();
+    let extent = bounds(&f, s.sheet_top(&f));
+    GridMetrics::solve(
+        base,
+        (w, h),
+        extent.right + 1,
+        extent.bottom - extent.top + 1,
+        s.flow.zoom_mode,
+        s.flow.zoom as f32,
+    )
+    .scale
+}
 #[derive(Clone, Copy)]
 struct Columns {
+    metrics: GridMetrics,
     first: usize,
     end: usize,
     width: f32,
@@ -14,9 +75,12 @@ struct Columns {
 }
 impl Columns {
     fn new(s: &TextSession, w: f32, em: f32, total: usize) -> Self {
+        let total = total.max(1);
         let view = (w - GUTTER).max(36.);
-        let n = ((view / (em * 8.).max(110.)).floor() as usize).clamp(1, total);
-        let width = view / n as f32;
+        let scale = (s.flow.zoom as f32).clamp(0.25, 5.);
+        let metrics = GridMetrics::solve(em / scale, (w, 0.), total, 1, None, scale);
+        let width = metrics.width;
+        let n = (((view + 0.01) / width).floor() as usize).clamp(1, total);
         let limit = total - n;
         let first = s.first_col.min(limit);
         let skip = if first == limit {
@@ -25,8 +89,9 @@ impl Columns {
             s.structured.grid.fraction * width
         };
         Self {
+            metrics,
             first,
-            end: first + n + usize::from(skip > 0.),
+            end: (first + n + usize::from(skip > 0. || width * n as f32 + 0.01 < view)).min(total),
             width,
             skip,
             limit,
@@ -53,7 +118,9 @@ impl TextSession {
         let Some(book) = &f.office else {
             return 0;
         };
-        let active = book.sheet(self.structured.cell.0).unwrap();
+        let Some(active) = book.sheet(self.structured.cell.0) else {
+            return book.sheet(top).map_or(0, |s| s.start);
+        };
         // 同屏出现两张表时，以活动格所在表作为列头、滑轨和页签的共同目标。
         if self.flow.reveal
             || self.structured.draft.is_some()
@@ -108,7 +175,7 @@ pub(in crate::text_view) fn follow(s: &mut TextSession, w: f32, em: f32) {
             && let Some(visible) = book.sheet(top)
         {
             s.choose(
-                (top, s.first_col.min(visible.cols.len() - 1)),
+                (top, s.first_col.min(visible.cols.len().saturating_sub(1))),
                 Kind::Cells,
                 false,
             );
@@ -267,12 +334,12 @@ fn press(
     }
 }
 
-fn heading(t: Theme, width: f32, name: String, lit: bool) -> Div {
+fn heading(t: Theme, metrics: GridMetrics, width: f32, name: String, lit: bool) -> Div {
     row()
         .flex_none()
         .justify_center()
         .w(px(width))
-        .text_size(ui_size(12.))
+        .text_size(px((12. * metrics.scale).clamp(11., 22.)))
         .text_color(if lit { t.accent } else { t.muted })
         .bg(if lit { t.soft } else { t.chrome })
         .border_r_1()
@@ -302,9 +369,21 @@ fn headers(
         .filter(|&row| extent.contains((row, 0)))
         .unwrap_or(i);
     for j in c.first..c.end {
-        let name = column(sheet.map_or(j + 1, |sh| sh.cols[j]));
+        let name = column(
+            sheet
+                .and_then(|sh| sh.cols.get(j))
+                .copied()
+                .unwrap_or(j + 1),
+        );
         band = band.child(
-            heading(t, c.width, name, active && (r.left..=r.right).contains(&j)).on_mouse_down(
+            heading(
+                t,
+                c.metrics,
+                c.width,
+                name,
+                active && (r.left..=r.right).contains(&j),
+            )
+            .on_mouse_down(
                 MouseButton::Left,
                 press(id, (target_row, j), Kind::Cols, view.clone()),
             ),
@@ -313,12 +392,12 @@ fn headers(
     row()
         .w_full()
         .flex_none()
-        .h(px(28.))
+        .h(px((28. * c.metrics.scale).max(23.)))
         .items_stretch()
         .border_b_1()
         .border_color(t.line)
         .child(
-            heading(t, GUTTER, "◢".into(), active && r == extent)
+            heading(t, c.metrics, GUTTER, "◢".into(), active && r == extent)
                 .on_mouse_down(
                     MouseButton::Left,
                     press(id, (target_row, c.first), Kind::All, view),
@@ -346,10 +425,15 @@ impl Painter<'_> {
         let sheet = f.office.as_ref().and_then(|b| b.sheet(i));
         let text = f.buf.text();
         let table = f.preview.table.as_ref();
+        if sheet.is_none() && table.is_none() || table.is_some_and(|t| i >= t.rows.len()) {
+            return div();
+        }
         let mut fields = table.map(|t| t.fields(text, i, c.first));
         let mut at = if sheet.is_some() {
-            let row = f.buf.line(i).unwrap();
-            f.buf.line_start(i).unwrap()
+            let (Some(row), Some(start)) = (f.buf.line(i), f.buf.line_start(i)) else {
+                return div();
+            };
+            start
                 + s.structured
                     .offsets
                     .borrow_mut()
@@ -357,7 +441,9 @@ impl Painter<'_> {
         } else {
             0
         };
-        let mut values = sheet.map(|_| text[at..f.buf.line_range(i).unwrap().end].split('\t'));
+        let mut values = sheet
+            .and_then(|_| text.get(at..f.buf.line_range(i)?.end))
+            .map(|v| v.split('\t'));
         let selection = s.rectangle(f);
         let selected_row = (selection.top..=selection.bottom).contains(&i);
         let mut band = c.band();
@@ -376,7 +462,7 @@ impl Painter<'_> {
                         (span.start, Table::value(&text[span]))
                     })
             } else {
-                let v = values.as_mut().unwrap().next().unwrap_or("");
+                let v = values.as_mut().and_then(|v| v.next()).unwrap_or("");
                 let from = at;
                 at += v.len() + 1;
                 (from, std::borrow::Cow::Borrowed(v))
@@ -397,10 +483,10 @@ impl Painter<'_> {
                 .relative()
                 .w(px(c.width))
                 .overflow_hidden()
-                .min_h(px((em * 1.55 + 10.).max(33.)))
+                .min_h(px(c.metrics.row))
                 .justify_center()
-                .px(px(9.))
-                .py(px(5.))
+                .px(px(9. * c.metrics.scale))
+                .py(px(5. * c.metrics.scale))
                 .border_r_1()
                 .border_color(t.line)
                 .text_size(px(em))
@@ -442,7 +528,7 @@ impl Painter<'_> {
                         vec![run(&self.fmt.reading, line.len(), t.ink)],
                         vec![],
                         LineStyle {
-                            width: c.width - 19.,
+                            width: (c.width - 18. * c.metrics.scale - 1.).max(1.),
                             em,
                             leading: 1.55,
                             wrap: true,
@@ -484,7 +570,10 @@ impl Painter<'_> {
             }
             band = band.child(cell);
         }
-        let number = sheet.map_or(i + 1, |sh| sh.rows[i - sh.start]);
+        let number = sheet
+            .and_then(|sh| sh.rows.get(i.checked_sub(sh.start)?))
+            .copied()
+            .unwrap_or(i + 1);
         let body = row()
             .flex_none()
             .w_full()
@@ -493,7 +582,7 @@ impl Painter<'_> {
             .border_color(t.line)
             .bg(base)
             .child(
-                heading(t, GUTTER, number.to_string(), selected_row).on_mouse_down(
+                heading(t, c.metrics, GUTTER, number.to_string(), selected_row).on_mouse_down(
                     MouseButton::Left,
                     press(id, (i, c.first), Kind::Rows, view.clone()),
                 ),
@@ -765,4 +854,31 @@ pub(in crate::text_view) fn footer(
         );
     }
     bar
+}
+
+#[test]
+fn zoom_grid_whole_columns_rows_and_hit_geometry() {
+    use config::PictureZoomMode::*;
+    let w = GUTTER + 810.;
+    let m = |mode| GridMetrics::solve(16., (w, 540.), 100, 100, Some(mode), 3.);
+    let actual = m(ActualSize);
+    assert_eq!((actual.scale, actual.width), (1., 128.));
+    let width = m(FitWidth);
+    assert!((width.width * 8. - 810.).abs() < 0.01);
+    let page = m(FitWindow);
+    assert!(page.scale >= 0.75 && page.scale <= width.scale);
+    let c = Columns {
+        metrics: width,
+        width: width.width,
+        first: 2,
+        end: 10,
+        limit: 92,
+        skip: 0.,
+    };
+    assert_eq!(c.at(GUTTER + width.width * 3.5), 5);
+    assert_eq!(
+        GridMetrics::solve(16., (0., 0.), 0, 0, Some(FitWindow), 1.).scale,
+        1.
+    );
+    assert!(GridMetrics::solve(16., (2000., 2000.), 1, 1, Some(FitWidth), 1.).scale <= 1.25);
 }

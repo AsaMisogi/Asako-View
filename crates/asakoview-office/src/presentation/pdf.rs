@@ -99,14 +99,23 @@ struct Face {
     lookup: HashMap<char, Glyph>,
 }
 impl Face {
-    fn load(name: &str) -> Option<Self> {
+    fn load(name: &str, editable: bool) -> Option<Self> {
         // 仅从白名单选择机器字体，文档内的 typeface 不是路径。TTC 的第 0 面为对应常规字族。
         let root = std::env::var_os("WINDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| "C:/Windows".into());
         let path = root.join("Fonts").join(name);
         let data = std::fs::read(path).ok()?;
-        ttf_parser::Face::parse(&data, 0).ok()?;
+        let f = ttf_parser::Face::parse(&data, 0).ok()?;
+        use ttf_parser::Permissions::*;
+        if editable
+            && (f.tables().glyf.is_none()
+                || !f.is_subsetting_allowed()
+                || !f.is_outline_embedding_allowed()
+                || !matches!(f.permissions(), Some(Installable | Editable)))
+        {
+            return None;
+        }
         Some(Self {
             data,
             chars: Vec::new(),
@@ -176,6 +185,7 @@ pub(super) struct Pdf {
     shading: String,
     alpha: HashMap<u8, usize>,
     pixels: u64,
+    editable: bool,
 }
 impl Pdf {
     pub fn glyph(&mut self, ch: char, family: &str, b: bool) -> Result<Glyph> {
@@ -193,6 +203,7 @@ impl Pdf {
                 }
             }
             "微软雅黑" | "microsoft yahei" | "microsoft yahei ui" => ya,
+            "consolas" => "consola.ttf",
             "arial" => {
                 if b {
                     "arialbd.ttf"
@@ -221,6 +232,8 @@ impl Pdf {
             "seguisym.ttf",
             "msgothic.ttc",
             "malgun.ttf",
+            "simsunb.ttf",
+            "msjh.ttc",
         ]
         .into_iter()
         .enumerate()
@@ -229,7 +242,7 @@ impl Pdf {
                 continue;
             }
             if let Some(i) = *self.names.entry(n).or_insert_with(|| {
-                let face = Face::load(n)?;
+                let face = Face::load(n, self.editable)?;
                 self.fonts.push(face);
                 Some(self.fonts.len() - 1)
             }) && let Some(g) = self.fonts[i].glyph(i, ch, false)
@@ -349,5 +362,174 @@ impl Pdf {
         o.object(format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>"));
         let root = o.object(format!("<< /Type /Catalog /Pages {parent} 0 R >>"));
         self.objs.finish(root)
+    }
+}
+
+/// 与幻灯片共享 Type0 字体、宽度、CID 映射及图片资源。所有尺寸均为 PDF 点。
+#[derive(Clone, Copy)]
+pub struct Paper {
+    pub width: f32,
+    pub height: f32,
+    pub margin: f32,
+    pub size: f32,
+    pub leading: f32,
+    pub wrap: bool,
+    pub numbers: bool,
+}
+#[derive(Debug)]
+pub enum PaperError {
+    Margins,
+    LineTooLong,
+    MissingGlyph(char),
+    Empty,
+}
+impl std::fmt::Display for PaperError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for PaperError {}
+pub struct Typesetter {
+    paper: Paper,
+    pdf: Pdf,
+    canvas: Canvas,
+    y: f32,
+}
+impl Typesetter {
+    pub fn new(p: Paper) -> Result<Self> {
+        ensure!(
+            p.size >= 5.
+                && p.margin >= 0.
+                && p.leading >= 1.
+                && p.width > p.margin * 2. + p.size * 2.
+                && p.height > p.margin * 2. + p.size * 4.,
+            PaperError::Margins
+        );
+        Ok(Self {
+            paper: p,
+            pdf: Pdf {
+                editable: true,
+                ..Default::default()
+            },
+            canvas: Canvas::default(),
+            y: p.margin,
+        })
+    }
+    /// 每个字体连续段只写一个文字对象。测量与最终排版使用同一份子集宽度。
+    fn draw(&mut self, glyphs: &[Glyph], x: f32, y: f32, sz: f32) {
+        let mut at = x;
+        for run in glyphs.chunk_by(|a, b| a.font == b.font) {
+            let ops = &mut self.canvas.ops;
+            write!(
+                ops,
+                "BT /F{} {sz:.3} Tf 1 0 0 -1 {at:.3} {y:.3} Tm <",
+                run[0].font
+            )
+            .unwrap();
+            for g in run {
+                write!(ops, "{:04X}", g.cid).unwrap();
+                at += g.advance * sz;
+            }
+            ops.push_str("> Tj ET\n");
+        }
+    }
+    pub fn page_break(&mut self) -> Result<()> {
+        if self.canvas.ops.is_empty() {
+            return Ok(());
+        }
+        let p = self.paper;
+        if p.numbers {
+            let n = (self.pdf.pages.len() + 1).to_string();
+            let glyphs = n
+                .chars()
+                .map(|c| self.pdf.glyph(c, "Arial", false))
+                .collect::<Result<Vec<_>>>()?;
+            self.draw(
+                &glyphs,
+                p.width / 2. - n.len() as f32 * 2.5,
+                p.height - (p.margin / 2.).max(6.),
+                9.,
+            );
+        }
+        self.pdf.page(&self.canvas, p.height)?;
+        self.canvas.ops.clear();
+        self.y = p.margin;
+        Ok(())
+    }
+    fn line(&mut self, run: &[Glyph], size: f32, width: f32) -> Result<()> {
+        let p = self.paper;
+        let sz = size.min((p.width - 2. * p.margin) / width.max(0.01));
+        ensure!(sz >= 2., PaperError::LineTooLong);
+        if self.y + size * 1.22 > p.height - p.margin.max(if p.numbers { 20. } else { 0. }) {
+            self.page_break()?;
+        }
+        self.draw(run, p.margin, self.y + sz, sz);
+        self.y += size * p.leading;
+        Ok(())
+    }
+    pub fn paragraph(&mut self, text: &str, level: u8, code: bool) -> Result<()> {
+        let p = self.paper;
+        let size = p.size
+            * match level {
+                0 => 1.,
+                1 => 1.7,
+                2 => 1.4,
+                _ => 1.18,
+            };
+        let family = if code { "Consolas" } else { "Segoe UI" };
+        for line in text.split(['\n', '\u{2028}']) {
+            let mut run = Vec::new();
+            let mut width = 0.;
+            for c in line.chars() {
+                if c.is_control() && c != '\t' {
+                    continue;
+                }
+                let g = self
+                    .pdf
+                    .glyph(if c == '\t' { ' ' } else { c }, family, level > 0)?;
+                ensure!(!g.missing, PaperError::MissingGlyph(c));
+                for _ in 0..if c == '\t' { 4 } else { 1 } {
+                    if (p.wrap || !code)
+                        && (width + g.advance) * size > p.width - 2. * p.margin
+                        && !run.is_empty()
+                    {
+                        self.line(&run, size, width)?;
+                        run.clear();
+                        width = 0.;
+                    }
+                    width += g.advance;
+                    run.push(g);
+                }
+            }
+            self.line(&run, size, width)?;
+        }
+        if level > 0 {
+            self.y += size * 0.3;
+        }
+        Ok(())
+    }
+    pub fn picture(&mut self, name: &str, data: impl FnOnce() -> Result<Vec<u8>>) -> Result<()> {
+        let (id, w, h) = self.pdf.image(name, data)?;
+        let p = self.paper;
+        let scale = ((p.width - 2. * p.margin) / w as f32)
+            .min((p.height - 2. * p.margin - 20.) / h as f32)
+            .min(0.75);
+        let (w, h) = (w as f32 * scale, h as f32 * scale);
+        if self.y + h > p.height - p.margin {
+            self.page_break()?;
+        }
+        op!(
+            self.canvas.ops,
+            "q {w:.4} 0 0 -{h:.4} {:.4} {:.4} cm /I{id} Do Q",
+            p.margin,
+            self.y + h
+        );
+        self.y += h + p.size * 0.5;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<Vec<u8>> {
+        self.page_break()?;
+        ensure!(!self.pdf.pages.is_empty(), PaperError::Empty);
+        self.pdf.finish(self.paper.width, self.paper.height)
     }
 }

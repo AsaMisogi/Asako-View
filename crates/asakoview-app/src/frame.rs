@@ -14,6 +14,10 @@ pub struct Frame {
     reference: (f32, f32),
     geometry: Option<(f64, bool, bool)>,
     transition: Option<Transition>,
+    #[cfg(windows)]
+    paper_page: Option<(TabId, usize)>,
+    #[cfg(all(windows, feature = "smoke"))]
+    pub paper_settled: usize,
 }
 use chrome_layout::{ChromeSpec, Rect};
 
@@ -93,6 +97,81 @@ impl Screen {
     }
 }
 
+/// 物理像素只在投影的最后一步取整。滚轮消息可以远快于显示器刷新，
+/// 下一格必须叠到连续目标上，不能把上一次 SetWindowPos 的整数结果再乘一遍。
+#[derive(Clone, Copy)]
+struct PaperZoom {
+    height: f64,
+    target: f64,
+    ratio: f64,
+    point: (f64, f64),
+    anchor: (f64, f64),
+    at: Instant,
+    direct: bool,
+    generation: usize,
+    pending: Option<BoxPx>,
+}
+impl PaperZoom {
+    fn begin(s: Screen, ratio: f64, now: Instant, generation: usize) -> Self {
+        let height = s.client.h() as f64;
+        Self {
+            height,
+            target: height,
+            ratio,
+            point: (0., 0.),
+            anchor: (0., 0.),
+            at: now,
+            direct: false,
+            generation,
+            pending: None,
+        }
+    }
+    fn aim(&mut self, s: Screen, point: (f64, f64), factor: f64, fixed: bool, direct: bool) {
+        let c = s.client;
+        let p = if fixed {
+            (c.l as f64, c.t as f64)
+        } else {
+            point
+        };
+        if p != self.point || self.height == self.target {
+            self.point = p;
+            self.anchor = (
+                (p.0 - c.l as f64) / c.w() as f64,
+                (p.1 - c.t as f64) / c.h() as f64,
+            );
+        }
+        let mw = (s.work.w() - s.outer.w() + c.w()).max(1) as f64;
+        let mh = (s.work.h() - s.outer.h() + c.h()).max(1) as f64;
+        self.target = limit_height(self.target * factor, self.ratio, mw, mh);
+        self.direct = direct;
+    }
+    fn sample(&mut self, s: Screen, now: Instant, reduced: bool) -> BoxPx {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.height += (self.target - self.height) * (1. - (-dt / 0.055).exp());
+        if self.direct || reduced || (self.target - self.height).abs() * self.ratio.max(1.) < 0.25 {
+            self.height = self.target;
+        }
+        let w = (self.height * self.ratio).round().max(1.) as i32;
+        let h = self.height.round().max(1.) as i32;
+        let l = (self.point.0 - self.anchor.0 * w as f64).round() as i32;
+        let t = (self.point.1 - self.anchor.1 * h as f64).round() as i32;
+        s.clamp_client(BoxPx {
+            l,
+            t,
+            r: l + w,
+            b: t + h,
+        })
+    }
+    fn reverse(self, f: f64) -> bool {
+        (self.target - self.height) * (f - 1.) < 0.
+    }
+}
+fn limit_height(h: f64, ratio: f64, mw: f64, mh: f64) -> f64 {
+    let limit = mh.min(mw / ratio);
+    h.clamp(108f64.max(108. / ratio).min(limit), limit)
+}
+
 /// 单栏或分栏内，记录两个确定的投影端点。切忌把正在收缩的视口尺寸
 /// 当作另一端再插值一次：例如 800×400 横图处于 800×800 视口时会先膨胀到 500 高。
 struct Projection {
@@ -161,7 +240,19 @@ impl Frame {
 #[cfg(windows)]
 pub use crate::tray::native as hwnd;
 #[cfg(windows)]
-pub(crate) use native::title_buttons;
+pub(crate) use native::{install, title_buttons};
+
+pub(crate) fn tracking(w: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        native::tracking(w)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = w;
+        false
+    }
+}
 
 /// 标题栏和点击都查询当前 HWND，不以是否铺满工作区来推断状态：
 /// 贴边窗口、手工拉满的普通窗都不是最大化窗口，下一步应当是最大化。
@@ -328,9 +419,14 @@ mod native {
     };
     const REFIT: u32 = WM_APP + 42;
     const MORPH: u32 = WM_APP + 43;
+    const PAPER: u32 = WM_APP + 44;
     #[derive(Default)]
     struct Host {
         aspect: Cell<Option<f64>>,
+        zoom: Cell<Option<PaperZoom>>,
+        generation: Cell<usize>,
+        settled: Cell<usize>,
+        wake: std::cell::OnceCell<async_channel::Sender<()>>,
         // 只记录该 HWND 最后画出的系统按钮区，不共用其他窗口的 DPI 或按钮宽度。
         buttons: Cell<Option<BoxPx>>,
         // 只有从最大化进入贴图时才保存；普通窗退出贴图仍按用户调整后的纸面外扩。
@@ -413,6 +509,7 @@ mod native {
     pub(super) fn begin(w: &Window, open: f32) {
         if let Some(h) = hwnd(w) {
             with_host(h, |host| {
+                host.cancel();
                 host.moving.set(true);
                 host.pending.set(None);
                 host.applied.set(open);
@@ -456,71 +553,159 @@ mod native {
         }
     }
 
-    // 滚轮仍以鼠标为锚点，翻页仍按原包络适应。与动画共用同一套客户区采样。
-    fn fit(h: HWND, aspect: f64, wheel: Option<(POINT, f64)>, host: &Host) {
-        unsafe {
-            let Some(screen) = measure(h) else { return };
-            let rect = |b: BoxPx| RECT {
-                left: b.l,
-                top: b.t,
-                right: b.r,
-                bottom: b.b,
-            };
-            let outer = rect(screen.outer);
-            let client = RECT {
-                right: screen.client.w(),
-                bottom: screen.client.h(),
-                ..Default::default()
-            };
-            let origin = POINT {
-                x: screen.client.l,
-                y: screen.client.t,
-            };
-            let border = (
-                outer.right - outer.left - client.right,
-                outer.bottom - outer.top - client.bottom,
-            );
-            let area = rect(screen.work);
-            let (cw, ch) = (client.right as f64, client.bottom as f64);
-            let (maxw, maxh) = (
-                (area.right - area.left - border.0).max(1) as f64,
-                (area.bottom - area.top - border.1).max(1) as f64,
-            );
-            let (anchor, factor) = wheel.map_or(((0.5, 0.5), 1.), |(p, f)| {
-                (
-                    ((p.x - origin.x) as f64 / cw, (p.y - origin.y) as f64 / ch),
-                    f,
-                )
-            });
-            let anchor = if host.fixed.get() { (0., 0.) } else { anchor };
-            let (base_width, base_height) = if wheel.is_some() {
-                (cw, ch)
-            } else {
-                host.envelope.get().unwrap_or((cw, ch))
-            };
-            let (width, height) = size_for(aspect, base_width, base_height, maxw, maxh, factor);
-            if wheel.is_some() {
-                let longest = width.max(height) as f64;
-                host.envelope.set(Some((longest, longest)));
-            } else if host.envelope.get().is_none() {
-                host.envelope.set(Some((cw, ch)));
+    impl Host {
+        fn cancel(&self) {
+            self.zoom.set(None);
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
+        fn notify(&self) {
+            if let Some(tx) = self.wake.get() {
+                let _ = tx.try_send(());
             }
-            if (width, height) == (client.right, client.bottom) {
+        }
+        fn aim(&self, h: HWND, ratio: f64, point: Option<(f64, f64)>, factor: f64, direct: bool) {
+            if !self.wheel.get()
+                || self.grip.get().is_some()
+                || self.moving.get()
+                || !factor.is_finite()
+                || factor <= 0.
+                || factor == 1.
+                || !ratio.is_finite()
+                || ratio <= 0.
+                || unsafe { IsIconic(h) != 0 }
+            {
                 return;
             }
-            let x = origin.x + ((cw - width as f64) * anchor.0).round() as i32;
-            let y = origin.y + ((ch - height as f64) * anchor.1).round() as i32;
-            let x = x.clamp(area.left, (area.right - width).max(area.left));
-            let y = y.clamp(area.top, (area.bottom - height).max(area.top));
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                outer.left + x - origin.x,
-                outer.top + y - origin.y,
-                width + border.0,
-                height + border.1,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            let Some(s) = measure(h) else { return };
+            let c = s.client;
+            let point = point.unwrap_or((
+                c.l as f64 + c.w() as f64 / 2.,
+                c.t as f64 + c.h() as f64 / 2.,
+            ));
+            // 掉头从已显示的尺寸起跳，同时作废尚未送达的旧方向消息。
+            let mut z = match self.zoom.get() {
+                Some(z) if z.ratio == ratio && !z.reverse(factor) => z,
+                _ => {
+                    self.cancel();
+                    PaperZoom::begin(s, ratio, Instant::now(), self.generation.get())
+                }
+            };
+            z.aim(s, point, factor, self.fixed.get(), direct);
+            self.zoom.set(Some(z));
+            self.notify();
+        }
+    }
+
+    // 容量一只合并唤醒，不合并/丢弃滚轮行程。HWND 销毁时发送端随 Host 释放。
+    pub(crate) fn install(w: &Window, cx: &Context<WorkspaceWindow>) {
+        let Some(h) = hwnd(w) else { return };
+        let (tx, rx) = async_channel::bounded(1);
+        with_host(h, |host| {
+            let _ = host.wake.set(tx);
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            while rx.recv().await.is_ok() {
+                if view.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    pub(super) fn tracking(w: &Window) -> bool {
+        let Some(h) = hwnd(w) else { return false };
+        let mut data = 0;
+        unsafe {
+            GetWindowSubclass(h, Some(surface), 3, &mut data) != 0
+                && (*(data as *const Host)).zoom.get().is_some()
+        }
+    }
+    pub(super) fn relative(w: &Window, factor: f64, point: Option<Point<Pixels>>) {
+        let Some(h) = hwnd(w) else { return };
+        with_host(h, |host| {
+            let Some(ratio) = host.aspect.get() else {
+                return;
+            };
+            let anchor = point.and_then(|p| {
+                let c = measure(h)?.client;
+                Some((
+                    c.l as f64 + (f32::from(p.x) * w.scale_factor()) as f64,
+                    c.t as f64 + (f32::from(p.y) * w.scale_factor()) as f64,
+                ))
+            });
+            host.aim(h, ratio, anchor, factor, point.is_some());
+        });
+    }
+    pub(super) fn tick(w: &Window, frame: &anim::Frame, changed: bool) -> usize {
+        let Some(h) = hwnd(w) else { return 0 };
+        let mut settled = 0;
+        with_host(h, |host| {
+            settled = host.settled.get();
+            if changed || unsafe { IsIconic(h) != 0 } {
+                host.cancel();
+                return;
+            }
+            let Some(mut z) = host.zoom.get() else { return };
+            let Some(s) = measure(h) else {
+                host.cancel();
+                return;
+            };
+            let rect = z.sample(s, frame.now, frame.reduced);
+            if rect == s.client && z.pending.is_none() && z.height == z.target {
+                let edge = s.client.h().max(s.client.w()) as f64;
+                host.envelope.set(Some((edge, edge)));
+                host.zoom.set(None);
+                settled = z.generation;
+                host.settled.set(settled);
+                return;
+            }
+            // 最新值单槽。未达到半像素时即便本轮无需移动也要继续采样。
+            let post = z.pending.is_none() && rect != s.client;
+            if post || z.pending.is_some() {
+                z.pending = Some(rect);
+            }
+            host.zoom.set(Some(z));
+            if post && unsafe { PostMessageW(h, PAPER, z.generation, 0) == 0 } {
+                host.cancel();
+                return;
+            }
+            w.request_animation_frame();
+        });
+        settled
+    }
+
+    // REFIT 只负责换比例。与滚轮共用不对称边框和工作区约束。
+    fn fit(h: HWND, aspect: f64, host: &Host) {
+        let Some(s) = measure(h) else { return };
+        host.cancel();
+        let c = s.client;
+        let (cw, ch) = (c.w() as f64, c.h() as f64);
+        let base = host.envelope.get().unwrap_or((cw, ch));
+        host.envelope.set(Some(base));
+        let mw = (s.work.w() - s.outer.w() + c.w()).max(1) as f64;
+        let mh = (s.work.h() - s.outer.h() + c.h()).max(1) as f64;
+        let (width, height) = size_for(aspect, base.0, base.1, mw, mh, 1.);
+        let a = if host.fixed.get() { 0. } else { 0.5 };
+        let l = c.l + ((cw - width as f64) * a).round() as i32;
+        let t = c.t + ((ch - height as f64) * a).round() as i32;
+        let o = s.outer_for(s.clamp_client(BoxPx {
+            l,
+            t,
+            r: l + width,
+            b: t + height,
+        }));
+        if o != s.outer {
+            unsafe {
+                SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    o.l,
+                    o.t,
+                    o.w(),
+                    o.h(),
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
         }
     }
 
@@ -558,6 +743,57 @@ mod native {
                     RemoveWindowSubclass(h, Some(surface), id);
                     drop(Box::from_raw(data as *mut Host));
                 }
+                WM_ERASEBKGND if aspect.is_some() && !host.moving.get() => return 1,
+                WM_DPICHANGED | WM_ENTERSIZEMOVE | WM_DISPLAYCHANGE => host.cancel(),
+                WM_SIZE if wp == SIZE_MINIMIZED as usize => host.cancel(),
+                PAPER => {
+                    let Some(mut z) = host.zoom.get().filter(|z| z.generation == wp) else {
+                        return 0;
+                    };
+                    let Some(client) = z.pending.take() else {
+                        return 0;
+                    };
+                    if !host.wheel.get()
+                        || aspect != Some(z.ratio)
+                        || host.moving.get()
+                        || IsIconic(h) != 0
+                    {
+                        host.cancel();
+                        return 0;
+                    }
+                    host.zoom.set(Some(z));
+                    let Some(s) = measure(h) else {
+                        host.cancel();
+                        return 0;
+                    };
+                    let o = s.outer_for(client);
+                    if o != s.outer {
+                        // WM_SIZE 会同步进入平台代码。返回后必须重新取得 Host，不能跨重入
+                        // 持有可变借用，或覆盖 DPI 消息/新手势已经更新的代次。
+                        let ok = SetWindowPos(
+                            h,
+                            std::ptr::null_mut(),
+                            o.l,
+                            o.t,
+                            o.w(),
+                            o.h(),
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                        let mut current = 0;
+                        if GetWindowSubclass(h, Some(surface), id, &mut current) == 0
+                            || current != data
+                        {
+                            return 0;
+                        }
+                        if host.generation.get() == wp
+                            && (ok == 0 || measure(h).is_none_or(|s| s.client != client))
+                        {
+                            host.cancel();
+                        }
+                    }
+                    // tick 已请求下一帧；不要在 WM_SIZE 之外又主动制造一次绘制。
+                    return 0;
+                }
                 MORPH => {
                     if let Some((client, open)) = host.pending.take() {
                         unzoom_for_paper(h, host);
@@ -591,7 +827,7 @@ mod native {
                         if host.envelope.get().is_none() {
                             unzoom_for_paper(h, host);
                         }
-                        fit(h, ratio, None, host);
+                        fit(h, ratio, host);
                     } else {
                         // 普通窗口不再使用贴图翻页包络。
                         host.envelope.set(None);
@@ -650,7 +886,13 @@ mod native {
                             x: lp as i16 as i32,
                             y: (lp >> 16) as i16 as i32,
                         };
-                        fit(h, ratio, Some((p, 2f64.powf(steps / 4.6))), host);
+                        host.aim(
+                            h,
+                            ratio,
+                            Some((p.x as f64, p.y as f64)),
+                            2f64.powf(steps / 4.6),
+                            false,
+                        );
                         return 0;
                     }
                 }
@@ -702,6 +944,7 @@ mod native {
     pub fn sync(w: &Window, ratio: Option<f64>, wheel: bool, fixed: bool) {
         let Some(h) = hwnd(w) else { return };
         with_host(h, |host| {
+            host.cancel();
             host.wheel.set(wheel);
             host.fixed.set(fixed);
             if fixed || ratio.is_none() {
@@ -719,6 +962,7 @@ mod native {
         let Some(h) = hwnd(w) else { return };
         // GPUI 按下时已捕获鼠标，只跟随发起拖动的键（MK_MBUTTON / MK_LBUTTON）。
         with_host(h, |host| {
+            host.cancel();
             host.grip_mask.set(if button == MouseButton::Middle {
                 0x10
             } else {
@@ -733,9 +977,7 @@ mod native {
 }
 /// 用一个自由度决定宽高，避免多次滚轮后逐像素积累长宽比误差。
 fn size_for(ratio: f64, w: f64, h: f64, mw: f64, mh: f64, factor: f64) -> (i32, i32) {
-    let limit = mh.min(mw / ratio);
-    let smallest = (108f64.max(108. / ratio)).min(limit);
-    let height = ((w / ratio).min(h) * factor).clamp(smallest, limit);
+    let height = limit_height((w / ratio).min(h) * factor, ratio, mw, mh);
     (
         (height * ratio).round().max(1.) as i32,
         height.round().max(1.) as i32,
@@ -1057,15 +1299,64 @@ impl WorkspaceWindow {
                 self.frame.locked,
             );
         }
+        #[cfg(windows)]
+        {
+            let page = self.nav.reading().filter(|_| self.frame.bare).map(|id| {
+                let entry = tab(cx, id);
+                (
+                    id,
+                    entry
+                        .picture()
+                        .map_or_else(|| entry.pdf().map_or(0, |s| s.current()), |p| p.index),
+                )
+            });
+            let changed = page != self.frame.paper_page;
+            self.frame.paper_page = page;
+            if page.is_some() {
+                let _settled = native::tick(w, frame, changed);
+                #[cfg(feature = "smoke")]
+                {
+                    self.frame.paper_settled = _settled;
+                }
+            }
+        }
         if self.frame.applied != desired {
             self.frame.applied = desired;
             #[cfg(windows)]
             native::shadow(w, desired);
         }
     }
+    pub(crate) fn paper_scale(
+        &self,
+        w: &Window,
+        factor: f64,
+        point: Option<Point<Pixels>>,
+    ) -> bool {
+        #[cfg(windows)]
+        if self.frame.bare && self.nav.reading().is_some() {
+            if !self.frame.moving() && self.modal == Modal::None && self.closing.is_none() {
+                native::relative(w, factor, point);
+            }
+            return true;
+        }
+        false
+    }
     pub fn toggle_window(&mut self, cmd: Cmd, w: &Window, cx: &mut Context<Self>) {
         if cmd == Cmd::Borderless {
             self.frame.bare = !self.frame.bare;
+            self.canvas_clicks = Default::default();
+            if self.frame.bare {
+                for id in self.nav.tabs.iter().copied() {
+                    if self.nav.reading() == Some(id)
+                        || self
+                            .split
+                            .as_ref()
+                            .is_some_and(|s| s.visible_ids().any(|i| i == id))
+                    {
+                        tab_mut(cx, id).end_inspection();
+                    }
+                }
+            }
             #[cfg(windows)]
             self.start_transition(w, cx);
             self.drag = None;
@@ -1190,4 +1481,206 @@ fn letterboxed_picture_keeps_screen_anchor_during_all_frames() {
         assert_eq!(client_y + 78. * open + y as f32, 278.);
         assert_eq!(h, 400.);
     }
+}
+
+#[test]
+fn paper_zoom_tracks_fractional_wheels_anchor_reverse_and_dpi() {
+    let now = Instant::now();
+    for dpi in [1., 1.25, 1.5] {
+        let client = BoxPx {
+            l: -1700,
+            t: 200,
+            r: -1700 + (800. * dpi) as i32,
+            b: 200 + (600. * dpi) as i32,
+        };
+        let s = Screen {
+            client,
+            outer: BoxPx {
+                l: client.l - 3,
+                t: client.t - 10,
+                r: client.r + 9,
+                b: client.b + 2,
+            },
+            work: BoxPx {
+                l: -2560,
+                t: 0,
+                r: 0,
+                b: 1600,
+            },
+        };
+        let point = (client.l as f64 + 200. * dpi, client.t as f64 + 300. * dpi);
+        let mut whole = PaperZoom::begin(s, 4. / 3., now, 1);
+        let mut fine = whole;
+        let f = 2f64.powf(1. / 4.6);
+        whole.aim(s, point, f, false, false);
+        for _ in 0..8 {
+            fine.aim(s, point, 2f64.powf(0.125 / 4.6), false, false);
+        }
+        assert!((whole.target - fine.target).abs() < 1e-8);
+        let mut displayed = s;
+        for ms in [16, 32, 48, 64] {
+            let rect = fine.sample(displayed, now + Duration::from_millis(ms), false);
+            assert!(rect.h() > displayed.client.h() && (rect.h() as f64) < fine.target);
+            assert!((rect.l as f64 + 0.25 * rect.w() as f64 - point.0).abs() <= 1.);
+            assert!((rect.t as f64 + 0.5 * rect.h() as f64 - point.1).abs() <= 1.);
+            displayed.outer = displayed.outer_for(rect);
+            displayed.client = rect;
+        }
+        assert!(fine.reverse(1. / f));
+        let mut reverse = PaperZoom::begin(displayed, 4. / 3., now, 2);
+        reverse.aim(displayed, point, 1. / f, false, false);
+        assert!(
+            reverse
+                .sample(displayed, now + Duration::from_millis(16), false)
+                .h()
+                < displayed.client.h()
+        );
+        assert_eq!(
+            whole.sample(s, now, true),
+            fine.sample(displayed, now + Duration::from_secs(1), false)
+        );
+        let mut fixed = PaperZoom::begin(s, 4. / 3., now, 3);
+        fixed.aim(s, point, 0.8, true, true);
+        let rect = fixed.sample(s, now, false);
+        assert_eq!(
+            (rect.l, rect.t, rect.h()),
+            (client.l, client.t, (480. * dpi) as i32)
+        );
+    }
+}
+
+/// 独立真窗测试：从桌面最终合成结果取本测试纯色图片的中心点。隐藏窗口和
+/// render_to_image 都不会经过 Present，不能用于判断缩放时是否整帧露底。
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需独立 Windows 桌面及 GPUI 消息循环"]
+fn visible_paper_zoom_roundtrip() -> anyhow::Result<()> {
+    run_visible_paper_zoom(false)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需独立 Windows 桌面及 GPUI 消息循环"]
+fn visible_paper_zoom_reduced() -> anyhow::Result<()> {
+    run_visible_paper_zoom(true)
+}
+
+#[cfg(all(test, windows))]
+fn run_visible_paper_zoom(reduced: bool) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
+        UI::WindowsAndMessaging::*,
+    };
+    crate::window::native_tests::run(async move |reader, cx| {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("solid.png");
+        image::RgbaImage::from_pixel(1200, 900, image::Rgba([35, 182, 100, 255])).save(&file)?;
+        let h = reader.update(cx, |v, w, cx| {
+            state(cx).config.reduce_motion = reduced;
+            w.resize(size(px(850.), px(700.)));
+            v.add_picture(file, true, false, None, w, cx);
+            let h = hwnd(w).unwrap();
+            unsafe {
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            h
+        })?;
+        let begin = Instant::now();
+        let wait = async |cx: &mut gpui::AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(12))
+                .await;
+            ensure!(begin.elapsed() < Duration::from_secs(12), "真窗缩放超时");
+            Ok::<(), anyhow::Error>(())
+        };
+        while !reader.update(cx, |v, _, cx| {
+            v.nav
+                .reading()
+                .and_then(|id| tab(cx, id).picture()?.aspect())
+                .is_some()
+        })? {
+            wait(cx).await?;
+        }
+        reader.update(cx, |v, w, cx| v.act(Cmd::Borderless, w, cx))?;
+        while reader.update(cx, |v, _, _| v.frame.moving())? {
+            wait(cx).await?;
+        }
+        let sample = |cx: &mut gpui::AsyncApp| -> anyhow::Result<_> {
+            let (rect, busy) = reader.update(cx, |_, w, _| {
+                (native::snapshot(w).unwrap().client, tracking(w))
+            })?;
+            let p = POINT {
+                x: rect.l + rect.w() / 2,
+                y: rect.t + rect.h() / 2,
+            };
+            unsafe {
+                let owns_center = WindowFromPoint(p) == h;
+                let dc = GetDC(std::ptr::null_mut());
+                let color = GetPixel(dc, p.x, p.y);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                let green = (color >> 8) & 255;
+                let visible = green > 130 && (color & 255) < 90 && (color >> 16) < 150;
+                if busy && (!owns_center || !visible) {
+                    eprintln!("客户区 {rect:?}，采样点归属本窗口={owns_center}，BGR={color:08x}");
+                }
+                Ok((rect, busy, owns_center && visible))
+            }
+        };
+        while !sample(cx)?.2 {
+            wait(cx).await?;
+        }
+        let (initial, _, _) = sample(cx)?;
+        let mut unique = vec![initial.h()];
+        let mut frames = 0;
+        let lp = ((initial.l + initial.w() / 2) as u16 as isize)
+            | (((initial.t + initial.h() / 2) as u16 as isize) << 16);
+        for _ in 0..8 {
+            unsafe {
+                PostMessageW(h, WM_MOUSEWHEEL, (-15i16 as u16 as usize) << 16, lp);
+            }
+        }
+        loop {
+            wait(cx).await?;
+            let (r, busy, ok) = sample(cx)?;
+            ensure!(ok, "缩放期间中心像素露底，尺寸 {r:?}");
+            frames += 1;
+            if r.h() != *unique.last().unwrap() {
+                unique.push(r.h());
+            }
+            if !busy && r.h() < initial.h() {
+                break;
+            }
+        }
+        eprintln!("可见桌面采样 {frames} 次，客户区高度：{unique:?}");
+        ensure!(unique.windows(2).all(|a| a[1] < a[0]));
+        if reduced || cx.update(|cx| cx.reduce_motion()) {
+            ensure!(unique.len() == 2, "减少动态效果应直达目标");
+        } else {
+            ensure!(unique.len() > 2, "正常缩放应有可见的中间帧");
+        }
+        let end = *unique.last().unwrap();
+        ensure!((end as f64 - initial.h() as f64 * 2f64.powf(-1. / 4.6)).abs() <= 1.);
+        reader.update(cx, |v, w, cx| v.act(Cmd::Scale(1.5), w, cx))?;
+        loop {
+            wait(cx).await?;
+            let (rect, busy, visible) = sample(cx)?;
+            ensure!(visible, "反向放大期间中心像素露底：{rect:?}");
+            if !busy && rect.h() > end {
+                eprintln!("反向放大完成，高度 {}", rect.h());
+                break;
+            }
+        }
+        Ok(())
+    })
 }

@@ -59,6 +59,19 @@ pub(crate) fn extract(page: &PdfPage<'_>) -> Result<PageText> {
     Ok(PageText { chars })
 }
 
+// PDF 字框可能按反向书写顺序给出；非有限字框只舍弃几何，保留命中页与文摘序号。
+fn search_rect(mut r: TextRect) -> Option<TextRect> {
+    if r.width < 0. {
+        r.x += r.width;
+        r.width = -r.width;
+    }
+    if r.height < 0. {
+        r.y += r.height;
+        r.height = -r.height;
+    }
+    r.valid().then_some(r)
+}
+
 pub(crate) fn search_page(
     page: &PdfPage<'_>,
     index: usize,
@@ -79,7 +92,10 @@ pub(crate) fn search_page(
     let hits = &mut batch.hits;
     let first = hits.len();
     while let Some(segments) = search.find_next() {
-        let rects = segments.iter().map(|s| space.rect(s.bounds())).collect();
+        let rects = segments
+            .iter()
+            .filter_map(|s| search_rect(space.rect(s.bounds())))
+            .collect();
         hits.push(SearchMatch { page: index, rects });
     }
     if preview && hits.len() > first {
@@ -106,6 +122,20 @@ fn fold_with_map(text: &str) -> (String, Vec<usize>) {
     (folded, map)
 }
 
+fn snippet(text: &str, at: usize) -> String {
+    let at = text.floor_char_boundary(at);
+    let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
+    let right = text[at..]
+        .char_indices()
+        .nth(35)
+        .map_or(text.len(), |p| at + p.0);
+    text.get(left..right)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn excerpts(text: &str, query: &str, count: usize, output: &mut Vec<String>) {
     let start = output.len();
     for compact in [false, true] {
@@ -129,33 +159,13 @@ fn excerpts(text: &str, query: &str, count: usize, output: &mut Vec<String>) {
                 .match_indices(&folded_query)
                 .take(count + 1)
             {
-                let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
-                let right = text[at..]
-                    .char_indices()
-                    .nth(35)
-                    .map_or(text.len(), |p| at + p.0);
-                output.push(
-                    text[left..right]
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
+                output.push(snippet(text, at));
             }
         } else {
             let (folded_text, byte_map) = fold_with_map(text);
             for (folded_at, _) in folded_text.match_indices(&folded_query).take(count + 1) {
                 let at = byte_map.get(folded_at).copied().unwrap_or(0);
-                let left = text[..at].char_indices().rev().nth(6).map_or(0, |p| p.0);
-                let right = text[at..]
-                    .char_indices()
-                    .nth(35)
-                    .map_or(text.len(), |p| at + p.0);
-                output.push(
-                    text[left..right]
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
+                output.push(snippet(text, at));
             }
         }
         if output.len() == start + count {
@@ -180,4 +190,37 @@ fn unicode_case_insensitive_excerpts_preserve_context() {
     excerpts("Hallo Über Welt", "über", 1, &mut result);
     excerpts("Café Paris", "CAFÉ", 1, &mut result);
     assert_eq!(result, ["Hallo Über Welt", "Café Paris"]);
+}
+
+#[test]
+fn find_inverted_invalid_and_unicode() {
+    let r = TextRect {
+        x: 3.,
+        y: 8.,
+        width: -2.,
+        height: -3.,
+    };
+    assert_eq!(
+        search_rect(r),
+        Some(TextRect {
+            x: 1.,
+            y: 5.,
+            width: 2.,
+            height: 3.
+        })
+    );
+    assert!(search_rect(TextRect { x: f64::NAN, ..r }).is_none());
+    assert!(
+        search_rect(TextRect {
+            height: f64::INFINITY,
+            ..r
+        })
+        .is_none()
+    );
+    for at in [0, 1, 3, 5, usize::MAX] {
+        assert_eq!(snippet("📚\r\n中", at), "📚 中");
+    }
+    let mut result = vec![];
+    excerpts("İ📚\r\n中", "📚中", 1, &mut result);
+    assert_eq!(result, ["İ📚中"]);
 }

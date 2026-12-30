@@ -46,7 +46,7 @@ impl Field {
         Some(*origin + point(line.x_for_index(byte), px(11.)))
     }
     pub(crate) fn select(&mut self, anchor: usize, head: usize) {
-        self.selected = anchor.min(head)..anchor.max(head);
+        self.selected = self.clamped(anchor.min(head)..anchor.max(head));
         self.reversed = head < anchor;
     }
     pub(crate) fn head(&self) -> usize {
@@ -63,7 +63,7 @@ impl Field {
             self.selected.start
         }
     }
-    fn at(&self, p: Point<Pixels>) -> Option<usize> {
+    pub(crate) fn at(&self, p: Point<Pixels>) -> Option<usize> {
         let (line, origin) = self.line.as_ref()?;
         Some(
             self.value
@@ -74,9 +74,14 @@ impl Field {
         self.marked.is_some()
     }
     pub(crate) fn index(&self, r: Range<usize>) -> Range<usize> {
-        byte(&self.value, r.start)..byte(&self.value, r.end)
+        self.clamped(byte(&self.value, r.start)..byte(&self.value, r.end))
+    }
+    fn clamped(&self, r: Range<usize>) -> Range<usize> {
+        let start = self.value.floor_char_boundary(r.start);
+        start..self.value.floor_char_boundary(r.end).max(start)
     }
     pub(crate) fn units(&self, r: Range<usize>) -> Range<usize> {
+        let r = self.clamped(r);
         self.value[..r.start].encode_utf16().count()..self.value[..r.end].encode_utf16().count()
     }
     pub fn set(&mut self, text: &str) {
@@ -89,6 +94,7 @@ impl Field {
             .map(|r| self.index(r))
             .or_else(|| self.marked.take())
             .unwrap_or(self.selected.clone());
+        let range = self.clamped(range);
         let start = range.start;
         self.value.replace_range(range, text);
         let end = start + text.len();
@@ -97,8 +103,68 @@ impl Field {
         start
     }
 }
+impl Field {
+    pub(crate) fn edit(&mut self, key: &str, ctrl: bool, w: &Window, cx: &mut App) -> bool {
+        let sel = self.clamped(self.selected.clone());
+        let text = &self.value;
+        let prev = text[..sel.start]
+            .char_indices()
+            .next_back()
+            .map_or(0, |p| p.0);
+        let next = text[sel.end..]
+            .chars()
+            .next()
+            .map_or(sel.end, |c| sel.end + c.len_utf8());
+        match key {
+            "a" if ctrl => self.select(0, text.len()),
+            "c" | "x" if ctrl => {
+                state(cx).next_copy();
+                cx.write_to_clipboard(ClipboardItem::new_string(text[sel].to_string()));
+                if key == "x" {
+                    self.insert(None, "");
+                }
+            }
+            "v" if ctrl => {
+                if let Some(s) = clipboard_text(cx) {
+                    self.insert(None, &s.replace(['\n', '\r'], ""));
+                }
+            }
+            "left" | "right" | "home" | "end" => {
+                let extend = w.modifiers().shift;
+                let pos = text.floor_char_boundary(self.head());
+                let n = match key {
+                    "left" if !extend && !sel.is_empty() => sel.start,
+                    "right" if !extend && !sel.is_empty() => sel.end,
+                    "left" => text[..pos].char_indices().next_back().map_or(0, |(i, _)| i),
+                    "right" => text[pos..]
+                        .chars()
+                        .next()
+                        .map_or(pos, |ch| pos + ch.len_utf8()),
+                    "home" => 0,
+                    _ => text.len(),
+                };
+                self.select(if extend { self.anchor() } else { n }, n);
+            }
+            "backspace" | "delete" => {
+                if sel.is_empty() {
+                    self.selected = if key == "backspace" {
+                        prev..sel.start
+                    } else {
+                        sel.end..next
+                    };
+                }
+                self.insert(None, "");
+            }
+            _ => return false,
+        }
+        true
+    }
+}
 impl WorkspaceWindow {
     pub fn typing(&self) -> bool {
+        if self.modal == Modal::Export {
+            return self.output.has_range();
+        }
         self.brush.is_some()
             || self.studio_typing()
             || (self.modal == Modal::Settings
@@ -138,8 +204,25 @@ impl WorkspaceWindow {
         active: bool,
         cx: &Context<Self>,
     ) -> Div {
+        self.single_line(
+            placeholder,
+            field,
+            active && self.searches.active.is_none(),
+            None,
+            cx,
+        )
+    }
+    /// 绘制、横向滚动、拖选和系统输入共用一个端点；只写回本次绘制所对应的字段。
+    pub(crate) fn single_line(
+        &self,
+        placeholder: &'static str,
+        field: &Field,
+        active: bool,
+        target: Option<SearchTarget>,
+        cx: &Context<Self>,
+    ) -> Div {
         let entity = cx.entity();
-        let focus = self.focus.clone();
+        let focus = self.input_focus(target).clone();
         let head = field.head();
         let offset = field.offset;
         let selected = field.selected.clone();
@@ -153,27 +236,30 @@ impl WorkspaceWindow {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
-                    if !this.typing() && this.find_open(cx) {
+                cx.listener(move |this, e: &gpui::MouseDownEvent, w, cx| {
+                    if let Some(key) = target {
+                        this.focus_search(key, w, cx);
+                    } else if !this.typing() && this.find_open(cx) {
                         this.finish_block(cx);
                         this.modal = Modal::Search;
                     }
-                    w.focus(&this.focus, cx);
-                    if !this.field.is_composing()
-                        && let Some(pos) = this.field.at(e.position)
+                    w.focus(this.input_focus(target), cx);
+                    let field = this.input_field_mut(target);
+                    if !field.is_composing()
+                        && let Some(pos) = field.at(e.position)
                     {
                         if e.click_count >= 2 {
-                            this.field.select(0, this.field.value.len());
+                            field.select(0, field.value.len());
                         } else {
                             let anchor = if e.modifiers.shift {
-                                this.field.anchor()
+                                field.anchor()
                             } else {
                                 pos
                             };
-                            this.field.select(anchor, pos);
+                            field.select(anchor, pos);
                             this.drag = Some(Drag::Field(anchor));
                         }
-                        w.notify_text_selection_changed(&this.focus);
+                        w.notify_text_selection_changed(this.input_focus(target));
                     }
                     cx.notify();
                     cx.stop_propagation();
@@ -234,10 +320,11 @@ impl WorkspaceWindow {
                                 t.accent,
                             ));
                         }
-                        if active || entity.read(cx).brush.is_none() {
+                        if target.is_some() || active || entity.read(cx).brush.is_none() {
                             entity.update(cx, |this, _| {
-                                this.field.offset = offset;
-                                this.field.line = Some((line, origin));
+                                let field = this.input_field_mut(target);
+                                field.offset = offset;
+                                field.line = Some((line, origin));
                             });
                         }
                     },
@@ -246,76 +333,31 @@ impl WorkspaceWindow {
             )
     }
     pub fn drag_field(&mut self, anchor: usize, pos: Point<Pixels>, w: &mut Window) {
-        if self.typing()
-            && let Some(head) = self.field.at(pos)
-        {
-            self.field
-                .select(self.field.value.floor_char_boundary(anchor), head);
-            w.notify_text_selection_changed(&self.focus);
+        let target = self.searches.active;
+        if target.is_some() || self.typing() {
+            let field = self.input_field_mut(target);
+            if let Some(head) = field.at(pos) {
+                field.select(field.value.floor_char_boundary(anchor), head);
+                w.notify_text_selection_changed(self.input_focus(target));
+            }
         }
     }
     pub fn edit_key(&mut self, key: &str, ctrl: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.field.marked.is_some() {
             return;
         }
-        let sel = self.field.selected.clone();
-        let text = &self.field.value;
-        let prev = text[..sel.start]
-            .char_indices()
-            .next_back()
-            .map_or(0, |p| p.0);
-        let next = text[sel.end..]
-            .chars()
-            .next()
-            .map_or(sel.end, |c| sel.end + c.len_utf8());
         match key {
             "up" | "down" | "left" | "right" | "enter"
                 if matches!(self.modal, Modal::PictureMenu(picture::Tool::FreeRotate, _)) =>
             {
                 self.rotation_key(key, w.modifiers().shift, cx);
             }
-            "a" if ctrl => self.field.select(0, text.len()),
-            "c" | "x" if ctrl => {
-                state(cx).next_copy();
-                cx.write_to_clipboard(ClipboardItem::new_string(text[sel].to_string()));
-                if key == "x" {
-                    self.field.insert(None, "");
-                }
-            }
-            "v" if ctrl => {
-                if let Some(s) = clipboard_text(cx) {
-                    self.field.insert(None, &s.replace(['\n', '\r'], ""));
-                }
-            }
-            "left" | "right" | "home" | "end" => {
-                let extend = w.modifiers().shift;
-                let pos = self.field.head();
-                let n = match key {
-                    "left" if !extend && !sel.is_empty() => sel.start,
-                    "right" if !extend && !sel.is_empty() => sel.end,
-                    "left" => text[..pos].char_indices().next_back().map_or(0, |(i, _)| i),
-                    "right" => text[pos..]
-                        .chars()
-                        .next()
-                        .map_or(pos, |ch| pos + ch.len_utf8()),
-                    "home" => 0,
-                    _ => text.len(),
-                };
-                self.field
-                    .select(if extend { self.field.anchor() } else { n }, n);
-            }
-            "backspace" | "delete" => {
-                if sel.is_empty() {
-                    self.field.selected = if key == "backspace" {
-                        prev..sel.start
-                    } else {
-                        sel.end..next
-                    };
-                }
-                self.field.insert(None, "");
-                self.choice = 0;
-                if self.modal == Modal::AllTabs {
-                    self.tab_ui.results.set_offset(Default::default());
+            _ if self.field.edit(key, ctrl, w, cx) => {
+                if matches!(key, "backspace" | "delete") {
+                    self.choice = 0;
+                    if self.modal == Modal::AllTabs {
+                        self.tab_ui.results.set_offset(Default::default());
+                    }
                 }
             }
             "enter" | "up" | "down" if matches!(self.modal, Modal::AllTabs | Modal::Group(_)) => {
@@ -332,7 +374,7 @@ impl WorkspaceWindow {
                 self.act(Cmd::Mark(annotations::Annotate::Save), w, cx)
             }
             "enter" if self.modal == Modal::Page => {
-                if let Ok(page) = text.trim().parse::<usize>()
+                if let Ok(page) = self.field.value.trim().parse::<usize>()
                     && let Some(id) = self.nav.reading()
                     && (1..=tab(cx, id).page_count()).contains(&page)
                 {
@@ -364,6 +406,13 @@ impl WorkspaceWindow {
     }
     /// 三条编辑通道（按键、粘贴/提交、IME 组合串）共用这条失效路径。
     /// 确认输入时清掉旧高亮并安排检索；输入法仍在组词时不搜索未提交的拼音。
+    fn commit_input(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.searches.active {
+            self.search_changed(key, cx);
+        } else {
+            self.invalidate_draft(cx);
+        }
+    }
     fn invalidate_draft(&mut self, cx: &mut Context<Self>) {
         if self.modal == Modal::Rename
             && let Some(d) = &mut self.rename
@@ -405,7 +454,12 @@ impl DocumentSession {
         };
         // 搜索命中的页可能不在当前对开，先切行再按字框定位。
         let page = hit.page;
-        let rect = hit.rects.first().copied();
+        let rect = hit.rects.first().copied().filter(|r| r.valid());
+        let Some(r) = rect.filter(|_| page < self.meta.pages.len() && self.valid_viewport()) else {
+            self.source.target = None;
+            self.jump(page);
+            return;
+        };
         if self.source.active {
             let first = self.search.hits.partition_point(|h| h.page < page);
             self.source.target = Some((page, self.search.index.saturating_sub(first)));
@@ -414,16 +468,18 @@ impl DocumentSession {
             return;
         }
         self.focus_page(page);
-        if let Some(r) = rect {
-            let z = self.view.zoom();
-            let p = self.layout.page_rect(page, z);
-            let r = self.layout.rotation(page).rect(r, self.meta.pages[page]);
-            self.view.scroll_y = p.y + r.y * z - self.dimensions.1 * 0.28;
-            self.view.scroll_x = p.x + (r.x + r.width / 2.) * z - self.dimensions.0 / 2.;
-            self.constrain();
-        } else {
+        let z = self.view.zoom();
+        let p = self.layout.page_rect(page, z);
+        let r = self.layout.rotation(page).rect(r, self.meta.pages[page]);
+        let y = p.y + r.y * z - self.dimensions.1 * 0.28;
+        let x = p.x + (r.x + r.width / 2.) * z - self.dimensions.0 / 2.;
+        if !x.is_finite() || !y.is_finite() {
             self.jump(page);
+            return;
         }
+        self.view.scroll_y = y;
+        self.view.scroll_x = x;
+        self.constrain();
         self.animate_to(start);
         self.advance();
     }
@@ -437,9 +493,9 @@ impl EntityInputHandler for WorkspaceWindow {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.field.index(r);
-        *actual = Some(self.field.units(range.clone()));
-        Some(self.field.value[range].into())
+        let range = self.current_field().index(r);
+        *actual = Some(self.current_field().units(range.clone()));
+        self.current_field().value.get(range).map(Into::into)
     }
     fn selected_text_range(
         &mut self,
@@ -448,26 +504,32 @@ impl EntityInputHandler for WorkspaceWindow {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.field.units(self.field.selected.clone()),
-            reversed: self.field.reversed,
+            range: self
+                .current_field()
+                .units(self.current_field().selected.clone()),
+            reversed: self.current_field().reversed,
         })
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        self.field.selected = self.field.index(r);
-        self.field.reversed = false;
-        w.notify_text_selection_changed(&self.focus);
+        let r = self.current_field().index(r);
+        self.current_field_mut().selected = r;
+        self.current_field_mut().reversed = false;
+        w.notify_text_selection_changed(self.input_focus(self.searches.active));
         cx.notify();
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.field.value.encode_utf16().count())
+        Some(self.current_field().value.encode_utf16().count())
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.field.marked.clone().map(|r| self.field.units(r))
+        self.current_field()
+            .marked
+            .clone()
+            .map(|r| self.current_field().units(r))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.field.marked = None;
-        self.invalidate_draft(cx);
-        w.notify_text_input_changed(&self.focus);
+        self.current_field_mut().marked = None;
+        self.commit_input(cx);
+        w.notify_text_input_changed(self.input_focus(self.searches.active));
         cx.notify();
     }
     fn replace_text_in_range(
@@ -477,16 +539,19 @@ impl EntityInputHandler for WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if app(cx).blocked() || !self.typing() {
+        if app(cx).blocked() || !self.input_live(w) {
             return;
         }
-        self.field.insert(r, text);
-        self.choice = 0;
-        if self.modal == Modal::AllTabs {
-            self.tab_ui.results.set_offset(Default::default());
+        self.current_field_mut()
+            .insert(r, &text.replace(['\n', '\r'], ""));
+        if self.searches.active.is_none() {
+            self.choice = 0;
+            if self.modal == Modal::AllTabs {
+                self.tab_ui.results.set_offset(Default::default());
+            }
         }
-        self.invalidate_draft(cx);
-        w.notify_text_input_changed(&self.focus);
+        self.commit_input(cx);
+        w.notify_text_input_changed(self.input_focus(self.searches.active));
         cx.notify();
     }
     fn replace_and_mark_text_in_range(
@@ -497,20 +562,23 @@ impl EntityInputHandler for WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if app(cx).blocked() || !self.typing() {
+        if app(cx).blocked() || !self.input_live(w) {
             return;
         }
-        let start = self.field.insert(r, text);
-        self.field.marked = (!text.is_empty()).then_some(start..start + text.len());
+        let start = self.current_field_mut().insert(r, text);
+        self.current_field_mut().marked = (!text.is_empty()).then_some(start..start + text.len());
         if let Some(r) = selection {
-            self.field.selected = start + byte(text, r.start)..start + byte(text, r.end);
+            self.current_field_mut()
+                .select(start + byte(text, r.start), start + byte(text, r.end));
         }
-        self.choice = 0;
-        if self.modal == Modal::AllTabs {
-            self.tab_ui.results.set_offset(Default::default());
+        if self.searches.active.is_none() {
+            self.choice = 0;
+            if self.modal == Modal::AllTabs {
+                self.tab_ui.results.set_offset(Default::default());
+            }
         }
-        self.invalidate_draft(cx);
-        w.notify_text_input_changed(&self.focus);
+        self.commit_input(cx);
+        w.notify_text_input_changed(self.input_focus(self.searches.active));
         cx.notify();
     }
     fn bounds_for_range(
@@ -520,8 +588,8 @@ impl EntityInputHandler for WorkspaceWindow {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (line, origin) = self.field.line.as_ref()?;
-        let r = self.field.index(r);
+        let (line, origin) = self.current_field().line.as_ref()?;
+        let r = self.current_field().index(r);
         Some(Bounds::new(
             *origin + point(line.x_for_index(r.start), px(0.)),
             size(px(1.), b.size.height),
@@ -533,11 +601,11 @@ impl EntityInputHandler for WorkspaceWindow {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let (line, origin) = self.field.line.as_ref()?;
+        let (line, origin) = self.current_field().line.as_ref()?;
         let n = line
             .closest_index_for_x(p.x - origin.x)
-            .min(self.field.value.len());
-        Some(self.field.units(0..n).end)
+            .min(self.current_field().value.len());
+        Some(self.current_field().units(0..n).end)
     }
 }
 
@@ -554,6 +622,35 @@ mod tests {
         assert_eq!(field.units(field.selected.clone()), 1..3);
         field.insert(None, "三");
         assert_eq!(field.value, "一三二");
+    }
+    #[test]
+    fn find_ime_and_invalid_pdf_geometry() {
+        let mut f = Field::default();
+        f.set("中📚");
+        assert_eq!(f.units(2..usize::MAX), 0..3);
+        f.marked = Some(5..usize::MAX);
+        f.insert(None, "文");
+        assert_eq!(f.value, "中文");
+        let mut s = test_session();
+        for (page, x, w) in [
+            (usize::MAX, 0., 400.),
+            (1, f64::NAN, 400.),
+            (0, 0., f64::INFINITY),
+            (1, 0., 0.),
+        ] {
+            s.dimensions.0 = w;
+            s.search.hits = vec![SearchMatch {
+                page,
+                rects: vec![TextRect {
+                    x,
+                    y: 0.,
+                    width: 2.,
+                    height: 1.,
+                }],
+            }];
+            s.show_hit();
+            assert!(s.view.scroll_x.is_finite() && s.view.scroll_y.is_finite());
+        }
     }
     #[test]
     fn stale_answer_cannot_move_new_search() {

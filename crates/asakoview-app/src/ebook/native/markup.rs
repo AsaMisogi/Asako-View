@@ -147,7 +147,7 @@ impl Writer {
         }
         let bullet = self.bullet.take();
         for (i, line) in text.split('\n').enumerate() {
-            for _ in 0..self.quotes {
+            for _ in 0..self.quotes.min(32) {
                 md.push_str("> ");
             }
             if let Some(prefix) = &bullet {
@@ -169,7 +169,14 @@ impl Writer {
     fn end_table(&mut self) {
         let cols = self.table.iter().map(Vec::len).max().unwrap_or_default();
         let md = &mut self.chapter.markdown;
+        // 稀疏宽表降级为逐行文本，保留末列正文，不按最大列数补出海量空格。
+        let sparse = cols > 128 || cols.saturating_mul(self.table.len()) > 1_000_000;
         for (i, mut row) in self.table.drain(..).enumerate() {
+            if sparse {
+                md.push_str(&row.join(" · "));
+                md.push_str("\n\n");
+                continue;
+            }
             row.resize(cols, String::new());
             md.push_str("| ");
             md.push_str(&row.join(" | "));
@@ -272,7 +279,7 @@ impl Writer {
             b"li" => {
                 self.flush();
                 self.bullet = start.then(|| {
-                    let indent = "    ".repeat(self.lists.len().saturating_sub(1));
+                    let indent = "    ".repeat(self.lists.len().saturating_sub(1).min(32));
                     if let Some(Some(n)) = self.lists.last_mut() {
                         let prefix = format!("{indent}{n}. ");
                         *n += 1;
@@ -319,6 +326,7 @@ pub(super) fn render(
     let mut head = false;
     let mut title = false;
     loop {
+        anyhow::ensure!(w.chapter.markdown.len() <= super::BOOK, super::size_error());
         let event = r.read_event()?;
         let empty = matches!(event, Event::Empty(_));
         match event {

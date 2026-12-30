@@ -1,0 +1,839 @@
+//! 全部用生产发布入口；不以文件后缀、非空文件或截图代替回读。
+use super::*;
+use image::AnimationDecoder;
+use serde_json::Value;
+use std::io::BufReader;
+fn flow(text: &str, rich: RichViewKind) -> Document {
+    Document::Flow(Flow {
+        text: text.into(),
+        rich,
+        code: false,
+        sep: None,
+        root: ".".into(),
+        office: None,
+        row: 0,
+    })
+}
+fn options(target: Target) -> Options {
+    Options {
+        target,
+        ..Default::default()
+    }
+}
+fn output(doc: Document, o: &Options, dir: &Path, stem: &str) -> Result<PathBuf> {
+    run(
+        doc,
+        o,
+        &dir.join(format!("{stem}.{}", o.ext())),
+        &Progress::default(),
+    )
+}
+const MD: &str = "# 第一章\n\n中文检索 Hello world\n\n- 测试\n\n|编号|说明|\n|---|---|\n|001|苹果|\n\n# 第二章\n\n独立内容";
+#[test]
+fn searchable_cjk_and_image_only_pdf() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path();
+    let engine = PdfEngine::new()?;
+    let path = output(
+        flow(MD, RichViewKind::Markdown),
+        &options(Pdf),
+        dir,
+        "editable",
+    )?;
+    let doc = engine.open(path.clone()).recv_blocking()??;
+    assert_eq!(doc.pages.len(), 2);
+    let text = engine.page_text(doc.id, 0).recv_blocking()??.text();
+    assert!(
+        text.contains("中文检索") && text.contains("Hello world"),
+        "{text}"
+    );
+    for query in ["中文检索", "Hello", "独立内容"] {
+        assert_eq!(
+            engine.search(doc.id, query.into()).recv_blocking()??.len(),
+            1,
+            "{query}"
+        );
+    }
+    let input = || {
+        Document::Fixed(Pinned {
+            engine: engine.clone(),
+            id: doc.id,
+            draft: None,
+            layer: None,
+            marks: vec![],
+            deck: None,
+        })
+    };
+    let o = Options {
+        range: "2".into(),
+        ..options(Pdf)
+    };
+    let p = output(input(), &o, dir, "split")?;
+    let split = engine.open(p).recv_blocking()??;
+    assert_eq!(split.pages.len(), 1);
+    assert_eq!(
+        engine
+            .search(split.id, "独立内容".into())
+            .recv_blocking()??
+            .len(),
+        1
+    );
+    engine.close(split.id).recv_blocking()??;
+    for jpeg in [false, true] {
+        let scan = Options {
+            paper: 0,
+            dpi: if jpeg { 150 } else { 600 },
+            jpeg,
+            gray: true,
+            range: if jpeg { "".into() } else { "1".into() },
+            ..options(Scan)
+        };
+        let path = output(input(), &scan, dir, if jpeg { "lossy" } else { "flate" })?;
+        let bytes = fs::read(&path)?;
+        let filter = if jpeg { "/DCTDecode" } else { "/FlateDecode" };
+        assert!(bytes.windows(filter.len()).any(|w| w == filter.as_bytes()));
+        let flat = engine.open(path).recv_blocking()??;
+        assert_eq!(flat.pages.len(), if jpeg { 2 } else { 1 });
+        assert!(
+            engine
+                .page_text(flat.id, 0)
+                .recv_blocking()??
+                .text()
+                .is_empty()
+        );
+        assert_eq!(flat.pages[0], doc.pages[0]);
+        engine.close(flat.id).recv_blocking()??;
+    }
+    engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+fn xml(path: &Path, required: &[&str]) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(File::open(path)?)?;
+    for name in required {
+        assert!(zip.index_for_name(name).is_some(), "{name}")
+    }
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        if file.name()?.ends_with(".png") {
+            continue;
+        }
+        let mut s = String::new();
+        file.read_to_string(&mut s)?;
+        roxmltree::Document::parse(&s)?;
+    }
+    Ok(())
+}
+#[test]
+fn office_reopens_text_and_media() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path();
+    let _engine = PdfEngine::new()?;
+    for fixed in [true, false] {
+        let name = if fixed { "pages" } else { "editable" };
+        let o = Options {
+            fixed,
+            dpi: 72,
+            ..options(Word)
+        };
+        let p = output(flow(MD, RichViewKind::Markdown), &o, dir, name)?;
+        xml(
+            &p,
+            &[
+                "[Content_Types].xml",
+                "_rels/.rels",
+                "word/document.xml",
+                "word/styles.xml",
+                "word/_rels/document.xml.rels",
+                if fixed {
+                    "word/media/image3.png"
+                } else {
+                    "word/numbering.xml"
+                },
+            ],
+        )?;
+        let (_, text) = OfficeFile::load(&p)?;
+        if !fixed {
+            assert!(text.contains("中文检索") && text.contains("苹果"), "{text}");
+        }
+        let p = output(
+            flow(MD, RichViewKind::Markdown),
+            &Options {
+                target: Slides,
+                ..o
+            },
+            dir,
+            name,
+        )?;
+        xml(
+            &p,
+            &[
+                "ppt/presentation.xml",
+                "ppt/slides/slide1.xml",
+                "ppt/slides/_rels/slide2.xml.rels",
+                "ppt/theme/theme1.xml",
+                "ppt/slideMasters/slideMaster1.xml",
+                "ppt/slideLayouts/slideLayout1.xml",
+            ],
+        )?;
+        let (deck, _) = asakoview_office::presentation::paginate(&p)?;
+        assert_eq!(deck.slides.len(), 2);
+    }
+    let o = options(Slides);
+    let progress = Progress::default();
+    let j = Job {
+        dest: dir,
+        o: &o,
+        progress: &progress,
+        dir,
+        file: dir.join("notes.pptx"),
+        assets: dir.join("a"),
+        folder: dir.join("g"),
+    };
+    office::slides(
+        &j,
+        &[Section {
+            index: 1,
+            blocks: vec![Block::Text(1, "中文 & <Title>".into())],
+            notes: "Speaker & 备注".into(),
+        }],
+    )?;
+    xml(
+        &j.file,
+        &[
+            "ppt/notesSlides/notesSlide1.xml",
+            "ppt/notesMasters/notesMaster1.xml",
+            "ppt/theme/theme2.xml",
+        ],
+    )?;
+    let (deck, _) = asakoview_office::presentation::paginate(&j.file)?;
+    assert_eq!(deck.slides[0].notes, "Speaker & 备注");
+    let (word, text) = OfficeFile::load(&dir.join("editable.docx"))?;
+    let items = word.export_word(&text.replace("苹果", "樱桃"), true)?;
+    assert!(
+        items
+            .iter()
+            .any(|b| matches!(b,asakoview_office::WordBlock::Table(rows) if rows[1][1]=="樱桃"))
+    );
+    let (word, text) = OfficeFile::load(&dir.join("pages.docx"))?;
+    assert!(
+        word.export_word(&text, true)?
+            .iter()
+            .any(|b| matches!(b, asakoview_office::WordBlock::Picture(_)))
+    );
+    if let Some(path) = std::env::var_os("ASAKO_EXPORT_SAMPLES") {
+        // 可选互操作样本只写入全新目录；不启动或依赖 Office。
+        fs::create_dir(&path)?;
+        output(
+            flow("ID,Value\n001,12", RichViewKind::Delimited(b',')),
+            &options(Excel),
+            dir,
+            "data",
+        )?;
+        for name in [
+            "editable.docx",
+            "pages.docx",
+            "editable.pptx",
+            "pages.pptx",
+            "notes.pptx",
+            "data.xlsx",
+        ] {
+            fs::copy(dir.join(name), Path::new(&path).join(name))?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn delimited_and_xlsx_roundtrip() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path();
+    let input = || {
+        flow(
+            "ID,Name,Count\n001,\"a,b\"\"c\nline\",43\n002,=SUM(A1),12",
+            RichViewKind::Delimited(b','),
+        )
+    };
+    let o = Options {
+        encoding: TextEncoding::Utf8Bom,
+        sep: ';',
+        quotes: true,
+        crlf: true,
+        ..options(Csv)
+    };
+    let p = output(input(), &o, dir, "fields")?;
+    let bytes = fs::read(&p)?;
+    assert!(bytes.starts_with(b"\xef\xbb\xbf\"ID\";\"Name\";\"Count\"\r\n"));
+    let s = asakoview_text::decode(&bytes)?.text;
+    let t = asakoview_text::delimited::Table::parse(&s, b';');
+    assert_eq!(t.rows.len(), 3);
+    assert_eq!(
+        asakoview_text::delimited::Table::value(&s[t.cell(&s, 1, 1)]),
+        "a,b\"c\nline"
+    );
+    let p = output(input(), &options(Excel), dir, "data")?;
+    xml(
+        &p,
+        &[
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+            "xl/worksheets/sheet1.xml",
+        ],
+    )?;
+    let (book, text) = OfficeFile::load(&p)?;
+    let cells = book.export_cells(&book.sheets()[0], &text)?;
+    assert_eq!(cells[&(2, 1)], "001");
+    assert_eq!(cells[&(2, 2)], "a,b\"c\nline");
+    let mut sheet = String::new();
+    zip::ZipArchive::new(File::open(p)?)?
+        .by_name("xl/worksheets/sheet1.xml")?
+        .read_to_string(&mut sheet)?;
+    for literal in ["<pane", "<autoFilter", "<cols>", "<v>43</v>", "=SUM(A1)"] {
+        assert!(sheet.contains(literal))
+    }
+    assert!(!sheet.contains("<f>"));
+    let p = output(
+        input(),
+        &Options {
+            shape: Shape::Records,
+            ..options(Json)
+        },
+        dir,
+        "records",
+    )?;
+    let value: Value = serde_json::from_reader(File::open(p)?)?;
+    assert_eq!(value[0]["ID"], "001");
+    let p = output(
+        input(),
+        &Options {
+            shape: Shape::Matrix,
+            jsonl: true,
+            ..options(Json)
+        },
+        dir,
+        "rows",
+    )?;
+    let lines = fs::read_to_string(p)?;
+    for l in lines.lines() {
+        assert!(serde_json::from_str::<Value>(l)?.is_array());
+    }
+    assert_eq!(lines.lines().count(), 3);
+    Ok(())
+}
+#[test]
+fn workbook_selection_and_group_publish() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let md = "|ID|Value|\n|---|---|\n|001|First|\n\n|ID|Value|\n|---|---|\n|002|Second|";
+    let path = output(
+        flow(md, RichViewKind::Markdown),
+        &options(Excel),
+        dir,
+        "multi",
+    )?;
+    let (office, text) = OfficeFile::load(&path)?;
+    assert_eq!(office.sheets().len(), 2);
+    let office = Arc::new(office);
+    let doc = || {
+        let Document::Flow(mut f) = flow(&text.replace("Second", "Edited"), RichViewKind::Office)
+        else {
+            unreachable!()
+        };
+        f.row = office.sheets()[1].start;
+        f.office = Some(office.clone());
+        Document::Flow(f)
+    };
+    let one = output(doc(), &options(Csv), dir, "active")?;
+    assert_eq!(fs::read_to_string(one)?, "ID,Value\n002,Edited\n");
+    let opts = Options {
+        all: true,
+        headers: false,
+        sep: '\t',
+        ..options(Csv)
+    };
+    let group = output(doc(), &opts, dir, "sheets")?;
+    assert_eq!(
+        fs::read_to_string(group.join("001-Sheet1.tsv"))?,
+        "001\tFirst\n"
+    );
+    assert_eq!(
+        fs::read_to_string(group.join("002-Sheet2.tsv"))?,
+        "002\tEdited\n"
+    );
+    assert!(output(doc(), &opts, dir, "sheets").is_err());
+    assert_eq!(fs::read_dir(group)?.count(), 2);
+    assert_eq!(fs::read_dir(dir)?.count(), 3);
+    Ok(())
+}
+#[test]
+fn native_json_xml_and_text_encodings() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path();
+    let json = r#"[{"a":1234567890123456789012345,"a":true},{"b":[1]}]"#;
+    let p = output(
+        flow(json, RichViewKind::JsonTree),
+        &Options {
+            jsonl: true,
+            shape: Shape::Native,
+            ..options(Json)
+        },
+        dir,
+        "native",
+    )?;
+    let s = fs::read_to_string(p)?;
+    assert_eq!(s.lines().count(), 2);
+    assert!(s.contains("1234567890123456789012345"));
+    assert_eq!(s.matches("\"a\"").count(), 2);
+    let p = output(
+        flow(MD, RichViewKind::Markdown),
+        &Options {
+            split: 2,
+            chapters: "2".into(),
+            ..options(Txt)
+        },
+        dir,
+        "part",
+    )?;
+    let t = fs::read_to_string(p)?;
+    assert!(t.starts_with("—— 2 ——") && t.contains("独立内容") && !t.contains("第一章"));
+    let p = output(
+        flow("<r x=\"1\"><e/>abc<e/></r>", RichViewKind::XmlTree),
+        &Options {
+            shape: Shape::Native,
+            ..options(Json)
+        },
+        dir,
+        "nodes",
+    )?;
+    let nodes: Value = serde_json::from_reader(File::open(p)?)?;
+    assert_eq!(
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["name"] == "e")
+            .count(),
+        2
+    );
+    for (i, encoding) in TextEncoding::ALL.into_iter().enumerate() {
+        let t = if encoding == TextEncoding::Windows1252 {
+            "Café\nhello"
+        } else {
+            "中文\nHello"
+        };
+        let p = output(
+            flow(t, RichViewKind::Text),
+            &Options {
+                encoding,
+                crlf: true,
+                ..options(Txt)
+            },
+            dir,
+            &i.to_string(),
+        )?;
+        assert_eq!(
+            asakoview_text::encoding::decode_with(&fs::read(p)?, encoding)?.text,
+            t
+        );
+    }
+    Ok(())
+}
+fn photo(path: &Path) -> Document {
+    Document::Photo(Photo::File(path.into(), None))
+}
+#[test]
+fn all_codecs_frames_folders_stitch_and_markdown() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let dir = d.path();
+    let src = dir.join("source.png");
+    RgbaImage::from_pixel(32, 24, Rgba([12, 134, 240, 128])).save(&src)?;
+    for codec in Codec::ALL {
+        let o = Options {
+            codec,
+            ..options(Image)
+        };
+        let p = output(photo(&src), &o, dir, "out")?;
+        if codec == Codec::Ico {
+            assert_eq!(fs::read(&p)?[4], 7);
+        }
+        let decoded = image::open(p)?;
+        assert_eq!(decoded.width(), if codec == Codec::Ico { 256 } else { 32 });
+    }
+    let webp = |quality| {
+        output(
+            photo(&src),
+            &Options {
+                codec: Codec::Webp,
+                quality,
+                lossless: false,
+                scale: 200,
+                matte: 2,
+                ..options(Image)
+            },
+            dir,
+            &format!("lossy{quality}"),
+        )
+    };
+    let high = webp(100)?;
+    assert_eq!(image::image_dimensions(&high)?, (64, 48));
+    assert_ne!(fs::read(high)?, fs::read(webp(1)?)?);
+    let p = output(photo(&src), &options(Markdown), dir, "my image")?;
+    assert!(fs::read_to_string(p)?.contains("!["));
+    assert_eq!(
+        image::open(dir.join("my image.assets/image-0001.png"))?
+            .into_rgba8()
+            .get_pixel(0, 0)[3],
+        128
+    );
+    let md = "![abc](source.png)\n\n~~~\n![alt](missing.png)\n~~~";
+    let Document::Flow(mut f) = flow(md, RichViewKind::Markdown) else {
+        unreachable!()
+    };
+    f.root = dir.into();
+    let p = output(Document::Flow(f), &options(Markdown), dir, "clean")?;
+    let result = fs::read_to_string(p)?;
+    assert!(
+        result.contains("image-0001.png") && result.contains("missing.png"),
+        "{result}"
+    );
+    let gif = dir.join("frames.gif");
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(File::create_new(&gif)?);
+        for value in [64, 128] {
+            encoder.encode_frame(image::Frame::new(RgbaImage::from_pixel(
+                12,
+                8,
+                Rgba([value, 0, 0, 255]),
+            )))?;
+        }
+    }
+    for (layout, dim) in [(Layout::Vertical, (12, 19)), (Layout::Horizontal, (27, 8))] {
+        let p = output(
+            photo(&gif),
+            &Options {
+                layout,
+                gap: 3,
+                ..options(Image)
+            },
+            dir,
+            &format!("{layout:?}"),
+        )?;
+        assert_eq!(image::image_dimensions(p)?, dim);
+    }
+    let p = output(photo(&gif), &options(Image), dir, "multiple")?;
+    assert!(p.is_dir() && p.join("000002.png").is_file());
+    let p = output(
+        photo(&gif),
+        &Options {
+            layout: Layout::Animation,
+            codec: Codec::Gif,
+            delay: 210,
+            ..options(Image)
+        },
+        dir,
+        "animated",
+    )?;
+    let frames = image::codecs::gif::GifDecoder::new(BufReader::new(File::open(p)?))?
+        .into_frames()
+        .collect_frames()?;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].delay().numer_denom_ms(), (210, 1));
+    Ok(())
+}
+#[test]
+fn routes_copy_and_snapshot_isolation() -> Result<()> {
+    use DocumentKind as D;
+    use ui::{SaveRoute::*, Source};
+    for (kind, route) in [
+        (D::Image, Copy),
+        (D::Pdf, Copy),
+        (D::Word, Rebind),
+        (D::Workbook, Rebind),
+        (D::Markdown, Rebind),
+        (D::Code, Rebind),
+        (D::PlainText, Rebind),
+        (D::Epub, Edition),
+        (D::Presentation, Edition),
+        (D::Comic, Edition),
+    ] {
+        let s = Source {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        assert_eq!(s.route(), route);
+        for cmd in [crate::Cmd::SaveAs, crate::Cmd::ExportDocument] {
+            assert!(cmd.supported(kind.capabilities()));
+        }
+    }
+    let pdf = Source {
+        kind: Some(D::Pdf),
+        ..Default::default()
+    };
+    assert_eq!(
+        Source {
+            dirty: true,
+            marked: false,
+            ..pdf
+        }
+        .route(),
+        Annotated
+    );
+    assert_eq!(Source { edit: true, ..pdf }.route(), Draft);
+    assert_eq!(
+        Source {
+            kind: Some(D::Image),
+            edit: true,
+            ..Default::default()
+        }
+        .route(),
+        Compose
+    );
+    assert_eq!(
+        Source {
+            kind: Some(D::Epub),
+            rich: Some(RichViewKind::Markdown),
+            ..Default::default()
+        }
+        .route(),
+        Copy
+    );
+    assert_eq!(
+        Source {
+            fragment: true,
+            ..Default::default()
+        }
+        .route(),
+        Fragment
+    );
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut b = asakoview_text::TextBuffer::new("old");
+    b.replace(0..3, "unsaved");
+    let checkpoint = (b.revision(), b.saved_revision(), b.is_dirty());
+    let dest = output(
+        flow(b.text(), RichViewKind::Text),
+        &options(Txt),
+        root,
+        "source",
+    )?;
+    assert_eq!(checkpoint, (b.revision(), b.saved_revision(), b.is_dirty()));
+    assert!(b.history_change(false).is_some());
+    let copy = || Document::Original(dest.clone(), None);
+    let target = root.join("copy.txt");
+    run(copy(), &options(Original), &target, &Progress::default())?;
+    assert_eq!(fs::read(&dest)?, fs::read(&target)?);
+    assert!(run(copy(), &options(Original), &dest, &Progress::default()).is_err());
+    let progress = Progress::default();
+    progress.stop.store(true, Ordering::Release);
+    assert!(run(copy(), &options(Original), &root.join("cancel"), &progress).is_err());
+    assert!(
+        run(
+            flow("汉", RichViewKind::Text),
+            &Options {
+                encoding: TextEncoding::Windows1252,
+                ..options(Txt)
+            },
+            &root.join("bad.txt"),
+            &Progress::default()
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+/// 单独运行，避免并行单测在同一进程启动多个 GPUI 消息泵。
+#[cfg(windows)]
+#[test]
+#[ignore = "独立运行 GPUI 窗口；ASAKO_EXPORT_REVIEW=1 可显示隔离样本"]
+fn export_panel_native() -> Result<()> {
+    use crate::{
+        Cmd, Modal, tab,
+        test_input::{click, draw, shortcut},
+    };
+    use gpui::{EntityInputHandler, Keystroke, point, px};
+    crate::window::native_tests::run(async |reader, cx| {
+        let show = std::env::var_os("ASAKO_EXPORT_REVIEW").is_some();
+        let (id, root, handle) = reader.update(cx, |v, w, cx| {
+            v.act(Cmd::NewDraft("md"), w, cx);
+            let id = v.nav.reading().unwrap();
+            tab(cx, id)
+                .text()
+                .unwrap()
+                .file
+                .borrow_mut()
+                .buf
+                .replace(0..0, MD);
+            let commands = v.commands(cx);
+            assert!(commands.iter().any(|c| c.0 == Cmd::SaveAs));
+            assert!(commands.iter().any(|c| c.0 == Cmd::ExportDocument));
+            if show {
+                crate::tray::reveal(w);
+                w.activate_window();
+            }
+            (id, cx.entity(), w.window_handle())
+        })?;
+        handle.update(cx, |_, w, cx| -> Result<()> {
+            draw(w, cx);
+            click(w, cx, point(px(23.), px(17.)));
+            draw(w, cx);
+            ensure!(root.read(cx).modal == Modal::FileMenu);
+            // 打开、工作区、收藏、文件夹、新窗口、新建两项，分隔线后保存、另存、导出。
+            click(w, cx, point(px(95.), px(36. + 7. + 9. + 9.5 * 29.)));
+            draw(w, cx);
+            ensure!(root.read(cx).modal == Modal::Export, "文件菜单未命中导出");
+            shortcut(w, cx, "ctrl-w");
+            ensure!(root.read(cx).nav.reading() == Some(id));
+            w.dispatch_keystroke(Keystroke::parse("1")?, cx);
+            ensure!(root.read(cx).field.value == "1", "未收到范围输入");
+            root.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx)
+            });
+            shortcut(w, cx, "escape");
+            ensure!(root.read(cx).field.is_composing() && root.read(cx).modal == Modal::Export);
+            root.update(cx, |v, cx| v.replace_text_in_range(None, "", w, cx));
+            shortcut(w, cx, "escape");
+            ensure!(root.read(cx).modal == Modal::None);
+            let f = tab(cx, id).text().unwrap().file.borrow();
+            ensure!(f.buf.is_dirty() && f.buf.text() == MD && f.path.is_none());
+            drop(f);
+            root.update(cx, |v, cx| v.act(Cmd::ExportDocument, w, cx));
+            draw(w, cx);
+            w.set_window_title("AsakoExportReview");
+            Ok(())
+        })??;
+        if show {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(55))
+                .await;
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("draft.pdf");
+        handle.update(cx, |_, w, cx| {
+            root.update(cx, |v, cx| -> Result<()> {
+                let (doc, _) = ui::Source::read(id, cx).capture(id, Pdf, cx)?;
+                v.close_export(w, cx);
+                v.start_output(doc, options(Pdf), dest.clone(), cx);
+                Ok(())
+            })
+        })??;
+        // 跨过真实的后台线程、进度通道与 GPUI 回调，确保结束态可达。
+        for _ in 0..300 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(50))
+                .await;
+            if handle.update(cx, |_, w, cx| {
+                draw(w, cx);
+                root.read(cx).output.completed()
+            })?? {
+                break;
+            }
+        }
+        handle.update(cx, |_, _, cx| -> Result<()> {
+            ensure!(root.read(cx).output.completed()?);
+            ensure!(dest.is_file());
+            let f = tab(cx, id).text().unwrap().file.borrow();
+            ensure!(f.buf.is_dirty() && f.buf.text() == MD && f.path.is_none());
+            Ok(())
+        })??;
+        Ok(())
+    })
+}
+
+#[test]
+fn pinned_edition_respects_deleted_layer_and_draft_order() -> Result<()> {
+    use annotation::{Annotation, Color, Mark};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let engine = PdfEngine::new()?;
+    let pdf = output(
+        flow(MD, RichViewKind::Markdown),
+        &options(Pdf),
+        dir,
+        "layout",
+    )?;
+    let doc = engine.open(pdf).recv_blocking()??;
+    let mut layer = NativeLayer::default();
+    layer.pages.insert(0);
+    let mark = LocalMark {
+        annotation: Annotation {
+            id: 1,
+            page: 0,
+            color: Color::Amber,
+            mark: Mark::Note {
+                position: (50., 40.),
+                text: "笔记".into(),
+            },
+        },
+        excerpt: String::new(),
+    };
+    let draft = Pinned {
+        engine: engine.clone(),
+        id: doc.id,
+        draft: None,
+        marks: vec![mark],
+        layer: Some(layer.clone()),
+        deck: None,
+    };
+    let marked = output(Document::Fixed(draft), &options(Pdf), dir, "marked")?;
+    let saved = engine.open(marked.clone()).recv_blocking()??;
+    assert!(engine.has_reader_marks(saved.id).recv_blocking()??);
+    let mut current = EditSnapshot::new(&saved, storage::version(&marked)?.unwrap());
+    current.original_layer = layer;
+    current.pages.reverse();
+    let frozen = Arc::new(current);
+    let input = Pinned {
+        engine: engine.clone(),
+        id: saved.id,
+        draft: Some(frozen.clone()),
+        marks: vec![],
+        layer: None,
+        deck: None,
+    };
+    let clean = output(Document::Fixed(input), &options(Pdf), dir, "reordered")?;
+    let doc2 = engine.open(clean).recv_blocking()??;
+    assert!(!engine.has_reader_marks(doc2.id).recv_blocking()??);
+    assert_eq!(
+        engine
+            .search(doc2.id, "中文检索".into())
+            .recv_blocking()??[0]
+            .page,
+        1
+    );
+    assert!(engine.has_reader_marks(saved.id).recv_blocking()??);
+    assert_eq!(frozen.document, saved.id);
+    for id in [saved.id, doc.id, doc2.id] {
+        engine.close(id).recv_blocking()??;
+    }
+    Ok(())
+}
+
+#[test]
+fn cancel_after_staging_removes_whole_group() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (tx, rx) = async_channel::bounded(1);
+    let progress = Progress {
+        tx: Some(tx),
+        ..Default::default()
+    };
+    let stop = progress.stop.clone();
+    let dest = root.join("cancelled.png");
+    let task = std::thread::spawn(move || {
+        run(
+            flow(MD, RichViewKind::Markdown),
+            &Options {
+                dpi: 600,
+                ..options(Image)
+            },
+            &dest,
+            &progress,
+        )
+    });
+    // 第一个进度发生在创建同卷临时目录之后，不依赖 sleep 推测时序。
+    rx.recv_blocking()?;
+    assert!(fs::read_dir(root)?.next().is_some());
+    stop.store(true, Ordering::Release);
+    assert!(task.join().unwrap().is_err());
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    Ok(())
+}

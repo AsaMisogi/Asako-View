@@ -602,9 +602,9 @@ appearance fonts 字体	appearance fonts 字型	appearance fonts	外観 フォ�
 适应窗口	適應視窗	Fit window	全体表示
 默认缩放模式	預設縮放模式	Default zoom mode	既定のズームモード
 缩放模式切换范围	縮放模式切換範圍	Apply zoom changes	ズーム変更の適用範囲
-全局同步	全域同步	All images	すべての画像
-单张图片独立记忆	個別記住每張圖片	Remember per image	画像ごとに記憶
-全局同步会同时更改默认模式和已打开的图片。独立记忆只更改当前图片，未设置的图片沿用默认模式。	全域同步會同時變更預設模式和已開啟的圖片。個別記憶只變更目前圖片，未設定的圖片沿用預設模式。	All images updates the default and all open images. Remember per image changes only the current image. Other images use the default until you set their zoom.	「すべての画像」では既定のモードと開いている画像が同時に変わります。「画像ごとに記憶」では現在の画像だけが変わり、未設定の画像には既定のモードが適用されます。
+全局同步	全域同步	Sync globally	全体で同期
+按文件记忆	依檔案記憶	Remember per file	ファイルごとに記憶
+全局同步会更改默认模式，并更新跟随它的已打开文件。按文件记忆只记录当前文件，其他文件未设置时沿用默认模式。	全域同步會變更預設模式，並更新跟隨它的已開啟檔案。依檔案記憶只記錄目前檔案，其他檔案未設定時沿用預設模式。	Global sync changes the default and updates open files that follow it. Per-file changes apply to the current file. Files without a saved mode use the default.	全体で同期すると、既定のモードとそれに従う開いているファイルが変わります。ファイルごとの設定は現在のファイルだけに保存され、未設定のファイルには既定のモードが使われます。
 记住上次关闭时的窗口位置和大小	記住上次關閉時的視窗位置和大小	Remember window position and size on close	終了時のウィンドウの位置とサイズを記憶する
 关闭主阅读窗口时保存位置与大小，下次启动恢复；若原屏幕已断开则自动回到当前屏幕。	關閉主閱讀視窗時儲存位置與大小，下次啟動時還原。若原螢幕已中斷連線，則自動移回目前螢幕。	Restore the reader window’s last position and size at startup. If the original display is disconnected, the window moves to the current display.	閲覧ウィンドウを閉じたときの位置とサイズを次回起動時に復元します。元の画面が接続されていない場合は、現在の画面に戻ります。
 系统快捷键不能用来翻页，请换一个	系統快捷鍵不能用來翻頁，請換一個	Pick a different key. System shortcuts cannot turn pages.	システムのショートカットは使用できません。別のキーを選んでください。
@@ -1653,7 +1653,8 @@ PDF 已写入，请关闭后重新打开	PDF 已寫入，請關閉後重新開�
 原生引擎	原生引擎	Native	内蔵
 Calibre 排版	Calibre 排版	Calibre layout	Calibre 組版
 电子书引擎	電子書引擎	E-book engine	電子書籍エンジン
-打开新书时优先用 Calibre，未安装时用原生引擎。	開啟新書時優先用 Calibre，未安裝時用原生引擎。	Use Calibre for new books when installed. Otherwise, use the native reader.	新しく開く本には Calibre を優先し、未導入なら内蔵リーダーを使います。
+流式电子书优先用原生引擎，有分页批注的书继续用分页版。	流式電子書優先用原生引擎，有分頁批註的書繼續用分頁版。	Use the native reader for reflowable books. Keep fixed pages for annotated books.	リフロー型の本は内蔵リーダーで開き、注釈のある本は固定ページを維持します。
+电子书解压后过大，已停止读取。	電子書解壓後過大，已停止讀取。	The unpacked book is too large to read.	展開後の電子書籍が大きすぎるため、読み込みを中止しました。
 无需安装，正文随窗口重排。支持目录、插图和全文查找。	無需安裝，內文隨視窗重排。支援目錄、插圖和全文搜尋。	No installation needed. Text reflows to fit the window, with contents, images and full-text search.	追加のインストールは不要。画面幅に合わせて本文を表示し、目次・挿絵・全文検索に対応します。
 固定分页，支持手绘和高亮。首次排版需要 Calibre。	固定分頁，支援手繪和螢光標記。首次排版需要 Calibre。	Fixed pages with ink and highlights. Calibre is required for the first conversion.	手書きとハイライトに対応した固定ページ。初回の組版には Calibre が必要です。
 电子书记录损坏	電子書記錄損毀	Damaged e-book record	電子書籍のレコードが壊れています
@@ -2061,3 +2062,273 @@ Lanczos3	Lanczos3	Lanczos3	Lanczos3
 应用效果	套用效果	Apply effect	効果を適用
 邻近锐利	鄰近銳利	Nearest	ニアレスト
 拖动	拖曳	Drag	移動
+约 · {}	約 · {}	≈ {}	約 · {}
+文字旋转	文字旋轉	Text rotation	文字の回転
+色相	色相	Hue	色相
+启用段落换行	啟用段落換行	Wrap text	段落を折り返す
+取消段落换行	取消段落換行	Remove text wrapping	折り返しを解除
+显示形状控制框	顯示形狀控制框	Show shape controls	図形の操作枠を表示
+关闭后用选择工具移动或缩放	關閉後用選取工具移動或縮放	When off, use Select to move or resize shapes.	オフのときは選択ツールで移動・拡大縮小します。
+减去	減去	Subtract	削除
+新建	新增	New	新規
+添加	加入	Add	追加
+多边形	多邊形	Polygon	多角形
+点击加点，双击或 Enter 闭合。Shift 锁定方向，退格撤点。	點擊加點，按兩下或 Enter 閉合。Shift 鎖定方向，退格撤點。	Click to add points. Double-click or press Enter to close. Shift snaps to 45°. Backspace removes a point.	クリックで頂点を追加し、ダブルクリックか Enter で閉じます。Shift で方向を固定し、Backspace で頂点を戻します。
+拖动选区移动像素，点击外部取消选区。	拖曳選區移動像素，點擊外部取消選區。	Drag to move pixels. Click outside to deselect.	ドラッグで画素を移動し、外側をクリックして選択を解除します。
+删除选区内容	刪除選區內容	Delete selected pixels	選択範囲の内容を削除
+剪切到新图层	剪下到新圖層	Cut to new layer	切り取って新規レイヤーへ
+剪切选区到新图层	剪下選區到新圖層	Cut selection to new layer	選択範囲を切り取って新規レイヤーへ
+复制选区到新图层	複製選區到新圖層	Copy selection to new layer	選択範囲を新規レイヤーにコピー
+复制合并图到新图层	複製合併圖到新圖層	Copy merged to new layer	結合結果を新規レイヤーにコピー
+解锁并移动	解鎖並移動	Unlock and move	ロック解除して移動
+解锁并删除	解鎖並刪除	Unlock and delete	ロック解除して削除
+解锁并剪切	解鎖並剪下	Unlock and cut	ロック解除して切り取り
+拖动选区后解锁并移动	拖曳選區後解鎖並移動	Drag the selection to unlock and move its pixels.	選択範囲をドラッグするとロックが解除され、画素が移動します。
+背景已锁定，请右键选择解锁操作	背景已鎖定，請按右鍵選擇解鎖操作	Background locked. Right-click the selection for unlock options.	背景はロック中です。選択範囲を右クリックして解除方法を選んでください。
+图层不可见	圖層不可見	Layer is hidden	レイヤーが非表示です
+请先复制为像素图层	請先複製為像素圖層	Copy to a pixel layer first.	先にピクセルレイヤーにコピーしてください。
+请先框选	請先框選	Make a selection first.	先に範囲を選択してください。
+请先选择图层	請先選擇圖層	Select a layer first.	先にレイヤーを選択してください。
+请至少选择三个不共线的点	請至少選擇三個不共線的點	Choose at least three points that are not in a straight line.	一直線上にない点を 3 つ以上選択してください。
+选区中没有可见像素	選區中沒有可見像素	No visible pixels in the selection.	選択範囲に表示可能な画素がありません。
+选区为空	選區為空	Empty selection	選択範囲が空です
+选区在画布之外	選區在畫布之外	Selection is outside the canvas.	選択範囲がキャンバスの外にあります。
+参考 CMYK	參考 CMYK	Est. CMYK	参考 CMYK
+取色中…	取色中…	Sampling…	色を取得中…
+取色失败，请重试	取色失敗，請重試	Could not sample the color. Try again.	色を取得できませんでした。もう一度お試しください。
+已复制色值	已複製色值	Color value copied	色の値をコピーしました
+点击复制	點擊複製	Click to copy	クリックでコピー
+炭黑	炭黑	Charcoal	炭黒
+深灰	深灰	Dark gray	濃い灰色
+中灰	中灰	Mid gray	灰色
+浅灰	淺灰	Light gray	薄い灰色
+银白	銀白	Silver white	銀白色
+正红	正紅	Red	赤
+绯红	緋紅	Crimson	深紅
+朱红	朱紅	Vermilion	朱色
+砖红	磚紅	Brick red	れんが色
+酒红	酒紅	Burgundy	ワインレッド
+枣红	棗紅	Jujube red	えび茶色
+暗红	暗紅	Dark red	暗赤色
+樱桃红	櫻桃紅	Cherry red	チェリーレッド
+玫红	玫紅	Rose	ローズ
+珊瑚红	珊瑚紅	Coral red	珊瑚色
+西瓜红	西瓜紅	Watermelon	スイカ色
+胭脂红	胭脂紅	Carmine	えんじ色
+粉红	粉紅	Pink	ピンク
+浅粉	淺粉	Pale pink	桜色
+桃粉	桃粉	Peach pink	桃色
+藕粉	藕粉	Dusty pink	灰桜
+橙红	橙紅	Orange red	赤橙
+橘橙	橘橙	Tangerine	みかん色
+橙黄	橙黃	Orange	橙色
+杏色	杏色	Apricot	杏色
+琥珀黄	琥珀黃	Amber	琥珀色
+金黄	金黃	Gold	黄金色
+明黄	明黃	Yellow	黄色
+柠檬黄	檸檬黃	Lemon	レモン色
+米黄	米黃	Buff	淡いベージュ
+奶油黄	奶油黃	Cream	クリーム色
+鹅黄	鵝黃	Butter yellow	たまご色
+土黄	土黃	Ochre	黄土色
+黄绿	黃綠	Yellow-green	黄緑
+草绿	草綠	Grass green	草色
+嫩绿	嫩綠	Spring green	若葉色
+翠绿	翠綠	Emerald	エメラルド
+鲜绿	鮮綠	Lime	ライムグリーン
+深绿	深綠	Dark green	深緑
+森林绿	森林綠	Forest green	フォレストグリーン
+薄荷绿	薄荷綠	Mint	ミントグリーン
+墨绿	墨綠	Bottle green	黒緑
+橄榄绿	橄欖綠	Olive	オリーブ
+苔绿	苔綠	Moss green	苔色
+松绿	松綠	Pine	松葉色
+青绿	青綠	Jade	青緑
+青色	青色	Cyan	シアン
+碧绿	碧綠	Aquamarine	アクアマリン
+青蓝	青藍	Turquoise blue	ターコイズブルー
+水绿	水綠	Seafoam	薄青緑
+孔雀绿	孔雀綠	Teal	ピーコックグリーン
+湖蓝	湖藍	Lake blue	湖水色
+天蓝	天藍	Sky blue	空色
+蔚蓝	蔚藍	Azure	アズール
+宝蓝	寶藍	Royal blue	ロイヤルブルー
+钴蓝	鈷藍	Cobalt	コバルトブルー
+靛蓝	靛藍	Indigo	藍色
+藏青	藏青	Midnight blue	濃紺
+雾霾蓝	霧霾藍	Dusty blue	くすみブルー
+正蓝	正藍	Blue	青
+海军蓝	海軍藍	Navy	ネイビー
+冰蓝	冰藍	Ice blue	アイスブルー
+深海蓝	深海藍	Deep sea blue	深海色
+钢蓝	鋼藍	Steel blue	スチールブルー
+浅蓝	淺藍	Light blue	水色
+蓝紫	藍紫	Blue violet	青紫
+淡紫	淡紫	Pale violet	薄紫
+薰衣草紫	薰衣草紫	Lavender	ラベンダー
+紫罗兰	紫羅蘭	Violet	すみれ色
+深紫	深紫	Deep purple	深紫
+紫色	紫色	Purple	紫
+丁香紫	丁香紫	Lilac	ライラック
+葡萄紫	葡萄紫	Grape	ぶどう色
+品红	品紅	Magenta	マゼンタ
+兰花紫	蘭花紫	Orchid	オーキッド
+梅紫	梅紫	Plum	梅紫
+紫红	紫紅	Red violet	赤紫
+卡其	卡其	Khaki	カーキ
+驼色	駝色	Camel	キャメル
+浅棕	淺棕	Light brown	薄茶
+棕色	棕色	Brown	茶色
+咖啡	咖啡	Coffee	コーヒー色
+栗棕	栗棕	Chestnut	栗色
+巧克力	巧克力	Chocolate	チョコレート色
+焦糖	焦糖	Caramel	キャラメル色
+赭石	赭石	Sienna	赤褐色
+沙色	沙色	Sand	砂色
+象牙白	象牙白	Ivory	象牙色
+浅珊瑚	淺珊瑚	Light coral	薄珊瑚色
+鲑鱼粉	鮭魚粉	Salmon	サーモンピンク
+烟粉	煙粉	Dusty rose	くすみローズ
+孔雀蓝	孔雀藍	Peacock blue	ピーコックブルー
+藏蓝	藏藍	Dark navy	紺色
+灰绿	灰綠	Gray-green	灰緑
+鼠尾草绿	鼠尾草綠	Sage	セージグリーン
+雾紫	霧紫	Misty purple	灰紫
+搜索最近阅读	搜尋最近閱讀	Search recent files	最近のファイルを検索
+搜索文件名或路径	搜尋檔名或路徑	Search names or paths	ファイル名またはパスを検索
+清空搜索	清空搜尋	Clear search	検索をクリア
+已显示前 {} 项，请缩小搜索范围	已顯示前 {} 項，請縮小搜尋範圍	Showing the first {} results. Refine your search.	最初の {} 件を表示中です。検索条件を絞ってください。
+已跳过 {} 个无法读取的项目	已略過 {} 個無法讀取的項目	Skipped {} unreadable items	読み取れない項目を {} 件スキップしました
+部分目录过深，已跳过	部分目錄過深，已略過	Some folders were too deep to search	階層が深すぎるフォルダーをスキップしました
+无法读取搜索目录	無法讀取搜尋目錄	Cannot read the search folder	検索フォルダーを読み取れません
+当前文件夹	目前資料夾	Current folder	現在のフォルダー
+Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package validation failed	Office ファイルの検証に失敗しました
+二维数组	二維陣列	Rows of arrays	二次元配列
+仅输出当前片段	僅輸出目前片段	Only the open excerpt will be exported	現在の部分のみ書き出します
+代码折行	程式碼換行	Wrap code	コードを折り返す
+优先提取表格；没有表格时按页、行、正文输出	優先擷取表格；沒有表格時按頁、行、正文輸出	Extract tables, or list page, line and text if no table is found	表を抽出し、ない場合はページ・行・本文を出力します
+保持原页尺寸	保持原頁尺寸	Original size	原寸
+保持版式（整页图片）	保持版面（整頁圖片）	Keep layout (page images)	レイアウトを維持（ページ画像）
+保留原结构	保留原結構	Original structure	元の構造
+保留原页对象，扫描页不会自动识别文字	保留原頁物件，掃描頁不會自動辨識文字	Keep original objects. Scans remain images.	元のオブジェクトを維持します。スキャン画像の文字認識は行いません
+保留引用	保留引用	Keep links	参照を維持
+修改选项并重试	修改選項並重試	Adjust and retry	設定して再試行
+全部可见工作表	全部可見工作表	All visible sheets	表示中の全シート
+全部，如 1-3, 5	全部，如 1-3, 5	All, e.g. 1-3, 5	すべて（例 1-3, 5）
+冻结首行	凍結首列	Freeze top row	先頭行を固定
+分页分隔	分頁分隔	Page separator	ページ区切り
+列宽自适应	自動調整欄寬	Fit column widths	列幅を自動調整
+列数超过 Word 限制，请选择 Excel	欄數超過 Word 限制，請選擇 Excel	Too many columns for Word. Choose Excel.	Word の列数上限を超えています。Excel を選択してください
+动画	動畫	Animation	アニメーション
+包含页码或元信息	包含頁碼或中繼資料	Include page numbers or metadata	ページ番号・メタデータを含める
+包含首行表头	包含首列標題	Include first row (headers)	先頭の見出し行を含める
+单页生成文件，多页放入同名新文件夹	單頁產生檔案，多頁放入同名新資料夾	One page creates a file. Multiple pages create a new folder.	1 ページはファイルに、複数ページは同名の新規フォルダーに保存します
+压缩方式	壓縮方式	Compression	圧縮方式
+原版 PDF	原版 PDF	Original PDF	元の PDF
+只新建副本，不改变原文件	只建立副本，不變更原始檔案	Create a copy without changing the original	元のファイルを変更せずコピーを作成します
+可编辑 PDF	可編輯 PDF	Editable PDF	編集可能な PDF
+可编辑重排	可編輯重排	Editable text	編集可能なテキスト
+同级 .assets 目录	同層 .assets 目錄	Adjacent .assets folder	隣接する .assets フォルダー
+图像清单：帧号和像素尺寸，不含原路径	影像清單：影格編號和像素尺寸，不含原路徑	Image list with pixel dimensions, without source paths	ピクセル寸法の一覧。元のパスは含めません
+图标尺寸	圖示尺寸	Icon sizes	アイコンサイズ
+图片回读失败	圖片讀回失敗	Could not reopen the image	画像を再読み込みできません
+图片格式	圖片格式	Image format	画像形式
+图片没有可提取的文字，可导出纯图片 PDF、图片或图像清单	圖片沒有可擷取的文字，可匯出純圖片 PDF、圖片或影像清單	No text to extract. Choose an image PDF, an image or a JSON image list.	文字がありません。画像 PDF、画像、JSON 画像一覧を選択してください
+图片没有文字层，请选择纯图片 PDF	圖片沒有文字層，請選擇純圖片 PDF	No text layer. Choose image-only PDF.	テキスト層がないため画像 PDF を選択してください
+图片资源	圖片資源	Images	画像の扱い
+图片过大，请降低分辨率或逐页输出	圖片過大，請降低解析度或逐頁輸出	Image too large. Lower the resolution or export separate pages.	画像が大きすぎます。解像度を下げるかページごとに出力してください
+复制原件	複製原件	Copy original	原本をコピー
+多页输出	多頁輸出	Multiple pages	複数ページ
+存在重名字段，请选择保留原结构	存在重名欄位，請選擇保留原結構	Duplicate keys. Keep the original structure.	キーが重複しています。元の構造を選択してください
+完整复制原文件，不含阅读批注或未保存的修改	完整複製原始檔案，不含閱讀註記或未儲存的修改	Copy the entire original without local notes or unsaved edits.	閲覧時の注釈や未保存の変更は含めず、原本全体をコピーします
+对象数组	物件陣列	Array of objects	オブジェクト配列
+对齐	對齊	Alignment	配置
+导出完成	匯出完成	Export complete	書き出し完了
+导出模式	匯出模式	Mode	出力モード
+导出目录不存在	匯出目錄不存在	Output folder not found	出力先が見つかりません
+嵌入字体，文字可搜索和复制	嵌入字型，文字可搜尋和複製	Embed fonts for searchable, selectable text	フォントを埋め込み、文字の検索とコピーができます
+已切换为副本模式，请确认批量输出计划	已切換為副本模式，請確認批次輸出計畫	Copy mode selected. Review the batch plan.	コピーに切り替えました。一括出力の設定を確認してください
+已取消	已取消	Canceled	キャンセル済み
+已有导出任务，请先等待或取消	已有匯出工作，請先等待或取消	An export is running. Wait or cancel it first.	書き出し中です。完了を待つかキャンセルしてください
+帧范围	影格範圍	Frames	フレーム範囲
+帧间隔 (ms)	影格間隔 (ms)	Frame delay (ms)	フレーム間隔 (ms)
+引号	引號	Quoting	引用符
+当前片段 TXT	目前片段 TXT	Excerpt as TXT	現在の部分を TXT に
+当前编码无法表示部分字符，请使用 UTF-8	目前編碼無法表示部分字元，請使用 UTF-8	Some characters cannot be encoded. Choose UTF-8.	一部の文字を表現できません。UTF-8 を選択してください
+彩色	彩色	Color	カラー
+扩展名与输出格式不符，请重新选择	副檔名與輸出格式不符，請重新選擇	Choose a file extension matching the format	出力形式に合う拡張子を指定してください
+按章节	按章節	By chapter	章ごと
+按页	按頁	By page	ページごと
+换页符	換頁字元	Form feed	改ページ文字
+数据结构	資料結構	Structure	データ構造
+数据超出 Excel 行列或单元格长度限制	資料超出 Excel 列欄或儲存格長度限制	Excel row, column or cell length limit exceeded	Excel の行・列・セルの長さの上限を超えています
+文档	文件	Documents	文書
+方向	方向	Orientation	向き
+无损 Flate	無損 Flate	Lossless Flate	可逆 Flate
+无限循环	無限循環	Loop forever	無限ループ
+显示页码	顯示頁碼	Page numbers	ページ番号
+更多选项	更多選項	More options	その他の設定
+最少	最少	Minimal	最小限
+有序 XML 节点	有序 XML 節點	Ordered XML nodes	順序付き XML ノード
+末尾	末尾	End	末尾
+横向	橫向	Landscape	横
+横向拼接	橫向拼接	Join horizontally	横に連結
+正在准备导出…	正在準備匯出…	Preparing export…	書き出しを準備中…
+正在导出	正在匯出	Exporting	書き出し中
+正文字号 (pt)	正文字級 (pt)	Body size (pt)	本文サイズ (pt)
+每页一张图片，页内文字不可编辑	每頁一張圖片，頁內文字無法編輯	One image per page. Text will not be editable.	各ページを画像にします。ページ内のテキストは編集できません
+没有可导出的内容	沒有可匯出的內容	Nothing to export	書き出せる内容がありません
+没有可提取的文字，请改选整页图片	沒有可擷取的文字，請改選整頁圖片	No text found. Choose page images.	文字が見つかりません。ページ画像を選択してください
+灰度	灰階	Grayscale	グレースケール
+画幅比例	畫幅比例	Aspect ratio	縦横比
+目标已存在，请使用新名称	目標已存在，請使用新名稱	Destination already exists. Choose a new name.	出力先は既に存在します。別の名前を選んでください
+直接导出源码	直接匯出原始碼	Export source text	ソースをそのまま出力
+空行	空行	Blank line	空行
+章节范围	章節範圍	Chapters	章の範囲
+简洁	簡潔	Simple	簡易
+紧凑	緊湊	Compact	コンパクト
+纯图片 PDF	純圖片 PDF	Image-only PDF	画像 PDF
+纯图片，不可选择文字	純圖片，無法選取文字	Images only. Text cannot be selected.	画像のみ。文字は選択できません
+纵向	縱向	Portrait	縦
+纵向拼接	縱向拼接	Join vertically	縦に連結
+纸张	紙張	Paper	用紙
+纸张边距或字号无效	紙張邊距或字級無效	Invalid margins or font size	余白または文字サイズが無効です
+缩放倍率	縮放倍率	Scale	拡大率
+缩进	縮排	Indentation	インデント
+网络图集没有本地原件，请先打开本地文件	網路圖集沒有本機原件，請先開啟本機檔案	Online galleries have no local original. Open a local file first.	オンライン画像集にはローカル原本がありません。ローカルファイルを開いてください
+自动筛选	自動篩選	AutoFilter	自動フィルター
+色彩模式	色彩模式	Color mode	カラーモード
+范围无效：请检查页码、顺序和重复项	範圍無效：請檢查頁碼、順序和重複項	Check the range for invalid, reversed or duplicate numbers	範囲の番号、順序、重複を確認してください
+表格过于稀疏，请选择 Excel 保留原坐标	表格過於稀疏，請選擇 Excel 保留原座標	Sparse sheet. Choose Excel to retain coordinates.	疎なシートです。座標を維持するには Excel を選択してください
+识别数值，保留前导零	辨識數值，保留前置零	Detect numbers, preserve leading zeros	先頭のゼロを保持して数値を認識
+请先修复表格中的引号	請先修復表格中的引號	Fix unmatched quotes in the table first	表内の引用符を修正してください
+请先应用当前编辑并等待预览完成	請先套用目前編輯並等待預覽完成	Apply pending edits and wait for the preview	現在の編集を適用しプレビューの完了を待ってください
+请只使用文档目录内的本地图片，或选择跳过图片	請僅使用文件目錄內的本機圖片，或選擇跳過圖片	Use local images inside the document folder or skip images	文書フォルダー内の画像を使うか画像をスキップしてください
+请等待原图加载完成	請等待原圖載入完成	Wait for the original image to load	元画像の読み込みをお待ちください
+请至少选择一个图标尺寸	請至少選擇一個圖示尺寸	Select at least one icon size	アイコンサイズを 1 つ以上選択してください
+起始	起始	Start	先頭
+跳过	略過	Skip	スキップ
+输出文件过大，请分段导出	輸出檔案過大，請分段匯出	Output too large. Export in parts.	ファイルが大きすぎます。分割して書き出してください
+边距 (mm)	邊距 (mm)	Margins (mm)	余白 (mm)
+选择位置并导出…	選擇位置並匯出…	Choose location and export…	保存先を選んで書き出す…
+逐页新文件夹	逐頁新資料夾	New folder	ページ別フォルダー
+重新排版为可编辑内容，布局可能变化	重新排版為可編輯內容，版面可能變更	Rebuild editable content. Layout may change.	編集可能な内容に再構成します。配置が変わる場合があります
+间距 (px)	間距 (px)	Spacing (px)	間隔 (px)
+附带便签文字	附帶便箋文字	Include note text	付箋の本文を含める
+附带讲者备注	附帶講者備註	Include speaker notes	発表者ノートを含める
+页码标题	頁碼標題	Page heading	ページ見出し
+页面与内容块	頁面與內容區塊	Pages and blocks	ページとブロック
+首行为字段名	首列為欄位名稱	Use first row as keys	先頭行をキーにする
+当前工作表	目前工作表	Current sheet	現在のシート
+工作表	工作表	Worksheets	ワークシート
+图片与动画	圖片與動畫	Images & animation	画像とアニメーション
+原文件已变化，请重新打开	原檔已變更，請重新開啟	The original has changed. Reopen it and try again.	元のファイルが変更されました。開き直してください
+已另存副本	已另存副本	Copy saved	コピーを保存しました
+带标注 PDF 副本	帶標註 PDF 副本	Annotated PDF copy	注釈付き PDF コピー
+当前版式 PDF 副本	目前版面 PDF 副本	PDF of current layout	現在のレイアウトの PDF
+保留当前版式与标注，原件不变	保留目前版面與標註，原檔不變	Keep the current layout and annotations. The original stays unchanged.	現在のレイアウトと注釈を保存し、元のファイルは変更しません
+单行过长，请开启代码折行	單行過長，請開啟程式碼折行	Line too long. Turn on code wrapping.	行が長すぎます。コードの折り返しを有効にしてください
+缺少可嵌入的字形：{}	缺少可嵌入的字形：{}	No embeddable glyph for {}	埋め込み可能な字形がありません：{}
+此 PDF 不允许提取	此 PDF 不允許擷取	This PDF does not allow extraction.	この PDF では内容の抽出が許可されていません
+无法重排 Word 正文，请检查段落或表格结构	無法重排 Word 內文，請檢查段落或表格結構	Cannot reflow this Word document. Check the paragraph or table structure.	Word 本文を再配置できません。段落と表の構造を確認してください
+无法读取 Word 内嵌图片，请检查文件或图片大小	無法讀取 Word 內嵌圖片，請檢查檔案或圖片大小	Cannot read the embedded Word image. Check the file or image size.	Word の埋め込み画像を読み取れません。ファイルまたは画像のサイズを確認してください

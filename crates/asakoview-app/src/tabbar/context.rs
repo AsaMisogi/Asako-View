@@ -89,6 +89,7 @@ enum Action {
     Favorite,
     ReloadView,
     Editor(&'static str),
+    Selection(&'static str, u64, u64),
 }
 #[derive(Clone)]
 struct Row {
@@ -170,11 +171,16 @@ impl Row {
     fn group(&self) -> bool {
         self.action == Action::RecentGroup || !self.children.is_empty()
     }
-    fn recent_rows(paths: &[PathBuf]) -> Vec<Row> {
-        paths
-            .iter()
-            .enumerate()
-            .map(|(i, p)| Self::simple(filename(p), "file", Action::RecentFile(i)))
+    fn recent_rows(paths: &[PathBuf], q: &str) -> Vec<Row> {
+        search_input::recent(paths, q, false)
+            .into_iter()
+            .map(|i| {
+                Self::simple(
+                    search_input::recent_label(&paths[i], q),
+                    "file",
+                    Action::RecentFile(i),
+                )
+            })
             .collect()
     }
     fn dropdown(&self) -> bool {
@@ -290,8 +296,15 @@ impl Row {
         }
     }
 }
+#[derive(Default, Clone, Copy, PartialEq)]
+enum LevelKind {
+    #[default]
+    Commands,
+    Recent,
+}
 #[derive(Default)]
 struct Level {
+    kind: LevelKind,
     items: Vec<Row>,
     selected: Option<usize>,
     anchor: Option<usize>,
@@ -303,6 +316,11 @@ struct Level {
 impl Level {
     fn new(items: Vec<Row>, anchor: Option<usize>, keyboard: bool) -> Self {
         Self {
+            kind: if matches!(items.first().map(|r| r.action), Some(Action::RecentFile(_))) {
+                LevelKind::Recent
+            } else {
+                LevelKind::Commands
+            },
             items,
             anchor,
             selected: keyboard.then_some(0),
@@ -343,6 +361,25 @@ pub(crate) struct MenuSession {
     trigger: Option<BoxPx>,
 }
 impl MenuSession {
+    pub(crate) fn has_recent(&self) -> bool {
+        self.chain
+            .last()
+            .is_some_and(|l| l.kind == LevelKind::Recent)
+    }
+    pub(crate) fn filter_recent(&mut self, q: &str) {
+        if !self.has_recent() {
+            return;
+        }
+        self.cancel();
+        self.guard = None;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.focus_depth = self.chain.len() - 1;
+        let l = self.chain.last_mut().unwrap();
+        l.items = Row::recent_rows(&self.recent, q);
+        l.selected = (!l.items.is_empty()).then_some(0);
+        l.lines.clear();
+        l.scroll.set_offset(Default::default());
+    }
     pub(crate) fn status(&mut self) {
         self.status = true;
     }
@@ -370,7 +407,7 @@ impl MenuSession {
         };
         level.selected = Some(index);
         let children = if item.action == Action::RecentGroup {
-            Row::recent_rows(&self.recent)
+            Row::recent_rows(&self.recent, "")
         } else {
             item.children.clone()
         };
@@ -452,6 +489,7 @@ impl WorkspaceWindow {
         } else {
             vec![]
         };
+        self.searches.reset(SearchTarget::Recent);
         self.popup = MenuSession {
             recent,
             origin: pos,
@@ -586,6 +624,15 @@ impl WorkspaceWindow {
                 }
             }
             (Action::ReloadView, _) => self.reload_current_view(cx),
+            (Action::Selection(key, rev, epoch), Source::Canvas) => {
+                if let Some(id) = self.nav.reading()
+                    && tab(cx, id)
+                        .picture()
+                        .is_some_and(|p| p.editor.selection_valid(rev, epoch))
+                {
+                    self.editor_command(id, key, None, w, cx);
+                }
+            }
             (Action::Editor(key), _) => {
                 if let Some(id) = self.nav.reading() {
                     self.editor_command(
@@ -762,7 +809,18 @@ impl WorkspaceWindow {
             w: Some(w),
             cx,
         };
-        let items = if self.popup.status {
+        let items = if target.source == Source::Canvas
+            && !self.popup.status
+            && let Some(p) = target.document.and_then(|id| tab(cx, id).picture())
+            && let Some((epoch, rows)) = p.editor.selection_menu(self.popup.origin)
+        {
+            let rev = p.editor.revision();
+            rows.into_iter()
+                .map(|(label, glyph, key)| {
+                    Row::simple(label, glyph, Action::Selection(key, rev, epoch))
+                })
+                .collect()
+        } else if self.popup.status {
             build.slots(Anchor::StatusTrailing)
         } else {
             build.rows()
@@ -869,7 +927,13 @@ impl WorkspaceWindow {
             let mut lines: Vec<Vec<usize>> = Vec::new();
             let mut last = None;
             let mut offsets = Vec::new();
-            let mut total = 0.;
+            let recent = l.kind == LevelKind::Recent;
+            let header = if recent { 36. } else { 0. };
+            let mut total = if recent && l.items.is_empty() {
+                height
+            } else {
+                0.
+            };
             l.lines.clear();
             // 变换和窗口快捷行按四等分，能容下“水平翻转”而不拆行。
             let mut cells = 0;
@@ -906,7 +970,7 @@ impl WorkspaceWindow {
             let (b, left) = place(
                 origin,
                 w.viewport_size(),
-                size(px(288. * scale), px(total + 14.).min(max_height)),
+                size(px(288. * scale), px(total + header + 14.).min(max_height)),
                 parent,
             );
             l.bounds = b;
@@ -914,8 +978,9 @@ impl WorkspaceWindow {
             parent = Some((b, left));
             let level = &self.popup.chain[depth];
             if let Some(i) = self.popup.chain.get(depth + 1).and_then(|c| c.anchor) {
-                origin.y = (b.top() + px(offsets[level.lines[i]].0) + level.scroll.offset().y)
-                    .clamp(b.top(), (b.bottom() - px(height)).max(b.top()));
+                origin.y =
+                    (b.top() + px(header + offsets[level.lines[i]].0) + level.scroll.offset().y)
+                        .clamp(b.top(), (b.bottom() - px(height)).max(b.top()));
             }
             let mut content = col()
                 .id(("context-options", depth))
@@ -924,6 +989,9 @@ impl WorkspaceWindow {
                 .flex_1()
                 .overflow_y_scroll()
                 .track_scroll(&level.scroll);
+            if recent && lines.is_empty() {
+                content = content.child(search_input::empty(t));
+            }
             for (n, line) in lines.iter().enumerate() {
                 let compact = line.len() > 1;
                 let (_, gap, height) = offsets[n];
@@ -990,7 +1058,18 @@ impl WorkspaceWindow {
                             }
                         }));
                     if !compact {
-                        entry = entry.child(div().flex_1().min_w_0().truncate().child(label));
+                        let q = if recent {
+                            self.searches.query(SearchTarget::Recent)
+                        } else {
+                            ""
+                        };
+                        entry = entry.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(search_input::highlighted(label, q, t)),
+                        );
                         if r.action == Action::Colors {
                             entry = entry.child(annotations::swatches(self, cx));
                         } else if group {
@@ -1062,6 +1141,14 @@ impl WorkspaceWindow {
                     .h(b.size.height)
                     .p(px(6.))
                     .occlude()
+                    .when(recent, |r| {
+                        r.child(
+                            row()
+                                .flex_none()
+                                .h(px(header))
+                                .child(self.search_box(SearchTarget::Recent, cx)),
+                        )
+                    })
                     .child(content)
                     .map(smoke_ui!(app(cx).isolated() && depth == 0, |d| {
                         d.child(self.probe_exact(smoke::MENU_PANEL))
@@ -1240,7 +1327,36 @@ impl WorkspaceWindow {
         }
         button
     }
-    fn trigger_tools(&mut self, anchor: BoxPx, rows: Vec<Row>, cx: &mut Cx) {
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_recent_tools(&mut self, cx: &mut Cx) {
+        self.trigger_tools(
+            Bounds::new(point(px(100.), px(100.)), size(px(80.), px(30.))),
+            vec![],
+            true,
+            cx,
+        );
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_zoom_tools(&self, mode: Cmd, cx: &Cx) {
+        let target =
+            CapturedTarget::capture(self, Source::Toolbar, self.toolbar_path(cx), None, cx);
+        let rows = Build {
+            view: self,
+            target: &target,
+            surface: self.doc_surface(true, cx),
+            w: None,
+            cx,
+        }
+        .rows();
+        for cmd in [Cmd::Fit(true), Cmd::Fit(false), Cmd::Zoom(1.)] {
+            let r = rows
+                .iter()
+                .find(|r| r.action == Action::Command(cmd))
+                .expect("缺少文本缩放按钮");
+            assert_eq!(r.on, mode == cmd);
+        }
+    }
+    fn trigger_tools(&mut self, anchor: BoxPx, rows: Vec<Row>, recent: bool, cx: &mut Cx) {
         if matches!(self.modal, Modal::Bars(_)) && self.popup.trigger == Some(anchor) {
             return self.close_popup(cx);
         }
@@ -1255,6 +1371,11 @@ impl WorkspaceWindow {
             None,
             cx,
         );
+        let rows = if recent {
+            Row::recent_rows(&self.popup.recent, "")
+        } else {
+            rows
+        };
         self.popup.trigger = Some(anchor);
         self.popup.chain.push(Level::new(rows, None, false));
     }
@@ -1666,15 +1787,7 @@ impl WorkspaceWindow {
                     // 根按钮只接受点击。遮罩撤下会重新命中原按钮，不能把它当作
                     // 新的悬停意图；侧弹子菜单仍由 menu_motion 控制。
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.trigger_tools(
-                            bounds.get(),
-                            if recent {
-                                Row::recent_rows(&app(cx).config.recent_files)
-                            } else {
-                                group.clone()
-                            },
-                            cx,
-                        )
+                        v.trigger_tools(bounds.get(), group.clone(), recent, cx)
                     }));
             }
             bar = bar.child(group.wrap(button, alpha, true, t));
@@ -1770,4 +1883,22 @@ fn toolbar_transition_retains_only_inert_exits_and_reverses() {
         .map(|m| Row::simple("", "", Action::Command(Cmd::Layout(m))));
     assert_eq!(picture_pair(&pair), Some(0));
     assert_eq!(picture_pair(&pair[..1]), None);
+}
+
+#[test]
+fn recent_level_uses_original_indices_and_drops_stale_selection() {
+    let paths = (0..9)
+        .map(|i| PathBuf::from(format!("f{i}.md")))
+        .collect::<Vec<_>>();
+    let mut m = MenuSession {
+        chain: vec![Level::new(Row::recent_rows(&paths, ""), None, true)],
+        recent: paths,
+        ..Default::default()
+    };
+    m.filter_recent("F7");
+    assert!(matches!(m.chain[0].items[0].action, Action::RecentFile(7)));
+    m.filter_recent("none");
+    m.chain[0].select("up");
+    assert!(m.chain[0].selected.is_none());
+    assert_eq!(m.epoch, 2);
 }

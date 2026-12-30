@@ -339,6 +339,7 @@ impl WorkspaceWindow {
             Target::Quit => cx.quit(),
             Target::Update => self.apply_update(w, cx),
             Target::Window => {
+                self.opening.cancel_all();
                 let last = reader_count(cx) == 1;
                 let snapshot = self.session_snapshot(true, cx);
                 state(cx).record_closing_windows(vec![snapshot], last);
@@ -950,6 +951,7 @@ impl WorkspaceWindow {
                                 s.reset_route();
                             }
                         }
+                        state(cx).sync_document_zoom();
                         state(cx).recent(path);
                     }
                     if changed || recolor || office.is_some() {

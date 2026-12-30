@@ -59,7 +59,8 @@ fn map(line: &CodeLine) -> Spans {
         .iter()
         .map(|p| {
             (
-                p.code.start - line.code.start..p.code.end - line.code.start,
+                p.code.start.saturating_sub(line.code.start)
+                    ..p.code.end.saturating_sub(line.code.start),
                 p.raw.clone(),
                 None,
             )
@@ -347,7 +348,7 @@ impl Painter<'_> {
             let mut cache = self.reading().code_layouts.borrow_mut();
             let layout = cache.entry(at).or_default();
             let measure = |line: &CodeLine| {
-                let text = &code[line.code.clone()];
+                let text = code.get(line.code.clone()).unwrap_or_default();
                 let runs = syntax(text, lang, &mut HighlightState::default(), &fmt.mono, t);
                 self.w
                     .text_system()
@@ -379,11 +380,11 @@ impl Painter<'_> {
                         let index = line.pieces.iter().find(|p| byte <= p.raw.end).map_or(
                             line.code.len(),
                             |p| {
-                                p.code.start - line.code.start
+                                p.code.start.saturating_sub(line.code.start)
                                     + byte.saturating_sub(p.raw.start).min(p.code.len())
                             },
                         );
-                        f32::from(shaped.x_for_index(index))
+                        f32::from(shaped.x_for_index(shaped.text.floor_char_boundary(index)))
                     };
                     layout.width = layout.width.max(f32::from(shaped.width) + 2.);
                     let limit = (layout.width - inner).max(0.);
@@ -534,7 +535,7 @@ impl Painter<'_> {
                 let mut state = HighlightState::default();
                 for line in &meta.lines[first.saturating_sub(64)..first] {
                     if line.code.len() <= 32768 {
-                        state.line(lang, &code[line.code.clone()]);
+                        state.line(lang, code.get(line.code.clone()).unwrap_or_default());
                     }
                 }
                 let mut changed = false;
@@ -542,7 +543,7 @@ impl Painter<'_> {
                     if remaining <= 0. {
                         break;
                     }
-                    let text = &code[line.code.clone()];
+                    let text = code.get(line.code.clone()).unwrap_or_default();
                     let runs = syntax(text, lang, &mut state, &fmt.mono, t);
                     let measure = painter
                         .w

@@ -120,6 +120,33 @@ fn document_native_roundtrip() -> Result<()> {
             &host,
             "document.querySelector('input').value='retained';scrollTo(0,300)",
         )?;
+        if !scripts {
+            evaluate(&host, "document.body.style.minWidth='1600px'")?;
+            host.fit_width(true, 1.);
+            let z = pump(|| match rx.try_recv() {
+                Ok(Event::FitWidth(epoch, z)) if host.accepts_width(epoch) => Some(z),
+                _ => None,
+            })?;
+            ensure!((0.25..1.).contains(&z));
+            host.sync(z, false);
+            let mut actual = 0.;
+            unsafe {
+                host.0
+                    .surface
+                    .controller
+                    .get()
+                    .unwrap()
+                    .0
+                    .ZoomFactor(&mut actual)?;
+            }
+            ensure!(
+                (actual - z).abs() < 0.001,
+                "WebView2 倍率 {actual}，期望 {z}"
+            );
+            host.fit_width(false, 1.);
+            host.sync(1., false);
+            evaluate(&host, "document.body.style.minWidth='';scrollTo(0,300)")?;
+        }
         let mut changed = site.clone();
         changed.sheet = Some(std::sync::Arc::from("body{color:blue}".as_bytes()));
         host.update(changed, vec![], true);

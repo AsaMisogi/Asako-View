@@ -648,7 +648,7 @@ impl WorkspaceWindow {
                 if snapshot == Snapshot::Document {
                     ctx.document_text = f.buf.text().into();
                 }
-                ctx.zoom_percent = s.flow.zoom * 100.;
+                ctx.zoom_percent = e.zoom_factor() * 100.;
                 ctx.page_count = 1;
                 ctx.page_number = 1;
             }
@@ -1048,7 +1048,10 @@ impl WorkspaceWindow {
                     !matches!(
                         (hook, command),
                         (Some(Hook::ModeChange), Cmd::Mode)
-                            | (Some(Hook::SaveDocument), Cmd::SaveText(_) | Cmd::SavePdf(_))
+                            | (
+                                Some(Hook::SaveDocument),
+                                Cmd::SaveAs | Cmd::SaveText(_) | Cmd::SavePdf(_)
+                            )
                     ),
                     tr("钩子不能递归触发自身")
                 );
@@ -1150,6 +1153,7 @@ fn apply_config(
             key.split('.').next(),
             Some(
                 "custom_themes"
+                    | "obsidian_default_migrated"
                     | "theme_before_mod"
                     | "extension_grants"
                     | "extension_home"
@@ -1246,7 +1250,10 @@ mod tests {
         }
         sync(&mut a);
         assert_eq!(a.config.theme_id, "matcha-paper");
-        assert_eq!(theme::resolve_theme(&a, &a.config).family.id, "paper");
+        assert_eq!(
+            theme::resolve_theme(&a, &a.config).family.id,
+            config::DEFAULT_THEME_ID
+        );
         assert!(!a.mods.themes.iter().any(|t| t.id == "matcha-paper"));
         for m in &mut a.mods.catalog.installed {
             m.plugin.enabled = true;

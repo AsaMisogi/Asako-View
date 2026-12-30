@@ -29,6 +29,7 @@ base64 = "0.23"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 semver = "1"
 encoding_rs.workspace = true
+pulldown-cmark.workspace = true
 async-channel.workspace = true
 asakoview-text = { path = "../asakoview-text" }
 asakoview-office = { path = "../asakoview-office" }
@@ -48,6 +49,7 @@ icu_segmenter = { version = "2.4", default-features = false, features = ["compil
 unicode-segmentation = "1.14"
 rayon = "1"
 image.workspace = true
+png = "0.18"
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]

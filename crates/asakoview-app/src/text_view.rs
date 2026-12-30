@@ -330,7 +330,7 @@ impl Painter<'_> {
             if spans.is_empty() {
                 if r.end > start && r.start < start + text.len() {
                     bands.push((
-                        r.start.saturating_sub(start)..(r.end - start).min(text.len()),
+                        r.start.saturating_sub(start)..r.end.saturating_sub(start).min(text.len()),
                         color,
                         underline,
                     ));
@@ -546,8 +546,8 @@ impl Painter<'_> {
                                         .take_while(|(_, m)| m.range.start < row.end)
                                     {
                                         paint(
-                                            m.range.start.max(row.start) - start,
-                                            m.range.end.min(row.end) - start,
+                                            m.range.start.max(row.start).saturating_sub(start),
+                                            m.range.end.min(row.end).saturating_sub(start),
                                             hit_color(n == f.index),
                                             false,
                                         );
@@ -735,7 +735,7 @@ impl Painter<'_> {
                 vec![],
                 LineStyle {
                     width,
-                    em: self.fmt.size * Typography::SCALE[level as usize],
+                    em: self.fmt.size * Typography::SCALE[level.min(6) as usize],
                     leading: Typography::TITLE,
                     wrap: true,
                     align: TextAlign::Left,
@@ -747,15 +747,19 @@ impl Painter<'_> {
         }
         let source = file.buf.text();
         let local = source;
-        let range = b.source_range.clone();
-        let mut start = range.start;
+        let mut start = local.floor_char_boundary(b.source_range.start);
+        let range = start..local.ceil_char_boundary(b.source_range.end).max(start);
         let mut lines = col().w_full().flex_none();
         let mut groups = spans.split(|s| s.style.line_break.is_some());
-        for raw in local[range].split_terminator('\n') {
+        for raw in local.get(range).unwrap_or_default().split_terminator('\n') {
             let group = groups.next().unwrap_or_default();
             let end = start + raw.len();
             // 紧凑列表中的 Paragraph 区间有时只覆盖正文。把紧贴正文的强调符也计入。
-            let line_start = local[..start].rfind('\n').map_or(0, |p| p + 1);
+            let line_start = local
+                .get(..start)
+                .unwrap_or_default()
+                .rfind('\n')
+                .map_or(0, |p| p + 1);
             let mut left = start;
             let mut right = end;
             if level > 0 {
@@ -765,30 +769,41 @@ impl Painter<'_> {
                     left += raw.len() - rest.trim_start().len();
                 }
                 let syntax = |ch: char| matches!(ch, '*' | '_' | '~' | '=' | '[' | ']');
-                left -= local[line_start..left]
+                left -= local
+                    .get(line_start..left)
+                    .unwrap_or_default()
                     .chars()
                     .rev()
                     .take_while(|c| syntax(*c))
                     .count();
-                right += local[right..].chars().take_while(|c| syntax(*c)).count();
+                right += local
+                    .get(right..)
+                    .unwrap_or_default()
+                    .chars()
+                    .take_while(|c| syntax(*c))
+                    .count();
                 // 紧凑列表末尾的空格不在解析器的文本事件里，但光标可以落在它之后。
-                right += local[right..]
+                right += local
+                    .get(right..)
+                    .unwrap_or_default()
                     .bytes()
                     .take_while(|b| matches!(b, b' ' | b'\t'))
                     .count();
             }
+            let right = local.ceil_char_boundary(right);
+            let left = local.floor_char_boundary(left).min(right);
             let revealed = asakoview_text::markdown::reveal_line(local, left..right, group);
             let mut row = self
                 .prose(&revealed, width, level, TextAlign::Left)
                 .relative();
-            let prefix = &local[line_start..left];
+            let prefix = local.get(line_start..left).unwrap_or_default();
             if !prefix.is_empty() && (level > 0 || prefix.trim() == ">") {
                 let marker = self.marker(
                     prefix,
                     line_start,
                     if level > 0 { self.fmt.hanging } else { 15. },
                     (self.fmt.size
-                        * Typography::SCALE[level as usize]
+                        * Typography::SCALE[level.min(6) as usize]
                         * Typography::leading(level))
                     .ceil(),
                 );
@@ -1198,7 +1213,9 @@ fn paint_numbers(
     w: &mut Window,
     cx: &mut App,
 ) {
-    let s = tab(cx, id).text().unwrap();
+    let Some(s) = app(cx).sessions.get(&id).and_then(TabEntry::text) else {
+        return;
+    };
     let file = s.file.clone();
     let current = s.inline.as_ref().map(|_| s.flow.head);
     let file = file.borrow();
@@ -1244,8 +1261,12 @@ impl TabEntry {
             |s| !s.structured() && !prose_view(s, &s.file.borrow()),
         )
     }
-    fn effective_wrap(&self, pref: bool) -> bool {
-        !self.can_wrap() || pref
+    pub(crate) fn effective_wrap(&self, pref: bool) -> bool {
+        !self.can_wrap()
+            || pref
+            || self
+                .flow()
+                .is_some_and(|f| f.zoom_mode == Some(config::PictureZoomMode::FitWidth))
     }
 }
 fn slider([left, right]: [f32; 2], phase: f32) -> (f32, f32) {
@@ -1365,6 +1386,7 @@ impl WorkspaceWindow {
                 }
             }
         }
+        state(cx).ensure_zoom(id);
         *self.hud_mut(id) = Default::default();
         state(cx).cache.dirty = true;
         dispatch(cx);
@@ -1424,6 +1446,7 @@ impl WorkspaceWindow {
                     .text()
                     .is_some_and(|s| s.page.enabled(s.file.borrow().rich))
             {
+                tab_mut(cx, id).text_mut().unwrap().zoom_state.manual = true;
                 let page = &mut tab_mut(cx, id).text_mut().unwrap().page;
                 page.zoom = match cmd {
                     Scale(k) => page.zoom() * k,
@@ -1434,7 +1457,9 @@ impl WorkspaceWindow {
                 cx.notify();
                 return true;
             }
-            if tab(cx, id).text().unwrap().file.borrow().rich == RichViewKind::Svg
+            if tab(cx, id)
+                .text()
+                .is_some_and(|s| s.file.borrow().rich == RichViewKind::Svg)
                 && self.vector_command(id, cmd, cx)
             {
                 return true;
@@ -1543,6 +1568,7 @@ impl WorkspaceWindow {
             Undo(redo) => text_editor::history(id, redo, cx),
             Scale(k) | Zoom(k) => {
                 let f = tab_mut(cx, id).flow_mut().unwrap();
+                f.zoom_mode = None;
                 f.zoom = if matches!(cmd, Scale(_)) {
                     f.zoom * k
                 } else {
@@ -1829,8 +1855,22 @@ impl WorkspaceWindow {
                     )
                     .when(width > 540., |d| d.child(div().px_1().child(status)))
                     .child(line(t))
+                    .when(width > 860., |d| {
+                        d.child(self.text_chip(
+                            tr("适宽"),
+                            Cmd::Fit(true),
+                            e.zoom_active(Cmd::Fit(true)),
+                            cx,
+                        ))
+                        .child(self.text_chip(
+                            tr("适应窗口"),
+                            Cmd::Fit(false),
+                            e.zoom_active(Cmd::Fit(false)),
+                            cx,
+                        ))
+                    })
                     .child(self.text_chip("A−", Cmd::Font(-1), false, cx))
-                    .child(self.text_chip(scale, Cmd::Zoom(1.), false, cx))
+                    .child(self.text_chip(scale, Cmd::Zoom(1.), e.zoom_active(Cmd::Zoom(1.)), cx))
                     .child(self.text_chip("A+", Cmd::Font(1), false, cx))
                     .when(width > 780., |d| d.children(self.status_action(id, cx))),
             )
@@ -1907,6 +1947,15 @@ impl WorkspaceWindow {
             pdf_source_view::prepare(id, cx);
         }
         let base = prefs(cx).content_font_size;
+        let grid_view = tab(cx, id).text().is_some_and(TextSession::grid);
+        if grid_view && !self.frame.bare {
+            let s = tab(cx, id).text().unwrap();
+            let height = f32::from(s.flow.list.viewport_bounds().size.height);
+            let scale = grid::grid_scale(s, width, height, base);
+            let f = tab_mut(cx, id).flow_mut().unwrap();
+            f.zoom = scale.into();
+            f.display_size = None;
+        }
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         let size = if self.frame.bare {
             let zoom = flow.zoom * f64::from(self.flow_scale(w));
@@ -1914,10 +1963,16 @@ impl WorkspaceWindow {
             (base * zoom as f32).clamp(5., 160.)
         } else {
             if let Some(zoom) = flow.bare_zoom.take() {
+                flow.zoom_mode = None;
                 flow.zoom = zoom;
                 flow.display_size = None;
             }
-            flow.animate((base * flow.zoom as f32).clamp(5., 160.), frame)
+            let effective = (base * flow.zoom as f32).clamp(5., 160.);
+            if grid_view {
+                effective
+            } else {
+                flow.animate(effective, frame)
+            }
         };
         let c = prefs(cx);
         let reading = !pdf && tab(cx, id).mode() == ViewMode::Reading;
@@ -1927,10 +1982,15 @@ impl WorkspaceWindow {
                 .is_some_and(|s| s.file.borrow().kind == DocumentKind::Workbook);
         let structured = tab(cx, id).text().is_some_and(TextSession::structured);
         let numbers = reading && !grid && !structured && c.reading_line_numbers;
+        let mode = tab(cx, id).flow().unwrap().zoom_mode;
+        let wide = mode == Some(config::PictureZoomMode::FitWidth);
         let column = if pdf || reading && !grid && !structured {
-            let available = column_width(width, c.reading_margin_pct, numbers);
+            let available =
+                column_width(width, if wide { 0 } else { c.reading_margin_pct }, numbers);
             // 0% 是用户明确选择铺满；其它档位仍按舒适行长收窄。
             if reading
+                && !wide
+                && mode != Some(config::PictureZoomMode::ActualSize)
                 && c.reading_margin_pct != 0
                 && tab(cx, id)
                     .text()
@@ -1980,7 +2040,8 @@ impl WorkspaceWindow {
         let viewing = tab(cx, id)
             .text()
             .is_some_and(|s| s.reading.viewer.is_some());
-        let input_ready = !viewing
+        let input_ready = self.searches.active.is_none()
+            && !viewing
             && self.nav.reading() == Some(id)
             && !pdf
             && self.modal == Modal::None
@@ -1988,7 +2049,8 @@ impl WorkspaceWindow {
         if structured || grid {
             grid::follow(tab_mut(cx, id).text_mut().unwrap(), column, size);
         }
-        let editing = !viewing
+        let editing = self.searches.active.is_none()
+            && !viewing
             && self.nav.reading() == Some(id)
             && self.modal == Modal::None
             && self.closing.is_none()
@@ -2097,15 +2159,16 @@ impl WorkspaceWindow {
         let metrics = (fmt.width, fmt.size, fmt.wrap);
         if metrics != flow.metrics
             && !flow.display_size.as_ref().is_some_and(anim::Tween::running)
-            && !self.ui.rail.running()
-            && !self.ui.drawer.running()
+            && (grid_view || !self.ui.rail.running() && !self.ui.drawer.running())
             && !matches!(self.drag, Some(Drag::Margin(_)))
         {
             if flow.metrics.1 > 0. && f32::from(flow.list.viewport_bounds().size.width) == width {
                 flow.list.remeasure();
             }
             flow.metrics = metrics;
-            flow.x = 0.;
+            if fmt.wrap {
+                flow.x = 0.;
+            }
         }
         flow.geometry.borrow_mut().clear();
         let list = flow.list.clone();
@@ -2339,8 +2402,10 @@ impl WorkspaceWindow {
                                 }
                             }
                         }
-                        let f = entry.flow_mut().unwrap();
+                        let Some(f) = entry.flow_mut() else { return };
                         if !viewing && std::mem::take(&mut f.reveal) {
+                            // 虚拟行尚未测量时允许再排几帧；隐藏语法/空单元格可能永远没有光标。
+                            let retries = std::mem::take(&mut f.reveal_retries);
                             if let Some(c) = f.caret(f.head) {
                                 let dy = if c.top() < b.top() {
                                     c.top() - b.top()
@@ -2360,9 +2425,14 @@ impl WorkspaceWindow {
                                     f.list.scroll_by(dy);
                                     w.refresh();
                                 }
-                            } else if let Some(s) = entry.text() {
-                                let item = s.item(&s.file.borrow(), s.flow.head);
+                            } else if retries < 4
+                                && let Some(s) = entry.text()
+                                && s.flow.list.item_count() > 0
+                            {
                                 let list = &s.flow.list;
+                                let item = s
+                                    .item(&s.file.borrow(), s.flow.head)
+                                    .min(list.item_count() - 1);
                                 let top = list.logical_scroll_top().item_ix;
                                 let moved = if item < top {
                                     s.flow.scroll(item);
@@ -2379,12 +2449,17 @@ impl WorkspaceWindow {
                                     // 远距离跳转到未测量的目标时，保留约半屏上文。
                                     list.scroll_to(gpui::ListOffset {
                                         item_ix: item,
-                                        offset_in_item: -b.size.height * 0.45,
+                                        offset_in_item: if item == 0 || b.size.height <= px(0.) {
+                                            px(0.)
+                                        } else {
+                                            -b.size.height * 0.45
+                                        },
                                     });
                                     true
                                 };
-                                if moved {
-                                    entry.flow_mut().unwrap().reveal = true;
+                                if moved && let Some(flow) = entry.flow_mut() {
+                                    flow.reveal_retries = retries + 1;
+                                    flow.reveal = true;
                                     w.refresh();
                                 }
                             }

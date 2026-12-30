@@ -5,7 +5,7 @@ use super::{
     doc::*,
     geometry::{Affine, Point, Rect},
     raster::{Brush, Mark, PaintLayer, PaintStroke},
-    selection::Selection,
+    selection::{PixelSelection, Selection},
     typography::TextObject,
 };
 use anyhow::{Result, ensure};
@@ -16,6 +16,18 @@ pub enum SkipReason {
     LocalBitmap,
     LocalPaste,
     LocalMove,
+    LocalCut,
+}
+impl Mark {
+    // 跳过清单、等尺寸共享、异尺寸重放与回到原图的恢复必须使用同一判定。
+    fn local_reason(&self) -> Option<SkipReason> {
+        match self {
+            Self::LocalCut { .. } => Some(SkipReason::LocalCut),
+            Self::Move(..) | Self::MoveRegion(..) => Some(SkipReason::LocalMove),
+            Self::Paste(_) => Some(SkipReason::LocalPaste),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Skipped {
@@ -62,8 +74,17 @@ impl Mapping {
         b.offset = (x as i32, y as i32);
         b
     }
-    fn mark(self, m: &Mark) -> Mark {
-        match m {
+    fn region(self, s: &PixelSelection, size: Dimensions) -> Result<PixelSelection> {
+        match s {
+            PixelSelection::Primitive(s) => Ok(self.selection(*s).into()),
+            PixelSelection::Mask { data, offset } if self.sx != 1. || self.sy != 1. => {
+                Ok(Arc::new(data.resample(*offset, (self.sx, self.sy), size)?).into())
+            }
+            _ => s.translated(self.dx.round() as i32, self.dy.round() as i32),
+        }
+    }
+    fn mark(self, m: &Mark, size: Dimensions) -> Result<Mark> {
+        Ok(match m {
             Mark::Paint(p) => {
                 let mut p = p.clone();
                 p.brush.diameter_px *= self.short;
@@ -84,7 +105,14 @@ impl Mapping {
             Mark::Fill(s, c) => Mark::Fill(self.selection(*s), *c),
             Mark::Paste(b) => Mark::Paste(self.bitmap(b)),
             Mark::Move(s, b) => Mark::Move(self.selection(*s), self.bitmap(b)),
-        }
+            Mark::ClearRegion(s) => Mark::ClearRegion(self.region(s, size)?),
+            Mark::FillRegion(s, c) => Mark::FillRegion(self.region(s, size)?, *c),
+            Mark::MoveRegion(s, b) => Mark::MoveRegion(self.region(s, size)?, self.bitmap(b)),
+            Mark::LocalCut { area, destination } => Mark::LocalCut {
+                area: self.region(area, size)?,
+                destination: *destination,
+            },
+        })
     }
     fn layer(self, l: &mut Layer, size: Dimensions) {
         match &mut l.kind {
@@ -95,6 +123,8 @@ impl Mapping {
                 l.layout = Arc::default();
             }
             LayerKind::Shape(s) => {
+                l.paths = Arc::default();
+                l.layout = Arc::default();
                 s.start = self.point(s.start);
                 s.end = self.point(s.end);
                 s.width_px *= self.short;
@@ -121,26 +151,44 @@ impl Layer {
     /// 对象层没有可移动的 RGBA 位图。变框或平移时重放的是稀疏擦痕，不是把对象
     /// 拍平成像素。与批量配方共用坐标映射：两轴独立，圆形笔径随较小的缩放比变化。
     /// 即使移出了画布也保留原始轨迹；只改颜色、文字内容或滤镜参数则无需重建。
-    pub(super) fn follow_object(&mut self, new: &LayerKind, size: Dimensions) {
+    pub(super) fn follow_object(&mut self, new: &LayerKind, size: Dimensions) -> Result<()> {
         if self.raster.marks().len() == 0 {
-            return;
+            return Ok(());
+        }
+        if let (LayerKind::Text(old), LayerKind::Text(new)) = (&self.kind, new) {
+            // 不用旋转后的 AABB 算比例。换行宽度、颜色等属性不改变局部擦痕。
+            let ratio = new.size_px as f64 / old.size_px as f64;
+            let (from, to) = (old.transform(), new.transform());
+            if !ratio.is_finite() || ratio <= 0. || (ratio == 1. && from.0 == to.0) {
+                return Ok(());
+            }
+            let inv = from.inverse();
+            let mut next = PaintLayer::default();
+            for mark in self.raster.marks() {
+                // 文字层只能通过 check_stroke 写入橡皮轨迹。
+                let Mark::Erase(mut e) = mark.clone() else {
+                    continue;
+                };
+                for p in &mut e.points {
+                    let (x, y) = inv.map(*p);
+                    *p = to.map((x * ratio, y * ratio));
+                }
+                e.brush.diameter_px *= ratio as f32;
+                next.relocate(Mark::Erase(e), size);
+            }
+            self.raster = Arc::new(next);
+            return Ok(());
         }
         let frame = |kind: &LayerKind| match kind {
             LayerKind::Shape(s) => Some(s.frame()),
             LayerKind::Effect(e) => e.mask.bounds(),
-            LayerKind::Text(t) => Some(Rect::new(
-                t.position.0,
-                t.position.1,
-                t.size_px as f64,
-                t.size_px as f64,
-            )),
             _ => None,
         };
         let (Some(a), Some(b)) = (frame(&self.kind), frame(new)) else {
-            return;
+            return Ok(());
         };
         if a == b || !a.valid() || !b.valid() {
-            return;
+            return Ok(());
         }
         let (sx, sy) = (b.w / a.w, b.h / a.h);
         let map = Mapping {
@@ -152,9 +200,10 @@ impl Layer {
         };
         let mut next = PaintLayer::default();
         for m in self.raster.marks() {
-            next.relocate(map.mark(m), size);
+            next.relocate(map.mark(m, size)?, size);
         }
         self.raster = Arc::new(next);
+        Ok(())
     }
 }
 
@@ -174,7 +223,7 @@ impl EditDocument {
         };
         let mut edits = PaintLayer::default();
         for mark in layer.raster.marks() {
-            edits.relocate_paint(map.mark(mark), size);
+            edits.relocate_paint(map.mark(mark, size)?, size);
         }
         layer.raster = Arc::new(edits);
         Ok(())
@@ -184,7 +233,9 @@ impl EditDocument {
     /// 调用者已核对路径和版本。保持原有 ID 和顺序，配方中已删除的绘制层不复活。
     pub fn restore_local_edits(&mut self, previous: &Self) -> Result<()> {
         ensure!(self.size == previous.size, "原图尺寸已变化");
+        self.next = self.next.max(previous.next);
         let layers = Arc::make_mut(&mut self.layers);
+        let mut pairs = vec![];
         for (i, old) in previous.layers.iter().enumerate() {
             if matches!(old.kind, LayerKind::Bitmap(_)) {
                 if !layers.iter().any(|l| l.id == old.id) {
@@ -202,18 +253,57 @@ impl EditDocument {
             };
             let mut marks = None;
             for (i, m) in old.raster.marks().enumerate() {
-                if matches!(m, Mark::Move(..) | Mark::Paste(_)) {
-                    let list = marks
-                        .get_or_insert_with(|| layer.raster.marks().cloned().collect::<Vec<_>>());
+                if m.local_reason().is_some() {
+                    let list = marks.get_or_insert_with(|| {
+                        layer
+                            .raster
+                            .marks()
+                            .filter(|m| m.local_reason().is_none())
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
                     list.insert(i.min(list.len()), m.clone());
                 }
             }
             if let Some(list) = marks {
                 let mut edits = PaintLayer::default();
+                let mut pair = None;
                 for mark in list {
-                    edits.append(mark, self.size, !matches!(layer.kind, LayerKind::Paint));
+                    pair = match &mark {
+                        Mark::LocalCut { destination, .. } => {
+                            Some((*destination, Arc::new(edits.clone())))
+                        }
+                        _ => None,
+                    };
+                    if matches!(layer.kind, LayerKind::Paint) {
+                        edits.relocate_paint(mark, self.size)
+                    } else {
+                        edits.relocate(mark, self.size)
+                    }
                 }
                 layer.raster = Arc::new(edits);
+                if let Some((destination, original)) = pair {
+                    pairs.push((
+                        layer.id,
+                        destination,
+                        original,
+                        layer.raster.version.clone(),
+                    ));
+                }
+            }
+        }
+        // 回到原图后，扣除前的底片必须取自新配方，不可沿用上次的背景快照。
+        for (source, id, original, after) in pairs {
+            if let Some(l) = layers.iter_mut().find(|l| l.id == id)
+                && let Some(cut) = &mut l.cut
+                && cut.source == source
+            {
+                *cut = Arc::new(CutPair {
+                    source,
+                    original,
+                    after,
+                    offset: cut.offset,
+                });
             }
         }
         Ok(())
@@ -232,11 +322,12 @@ impl EditDocument {
             dy: offset.1 as f64 - b.offset.1 as f64,
             short: 1.,
         };
-        b.offset = offset;
+
         let mut edits = PaintLayer::default();
         for m in l.raster.marks() {
-            edits.relocate(map.mark(m), size);
+            edits.relocate(map.mark(m, size)?, size);
         }
+        b.offset = offset;
         l.raster = Arc::new(edits);
         Ok(())
     }
@@ -255,10 +346,8 @@ impl EditDocument {
                 continue;
             }
             for mark in l.raster.marks() {
-                match mark {
-                    Mark::Move(..) => skip(SkipReason::LocalMove),
-                    Mark::Paste(_) => skip(SkipReason::LocalPaste),
-                    _ => {}
+                if let Some(reason) = mark.local_reason() {
+                    skip(reason)
                 }
             }
         }
@@ -317,25 +406,24 @@ impl BatchRecipe {
             map.layer(l, size);
             // 等尺寸重放可直接复用稀疏块，尤其避免跨多层的一笔在未命中的空块上
             // 再分配擦除平面。涉及本地粘贴/剪移时仍按原约定单独剔除。
-            if old == size
-                && !l
-                    .raster
-                    .marks()
-                    .any(|m| matches!(m, Mark::Move(..) | Mark::Paste(_)))
-            {
+            if old == size && !l.raster.marks().any(|m| m.local_reason().is_some()) {
                 continue;
             }
             let mut edits = PaintLayer::default();
             for m in l.raster.marks() {
-                if !matches!(m, Mark::Move(..) | Mark::Paste(_)) {
+                if m.local_reason().is_none() {
                     // 对象和擦痕使用同一坐标系。保留被裁到画布外的轨迹，以便稍后移回。
                     if matches!(
                         l.kind,
                         LayerKind::Shape(_) | LayerKind::Text(_) | LayerKind::Effect(_)
                     ) {
-                        edits.relocate(map.mark(m), size);
+                        edits.relocate(map.mark(m, size)?, size);
                     } else {
-                        edits.append(map.mark(m), size, !matches!(l.kind, LayerKind::Paint));
+                        edits.append(
+                            map.mark(m, size)?,
+                            size,
+                            !matches!(l.kind, LayerKind::Paint),
+                        );
                     }
                 }
             }

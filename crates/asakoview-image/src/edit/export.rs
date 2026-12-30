@@ -51,6 +51,9 @@ pub struct Encoding {
 pub struct SourceStamp(u64, SystemTime);
 
 impl SourceStamp {
+    pub fn version(self) -> (u64, SystemTime) {
+        (self.0, self.1)
+    }
     pub fn read(path: &Path) -> Result<Self> {
         let m = fs::metadata(path)?;
         Ok(Self(m.len(), m.modified()?))
@@ -228,7 +231,11 @@ fn stage(
     Ok(staged)
 }
 
-fn encode(src: RgbaImage, encoding: Encoding, writer: impl Write + std::io::Seek) -> Result<()> {
+pub fn encode(
+    src: RgbaImage,
+    encoding: Encoding,
+    writer: impl Write + std::io::Seek,
+) -> Result<()> {
     let (w, h) = src.dimensions();
     let mut out = BufWriter::new(writer);
     let quality = encoding.quality.map(|v| v.clamp(1, 100));

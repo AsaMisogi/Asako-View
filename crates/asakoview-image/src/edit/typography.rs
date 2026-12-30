@@ -308,7 +308,34 @@ fn shape(s: &str, base: usize, style: &TextObject, fonts: &Fonts) -> Result<Text
     Ok(line)
 }
 
+impl TextObject {
+    // 排版、控制框与擦痕共用同一个局部坐标系，原点是旋转前的文字定位点。
+    pub(crate) fn transform(&self) -> Affine {
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        let fy = if self.flip_vertical { -1. } else { 1. };
+        Affine([[c, -s * fy, self.position.0], [s, c * fy, self.position.1]])
+    }
+}
+
 impl TextLayout {
+    /// 排版局部框含字形外溢，不含光栅抗锯齿留白。
+    pub fn local_frame(&self) -> Rect {
+        self.local_bounds
+    }
+
+    /// 局部左上、右上、右下、左下依次投影到原图；翻转不交换手柄身份。
+    pub fn quad(&self) -> [Point; 4] {
+        self.local_bounds
+            .corners()
+            .map(|p| self.local_to_doc.map(p))
+    }
+
+    /// 和 hit_test 一样接收原图坐标，反投影后判断是否落在局部框中。
+    pub fn contains_local(&self, x: f64, y: f64) -> bool {
+        self.local_bounds
+            .contains(self.local_to_doc.inverse().map((x, y)))
+    }
+
     pub fn new(style: &TextObject) -> Result<Self> {
         let h = (style.size_px * style.line_height) as f64;
         ensure!(
@@ -353,12 +380,7 @@ impl TextLayout {
         let width = style
             .wrap_width
             .unwrap_or_else(|| lines.iter().map(|l| l.rect.w).fold(0., f64::max));
-        let (s, c) = style.rotation_deg.to_radians().sin_cos();
-        let fy = if style.flip_vertical { -1. } else { 1. };
-        let local_to_doc = Affine([
-            [c, -s * fy, style.position.0],
-            [s, c * fy, style.position.1],
-        ]);
+        let local_to_doc = style.transform();
         let mut x0 = 0f64;
         let mut y0 = 0f64;
         let mut x1 = width;
