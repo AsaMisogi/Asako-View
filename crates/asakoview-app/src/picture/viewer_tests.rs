@@ -229,6 +229,45 @@ fn viewer_roundtrip() -> Result<()> {
     crate::window::native_tests::run(exercise)
 }
 
+fn double_click(w: &mut Window, cx: &mut App, center: Point<Pixels>) {
+    hover(w, cx, center);
+    for n in 1..=2 {
+        press(w, cx, center, MouseButton::Left, n);
+        release(w, cx, center, n);
+        draw(w, cx);
+    }
+}
+
+// 记录的自由倍率在解码前就能读到；位图要等本图真正上屏再操作。
+async fn wait_for_canvas(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    ids: &[TabId],
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        if cx.update(|cx| {
+            ids.iter().all(|&id| {
+                let e = tab(cx, id);
+                match e.picture() {
+                    Some(p) => p
+                        .presented
+                        .as_ref()
+                        .is_some_and(|f| f.matches(p) && !f.draws.is_empty()),
+                    None => e.camera_factor() > 0.,
+                }
+            })
+        }) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "等待画布 {ids:?} 上屏超时");
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+    }
+}
+
 /// 快捷键穿过真实输入分发，等首帧而不是等固定的解码时长。
 #[test]
 #[ignore = "需独立的 Windows GPUI 消息循环"]
@@ -278,18 +317,30 @@ fn boundary_and_inspect_roundtrip() -> Result<()> {
         ensure!(matches!(wait(cx, 0).await?, Showing(First, _)));
         let area = reader.update(cx, |v, _, _| v.chrome.reader.actual)?;
         let center = point(px(area.x + area.w / 2.), px(area.y + area.h / 2.));
+        let path = cx.update(|cx| file_key(&pic(cx, id).path));
+        let saved = |cx: &mut gpui::AsyncApp| {
+            cx.update(|cx| app(cx).config.file_zoom(&path, config::ZoomSlot::Picture))
+        };
+        handle.update(cx, |_, w, cx| {
+            let dy = (1.8 / tab(cx, id).camera_factor()).log2() * 4.6 * 80.;
+            w.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy as f32))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            draw(w, cx);
+        })?;
+        ensure!(saved(cx) == Some(1.8), "图集滚轮未记住 180%");
         for cmd in [Cmd::Zoom(1.), Cmd::Fit(false)] {
-            handle.update(cx, |_, w, cx| {
-                for n in 1..=2 {
-                    press(w, cx, center, MouseButton::Left, n);
-                    release(w, cx, center, n);
-                    draw(w, cx);
-                }
-            })?;
+            handle.update(cx, |_, w, cx| double_click(w, cx, center))?;
             ensure!(
                 reader.update(cx, |_, _, cx| tab(cx, id).picture_zoom_active(cmd))?,
                 "双击未进入 {cmd:?}"
             );
+            ensure!(saved(cx).is_none(), "图集双击到 {cmd:?} 后仍记着 180%");
         }
         let right = point(px(area.x + area.w - 28.), center.y);
         handle.update(cx, |_, w, cx| {
@@ -308,6 +359,7 @@ fn boundary_and_inspect_roundtrip() -> Result<()> {
         ensure!(wait(cx, 0).await? == Off);
         handle.update(cx, |_, w, cx| release(w, cx, first, 1))?;
         ensure!(matches!(wait(cx, 0).await?, Showing(First, _)));
+        ensure!(cx.update(|cx| tab(cx, id).picture_zoom_active(Cmd::Fit(false))));
         reader.update(cx, |_, _, cx| {
             controls::set_pref(cx, |p| p.show_boundary_hint = false)
         })?;
@@ -316,6 +368,103 @@ fn boundary_and_inspect_roundtrip() -> Result<()> {
             shortcut(w, cx, "left");
         })?;
         ensure!(wait(cx, 2).await? == Off);
+        Ok(())
+    })
+}
+
+/// 关闭后重新建标签和相机，避免把原标签还在显示的画面当成已持久化的倍率。
+#[test]
+#[ignore = "需独立的 Windows GPUI 消息循环"]
+fn inspect_zoom_reopen_roundtrip() -> Result<()> {
+    use DoubleClickReturn::*;
+    use std::{cell::RefCell, rc::Rc};
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let png = tmp.path().join("test.png");
+        let svg = tmp.path().join("test.svg");
+        image::RgbaImage::from_pixel(900, 1200, image::Rgba([30, 130, 150, 255])).save(&png)?;
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1200"><rect width="900" height="1200" fill="teal"/></svg>"#,
+        )?;
+        let handle = reader.update(cx, |_, w, _| w.window_handle())?;
+        for path in [&png, &svg] {
+            let key = file_key(path);
+            let saved = |cx: &mut gpui::AsyncApp| {
+                cx.update(|cx| app(cx).config.file_zoom(&key, config::ZoomSlot::Picture))
+            };
+            let open = async |cx: &mut gpui::AsyncApp| -> Result<TabId> {
+                let id = reader.update(cx, |v, w, cx| -> Result<_> {
+                    if path == &svg {
+                        let file = Rc::new(RefCell::new(TextFile::load(Some(path.clone()))?));
+                        v.add_text(file, true, false, None, w, cx);
+                    } else {
+                        v.add_picture(path.clone(), true, false, None, w, cx);
+                    }
+                    Ok(v.nav.reading().unwrap())
+                })??;
+                wait_for_canvas(handle, cx, &[id]).await?;
+                Ok(id)
+            };
+            let close = |cx: &mut gpui::AsyncApp, id| -> Result<()> {
+                reader.update(cx, |v, w, cx| v.act(Cmd::Close, w, cx))?;
+                ensure!(
+                    cx.update(|cx| !app(cx).sessions.contains_key(&id)),
+                    "未关图"
+                );
+                Ok(())
+            };
+            let inspect = |cx: &mut gpui::AsyncApp| {
+                handle.update(cx, |_, w, cx| {
+                    draw(w, cx);
+                    let size = w.viewport_size();
+                    double_click(w, cx, point(size.width / 2., size.height / 2.));
+                })
+            };
+            let mut id = open(cx).await?;
+            // None：在实际大小直接关图，不做第二次双击。
+            for back in [None, Some(FitWindow), Some(FitWidth), Some(Previous)] {
+                let restore = back == Some(Previous);
+                let z = if restore { 1.75 } else { 1.8 };
+                reader.update(cx, |v, w, cx| {
+                    controls::set_pref(cx, |p| p.double_click_return = back.unwrap_or_default());
+                    v.act(Cmd::Zoom(z), w, cx);
+                })?;
+                ensure!(saved(cx) == Some(z), "{path:?} 未记住 {z}");
+                inspect(cx)?;
+                ensure!(cx.update(|cx| tab(cx, id).picture_zoom_active(Cmd::Zoom(1.))));
+                ensure!(saved(cx).is_none(), "{path:?} 实际大小仍记着 {z}");
+                if let Some(mode) = back {
+                    inspect(cx)?;
+                    if restore {
+                        ensure!(cx.update(|cx| tab(cx, id).camera_factor() == z));
+                    } else {
+                        ensure!(cx.update(|cx| {
+                            tab(cx, id).picture_zoom_active(Cmd::Fit(mode == FitWidth))
+                        }));
+                    }
+                }
+                ensure!(
+                    saved(cx) == restore.then_some(z),
+                    "{path:?} {back:?} 记录错误"
+                );
+                ensure!(
+                    cx.update(|cx| app(cx).config.pictures.default_zoom_mode
+                        == PictureZoomMode::FitWindow)
+                );
+                close(cx, id)?;
+                id = open(cx).await?;
+                ensure!(
+                    cx.update(|cx| if restore {
+                        tab(cx, id).camera_factor() == z
+                    } else {
+                        tab(cx, id).picture_zoom_active(Cmd::Fit(false))
+                    }),
+                    "{path:?} {back:?} 重开倍率错误"
+                );
+            }
+            close(cx, id)?;
+        }
         Ok(())
     })
 }
@@ -425,6 +574,42 @@ fn picture_zoom_roundtrip() -> Result<()> {
         ensure!(reader.update(cx, |_, _, cx| {
             tab(cx, two).picture_zoom_active(Cmd::Fit(false))
         })?);
+        // 同文件分栏：发起栏保留临时 1:1 和返回点，另一栏按本图的适宽策略重新投影。
+        reader.update(cx, |v, w, cx| {
+            controls::set_pref(cx, |p| p.double_click_return = DoubleClickReturn::Previous);
+            v.act(Cmd::Fit(true), w, cx);
+            v.act(Cmd::Zoom(1.75), w, cx);
+            v.activate(one, w, cx);
+            v.act(Cmd::Prev, w, cx);
+            v.insert_column(one, 1, false, w, cx);
+            v.split.as_mut().unwrap().toggle(false);
+        })?;
+        wait_for_canvas(handle, cx, &[one, two]).await?;
+        let both_free = |cx: &mut gpui::AsyncApp| {
+            cx.update(|cx| {
+                [one, two]
+                    .into_iter()
+                    .all(|id| pic(cx, id).free_camera() && tab(cx, id).camera_target() == 1.75)
+            })
+        };
+        ensure!(both_free(cx), "同图分栏没有恢复 175%");
+        let center = reader.update(cx, |v, _, _| v.split.as_ref().unwrap().rects[1].center())?;
+        handle.update(cx, |_, w, cx| double_click(w, cx, center))?;
+        ensure!(
+            cx.update(|cx| {
+                tab(cx, one).picture_zoom_active(Cmd::Zoom(1.))
+                    && tab(cx, two).picture_zoom_active(Cmd::Fit(true))
+                    && app(cx).config.picture_zoom(&path) == Some(PictureZoomMode::FitWidth)
+                    && app(cx).config.pictures.default_zoom_mode == PictureZoomMode::FitWindow
+                    && app(cx)
+                        .config
+                        .file_zoom(&path, config::ZoomSlot::Picture)
+                        .is_none()
+            }),
+            "双击污染单图模式或另一栏仍保留旧倍率"
+        );
+        handle.update(cx, |_, w, cx| double_click(w, cx, center))?;
+        ensure!(both_free(cx), "双击返回时未同步 175%");
         Ok(())
     })
 }

@@ -1,4 +1,4 @@
-//! 图片与 SVG 的投影适配器；双击和滚轮只改变相机，不回写用户模式。
+//! 图片与 SVG 的投影适配器；双击和滚轮同步手动倍率，不回写用户选择的适配模式。
 use super::*;
 pub(super) use crate::zoom_policy::Policy;
 impl Camera {

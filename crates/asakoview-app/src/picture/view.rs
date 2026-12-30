@@ -133,7 +133,7 @@ pub(super) struct Camera {
     // 和临时倍率分开记录上次解析的偏好，避免重画、切标签或修改其他设置打断滚轮缩放。
     policy: Option<zoom::Policy>,
     chase: Option<Chase>,
-    // 双击是临时查看细节，不进入 Policy、持久化记录或下张图。
+    // 返回点只属于本次查看；双击同步文件倍率，但不修改 Policy 或持久化中心点。
     return_view: Option<ReturnView>,
     generation: u64,
 }
@@ -585,6 +585,16 @@ impl WorkspaceWindow {
                     {
                         let (x, y) = xy(origin);
                         c.inspect((x - c.origin.0, y - c.origin.1), back);
+                        // 看 1:1 不是选择默认模式。只有 Previous 回到自由缩放时才记回倍率。
+                        let changed = match c.mode {
+                            Fit::Free => self.manual_zoom(id, cx),
+                            Fit::Actual | Fit::Page | Fit::Width => {
+                                !self.opening.visible() && state(cx).clear_picture_zoom(id)
+                            }
+                        };
+                        if changed && state(cx).sync_picture_zoom_peers(id) {
+                            cx.refresh_windows();
+                        }
                         if let Some(split) = &mut self.split {
                             split.reset_sync();
                         }
@@ -1590,6 +1600,12 @@ fn inspect_uses_mode_and_current_preference() {
     assert_eq!((c.mode, c.zoom), (Fit::Actual, 1.));
     c.inspect(at, Previous);
     assert_eq!((c.mode, c.zoom), (Fit::Free, 1.75));
+    // 记录看的是模式而非数值：手动调到 100% 也应能从实际大小返回自由缩放。
+    c.absolute(1.);
+    c.inspect(at, Previous);
+    assert_eq!(c.mode, Fit::Actual);
+    c.inspect(at, Previous);
+    assert_eq!((c.mode, c.zoom), (Fit::Free, 1.));
 }
 
 #[test]

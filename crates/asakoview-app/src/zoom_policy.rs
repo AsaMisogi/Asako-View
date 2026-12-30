@@ -255,9 +255,9 @@ impl TabEntry {
     }
 }
 impl AppState {
-    fn record_manual_zoom(&mut self, id: TabId) {
+    fn record_manual_zoom(&mut self, id: TabId) -> bool {
         let Some(e) = self.sessions.get(&id) else {
-            return;
+            return false;
         };
         if !self
             .config
@@ -266,10 +266,10 @@ impl AppState {
             .remember_file_zoom
             || e.picture().is_some_and(|p| p.editor.active())
         {
-            return;
+            return false;
         }
         let Some((key, slot)) = e.zoom_key(PerImage).zip(e.zoom_slot()) else {
-            return;
+            return false;
         };
         let z = if slot == ZoomSlot::Picture {
             e.camera_target()
@@ -278,6 +278,52 @@ impl AppState {
         };
         self.config.set_file_zoom(key, slot, Some(z));
         self.save();
+        true
+    }
+    pub(crate) fn clear_picture_zoom(&mut self, id: TabId) -> bool {
+        let e = &self.sessions[&id];
+        if e.zoom_slot() != Some(ZoomSlot::Picture)
+            || e.picture().is_some_and(|p| p.editor.active())
+        {
+            return false;
+        }
+        let Some(key) = e.zoom_key(PerImage) else {
+            return false;
+        };
+        if self.config.file_zoom(&key, ZoomSlot::Picture).is_none() {
+            return false;
+        }
+        self.config.set_file_zoom(key, ZoomSlot::Picture, None);
+        self.save();
+        true
+    }
+    /// ensure_zoom 不在每帧查倍率表。只重投同文件的其他相机，保留发起端的锚点和返回点。
+    pub(crate) fn sync_picture_zoom_peers(&mut self, id: TabId) -> bool {
+        if self.sessions.len() < 2 {
+            return false;
+        }
+        let Some(key) = self.sessions[&id].zoom_key(PerImage) else {
+            return false;
+        };
+        let factor = self.config.file_zoom(&key, ZoomSlot::Picture);
+        let mut updated = false;
+        for (&other, e) in &mut self.sessions {
+            if other == id
+                || !e.has_picture_camera()
+                || e.picture().is_some_and(|p| p.editor.active())
+                || e.zoom_key(PerImage).as_ref() != Some(&key)
+            {
+                continue;
+            }
+            let prefs = &self.config.prefs(self.routing.scope(e.owner)).pictures;
+            if prefs.remember_file_zoom {
+                // SVG 可能正在看源码；只更新它保留的预览相机，不能改动源码字号。
+                let policy = Policy::resolve(&self.config, prefs, Some(&key));
+                e.project_camera(policy, true, None, None, factor);
+                updated = true;
+            }
+        }
+        updated
     }
     pub(crate) fn open_document_zoom(&mut self, id: TabId, switching: bool) {
         let e = self.sessions.get_mut(&id).unwrap();
@@ -418,11 +464,9 @@ impl AppState {
     }
 }
 impl WorkspaceWindow {
-    // 只接明确的用户输入，不从重排、双击检查、联动或历史回放反推手动值。
-    pub(crate) fn manual_zoom(&self, id: TabId, cx: &mut App) {
-        if !self.frame.bare && !self.opening.visible() {
-            state(cx).record_manual_zoom(id)
-        }
+    // 只接明确的手动缩放（含双击返回自由倍率），不从重排、联动或历史回放反推手动值。
+    pub(crate) fn manual_zoom(&self, id: TabId, cx: &mut App) -> bool {
+        !self.frame.bare && !self.opening.visible() && state(cx).record_manual_zoom(id)
     }
     pub(crate) fn choose_document_zoom(
         &mut self,
@@ -577,6 +621,64 @@ mod tests {
             a.record_manual_zoom(2);
             assert_eq!(a.config.file_zoom(&key, ZoomSlot::Reading), Some(1.75));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_only_updates_the_same_files_preview() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("same.svg");
+        let other = dir.path().join("other.svg");
+        let key = file_key(&path);
+        let mut a = AppState::new(true);
+        a.config.pictures.zoom_mode_scope = PerImage;
+        a.config.remember_picture_zoom(key.clone(), FitWidth);
+        for (path, slot, z) in [
+            (&path, ZoomSlot::Picture, 1.75),
+            (&path, ZoomSlot::Source, 0.85),
+            (&other, ZoomSlot::Picture, 1.8),
+        ] {
+            a.config.set_file_zoom(file_key(path), slot, Some(z));
+        }
+        for (id, file) in [(1, &path), (2, &path), (3, &other)] {
+            a.sessions.insert(id, entry(document("svg", file, &a)?));
+            a.open_document_zoom(id, false);
+        }
+        let switch = |a: &mut AppState, mode| {
+            a.sessions.get_mut(&2).unwrap().text_mut().unwrap().mode = mode;
+            a.ensure_zoom(2);
+        };
+        switch(&mut a, ViewMode::Source);
+        assert_eq!(a.sessions[&2].zoom_factor(), 0.85);
+        assert!(a.clear_picture_zoom(1));
+        assert!(!a.clear_picture_zoom(1)); // 第二次双击回适配时不再触发保存。
+        assert!(a.sync_picture_zoom_peers(1));
+        assert_eq!(a.config.file_zoom(&key, ZoomSlot::Picture), None);
+        assert_eq!(a.config.file_zoom(&key, ZoomSlot::Source), Some(0.85));
+        assert_eq!(a.sessions[&2].zoom_factor(), 0.85);
+        switch(&mut a, ViewMode::Reading);
+        assert!(a.sessions[&2].picture_zoom_active(Cmd::Fit(true)));
+        assert_eq!(a.config.picture_zoom(&key), Some(FitWidth));
+        assert_eq!(a.config.pictures.default_zoom_mode, FitWindow);
+
+        // 同步不能覆盖发起端；它返回自由倍率时，另一标签和新打开的相机都读回该值。
+        assert_eq!(a.sessions[&1].camera_target(), 1.75);
+        assert!(a.record_manual_zoom(1));
+        assert!(a.sync_picture_zoom_peers(1));
+        a.ensure_zoom(2);
+        assert_eq!(a.sessions[&2].camera_target(), 1.75);
+        a.open_document_zoom(2, false);
+        assert_eq!(a.sessions[&2].camera_target(), 1.75);
+        assert_eq!(
+            a.config.file_zoom(&file_key(&other), ZoomSlot::Picture),
+            Some(1.8)
+        );
+        assert_eq!(a.sessions[&3].camera_target(), 1.8);
+
+        a.config.pictures.remember_file_zoom = false;
+        assert!(a.clear_picture_zoom(1));
+        assert!(!a.record_manual_zoom(1));
+        assert_eq!(a.config.file_zoom(&key, ZoomSlot::Picture), None);
         Ok(())
     }
 

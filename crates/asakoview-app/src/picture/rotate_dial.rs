@@ -657,7 +657,7 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
         })?;
         handle.update(cx, |_, w, cx| draw(w, cx))?;
         let before = reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)?;
-        let records = cx.update(|cx| app(cx).config.picture_zoom_modes.clone());
+        let key = cx.update(|cx| file_key(&pic(cx, id).path));
         for counts in [[1, 2, 1, 2], [1, 2, 3, 4]] {
             for (i, n) in counts.into_iter().enumerate() {
                 handle.update(cx, |_, w, cx| {
@@ -682,7 +682,12 @@ fn floating_dial_roundtrip() -> anyhow::Result<()> {
                 ensure!(
                     reader.update(cx, |_, _, cx| prefs(cx).pictures.default_zoom_mode)? == before
                 );
-                ensure!(cx.update(|cx| app(cx).config.picture_zoom_modes == records));
+                // 双击会同步本图的手动倍率；本例从适宽出发，实际大小和返回适宽都不应写入倍率。
+                ensure!(cx.update(|cx| {
+                    let config = &app(cx).config;
+                    config.picture_zoom(&key).is_none()
+                        && config.file_zoom(&key, config::ZoomSlot::Picture).is_none()
+                }));
             }
         }
         Ok(())
