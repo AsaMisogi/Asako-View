@@ -523,6 +523,44 @@ impl WorkspaceWindow {
                 |b| b.size.height.into(),
             )
     }
+    /// 单栏直接消费已裁过的 ReaderViewport；各分栏只在本栏内扣除一次，
+    /// 不依赖焦点，也不改变 pane_height（外层仍需按整个格子排版）。
+    pub(crate) fn format_inset(&self, id: TabId, w: &Window, cx: &App) -> f32 {
+        let Some(s) = tab(cx, id).text() else {
+            return 0.;
+        };
+        if self.split.is_none() {
+            return self.chrome.reader.top;
+        }
+        let height = self.pane_height(id, w, cx);
+        if self.app_fullscreen()
+            || self.frame.tiny
+            || height < 96.
+            || self.content_width(id, w, cx) < 116.
+        {
+            return 0.;
+        }
+        s.format_span(
+            self.preferences(cx).ui_font_scale,
+            self.ui.bars_open.value(),
+            false,
+        )
+        .min((height - 1.).max(0.))
+            * self.frame.open()
+    }
+    pub(crate) fn flow_height(&self, id: TabId, w: &Window, cx: &App) -> f32 {
+        if !tab(cx, id)
+            .text()
+            .is_some_and(|s| s.file.borrow().writing_markdown())
+        {
+            return self.pane_height(id, w, cx);
+        }
+        if self.split.is_none() && self.chrome.title.w > 0. {
+            self.chrome.reader.actual.h
+        } else {
+            (self.pane_height(id, w, cx) - self.format_inset(id, w, cx)).max(1.)
+        }
+    }
     pub fn active_left(&self) -> f32 {
         self.nav.reading().map_or(0., |id| self.pane_left(id))
     }
@@ -815,7 +853,7 @@ impl WorkspaceWindow {
                 if id == active && main_view.is_some() {
                     main_view.take().unwrap()
                 } else if tab(cx, id).tree.is_some() {
-                    self.folder_body(id, cx)
+                    self.folder_body(id, w, cx)
                 } else {
                     self.pane_home(id, cx)
                 }
@@ -838,24 +876,9 @@ impl WorkspaceWindow {
                 }
                 picture
             } else if tab(cx, id).flow().is_some() {
-                // 分栏保留整条滚动轨，底栏像纸面一样悬浮，不挤占末端拖动热区。
-                if !self.app_fullscreen()
-                    && let Some(pos) = tab(cx, id).book_position()
-                {
-                    let alpha = self.hud_opacity(id, frame, cx);
-                    if alpha > 0. {
-                        let net = self.content_width(id, w, cx);
-                        floating = Some(
-                            self.native_hud(id, pos, net / prefs(cx).ui_font_scale, cx)
-                                .absolute()
-                                .left_0()
-                                .w(px(net))
-                                .bottom(px(10. + 10. * alpha))
-                                .opacity(alpha),
-                        );
-                    }
-                }
-                self.flow_body(id, w, cx, frame)
+                let body = self.flow_body(id, w, cx, frame);
+                floating = self.floating_book_hud(id, w, frame, cx);
+                body
             } else {
                 let rail = self.pane_rail(id, w, cx);
                 let net = self.content_width(id, w, cx);

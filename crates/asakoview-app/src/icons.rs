@@ -48,6 +48,25 @@ impl AssetSource for Assets {
     }
 }
 parts! {
+    // 格式栏沿用 24px 圆角描边。主体与语义细节分层，缩放时无需切换符号字体。
+    MD_ITALIC line "M15 4L9 20";
+    MD_ITALIC_DETAIL line "M10 4H20M4 20H14";
+    MD_LINK line "M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2";
+    MD_LINK_DETAIL line "M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2";
+    MD_BULLET line "M9 6H21M9 12H21M9 18H21";
+    MD_BULLET_DETAIL line "M3 6H4M3 12H4M3 18H4";
+    MD_ORDERED line "M10 6H21M10 12H21M10 18H21";
+    MD_ORDERED_DETAIL line "M3 5L5 4V10M3 10H7M3 15C3 12 8 13 6 16L3 20H7";
+    MD_TASK line "M10 4H5Q3 4 3 6V18Q3 20 5 20H17Q19 20 19 18V12";
+    MD_TASK_DETAIL line "M8 11L12 15L21 5";
+    MD_QUOTE line "M5 5V19M8 5V19";
+    MD_QUOTE_DETAIL line "M12 7H21M12 12H21M12 17H18";
+    MD_FENCE line "M7 4H5Q3 4 3 6V18Q3 20 5 20H7M17 4H19Q21 4 21 6V18Q21 20 19 20H17";
+    MD_FENCE_DETAIL line "M10 9L7 12L10 15M14 9L17 12L14 15";
+    MD_TABLE line "M3 6Q3 4 5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18Z";
+    MD_TABLE_DETAIL line "M3 9H21M3 14H21M10 9V20";
+    MD_FOOTNOTE line "M3 10H10M3 15H20M3 20H15";
+    MD_FOOTNOTE_DETAIL line "M13 3H12V11H13M21 3H22V11H21M16 5L17 4V10";
     // 分件是为了独立缓存和运动；静息时也必须画出所有笔画，只有指针底色是装饰。
     EDIT_SWAPAXES line "M3.5 7.5h17M17 4l3.5 3.5L17 11";
     EDIT_SWAPAXES_DETAIL line "M20.5 16.5h-17M7 13l-3.5 3.5L7 20";
@@ -337,6 +356,15 @@ macro_rules! catalog {
     };
 }
 catalog! {
+        MdItalic => "md-italic",
+        MdLink => "md-link",
+        MdBullet => "md-bullet",
+        MdOrdered => "md-ordered",
+        MdTask => "md-task",
+        MdQuote => "md-quote",
+        MdFence => "md-fence",
+        MdTable => "md-table",
+        MdFootnote => "md-footnote",
         SwapAxes => "swapaxes",
         AlignRight => "alignright",
         AlignMiddle => "alignmiddle",
@@ -441,6 +469,42 @@ fn compose(name: &str, p: Pose, system: bool, accent: Rgba, mut draw: impl FnMut
         part(ARROW).turn(angle).shift(-v * c, -v * s)
     };
     match Glyph::lookup(name) {
+        Glyph::MdItalic => {
+            draw(part(MD_ITALIC));
+            draw(part(MD_ITALIC_DETAIL));
+        }
+        Glyph::MdLink => {
+            draw(part(MD_LINK));
+            draw(part(MD_LINK_DETAIL).shift(0., -h));
+        }
+        Glyph::MdBullet => {
+            draw(part(MD_BULLET));
+            draw(part(MD_BULLET_DETAIL).shift(0., -h));
+        }
+        Glyph::MdOrdered => {
+            draw(part(MD_ORDERED));
+            draw(part(MD_ORDERED_DETAIL).shift(0., -h));
+        }
+        Glyph::MdTask => {
+            draw(part(MD_TASK));
+            draw(part(MD_TASK_DETAIL).shift(0., -h));
+        }
+        Glyph::MdQuote => {
+            draw(part(MD_QUOTE));
+            draw(part(MD_QUOTE_DETAIL).shift(0., -h));
+        }
+        Glyph::MdFence => {
+            draw(part(MD_FENCE));
+            draw(part(MD_FENCE_DETAIL).shift(0., -h));
+        }
+        Glyph::MdTable => {
+            draw(part(MD_TABLE));
+            draw(part(MD_TABLE_DETAIL).shift(0., -h));
+        }
+        Glyph::MdFootnote => {
+            draw(part(MD_FOOTNOTE));
+            draw(part(MD_FOOTNOTE_DETAIL).shift(0., -h));
+        }
         Glyph::SwapAxes => {
             draw(part(EDIT_SWAPAXES).shift(h, 0.));
             draw(part(EDIT_SWAPAXES_DETAIL).shift(-h, 0.));
@@ -1231,6 +1295,15 @@ mod tests {
             "pan-lock",
             "slides",
             "pause",
+            "md-italic",
+            "md-link",
+            "md-bullet",
+            "md-ordered",
+            "md-task",
+            "md-quote",
+            "md-fence",
+            "md-table",
+            "md-footnote",
             "sync-scroll",
             "rows",
             "eye",

@@ -1,4 +1,4 @@
-//! 完全自造的彩色矢量样张，不依赖用户的书。跨越两条瓦片缝，右边和下边均有残块。
+//! 完全自造的矢量与扫描样张，不依赖用户的书。跨越瓦片缝，右边和下边均有残块。
 //! 在 Windows 上先运行 scripts/fetch-pdfium.ps1，测试实际加载 DLL 而不是模拟渲染。
 use super::*;
 use anyhow::Result;
@@ -232,6 +232,168 @@ fn native_reading_pixels_match_direct_pdfium_at_fractional_scales() -> Result<()
         assert_eq!(covered, region.width * region.height);
     }
     engine.close(doc.id).recv_blocking()??;
+    Ok(())
+}
+
+/// 用细线和色带覆盖整张扫描图，确保首块、内部块和右下残块都能辨别 1/2、1/4 降采样。
+fn scan_fixture(width: u32) -> Result<Vec<u8>> {
+    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+    use std::io::Write;
+
+    let height = 3360;
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let ink = if x % 17 == 0 || y % 23 == 0 { 0 } else { 240 };
+            rgb.extend_from_slice(&[ink, ink, (x / 8 + y / 16) as u8]);
+        }
+    }
+    let mut jpeg = vec![];
+    JpegEncoder::new_with_quality(&mut jpeg, 90).encode(
+        &rgb,
+        width,
+        height,
+        ExtendedColorType::Rgb8,
+    )?;
+    // 校验 SOF0 中三个分量的水平/垂直采样因子，不能让编码器改版悄悄改变 MCU。
+    let sof = jpeg.windows(2).position(|s| s == [0xff, 0xc0]).unwrap();
+    assert_eq!(jpeg[sof + 9], 3);
+    for i in 0..3 {
+        assert_eq!(jpeg[sof + 11 + 3 * i], 0x11);
+    }
+    let stream = format!("q {width} 0 0 {height} 0 0 cm /Scan Do Q\n");
+    // 第二页把同一张源图套进缩小一半的 Form XObject，放大两倍时仍须取原图。
+    // 这样能抓到拿 MediaBox 冒充图像像素、漏掉嵌套图像这两种错误。
+    let wrapped = "q 0.5 0 0 0.5 0 0 cm /Group Do Q\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents 4 0 R /Resources << /XObject << /Scan 5 0 R >> >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream",
+            jpeg.len()
+        ),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents 7 0 R /Resources << /XObject << /Group 8 0 R >> >> >>",
+            f64::from(width) / 2.,
+            height / 2
+        ),
+        format!(
+            "<< /Length {} >>\nstream\n{wrapped}endstream",
+            wrapped.len()
+        ),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 {width} {height}] /Resources << /XObject << /Scan 5 0 R >> >> /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ),
+    ];
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let size = objects.len() + 1;
+    let mut xref = format!("xref\n0 {size}\n0000000000 65535 f \n");
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        writeln!(pdf, "{} 0 obj\n{object}", i + 1)?;
+        if i == 4 {
+            pdf.extend_from_slice(&jpeg);
+            writeln!(pdf, "\nendstream")?;
+        }
+        writeln!(pdf, "endobj")?;
+    }
+    let offset = pdf.len();
+    writeln!(
+        pdf,
+        "{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF"
+    )?;
+    Ok(pdf)
+}
+
+fn check_scan_tiles(
+    engine: &PdfEngine,
+    path: &std::path::Path,
+    page: usize,
+    scale: f64,
+) -> Result<()> {
+    // preview_page 使用独立文档和真实整页设备，不能让参考渲染预热待测页的图像缓存。
+    let doc = engine.open(path.into()).recv_blocking()??;
+    let size = doc.pages[page];
+    let snapshot = Arc::new(draft(&doc)?);
+    let full = Region {
+        x: 0,
+        y: 0,
+        width: (size.width * scale).ceil() as u32,
+        height: (size.height * scale).ceil() as u32,
+        scale,
+    };
+    let reference = engine
+        .preview_page(snapshot.clone(), snapshot.pages[page].id, full)
+        .recv_blocking()??;
+    engine.close(doc.id).recv_blocking()??;
+    assert!(reference.bgra.iter().any(|&c| c < 128));
+    let level = Level::device(scale);
+    let cols = full.width.div_ceil(TILE);
+    let count = cols * full.height.div_ceil(TILE);
+    // 每种顺序重开文档，依次让左上、内部、右下残块成为第一张高清块，再比完整页。
+    for (warmup, first) in [
+        (None, 0),
+        (Some((225, Priority::Thumbnail)), cols + 1),
+        (Some((BASE_LONG_EDGE, Priority::VisibleBase)), count - 1),
+    ] {
+        let doc = engine.open(path.into()).recv_blocking()??;
+        let paint = |layer, priority| {
+            engine
+                .render(
+                    RasterKey {
+                        document: doc.id,
+                        page,
+                        rotation: Rotation::R0,
+                        layer,
+                    },
+                    priority,
+                    ViewportClock::default().current(),
+                )
+                .recv_blocking()
+                .unwrap()
+        };
+        if let Some((long_edge, priority)) = warmup {
+            paint(Layer::Base { long_edge }, priority)?;
+        }
+        for i in (first..count).chain(0..first) {
+            let layer = Layer::Detail(Tile {
+                level,
+                col: i % cols,
+                row: i / cols,
+            });
+            let r = layer.region(size).unwrap();
+            let part = paint(layer, Priority::VisibleTile)?;
+            assert_eq!((part.width, part.height), (r.width, r.height));
+            assert_eq!(part.bgra.len(), (r.width * r.height * 4) as usize);
+            for (y, pixels) in part.bgra.chunks_exact(4 * r.width as usize).enumerate() {
+                let start = 4 * ((r.y + y as u32) * full.width + r.x) as usize;
+                let expected = &reference.bgra[start..start + pixels.len()];
+                assert!(
+                    pixels == expected,
+                    "整页 {full:?}，预热 {warmup:?}，块 {r:?}，行 {y}"
+                );
+            }
+        }
+        engine.close(doc.id).recv_blocking()??;
+    }
+    Ok(())
+}
+
+#[test]
+fn jpeg_scan_tiles_match_full_page() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scan.pdf");
+    let engine = PdfEngine::new()?;
+    for width in [2240, 2239] {
+        std::fs::write(&path, scan_fixture(width)?)?;
+        check_scan_tiles(&engine, &path, 0, 1.)?;
+        check_scan_tiles(&engine, &path, 1, 2.)?;
+    }
     Ok(())
 }
 

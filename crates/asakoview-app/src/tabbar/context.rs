@@ -1697,7 +1697,20 @@ impl WorkspaceWindow {
                 surface,
                 Surface::HomeToolbar | Surface::EditorToolbar | Surface::BatchToolbar
             );
-        let width = width - if tail { 36. } else { 0. };
+        // 页码不进入 LayoutPatch 或工具组动画，优先扣除固定槽，再把中间命令送入「更多」。
+        let page = tail.then(|| self.toolbar_page(width, cx)).flatten();
+        // 格式入口和页码一样是固定尾槽，先扣预算，绝不随可编排命令掉入更多。
+        let reopen = target
+            .document
+            .filter(|&id| tail && self.format_reopen(id, cx));
+        let width = width
+            - if tail { 36. } else { 0. }
+            - page.map_or(0., |p| p.width + 6.)
+            - if reopen.is_some() {
+                84. * prefs(cx).ui_font_scale + 6.
+            } else {
+                0.
+            };
         let compact = width / scale < 820.;
         let picture = matches!(surface, Surface::PictureToolbar | Surface::GalleryToolbar);
         let editor = surface == Surface::EditorToolbar;
@@ -2058,7 +2071,15 @@ impl WorkspaceWindow {
         }
         if tail {
             let full = self.app_fullscreen();
-            bar = bar.when(!right, |b| b.child(div().flex_1())).child(
+            bar = bar
+                .when(!right, |b| b.child(div().flex_1()))
+                .when_some(reopen, |bar, id| {
+                    bar.child(self.format_handle(id, true, cx).ml(px(6.)))
+                })
+                .when_some(page, |bar, p| {
+                    bar.child(self.toolbar_counter(p, cx).ml(px(6.)))
+                });
+            bar = bar.child(
                 row()
                     .id("fold-document-toolbar")
                     .flex_none()

@@ -6,14 +6,26 @@ use std::ops::Range;
 
 // 隐藏窗测试注入文本，不碰系统剪贴板，也不绕过 Ctrl+V 的按键路由。
 #[cfg(test)]
-pub(crate) struct TestClipboard(pub &'static str);
+pub(crate) struct TestClipboard(pub String);
 #[cfg(test)]
 impl gpui::Global for TestClipboard {}
+
+/// 真窗回归只替换最后的系统写入端，不污染用户剪贴板，命令、序号和 GPUI 载荷照常执行。
+pub(crate) fn copy_text(cx: &mut App, text: String) {
+    state(cx).next_copy();
+    let item = ClipboardItem::new_string(text);
+    #[cfg(test)]
+    if cx.try_global::<TestClipboard>().is_some() {
+        cx.set_global(TestClipboard(item.text().unwrap()));
+        return;
+    }
+    cx.write_to_clipboard(item);
+}
 
 pub(crate) fn clipboard_text(cx: &App) -> Option<String> {
     #[cfg(test)]
     if let Some(value) = cx.try_global::<TestClipboard>() {
-        return Some(value.0.into());
+        return Some(value.0.clone());
     }
     cx.read_from_clipboard().and_then(|item| item.text())
 }

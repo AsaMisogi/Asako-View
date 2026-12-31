@@ -364,6 +364,8 @@ pub struct TextFile {
     pub last_typing: Option<(TabId, gpui::EntityId, Instant)>,
     pub saving: bool,
     pub queued: bool,
+    /// 跟随共享文件而非窗口通知；导出副本不改变原文件保存结果。
+    pub save_failure: Option<String>,
     pub parse: Option<gpui::Task<()>>,
     pub key: PathBuf,
 }
@@ -593,6 +595,14 @@ pub fn file_key(path: &Path) -> PathBuf {
     absolute
 }
 impl TextFile {
+    /// Markdown 布局只用于正常文档，不让手选词法、试读、电子书共用的预览树误入。
+    pub fn writing_markdown(&self) -> bool {
+        self.kind == DocumentKind::Markdown
+            && self.rich == RichViewKind::Markdown
+            && !self.native_ebook()
+            && self.block.is_none()
+            && !self.format.lossy
+    }
     /// Text 会话里的 Epub 是只读投影，不冒充可改写的 .md；分页副本属于 Pdf 会话。
     pub fn native_ebook(&self) -> bool {
         self.book_media.is_some()
@@ -770,9 +780,10 @@ impl TextFile {
         draft_name: String,
         kind: DocumentKind,
         lang: SyntaxLang,
-        (buf, format): (TextBuffer, FileFormat),
+        (mut buf, format): (TextBuffer, FileFormat),
         preview: Preview,
     ) -> Self {
+        buf.index_counts(kind == DocumentKind::Markdown);
         Self {
             office: None,
             book_media: None,
@@ -799,6 +810,7 @@ impl TextFile {
             last_typing: None,
             saving: false,
             queued: false,
+            save_failure: None,
             parse: None,
         }
     }
@@ -832,6 +844,7 @@ impl TextFile {
             self.kind,
             self.forced_text || self.block.is_some() || self.format.lossy,
         );
+        self.buf.index_counts(self.kind == DocumentKind::Markdown);
         self.separator = None;
         self.invalidate();
     }
@@ -894,6 +907,9 @@ pub struct TextSession {
     pub page: Box<document_preview::Page>,
     pub css: Box<text_view::css_view::Browser>,
     pub jumps: jumps::Trail,
+    /// 折叠意图只属于这个标签；编辑、撤销和模式切换都会清理 Reading 临时层。
+    pub format_folded: bool,
+    pub format_open: anim::Tween,
     pub reading: text_view::interaction::Reading,
     pub marks: flow_notes::View,
     pub find: Option<Box<find::Pane>>,
@@ -913,6 +929,8 @@ impl TextSession {
             page: Default::default(),
             css: Default::default(),
             jumps: Default::default(),
+            format_folded: false,
+            format_open: anim::Tween::at(1.),
             reading: Default::default(),
             marks: Default::default(),
             find: None,

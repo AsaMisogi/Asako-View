@@ -769,6 +769,21 @@ impl WorkspaceWindow {
         self.closing = None;
         self.notify(msg, cx);
     }
+    /// 路径选择、版本检查可能在派发写盘任务前失败，也必须回到同一份文件状态。
+    fn text_save_error(
+        &mut self,
+        file: &SharedFile,
+        export: Option<TextEncoding>,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = msg.into();
+        if export.is_none() {
+            file.borrow_mut().save_failure = Some(msg.clone());
+            text_editor::notify_file(file, cx);
+        }
+        self.save_error(msg, cx);
+    }
     pub fn save_text(&mut self, id: TabId, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.save_as(id, copy, None, w, cx)
     }
@@ -808,11 +823,12 @@ impl WorkspaceWindow {
             && !legacy
             && let Some(path) = path
         {
-            let baseline = match file.borrow().stamp {
+            let stamp = file.borrow().stamp;
+            let baseline = match stamp {
                 Some(s) => Some(s.version()),
                 None => match storage::version(&path) {
                     Ok(v) => v,
-                    Err(e) => return self.save_error(failure(&e.into()), cx),
+                    Err(e) => return self.text_save_error(&file, export, failure(&e.into()), cx),
                 },
             };
             return self.write_text(id, file, Destination { path, baseline }, None, w, cx);
@@ -844,7 +860,12 @@ impl WorkspaceWindow {
                         };
                         path.set_extension(ext);
                         if path.try_exists().unwrap_or(true) {
-                            return this.save_error(tr("同名文件已存在，请指定完整文件名"), cx);
+                            return this.text_save_error(
+                                &file,
+                                export,
+                                tr("同名文件已存在，请指定完整文件名"),
+                                cx,
+                            );
                         }
                     }
                     if let Some(plan) = &this.closing
@@ -858,14 +879,14 @@ impl WorkspaceWindow {
                     }
                     match Destination::picked(path, appended) {
                         Ok(target) => this.write_text(id, file, target, export, w, cx),
-                        Err(e) => this.save_error(failure(&e.into()), cx),
+                        Err(e) => this.text_save_error(&file, export, failure(&e.into()), cx),
                     }
                 }
                 Ok(None) => {
                     this.closing = None;
                     cx.notify();
                 }
-                Err(e) => this.save_error(trf!("另存为失败：{e}", [e]), cx),
+                Err(e) => this.text_save_error(&file, export, trf!("另存为失败：{e}", [e]), cx),
             });
         })
         .detach();
@@ -904,13 +925,18 @@ impl WorkspaceWindow {
                 && file.borrow().kind == DocumentKind::PlainText
                 && (file.borrow().key == key || !path.exists()))
         {
-            return self.save_error(tr("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档"), cx);
+            return self.text_save_error(
+                &file,
+                export,
+                tr("请选择受支持的文本扩展名，不能用纯文本覆盖其他文档"),
+                cx,
+            );
         }
         if app(cx).shared(&key).is_some_and(|s| !Rc::ptr_eq(&file, &s))
             || app(cx).writing.contains(&key)
             || file.borrow().saving
         {
-            return self.save_error(tr("另一个文档正在使用这个路径"), cx);
+            return self.text_save_error(&file, export, tr("另一个文档正在使用这个路径"), cx);
         }
         let mut f = file.borrow_mut();
         if let RichViewKind::Delimited(old) = f.rich
@@ -954,6 +980,7 @@ impl WorkspaceWindow {
         let office = f.office.clone();
 
         drop(f);
+        text_editor::notify_file(&file, cx);
         state(cx).writing.insert(key.clone());
         let task = cx.background_spawn(async move {
             let result = if let Some(office) = office {
@@ -976,6 +1003,10 @@ impl WorkspaceWindow {
                 state(cx).writing.remove(&key);
                 let mut f = file.borrow_mut();
                 f.saving = false;
+                // 只有原文件保存的真实完成结果可以清除或替换上次错误。
+                if export.is_none() {
+                    f.save_failure = result.as_ref().err().map(failure);
+                }
                 if let Ok((office, stamp)) = &result
                     && export.is_none()
                 {

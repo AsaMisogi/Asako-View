@@ -23,7 +23,9 @@ impl WorkspaceWindow {
         let scale = prefs(cx).ui_font_scale.max(1.);
         let dims = w.viewport_size();
         let width = px(340. * scale);
-        let bottom = if self.hud_visible(cx) {
+        let bottom = if self.fixed_markdown_status(cx) {
+            px(self.chrome.reader.bottom + 5.)
+        } else if self.hud_visible(cx) {
             px(53.)
         } else {
             px(12.)

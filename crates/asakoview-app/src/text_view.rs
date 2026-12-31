@@ -21,6 +21,7 @@ pub mod office;
 mod scrollbar;
 #[cfg(feature = "smoke")]
 pub(crate) mod smoke;
+mod status;
 #[cfg(all(test, windows))]
 mod structured_tests;
 mod tree_view;
@@ -181,8 +182,36 @@ impl Typography {
         )
     }
 }
+pub(crate) const MD_LEADING: f32 = 1.75;
+
+/// 行号字号、槽宽、字形起点与横移边界统一从本帧字号计算。左侧多出来的
+/// 行号借用写作列的外边距；正文仍在中轴线上，不把整列向右推半个槽。
+#[derive(Clone, Copy)]
+struct Numbered {
+    markdown: bool,
+    gutter: f32,
+    label: f32,
+    pad: f32,
+    end: f32,
+    balance: f32,
+    focus: bool,
+}
+impl Numbered {
+    fn left(self) -> f32 {
+        self.gutter + self.pad
+    }
+    fn body(self, column: f32) -> f32 {
+        (column - self.left() - self.end).max(1.)
+    }
+    fn layout(&mut self, width: f32, comfortable: f32) -> f32 {
+        let outer = (comfortable + self.left() + self.end).min(width);
+        self.balance = (self.left() - self.end).max(0.).min(width - outer);
+        outer
+    }
+}
 #[derive(Clone)]
 pub struct Format {
+    numbered: Numbered,
     viewport: Bounds<Pixels>,
     still: bool,
     limit_images: bool,
@@ -435,6 +464,7 @@ impl Painter<'_> {
             }
         });
         let current = self.editing
+            && self.fmt.numbered.focus
             && self.flow.range().is_empty()
             && self.session.is_some_and(|s| {
                 s.mode == ViewMode::Reading && s.file.borrow().preview.md.is_some()
@@ -656,43 +686,86 @@ impl Painter<'_> {
         let current =
             self.editing && self.flow.head >= start && self.flow.head <= start + text.len();
         let em = fmt.size;
-        let gutter = (em * 4.2).max(60.);
+        let metrics = fmt.numbered;
+        let md = metrics.markdown;
+        let focus = current && metrics.focus;
         let font = if pdf { &fmt.reading } else { &fmt.mono };
-        let runs = syntax(text, lang, &mut state, font, t);
-        let height = (em * 1.7).ceil();
+        let leading = if md { MD_LEADING } else { 1.7 };
+        let height = (em * leading).ceil();
+        // 当前行只用极薄的纸面染色；失焦或跨行拖选时让选区成为唯一焦点。
+        let surface = if focus && md {
+            mix(t.surface, t.accent, 0.055)
+        } else {
+            t.surface
+        };
+        let gutter_bg = mix(surface, t.muted, 0.035);
+        let runs = if md && lang == SyntaxLang::Markdown {
+            syntax_theme::markdown_source(text, &mut state, font, t, surface)
+        } else {
+            syntax(text, lang, &mut state, font, t)
+        };
         row()
+            .relative()
             .items_start()
+            .when(md, |d| d.items_stretch())
             .flex_none()
             .w_full()
-            .when(current, |d| d.bg(mix(t.surface, t.soft, 0.62)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(gutter))
-                    .h(px(height))
-                    .line_height(px(height))
-                    .text_right()
-                    .font_family(fmt.mono.clone())
-                    .text_size(px(em * 0.82))
-                    .text_color(if current { t.accent } else { t.muted })
-                    .border_r_1()
-                    .border_color(t.line)
-                    .pr(px(13.))
-                    .child(num.to_string()),
-            )
-            .child(div().pl(px(16.)).child(self.line(
+            .when(current && !md, |d| d.bg(mix(t.surface, t.soft, 0.62)))
+            .when(md, |d| d.bg(surface))
+            .when(metrics.gutter > 0., |d| {
+                d.child(
+                    // 高度随整条逻辑行拉伸，文字基线只对齐第一条视觉行。
+                    div()
+                        .flex_none()
+                        .w(px(metrics.gutter))
+                        .when(!md, |d| d.h(px(height)))
+                        .line_height(px(height))
+                        .text_right()
+                        .font_family(fmt.mono.clone())
+                        .text_size(px(metrics.label))
+                        .when(md, |d| d.bg(gutter_bg))
+                        .text_color(if md {
+                            theme::readable(if focus { t.accent } else { t.muted }, gutter_bg)
+                        } else if current {
+                            t.accent
+                        } else {
+                            t.muted
+                        })
+                        .when(focus && md, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .border_r_1()
+                        .border_color(if md {
+                            mix(t.surface, t.line, 0.74)
+                        } else {
+                            t.line
+                        })
+                        .pr(px(if md { metrics.pad * 0.75 } else { 13. }))
+                        .child(num.to_string()),
+                )
+            })
+            .child(div().pl(px(metrics.pad)).child(self.line(
                 text,
                 start,
                 runs,
                 vec![],
                 LineStyle {
-                    width: width - gutter - 22.,
+                    width: metrics.body(width),
                     em,
-                    leading: 1.7,
+                    leading,
                     wrap: fmt.wrap,
                     align: TextAlign::Left,
                 },
             )))
+            .when(focus && md, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .left(px((metrics.gutter - 1.).max(0.)))
+                        .bg(theme::readable(t.accent, surface)),
+                )
+            })
     }
     fn prose(&self, spans: &[Inline], width: f32, level: u8, align: TextAlign) -> Div {
         let fmt = self.fmt;
@@ -1243,8 +1316,17 @@ impl Painter<'_> {
         row()
             .w_full()
             .justify_center()
+            .when(fmt.numbered.balance > 0., |d| {
+                d.pr(px(fmt.numbered.balance))
+            })
             .when(i == 0 && f.kind != DocumentKind::Workbook, |d| {
-                d.pt(px(if prose { 32. } else { 14. }))
+                d.pt(px(if f.writing_markdown() {
+                    24.
+                } else if prose {
+                    32.
+                } else {
+                    14.
+                }))
             })
             .child(body)
     }
@@ -1277,13 +1359,9 @@ fn paint_numbers(
         prev = Some(row);
         let label = (row + 1).to_string();
         let ink = if current.is_some_and(|n| buf.line_of(n) == row) {
-            t.accent
+            theme::readable(t.accent, t.surface)
         } else {
-            if t.reading.is_some() {
-                t.muted
-            } else {
-                mix(t.surface, t.muted, 0.76)
-            }
+            theme::readable(t.muted, t.surface)
         };
         let line = w.text_system().shape_line(
             label.clone().into(),
@@ -1291,8 +1369,19 @@ fn paint_numbers(
             &[run(&mono, label.len(), ink)],
             None,
         );
-        let x =
-            b.left() + px(((f32::from(b.size.width) - column) / 2. - 88.).max(36.)) - line.width;
+        // 行号只能借用正文外的页边距。为当前标题的悬挂标记再留一段净空；
+        // 极窄时宁可不画行号，也不能把它推入正文第一列。
+        let margin = (f32::from(b.size.width) - column) * 0.5;
+        let edge = if file.writing_markdown() {
+            margin - (margin - 40.).clamp(16., 80.) - 12.
+        } else {
+            // 普通阅读器沿用原有行号基线，只在无页边距时禁止侵入正文。
+            (margin - 88.).max(36.).min(margin - 12.)
+        };
+        let x = b.left() + px(edge) - line.width;
+        if x < b.left() + px(3.) {
+            continue;
+        }
         let _ = line.paint(point(x, h.origin.y), h.height, TextAlign::Left, None, w, cx);
     }
 }
@@ -1950,7 +2039,7 @@ impl WorkspaceWindow {
                 .w_full()
                 .when(self.chrome.drawer_width() > 0., |r| {
                     r.child(if self.drawer == tree::DRAWER {
-                        self.tree_panel(id, cx)
+                        self.tree_panel(id, w, cx)
                     } else {
                         self.flow_sidebar(id, cx)
                     })
@@ -2037,7 +2126,63 @@ impl WorkspaceWindow {
         let numbers = reading && !grid && !structured && c.reading_line_numbers;
         let mode = tab(cx, id).flow().unwrap().zoom_mode;
         let wide = mode == Some(config::PictureZoomMode::FitWidth);
-        let column = if pdf || reading && !grid && !structured {
+        let wrap = tab(cx, id).effective_wrap(c.source_word_wrap);
+        let entry = tab(cx, id);
+        let source = entry
+            .text()
+            .filter(|s| s.mode == ViewMode::Source && s.file.borrow().writing_markdown());
+        let mono: gpui::SharedString = family(&c.fonts.mono_font, "Consolas").into();
+        let mut numbered = Numbered {
+            markdown: false,
+            gutter: (size * 4.2).max(60.),
+            label: size * 0.82,
+            pad: 16.,
+            end: 6.,
+            balance: 0.,
+            focus: true,
+        };
+        let column = if let Some(s) = source {
+            let f = s.file.borrow();
+            let b = &f.buf;
+            let label = (size * 0.76).clamp(9., 40.);
+            let pad = (size * 0.9).clamp(10., 20.);
+            // 按实际等宽字体测量，避免 9→10、999→1000 或字体替换时行号越界。
+            let digits = b.line_count().max(1).ilog10() as usize + 1;
+            let sample = "8".repeat(digits);
+            let digit_width = w
+                .text_system()
+                .shape_line(
+                    sample.into(),
+                    px(label),
+                    &[run(&mono, digits, palette.muted)],
+                    None,
+                )
+                .width;
+            let gutter = (f32::from(digit_width) + pad * 1.5 + 1.).ceil();
+            numbered = Numbered {
+                markdown: true,
+                gutter: if width > gutter + pad + 48. {
+                    gutter
+                } else {
+                    0.
+                },
+                label,
+                pad,
+                end: pad,
+                balance: 0.,
+                focus: b.line_of(s.flow.head) == b.line_of(s.flow.anchor),
+            };
+            if wrap && !wide {
+                // 对齐阅览的默认页边与 52 字行长，源码大屏限制在 840px。
+                // 收窄到约 680px 时两侧外边距连续退到零，不在临界宽度重排一整屏。
+                let comfortable = reading_width(width, c.reading_margin_pct)
+                    .max(620.)
+                    .min((size * 52.).clamp(800., 840.));
+                numbered.layout(width, comfortable)
+            } else {
+                width
+            }
+        } else if pdf || reading && !grid && !structured {
             let available =
                 column_width(width, if wide { 0 } else { c.reading_margin_pct }, numbers);
             // 0% 是用户明确选择铺满；其它档位仍按舒适行长收窄。
@@ -2060,7 +2205,8 @@ impl WorkspaceWindow {
             width
         };
         let list = &tab(cx, id).flow().unwrap().list;
-        let fmt = Format {
+        let mut fmt = Format {
+            numbered,
             viewport: list.viewport_bounds(),
             still: c.reduce_motion || cx.reduce_motion(),
             limit_images: c.markdown_limit_images,
@@ -2082,8 +2228,8 @@ impl WorkspaceWindow {
             width: column,
             hanging: ((width - column) / 2. - if numbers { 40. } else { 0. }).clamp(16., 80.),
             size,
-            wrap: tab(cx, id).effective_wrap(c.source_word_wrap),
-            mono: family(&c.fonts.mono_font, "Consolas").into(),
+            wrap,
+            mono,
             reading: family(&c.fonts.reading_font, "Microsoft YaHei").into(),
             heading: family(&c.fonts.heading_font, "Microsoft YaHei UI").into(),
             t: palette,
@@ -2109,6 +2255,7 @@ impl WorkspaceWindow {
             && self.closing.is_none()
             && tab(cx, id).text().is_some_and(TextSession::editable);
         let focused = editing && w.is_window_active() && self.focus.is_focused(w);
+        fmt.numbered.focus &= focused;
         // 不为闪烁跑常驻动画。每次只预约下一次明暗切换，离开编辑或窗口失焦即停。
         let mut show_caret = focused;
         if let Some(flow) = tab_mut(cx, id).flow_mut() {
@@ -2211,7 +2358,21 @@ impl WorkspaceWindow {
         let flow = tab_mut(cx, id).flow_mut().unwrap();
         // GPUI 每帧自动布局可见项，宽度变化也会自动清空测量缓存。
         // 只在字号动画落定后更新离屏高度，避免每帧遍历整本书的 SumTree。
-        let metrics = (fmt.width, fmt.size, fmt.wrap);
+        let (left, inner) = if !reading {
+            (
+                (width - column - numbered.balance) * 0.5 + numbered.left(),
+                numbered.body(column),
+            )
+        } else {
+            ((width - column) * 0.5, column)
+        };
+        let metrics = (
+            if numbered.markdown { inner } else { fmt.width },
+            fmt.size,
+            fmt.wrap,
+        );
+        flow.text_left = left;
+        flow.text_width = inner;
         if metrics != flow.metrics
             && !flow.display_size.as_ref().is_some_and(anim::Tween::running)
             && (grid_view || !self.ui.rail.running() && !self.ui.drawer.running())
@@ -2529,8 +2690,11 @@ impl WorkspaceWindow {
                                 if !wrap {
                                     f.x = (f.x
                                         + f32::from(
-                                            (c.left() - b.left() - px(100.)).min(px(0.))
-                                                + (c.right() - b.right() + px(18.)).max(px(0.)),
+                                            (c.left() - b.left() - px(f.text_left)).min(px(0.))
+                                                + (c.right()
+                                                    - b.left()
+                                                    - px(f.text_left + f.text_width))
+                                                .max(px(0.)),
                                         ))
                                     .max(0.);
                                 }
@@ -2591,6 +2755,25 @@ impl WorkspaceWindow {
                 .absolute()
                 .inset_0(),
             );
+        let format_h = self.format_inset(id, w, cx);
+        // 外层 page 是本栏，视口才是正文。先放预算内的格式行，避免二次扣高。
+        page = page.children(self.format_bar(id, width, format_h, cx));
+        let reopen = self.format_reopen(id, cx)
+            && !viewing
+            && (self.chrome.toolbar.is_none() || self.nav.reading() != Some(id))
+            && self.pane_height(id, w, cx) >= 96.
+            && width >= 116.;
+        // 分栏边缘有时恰好在整窗中央，避开全局 68px 展开把手的实际热区。
+        let handle_right = if self.split.is_some() {
+            self.pane_left(id)
+        } else {
+            self.chrome.content.x
+        } + width
+            - 10.;
+        let center = self.chrome.title.w * 0.5;
+        let avoid = self.document_toolbar_folded(cx)
+            && handle_right > center - 34.
+            && handle_right - 84. * prefs(cx).ui_font_scale < center + 34.;
         page = page.child(
             row()
                 .relative()
@@ -2598,6 +2781,15 @@ impl WorkspaceWindow {
                 .min_h_0()
                 .w_full()
                 .child(viewport)
+                .when(reopen, |d| {
+                    d.child(
+                        self.format_handle(id, true, cx)
+                            .absolute()
+                            .right(px(rail.width + 10.))
+                            .top(px(5.))
+                            .when(avoid, |d| d.top(px(44.))),
+                    )
+                })
                 .children(selection)
                 .children(self.flow_editor(id, cx))
                 .children(self.format_panel(id, cx))
@@ -2608,13 +2800,20 @@ impl WorkspaceWindow {
         if let Some(s) = tab(cx, id).text().filter(|s| s.grid()) {
             page = page.child(grid::footer(id, s, column, size, self.app_fullscreen(), cx));
         }
-        page = page.children(self.format_bar(id, width, cx).map(|d| {
-            d.when(viewing, |d| {
-                d.relative().child(div().absolute().inset_0().occlude())
-            })
-        }));
         if self.split.is_none() && self.chrome.reader.bottom > 0. {
             let h = self.chrome.reader.bottom;
+            let (hud, full) = if let Some(s) = tab(cx, id)
+                .text()
+                .filter(|s| s.file.borrow().writing_markdown())
+            {
+                let full = chrome_layout::status_height(prefs(cx).ui_font_scale);
+                (
+                    self.markdown_status(id, s, width + rail.width, full, w, cx),
+                    full,
+                )
+            } else {
+                (self.flow_hud(id, width, cx), 55.)
+            };
             page = page.child(
                 col()
                     .relative()
@@ -2622,8 +2821,8 @@ impl WorkspaceWindow {
                     .flex_none()
                     .overflow_hidden()
                     .h(px(h))
-                    .child(self.flow_hud(id, width, cx).opacity(h / 55.))
-                    .when(!self.hud_visible(cx) || self.native_folded(id), |d| {
+                    .child(hud.opacity((h / full).min(1.)))
+                    .when(!self.hud_visible(cx), |d| {
                         d.child(div().absolute().inset_0().occlude())
                     }),
             );
@@ -2634,7 +2833,7 @@ impl WorkspaceWindow {
                 row()
                     .absolute()
                     .right_4()
-                    .top_4()
+                    .top(px(format_h + 16.))
                     .py_2()
                     .px_3()
                     .rounded_full()
@@ -2653,7 +2852,7 @@ impl WorkspaceWindow {
             .w_full()
             .when(self.chrome.drawer_width() > 0., |d| {
                 d.child(if self.drawer == tree::DRAWER {
-                    self.tree_panel(id, cx)
+                    self.tree_panel(id, w, cx)
                 } else {
                     self.flow_sidebar(id, cx)
                 })

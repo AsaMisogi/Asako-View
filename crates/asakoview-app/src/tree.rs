@@ -1,7 +1,7 @@
 //! 文件树属于标签，而不是全局文件管理器。只读一层，展开某一行才异步枚举下一级。
 //! 异步结果跟随 TabEntry 的 owner，绝不能写回另一个标签或刷新后同名的文件夹。
 use super::*;
-use gpui::{ScrollStrategy, uniform_list};
+use gpui::{InteractiveText, ScrollStrategy, StyledText, TextLayout, uniform_list};
 use std::{
     ops::Range,
     rc::Rc,
@@ -9,6 +9,10 @@ use std::{
 };
 
 pub const DRAWER: usize = 3;
+#[cfg(all(test, windows))]
+mod native_tests;
+mod resize;
+pub use resize::Resize;
 type Cx<'a> = Context<'a, WorkspaceWindow>;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 fn ticket() -> u64 {
@@ -165,6 +169,87 @@ struct Load {
 }
 
 const ROW_HEIGHT: f32 = 32.;
+/// 每行统一按最拥挤的目录预留：外边距 12、内边距 9、箭头 12、图标 16、
+/// 设根及新签各 23，还有四处间隔。文件少一个按钮，但不能因此与同层目录错位。
+fn row_spacing(width: f32, depth: usize) -> (f32, f32) {
+    let gap = ((width - 160.) / 10.).clamp(2., 6.);
+    let step = ((width - 95. - 4. * gap - 60.) / 8.).clamp(0., 14.);
+    (gap, step * depth.min(8) as f32)
+}
+
+/// 先试完整路径；放不下时只折叠连续的中间层，从当前目录向上填回最近的祖先。
+/// widths 已包含按钮内边距；每一级另有 11px 分隔箭头，折叠入口宽 24px。
+fn crumb_start(room: f32, widths: &[f32]) -> usize {
+    let last = widths.len().saturating_sub(1);
+    if last <= 1 || widths.iter().sum::<f32>() + last as f32 * 11. <= room {
+        return 1;
+    }
+    let mut free = room - widths[0] - widths[last] - 46.;
+    let mut start = last;
+    while start > 2 && free >= widths[start - 1] + 11. {
+        free -= widths[start - 1] + 11.;
+        start -= 1;
+    }
+    start
+}
+
+/// 不数字符、不找省略号：合法文件名本身就可以带「…」。只有实绘文字发生变化才提示。
+fn clipped_tip(name: &str, shown: &str, parent: Option<(&str, &str)>) -> Option<String> {
+    match parent {
+        Some((path, rendered)) if shown != name || path != rendered => {
+            Some(format!("{name}\n{path}"))
+        }
+        Some(_) => None,
+        None => (shown != name).then(|| name.to_owned()),
+    }
+}
+
+/// 搜索两行共享同一对排版句柄。GPUI 在命中真实字形并经过悬停延迟后才读取 layout，
+/// 不抢占行的按键事件，也不为每个可见项每帧构造完整提示。
+#[derive(Clone)]
+struct LabelTip {
+    entry: Rc<Entry>,
+    name: TextLayout,
+    parent: Option<(Rc<str>, TextLayout)>,
+}
+impl LabelTip {
+    /// GPUI 的延迟回调捕获的是悬停起点的布局。路径和行号在父元素；列表移动或宽度
+    /// 变化时即使同一条目仍在屏内，也要废弃旧坐标。每批可见行只生成一次角色键。
+    fn key(
+        role: &str,
+        generation: u64,
+        width: f32,
+        scroll: &gpui::UniformListScrollHandle,
+    ) -> gpui::ElementId {
+        let y = f32::from(scroll.0.borrow().base_handle.offset().y);
+        gpui::ElementId::NamedInteger(format!("{role}:{width}:{y}").into(), generation)
+    }
+
+    fn attach(self, text: StyledText, key: gpui::ElementId, enabled: bool) -> InteractiveText {
+        #[cfg(all(test, windows))]
+        native_tests::observe(&self);
+        let text = InteractiveText::new(key, text);
+        if !enabled {
+            // 不注册 builder 还会撤销 GPUI 暂存的提示和等待中的延迟任务。
+            return text;
+        }
+        text.tooltip(move |_, _, cx| {
+            let parent = self
+                .parent
+                .as_ref()
+                .map(|(p, layout)| (p.as_ref(), layout.text()));
+            let label = clipped_tip(
+                &self.entry.label,
+                &self.name.text(),
+                parent.as_ref().map(|(p, s)| (*p, s.as_str())),
+            )?;
+            #[cfg(all(test, windows))]
+            native_tests::TIP.set(Some(label.clone()));
+            Some(cx.new(|_| Tip::text(label)).into())
+        })
+    }
+}
+
 type Top = (PathBuf, f32);
 
 pub struct Tree {
@@ -1192,7 +1277,7 @@ impl WorkspaceWindow {
         self.finish_block(cx);
         self.load_at(vec![item.path.clone()], None, target, w, cx)
     }
-    fn tree_header(&self, id: TabId, tree: &Tree, cx: &Cx) -> Div {
+    fn tree_header(&self, id: TabId, tree: &Tree, width: f32, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
         let tool = |key: &'static str, symbol, hint: &'static str| {
             row()
@@ -1212,15 +1297,30 @@ impl WorkspaceWindow {
         let outside = path
             .as_ref()
             .is_some_and(|p| !file_key(p).starts_with(file_key(&tree.root)));
-        let mut heading = row().px(px(9.)).h(px(38.)).gap(px(2.)).flex_none();
-        if !outside {
+        let home = matches!(tab(cx, id).content, TabContent::Home);
+        let origin = tree
+            .anchor
+            .as_ref()
+            .filter(|a| file_key(a) != file_key(&tree.root));
+        // 固定按钮优先，先让出标题，再把按钮换到下一行。右侧始终空出分隔条。
+        let buttons = 2 + usize::from(path.is_some()) + usize::from(origin.is_some());
+        let spare = width - 18. - 28. * buttons as f32 - if home { 0. } else { 32. };
+        let mut heading = row()
+            .px(px(9.))
+            .min_h(px(38.))
+            .gap(px(2.))
+            .flex_none()
+            .when(spare < 0., |r| r.flex_wrap().py(px(4.)));
+        if !outside && spare >= 34. {
             heading = heading.child(
                 row()
                     .flex_1()
                     .min_w_0()
                     .gap(px(6.))
                     .pl_1()
-                    .child(icon("tree", 16.).text_color(t.accent))
+                    .when(spare >= 68., |r| {
+                        r.child(icon("tree", 16.).text_color(t.accent))
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1236,7 +1336,7 @@ impl WorkspaceWindow {
                     .map(smoke_ui!(app(cx).isolated(), |r| {
                         r.relative().child(self.probe_exact(smoke::TREE_LOCATE))
                     }))
-                    .when(outside, |r| {
+                    .when(outside && spare >= 34., |r| {
                         r.flex_1()
                             .min_w_0()
                             .justify_start()
@@ -1255,12 +1355,7 @@ impl WorkspaceWindow {
                     })),
             );
         }
-        if let Some(anchor) = tree
-            .anchor
-            .as_ref()
-            .filter(|a| file_key(a) != file_key(&tree.root))
-            .cloned()
-        {
+        if let Some(anchor) = origin.cloned() {
             heading = heading.child(tool("tree-origin", "home", tr("返回初始目录")).on_click(
                 cx.listener(move |this, _, w, cx| this.change_root(id, anchor.clone(), w, cx)),
             ));
@@ -1288,7 +1383,7 @@ impl WorkspaceWindow {
                     },
                 )),
             );
-        if !self.nav.home {
+        if !home {
             heading = heading.child(self.button_in(
                 anim::IconId("tree-close", "close", 0),
                 tr("收起文件树"),
@@ -1298,6 +1393,10 @@ impl WorkspaceWindow {
             ));
         }
 
+        // 当正文和垂直标签挤得连两枚按钮都放不下时，仍保留可换行的定位与关闭键。
+        if width < 92. {
+            return col().flex_none().child(heading);
+        }
         let parent = parent_dir(&tree.root).map(Path::to_owned);
         let up = row()
             .id("tree-up")
@@ -1333,20 +1432,47 @@ impl WorkspaceWindow {
             .child(up);
         let mut paths: Vec<_> = tree.root.ancestors().filter(|p| p.is_absolute()).collect();
         paths.reverse();
-        // 侧栏固定 268px。短路径尽量完整，长路径固定卷名和末级，省略号收纳所有中间级。
+        // 以当前 UI 字体整段测量；按钮的最大宽也参与装箱，长卷名不能独占整行。
         let last = paths.len().saturating_sub(1);
-        let folded = last > 2
-            || (last == 2
-                && paths
-                    .iter()
-                    .map(|p| {
-                        name(p)
-                            .chars()
-                            .map(|c| if c.is_ascii() { 7 } else { 13 })
-                            .sum::<usize>()
-                    })
-                    .sum::<usize>()
-                    > 160);
+        let room = (width - 18. - 26.).max(0.);
+        let scale = prefs(cx).ui_font_scale;
+        let font = gpui::font(ui_family(cx));
+        let labels: Vec<_> = paths.iter().map(|p| name(p)).collect();
+        let widths: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let mut font = font.clone();
+                if i == last {
+                    font.weight = FontWeight::SEMIBOLD;
+                }
+                let run = gpui::TextRun {
+                    len: label.len(),
+                    font,
+                    color: t.ink.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line =
+                    w.text_system()
+                        .shape_line(label.clone().into(), px(12. * scale), &[run], None);
+                let limit = if i == last {
+                    120.
+                } else {
+                    (room * 0.28).min(100.)
+                };
+                (f32::from(line.width).ceil() + 8. * scale).min(limit)
+            })
+            .collect();
+        // 极窄时把卷名一起收入菜单，让末级目录仍有空间，卷根自身不用折叠。
+        let fold_root = room < 110. && last > 0;
+        let start = if fold_root {
+            last
+        } else {
+            crumb_start(room, &widths)
+        };
+        let folded = fold_root || start > 1;
         let mut menu = col()
             .id("tree-ancestors")
             .mx_2()
@@ -1357,32 +1483,36 @@ impl WorkspaceWindow {
             .bg(t.chrome)
             .overflow_y_scroll();
         for (i, &path) in paths.iter().enumerate() {
-            let hidden = folded && i != 0 && i != last;
-            if i == 1 && folded {
-                crumbs = crumbs.child(icon("next", 11.)).child(
-                    row()
-                        .id("tree-more")
-                        .size(px(24.))
-                        .flex_none()
-                        .justify_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .child("…")
-                        .when(tree.ancestors_open, |r| r.bg(t.soft).text_color(t.accent))
-                        .hover(move |r| r.bg(t.chrome))
-                        .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                        .tooltip(|_, cx| cx.new(|_| Tip::text(tr("显示上层目录").into())).into())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let tree = tab_mut(cx, id).tree.as_mut().unwrap();
-                            tree.ancestors_open = !tree.ancestors_open;
-                            cx.notify();
-                        })),
-                );
+            let hidden = (fold_root || i != 0) && i < start;
+            if i == usize::from(!fold_root) && folded {
+                crumbs = crumbs
+                    .when(!fold_root, |r| r.child(icon("next", 11.)))
+                    .child(
+                        row()
+                            .id("tree-more")
+                            .size(px(24.))
+                            .flex_none()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .child("…")
+                            .when(tree.ancestors_open, |r| r.bg(t.soft).text_color(t.accent))
+                            .hover(move |r| r.bg(t.chrome))
+                            .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
+                            .tooltip(|_, cx| {
+                                cx.new(|_| Tip::text(tr("显示上层目录").into())).into()
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let tree = tab_mut(cx, id).tree.as_mut().unwrap();
+                                tree.ancestors_open = !tree.ancestors_open;
+                                cx.notify();
+                            })),
+                    );
             }
             if hidden && !tree.ancestors_open {
                 continue;
             }
-            let label = name(path);
+            let label = labels[i].clone();
             let full = path.display().to_string();
             let target = path.to_owned();
             let crumb = row()
@@ -1412,7 +1542,8 @@ impl WorkspaceWindow {
                 if i > 0 {
                     crumbs = crumbs.child(icon("next", 11.));
                 }
-                crumbs = crumbs.child(crumb.when(i != last, |r| r.max_w(px(72.)).flex_none()));
+                crumbs =
+                    crumbs.child(crumb.when(i != last, |r| r.max_w(px(widths[i])).flex_none()));
             }
         }
         col()
@@ -1509,7 +1640,16 @@ impl WorkspaceWindow {
             .as_ref()
             .is_some_and(|t| t.search.hits.iter().any(|h| h.path == path))
     }
-    fn tree_results(&self, mut body: Div, id: TabId, tree: &Tree, cx: &Cx) -> Div {
+    fn tree_tips_enabled(&self, cx: &App) -> bool {
+        self.drag.is_none()
+            && self.modal == Modal::None
+            && self.closing.is_none()
+            && self.brush.is_none()
+            && !self.frame.moving()
+            && !app(cx).blocked()
+    }
+
+    fn tree_results(&self, mut body: Div, id: TabId, tree: &Tree, width: f32, cx: &Cx) -> Div {
         let t = theme(cx);
         let s = &tree.search;
         let mut messages = Vec::new();
@@ -1546,6 +1686,8 @@ impl WorkspaceWindow {
         }
         let serial = tree.serial;
         let generation = s.generation;
+        // 140% 字号时也给两行完整行高，所有结果仍共享统一的虚拟列表项高。
+        let height = (36. * prefs(cx).ui_font_scale).ceil().max(46.);
         let list = uniform_list(
             ("tree-search", id),
             s.hits.len(),
@@ -1553,6 +1695,9 @@ impl WorkspaceWindow {
                 let tree = tab(cx, id).tree.as_ref().unwrap();
                 let s = &tree.search;
                 let q = relative_query(&tree.root, &s.query);
+                let enabled = this.tree_tips_enabled(cx);
+                let name_key = LabelTip::key("hit-name", generation, width, &s.scroll);
+                let parent_key = LabelTip::key("hit-parent", generation, width, &s.scroll);
                 range
                     .filter_map(|i| {
                         let item = s.hits.get(i)?;
@@ -1572,6 +1717,22 @@ impl WorkspaceWindow {
                             parent
                         };
                         let active = s.cursor == i || this.popup_at_tree(&path);
+                        // 两行保留各自的匹配色，延迟提示共用未经省略的原文及排版结果。
+                        let name = search_input::highlighted(
+                            item.label.clone(),
+                            q.rsplit('/').next().unwrap_or(""),
+                            t,
+                        );
+                        let folder = search_input::highlighted(
+                            parent.clone(),
+                            q.rsplit_once('/').map_or(&q, |v| v.0),
+                            t,
+                        );
+                        let tip = LabelTip {
+                            entry: item.clone(),
+                            name: name.layout().clone(),
+                            parent: Some((parent.into(), folder.layout().clone())),
+                        };
                         let valid = move |cx: &App| {
                             app(cx)
                                 .sessions
@@ -1584,38 +1745,49 @@ impl WorkspaceWindow {
                         Some(
                             row()
                                 .id(("tree-hit", i))
-                                .w(px(anim::SIDE - 1.))
-                                .h(px(46.))
-                                .gap_1()
-                                .px_2()
+                                .w_full()
+                                .h(px(height))
+                                .gap(px(4.))
+                                .px(px(8.))
                                 .cursor_pointer()
                                 .rounded_md()
                                 .when(active, |r| r.bg(t.soft))
                                 .hover(move |r| r.bg(t.chrome))
-                                .child(
-                                    icon(if dir { "open" } else { icons::path_icon(&path) }, 15.)
+                                .when(width >= 112., |r| {
+                                    r.child(
+                                        icon(
+                                            if dir { "open" } else { icons::path_icon(&path) },
+                                            15.,
+                                        )
                                         .text_color(t.muted),
-                                )
+                                    )
+                                })
                                 .child(
                                     col()
+                                        .id(Arc::<Path>::from(path.as_path()))
                                         .flex_1()
                                         .min_w_0()
-                                        .child(div().text_size(ui_size(12.)).truncate().child(
-                                            search_input::highlighted(
-                                                item.label.clone(),
-                                                q.rsplit('/').next().unwrap_or(""),
-                                                t,
-                                            ),
-                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(ui_size(12.))
+                                                .truncate()
+                                                .text_ellipsis_middle()
+                                                .child(tip.clone().attach(
+                                                    name,
+                                                    name_key.clone(),
+                                                    enabled,
+                                                )),
+                                        )
                                         .child(
                                             div()
                                                 .truncate()
+                                                .text_ellipsis_start()
                                                 .text_size(ui_size(11.))
                                                 .text_color(t.muted)
-                                                .child(search_input::highlighted(
-                                                    parent,
-                                                    q.rsplit_once('/').map_or(&q, |v| v.0),
-                                                    t,
+                                                .child(tip.attach(
+                                                    folder,
+                                                    parent_key.clone(),
+                                                    enabled,
                                                 )),
                                         ),
                                 )
@@ -1627,6 +1799,10 @@ impl WorkspaceWindow {
                                         .justify_center()
                                         .rounded_md()
                                         .hover(move |r| r.bg(t.elevated))
+                                        .tooltip(|_, cx| {
+                                            cx.new(|_| Tip::action(tr("在新标签页打开|Ctrl+单击")))
+                                                .into()
+                                        })
                                         .child(icon("plus", 14.))
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             cx.stop_propagation();
@@ -1668,41 +1844,56 @@ impl WorkspaceWindow {
         .w_full();
         body.child(list)
     }
-    pub fn tree_panel(&self, id: TabId, cx: &Cx) -> Div {
+    pub fn tree_panel(&self, id: TabId, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
-        let width = if self.nav.home {
-            anim::SIDE
+        let expanded = self.tree_width(id, cx).expanded;
+        let visible = if matches!(tab(cx, id).content, TabContent::Home) {
+            expanded as f32
         } else {
             self.chrome.drawer_width()
         };
-        let mut panel = col()
-            .w(px(width))
+        let panel = col()
+            .relative()
+            .w(px(visible))
             .h_full()
             .min_h_0()
             .overflow_hidden()
             .flex_none()
-            .bg(t.surface)
-            .border_r_1()
-            .border_color(t.line);
+            .bg(t.surface);
         let Some(tree) = tab(cx, id).tree.as_ref() else {
             return panel;
         };
-        let mut body = col()
-            .w(px(anim::SIDE))
+        // 外壳裁剪 V，内层用 D 减去边线，抽屉过渡中不反复重排文字、面包屑和虚拟列表。
+        let width = (expanded as f32 - 1.).max(0.);
+        // 剩余空间不足一枚按钮时不画半个图标；宽度恢复后仍使用原树和搜索状态。
+        if width < 48. {
+            return panel.child(self.tree_grip(id, expanded, cx));
+        }
+        let body = col()
+            .w(px(width))
             .h_full()
             .min_h_0()
             .flex_none()
-            .child(self.tree_header(id, tree, cx))
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(36.))
-                    .px(px(9.))
-                    .child(self.search_box(SearchTarget::Tree(tree.serial), cx)),
-            );
-        if !tree.search.query.is_empty() {
-            return panel.child(self.tree_results(body, id, tree, cx));
-        }
+            .child(self.tree_header(id, tree, width, w, cx))
+            .when(width >= 92., |r| {
+                r.child(
+                    row()
+                        .flex_none()
+                        .h(px(36.))
+                        .px(px(9.))
+                        .child(self.search_box(SearchTarget::Tree(tree.serial), cx)),
+                )
+            });
+        let body = if tree.search.query.is_empty() {
+            self.tree_rows(body, id, tree, width, cx)
+        } else {
+            self.tree_results(body, id, tree, width, cx)
+        };
+        panel.child(body).child(self.tree_grip(id, expanded, cx))
+    }
+
+    fn tree_rows(&self, mut body: Div, id: TabId, tree: &Tree, width: f32, cx: &Cx) -> Div {
+        let t = theme(cx);
         if let Some(message) = tree
             .message
             .clone()
@@ -1722,13 +1913,21 @@ impl WorkspaceWindow {
             tree.rows.len(),
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 let tree = tab(cx, id).tree.as_ref().unwrap();
+                let enabled = this.tree_tips_enabled(cx);
+                let name_key = LabelTip::key("file-name", tree.serial, width, &tree.scroll);
                 range
                     .filter_map(|i| {
                         let visible = tree.rows.get(i)?;
                         let item = &visible.entry;
                         let active = tree.selected_at(i) || this.popup_at_tree(&item.path);
                         let expanded = item.dir && tree.branches.contains_key(&item.key);
-                        let label = item.label.clone();
+                        let label = StyledText::new(item.label.clone());
+                        let tip = LabelTip {
+                            entry: item.clone(),
+                            name: label.layout().clone(),
+                            parent: None,
+                        };
+                        let (gap, indent) = row_spacing(width, visible.depth);
                         let symbol = if item.dir {
                             "open"
                         } else {
@@ -1737,7 +1936,7 @@ impl WorkspaceWindow {
                         let supported =
                             item.supported || extensions::renderer(&item.path, cx).is_some();
                         Some(
-                            div().h(px(ROW_HEIGHT)).px(px(6.)).child(
+                            div().w_full().h(px(ROW_HEIGHT)).px(px(6.)).child(
                                 row()
                                     .id(("file-row", i))
                                     .on_mouse_down(
@@ -1752,9 +1951,9 @@ impl WorkspaceWindow {
                                     .group("tree-row")
                                     .h(px(30.))
                                     .rounded_md()
-                                    .pr_1()
-                                    .pl(px(5. + 14. * visible.depth.min(8) as f32))
-                                    .gap(px(6.))
+                                    .pr(px(4.))
+                                    .pl(px(5. + indent))
+                                    .gap(px(gap))
                                     .text_size(ui_size(12.))
                                     .text_color(if active { t.accent } else { t.ink })
                                     .when(active, |r| {
@@ -1763,27 +1962,41 @@ impl WorkspaceWindow {
                                     .when(!supported, |r| r.text_color(t.muted).opacity(0.65))
                                     .hover(move |s| s.bg(if active { t.soft } else { t.chrome }))
                                     .active(move |s| s.bg(mix(t.line, t.accent, 0.16)))
-                                    .child(if item.dir {
-                                        div().child(
-                                            icon(if expanded { "down" } else { "next" }, 12.)
-                                                .text_color(t.muted),
-                                        )
-                                    } else {
-                                        div().w(px(12.)).flex_none()
+                                    .when(width >= 112., |r| {
+                                        r.child(if item.dir {
+                                            div().w(px(12.)).flex_none().child(
+                                                icon(if expanded { "down" } else { "next" }, 12.)
+                                                    .text_color(t.muted),
+                                            )
+                                        } else {
+                                            div().w(px(12.)).flex_none()
+                                        })
                                     })
-                                    .child(icon(symbol, 16.).text_color(if active || item.dir {
-                                        t.accent
-                                    } else {
-                                        t.muted
-                                    }))
-                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .when(width >= 132., |r| {
+                                        r.child(icon(symbol, 16.).text_color(
+                                            if active || item.dir {
+                                                t.accent
+                                            } else {
+                                                t.muted
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(Arc::<Path>::from(item.path.as_path()))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when(!item.dir, |r| r.text_ellipsis_middle())
+                                            .child(tip.attach(label, name_key.clone(), enabled)),
+                                    )
                                     .cursor_pointer()
                                     .on_click(cx.listener(
                                         move |this, e: &gpui::ClickEvent, w, cx| {
                                             this.pick_entry(id, i, e.modifiers().control, w, cx)
                                         },
                                     ))
-                                    .when(item.dir, |r| {
+                                    .when(item.dir && width >= 92., |r| {
                                         let path = item.path.clone();
                                         r.child(
                                             row()
@@ -1846,25 +2059,24 @@ impl WorkspaceWindow {
         .flex_1()
         .min_h_0()
         .w_full();
-        body = body.child(list).child(
+        body.child(list).child(
             div()
                 .px_3()
                 .py_2()
                 .text_size(ui_size(12.))
                 .text_color(t.muted)
+                .truncate()
                 .child(tr("Ctrl + 单击或 ＋  在新标签打开")),
-        );
-        panel = panel.child(body);
-        panel
+        )
     }
-    pub fn folder_body(&self, id: TabId, cx: &Cx) -> Div {
+    pub fn folder_body(&self, id: TabId, w: &Window, cx: &Cx) -> Div {
         let t = theme(cx);
         let title = tab(cx, id).title();
         row()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.tree_panel(id, cx))
+            .child(self.tree_panel(id, w, cx))
             .child(
                 col()
                     .flex_1()
@@ -1909,6 +2121,36 @@ impl WorkspaceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_rows_keep_the_label_and_recover_full_indentation() {
+        for width in [199., 225., 267., 291., 479.] {
+            let (gap, indent) = row_spacing(width, 8);
+            assert!(width - 95. - 4. * gap - indent >= 60.);
+            assert_eq!(row_spacing(width, 4).1, indent * 0.5);
+            assert_eq!(row_spacing(width, 20).1, indent);
+        }
+        assert_eq!(row_spacing(479., 1).1, 14.);
+        let crumbs = [32., 52., 58., 74., 66.];
+        assert_eq!(crumb_start(155., &crumbs), 4);
+        assert_eq!(crumb_start(245., &crumbs), 3);
+        assert_eq!(crumb_start(435., &crumbs), 1);
+    }
+
+    #[test]
+    fn tips_use_the_rendered_text_of_both_lines() {
+        let file = "电源…管理_v2.pdf";
+        let dir = "项目/资料/存档";
+        assert_eq!(clipped_tip(file, file, None), None);
+        assert_eq!(clipped_tip(file, "电…2.pdf", None).as_deref(), Some(file));
+        assert_eq!(clipped_tip(file, file, Some((dir, dir))), None);
+        for (label, parent) in [(file, "…/存档"), ("电…2.pdf", dir)] {
+            assert_eq!(
+                clipped_tip(file, label, Some((dir, parent))),
+                Some(format!("{file}\n{dir}"))
+            );
+        }
+    }
 
     // 以真实目录喂给同一条回填路径，测试可以精确控制完成顺序，不靠 sleep 模拟慢盘。
     fn finish(tree: &mut Tree, mut jobs: Vec<Load>) -> Vec<PathBuf> {

@@ -236,6 +236,10 @@ fn entries(
 impl WorkspaceWindow {
     /// 状态动作只占一个固定上限的尾槽。多个贡献折叠到一层菜单，窄窗让位于翻页和缩放。
     pub(crate) fn status_action(&self, id: TabId, cx: &Cx) -> Option<Div> {
+        self.status_slot(id, 26., cx)
+    }
+    /// Markdown 的细栏直接传入净高，其他宿主继续使用原有 26px 按钮。
+    pub(crate) fn status_slot(&self, id: TabId, height: f32, cx: &Cx) -> Option<Div> {
         if !app(cx).mods.anchors.contains_key(&Anchor::StatusTrailing)
             || self.nav.reading() != Some(id)
         {
@@ -255,7 +259,7 @@ impl WorkspaceWindow {
                 row()
                     .id(("extension-status", id))
                     .cursor_pointer()
-                    .h(px(26.))
+                    .h(px(height))
                     .max_w(px(92.))
                     .px_2()
                     .gap_1()

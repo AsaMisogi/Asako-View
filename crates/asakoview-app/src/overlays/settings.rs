@@ -927,6 +927,10 @@ impl WorkspaceWindow {
                 section(t)
                     .child(policies(tr("顶部工具栏"), c.toolbar, Cmd::Toolbar))
                     .child(divider(t))
+                    .child(setting(tr("在顶部工具栏显示 PDF 和电子书页码")).child(self.switch(
+                        live, Cmd::ToolbarCounter, c.show_toolbar_page_counter, cx,
+                    )))
+                    .child(divider(t))
                     .when(
                         self.supports(Cmd::ViewMenu, cx) || self.nav.reading().is_some(),
                         |d| d.child(policies(tr("底部阅读栏"), c.hud, Cmd::Hud)),

@@ -41,6 +41,38 @@ pub fn run(family: &gpui::SharedString, len: usize, color: Rgba) -> TextRun {
         strikethrough: None,
     }
 }
+/// Markdown 源码仍然逐字显示。语义色先走主题/用户词法槽，再以实际纸色
+/// （包括焦点行底纹）检查对比度。只改字重与墨色，不插入字形、背景盒或额外行高。
+pub(crate) fn markdown_source(
+    text: &str,
+    state: &mut HighlightState,
+    font: &gpui::SharedString,
+    t: Theme,
+    bg: Rgba,
+) -> Vec<TextRun> {
+    use TokenKind::*;
+    if text.len() > 32768 {
+        return vec![run(font, text.len(), theme::readable(t.ink, bg))];
+    }
+    let mut runs = vec![];
+    for token in state.line(SyntaxLang::Markdown, text) {
+        let color = match token.kind {
+            Markup => t.muted,
+            Heading => mix(pigment(t, Heading), t.accent, 0.54),
+            Link => mix(pigment(t, Link), t.accent, 0.32),
+            k => pigment(t, k),
+        };
+        let mut r = run(font, token.range.len(), theme::readable(color, bg));
+        if token.kind == Heading {
+            r.font.weight = FontWeight::BOLD;
+        } else if token.kind == Link {
+            r.font.weight = FontWeight::MEDIUM;
+        }
+        runs.push(r);
+    }
+    runs
+}
+
 pub fn syntax(
     text: &str,
     lang: SyntaxLang,

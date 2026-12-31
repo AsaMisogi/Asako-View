@@ -44,11 +44,6 @@ impl Fold {
     }
 }
 #[derive(Default)]
-struct BookFold {
-    folded: bool,
-    motion: Fold,
-}
-#[derive(Default)]
 struct Floating {
     near: bool,
     live: bool,
@@ -58,12 +53,38 @@ struct Floating {
 pub(crate) struct ReadingBars {
     toolbar: Fold,
     policy: Option<BarPolicy>,
-    books: HashMap<TabId, BookFold>,
+    // 只保存已收起的标签；重新展开立即移除，由 HudState 的透明度负责整栏过渡。
+    folds: HashMap<TabId, Fold>,
     // 默认扩展主页没有 TabId，用 None 表示它，绝不伪造一个文档标签。
     floating: HashMap<Option<TabId>, Floating>,
     shown: bool,
     tools: anim::Tween,
     gesture: gesture::Gesture,
+}
+
+impl TabEntry {
+    /// 固定页电子书也有 PDF 会话；不能凭 pdf().is_some() 把 PPT 或提取文字当成纸面。
+    pub(crate) fn native_book(&self) -> bool {
+        self.text()
+            .is_some_and(|s| s.file.borrow().book_index.is_some())
+    }
+    pub(crate) fn has_reader_pages(&self) -> bool {
+        self.native_book()
+            || self
+                .pdf()
+                .is_some_and(|s| matches!(s.meta.kind, DocumentKind::Pdf | DocumentKind::Epub))
+    }
+    /// 只在悬浮阅读栏返回对应的偏好叶子，源文字继续使用固定状态栏。
+    pub(crate) fn reader_pin(&self, c: &WindowPrefs) -> Option<(&'static str, bool)> {
+        if self.native_book() {
+            return Some(("ebook_hud_pinned", c.ebook_hud_pinned));
+        }
+        match self.pdf().filter(|s| !s.source.active)?.meta.kind {
+            DocumentKind::Pdf => Some(("pdf_hud_pinned", c.pdf_hud_pinned)),
+            DocumentKind::Epub => Some(("ebook_hud_pinned", c.ebook_hud_pinned)),
+            _ => None,
+        }
+    }
 }
 
 impl WorkspaceWindow {
@@ -94,39 +115,32 @@ impl WorkspaceWindow {
             && self.bars_live(cx)
             && !self.frame.tiny
     }
-    pub(crate) fn native_folded(&self, id: TabId) -> bool {
-        self.reading_bars.books.get(&id).is_some_and(|b| b.folded)
+    pub(crate) fn hud_folded(&self, id: TabId) -> bool {
+        self.reading_bars.folds.contains_key(&id)
     }
     #[cfg(all(test, windows))]
     pub(super) fn handle_shown(&self, book: Option<TabId>) -> bool {
         let bars = &self.reading_bars;
-        let fold = book.map_or(&bars.toolbar, |id| &bars.books[&id].motion);
+        let fold = book.map_or(&bars.toolbar, |id| &bars.folds[&id]);
         fold.near && fold.handle.value() > 0.
     }
-    pub(crate) fn native_progress(&self, id: TabId, target: bool, cx: &App) -> f32 {
-        self.reading_bars
-            .books
-            .get(&id)
-            .filter(|_| {
-                tab(cx, id)
-                    .text()
-                    .is_some_and(|s| s.file.borrow().book_index.is_some())
-            })
-            .map_or(1., |b| b.motion.progress(target, b.folded))
-    }
+    /// 全屏只认临时浮层，普通窗只认政策与本签折叠；输入框和鼠标不能各用一套规则。
     pub(crate) fn can_host_page(&self, id: TabId, cx: &App) -> bool {
-        (self.hud_visible(cx) || self.app_fullscreen() && self.full_bar_live(id))
-            && !self.native_folded(id)
+        if self.app_fullscreen() {
+            return self.full_bar_live(id);
+        }
+        self.hud_visible(cx) && !self.hud_folded(id) && !self.lightbox(id, cx)
     }
-    pub(super) fn fold_native(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn fold_reader(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.nav.reading()
             && !self.editing_page(id, book_position::Host::Bar)
         {
-            self.reading_bars.books.entry(id).or_default().folded = true;
+            self.hud_mut(id).cancel_bar_pulse();
+            self.reading_bars.folds.entry(id).or_default();
             cx.notify();
         }
     }
-    pub(super) fn active_tools(&self, cx: &App) -> bool {
+    pub(crate) fn active_tools(&self, cx: &App) -> bool {
         self.nav.active.map_or_else(
             || self.main_surface(cx).is_some(),
             |id| self.reader_tools(id, cx),
@@ -146,11 +160,11 @@ impl WorkspaceWindow {
     }
     fn visible_readers(&self) -> Vec<TabId> {
         self.split.as_ref().map_or_else(
-            || self.nav.active.into_iter().collect(),
+            || self.nav.reading().into_iter().collect(),
             |s| s.visible_ids().collect(),
         )
     }
-    fn net_rect(&self, id: TabId, w: &Window, cx: &App) -> Rect {
+    pub(crate) fn net_rect(&self, id: TabId, w: &Window, cx: &App) -> Rect {
         Rect {
             x: if self.split.is_some() {
                 self.pane_left(id)
@@ -226,14 +240,27 @@ impl WorkspaceWindow {
         self.reading_bars
             .toolbar
             .sample(self.toolbar_folded, enabled, frame);
-        let normal = self.hud_visible(cx);
-        self.reading_bars.books.retain(|id, b| {
-            b.motion.sample(b.folded, normal, frame);
-            self.nav.tabs.contains(id)
-                && tab(cx, *id)
-                    .text()
-                    .is_some_and(|s| s.file.borrow().book_index.is_some())
-                && (b.folded || b.motion.closed.running())
+        let normal = self.hud_visible(cx) && !self.opening.visible();
+        let prefs = self.preferences(cx);
+        self.reading_bars.folds.retain(|id, b| {
+            // 切到提取文字只暂停把手，切回纸面恢复；关闭标签才丢弃记忆。
+            if !self.nav.tabs.contains(id) {
+                return false;
+            }
+            // 标签离屏时只记折叠，不保留上次的指针位置；切回后不会凭空冒出把手。
+            if b.near {
+                let visible = self.split.as_ref().map_or_else(
+                    || self.nav.reading() == Some(*id),
+                    |s| s.visible_ids().any(|i| i == *id),
+                );
+                let entry = tab(cx, *id);
+                b.near = normal
+                    && visible
+                    && entry.reader_pin(prefs).is_some()
+                    && !entry.text().is_some_and(|s| s.reading.viewing());
+            }
+            b.handle.to(f32::from(b.near), 135, frame);
+            true
         });
         if !self.app_fullscreen() {
             return;
@@ -249,19 +276,22 @@ impl WorkspaceWindow {
             .to(f32::from(shown), if shown { 185 } else { 160 }, frame);
         self.reading_bars.floating.retain(|id, _| ids.contains(id));
         let hover = self.preferences(cx).fullscreen_bottom_bar_hover;
+        let editing_bar = self.modal == Modal::Page
+            && !active.is_some_and(|id| self.editing_page(id, book_position::Host::Toolbar));
         for id in ids {
             let f = self.reading_bars.floating.entry(id).or_default();
             // 跳页/倍率菜单和进度条抓取期间不因鼠标离开热区而撤销命中。
             let hold = active == id
-                && (matches!(
-                    self.modal,
-                    Modal::Page
-                        | Modal::Presets
-                        | Modal::Bars(_)
-                        | Modal::PictureMenu(..)
-                        | Modal::ViewMenu
-                        | Modal::EncodingMenu(_)
-                ) || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
+                && (editing_bar
+                    || matches!(
+                        self.modal,
+                        Modal::Presets
+                            | Modal::Bars(_)
+                            | Modal::PictureMenu(..)
+                            | Modal::ViewMenu
+                            | Modal::EncodingMenu(_)
+                    )
+                    || matches!(self.drag, Some(Drag::Picture(picture::Grab::Strip(..)))));
             f.near &= hover;
             f.live = (shown && active == id) || f.near || (f.live && hold);
             f.alpha
@@ -296,13 +326,11 @@ impl WorkspaceWindow {
             if self.top_handle(cx) {
                 changed |= self.reading_bars.toolbar.point(p, self.chrome.title, true);
             }
-            if !self.reading_bars.books.is_empty() && self.hud_visible(cx) {
+            if !self.reading_bars.folds.is_empty() && self.hud_visible(cx) {
                 for id in self.visible_readers() {
                     let r = self.net_rect(id, w, cx);
-                    if let Some(b) = self.reading_bars.books.get_mut(&id)
-                        && b.folded
-                    {
-                        changed |= b.motion.point(p, r, false);
+                    if let Some(b) = self.reading_bars.folds.get_mut(&id) {
+                        changed |= b.point(p, r, false);
                     }
                 }
             }
@@ -434,26 +462,29 @@ impl WorkspaceWindow {
                 ),
             );
         }
-        if self.hud_visible(cx) && !self.reading_bars.books.is_empty() {
+        if self.hud_visible(cx) && !self.reading_bars.folds.is_empty() {
             for id in self.visible_readers() {
-                if let Some(b) = self.reading_bars.books.get(&id)
-                    && b.folded
-                    && b.motion.handle.value() > 0.
+                if let Some(b) = self.reading_bars.folds.get(&id)
+                    && b.handle.value() > 0.
+                    && !self.opening.visible()
+                    && tab(cx, id).reader_pin(self.preferences(cx)).is_some()
                     && !self.lightbox(id, cx)
                 {
                     let r = self.net_rect(id, w, cx);
-                    let a = b.motion.handle.value();
+                    let a = b.handle.value();
                     out.push(
                         r.host().child(
                             self.expand_handle(id, r.w / 2., a, false, cx)
+                                .map(smoke_ui!(app(cx).isolated(), |d| d
+                                    .child(self.probe_exact(smoke::EXPAND_HUD))))
                                 .bottom(px(6. + 7. * a))
                                 .on_click(cx.listener(move |v, _, w, cx| {
                                     v.focus_pane(id, w, cx);
                                     if v.nav.reading() == Some(id)
-                                        && let Some(b) = v.reading_bars.books.get_mut(&id)
+                                        && v.reading_bars.folds.remove(&id).is_some()
                                     {
-                                        b.folded = false;
-                                        v.pulse_tab(id, cx);
+                                        // 点击把手本身就在热区，不延长一次额外的翻页计时。
+                                        v.hud_pointer(w.mouse_position(), w, cx);
                                         cx.notify();
                                     }
                                 })),

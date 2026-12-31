@@ -261,7 +261,9 @@ pub const MD_ZOOM: usize = 49;
 pub const BATCH_OUTPUT: usize = 50;
 pub const BATCH_FOLDER: usize = 51;
 pub const BRIGHTNESS: usize = 52;
-pub type Probes = Rc<[Cell<Bounds<Pixels>>; 53]>;
+pub const TOOLBAR_COUNTER: usize = 53;
+pub const EXPAND_HUD: usize = 54;
+pub type Probes = Rc<[Cell<Bounds<Pixels>>; 55]>;
 fn check_title(view: &WorkspaceWindow, w: &Window) -> anyhow::Result<()> {
     let home = view.probes[DESK].get();
     let mods = view.probes[MODS].get();
@@ -3793,60 +3795,64 @@ impl Check {
                 hover(w, cx, p);
                 click(w, cx, p);
                 ensure!(
-                    self.root.read(cx).hud_state.dismissed
-                        && app(cx).config.hud == BarPolicy::Shown,
+                    self.root.read(cx).hud_folded(id) && app(cx).config.hud == BarPolicy::Shown,
                     "收起键未命中或写坏策略"
                 );
-                hover(w, cx, p);
+                hover(w, cx, point(px(100.), px(140.)));
+                shortcut(w, cx, "pagedown");
                 self.stage = 73;
             }
             73 => {
-                if root.hud_state.opacity() != 0. {
+                if root.hud_state.opacity() != 0. || s.motion.is_some() {
                     return Ok(false);
                 }
-                ensure!(root.hud_state.dismissed, "指针未离开就重新弹出");
-                let p = root.probes[COLLAPSE].get().center();
-                hover(w, cx, point(px(100.), px(140.)));
-                ensure!(self.root.read(cx).hud_state.dismissed);
-                hover(w, cx, p);
-                ensure!(!self.root.read(cx).hud_state.dismissed);
+                ensure!(root.hud_folded(id) && s.current() == 21, "翻页打破手动收起");
+                let b = root.chrome.content.bounds();
+                hover(w, cx, point(b.left() + px(1.), b.bottom() - px(2.)));
                 self.stage = 74;
             }
             74 => {
-                if root.hud_state.opacity() != 1. {
-                    return Ok(false);
-                }
-                let p = root.probes[COLLAPSE].get().center();
-                click(w, cx, p);
-                hover(w, cx, point(px(100.), px(140.)));
-                shortcut(w, cx, "pagedown");
-                self.stage = 75;
-            }
-            75 => {
-                if s.motion.is_some() || root.hud_state.opacity() != 1. {
+                let arrow = root.probes[EXPAND_HUD].get();
+                if arrow.size.width < px(60.) {
                     return Ok(false);
                 }
                 ensure!(
-                    s.current() == 21 && !root.hud_state.dismissed,
-                    "翻页未恢复常显"
+                    root.hud_folded(id) && root.hud_state.opacity() == 0.,
+                    "重入误弹整栏"
                 );
-                self.root.update(cx, |this, cx| {
-                    this.act(Cmd::Hud(BarPolicy::Default), w, cx);
-                    this.act(Cmd::AutoHud, w, cx);
-                    this.act(Cmd::DismissHud, w, cx);
-                });
+                let p = point(
+                    arrow.center().x,
+                    root.chrome.content.bounds().bottom() - px(26.),
+                );
+                hover(w, cx, p);
+                click(w, cx, p);
+                ensure!(!self.root.read(cx).hud_folded(id));
+                self.stage = 75;
+            }
+            75 => {
+                if root.hud_state.opacity() != 1. {
+                    return Ok(false);
+                }
+                ensure!(
+                    !app(cx).config.show_hud_on_page_change,
+                    "翻页唤醒应默认关闭"
+                );
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::Hud(BarPolicy::Default), w, cx));
+                hover(w, cx, point(px(100.), px(140.)));
                 shortcut(w, cx, "pagedown");
+                self.since = Instant::now();
                 self.stage = 76;
             }
             76 => {
-                if s.motion.is_some() || root.hud_state.opacity() != 0. {
+                if s.motion.is_some() || self.since.elapsed() < Duration::from_millis(240) {
                     return Ok(false);
                 }
                 ensure!(
                     s.current() == 22
-                        && root.hud_state.dismissed
+                        && root.hud_state.opacity() == 0.
                         && app(cx).config.hud == BarPolicy::Default,
-                    "关闭唤醒后误弹"
+                    "离区后未及时退场或默认翻页误弹"
                 );
                 self.root
                     .update(cx, |this, cx| this.act(Cmd::AutoHud, w, cx));
@@ -3858,10 +3864,12 @@ impl Check {
                     return Ok(false);
                 }
                 ensure!(
-                    s.current() == 23 && !root.hud_state.dismissed,
+                    s.current() == 23 && !root.hud_folded(id),
                     "翻页未唤回默认底栏"
                 );
-                println!("开书静默、收起不改策略、移离重入、翻页开关与常显恢复 OK");
+                self.root
+                    .update(cx, |this, cx| this.act(Cmd::AutoHud, w, cx));
+                println!("开书静默、持续收起、箭头展开、离区退场和翻页开关 OK");
                 self.tool(VIEW_PATH, w, cx)?;
                 self.stage = 78;
             }
@@ -3965,7 +3973,7 @@ impl Check {
                     this.act(Cmd::Hud(BarPolicy::Shown), w, cx);
                 });
                 // 268 侧栏 + 306 纸面 + 86 缩略图轨 + 38 扩展栏。按纸面宽度判定，
-                // 避免取到动画中途的探针；低于 284 时紧凑底栏本来就没有收起键。
+                // 避免取到动画中途的探针；缩放工具让位给锁和收起两枚固定尾键。
                 w.resize(size(px(698.), px(470.)));
                 self.stage = 88;
             }
@@ -4018,7 +4026,7 @@ impl Check {
                 click(w, cx, collapse.center());
                 let after = self.root.read(cx);
                 ensure!(
-                    after.hud_state.dismissed,
+                    after.hud_folded(id),
                     "未收起底栏：{collapse:?}，弹层 {:?}，提示 {:?}，内容 {:?}",
                     after.modal,
                     after.toast.as_ref().map(|t| &t.message),
@@ -4026,10 +4034,29 @@ impl Check {
                 );
                 shortcut(w, cx, "ctrl-g");
                 ensure!(
-                    !self.root.read(cx).hud_state.dismissed
-                        && self.root.read(cx).modal == Modal::Page
+                    self.root.read(cx).hud_folded(id)
+                        && self
+                            .root
+                            .read(cx)
+                            .editing_page(id, book_position::Host::Float)
                 );
                 shortcut(w, cx, "escape");
+                draw(w, cx);
+                let counter = self.root.read(cx).probes[TOOLBAR_COUNTER].get();
+                ensure!(
+                    counter.size.width > px(30.)
+                        && counter.bottom() <= px(self.root.read(cx).header(cx))
+                );
+                hover(w, cx, counter.center());
+                click(w, cx, counter.center());
+                ensure!(
+                    self.root
+                        .read(cx)
+                        .editing_page(id, book_position::Host::Toolbar)
+                );
+                shortcut(w, cx, "escape");
+                scroll_at(w, cx, counter.center(), false, 1.);
+                ensure!(doc(cx, id).current() == 22 && self.root.read(cx).hud_folded(id));
                 self.tool(VIEW_PATH, w, cx)?;
                 self.stage = 89;
             }
@@ -4055,7 +4082,7 @@ impl Check {
                     return Ok(false);
                 }
                 println!(
-                    "视图下拉、适宽、100%、双页顺序、切页、画布隔离、缩放键、306px 胶囊与 Ctrl+G 唤回 OK"
+                    "视图下拉、适宽、100%、双页顺序、切页、画布隔离、缩放键、306px 胶囊、收起后 Ctrl+G 浮框与顶栏翻页 OK"
                 );
                 self.root.update(cx, |this, cx| {
                     this.act(Cmd::Layout(PageLayoutMode::Single), w, cx);
@@ -4555,7 +4582,7 @@ impl TextCheck {
                         .borrow()
                         .iter()
                         .any(|h| h.line.text.contains("**身体**")),
-                    "显示语法没有展开标记"
+                    "显示标记没有展开语法符号"
                 );
                 root.update(cx, |v, cx| {
                     v.format_markdown(target, text_view::formatting::Choice::Syntax, w, cx)
@@ -5131,7 +5158,24 @@ impl TextCheck {
                     root.update(cx, |v, cx| v.act(Cmd::Reading, w, cx));
                     w.refresh();
                     w.draw(cx).clear(cx);
+                    // 阅读设置新增选项后，留白滑块可能在折页下方。先滚到真实可见
+                    // 的命中区再按下，仍由原控件响应拖动、修改首选项。
+                    let scroll =
+                        root.read(cx).settings_scroll[SettingsPage::Reading as usize].clone();
                     let track = root.read(cx).probes[MARGIN].get();
+                    if !scroll.bounds().contains(&track.center()) {
+                        scroll.set_offset(
+                            scroll.offset()
+                                + point(px(0.), scroll.bounds().center().y - track.center().y),
+                        );
+                        draw(w, cx);
+                    }
+                    let track = root.read(cx).probes[MARGIN].get();
+                    ensure!(
+                        scroll.bounds().contains(&track.center()),
+                        "留白滑块不可见：{track:?} / {:?}",
+                        scroll.bounds()
+                    );
                     press(w, cx, track.center(), MouseButton::Left, 1);
                     ensure!(
                         matches!(root.read(cx).drag, Some(Drag::Margin(_))),

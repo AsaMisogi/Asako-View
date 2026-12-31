@@ -7,11 +7,64 @@ use asakoview_core::{
 };
 use pdfium_render::prelude::*;
 
+/// 源图的像素尺寸和投影到页面后一个像素占用的最大边长（点）。
+/// 位置不参与降档判断：同一页的图像缓存可被不同位置的瓦片复用。
+pub(crate) struct ImageProjection {
+    pub width: u32,
+    pub height: u32,
+    pub points_per_pixel: f64,
+}
+
+impl ImageProjection {
+    fn divisor(&self, scale: f64) -> u32 {
+        // 降档后两轴都必须至少覆盖整张图的设备投影，而不是只够覆盖当前可见小块。
+        // 例如任一轴超过 1/2 原图，就不能再丢弃一半采样点。
+        let pitch = self.points_per_pixel * scale;
+        [8, 4, 2]
+            .into_iter()
+            .find(|&d| pitch * f64::from(d) <= 1.)
+            .unwrap_or(1)
+    }
+}
+
+/// PDFium 用真实设备位图的宽高（不是 clip）决定 JPEG 降档。只要一条边
+/// 严格大于该边原始像素数的 1/(2d)，就不能同时满足下一档的两个条件。
+fn detail_device(real: Region, images: &[ImageProjection]) -> (u32, u32) {
+    let (w, h) = (real.width, real.height);
+    let (mut guard_w, mut guard_h) = (w, h);
+    for image in images {
+        let d = image.divisor(real.scale);
+        if d == 8 {
+            // 已允许最深一档，不需要再防止降档。
+            continue;
+        }
+        let min_w = image.width / (2 * d) + 1;
+        let min_h = image.height / (2 * d) + 1;
+        if w < min_w && h < min_h {
+            // 拼接页要用同一条边同时保护所有有风险的图，不能只看面积最大的那张。
+            guard_w = guard_w.max(min_w);
+            guard_h = guard_h.max(min_h);
+        }
+    }
+    // 残块不一定是正方形，比新增像素数而非单边长度。先用 u64 比较，
+    // 严格限制工作线程的单块 BGRA 暂存为 8 MiB；异常尺寸沿用原来的小设备。
+    let wide = u64::from(guard_w) * u64::from(h);
+    let tall = u64::from(w) * u64::from(guard_h);
+    if wide.min(tall) > 2 * 1024 * 1024 {
+        (w, h)
+    } else if wide <= tall {
+        (guard_w, h)
+    } else {
+        (w, guard_h)
+    }
+}
+
 pub(crate) fn render(
     page: &PdfPage<'_>,
     forms: bool,
     rotation: Rotation,
     layer: Layer,
+    images: &[ImageProjection],
     scratch: &mut Vec<u8>,
 ) -> Result<Raster> {
     let size = rotation.size(PageMetrics {
@@ -25,15 +78,6 @@ pub(crate) fn render(
     const BLEED: u32 = 16;
     let left = region.x.min(BLEED);
     let top = region.y.min(BLEED);
-    if left == 0 && top == 0 {
-        let mut bgra = vec![255; (region.width * region.height * 4) as usize];
-        paint_into(page, forms, rotation, region, &mut bgra)?;
-        return Ok(Raster {
-            width: region.width,
-            height: region.height,
-            bgra,
-        });
-    }
     let padded = Region {
         x: region.x - left,
         y: region.y - top,
@@ -41,14 +85,33 @@ pub(crate) fn render(
         height: region.height + top,
         ..region
     };
-    let needed = (padded.width * padded.height * 4) as usize;
+    let device = if !images.is_empty() && matches!(layer, Layer::Detail(_)) && !forms {
+        detail_device(padded, images)
+    } else {
+        (padded.width, padded.height)
+    };
+    // 只有真实设备与输出完全一致才可直接移交；左上首块即使没有 BLEED 也可能扩边。
+    if device == (region.width, region.height) {
+        let mut bgra = vec![255; (region.width * region.height * 4) as usize];
+        paint_into(page, forms, rotation, region, device, &mut bgra)?;
+        return Ok(Raster {
+            width: region.width,
+            height: region.height,
+            bgra,
+        });
+    }
+    // 仅高清块到这里：原始含 BLEED 至多 528²，扩边后也已经过像素上限检查。
+    // 精确预留避免 Vec 自动翻倍后让工作线程长期持有超出预算的缓冲。
+    let needed = (device.0 * device.1 * 4) as usize;
+    scratch.clear();
+    scratch.try_reserve_exact(needed)?;
     scratch.resize(needed, 255);
-    scratch.fill(255);
-    paint_into(page, forms, rotation, padded, scratch)?;
+    paint_into(page, forms, rotation, padded, device, scratch)?;
+    // 右侧扩边不在 clip 内，却实实在在占据每一行的尾部，源步长必须用设备宽。
     let stride = region.width as usize * 4;
     let mut bgra = Vec::with_capacity(stride * region.height as usize);
     for row in 0..region.height {
-        let start = (((row + top) * padded.width + left) * 4) as usize;
+        let start = (((row + top) * device.0 + left) * 4) as usize;
         bgra.extend_from_slice(&scratch[start..start + stride]);
     }
     Ok(Raster {
@@ -85,7 +148,14 @@ pub(crate) fn region(page: &PdfPage<'_>, region: Region) -> Result<Raster> {
         .iter()
         .any(|a| a.as_form_field().is_some());
     let mut bgra = vec![255; (width * height * 4) as usize];
-    paint_into(page, forms, Rotation::R0, region, &mut bgra)?;
+    paint_into(
+        page,
+        forms,
+        Rotation::R0,
+        region,
+        (width, height),
+        &mut bgra,
+    )?;
     Ok(Raster {
         width,
         height,
@@ -112,6 +182,7 @@ fn paint_into(
     forms: bool,
     rotation: Rotation,
     region: Region,
+    device: (u32, u32),
     bgra: &mut [u8],
 ) -> Result<()> {
     let Region {
@@ -166,8 +237,42 @@ fn paint_into(
             .clip(0, 0, bw, bh)
             .reset_matrix(matrix)?
     };
-    // 直接借用目标缓冲；先释放位图句柄再移交 Vec。无 as_image 或通道复制。
-    let mut bitmap = PdfBitmap::from_bytes(bw, bh, PdfBitmapFormat::BGRA, bgra)?;
+    // 只有底层位图使用扩边尺寸；矩阵、负偏移、clip 仍严格对应含 BLEED 的渲染区。
+    let mut bitmap = PdfBitmap::from_bytes(
+        device.0 as Pixels,
+        device.1 as Pixels,
+        PdfBitmapFormat::BGRA,
+        bgra,
+    )?;
     page.render_into_bitmap_with_config(&mut bitmap, &config)?;
     Ok(())
+}
+
+#[test]
+fn detail_device_obeys_projection_thresholds_and_bounds() {
+    let image = |width, height| ImageProjection {
+        width,
+        height,
+        points_per_pixel: 0.5,
+    };
+    let real = |width, height, scale| Region {
+        width,
+        height,
+        scale,
+        x: 0,
+        y: 0,
+    };
+    let portrait = [image(2240, 3360)];
+    // 两轴恰好 1/2 时可降一档，多一点就要原图；任一设备边已经够长则不扩。
+    assert_eq!(detail_device(real(528, 528, 1.), &portrait), (561, 528));
+    assert_eq!(detail_device(real(528, 528, 1.001), &portrait), (1121, 528));
+    assert_eq!(detail_device(real(561, 528, 1.), &portrait), (561, 528));
+    assert_eq!(detail_device(real(128, 128, 0.5), &portrait), (281, 128));
+    assert_eq!(detail_device(real(128, 128, 0.25), &portrait), (128, 128));
+    // 右侧窄残块扩高更省；横竖拼接不能只看第一张。极端长宽的组合不突破暂存上限。
+    assert_eq!(detail_device(real(32, 528, 2.), &portrait), (32, 1681));
+    let mixed = [image(2240, 3360), image(3000, 1600)];
+    assert_eq!(detail_device(real(528, 528, 2.), &mixed), (1501, 528));
+    let extreme = [image(10000, 1200), image(1200, 10000)];
+    assert_eq!(detail_device(real(528, 528, 2.), &extreme), (528, 528));
 }

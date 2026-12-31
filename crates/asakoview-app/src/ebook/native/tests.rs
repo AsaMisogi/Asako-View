@@ -428,6 +428,14 @@ fn reader_roundtrip() -> Result<()> {
                         let e = tab(cx, id);
                         ensure!(e.path() == Some(book.clone()));
                         ensure!(app(cx).config.recent_files == std::slice::from_ref(&book));
+                        // 同一本书切换引擎后仍读电子书锁，而非 PDF 锁；顶栏始终可跳页。
+                        if stage != 1 || installed {
+                            ensure!(
+                                e.reader_pin(v.preferences(cx))
+                                    == Some(("ebook_hud_pinned", false))
+                            );
+                            ensure!(v.toolbar_page(w.viewport_size().width.into(), cx).is_some());
+                        }
                         match stage {
                             0 | 2 => {
                                 ensure!(
@@ -472,6 +480,11 @@ fn reader_roundtrip() -> Result<()> {
                                 }
                                 if v.supports(Cmd::Mode, cx) {
                                     v.act(Cmd::Mode, w, cx);
+                                    ensure!(tab(cx, id).reader_pin(v.preferences(cx)).is_none());
+                                    ensure!(
+                                        v.toolbar_page(w.viewport_size().width.into(), cx)
+                                            .is_some()
+                                    );
                                     ensure!(
                                         tab(cx, id).zoom_factor() == 1.,
                                         "提取文字串入纸面倍率"

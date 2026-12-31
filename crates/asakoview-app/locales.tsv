@@ -404,6 +404,8 @@ Console 日志	Console 日誌	Console	ログ
 以指定编码另存为…	以指定編碼另存為…	Save with encoding…	文字コードを指定して保存…
 导出纯文本…	匯出純文字…	Export text…	テキストを書き出す…
 文件树	檔案樹	File tree	ファイルツリー
+文件树宽度	檔案樹寬度	File tree width	ファイルツリーの幅
+拖动调整宽度，双击恢复默认	拖曳調整寬度，按兩下還原預設值	Drag to resize, double-click to reset	ドラッグで幅を調整、ダブルクリックで既定の幅に戻す
 打开所在目录	開啟所在目錄	Show in Explorer	保存場所を開く
 导出用户数据备份…	匯出使用者資料備份…	Export backup…	バックアップを書き出す…
 导入用户数据备份…	匯入使用者資料備份…	Import backup…	バックアップを読み込む…
@@ -1571,7 +1573,7 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 底栏	底列	Bottom bar	下部バー
 同步	同步	Sync	同期
 上下	上下	Stack	上下
-显示语法	顯示語法	Show syntax	構文を表示
+显示标记	顯示標記	Show markup	記号を表示
 查看源码	檢視原始碼	View source	ソースを表示
 全屏放大	全螢幕放大	View full screen	全画面で表示
 同步滚动	同步捲動	Sync scrolling	スクロール同期
@@ -1588,7 +1590,23 @@ Office 表格与文稿	Office 試算表與文件	Office files	Office 文書と�
 旋转	旋轉	Rotate	回転
 拖动调整图片大小	拖曳調整圖片大小	Drag to resize image	ドラッグで画像サイズを変更
 调整预览高度，双击还原	調整預覽高度，按兩下還原	Resize preview · Double-click to reset	プレビューの高さを調整、ダブルクリックで戻す
-✓ 显示语法	✓ 顯示語法	✓ Syntax	✓ 構文を表示
+减少行数	減少列數	Remove a row	行数を減らす
+增加行数	增加列數	Add a row	行数を増やす
+减少列数	減少欄數	Remove a column	列数を減らす
+增加列数	增加欄數	Add a column	列数を増やす
+收起格式栏	收起格式列	Collapse formatting bar	書式バーを折りたたむ
+展开格式栏	展開格式列	Expand formatting bar	書式バーを展開
+一级标题	一級標題	Heading 1	見出し 1
+二级标题	二級標題	Heading 2	見出し 2
+三级标题	三級標題	Heading 3	見出し 3
+四级标题	四級標題	Heading 4	見出し 4
+五级标题	五級標題	Heading 5	見出し 5
+六级标题	六級標題	Heading 6	見出し 6
+保存中…	儲存中…	Saving…	保存中…
+保存失败 · 另存为	儲存失敗 · 另存新檔	Save failed · Save as	保存失敗 · 別名で保存
+行 {} · 列 {}	行 {} · 列 {}	Ln {} · Col {}	{} 行 · {} 列
+{} 字符	{} 字元	{} chars	{} 文字
+已选 {} · 共 {} 字符	已選 {} · 共 {} 字元	{} selected · {} chars total	{} 文字選択 · 全 {} 文字
 列	欄	Columns	列
 PDF 与看图缓存预算（各自独立）· MiB	PDF 與圖片快取預算（各自獨立）· MiB	PDF and image cache budgets (each) · MiB	PDF・画像のキャッシュ予算（個別）· MiB
 两个缓存分别使用此预算。Markdown 媒体单独管理。	兩個快取各自使用此預算。Markdown 媒體另行管理。	Each cache has its own budget. Markdown media is managed separately.	この予算は各キャッシュに個別に適用されます。Markdown メディアは別管理です。
@@ -2408,3 +2426,8 @@ Office 文件结构校验失败	Office 檔案結構驗證失敗	Office package v
 保留救援副本并退出	保留救援副本並退出	Keep recovery copy and quit	救済コピーを残して終了
 分页标注 {} 本 · 流式标注 {} 本	分頁標註 {} 本 · 流式標註 {} 本	Paginated: {} annotated books · Reflow: {} annotated books	ページ注釈 {} 冊 · リフロー注釈 {} 冊
 分页标注 {} 本 · 保留本机流式标注	分頁標註 {} 本 · 保留本機流式標註	Paginated: {} annotated books · Local reflow annotations preserved	ページ注釈 {} 冊 · 端末のリフロー注釈は維持
+在顶部工具栏显示 PDF 和电子书页码	在頂部工具列顯示 PDF 和電子書頁碼	Show PDF and e-book page numbers in the toolbar	上部ツールバーに PDF と電子書籍のページ番号を表示
+锁定 PDF 底栏	鎖定 PDF 底欄	Pin PDF reading bar	PDF の下部バーを固定
+锁定电子书底栏	鎖定電子書底欄	Pin e-book reading bar	電子書籍の下部バーを固定
+取消锁定底栏	取消鎖定底欄	Unpin reading bar	下部バーの固定を解除
+设置已指定底栏始终显示	設定已指定底欄永遠顯示	The reading bar is set to always show in Settings	設定で下部バーを常に表示するように指定されています

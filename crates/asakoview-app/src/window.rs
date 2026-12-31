@@ -438,6 +438,9 @@ pub enum Cmd {
     Toolbar(BarPolicy),
     Hud(BarPolicy),
     AutoHud,
+    PinReaderHud,
+    ToolbarCounter,
+    ToolbarGo,
     DismissHud,
     ViewMenu,
     Layout(PageLayoutMode),
@@ -596,6 +599,8 @@ fn same_popup_trigger_closes_independent_of_pointer_position() {
 #[derive(Clone, Copy)]
 pub enum Drag {
     TabWidth,
+    /// 捕获属于按下时的标签；取消只丢弃预览，绝不提交宽度。
+    TreeWidth(tree::Resize),
     Split(usize),
     Pdf(pdf_edit::Grab),
     Field(usize),
@@ -1011,7 +1016,7 @@ fn input_settings_market_keyboard() -> anyhow::Result<()> {
         .with_assets(icons::Assets)
         .run(move |cx| {
             cx.set_global(AppState::new(true));
-            cx.set_global(input::TestClipboard("文\r\nXY"));
+            cx.set_global(input::TestClipboard("文\r\nXY".into()));
             state(cx).config.reduce_motion = true;
             let open = cx.open_window(
                 WindowOptions {
@@ -2775,6 +2780,16 @@ impl WorkspaceWindow {
     }
     pub fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         use Cmd::*;
+        // 顶栏沿用 Go 的能力、焦点和模态清理；仅在挂载时选择不同的输入框宿主。
+        let toolbar_go = cmd == ToolbarGo;
+        let cmd = if toolbar_go { Go } else { cmd };
+        // 命令可以直接换抽屉或进入 F10，不要把未提交的预览带到新端点。
+        if matches!(self.drag, Some(Drag::TreeWidth(_))) {
+            self.cancel_interaction(cx);
+            if cmd == Cancel {
+                return;
+            }
+        }
         if self.cancel_tab_drag(cx) {
             cx.notify();
             if cmd == Cancel {
@@ -3677,7 +3692,7 @@ impl WorkspaceWindow {
                     }
                     self.focus_find(id, w, cx);
                 } else if cmd == Go {
-                    self.start_page(cx);
+                    self.start_page(toolbar_go, w, cx);
                 } else {
                     self.modal = Modal::Palette;
                     self.field = Field::default();
@@ -3696,9 +3711,9 @@ impl WorkspaceWindow {
                 if self
                     .nav
                     .reading()
-                    .is_some_and(|i| tab(cx, i).book_position().is_some()) =>
+                    .is_some_and(|i| tab(cx, i).reader_pin(self.preferences(cx)).is_some()) =>
             {
-                self.fold_native(cx)
+                self.fold_reader(cx)
             }
             DismissHud => self.dismiss_hud(),
             Presets => self.modal = Modal::Presets,
@@ -3744,9 +3759,10 @@ impl WorkspaceWindow {
             {
                 self.toolbar_folded = false;
             }
-            Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | Minimap | SelectionBar
-            | FreeAnchor | Seam | Gap(_) | Swap | Budget(_) | Theme(_) | FollowSystemTheme
-            | ThemeMode(_) | SetPaper(_) | Toolbar(_) | Hud(_) => {
+            Layout(_) | CoverPage | Order(_) | Scroll(_) | AutoHud | PinReaderHud
+            | ToolbarCounter | Minimap | SelectionBar | FreeAnchor | Seam | Gap(_) | Swap
+            | Budget(_) | Theme(_) | FollowSystemTheme | ThemeMode(_) | SetPaper(_)
+            | Toolbar(_) | Hud(_) => {
                 let a = state(cx);
                 let scope = a.routing.name(w);
                 let previous = a.config.clone();
@@ -3757,6 +3773,22 @@ impl WorkspaceWindow {
                         a.config.set_leaf(scope, "toolbar", v)
                     }
                     Hud(v) => a.config.set_leaf(scope, "hud", v),
+                    PinReaderHud => {
+                        // 直接写当前作用域的一片叶子，不走 Prefer 的设置弹窗。
+                        let Some((key, pinned)) = self
+                            .nav
+                            .reading()
+                            .and_then(|id| a.sessions.get(&id)?.reader_pin(c))
+                        else {
+                            return;
+                        };
+                        a.config.set_leaf(scope, key, !pinned)
+                    }
+                    ToolbarCounter => a.config.set_leaf(
+                        scope,
+                        "show_toolbar_page_counter",
+                        !c.show_toolbar_page_counter,
+                    ),
                     AutoHud => a.config.set_leaf(
                         scope,
                         "show_hud_on_page_change",
@@ -3865,9 +3897,8 @@ impl WorkspaceWindow {
                             && let Some(str) = text.selection(sel.range.clone())
                             && !str.is_empty()
                         {
-                            state(cx).next_copy();
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(str));
-                            edit(cx, id).selection.clear();
+                            input::copy_text(cx, str);
+                            // 复制只读选区，保留文字范围和行框，供紧接着的划线或备注使用。
                             self.notify(tr("已复制选中文字"), cx);
                         }
                         return;
@@ -3926,7 +3957,15 @@ impl WorkspaceWindow {
                 self.manual_zoom(id, cx);
             }
             self.zoom_feedback(id, cx);
-        } else if matches!(cmd, Hud(_) | Go) {
+        } else if matches!(cmd, Hud(_))
+            || (cmd == Go
+                && !toolbar_go
+                && self
+                    .nav
+                    .reading()
+                    .is_some_and(|id| tab(cx, id).reader_pin(self.preferences(cx)).is_none()))
+        {
+            // 阅读栏输入框自身就是常显条件；关闭时按指针位置退场，不能残留 Go 的计时器。
             self.pulse_hud(cx);
         }
         cx.notify();
@@ -3961,6 +4000,13 @@ impl WorkspaceWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 搜索框仍有焦点时，第一次 Esc 只撤销调宽，不清空查询或放弃输入法组词。
+        if e.keystroke.key == "escape" && matches!(self.drag, Some(Drag::TreeWidth(_))) {
+            self.cancel_interaction(cx);
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if app(cx).blocked() {
             return;
         }
@@ -4396,6 +4442,7 @@ fn search_terms_stay_one_parameter() {
 impl Render for WorkspaceWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.validate_rail_drag(cx);
+        self.validate_tree_resize(cx);
         if self
             .nav
             .reading()
@@ -4469,7 +4516,6 @@ impl Render for WorkspaceWindow {
             }
         }
         self.reconcile_view_modes(w, cx);
-        self.validate_page(cx);
         self.animate_ui(&mut frame, cx);
         if !self.settings_only {
             if !app(cx)
@@ -4482,6 +4528,7 @@ impl Render for WorkspaceWindow {
             self.sample_picture_bar(&mut frame, cx);
             self.sync_fullscreen(w, cx);
             self.sample_reading_bars(&mut frame, cx);
+            self.sample_format_bars(&mut frame, cx);
             self.arrange_chrome(w, cx);
             #[cfg(windows)]
             frame::reset_title_buttons(w);
@@ -4492,6 +4539,7 @@ impl Render for WorkspaceWindow {
                 split.sample_rails(&mut frame, cx);
             }
         }
+        self.validate_page(w, cx);
         // 先采样浮条，再让 HTML 和扩展子窗使用本帧的同一顶边。
         let fullscreen_overlay = self.fullscreen_overlay(&mut frame, cx);
         self.sync_photo_map(cx);
@@ -4520,6 +4568,7 @@ impl Render for WorkspaceWindow {
                 cx.notify();
             }))
             // 捕获先清空表格焦点，只有真正命中的单元格会在冒泡阶段重新取得它。
+            // 树分隔条用 occlude 隔开根命中框；此处须沿用按命中捕获，不能改成全窗裸监听。
             .capture_any_mouse_down(cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
                 this.capture_reading_press(e, cx);
                 this.outside_search(e.position, w, cx);
@@ -4648,21 +4697,6 @@ impl Render for WorkspaceWindow {
             self.sync_documents(w, cx);
             let (main_view, side_view) = self.render_extensions(w, cx);
             let host = self.chrome.pane_host;
-            if let Some(b) = self.chrome.toolbar {
-                root = root.child(
-                    b.host()
-                        .child(
-                            self.toolbar(w, cx)
-                                .absolute()
-                                .bottom_0()
-                                .opacity((b.h / 42.).min(1.)),
-                        )
-                        .when(
-                            !self.bars_live(cx) || self.toolbar_progress(true, cx) == 0.,
-                            |d| d.child(div().absolute().inset_0().occlude()),
-                        ),
-                );
-            }
             if let Some(preview) = self.book_preview(cx) {
                 root = root.child(host.host().child(preview));
             } else if self.split.is_some() {
@@ -4707,6 +4741,11 @@ impl Render for WorkspaceWindow {
                     }
                 } else if tab(cx, id).flow().is_some() {
                     root = root.child(host.host().child(self.flow_body(id, w, cx, &mut frame)));
+                    if let Some(bar) = self.floating_book_hud(id, w, &mut frame, cx) {
+                        root = root.child(bar.when(!self.hud_interactive(id, cx), |r| {
+                            r.child(div().absolute().inset_0().occlude())
+                        }));
+                    }
                 } else {
                     let mut body = row().flex_1().min_h_0().w_full();
                     let width = self.chrome.drawer_width();
@@ -4745,7 +4784,7 @@ impl Render for WorkspaceWindow {
                                 .overflow_hidden()
                                 .child(
                                     (if self.drawer == tree::DRAWER {
-                                        self.tree_panel(id, cx)
+                                        self.tree_panel(id, w, cx)
                                     } else {
                                         self.sidebar(id, &v, cx)
                                     })
@@ -4795,12 +4834,28 @@ impl Render for WorkspaceWindow {
                 root = root.child(
                     host.host().child(
                         (if let Some(id) = self.folder_home(cx) {
-                            self.folder_body(id, cx)
+                            self.folder_body(id, w, cx)
                         } else {
                             self.welcome(w, cx)
                         })
                         .on_mouse_down(MouseButton::Right, cx.listener(Self::bar_menu)),
                     ),
+                );
+            }
+            // 纸面（包括拖动插值）和流式书先写入本帧页码，顶部尾槽再取值；不额外推进视口。
+            if let Some(b) = self.chrome.toolbar {
+                root = root.child(
+                    b.host()
+                        .child(
+                            self.toolbar(w, cx)
+                                .absolute()
+                                .bottom_0()
+                                .opacity((b.h / 42.).min(1.)),
+                        )
+                        .when(
+                            !self.bars_live(cx) || self.toolbar_progress(true, cx) == 0.,
+                            |d| d.child(div().absolute().inset_0().occlude()),
+                        ),
                 );
             }
             // 单栏、左右或上下分栏共用一条手绘工具栏。只跟随活动文档，窄栏也保留全部色格。
@@ -4841,6 +4896,7 @@ impl Render for WorkspaceWindow {
             root = root.children(self.pdf_notice(cx));
             root = root.children(self.tab_feedback(cx));
             root = root.children(self.drop_preview(w, cx));
+            root = root.children(self.tree_preview_line(cx));
         }
         if self.modal == Modal::None
             && let Some(bar) = self.output_bar(cx)

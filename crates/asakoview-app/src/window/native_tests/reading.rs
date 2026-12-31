@@ -318,8 +318,14 @@ fn reading_book_folds() -> Result<()> {
         };
         let a = open(cx)?;
         show(reader, cx).await?;
+        let rect = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
+        move_to(
+            reader,
+            cx,
+            point(rect.left() + px(1.), rect.bottom() - px(2.)),
+        )?;
         until(reader, cx, "原生书", |v, _, _| {
-            v.chrome.reader.bottom == 55. && POS.with_borrow(|m| m.contains_key(&a))
+            v.chrome.reader.bottom == 0. && POS.with_borrow(|m| m.contains_key(&a))
         })
         .await?;
         let fold = |cx: &mut Async, id| -> Result<()> {
@@ -329,7 +335,7 @@ fn reading_book_folds() -> Result<()> {
                 POS.with_borrow(|m| m.get(&id).copied())
                     .context("底栏收起按钮")?,
             )?;
-            ensure!(reader.update(cx, |v, _, _| v.native_folded(id))?, "未锁定");
+            ensure!(reader.update(cx, |v, _, _| v.hud_folded(id))?, "未锁定");
             Ok(())
         };
         fold(cx, a)?;
@@ -346,7 +352,7 @@ fn reading_book_folds() -> Result<()> {
         );
         key(reader, cx, "escape")?;
         for start in [r.left() + px(1.), r.right() - px(1.), r.center().x] {
-            if !reader.update(cx, |v, _, _| v.native_folded(a))? {
+            if !reader.update(cx, |v, _, _| v.hud_folded(a))? {
                 fold(cx, a)?;
             }
             move_to(reader, cx, r.center())?;
@@ -359,7 +365,9 @@ fn reading_book_folds() -> Result<()> {
             move_to(reader, cx, point(r.center().x, r.bottom() - px(80.)))?;
             ensure!(reader.update(cx, |v, _, _| v.handle_shown(Some(a)))?);
             tap(reader, cx, point(r.center().x, r.bottom() - px(26.)))?;
-            ensure!(reader.update(cx, |v, _, _| v.chrome.reader.bottom == 55.)?);
+            ensure!(reader.update(cx, |v, _, cx| v.chrome.reader.bottom == 0.
+                && v.chrome.content.bounds() == rect
+                && v.hud_interactive(a, cx))?);
         }
         let b = open(cx)?;
         reader.update(cx, |v, w, cx| v.insert_column(b, 1, false, w, cx))?;
@@ -385,8 +393,7 @@ fn reading_book_folds() -> Result<()> {
         fold(cx, a)?;
         ensure!(
             pane(cx, a)? == before
-                && reader.update(cx, |v, _, _| !v.native_folded(b)
-                    && v.nav.reading() == Some(a))?
+                && reader.update(cx, |v, _, _| !v.hud_folded(b) && v.nav.reading() == Some(a))?
         );
         reader.update(cx, |v, w, cx| v.focus_pane(b, w, cx))?;
         key(reader, cx, "ctrl-shift-f11")?;
@@ -425,11 +432,11 @@ fn reading_book_folds() -> Result<()> {
         .await?;
         key(reader, cx, "escape")?;
         mode(reader, cx, false).await?;
-        ensure!(reader.update(cx, |v, _, _| v.native_folded(a) && !v.native_folded(b))?);
+        ensure!(reader.update(cx, |v, _, _| v.hud_folded(a) && !v.hud_folded(b))?);
         let area = net(cx, a)?;
         move_to(reader, cx, point(area.center().x, area.bottom() - px(1.)))?;
         tap(reader, cx, point(area.center().x, area.bottom() - px(26.)))?;
-        ensure!(reader.update(cx, |v, _, _| !v.native_folded(a))?);
+        ensure!(reader.update(cx, |v, _, _| !v.hud_folded(a))?);
         reader.update(cx, |v, _, cx| {
             ensure!(v.nav.reading() == Some(a));
             let f = tab_mut(cx, a).flow_mut().unwrap();
@@ -694,6 +701,223 @@ fn reading_text_gestures() -> Result<()> {
             v.tools_visible() && v.chrome.title.h == 0.
         })
         .await?;
+        Ok(())
+    })
+}
+
+/// 用真实窗口验证布局和点击：不模拟菜单状态、不把同一个高度公式当断言。
+#[test]
+#[ignore = "Windows GPUI：Markdown 格式栏、状态行、列表输入、跨栏焦点"]
+fn markdown_writing_chrome() -> Result<()> {
+    run(async |reader, cx| {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("雨后散步.md");
+        let body = "## 雨后的街道\n\n从巷口往南走，石阶刚刚被雨水洗过。树梢的叶子把最后几滴雨送进青色的伞面，街边那间小店才拉开卷帘门。沿着石板路继续向前，过了桥，就能看见旧书店的灯光。\n\n> 风把一页书翻到了春天。\n\n- [x] 整理照片\n- [ ] 写完序言\n\n### 沿河走\n\n试试 **加粗**、`inline code` 和 [链接](https://example.org)。\n\n```text\n- literal\n```\n";
+        std::fs::write(&path, body)?;
+        let file = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let (id, handle) = reader.update(cx, |v, w, cx| {
+            v.add_text(file.clone(), true, false, None, w, cx);
+            (v.nav.reading().unwrap(), w.window_handle())
+        })?;
+        show(reader, cx).await?;
+        reader.update(cx, |_, w, _| w.resize(size(px(1160.), px(770.))))?;
+        until(reader, cx, "写作宽窗", |v, w, _| {
+            v.chrome.title.w == f32::from(w.viewport_size().width) && v.chrome.title.w >= 960.
+        })
+        .await?;
+        let paint = |cx: &mut Async| {
+            handle.update(cx, |_, w, cx| {
+                draw(w, cx);
+                draw(w, cx)
+            })
+        };
+        let viewport =
+            |cx: &mut Async| cx.update(|cx| tab(cx, id).flow().unwrap().list.viewport_bounds());
+        paint(cx)?;
+        let chrome = reader.update(cx, |v, _, _| v.chrome)?;
+        ensure!(chrome.reader.top == 34. && chrome.reader.bottom == 26.);
+        let view = viewport(cx);
+        ensure!(
+            view == chrome.reader.actual.bounds(),
+            "列表实际框 {view:?} / {:?}",
+            chrome.reader.actual
+        );
+        let bold = POS
+            .with_borrow(|m| m.get(&id).copied())
+            .context("未绘制 Markdown 格式条")?;
+        tap(reader, cx, bold - point(px(55.), px(0.)))?;
+        ensure!(
+            reader.update(cx, |v, _, cx| v.format_panel(id, cx).is_some())?,
+            "标题菜单"
+        );
+        key(reader, cx, "escape")?;
+        ensure!(reader.update(cx, |v, _, cx| v.format_panel(id, cx).is_none())?);
+        let encoding = reader.update(cx, |v, _, _| v.encoding_anchor.get())?;
+        ensure!(encoding.top() >= view.bottom() && encoding.size.width > px(50.));
+        tap(reader, cx, encoding.center())?;
+        ensure!(reader.update(cx, |v, _, _| v.modal
+            == Modal::EncodingMenu(EncodingMode::Convert))?);
+        key(reader, cx, "escape")?;
+        tap(
+            reader,
+            cx,
+            point(encoding.right() + px(24.), encoding.center().y),
+        )?;
+        ensure!(reader.update(cx, |v, _, _| v.modal == Modal::Presets)?);
+        key(reader, cx, "escape")?;
+        key(reader, cx, "ctrl-e")?;
+        paint(cx)?;
+        let (left, inner) = cx.update(|cx| {
+            let f = tab(cx, id).flow().unwrap();
+            (f.text_left, f.text_width)
+        });
+        ensure!(
+            inner <= 840. && (left * 2. + inner - f32::from(view.size.width)).abs() <= 1.,
+            "写作列应居中 {left}+{inner} / {view:?}"
+        );
+        key(reader, cx, "alt-z")?;
+        paint(cx)?;
+        ensure!(
+            cx.update(|cx| tab(cx, id).flow().unwrap().text_width > inner),
+            "关闭换行应铺开"
+        );
+        key(reader, cx, "alt-z")?;
+        reader.update(cx, |v, w, cx| v.act(Cmd::Fit(true), w, cx))?;
+        paint(cx)?;
+        ensure!(
+            cx.update(|cx| tab(cx, id).flow().unwrap().text_width > inner),
+            "适宽应铺开"
+        );
+        reader.update(cx, |v, w, cx| v.act(Cmd::Zoom(1.), w, cx))?;
+        let literal = body.find("- literal").unwrap() + "- literal".len();
+        let task = body.find("整理照片").unwrap() + "整理照片".len();
+        let locate = |cx: &mut Async, n| {
+            cx.update(|cx| tab_mut(cx, id).flow_mut().unwrap().move_to(n, false))
+        };
+        locate(cx, task);
+        paint(cx)?;
+        // 顶栏最右箭头只折叠当前标签，输入与撤销均不能将它重新展开。
+        tap(
+            reader,
+            cx,
+            point(view.right() - px(25.), view.top() - px(17.)),
+        )?;
+        let folded = viewport(cx);
+        ensure!(
+            folded.top() == view.top() - px(34.) && folded.bottom() == view.bottom(),
+            "折叠 {folded:?}"
+        );
+        key(reader, cx, "enter")?;
+        ensure!(file.borrow().buf.text()[task..].starts_with("\n- [ ] "));
+        key(reader, cx, "enter")?;
+        ensure!(file.borrow().buf.text()[task..].starts_with("\n\n- [ ] 写完序言"));
+        key(reader, cx, "ctrl-z")?;
+        key(reader, cx, "ctrl-z")?;
+        ensure!(file.borrow().buf.text() == body);
+        for (n, k) in [(task, "shift-enter"), (literal, "enter")] {
+            locate(cx, n);
+            key(reader, cx, k)?;
+            ensure!(file.borrow().buf.text()[n..].starts_with("\n\n"));
+            key(reader, cx, "ctrl-z")?;
+        }
+        key(reader, cx, "ctrl-b")?;
+        ensure!(file.borrow().buf.text().contains("****"));
+        key(reader, cx, "ctrl-z")?;
+        paint(cx)?;
+        ensure!(viewport(cx) == folded && !file.borrow().is_dirty());
+        let bar = chrome.toolbar.context("主栏")?.bounds();
+        tap(reader, cx, point(bar.right() - px(86.), bar.center().y))?;
+        ensure!(viewport(cx) == view, "主栏恢复格式条");
+        key(reader, cx, "f11")?;
+        paint(cx)?;
+        ensure!(reader.update(cx, |v, _, _| v.chrome.reader.top == 0.
+            && v.chrome.reader.bottom == 0.)?);
+        key(reader, cx, "f11")?;
+        paint(cx)?;
+        ensure!(viewport(cx) == view);
+        key(reader, cx, "f10")?;
+        until(reader, cx, "进入纯内容", |v, _, _| {
+            v.frame.bare
+                && !v.frame.moving()
+                && v.chrome.reader.top == 0.
+                && v.chrome.reader.bottom == 0.
+        })
+        .await?;
+        key(reader, cx, "f10")?;
+        until(reader, cx, "恢复格式条", |v, _, _| {
+            !v.frame.bare
+                && !v.frame.moving()
+                && v.chrome.reader.top == 34.
+                && v.chrome.reader.bottom == 26.
+        })
+        .await?;
+        paint(cx)?;
+        let view = viewport(cx);
+        // 主栏也单独收起时，点击靠右的正文把手，不借用主栏中央热区。
+        tap(
+            reader,
+            cx,
+            point(view.right() - px(25.), view.top() - px(17.)),
+        )?;
+        fold_top(reader, cx)?;
+        let b = viewport(cx);
+        tap(reader, cx, point(b.right() - px(44.), b.top() + px(16.)))?;
+        ensure!(viewport(cx).top() == b.top() + px(34.));
+        reader.update(cx, |v, _, cx| {
+            v.toolbar_folded = false;
+            cx.notify();
+        })?;
+        paint(cx)?;
+        // 验证界面最大缩放时，两行实际高度与预算相符，编码按钮仍在净高内。
+        key(reader, cx, "ctrl-e")?;
+        reader.update(cx, |_, _, cx| {
+            state(cx).config.ui_font_scale = 1.4;
+            choose_mode(&mut state(cx).config, None, Some(true)).unwrap();
+            cx.notify();
+        })?;
+        paint(cx)?;
+        let enlarged = reader.update(cx, |v, _, _| v.chrome)?;
+        ensure!(enlarged.reader.top >= 42. && enlarged.reader.bottom >= 34.);
+        let anchor = reader.update(cx, |v, _, _| v.encoding_anchor.get())?;
+        ensure!(
+            anchor.top() >= viewport(cx).bottom() && anchor.bottom() <= px(enlarged.spec.height)
+        );
+        ensure!(viewport(cx) == enlarged.reader.actual.bounds());
+        key(reader, cx, "ctrl-e")?;
+        reader.update(cx, |_, _, cx| {
+            state(cx).config.ui_font_scale = 1.;
+            cx.notify();
+        })?;
+        paint(cx)?;
+        let path = dir.path().join("对照.txt");
+        std::fs::write(&path, "对照文本")?;
+        let other = Rc::new(RefCell::new(TextFile::load(Some(path))?));
+        let txt = reader.update(cx, |v, w, cx| {
+            v.add_text(other, true, false, None, w, cx);
+            let txt = v.nav.reading().unwrap();
+            v.insert_column(id, 1, false, w, cx);
+            v.focus_pane(txt, w, cx);
+            txt
+        })?;
+        paint(cx)?;
+        let first = viewport(cx);
+        let plain = cx.update(|cx| tab(cx, txt).flow().unwrap().list.viewport_bounds());
+        ensure!(first.top() == plain.top() + px(34.) && first.bottom() == plain.bottom());
+        // 非活动栏点击格式键：焦点转移后，命令仍须落到原来那份 Markdown。
+        let start = body.find("雨后").unwrap();
+        cx.update(|cx| {
+            let flow = tab_mut(cx, id).flow_mut().unwrap();
+            flow.move_to(start, false);
+            flow.move_to(start + "雨后".len(), true);
+        });
+        paint(cx)?;
+        // H 后的 B 是第二个命令，使用与分栏宽度匹配的实绘按钮探针。
+        let bold = POS
+            .with_borrow(|m| m.get(&id).copied())
+            .context("粗体按钮未绘制")?;
+        tap(reader, cx, bold)?;
+        ensure!(reader.update(cx, |v, _, _| v.nav.reading() == Some(id))? && viewport(cx) == first);
+        ensure!(file.borrow().buf.text().contains("**雨后**"));
         Ok(())
     })
 }

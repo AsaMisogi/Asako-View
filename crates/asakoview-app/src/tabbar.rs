@@ -203,6 +203,7 @@ impl WorkspaceWindow {
             }
             Some(
                 Drag::MarkdownMedia(_)
+                | Drag::TreeWidth(_)
                 | Drag::Grid(_)
                 | Drag::Pdf(_)
                 | Drag::Field(_)
@@ -355,10 +356,13 @@ impl WorkspaceWindow {
             .drag
             .is_some_and(|d| !matches!(d, Drag::Tab(t) if !t.started))
             || self.picture_editor_dragging(cx);
+        let resizing_tree = matches!(self.drag, Some(Drag::TreeWidth(_)));
         gpui::canvas(
             |_, _, _| (),
             move |_, _, w, _| {
-                if grabbing {
+                if resizing_tree {
+                    w.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                } else if grabbing {
                     w.set_window_cursor_style(CursorStyle::ClosedHand);
                 }
                 let gesture = entity.clone();
@@ -394,12 +398,19 @@ impl WorkspaceWindow {
                             return;
                         }
                         this.validate_rail_drag(cx);
+                        this.validate_tree_resize(cx);
                         let Some(drag) = this.drag else { return };
                         if e.pressed_button != Some(this.drag_button) {
                             return;
                         }
                         let p = e.position;
                         match drag {
+                            Drag::TreeWidth(g) => {
+                                // 跳过常规拖动末尾的无条件 notify，重复像素不重排窗口。
+                                this.resize_tree(g, p.x, false, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             Drag::Split(index) => {
                                 if let Some(split) = &mut this.split {
                                     split.resize_at(index, e.position);
@@ -479,9 +490,15 @@ impl WorkspaceWindow {
                             return;
                         }
                         this.validate_rail_drag(cx);
+                        this.validate_tree_resize(cx);
                         let Some(drag) = this.drag.take() else {
                             return;
                         };
+                        if let Drag::TreeWidth(g) = drag {
+                            this.resize_tree(g, e.position.x, true, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Drag::Pdf(_) = drag {
                             this.finish_pdf_drag(cx);
                         }

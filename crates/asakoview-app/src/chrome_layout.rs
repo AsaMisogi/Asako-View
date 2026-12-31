@@ -81,6 +81,8 @@ pub(crate) struct ChromeSpec {
     left: bool,
     side: f32,
     side_left: bool,
+    /// 文件树内层始终按展开端点排版；只有下面的 drawer（外层占位）参与动画采样。
+    pub tree: TreeWidth,
     drawer: f32,
     rail: f32,
     find: f32,
@@ -91,7 +93,55 @@ pub(crate) struct ChromeSpec {
     film_gap: f32,
     layers: f32,
 }
+
+/// cap 可以低于磁盘下限。这里和指针预览都以整逻辑像素为单位，不能向上取整侵占正文。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeWidth {
+    pub expanded: u16,
+    pub cap: u16,
+}
+impl TreeWidth {
+    pub fn fit(requested: u16, available: f32, slim: f32) -> Self {
+        let cap = (available - 220. - slim)
+            .floor()
+            .clamp(0., config::TREE_WIDTH_MAX as f32) as u16;
+        Self {
+            expanded: requested.max(config::TREE_WIDTH_MIN).min(cap),
+            cap,
+        }
+    }
+}
+
 impl ChromeSpec {
+    /// 先按固定参考端点给扩展定预算，再排文件树，最后让导航轨按余量折叠。
+    /// 左右停靠只改变切分方向。预览和偏好都不能参与扩展预算，否则拖动会推回分隔条。
+    fn allocate_sides(
+        &mut self,
+        requested_side: f32,
+        kind: Option<RailKind>,
+        progress: f32,
+        tree: Option<u16>,
+        open: f32,
+    ) -> f32 {
+        let host = (self.width - self.tab - self.launcher).max(1.);
+        let reference = tree.map_or(self.drawer, |_| config::TREE_WIDTH_DEFAULT as f32);
+        let rail = kind.map_or(0., |k| k.width(host - reference, progress));
+        let limit = (host - reference - rail - 260.).max(host * 0.32);
+        self.side = requested_side.min(limit);
+        if let Some(requested) = tree {
+            let slim = kind.map_or(0., |_| rail::width(0.));
+            // 极窄时先让扩展和图片图层让出一个最小树宽。图层只在图片上出现，与轨道互斥。
+            let extra = (host - 220. - slim - config::TREE_WIDTH_MIN as f32).max(0.);
+            self.side = self.side.min(extra);
+            self.layers = self.layers.min((extra - self.side).max(0.));
+            self.tree = TreeWidth::fit(requested, host - self.side - self.layers, slim);
+            self.drawer = self.tree.expanded as f32 * open;
+        }
+        let outer = host - self.side - self.drawer;
+        self.rail = kind.map_or(0., |k| k.width(outer, progress));
+        outer - self.rail
+    }
+
     /// 从完整策略裁出本帧占位。窗口过渡使用已经解过窄窗限制的端点，
     /// 不在途中反复跨越查找栏、动图双行等断点。
     pub fn sampled(mut self, width: f32, height: f32, open: f32) -> Self {
@@ -254,6 +304,29 @@ pub(crate) struct PaneRail {
     pub mini: bool,
 }
 
+/// 主栏、格式栏、状态栏使用各自的高度；这里只定义 Markdown 两行的共同量尺。
+/// UI 放大时留足按钮行高，缩小时仍有稳定命中范围。
+pub(crate) fn format_height(scale: f32) -> f32 {
+    (26. * scale + 8.).ceil().max(34.)
+}
+pub(crate) fn status_height(scale: f32) -> f32 {
+    (22. * scale + 4.).ceil().max(26.)
+}
+
+impl TextSession {
+    pub(crate) fn format_span(&self, scale: f32, bars: f32, target: bool) -> f32 {
+        let f = self.file.borrow();
+        if !f.writing_markdown() || f.preview.md.is_none() {
+            return 0.;
+        }
+        let open = if target {
+            f32::from(!self.format_folded)
+        } else {
+            self.format_open.value()
+        };
+        format_height(scale) * bars * open
+    }
+}
 impl WorkspaceWindow {
     /// 分栏的 pane_host 未扣任何轨道；单栏由 ChromeSpec 扣过，只取结果，绝不再减一次。
     pub(crate) fn pane_rail(&self, id: TabId, w: &Window, cx: &App) -> PaneRail {
@@ -334,27 +407,26 @@ impl WorkspaceWindow {
         } else {
             0.
         };
-        let drawer = single
-            .filter(|&i| {
-                tab(cx, i)
-                    .picture()
-                    .is_none_or(|p| !p.editor.active() && !p.online())
-            })
-            .map_or(0., |_| {
-                if target {
-                    anim::SIDE * f32::from(self.side && !self.clean)
-                } else {
-                    self.sidebar_width()
-                }
-            });
-        let host = (width - tab_width - launcher).max(1.);
+        let drawer_tab = single.filter(|&i| {
+            tab(cx, i)
+                .picture()
+                .is_none_or(|p| !p.editor.active() && !p.online())
+        });
+        let open = if target {
+            f32::from(self.side && !self.clean)
+        } else {
+            self.ui.drawer.value()
+        };
+        // 切回图片时 drawer 下标仍可能指向上一本书的目录，按实际显示内容分流。
+        let tree = drawer_tab
+            .filter(|_| open > 0. && self.tree_visible(cx))
+            .map(|id| self.requested_tree_width(id, target, cx));
         let progress = if target {
             f32::from(c.minimap_rail)
         } else {
             self.ui.rail.value()
         };
         let kind = reader.and_then(|id| RailKind::of(tab(cx, id)));
-        let rail = kind.map_or(0., |k| k.width(host - drawer, progress));
         let view = self
             .extensions
             .side
@@ -362,24 +434,10 @@ impl WorkspaceWindow {
             .filter(|_| !self.clean && !self.opening.visible() && !immersive)
             .and_then(|k| app(cx).mods.catalog.view(k))
             .map(|(_, _, v)| v);
-        let limit = (host - drawer - rail - 260.).max(host * 0.32);
-        let side = view
-            .map_or(0., |v| {
-                v.width
-                    .map_or_else(|| (width * 0.38).clamp(272., 408.), f32::from)
-            })
-            .min(limit);
-        let rail = kind.map_or(0., |k| k.width(host - side - drawer, progress));
-        let available = host - side - drawer - rail;
-        let find = if available >= 565.
-            && reader
-                .and_then(|i| tab(cx, i).find())
-                .is_some_and(|p| p.expanded)
-        {
-            (available * 0.31).clamp(270., 322.)
-        } else {
-            0.
-        };
+        let side = view.map_or(0., |v| {
+            v.width
+                .map_or_else(|| (width * 0.38).clamp(272., 408.), f32::from)
+        });
         let mut spec = ChromeSpec {
             width,
             height,
@@ -393,11 +451,19 @@ impl WorkspaceWindow {
             },
             launcher,
             left: c.extension_bar_side == config::DockSide::Left,
-            side,
             side_left: view.is_some_and(|v| v.dock == Some(asakoview_plugin::Dock::Left)),
-            drawer,
-            rail,
-            find,
+            // 非文件树保持原来的固定抽屉契约。图层在树展开时先取期望宽，再统一限宽。
+            drawer: drawer_tab.map_or(0., |_| {
+                if target {
+                    anim::SIDE * open
+                } else {
+                    self.sidebar_width()
+                }
+            }),
+            layers: drawer_tab
+                .filter(|_| tree.is_some())
+                .and_then(|id| tab(cx, id).picture())
+                .map_or(0., |p| p.layer_width(width, target)),
             split_head: if immersive {
                 0.
             } else if target {
@@ -407,6 +473,17 @@ impl WorkspaceWindow {
             },
             ..Default::default()
         };
+        let available = spec.allocate_sides(side, kind, progress, tree, open);
+        let find = if available >= 565.
+            && reader
+                .and_then(|i| tab(cx, i).find())
+                .is_some_and(|p| p.expanded)
+        {
+            (available * 0.31).clamp(270., 322.)
+        } else {
+            0.
+        };
+        spec.find = find;
         let hud = if !tiny && c.hud.visible(self.clean) {
             bars
         } else {
@@ -414,7 +491,9 @@ impl WorkspaceWindow {
         };
         if let Some(id) = single {
             if let Some(p) = tab(cx, id).picture() {
-                spec.layers = p.layer_width(available, target);
+                if tree.is_none() {
+                    spec.layers = p.layer_width(available, target);
+                }
                 spec.film = p.film_height(target);
                 if !c.pictures.classic_bar && !self.hud_for(id).dismissed {
                     spec.film_gap = p.film_gap(target) * hud;
@@ -427,7 +506,20 @@ impl WorkspaceWindow {
                     spec.bottom = 54. * hud * p.bar_fraction(target);
                 }
             } else if tab(cx, id).flow().is_some() {
-                spec.bottom = 55. * hud * self.native_progress(id, target, cx);
+                // 原生书底栏浮在正文上。其它流式视图（含提取文字）仍保留固定状态栏。
+                if let Some(s) = tab(cx, id)
+                    .text()
+                    .filter(|s| s.file.borrow().writing_markdown())
+                {
+                    // 个人折叠、全局收栏和 F10 各采样一次。F10 的外层采样由
+                    // sampled_spec 负责；目标几何不能被当前 bare 状态清零。
+                    if !tiny && !immersive && available - find >= 116. {
+                        spec.top = s.format_span(c.ui_font_scale, bars, target);
+                    }
+                    spec.bottom = status_height(c.ui_font_scale) * hud;
+                } else if !tab(cx, id).native_book() {
+                    spec.bottom = 55. * hud;
+                }
             } else {
                 (spec.top, spec.bottom) = self.deck_insets(id, cx);
             }
@@ -446,6 +538,55 @@ impl WorkspaceWindow {
         debug_assert!(self.chrome.below.y == self.chrome.content.y);
     }
 }
+#[test]
+fn tree_limits_are_local_to_the_drawer_and_preserve_reader_space() {
+    let layout = |width, dock, side, layers, kind, requested, open| {
+        let mut spec = ChromeSpec {
+            width,
+            height: 720.,
+            tab: 180.,
+            launcher: 38.,
+            side_left: dock,
+            layers,
+            drawer: anim::SIDE * open,
+            ..Default::default()
+        };
+        spec.allocate_sides(side, kind, 1., requested, open);
+        spec.solve()
+    };
+    let paper = Some(RailKind::Paper);
+    // 基线与 smoke 中的 268 + 306 + 86 + 38 相同，这里另外打开了 180px 垂直标签。
+    let fixed = layout(878., false, 0., 0., paper, None, 1.);
+    assert_eq!(
+        (fixed.drawer_width(), fixed.content.w, fixed.rail_width()),
+        (268., 306., 86.)
+    );
+    for (outer, expected) in [(1300., 480.), (840.9, 390.), (620., 170.), (1300., 480.)] {
+        let frame = layout(outer, true, 0., 0., paper, Some(480), 1.);
+        assert_eq!(frame.drawer_width(), expected);
+        assert!(frame.reader.actual.w >= 220.);
+    }
+    for dock in [true, false] {
+        for (kind, layers) in [(paper, 0.), (Some(RailKind::Flow), 0.), (None, 252.)] {
+            for width in [690., 980., 1230., 1650.] {
+                let a = layout(width, dock, 360., layers, kind, Some(200), 1.);
+                let b = layout(width, dock, 360., layers, kind, Some(480), 1.);
+                assert_eq!(a.pane_host, b.pane_host);
+                assert!(b.reader.actual.w >= 220.);
+                assert_eq!(a.reader.layers, b.reader.layers);
+            }
+        }
+    }
+    // 抽屉过渡与 F10 均只裁外层，保留内层排版宽。
+    let frame = layout(1300., false, 0., 0., paper, Some(440), 0.5);
+    assert_eq!(frame.drawer_width(), 220.);
+    let sampled = frame.spec.sampled(1000., 720., 0.5).solve();
+    assert_eq!(
+        (sampled.spec.tree.expanded, sampled.drawer_width()),
+        (440, 110.)
+    );
+}
+
 #[test]
 fn columns_partition_screen() {
     for width in [480., 1160., 1920.] {
@@ -587,4 +728,29 @@ fn pane_rail_routes_follow_preview_not_source_buffers() -> anyhow::Result<()> {
         assert!(!entry.picture_minimap());
     }
     Ok(())
+}
+
+#[test]
+fn markdown_chrome_preserves_the_content_anchor_and_minimum() {
+    for scale in [0.85, 1., 1.4] {
+        let top = format_height(scale);
+        let bottom = status_height(scale);
+        let c = ChromeSpec {
+            width: 1040.,
+            height: 640. + 78. + top + bottom,
+            title: 36.,
+            toolbar: 42.,
+            top,
+            bottom,
+            ..Default::default()
+        };
+        for k in [0., 0.25, 0.5, 1.] {
+            let frame = c.sampled(1040., 640. + (78. + top + bottom) * k, k).solve();
+            assert_eq!(frame.reader.actual.y, (78. + top) * k);
+            assert_eq!(frame.reader.actual.h, 640.);
+        }
+        let tiny = ChromeSpec { height: 87., ..c }.solve();
+        assert_eq!(tiny.reader.actual.h, 1.);
+        assert_eq!(tiny.reader.bottom, 0.);
+    }
 }

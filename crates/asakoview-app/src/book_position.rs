@@ -298,6 +298,7 @@ fn parse(value: &str, total: usize, native: bool) -> Option<Destination> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Host {
     Bar,
+    Toolbar,
     Float,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,14 +359,152 @@ impl TabEntry {
     }
 }
 
+/// 当前页的宽度不能影响左侧工具装箱。按总页位数和模式预留最宽一组，封面也不缩槽。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToolbarPage {
+    pub id: TabId,
+    pub first: usize,
+    last: usize,
+    total: usize,
+    native: bool,
+    pub width: f32,
+    pub compact: bool,
+    inline: bool,
+}
+impl ToolbarPage {
+    fn layout(
+        id: TabId,
+        pages: (usize, usize),
+        total: usize,
+        native: bool,
+        double: bool,
+        width: f32,
+        scale: f32,
+    ) -> Self {
+        let (first, last) = pages;
+        let digits = total.max(1).ilog10() as f32 + 1.;
+        let chars = 3.
+            + 2. * digits
+            + if double {
+                digits + 1.
+            } else if native {
+                3.
+            } else {
+                0.
+            };
+        let full = (16. + 8.5 * chars).max(76.);
+        // 窄到只剩核心命令和「更多」才省略总数。极窄时仍保留点击目标，输入框改挂浮层。
+        let room = (width - 36. - 16.) / scale;
+        let compact = room < full + 192.;
+        let slot = if compact {
+            (16. + 8.5 * digits).max(44.)
+        } else {
+            full
+        };
+        let slot = slot.min((room - 40.).max(30.));
+        Self {
+            id,
+            first,
+            last,
+            total,
+            native,
+            width: (slot * scale).ceil(),
+            compact,
+            inline: slot >= 60.,
+        }
+    }
+    pub fn label(self) -> String {
+        let page = if self.last > self.first {
+            format!("{}–{}", self.first, self.last)
+        } else {
+            self.first.to_string()
+        };
+        let total = if self.native {
+            trf!("约 {}", self.total)
+        } else {
+            self.total.to_string()
+        };
+        format!("{page} / {total}")
+    }
+}
 impl WorkspaceWindow {
-    pub(crate) fn start_page(&mut self, cx: &App) {
+    /// HUD 的 page 是本帧已采样的零基跨页起点（也包括拖拽插值），不是翻页动画的目标。
+    /// 提取文字直接读虚拟列表的源页，不借用背后纸面的双页设置。
+    pub(crate) fn toolbar_page(&self, width: f32, cx: &App) -> Option<ToolbarPage> {
+        let c = self.preferences(cx);
+        let id = self.nav.reading()?;
+        let e = app(cx).sessions.get(&id)?;
+        if !c.show_toolbar_page_counter
+            || !e.has_reader_pages()
+            || self.opening.visible()
+            || self.editing_pdf(cx).is_some()
+            || e.text().is_some_and(|s| s.reading.viewing())
+        {
+            return None;
+        }
+        let sampled = self.sampled_page(id);
+        let (first, last, total, double) = if let Some(s) = e.pdf() {
+            let total = s.meta.pages.len();
+            if total == 0 {
+                return None;
+            }
+            if s.source.active {
+                let n = s.source.current() + 1;
+                (n, n, total, false)
+            } else {
+                let p = sampled
+                    .unwrap_or_else(|| s.current_at(&s.displayed()))
+                    .min(total - 1);
+                let pages = s.layout.spread_range(p);
+                (
+                    pages.start + 1,
+                    pages.end,
+                    total,
+                    s.spread.mode == PageLayoutMode::Double,
+                )
+            }
+        } else {
+            let total = e.text()?.file.borrow().book_index.as_ref()?.pages();
+            let n = sampled.map_or_else(|| e.book_position().map_or(1, |p| p.current), |p| p + 1);
+            (n, n, total, false)
+        };
+        Some(ToolbarPage::layout(
+            id,
+            (first, last),
+            total,
+            e.native_book(),
+            double,
+            width,
+            c.ui_font_scale.max(1.),
+        ))
+    }
+    pub(crate) fn toolbar_page_live(&self, cx: &App) -> bool {
+        if self.app_fullscreen() {
+            self.tools_visible() && self.active_tools(cx)
+        } else {
+            self.bars_live(cx)
+                && self.toolbar_allowed(cx)
+                && !self.document_toolbar_folded(cx)
+                && self.chrome.toolbar.is_some()
+                && !self.frame.tiny
+        }
+    }
+    pub(crate) fn start_page(&mut self, toolbar: bool, w: &Window, cx: &App) {
         let Some(id) = self.nav.reading() else { return };
         let Some((route, page, _)) = tab(cx, id).jump_position() else {
             return;
         };
         // 宿主只在这里决定。底栏不可用或手动折叠时由浮框接管，不能再渲染一个活的底栏输入框。
-        let host = if matches!(route, Route::Paper | Route::Book) && self.can_host_page(id, cx) {
+        let host = if toolbar {
+            let Some(slot) = self.toolbar_page(w.viewport_size().width.into(), cx) else {
+                return;
+            };
+            if slot.inline && self.toolbar_page_live(cx) {
+                Host::Toolbar
+            } else {
+                Host::Float
+            }
+        } else if matches!(route, Route::Paper | Route::Book) && self.can_host_page(id, cx) {
             Host::Bar
         } else {
             Host::Float
@@ -373,6 +512,11 @@ impl WorkspaceWindow {
         self.page_editor = Some(Editor { id, route, host });
         self.modal = Modal::Page;
         self.field = Default::default();
+        let page = if route == Route::Paper && tab(cx, id).has_reader_pages() {
+            self.sampled_page(id).map_or(page, |p| p + 1)
+        } else {
+            page
+        };
         self.field.set(&page.to_string());
     }
     pub(crate) fn editing_page(&self, id: TabId, host: Host) -> bool {
@@ -382,7 +526,7 @@ impl WorkspaceWindow {
                 .page_editor
                 .is_some_and(|e| e.id == id && e.host == host)
     }
-    pub(crate) fn validate_page(&mut self, cx: &App) {
+    pub(crate) fn validate_page(&mut self, w: &Window, cx: &App) {
         if self.modal != Modal::Page {
             self.page_editor = None;
             return;
@@ -397,6 +541,16 @@ impl WorkspaceWindow {
                     .and_then(TabEntry::jump_position)
                     .is_some_and(|p| p.0 == e.route)
         });
+        if valid
+            && self.page_editor.is_some_and(|e| e.host == Host::Toolbar)
+            && (!self.toolbar_page_live(cx)
+                || !self
+                    .toolbar_page(w.viewport_size().width.into(), cx)
+                    .is_some_and(|p| p.inline))
+        {
+            // 改设置、收起或缩窗都可能移除槽位。只迁移宿主，保留光标、组词和校验消息。
+            self.page_editor.as_mut().unwrap().host = Host::Float;
+        }
         if !valid {
             self.modal = Modal::None;
             self.page_editor = None;
@@ -415,7 +569,7 @@ impl WorkspaceWindow {
         }
     }
     pub(crate) fn submit_page(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.validate_page(cx);
+        self.validate_page(w, cx);
         let Some(e) = self.page_editor else { return };
         let (_, _, total) = tab(cx, e.id).jump_position().unwrap();
         let native = e.route == Route::Book;
@@ -489,6 +643,22 @@ mod tests {
         assert_eq!(index.pages(), 2);
     }
     #[test]
+    fn counter_budget_does_not_depend_on_current_digits() {
+        let page = |first, last, width, scale| {
+            ToolbarPage::layout(5, (first, last), 178, false, true, width, scale)
+        };
+        let cover = page(1, 1, 1000., 1.);
+        let spread = page(12, 13, 1000., 1.);
+        assert_eq!(spread.label(), "12–13 / 178");
+        assert_eq!(cover.label(), "1 / 178");
+        assert_eq!(cover.width, spread.width);
+        assert!(spread.inline && !spread.compact);
+        let tiny = page(99, 100, 300., 1.5);
+        assert!(tiny.compact && !tiny.inline && tiny.width >= 44.);
+        assert!(page(1, 1, 1000., 1.5).width > cover.width);
+    }
+
+    #[test]
     fn jump_input_is_strict() {
         use Destination::*;
         for (s, d) in [
@@ -522,7 +692,11 @@ mod tests {
 
 #[cfg(all(test, windows))]
 thread_local! {
-    static PROBES:std::cell::Cell<[Option<Point<Pixels>>;3]>=const{std::cell::Cell::new([None;3])};
+    static PROBES:std::cell::Cell<[Option<Point<Pixels>>;5]>=const{std::cell::Cell::new([None;5])};
+}
+#[cfg(all(test, windows))]
+pub(crate) fn test_button(index: usize) -> anyhow::Result<Point<Pixels>> {
+    PROBES.get()[index].ok_or_else(|| anyhow::anyhow!("未绘制页码或锁按钮 {index}"))
 }
 #[cfg(all(test, windows))]
 pub(crate) fn probe(button: gpui::Stateful<Div>, index: usize) -> gpui::Stateful<Div> {
@@ -544,8 +718,9 @@ pub(crate) fn probe(button: gpui::Stateful<Div>, index: usize) -> gpui::Stateful
 #[test]
 #[ignore = "独立 Windows 真窗：无目录长段落、跳页宿主、历史与缩放记忆"]
 fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
-    use crate::test_input::{click, draw, shortcut};
+    use crate::test_input::{click, draw, hover, shortcut};
     use anyhow::{Context as _, ensure};
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent};
     use std::{cell::RefCell, rc::Rc};
     crate::window::native_tests::run(async |reader, cx| {
         let tmp = tempfile::tempdir()?;
@@ -596,6 +771,86 @@ fn book_jump_and_zoom_roundtrip() -> anyhow::Result<()> {
             reader.update(cx, |v, _, cx| v.commands(cx).iter().any(|a| a.0 == Cmd::Go))?,
             "命令面板缺少跳页"
         );
+        // 真实命中顶栏，默认翻页不唤醒底栏，打开偏好后下一次翻页才短显。
+        for (show, target) in [(false, 2), (true, 3)] {
+            let position = test_button(3)?;
+            handle.update(cx, |_, w, cx| {
+                state(cx).config.show_hud_on_page_change = show;
+                hover(w, cx, position);
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-96.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })?;
+            key(cx, None)?;
+            ensure!(
+                reader.update(cx, |v, w, cx| v
+                    .toolbar_page(w.viewport_size().width.into(), cx)
+                    .unwrap()
+                    .first
+                    == target
+                    && v.hud_interactive(id, cx) == show)?,
+                "原生书滚轮目标 {target}，翻页短显 {show}"
+            );
+        }
+        reader.update(cx, |v, _, cx| {
+            state(cx).config.show_hud_on_page_change = false;
+            v.zoom_feedback(id, cx);
+        })?;
+        let move_to = |cx: &mut gpui::AsyncApp, edge: bool| {
+            handle.update(cx, |_, w, cx| {
+                let y = if edge {
+                    w.viewport_size().height - px(2.)
+                } else {
+                    px(300.)
+                };
+                hover(w, cx, point(px(500.), y));
+                draw(w, cx);
+            })
+        };
+        move_to(cx, true)?;
+        move_to(cx, false)?;
+        // 测试窗关闭了动效，退出热区的第一帧就应清掉整栏短显，不能连带撤销倍率徽章。
+        ensure!(
+            reader.update(cx, |v, _, _| v.hud_for(id).opacity() == 0.
+                && v.hud_for(id).zooming(id))?,
+            "离区未立即隐藏或误清倍率计时"
+        );
+        // 离区仍可编辑；Esc 关闭时按当前指针重判，不等下一个 MouseMove。
+        for (button, modal) in [(0, Modal::Page), (1, Modal::Presets)] {
+            move_to(cx, true)?;
+            tap(cx, button)?;
+            move_to(cx, false)?;
+            ensure!(
+                reader.update(cx, |v, _, cx| v.modal == modal && v.hud_interactive(id, cx))?,
+                "{modal:?} 打开时底栏提前消失"
+            );
+            key(cx, Some("escape"))?;
+            ensure!(
+                reader.update(cx, |v, _, _| v.modal == Modal::None
+                    && v.hud_for(id).opacity() == 0.)?,
+                "{modal:?} 结束后底栏仍然保活"
+            );
+        }
+        // 在顶栏输入百分比不会同时激活底栏，锁定后再操作底栏。
+        tap(cx, 3)?;
+        ensure!(
+            reader.update(cx, |v, _, _| v.editing_page(id, Host::Toolbar)
+                && v.chrome.reader.bottom == 0.
+                && v.hud_for(id).opacity() == 0.)?
+        );
+        reader.update(cx, |v, _, _| v.field.set("０％"))?;
+        key(cx, Some("enter"))?;
+        move_to(cx, true)?;
+        tap(cx, 4)?;
+        ensure!(reader.update(cx, |v, _, cx| v.modal == Modal::None
+            && v.preferences(cx).ebook_hud_pinned
+            && !v.preferences(cx).pdf_hud_pinned
+            && v.chrome.reader.bottom == 0.)?);
         tap(cx, 0)?;
         reader.update(cx, |v, _, _| -> anyhow::Result<()> {
             ensure!(

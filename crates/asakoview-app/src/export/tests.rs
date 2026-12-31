@@ -102,6 +102,247 @@ fn reading_pdf_escape() -> Result<()> {
     })
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "独立 GPUI 和 PDFium：复制后批注、折叠状态和顶栏跳页"]
+fn pdf_copy_keeps_annotation_selection() -> Result<()> {
+    use crate::{
+        Cmd, Modal, PageLayoutMode,
+        annotations::Annotate,
+        app,
+        book_position::{Host, test_button},
+        doc, edit, input, state,
+        test_input::{click, draw, hover, shortcut},
+    };
+    use asakoview_core::annotation::Mark;
+    use gpui::{PlatformInput, ScrollDelta, ScrollEvent, point, px};
+    use std::time::{Duration, Instant};
+    crate::window::native_tests::run(async |reader, cx| {
+        let tmp = tempfile::tempdir()?;
+        let pages = (1..=8)
+            .map(|i| format!("# 第 {i} 章\n\n中文检索 Hello world\n\n"))
+            .collect::<String>();
+        let path = output(
+            flow(&pages, RichViewKind::Markdown),
+            &options(Pdf),
+            tmp.path(),
+            "reader-copy",
+        )?;
+        let handle = reader.update(cx, |v, w, cx| {
+            cx.set_global(input::TestClipboard(String::new()));
+            v.load_tabs(vec![path], None, w, cx);
+            crate::tray::reveal(w);
+            w.focus(&v.focus, cx);
+            w.window_handle()
+        })?;
+        let start = Instant::now();
+        while reader.update(cx, |v, _, _| v.loading > 0)? {
+            ensure!(start.elapsed() < Duration::from_secs(15), "打开 PDF 超时");
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        let (id, text) = reader.update(cx, |v, _, cx| {
+            let id = v.nav.reading().unwrap();
+            (
+                id,
+                app(cx)
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .page_text(doc(cx, id).meta.id, 0),
+            )
+        })?;
+        let text = text.recv().await??;
+        // 按 PDFium 实际字符序号和行框选词；两次复制内容不同，防止读到上一次的载荷。
+        for (key_copy, word) in [(false, "中文"), (true, "Hello")] {
+            let start = text
+                .chars
+                .windows(word.chars().count())
+                .position(|w| w.iter().map(|c| c.ch).eq(word.chars()))
+                .context("缺少样本文字")?;
+            let range = start..start + word.chars().count();
+            let lines = text.ribbons(range.clone());
+            ensure!(!lines.is_empty());
+            reader.update(cx, |v, w, cx| {
+                let sel = &mut edit(cx, id).selection;
+                sel.text = Some((0, text.clone()));
+                sel.range = range.clone();
+                sel.lines = lines.clone();
+                v.toast = None;
+                if !key_copy {
+                    v.act(Cmd::Copy, w, cx);
+                }
+            })?;
+            if key_copy {
+                handle.update(cx, |_, w, cx| shortcut(w, cx, "ctrl-c"))?;
+            }
+            reader.update(cx, |v, w, cx| -> Result<()> {
+                let s = doc(cx, id);
+                ensure!(input::clipboard_text(cx).as_deref() == Some(word));
+                ensure!(
+                    v.toast
+                        .as_ref()
+                        .is_some_and(|t| t.message == tr("已复制选中文字"))
+                );
+                ensure!(s.selection.range == range && s.selection.lines == lines);
+                if key_copy {
+                    v.act(Cmd::Mark(Annotate::Note(None)), w, cx);
+                    ensure!(v.modal == Modal::Note(None));
+                    v.field.set("夜空");
+                    v.act(Cmd::Mark(Annotate::Save), w, cx);
+                } else {
+                    v.act(Cmd::Mark(Annotate::Underline), w, cx);
+                }
+                let s = doc(cx, id);
+                ensure!(s.selection.range.is_empty() && s.selection.lines.is_empty());
+                let notes = app(cx).notes.list(&s.meta);
+                ensure!(notes.iter().any(|m| m.annotation.page == 0
+                    && match &m.annotation.mark {
+                        Mark::Underline(rects) => !key_copy && m.excerpt == word && *rects == lines,
+                        Mark::Note { text, position } =>
+                            key_copy && text == "夜空" && *position == (lines[0].x, lines[0].y),
+                        _ => false,
+                    }));
+                Ok(())
+            })??;
+        }
+
+        // 真实点击两端热区、锁和顶栏，校验关闭开关时编辑器连同内容迁移到浮层。
+        let area = reader.update(cx, |v, _, _| v.chrome.content.bounds())?;
+        handle.update(cx, |_, w, cx| -> Result<()> {
+            hover(w, cx, point(area.right() - px(2.), area.bottom() - px(4.)));
+            draw(w, cx);
+            click(w, cx, test_button(4)?);
+            hover(w, cx, area.center());
+            draw(w, cx);
+            Ok(())
+        })??;
+        ensure!(reader.update(cx, |v, _, cx| v.hud_interactive(id, cx)
+            && v.preferences(cx).pdf_hud_pinned
+            && !v.preferences(cx).ebook_hud_pinned)?);
+        reader.update(cx, |v, w, cx| v.act(Cmd::DismissHud, w, cx))?;
+        handle.update(cx, |_, w, cx| -> Result<()> {
+            draw(w, cx);
+            shortcut(w, cx, "ctrl-g");
+            draw(w, cx);
+            Ok(())
+        })??;
+        ensure!(reader.update(cx, |v, _, _| v.hud_folded(id)
+            && v.editing_page(id, Host::Float))?);
+        handle.update(cx, |_, w, cx| -> Result<()> {
+            shortcut(w, cx, "escape");
+            draw(w, cx);
+            click(w, cx, test_button(3)?);
+            draw(w, cx);
+            Ok(())
+        })??;
+        ensure!(
+            reader.update(cx, |v, _, _| v.editing_page(id, Host::Toolbar)
+                && !v.editing_page(id, Host::Bar))?
+        );
+        reader.update(cx, |v, _, cx| {
+            v.field.set("３");
+            state(cx).config.show_toolbar_page_counter = false;
+        })?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(reader.update(cx, |v, _, _| v.editing_page(id, Host::Float)
+            && v.field.value == "３")?);
+        handle.update(cx, |_, w, cx| shortcut(w, cx, "enter"))?;
+        ensure!(cx.update(|cx| doc(cx, id).current() == 2));
+        // 命令设置的是目标页。切版式会锁定眼前的那一帧，须等纸面真正到达再切换。
+        let settle = async |cx: &mut gpui::AsyncApp| -> Result<()> {
+            let start = Instant::now();
+            while cx.update(|cx| doc(cx, id).motion.is_some()) {
+                ensure!(start.elapsed() < Duration::from_secs(5), "翻页动画未收尾");
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                handle.update(cx, |_, w, cx| draw(w, cx))?;
+                ensure!(
+                    reader.update(cx, |v, w, cx| {
+                        let s = doc(cx, id);
+                        let first = s.layout.spread_range(s.current_at(&s.displayed())).start;
+                        v.toolbar_page(w.viewport_size().width.into(), cx)
+                            .unwrap()
+                            .first
+                            == first + 1
+                    })?,
+                    "顶栏与本帧纸面不同步"
+                );
+            }
+            Ok(())
+        };
+        cx.update(|cx| state(cx).config.show_toolbar_page_counter = true);
+        settle(cx).await?;
+        reader.update(cx, |v, w, cx| {
+            v.act(Cmd::Layout(PageLayoutMode::Double), w, cx);
+        })?;
+        let wheel = |cx: &mut gpui::AsyncApp| -> Result<()> {
+            handle.update(cx, |_, w, cx| -> Result<()> {
+                draw(w, cx);
+                let position = test_button(3)?;
+                hover(w, cx, position);
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-96.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(w, cx);
+                Ok(())
+            })?
+        };
+        // 独立封面：第 3 页是右页，下一组起点是第 4 页，而不是当前物理页 + 2。
+        let label = |cx: &mut gpui::AsyncApp| {
+            reader.update(cx, |v, w, cx| {
+                v.toolbar_page(w.viewport_size().width.into(), cx)
+                    .unwrap()
+                    .label()
+            })
+        };
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        ensure!(label(cx)? == "2–3 / 8", "跳页后实际读数：{}", label(cx)?);
+        wheel(cx)?;
+        settle(cx).await?;
+        ensure!(
+            label(cx)? == "4–5 / 8",
+            "双页滚轮后实际读数：{}",
+            label(cx)?
+        );
+        reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+        handle.update(cx, |_, w, cx| draw(w, cx))?;
+        let before = cx.update(|cx| doc(cx, id).source.current());
+        wheel(cx)?;
+        ensure!(
+            reader.update(cx, |v, _, cx| doc(cx, id).source.active
+                && doc(cx, id).source.current() == before + 1
+                && v.chrome.reader.bottom == 55.
+                && v.hud_folded(id))?,
+            "提取文字应仅前进一个源页且保留固定底栏"
+        );
+        ensure!(label(cx)? == format!("{} / 8", before + 2));
+        reader.update(cx, |v, w, cx| v.act(Cmd::Mode, w, cx))?;
+        handle.update(cx, |_, w, cx| {
+            draw(w, cx);
+            let at = point(area.center().x, area.bottom() - px(26.));
+            hover(w, cx, at);
+            draw(w, cx);
+            click(w, cx, at);
+            hover(w, cx, area.center());
+            draw(w, cx);
+        })?;
+        ensure!(
+            reader.update(cx, |v, _, cx| !v.hud_folded(id)
+                && v.hud_interactive(id, cx))?,
+            "展开后未恢复锁定"
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn searchable_cjk_and_image_only_pdf() -> Result<()> {
     let d = tempfile::tempdir()?;

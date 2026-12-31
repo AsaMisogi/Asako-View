@@ -407,6 +407,7 @@ impl Ui {
                     c.fullscreen_bottom_bar_hover,
                 );
                 update(Cmd::AutoHud, c.show_hud_on_page_change);
+                update(Cmd::ToolbarCounter, c.show_toolbar_page_counter);
                 update(
                     Cmd::Prefer(Preference::OutlineTicks),
                     c.show_scrollbar_outline_ticks,

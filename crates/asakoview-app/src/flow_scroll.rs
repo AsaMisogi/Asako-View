@@ -63,7 +63,7 @@ impl Flow {
             .geometry
             .borrow()
             .iter()
-            .map(|h| f32::from(h.line.unwrapped_layout.width) - self.metrics.0 + 120.)
+            .map(|h| f32::from(h.line.unwrapped_layout.width) - self.text_width + 1.5)
             .fold(0., f32::max);
         self.x = (self.x + f32::from(dx)).clamp(0., max);
     }

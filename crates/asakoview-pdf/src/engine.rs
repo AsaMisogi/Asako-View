@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use asakoview_core::annotation::{LocalMark, NativeLayer};
 use asakoview_core::{pdf_edit::*, tile::Region};
 use asakoview_core::{
-    tile::{PaintTicket, Priority, PriorityQueue, RasterKey, ViewportGen},
+    tile::{Layer, PaintTicket, Priority, PriorityQueue, RasterKey, ViewportGen},
     *,
 };
 use async_channel::Sender;
@@ -467,13 +467,175 @@ impl DocumentBackend for PdfEngine {
     }
 }
 
-/// 字段按声明顺序析构：先释放热页缓存再关文档。
 /// 保留最近 4 页小 LRU（覆盖双页对开与跨页滚动），避免交错渲染时反复 LoadPage/ClosePage；
 /// 搜索与后台导出借用临时页，避免把正在看的热页挤掉。
 const HOT_PAGES: usize = 4;
+// 每本书可同时留两张约 2240×3360 的全解扫描页。单张大图允许占用更多，
+// 但一个设备会影响页内所有拼接图，因此强制升级的上限按整页源图合计。
+const HOT_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PAGE_IMAGE_BYTES: u64 = 96 * 1024 * 1024;
 
+#[derive(Default)]
+struct DetailImages {
+    images: Vec<renderer::ImageProjection>,
+    bytes: u64,
+}
+
+impl DetailImages {
+    /// 只读对象字典和变换，不碰图像流或解码位图。探测失败/超限时保留普通瓦片路径。
+    fn probe(page: &PdfPage<'_>) -> Self {
+        let b = page.bindings();
+        let p = b.get_handle_from_page(page);
+        let mut result = Self::default();
+        // 限制异常内容流的遍历量和元数据。不能拿截断的清单去估算整页内存。
+        let mut remaining = 16_384usize;
+        // SAFETY: 只在工作线程同步借用当前页的对象，缓存中不保存任何原生句柄。
+        unsafe {
+            let count = b.FPDFPage_CountObjects(p);
+            if count > remaining as i32 {
+                return result;
+            }
+            for i in 0..count {
+                let obj = b.FPDFPage_GetObject(p, i);
+                if result
+                    .visit(b, obj, PdfMatrix::IDENTITY, 0, &mut remaining)
+                    .is_none()
+                {
+                    return Self::default();
+                }
+            }
+        }
+        result
+    }
+
+    /// Form XObject 是一组有独立坐标的绘图对象，与需要 FFLDraw 的交互表单无关。
+    /// 嵌套时先应用子对象矩阵再应用外层矩阵；同时限制深度，避免异常递归。
+    unsafe fn visit(
+        &mut self,
+        b: &dyn PdfiumLibraryBindings,
+        obj: FPDF_PAGEOBJECT,
+        parent: PdfMatrix,
+        depth: u32,
+        remaining: &mut usize,
+    ) -> Option<()> {
+        *remaining = remaining.checked_sub(1)?;
+        // SAFETY: obj 及子对象均由 probe 借用的活动页持有；输出参数仅在调用成功后读取。
+        unsafe {
+            if obj.is_null() {
+                return None;
+            }
+            let kind = b.FPDFPageObj_GetType(obj) as u32;
+            if !matches!(kind, FPDF_PAGEOBJ_IMAGE | FPDF_PAGEOBJ_FORM) {
+                return Some(());
+            }
+            let mut active = 0;
+            if b.FPDFPageObj_GetIsActive(obj, &mut active) != 0 && active == 0 {
+                return Some(());
+            }
+            let mut m = FS_MATRIX {
+                a: 0.,
+                b: 0.,
+                c: 0.,
+                d: 0.,
+                e: 0.,
+                f: 0.,
+            };
+            if b.FPDFPageObj_GetMatrix(obj, &mut m) == 0 {
+                return None;
+            }
+            let matrix = PdfMatrix::new(m.a, m.b, m.c, m.d, m.e, m.f) * parent;
+            if kind == FPDF_PAGEOBJ_FORM {
+                if depth >= 8 {
+                    return None;
+                }
+                let count = usize::try_from(b.FPDFFormObj_CountObjects(obj)).ok()?;
+                if count > *remaining {
+                    return None;
+                }
+                for i in 0..count {
+                    self.visit(
+                        b,
+                        b.FPDFFormObj_GetObject(obj, i as _),
+                        matrix,
+                        depth + 1,
+                        remaining,
+                    )?;
+                }
+                return Some(());
+            }
+
+            // 只处理可分档解码的 JPEG / JPEG 2000。滤镜链末项才是图像编码，
+            // 固定缓冲足够容纳名称与 NUL，绝不按 PDF 提供的字符串长度分配。
+            let count = b.FPDFImageObj_GetImageFilterCount(obj);
+            if count <= 0 {
+                return Some(());
+            }
+            let mut filter = [0u8; 16];
+            let n = b.FPDFImageObj_GetImageFilter(
+                obj,
+                count - 1,
+                filter.as_mut_ptr().cast(),
+                filter.len() as _,
+            ) as usize;
+            let name = filter.get(..n)?;
+            if !matches!(
+                name.strip_suffix(&[0]).unwrap_or(name),
+                b"DCTDecode" | b"DCT" | b"JPXDecode"
+            ) {
+                return Some(());
+            }
+            let (mut width, mut height) = (0, 0);
+            if b.FPDFImageObj_GetImagePixelSize(obj, &mut width, &mut height) == 0 {
+                return None;
+            }
+            self.record(width, height, matrix)
+        }
+    }
+
+    fn record(&mut self, width: u32, height: u32, matrix: PdfMatrix) -> Option<()> {
+        // 按源图每像素四字节保守计费，缩小后也不退费：PDFium 可能仍持有高档缓存。
+        // 先按像素比较再乘 4，防止伪造的两个 u32 最大值相乘后字节数溢出。
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0
+            || pixels > (MAX_PAGE_IMAGE_BYTES - self.bytes) / 4
+            || self.images.len() >= 256
+        {
+            return None;
+        }
+        // 图像占一个单位方形。取变换后两条基向量的长度，除以对应源像素数；
+        // 页内旋转、阅读旋转、翻转和平移都不改变长度，不可拿 MediaBox 代替。
+        let x = f64::from(matrix.a()).hypot(f64::from(matrix.b())) / f64::from(width);
+        let y = f64::from(matrix.c()).hypot(f64::from(matrix.d())) / f64::from(height);
+        if !x.is_finite() || !y.is_finite() || x == 0. || y == 0. {
+            return None;
+        }
+        self.images.push(renderer::ImageProjection {
+            width,
+            height,
+            points_per_pixel: x.max(y),
+        });
+        self.bytes += pixels * 4;
+        Some(())
+    }
+}
+
+struct HotPage<'a> {
+    index: usize,
+    page: PdfPage<'a>,
+    forms: bool,
+    // None 为未探测，空清单表示已探测的纯矢量页或无需扩边的页。
+    detail: Option<DetailImages>,
+}
+
+impl HotPage<'_> {
+    fn image_bytes(&self) -> u64 {
+        self.detail.as_ref().map_or(0, |d| d.bytes)
+    }
+}
+
+/// 字段按声明顺序析构：先释放热页缓存再关文档。
 struct Book<'a> {
-    hot: VecDeque<(usize, PdfPage<'a>, bool)>,
+    hot: VecDeque<HotPage<'a>>,
     doc: PdfDocument<'a>,
     // PDFium 关闭单页后仍可能把解析对象留到文档析构。整书顺扫用短生命周期
     // 的只读文档，绝不在绘制所用的长寿命句柄里逐页堆积，也不挤掉视口热页。
@@ -606,15 +768,14 @@ impl<'a> Book<'a> {
             outline,
         }
     }
-    fn page(&mut self, i: usize) -> Result<(&PdfPage<'a>, bool)> {
-        if let Some(pos) = self.hot.iter().position(|(idx, ..)| *idx == i) {
+    fn page(&mut self, i: usize) -> Result<&mut HotPage<'a>> {
+        if let Some(pos) = self.hot.iter().position(|entry| entry.index == i) {
             if pos + 1 < self.hot.len()
                 && let Some(entry) = self.hot.remove(pos)
             {
                 self.hot.push_back(entry);
             }
-            let (_, page, forms) = self.hot.back().unwrap();
-            return Ok((page, *forms));
+            return Ok(self.hot.back_mut().unwrap());
         }
         let mut page = self.doc.pages().get(i.try_into()?)?;
         if let Some(layer) = &self.original_layer
@@ -639,8 +800,63 @@ impl<'a> Book<'a> {
                 .annotations()
                 .iter()
                 .any(|a| a.as_form_field().is_some());
-        self.hot.push_back((i, page, forms));
-        Ok((&self.hot.back().unwrap().1, forms))
+        self.hot.push_back(HotPage {
+            index: i,
+            page,
+            forms,
+            detail: None,
+        });
+        Ok(self.hot.back_mut().unwrap())
+    }
+    fn render(
+        &mut self,
+        key: RasterKey,
+        generation: &ViewportGen,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Raster> {
+        let current = self.page(key.page)?;
+        if !generation.is_current() {
+            return Err(Cancelled.into());
+        }
+        // 缩略图、两种底图和交互表单均不探测。仅首次高清请求可能增加源图预算。
+        if matches!(key.layer, Layer::Detail(_)) && !current.forms && current.detail.is_none() {
+            let detail = DetailImages::probe(&current.page);
+            // 探测期间视口可能已经切换，过期预取不能再为解码驱逐其它热页。
+            if !generation.is_current() {
+                return Err(Cancelled.into());
+            }
+            current.detail = Some(detail);
+            if current.image_bytes() != 0 {
+                self.trim_images(key.page);
+            }
+        }
+        let current = self.hot.back().unwrap();
+        let images = current
+            .detail
+            .as_ref()
+            .map_or(&[][..], |d| d.images.as_slice());
+        renderer::render(
+            &current.page,
+            current.forms,
+            key.rotation,
+            key.layer,
+            images,
+            scratch,
+        )
+    }
+
+    /// 在解码前按 LRU 顺序释放已计费的旧页，不牺牲矢量页或仅有底图的热页。
+    /// 当前页即便单独超出软限额也要保留，不能让每块都重新加载和解码。
+    fn trim_images(&mut self, active: usize) {
+        let mut bytes: u64 = self.hot.iter().map(HotPage::image_bytes).sum();
+        self.hot.retain(|entry| {
+            if bytes > HOT_IMAGE_BYTES && entry.index != active && entry.image_bytes() != 0 {
+                bytes -= entry.image_bytes();
+                false
+            } else {
+                true
+            }
+        });
     }
     fn scan_page(&mut self, pdfium: &'a Pdfium, index: usize) -> Result<PdfPage<'a>> {
         // 真书的 10784 页若共享一个文档缓存，单次扫描会留下约 5 GB。
@@ -661,8 +877,8 @@ impl<'a> Book<'a> {
         Ok(doc.pages().get(index.try_into()?)?)
     }
     fn extract_transient(&mut self, pdfium: &'a Pdfium, i: usize) -> Result<PageText> {
-        if let Some((_, page, _)) = self.hot.iter().find(|(idx, ..)| *idx == i) {
-            return text::extract(page);
+        if let Some(entry) = self.hot.iter().find(|entry| entry.index == i) {
+            return text::extract(&entry.page);
         }
         let page = self.scan_page(pdfium, i)?;
         text::extract(&page)
@@ -677,8 +893,8 @@ impl<'a> Book<'a> {
     ) -> Result<bool> {
         let index = batch.page;
         let temp;
-        let page = if let Some((_, page, _)) = self.hot.iter().find(|(n, ..)| *n == index) {
-            page
+        let page = if let Some(entry) = self.hot.iter().find(|entry| entry.index == index) {
+            &entry.page
         } else {
             temp = self.scan_page(pdfium, index)?;
             &temp
@@ -1097,14 +1313,11 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     if !ticket.start() || !generation.is_current() {
                         return Err(Cancelled.into());
                     }
-                    let (page, forms) = books
-                        .get_mut(&key.document)
-                        .context("文档已关闭")?
-                        .page(key.page)?;
-                    if !generation.is_current() {
-                        return Err(Cancelled.into());
-                    }
-                    renderer::render(page, forms, key.rotation, key.layer, &mut scratch)
+                    books.get_mut(&key.document).context("文档已关闭")?.render(
+                        key,
+                        &generation,
+                        &mut scratch,
+                    )
                 })();
                 // 同步 PDFium 调用不能从外部杀掉；渲染期间失效的像素不回传、不进入图集。
                 let _ = reply.try_send(if generation.is_current() {
@@ -1118,7 +1331,7 @@ fn worker(pdfium: &Pdfium, rx: mpsc::Receiver<(Priority, Job)>) {
                     let _ =
                         reply.try_send(books.get_mut(&id).context("文档已关闭").and_then(|b| {
                             if cache_hot {
-                                text::extract(b.page(i)?.0)
+                                text::extract(&b.page(i)?.page)
                             } else {
                                 b.extract_transient(pdfium, i)
                             }
@@ -1196,5 +1409,65 @@ fn check_extract(doc: &PdfDocument<'_>) -> Result<()> {
         unsafe { b.FPDF_GetDocPermissions(b.get_handle_from_document(doc)) } & 16 != 0,
         "此 PDF 不允许提取"
     );
+    Ok(())
+}
+
+#[test]
+fn hot_image_budget_keeps_active_and_uncharged_pages() -> Result<()> {
+    use asakoview_core::tile::{Level, Tile, ViewportClock};
+    // 用四个真实页句柄验证 LRU，但只注入源图尺寸，不为内存测试实际解码百兆图像。
+    let _engine = PdfEngine::new()?;
+    let pdfium = Pdfium::default();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("budget.pdf");
+    let mut doc = pdfium.create_new_pdf()?;
+    for _ in 0..4 {
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::a4())?;
+    }
+    doc.save_to_file(&path)?;
+    let (mut book, meta) = Book::open(&pdfium, path, None)?;
+    let mut scratch = Vec::new();
+    let key = RasterKey {
+        document: meta.id,
+        page: 0,
+        rotation: viewport::Rotation::R0,
+        layer: Layer::Base { long_edge: 225 },
+    };
+    let generation = ViewportClock::default().current();
+    book.render(key, &generation, &mut scratch)?;
+    assert!(book.page(0)?.detail.is_none());
+    let tile = Layer::Detail(Tile {
+        level: Level::device(1.),
+        col: 0,
+        row: 0,
+    });
+    book.render(RasterKey { layer: tile, ..key }, &generation, &mut scratch)?;
+    assert!(book.page(0)?.detail.as_ref().unwrap().images.is_empty());
+    assert!(scratch.is_empty());
+
+    // 旋转图的轴长而非外接矩形决定需求。三张普通扫描图超过软限，保留最近两张。
+    let matrix = PdfMatrix::new(0., 1120., -840., 0., 10., 15.);
+    for i in 1..=3 {
+        let mut detail = DetailImages::default();
+        detail.record(2240, 3360, matrix).unwrap();
+        assert_eq!(detail.images[0].points_per_pixel, 0.5);
+        book.page(i)?.detail = Some(detail);
+    }
+    book.trim_images(3);
+    assert!(book.hot.iter().map(|p| p.index).eq([0, 2, 3]));
+
+    // 当前页即使独自超软限也不驱逐，硬上限对拼接总量和畸形单图都有效。
+    let mut large = DetailImages::default();
+    large.record(4096, 6144, matrix).unwrap();
+    assert_eq!(large.bytes, MAX_PAGE_IMAGE_BYTES);
+    assert!(large.record(1, 1, matrix).is_none());
+    assert!(
+        DetailImages::default()
+            .record(u32::MAX, u32::MAX, matrix)
+            .is_none()
+    );
+    book.page(2)?.detail = Some(large);
+    book.trim_images(2);
+    assert!(book.hot.iter().map(|p| p.index).eq([0, 2]));
     Ok(())
 }

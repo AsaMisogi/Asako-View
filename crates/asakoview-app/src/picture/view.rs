@@ -1463,7 +1463,7 @@ impl WorkspaceWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .when(sidebar > 0., |b| b.child(self.tree_panel(id, cx)))
+                .when(sidebar > 0., |b| b.child(self.tree_panel(id, w, cx)))
                 .child(picture)
                 .children(self.layer_panel(id, layers_w, cx)),
         )

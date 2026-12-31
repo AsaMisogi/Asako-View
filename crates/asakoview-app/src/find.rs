@@ -685,16 +685,22 @@ impl WorkspaceWindow {
         let rail = self.pane_rail(id, w, cx).width;
         let pane = self.pane_width(id, w);
         let inset = (f32::from(window.width) - self.pane_left(id) - pane).max(0.);
-        let origin = self.pane_top(id, cx);
+        let dock = self.find_width > 0.;
+        // 停靠查找占独立列；只有浮动查找需要避开本栏上方的格式条。
+        let inset_y = if dock {
+            0.
+        } else {
+            self.format_inset(id, w, cx)
+        };
+        let origin = self.pane_top(id, cx) + inset_y;
         let top = if self.tools_visible() {
             origin.max(42.)
         } else {
             origin
         };
-        let height = self.pane_height(id, w, cx) - (top - origin);
+        let height = self.pane_height(id, w, cx) - inset_y - (top - origin);
         let bottom = (f32::from(window.height) - top - height).max(0.);
         let pad = (pane * 0.05).min(10.);
-        let dock = self.find_width > 0.;
         let width = if dock {
             self.find_width.min(pane)
         } else {

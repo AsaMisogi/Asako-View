@@ -138,3 +138,40 @@ fn syntax_slots_follow_the_original_face() {
         assert_eq!(resolve_theme(&a, &a.config).syntax, [slot; 8]);
     }
 }
+
+#[test]
+fn markdown_ink_and_gutter_meet_contrast_on_each_paper() {
+    let c = AppConfig::default();
+    for family in themes() {
+        for dark in [false, true] {
+            let theme = family.face(dark);
+            for paper in
+                std::iter::once(PaperKey::Original).chain(c.papers().map(|p| PaperKey::preset(&p)))
+            {
+                let t = paper::palette(theme, paper);
+                for bg in [t.surface, mix(t.surface, t.accent, 0.055)] {
+                    let gutter = mix(bg, t.muted, 0.035);
+                    for ink in [t.accent, t.muted] {
+                        assert!(contrast(readable(ink, gutter), gutter) >= 4.5);
+                    }
+                    let text = "## 题记 [正文](link) `行内`";
+                    let runs = syntax_theme::markdown_source(
+                        text,
+                        &mut Default::default(),
+                        &"Consolas".into(),
+                        t,
+                        bg,
+                    );
+                    assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+                    for run in runs {
+                        assert!(
+                            contrast(run.color.into(), bg) >= 4.5,
+                            "{} {dark} {paper:?}",
+                            family.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

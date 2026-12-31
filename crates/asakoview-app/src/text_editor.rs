@@ -97,6 +97,9 @@ pub struct Flow {
     pub blink_start: Instant,
     pub blink_timer: Option<gpui::Task<()>>,
     pub metrics: (f32, f32, bool),
+    /// 正文可绘制区域，相对于列表左边界；横移、光标跟随与排版共用。
+    pub text_left: f32,
+    pub text_width: f32,
     pub bare_zoom: Option<f64>,
     pub display_size: Option<anim::Tween>,
     pub jump: Option<(usize, anim::Tween)>,
@@ -136,6 +139,8 @@ impl Default for Flow {
             blink_start: Instant::now(),
             blink_timer: None,
             metrics: Default::default(),
+            text_left: 0.,
+            text_width: 0.,
             bare_zoom: None,
             display_size: None,
             jump: None,
@@ -1275,7 +1280,7 @@ impl WorkspaceWindow {
             return false;
         };
         if !s.editable() {
-            let h = px(self.pane_height(id, w, cx));
+            let h = px(self.flow_height(id, w, cx));
             match key {
                 "down" => flow.list.scroll_by(px(44.)),
                 "up" => flow.list.scroll_by(px(-44.)),
@@ -1334,11 +1339,12 @@ impl WorkspaceWindow {
                 head
             }
             "enter" => {
+                // 源码视图的 item 是物理行，不能当作 Markdown 块号。两种模式都
+                // 按修订后的字节区间查询，缩进代码、嵌套围栏同样只插入换行。
                 let list = !shift
-                    && s.markdown(&f).is_some_and(|md| {
-                        md.blocks.get(s.item(&f, r.start)).is_some_and(|block| {
-                            !matches!(block.kind, asakoview_text::BlockKind::CodeBlock { .. })
-                        })
+                    && f.writing_markdown()
+                    && f.preview.md.as_ref().is_some_and(|md| {
+                        !asakoview_text::format::Active::at(md, r.start..r.start).code_block
                     });
                 // 在加粗、行内码或链接尾部回车，要让收尾符留在上一行。
                 let r = if r.is_empty()
@@ -1408,9 +1414,13 @@ impl WorkspaceWindow {
             "up" | "down" | "pageup" | "pagedown" => {
                 let up = matches!(key, "up" | "pageup");
                 let step = if key.starts_with("page") {
-                    (self.pane_height(id, w, cx)
-                        / (prefs(cx).content_font_size * flow.zoom as f32 * 1.7))
-                        .max(1.) as usize
+                    let em = prefs(cx).content_font_size * flow.zoom as f32;
+                    let line = if f.writing_markdown() && s.mode == ViewMode::Source {
+                        (em * text_view::MD_LEADING).ceil()
+                    } else {
+                        em * 1.7
+                    };
+                    (self.flow_height(id, w, cx) / line).max(1.) as usize
                 } else {
                     1
                 };
@@ -1438,9 +1448,8 @@ impl WorkspaceWindow {
                                             0.5 + step as f32
                                         }),
                                 );
-                            if p.y < px(self.active_top(cx))
-                                || p.y > px(self.active_top(cx) + self.pane_height(id, w, cx))
-                            {
+                            let bounds = flow.list.viewport_bounds();
+                            if p.y < bounds.top() || p.y > bounds.bottom() {
                                 return None;
                             }
                             flow.nearest(p).map(|p| p.0)
